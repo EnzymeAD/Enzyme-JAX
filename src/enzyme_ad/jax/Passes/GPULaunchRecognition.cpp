@@ -28,6 +28,13 @@ using namespace mlir;
 
 constexpr char gpuModuleName[] = "__mlir_gpu_module";
 
+constexpr StringLiteral kSyncCudaFns[] = {
+    "cudaGetLastError",
+    "cudaPeekAtLastError",
+    "cudaDeviceSynchronize",
+    "cudaThreadSynchronize",
+};
+
 // The operands a call passes to its callee.
 //
 // CallOpInterface::getArgOperands() names only the parameters the callee
@@ -191,6 +198,7 @@ struct GPULaunchRecognitionPass
     SymbolTableCollection symbolTable;
     symbolTable.getSymbolTable(getOperation());
     [[maybe_unused]] StringSet<> seenErrors;
+    bool foldSyncCuda = backend == "cpu";
     // With exception handling preserved these runtime calls arrive in
     // invoke form; none of them throw, so turn each into a call plus a
     // branch to the normal destination so the rewrites below see them.
@@ -209,6 +217,8 @@ struct GPULaunchRecognitionPass
             invokes.push_back(inv);
             return;
           }
+        if (foldSyncCuda && llvm::is_contained(kSyncCudaFns, *callee))
+          invokes.push_back(inv);
       });
       for (auto inv : invokes) {
         OpBuilder builder(inv);
@@ -262,6 +272,16 @@ struct GPULaunchRecognitionPass
         auto replace =
             LLVM::ZeroOp::create(builder, call.getLoc(), call.getType(0));
         call->replaceAllUsesWith(replace);
+        call->erase();
+        return;
+      }
+
+      if (foldSyncCuda && callee && llvm::is_contained(kSyncCudaFns, *callee)) {
+        if (call->getNumResults() > 0) {
+          auto replace =
+              LLVM::ZeroOp::create(builder, call.getLoc(), call.getType(0));
+          call->replaceAllUsesWith(replace);
+        }
         call->erase();
         return;
       }
