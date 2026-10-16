@@ -10,9 +10,8 @@ module {
   }
 }
 
-// CPU:  llvm.func @enzymexla_wrapper_lapacke_sorgqr_[[WRAPPER_ID:[0-9]+]](%arg0: !llvm.ptr, %arg1: !llvm.ptr) {
-// CPU-DAG:    %[[LAYOUT:.+]] = llvm.mlir.constant(102 : i64) : i64
-// CPU-DAG:    %[[M:.+]] = llvm.mlir.constant(64 : i64) : i64
-// CPU-DAG:    %[[N:.+]] = llvm.mlir.constant(32 : i64) : i64
-// CPU-DAG:    %[[K:.+]] = llvm.mlir.constant(16 : i64) : i64
-// CPU:    llvm.call @enzymexla_lapacke_sorgqr_(%[[LAYOUT]], %[[M]], %[[N]], %[[K]], %arg0, %[[M]], %arg1) : (i64, i64, i64, i64, !llvm.ptr, i64, !llvm.ptr) -> i64
+// CPU-DAG:    %[[LAYOUT:.+]] = stablehlo.constant dense<102> : tensor<i64>
+// CPU-DAG:    %[[M:.+]] = stablehlo.constant dense<64> : tensor<i64>
+// CPU-DAG:    %[[N:.+]] = stablehlo.constant dense<32> : tensor<i64>
+// CPU-DAG:    %[[K:.+]] = stablehlo.constant dense<16> : tensor<i64>
+// CPU:    enzymexla.jit_call @enzymexla_wrapper_lapacke_sorgqr_ (%[[LAYOUT]], %[[M]], %[[N]], %[[K]], %arg0, %[[M]], %arg1)
