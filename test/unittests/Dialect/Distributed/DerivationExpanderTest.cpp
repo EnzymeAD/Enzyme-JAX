@@ -599,9 +599,10 @@ TEST_F(DerivationExpanderTest, StepsListedOncePerKey) {
 
   KeyId twiddle =
       expander
-          .intern(typed("twiddle", axes({8}, {{{0}}}, {{{0}}}),
-                        {AxisSignature::parallel()}, {tensor({8}, complex())},
-                        {tensor({8}, complex())}))
+          .intern(typed("twiddle", axes({2, 4}, {{{0}, {1}}}, {{{0}, {1}}}),
+                        {AxisSignature::parallel(), AxisSignature::parallel()},
+                        {tensor({2, 4}, complex())},
+                        {tensor({2, 4}, complex())}))
           .first;
   ASSERT_EQ(expander.steps(twiddle).size(), 1u);
   EXPECT_TRUE(expander.steps(twiddle)[0].isBase());
@@ -666,14 +667,14 @@ TEST_F(DerivationExpanderTest, IndexMapsProductsToDigitsInOrder) {
   func::FuncOp func = beginFunc();
   AxisFactor n = builder.newAxis(16);
   AxisFactor c = builder.newAxis(2);
-  AxisFactor k = builder.newAxis(8);
+  AxisFactor k = builder.newAxis(4);
   SmallVector<AxisFactor> halves = builder.split(n, {4, 4});
   SmallVector<AxisFactor> quarters = builder.split(halves[1], {2, 2});
   // <([i])->([j])> with i = (c, quarters[0]) of extent 4 and j = k.
   DerivationTensor output = builder.term(
       "dft", {builder.input(complex(), {c, quarters[0]})},
       {builder.product({c, quarters[0]}), builder.product({k})},
-      axes({4, 8}, {{{0}}}, {{{1}}}), /*params=*/nullptr, {complex()})[0];
+      axes({4, 4}, {{{0}}}, {{{1}}}), /*params=*/nullptr, {complex()})[0];
   // A boundary tensor holding a one-level factor of n.
   builder.input(complex(), {halves[0]});
   endFunc(func, output);
@@ -682,7 +683,7 @@ TEST_F(DerivationExpanderTest, IndexMapsProductsToDigitsInOrder) {
   BottomUpExpander expander(&context);
   StepGraph graph = expander.index(func, {n, c, k});
   // n's atoms 4, 2, 2 (digits 0 to 2), then c (3), then k (4).
-  EXPECT_EQ(graph.digitExtents, (SmallVector<uint64_t>{4, 2, 2, 2, 8}));
+  EXPECT_EQ(graph.digitExtents, (SmallVector<uint64_t>{4, 2, 2, 2, 4}));
   EXPECT_EQ(graph.external,
             (SmallVector<SmallVector<DigitId>>{{0, 1, 2}, {3}, {4}}));
   ASSERT_EQ(graph.occurrences.size(), 1u);

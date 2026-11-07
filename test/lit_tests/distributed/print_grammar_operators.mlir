@@ -91,6 +91,16 @@ func.func @fft(%x: tensor<2x16xcomplex<f32>>) -> tensor<2x16xcomplex<f32>> {
 
 // -----
 
+// A 2-D FFT is a 2-D dft: each transformed dimension pairs an input axis with
+// an output axis, and the batch axis is carried through.
+// CHECK: remark: grammar dft axes #distributed.operator_axes<([i, j, k])->([i, l, m]) {i=2, j=4, k=8, l=4, m=8}> signature [parallel, local, local, local, local]
+func.func @fft_2d(%x: tensor<2x4x8xcomplex<f32>>) -> tensor<2x4x8xcomplex<f32>> {
+  %0 = stablehlo.fft %x, type = FFT, length = [4, 8] : (tensor<2x4x8xcomplex<f32>>) -> tensor<2x4x8xcomplex<f32>>
+  return %0 : tensor<2x4x8xcomplex<f32>>
+}
+
+// -----
+
 // An IFFT is an inverse dft.
 // CHECK: remark: grammar dft axes #distributed.operator_axes<([i])->([j]) {i=8, j=8}> signature [local, local] params {inverse = true}
 func.func @ifft(%x: tensor<8xcomplex<f32>>) -> tensor<8xcomplex<f32>> {

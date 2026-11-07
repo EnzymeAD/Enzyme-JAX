@@ -367,6 +367,136 @@ func.func @negative_batch_from_no_input() {
 
 // -----
 
+// A dft's transformed dimensions pair up in order: an 8-point input can't
+// become a 4-point output.
+!a8 = !distributed.logical_mesh_axis<8>
+!a4 = !distributed.logical_mesh_axis<4>
+!f8 = !axis.axis_factor<!a8, 8, 1>
+!f4 = !axis.axis_factor<!a4, 4, 1>
+func.func @negative_dft_unpaired_extents() {
+  %n = distributed.LogicalMeshAxes 8 : !a8
+  %k = distributed.LogicalMeshAxes 4 : !a4
+  %nf = axis.factor %n : !distributed.logical_mesh_axis<8><8, 1>
+  %kf = axis.factor %k : !distributed.logical_mesh_axis<4><4, 1>
+  %ni = axis.product(%nf : !f8)
+  %ki = axis.product(%kf : !f4)
+  %x = distributed.Tensor axes(%nf : !f8) : !distributed.tensor<complex<f32>>
+  // expected-error @+1 {{a dft's transformed input and output dimensions must pair up in order with equal extents}}
+  %o = distributed.GrammarTerm "dft"(%x) axes(%ni : !axis.factor_group<8>, %ki : !axis.factor_group<4>) roles <([i])->([j]) {i=8, j=4}> : (!distributed.tensor<complex<f32>>) -> !distributed.term_output
+  %y = distributed.Tensor of %o axes(%kf : !f4) : !distributed.tensor<complex<f32>>
+  return
+}
+
+// -----
+
+// A twiddle pairs two digits, <([a, b])->([a, b])>: a single digit has
+// nothing to pair it with.
+!a8 = !distributed.logical_mesh_axis<8>
+!f8 = !axis.axis_factor<!a8, 8, 1>
+func.func @negative_twiddle_shape() {
+  %n = distributed.LogicalMeshAxes 8 : !a8
+  %nf = axis.factor %n : !distributed.logical_mesh_axis<8><8, 1>
+  %ni = axis.product(%nf : !f8)
+  %x = distributed.Tensor axes(%nf : !f8) : !distributed.tensor<complex<f32>>
+  // expected-error @+1 {{a twiddle's roles must be <([a, b])->([a, b])>}}
+  %o = distributed.GrammarTerm "twiddle"(%x) axes(%ni : !axis.factor_group<8>) roles <([i])->([i]) {i=8}> : (!distributed.tensor<complex<f32>>) -> !distributed.term_output
+  %y = distributed.Tensor of %o axes(%nf : !f8) : !distributed.tensor<complex<f32>>
+  return
+}
+
+// -----
+
+// A relayout moves one tensor.
+!a8 = !distributed.logical_mesh_axis<8>
+!f8 = !axis.axis_factor<!a8, 8, 1>
+func.func @negative_relayout_two_inputs() {
+  %n = distributed.LogicalMeshAxes 8 : !a8
+  %m = distributed.LogicalMeshAxes 8 : !a8
+  %k = distributed.LogicalMeshAxes 8 : !a8
+  %nf = axis.factor %n : !distributed.logical_mesh_axis<8><8, 1>
+  %mf = axis.factor %m : !distributed.logical_mesh_axis<8><8, 1>
+  %kf = axis.factor %k : !distributed.logical_mesh_axis<8><8, 1>
+  %ni = axis.product(%nf : !f8)
+  %mi = axis.product(%mf : !f8)
+  %ki = axis.product(%kf : !f8)
+  %x = distributed.Tensor axes(%nf : !f8) : !distributed.tensor<complex<f32>>
+  %w = distributed.Tensor axes(%mf : !f8) : !distributed.tensor<complex<f32>>
+  // expected-error @+1 {{a relayout has one input and one output}}
+  %o = distributed.GrammarTerm "relayout"(%x, %w) axes(%ni : !axis.factor_group<8>, %mi : !axis.factor_group<8>, %ki : !axis.factor_group<8>) roles <([i], [j])->([k]) {i=8, j=8, k=8}> : (!distributed.tensor<complex<f32>>, !distributed.tensor<complex<f32>>) -> !distributed.term_output
+  %y = distributed.Tensor of %o axes(%kf : !f8) : !distributed.tensor<complex<f32>>
+  return
+}
+
+// -----
+
+// A relayout keeps the rank: each input dimension pairs with an output one.
+!a8 = !distributed.logical_mesh_axis<8>
+!f8 = !axis.axis_factor<!a8, 8, 1>
+!f2 = !axis.axis_factor<!a8, 2, 4>
+!f4 = !axis.axis_factor<!a8, 4, 1>
+func.func @negative_relayout_rank() {
+  %n = distributed.LogicalMeshAxes 8 : !a8
+  %k = distributed.LogicalMeshAxes 8 : !a8
+  %nf = axis.factor %n : !distributed.logical_mesh_axis<8><8, 1>
+  %k2 = axis.factor %k : !distributed.logical_mesh_axis<8><2, 4>
+  %k4 = axis.factor %k : !distributed.logical_mesh_axis<8><4, 1>
+  %ni = axis.product(%nf : !f8)
+  %k2i = axis.product(%k2 : !f2)
+  %k4i = axis.product(%k4 : !f4)
+  %x = distributed.Tensor axes(%nf : !f8) : !distributed.tensor<complex<f32>>
+  // expected-error @+1 {{a relayout's input and output have different ranks}}
+  %o = distributed.GrammarTerm "relayout"(%x) axes(%ni : !axis.factor_group<8>, %k2i : !axis.factor_group<2>, %k4i : !axis.factor_group<4>) roles <([i])->([j, k]) {i=8, j=2, k=4}> : (!distributed.tensor<complex<f32>>) -> !distributed.term_output
+  %y = distributed.Tensor of %o axes(%k2 : !f2, %k4 : !f4) : !distributed.tensor<complex<f32>>
+  return
+}
+
+// -----
+
+// A relayout's sides are distinct: an axis on both is no relayout.
+!a8 = !distributed.logical_mesh_axis<8>
+!a2 = !distributed.logical_mesh_axis<2>
+!f8 = !axis.axis_factor<!a8, 8, 1>
+!f2 = !axis.axis_factor<!a2, 2, 1>
+func.func @negative_relayout_shared_axis() {
+  %b = distributed.LogicalMeshAxes 2 : !a2
+  %n = distributed.LogicalMeshAxes 8 : !a8
+  %k = distributed.LogicalMeshAxes 8 : !a8
+  %bf = axis.factor %b : !distributed.logical_mesh_axis<2><2, 1>
+  %nf = axis.factor %n : !distributed.logical_mesh_axis<8><8, 1>
+  %kf = axis.factor %k : !distributed.logical_mesh_axis<8><8, 1>
+  %bi = axis.product(%bf : !f2)
+  %ni = axis.product(%nf : !f8)
+  %ki = axis.product(%kf : !f8)
+  %x = distributed.Tensor axes(%bf : !f2, %nf : !f8) : !distributed.tensor<complex<f32>>
+  // expected-error @+1 {{a relayout's input and output share an axis}}
+  %o = distributed.GrammarTerm "relayout"(%x) axes(%bi : !axis.factor_group<2>, %ni : !axis.factor_group<8>, %ki : !axis.factor_group<8>) roles <([i, j])->([i, k]) {i=2, j=8, k=8}> : (!distributed.tensor<complex<f32>>) -> !distributed.term_output
+  %y = distributed.Tensor of %o axes(%bf : !f2, %kf : !f8) : !distributed.tensor<complex<f32>>
+  return
+}
+
+// -----
+
+// Paired relayout dimensions hold the same elements, so their extents agree.
+!a8 = !distributed.logical_mesh_axis<8>
+!a4 = !distributed.logical_mesh_axis<4>
+!f8 = !axis.axis_factor<!a8, 8, 1>
+!f4 = !axis.axis_factor<!a4, 4, 1>
+func.func @negative_relayout_extents() {
+  %n = distributed.LogicalMeshAxes 8 : !a8
+  %k = distributed.LogicalMeshAxes 4 : !a4
+  %nf = axis.factor %n : !distributed.logical_mesh_axis<8><8, 1>
+  %kf = axis.factor %k : !distributed.logical_mesh_axis<4><4, 1>
+  %ni = axis.product(%nf : !f8)
+  %ki = axis.product(%kf : !f4)
+  %x = distributed.Tensor axes(%nf : !f8) : !distributed.tensor<complex<f32>>
+  // expected-error @+1 {{a relayout's dimension 0 has different extents on its input and output}}
+  %o = distributed.GrammarTerm "relayout"(%x) axes(%ni : !axis.factor_group<8>, %ki : !axis.factor_group<4>) roles <([i])->([j]) {i=8, j=4}> : (!distributed.tensor<complex<f32>>) -> !distributed.term_output
+  %y = distributed.Tensor of %o axes(%kf : !f4) : !distributed.tensor<complex<f32>>
+  return
+}
+
+// -----
+
 // A dft dimension is batch or transformed as a whole: [b n] mixes the
 // both-sided b with the input-only n.
 !a8 = !distributed.logical_mesh_axis<8>

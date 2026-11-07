@@ -42,10 +42,11 @@ func.func @batched_term() -> !distributed.tensor<complex<f32>> {
 // -----
 
 // A container chaining two terms returns its final outputs through
-// func.return: the DFT's output feeds the twiddle, whose output is returned.
+// func.return: the DFT's output feeds an elementwise term (an unregistered
+// kind, so no kind check applies), whose output is returned.
 // CHECK-LABEL: func.func @container_returns_outputs()
 // CHECK: %[[Y:.*]] = distributed.Tensor of %{{.*}} axes
-// CHECK: %[[O:.*]] = distributed.GrammarTerm "twiddle"(%[[Y]])
+// CHECK: %[[O:.*]] = distributed.GrammarTerm "test.scale"(%[[Y]])
 // CHECK: %[[Z:.*]] = distributed.Tensor of %[[O]] axes
 // CHECK: return %[[Z]] :
 !a8 = !distributed.logical_mesh_axis<8>
@@ -60,7 +61,7 @@ func.func @container_returns_outputs() -> !distributed.tensor<complex<f32>> {
   %x = distributed.Tensor axes(%nf : !f8) : !distributed.tensor<complex<f32>>
   %o = distributed.GrammarTerm "dft"(%x) axes(%ni : !axis.factor_group<8>, %ki : !axis.factor_group<8>) roles <([i])->([j]) {i=8, j=8}> : (!distributed.tensor<complex<f32>>) -> !distributed.term_output
   %y = distributed.Tensor of %o axes(%kf : !f8) : !distributed.tensor<complex<f32>>
-  %p = distributed.GrammarTerm "twiddle"(%y) axes(%ki : !axis.factor_group<8>) roles <([i])->([i]) {i=8}> : (!distributed.tensor<complex<f32>>) -> !distributed.term_output
+  %p = distributed.GrammarTerm "test.scale"(%y) axes(%ki : !axis.factor_group<8>) roles <([i])->([i]) {i=8}> : (!distributed.tensor<complex<f32>>) -> !distributed.term_output
   %z = distributed.Tensor of %p axes(%kf : !f8) : !distributed.tensor<complex<f32>>
   return %z : !distributed.tensor<complex<f32>>
 }
@@ -133,7 +134,7 @@ func.func @factored_axis() -> !distributed.tensor<complex<f32>> {
 // batch.
 // CHECK-LABEL: func.func @product_of_two_roots
 // CHECK: %[[I:.*]] = axis.product
-// CHECK: distributed.GrammarTerm "twiddle"(%{{.*}}) axes (%[[I]] : {{.*}}) roles <([i])->([i]) {i=4}>
+// CHECK: distributed.GrammarTerm "test.scale"(%{{.*}}) axes (%[[I]] : {{.*}}) roles <([i])->([i]) {i=4}>
 !a4 = !distributed.logical_mesh_axis<4>
 !f4 = !axis.axis_factor<!a4, 4, 1>
 func.func @product_of_two_roots() -> !distributed.tensor<complex<f32>> {
@@ -145,7 +146,7 @@ func.func @product_of_two_roots() -> !distributed.tensor<complex<f32>> {
   %b0 = axis.factor %b : !distributed.logical_mesh_axis<4><2, 1>
   %i = axis.product(%a1 : !axis.axis_factor<!a4, 2, 2>, %b0 : !axis.axis_factor<!a4, 2, 1>)
   %x = distributed.Tensor axes(%af : !f4, %bf : !f4) : !distributed.tensor<complex<f32>>
-  %o = distributed.GrammarTerm "twiddle"(%x) axes(%i : !axis.factor_group<4>) roles <([i])->([i]) {i=4}> : (!distributed.tensor<complex<f32>>) -> !distributed.term_output
+  %o = distributed.GrammarTerm "test.scale"(%x) axes(%i : !axis.factor_group<4>) roles <([i])->([i]) {i=4}> : (!distributed.tensor<complex<f32>>) -> !distributed.term_output
   %y = distributed.Tensor of %o axes(%af : !f4, %bf : !f4) : !distributed.tensor<complex<f32>>
   return %y : !distributed.tensor<complex<f32>>
 }
@@ -241,4 +242,37 @@ func.func @distinct_boundary_inputs() -> !distributed.tensor<f32> {
   %o = distributed.GrammarTerm "add"(%x, %y) axes(%ii : !axis.factor_group<4>) roles <([i], [i])->([i]) {i=4}> : (!distributed.tensor<f32>, !distributed.tensor<f32>) -> !distributed.term_output
   %z = distributed.Tensor of %o axes(%if : !f4) : !distributed.tensor<f32>
   return %z : !distributed.tensor<f32>
+}
+
+// -----
+
+// The kinds a block decomposition emits: a twiddle pairs the two digits of
+// its tensor, and a relayout moves them onto fresh axes, dimension by
+// dimension.
+// CHECK-LABEL: func.func @twiddle_then_relayout
+// CHECK: distributed.GrammarTerm "twiddle"({{.*}}) roles <([i, j])->([i, j]) {i=2, j=4}>
+// CHECK: distributed.GrammarTerm "relayout"({{.*}}) roles <([i, j])->([k, l]) {i=2, j=4, k=2, l=4}>
+!a2 = !distributed.logical_mesh_axis<2>
+!a4 = !distributed.logical_mesh_axis<4>
+!f2 = !axis.axis_factor<!a2, 2, 1>
+!f4 = !axis.axis_factor<!a4, 4, 1>
+func.func @twiddle_then_relayout() -> !distributed.tensor<complex<f32>> {
+  %a = distributed.LogicalMeshAxes 2 : !a2
+  %b = distributed.LogicalMeshAxes 4 : !a4
+  %c = distributed.LogicalMeshAxes 2 : !a2
+  %d = distributed.LogicalMeshAxes 4 : !a4
+  %af = axis.factor %a : !distributed.logical_mesh_axis<2><2, 1>
+  %bf = axis.factor %b : !distributed.logical_mesh_axis<4><4, 1>
+  %cf = axis.factor %c : !distributed.logical_mesh_axis<2><2, 1>
+  %df = axis.factor %d : !distributed.logical_mesh_axis<4><4, 1>
+  %ai = axis.product(%af : !f2)
+  %bi = axis.product(%bf : !f4)
+  %ci = axis.product(%cf : !f2)
+  %di = axis.product(%df : !f4)
+  %x = distributed.Tensor axes(%af : !f2, %bf : !f4) : !distributed.tensor<complex<f32>>
+  %t = distributed.GrammarTerm "twiddle"(%x) axes(%ai : !axis.factor_group<2>, %bi : !axis.factor_group<4>) roles <([i, j])->([i, j]) {i=2, j=4}> : (!distributed.tensor<complex<f32>>) -> !distributed.term_output
+  %y = distributed.Tensor of %t axes(%af : !f2, %bf : !f4) : !distributed.tensor<complex<f32>>
+  %r = distributed.GrammarTerm "relayout"(%y) axes(%ai : !axis.factor_group<2>, %bi : !axis.factor_group<4>, %ci : !axis.factor_group<2>, %di : !axis.factor_group<4>) roles <([i, j])->([k, l]) {i=2, j=4, k=2, l=4}> : (!distributed.tensor<complex<f32>>) -> !distributed.term_output
+  %z = distributed.Tensor of %r axes(%cf : !f2, %df : !f4) : !distributed.tensor<complex<f32>>
+  return %z : !distributed.tensor<complex<f32>>
 }
