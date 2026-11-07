@@ -29,18 +29,19 @@ bool overlaps(IncrementalAxisConstraints &constraints, AxisSymbol a,
   return constraints.overlapping(a).contains(constraints.resolve(b).front());
 }
 
-// Overlapping symbols met together merge, and the class is local.
-TEST(IncrementalAxisConstraintsTest, MeetOverlapMergesIntoLocalClass) {
+// Overlapping symbols met together stay apart, and both are local.
+TEST(IncrementalAxisConstraintsTest, MeetOverlapLocalizesUnmerged) {
   IncrementalAxisConstraints constraints;
   AxisSymbol a = AxisSymbol::create(4), c = AxisSymbol::create(4);
   constraints.overlap({a, c});
   constraints.meet({a}, {c});
-  EXPECT_TRUE(sameRoots(constraints, {a}, {c}));
+  EXPECT_FALSE(sameRoots(constraints, {a}, {c}));
   EXPECT_TRUE(constraints.isLocal(a));
+  EXPECT_TRUE(constraints.isLocal(c));
 }
 
-// An overlap run that can't pair up one-to-many is localized unmerged: [a, b]
-// against [c, d] with every symbol overlapping across is one run.
+// Overlapping digits stay unmerged and local: in [a, b] against [c, d] with
+// every symbol overlapping across, all four symbols are left whole.
 TEST(IncrementalAxisConstraintsTest, MeetOverlapRunLocalizesUnmerged) {
   IncrementalAxisConstraints constraints;
   AxisSymbol a = AxisSymbol::create(2), b = AxisSymbol::create(3);
@@ -106,7 +107,7 @@ TEST(IncrementalAxisConstraintsTest, ConflictsAgreesWithMeetAndSplitsNothing) {
 }
 
 // A shared symbol at different positions on the two sides is an order
-// conflict over both whole strings.
+// conflict over the digits it covers on either side.
 TEST(IncrementalAxisConstraintsTest, ConflictsReportsOrder) {
   IncrementalAxisConstraints constraints;
   AxisSymbol a = AxisSymbol::create(2), b = AxisSymbol::create(2);
@@ -115,25 +116,196 @@ TEST(IncrementalAxisConstraintsTest, ConflictsReportsOrder) {
   EXPECT_EQ(ranges[0].stride, 1u);
   EXPECT_EQ(ranges[0].extent, 4u);
   EXPECT_EQ(ranges[0].conflict, MergeConflict::Order);
+
+  // Also when the misplaced symbol shares no piece with anything: [s, x]
+  // against [y, s] with s of 2, x and y of 3.
+  AxisSymbol s = AxisSymbol::create(2), x = AxisSymbol::create(3),
+             y = AxisSymbol::create(3);
+  ranges = constraints.conflicts({s, x}, {y, s});
+  ASSERT_EQ(ranges.size(), 1u);
+  EXPECT_EQ(ranges[0].extent, 6u);
+  EXPECT_EQ(ranges[0].conflict, MergeConflict::Order);
 }
 
-// Extent-1 shared symbols in opposite orders pass the position check but
-// still can't pair up: an order conflict over both whole strings, so even the
-// segment ahead of them doesn't merge.
+// An order conflict covers only the misplaced symbols: in [g, a, b] against
+// [h, b, a], g and h still merge, and a and b become L.
+TEST(IncrementalAxisConstraintsTest, OrderConflictLeavesTheRestMerging) {
+  IncrementalAxisConstraints constraints;
+  AxisSymbol g = AxisSymbol::create(4), h = AxisSymbol::create(4),
+             a = AxisSymbol::create(2), b = AxisSymbol::create(2);
+  constraints.meet({g, a, b}, {h, b, a});
+  EXPECT_TRUE(sameRoots(constraints, {g}, {h}));
+  EXPECT_FALSE(constraints.isLocal(g));
+  for (AxisSymbol sym : {a, b}) {
+    EXPECT_EQ(constraints.resolve(sym), Symbols{sym});
+    EXPECT_TRUE(constraints.isLocal(sym));
+  }
+}
+
+// Extent-1 symbols are no digits, so shared ones in opposite orders conflict
+// with nothing.
 TEST(IncrementalAxisConstraintsTest, ExtentOneSharedSymbolsOutOfOrder) {
   IncrementalAxisConstraints constraints;
   AxisSymbol a = AxisSymbol::create(2), s = AxisSymbol::create(5),
              u = AxisSymbol::create(1), v = AxisSymbol::create(1),
              b = AxisSymbol::create(3);
   AxisSymbol c = AxisSymbol::create(2), d = AxisSymbol::create(3);
-  auto ranges = constraints.conflicts({a, s, u, v, b}, {c, s, v, u, d});
-  ASSERT_EQ(ranges.size(), 1u);
-  EXPECT_EQ(ranges[0].stride, 1u);
-  EXPECT_EQ(ranges[0].extent, 30u);
-  EXPECT_EQ(ranges[0].conflict, MergeConflict::Order);
+  EXPECT_TRUE(constraints.conflicts({a, s, u, v, b}, {c, s, v, u, d}).empty());
 
   constraints.partialMeetNoLocalize({a, s, u, v, b}, {c, s, v, u, d});
-  EXPECT_FALSE(sameRoots(constraints, {a}, {c}));
+  EXPECT_TRUE(sameRoots(constraints, {a}, {c}));
+  EXPECT_TRUE(sameRoots(constraints, {b}, {d}));
+}
+
+// A meet keeps whatever piece a digit of each side contains, however the
+// rest aligns: in [2, 2, 3, 3] against [3, 12], the minor 3 merges and only
+// the major 12 is L.
+TEST(IncrementalAxisConstraintsTest, MeetKeepsSharedPieceInsideUnalignedRest) {
+  IncrementalAxisConstraints constraints;
+  AxisSymbol p = AxisSymbol::create(2), q = AxisSymbol::create(2),
+             r = AxisSymbol::create(3), t = AxisSymbol::create(3);
+  AxisSymbol x = AxisSymbol::create(3), y = AxisSymbol::create(12);
+  constraints.overlap({p, q});
+  constraints.overlap({r, t});
+  constraints.meet({p, q, r, t}, {x, y});
+  EXPECT_EQ(rootExtents(constraints, {y}), (llvm::SmallVector<uint64_t>{4, 3}));
+  Symbols yPieces = constraints.resolve(y);
+  EXPECT_EQ(yPieces[1], constraints.resolve(t).front());
+  EXPECT_FALSE(constraints.isLocal(t));
+  EXPECT_TRUE(constraints.isLocal(yPieces[0]));
+  for (AxisSymbol sym : {p, q, r, x})
+    EXPECT_TRUE(constraints.isLocal(sym));
+}
+
+// A shared piece needs a border on each side: in [2, 6] against [3, 4], only
+// the minor 2 is in a digit of each side, and the 6 above it is L.
+TEST(IncrementalAxisConstraintsTest, MeetCutsAtBordersBothSidesReach) {
+  IncrementalAxisConstraints constraints;
+  AxisSymbol a = AxisSymbol::create(2), b = AxisSymbol::create(6);
+  AxisSymbol c = AxisSymbol::create(3), d = AxisSymbol::create(4);
+  auto ranges = constraints.conflicts({a, b}, {c, d});
+  ASSERT_EQ(ranges.size(), 1u);
+  EXPECT_EQ(ranges[0].stride, 2u);
+  EXPECT_EQ(ranges[0].extent, 6u);
+  EXPECT_EQ(ranges[0].conflict, MergeConflict::Unaligned);
+
+  constraints.meet({a, b}, {c, d});
+  EXPECT_EQ(rootExtents(constraints, {a, b}),
+            (llvm::SmallVector<uint64_t>{2, 3, 2}));
+  EXPECT_EQ(rootExtents(constraints, {c, d}),
+            (llvm::SmallVector<uint64_t>{3, 2, 2}));
+  EXPECT_EQ(constraints.resolve(b).back(), constraints.resolve(d).back());
+  EXPECT_FALSE(constraints.isLocal(constraints.resolve(b).back()));
+  for (AxisSymbol sym : {a, c})
+    EXPECT_TRUE(constraints.isLocal(sym));
+  EXPECT_TRUE(constraints.isLocal(constraints.resolve(b).front()));
+  EXPECT_TRUE(constraints.isLocal(constraints.resolve(d).front()));
+}
+
+// Pieces separated by a stretch that can't merge: 4*9 against 6*6 shares a 2
+// at the top and a 3 at the bottom, with 6 L between them.
+TEST(IncrementalAxisConstraintsTest, MeetMergesPiecesAroundAnUnalignedMiddle) {
+  IncrementalAxisConstraints constraints;
+  AxisSymbol g = AxisSymbol::create(4), h = AxisSymbol::create(9);
+  AxisSymbol p = AxisSymbol::create(6), q = AxisSymbol::create(6);
+  auto ranges = constraints.conflicts({g, h}, {p, q});
+  ASSERT_EQ(ranges.size(), 1u);
+  EXPECT_EQ(ranges[0].stride, 3u);
+  EXPECT_EQ(ranges[0].extent, 6u);
+
+  constraints.meet({g, h}, {p, q});
+  Symbols lhs = constraints.resolve({g, h}), rhs = constraints.resolve({p, q});
+  EXPECT_EQ(rootExtents(constraints, {g, h}),
+            (llvm::SmallVector<uint64_t>{2, 2, 3, 3}));
+  EXPECT_EQ(rootExtents(constraints, {p, q}),
+            (llvm::SmallVector<uint64_t>{2, 3, 2, 3}));
+  EXPECT_EQ(lhs.front(), rhs.front());
+  EXPECT_EQ(lhs.back(), rhs.back());
+  EXPECT_FALSE(constraints.isLocal(lhs.front()));
+  EXPECT_FALSE(constraints.isLocal(lhs.back()));
+  for (AxisSymbol middle : {lhs[1], lhs[2], rhs[1], rhs[2]})
+    EXPECT_TRUE(constraints.isLocal(middle));
+}
+
+// The plan describes the cut without making it: with a overlapping d, [a]
+// against [c, d] plans a's major 2 against c and its minor 3, in overlap,
+// against d. Applying the plan then cuts a.
+TEST(IncrementalAxisConstraintsTest, PlanMeetChangesNothingUntilApplied) {
+  IncrementalAxisConstraints constraints;
+  AxisSymbol a = AxisSymbol::create(6);
+  AxisSymbol c = AxisSymbol::create(2), d = AxisSymbol::create(3);
+  constraints.overlap({a, d});
+  IncrementalAxisConstraints::MeetPlan plan = constraints.planMeet({a}, {c, d});
+  ASSERT_EQ(plan.stretches.size(), 2u);
+  EXPECT_EQ(plan.stretches[0].conflict, MergeConflict::None);
+  ASSERT_EQ(plan.stretches[0].lhs.size(), 1u);
+  EXPECT_EQ(plan.stretches[0].lhs[0].extent, 2u);
+  EXPECT_EQ(plan.stretches[0].lhs[0].stride, 3u);
+  EXPECT_EQ(plan.stretches[1].conflict, MergeConflict::Overlap);
+  EXPECT_EQ(constraints.resolve(a), Symbols{a});
+
+  constraints.applyMeet(plan, /*localizeConflicts=*/true);
+  Symbols pieces = constraints.resolve(a);
+  ASSERT_EQ(pieces.size(), 2u);
+  EXPECT_EQ(pieces[0], constraints.resolve(c).front());
+  EXPECT_TRUE(constraints.isLocal(pieces[1]));
+  EXPECT_TRUE(constraints.isLocal(d));
+}
+
+// Meets of three strings agree in either order. With L marking local digits,
+// a = [L3, 3, L2, 2], b = [2, 3, 6] with 6 overlapping the others, and
+// c = [L9, 4] leave only the minor 2 shardable, below an L of 18.
+TEST(IncrementalAxisConstraintsTest, MeetIsAssociative) {
+  auto meetAll = [](bool leftFirst) {
+    IncrementalAxisConstraints constraints;
+    AxisSymbol a1 = AxisSymbol::create(3), a2 = AxisSymbol::create(3),
+               a3 = AxisSymbol::create(2), a4 = AxisSymbol::create(2);
+    AxisSymbol b1 = AxisSymbol::create(2), b2 = AxisSymbol::create(3),
+               b3 = AxisSymbol::create(6);
+    AxisSymbol c1 = AxisSymbol::create(9), c2 = AxisSymbol::create(4);
+    constraints.localize({a1, a3, c1});
+    constraints.overlap({b1, b3});
+    constraints.overlap({b2, b3});
+    Symbols a = {a1, a2, a3, a4}, b = {b1, b2, b3}, c = {c1, c2};
+    if (leftFirst) {
+      constraints.meet(a, b);
+      constraints.meet(a, c);
+    } else {
+      constraints.meet(b, c);
+      constraints.meet(a, b);
+    }
+    uint64_t localExtent = 1;
+    Symbols roots = constraints.resolve(a);
+    for (AxisSymbol root : llvm::ArrayRef(roots).drop_back()) {
+      EXPECT_TRUE(constraints.isLocal(root));
+      localExtent *= root.getExtent();
+    }
+    EXPECT_EQ(localExtent, 18u);
+    EXPECT_EQ(roots.back().getExtent(), 2u);
+    EXPECT_FALSE(constraints.isLocal(roots.back()));
+    EXPECT_EQ(constraints.resolve(c).back(), roots.back());
+  };
+  meetAll(/*leftFirst=*/true);
+  meetAll(/*leftFirst=*/false);
+}
+
+// An input's factoring survives the meet, and no cut is added beyond it:
+// [12] against [4, 3] is [4, 3], and [2, 6] against [6, 2] is [2, 3, 2].
+TEST(IncrementalAxisConstraintsTest, MeetKeepsTheFinerFactoringOnly) {
+  IncrementalAxisConstraints constraints;
+  AxisSymbol x = AxisSymbol::create(12);
+  AxisSymbol p = AxisSymbol::create(4), q = AxisSymbol::create(3);
+  constraints.meet({x}, {p, q});
+  EXPECT_TRUE(sameRoots(constraints, {x}, {p, q}));
+
+  AxisSymbol a = AxisSymbol::create(2), b = AxisSymbol::create(6);
+  AxisSymbol c = AxisSymbol::create(6), d = AxisSymbol::create(2);
+  constraints.meet({a, b}, {c, d});
+  EXPECT_TRUE(sameRoots(constraints, {a, b}, {c, d}));
+  EXPECT_EQ(rootExtents(constraints, {a, b}),
+            (llvm::SmallVector<uint64_t>{2, 3, 2}));
+  for (AxisSymbol root : constraints.resolve({a, b}))
+    EXPECT_FALSE(constraints.isLocal(root));
 }
 
 // The partial meet leaves conflicting stretches apart without localizing
@@ -162,9 +334,9 @@ TEST(IncrementalAxisConstraintsTest,
   EXPECT_TRUE(constraints.resolve(j).empty());
 }
 
-// Shared symbols cut the strings into segments merged on their own: an overlap
-// in one segment leaves only that segment apart.
-TEST(IncrementalAxisConstraintsTest, PartialMeetOverlapRejectsOnlyItsSegment) {
+// An overlap conflict covers only its own pair: around a shared symbol, a
+// overlapping c stays apart while b~d merges.
+TEST(IncrementalAxisConstraintsTest, PartialMeetOverlapRejectsOnlyItsPair) {
   IncrementalAxisConstraints constraints;
   AxisSymbol a = AxisSymbol::create(2), s = AxisSymbol::create(3),
              b = AxisSymbol::create(5);
@@ -175,7 +347,7 @@ TEST(IncrementalAxisConstraintsTest, PartialMeetOverlapRejectsOnlyItsSegment) {
   EXPECT_TRUE(sameRoots(constraints, {b}, {d}));
 }
 
-// An overlap between symbols in different aligned pieces is no conflict: with
+// An overlap between symbols of different shared pieces is no conflict: with
 // a overlapping d, the pieces a~c and b~d are each clean and both merge.
 TEST(IncrementalAxisConstraintsTest, OverlapOutsideAlignedPiecesMerges) {
   IncrementalAxisConstraints constraints;

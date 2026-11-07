@@ -4,9 +4,11 @@
 
 #include <functional>
 #include <numeric>
+#include <optional>
 
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVectorExtras.h"
 
 namespace mlir::enzyme::axis {
 
@@ -128,50 +130,6 @@ IncrementalAxisConstraints::overlapping(llvm::ArrayRef<AxisSymbol> symbols) {
   return result;
 }
 
-static llvm::SmallVector<uint64_t>
-symbolExtents(llvm::ArrayRef<AxisSymbol> symbols) {
-  return llvm::map_to_vector(
-      symbols, [](AxisSymbol symbol) { return symbol.getExtent(); });
-}
-
-// Conservatively reject merges that would collapse one logical axis onto
-// another by reusing the same factor on both sides at different positions
-// within the axis, such as propagating through `x + x.T` for a square tensor.
-static bool hasSharedFactorOrderConflict(llvm::ArrayRef<AxisSymbol> lhs,
-                                         llvm::ArrayRef<AxisSymbol> rhs) {
-  llvm::DenseMap<AxisSymbol, uint64_t> lhsStrides;
-  for (auto [factor, stride] :
-       llvm::zip_equal(lhs, digitStrides(symbolExtents(lhs))))
-    lhsStrides[factor] = stride;
-
-  for (auto [factor, stride] :
-       llvm::zip_equal(rhs, digitStrides(symbolExtents(rhs)))) {
-    auto it = lhsStrides.find(factor);
-    if (it != lhsStrides.end() && it->second != stride)
-      return true;
-  }
-  return false;
-}
-
-static bool hasOverlappingSymbolsConflict(
-    const llvm::ArrayRef<AxisSymbol> lhs, const llvm::ArrayRef<AxisSymbol> rhs,
-    const IncrementalAxisConstraints::OverlapSet &lhsOverlaps,
-    const IncrementalAxisConstraints::OverlapSet &rhsOverlaps) {
-  // if any symbol on either side has a non-identity overlap in the other side,
-  // we cannot merge
-  for (AxisSymbol symbol : lhs) {
-    if (llvm::is_contained(rhsOverlaps, symbol)) {
-      return true;
-    }
-  }
-  for (AxisSymbol symbol : rhs) {
-    if (llvm::is_contained(lhsOverlaps, symbol)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 llvm::SmallVector<AxisSymbol>
 IncrementalAxisConstraints::factor(AxisSymbol symbol,
                                    llvm::ArrayRef<uint64_t> extents) {
@@ -247,204 +205,183 @@ void IncrementalAxisConstraints::meetSymbols(AxisSymbol a, AxisSymbol b) {
 namespace {
 
 using MergeConflict = IncrementalAxisConstraints::MergeConflict;
+using SymbolSlice = IncrementalAxisConstraints::SymbolSlice;
 
-// `extent` digits of a root symbol, whose minor-most has stride `stride`
-// within it: a piece align() splits the symbol into.
-struct SymbolSlice {
+// A digit of a resolved string, covering the dimension's strides from `low`
+// to `high`.
+struct Digit {
   AxisSymbol symbol;
-  uint64_t extent;
-  uint64_t stride;
+  uint64_t low, high;
 };
 
-struct PlannedPair {
-  llvm::SmallVector<SymbolSlice> lhs, rhs;
+// A piece of the dimension that a digit of each side contains.
+struct SharedPiece {
+  size_t lhsDigit, rhsDigit;
+  uint64_t low, high;
   MergeConflict conflict;
 };
 
-llvm::SmallVector<SymbolSlice>
-wholeSymbols(llvm::ArrayRef<AxisSymbol> symbols) {
-  return llvm::map_to_vector(symbols, [](AxisSymbol symbol) {
-    return SymbolSlice{symbol, symbol.getExtent(), 1};
-  });
+llvm::SmallVector<Digit> digitsOf(llvm::ArrayRef<AxisSymbol> symbols) {
+  llvm::SmallVector<uint64_t> extents = llvm::map_to_vector(
+      symbols, [](AxisSymbol symbol) { return symbol.getExtent(); });
+  llvm::SmallVector<Digit> digits;
+  for (auto [symbol, stride] : llvm::zip_equal(symbols, digitStrides(extents)))
+    if (symbol.getExtent() != 1)
+      digits.push_back({symbol, stride, stride * symbol.getExtent()});
+  return digits;
 }
 
-// The slices of `symbols` that one side of an alignExtents piece covers.
-llvm::SmallVector<SymbolSlice>
-symbolSlices(llvm::ArrayRef<AxisSymbol> symbols,
-             llvm::ArrayRef<SplitExtentSlice> slices) {
-  return llvm::map_to_vector(slices, [&](const SplitExtentSlice &slice) {
-    return SymbolSlice{symbols[slice.extentIdx], slice.subExtent, slice.stride};
-  });
+// The largest range of strides inside both given ranges, if it isn't empty.
+std::optional<std::pair<uint64_t, uint64_t>> sharedRange(uint64_t lhsLow,
+                                                         uint64_t lhsHigh,
+                                                         uint64_t rhsLow,
+                                                         uint64_t rhsHigh) {
+  uint64_t low = std::lcm(lhsLow, rhsLow);
+  uint64_t high = std::gcd(lhsHigh, rhsHigh);
+  if (high <= low || high % low != 0)
+    return std::nullopt;
+  return std::pair(low, high);
 }
 
-// Appends `slices` to `side`, rejoining a slice with the one before it when
-// both are adjacent digits of the same symbol.
-void appendSlices(llvm::SmallVector<SymbolSlice> &side,
-                  llvm::ArrayRef<SymbolSlice> slices) {
-  for (const SymbolSlice &slice : slices) {
-    if (!side.empty() && side.back().symbol == slice.symbol &&
-        side.back().stride == slice.stride * slice.extent) {
-      side.back().extent *= slice.extent;
-      side.back().stride = slice.stride;
-      continue;
-    }
-    side.push_back(slice);
-  }
+// The slice of `digit` between the dimension's strides `low` and `high`, if
+// they overlap.
+std::optional<SymbolSlice> sliceOf(const Digit &digit, uint64_t low,
+                                   uint64_t high) {
+  auto range = sharedRange(digit.low, digit.high, low, high);
+  if (!range)
+    return std::nullopt;
+  auto [sliceLow, sliceHigh] = *range;
+  return SymbolSlice{digit.symbol, sliceHigh / sliceLow, sliceLow / digit.low};
 }
 
-// Plans a stretch with no shared symbols.
-// - A side of one symbol pairs with the whole other side, as a merge or a
-//   factorization onto the other side's symbols, when no symbol of one side
-//   overlaps one of the other.
-// - Otherwise the sides split into alignExtents' pieces. A piece conflicts on
-//   overlap when a symbol of one side overlaps one of the other; the pieces
-//   inherit their symbols' overlaps, so the check is exact. Clean pieces merge
-//   if aligned, and indivisible ones, such as [2, 3] against [3, 2], are
-//   unaligned.
-// - Adjacent conflicting pieces form one stretch, so a symbol is cut only
-//   where one of its pieces merges.
-void planSegment(IncrementalAxisConstraints &constraints,
-                 llvm::ArrayRef<AxisSymbol> lhs, llvm::ArrayRef<AxisSymbol> rhs,
-                 llvm::SmallVector<PlannedPair> &plan) {
-  auto overlapsAcross = [&](llvm::ArrayRef<AxisSymbol> lhsSymbols,
-                            llvm::ArrayRef<AxisSymbol> rhsSymbols) {
-    return hasOverlappingSymbolsConflict(lhsSymbols, rhsSymbols,
-                                         constraints.overlapping(lhsSymbols),
-                                         constraints.overlapping(rhsSymbols));
-  };
-  if ((lhs.size() == 1 || rhs.size() == 1) && !overlapsAcross(lhs, rhs)) {
-    plan.push_back({wholeSymbols(lhs), wholeSymbols(rhs), MergeConflict::None});
-    return;
-  }
-  auto slicedSymbols = [](llvm::ArrayRef<SymbolSlice> slices) {
-    return llvm::map_to_vector(
-        slices, [](const SymbolSlice &slice) { return slice.symbol; });
-  };
-  size_t firstPair = plan.size();
-  for (const ExtentPiece &piece :
-       alignExtents(symbolExtents(lhs), symbolExtents(rhs))) {
-    PlannedPair pair = {symbolSlices(lhs, piece.lhs),
-                        symbolSlices(rhs, piece.rhs), MergeConflict::None};
-    if (overlapsAcross(slicedSymbols(pair.lhs), slicedSymbols(pair.rhs)))
-      pair.conflict = MergeConflict::Overlap;
-    else if (!piece.aligned())
-      pair.conflict = MergeConflict::Unaligned;
-
-    if (pair.conflict == MergeConflict::None || plan.size() == firstPair ||
-        plan.back().conflict == MergeConflict::None) {
-      plan.push_back(std::move(pair));
-      continue;
-    }
-    PlannedPair &run = plan.back();
-    appendSlices(run.lhs, pair.lhs);
-    appendSlices(run.rhs, pair.rhs);
-    if (pair.conflict == MergeConflict::Overlap)
-      run.conflict = MergeConflict::Overlap;
-  }
+llvm::SmallVector<SymbolSlice> slicesBetween(llvm::ArrayRef<Digit> digits,
+                                             uint64_t low, uint64_t high) {
+  llvm::SmallVector<SymbolSlice> slices;
+  for (const Digit &digit : digits)
+    if (std::optional<SymbolSlice> slice = sliceOf(digit, low, high))
+      slices.push_back(*slice);
+  return slices;
 }
 
-// How two resolved strings of equal extent align, major-first, described as
-// slices of their symbols so that nothing is split yet.
-// - An extent-1 symbol is no digit. Unless both sides hold it, it pairs with
-//   nothing, which factors it away, and takes no part in the alignment.
-// - An order conflict covers both whole strings.
-llvm::SmallVector<PlannedPair>
-planAlignment(IncrementalAxisConstraints &constraints,
-              llvm::ArrayRef<AxisSymbol> lhs, llvm::ArrayRef<AxisSymbol> rhs) {
-  auto isShared = [&](AxisSymbol symbol) {
-    return llvm::is_contained(lhs, symbol) && llvm::is_contained(rhs, symbol);
+// Why a stretch between `low` and `high` that no merge covers can't merge: a
+// misplaced symbol in it, an overlapping piece inside it, or else no piece at
+// all.
+MergeConflict conflictOf(const IncrementalAxisConstraints::MeetStretch &stretch,
+                         const llvm::DenseSet<AxisSymbol> &misplaced,
+                         llvm::ArrayRef<SharedPiece> pieces, uint64_t low,
+                         uint64_t high) {
+  auto isMisplaced = [&](const SymbolSlice &slice) {
+    return misplaced.contains(slice.symbol);
   };
-  llvm::SmallVector<PlannedPair> plan;
-  auto digitsOf = [&](llvm::ArrayRef<AxisSymbol> side, bool isLhs) {
-    llvm::SmallVector<AxisSymbol> digits;
-    for (AxisSymbol symbol : side) {
-      if (symbol.getExtent() != 1 || isShared(symbol)) {
-        digits.push_back(symbol);
-        continue;
-      }
-      PlannedPair dropped = {{}, {}, MergeConflict::None};
-      (isLhs ? dropped.lhs : dropped.rhs) = wholeSymbols(symbol);
-      plan.push_back(std::move(dropped));
-    }
-    return digits;
-  };
-  llvm::SmallVector<AxisSymbol> lhsDigits = digitsOf(lhs, /*isLhs=*/true);
-  llvm::SmallVector<AxisSymbol> rhsDigits = digitsOf(rhs, /*isLhs=*/false);
-  size_t firstDigitPair = plan.size();
-  auto orderConflict = [&]() {
-    plan.truncate(firstDigitPair);
-    plan.push_back({wholeSymbols(lhsDigits), wholeSymbols(rhsDigits),
-                    MergeConflict::Order});
-    return plan;
-  };
-  if (hasSharedFactorOrderConflict(lhsDigits, rhsDigits))
-    return orderConflict();
-
-  // A symbol on both sides sits at the same position in each (checked above),
-  // so it maps to itself and cuts both strings into segments of equal extent,
-  // each planned on its own. The overlap check must not see the shared
-  // symbols: a shared symbol overlaps its neighbors on both sides, so in
-  // [a, b] ~ [a, c] it would look like a conflict between a and c, although
-  // only b and c are being unified.
-  if (!llvm::any_of(lhsDigits, isShared)) {
-    planSegment(constraints, lhsDigits, rhsDigits, plan);
-    return plan;
-  }
-  llvm::SmallVector<AxisSymbol> lhsSegment, rhsSegment;
-  auto planPendingSegment = [&]() {
-    // A segment empty on one side has extent 1, so the other side's symbols
-    // were all dropped too.
-    assert(lhsSegment.empty() == rhsSegment.empty() &&
-           "segments between shared symbols have equal extent");
-    if (!lhsSegment.empty())
-      planSegment(constraints, lhsSegment, rhsSegment, plan);
-    lhsSegment.clear();
-    rhsSegment.clear();
-  };
-  auto rhsIt = rhsDigits.begin();
-  for (AxisSymbol symbol : lhsDigits) {
-    if (!isShared(symbol)) {
-      lhsSegment.push_back(symbol);
-      continue;
-    }
-    for (; !(*rhsIt == symbol); ++rhsIt) {
-      // Positions only order shared symbols of extent > 1; two extent-1
-      // shared symbols may still appear in opposite orders.
-      if (isShared(*rhsIt))
-        return orderConflict();
-      rhsSegment.push_back(*rhsIt);
-    }
-    ++rhsIt;
-    planPendingSegment();
-    plan.push_back(
-        {wholeSymbols(symbol), wholeSymbols(symbol), MergeConflict::None});
-  }
-  rhsSegment.append(rhsIt, rhsDigits.end());
-  planPendingSegment();
-  return plan;
+  if (llvm::any_of(stretch.lhs, isMisplaced) ||
+      llvm::any_of(stretch.rhs, isMisplaced))
+    return MergeConflict::Order;
+  for (const SharedPiece &piece : pieces)
+    if (piece.conflict == MergeConflict::Overlap && piece.low % low == 0 &&
+        high % piece.high == 0)
+      return MergeConflict::Overlap;
+  return MergeConflict::Unaligned;
 }
 
 } // namespace
 
-llvm::SmallVector<IncrementalAxisConstraints::GroupPair>
-IncrementalAxisConstraints::align(llvm::ArrayRef<AxisSymbol> a,
-                                  llvm::ArrayRef<AxisSymbol> b) {
+IncrementalAxisConstraints::MeetPlan
+IncrementalAxisConstraints::planMeet(llvm::ArrayRef<AxisSymbol> a,
+                                     llvm::ArrayRef<AxisSymbol> b) {
   llvm::SmallVector<AxisSymbol> lhs = resolve(a);
   llvm::SmallVector<AxisSymbol> rhs = resolve(b);
-  assert(extentOfList(lhs) == extentOfList(rhs) &&
-         "aligned strings must have equal extent");
-  llvm::SmallVector<PlannedPair> plan = planAlignment(*this, lhs, rhs);
+  uint64_t extent = extentOfList(lhs);
+  assert(extent == extentOfList(rhs) && "met strings must have equal extent");
 
-  // Split every sliced symbol into its pieces, lhs first and each side in plan
-  // order, which is major-first within each symbol. A symbol on both sides is
-  // never sliced, so it maps to itself from either side.
+  MeetPlan plan;
+  for (auto [side, other] : {std::pair(&lhs, &rhs), std::pair(&rhs, &lhs)})
+    for (AxisSymbol symbol : *side)
+      if (symbol.getExtent() == 1 && !llvm::is_contained(*other, symbol))
+        plan.dropped.push_back(symbol);
+
+  llvm::SmallVector<Digit> lhsDigits = digitsOf(lhs);
+  llvm::SmallVector<Digit> rhsDigits = digitsOf(rhs);
+  llvm::DenseSet<AxisSymbol> misplaced;
+  for (const Digit &lhsDigit : lhsDigits)
+    for (const Digit &rhsDigit : rhsDigits)
+      if (lhsDigit.symbol == rhsDigit.symbol && lhsDigit.low != rhsDigit.low)
+        misplaced.insert(lhsDigit.symbol);
+
+  // Every piece some digit of each side contains. The pieces of one digit lie
+  // on a chain with its bounds, so they never overlap each other.
+  llvm::SmallVector<OverlapSet> rhsOverlaps = llvm::map_to_vector(
+      rhsDigits, [&](const Digit &digit) { return overlapping(digit.symbol); });
+  llvm::SmallVector<SharedPiece> pieces;
+  for (auto [lhsIndex, lhsDigit] : llvm::enumerate(lhsDigits)) {
+    OverlapSet lhsOverlaps = overlapping(lhsDigit.symbol);
+    for (auto [rhsIndex, rhsDigit] : llvm::enumerate(rhsDigits)) {
+      auto range =
+          sharedRange(lhsDigit.low, lhsDigit.high, rhsDigit.low, rhsDigit.high);
+      if (!range)
+        continue;
+      MergeConflict conflict = MergeConflict::None;
+      if (misplaced.contains(lhsDigit.symbol) ||
+          misplaced.contains(rhsDigit.symbol))
+        conflict = MergeConflict::Order;
+      else if (lhsOverlaps.contains(rhsDigit.symbol) ||
+               rhsOverlaps[rhsIndex].contains(lhsDigit.symbol))
+        conflict = MergeConflict::Overlap;
+      pieces.push_back(
+          {lhsIndex, rhsIndex, range->first, range->second, conflict});
+    }
+  }
+
+  // The conflict-free pieces, major-first, with the stretches between them.
+  llvm::SmallVector<SharedPiece> merged =
+      llvm::filter_to_vector(pieces, [](const SharedPiece &piece) {
+        return piece.conflict == MergeConflict::None;
+      });
+  llvm::sort(merged, [](const SharedPiece &x, const SharedPiece &y) {
+    return x.low > y.low;
+  });
+  auto addConflict = [&](uint64_t low, uint64_t high) {
+    if (low == high)
+      return;
+    MeetStretch stretch = {slicesBetween(lhsDigits, low, high),
+                           slicesBetween(rhsDigits, low, high),
+                           MergeConflict::None};
+    stretch.conflict = conflictOf(stretch, misplaced, pieces, low, high);
+    plan.stretches.push_back(std::move(stretch));
+  };
+  uint64_t high = extent;
+  for (const SharedPiece &piece : merged) {
+    addConflict(piece.high, high);
+    plan.stretches.push_back(
+        {{*sliceOf(lhsDigits[piece.lhsDigit], piece.low, piece.high)},
+         {*sliceOf(rhsDigits[piece.rhsDigit], piece.low, piece.high)},
+         MergeConflict::None});
+    high = piece.low;
+  }
+  addConflict(1, high);
+  return plan;
+}
+
+void IncrementalAxisConstraints::applyMeet(const MeetPlan &plan,
+                                           bool localizeConflicts) {
+  for (AxisSymbol symbol : plan.dropped)
+    factorInto(symbol, {});
+
+  // Cut every sliced symbol into its pieces, each side in plan order, which is
+  // major-first within each symbol. A symbol on both sides is never cut, so it
+  // maps to itself from either side.
   llvm::DenseMap<std::pair<AxisSymbol, uint64_t>, AxisSymbol> pieceAt;
+  llvm::DenseMap<AxisSymbol, size_t> lhsSliceCounts;
   for (bool isLhs : {true, false}) {
     llvm::MapVector<AxisSymbol, llvm::SmallVector<SymbolSlice>> slicesOf;
-    for (const PlannedPair &pair : plan)
-      for (const SymbolSlice &slice : isLhs ? pair.lhs : pair.rhs)
+    for (const MeetStretch &stretch : plan.stretches)
+      for (const SymbolSlice &slice : isLhs ? stretch.lhs : stretch.rhs)
         slicesOf[slice.symbol].push_back(slice);
     for (auto &[symbol, slices] : slicesOf) {
+      if (isLhs)
+        lhsSliceCounts[symbol] = slices.size();
+      assert((isLhs || !lhsSliceCounts.contains(symbol) ||
+              (slices.size() == 1 && lhsSliceCounts.at(symbol) == 1)) &&
+             "a symbol on both sides is never cut");
       if (slices.size() == 1) {
         assert(slices.front().extent == symbol.getExtent() &&
                "slices of a symbol cover it");
@@ -466,84 +403,69 @@ IncrementalAxisConstraints::align(llvm::ArrayRef<AxisSymbol> a,
       return pieceAt.at({slice.symbol, slice.stride});
     });
   };
-  llvm::SmallVector<GroupPair> pairs;
-  for (const PlannedPair &pair : plan)
-    pairs.push_back({piecesOf(pair.lhs), piecesOf(pair.rhs), pair.conflict});
-  return pairs;
+  for (const MeetStretch &stretch : plan.stretches) {
+    if (stretch.conflict == MergeConflict::None) {
+      AxisSymbol lhs =
+          pieceAt.at({stretch.lhs.front().symbol, stretch.lhs.front().stride});
+      AxisSymbol rhs =
+          pieceAt.at({stretch.rhs.front().symbol, stretch.rhs.front().stride});
+      if (!(lhs == rhs))
+        meetSymbols(lhs, rhs);
+    } else if (localizeConflicts) {
+      localize(piecesOf(stretch.lhs));
+      localize(piecesOf(stretch.rhs));
+    }
+  }
 }
 
 llvm::SmallVector<IncrementalAxisConstraints::ConflictRange>
 IncrementalAxisConstraints::conflicts(llvm::ArrayRef<AxisSymbol> a,
                                       llvm::ArrayRef<AxisSymbol> b) {
-  llvm::SmallVector<AxisSymbol> lhs = resolve(a);
-  llvm::SmallVector<AxisSymbol> rhs = resolve(b);
-  assert(extentOfList(lhs) == extentOfList(rhs) &&
-         "compared strings must have equal extent");
-
+  MeetPlan plan = planMeet(a, b);
   llvm::SmallVector<ConflictRange> ranges;
-  // The stride of everything minor to the pairs visited so far.
-  uint64_t stride = extentOfList(lhs);
-  for (const PlannedPair &pair : planAlignment(*this, lhs, rhs)) {
+  // The stride of everything minor to the stretches visited so far.
+  uint64_t stride = extentOfList(resolve(a));
+  for (const MeetStretch &stretch : plan.stretches) {
     uint64_t extent = 1;
-    for (const SymbolSlice &slice : pair.lhs)
+    for (const SymbolSlice &slice : stretch.lhs)
       extent *= slice.extent;
     stride /= extent;
-    if (pair.conflict != MergeConflict::None)
-      ranges.push_back({stride, extent, pair.conflict});
+    if (stretch.conflict != MergeConflict::None)
+      ranges.push_back({stride, extent, stretch.conflict});
   }
   return ranges;
 }
 
 void IncrementalAxisConstraints::meet(llvm::ArrayRef<AxisSymbol> a,
                                       llvm::ArrayRef<AxisSymbol> b) {
-  for (const GroupPair &pair : align(a, b)) {
-    if (pair.conflict == MergeConflict::None) {
-      mergeAlignedPair(pair);
-      continue;
-    }
-    // Overlapping digits that pair up as one aligned pair still merge, into a
-    // local class; a longer run can't pair up and only becomes local.
-    if (pair.conflict == MergeConflict::Overlap &&
-        (pair.lhs.size() == 1 || pair.rhs.size() == 1))
-      mergeAlignedPair(pair);
-    localize(pair.lhs);
-    localize(pair.rhs);
-  }
+  applyMeet(planMeet(a, b), /*localizeConflicts=*/true);
+}
+
+static bool hasConflict(const IncrementalAxisConstraints::MeetPlan &plan) {
+  return llvm::any_of(plan.stretches, [](const auto &stretch) {
+    return stretch.conflict != MergeConflict::None;
+  });
 }
 
 LogicalResult
 IncrementalAxisConstraints::checkMeetNoLocalize(llvm::ArrayRef<AxisSymbol> a,
                                                 llvm::ArrayRef<AxisSymbol> b) {
-  return success(conflicts(a, b).empty());
+  return failure(hasConflict(planMeet(a, b)));
 }
 
 void IncrementalAxisConstraints::partialMeetNoLocalize(
     llvm::ArrayRef<AxisSymbol> a, llvm::ArrayRef<AxisSymbol> b) {
-  for (const GroupPair &pair : align(a, b))
-    if (pair.conflict == MergeConflict::None)
-      mergeAlignedPair(pair);
+  applyMeet(planMeet(a, b), /*localizeConflicts=*/false);
 }
 
 LogicalResult
 IncrementalAxisConstraints::strictMeetNoLocalize(llvm::ArrayRef<AxisSymbol> a,
                                                  llvm::ArrayRef<AxisSymbol> b) {
-  if (failed(checkMeetNoLocalize(a, b)))
+  MeetPlan plan = planMeet(a, b);
+  if (hasConflict(plan))
     return failure();
-  meet(a, b);
+  applyMeet(plan, /*localizeConflicts=*/true);
   return success();
-}
-
-void IncrementalAxisConstraints::mergeAlignedPair(const GroupPair &pair) {
-  assert(pair.conflict != MergeConflict::Unaligned &&
-         pair.conflict != MergeConflict::Order && "only aligned pairs merge");
-  if (pair.lhs.size() == 1 && pair.rhs.size() == 1) {
-    meetSymbols(pair.lhs.front(), pair.rhs.front());
-  } else if (pair.lhs.size() == 1) {
-    factorInto(pair.lhs.front(), pair.rhs);
-  } else {
-    assert(pair.rhs.size() == 1 && "an aligned pair has a one-symbol side");
-    factorInto(pair.rhs.front(), pair.lhs);
-  }
 }
 
 } // namespace mlir::enzyme::axis

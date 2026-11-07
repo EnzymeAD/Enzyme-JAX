@@ -76,11 +76,19 @@ namespace mlir::enzyme::axis {
  *
  * A string is a list of symbols, major-first, naming the digits of one tensor
  * dimension. Two kinds of constraint are added:
- * - a meet `a = b` identifies two strings of one dimension, merging their
- *   digits where the factorings align and factoring symbols as needed;
+ * - a meet `a = b` identifies two strings of one dimension. It is the greatest
+ *   lower bound of the two: whatever both admit, and nothing more.
  * - an overlap `overlap(a ++ b ++ ...)` keeps the digits of the strings, and
  *   any future factoring of them, distinct.
  * A digit that can't satisfy both becomes local (L): it is never sharded.
+ *
+ * A digit of extent e at stride s covers the dimension's strides from s to
+ * s*e. Two digits from opposite sides of a meet share the largest piece both
+ * contain, from lcm of their low strides to gcd of their high ones, when the
+ * first divides the second. A shared piece merges unless its digits overlap
+ * or one is misplaced (see MergeConflict); everything else conflicts.
+ * So a meet cuts a symbol only where the other side forces it, and never
+ * joins two digits of one side.
  *
  * The solution is a union-find over symbols plus a factorization of each root
  * into finer symbols; `resolve` reads a string's current root digits. String
@@ -97,15 +105,33 @@ public:
     // A symbol on one side overlaps a symbol on the other.
     Overlap,
     // A symbol on both sides sits at different positions in each, as in
-    // `x + x.T` for a square `x`.
+    // `x + x.T` for a square `x`. Merging would identify two digits of one
+    // axis, so the symbol is never cut, and a meet localizes it.
     Order,
-    // The factorings have no common refinement, as 2*3 against 3*2.
+    // No digit of one side shares a piece with a digit of the other, as 2*3
+    // against 3*2.
     Unaligned,
   };
-  // One aligned stretch of two strings: `lhs` and `rhs` have equal extent.
-  struct GroupPair {
-    llvm::SmallVector<AxisSymbol> lhs, rhs;
+  // `extent` digits of a root symbol, whose minor-most has stride `stride`
+  // within it.
+  struct SymbolSlice {
+    AxisSymbol symbol;
+    uint64_t extent;
+    uint64_t stride;
+  };
+  // One stretch of a meet: `lhs` and `rhs` cover the same digits of the
+  // dimension, major-first. A conflict-free stretch is one slice per side.
+  struct MeetStretch {
+    llvm::SmallVector<SymbolSlice> lhs, rhs;
     MergeConflict conflict;
+  };
+  // How a meet would cut and merge two strings, read before anything changes.
+  struct MeetPlan {
+    // Major-first; adjacent conflicting stretches are one stretch.
+    llvm::SmallVector<MeetStretch> stretches;
+    // Extent-1 symbols only one side holds: no digit, so they factor into
+    // nothing.
+    llvm::SmallVector<AxisSymbol> dropped;
   };
   // A stretch of the dimension: `extent` digits whose minor-most has stride
   // `stride`.
@@ -117,16 +143,24 @@ public:
 
   // Strings.
 
-  // Adds `a = b`: conflict-free stretches merge, and every symbol of a
-  // conflicting stretch becomes local. An overlap stretch that is one aligned
-  // pair still merges, into a local class.
+  // Plans `a = b` on the current solution. Adds no constraint.
+  MeetPlan planMeet(llvm::ArrayRef<AxisSymbol> a, llvm::ArrayRef<AxisSymbol> b);
+  // Cuts every symbol into the plan's slices and merges the conflict-free
+  // stretches. The plan must come from planMeet on the current solution.
+  // With `localizeConflicts`, every slice of a conflicting stretch becomes
+  // local, unmerged; otherwise those slices stay distinct and shardable.
+  void applyMeet(const MeetPlan &plan, bool localizeConflicts);
+
+  // Adds `a = b`: conflict-free stretches merge and every slice of a
+  // conflicting stretch becomes local, cutting a symbol where a stretch
+  // border falls inside it.
+  // Equivalent to applyMeet(planMeet(a, b), /*localizeConflicts=*/true).
   void meet(llvm::ArrayRef<AxisSymbol> a, llvm::ArrayRef<AxisSymbol> b);
   // Succeeds iff meet(a, b) would localize nothing. Changes nothing.
   LogicalResult checkMeetNoLocalize(llvm::ArrayRef<AxisSymbol> a,
                                     llvm::ArrayRef<AxisSymbol> b);
-  // Merges every stretch of align(a, b) that has no conflict. A stretch with a
-  // conflict keeps its symbols distinct and, unlike in meet, none is
-  // localized.
+  // Merges the conflict-free stretches of a, b; conflicting ones keep their
+  // symbols distinct and, unlike in meet, none is localized.
   void partialMeetNoLocalize(llvm::ArrayRef<AxisSymbol> a,
                              llvm::ArrayRef<AxisSymbol> b);
   // meet(a, b) if it would localize nothing; otherwise changes nothing and
@@ -136,15 +170,6 @@ public:
   // Adds an overlap among the given symbols: pairwise, not reflexive, and not
   // transitive across separate calls.
   void overlap(llvm::ArrayRef<AxisSymbol> symbols);
-  /**
-   * Factors both strings at the borders they share and pairs up the aligned
-   * stretches, major-first. A symbol is cut only where one of its pieces is
-   * conflict-free, and an order conflict leaves both strings whole. A symbol
-   * on both sides pairs with itself, and any other extent-1 symbol pairs with
-   * nothing. Merges and localizes nothing.
-   */
-  llvm::SmallVector<GroupPair> align(llvm::ArrayRef<AxisSymbol> a,
-                                     llvm::ArrayRef<AxisSymbol> b);
   // The stretches that meet(a, b) would localize. Changes nothing.
   llvm::SmallVector<ConflictRange> conflicts(llvm::ArrayRef<AxisSymbol> a,
                                              llvm::ArrayRef<AxisSymbol> b);
@@ -186,8 +211,6 @@ private:
   // Keyed by root symbol, like overlappingSymbols.
   llvm::DenseSet<AxisSymbol> localSymbols;
 
-  // Merges an aligned pair, at least one side of which is one symbol.
-  void mergeAlignedPair(const GroupPair &pair);
   void appendOverlaps(const OverlapSet &from, AxisSymbol to);
   void resolveInto(AxisSymbol symbol, llvm::SmallVector<AxisSymbol> &result);
   OverlapSet overlappingOfRoot(AxisSymbol root);
