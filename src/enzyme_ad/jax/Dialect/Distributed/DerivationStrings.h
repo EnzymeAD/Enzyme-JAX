@@ -2,6 +2,7 @@
 #define ENZYME_AD_JAX_DIALECT_DISTRIBUTED_DERIVATION_STRINGS_H
 
 #include "DerivationExpander.h"
+#include "src/enzyme_ad/jax/Dialect/Axis/IncrementalAxisConstraints.h"
 
 #include <optional>
 #include <utility>
@@ -79,6 +80,31 @@ private:
   SmallVector<Overlap> overlaps;
 };
 
+// A copy of part of a solution that can be changed without touching the
+// original: one fresh symbol per root of the mirrored symbols, with their
+// extents, locality and the overlaps among them. Overlaps to roots outside the
+// set are dropped, so the copy answers questions only about the mirrored
+// roots.
+struct MirroredConstraints {
+  axis::IncrementalAxisConstraints constraints;
+  // The mirror symbol of each mirrored root of the original solution.
+  DenseMap<axis::AxisSymbol, axis::AxisSymbol> mirrorOf;
+};
+
+// Mirrors the current roots of `symbols`. Symbols resolving to one root share
+// its mirror.
+MirroredConstraints mirror(axis::IncrementalAxisConstraints &solution,
+                           ArrayRef<axis::AxisSymbol> symbols);
+
+// One tensor dimension of an operator, as seen from a solution: the solution's
+// symbols on the dimension and the operator's labels (key axes) laid on it.
+// Both are major-first and cover the same extent.
+struct DigitBinding {
+  // Possibly unresolved.
+  SmallVector<axis::AxisSymbol> digits;
+  SmallVector<CanonicalString::Label> labels;
+};
+
 // Everything a derivation traversal does with strings. A traversal treats
 // `Value` as opaque and goes through these operations only.
 struct StringDomain {
@@ -86,9 +112,36 @@ struct StringDomain {
 
   // The string of `key`'s base step, on its key axes. An axis the base case
   // shards by itself gets its own class and any other is local, since a
-  // string claims only what its own derivation satisfies. Axes sharing a
-  // tensor overlap.
+  // string claims only what its own derivation satisfies.
+  //
+  // A Shardy-described kind (`sdy.`) constrains all of its factors to be
+  // distinct, so every pair of axes overlaps. A registered kind has its axes
+  // overlap only when they share a tensor: its rewrites break propagation
+  // between its input and output, and the overlaps they need come from the
+  // derivation.
   static Value terminal(const PropagationKey &key);
+  // The same for a described op, on its operator axes.
+  static Value terminal(const GrammarDescription &description);
+
+  // Instantiates `value` in `solution` on fresh symbols: per label, in
+  // value.getLabels() order, its symbols major-first. A class shares one
+  // symbol among its pieces and a local piece has a localized one of its own.
+  // The value's overlaps are added, and the pieces of one label overlap each
+  // other.
+  static SmallVector<SmallVector<axis::AxisSymbol>>
+  instantiate(axis::IncrementalAxisConstraints &solution, const Value &value);
+
+  // The state of `solution` on the operator's labels `0` to
+  // `labelExtents.size() - 1`, an exact projection: each binding's labels are
+  // identified with its digits, the labels of one dimension overlap each other,
+  // and everything else is hidden. A label on several dimensions identifies
+  // their digits, which is how a class overlapping itself becomes local. A
+  // label no binding touches is its own free class. Extent-1 labels have no
+  // pieces. The constraints of `solution` are not changed, though its
+  // lookups may update internal caches.
+  static Value project(axis::IncrementalAxisConstraints &solution,
+                       ArrayRef<uint64_t> labelExtents,
+                       ArrayRef<DigitBinding> bindings);
 
   // Lifts a value on key axes onto a step's digits: `axisDigits` gives each
   // key axis its digits, major-first. Pieces cut at the digits' borders where

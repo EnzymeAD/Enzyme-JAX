@@ -4,6 +4,11 @@
 
 namespace mlir::enzyme::distributed {
 
+bool isShardyKind(StringRef kind) {
+  return kind.consume_front(sdy::SdyDialect::getDialectNamespace()) &&
+         kind.starts_with(".");
+}
+
 namespace {
 
 // Ops described through their Shardy rule get kinds in the Shardy dialect's
@@ -12,11 +17,6 @@ StringAttr getShardyKind(Operation *op) {
   return StringAttr::get(op->getContext(),
                          sdy::SdyDialect::getDialectNamespace() + "." +
                              op->getName().getStringRef());
-}
-
-bool isShardyKind(StringRef kind) {
-  return kind.consume_front(sdy::SdyDialect::getDialectNamespace()) &&
-         kind.starts_with(".");
 }
 
 // Shardy factor types map onto the base case: reductions combine partial

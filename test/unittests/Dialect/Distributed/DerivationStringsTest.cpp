@@ -6,6 +6,8 @@
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/DerivationStrings.h"
 
+#include "src/enzyme_ad/jax/Dialect/Axis/IncrementalAxisConstraints.h"
+
 #include "llvm/Support/raw_ostream.h"
 #include "gtest/gtest.h"
 
@@ -418,6 +420,160 @@ TEST(StringRankTest, IsTotalOnDistinctStrings) {
   EXPECT_FALSE(StringDomain::rankLess(twoThree, twoThree));
 }
 
+// Symbols are bound one dimension per label: the label's own symbols.
+SmallVector<DigitBinding>
+bindEachLabel(ArrayRef<SmallVector<axis::AxisSymbol>> symbols) {
+  SmallVector<DigitBinding> bindings;
+  for (auto [label, labelSymbols] : llvm::enumerate(symbols))
+    bindings.push_back({labelSymbols, {label}});
+  return bindings;
+}
+
+// Instantiating a string and projecting it back gives the string: a class
+// spanning two labels, a local piece, a factored label and an overlap.
+TEST(StringProjectTest, RoundTripsAnInstantiatedString) {
+  CanonicalString value = string({0, 1, 2, 3},
+                                 {{piece(2, 0)},
+                                  {piece(2, 0)},
+                                  {local(3), piece(2, 1)},
+                                  {piece(2, 2), piece(3, 3)}},
+                                 {{0, 1}});
+  axis::IncrementalAxisConstraints solution;
+  auto symbols = StringDomain::instantiate(solution, value);
+  EXPECT_EQ(
+      StringDomain::project(solution, {2, 2, 6, 6}, bindEachLabel(symbols)),
+      value);
+}
+
+// Instantiation gives a class one symbol and a local piece a localized one.
+TEST(StringProjectTest, InstantiateSharesClassSymbols) {
+  axis::IncrementalAxisConstraints solution;
+  auto symbols = StringDomain::instantiate(
+      solution, string({0, 1}, {{piece(2, 0), local(3)}, {piece(2, 0)}}));
+  ASSERT_EQ(symbols.size(), 2u);
+  ASSERT_EQ(symbols[0].size(), 2u);
+  EXPECT_EQ(symbols[0][0], symbols[1][0]);
+  EXPECT_FALSE(solution.isLocal(symbols[0][0]));
+  EXPECT_TRUE(solution.isLocal(symbols[0][1]));
+  EXPECT_EQ(symbols[0][1].getExtent(), 3u);
+}
+
+// Two global roots that overlap, bound to one label on two dimensions, can't
+// be identified: the label is local. The solution is left alone.
+TEST(StringProjectTest, OverlappingRootsOfOneLabelAreLocal) {
+  axis::IncrementalAxisConstraints solution;
+  axis::AxisSymbol lhs = axis::AxisSymbol::create(4);
+  axis::AxisSymbol rhs = axis::AxisSymbol::create(4);
+  solution.overlap({lhs, rhs});
+  EXPECT_EQ(StringDomain::project(solution, {4}, {{{lhs}, {0}}, {{rhs}, {0}}}),
+            string({0}, {{local(4)}}));
+  EXPECT_FALSE(solution.isLocal(lhs));
+  EXPECT_EQ(solution.resolve(lhs).size(), 1u);
+  EXPECT_EQ(solution.resolve(rhs).size(), 1u);
+}
+
+// A root factored finer than the label cuts the label.
+TEST(StringProjectTest, FinerRootCutsTheLabel) {
+  axis::IncrementalAxisConstraints solution;
+  axis::AxisSymbol root = axis::AxisSymbol::create(4);
+  auto digits = solution.factor(root, {2, 2});
+  EXPECT_EQ(StringDomain::project(solution, {4}, {{{root}, {0}}}),
+            string({0}, {{piece(2, 0), piece(2, 1)}}));
+  EXPECT_EQ(StringDomain::project(solution, {4}, {{digits, {0}}}),
+            string({0}, {{piece(2, 0), piece(2, 1)}}));
+}
+
+// Labels whose digits resolve to one root share a class.
+TEST(StringProjectTest, LabelsOnOneRootShareAClass) {
+  axis::IncrementalAxisConstraints solution;
+  axis::AxisSymbol root = axis::AxisSymbol::create(4);
+  EXPECT_EQ(
+      StringDomain::project(solution, {4, 4}, {{{root}, {0}}, {{root}, {1}}}),
+      string({0, 1}, {{piece(4, 0)}, {piece(4, 0)}}));
+}
+
+// Two labels of one dimension that other dimensions identify are local, even
+// when that dimension's binding comes after the identifying ones.
+TEST(StringProjectTest, IdentifiedLabelsOfOneDimensionAreLocal) {
+  axis::IncrementalAxisConstraints solution;
+  axis::AxisSymbol root = axis::AxisSymbol::create(2);
+  axis::AxisSymbol major = axis::AxisSymbol::create(2);
+  axis::AxisSymbol minor = axis::AxisSymbol::create(2);
+  solution.overlap({major, minor});
+  EXPECT_EQ(StringDomain::project(
+                solution, {2, 2},
+                {{{root}, {0}}, {{root}, {1}}, {{major, minor}, {0, 1}}}),
+            string({0, 1}, {{local(2)}, {local(2)}}));
+}
+
+// A local root projects as a local piece.
+TEST(StringProjectTest, LocalRootIsLocal) {
+  axis::IncrementalAxisConstraints solution;
+  axis::AxisSymbol root = axis::AxisSymbol::create(4);
+  solution.localize({root});
+  EXPECT_EQ(StringDomain::project(solution, {4}, {{{root}, {0}}}),
+            string({0}, {{local(4)}}));
+}
+
+// A label no binding touches is its own free class.
+TEST(StringProjectTest, UntouchedLabelIsFree) {
+  axis::IncrementalAxisConstraints solution;
+  axis::AxisSymbol root = axis::AxisSymbol::create(4);
+  EXPECT_EQ(StringDomain::project(solution, {4, 2}, {{{root}, {0}}}),
+            string({0, 1}, {{piece(4, 0)}, {piece(2, 1)}}));
+}
+
+// An extent-1 label has no pieces.
+TEST(StringProjectTest, UnitLabelHasNoPieces) {
+  axis::IncrementalAxisConstraints solution;
+  axis::AxisSymbol root = axis::AxisSymbol::create(4);
+  EXPECT_EQ(StringDomain::project(solution, {1, 4}, {{{root}, {0, 1}}}),
+            string({0, 1}, {{}, {piece(4, 0)}}));
+}
+
+// Labels laid on one dimension overlap each other, though their roots don't.
+TEST(StringProjectTest, LabelsOfOneDimensionOverlap) {
+  axis::IncrementalAxisConstraints solution;
+  axis::AxisSymbol major = axis::AxisSymbol::create(2);
+  axis::AxisSymbol minor = axis::AxisSymbol::create(2);
+  EXPECT_EQ(StringDomain::project(solution, {2, 2}, {{{major, minor}, {0, 1}}}),
+            string({0, 1}, {{piece(2, 0)}, {piece(2, 1)}}, {{0, 1}}));
+}
+
+// The overlap between roots survives projection.
+TEST(StringProjectTest, KeepsOverlapsBetweenRoots) {
+  axis::IncrementalAxisConstraints solution;
+  axis::AxisSymbol lhs = axis::AxisSymbol::create(4);
+  axis::AxisSymbol rhs = axis::AxisSymbol::create(4);
+  solution.overlap({lhs, rhs});
+  EXPECT_EQ(
+      StringDomain::project(solution, {4, 4}, {{{lhs}, {0}}, {{rhs}, {1}}}),
+      string({0, 1}, {{piece(4, 0)}, {piece(4, 1)}}, {{0, 1}}));
+}
+
+// A mirror shares one symbol per root, keeps locality and the overlaps among
+// mirrored roots, and drops overlaps to roots outside the set.
+TEST(MirrorTest, CopiesRootsLocalityAndOverlaps) {
+  axis::IncrementalAxisConstraints solution;
+  axis::AxisSymbol first = axis::AxisSymbol::create(4);
+  axis::AxisSymbol second = axis::AxisSymbol::create(4);
+  axis::AxisSymbol outside = axis::AxisSymbol::create(4);
+  solution.overlap({first, second});
+  solution.overlap({first, outside});
+  solution.localize({second});
+  MirroredConstraints mirrored = mirror(solution, {first, second, first});
+  EXPECT_EQ(mirrored.mirrorOf.size(), 2u);
+  axis::AxisSymbol firstMirror = mirrored.mirrorOf.at(first);
+  axis::AxisSymbol secondMirror = mirrored.mirrorOf.at(second);
+  EXPECT_FALSE(firstMirror == first);
+  EXPECT_EQ(firstMirror.getExtent(), 4u);
+  EXPECT_FALSE(mirrored.constraints.isLocal(firstMirror));
+  EXPECT_TRUE(mirrored.constraints.isLocal(secondMirror));
+  auto overlapping = mirrored.constraints.overlapping(firstMirror);
+  EXPECT_EQ(overlapping.size(), 1u);
+  EXPECT_TRUE(overlapping.contains(secondMirror));
+}
+
 class StringTerminalTest : public ::testing::Test {
 protected:
   StringTerminalTest() { context.loadDialect<DistributedDialect>(); }
@@ -429,14 +585,15 @@ protected:
   CanonicalString terminal(ArrayRef<int64_t> extents,
                            ArrayRef<TensorAxes> operands,
                            ArrayRef<TensorAxes> results,
-                           SmallVector<AxisSignature> signature) {
+                           SmallVector<AxisSignature> signature,
+                           StringRef kind = "sdy.test") {
     Type f32 = Float32Type::get(&context);
     auto tensorTypes = [&](size_t count) {
       return SmallVector<Type>(count, RankedTensorType::get({1}, f32));
     };
     TypedDescription description{
         GrammarDescription{
-            StringAttr::get(&context, "sdy.test"),
+            StringAttr::get(&context, kind),
             OperatorAxesAttr::get(&context, extents, operands, results),
             /*params=*/nullptr, BaseSignature{std::move(signature)}},
         tensorTypes(operands.size()), tensorTypes(results.size())};
@@ -487,11 +644,54 @@ TEST_F(StringTerminalTest, CustomTerminalAxisShards) {
             string({0}, {{piece(4, 0)}}));
 }
 
-// Axes that share no tensor don't overlap.
-TEST_F(StringTerminalTest, AxesOnSeparateTensorsDontOverlap) {
+// Shardy base cases constrain all their factors to be distinct, even those
+// sharing no tensor.
+TEST_F(StringTerminalTest, ShardyAxesOnSeparateTensorsOverlap) {
   EXPECT_EQ(terminal({2, 4}, {{{0}}}, {{{1}}},
                      {AxisSignature::parallel(), AxisSignature::parallel()}),
+            string({0, 1}, {{piece(2, 0)}, {piece(4, 1)}}, {{0, 1}}));
+}
+
+// Any other kind overlaps only the axes sharing a tensor.
+TEST_F(StringTerminalTest, AxesOnSeparateTensorsDontOverlap) {
+  EXPECT_EQ(terminal({2, 4}, {{{0}}}, {{{1}}},
+                     {AxisSignature::parallel(), AxisSignature::parallel()},
+                     "test"),
             string({0, 1}, {{piece(2, 0)}, {piece(4, 1)}}));
+}
+
+// A description's terminal overlaps an operand-only axis with a result-only
+// axis for a Shardy kind, and not for another kind.
+TEST_F(StringTerminalTest, DescriptionOverlapsLikeItsKind) {
+  auto describe = [&](StringRef kind) {
+    return GrammarDescription{
+        StringAttr::get(&context, kind),
+        OperatorAxesAttr::get(&context, SmallVector<int64_t>{2, 4, 8},
+                              SmallVector<TensorAxes>{{{0}, {1}}},
+                              SmallVector<TensorAxes>{{{2}}}),
+        /*params=*/nullptr,
+        BaseSignature{{AxisSignature::parallel(), AxisSignature::parallel(),
+                       AxisSignature::parallel()}}};
+  };
+  EXPECT_EQ(StringDomain::terminal(describe("sdy.test")),
+            string({0, 1, 2}, {{piece(2, 0)}, {piece(4, 1)}, {piece(8, 2)}},
+                   {{0, 1}, {0, 2}, {1, 2}}));
+  EXPECT_EQ(StringDomain::terminal(describe("test")),
+            string({0, 1, 2}, {{piece(2, 0)}, {piece(4, 1)}, {piece(8, 2)}},
+                   {{0, 1}}));
+}
+
+// Only a base-shardable axis of the description gets a class.
+TEST_F(StringTerminalTest, DescriptionLocalAxisIsLocal) {
+  GrammarDescription description{
+      StringAttr::get(&context, "test"),
+      OperatorAxesAttr::get(&context, SmallVector<int64_t>{2, 4},
+                            SmallVector<TensorAxes>{{{0}, {1}}},
+                            SmallVector<TensorAxes>{{{0}, {1}}}),
+      /*params=*/nullptr,
+      BaseSignature{{AxisSignature::custom(), AxisSignature::parallel()}}};
+  EXPECT_EQ(StringDomain::terminal(description),
+            string({0, 1}, {{local(2)}, {piece(4, 0)}}));
 }
 
 // An extent-1 axis has no pieces.

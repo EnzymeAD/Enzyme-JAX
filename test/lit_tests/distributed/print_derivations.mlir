@@ -5,7 +5,7 @@
 // and the strings its derivations achieve, best first, each with the step its
 // witness takes. The Shardy-described kinds have no rules, so each of their
 // sets is just the base step's string: an axis the base case shards gets its
-// own class, and axes sharing a tensor overlap. A dft derives through the
+// own class, and every pair of axes overlaps. A dft derives through the
 // block rule.
 
 // A contraction: every axis is base-shardable, and each pair shares a tensor.

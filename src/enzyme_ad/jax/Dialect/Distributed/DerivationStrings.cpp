@@ -68,12 +68,27 @@ bool classesAreWellFormed(ArrayRef<SmallVector<StringPiece>> pieces) {
 }
 #endif
 
-// A throwaway solver over the labels of the strings added to it. Nothing is
-// shared between strings or kept afterwards.
+// Adds strings to a solution and reads strings back from it. Strings connect
+// only through their labels: each string's classes get fresh symbols.
 class StringWorkspace {
 public:
+  explicit StringWorkspace(IncrementalAxisConstraints &constraints)
+      : constraints(constraints) {}
+
   // Adds the string's constraints on its labels.
   void add(const CanonicalString &value) {
+    SmallVector<SmallVector<AxisSymbol>> pieceSymbols = instantiate(value);
+    for (auto [index, label] : llvm::enumerate(value.getLabels()))
+      if (!pieceSymbols[index].empty())
+        constraints.meet({labelSymbol(label, value.getLabelExtent(index))},
+                         pieceSymbols[index]);
+  }
+
+  // One symbol per piece of the string, per label: one per class, shared by
+  // the class's pieces, and a local one per local piece. The string's overlaps
+  // are added, but no label is identified with its pieces.
+  SmallVector<SmallVector<AxisSymbol>>
+  instantiate(const CanonicalString &value) {
     DenseMap<unsigned, AxisSymbol> classSymbols;
     SmallVector<SmallVector<AxisSymbol>> pieceSymbols =
         instantiatePieces(value, classSymbols);
@@ -86,10 +101,15 @@ public:
     // with another piece of its label would repeat a digit in the label.
     for (ArrayRef<AxisSymbol> symbols : pieceSymbols)
       constraints.overlap(symbols);
-    for (auto [index, label] : llvm::enumerate(value.getLabels()))
-      if (!pieceSymbols[index].empty())
-        constraints.meet({labelSymbol(label, value.getLabelExtent(index))},
-                         pieceSymbols[index]);
+    return pieceSymbols;
+  }
+
+  // The symbol of a label of the given extent, if it has one: a unit label has
+  // none.
+  std::optional<AxisSymbol> addLabel(Label label, uint64_t extent) {
+    if (extent == 1)
+      return std::nullopt;
+    return labelSymbol(label, extent);
   }
 
   // Identifies `label` with `digits`, major-first, whose symbols are shared
@@ -200,7 +220,7 @@ private:
                                 overlaps);
   }
 
-  IncrementalAxisConstraints constraints;
+  IncrementalAxisConstraints &constraints;
   DenseMap<size_t, AxisSymbol> labels;
   DenseMap<size_t, AxisSymbol> digitSymbols;
 };
@@ -345,34 +365,144 @@ llvm::raw_ostream &operator<<(llvm::raw_ostream &os,
   return os;
 }
 
-CanonicalString StringDomain::terminal(const PropagationKey &key) {
-  OperatorAxesAttr roles = key.getRoles();
+namespace {
+
+// The base string on `roles`' axes; see StringDomain::terminal.
+CanonicalString terminalString(StringRef kind, OperatorAxesAttr roles,
+                               llvm::function_ref<bool(int64_t)> isShardable) {
+  size_t numAxes = roles.getNumAxes();
   SmallVector<Overlap> overlaps;
-  for (bool isResult : {false, true})
-    for (sdy::TensorMappingAttr mapping : roles.getMappings(isResult)) {
-      SmallVector<int64_t> axes;
-      for (sdy::DimMappingAttr dim : mapping.getDimMappings())
-        llvm::append_range(axes, dim.getFactorIndices());
-      for (auto [position, axis] : llvm::enumerate(axes))
-        for (int64_t other : ArrayRef(axes).drop_front(position + 1))
-          overlaps.emplace_back(axis, other);
-    }
+  if (isShardyKind(kind)) {
+    for (unsigned axis = 0; axis < numAxes; ++axis)
+      for (unsigned other = axis + 1; other < numAxes; ++other)
+        overlaps.emplace_back(axis, other);
+  } else {
+    for (bool isResult : {false, true})
+      for (sdy::TensorMappingAttr mapping : roles.getMappings(isResult)) {
+        SmallVector<int64_t> axes;
+        for (sdy::DimMappingAttr dim : mapping.getDimMappings())
+          llvm::append_range(axes, dim.getFactorIndices());
+        for (auto [position, axis] : llvm::enumerate(axes))
+          for (int64_t other : ArrayRef(axes).drop_front(position + 1))
+            overlaps.emplace_back(axis, other);
+      }
+  }
 
   SmallVector<Label> labels;
   SmallVector<SmallVector<StringPiece>> pieces;
   for (auto [axis, extent] : llvm::enumerate(roles.getAxisExtents())) {
     labels.push_back(axis);
-    pieces.push_back({{static_cast<uint64_t>(extent),
-                       key.isBaseShardable(axis) ? std::optional<unsigned>(axis)
-                                                 : std::nullopt}});
+    pieces.push_back(
+        {{static_cast<uint64_t>(extent),
+          isShardable(axis) ? std::optional<unsigned>(axis) : std::nullopt}});
   }
   return CanonicalString::get(std::move(labels), std::move(pieces), overlaps);
+}
+
+} // namespace
+
+CanonicalString StringDomain::terminal(const PropagationKey &key) {
+  return terminalString(
+      key.getKind().getValue(), key.getRoles(),
+      [&](int64_t axis) { return key.isBaseShardable(axis); });
+}
+
+CanonicalString StringDomain::terminal(const GrammarDescription &description) {
+  assert(description.signature.axes.size() == description.axes.getNumAxes() &&
+         "a described op has a signature entry per axis");
+  return terminalString(
+      description.kind.getValue(), description.axes, [&](int64_t axis) {
+        return description.signature.axes[axis].isBaseShardable();
+      });
+}
+
+SmallVector<SmallVector<AxisSymbol>>
+StringDomain::instantiate(IncrementalAxisConstraints &solution,
+                          const Value &value) {
+  return StringWorkspace(solution).instantiate(value);
+}
+
+MirroredConstraints mirror(IncrementalAxisConstraints &solution,
+                           ArrayRef<AxisSymbol> symbols) {
+  MirroredConstraints result;
+  SmallVector<AxisSymbol> roots;
+  for (AxisSymbol root : solution.resolve(symbols)) {
+    auto [it, inserted] = result.mirrorOf.try_emplace(root, AxisSymbol());
+    if (!inserted)
+      continue;
+    it->second = AxisSymbol::create(root.getExtent());
+    roots.push_back(root);
+    if (solution.isLocal(root))
+      result.constraints.localize({it->second});
+  }
+  for (AxisSymbol root : roots)
+    for (AxisSymbol other : solution.overlapping(root)) {
+      auto it = result.mirrorOf.find(other);
+      if (it != result.mirrorOf.end())
+        result.constraints.overlap({result.mirrorOf.at(root), it->second});
+    }
+  return result;
+}
+
+CanonicalString StringDomain::project(IncrementalAxisConstraints &solution,
+                                      ArrayRef<uint64_t> labelExtents,
+                                      ArrayRef<DigitBinding> bindings) {
+  // Each binding's digits as current roots, unit roots dropped like unit
+  // digits elsewhere.
+  SmallVector<SmallVector<AxisSymbol>> bindingRoots;
+  SmallVector<AxisSymbol> allRoots;
+  for (const DigitBinding &binding : bindings) {
+    SmallVector<AxisSymbol> &roots = bindingRoots.emplace_back();
+    for (AxisSymbol root : solution.resolve(binding.digits))
+      if (root.getExtent() != 1)
+        roots.push_back(root);
+    llvm::append_range(allRoots, roots);
+  }
+  MirroredConstraints mirrored = mirror(solution, allRoots);
+
+  StringWorkspace workspace(mirrored.constraints);
+  SmallVector<Label> labels;
+  SmallVector<std::optional<AxisSymbol>> labelSymbols;
+  for (auto [label, extent] : llvm::enumerate(labelExtents)) {
+    labels.push_back(label);
+    labelSymbols.push_back(workspace.addLabel(label, extent));
+  }
+
+  SmallVector<SmallVector<AxisSymbol>> boundLabels;
+  for (const DigitBinding &binding : bindings) {
+    SmallVector<AxisSymbol> &bound = boundLabels.emplace_back();
+    for (Label label : binding.labels) {
+      assert(label < labelSymbols.size() && "a binding names a known label");
+      if (labelSymbols[label])
+        bound.push_back(*labelSymbols[label]);
+    }
+  }
+  // Every overlap goes in before any meet, as in StringWorkspace::instantiate:
+  // two labels of one dimension that other dimensions identify must localize,
+  // which an overlap added after their merge couldn't express.
+  for (ArrayRef<AxisSymbol> bound : boundLabels)
+    mirrored.constraints.overlap(bound);
+
+  for (auto [roots, bound] : llvm::zip_equal(bindingRoots, boundLabels)) {
+    SmallVector<AxisSymbol> mirroredDigits = llvm::map_to_vector(
+        roots, [&](AxisSymbol root) { return mirrored.mirrorOf.at(root); });
+    assert(llvm::product_of(llvm::map_range(
+               bound, [](AxisSymbol symbol) { return symbol.getExtent(); })) ==
+               llvm::product_of(llvm::map_range(
+                   mirroredDigits,
+                   [](AxisSymbol symbol) { return symbol.getExtent(); })) &&
+           "a binding's labels and digits cover the same extent");
+    if (!bound.empty())
+      mirrored.constraints.meet(bound, mirroredDigits);
+  }
+  return workspace.readBack(labels);
 }
 
 CanonicalString StringDomain::relabel(const CanonicalString &value,
                                       ArrayRef<SmallVector<DigitId>> axisDigits,
                                       ArrayRef<uint64_t> digitExtents) {
-  StringWorkspace workspace;
+  IncrementalAxisConstraints solution;
+  StringWorkspace workspace(solution);
   workspace.add(value);
   SmallVector<DigitId> digits;
   for (auto [axis, digitsOfAxis] : llvm::enumerate(axisDigits)) {
@@ -399,7 +529,8 @@ CanonicalString StringDomain::overlap(ArrayRef<DigitId> digits,
 
 CanonicalString StringDomain::combine(const CanonicalString &lhs,
                                       const CanonicalString &rhs) {
-  StringWorkspace workspace;
+  IncrementalAxisConstraints solution;
+  StringWorkspace workspace(solution);
   workspace.add(lhs);
   workspace.add(rhs);
   return workspace.readBack(axis::atomSetUnion(axis::AtomSet(lhs.getLabels()),
