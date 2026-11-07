@@ -73,3 +73,20 @@ module {
     return %0 : tensor<8x8xf32>
   }
 }
+
+// -----
+
+// A diagnostic while seeding the first op's result ends the analysis cleanly,
+// without visiting the ops after it.
+// CHECK: error: Shardy baseline: result #0 dim 0 has size 6 which is not divisible by its 4 shards
+// CHECK: error: failed to build module-scoped main logical axis analysis
+// CHECK-NOT: error
+module {
+  sdy.mesh @mesh = <["a"=2, "b"=2]>
+  func.func @main(%x: tensor<6x2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>}) -> (tensor<6x2xf32>) {
+    %0 = stablehlo.negate %x {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"a", "b"}, {}]>]>} : tensor<6x2xf32>
+    %1 = stablehlo.exponential %0 : tensor<6x2xf32>
+    %2 = stablehlo.abs %1 : tensor<6x2xf32>
+    return %2 : tensor<6x2xf32>
+  }
+}

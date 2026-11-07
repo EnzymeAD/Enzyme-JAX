@@ -1,6 +1,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/ShardyLogicalAxisAnalysis.h"
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/ComputeCost.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 
 #include "mlir/IR/Attributes.h"
@@ -27,6 +28,18 @@ static Operation *resolveCallee(CallOpInterface call) {
   assert(callee->getRegion(0).hasOneBlock() &&
          "axis analysis currently only supports single-block callees");
   return callee;
+}
+
+// The callee's argument that operand `operandNumber` of a call binds.
+BlockArgument getCalleeArgument(CallOpInterface call, unsigned operandNumber) {
+  return resolveCallee(call)->getRegion(0).front().getArgument(operandNumber);
+}
+
+// The value a call's result takes from its callee: the operand of the callee's
+// terminator.
+Value getCalleeReturnedValue(CallOpInterface call, unsigned resultNumber) {
+  return resolveCallee(call)->getRegion(0).front().getTerminator()->getOperand(
+      resultNumber);
 }
 
 // These operations are introduced after Shardy propagation to materialize
@@ -126,21 +139,21 @@ ShardyLogicalAxisAnalysis::ShardyLogicalAxisAnalysis(Operation *sdy_func)
     return;
   }
   // Every function's symbols must exist before any union runs, since a call
-  // boundary reads the callee's argument and return symbols.
+  // reads the callee's argument and return symbols.
+  PropagationState state;
   for (Operation *func : analyzedFuncs) {
-    buildInitialSymbolsFor(func);
+    buildInitialSymbolsFor(func, state);
   }
-  seedShardyShardings();
   if (!valid) {
     return;
   }
-  // Call boundary edges merge first, across every function, so a shared
-  // callee's argument and return classes are settled before any interior
-  // edge can claim symbols that would make a call site's merge overlap.
-  for (bool boundaryEdges : {true, false}) {
-    for (Operation *func : analyzedFuncs) {
-      buildUnionFor(func, boundaryEdges);
-    }
+  seedShardyShardings(state);
+  if (!valid) {
+    return;
+  }
+  propagate(state);
+  if (!valid) {
+    return;
   }
   validateLogicalAxisAssignments();
   validateShardyBaseline();
@@ -515,8 +528,9 @@ ShardyLogicalAxisAnalysis::getTensorPartitionDimsFromPartitioningAxes(
 }
 
 void ShardyLogicalAxisAnalysis::buildRecord(Operation *op,
-                                            GrammarDescription description) {
-  CanonicalString chosen = StringDomain::terminal(description);
+                                            GrammarDescription description,
+                                            CanonicalString chosen,
+                                            bool tightens) {
   // The string has one label per operator axis, so its symbols are indexed by
   // axis.
   auto axisSymbols = StringDomain::instantiate(axisConstraints, chosen);
@@ -524,7 +538,7 @@ void ShardyLogicalAxisAnalysis::buildRecord(Operation *op,
          "a string has a label per operator axis");
   auto [recordIt, inserted] = records.try_emplace(
       op, OperatorRecord{std::move(description), std::move(chosen),
-                         std::move(axisSymbols)});
+                         std::move(axisSymbols), tightens});
   assert(inserted && "an op gets one record");
   (void)inserted;
   OperatorRecord &record = recordIt->second;
@@ -574,7 +588,8 @@ ShardyLogicalAxisAnalysis::getFrozenArgumentAxes(Operation *func,
   return dims;
 }
 
-void ShardyLogicalAxisAnalysis::buildInitialSymbolsFor(Operation *func) {
+void ShardyLogicalAxisAnalysis::buildInitialSymbolsFor(
+    Operation *func, PropagationState &state) {
   // For each tensor argument, add a partitioning dimension per
   // tensor axis.
   Block &bodyBlock = func->getRegion(0).front();
@@ -600,6 +615,7 @@ void ShardyLogicalAxisAnalysis::buildInitialSymbolsFor(Operation *func) {
             << "function argument tensor at position " << arg.getArgNumber()
             << " has a dynamic dimension at index " << dimIdx
             << "; axis analysis requires static-ranked arguments";
+        valid = false;
         return;
       }
       llvm::SmallVector<axis::AxisSymbol> dimSymbols;
@@ -611,8 +627,8 @@ void ShardyLogicalAxisAnalysis::buildInitialSymbolsFor(Operation *func) {
     argToPartitioningAxes[arg] = std::move(dims);
   }
 
-  // For each direct op in the entry block, if it is describable, give it a
-  // record with one symbol set per operator axis.
+  // For each direct op in the entry block, settle reshards, casts and anchors
+  // now, and note the describable ops for a record at their visit.
   for (Operation &opRef : bodyBlock.getOperations()) {
     Operation *op = &opRef;
 
@@ -646,6 +662,7 @@ void ShardyLogicalAxisAnalysis::buildInitialSymbolsFor(Operation *func) {
       if (!mapping) {
         op->emitError() << "failed to recover partitioning axes from tensor "
                            "view cast or anchor";
+        valid = false;
         continue;
       }
       axisConstraints.overlap(flattenNested(*mapping));
@@ -654,7 +671,7 @@ void ShardyLogicalAxisAnalysis::buildInitialSymbolsFor(Operation *func) {
       // return symbols (see getTensorPartitionDimsForCall).
     } else if (FailureOr<GrammarDescription> description = recognize(op);
                succeeded(description)) {
-      buildRecord(op, std::move(*description));
+      state.pending.try_emplace(op, std::move(*description));
     } else if (auto collective_op = dyn_cast<sdy::CollectiveOpInterface>(op)) {
       // TBD whether this is a real problem
       collective_op.emitWarning(
@@ -690,14 +707,19 @@ ShardyLogicalAxisAnalysis::getTensorPartitionDims(const OperatorRecord &record,
   return mapping;
 }
 
-ShardyLogicalAxisAnalysis::TensorAxesToPartitionAxes
+std::optional<ShardyLogicalAxisAnalysis::TensorAxesToPartitionAxes>
 ShardyLogicalAxisAnalysis::getTensorPartitionDims(ReshardingOp reshard,
                                                   bool isLHS) {
+  // A reshard the analysis did not visit (one nested in a region) has no
+  // symbols and so no mapping.
+  auto &symbolMap = isLHS ? reshardRHSSymbols : reshardLHSSymbols;
+  auto symbolIt = symbolMap.find(reshard.op);
+  if (symbolIt == symbolMap.end()) {
+    return std::nullopt;
+  }
   TensorAxesToPartitionAxes mapping;
-  auto symbolList =
-      isLHS ? reshardRHSSymbols[reshard.op] : reshardLHSSymbols[reshard.op];
-  mapping.resize(symbolList.size());
-  for (auto [dim, sym] : llvm::enumerate(symbolList)) {
+  mapping.resize(symbolIt->second.size());
+  for (auto [dim, sym] : llvm::enumerate(symbolIt->second)) {
     mapping[dim] = axisConstraints.resolve(sym);
   }
   return mapping;
@@ -731,25 +753,16 @@ std::optional<ShardyLogicalAxisAnalysis::TensorAxesToPartitionAxes>
 ShardyLogicalAxisAnalysis::getTensorPartitionDimsForCall(CallOpInterface call,
                                                          bool isLHS,
                                                          int valueIdx) {
-  Block &calleeBody = resolveCallee(call)->getRegion(0).front();
   if (!isLHS) {
-    return getTensorPartitionDims(calleeBody.getArgument(valueIdx));
+    return getTensorPartitionDims(getCalleeArgument(call, valueIdx));
   }
-  Value returned = calleeBody.getTerminator()->getOperand(valueIdx);
-  if (auto arg = dyn_cast<BlockArgument>(returned)) {
-    return getTensorPartitionDims(arg);
-  }
-  return getTensorPartitionDims(cast<OpResult>(returned));
+  return getProducerMapping(getCalleeReturnedValue(call, valueIdx));
 }
 
 static void mergeProducedAndConsumedAxes(
     const ShardyLogicalAxisAnalysis::TensorAxesToPartitionAxes &producerMapping,
     const ShardyLogicalAxisAnalysis::TensorAxesToPartitionAxes &consumerMapping,
     axis::IncrementalAxisConstraints &axisConstraints) {
-  if (producerMapping.size() != consumerMapping.size()) {
-    return;
-  }
-
   for (auto [prod_dim_factors, cons_dim_factors] :
        llvm::zip_equal(producerMapping, consumerMapping)) {
     axisConstraints.partialMeetNoLocalize(prod_dim_factors, cons_dim_factors);
@@ -791,80 +804,335 @@ void ShardyLogicalAxisAnalysis::validateLogicalAxisAssignments() {
   }
 }
 
+static bool isSettledUpFront(Operation *op) {
+  return getReshardingOp(op).has_value() ||
+         isa<DistributedCastGlobalToLocalOp, DistributedCastLocalToGlobalOp,
+             AnchorPartitioningOp>(op);
+}
+
+std::optional<std::pair<Operation *, Value>>
+ShardyLogicalAxisAnalysis::resolveProducer(Value value,
+                                           const PropagationState &state) {
+  if (auto arg = dyn_cast<BlockArgument>(value)) {
+    if (!argToPartitioningAxes.contains(arg)) {
+      return std::nullopt;
+    }
+    return std::pair<Operation *, Value>{nullptr, value};
+  }
+  auto result = cast<OpResult>(value);
+  Operation *op = result.getOwner();
+  if (auto call = dyn_cast<CallOpInterface>(op)) {
+    return resolveProducer(
+        getCalleeReturnedValue(call, result.getResultNumber()), state);
+  }
+  if (state.pending.contains(op)) {
+    return std::pair<Operation *, Value>{op, value};
+  }
+  if (isSettledUpFront(op)) {
+    return std::pair<Operation *, Value>{nullptr, value};
+  }
+  return std::nullopt;
+}
+
+std::optional<Operation *>
+ShardyLogicalAxisAnalysis::resolveConsumer(OpOperand &use,
+                                           const PropagationState &state) {
+  Operation *owner = use.getOwner();
+  // A use inside a nested region is read by an op the analysis gave no
+  // symbols, so it is not an endpoint.
+  if (!state.position.contains(owner)) {
+    return std::nullopt;
+  }
+  if (auto call = dyn_cast<CallOpInterface>(owner)) {
+    BlockArgument arg = getCalleeArgument(call, use.getOperandNumber());
+    if (!argToPartitioningAxes.contains(arg)) {
+      return std::nullopt;
+    }
+    return nullptr;
+  }
+  if (state.pending.contains(owner)) {
+    return owner;
+  }
+  if (isSettledUpFront(owner)) {
+    return nullptr;
+  }
+  return std::nullopt;
+}
+
+std::optional<ShardyLogicalAxisAnalysis::TensorAxesToPartitionAxes>
+ShardyLogicalAxisAnalysis::getProducerMapping(Value value) {
+  if (auto arg = dyn_cast<BlockArgument>(value)) {
+    return getTensorPartitionDims(arg);
+  }
+  return getTensorPartitionDims(cast<OpResult>(value));
+}
+
+// The visit-order weight of an op: bytes of its largest tensor, then total
+// elements over its tensors.
+static std::pair<uint64_t, uint64_t> getTensorWeight(Operation *op) {
+  uint64_t maxBytes = 0, totalElements = 0;
+  auto addTensor = [&](Type type) {
+    std::optional<double> bytes = staticTensorBytes(type);
+    if (!bytes) {
+      return;
+    }
+    maxBytes = std::max(maxBytes, static_cast<uint64_t>(*bytes));
+    totalElements += cast<RankedTensorType>(type).getNumElements();
+  };
+  for (Type type : op->getOperandTypes()) {
+    addTensor(type);
+  }
+  for (Type type : op->getResultTypes()) {
+    addTensor(type);
+  }
+  return {maxBytes, totalElements};
+}
+
 /**
- * This somewhat replicates Shardy propogation, but our goal here
- * is to decide when two axes have been equivalent, not make decisions:
- * Shardy has already (mostly) inserted communication ops where necessary,
- * but is on a physical mesh basis, resulting in accidental collisions onto the
- * same physical axis. We want to completely distangangle different symbols for
- * an axes without a propogation dependency. Some of these axes are hidden
- * within serial / non-sharded partition axes. So, our logic here is:
- *  - If neither the producer nor consumer are a reshard / collective,
- *    then we merge all symbols with a propagation edge.
- *  - If the producer is a collective, we merge only the RHS of the producers
- *    symbols
- *  - If the consumer is a collective, we merge only its LHS symbols.
- * In this propagation / unioning, we respect exising reshard operations:
- * any decisions made by Shardy are kept as distinct degrees of freedom /
- * separate axes in our analysis. However, that doesn't gaurantee sharding to be
- * entirely compatible: we can have discovered sharding on new previously-serial
- * axes that may introduce conflicts. We need to be ensure that we never place
- * the same sharding axis symbol in two distinct places / axes on an operation
- * or tensor. This is done by maintaining an "overlapping" set of symbols in our
- * union-factor-find: we can never merge any symbols that are overlapping. This
- * rejection is located in the datastructure itself.
+ * Decides when two axes are equivalent. Shardy has already (mostly) inserted
+ * communication ops where necessary, but works on a physical mesh, so its
+ * choices collide accidentally onto the same physical axis. Here every symbol
+ * without a propagation dependency stays distinct.
+ *
+ * Propagation is choose-then-merge in one order over the described ops of all
+ * analyzed functions:
+ *  - An operator is visited once. Its chosen string is its base string,
+ *    instantiated on fresh symbols; it then merges each edge to an already
+ *    settled neighbour. Conflict-free stretches merge and conflicting ones
+ *    stay distinct (a break, which Materialize turns into a collective), so
+ *    the heaviest operators keep their axes shared with their neighbours and a
+ *    break lands on a lighter one.
+ *  - An edge merges exactly once, when its second endpoint settles, with
+ *    producer and consumer in their own roles whichever side was visited last.
+ *    Edges between endpoints settled up front merge before the first visit.
+ *  - Reshards, casts, anchors, block arguments and callee arguments are
+ *    settled up front. A call has no symbols of its own: it reads its callee's
+ *    argument and return symbols.
+ *  - The order is descending weight (bytes of the largest tensor, then total
+ *    elements), then block position. A callee's body is a subgraph replicated
+ *    at every call site with identical entry and exit shardings, so each
+ *    operator's weight is multiplied by its function's call count. That
+ *    approximates inlining the callee and unifying the copies without doing
+ *    so.
+ *
+ * Symbols that would sit twice on one operation or tensor are never merged;
+ * the constraint structure rejects it (see overlap).
  */
-void ShardyLogicalAxisAnalysis::buildUnionFor(Operation *func,
-                                              bool boundaryEdges) {
-  auto mergeUses = [&](const TensorAxesToPartitionAxes &producerMapping,
-                       Operation *producer, Value producerValue,
-                       auto &&getUses) {
-    for (OpOperand &use : getUses()) {
-      bool isBoundary = isa<CallOpInterface>(use.getOwner()) ||
-                        (producer && isa<CallOpInterface>(producer));
-      if (isBoundary != boundaryEdges) {
+void ShardyLogicalAxisAnalysis::propagate(PropagationState &state) {
+  unsigned position = 0;
+  for (Operation *func : analyzedFuncs) {
+    for (Operation &op : func->getRegion(0).front()) {
+      state.position[&op] = position++;
+    }
+  }
+  // Edges follow block order: producers by position (arguments first), and
+  // each producer's uses by consumer position, then operand number.
+  auto addEdges = [&](Value producer) {
+    std::optional<std::pair<Operation *, Value>> source =
+        resolveProducer(producer, state);
+    if (!source) {
+      return;
+    }
+    // Use-list order is arbitrary; consumers go in block order.
+    llvm::SmallVector<OpOperand *> uses = llvm::map_to_vector(
+        producer.getUses(), [](OpOperand &use) { return &use; });
+    llvm::sort(uses, [&](OpOperand *lhs, OpOperand *rhs) {
+      return std::pair(state.position.lookup(lhs->getOwner()),
+                       lhs->getOperandNumber()) <
+             std::pair(state.position.lookup(rhs->getOwner()),
+                       rhs->getOperandNumber());
+    });
+    for (OpOperand *usePtr : uses) {
+      OpOperand &use = *usePtr;
+      std::optional<Operation *> consumerOp = resolveConsumer(use, state);
+      if (!consumerOp) {
         continue;
       }
-      auto maybeConsumerMapping = getTensorPartitionDims(use);
-      if (!maybeConsumerMapping.has_value()) {
-        continue;
+      bool isBoundary =
+          isa<CallOpInterface>(use.getOwner()) ||
+          isa_and_present<CallOpInterface>(producer.getDefiningOp());
+      unsigned index = state.edges.size();
+      state.edges.push_back({producer, &use, source->second, source->first,
+                             *consumerOp, isBoundary});
+      for (Operation *op : {source->first, *consumerOp}) {
+        if (op) {
+          state.edgesOf[op].push_back(index);
+        }
       }
-      const TensorAxesToPartitionAxes &consumerMapping =
-          maybeConsumerMapping.value();
-      if (shardyBaseline) {
-        mergeEdgeRespectingShardy(producerMapping, producerValue,
-                                  consumerMapping, use, isBoundary);
-        continue;
-      }
-      mergeProducedAndConsumedAxes(producerMapping, consumerMapping,
-                                   axisConstraints);
     }
   };
-
-  Block &bodyBlock = func->getRegion(0).front();
-  for (BlockArgument arg : bodyBlock.getArguments()) {
-    auto it = argToPartitioningAxes.find(arg);
-    if (it == argToPartitioningAxes.end()) {
-      continue;
+  for (Operation *func : analyzedFuncs) {
+    Block &body = func->getRegion(0).front();
+    for (BlockArgument arg : body.getArguments()) {
+      addEdges(arg);
     }
-
-    const TensorAxesToPartitionAxes &producerMapping = it->second;
-    mergeUses(producerMapping, nullptr, arg, [&]() { return arg.getUses(); });
-  }
-
-  for (Operation &opRef : bodyBlock.getOperations()) {
-    Operation *op = &opRef;
-    for (OpResult result : op->getResults()) {
-      auto maybeProducerMapping = getTensorPartitionDims(result);
-      if (!maybeProducerMapping.has_value()) {
-        continue;
+    for (Operation &op : body) {
+      for (OpResult result : op.getResults()) {
+        addEdges(result);
       }
-      TensorAxesToPartitionAxes producerMapping = maybeProducerMapping.value();
-      mergeUses(producerMapping, op, result,
-                [&]() { return result.getUses(); });
     }
   }
-} // end of buildUnionFor
+  for (PropagationEdge &edge : state.edges) {
+    if (state.isSettled(edge.producerOp) && state.isSettled(edge.consumerOp)) {
+      mergeEdge(edge);
+      if (!valid) {
+        return;
+      }
+    }
+  }
+  for (Operation *op : getVisitOrder(state)) {
+    visitOperator(state, op);
+    // A diagnostic ends the analysis; the remaining ops stay unvisited.
+    if (!valid) {
+      return;
+    }
+  }
+  assert(state.settled.size() == state.pending.size() &&
+         "every described op is visited");
+}
+
+llvm::SmallVector<Operation *>
+ShardyLogicalAxisAnalysis::getVisitOrder(const PropagationState &state) {
+  llvm::DenseMap<Operation *, uint64_t> callCounts = getCallCounts();
+  struct Visit {
+    std::pair<uint64_t, uint64_t> weight;
+    unsigned position;
+    Operation *op;
+  };
+  llvm::SmallVector<Visit> order;
+  for (const auto &[op, description] : state.pending) {
+    auto [bytes, elements] = getTensorWeight(op);
+    uint64_t count = callCounts.at(op->getParentOp());
+    order.push_back(
+        {{bytes * count, elements * count}, state.position.at(op), op});
+  }
+  llvm::sort(order, [](const Visit &lhs, const Visit &rhs) {
+    if (lhs.weight != rhs.weight) {
+      return lhs.weight > rhs.weight;
+    }
+    return lhs.position < rhs.position;
+  });
+  return llvm::map_to_vector(order,
+                             [](const Visit &visit) { return visit.op; });
+}
+
+// How many times each analyzed function runs per execution of the main
+// function: one for main, and for a callee the sum over its call sites of the
+// caller's count. Calls are unconditional, so every call in a top-level body
+// counts.
+llvm::DenseMap<Operation *, uint64_t>
+ShardyLogicalAxisAnalysis::getCallCounts() {
+  llvm::DenseMap<Operation *, llvm::SmallVector<Operation *>> callers;
+  for (Operation *func : analyzedFuncs) {
+    for (CallOpInterface call :
+         func->getRegion(0).front().getOps<CallOpInterface>()) {
+      callers[resolveCallee(call)].push_back(func);
+    }
+  }
+  llvm::DenseMap<Operation *, uint64_t> counts;
+  llvm::DenseSet<Operation *> inProgress;
+  auto count = [&](auto &self, Operation *func) -> uint64_t {
+    if (func == sdy_func) {
+      return counts[func] = 1;
+    }
+    if (auto it = counts.find(func); it != counts.end()) {
+      return it->second;
+    }
+    bool inserted = inProgress.insert(func).second;
+    assert(inserted && "the call graph is acyclic");
+    (void)inserted;
+    uint64_t total = 0;
+    for (Operation *caller : callers.lookup(func)) {
+      total += self(self, caller);
+    }
+    inProgress.erase(func);
+    return counts[func] = total;
+  };
+  for (Operation *func : analyzedFuncs) {
+    count(count, func);
+  }
+  return counts;
+}
+
+CanonicalString ShardyLogicalAxisAnalysis::projectNeighbours(
+    const GrammarDescription &description, const PropagationState &state,
+    llvm::ArrayRef<unsigned> edgeIndices, Operation *op) {
+  llvm::SmallVector<DigitBinding> bindings;
+  for (unsigned index : edgeIndices) {
+    const PropagationEdge &edge = state.edges[index];
+    bool opIsConsumer = edge.consumerOp == op;
+    int64_t tensor = opIsConsumer
+                         ? edge.use->getOperandNumber()
+                         : cast<OpResult>(edge.producerEnd).getResultNumber();
+    std::optional<TensorAxesToPartitionAxes> neighbour =
+        opIsConsumer ? getProducerMapping(edge.producer)
+                     : getTensorPartitionDims(*edge.use);
+    ArrayRef<sdy::DimMappingAttr> dimMappings =
+        description.axes.getMappings(!opIsConsumer)[tensor].getDimMappings();
+    assert(neighbour && neighbour->size() == dimMappings.size() &&
+           "an edge joins two mapped tensors of one rank");
+    for (auto [dimMapping, digits] : llvm::zip_equal(dimMappings, *neighbour)) {
+      DigitBinding &binding = bindings.emplace_back();
+      binding.digits = digits;
+      llvm::append_range(binding.labels, dimMapping.getFactorIndices());
+    }
+  }
+  llvm::SmallVector<uint64_t> extents(description.axes.getAxisExtents());
+  return StringDomain::project(axisConstraints, extents, bindings);
+}
+
+// Visits one operator: takes its base string as the chosen string, records
+// whether that string tightens the incoming state of the settled neighbours,
+// builds the record, and merges its edges to those neighbours.
+void ShardyLogicalAxisAnalysis::visitOperator(PropagationState &state,
+                                              Operation *op) {
+  llvm::SmallVector<unsigned> ready;
+  for (unsigned index : state.edgesOf[op]) {
+    const PropagationEdge &edge = state.edges[index];
+    Operation *neighbour =
+        edge.producerOp == op ? edge.consumerOp : edge.producerOp;
+    assert(neighbour != op && "an edge joins two operators");
+    if (!edge.merged && state.isSettled(neighbour)) {
+      ready.push_back(index);
+    }
+  }
+
+  const GrammarDescription &description = state.pending.find(op)->second;
+  CanonicalString chosen = StringDomain::terminal(description);
+  CanonicalString incoming = projectNeighbours(description, state, ready, op);
+  bool tightens = !StringDomain::dominates(chosen, incoming);
+  buildRecord(op, description, std::move(chosen), tightens);
+  seedDeferredShardings(state, op);
+  if (!valid) {
+    return;
+  }
+  for (unsigned index : ready) {
+    mergeEdge(state.edges[index]);
+    if (!valid) {
+      return;
+    }
+  }
+  state.settled.insert(op);
+}
+
+void ShardyLogicalAxisAnalysis::mergeEdge(PropagationEdge &edge) {
+  assert(!edge.merged && "an edge merges once");
+  edge.merged = true;
+  std::optional<TensorAxesToPartitionAxes> producerMapping =
+      getProducerMapping(edge.producer);
+  std::optional<TensorAxesToPartitionAxes> consumerMapping =
+      getTensorPartitionDims(*edge.use);
+  assert(producerMapping && consumerMapping &&
+         producerMapping->size() == consumerMapping->size() &&
+         "an edge joins two mapped tensors of one rank");
+  if (shardyBaseline) {
+    mergeEdgeRespectingShardy(*producerMapping, edge.producer, *consumerMapping,
+                              *edge.use, edge.isBoundary);
+    return;
+  }
+  mergeProducedAndConsumedAxes(*producerMapping, *consumerMapping,
+                               axisConstraints);
+}
 
 // Prints one symbol as its resolved SSA factor name, falling back to a
 // synthetic "aN" name when no factor has been assigned yet (e.g. mid-rewrite).

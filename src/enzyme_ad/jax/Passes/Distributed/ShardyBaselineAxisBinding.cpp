@@ -270,22 +270,14 @@ void ShardyLogicalAxisAnalysis::mergeEdgeRespectingShardy(
       axisConstraints.partialMeetNoLocalize(prod, cons);
     }
   };
-  if (producerMapping.size() != consumerMapping.size()) {
-    return;
-  }
-
   // Across a call, each end is judged by the sharding Shardy gave the value on
-  // that side of it: the callee's own argument or returned value, or the
-  // caller's value.
-  auto calleeBody = [](Operation *call) -> Block & {
-    return cast<CallOpInterface>(call).resolveCallable()->getRegion(0).front();
-  };
+  // that side of it: the immediate callee's own argument or returned value, or
+  // the caller's value.
   Value producerEnd = producerValue;
   if (auto result = dyn_cast<OpResult>(producerValue);
       result && isa<CallOpInterface>(result.getOwner())) {
-    producerEnd = calleeBody(result.getOwner())
-                      .getTerminator()
-                      ->getOperand(result.getResultNumber());
+    producerEnd = getCalleeReturnedValue(
+        cast<CallOpInterface>(result.getOwner()), result.getResultNumber());
   }
   sdy::TensorShardingAttr producerSharding = sdy::getSharding(producerEnd);
   if (!producerSharding) {
@@ -301,8 +293,8 @@ void ShardyLogicalAxisAnalysis::mergeEdgeRespectingShardy(
   if (isBoundary) {
     Value consumerEnd = use.get();
     if (isa<CallOpInterface>(use.getOwner())) {
-      consumerEnd =
-          calleeBody(use.getOwner()).getArgument(use.getOperandNumber());
+      consumerEnd = getCalleeArgument(cast<CallOpInterface>(use.getOwner()),
+                                      use.getOperandNumber());
     }
     sdy::TensorShardingAttr consumerSharding = sdy::getSharding(consumerEnd);
     if (!consumerSharding) {
@@ -348,7 +340,7 @@ void ShardyLogicalAxisAnalysis::mergeEdgeRespectingShardy(
   }
 }
 
-void ShardyLogicalAxisAnalysis::seedShardyShardings() {
+void ShardyLogicalAxisAnalysis::seedShardyShardings(PropagationState &state) {
   if (!shardyBaseline) {
     return;
   }
@@ -394,9 +386,9 @@ void ShardyLogicalAxisAnalysis::seedShardyShardings() {
           }
           seedTensorDims(&op, ("reshard " + side).str(), value, sharding, dims);
         };
-        seedSide("input", reshard->input, reshardLHSSymbols[&op]);
+        seedSide("input", reshard->input, reshardLHSSymbols.at(&op));
         if (valid) {
-          seedSide("result", reshard->result, reshardRHSSymbols[&op]);
+          seedSide("result", reshard->result, reshardRHSSymbols.at(&op));
         }
         if (!valid) {
           return;
@@ -404,25 +396,50 @@ void ShardyLogicalAxisAnalysis::seedShardyShardings() {
         continue;
       }
       for (OpResult result : op.getResults()) {
-        if (!isa<RankedTensorType>(result.getType())) {
+        // A result read from a described op's record waits for that op's
+        // visit, which is also where its record is built.
+        if (auto source = resolveProducer(result, state);
+            source && source->first) {
+          state.deferredSeeds[source->first].push_back(result);
           continue;
         }
-        sdy::TensorShardingAttr sharding = sdy::getSharding(result);
-        if (!sharding) {
-          continue;
-        }
-        std::optional<TensorAxesToPartitionAxes> dims =
-            getTensorPartitionDims(result);
-        if (!dims) {
-          continue;
-        }
-        seedTensorDims(&op,
-                       "result #" + std::to_string(result.getResultNumber()),
-                       result, sharding, *dims);
+        seedResult(result);
         if (!valid) {
           return;
         }
       }
+    }
+  }
+}
+
+void ShardyLogicalAxisAnalysis::seedResult(OpResult result) {
+  if (!isa<RankedTensorType>(result.getType())) {
+    return;
+  }
+  sdy::TensorShardingAttr sharding = sdy::getSharding(result);
+  if (!sharding) {
+    return;
+  }
+  std::optional<TensorAxesToPartitionAxes> dims =
+      getTensorPartitionDims(result);
+  if (!dims) {
+    return;
+  }
+  seedTensorDims(result.getOwner(),
+                 "result #" + std::to_string(result.getResultNumber()), result,
+                 sharding, *dims);
+}
+
+void ShardyLogicalAxisAnalysis::seedDeferredShardings(PropagationState &state,
+                                                      Operation *op) {
+  auto it = state.deferredSeeds.find(op);
+  if (it == state.deferredSeeds.end()) {
+    return;
+  }
+  for (OpResult result : it->second) {
+    seedResult(result);
+    if (!valid) {
+      return;
     }
   }
 }

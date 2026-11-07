@@ -30,6 +30,12 @@ namespace mlir::enzyme::distributed {
 inline constexpr llvm::StringLiteral kShardyBaselineAttr =
     "distributed.shardy_baseline";
 
+// The callee's argument that operand `operandNumber` of `call` binds, and the
+// value that result `resultNumber` of `call` takes from the callee's
+// terminator.
+BlockArgument getCalleeArgument(CallOpInterface call, unsigned operandNumber);
+Value getCalleeReturnedValue(CallOpInterface call, unsigned resultNumber);
+
 /**
  * Attempts to find a basis of logical axes where no operands / values
  * use the same logical partitioning axis unless there is a true dependency
@@ -169,6 +175,42 @@ private:
     // Per operator axis, its symbols major-first. Empty for an extent-1 axis,
     // which a string has no piece for.
     llvm::SmallVector<llvm::SmallVector<axis::AxisSymbol>> axisSymbols;
+    // Whether `chosen` admits less than the incoming state at its visit: its
+    // settled neighbours' constraints projected onto its operator axes.
+    bool tightens = false;
+  };
+  // Build-time state of the choose-then-merge propagation.
+  // A producer-to-consumer edge between two values that both have a mapping.
+  // Each side names the operator whose record it reads, or null when that side
+  // is settled before propagation (see resolveProducer).
+  struct PropagationEdge {
+    Value producer;
+    OpOperand *use;
+    // The value inside producerOp whose symbols `producer` reads; differs from
+    // `producer` when the producer is a call result.
+    Value producerEnd;
+    Operation *producerOp;
+    Operation *consumerOp;
+    // Operand to call or call result to its uses; baseline mode judges such an
+    // edge by the callee-side shardings.
+    bool isBoundary;
+    bool merged = false;
+  };
+
+  struct PropagationState {
+    // Describable ops, whose record is built when the op is visited.
+    llvm::DenseMap<Operation *, GrammarDescription> pending;
+    llvm::SmallVector<PropagationEdge> edges;
+    llvm::DenseMap<Operation *, llvm::SmallVector<unsigned>> edgesOf;
+    llvm::DenseSet<Operation *> settled;
+    // Position in the block order across the analyzed functions.
+    llvm::DenseMap<Operation *, unsigned> position;
+
+    // Results whose seeding waits for the record of the key operator (Shardy
+    // baseline mode).
+    llvm::DenseMap<Operation *, llvm::SmallVector<OpResult>> deferredSeeds;
+
+    bool isSettled(Operation *op) const { return !op || settled.contains(op); }
   };
   llvm::DenseMap<Operation *, OperatorRecord> records;
   BlockArgumentToPartitionAxes argToPartitioningAxes;
@@ -218,9 +260,15 @@ private:
   bool rootBindingsDirty = true;
   void initShardyBaseline();
   // Merges each dimension's symbols with the factorization implied by its
-  // Shardy sharding, before propagation unions run, so propagation cannot
-  // move a shard boundary.
-  void seedShardyShardings();
+  // Shardy sharding. Arguments, reshards and results settled up front are
+  // seeded here; a described op's results are seeded at its visit, before its
+  // edges merge, so a merge never moves a shard boundary.
+  void seedShardyShardings(PropagationState &state);
+  // Seeds one op result from its Shardy sharding, if it has one.
+  void seedResult(OpResult result);
+  // Seeds the results that read `op`'s symbols, once its record exists
+  // (see seedShardyShardings).
+  void seedDeferredShardings(PropagationState &state, Operation *op);
   void seedTensorDims(Operation *diagOp, llvm::StringRef what, Value value,
                       mlir::sdy::TensorShardingAttr sharding,
                       llvm::ArrayRef<llvm::SmallVector<axis::AxisSymbol>> dims);
@@ -262,10 +310,14 @@ private:
   // its transitive callees.
   llvm::SmallVector<Operation *> analyzedFuncs;
   void collectAnalyzedFunctions();
-  // Instantiates the base string of a described op on fresh symbols and
+  // Instantiates `chosen`, a string of the described op, on fresh symbols and
   // records them.
-  void buildRecord(Operation *op, GrammarDescription description);
-  void buildInitialSymbolsFor(Operation *func);
+  void buildRecord(Operation *op, GrammarDescription description,
+                   CanonicalString chosen, bool tightens);
+  // Settles the pre-settled endpoints of `func` (arguments, reshards, casts,
+  // anchors) and describes its other ops in `state`, whose records are built
+  // when the op is visited.
+  void buildInitialSymbolsFor(Operation *func, PropagationState &state);
   // The symbol anchored to a frozen SSA axis factor, created on first use.
   std::optional<axis::AxisSymbol>
   getOrCreateSymbolForFactor(mlir::TypedValue<axis::AxisFactorType> factor);
@@ -273,18 +325,40 @@ private:
   // sharding metadata. Empty for a function that is not yet converted.
   std::optional<TensorAxesToPartitionAxes>
   getFrozenArgumentAxes(Operation *func, mlir::BlockArgument arg);
-  // Merges the producer-to-consumer edges within `func`'s body. Call
-  // boundary edges (operand to call, call result to its uses) are handled
-  // only when `boundaryEdges` is true, and all other edges only when false.
-  void buildUnionFor(Operation *func, bool boundaryEdges);
+  // Builds every described op's record and merges every edge, visiting
+  // operators heaviest first (see the definition).
+  void propagate(PropagationState &state);
+  // The described ops in visit order (see propagate), and the call counts
+  // that weight them.
+  llvm::SmallVector<Operation *> getVisitOrder(const PropagationState &state);
+  llvm::DenseMap<Operation *, uint64_t> getCallCounts();
+  void visitOperator(PropagationState &state, Operation *op);
+  void mergeEdge(PropagationEdge &edge);
+  // The operator whose record a produced value reads, looking through calls to
+  // the callee's returned value, together with that value. The operator is
+  // null when the value is settled up front (a block argument, a reshard, a
+  // cast or an anchor). Empty when the value has no mapping.
+  std::optional<std::pair<Operation *, Value>>
+  resolveProducer(Value value, const PropagationState &state);
+  // The same for a use: the consuming operator, null when settled up front
+  // (including the callee's argument for a call), empty without a mapping.
+  std::optional<Operation *> resolveConsumer(OpOperand &use,
+                                             const PropagationState &state);
+  std::optional<TensorAxesToPartitionAxes> getProducerMapping(Value value);
+  // The state of the settled neighbours on `op`'s tensor dimensions, as a
+  // string on `op`'s operator axes.
+  CanonicalString projectNeighbours(const GrammarDescription &description,
+                                    const PropagationState &state,
+                                    llvm::ArrayRef<unsigned> edgeIndices,
+                                    Operation *op);
   void validateLogicalAxisAssignments();
   // Internal implementation for either a producer (lhs) or consumer (rhs) of a
   // tensor. The generic-op overload below dispatches to the overloads for an
   // operator record and for a resharding op, depending on the op.
   TensorAxesToPartitionAxes getTensorPartitionDims(const OperatorRecord &record,
                                                    bool isLHS, int valueIdx);
-  TensorAxesToPartitionAxes getTensorPartitionDims(ReshardingOp reshard,
-                                                   bool isLHS);
+  std::optional<TensorAxesToPartitionAxes>
+  getTensorPartitionDims(ReshardingOp reshard, bool isLHS);
   // Mapping for a view cast or anchor `op`, read from its explicit
   // partitioning_axes operands.
   std::optional<TensorAxesToPartitionAxes>
