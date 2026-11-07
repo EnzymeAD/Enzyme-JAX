@@ -132,21 +132,6 @@ def DistributedVerifyKernelsPass
   let dependentDialects = ["enzyme::distributed::DistributedDialect"];
 }
 
-def ValidateShardyBaselineMeshPass
-    : Pass<"validate-shardy-baseline-mesh", "::mlir::ModuleOp"> {
-  let summary = "Check that every sdy.mesh projects onto the distributed.PhysicalMesh.";
-  let description = [{
-    Requires exactly one distributed.PhysicalMesh. Every sdy.mesh must use the
-    default (iota) device order, have the physical mesh's device count, and each
-    of its axes must be a contiguous device-id window over the physical axes'
-    factorization. On success the module is stamped with
-    `distributed.shardy_baseline`, which makes the Shardy logical axis analysis
-    bind Shardy-sharded axes to physical factors.
-  }];
-  let dependentDialects =
-      ["enzyme::distributed::DistributedDialect", "sdy::SdyDialect"];
-}
-
 def SetDistributedLoggingPass
     : Pass<"set-distributed-logging", "::mlir::ModuleOp"> {
   let summary = "Mints a per-run logging directory and stamps its location "
@@ -736,7 +721,6 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"disableVerifier", "disable-verifier", "bool", "true", "Disable the MLIR verifier when running the internal lowering pipeline on each candidate clone during search, for runtime reasons. Default: true">,
     Option<"beamSize", "beam-size", "int", "100", "Maximum number of candidates retained per generation of the beam search. Default: 100">,
     Option<"logProgress", "log-progress", "bool", "false", "Log the deepest and shallowest axis-decision depth reached across the beam at each generation turnover, out of the total axis count. Useful for tracking how far a long-running search has gotten. Default: false">,
-    Option<"baselineModule", "baseline-module", "std::string", "\"\"", "If non-empty, path to an MLIR file holding the Shardy expert plan, produced by shardy-to-distributed-pipeline with preserve-shardy-sharding=true (and the same physical mesh as this module). It is lowered and scored through the same pipeline as every search candidate, outside the beam search, and its result is logged under Baseline/ (never Candidates/) when logging is active. It does not affect which candidate wins. A baseline that fails to lower or cannot be scored fails this pass. Default: \"\"">,
     Option<"failOnBadCandidate", "fail-on-bad-candidate", "bool", "false", "Fail this pass outright the first time any scored candidate's lowering pipeline fails, instead of silently scoring it -infinity and letting the search route around it. Normal operation should leave this off, since a real search is expected to explore and discard plenty of infeasible candidates; turn it on for tests/debugging that want a lowering bug to surface immediately (with the offending candidate's IR printed) rather than being masked by the search finding a different, working candidate elsewhere. Default: false">,
     Option<"searchStrategy", "search-strategy", "std::string", "\"beam\"", "Which search to run: 'beam', 'random', 'mcts' or 'twostage'. search-samples is the evaluation budget for the last three. Default: beam">,
     Option<"searchSamples", "search-samples", "unsigned", "1000", "Evaluation budget for search-strategy=random, mcts and twostage. For mcts this is an iteration budget: an iteration that revisits an already-scored node reuses its score instead of evaluating again, so the number of real lowering-pipeline invocations (Main/info.json's num_candidates_scored) can come in under this value. Default: 1000">,

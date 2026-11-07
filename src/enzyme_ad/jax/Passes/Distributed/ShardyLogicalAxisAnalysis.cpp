@@ -72,8 +72,7 @@ bool structurallyEqual(sdy::DimensionShardingAttr a,
 
 // Per dimension of a resharding op's tensor, whether the op may change that
 // dimension's sharding, i.e. whether its two sides get distinct symbols.
-//   - A reshard point says so itself (see getReshardPointBrokenDims), in
-//     search and baseline mode alike.
+//   - A reshard point says so itself (see getReshardPointBrokenDims).
 //   - An sdy.reshard touches exactly the dimensions whose Shardy sharding
 //     differs across it. These shardings only recover the reshard's own
 //     structure, not any value's physical axis, so without them its
@@ -128,16 +127,38 @@ RankedTensorType getLocalTensorType(
   return RankedTensorType::get(localShape, globalType.getElementType());
 }
 
+// A producer-to-consumer edge between two values that both have a mapping.
+// Each side names the operator whose record it reads, or null when that side
+// is settled before propagation (see resolveProducer).
+struct ShardyLogicalAxisAnalysis::PropagationEdge {
+  Value producer;
+  OpOperand *use;
+  // The value inside producerOp whose symbols `producer` reads; differs from
+  // `producer` when the producer is a call result.
+  Value producerEnd;
+  Operation *producerOp;
+  Operation *consumerOp;
+  bool merged = false;
+};
+
+struct ShardyLogicalAxisAnalysis::PropagationState {
+  // Describable ops, whose record is built when the op is visited.
+  llvm::DenseMap<Operation *, GrammarDescription> pending;
+  llvm::SmallVector<PropagationEdge> edges;
+  llvm::DenseMap<Operation *, llvm::SmallVector<unsigned>> edgesOf;
+  llvm::DenseSet<Operation *> settled;
+  // Position in the block order across the analyzed functions.
+  llvm::DenseMap<Operation *, unsigned> position;
+
+  bool isSettled(Operation *op) const { return !op || settled.contains(op); }
+};
+
 ShardyLogicalAxisAnalysis::ShardyLogicalAxisAnalysis(Operation *sdy_func)
     : sdy_func(sdy_func) {
   assert(sdy_func && sdy_func->getNumRegions() == 1 &&
          sdy_func->getRegion(0).hasOneBlock() &&
          "axis analysis currently only supports single-block main ops");
   collectAnalyzedFunctions();
-  initShardyBaseline();
-  if (!valid) {
-    return;
-  }
   // Every function's symbols must exist before any union runs, since a call
   // reads the callee's argument and return symbols.
   PropagationState state;
@@ -147,16 +168,8 @@ ShardyLogicalAxisAnalysis::ShardyLogicalAxisAnalysis(Operation *sdy_func)
   if (!valid) {
     return;
   }
-  seedShardyShardings(state);
-  if (!valid) {
-    return;
-  }
   propagate(state);
-  if (!valid) {
-    return;
-  }
   validateLogicalAxisAssignments();
-  validateShardyBaseline();
 }
 
 void ShardyLogicalAxisAnalysis::collectAnalyzedFunctions() {
@@ -279,15 +292,7 @@ ShardyLogicalAxisAnalysis::getReductionAxes(OpResult result) {
 }
 
 bool ShardyLogicalAxisAnalysis::isUnshardable(axis::AxisSymbol symbol) {
-  if (axisConstraints.isLocal(symbol)) {
-    return true;
-  }
-  if (!shardyBaseline) {
-    return false;
-  }
-  return llvm::all_of(
-      axisConstraints.resolve(symbol),
-      [&](axis::AxisSymbol root) { return !getPhysicalBinding(root); });
+  return axisConstraints.isLocal(symbol);
 }
 
 ShardyLogicalAxisAnalysis::TensorAxesToPartitionAxes
@@ -417,7 +422,6 @@ ShardyLogicalAxisAnalysis::assignLogicalAxis(axis::AxisSymbol symbol,
         axisConstraints.resolve(existingSymbol);
     llvm::SmallVector<axis::AxisSymbol> mergedNew =
         axisConstraints.resolve(resolvedSymbol);
-    rootBindingsDirty = true;
     if (mergedExisting.size() == 1 && mergedNew.size() == 1 &&
         mergedExisting.front() == mergedNew.front()) {
       resolvedSymbol = mergedNew.front();
@@ -461,24 +465,6 @@ ShardyLogicalAxisAnalysis::getOrCreateSymbolForFactor(
   // materialized as device-local axes.
   if (isa<DeviceLocalAxisType>(factor.getType().getAxisType())) {
     axisConstraints.localize({symbol});
-  }
-  if (shardyBaseline) {
-    // A factor over a physical axis is already a decided binding.
-    FailureOr<TypedValue<axis::AxisTypeInterface>> provenance =
-        axis::getFactorProvenanceAxis(factor);
-    auto getAxes = succeeded(provenance)
-                       ? dyn_cast_or_null<GetPhysicalMeshAxesOp>(
-                             provenance->getDefiningOp())
-                       : GetPhysicalMeshAxesOp();
-    if (getAxes) {
-      boundAtoms.push_back(
-          {symbol,
-           {static_cast<int64_t>(cast<OpResult>(*provenance).getResultNumber()),
-            axis::getFactorExtent(factor), axis::getFactorStride(factor)},
-           getAxes,
-           "frozen physical factor"});
-      rootBindingsDirty = true;
-    }
   }
   return factorToLogicalAxis.find(factor)->second;
 }
@@ -948,12 +934,9 @@ void ShardyLogicalAxisAnalysis::propagate(PropagationState &state) {
       if (!consumerOp) {
         continue;
       }
-      bool isBoundary =
-          isa<CallOpInterface>(use.getOwner()) ||
-          isa_and_present<CallOpInterface>(producer.getDefiningOp());
       unsigned index = state.edges.size();
-      state.edges.push_back({producer, &use, source->second, source->first,
-                             *consumerOp, isBoundary});
+      state.edges.push_back(
+          {producer, &use, source->second, source->first, *consumerOp});
       for (Operation *op : {source->first, *consumerOp}) {
         if (op) {
           state.edgesOf[op].push_back(index);
@@ -975,17 +958,10 @@ void ShardyLogicalAxisAnalysis::propagate(PropagationState &state) {
   for (PropagationEdge &edge : state.edges) {
     if (state.isSettled(edge.producerOp) && state.isSettled(edge.consumerOp)) {
       mergeEdge(edge);
-      if (!valid) {
-        return;
-      }
     }
   }
   for (Operation *op : getVisitOrder(state)) {
     visitOperator(state, op);
-    // A diagnostic ends the analysis; the remaining ops stay unvisited.
-    if (!valid) {
-      return;
-    }
   }
   assert(state.settled.size() == state.pending.size() &&
          "every described op is visited");
@@ -1102,15 +1078,8 @@ void ShardyLogicalAxisAnalysis::visitOperator(PropagationState &state,
   CanonicalString incoming = projectNeighbours(description, state, ready, op);
   bool tightens = !StringDomain::dominates(chosen, incoming);
   buildRecord(op, description, std::move(chosen), tightens);
-  seedDeferredShardings(state, op);
-  if (!valid) {
-    return;
-  }
   for (unsigned index : ready) {
     mergeEdge(state.edges[index]);
-    if (!valid) {
-      return;
-    }
   }
   state.settled.insert(op);
 }
@@ -1125,11 +1094,6 @@ void ShardyLogicalAxisAnalysis::mergeEdge(PropagationEdge &edge) {
   assert(producerMapping && consumerMapping &&
          producerMapping->size() == consumerMapping->size() &&
          "an edge joins two mapped tensors of one rank");
-  if (shardyBaseline) {
-    mergeEdgeRespectingShardy(*producerMapping, edge.producer, *consumerMapping,
-                              *edge.use, edge.isBoundary);
-    return;
-  }
   mergeProducedAndConsumedAxes(*producerMapping, *consumerMapping,
                                axisConstraints);
 }
@@ -1208,15 +1172,6 @@ TypedValue<axis::AxisFactorType>
 createLogicalAxisFactor(axis::AxisSymbol symbol,
                         ShardyLogicalAxisAnalysis &axisAnalysis,
                         OpBuilder &builder, Location loc) {
-  if (axisAnalysis.isShardyBaseline()) {
-    if (std::optional<PhysicalFactorRef> binding =
-            axisAnalysis.getPhysicalBinding(symbol)) {
-      return axisAnalysis.createPhysicalFactor(*binding, builder, loc);
-    }
-    Value localAxis =
-        builder.create<DeviceLocalAxisOp>(loc, symbol.getExtent()).getAxis();
-    return axis::viewAxisAsFactor(localAxis, builder, loc);
-  }
   Value axisValue;
   if (axisAnalysis.isUnshardable(symbol)) {
     axisValue =

@@ -1,9 +1,8 @@
 // RUN: enzymexlamlir-opt --shardy-to-distributed-pipeline %s | FileCheck %s
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @m device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --shardy-to-distributed-pipeline=preserve-shardy-sharding=true %s | FileCheck %s
 
 // A reshard feeding the return. The function result is delivered in the
 // reshard's output axes, so erasing the reshard must leave a collective between
-// the negate and the return, in both search and Shardy baseline mode.
+// the negate and the return.
 
 module {
   sdy.mesh @mesh = <["x"=2]>

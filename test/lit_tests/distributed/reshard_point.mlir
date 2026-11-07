@@ -1,15 +1,11 @@
 // RUN: enzymexlamlir-opt --sdy-propagation-pipeline --shardy-to-distributed-pipeline=dump-value-axes=true %s 2>&1 >/dev/null | FileCheck %s --check-prefix=DUMP
 // RUN: enzymexlamlir-opt --sdy-propagation-pipeline --shardy-to-distributed-pipeline %s | FileCheck %s
-// RUN: enzymexlamlir-opt --sdy-propagation-pipeline --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @m device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --shardy-to-distributed-pipeline=preserve-shardy-sharding=true %s | FileCheck %s --check-prefix=BASE
-// RUN: enzymexlamlir-opt --sdy-propagation-pipeline --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @m device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --shardy-to-distributed-pipeline=preserve-shardy-sharding=true %s | enzymexlamlir-opt --distributed-search-lowering-pipeline="finalize-schedule=false" 2>/dev/null | FileCheck %s --check-prefix=LOWER
 // RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --sdy-propagation-pipeline --shardy-to-distributed-pipeline --cse --canonicalize --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e6, device_mem_bandwidth = 1.0e9}"' --distributed-search-strategies="beam-size=8 fail-on-bad-candidate" %s 2>/dev/null | FileCheck %s --check-prefix=SEARCH
 
 // A reshard point on the key sequence ahead of a grouped-query KV repeat.
 // Its rule breaks dim 1 (factor j on the operand, l on the result) and passes
 // the kv heads (i) and head dim (k) through, so a collective may change only
-// the key sequence's sharding here. The sharding constraint after the break
-// replicates that dimension in the Shardy plan, so the baseline gathers the
-// keys at the break rather than at the dot.
+// the key sequence's sharding here.
 
 module {
   sdy.mesh @mesh = <["data"=2, "model"=2]>
@@ -33,8 +29,8 @@ module {
 // DUMP-NEXT: %{{[0-9]+}} : {{\[}}[[H]], %{{[0-9]+}}{{\]}} {{\[}}[[TB]]{{\]}} {{\[}}[[D]]{{\]}}
 // DUMP: ===== End Logical Axes per Value =====
 
-// Search mode: the break is gone and a collective between the two key
-// sequence axes takes its place, directly on the argument.
+// The reshard point is replaced by a collective between the two key sequence
+// axes, directly on the argument.
 // CHECK: ^bb0(%{{.*}}: tensor<4x8x4xf32>, %[[K:.*]]: tensor<2x8x4xf32>):
 // CHECK-NEXT: %[[KL:.*]] = distributed.CastGlobalToLocal %[[K]]
 // CHECK-NEXT: distributed.Collective %[[KL]] : tensor<1x1x1xf32> on %{{.*}} : <64> to tensor<1x1x1xf32> on %{{.*}} : <64> reduces ()
@@ -42,21 +38,7 @@ module {
 // CHECK: stablehlo.broadcast_in_dim
 // CHECK-NOT: enzymexla_reshard_point
 
-// BASE: ^bb0(%{{.*}}: tensor<4x8x4xf32>, %[[K:.*]]: tensor<2x8x4xf32>):
-// BASE-NEXT: %[[KL:.*]] = distributed.CastGlobalToLocal %[[K]]
-// BASE-NEXT: distributed.Collective %[[KL]] : tensor<1x1x1xf32> on %{{.*}} : <64> to tensor<1x1x1xf32> on %{{.*}} : <64> reduces ()
-// BASE-NOT: enzymexla_reshard_point
-
-// The keys arrive split over "data" (4 of 8 positions per device) and are
-// gathered to all 8 before the repeat; the dot itself needs no collective.
-// LOWER: %[[KL:.*]] = distributed.CastGlobalToLocal %arg1 {{.*}} -> tensor<1x4x4xf32>
-// LOWER: stablehlo.all_gather
-// LOWER: %[[KG:.*]] = stablehlo.reshape %{{.*}} : (tensor<2x4x4xf32>) -> tensor<1x8x4xf32>
-// LOWER-NEXT: stablehlo.broadcast_in_dim %[[KG]], dims = [0, 2, 3] {{.*}}: (tensor<1x8x4xf32>) -> tensor<1x2x8x4xf32>
-// LOWER-NOT: all_gather
-// LOWER-NOT: all_reduce
-// LOWER: distributed.DistributedYield
-
+// The reshard point does not survive the search pipeline.
 // SEARCH: "distributed.DistributedFunction"
 // SEARCH: stablehlo.dot_general
 // SEARCH-NOT: enzymexla_reshard_point

@@ -20,13 +20,11 @@ struct DumpDistributedLoggingCheckpointPass
   void runOnOperation() override {
     ModuleOp moduleOp = getOperation();
 
-    // Logging needs the log root plus an identity (candidate or baseline):
+    // Logging needs the log root plus a candidate identity:
     // - distributed.logging_root: set by --set-distributed-logging, and
     //   inherited by every scoring clone through ordinary attribute cloning.
     // - distributed.logging_candidate_uid: set by cloneAndApplyDecisions on
     //   each candidate scoring clone only. Dumps go to Candidates/<uid>/ir.
-    // - distributed.logging_baseline: set on the Shardy baseline's scoring
-    //   clone only. Dumps go to Baseline/ir, never under Candidates/.
     //
     // The winner-finalization run at the end of distributed-search-strategies
     // applies the winning decisions in place on the original module, which
@@ -41,16 +39,12 @@ struct DumpDistributedLoggingCheckpointPass
       return;
     auto candidateUid = moduleOp->getAttrOfType<IntegerAttr>(
         "distributed.logging_candidate_uid");
-    bool isBaseline = moduleOp->hasAttr("distributed.logging_baseline");
-    if (!candidateUid && !isBaseline)
+    if (!candidateUid)
       return;
 
     llvm::SmallString<128> irDir(loggingRoot.getValue());
-    if (isBaseline)
-      llvm::sys::path::append(irDir, "Baseline", "ir");
-    else
-      llvm::sys::path::append(irDir, "Candidates",
-                              llvm::Twine(candidateUid.getInt()), "ir");
+    llvm::sys::path::append(irDir, "Candidates",
+                            llvm::Twine(candidateUid.getInt()), "ir");
     if (auto ec = llvm::sys::fs::create_directories(irDir)) {
       moduleOp.emitError()
           << "dump-distributed-logging-checkpoint: failed to create '" << irDir
@@ -61,7 +55,7 @@ struct DumpDistributedLoggingCheckpointPass
     llvm::SmallString<128> irPath(irDir);
     llvm::sys::path::append(irPath, checkpointName.getValue() + ".mlir");
     // Only one writer ever produces a given
-    // <Candidates/<uid>|Baseline>/ir/<checkpoint-name>.mlir, so a plain
+    // Candidates/<uid>/ir/<checkpoint-name>.mlir, so a plain
     // overwrite is enough; no tmp-then-rename as in writeJsonAtomically.
     std::error_code ec;
     llvm::raw_fd_ostream os(irPath, ec, llvm::sys::fs::OF_None);

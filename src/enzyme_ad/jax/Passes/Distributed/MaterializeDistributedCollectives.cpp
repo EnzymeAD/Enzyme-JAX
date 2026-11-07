@@ -58,7 +58,7 @@ struct MaterializeDistributedCollectivesPass
       MaterializeDistributedCollectivesPassBase;
 
   struct ShardConflict {
-    // An op result, or a function argument in Shardy baseline mode.
+    // An op result or a function argument.
     Value value;
     Operation *owner() {
       return value.getDefiningOp() ? value.getDefiningOp()
@@ -345,10 +345,10 @@ struct MaterializeDistributedCollectivesPass
           }
         };
 
-    // A function argument's axes differ from a consumer's wherever the two
-    // were kept apart: across an erased sdy.reshard (in either mode) or, in a
-    // baseline plan, wherever Shardy shards them differently. Such a use
-    // needs a collective like any op result's.
+    // A function argument's axes differ from a consumer's where the two were
+    // kept apart: across an erased sdy.reshard, or at a break where
+    // propagation left a conflicting edge unmerged. Such a use needs a
+    // collective like any op result's.
     for (BlockArgument arg : mainBlock->getArguments()) {
       auto axes = axisAnalysis.getTensorPartitionDims(arg);
       if (axes) {

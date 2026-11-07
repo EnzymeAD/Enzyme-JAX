@@ -9,9 +9,9 @@
 // implicit CHECK-NOTs), including distributed.latency and
 // distributed.primitive_cost.
 
-// A finalized dot whose contraction dimension is split, with its all-reduce
-// (shardy_baseline_dot_contraction on a 2x2 mesh). Device d is 2 * a + b for
-// the coordinates a and b on the axes of id stride 2 and 1:
+// A finalized dot whose contraction dimension is split, with its all-reduce,
+// on a 2x2 mesh. Device d is 2 * a + b for the coordinates a and b on the
+// axes of id stride 2 and 1:
 // - %x: columns over a, replicated over b: [1,2,2] in device order;
 // - %w: rows over a, columns over b: [2,2];
 // - result: columns over b, replicated over a, which needs the transpose.
@@ -32,7 +32,7 @@
 // CHECK-SAME: %[[X_ARG:.*]]: tensor<8x8xf32>, %[[W_ARG:.*]]: tensor<8x4xf32>) -> tensor<8x4xf32>
 // CHECK: stablehlo.dot_general %[[X_ARG]], %[[W_ARG]]
 // CHECK: stablehlo.all_reduce
-module attributes {distributed.shardy_baseline} {
+module {
   %0 = axis.factor %29#0 : !distributed.physical_comm_axis<2, 2><2, 1>
   %1 = axis.factor %29#1 : !distributed.physical_comm_axis<2, 1><2, 1>
   %2 = axis.product (%0 : !axis.axis_factor<!distributed.physical_comm_axis<2, 2>, 2, 1>, %1 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
@@ -81,9 +81,8 @@ module attributes {distributed.shardy_baseline} {
 
 // -----
 
-// A callee with its own boundary casts (shardy_baseline_call_boundary on a
-// 2x4 mesh): it becomes a private func.func at its local types without a
-// sharding, and the call a func.call.
+// A callee with its own boundary casts, on a 2x4 mesh: it becomes a private
+// func.func at its local types without a sharding, and the call a func.call.
 // CHECK-LABEL: module attributes {mhlo.num_partitions = 8 : i32, mhlo.num_replicas = 1 : i32}
 // CHECK-LABEL: func.func private @f(
 // CHECK-SAME: %{{.*}}: tensor<4x4xf32>) -> tensor<4x4xf32> {
@@ -95,7 +94,7 @@ module attributes {distributed.shardy_baseline} {
 // CHECK-SAME: tensor<4x16xf32>) -> tensor<4x4xf32>
 // CHECK: %[[CALLEE_RESULT:.*]] = call @f(%{{.*}}) : (tensor<4x4xf32>) -> tensor<4x4xf32>
 // CHECK: return %[[CALLEE_RESULT]]
-module attributes {distributed.shardy_baseline} {
+module {
   %0 = axis.factor %37#0 : !distributed.physical_comm_axis<2, 4><2, 1>
   %1 = axis.factor %37#1 : !distributed.physical_comm_axis<4, 1><4, 1>
   %2 = axis.product (%0 : !axis.axis_factor<!distributed.physical_comm_axis<2, 4>, 2, 1>, %1 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>)
@@ -180,7 +179,7 @@ module attributes {distributed.shardy_baseline} {
 // CHECK: stablehlo.custom_call @SPMDShardToFullShape(%[[NEGATED_MANUAL]]) {{.*}}mhlo.sharding = "{replicated}"{{.*}} -> tensor<4xf32>
 // CHECK-LABEL: func.func private @main_per_device(
 // CHECK-SAME: tensor<4x4xf32>, %{{.*}}: tensor<4xf32>) -> (tensor<4x4xf32>, tensor<4xf32>)
-module attributes {distributed.shardy_baseline} {
+module {
   %0 = axis.product ()
   %1 = axis.product (%5 : !axis.axis_factor<!distributed.physical_comm_axis<2, 2>, 2, 1>)
   %2 = distributed.DeviceLocalAxis 4 : <4>
@@ -286,7 +285,7 @@ module {
 // CHECK-SAME: tensor<8x16xf32> {mhlo.sharding = "{devices=[2,4]<=[8]}"}
 // CHECK-LABEL: func.func private @main_per_device(
 // CHECK: call @f(%{{.*}}) : (tensor<4x4xf32>) -> tensor<4x4xf32>
-module attributes {distributed.shardy_baseline} {
+module {
   %0 = axis.product (%7 : !axis.axis_factor<!distributed.physical_comm_axis<2, 4>, 2, 1>)
   %1 = axis.product (%6 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>)
   %2 = axis.product ()
@@ -329,7 +328,7 @@ module attributes {distributed.shardy_baseline} {
 // CHECK-SAME: %[[X:.*]]: tensor<4x8xf32>) -> (tensor<4x8xf32>, tensor<4x8xf32>)
 // CHECK: %[[NEGATED:.*]] = stablehlo.negate %[[X]]
 // CHECK: return %[[X]], %[[NEGATED]]
-module attributes {distributed.shardy_baseline} {
+module {
   %0 = axis.product (%8 : !axis.axis_factor<!distributed.physical_comm_axis<2, 2>, 2, 1>)
   %1 = axis.product ()
   %2 = distributed.DeviceLocalAxis 8 : <8>
@@ -362,7 +361,7 @@ module attributes {distributed.shardy_baseline} {
 // CHECK: stablehlo.custom_call @SPMDFullToShardShape(%[[UNUSED_ANNOTATED]]) {{.*}} -> tensor<4x8xf32>
 // CHECK-LABEL: func.func private @main_per_device(
 // CHECK-SAME: tensor<4x8xf32>, %{{.*}}: tensor<4x8xf32>) -> tensor<4x8xf32>
-module attributes {distributed.shardy_baseline} {
+module {
   %0 = axis.product (%14 : !axis.axis_factor<!distributed.physical_comm_axis<2, 2>, 2, 1>)
   %1 = axis.product ()
   %2 = distributed.DeviceLocalAxis 8 : <8>
