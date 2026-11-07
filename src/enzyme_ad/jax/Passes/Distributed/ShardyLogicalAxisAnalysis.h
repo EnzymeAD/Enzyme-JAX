@@ -13,11 +13,14 @@
 #include "mlir/Pass/AnalysisManager.h"
 #include "shardy/dialect/sdy/ir/dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Axis/IncrementalAxisConstraints.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/DerivationStrings.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/MainFunctionAnalysis.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -45,8 +48,8 @@ inline constexpr llvm::StringLiteral kShardyBaselineAttr =
  * The call graph must be acyclic (recursive calls are not supported).
  *
  * Results in a mapping from the following IR items to logical axes:
- *  - ops to logical axes: for each op, provides a logical axis for each axis of
- * its shardy partitioning rule.
+ *  - ops to logical axes: for each op, provides logical axes for each of its
+ * operator axes (see GrammarDescription).
  *  - op result to logical axes: the sharding that the producer op would have,
  * based on its own sharding. Maps tensor axes to partitioning axes.
  *  - op use / operand to logical axes: the sharding that the consuming op would
@@ -71,9 +74,8 @@ public:
       llvm::DenseMap<BlockArgument, TensorAxesToPartitionAxes>;
 
   /**
-   * Returns the set of symbols we have assigned to each
-   * Shardy rewrite partitioning axes. The list is given majormost
-   * first.
+   * Returns the set of symbols we have assigned to each operator axis of the
+   * op. Within an axis, symbols are given majormost first.
    */
   SymbolsPerPartitioningAxis getPartitioningAxes(Operation *op);
   /**
@@ -95,8 +97,11 @@ public:
   std::optional<TensorAxesToPartitionAxes>
   getTensorPartitionDims(BlockArgument arg);
   // Associates a resolved logical axis with its canonical serialized factor.
-  // Distinct factors may not be assigned to the same resolved logical axis.
+  // Distinct factors may not be assigned to the same resolved logical axis,
+  // unless they are equivalent or the axis is local and both are device-local.
   LogicalResult assignLogicalAxis(axis::AxisSymbol symbol, Value factor);
+  // Whether `lhs` and `rhs` may both anchor the resolved logical axis `symbol`.
+  bool areCompatibleAnchors(axis::AxisSymbol symbol, Value lhs, Value rhs);
   // Returns the factor previously assigned to a resolved logical axis.
   Value getLogicalAxis(axis::AxisSymbol symbol) const;
   // Redirects analysis bookkeeping from one op to another after a rewrite.
@@ -151,22 +156,21 @@ public:
   excludeUnshardable(llvm::ArrayRef<axis::AxisSymbol> symbols);
 
 private:
-  // two loops: one vector over dimensions, one vector over
-  // symbols within those dimensions.
-
   using DimToSymbol = llvm::SmallVector<axis::AxisSymbol, 4>;
-  llvm::DenseMap<Operation *, DimToSymbol> opToPartitioningAxes;
-  // For an op with permutation or need-replication factors, the symbol each
-  // operand / result gets for every dimension one of them spans (null for other
-  // dimensions), keyed by (op, operand or result number). Such a factor is
-  // sized by the op's own extent for it, which differs between tensors (the
-  // sliced-away axis of a slice is 2 on its operand and 1 on its result), and
-  // nothing is sharded along it, so each tensor gets an unshardable symbol of
-  // its own dimension's size instead of sharing the factor's.
-  using TensorLocalSymbols =
-      llvm::DenseMap<std::pair<Operation *, int64_t>, DimToSymbol>;
-  TensorLocalSymbols operandLocalSymbols;
-  TensorLocalSymbols resultLocalSymbols;
+
+  // What the analysis knows about one describable op: its operator axes, the
+  // string they were instantiated from, and the symbols that instantiation
+  // made. The symbols of an op, and of each tensor it touches, are all read
+  // from here.
+  struct OperatorRecord {
+    GrammarDescription description;
+    // The base string of the description, on its operator axes.
+    CanonicalString chosen;
+    // Per operator axis, its symbols major-first. Empty for an extent-1 axis,
+    // which a string has no piece for.
+    llvm::SmallVector<llvm::SmallVector<axis::AxisSymbol>> axisSymbols;
+  };
+  llvm::DenseMap<Operation *, OperatorRecord> records;
   BlockArgumentToPartitionAxes argToPartitioningAxes;
   // Input (LHS) and result (RHS) symbols of each resharding op (see
   // getReshardingOp), one per dimension. A dimension the op may reshard gets
@@ -176,7 +180,7 @@ private:
   // Explicit view casts assign logical axes to serialized SSA factors.
   // These maps must agree after all symbol factoring and unification.
   llvm::DenseMap<Value, axis::AxisSymbol> factorToLogicalAxis;
-  llvm::DenseMap<axis::AxisSymbol, Value> logicalAxisToFactor;
+  llvm::MapVector<axis::AxisSymbol, Value> logicalAxisToFactor;
   axis::IncrementalAxisConstraints axisConstraints;
   Operation *sdy_func = nullptr;
   bool valid = true;
@@ -248,20 +252,19 @@ private:
   // Checks that the unions kept every Shardy sharding intact.
   void validateShardyBaseline();
 #ifndef NDEBUG
-  // getReductionAxes's debug-only informational remarks, emitted only once
-  // each: an unrolled model repeats the same permutation/need-replication
-  // classification across many ops, and a single remark says everything the
-  // per-occurrence spam would.
-  bool emittedPermutationFactorRemark = false;
-  bool emittedNeedReplicationFactorRemark = false;
+  // getReductionAxes's debug-only informational remark, emitted only once: an
+  // unrolled model repeats the same local-axis classification across many ops,
+  // and a single remark says everything the per-occurrence spam would.
+  bool emittedLocalAxisRemark = false;
 #endif
 
   // Functions whose bodies participate in the analysis: sdy_func first, then
   // its transitive callees.
   llvm::SmallVector<Operation *> analyzedFuncs;
   void collectAnalyzedFunctions();
-  void buildTensorLocalSymbols(Operation *op,
-                               mlir::sdy::OpShardingRuleAttr shardingRule);
+  // Instantiates the base string of a described op on fresh symbols and
+  // records them.
+  void buildRecord(Operation *op, GrammarDescription description);
   void buildInitialSymbolsFor(Operation *func);
   // The symbol anchored to a frozen SSA axis factor, created on first use.
   std::optional<axis::AxisSymbol>
@@ -276,12 +279,10 @@ private:
   void buildUnionFor(Operation *func, bool boundaryEdges);
   void validateLogicalAxisAssignments();
   // Internal implementation for either a producer (lhs) or consumer (rhs) of a
-  // tensor. Three versions: one for a generic op, which may or may not
-  // be able to find a sharding rule, and two specializations.
-  TensorAxesToPartitionAxes
-  getTensorPartitionDims(Operation *op,
-                         mlir::sdy::OpShardingRuleAttr shardingRule, bool isLHS,
-                         int valueIdx);
+  // tensor. The generic-op overload below dispatches to the overloads for an
+  // operator record and for a resharding op, depending on the op.
+  TensorAxesToPartitionAxes getTensorPartitionDims(const OperatorRecord &record,
+                                                   bool isLHS, int valueIdx);
   TensorAxesToPartitionAxes getTensorPartitionDims(ReshardingOp reshard,
                                                    bool isLHS);
   // Mapping for a view cast or anchor `op`, read from its explicit
@@ -332,9 +333,8 @@ private:
 void dumpValueAxes(llvm::raw_ostream &os, Block *block,
                    ShardyLogicalAxisAnalysis &axisAnalysis);
 
-// Prints, for every op in `block`, its Shardy rewrite partitioning axes as one
-// bracketed list per sharding-rule factor, e.g. `some.op : [%ax1] [%ax2,
-// %ax3]`.
+// Prints, for every op in `block`, the symbols of its operator axes as one
+// bracketed list per axis, e.g. `some.op : [%ax1] [%ax2, %ax3]`.
 void dumpOperationAxes(llvm::raw_ostream &os, Block *block,
                        ShardyLogicalAxisAnalysis &axisAnalysis);
 

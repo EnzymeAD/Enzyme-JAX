@@ -39,6 +39,7 @@ struct PrintGrammarOperatorsPass
         printAxesAndSignature(os, canonicalizeAxes(*description).description);
       }
 
+      warnIfCustomRuleReductionsAreAdditions(op);
       op->emitRemark() << text;
     });
   }

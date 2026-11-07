@@ -23,7 +23,8 @@
 //    the lowering pipeline does not do.
 //  - A root symbol has at most one physical digit range.
 //  - A root symbol that Shardy shards is not one the compiler must keep
-//    device-local (permutation and need-replication factors).
+//    device-local (local operator axes, such as Shardy's permutation and
+//    need-replication factors).
 
 namespace mlir::enzyme::distributed {
 

@@ -190,11 +190,14 @@ ShardyLogicalAxisAnalysis::SymbolsPerPartitioningAxis
 ShardyLogicalAxisAnalysis::getPartitioningAxes(Operation *op) {
   // Ops may be moved after analysis construction (e.g. into
   // distributed.function). We key by operation identity, not parent op type.
-  auto pre_factoring = opToPartitioningAxes.lookup(op);
   SymbolsPerPartitioningAxis result;
-  result.reserve(pre_factoring.size());
-  for (const auto &dim_factors : pre_factoring) {
-    result.push_back(axisConstraints.resolve(dim_factors));
+  auto it = records.find(op);
+  if (it == records.end()) {
+    return result;
+  }
+  result.reserve(it->second.axisSymbols.size());
+  for (const auto &symbols : it->second.axisSymbols) {
+    result.push_back(axisConstraints.resolve(symbols));
   }
   return result;
 }
@@ -204,10 +207,11 @@ void ShardyLogicalAxisAnalysis::markRewrite(Operation *from, Operation *to) {
     return;
   }
 
-  if (auto opIt = opToPartitioningAxes.find(from);
-      opIt != opToPartitioningAxes.end()) {
-    opToPartitioningAxes[to] = std::move(opIt->second);
-    opToPartitioningAxes.erase(opIt);
+  if (auto opIt = records.find(from); opIt != records.end()) {
+    OperatorRecord record = std::move(opIt->second);
+    records.erase(opIt);
+    assert(!records.contains(to) && "a rewrite target has no record yet");
+    records.try_emplace(to, std::move(record));
   }
 
   if (auto lhsIt = reshardLHSSymbols.find(from);
@@ -221,63 +225,43 @@ void ShardyLogicalAxisAnalysis::markRewrite(Operation *from, Operation *to) {
     reshardRHSSymbols[to] = std::move(rhsIt->second);
     reshardRHSSymbols.erase(rhsIt);
   }
-
-  auto moveLocalSymbols = [&](TensorLocalSymbols &symbols, unsigned count) {
-    for (unsigned idx = 0; idx < count; ++idx) {
-      if (auto it = symbols.find({from, idx}); it != symbols.end()) {
-        symbols[{to, idx}] = std::move(it->second);
-        symbols.erase(it);
-      }
-    }
-  };
-  moveLocalSymbols(operandLocalSymbols, from->getNumOperands());
-  moveLocalSymbols(resultLocalSymbols, from->getNumResults());
 }
 
 llvm::SmallVector<axis::AxisSymbol>
 ShardyLogicalAxisAnalysis::getReductionAxes(OpResult result) {
   Operation *op = result.getOwner();
-  // Resharding ops have no rule, so they reduce nothing.
-  OpShardingRuleAttr shardingRule = getOrSynthesizeOpShardingRule(op).rule;
-  if (!shardingRule) {
+  // Ops without a record (resharding ops, for one) reduce nothing.
+  auto it = records.find(op);
+  if (it == records.end()) {
     return {};
   }
+  const OperatorRecord &record = it->second;
 
-  assert(!shardingRule.getIsCustomRule() &&
-         "TODO: custom sharding rules need dedicated handling");
-  // Permutation and need-replication factors are never reduction factors
-  // (Shardy documents all three factor kinds as disjoint, non-overlapping
-  // index sets), so the loop below already skips them correctly -- this is
-  // purely informational. Both kinds are tagged unshardable in
-  // buildInitialSymbols, so neither is ever handed out as a real logical
+  // Local axes (e.g. the sliced-away dimension of a static per-layer
+  // stablehlo.slice, or the concatenated dimension of a stablehlo.concatenate)
+  // are never reduction axes, so the loop below skips them. They are localized
+  // when the record is built, so they are never handed out as a real logical
   // axis for materialization either.
 #ifndef NDEBUG
-  if (!shardingRule.getPermutationFactors().empty() &&
-      !emittedPermutationFactorRemark) {
-    emittedPermutationFactorRemark = true;
-    op->emitRemark() << "op has permutation factors in its sharding rule; "
-                        "the corresponding logical axes are treated as "
-                        "unshardable rather than reduced";
-  }
-  if (!shardingRule.getNeedReplicationFactors().empty() &&
-      !emittedNeedReplicationFactorRemark) {
-    emittedNeedReplicationFactorRemark = true;
-    op->emitRemark() << "op has need-replication factors in its sharding "
-                        "rule; the corresponding logical axes are treated as "
-                        "unshardable rather than replicated";
+  if (!emittedLocalAxisRemark &&
+      llvm::any_of(
+          record.description.signature.axes,
+          [](const AxisSignature &signature) { return signature.isLocal(); })) {
+    emittedLocalAxisRemark = true;
+    op->emitRemark() << "op has local operator axes; the corresponding "
+                        "logical axes are unshardable";
   }
 #endif
 
   llvm::SmallVector<axis::AxisSymbol> reductionSymbols;
-  for (int64_t factorIdx : shardingRule.getReductionFactors()) {
-    assert(factorIdx >= 0 &&
-           factorIdx < static_cast<int64_t>(opToPartitioningAxes[op].size()) &&
-           "reduction factor index must refer to a partitioning symbol");
-    llvm::SmallVector<axis::AxisSymbol> resolvedFactors =
-        axisConstraints.resolve(opToPartitioningAxes[op][factorIdx]);
-    reductionSymbols.append(resolvedFactors.begin(), resolvedFactors.end());
+  for (auto [axis, signature] :
+       llvm::enumerate(record.description.signature.axes)) {
+    if (signature.getKind() != AxisSignature::Kind::Reduce) {
+      continue;
+    }
+    llvm::append_range(reductionSymbols,
+                       axisConstraints.resolve(record.axisSymbols[axis]));
   }
-
   return reductionSymbols;
 }
 
@@ -368,6 +352,28 @@ static bool areEquivalentFactors(Value lhs, Value rhs) {
       /*markEquivalent=*/nullptr, OperationEquivalence::IgnoreLocations);
 }
 
+// Whether two SSA factors may anchor one unified logical axis. Equivalent
+// factors may. A local class is one device-local axis however many anchors it
+// merged, so it admits any number of device-local anchors of the same extent.
+// The members of a class are tensor dimensions that unify, which holds for a
+// local axis laid on several of an operator's tensors. A one-sided dimension
+// (see describeByShardyRule) gets a fresh local axis of its own instead. A
+// mesh-backed anchor must be the only one.
+bool ShardyLogicalAxisAnalysis::areCompatibleAnchors(axis::AxisSymbol symbol,
+                                                     Value lhs, Value rhs) {
+  auto lhsType = cast<axis::AxisFactorType>(lhs.getType());
+  auto rhsType = cast<axis::AxisFactorType>(rhs.getType());
+  auto isDeviceLocal = [](axis::AxisFactorType type) {
+    return isa<DeviceLocalAxisType>(type.getAxisType());
+  };
+  // Both anchor one symbol, whose meets already required equal extents.
+  assert(lhsType.getExtent() == rhsType.getExtent() &&
+         "anchors of one class have its extent");
+  return areEquivalentFactors(lhs, rhs) ||
+         (axisConstraints.isLocal(symbol) && isDeviceLocal(lhsType) &&
+          isDeviceLocal(rhsType));
+}
+
 LogicalResult
 ShardyLogicalAxisAnalysis::assignLogicalAxis(axis::AxisSymbol symbol,
                                              Value factor) {
@@ -410,7 +416,8 @@ ShardyLogicalAxisAnalysis::assignLogicalAxis(axis::AxisSymbol symbol,
       logicalAxisToFactor.try_emplace(resolvedSymbol, factor);
   auto [factorIt, insertedFactor] =
       factorToLogicalAxis.try_emplace(factor, resolvedSymbol);
-  if ((!insertedSymbol && !areEquivalentFactors(symbolIt->second, factor)) ||
+  if ((!insertedSymbol &&
+       !areCompatibleAnchors(resolvedSymbol, symbolIt->second, factor)) ||
       (!insertedFactor && !(factorIt->second == resolvedSymbol))) {
     sdy_func->emitError() << "conflicting logical axis and SSA factor "
                           << "assignment";
@@ -507,53 +514,31 @@ ShardyLogicalAxisAnalysis::getTensorPartitionDimsFromPartitioningAxes(
   return mapping;
 }
 
-void ShardyLogicalAxisAnalysis::buildTensorLocalSymbols(
-    Operation *op, OpShardingRuleAttr shardingRule) {
-  llvm::SmallDenseSet<int64_t> localFactors;
-  localFactors.insert_range(shardingRule.getPermutationFactors());
-  localFactors.insert_range(shardingRule.getNeedReplicationFactors());
+void ShardyLogicalAxisAnalysis::buildRecord(Operation *op,
+                                            GrammarDescription description) {
+  CanonicalString chosen = StringDomain::terminal(description);
+  // The string has one label per operator axis, so its symbols are indexed by
+  // axis.
+  auto axisSymbols = StringDomain::instantiate(axisConstraints, chosen);
+  assert(axisSymbols.size() == description.axes.getNumAxes() &&
+         "a string has a label per operator axis");
+  auto [recordIt, inserted] = records.try_emplace(
+      op, OperatorRecord{std::move(description), std::move(chosen),
+                         std::move(axisSymbols)});
+  assert(inserted && "an op gets one record");
+  (void)inserted;
+  OperatorRecord &record = recordIt->second;
 
-  auto build = [&](llvm::ArrayRef<TensorMappingAttr> mappings, TypeRange types,
-                   TensorLocalSymbols &out) {
-    for (auto [valueIdx, mapping] : llvm::enumerate(mappings)) {
-      auto tensorType = dyn_cast<RankedTensorType>(types[valueIdx]);
-      if (!tensorType) {
-        continue;
-      }
-      DimToSymbol dimSymbols(tensorType.getRank());
-      llvm::SmallVector<axis::AxisSymbol> newSymbols;
-      for (auto [dim, dimMapping] : llvm::enumerate(mapping.getDimMappings())) {
-        llvm::ArrayRef<int64_t> factors = dimMapping.getFactorIndices();
-        if (factors.size() == 1 && localFactors.contains(factors[0]) &&
-            !tensorType.isDynamicDim(dim)) {
-          dimSymbols[dim] = axis::AxisSymbol::create(
-              static_cast<uint64_t>(tensorType.getDimSize(dim)));
-          newSymbols.push_back(dimSymbols[dim]);
-        }
-      }
-      if (newSymbols.empty()) {
-        continue;
-      }
-      axisConstraints.localize(newSymbols);
-      // Distinct dimensions of one tensor are distinct axes.
-      llvm::SmallVector<axis::AxisSymbol> tensorSymbols;
-      for (auto [dim, dimMapping] : llvm::enumerate(mapping.getDimMappings())) {
-        if (!dimSymbols[dim].isNull()) {
-          tensorSymbols.push_back(dimSymbols[dim]);
-          continue;
-        }
-        for (int64_t factor : dimMapping.getFactorIndices()) {
-          tensorSymbols.push_back(opToPartitioningAxes[op][factor]);
-        }
-      }
-      axisConstraints.overlap(tensorSymbols);
-      out[{op, valueIdx}] = std::move(dimSymbols);
+  // The tensor rule: the axes of one tensor are distinct. This also covers the
+  // local axes, which a string leaves unrelated to the other axes.
+  for (bool isResult : {false, true}) {
+    for (int64_t tensor = 0,
+                 count = record.description.axes.getMappings(isResult).size();
+         tensor < count; ++tensor) {
+      axisConstraints.overlap(getRoleFactors(
+          record.description.axes, record.axisSymbols, isResult, tensor));
     }
-  };
-  build(shardingRule.getOperandMappings(), op->getOperandTypes(),
-        operandLocalSymbols);
-  build(shardingRule.getResultMappings(), op->getResultTypes(),
-        resultLocalSymbols);
+  }
 }
 
 std::optional<ShardyLogicalAxisAnalysis::TensorAxesToPartitionAxes>
@@ -626,8 +611,8 @@ void ShardyLogicalAxisAnalysis::buildInitialSymbolsFor(Operation *func) {
     argToPartitioningAxes[arg] = std::move(dims);
   }
 
-  // For each direct op in the entry block, if it
-  // has a sharding rule, give it a new symbol per partitioning factor.
+  // For each direct op in the entry block, if it is describable, give it a
+  // record with one symbol set per operator axis.
   for (Operation &opRef : bodyBlock.getOperations()) {
     Operation *op = &opRef;
 
@@ -667,34 +652,9 @@ void ShardyLogicalAxisAnalysis::buildInitialSymbolsFor(Operation *func) {
     } else if (isa<CallOpInterface>(op)) {
       // A call has no symbols of its own: it shares its callee's argument and
       // return symbols (see getTensorPartitionDimsForCall).
-    } else if (sdy::OpShardingRuleAttr sharding_rule =
-                   getOrSynthesizeOpShardingRule(op).rule) {
-      int64_t numDims = sharding_rule.getNumFactors();
-      DimToSymbol &symbols = opToPartitioningAxes[op];
-      symbols.reserve(numDims);
-      for (int64_t i = 0; i < numDims; ++i) {
-        symbols.push_back(axis::AxisSymbol::create(
-            static_cast<uint64_t>(sharding_rule.getFactorSize(i))));
-      }
-      axisConstraints.overlap(symbols);
-      // Permutation factors (e.g. the sliced-away dimension of a static
-      // per-layer stablehlo.slice) would need a collective-permute, and
-      // need-replication factors (e.g. the concatenated dimension of a
-      // stablehlo.concatenate) would need an all-gather, if ever actually
-      // sharded; we don't implement either collective, so guarantee neither
-      // factor kind ever is by excluding both from real logical axis
-      // materialization later.
-      llvm::SmallVector<axis::AxisSymbol> mustStayLocalSymbols;
-      for (int64_t idx : sharding_rule.getPermutationFactors()) {
-        mustStayLocalSymbols.push_back(symbols[idx]);
-      }
-      for (int64_t idx : sharding_rule.getNeedReplicationFactors()) {
-        mustStayLocalSymbols.push_back(symbols[idx]);
-      }
-      if (!mustStayLocalSymbols.empty()) {
-        axisConstraints.localize(mustStayLocalSymbols);
-        buildTensorLocalSymbols(op, sharding_rule);
-      }
+    } else if (FailureOr<GrammarDescription> description = recognize(op);
+               succeeded(description)) {
+      buildRecord(op, std::move(*description));
     } else if (auto collective_op = dyn_cast<sdy::CollectiveOpInterface>(op)) {
       // TBD whether this is a real problem
       collective_op.emitWarning(
@@ -706,47 +666,27 @@ void ShardyLogicalAxisAnalysis::buildInitialSymbolsFor(Operation *func) {
       // do nothing.
     } else {
 #ifndef NDEBUG
-      op->emitRemark("Operation has no sharding rule: possible "
+      op->emitRemark("Operation has no operator description: possible "
                      "to-be-implemented");
 #endif
     }
   }
 }
 
-// Returns a list partition axis indices to their footprint on the
-// tensor axes.
+// Returns, per dimension of one operand or result, the symbols of the operator
+// axes laid on it, majormost first.
 ShardyLogicalAxisAnalysis::TensorAxesToPartitionAxes
-ShardyLogicalAxisAnalysis::getTensorPartitionDims(
-    Operation *op, OpShardingRuleAttr sharding_rule, bool isLHS, int valueIdx) {
+ShardyLogicalAxisAnalysis::getTensorPartitionDims(const OperatorRecord &record,
+                                                  bool isLHS, int valueIdx) {
   TensorAxesToPartitionAxes mapping;
-  llvm::ArrayRef<TensorMappingAttr> tensor_mappings =
-      isLHS ? sharding_rule.getResultMappings()
-            : sharding_rule.getOperandMappings();
-
-  assert(tensor_mappings.size() ==
-             (isLHS ? op->getNumResults() : op->getNumOperands()) &&
-         "Mismatch between number of tensor mappings and operands/results: "
-         "double-check rule attr semantics");
-  TensorMappingAttr tensor_mapping = tensor_mappings[valueIdx];
-  const TensorLocalSymbols &localSymbols =
-      isLHS ? resultLocalSymbols : operandLocalSymbols;
-  for (auto [dim, dim_mapping] :
-       llvm::enumerate(tensor_mapping.getDimMappings())) {
-    mapping.emplace_back();
-    auto &dim_vec = mapping.back();
-    if (auto localIt = localSymbols.find({op, valueIdx});
-        localIt != localSymbols.end() && !localIt->second[dim].isNull()) {
-      dim_vec.push_back(localIt->second[dim]);
-      dim_vec = axisConstraints.resolve(dim_vec);
-      continue;
+  for (sdy::DimMappingAttr dimMapping :
+       record.description.axes.getMappings(isLHS)[valueIdx].getDimMappings()) {
+    llvm::SmallVector<axis::AxisSymbol> dimSymbols;
+    for (int64_t axis : dimMapping.getFactorIndices()) {
+      llvm::append_range(dimSymbols, record.axisSymbols[axis]);
     }
-    ArrayRef<int64_t> factorIndices = dim_mapping.getFactorIndices();
-    for (int64_t factorIdx : factorIndices) {
-      dim_vec.push_back(opToPartitioningAxes[op][factorIdx]);
-    }
-    dim_vec = axisConstraints.resolve(dim_vec);
+    mapping.push_back(axisConstraints.resolve(dimSymbols));
   }
-
   return mapping;
 }
 
@@ -780,9 +720,8 @@ ShardyLogicalAxisAnalysis::getTensorPartitionDims(Operation *op, bool isLHS,
     return getTensorPartitionDimsForCall(call, isLHS, valueIdx);
   }
 
-  if (OpShardingRuleAttr sharding_rule =
-          getOrSynthesizeOpShardingRule(op).rule) {
-    return getTensorPartitionDims(op, sharding_rule, isLHS, valueIdx);
+  if (auto it = records.find(op); it != records.end()) {
+    return getTensorPartitionDims(it->second, isLHS, valueIdx);
   }
 
   return std::nullopt;
@@ -818,7 +757,9 @@ static void mergeProducedAndConsumedAxes(
 }
 
 void ShardyLogicalAxisAnalysis::validateLogicalAxisAssignments() {
-  llvm::DenseMap<axis::AxisSymbol, Value> resolvedSymbolToFactor;
+  // Insertion-ordered, so a class that merged several anchors keeps the first
+  // one assigned, which follows the analysis's walk of the IR.
+  llvm::MapVector<axis::AxisSymbol, Value> resolvedSymbolToFactor;
   for (const auto &[symbol, factor] : logicalAxisToFactor) {
     llvm::SmallVector<axis::AxisSymbol> resolved =
         axisConstraints.resolve(symbol);
@@ -832,7 +773,8 @@ void ShardyLogicalAxisAnalysis::validateLogicalAxisAssignments() {
     axis::AxisSymbol resolvedSymbol = resolved.front();
     auto [it, inserted] =
         resolvedSymbolToFactor.try_emplace(resolvedSymbol, factor);
-    if (!inserted && !areEquivalentFactors(it->second, factor)) {
+    if (!inserted &&
+        !areCompatibleAnchors(resolvedSymbol, it->second, factor)) {
       sdy_func->emitError()
           << "unified logical axis has distinct SSA factor anchors "
           << it->second << " and " << factor;

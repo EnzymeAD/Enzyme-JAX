@@ -188,12 +188,9 @@ struct MaterializeDistributedCollectivesPass
           if (failed(axisAnalysis.assignLogicalAxis(symbol, factor))) {
             return failure();
           }
-          auto [it, inserted] = symbolToLogicalAxis.try_emplace(symbol, factor);
-          if (!inserted && it->second != factor) {
-            function.emitError()
-                << "unified logical axis has distinct SSA factor anchors";
-            return failure();
-          }
+          // assignLogicalAxis has rejected a factor that cannot anchor the
+          // symbol's class alongside the existing anchors.
+          symbolToLogicalAxis.try_emplace(symbol, factor);
         }
       }
       return success();

@@ -295,6 +295,13 @@ GrammarRegistry &getGrammarRegistry(MLIRContext *context);
 // realized by resharding around it.
 FailureOr<GrammarDescription> recognize(Operation *op);
 
+// A custom Shardy rule (JAX custom_partitioning, for one) does not say how its
+// reduction factors combine, so recognize() describes them as additions.
+// Warns on `op` when that is the case. Descriptions are queried repeatedly, so
+// this is separate from recognize() and called once per op by the first
+// consumer.
+void warnIfCustomRuleReductionsAreAdditions(Operation *op);
+
 // recognize(op) together with the op's operand and result types.
 FailureOr<TypedDescription> describe(Operation *op);
 

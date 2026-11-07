@@ -216,11 +216,11 @@ static KernelMesh buildKernelMesh(DistributedKernelOp kernelOp,
 // Only a slot whose factors are genuinely shardable (see isShardableFactor)
 // ever becomes Shardy-visible axis-refs: a slot that's purely
 // DeviceLocal/Replication never needs cross-device identity, so it maps to no
-// axes at all (rather than being named like any other slot). This keeps two
-// independently-numbered local slots for what's really the same
-// permutation/need-replication factor (see ShardyLogicalAxisAnalysis's own
-// comment on why it never unifies them) from ever looking like a genuine,
-// unreconciled sharding conflict to Shardy's own legality checks.
+// axes at all (rather than being named like any other slot). This keeps a local
+// slot that has digits on some tensors but none on others (e.g. a slice's
+// sliced-away dimension, extent 2 on the operand and 1 on the result) from
+// looking like a genuine, unreconciled sharding conflict to Shardy's own
+// legality checks.
 static llvm::SmallVector<mlir::sdy::AxisRefAttr>
 shardyAxisRefsForIndices(llvm::ArrayRef<int64_t> indices,
                          const KernelMesh &mesh) {
@@ -309,10 +309,9 @@ collectAxisIndices(IndexedTensorShardingPerValueAttr perValue,
 // insertPlaceholderAllReduces, which satisfies that and is undone afterward.
 //
 // Only shardable axes are considered: a non-shardable slot "vanishing"
-// between the argument and output sides (e.g. a permutation factor's
-// independently-numbered operand/result local symbols, see
-// ShardyLogicalAxisAnalysis) never actually reduced anything and needs no
-// placeholder all-reduce.
+// between the argument and output sides (e.g. a local axis that has digits on
+// an operand but none on the result) never actually reduced anything and needs
+// no placeholder all-reduce.
 static llvm::SmallVector<int64_t>
 computeReductionAxes(IndexedTensorShardingPerValueAttr argumentShardings,
                      IndexedTensorShardingPerValueAttr outputShardings,

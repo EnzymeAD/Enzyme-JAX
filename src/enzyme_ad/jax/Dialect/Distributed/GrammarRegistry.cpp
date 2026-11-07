@@ -58,7 +58,6 @@ FailureOr<GrammarDescription> describeByShardyRule(Operation *op) {
   if (!llvm::all_of(op->getOperandTypes(), isStatic) ||
       !llvm::all_of(op->getResultTypes(), isStatic))
     return failure();
-
   MLIRContext *context = op->getContext();
   ArrayRef<int64_t> factorSizes = rule.rule.getFactorSizes();
   SmallVector<int64_t> extents(factorSizes);
@@ -251,6 +250,16 @@ FailureOr<GrammarDescription> recognize(Operation *op) {
     return *description;
   }
   return describeByShardyRule(op);
+}
+
+void warnIfCustomRuleReductionsAreAdditions(Operation *op) {
+  FailureOr<GrammarDescription> description = recognize(op);
+  if (failed(description) || !description->kind.getValue().starts_with("sdy."))
+    return;
+  OpShardingRuleAndReductionKind rule = getOrSynthesizeOpShardingRule(op);
+  if (rule.rule.getIsCustomRule() && !rule.rule.getReductionFactors().empty())
+    op->emitWarning("custom sharding rule has reduction factors; they are "
+                    "treated as additions");
 }
 
 FailureOr<TypedDescription> describe(Operation *op) {

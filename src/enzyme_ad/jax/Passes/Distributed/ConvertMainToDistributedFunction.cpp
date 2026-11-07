@@ -6,6 +6,7 @@
 #include "mlir/IR/Operation.h"
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/MainFunctionAnalysis.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ShardyLogicalAxisAnalysis.h"
@@ -411,6 +412,14 @@ struct ConvertMainToDistributedFunctionPass
     SmallVector<func::FuncOp> funcs;
     for (Operation *func : axisAnalysis.getAnalyzedFunctions()) {
       funcs.push_back(cast<func::FuncOp>(func));
+    }
+
+    // The analysis describes the ops of each function body, not those nested
+    // in their regions.
+    for (func::FuncOp func : funcs) {
+      for (Operation &op : func.getBody().front()) {
+        warnIfCustomRuleReductionsAreAdditions(&op);
+      }
     }
 
     // Dump before any rewriting below, so the output reflects analysis of
