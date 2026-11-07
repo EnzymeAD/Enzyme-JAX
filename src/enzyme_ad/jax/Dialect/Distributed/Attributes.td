@@ -140,6 +140,9 @@ def OperatorAxesAttr : AttrDef<DistributedDialect, "OperatorAxes"> {
     int64_t getDigitStride(bool isResult, int64_t tensorIdx, int64_t dim,
                            int64_t pos) const;
 
+    // The extent of a tensor dimension: the product of its digits' extents.
+    int64_t getDimExtent(bool isResult, int64_t tensorIdx, int64_t dim) const;
+
     // Every place `axis` occurs, operands first. An axis with occurrences on
     // only one side (a DFT's `j` or `k`) is consumed or produced by the
     // operator rather than carried through it.

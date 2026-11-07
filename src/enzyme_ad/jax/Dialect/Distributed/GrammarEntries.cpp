@@ -26,14 +26,6 @@ bool mixes(ArrayRef<int64_t> axes, const llvm::BitVector &set) {
          !llvm::all_of(axes, [&](int64_t axis) { return set.test(axis); });
 }
 
-// The extent of a logical dimension: the product of its axes' extents.
-int64_t getDimExtent(OperatorAxesAttr roles, sdy::DimMappingAttr dim) {
-  int64_t extent = 1;
-  for (int64_t axis : dim.getFactorIndices())
-    extent *= roles.getAxisExtent(axis);
-  return extent;
-}
-
 // A DFT computes each output digit from every input digit, so its
 // transformed digits occur on one side only and must be local. An axis on
 // both sides is a batch axis carried through.
@@ -133,7 +125,7 @@ LogicalResult dftVerify(GrammarTermOp term) {
                     "a dft doesn't allow";
         if (!axes.empty() && !bothSided.test(axes.front()))
           transformedExtents[isResult].push_back(
-              getDimExtent(roles, dimMapping));
+              roles.getDimExtent(isResult, position, dim));
       }
     }
   }
@@ -195,8 +187,9 @@ LogicalResult relayoutVerify(GrammarTermOp term) {
            << "a relayout's input and output have different ranks";
   if (getBothSidedAxes(roles).any())
     return term.emitOpError() << "a relayout's input and output share an axis";
-  for (auto [dim, inputDim, outputDim] : llvm::enumerate(inputDims, outputDims))
-    if (getDimExtent(roles, inputDim) != getDimExtent(roles, outputDim))
+  for (int64_t dim = 0; dim < static_cast<int64_t>(inputDims.size()); ++dim)
+    if (roles.getDimExtent(/*isResult=*/false, 0, dim) !=
+        roles.getDimExtent(/*isResult=*/true, 0, dim))
       return term.emitOpError()
              << "a relayout's dimension " << dim
              << " has different extents on its input and output";

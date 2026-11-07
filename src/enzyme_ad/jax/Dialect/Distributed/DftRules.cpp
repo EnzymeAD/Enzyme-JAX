@@ -45,12 +45,11 @@ DftDimensions getDftDimensions(GrammarTermOp term) {
     return factors;
   };
   DftDimensions dimensions;
-  for (sdy::DimMappingAttr dim : roles.getMappings(false)[0].getDimMappings()) {
+  for (auto [index, dim] :
+       llvm::enumerate(roles.getMappings(false)[0].getDimMappings())) {
     dimensions.inputs.push_back(factorsOf(dim));
-    int64_t extent = 1;
-    for (AxisFactor factor : dimensions.inputs.back())
-      extent *= axis::getFactorExtent(factor);
-    dimensions.extents.push_back(extent);
+    dimensions.extents.push_back(
+        roles.getDimExtent(/*isResult=*/false, 0, index));
   }
   for (sdy::DimMappingAttr dim : roles.getMappings(true)[0].getDimMappings())
     dimensions.outputs.push_back(factorsOf(dim));
@@ -193,35 +192,54 @@ SmallVector<Attribute> blockSplits(GrammarTermOp term) {
   });
 }
 
-// One term reading `input` whose operator axes are `axes`, the i-th input
-// dimension holding `inputAxes[i]` and the i-th output dimension
-// `outputAxes[i]` (indices into `axes`).
-DerivationTensor buildTerm(DerivationBuilder &builder, MLIRContext *context,
-                           StringRef kind, Value input,
-                           ArrayRef<OperatorAxis> axes,
-                           ArrayRef<int64_t> inputAxes,
-                           ArrayRef<int64_t> outputAxes, DictionaryAttr params,
-                           Type elementType) {
-  SmallVector<int64_t> extents =
-      llvm::map_to_vector(axes, [](OperatorAxis axis) {
-        return static_cast<int64_t>(axis.getType().getExtent());
-      });
-  using TensorDims = SmallVector<SmallVector<int64_t>>;
-  auto dimsOf = [](ArrayRef<int64_t> indices) {
-    return llvm::map_to_vector(
-        indices, [](int64_t index) { return SmallVector<int64_t>{index}; });
-  };
-  OperatorAxesAttr roles =
-      OperatorAxesAttr::get(context, extents, {TensorDims(dimsOf(inputAxes))},
-                            {TensorDims(dimsOf(outputAxes))});
-  return builder.term(kind, {input}, axes, roles, params, {elementType})[0];
-}
+// Collects the operator axes of a one-input, one-output term whose every
+// logical dimension is a single axis, and builds the term. The i-th input
+// dimension pairs with the i-th output dimension.
+class TermAxes {
+public:
+  // `input` as the next input dimension, and `output` as the output dimension
+  // at the same position.
+  void addPair(OperatorAxis input, OperatorAxis output) {
+    inputDims.push_back(add(input));
+    outputDims.push_back(add(output));
+  }
+  // `axis` as the next dimension on both the input and the output.
+  void addCarried(OperatorAxis axis) {
+    int64_t index = add(axis);
+    inputDims.push_back(index);
+    outputDims.push_back(index);
+  }
+
+  DerivationTensor build(DerivationBuilder &builder, StringRef kind,
+                         Value input, DictionaryAttr params,
+                         Type elementType) const {
+    SmallVector<int64_t> extents =
+        llvm::map_to_vector(axes, [](OperatorAxis axis) {
+          return static_cast<int64_t>(axis.getType().getExtent());
+        });
+    auto dimsOf = [](ArrayRef<int64_t> indices) {
+      return llvm::map_to_vector(
+          indices, [](int64_t index) { return SmallVector<int64_t>{index}; });
+    };
+    OperatorAxesAttr roles = OperatorAxesAttr::get(
+        input.getContext(), extents, {dimsOf(inputDims)}, {dimsOf(outputDims)});
+    return builder.term(kind, {input}, axes, roles, params, {elementType})[0];
+  }
+
+private:
+  int64_t add(OperatorAxis axis) {
+    axes.push_back(axis);
+    return axes.size() - 1;
+  }
+
+  SmallVector<OperatorAxis> axes;
+  SmallVector<int64_t> inputDims, outputDims;
+};
 
 SmallVector<DerivationTensor> applyBlock(DerivationBuilder &builder,
                                          GrammarTermOp term, Attribute choice) {
   DftDimensions dimensions = getDftDimensions(term);
   ArrayRef<int64_t> tops = cast<DenseI64ArrayAttr>(choice).asArrayRef();
-  MLIRContext *context = term.getContext();
   DictionaryAttr params = term.getParams().value_or(nullptr);
   Type elementType = term.getTensor(/*isOutput=*/true, 0)
                          .getTensor()
@@ -252,74 +270,58 @@ SmallVector<DerivationTensor> applyBlock(DerivationBuilder &builder,
   }
 
   // Block 1: j_top to k_bot, through a fresh axis the relayout moves.
-  SmallVector<OperatorAxis> axes;
-  SmallVector<int64_t> inputAxes, outputAxes;
+  TermAxes block1;
   for (Dimension &dimension : split) {
     if (dimension.top == 1)
       continue;
     dimension.middle = builder.newAxis(dimension.top);
-    inputAxes.push_back(axes.size());
-    axes.push_back(builder.product(dimension.inputTop));
-    outputAxes.push_back(axes.size());
-    axes.push_back(builder.product({*dimension.middle}));
+    OperatorAxis input = builder.product(dimension.inputTop);
+    OperatorAxis output = builder.product({*dimension.middle});
+    block1.addPair(input, output);
   }
-  Value tensor = buildTerm(builder, context, "dft", term.getInputs()[0], axes,
-                           inputAxes, outputAxes, params, elementType);
+  Value tensor =
+      block1.build(builder, "dft", term.getInputs()[0], params, elementType);
 
   // Twiddles on the dimensions split inside.
   for (Dimension &dimension : split) {
     if (dimension.top == 1 || dimension.bottom == 1)
       continue;
-    SmallVector<OperatorAxis> pair = {builder.product({*dimension.middle}),
-                                      builder.product(dimension.inputBottom)};
-    OperatorAxesAttr roles =
-        OperatorAxesAttr::get(context, {dimension.top, dimension.bottom},
-                              {SmallVector<SmallVector<int64_t>>{{0}, {1}}},
-                              {SmallVector<SmallVector<int64_t>>{{0}, {1}}});
-    tensor = builder.term("twiddle", {tensor}, pair, roles, params,
-                          {elementType})[0];
+    TermAxes twiddle;
+    OperatorAxis middle = builder.product({*dimension.middle});
+    twiddle.addCarried(middle);
+    OperatorAxis bottom = builder.product(dimension.inputBottom);
+    twiddle.addCarried(bottom);
+    tensor = twiddle.build(builder, "twiddle", tensor, params, elementType);
   }
 
   // The relayout: block 1's outputs onto k_bot, and j_bot onto fresh axes.
-  axes.clear();
-  inputAxes.clear();
-  outputAxes.clear();
-  SmallVector<OperatorAxis> relayoutOutputs;
+  TermAxes relayout;
   for (Dimension &dimension : split) {
     if (dimension.top != 1) {
-      inputAxes.push_back(axes.size());
-      axes.push_back(builder.product({*dimension.middle}));
-      relayoutOutputs.push_back(builder.product(dimension.outputBottom));
+      OperatorAxis input = builder.product({*dimension.middle});
+      OperatorAxis output = builder.product(dimension.outputBottom);
+      relayout.addPair(input, output);
     }
     if (dimension.inBlock2()) {
       dimension.fresh = builder.newAxis(dimension.bottom);
-      inputAxes.push_back(axes.size());
-      axes.push_back(builder.product(dimension.inputBottom));
-      relayoutOutputs.push_back(builder.product({*dimension.fresh}));
+      OperatorAxis input = builder.product(dimension.inputBottom);
+      OperatorAxis output = builder.product({*dimension.fresh});
+      relayout.addPair(input, output);
     }
   }
-  for (OperatorAxis output : relayoutOutputs) {
-    outputAxes.push_back(axes.size());
-    axes.push_back(output);
-  }
-  tensor = buildTerm(builder, context, "relayout", tensor, axes, inputAxes,
-                     outputAxes,
-                     /*params=*/nullptr, elementType);
+  tensor = relayout.build(builder, "relayout", tensor,
+                          /*params=*/nullptr, elementType);
 
   // Block 2: the fresh j_bot to k_top, writing the key's output.
-  axes.clear();
-  inputAxes.clear();
-  outputAxes.clear();
+  TermAxes block2;
   for (Dimension &dimension : split) {
     if (!dimension.inBlock2())
       continue;
-    inputAxes.push_back(axes.size());
-    axes.push_back(builder.product({*dimension.fresh}));
-    outputAxes.push_back(axes.size());
-    axes.push_back(builder.product(dimension.outputTop));
+    OperatorAxis input = builder.product({*dimension.fresh});
+    OperatorAxis output = builder.product(dimension.outputTop);
+    block2.addPair(input, output);
   }
-  return {buildTerm(builder, context, "dft", tensor, axes, inputAxes,
-                    outputAxes, params, elementType)};
+  return {block2.build(builder, "dft", tensor, params, elementType)};
 }
 
 } // namespace

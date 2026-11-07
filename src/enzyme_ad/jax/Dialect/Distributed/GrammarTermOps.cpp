@@ -100,6 +100,14 @@ int64_t OperatorAxesAttr::getDigitStride(bool isResult, int64_t tensorIdx,
   return stride;
 }
 
+int64_t OperatorAxesAttr::getDimExtent(bool isResult, int64_t tensorIdx,
+                                       int64_t dim) const {
+  int64_t extent = 1;
+  for (int64_t axis : getDigits(isResult, tensorIdx, dim))
+    extent *= getAxisExtent(axis);
+  return extent;
+}
+
 SmallVector<OperatorAxesAttr::Occurrence>
 OperatorAxesAttr::getOccurrences(int64_t axis) const {
   SmallVector<Occurrence> occurrences;
