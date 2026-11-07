@@ -54,17 +54,25 @@ protected:
   // A dft description over `roles`, with the signature the registry gives,
   // as recognize() fills it in.
   TypedDescription dftTyped(OperatorAxesAttr roles, Type operandType,
-                            Type resultType) {
+                            Type resultType, StringRef kind = "dft") {
     BaseSignature signature =
-        getGrammarRegistry(&context).lookup("dft")->getBaseSignature(
+        getGrammarRegistry(&context).lookup(kind)->getBaseSignature(
             roles, /*params=*/nullptr);
-    return typed("dft", roles, std::move(signature.axes), {operandType},
+    return typed(kind, roles, std::move(signature.axes), {operandType},
                  {resultType});
+  }
+
+  // dft without its built-in rules, for tests that count the steps or choices
+  // of rules they register themselves.
+  void registerTestDft() {
+    GrammarRegistry &registry = getGrammarRegistry(&context);
+    registry.registerEntry("test.dft", *registry.lookup("dft"));
   }
 
   // A dft's description over `type`, transforming its minor dimension, the
   // way the fft recognizer describes it.
-  TypedDescription dftDescription(RankedTensorType type) {
+  TypedDescription dftDescription(RankedTensorType type,
+                                  StringRef kind = "dft") {
     int64_t rank = type.getRank();
     SmallVector<int64_t> extents(type.getShape());
     extents.push_back(type.getShape().back());
@@ -74,7 +82,8 @@ protected:
       resultDims.push_back({dim});
     }
     resultDims.back() = {rank};
-    return dftTyped(axes(extents, {operandDims}, {resultDims}), type, type);
+    return dftTyped(axes(extents, {operandDims}, {resultDims}), type, type,
+                    kind);
   }
 
   // A one-input, one-output dft term reading `in` and writing `out` through
@@ -161,49 +170,50 @@ protected:
 
   Attribute choice(int64_t value) { return opBuilder.getI64IntegerAttr(value); }
 
-  // Registers "split" on dft: for each f of 2, 4 and 8 that properly divides
-  // the extent n of <([i])->([j])>, a dft over the major digits of i and j
-  // (extent f), with i's minor digit as batch, then a dft over the minor
-  // digits (extent n / f), with j's major digit as batch.
-  void registerSplit() {
+  // Registers "split" on the dft-like `kind`: for each f of 2, 4 and 8 that
+  // properly divides the extent n of <([i])->([j])>, a `kind` term over the
+  // major digits of i and j (extent f), with i's minor digit as batch, then a
+  // `kind` term over the minor digits (extent n / f), with j's major digit as
+  // batch.
+  void registerSplit(StringRef kind = "dft") {
     getGrammarRegistry(&context).registerRule(
-        "dft",
-        {"split",
-         [&](GrammarTermOp term) {
-           int64_t extent = term.getRoles().getAxisExtent(0);
-           SmallVector<Attribute> choices;
-           for (int64_t major : {2, 4, 8})
-             if (major < extent && extent % major == 0)
-               choices.push_back(choice(major));
-           return choices;
-         },
-         [&](DerivationBuilder &ruleBuilder, GrammarTermOp term,
-             Attribute choiceAttr) {
-           SmallVector<SmallVector<Value>> factors =
-               term.getOperatorAxisFactors();
-           auto in = cast<AxisFactor>(factors[0][0]);
-           auto out = cast<AxisFactor>(factors[1][0]);
-           int64_t major = cast<IntegerAttr>(choiceAttr).getInt();
-           int64_t minor = axis::getFactorExtent(in) / major;
-           SmallVector<AxisFactor> inDigits =
-               ruleBuilder.split(in, {major, minor});
-           SmallVector<AxisFactor> outDigits =
-               ruleBuilder.split(out, {major, minor});
-           DerivationTensor middle =
-               ruleBuilder.term("dft", {term.getInputs()[0]},
-                                {ruleBuilder.product({inDigits[0]}),
-                                 ruleBuilder.product({outDigits[0]})},
-                                axes({major, major}, {{{0}}}, {{{1}}}),
-                                /*params=*/nullptr, {complex()})[0];
-           return ruleBuilder.term("dft", {middle},
-                                   {ruleBuilder.product({inDigits[1]}),
-                                    ruleBuilder.product({outDigits[1]})},
-                                   axes({minor, minor}, {{{0}}}, {{{1}}}),
-                                   /*params=*/nullptr, {complex()});
-         }});
+        kind, {"split",
+               [&](GrammarTermOp term) {
+                 int64_t extent = term.getRoles().getAxisExtent(0);
+                 SmallVector<Attribute> choices;
+                 for (int64_t major : {2, 4, 8})
+                   if (major < extent && extent % major == 0)
+                     choices.push_back(choice(major));
+                 return choices;
+               },
+               [&, kind](DerivationBuilder &ruleBuilder, GrammarTermOp term,
+                         Attribute choiceAttr) {
+                 SmallVector<SmallVector<Value>> factors =
+                     term.getOperatorAxisFactors();
+                 auto in = cast<AxisFactor>(factors[0][0]);
+                 auto out = cast<AxisFactor>(factors[1][0]);
+                 int64_t major = cast<IntegerAttr>(choiceAttr).getInt();
+                 int64_t minor = axis::getFactorExtent(in) / major;
+                 SmallVector<AxisFactor> inDigits =
+                     ruleBuilder.split(in, {major, minor});
+                 SmallVector<AxisFactor> outDigits =
+                     ruleBuilder.split(out, {major, minor});
+                 DerivationTensor middle =
+                     ruleBuilder.term(kind, {term.getInputs()[0]},
+                                      {ruleBuilder.product({inDigits[0]}),
+                                       ruleBuilder.product({outDigits[0]})},
+                                      axes({major, major}, {{{0}}}, {{{1}}}),
+                                      /*params=*/nullptr, {complex()})[0];
+                 return ruleBuilder.term(kind, {middle},
+                                         {ruleBuilder.product({inDigits[1]}),
+                                          ruleBuilder.product({outDigits[1]})},
+                                         axes({minor, minor}, {{{0}}}, {{{1}}}),
+                                         /*params=*/nullptr, {complex()});
+               }});
   }
 
-  // The step of `key` that is the choice `value` of its one rule.
+  // The step of `key` whose choice is `value`. Registered test rules choose
+  // integers, which no built-in rule's choice equals.
   StepRef stepWithChoice(BottomUpExpander &expander, KeyId key, int64_t value) {
     ArrayRef<Step> steps = expander.steps(key);
     for (auto [index, step] : llvm::enumerate(steps))
@@ -545,12 +555,14 @@ TEST_F(DerivationExpanderTest, UnregisteredTermKindWarns) {
 
 // Each kind lists its own rules, in registration order.
 TEST_F(DerivationExpanderTest, RulesListPerKindInRegistrationOrder) {
+  registerTestDft();
   GrammarRegistry &registry = getGrammarRegistry(&context);
-  RuleId first = registry.registerRule("dft", {"first", nullptr, nullptr});
+  RuleId first = registry.registerRule("test.dft", {"first", nullptr, nullptr});
   RuleId other = registry.registerRule("twiddle", {"other", nullptr, nullptr});
-  RuleId second = registry.registerRule("dft", {"second", nullptr, nullptr});
+  RuleId second =
+      registry.registerRule("test.dft", {"second", nullptr, nullptr});
 
-  EXPECT_EQ(SmallVector<RuleId>(registry.getRules("dft")),
+  EXPECT_EQ(SmallVector<RuleId>(registry.getRules("test.dft")),
             (SmallVector<RuleId>{first, second}));
   EXPECT_EQ(SmallVector<RuleId>(registry.getRules("twiddle")),
             (SmallVector<RuleId>{other}));
@@ -562,26 +574,29 @@ TEST_F(DerivationExpanderTest, RulesListPerKindInRegistrationOrder) {
 // registration order and the rule's own order. splits runs on the key's
 // instance. A kind without rules has only its base step.
 TEST_F(DerivationExpanderTest, StepsListedOncePerKey) {
+  registerTestDft();
   GrammarRegistry &registry = getGrammarRegistry(&context);
   int splitsCalls = 0;
   SmallVector<OperatorAxesAttr> seenRoles;
   RuleId pairs = registry.registerRule(
-      "dft", {"pairs",
-              [&](GrammarTermOp term) {
-                ++splitsCalls;
-                seenRoles.push_back(term.getRoles());
-                return SmallVector<Attribute>{choice(1), choice(2)};
-              },
-              nullptr});
-  RuleId single =
-      registry.registerRule("dft", {"single",
-                                    [&](GrammarTermOp) {
-                                      ++splitsCalls;
-                                      return SmallVector<Attribute>{choice(3)};
-                                    },
-                                    nullptr});
+      "test.dft", {"pairs",
+                   [&](GrammarTermOp term) {
+                     ++splitsCalls;
+                     seenRoles.push_back(term.getRoles());
+                     return SmallVector<Attribute>{choice(1), choice(2)};
+                   },
+                   nullptr});
+  RuleId single = registry.registerRule(
+      "test.dft", {"single",
+                   [&](GrammarTermOp) {
+                     ++splitsCalls;
+                     return SmallVector<Attribute>{choice(3)};
+                   },
+                   nullptr});
   BottomUpExpander expander(&context);
-  KeyId dft = expander.intern(dftDescription(tensor({2, 8}, complex()))).first;
+  KeyId dft =
+      expander.intern(dftDescription(tensor({2, 8}, complex()), "test.dft"))
+          .first;
 
   ArrayRef<Step> steps = expander.steps(dft);
   ASSERT_EQ(steps.size(), 4u);
@@ -612,9 +627,10 @@ TEST_F(DerivationExpanderTest, StepsListedOncePerKey) {
 // rule built: a dft as two dfts through a fresh middle axis. The occurrences
 // come in IR order and connect through the middle tensor, which both mention.
 TEST_F(DerivationExpanderTest, GraphIndexesTheRuleOnFirstRequest) {
+  registerTestDft();
   int applyCalls = 0;
   getGrammarRegistry(&context).registerRule(
-      "dft",
+      "test.dft",
       {"two-stages",
        [&](GrammarTermOp) { return SmallVector<Attribute>{choice(0)}; },
        [&](DerivationBuilder &ruleBuilder, GrammarTermOp term, Attribute) {
@@ -625,17 +641,18 @@ TEST_F(DerivationExpanderTest, GraphIndexesTheRuleOnFirstRequest) {
          auto out = cast<AxisFactor>(factors[1][0]);
          AxisFactor middle = ruleBuilder.newAxis(axis::getFactorExtent(in));
          DerivationTensor middleTensor = ruleBuilder.term(
-             "dft", {term.getInputs()[0]},
+             "test.dft", {term.getInputs()[0]},
              {ruleBuilder.product({in}), ruleBuilder.product({middle})},
              term.getRoles(),
              /*params=*/nullptr, {complex()})[0];
          return ruleBuilder.term(
-             "dft", {middleTensor},
+             "test.dft", {middleTensor},
              {ruleBuilder.product({middle}), ruleBuilder.product({out})},
              term.getRoles(), /*params=*/nullptr, {complex()});
        }});
   BottomUpExpander expander(&context);
-  KeyId dft = expander.intern(dftDescription(tensor({8}, complex()))).first;
+  KeyId dft =
+      expander.intern(dftDescription(tensor({8}, complex()), "test.dft")).first;
   ASSERT_EQ(expander.steps(dft).size(), 2u);
   EXPECT_EQ(applyCalls, 0);
 
@@ -857,9 +874,10 @@ TEST_F(DerivationExpanderTest, RefinedSpecHasOneRootPerFactor) {
 // the index on an instance of its own, the instance is left as it was, and
 // building a choice's IR again gives IR with that index.
 TEST_F(DerivationExpanderTest, OneInstanceServesEveryChoice) {
-  registerSplit();
+  registerTestDft();
+  registerSplit("test.dft");
   OperatorSpec spec =
-      PropagationKey::from(dftDescription(tensor({16}, complex())))
+      PropagationKey::from(dftDescription(tensor({16}, complex()), "test.dft"))
           .key.getSpec();
   Instance instance = buildInstance(spec);
   std::string before, after;
@@ -884,10 +902,11 @@ TEST_F(DerivationExpanderTest, OneInstanceServesEveryChoice) {
 // root's factors, and nothing when the root is bound to one factor of 6. It
 // creates no ops either way.
 TEST_F(DerivationExpanderTest, CheckSpliceReportsCutsThatDontNest) {
-  registerSplit();
-  Instance instance =
-      buildInstance(PropagationKey::from(dftDescription(tensor({6}, complex())))
-                        .key.getSpec());
+  registerTestDft();
+  registerSplit("test.dft");
+  Instance instance = buildInstance(
+      PropagationKey::from(dftDescription(tensor({6}, complex()), "test.dft"))
+          .key.getSpec());
   SmallVector<std::pair<RuleId, Attribute>> ruleChoices = choices(instance);
   ASSERT_EQ(ruleChoices.size(), 1u);
   RebuiltStep step =

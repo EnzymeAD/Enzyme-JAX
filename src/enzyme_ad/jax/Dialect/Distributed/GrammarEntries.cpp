@@ -255,6 +255,7 @@ void registerBuiltinGrammarEntries(GrammarRegistry &registry) {
   registry.registerEntry(
       "relayout", {relayoutSignature, /*peelBatch=*/nullptr, relayoutVerify});
   registry.registerRecognizer(recognizeComplexFft);
+  registerDftRules(registry);
 }
 
 } // namespace mlir::enzyme::distributed

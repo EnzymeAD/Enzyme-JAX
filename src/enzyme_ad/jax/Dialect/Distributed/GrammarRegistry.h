@@ -267,8 +267,12 @@ SmallVector<SmallVector<int64_t>> getDependence(MLIRContext *context,
 // term's verifier and the kinds' `verify`.
 std::string getTensorPositionName(bool isOutput, int64_t tensorPosition);
 
-// Registers the kinds and recognizers the distributed compiler itself defines.
+// Registers the kinds, recognizers and rules the distributed compiler itself
+// defines.
 void registerBuiltinGrammarEntries(GrammarRegistry &registry);
+
+// Registers the rules on `dft` (DftRules.cpp).
+void registerDftRules(GrammarRegistry &registry);
 
 // The registry of the DistributedDialect, which must be loaded in `context`.
 GrammarRegistry &getGrammarRegistry(MLIRContext *context);

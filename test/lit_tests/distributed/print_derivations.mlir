@@ -3,9 +3,10 @@
 
 // distributed-print-derivations reports each described op's propagation key
 // and the strings its derivations achieve, best first, each with the step its
-// witness takes. With no rules registered on these kinds, each set is just
-// the base step's string: an axis the base case shards gets its own class,
-// and axes sharing a tensor overlap.
+// witness takes. The Shardy-described kinds have no rules, so each of their
+// sets is just the base step's string: an axis the base case shards gets its
+// own class, and axes sharing a tensor overlap. A dft derives through the
+// block rule.
 
 // A contraction: every axis is base-shardable, and each pair shares a tensor.
 // CHECK: remark: derivations of sdy.stablehlo.dot_general
@@ -47,10 +48,36 @@ func.func @reduce_max(%a: tensor<4x8xf32>) -> tensor<4xf32> {
 
 // -----
 
-// An fft is a dft key, which no base case shards.
-// CHECK: remark: derivations of dft
-// CHECK-NEXT: 0: 0:[L=8], 1:[L=8] by base
+// An 8-point fft is a dft key, whose base case shards nothing. Its block
+// splits 4·2 and 2·4 each free the bottom of one side whole and two digits
+// of 2 on the other; neither dominates, and both dominate the base. With
+// max-set-size=1 the better-ranked one stays, and the set is truncated.
+// CHECK: remark: derivations of dft roles #distributed.operator_axes<([i])->([j]) {i=8, j=8}>
+// CHECK-NEXT: 0: 0:[L=2 c0=2 c1=2], 1:[L=2 c2=4] overlaps c0/c1 by block(array<i64: 4>)
+// CHECK-NEXT: 1: 0:[L=2 c0=4], 1:[L=2 c1=2 c2=2] overlaps c1/c2 by block(array<i64: 2>)
+// CHECK-NOT: {{^ +2: }}
+// ONE: warning: derivation dropped 1 strings over max-set-size 1 at the set of dft
+// ONE: remark: derivations of dft {{.*}} (truncated)
+// ONE-NEXT: 0: 0:[L=2 c0=2 c1=2], 1:[L=2 c2=4] overlaps c0/c1 by block(array<i64: 4>)
+// ONE-NOT: {{^ +1: }}
 func.func @fft(%a: tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>> {
   %0 = stablehlo.fft %a, type = FFT, length = [8] : (tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
   return %0 : tensor<4x8xcomplex<f32>>
+}
+
+// -----
+
+// A 4x4 2-D fft. Separating whole dimensions frees the input of the dimension
+// transformed second and the output of the one transformed first, each whole;
+// splitting one dimension 2·2 inside frees the other dimension whole on both
+// sides. Vector-radix (2·2 on both) is dominated by the inside splits.
+// CHECK: remark: derivations of dft roles #distributed.operator_axes<([i, j])->([k, l]) {i=4, j=4, k=4, l=4}>
+// CHECK-NEXT: 0: 0:[L=2 c0=2], 1:[c1=4], 2:[L=2 c2=2], 3:[c3=4] overlaps c0/c1, c2/c3 by block(array<i64: 2, 1>)
+// CHECK-NEXT: 1: 0:[L=2 c0=2], 1:[c1=4], 2:[c2=4], 3:[L=2 c3=2] overlaps c0/c1, c2/c3 by block(array<i64: 4, 1>)
+// CHECK-NEXT: 2: 0:[c0=4], 1:[L=2 c1=2], 2:[L=2 c2=2], 3:[c3=4] overlaps c0/c1, c2/c3 by block(array<i64: 1, 4>)
+// CHECK-NEXT: 3: 0:[c0=4], 1:[L=2 c1=2], 2:[c2=4], 3:[L=2 c3=2] overlaps c0/c1, c2/c3 by block(array<i64: 1, 2>)
+// CHECK-NOT: {{^ +4: }}
+func.func @fft_2d(%a: tensor<4x4xcomplex<f32>>) -> tensor<4x4xcomplex<f32>> {
+  %0 = stablehlo.fft %a, type = FFT, length = [4, 4] : (tensor<4x4xcomplex<f32>>) -> tensor<4x4xcomplex<f32>>
+  return %0 : tensor<4x4xcomplex<f32>>
 }
