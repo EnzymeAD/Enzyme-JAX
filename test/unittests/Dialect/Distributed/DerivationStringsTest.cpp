@@ -1,0 +1,505 @@
+// Unit tests for derivation strings: canonical form and the StringDomain
+// operations a traversal is built from. Every expectation follows from the
+// algebra's rules, worked by hand: a meet merges aligned digits, a class that
+// overlaps itself is local, unaligned stretches are local, and factoring only
+// goes down.
+
+#include "src/enzyme_ad/jax/Dialect/Distributed/DerivationStrings.h"
+
+#include "llvm/Support/raw_ostream.h"
+#include "gtest/gtest.h"
+
+namespace mlir::enzyme::distributed {
+
+// Prints a failed comparison's strings through gtest.
+void PrintTo(const CanonicalString &value, std::ostream *os) {
+  std::string text;
+  llvm::raw_string_ostream stream(text);
+  stream << value;
+  *os << text;
+}
+
+namespace {
+
+using Labels = SmallVector<CanonicalString::Label>;
+using Pieces = SmallVector<SmallVector<StringPiece>>;
+using Overlaps = SmallVector<CanonicalString::Overlap>;
+using Digits = SmallVector<SmallVector<DigitId>>;
+
+StringPiece piece(uint64_t extent, unsigned stringClass) {
+  return {extent, stringClass};
+}
+StringPiece local(uint64_t extent) { return {extent, std::nullopt}; }
+
+CanonicalString string(Labels labels, Pieces pieces, Overlaps overlaps = {}) {
+  return CanonicalString::get(std::move(labels), std::move(pieces), overlaps);
+}
+
+// Labels are sorted, and classes renumber by first appearance over them.
+TEST(CanonicalStringTest, OrdersLabelsAndNumbersClasses) {
+  EXPECT_EQ(string({5, 2}, {{piece(4, 3)}, {piece(4, 9)}}, {{3, 9}}),
+            string({2, 5}, {{piece(4, 0)}, {piece(4, 1)}}, {{0, 1}}));
+}
+
+// Strings differing only in class names are equal.
+TEST(CanonicalStringTest, IgnoresClassNames) {
+  EXPECT_EQ(string({0, 1}, {{piece(4, 7)}, {piece(4, 7)}}),
+            string({0, 1}, {{piece(4, 0)}, {piece(4, 0)}}));
+}
+
+// A different mapping shape is a different string.
+TEST(CanonicalStringTest, DistinguishesShapes) {
+  EXPECT_NE(string({0, 1}, {{piece(4, 0)}, {piece(4, 0)}}),
+            string({0, 1}, {{piece(4, 0)}, {piece(4, 1)}}));
+}
+
+// Adjacent local pieces coalesce, and extent-1 pieces go.
+TEST(CanonicalStringTest, CoalescesLocalPieces) {
+  EXPECT_EQ(string({0}, {{local(2), local(3), piece(1, 0), piece(2, 1)}}),
+            string({0}, {{local(6), piece(2, 0)}}));
+}
+
+// Local pieces separated by a class stay apart: the class keeps its position.
+TEST(CanonicalStringTest, KeepsLocalPiecesApartAroundAClass) {
+  EXPECT_NE(string({0}, {{local(2), piece(3, 0), local(2)}}),
+            string({0}, {{local(4), piece(3, 0)}}));
+}
+
+// An overlap with a class that has no piece left has nothing to say.
+TEST(CanonicalStringTest, DropsOverlapsOfAbsentClasses) {
+  EXPECT_EQ(string({0}, {{piece(4, 0)}}, {{0, 1}}),
+            string({0}, {{piece(4, 0)}}));
+}
+
+// Merging two classes that overlap leaves only "both local".
+TEST(StringCombineTest, UnionOfConflictingClassesIsLocal) {
+  CanonicalString merged = string({0, 1}, {{piece(4, 0)}, {piece(4, 0)}});
+  CanonicalString conflicting =
+      string({0, 1}, {{piece(4, 0)}, {piece(4, 1)}}, {{0, 1}});
+  EXPECT_EQ(StringDomain::combine(merged, conflicting),
+            string({0, 1}, {{local(4)}, {local(4)}}));
+}
+
+// Two factorings with no common refinement are local across the stretch.
+TEST(StringCombineTest, UnalignedFactoringsAreLocal) {
+  CanonicalString twoThree =
+      string({0}, {{piece(2, 0), piece(3, 1)}}, {{0, 1}});
+  CanonicalString threeTwo =
+      string({0}, {{piece(3, 0), piece(2, 1)}}, {{0, 1}});
+  EXPECT_EQ(StringDomain::combine(twoThree, threeTwo),
+            string({0}, {{local(6)}}));
+}
+
+// A coarse digit factors at the borders of the finer string.
+TEST(StringCombineTest, FactorsAtNestingBorders) {
+  CanonicalString coarse = string({0}, {{piece(6, 0)}});
+  CanonicalString fine = string({0}, {{piece(2, 0), piece(3, 1)}}, {{0, 1}});
+  EXPECT_EQ(StringDomain::combine(coarse, fine), fine);
+}
+
+// Factoring a class factors all of it, outer to outer, with the pieces of each
+// label kept distinct.
+TEST(StringCombineTest, FactoringReachesTheWholeClass) {
+  CanonicalString merged = string({0, 1}, {{piece(6, 0)}, {piece(6, 0)}});
+  CanonicalString factored =
+      string({0}, {{piece(2, 0), piece(3, 1)}}, {{0, 1}});
+  EXPECT_EQ(StringDomain::combine(merged, factored),
+            string({0, 1},
+                   {{piece(2, 0), piece(3, 1)}, {piece(2, 0), piece(3, 1)}},
+                   {{0, 1}}));
+}
+
+// Merging two pieces of one label localizes them without changing any label's
+// extent.
+TEST(StringCombineTest, UnionOfPiecesOfOneLabelKeepsExtents) {
+  CanonicalString merged =
+      string({0, 1, 2}, {{piece(2, 0)}, {piece(2, 0)}, {piece(4, 1)}});
+  CanonicalString factored = string(
+      {0, 1, 2}, {{piece(2, 0)}, {piece(2, 1)}, {piece(2, 0), piece(2, 1)}});
+  EXPECT_EQ(StringDomain::combine(merged, factored),
+            string({0, 1, 2}, {{local(2)}, {local(2)}, {local(4)}}));
+}
+
+// A local piece that meets a class of its own label localizes the class and
+// keeps the label's extent.
+TEST(StringCombineTest, UnionOfALocalPieceAndItsSiblingKeepsExtents) {
+  CanonicalString merged = string({0, 1}, {{piece(2, 0)}, {piece(2, 0)}});
+  CanonicalString mixed =
+      string({0, 1, 2}, {{local(2)}, {piece(2, 0)}, {local(2), piece(2, 0)}});
+  EXPECT_EQ(StringDomain::combine(merged, mixed),
+            string({0, 1, 2}, {{local(2)}, {local(2)}, {local(4)}}));
+}
+
+// The meet doesn't depend on which string came first.
+TEST(StringCombineTest, IsCommutativeOnFactoredLabels) {
+  CanonicalString merged =
+      string({0, 1, 2}, {{piece(2, 0)}, {piece(2, 0)}, {piece(4, 1)}});
+  CanonicalString factored = string(
+      {0, 1, 2}, {{piece(2, 0)}, {piece(2, 1)}, {piece(2, 0), piece(2, 1)}});
+  EXPECT_EQ(StringDomain::combine(merged, factored),
+            StringDomain::combine(factored, merged));
+}
+
+// Local spreads through a class.
+TEST(StringCombineTest, LocalSpreadsThroughAClass) {
+  CanonicalString merged = string({0, 1}, {{piece(4, 0)}, {piece(4, 0)}});
+  CanonicalString pinned = string({0}, {{local(4)}});
+  EXPECT_EQ(StringDomain::combine(merged, pinned),
+            string({0, 1}, {{local(4)}, {local(4)}}));
+}
+
+// The result covers both strings' labels, and connects them only through the
+// label they share.
+TEST(StringCombineTest, ConnectsStringsThroughSharedLabels) {
+  CanonicalString first =
+      string({0, 1}, {{piece(4, 0)}, {piece(4, 1)}}, {{0, 1}});
+  CanonicalString second = string({1, 2}, {{piece(4, 0)}, {piece(4, 0)}});
+  EXPECT_EQ(StringDomain::combine(first, second),
+            string({0, 1, 2}, {{piece(4, 0)}, {piece(4, 1)}, {piece(4, 1)}},
+                   {{0, 1}}));
+}
+
+// Hiding one digit of a class keeps the class and its overlaps on the rest.
+TEST(StringHideTest, SubstitutesAMergedDigitAndCarriesItsOverlaps) {
+  CanonicalString value = string(
+      {0, 1, 2}, {{piece(4, 0)}, {piece(4, 0)}, {piece(4, 1)}}, {{0, 1}});
+  EXPECT_EQ(StringDomain::hide(value, {0}),
+            string({1, 2}, {{piece(4, 0)}, {piece(4, 1)}}, {{0, 1}}));
+}
+
+// Hiding a label whose classes both survive keeps the overlap between them.
+TEST(StringHideTest, KeepsTheOverlapOfAHiddenLabelsPieces) {
+  CanonicalString value = string(
+      {0, 1, 2}, {{piece(2, 0), piece(2, 1)}, {piece(2, 0)}, {piece(2, 1)}});
+  EXPECT_EQ(StringDomain::hide(value, {0}),
+            string({1, 2}, {{piece(2, 0)}, {piece(2, 1)}}, {{0, 1}}));
+}
+
+// A hidden digit merged with nothing goes, with its overlaps.
+TEST(StringHideTest, DropsADigitMergedWithNothing) {
+  CanonicalString value =
+      string({0, 1}, {{piece(4, 0)}, {piece(4, 1)}}, {{0, 1}});
+  EXPECT_EQ(StringDomain::hide(value, {1}), string({0}, {{piece(4, 0)}}));
+}
+
+// External digits land on their key axes major-first, and the rest is hidden.
+TEST(StringFinishTest, LaysOutExternalDigitsOnKeyAxes) {
+  CanonicalString value =
+      string({3, 5, 8}, {{piece(2, 0)}, {piece(3, 1)}, {piece(5, 2)}},
+             {{0, 1}, {1, 2}});
+  EXPECT_EQ(StringDomain::finish(value, Digits{{5, 3}}),
+            string({0}, {{piece(3, 0), piece(2, 1)}}, {{0, 1}}));
+}
+
+// A digit keeps its class across key axes.
+TEST(StringFinishTest, KeepsAMergeAcrossKeyAxes) {
+  CanonicalString value = string({3, 5}, {{piece(4, 0)}, {piece(4, 0)}});
+  EXPECT_EQ(StringDomain::finish(value, Digits{{3}, {5}}),
+            string({0, 1}, {{piece(4, 0)}, {piece(4, 0)}}));
+}
+
+// Local pieces from neighbouring digits coalesce on their key axis.
+TEST(StringFinishTest, CoalescesLocalDigits) {
+  CanonicalString value = string({3, 5}, {{local(2)}, {local(3)}});
+  EXPECT_EQ(StringDomain::finish(value, Digits{{3, 5}}),
+            string({0}, {{local(6)}}));
+}
+
+// A key axis cut across digits factors its class at their border.
+TEST(StringRelabelTest, CutsAPieceAtDigitBorders) {
+  SmallVector<uint64_t> extents = {1, 1, 1, 2, 1, 3};
+  EXPECT_EQ(StringDomain::relabel(string({0}, {{piece(6, 0)}}), Digits{{3, 5}},
+                                  extents),
+            string({3, 5}, {{piece(2, 0)}, {piece(3, 1)}}, {{0, 1}}));
+}
+
+// Unit digits, and the digits of a unit axis, read back with no pieces.
+TEST(StringRelabelTest, UnitDigitsHaveNoPieces) {
+  SmallVector<uint64_t> extents = {2, 1, 3, 1};
+  CanonicalString value = string({0, 1}, {{piece(6, 0)}, {}});
+  EXPECT_EQ(StringDomain::relabel(value, Digits{{0, 1, 2}, {3}}, extents),
+            string({0, 1, 2, 3}, {{piece(2, 0)}, {}, {piece(3, 1)}, {}}));
+}
+
+// Pieces that don't nest in the digits are local.
+TEST(StringRelabelTest, UnalignedDigitsAreLocal) {
+  SmallVector<uint64_t> extents = {3, 2};
+  CanonicalString value = string({0}, {{piece(2, 0), piece(3, 1)}}, {{0, 1}});
+  EXPECT_EQ(StringDomain::relabel(value, Digits{{0, 1}}, extents),
+            string({0, 1}, {{local(3)}, {local(2)}}));
+}
+
+// A union across key axes stays one class on the digits.
+TEST(StringRelabelTest, KeepsAMergeAcrossKeyAxes) {
+  SmallVector<uint64_t> extents = {4, 4};
+  CanonicalString value = string({0, 1}, {{piece(4, 0)}, {piece(4, 0)}});
+  EXPECT_EQ(StringDomain::relabel(value, Digits{{0}, {1}}, extents),
+            string({0, 1}, {{piece(4, 0)}, {piece(4, 0)}}));
+}
+
+// Axes landing on one digit union its siblings on another axis: those stay
+// local, each at its own extent.
+TEST(StringRelabelTest, SharedDigitKeepsTheExtentsOfFactoredAxes) {
+  SmallVector<uint64_t> extents = {2, 4};
+  CanonicalString value = string(
+      {0, 1, 2}, {{piece(2, 0)}, {piece(2, 1)}, {piece(2, 0), piece(2, 1)}});
+  EXPECT_EQ(StringDomain::relabel(value, Digits{{0}, {0}, {1}}, extents),
+            string({0, 1}, {{local(2)}, {local(4)}}));
+}
+
+// A digit two conflicting axes both land on identifies them, so it is local.
+TEST(StringRelabelTest, SharedDigitOfConflictingAxesIsLocal) {
+  SmallVector<uint64_t> extents = {4};
+  CanonicalString value =
+      string({0, 1}, {{piece(4, 0)}, {piece(4, 1)}}, {{0, 1}});
+  EXPECT_EQ(StringDomain::relabel(value, Digits{{0}, {0}}, extents),
+            string({0}, {{local(4)}}));
+}
+
+// The digits of one tensor stay mutually distinct.
+TEST(StringOverlapTest, KeepsDigitsOfATensorDistinct) {
+  SmallVector<uint64_t> extents = {2, 3, 5};
+  EXPECT_EQ(StringDomain::overlap({0, 2}, extents),
+            string({0, 2}, {{piece(2, 0)}, {piece(5, 1)}}, {{0, 1}}));
+}
+
+// The tensor rule meets a rule's union at local.
+TEST(StringOverlapTest, UnionOfDigitsOnOneTensorIsLocal) {
+  SmallVector<uint64_t> extents = {4, 4};
+  CanonicalString merged = string({0, 1}, {{piece(4, 0)}, {piece(4, 0)}});
+  EXPECT_EQ(
+      StringDomain::combine(merged, StringDomain::overlap({0, 1}, extents)),
+      string({0, 1}, {{local(4)}, {local(4)}}));
+}
+
+// A string that keeps digits free dominates one that fuses them; the reverse
+// doesn't hold.
+TEST(StringDominatesTest, AFreeStringDominatesAMergedOne) {
+  CanonicalString free = string({0, 1}, {{piece(4, 0)}, {piece(4, 1)}});
+  CanonicalString merged = string({0, 1}, {{piece(4, 0)}, {piece(4, 0)}});
+  EXPECT_TRUE(StringDomain::dominates(free, merged));
+  EXPECT_FALSE(StringDomain::dominates(merged, free));
+}
+
+// Local admits the fewest assignments.
+TEST(StringDominatesTest, AClassDominatesLocal) {
+  CanonicalString shardable = string({0}, {{piece(4, 0)}});
+  CanonicalString pinned = string({0}, {{local(4)}});
+  EXPECT_TRUE(StringDomain::dominates(shardable, pinned));
+  EXPECT_FALSE(StringDomain::dominates(pinned, shardable));
+}
+
+// An overlap only removes assignments.
+TEST(StringDominatesTest, FewerOverlapsDominate) {
+  CanonicalString free = string({0, 1}, {{piece(4, 0)}, {piece(4, 1)}});
+  CanonicalString apart =
+      string({0, 1}, {{piece(4, 0)}, {piece(4, 1)}}, {{0, 1}});
+  EXPECT_TRUE(StringDomain::dominates(free, apart));
+  EXPECT_FALSE(StringDomain::dominates(apart, free));
+}
+
+// A digit admits every sub-factoring; its factored form only those at its
+// border.
+TEST(StringDominatesTest, AnUnfactoredDigitDominatesItsFactoredForm) {
+  CanonicalString whole = string({0}, {{piece(6, 0)}});
+  CanonicalString factored =
+      string({0}, {{piece(2, 0), piece(3, 1)}}, {{0, 1}});
+  EXPECT_TRUE(StringDomain::dominates(whole, factored));
+  EXPECT_FALSE(StringDomain::dominates(factored, whole));
+}
+
+// A union and an overlap of the same digits each admit something the other
+// doesn't, so both stay.
+TEST(StringDominatesTest, AMergeAndAnOverlapAreIncomparable) {
+  CanonicalString merged = string({0, 1}, {{piece(4, 0)}, {piece(4, 0)}});
+  CanonicalString apart =
+      string({0, 1}, {{piece(4, 0)}, {piece(4, 1)}}, {{0, 1}});
+  EXPECT_FALSE(StringDomain::dominates(merged, apart));
+  EXPECT_FALSE(StringDomain::dominates(apart, merged));
+}
+
+// Incomparable factorings of one digit are alternatives.
+TEST(StringDominatesTest, UnalignedFactoringsAreIncomparable) {
+  CanonicalString twoThree =
+      string({0}, {{piece(2, 0), piece(3, 1)}}, {{0, 1}});
+  CanonicalString threeTwo =
+      string({0}, {{piece(3, 0), piece(2, 1)}}, {{0, 1}});
+  EXPECT_FALSE(StringDomain::dominates(twoThree, threeTwo));
+  EXPECT_FALSE(StringDomain::dominates(threeTwo, twoThree));
+}
+
+// Pieces of one label overlap whether or not they say so, so both spellings
+// are one string.
+TEST(CanonicalStringTest, AddsOverlapsBetweenPiecesOfALabel) {
+  EXPECT_EQ(string({0}, {{piece(2, 0), piece(2, 1)}}),
+            string({0}, {{piece(2, 0), piece(2, 1)}}, {{0, 1}}));
+}
+
+// Classes of coprime extent can't take the same assignment, so an overlap
+// between them is dropped; one between classes sharing a factor stays.
+TEST(CanonicalStringTest, DropsOverlapsBetweenCoprimeClasses) {
+  EXPECT_EQ(string({0, 1}, {{piece(2, 0)}, {piece(3, 1)}}, {{0, 1}}),
+            string({0, 1}, {{piece(2, 0)}, {piece(3, 1)}}));
+  EXPECT_NE(string({0, 1}, {{piece(4, 0)}, {piece(2, 1)}}, {{0, 1}}),
+            string({0, 1}, {{piece(4, 0)}, {piece(2, 1)}}));
+}
+
+// A string meets itself unchanged, so a factored string dominates itself.
+TEST(StringCombineTest, IsIdempotentOnFactoredLabels) {
+  CanonicalString factored = string({0}, {{piece(2, 0), piece(3, 1)}});
+  EXPECT_EQ(StringDomain::combine(factored, factored), factored);
+  EXPECT_TRUE(StringDomain::dominates(factored, factored));
+}
+
+// Three meets agree in either grouping: only the minor 2 stays shardable.
+TEST(StringCombineTest, IsAssociative) {
+  CanonicalString a =
+      string({0}, {{local(3), piece(3, 0), local(2), piece(2, 1)}});
+  CanonicalString b = string({0}, {{piece(2, 0), piece(3, 1), piece(6, 2)}});
+  CanonicalString c = string({0}, {{local(9), piece(4, 0)}});
+  CanonicalString expected = string({0}, {{local(18), piece(2, 0)}});
+  EXPECT_EQ(StringDomain::combine(StringDomain::combine(a, b), c), expected);
+  EXPECT_EQ(StringDomain::combine(a, StringDomain::combine(b, c)), expected);
+}
+
+// The meet keeps every piece both sides admit: of [2 2 3 3] against [3 12],
+// only the minor 3 lies inside one digit of each side.
+TEST(StringCombineTest, KeepsTheSharedPieceOfMisalignedDigits) {
+  CanonicalString fine =
+      string({0}, {{piece(2, 0), piece(2, 1), piece(3, 2), piece(3, 3)}});
+  CanonicalString coarse = string({0}, {{piece(3, 0), piece(12, 1)}});
+  EXPECT_EQ(StringDomain::combine(fine, coarse),
+            string({0}, {{local(12), piece(3, 0)}}));
+}
+
+// Equal strings dominate each other, so pruning needs a tie-break.
+TEST(StringDominatesTest, EqualStringsDominateEachOther) {
+  CanonicalString value = string({0}, {{piece(4, 0)}});
+  EXPECT_TRUE(StringDomain::dominates(value, value));
+}
+
+// Less local extent ranks first, even against merges and overlaps.
+TEST(StringRankTest, LocalExtentComesFirst) {
+  CanonicalString merged = string(
+      {0, 1, 2}, {{piece(4, 0)}, {piece(4, 0)}, {piece(2, 1)}}, {{0, 1}});
+  CanonicalString pinned =
+      string({0, 1, 2}, {{piece(4, 0)}, {piece(4, 1)}, {local(2)}});
+  EXPECT_TRUE(StringDomain::rankLess(merged, pinned));
+  EXPECT_FALSE(StringDomain::rankLess(pinned, merged));
+}
+
+// With equal local extent, fewer merges rank first, even against overlaps.
+TEST(StringRankTest, MergesComeBeforeOverlaps) {
+  CanonicalString apart =
+      string({0, 1}, {{piece(4, 0)}, {piece(4, 1)}}, {{0, 1}});
+  CanonicalString merged = string({0, 1}, {{piece(4, 0)}, {piece(4, 0)}});
+  EXPECT_TRUE(StringDomain::rankLess(apart, merged));
+  EXPECT_FALSE(StringDomain::rankLess(merged, apart));
+}
+
+// With equal merges, fewer overlaps rank first.
+TEST(StringRankTest, FewerOverlapsRankFirst) {
+  CanonicalString free = string({0, 1}, {{piece(4, 0)}, {piece(4, 1)}});
+  CanonicalString apart =
+      string({0, 1}, {{piece(4, 0)}, {piece(4, 1)}}, {{0, 1}});
+  EXPECT_TRUE(StringDomain::rankLess(free, apart));
+  EXPECT_FALSE(StringDomain::rankLess(apart, free));
+}
+
+// Strings equal on every criterion still order one way, and a string doesn't
+// precede itself.
+TEST(StringRankTest, IsTotalOnDistinctStrings) {
+  CanonicalString twoThree =
+      string({0}, {{piece(2, 0), piece(3, 1)}}, {{0, 1}});
+  CanonicalString threeTwo =
+      string({0}, {{piece(3, 0), piece(2, 1)}}, {{0, 1}});
+  EXPECT_NE(StringDomain::rankLess(twoThree, threeTwo),
+            StringDomain::rankLess(threeTwo, twoThree));
+  EXPECT_FALSE(StringDomain::rankLess(twoThree, twoThree));
+}
+
+class StringTerminalTest : public ::testing::Test {
+protected:
+  StringTerminalTest() { context.loadDialect<DistributedDialect>(); }
+
+  using TensorAxes = SmallVector<SmallVector<int64_t>>;
+
+  // The base string of an unregistered kind's key, which keeps the signature
+  // given here and peels nothing.
+  CanonicalString terminal(ArrayRef<int64_t> extents,
+                           ArrayRef<TensorAxes> operands,
+                           ArrayRef<TensorAxes> results,
+                           SmallVector<AxisSignature> signature) {
+    Type f32 = Float32Type::get(&context);
+    auto tensorTypes = [&](size_t count) {
+      return SmallVector<Type>(count, RankedTensorType::get({1}, f32));
+    };
+    TypedDescription description{
+        GrammarDescription{
+            StringAttr::get(&context, "sdy.test"),
+            OperatorAxesAttr::get(&context, extents, operands, results),
+            /*params=*/nullptr, BaseSignature{std::move(signature)}},
+        tensorTypes(operands.size()), tensorTypes(results.size())};
+    return StringDomain::terminal(PropagationKey::from(description).key);
+  }
+
+  MLIRContext context;
+};
+
+// Every axis of a matmul shards by itself; axes sharing a tensor overlap, so
+// all three pairs do.
+TEST_F(StringTerminalTest, Matmul) {
+  EXPECT_EQ(terminal({2, 4, 8}, {{{0}, {1}}, {{1}, {2}}}, {{{0}, {2}}},
+                     {AxisSignature::parallel(),
+                      AxisSignature::reduce(stablehlo::ReduceOpKind::Add),
+                      AxisSignature::parallel()}),
+            string({0, 1, 2}, {{piece(2, 0)}, {piece(4, 1)}, {piece(8, 2)}},
+                   {{0, 1}, {0, 2}, {1, 2}}));
+}
+
+// Elementwise operands share their axes, which is one class per axis.
+TEST_F(StringTerminalTest, Elementwise) {
+  EXPECT_EQ(terminal({2, 4}, {{{0}, {1}}, {{0}, {1}}}, {{{0}, {1}}},
+                     {AxisSignature::parallel(), AxisSignature::parallel()}),
+            string({0, 1}, {{piece(2, 0)}, {piece(4, 1)}}, {{0, 1}}));
+}
+
+// A reduced axis is on the operand only and still shards.
+TEST_F(StringTerminalTest, Reduce) {
+  EXPECT_EQ(terminal({2, 4}, {{{0}, {1}}}, {{{0}}},
+                     {AxisSignature::parallel(),
+                      AxisSignature::reduce(stablehlo::ReduceOpKind::Add)}),
+            string({0, 1}, {{piece(2, 0)}, {piece(4, 1)}}, {{0, 1}}));
+}
+
+// Local and custom axes are local in the base case; the overlap between them
+// has nothing left to say.
+TEST_F(StringTerminalTest, LocalAndCustomAxesAreLocal) {
+  EXPECT_EQ(terminal({2, 4, 8}, {{{0}, {1}, {2}}}, {{{0}, {1}, {2}}},
+                     {AxisSignature::local(), AxisSignature::custom(),
+                      AxisSignature::parallel()}),
+            string({0, 1, 2}, {{local(2)}, {local(4)}, {piece(8, 0)}}));
+}
+
+// A custom-terminal axis is shardable by itself, such as a relayout's.
+TEST_F(StringTerminalTest, CustomTerminalAxisShards) {
+  EXPECT_EQ(terminal({4}, {{{0}}}, {{{0}}}, {AxisSignature::customTerminal()}),
+            string({0}, {{piece(4, 0)}}));
+}
+
+// Axes that share no tensor don't overlap.
+TEST_F(StringTerminalTest, AxesOnSeparateTensorsDontOverlap) {
+  EXPECT_EQ(terminal({2, 4}, {{{0}}}, {{{1}}},
+                     {AxisSignature::parallel(), AxisSignature::parallel()}),
+            string({0, 1}, {{piece(2, 0)}, {piece(4, 1)}}));
+}
+
+// An extent-1 axis has no pieces.
+TEST_F(StringTerminalTest, UnitAxisHasNoPieces) {
+  EXPECT_EQ(terminal({1, 4}, {{{0}, {1}}}, {{{0}, {1}}},
+                     {AxisSignature::parallel(), AxisSignature::parallel()}),
+            string({0, 1}, {{}, {piece(4, 0)}}));
+}
+
+} // namespace
+} // namespace mlir::enzyme::distributed

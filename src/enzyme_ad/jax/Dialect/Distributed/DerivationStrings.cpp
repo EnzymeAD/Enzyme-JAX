@@ -1,0 +1,453 @@
+#include "DerivationStrings.h"
+
+#include "src/enzyme_ad/jax/Dialect/Axis/IncrementalAxisConstraints.h"
+
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
+#include "llvm/ADT/SmallSet.h"
+#include "llvm/Support/MathExtras.h"
+#include "llvm/Support/raw_ostream.h"
+
+#include <algorithm>
+#include <numeric>
+#include <tuple>
+
+namespace mlir::enzyme::distributed {
+namespace {
+
+using axis::AxisSymbol;
+using axis::IncrementalAxisConstraints;
+using Label = CanonicalString::Label;
+using Overlap = CanonicalString::Overlap;
+
+// Drops extent-1 pieces, which can't be sharded, and coalesces adjacent local
+// pieces.
+SmallVector<StringPiece> normalizePieces(ArrayRef<StringPiece> pieces) {
+  SmallVector<StringPiece> result;
+  for (const StringPiece &piece : pieces) {
+    if (piece.extent == 1)
+      continue;
+    if (!piece.stringClass && !result.empty() && !result.back().stringClass)
+      result.back().extent *= piece.extent;
+    else
+      result.push_back(piece);
+  }
+  return result;
+}
+
+// Each class's canonical number, in order of first appearance.
+DenseMap<unsigned, unsigned>
+numberClasses(ArrayRef<SmallVector<StringPiece>> pieces) {
+  DenseMap<unsigned, unsigned> numbers;
+  for (ArrayRef<StringPiece> labelPieces : pieces)
+    for (const StringPiece &piece : labelPieces)
+      if (piece.stringClass)
+        numbers.try_emplace(*piece.stringClass, numbers.size());
+  return numbers;
+}
+
+#ifndef NDEBUG
+// See CanonicalString::get.
+bool classesAreWellFormed(ArrayRef<SmallVector<StringPiece>> pieces) {
+  DenseMap<unsigned, uint64_t> extents;
+  for (ArrayRef<StringPiece> labelPieces : pieces) {
+    llvm::SmallSet<unsigned, 4> seen;
+    for (const StringPiece &piece : labelPieces) {
+      if (!piece.stringClass)
+        continue;
+      if (!seen.insert(*piece.stringClass).second)
+        return false;
+      auto [it, inserted] =
+          extents.try_emplace(*piece.stringClass, piece.extent);
+      if (!inserted && it->second != piece.extent)
+        return false;
+    }
+  }
+  return true;
+}
+#endif
+
+// A throwaway solver over the labels of the strings added to it. Nothing is
+// shared between strings or kept afterwards.
+class StringWorkspace {
+public:
+  // Adds the string's constraints on its labels.
+  void add(const CanonicalString &value) {
+    DenseMap<unsigned, AxisSymbol> classSymbols;
+    SmallVector<SmallVector<AxisSymbol>> pieceSymbols =
+        instantiatePieces(value, classSymbols);
+    // A value's overlaps go in before its meets: a meet pairing two
+    // overlapping digits localizes them instead of merging, while an overlap
+    // added after the merge would name one symbol twice.
+    for (auto [lhs, rhs] : value.getOverlaps())
+      constraints.overlap({classSymbols.at(lhs), classSymbols.at(rhs)});
+    // Local pieces too: canonical overlaps don't mention them, but merging one
+    // with another piece of its label would repeat a digit in the label.
+    for (ArrayRef<AxisSymbol> symbols : pieceSymbols)
+      constraints.overlap(symbols);
+    for (auto [index, label] : llvm::enumerate(value.getLabels()))
+      if (!pieceSymbols[index].empty())
+        constraints.meet({labelSymbol(label, value.getLabelExtent(index))},
+                         pieceSymbols[index]);
+  }
+
+  // Identifies `label` with `digits`, major-first, whose symbols are shared
+  // across calls, so a digit named twice identifies what it is named for.
+  void identify(Label label, ArrayRef<DigitId> digits,
+                ArrayRef<uint64_t> digitExtents) {
+    // A label with no pieces (extent 1) has no symbol and nothing to identify.
+    auto it = labels.find(label);
+    if (it == labels.end()) {
+      assert(llvm::all_of(
+                 digits,
+                 [&](DigitId digit) { return digitExtents[digit] == 1; }) &&
+             "a unit label's digits are unit");
+      return;
+    }
+    SmallVector<AxisSymbol> symbols;
+    for (DigitId digit : digits)
+      if (digitExtents[digit] != 1)
+        symbols.push_back(digitSymbol(digit, digitExtents[digit]));
+    constraints.meet({it->second}, symbols);
+  }
+
+  // The string the constraints leave on `targets` of the workspace's labels.
+  CanonicalString readBack(ArrayRef<Label> targets) {
+    return read(targets, labels);
+  }
+  // The string the constraints leave on `digits`.
+  CanonicalString readBackDigits(ArrayRef<DigitId> digits) {
+    return read(digits, digitSymbols);
+  }
+
+private:
+  AxisSymbol labelSymbol(Label label, uint64_t extent) {
+    return getOrCreate(labels, label, extent);
+  }
+  AxisSymbol digitSymbol(DigitId digit, uint64_t extent) {
+    return getOrCreate(digitSymbols, digit, extent);
+  }
+  static AxisSymbol getOrCreate(DenseMap<size_t, AxisSymbol> &symbols,
+                                size_t name, uint64_t extent) {
+    auto it = symbols.find(name);
+    if (it != symbols.end())
+      return it->second;
+    AxisSymbol symbol = AxisSymbol::create(extent);
+    symbols.try_emplace(name, symbol);
+    return symbol;
+  }
+
+  // One symbol per piece: one per class, shared by the class's pieces, and a
+  // local one per local piece. A class's symbols are fresh, so strings connect
+  // only through their labels.
+  SmallVector<SmallVector<AxisSymbol>>
+  instantiatePieces(const CanonicalString &value,
+                    DenseMap<unsigned, AxisSymbol> &classSymbols) {
+    SmallVector<SmallVector<AxisSymbol>> result;
+    for (size_t index = 0; index < value.getLabels().size(); ++index) {
+      SmallVector<AxisSymbol> &symbols = result.emplace_back();
+      for (const StringPiece &piece : value.getPieces(index)) {
+        if (!piece.stringClass) {
+          AxisSymbol local = AxisSymbol::create(piece.extent);
+          constraints.localize({local});
+          symbols.push_back(local);
+          continue;
+        }
+        auto [it, inserted] =
+            classSymbols.try_emplace(*piece.stringClass, AxisSymbol());
+        if (inserted)
+          it->second = AxisSymbol::create(piece.extent);
+        symbols.push_back(it->second);
+      }
+    }
+    return result;
+  }
+
+  CanonicalString read(ArrayRef<size_t> names,
+                       const DenseMap<size_t, AxisSymbol> &symbols) {
+    SmallVector<Label> resultLabels(names);
+    SmallVector<SmallVector<StringPiece>> pieces;
+    DenseMap<AxisSymbol, unsigned> rootClasses;
+    SmallVector<AxisSymbol> roots;
+    for (size_t name : names) {
+      SmallVector<StringPiece> &labelPieces = pieces.emplace_back();
+      // Unit labels and digits get no symbol, and read back with no pieces.
+      auto it = symbols.find(name);
+      if (it == symbols.end())
+        continue;
+      for (AxisSymbol root : constraints.resolve(it->second)) {
+        if (constraints.isLocal(root)) {
+          labelPieces.push_back({root.getExtent(), std::nullopt});
+          continue;
+        }
+        auto [classIt, inserted] =
+            rootClasses.try_emplace(root, rootClasses.size());
+        if (inserted)
+          roots.push_back(root);
+        labelPieces.push_back({root.getExtent(), classIt->second});
+      }
+    }
+
+    SmallVector<Overlap> overlaps;
+    for (auto [rootClass, root] : llvm::enumerate(roots))
+      for (AxisSymbol other : constraints.overlapping(root)) {
+        auto it = rootClasses.find(other);
+        if (it != rootClasses.end() && it->second > rootClass)
+          overlaps.emplace_back(rootClass, it->second);
+      }
+    return CanonicalString::get(std::move(resultLabels), std::move(pieces),
+                                overlaps);
+  }
+
+  IncrementalAxisConstraints constraints;
+  DenseMap<size_t, AxisSymbol> labels;
+  DenseMap<size_t, AxisSymbol> digitSymbols;
+};
+
+// What a string's rank compares first: its local extent, merges and overlaps.
+std::tuple<uint64_t, size_t, size_t> rankOf(const CanonicalString &value) {
+  uint64_t localExtent = 1;
+  size_t numPieces = 0;
+  llvm::SmallSet<unsigned, 8> classes;
+  for (size_t index = 0; index < value.getLabels().size(); ++index)
+    for (const StringPiece &piece : value.getPieces(index)) {
+      if (!piece.stringClass) {
+        localExtent = llvm::SaturatingMultiply(localExtent, piece.extent);
+        continue;
+      }
+      ++numPieces;
+      classes.insert(*piece.stringClass);
+    }
+  return {localExtent, numPieces - classes.size(), value.getOverlaps().size()};
+}
+
+// Lays out a string's pieces as comparable numbers, local before class 0.
+SmallVector<uint64_t> structureOf(const CanonicalString &value) {
+  SmallVector<uint64_t> structure;
+  for (auto [index, label] : llvm::enumerate(value.getLabels())) {
+    structure.push_back(label);
+    for (const StringPiece &piece : value.getPieces(index)) {
+      structure.push_back(piece.extent);
+      structure.push_back(piece.stringClass ? *piece.stringClass + 1 : 0);
+    }
+  }
+  for (auto [lhs, rhs] : value.getOverlaps()) {
+    structure.push_back(lhs);
+    structure.push_back(rhs);
+  }
+  return structure;
+}
+
+} // namespace
+
+CanonicalString
+CanonicalString::get(SmallVector<Label> labels,
+                     SmallVector<SmallVector<StringPiece>> pieces,
+                     ArrayRef<Overlap> overlaps) {
+  assert(labels.size() == pieces.size() && "pieces per label");
+  SmallVector<size_t> order(labels.size());
+  std::iota(order.begin(), order.end(), 0);
+  llvm::sort(order,
+             [&](size_t lhs, size_t rhs) { return labels[lhs] < labels[rhs]; });
+
+  CanonicalString result;
+  for (size_t index : order) {
+    assert((result.labels.empty() || result.labels.back() < labels[index]) &&
+           "labels must be distinct");
+    result.labels.push_back(labels[index]);
+    result.pieces.push_back(normalizePieces(pieces[index]));
+  }
+  assert(classesAreWellFormed(result.pieces) && "malformed classes");
+
+  DenseMap<unsigned, unsigned> numbers = numberClasses(result.pieces);
+  for (SmallVector<StringPiece> &labelPieces : result.pieces)
+    for (StringPiece &piece : labelPieces)
+      if (piece.stringClass)
+        piece.stringClass = numbers.at(*piece.stringClass);
+
+  for (ArrayRef<StringPiece> labelPieces : result.pieces)
+    for (auto [position, piece] : llvm::enumerate(labelPieces))
+      if (piece.stringClass)
+        for (const StringPiece &other : labelPieces.drop_front(position + 1))
+          if (other.stringClass)
+            result.overlaps.push_back(
+                std::minmax(*piece.stringClass, *other.stringClass));
+
+  for (auto [lhs, rhs] : overlaps) {
+    auto lhsNumber = numbers.find(lhs), rhsNumber = numbers.find(rhs);
+    if (lhsNumber == numbers.end() || rhsNumber == numbers.end())
+      continue;
+    assert(lhsNumber->second != rhsNumber->second &&
+           "a class overlapping itself is local");
+    result.overlaps.push_back(
+        std::minmax(lhsNumber->second, rhsNumber->second));
+  }
+  // Classes of coprime extent can share no mesh atom, so their overlap forbids
+  // nothing; keeping it would give one string two forms. Classes of unequal
+  // extent sharing a factor can still share an atom, so their overlaps stay.
+  // Factoring keeps a class's extent a divisor and merges pair equal extents,
+  // so coprime classes stay coprime through later meets.
+  DenseMap<unsigned, uint64_t> classExtents;
+  for (ArrayRef<StringPiece> labelPieces : result.pieces)
+    for (const StringPiece &piece : labelPieces)
+      if (piece.stringClass)
+        classExtents.try_emplace(*piece.stringClass, piece.extent);
+  llvm::erase_if(result.overlaps, [&](const Overlap &overlap) {
+    return std::gcd(classExtents.at(overlap.first),
+                    classExtents.at(overlap.second)) == 1;
+  });
+
+  llvm::sort(result.overlaps);
+  result.overlaps.erase(
+      std::unique(result.overlaps.begin(), result.overlaps.end()),
+      result.overlaps.end());
+  return result;
+}
+
+uint64_t CanonicalString::getLabelExtent(size_t index) const {
+  uint64_t extent = 1;
+  for (const StringPiece &piece : pieces[index])
+    extent *= piece.extent;
+  return extent;
+}
+
+void CanonicalString::print(raw_ostream &os) const {
+  llvm::interleaveComma(
+      llvm::seq<size_t>(0, labels.size()), os, [&](size_t index) {
+        os << labels[index] << ":[";
+        llvm::interleave(
+            pieces[index], os,
+            [&](const StringPiece &piece) {
+              if (piece.stringClass)
+                os << "c" << *piece.stringClass << "=" << piece.extent;
+              else
+                os << "L=" << piece.extent;
+            },
+            " ");
+        os << "]";
+      });
+  if (overlaps.empty())
+    return;
+  os << " overlaps ";
+  llvm::interleaveComma(overlaps, os, [&](const Overlap &overlap) {
+    os << "c" << overlap.first << "/c" << overlap.second;
+  });
+}
+
+llvm::raw_ostream &operator<<(llvm::raw_ostream &os,
+                              const CanonicalString &value) {
+  value.print(os);
+  return os;
+}
+
+CanonicalString StringDomain::terminal(const PropagationKey &key) {
+  OperatorAxesAttr roles = key.getRoles();
+  SmallVector<Overlap> overlaps;
+  for (bool isResult : {false, true})
+    for (sdy::TensorMappingAttr mapping : roles.getMappings(isResult)) {
+      SmallVector<int64_t> axes;
+      for (sdy::DimMappingAttr dim : mapping.getDimMappings())
+        llvm::append_range(axes, dim.getFactorIndices());
+      for (auto [position, axis] : llvm::enumerate(axes))
+        for (int64_t other : ArrayRef(axes).drop_front(position + 1))
+          overlaps.emplace_back(axis, other);
+    }
+
+  SmallVector<Label> labels;
+  SmallVector<SmallVector<StringPiece>> pieces;
+  for (auto [axis, extent] : llvm::enumerate(roles.getAxisExtents())) {
+    labels.push_back(axis);
+    pieces.push_back({{static_cast<uint64_t>(extent),
+                       key.isBaseShardable(axis) ? std::optional<unsigned>(axis)
+                                                 : std::nullopt}});
+  }
+  return CanonicalString::get(std::move(labels), std::move(pieces), overlaps);
+}
+
+CanonicalString StringDomain::relabel(const CanonicalString &value,
+                                      ArrayRef<SmallVector<DigitId>> axisDigits,
+                                      ArrayRef<uint64_t> digitExtents) {
+  StringWorkspace workspace;
+  workspace.add(value);
+  SmallVector<DigitId> digits;
+  for (auto [axis, digitsOfAxis] : llvm::enumerate(axisDigits)) {
+    workspace.identify(axis, digitsOfAxis, digitExtents);
+    llvm::append_range(digits, digitsOfAxis);
+  }
+  llvm::sort(digits);
+  digits.erase(std::unique(digits.begin(), digits.end()), digits.end());
+  return workspace.readBackDigits(digits);
+}
+
+CanonicalString StringDomain::overlap(ArrayRef<DigitId> digits,
+                                      ArrayRef<uint64_t> digitExtents) {
+  SmallVector<Label> labels(digits);
+  SmallVector<SmallVector<StringPiece>> pieces;
+  SmallVector<Overlap> overlaps;
+  for (auto [index, digit] : llvm::enumerate(digits)) {
+    pieces.push_back({{digitExtents[digit], static_cast<unsigned>(index)}});
+    for (unsigned other = 0; other < index; ++other)
+      overlaps.emplace_back(other, index);
+  }
+  return CanonicalString::get(std::move(labels), std::move(pieces), overlaps);
+}
+
+CanonicalString StringDomain::combine(const CanonicalString &lhs,
+                                      const CanonicalString &rhs) {
+  StringWorkspace workspace;
+  workspace.add(lhs);
+  workspace.add(rhs);
+  return workspace.readBack(axis::atomSetUnion(axis::AtomSet(lhs.getLabels()),
+                                               axis::AtomSet(rhs.getLabels())));
+}
+
+CanonicalString StringDomain::hide(const CanonicalString &value,
+                                   ArrayRef<DigitId> digits) {
+  SmallVector<Label> labels;
+  SmallVector<SmallVector<StringPiece>> pieces;
+  for (auto [index, label] : llvm::enumerate(value.getLabels())) {
+    if (llvm::is_contained(digits, label))
+      continue;
+    labels.push_back(label);
+    pieces.emplace_back(value.getPieces(index));
+  }
+  return CanonicalString::get(std::move(labels), std::move(pieces),
+                              value.getOverlaps());
+}
+
+CanonicalString StringDomain::finish(const CanonicalString &value,
+                                     ArrayRef<SmallVector<DigitId>> external) {
+  SmallVector<Label> labels;
+  SmallVector<SmallVector<StringPiece>> pieces;
+  for (auto [axis, digits] : llvm::enumerate(external)) {
+    labels.push_back(axis);
+    SmallVector<StringPiece> &axisPieces = pieces.emplace_back();
+    for (DigitId digit : digits) {
+      const Label *position = llvm::lower_bound(value.getLabels(), digit);
+      assert(position != value.getLabels().end() && *position == digit &&
+             "finish needs every external digit");
+      llvm::append_range(axisPieces,
+                         value.getPieces(position - value.getLabels().begin()));
+    }
+  }
+  return CanonicalString::get(std::move(labels), std::move(pieces),
+                              value.getOverlaps());
+}
+
+bool StringDomain::dominates(const CanonicalString &lhs,
+                             const CanonicalString &rhs) {
+  assert(lhs.getLabels() == rhs.getLabels() &&
+         "dominance compares strings on the same labels");
+  return lhs == rhs || combine(lhs, rhs) == rhs;
+}
+
+bool StringDomain::rankLess(const CanonicalString &lhs,
+                            const CanonicalString &rhs) {
+  auto lhsRank = rankOf(lhs), rhsRank = rankOf(rhs);
+  if (lhsRank != rhsRank)
+    return lhsRank < rhsRank;
+  return structureOf(lhs) < structureOf(rhs);
+}
+
+} // namespace mlir::enzyme::distributed
