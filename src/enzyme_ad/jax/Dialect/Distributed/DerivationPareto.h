@@ -1,0 +1,119 @@
+#ifndef ENZYME_AD_JAX_DIALECT_DISTRIBUTED_DERIVATION_PARETO_H
+#define ENZYME_AD_JAX_DIALECT_DISTRIBUTED_DERIVATION_PARETO_H
+
+#include "DerivationExpander.h"
+#include "DerivationStrings.h"
+
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
+
+#include <unordered_map>
+#include <vector>
+
+namespace mlir::enzyme::distributed {
+
+// The traversal layer of the derivation engine: for each key, the strings its
+// derivations achieve that no other derivation's string dominates. Values go
+// through StringDomain only and are never looked into here.
+
+// A string with the choices that give it: a step of its key, and for each of
+// the step's occurrences an index into the occurrence key's set.
+struct Witness {
+  StepRef step;
+  SmallVector<unsigned> children;
+};
+
+struct ParetoEntry {
+  StringDomain::Value value;
+  Witness witness;
+};
+
+struct ParetoOptions {
+  // The most strings kept per key and per elimination frontier; 0 keeps every
+  // non-dominated string, which can grow without bound.
+  unsigned maxSetSize = 8;
+  // A derivation more than this many keys deep, counting the requested key,
+  // fails the request.
+  unsigned maxDepth = 64;
+  // How many of each rule's choices, in its preference order, to expand per
+  // key; 0 expands every choice.
+  unsigned stepsPerRule = 0;
+};
+
+// One string a step achieves on its key's axes, and the index into each
+// occurrence's set it was derived from.
+struct EliminatedString {
+  StringDomain::Value value;
+  SmallVector<unsigned> children;
+};
+
+// The non-dominated strings of one rule step: `sets` gives, per occurrence of
+// `graph`, the strings its key can take, on its key axes. The result is on the
+// step's external digits laid out on its key's axes (StringDomain::finish),
+// ordered best first by StringDomain::rankLess.
+//
+// Each occurrence's strings are relabelled onto the step's digits, and each
+// tensor contributes the overlap of its digits. Digits shared by name
+// identify; nothing else links occurrences.
+//
+// Over `maxSetSize` (0: unbounded), a frontier keeps its best strings by rank
+// and reports how many it dropped to `onEvict`.
+std::vector<EliminatedString>
+eliminate(const StepGraph &graph,
+          ArrayRef<SmallVector<StringDomain::Value>> sets, unsigned maxSetSize,
+          llvm::function_ref<void(size_t dropped)> onEvict = {});
+
+// Prints a step as `base` or `<rule>(<choice>)`.
+void printStep(raw_ostream &os, BottomUpExpander &expander, StepRef ref);
+
+// A memoized bottom-up traversal over a BottomUpExpander, keeping for each key
+// its non-dominated strings: the base step's terminal string and every rule
+// step's eliminated strings, pruned together.
+//
+// - Sets are final once returned, so a witness's indices into its children's
+//   sets stay valid for the engine's lifetime.
+// - An eviction is a real loss of freedom: it warns each time, naming the key
+//   and where it happened, and counts toward evictions(). A truncated set is
+//   still sound and is cached.
+// - With maxSetSize = 1 each key keeps one string, which is the best one only
+//   when combining strings is monotone in rank.
+// - A key reached again while it is being derived, or deeper than maxDepth,
+//   is an error naming the chain of keys. Every key on the chain fails, and
+//   none of them is cached.
+class ParetoDerivationEngine {
+public:
+  ParetoDerivationEngine(BottomUpExpander &expander,
+                         ParetoOptions options = {});
+
+  // The key's set, best first by rank. Diagnostics raised while deriving it
+  // are reported at `loc`.
+  FailureOr<ArrayRef<ParetoEntry>> set(KeyId id, Location loc);
+
+  // How many strings were evicted while deriving the key's own set, at its
+  // set or at one of its steps' frontiers.
+  unsigned evictions(KeyId id) const { return evictionCounts.lookup(id); }
+
+  // The derivation entry `index` of the key's set stands for. set(id) must
+  // have succeeded.
+  Derivation derivation(KeyId id, unsigned index);
+
+private:
+  FailureOr<std::vector<ParetoEntry>> derive(KeyId id, Location loc);
+  void printChain(raw_ostream &os, KeyId last) const;
+
+  BottomUpExpander &expander;
+  ParetoOptions options;
+  // Node-based, so a set handed out stays put while later keys are added.
+  std::unordered_map<KeyId, std::vector<ParetoEntry>> sets;
+  DenseMap<KeyId, unsigned> evictionCounts;
+  // The keys being derived, outermost first.
+  SmallVector<KeyId> stack;
+};
+
+// The string of one fixed derivation.
+StringDomain::Value evaluate(BottomUpExpander &expander,
+                             const Derivation &derivation);
+
+} // namespace mlir::enzyme::distributed
+
+#endif // ENZYME_AD_JAX_DIALECT_DISTRIBUTED_DERIVATION_PARETO_H

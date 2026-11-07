@@ -313,6 +313,10 @@ uint64_t CanonicalString::getLabelExtent(size_t index) const {
 }
 
 void CanonicalString::print(raw_ostream &os) const {
+  if (labels.empty()) {
+    os << "[]";
+    return;
+  }
   llvm::interleaveComma(
       llvm::seq<size_t>(0, labels.size()), os, [&](size_t index) {
         os << labels[index] << ":[";

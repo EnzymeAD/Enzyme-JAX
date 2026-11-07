@@ -957,6 +957,32 @@ def PrintGrammarOperatorsPass
   ];
 }
 
+def PrintDerivationsPass
+    : Pass<"distributed-print-derivations", "::mlir::ModuleOp"> {
+  let summary = "Debug pass: reports each op's derivation key and its "
+                "non-dominated strings as remarks.";
+  let description = [{
+    One remark per op that describe() describes: its propagation key, then
+    each string of the key's set, best first, with the step its witness
+    takes (`base`, or `<rule>(<choice>)`):
+
+      derivations of <key>
+        0: <string> by <step>
+
+    A set that lost strings to max-set-size is marked `(truncated)`, and each
+    eviction also warns. The program is left unchanged.
+  }];
+  let dependentDialects = [
+    "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
+    "mlir::func::FuncDialect"
+  ];
+  let options = [
+    Option<"maxSetSize", "max-set-size", "unsigned", "8",
+           "The most strings kept per key and per elimination frontier; 0 "
+           "keeps every non-dominated string">,
+  ];
+}
+
 def PrintPrimitiveFootprintsPass
     : Pass<"distributed-print-primitive-footprints", "::mlir::ModuleOp"> {
   let summary = "Test pass: prints the closed-form footprint of one primitive "
