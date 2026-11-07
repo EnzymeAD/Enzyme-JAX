@@ -969,8 +969,13 @@ def PrintDerivationsPass
       derivations of <key>
         0: <string> by <step>
 
-    A set that lost strings to max-set-size is marked `(truncated)`, and each
-    eviction also warns. The program is left unchanged.
+    A key already derived before the op asked for it, by an earlier op or
+    pass in the context, is marked `(cached)` after the key, then
+    `(truncated)` if its set lost strings to max-set-size (each eviction also
+    warns, when the set is derived). The pass shares the context's derivation
+    cache at the default max-set-size; any other value derives in a private
+    engine over the cache's expander, where only repeats within the run are
+    cached. The program is left unchanged.
   }];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",

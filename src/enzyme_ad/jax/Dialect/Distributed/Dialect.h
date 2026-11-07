@@ -37,6 +37,8 @@ template <typename TypeTy> struct TypedOpResult {
 
 // Defined in GrammarRegistry.h, which itself needs this header's attributes.
 class GrammarRegistry;
+// Defined in DerivationCache.h.
+class DerivationCache;
 } // namespace mlir::enzyme::distributed
 
 // Include the dialect

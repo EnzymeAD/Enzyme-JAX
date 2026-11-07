@@ -1,5 +1,7 @@
 // RUN: enzymexlamlir-opt --split-input-file --distributed-print-derivations %s 2>&1 >/dev/null | FileCheck %s
 // RUN: enzymexlamlir-opt --split-input-file --distributed-print-derivations=max-set-size=1 %s 2>&1 >/dev/null | FileCheck %s --check-prefix=ONE
+// RUN: enzymexlamlir-opt --split-input-file --pass-pipeline='builtin.module(distributed-print-derivations,distributed-print-derivations)' %s 2>&1 >/dev/null | FileCheck %s --check-prefix=TWICE
+// RUN: enzymexlamlir-opt --split-input-file --pass-pipeline='builtin.module(distributed-print-derivations,distributed-print-derivations{max-set-size=1})' %s 2>&1 >/dev/null | FileCheck %s --check-prefix=MIXED
 
 // distributed-print-derivations reports each described op's propagation key
 // and the strings its derivations achieve, best first, each with the step its
@@ -15,6 +17,11 @@
 // ONE: remark: derivations of sdy.stablehlo.dot_general
 // ONE-NOT: (truncated)
 // ONE-NEXT: 0: 0:[c0=4], 1:[c1=8], 2:[c2=16] overlaps c0/c1, c0/c2, c1/c2 by base
+// A second pass in the same context finds the first pass's set. Only the
+// second pass's remark carries (cached), so the sequence is unambiguous.
+// TWICE: remark: derivations of sdy.stablehlo.dot_general
+// TWICE-NOT: (cached)
+// TWICE: remark: derivations of sdy.stablehlo.dot_general {{.*}} (cached)
 func.func @dot_general(%a: tensor<4x8xf32>, %b: tensor<8x16xf32>) -> tensor<4x16xf32> {
   %0 = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0] : (tensor<4x8xf32>, tensor<8x16xf32>) -> tensor<4x16xf32>
   return %0 : tensor<4x16xf32>
@@ -60,6 +67,11 @@ func.func @reduce_max(%a: tensor<4x8xf32>) -> tensor<4xf32> {
 // ONE: remark: derivations of dft {{.*}} (truncated)
 // ONE-NEXT: 0: 0:[L=2 c0=2 c1=2], 1:[L=2 c2=4] overlaps c0/c1 by block(array<i64: 4>)
 // ONE-NOT: {{^ +1: }}
+// A pass at a non-default size derives in its own engine. After a default-size
+// pass has derived this key, the size-1 pass still derives its set afresh and
+// truncates it. Matching (truncated) straight after the key rules out a
+// (cached) marker.
+// MIXED: remark: derivations of dft {{.*}}(complex<f32>) (truncated)
 func.func @fft(%a: tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>> {
   %0 = stablehlo.fft %a, type = FFT, length = [8] : (tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
   return %0 : tensor<4x8xcomplex<f32>>
@@ -80,4 +92,17 @@ func.func @fft(%a: tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>> {
 func.func @fft_2d(%a: tensor<4x4xcomplex<f32>>) -> tensor<4x4xcomplex<f32>> {
   %0 = stablehlo.fft %a, type = FFT, length = [4, 4] : (tensor<4x4xcomplex<f32>>) -> tensor<4x4xcomplex<f32>>
   return %0 : tensor<4x4xcomplex<f32>>
+}
+
+// -----
+
+// Two ffts of equal key in one function: the second finds the first's set
+// already derived. Only the repeat is marked.
+// CHECK: remark: derivations of dft
+// CHECK-NOT: (cached)
+// CHECK: remark: derivations of dft {{.*}} (cached)
+func.func @fft_repeated_key(%a: tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>> {
+  %0 = stablehlo.fft %a, type = FFT, length = [8] : (tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
+  %1 = stablehlo.fft %0, type = FFT, length = [8] : (tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
+  return %1 : tensor<4x8xcomplex<f32>>
 }

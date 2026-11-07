@@ -249,6 +249,7 @@ public:
   // The rules registered on `kind`, in registration order.
   ArrayRef<RuleId> getRules(StringRef kind) const;
   const DerivationRule &getRule(RuleId rule) const { return rules[rule]; }
+  size_t getNumRules() const { return rules.size(); }
 
 private:
   llvm::StringMap<GrammarKindEntry> entries;

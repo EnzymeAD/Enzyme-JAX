@@ -20,9 +20,12 @@ def DistributedDialect : Dialect {
     // The grammar kinds GrammarTerms are looked up in. Code outside the
     // dialect registers its own kinds here.
     GrammarRegistry &getGrammarRegistry();
+    // The derivation frontiers shared by the whole context.
+    DerivationCache &getDerivationCache();
 
   private:
     std::unique_ptr<GrammarRegistry> grammarRegistry;
+    std::unique_ptr<DerivationCache> derivationCache;
 
   public:
   }];

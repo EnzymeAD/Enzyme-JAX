@@ -89,6 +89,10 @@ public:
   // are reported at `loc`.
   FailureOr<ArrayRef<ParetoEntry>> set(KeyId id, Location loc);
 
+  // Whether the key's set has been derived, so that set(id) returns it
+  // without deriving.
+  bool isDerived(KeyId id) const { return sets.count(id) != 0; }
+
   // How many strings were evicted while deriving the key's own set, at its
   // set or at one of its steps' frontiers.
   unsigned evictions(KeyId id) const { return evictionCounts.lookup(id); }

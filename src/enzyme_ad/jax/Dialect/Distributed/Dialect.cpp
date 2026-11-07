@@ -1,6 +1,7 @@
 #include "llvm/ADT/TypeSwitch.h"
 
 #include "CostBackend.h"
+#include "DerivationCache.h"
 #include "Dialect.h"
 #include "GrammarRegistry.h"
 
@@ -145,11 +146,17 @@ void mlir::enzyme::distributed::DistributedDialect::initialize() {
       >();
   grammarRegistry = std::make_unique<GrammarRegistry>();
   registerBuiltinGrammarEntries(*grammarRegistry);
+  derivationCache = std::make_unique<DerivationCache>(getContext());
 }
 
 mlir::enzyme::distributed::GrammarRegistry &
 mlir::enzyme::distributed::DistributedDialect::getGrammarRegistry() {
   return *grammarRegistry;
+}
+
+mlir::enzyme::distributed::DerivationCache &
+mlir::enzyme::distributed::DistributedDialect::getDerivationCache() {
+  return *derivationCache;
 }
 
 // Discardable attributes in this dialect's namespace are unchecked except
