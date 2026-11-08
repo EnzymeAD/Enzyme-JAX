@@ -359,14 +359,17 @@ struct ConvertMainToDistributedFunctionPass
   void runOnOperation() override {
     ModuleOp moduleOp = getOperation();
 
-    // The option is the single source of truth for every later analysis build,
-    // so it is recorded before anything can return.
-    if (deriveOperators) {
-      moduleOp->setAttr(kDeriveOperatorsAttr,
-                        UnitAttr::get(moduleOp.getContext()));
-    } else {
-      moduleOp->removeAttr(kDeriveOperatorsAttr);
-    }
+    // The options are the single source of truth for every later analysis
+    // build, so they are recorded before anything can return.
+    auto recordFlag = [&](StringRef name, bool enabled) {
+      if (enabled) {
+        moduleOp->setAttr(name, UnitAttr::get(moduleOp.getContext()));
+      } else {
+        moduleOp->removeAttr(name);
+      }
+    };
+    recordFlag(kDeriveOperatorsAttr, deriveOperators);
+    recordFlag(kLocalEdgeBreaksAttr, localEdgeBreaks);
 
     const auto &mainFunctionAnalysis = getAnalysis<FindMainFunctionAnalysis>();
     if (!mainFunctionAnalysis.isValid()) {

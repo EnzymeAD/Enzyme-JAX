@@ -154,6 +154,16 @@ TEST_F(CriteriaTest, LocalPieceLocalizesGlobalDigit) {
   EXPECT_TRUE(localized.breaks.empty());
 }
 
+// With local edge breaks, the same local piece breaks the tensor instead:
+// the global digit stays global and the local piece's 2 digits are broken.
+TEST_F(CriteriaTest, LocalPieceBreaksWithLocalEdgeBreaks) {
+  solution.setLocalEdgeBreaks(true);
+  SandboxScore broken = score(candidate({0, 1, 2, 3}, {}, true));
+  EXPECT_EQ(broken.newLocalExtent, 0u);
+  ASSERT_EQ(broken.breaks.size(), 1u);
+  EXPECT_EQ(broken.breaks[0], std::make_pair(10.0, uint64_t{2}));
+}
+
 // A class over two overlapping digits merges the first and breaks the second's
 // tensor.
 TEST_F(CriteriaTest, ClassOverOverlappingDigitsBreaksSecondTensor) {

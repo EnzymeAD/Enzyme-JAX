@@ -85,8 +85,9 @@ namespace mlir::enzyme::axis {
  * A digit of extent e at stride s covers the dimension's strides from s to
  * s*e. Two digits from opposite sides of a meet share the largest piece both
  * contain, from lcm of their low strides to gcd of their high ones, when the
- * first divides the second. A shared piece merges unless its digits overlap
- * or one is misplaced (see MergeConflict); everything else conflicts.
+ * first divides the second. A shared piece merges unless its digits overlap,
+ * one is misplaced or, with local edge breaks, only one is local (see
+ * MergeConflict); everything else conflicts.
  * So a meet cuts a symbol only where the other side forces it, and never
  * joins two digits of one side.
  *
@@ -111,6 +112,12 @@ public:
     // No digit of one side shares a piece with a digit of the other, as 2*3
     // against 3*2.
     Unaligned,
+    // A piece is local on one side only, as an operator's own local axis met
+    // with a sharded tensor dimension. Only with local edge breaks (see
+    // setLocalEdgeBreaks): merging would spread the local digit through the
+    // other side's whole class, while keeping them apart lets the tensor stay
+    // sharded, with a gather or slice at the edge.
+    Local,
   };
   // `extent` digits of a root symbol, whose minor-most has stride `stride`
   // within it.
@@ -149,10 +156,19 @@ public:
     MergeConflict conflict;
   };
 
+  // Whether a meet keeps a local piece apart from a non-local one, as a
+  // `Local` conflict, instead of merging them into a local class. Applies to
+  // every later meet that doesn't opt out (see planMeet); off by default.
+  void setLocalEdgeBreaks(bool enabled) { localEdgeBreaks = enabled; }
+  bool hasLocalEdgeBreaks() const { return localEdgeBreaks; }
+
   // Strings.
 
-  // Plans `a = b` on the current solution. Adds no constraint.
-  MeetPlan planMeet(llvm::ArrayRef<AxisSymbol> a, llvm::ArrayRef<AxisSymbol> b);
+  // Plans `a = b` on the current solution. Adds no constraint. Without
+  // `applyLocalEdgeBreaks`, local and non-local pieces merge even when the
+  // solution has local edge breaks.
+  MeetPlan planMeet(llvm::ArrayRef<AxisSymbol> a, llvm::ArrayRef<AxisSymbol> b,
+                    bool applyLocalEdgeBreaks = true);
   // Cuts every symbol into the plan's slices and merges the conflict-free
   // stretches. The plan must come from planMeet on the current solution.
   // With `localizeConflicts`, every slice of a conflicting stretch becomes
@@ -170,8 +186,10 @@ public:
   // Merges the conflict-free stretches of a, b; conflicting ones keep their
   // symbols distinct and, unlike in meet, none is localized. Returns the plan
   // that was applied, whose stretches say which conflicted.
+  // `applyLocalEdgeBreaks` is as in planMeet.
   MeetPlan partialMeetNoLocalize(llvm::ArrayRef<AxisSymbol> a,
-                                 llvm::ArrayRef<AxisSymbol> b);
+                                 llvm::ArrayRef<AxisSymbol> b,
+                                 bool applyLocalEdgeBreaks = true);
   // meet(a, b) if it would localize nothing; otherwise changes nothing and
   // fails.
   LogicalResult strictMeetNoLocalize(llvm::ArrayRef<AxisSymbol> a,
@@ -219,6 +237,8 @@ private:
   llvm::DenseMap<AxisSymbol, OverlapSet> overlappingSymbols;
   // Keyed by root symbol, like overlappingSymbols.
   llvm::DenseSet<AxisSymbol> localSymbols;
+  // See setLocalEdgeBreaks.
+  bool localEdgeBreaks = false;
 
   void appendOverlaps(const OverlapSet &from, AxisSymbol to);
   void resolveInto(AxisSymbol symbol, llvm::SmallVector<AxisSymbol> &result);

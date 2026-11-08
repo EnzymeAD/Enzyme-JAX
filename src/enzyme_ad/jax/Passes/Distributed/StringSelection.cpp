@@ -98,6 +98,9 @@ SandboxScore scoreCandidate(axis::IncrementalAxisConstraints &solution,
   }
   MirroredConstraints sandbox = mirror(solution, allDigits);
   axis::IncrementalAxisConstraints &state = sandbox.constraints;
+  // The sandbox's merges stand in for the visit's, so they follow the same
+  // local edge rule.
+  state.setLocalEdgeBreaks(solution.hasLocalEdgeBreaks());
   llvm::SmallVector<axis::AxisSymbol> globals;
   for (const auto &[root, mirrored] : sandbox.mirrorOf) {
     globals.push_back(mirrored);

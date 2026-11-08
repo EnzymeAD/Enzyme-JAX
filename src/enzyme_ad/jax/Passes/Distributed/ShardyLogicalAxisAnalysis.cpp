@@ -161,8 +161,10 @@ ShardyLogicalAxisAnalysis::ShardyLogicalAxisAnalysis(Operation *sdy_func)
   assert(sdy_func && sdy_func->getNumRegions() == 1 &&
          sdy_func->getRegion(0).hasOneBlock() &&
          "axis analysis currently only supports single-block main ops");
-  if (ModuleOp module = sdy_func->getParentOfType<ModuleOp>())
+  if (ModuleOp module = sdy_func->getParentOfType<ModuleOp>()) {
     deriveOperators = module->hasAttr(kDeriveOperatorsAttr);
+    axisConstraints.setLocalEdgeBreaks(module->hasAttr(kLocalEdgeBreaksAttr));
+  }
   collectAnalyzedFunctions();
   // Every function's symbols must exist before any union runs, since a call
   // reads the callee's argument and return symbols.
@@ -444,7 +446,11 @@ ShardyLogicalAxisAnalysis::assignLogicalAxis(axis::AxisSymbol symbol,
       existingIt != factorToLogicalAxis.end() &&
       !(existingIt->second == resolvedSymbol)) {
     axis::AxisSymbol existingSymbol = existingIt->second;
-    axisConstraints.partialMeetNoLocalize({existingSymbol}, {resolvedSymbol});
+    // The shared anchor already makes them one axis, local or not, so the
+    // local edge rule, which separates operator and tensor digits, doesn't
+    // apply.
+    axisConstraints.partialMeetNoLocalize({existingSymbol}, {resolvedSymbol},
+                                          /*applyLocalEdgeBreaks=*/false);
     llvm::SmallVector<axis::AxisSymbol> mergedExisting =
         axisConstraints.resolve(existingSymbol);
     llvm::SmallVector<axis::AxisSymbol> mergedNew =

@@ -264,8 +264,8 @@ llvm::SmallVector<SymbolSlice> slicesBetween(llvm::ArrayRef<Digit> digits,
 }
 
 // Why a stretch between `low` and `high` that no merge covers can't merge: a
-// misplaced symbol in it, an overlapping piece inside it, or else no piece at
-// all.
+// misplaced symbol in it, an overlapping piece inside it, a piece local on one
+// side only, or else no piece at all.
 MergeConflict conflictOf(const IncrementalAxisConstraints::MeetStretch &stretch,
                          const llvm::DenseSet<AxisSymbol> &misplaced,
                          llvm::ArrayRef<SharedPiece> pieces, uint64_t low,
@@ -276,10 +276,11 @@ MergeConflict conflictOf(const IncrementalAxisConstraints::MeetStretch &stretch,
   if (llvm::any_of(stretch.lhs, isMisplaced) ||
       llvm::any_of(stretch.rhs, isMisplaced))
     return MergeConflict::Order;
-  for (const SharedPiece &piece : pieces)
-    if (piece.conflict == MergeConflict::Overlap && piece.low % low == 0 &&
-        high % piece.high == 0)
-      return MergeConflict::Overlap;
+  for (MergeConflict kind : {MergeConflict::Overlap, MergeConflict::Local})
+    for (const SharedPiece &piece : pieces)
+      if (piece.conflict == kind && piece.low % low == 0 &&
+          high % piece.high == 0)
+        return kind;
   return MergeConflict::Unaligned;
 }
 
@@ -287,7 +288,8 @@ MergeConflict conflictOf(const IncrementalAxisConstraints::MeetStretch &stretch,
 
 IncrementalAxisConstraints::MeetPlan
 IncrementalAxisConstraints::planMeet(llvm::ArrayRef<AxisSymbol> a,
-                                     llvm::ArrayRef<AxisSymbol> b) {
+                                     llvm::ArrayRef<AxisSymbol> b,
+                                     bool applyLocalEdgeBreaks) {
   llvm::SmallVector<AxisSymbol> lhs = resolve(a);
   llvm::SmallVector<AxisSymbol> rhs = resolve(b);
   uint64_t extent = extentOfList(lhs);
@@ -326,6 +328,10 @@ IncrementalAxisConstraints::planMeet(llvm::ArrayRef<AxisSymbol> a,
       else if (lhsOverlaps.contains(rhsDigit.symbol) ||
                rhsOverlaps[rhsIndex].contains(lhsDigit.symbol))
         conflict = MergeConflict::Overlap;
+      else if (localEdgeBreaks && applyLocalEdgeBreaks &&
+               localSymbols.contains(lhsDigit.symbol) !=
+                   localSymbols.contains(rhsDigit.symbol))
+        conflict = MergeConflict::Local;
       pieces.push_back(
           {lhsIndex, rhsIndex, range->first, range->second, conflict});
     }
@@ -452,9 +458,10 @@ IncrementalAxisConstraints::checkMeetNoLocalize(llvm::ArrayRef<AxisSymbol> a,
 }
 
 IncrementalAxisConstraints::MeetPlan
-IncrementalAxisConstraints::partialMeetNoLocalize(
-    llvm::ArrayRef<AxisSymbol> a, llvm::ArrayRef<AxisSymbol> b) {
-  MeetPlan plan = planMeet(a, b);
+IncrementalAxisConstraints::partialMeetNoLocalize(llvm::ArrayRef<AxisSymbol> a,
+                                                  llvm::ArrayRef<AxisSymbol> b,
+                                                  bool applyLocalEdgeBreaks) {
+  MeetPlan plan = planMeet(a, b, applyLocalEdgeBreaks);
   applyMeet(plan, /*localizeConflicts=*/false);
   return plan;
 }

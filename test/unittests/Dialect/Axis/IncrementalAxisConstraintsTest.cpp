@@ -325,6 +325,74 @@ TEST(IncrementalAxisConstraintsTest, PartialMeetSkipsConflicts) {
   EXPECT_TRUE(sameRoots(constraints, {e}, {f}));
 }
 
+// Without local edge breaks, a local digit merges with a global one and the
+// whole class becomes local.
+TEST(IncrementalAxisConstraintsTest, PartialMeetSpreadsLocalByDefault) {
+  IncrementalAxisConstraints constraints;
+  AxisSymbol local = AxisSymbol::create(4), global = AxisSymbol::create(4);
+  constraints.localize({local});
+  constraints.partialMeetNoLocalize({global}, {local});
+  EXPECT_TRUE(sameRoots(constraints, {local}, {global}));
+  EXPECT_TRUE(constraints.isLocal(global));
+}
+
+// With local edge breaks, a local piece against a global one is a Local
+// conflict: the partial meet keeps both apart and the global one shardable,
+// while the rest of the dimension still merges. In [g] against [l, h] with l
+// local, l's 2 digits break and h merges with the minor half of g.
+TEST(IncrementalAxisConstraintsTest, LocalEdgeBreakKeepsLocalApart) {
+  IncrementalAxisConstraints constraints;
+  constraints.setLocalEdgeBreaks(true);
+  AxisSymbol g = AxisSymbol::create(4), l = AxisSymbol::create(2),
+             h = AxisSymbol::create(2);
+  constraints.localize({l});
+
+  auto ranges = constraints.conflicts({g}, {l, h});
+  ASSERT_EQ(ranges.size(), 1u);
+  EXPECT_EQ(ranges[0].stride, 2u);
+  EXPECT_EQ(ranges[0].extent, 2u);
+  EXPECT_EQ(ranges[0].conflict, MergeConflict::Local);
+
+  constraints.partialMeetNoLocalize({g}, {l, h});
+  Symbols pieces = constraints.resolve(g);
+  ASSERT_EQ(pieces.size(), 2u);
+  EXPECT_FALSE(sameRoots(constraints, {pieces[0]}, {l}));
+  EXPECT_FALSE(constraints.isLocal(pieces[0]));
+  EXPECT_TRUE(constraints.isLocal(l));
+  EXPECT_TRUE(sameRoots(constraints, {pieces[1]}, {h}));
+}
+
+// Local edge breaks only separate a local piece from a global one: two local
+// pieces still merge, and a meet that localizes conflicts localizes the
+// global side, unmerged.
+TEST(IncrementalAxisConstraintsTest, LocalEdgeBreakOnlySeparatesMixedPieces) {
+  IncrementalAxisConstraints constraints;
+  constraints.setLocalEdgeBreaks(true);
+  AxisSymbol a = AxisSymbol::create(4), b = AxisSymbol::create(4);
+  constraints.localize({a, b});
+  constraints.partialMeetNoLocalize({a}, {b});
+  EXPECT_TRUE(sameRoots(constraints, {a}, {b}));
+
+  AxisSymbol local = AxisSymbol::create(4), global = AxisSymbol::create(4);
+  constraints.localize({local});
+  constraints.meet({global}, {local});
+  EXPECT_FALSE(sameRoots(constraints, {local}, {global}));
+  EXPECT_TRUE(constraints.isLocal(global));
+}
+
+// A meet that opts out of local edge breaks merges a local piece with a
+// global one as without them.
+TEST(IncrementalAxisConstraintsTest, PartialMeetCanSkipLocalEdgeBreaks) {
+  IncrementalAxisConstraints constraints;
+  constraints.setLocalEdgeBreaks(true);
+  AxisSymbol local = AxisSymbol::create(4), global = AxisSymbol::create(4);
+  constraints.localize({local});
+  constraints.partialMeetNoLocalize({global}, {local},
+                                    /*applyLocalEdgeBreaks=*/false);
+  EXPECT_TRUE(sameRoots(constraints, {local}, {global}));
+  EXPECT_TRUE(constraints.isLocal(global));
+}
+
 // An extent-1 symbol merged with a digitless dimension factors into nothing.
 TEST(IncrementalAxisConstraintsTest,
      PartialMeetWithEmptyStringDropsExtentOneSymbol) {

@@ -22,6 +22,12 @@ def ConvertMainToDistributedFunctionPass
            "cluster-distributed-kernels read; distributed-drop-sharding-choice "
            "removes it after them. Operators that derive (a dft) can become "
            "sharded, and nothing after the analysis lowers them yet">,
+    Option<"localEdgeBreaks", "local-edge-breaks", "bool", "false",
+           "Keep a local operator digit apart from the non-local tensor digit "
+           "it meets at an edge, instead of making the tensor's whole class "
+           "local, so the tensor stays sharded and materialization gathers "
+           "it at the edge. Records distributed.local_edge_breaks on the "
+           "module for the later axis analyses, like derive-operators">,
     Option<"verifyShardingCoverage", "verify-sharding-coverage", "bool",
            "false",
            "Debug check of the axis analysis: errors on each operator whose "
@@ -398,10 +404,11 @@ def DropShardingRuleAttrsPass
 def DropShardingChoicePass
     : Pass<"distributed-drop-sharding-choice", "::mlir::ModuleOp"> {
   let summary = "Drops the recorded operator-string choices and the module's "
-                "derive-operators flag.";
+                "axis-analysis flags.";
   let description = [{
     Removes distributed.sharding_choice from every op in the module, including
-    ops inside kernel bodies, and distributed.derive_operators from the module.
+    ops inside kernel bodies, and distributed.derive_operators and
+    distributed.local_edge_breaks from the module.
     The choices only keep the axis analysis consistent across the passes that
     rebuild it (convert-main-to-distributed-function,
     materialize-distributed-collectives, cluster-distributed-kernels); nothing

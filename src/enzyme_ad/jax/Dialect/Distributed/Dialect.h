@@ -63,6 +63,12 @@ namespace mlir::enzyme::distributed {
 // convert-main-to-distributed-function.
 inline constexpr llvm::StringLiteral kDeriveOperatorsAttr =
     "distributed.derive_operators";
+// The module attribute that makes the axis analysis keep a local operator
+// digit apart from the non-local digit it meets at an edge (see
+// IncrementalAxisConstraints::setLocalEdgeBreaks). Set by
+// convert-main-to-distributed-function.
+inline constexpr llvm::StringLiteral kLocalEdgeBreaksAttr =
+    "distributed.local_edge_breaks";
 // The discardable op attribute holding a ShardingChoiceAttr.
 inline constexpr llvm::StringLiteral kShardingChoiceAttrName =
     "distributed.sharding_choice";
