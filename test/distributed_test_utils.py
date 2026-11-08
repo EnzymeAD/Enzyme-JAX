@@ -87,16 +87,27 @@ def find_enzymexlamlir_opt():
     )
 
 
-def export_shardy_module(fn, *avals):
-    """Traces `fn` on `avals` and returns its Shardy-annotated StableHLO text."""
-    lowered = jax.jit(fn).lower(*avals)
+def export_shardy_module(fn, *avals, in_shardings=None, out_shardings=None):
+    """Traces `fn` on `avals` and returns its Shardy-annotated StableHLO text.
+    Shardings given for main's arguments or results are declared on them as
+    sdy.sharding. They may be over an AbstractMesh, so the lowering names its
+    platform rather than reading it off concrete devices."""
+    if in_shardings is None and out_shardings is None:
+        lowered = jax.jit(fn).lower(*avals)
+    else:
+        jitted = jax.jit(fn, in_shardings=in_shardings, out_shardings=out_shardings)
+        lowered = jitted.trace(*avals).lower(lowering_platforms=("cpu",))
     module = lowered.compiler_ir(dialect="stablehlo")
     return module.operation.get_asm(enable_debug_info=False)
 
 
-def search_pipeline_prefix(physical_mesh_config_path, beam_size):
+def search_pipeline_prefix(physical_mesh_config_path, beam_size, whole_program=False):
     """Conversion to the distributed dialect and the sharding/scheduling
-    search, up to the winner's lowering."""
+    search, up to the winner's lowering. Unless `whole_program`, main's
+    declared argument and result shardings are kept as a contract."""
+    conversion = "--shardy-to-distributed-pipeline"
+    if whole_program:
+        conversion += "=whole-program=true"
     return [
         # The search runs its lowering pipeline once per scored candidate and
         # relies on op verification/remarks to reject bad candidates. MLIR's
@@ -106,7 +117,7 @@ def search_pipeline_prefix(physical_mesh_config_path, beam_size):
         "--mlir-print-op-on-diagnostic=false",
         # First: the pipeline's axis analysis prices breaks against the mesh.
         f"--insert-physical-mesh=configuration-file={physical_mesh_config_path}",
-        "--shardy-to-distributed-pipeline",
+        conversion,
         "--cse",
         "--canonicalize",
         f"--distributed-search-strategies=search-strategy=beam beam-size={beam_size}",
@@ -116,10 +127,14 @@ def search_pipeline_prefix(physical_mesh_config_path, beam_size):
     ]
 
 
-def build_export_pipeline_argv(physical_mesh_config_path, beam_size):
+def build_export_pipeline_argv(
+    physical_mesh_config_path, beam_size, whole_program=False
+):
     """The search, then the winner's finalized lowering and its export as a
     global-shaped StableHLO entry that XLA compiles with SPMD partitioning."""
-    return search_pipeline_prefix(physical_mesh_config_path, beam_size) + [
+    return search_pipeline_prefix(
+        physical_mesh_config_path, beam_size, whole_program
+    ) + [
         "--distributed-search-lowering-pipeline=finalize-schedule=true",
         "--distributed-to-stablehlo",
     ]

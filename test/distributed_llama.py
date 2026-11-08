@@ -118,8 +118,16 @@ PHYSICAL_MESH_CONFIG = (
 )
 
 
+# The logical mesh spans fewer devices than either physical mesh, so main's
+# declared layouts cannot be frozen onto it: the pipeline runs as whole-program
+# and lays main's boundary out freely.
+WHOLE_PROGRAM = True
+
+
 def build_pipeline_argv(physical_mesh_config_path, kernel_modules_dir=""):
-    args = search_pipeline_prefix(physical_mesh_config_path, SEARCH_BEAM_SIZE)
+    args = search_pipeline_prefix(
+        physical_mesh_config_path, SEARCH_BEAM_SIZE, WHOLE_PROGRAM
+    )
     # The registered pipeline is exactly what the search scores each candidate
     # with, so the real lowering cannot drift from it.
     if kernel_modules_dir:
@@ -490,7 +498,9 @@ class DistributedLlamaNumericTest(absltest.TestCase):
         )
         export = run_through_cli_pipeline(
             text,
-            lambda path: build_export_pipeline_argv(path, SEARCH_BEAM_SIZE),
+            lambda path: build_export_pipeline_argv(
+                path, SEARCH_BEAM_SIZE, WHOLE_PROGRAM
+            ),
             PHYSICAL_MESH_16,
             dump_dir=dump_dir,
             dump_name="llama_export_out.mlir",
@@ -522,7 +532,7 @@ def dry_run_dump(output_path):
     out_path = output_path + ".export_out.mlir"
     argv = (
         [opt_binary]
-        + build_export_pipeline_argv(mesh_config_path, SEARCH_BEAM_SIZE)
+        + build_export_pipeline_argv(mesh_config_path, SEARCH_BEAM_SIZE, WHOLE_PROGRAM)
         + [output_path, "-o", out_path]
     )
 

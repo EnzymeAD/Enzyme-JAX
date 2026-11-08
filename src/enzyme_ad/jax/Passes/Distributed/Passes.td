@@ -4,6 +4,44 @@
 include "mlir/Pass/PassBase.td"
 
 
+def FreezeContractsPass
+    : Pass<"distributed-freeze-contracts", "::mlir::ModuleOp"> {
+  let summary = "Pins main's declared argument and result layouts.";
+  let dependentDialects = [
+    "mlir::stablehlo::StablehloDialect",
+    "mlir::enzyme::axis::AxisDialect",
+    "mlir::enzyme::distributed::DistributedDialect",
+  ];
+  let description = [{
+    Runs before distributed-strip-shardy, unless the pipeline is told it
+    controls the whole program: main's caller owns the tensors main receives
+    and returns, so their declared sdy.sharding layouts are a contract the
+    search may not change. Each argument or result of main with a declared
+    sharding is pinned by a distributed.AnchorPartitioning. Each dimension's
+    group is its declared digits as axis.factor ops on the PhysicalMesh's
+    axes, major-first, then one device-local factor for the rest of the
+    dimension. A reshard point breaking every dimension separates the pin
+    from the body:
+
+      argument: %arg -> anchor -> reshard point -> former uses of %arg
+      result:   value -> reshard point -> anchor -> return
+
+    so each pin has exactly one use; a further use would carry the pin's
+    physical factors into the body's kernels. The Shardy mesh (device ids in
+    row-major order over its axes) is matched against the PhysicalMesh's axes,
+    which must number devices row-major in declaration order (extent-1 axes
+    aside). A fully replicated declaration names no mesh axis, so it is
+    pinned as replicated without the row-major and device-count checks.
+    Values without a declared sharding, and scalars, are not pinned.
+
+    Rejected with a diagnostic: an open (unconstrained) dimension, a mesh
+    with explicit device_ids, a device count differing from the
+    PhysicalMesh's, unreduced_axes, a declared digit that is not a digit of
+    one physical axis, a dimension whose size is not divisible by its
+    sharding, and a dynamic shape.
+  }];
+}
+
 def StripShardyPass : Pass<"distributed-strip-shardy", "::mlir::ModuleOp"> {
   let summary = "Removes all Shardy IR except operator sharding rules.";
   let dependentDialects = ["mlir::stablehlo::StablehloDialect"];

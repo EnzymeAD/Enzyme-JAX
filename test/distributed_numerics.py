@@ -109,6 +109,11 @@ class Workload(NamedTuple):
     # an array of length `index_bound`.
     arguments: list
     index_bound: int = 0
+    # Layouts main declares for its arguments and results (PartitionSpecs over
+    # MESH). The pipeline freezes them, so the export keeps them at the
+    # boundary; None leaves the boundary to the search.
+    argument_specs: tuple = None
+    result_specs: tuple = None
 
 
 WORKLOADS = {
@@ -127,12 +132,44 @@ WORKLOADS = {
         index_bound=16 * N,
     ),
     "strided": Workload(strided, [((48 * N,), jnp.float32)]),
+    # Frozen boundaries, declared unlike the layouts the search picks for the
+    # same workloads unfrozen, so keeping them costs boundary communication.
+    "tp_mlp_frozen": Workload(
+        tp_mlp,
+        [((1, N), jnp.float32), ((N, 4 * N), jnp.float32), ((4 * N, N), jnp.float32)],
+        argument_specs=(
+            PartitionSpec(),
+            PartitionSpec("a", None),
+            PartitionSpec(None, "b"),
+        ),
+        result_specs=(PartitionSpec(None, ("a", "b")),),
+    ),
+    "transpose_add_frozen": Workload(
+        transpose_add,
+        [((N, N), jnp.float32), ((N, N), jnp.float32)],
+        argument_specs=(PartitionSpec(None, "a"), PartitionSpec("b", None)),
+        result_specs=(PartitionSpec("b", "a"),),
+    ),
+    "softmax_both_frozen": Workload(
+        softmax_both,
+        [((N, N), jnp.float32)],
+        argument_specs=(PartitionSpec(None, "b"),),
+        result_specs=(PartitionSpec(("a", "b"), None),),
+    ),
 }
 
 MESHES = {
     "default_costs": PHYSICAL_MESH_16,
     "cheap_collectives": PHYSICAL_MESH_16_CHEAP_COLLECTIVES,
 }
+
+
+def named_shardings(specs):
+    return tuple(NamedSharding(MESH, spec) for spec in specs)
+
+
+def main_signature(text):
+    return next(line for line in text.splitlines() if "func.func public @main" in line)
 
 
 def concrete_inputs(workload, seed=0):
@@ -157,7 +194,21 @@ class DistributedNumericsTest(parameterized.TestCase):
         avals = [
             jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in workload.arguments
         ]
-        text = export_shardy_module(workload.fn, *avals)
+        frozen = workload.argument_specs is not None
+        if frozen:
+            text = export_shardy_module(
+                workload.fn,
+                *avals,
+                in_shardings=named_shardings(workload.argument_specs),
+                out_shardings=named_shardings(workload.result_specs),
+            )
+            # Every declared layout reaches main, where the pipeline freezes it.
+            self.assertEqual(
+                main_signature(text).count("sdy.sharding = "),
+                len(workload.argument_specs) + len(workload.result_specs),
+            )
+        else:
+            text = export_shardy_module(workload.fn, *avals)
         dump_dir = os.environ.get("DISTRIBUTED_NUMERICS_DUMP_DIR")
 
         export = run_through_cli_pipeline(
@@ -169,6 +220,8 @@ class DistributedNumericsTest(parameterized.TestCase):
         )
         kinds = exported_collective_kinds(export)
         print(f"{workload_name} ({mesh_name}): exported {kinds or 'no communication'}")
+        if frozen:
+            self.assertTrue(kinds, "a frozen boundary exported no communication")
 
         inputs = concrete_inputs(workload)
         expected = run_reference(

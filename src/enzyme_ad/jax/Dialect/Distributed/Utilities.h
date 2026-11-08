@@ -121,6 +121,11 @@ inline constexpr ::llvm::StringLiteral kReshardPointTarget =
 
 bool isReshardPoint(::mlir::Operation *op);
 
+// Builds a reshard point on `input` (a statically shaped tensor) that breaks
+// every dimension.
+::mlir::Value buildReshardPointBreakingEveryDimension(
+    ::mlir::OpBuilder &builder, ::mlir::Location loc, ::mlir::Value input);
+
 // Whether `op` is one Shardy can't yet lower sharded (gather and scatter),
 // so it runs on whole tensors. See getOrSynthesizeOpShardingRule.
 bool runsUnsharded(::mlir::Operation *op);

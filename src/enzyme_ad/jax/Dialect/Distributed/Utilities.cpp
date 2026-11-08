@@ -315,6 +315,36 @@ bool isReshardPoint(::mlir::Operation *op) {
   return customCall && customCall.getCallTargetName() == kReshardPointTarget;
 }
 
+::mlir::Value buildReshardPointBreakingEveryDimension(
+    ::mlir::OpBuilder &builder, ::mlir::Location loc, ::mlir::Value input) {
+  auto type = cast<RankedTensorType>(input.getType());
+  MLIRContext *context = builder.getContext();
+  // Operand dimension d maps to factor d and result dimension d to factor
+  // rank + d, so no factor is shared across the op.
+  int64_t rank = type.getRank();
+  ::llvm::SmallVector<int64_t> factorSizes;
+  ::llvm::SmallVector<::mlir::sdy::DimMappingAttr> operandDims, resultDims;
+  for (int64_t dim = 0; dim < rank; ++dim) {
+    operandDims.push_back(::mlir::sdy::DimMappingAttr::get(context, {dim}));
+    resultDims.push_back(
+        ::mlir::sdy::DimMappingAttr::get(context, {rank + dim}));
+  }
+  factorSizes.append(type.getShape().begin(), type.getShape().end());
+  factorSizes.append(type.getShape().begin(), type.getShape().end());
+  auto rule = ::mlir::sdy::OpShardingRuleAttr::get(
+      context, factorSizes,
+      {::mlir::sdy::TensorMappingAttr::get(context, operandDims)},
+      {::mlir::sdy::TensorMappingAttr::get(context, resultDims)},
+      /*reductionFactors=*/{}, /*needReplicationFactors=*/{},
+      /*permutationFactors=*/{}, /*blockedPropagationFactors=*/{},
+      /*isCustomRule=*/true);
+  auto reshardPoint = builder.create<::mlir::stablehlo::CustomCallOp>(
+      loc, TypeRange{type}, ValueRange{input});
+  reshardPoint.setCallTargetName(kReshardPointTarget);
+  reshardPoint->setAttr(::mlir::sdy::kShardingRuleAttr, rule);
+  return reshardPoint.getResult(0);
+}
+
 ::mlir::FailureOr<::llvm::SmallVector<bool>>
 getReshardPointBrokenDims(::mlir::Operation *op) {
   assert(isReshardPoint(op) && "expected a reshard point");

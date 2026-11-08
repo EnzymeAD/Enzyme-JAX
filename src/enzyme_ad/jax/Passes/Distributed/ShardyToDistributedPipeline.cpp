@@ -31,6 +31,12 @@ struct ShardyToDistributedPipelineOptions
       llvm::cl::desc("Keep local operator digits apart from the tensor digits "
                      "they meet (see convert-main-to-distributed-function)"),
       llvm::cl::init(true)};
+  Option<bool> wholeProgram{
+      *this, "whole-program",
+      llvm::cl::desc("The pipeline controls main's callers, so main's declared "
+                     "argument and result shardings are not frozen (see "
+                     "distributed-freeze-contracts)"),
+      llvm::cl::init(false)};
   Option<bool> reportBreaks{
       *this, "report-breaks",
       llvm::cl::desc("Print every break the axis analysis leaves (see "
@@ -46,6 +52,9 @@ void registerShardyToDistributedPipeline() {
       "module through kernel clustering. End result: all computation "
       "distributed on maximal logical axes",
       [](OpPassManager &pm, const ShardyToDistributedPipelineOptions &options) {
+        // Reads the declared shardings, so it precedes the strip.
+        if (!options.wholeProgram)
+          pm.addPass(createFreezeContractsPass());
         pm.addPass(createStripShardyPass());
         // Merge duplicated computation (e.g. per-layer masks, per-projection
         // tables) before materialization binds each copy to its own axes.
