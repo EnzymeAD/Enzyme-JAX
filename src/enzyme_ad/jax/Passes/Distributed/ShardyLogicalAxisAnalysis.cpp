@@ -2,7 +2,10 @@
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/ComputeCost.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/DerivationCache.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/OperatorInstantiation.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/StringSelection.h"
 
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/SymbolTable.h"
@@ -158,6 +161,8 @@ ShardyLogicalAxisAnalysis::ShardyLogicalAxisAnalysis(Operation *sdy_func)
   assert(sdy_func && sdy_func->getNumRegions() == 1 &&
          sdy_func->getRegion(0).hasOneBlock() &&
          "axis analysis currently only supports single-block main ops");
+  if (ModuleOp module = sdy_func->getParentOfType<ModuleOp>())
+    deriveOperators = module->hasAttr(kDeriveOperatorsAttr);
   collectAnalyzedFunctions();
   // Every function's symbols must exist before any union runs, since a call
   // reads the callee's argument and return symbols.
@@ -169,6 +174,9 @@ ShardyLogicalAxisAnalysis::ShardyLogicalAxisAnalysis(Operation *sdy_func)
     return;
   }
   propagate(state);
+  if (!valid) {
+    return;
+  }
   validateLogicalAxisAssignments();
 }
 
@@ -265,14 +273,17 @@ ShardyLogicalAxisAnalysis::getReductionAxes(OpResult result) {
 
   // Local axes (e.g. the sliced-away dimension of a static per-layer
   // stablehlo.slice, or the concatenated dimension of a stablehlo.concatenate)
-  // are never reduction axes, so the loop below skips them. They are localized
-  // when the record is built, so they are never handed out as a real logical
-  // axis for materialization either.
+  // are never reduction axes, so the loop below skips them. Whatever the
+  // chosen string makes local is localized when the record is instantiated, so
+  // it is never handed out as a real logical axis for materialization either.
 #ifndef NDEBUG
   if (!emittedLocalAxisRemark &&
-      llvm::any_of(
-          record.description.signature.axes,
-          [](const AxisSignature &signature) { return signature.isLocal(); })) {
+      llvm::any_of(record.axisSymbols,
+                   [&](const llvm::SmallVector<axis::AxisSymbol> &symbols) {
+                     return llvm::any_of(symbols, [&](axis::AxisSymbol symbol) {
+                       return axisConstraints.isLocal(symbol);
+                     });
+                   })) {
     emittedLocalAxisRemark = true;
     op->emitRemark() << "op has local operator axes; the corresponding "
                         "logical axes are unshardable";
@@ -281,7 +292,7 @@ ShardyLogicalAxisAnalysis::getReductionAxes(OpResult result) {
 
   llvm::SmallVector<axis::AxisSymbol> reductionSymbols;
   for (auto [axis, signature] :
-       llvm::enumerate(record.description.signature.axes)) {
+       llvm::enumerate(record.choice.description.signature.axes)) {
     if (signature.getKind() != AxisSignature::Kind::Reduce) {
       continue;
     }
@@ -514,31 +525,16 @@ ShardyLogicalAxisAnalysis::getTensorPartitionDimsFromPartitioningAxes(
 }
 
 void ShardyLogicalAxisAnalysis::buildRecord(Operation *op,
-                                            GrammarDescription description,
-                                            CanonicalString chosen,
-                                            bool tightens) {
-  // The string has one label per operator axis, so its symbols are indexed by
-  // axis.
-  auto axisSymbols = StringDomain::instantiate(axisConstraints, chosen);
-  assert(axisSymbols.size() == description.axes.getNumAxes() &&
-         "a string has a label per operator axis");
+                                            OperatorChoice choice) {
+  auto axisSymbols = instantiateAxes(axisConstraints, choice.description,
+                                     choice.axisMap, choice.chosen);
   auto [recordIt, inserted] = records.try_emplace(
-      op, OperatorRecord{std::move(description), std::move(chosen),
-                         std::move(axisSymbols), tightens});
+      op, OperatorRecord{std::move(choice), std::move(axisSymbols)});
   assert(inserted && "an op gets one record");
   (void)inserted;
-  OperatorRecord &record = recordIt->second;
-
-  // The tensor rule: the axes of one tensor are distinct. This also covers the
-  // local axes, which a string leaves unrelated to the other axes.
-  for (bool isResult : {false, true}) {
-    for (int64_t tensor = 0,
-                 count = record.description.axes.getMappings(isResult).size();
-         tensor < count; ++tensor) {
-      axisConstraints.overlap(getRoleFactors(
-          record.description.axes, record.axisSymbols, isResult, tensor));
-    }
-  }
+  const OperatorRecord &record = recordIt->second;
+  addTensorOverlaps(axisConstraints, record.choice.description,
+                    record.axisSymbols);
 }
 
 std::optional<ShardyLogicalAxisAnalysis::TensorAxesToPartitionAxes>
@@ -682,12 +678,8 @@ ShardyLogicalAxisAnalysis::TensorAxesToPartitionAxes
 ShardyLogicalAxisAnalysis::getTensorPartitionDims(const OperatorRecord &record,
                                                   bool isLHS, int valueIdx) {
   TensorAxesToPartitionAxes mapping;
-  for (sdy::DimMappingAttr dimMapping :
-       record.description.axes.getMappings(isLHS)[valueIdx].getDimMappings()) {
-    llvm::SmallVector<axis::AxisSymbol> dimSymbols;
-    for (int64_t axis : dimMapping.getFactorIndices()) {
-      llvm::append_range(dimSymbols, record.axisSymbols[axis]);
-    }
+  for (const auto &dimSymbols : getDimSymbols(
+           record.choice.description, record.axisSymbols, isLHS, valueIdx)) {
     mapping.push_back(axisConstraints.resolve(dimSymbols));
   }
   return mapping;
@@ -962,6 +954,10 @@ void ShardyLogicalAxisAnalysis::propagate(PropagationState &state) {
   }
   for (Operation *op : getVisitOrder(state)) {
     visitOperator(state, op);
+    // An engine failure ends the analysis; the remaining ops stay unvisited.
+    if (!valid) {
+      return;
+    }
   }
   assert(state.settled.size() == state.pending.size() &&
          "every described op is visited");
@@ -1030,36 +1026,171 @@ ShardyLogicalAxisAnalysis::getCallCounts() {
   return counts;
 }
 
-CanonicalString ShardyLogicalAxisAnalysis::projectNeighbours(
-    const GrammarDescription &description, const PropagationState &state,
-    llvm::ArrayRef<unsigned> edgeIndices, Operation *op) {
-  llvm::SmallVector<DigitBinding> bindings;
+llvm::SmallVector<NeighbourTensor>
+ShardyLogicalAxisAnalysis::getNeighbourTensors(
+    const PropagationState &state, llvm::ArrayRef<unsigned> edgeIndices,
+    Operation *op) {
+  llvm::SmallVector<NeighbourTensor> neighbours;
   for (unsigned index : edgeIndices) {
     const PropagationEdge &edge = state.edges[index];
     bool opIsConsumer = edge.consumerOp == op;
     int64_t tensor = opIsConsumer
                          ? edge.use->getOperandNumber()
                          : cast<OpResult>(edge.producerEnd).getResultNumber();
-    std::optional<TensorAxesToPartitionAxes> neighbour =
+    std::optional<TensorAxesToPartitionAxes> digits =
         opIsConsumer ? getProducerMapping(edge.producer)
                      : getTensorPartitionDims(*edge.use);
-    ArrayRef<sdy::DimMappingAttr> dimMappings =
-        description.axes.getMappings(!opIsConsumer)[tensor].getDimMappings();
-    assert(neighbour && neighbour->size() == dimMappings.size() &&
-           "an edge joins two mapped tensors of one rank");
-    for (auto [dimMapping, digits] : llvm::zip_equal(dimMappings, *neighbour)) {
-      DigitBinding &binding = bindings.emplace_back();
-      binding.digits = digits;
-      llvm::append_range(binding.labels, dimMapping.getFactorIndices());
-    }
+    assert(digits && "an edge joins two mapped tensors");
+    Type type =
+        opIsConsumer ? edge.use->get().getType() : edge.producerEnd.getType();
+    std::optional<double> bytes = staticTensorBytes(type);
+    assert(bytes && "a described op's tensors are statically shaped");
+    neighbours.push_back({!opIsConsumer, tensor, *bytes, std::move(*digits)});
   }
-  llvm::SmallVector<uint64_t> extents(description.axes.getAxisExtents());
-  return StringDomain::project(axisConstraints, extents, bindings);
+  return neighbours;
 }
 
-// Visits one operator: takes its base string as the chosen string, records
-// whether that string tightens the incoming state of the settled neighbours,
-// builds the record, and merges its edges to those neighbours.
+namespace {
+
+// The state of the neighbours' digits in `solution`, as a string on the key's
+// axes (labelExtents): each neighbour dimension's digits are identified with
+// the key axes laid on that dimension.
+//
+// A dimension never mixes peeled axes, which the key doesn't see, with key
+// axes: a kind's peelBatch peels every axis of a dimension or none. A dimension
+// of peeled axes has nothing to bind.
+CanonicalString projectNeighbours(axis::IncrementalAxisConstraints &solution,
+                                  const Neighbourhood &hood,
+                                  llvm::ArrayRef<uint64_t> labelExtents) {
+  llvm::SmallVector<DigitBinding> bindings;
+  for (const NeighbourTensor &neighbour : hood.tensors) {
+    llvm::ArrayRef<sdy::DimMappingAttr> dimMappings =
+        hood.description.axes.getMappings(neighbour.isResult)[neighbour.tensor]
+            .getDimMappings();
+    assert(neighbour.digits.size() == dimMappings.size() &&
+           "an edge joins two tensors of one rank");
+    for (auto [dimMapping, digits] :
+         llvm::zip_equal(dimMappings, neighbour.digits)) {
+      DigitBinding binding;
+      for (int64_t axis : dimMapping.getFactorIndices()) {
+        if (!hood.axisMap[axis].peeled) {
+          binding.labels.push_back(hood.axisMap[axis].index);
+        }
+      }
+      assert((binding.labels.empty() ||
+              binding.labels.size() == dimMapping.getFactorIndices().size()) &&
+             "a dimension never mixes peeled and key axes");
+      if (binding.labels.empty() && !dimMapping.getFactorIndices().empty()) {
+        continue;
+      }
+      binding.digits = digits;
+      bindings.push_back(std::move(binding));
+    }
+  }
+  return StringDomain::project(solution, labelExtents, bindings);
+}
+
+// The description with its axes cut where the neighbours' digits fall: every
+// settled neighbour of a tensor dimension contributes its digit extents, and
+// the axes are cut at the union of their boundaries. If the cuts don't nest
+// within an axis, the description stays as it is and its axes are coarser
+// than the digits.
+GrammarDescription
+refineByNeighbours(const GrammarDescription &description,
+                   llvm::ArrayRef<NeighbourTensor> neighbours) {
+  llvm::SmallVector<llvm::SmallVector<DigitLists>> digits[2];
+  for (bool isResult : {false, true}) {
+    for (sdy::TensorMappingAttr mapping :
+         description.axes.getMappings(isResult)) {
+      digits[isResult].emplace_back(mapping.getRank());
+    }
+  }
+  for (const NeighbourTensor &neighbour : neighbours) {
+    auto &dims = digits[neighbour.isResult][neighbour.tensor];
+    for (auto [dim, dimDigits] : llvm::zip_equal(dims, neighbour.digits)) {
+      llvm::SmallVector<int64_t> extents;
+      for (axis::AxisSymbol digit : dimDigits) {
+        if (digit.getExtent() != 1) {
+          extents.push_back(digit.getExtent());
+        }
+      }
+      dim.push_back(std::move(extents));
+    }
+  }
+  FailureOr<RefinedAxes> refined =
+      refineAxesByAll(description, digits[false], digits[true]);
+  return succeeded(refined) ? std::move(refined->description) : description;
+}
+
+} // namespace
+
+// Chooses the string `op`'s record is instantiated from.
+//
+// - The base path: the base string of the description, for a kind without
+//   rules or when operators aren't derived.
+// - The derived path: the description is refined by the neighbours' digit
+//   extents, interned in the context's cache, and its frontier selected from
+//   (selectString). The frontier is on the key's axes, so the neighbours'
+//   digits are projected onto those axes to compare against it.
+std::optional<ShardyLogicalAxisAnalysis::OperatorChoice>
+ShardyLogicalAxisAnalysis::chooseString(
+    PropagationState &state, Operation *op,
+    llvm::ArrayRef<NeighbourTensor> neighbours) {
+  const GrammarDescription &description = state.pending.find(op)->second;
+  bool derive = deriveOperators && !getGrammarRegistry(op->getContext())
+                                        .getRules(description.kind.getValue())
+                                        .empty();
+  if (!derive) {
+    llvm::SmallVector<KeyAxisRef> identity = llvm::map_to_vector(
+        llvm::seq<int64_t>(0, description.axes.getNumAxes()),
+        [](int64_t axis) { return KeyAxisRef::keyAxis(axis); });
+    llvm::SmallVector<uint64_t> extents(description.axes.getAxisExtents());
+    CanonicalString chosen = StringDomain::terminal(description);
+    CanonicalString incoming = projectNeighbours(
+        axisConstraints, Neighbourhood{description, identity, neighbours},
+        extents);
+    bool tightens = !StringDomain::dominates(chosen, incoming);
+    return OperatorChoice{description, std::move(identity), std::move(chosen),
+                          tightens};
+  }
+
+  GrammarDescription refined = refineByNeighbours(description, neighbours);
+  // The cache's expander and engine are used under its lock, which is held
+  // only for this derivation: the key's axes are read here, and the frontier
+  // stays valid once the lock is released (see ParetoDerivationEngine::set).
+  // The cache's mutex isn't recursive, so nothing in this block asks for the
+  // cache again.
+  llvm::SmallVector<KeyAxisRef> axisMap;
+  llvm::SmallVector<uint64_t> extents;
+  llvm::ArrayRef<ParetoEntry> frontier;
+  {
+    DerivationCache::Access derivation =
+        getDerivationCache(op->getContext()).use();
+    auto [keyId, keyAxisMap] = derivation.expander.intern(
+        TypedDescription{refined, llvm::to_vector(op->getOperandTypes()),
+                         llvm::to_vector(op->getResultTypes())});
+    FailureOr<llvm::ArrayRef<ParetoEntry>> set =
+        derivation.engine.set(keyId, op->getLoc());
+    if (failed(set)) {
+      valid = false;
+      return std::nullopt;
+    }
+    axisMap = std::move(keyAxisMap);
+    frontier = *set;
+    llvm::append_range(
+        extents, derivation.expander.key(keyId).getRoles().getAxisExtents());
+  }
+  Neighbourhood hood{refined, axisMap, neighbours};
+  CanonicalString incoming = projectNeighbours(axisConstraints, hood, extents);
+  size_t index = selectString(axisConstraints, frontier, incoming, hood);
+  CanonicalString chosen = frontier[index].value;
+  bool tightens = !StringDomain::dominates(chosen, incoming);
+  return OperatorChoice{std::move(refined), std::move(axisMap),
+                        std::move(chosen), tightens};
+}
+
+// Visits one operator: chooses its string, builds its record, and merges its
+// edges to the settled neighbours.
 void ShardyLogicalAxisAnalysis::visitOperator(PropagationState &state,
                                               Operation *op) {
   llvm::SmallVector<unsigned> ready;
@@ -1073,11 +1204,13 @@ void ShardyLogicalAxisAnalysis::visitOperator(PropagationState &state,
     }
   }
 
-  const GrammarDescription &description = state.pending.find(op)->second;
-  CanonicalString chosen = StringDomain::terminal(description);
-  CanonicalString incoming = projectNeighbours(description, state, ready, op);
-  bool tightens = !StringDomain::dominates(chosen, incoming);
-  buildRecord(op, description, std::move(chosen), tightens);
+  llvm::SmallVector<NeighbourTensor> neighbours =
+      getNeighbourTensors(state, ready, op);
+  std::optional<OperatorChoice> choice = chooseString(state, op, neighbours);
+  if (!choice) {
+    return;
+  }
+  buildRecord(op, std::move(*choice));
   for (unsigned index : ready) {
     mergeEdge(state.edges[index]);
   }

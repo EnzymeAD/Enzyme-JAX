@@ -160,9 +160,10 @@ public:
   LogicalResult checkMeetNoLocalize(llvm::ArrayRef<AxisSymbol> a,
                                     llvm::ArrayRef<AxisSymbol> b);
   // Merges the conflict-free stretches of a, b; conflicting ones keep their
-  // symbols distinct and, unlike in meet, none is localized.
-  void partialMeetNoLocalize(llvm::ArrayRef<AxisSymbol> a,
-                             llvm::ArrayRef<AxisSymbol> b);
+  // symbols distinct and, unlike in meet, none is localized. Returns the plan
+  // that was applied, whose stretches say which conflicted.
+  MeetPlan partialMeetNoLocalize(llvm::ArrayRef<AxisSymbol> a,
+                                 llvm::ArrayRef<AxisSymbol> b);
   // meet(a, b) if it would localize nothing; otherwise changes nothing and
   // fails.
   LogicalResult strictMeetNoLocalize(llvm::ArrayRef<AxisSymbol> a,

@@ -136,6 +136,14 @@ FailureOr<RefinedAxes>
 refineAxes(const GrammarDescription &description,
            ArrayRef<SmallVector<SmallVector<int64_t>>> operandDigits,
            ArrayRef<SmallVector<SmallVector<int64_t>>> resultDigits);
+// The same where a dimension may be given several digit lists, each a
+// factoring it must be cut at (one per neighbour that settled it). The axes
+// are cut at the union of their boundaries, and fail if those don't nest.
+using DigitLists = SmallVector<SmallVector<int64_t>>;
+FailureOr<RefinedAxes>
+refineAxesByAll(const GrammarDescription &description,
+                ArrayRef<SmallVector<DigitLists>> operandDigits,
+                ArrayRef<SmallVector<DigitLists>> resultDigits);
 
 // Describes ops of some pattern as a registered grammar kind, or returns
 // nullopt. A recognizer leaves the description's signature empty; recognize()

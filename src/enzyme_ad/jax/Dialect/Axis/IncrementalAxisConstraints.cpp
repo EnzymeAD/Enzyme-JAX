@@ -453,9 +453,12 @@ IncrementalAxisConstraints::checkMeetNoLocalize(llvm::ArrayRef<AxisSymbol> a,
   return failure(hasConflict(planMeet(a, b)));
 }
 
-void IncrementalAxisConstraints::partialMeetNoLocalize(
+IncrementalAxisConstraints::MeetPlan
+IncrementalAxisConstraints::partialMeetNoLocalize(
     llvm::ArrayRef<AxisSymbol> a, llvm::ArrayRef<AxisSymbol> b) {
-  applyMeet(planMeet(a, b), /*localizeConflicts=*/false);
+  MeetPlan plan = planMeet(a, b);
+  applyMeet(plan, /*localizeConflicts=*/false);
+  return plan;
 }
 
 LogicalResult

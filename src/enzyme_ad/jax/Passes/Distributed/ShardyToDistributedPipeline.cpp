@@ -22,6 +22,11 @@ struct ShardyToDistributedPipelineOptions
       llvm::cl::desc("Print ShardyLogicalAxisAnalysis axis symbols for each "
                      "operation in main, before collective materialization"),
       llvm::cl::init(false)};
+  Option<bool> deriveOperators{
+      *this, "derive-operators",
+      llvm::cl::desc("Take operator strings from derivation frontiers (see "
+                     "convert-main-to-distributed-function)"),
+      llvm::cl::init(false)};
 };
 } // namespace
 
@@ -39,7 +44,9 @@ void registerShardyToDistributedPipeline() {
         // gather/scatter isolation so CSE cannot fold two isolated ops.
         pm.addPass(createCSEPass());
         pm.addPass(createIsolateGatherScatterPass());
-        pm.addPass(createConvertMainToDistributedFunctionPass());
+        ConvertMainToDistributedFunctionPassOptions convertOptions;
+        convertOptions.deriveOperators = options.deriveOperators;
+        pm.addPass(createConvertMainToDistributedFunctionPass(convertOptions));
         MaterializeDistributedCollectivesPassOptions materializeOptions;
         materializeOptions.dumpValueAxes = options.dumpValueAxes;
         materializeOptions.dumpOperationAxes = options.dumpOperationAxes;

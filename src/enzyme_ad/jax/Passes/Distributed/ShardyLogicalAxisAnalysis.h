@@ -16,6 +16,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/MainFunctionAnalysis.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/StringSelection.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -24,6 +25,12 @@
 #include "llvm/Support/raw_ostream.h"
 
 namespace mlir::enzyme::distributed {
+
+// Module attribute that makes the axis analysis take each operator's string
+// from its derivation frontier (see ShardyLogicalAxisAnalysis::chooseString)
+// instead of from its base case. Set by convert-main-to-distributed-function.
+inline constexpr llvm::StringLiteral kDeriveOperatorsAttr =
+    "distributed.derive_operators";
 
 // The callee's argument that operand `operandNumber` of `call` binds, and the
 // value that result `resultNumber` of `call` takes from the callee's
@@ -140,20 +147,27 @@ public:
 private:
   using DimToSymbol = llvm::SmallVector<axis::AxisSymbol, 4>;
 
-  // What the analysis knows about one describable op: its operator axes, the
-  // string they were instantiated from, and the symbols that instantiation
-  // made. The symbols of an op, and of each tensor it touches, are all read
-  // from here.
-  struct OperatorRecord {
+  // The outcome of choosing an operator's string.
+  struct OperatorChoice {
+    // The op's description, its axes refined by the incoming digits when the
+    // op's string was derived.
     GrammarDescription description;
-    // The base string of the description, on its operator axes.
+    // Where each axis of `description` went in the key of the chosen string.
+    llvm::SmallVector<KeyAxisRef> axisMap;
+    // The chosen string, on key axes.
     CanonicalString chosen;
-    // Per operator axis, its symbols major-first. Empty for an extent-1 axis,
-    // which a string has no piece for.
-    llvm::SmallVector<llvm::SmallVector<axis::AxisSymbol>> axisSymbols;
     // Whether `chosen` admits less than the incoming state at its visit: its
-    // settled neighbours' constraints projected onto its operator axes.
-    bool tightens = false;
+    // settled neighbours' constraints projected onto its key axes.
+    bool tightens;
+  };
+  // What the analysis knows about one describable op: its choice, and the
+  // symbols the chosen string was instantiated on. The symbols of an op, and
+  // of each tensor it touches, are all read from here.
+  struct OperatorRecord {
+    OperatorChoice choice;
+    // Per operator axis of the choice's description, its symbols major-first.
+    // Empty for an extent-1 axis, which a string has no piece for.
+    llvm::SmallVector<llvm::SmallVector<axis::AxisSymbol>> axisSymbols;
   };
   // Build-time state of the choose-then-merge propagation (see propagate).
   struct PropagationEdge;
@@ -172,6 +186,9 @@ private:
   axis::IncrementalAxisConstraints axisConstraints;
   Operation *sdy_func = nullptr;
   bool valid = true;
+  // Whether operator strings come from derivation frontiers (see
+  // kDeriveOperatorsAttr).
+  bool deriveOperators = false;
 
 #ifndef NDEBUG
   // getReductionAxes's debug-only informational remark, emitted only once: an
@@ -184,10 +201,8 @@ private:
   // its transitive callees.
   llvm::SmallVector<Operation *> analyzedFuncs;
   void collectAnalyzedFunctions();
-  // Instantiates `chosen`, a string of the described op, on fresh symbols and
-  // records them.
-  void buildRecord(Operation *op, GrammarDescription description,
-                   CanonicalString chosen, bool tightens);
+  // Instantiates the choice's string on fresh symbols and records them.
+  void buildRecord(Operation *op, OperatorChoice choice);
   // Settles the pre-settled endpoints of `func` (arguments, reshards, casts,
   // anchors) and describes its other ops in `state`, whose records are built
   // when the op is visited.
@@ -207,6 +222,18 @@ private:
   llvm::SmallVector<Operation *> getVisitOrder(const PropagationState &state);
   llvm::DenseMap<Operation *, uint64_t> getCallCounts();
   void visitOperator(PropagationState &state, Operation *op);
+  // The ready edges' neighbour tensors of `op`, in edge order.
+  llvm::SmallVector<NeighbourTensor>
+  getNeighbourTensors(const PropagationState &state,
+                      llvm::ArrayRef<unsigned> edgeIndices, Operation *op);
+  // Chooses the string `op` is instantiated from. Without `derive-operators`,
+  // or for a kind without rules, that is the base string. Otherwise the op's
+  // description is refined by its neighbours' digits, its key's frontier is
+  // derived, and selectString picks from it. Fails, after the engine's
+  // diagnostic, with `valid` cleared.
+  std::optional<OperatorChoice>
+  chooseString(PropagationState &state, Operation *op,
+               llvm::ArrayRef<NeighbourTensor> neighbours);
   void mergeEdge(PropagationEdge &edge);
   // The operator whose record a produced value reads, looking through calls to
   // the callee's returned value, together with that value. The operator is
@@ -219,12 +246,6 @@ private:
   std::optional<Operation *> resolveConsumer(OpOperand &use,
                                              const PropagationState &state);
   std::optional<TensorAxesToPartitionAxes> getProducerMapping(Value value);
-  // The state of the settled neighbours on `op`'s tensor dimensions, as a
-  // string on `op`'s operator axes.
-  CanonicalString projectNeighbours(const GrammarDescription &description,
-                                    const PropagationState &state,
-                                    llvm::ArrayRef<unsigned> edgeIndices,
-                                    Operation *op);
   void validateLogicalAxisAssignments();
   // Internal implementation for either a producer (lhs) or consumer (rhs) of a
   // tensor. The generic-op overload below dispatches to the overloads for an

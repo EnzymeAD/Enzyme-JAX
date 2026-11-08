@@ -298,6 +298,21 @@ FailureOr<RefinedAxes>
 refineAxes(const GrammarDescription &description,
            ArrayRef<SmallVector<SmallVector<int64_t>>> operandDigits,
            ArrayRef<SmallVector<SmallVector<int64_t>>> resultDigits) {
+  auto asLists = [](ArrayRef<SmallVector<SmallVector<int64_t>>> digits) {
+    return llvm::map_to_vector(digits, [](ArrayRef<SmallVector<int64_t>> dims) {
+      return llvm::map_to_vector(dims, [](const SmallVector<int64_t> &dim) {
+        return DigitLists{dim};
+      });
+    });
+  };
+  return refineAxesByAll(description, asLists(operandDigits),
+                         asLists(resultDigits));
+}
+
+FailureOr<RefinedAxes>
+refineAxesByAll(const GrammarDescription &description,
+                ArrayRef<SmallVector<DigitLists>> operandDigits,
+                ArrayRef<SmallVector<DigitLists>> resultDigits) {
   // A common-atoms problem: each given digit is an atom axis of its own, and
   // each tensor dimension pairs its operator axes with its digits, so the
   // operator axes are cut wherever some dimension's digits need it. The atoms
@@ -309,7 +324,7 @@ refineAxes(const GrammarDescription &description,
       });
   SmallVector<axis::AtomFactorPair> pairs;
   for (bool isResult : {false, true}) {
-    ArrayRef<SmallVector<SmallVector<int64_t>>> digits =
+    ArrayRef<SmallVector<DigitLists>> digits =
         isResult ? resultDigits : operandDigits;
     ArrayRef<sdy::TensorMappingAttr> mappings = axes.getMappings(isResult);
     assert(digits.size() == mappings.size() &&
@@ -318,22 +333,24 @@ refineAxes(const GrammarDescription &description,
       assert(digits[tensorIdx].size() == mapping.getRank() &&
              "digits are given for every dimension");
       for (int64_t dim = 0; dim < mapping.getRank(); ++dim) {
-        axis::AtomFactorPair &pair = pairs.emplace_back();
-        for (int64_t axisIdx : axes.getDigits(isResult, tensorIdx, dim))
-          pair.lhs.push_back({static_cast<size_t>(axisIdx),
-                              atomAxisExtents[axisIdx], /*stride=*/1});
-        for (int64_t extent : digits[tensorIdx][dim]) {
-          pair.rhs.push_back({atomAxisExtents.size(),
-                              static_cast<uint64_t>(extent), /*stride=*/1});
-          atomAxisExtents.push_back(extent);
+        for (const SmallVector<int64_t> &dimDigits : digits[tensorIdx][dim]) {
+          axis::AtomFactorPair &pair = pairs.emplace_back();
+          for (int64_t axisIdx : axes.getDigits(isResult, tensorIdx, dim))
+            pair.lhs.push_back({static_cast<size_t>(axisIdx),
+                                atomAxisExtents[axisIdx], /*stride=*/1});
+          for (int64_t extent : dimDigits) {
+            pair.rhs.push_back({atomAxisExtents.size(),
+                                static_cast<uint64_t>(extent), /*stride=*/1});
+            atomAxisExtents.push_back(extent);
+          }
+          assert(llvm::product_of(llvm::map_to_vector(
+                     pair.lhs,
+                     [](const axis::AtomFactor &f) { return f.extent; })) ==
+                     llvm::product_of(llvm::map_to_vector(
+                         pair.rhs,
+                         [](const axis::AtomFactor &f) { return f.extent; })) &&
+                 "digit extents must multiply to the dimension's size");
         }
-        assert(llvm::product_of(llvm::map_to_vector(
-                   pair.lhs,
-                   [](const axis::AtomFactor &f) { return f.extent; })) ==
-                   llvm::product_of(llvm::map_to_vector(
-                       pair.rhs,
-                       [](const axis::AtomFactor &f) { return f.extent; })) &&
-               "digit extents must multiply to the dimension's size");
       }
     }
   }

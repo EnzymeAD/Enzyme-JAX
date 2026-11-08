@@ -14,6 +14,12 @@ def ConvertMainToDistributedFunctionPass
     Option<"dumpOperationAxes", "dump-operation-axes", "bool", "false",
            "Print ShardyLogicalAxisAnalysis axis symbols for each operation "
            "in main, before conversion">,
+    Option<"deriveOperators", "derive-operators", "bool", "false",
+           "Take each operator's string from its derivation frontier instead "
+           "of its base case, for kinds that have rewrite rules. Records "
+           "distributed.derive_operators on the module, which every later "
+           "axis analysis reads. Operators that derive (a dft) can become "
+           "sharded, and nothing after the analysis lowers them yet">,
   ];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "sdy::SdyDialect",

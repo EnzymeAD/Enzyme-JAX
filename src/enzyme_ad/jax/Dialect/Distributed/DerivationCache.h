@@ -10,9 +10,9 @@
 namespace mlir::enzyme::distributed {
 
 // The derivation frontiers shared by everything in one MLIRContext that
-// derives at the default ParetoOptions (currently distributed-print-derivations):
-// they intern their keys in one expander and ask one engine, so a key's set is
-// derived once per context.
+// derives at the default ParetoOptions (distributed-print-derivations and the
+// axis analysis): they intern their keys in one expander and ask one engine,
+// so a key's set is derived once per context.
 //
 // There is a single ruleset today, so keys alone identify a set. Once there
 // are several rulesets, the ruleset must join the key. Rules must all be
@@ -20,8 +20,10 @@ namespace mlir::enzyme::distributed {
 // later ones, which use() asserts.
 //
 // The expander and engine are not thread-safe; use() hands them out under the
-// cache's mutex. The cache lives on the DistributedDialect, so keys and sets
-// last as long as the context.
+// cache's mutex. The axis analysis holds its access while it derives one
+// operator's frontier, so nothing called meanwhile may call use(). The cache
+// lives on the DistributedDialect, so keys and sets last as long as the
+// context.
 class DerivationCache {
 public:
   // The expander and engine, usable until the access is destroyed. Holds the
