@@ -1207,6 +1207,50 @@ ShardyLogicalAxisAnalysis::OperatorChoice ShardyLogicalAxisAnalysis::makeChoice(
                         std::move(chosen), tightens, record};
 }
 
+LogicalResult ShardyLogicalAxisAnalysis::verifyCoverage() {
+  bool covered = true;
+  // Walked in block order, so the diagnostics come out in program order.
+  for (Operation *func : analyzedFuncs) {
+    func->walk([&](Operation *op) {
+      auto it = records.find(op);
+      if (it == records.end()) {
+        return;
+      }
+      const OperatorRecord &record = it->second;
+      const OperatorChoice &choice = record.choice;
+      if (choice.tightens) {
+        op->emitRemark("operator choice tightened the incoming state");
+      }
+
+      // The op's own tensors in their final state, projected like the
+      // neighbours' at the visit.
+      llvm::SmallVector<NeighbourTensor> tensors;
+      for (bool isResult : {false, true}) {
+        for (int64_t tensor : llvm::seq<int64_t>(
+                 0, choice.description.axes.getMappings(isResult).size())) {
+          tensors.push_back({isResult, tensor, /*bytes=*/0,
+                             getTensorPartitionDims(record, isResult, tensor)});
+        }
+      }
+      llvm::ArrayRef<CanonicalString::Label> labels = choice.chosen.getLabels();
+      assert(llvm::equal(labels, llvm::seq<size_t>(0, labels.size())) &&
+             "a chosen string labels every key axis");
+      llvm::SmallVector<uint64_t> labelExtents = llvm::map_to_vector(
+          llvm::seq<size_t>(0, labels.size()),
+          [&](size_t label) { return choice.chosen.getLabelExtent(label); });
+      CanonicalString finalState = projectNeighbours(
+          axisConstraints,
+          Neighbourhood{choice.description, choice.axisMap, tensors},
+          labelExtents);
+      if (!StringDomain::dominates(choice.chosen, finalState)) {
+        op->emitError("final state is not dominated by the chosen string");
+        covered = false;
+      }
+    });
+  }
+  return success(covered);
+}
+
 ShardyLogicalAxisAnalysis::OperatorChoice ShardyLogicalAxisAnalysis::baseChoice(
     const GrammarDescription &description,
     llvm::ArrayRef<NeighbourTensor> neighbours) {

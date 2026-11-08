@@ -416,6 +416,10 @@ struct ConvertMainToDistributedFunctionPass
     }
 
     auto axisAnalysis = mainAxisAnalysis.getAnalysis();
+    if (verifyShardingCoverage && failed(axisAnalysis.verifyCoverage())) {
+      signalPassFailure();
+      return;
+    }
 
     // Snapshot the functions first: conversion erases the analyzed ops.
     SmallVector<func::FuncOp> funcs;

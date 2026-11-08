@@ -22,6 +22,12 @@ def ConvertMainToDistributedFunctionPass
            "cluster-distributed-kernels read; distributed-drop-sharding-choice "
            "removes it after them. Operators that derive (a dft) can become "
            "sharded, and nothing after the analysis lowers them yet">,
+    Option<"verifyShardingCoverage", "verify-sharding-coverage", "bool",
+           "false",
+           "Debug check of the axis analysis: errors on each operator whose "
+           "final state its chosen string does not dominate, and remarks on "
+           "each operator whose choice tightened the state it saw at its "
+           "visit">,
   ];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "sdy::SdyDialect",

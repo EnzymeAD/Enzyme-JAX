@@ -112,6 +112,17 @@ public:
   bool areCompatibleAnchors(axis::AxisSymbol symbol, Value lhs, Value rhs);
   // Returns the factor previously assigned to a resolved logical axis.
   Value getLogicalAxis(axis::AxisSymbol symbol) const;
+  // Debug check of the choose-then-merge safety condition, run once the
+  // analysis is built. Every operator's chosen string must admit the final
+  // state of the operator's own symbols. This holds by construction, since
+  // every step after the choice only adds constraints, so a failure is a bug
+  // and gets an error. An operator whose choice admitted less than the state
+  // it saw at its visit (OperatorChoice::tightens) gets a remark.
+  //
+  // The test is the sufficient `dominates(chosen, state)` for the one chosen
+  // string; coverage by the union of the operator's frontier strings is not
+  // checked. Fails if any operator gets an error.
+  LogicalResult verifyCoverage();
   // Redirects analysis bookkeeping from one op to another after a rewrite.
   void markRewrite(Operation *from, Operation *to);
 
