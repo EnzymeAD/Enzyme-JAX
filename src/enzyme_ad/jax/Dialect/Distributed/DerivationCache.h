@@ -20,10 +20,9 @@ namespace mlir::enzyme::distributed {
 // later ones, which use() asserts.
 //
 // The expander and engine are not thread-safe; use() hands them out under the
-// cache's mutex. The axis analysis holds its access while it derives one
-// operator's frontier, so nothing called meanwhile may call use(). The cache
-// lives on the DistributedDialect, so keys and sets last as long as the
-// context.
+// cache's mutex. The axis analysis holds one access for each operator's
+// choice, so nothing called meanwhile may call use(). The cache lives on the
+// DistributedDialect, so keys and sets last as long as the context.
 class DerivationCache {
 public:
   // The expander and engine, usable until the access is destroyed. Holds the

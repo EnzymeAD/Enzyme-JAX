@@ -959,8 +959,8 @@ struct ClusterDistributedKernelsPass
     axis_builder->setInsertionPointToStart(&module_op.getBodyRegion().front());
     axis_loc = mainScopeOp->getLoc();
 
-    const auto &mainAxisAnalysis =
-        getAnalysis<MainFunctionShardyLogicalAxisAnalysis>();
+    const auto &mainAxisAnalysis = withRecordedChoices(
+        getAnalysis<MainFunctionShardyLogicalAxisAnalysis>());
     if (!mainAxisAnalysis.isValid()) {
       mainScopeOp->emitRemark()
           << "failed to build module-scoped main logical axis analysis";

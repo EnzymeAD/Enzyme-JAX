@@ -55,9 +55,15 @@ void registerShardyToDistributedPipeline() {
         pm.addPass(createCanonicalizerPass());
         // Materialization has laid out each copy of duplicated computation
         // separately, and only their sdy.sharding tells apart copies with
-        // different layouts, so the shardings must stay until after CSE.
+        // different layouts, so it must stay until after CSE. Identical source
+        // ops were already merged before the analysis, so a recorded
+        // distributed.sharding_choice only separates ops the analysis saw as
+        // distinct.
         pm.addPass(createCSEPass());
         pm.addPass(createClusterDistributedKernelsPass());
+        // The last analysis build was Cluster's; the search never sees the
+        // recorded choices.
+        pm.addPass(createDropShardingChoicePass());
         pm.addPass(mlir::sdy::createDropShardingAndMeshPass());
         pm.addPass(createDistributedVerifyKernelsPass());
       });

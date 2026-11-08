@@ -187,6 +187,15 @@ struct StringDomain {
 llvm::raw_ostream &operator<<(llvm::raw_ostream &os,
                               const CanonicalString &value);
 
+// The attribute that records a choice (see ShardingChoiceAttr): the extents
+// each coarse operator axis was refined into, and the chosen string.
+ShardingChoiceAttr
+makeShardingChoice(MLIRContext *context,
+                   ArrayRef<SmallVector<int64_t>> refinedExtents,
+                   const CanonicalString &chosen);
+// The string of a recorded choice, which its verifier has checked.
+CanonicalString getChosenString(ShardingChoiceAttr choice);
+
 } // namespace mlir::enzyme::distributed
 
 #endif // ENZYME_AD_JAX_DIALECT_DISTRIBUTED_DERIVATION_STRINGS_H

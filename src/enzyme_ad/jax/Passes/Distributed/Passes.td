@@ -17,8 +17,10 @@ def ConvertMainToDistributedFunctionPass
     Option<"deriveOperators", "derive-operators", "bool", "false",
            "Take each operator's string from its derivation frontier instead "
            "of its base case, for kinds that have rewrite rules. Records "
-           "distributed.derive_operators on the module, which every later "
-           "axis analysis reads. Operators that derive (a dft) can become "
+           "distributed.derive_operators on the module, which the axis "
+           "analyses of materialize-distributed-collectives and "
+           "cluster-distributed-kernels read; distributed-drop-sharding-choice "
+           "removes it after them. Operators that derive (a dft) can become "
            "sharded, and nothing after the analysis lowers them yet">,
   ];
   let dependentDialects = [
@@ -67,7 +69,7 @@ def MaterializeDistributedCollectivesPass
   ];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "sdy::SdyDialect",
-    "enzyme::distributed::DistributedDialect"
+    "enzyme::distributed::DistributedDialect", "mlir::func::FuncDialect"
   ];
   let description = [{
     Runs on the unique main function-like op, removes explicit sdy.reshard
@@ -85,7 +87,7 @@ def ClusterDistributedKernelsPass
   ];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "sdy::SdyDialect",
-    "enzyme::distributed::DistributedDialect"
+    "enzyme::distributed::DistributedDialect", "mlir::func::FuncDialect"
   ];
   let description = [{
     Runs on the unique main function-like op and outlines clusterable compute
@@ -384,6 +386,20 @@ def DropShardingRuleAttrsPass
     func.func, so the upstream, FuncOp-anchored pass would never find
     anything to run on. distributed-lower-kernels is the last real consumer
     of these attributes; once it's done they're stale.
+  }];
+}
+
+def DropShardingChoicePass
+    : Pass<"distributed-drop-sharding-choice", "::mlir::ModuleOp"> {
+  let summary = "Drops the recorded operator-string choices and the module's "
+                "derive-operators flag.";
+  let description = [{
+    Removes distributed.sharding_choice from every op in the module, including
+    ops inside kernel bodies, and distributed.derive_operators from the module.
+    The choices only keep the axis analysis consistent across the passes that
+    rebuild it (convert-main-to-distributed-function,
+    materialize-distributed-collectives, cluster-distributed-kernels); nothing
+    after clustering reads them.
   }];
 }
 

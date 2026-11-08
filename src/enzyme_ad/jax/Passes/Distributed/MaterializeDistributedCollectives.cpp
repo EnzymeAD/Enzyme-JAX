@@ -642,8 +642,8 @@ struct MaterializeDistributedCollectivesPass
     axisBuilder->setInsertionPointToStart(&moduleOp.getBodyRegion().front());
     axisLoc = mainScopeOp->getLoc();
 
-    const auto &mainAxisAnalysis =
-        getAnalysis<MainFunctionShardyLogicalAxisAnalysis>();
+    const auto &mainAxisAnalysis = withRecordedChoices(
+        getAnalysis<MainFunctionShardyLogicalAxisAnalysis>());
     if (!mainAxisAnalysis.isValid()) {
       mainScopeOp->emitRemark()
           << "failed to build module-scoped main logical axis analysis";

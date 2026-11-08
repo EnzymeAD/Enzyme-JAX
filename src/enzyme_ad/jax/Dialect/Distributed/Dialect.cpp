@@ -160,10 +160,15 @@ mlir::enzyme::distributed::DistributedDialect::getDerivationCache() {
 }
 
 // Discardable attributes in this dialect's namespace are unchecked except
-// distributed.latency, whose consumers rely on it being a duration.
+// distributed.latency, whose consumers rely on it being a duration, and
+// distributed.sharding_choice, which must be a ShardingChoiceAttr.
 mlir::LogicalResult
 mlir::enzyme::distributed::DistributedDialect::verifyOperationAttribute(
     Operation *op, NamedAttribute attribute) {
+  if (attribute.getName() == kShardingChoiceAttrName &&
+      !isa<ShardingChoiceAttr>(attribute.getValue()))
+    return op->emitOpError() << "expects '" << kShardingChoiceAttrName
+                             << "' to be a #distributed.sharding_choice";
   if (attribute.getName() != kLatencyAttrName)
     return success();
   auto latency = dyn_cast<FloatAttr>(attribute.getValue());

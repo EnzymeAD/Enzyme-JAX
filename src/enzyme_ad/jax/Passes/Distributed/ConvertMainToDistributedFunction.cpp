@@ -406,8 +406,8 @@ struct ConvertMainToDistributedFunctionPass
     axisBuilder->setInsertionPointToStart(&moduleOp.getBodyRegion().front());
     axisLoc = mainFunc.getLoc();
 
-    const auto &mainAxisAnalysis =
-        getAnalysis<MainFunctionShardyLogicalAxisAnalysis>();
+    const auto &mainAxisAnalysis = withRecordedChoices(
+        getAnalysis<MainFunctionShardyLogicalAxisAnalysis>());
     if (!mainAxisAnalysis.isValid()) {
       emitError(mainFunc.getLoc())
           << "failed to build module-scoped main logical axis analysis";

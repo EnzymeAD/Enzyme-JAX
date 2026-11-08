@@ -310,6 +310,31 @@ refineAxes(const GrammarDescription &description,
 }
 
 FailureOr<RefinedAxes>
+refineAxesToExtents(const GrammarDescription &description,
+                    ArrayRef<SmallVector<int64_t>> pieces) {
+  OperatorAxesAttr axes = description.axes;
+  if (static_cast<int64_t>(pieces.size()) != axes.getNumAxes())
+    return failure();
+  SmallVector<int64_t> extents;
+  SmallVector<SmallVector<int64_t>> split;
+  for (auto [axis, axisPieces] : llvm::enumerate(pieces)) {
+    assert((axisPieces.size() == 1 ||
+            llvm::all_of(axisPieces,
+                         [](int64_t extent) { return extent >= 2; })) &&
+           "an axis splits into extents of at least 2, or stays whole");
+    if (llvm::product_of(axisPieces) != axes.getAxisExtent(axis))
+      return failure();
+    SmallVector<int64_t> &indices = split.emplace_back();
+    for (int64_t extent : axisPieces) {
+      indices.push_back(extents.size());
+      extents.push_back(extent);
+    }
+  }
+  return RefinedAxes{replaceAxes(description, extents, split),
+                     std::move(split)};
+}
+
+FailureOr<RefinedAxes>
 refineAxesByAll(const GrammarDescription &description,
                 ArrayRef<SmallVector<DigitLists>> operandDigits,
                 ArrayRef<SmallVector<DigitLists>> resultDigits) {
@@ -359,17 +384,12 @@ refineAxesByAll(const GrammarDescription &description,
   if (failed(atoms))
     return failure();
 
-  SmallVector<int64_t> extents;
-  SmallVector<SmallVector<int64_t>> split;
-  for (int64_t axisIdx = 0; axisIdx < axes.getNumAxes(); ++axisIdx) {
-    SmallVector<int64_t> &pieces = split.emplace_back();
-    for (const axis::AxisAtom &atom : atoms->atomsOf(axisIdx)) {
-      pieces.push_back(extents.size());
-      extents.push_back(atom.extent);
-    }
-  }
-  return RefinedAxes{replaceAxes(description, extents, split),
-                     std::move(split)};
+  SmallVector<SmallVector<int64_t>> pieces;
+  for (int64_t axisIdx = 0; axisIdx < axes.getNumAxes(); ++axisIdx)
+    pieces.push_back(llvm::map_to_vector(
+        atoms->atomsOf(axisIdx),
+        [](const axis::AxisAtom &atom) -> int64_t { return atom.extent; }));
+  return refineAxesToExtents(description, pieces);
 }
 
 } // namespace mlir::enzyme::distributed

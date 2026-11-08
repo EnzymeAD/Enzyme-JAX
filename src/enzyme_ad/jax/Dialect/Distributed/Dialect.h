@@ -57,4 +57,15 @@ class DerivationCache;
 #define GET_OP_CLASSES
 #include "src/enzyme_ad/jax/Dialect/Distributed/DistributedOps.h.inc"
 
+namespace mlir::enzyme::distributed {
+// The module attribute that makes the axis analysis take each operator's
+// string from its derivation frontier instead of its base case. Set by
+// convert-main-to-distributed-function.
+inline constexpr llvm::StringLiteral kDeriveOperatorsAttr =
+    "distributed.derive_operators";
+// The discardable op attribute holding a ShardingChoiceAttr.
+inline constexpr llvm::StringLiteral kShardingChoiceAttrName =
+    "distributed.sharding_choice";
+} // namespace mlir::enzyme::distributed
+
 #endif // ENZYME_AD_JAX_DIALECT_DISTRIBUTED_DIALECT_H

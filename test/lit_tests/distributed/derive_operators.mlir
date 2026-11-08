@@ -12,7 +12,7 @@
 // local digit and the rest shardable. The argument's digits are free, so no
 // string dominates them (each has a local digit) and the choice is made by
 // scoring. The batch axis is shardable either way.
-// BOTH: stablehlo.fft %{{[^,]+}}, type = FFT, length = [8] : (tensor<4x8xcomplex<f32>>){{.*}} : {{\[}}{{a[0-9]+}}{{\]}} {{\[}}
+// BOTH: stablehlo.fft %{{[^,]+}}, type = FFT, length = [8]{{.*}} : (tensor<4x8xcomplex<f32>>){{.*}} : {{\[}}{{a[0-9]+}}{{\]}} {{\[}}
 // OFF-SAME: {{a[0-9]+}}(unshardable){{\]}} {{\[}}{{a[0-9]+}}(unshardable){{\]}}
 // ON-SAME: {{a[0-9]+}}(unshardable), {{a[0-9]+}}, {{a[0-9]+}}{{\]}} {{\[}}{{a[0-9]+}}(unshardable), {{a[0-9]+}}{{\]}}
 func.func @main(%a: tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>> {
@@ -24,7 +24,7 @@ func.func @main(%a: tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>> {
 
 // Both batch dimensions of an fft stay on the base path: one shardable axis
 // each, shared by the operand and result, with the option on or off.
-// BOTH: stablehlo.fft %{{[^,]+}}, type = FFT, length = [8] : (tensor<2x4x8xcomplex<f32>>){{.*}} : {{\[}}{{a[0-9]+}}{{\]}} {{\[}}{{a[0-9]+}}{{\]}} {{\[}}
+// BOTH: stablehlo.fft %{{[^,]+}}, type = FFT, length = [8]{{.*}} : (tensor<2x4x8xcomplex<f32>>){{.*}} : {{\[}}{{a[0-9]+}}{{\]}} {{\[}}{{a[0-9]+}}{{\]}} {{\[}}
 func.func @main(%a: tensor<2x4x8xcomplex<f32>>) -> tensor<2x4x8xcomplex<f32>> {
   %0 = stablehlo.fft %a, type = FFT, length = [8] : (tensor<2x4x8xcomplex<f32>>) -> tensor<2x4x8xcomplex<f32>>
   return %0 : tensor<2x4x8xcomplex<f32>>

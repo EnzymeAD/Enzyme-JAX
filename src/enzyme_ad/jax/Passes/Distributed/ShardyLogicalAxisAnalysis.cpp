@@ -220,6 +220,14 @@ MainFunctionShardyLogicalAxisAnalysis::MainFunctionShardyLogicalAxisAnalysis(
   valid = analysis->isValid();
 }
 
+const MainFunctionShardyLogicalAxisAnalysis &
+withRecordedChoices(const MainFunctionShardyLogicalAxisAnalysis &mainAnalysis) {
+  if (mainAnalysis.isValid()) {
+    mainAnalysis.getAnalysis().writeChoices();
+  }
+  return mainAnalysis;
+}
+
 ShardyLogicalAxisAnalysis::SymbolsPerPartitioningAxis
 ShardyLogicalAxisAnalysis::getPartitioningAxes(Operation *op) {
   // Ops may be moved after analysis construction (e.g. into
@@ -1095,9 +1103,8 @@ CanonicalString projectNeighbours(axis::IncrementalAxisConstraints &solution,
 // the axes are cut at the union of their boundaries. If the cuts don't nest
 // within an axis, the description stays as it is and its axes are coarser
 // than the digits.
-GrammarDescription
-refineByNeighbours(const GrammarDescription &description,
-                   llvm::ArrayRef<NeighbourTensor> neighbours) {
+RefinedAxes refineByNeighbours(const GrammarDescription &description,
+                               llvm::ArrayRef<NeighbourTensor> neighbours) {
   llvm::SmallVector<llvm::SmallVector<DigitLists>> digits[2];
   for (bool isResult : {false, true}) {
     for (sdy::TensorMappingAttr mapping :
@@ -1119,19 +1126,194 @@ refineByNeighbours(const GrammarDescription &description,
   }
   FailureOr<RefinedAxes> refined =
       refineAxesByAll(description, digits[false], digits[true]);
-  return succeeded(refined) ? std::move(refined->description) : description;
+  if (succeeded(refined)) {
+    return std::move(*refined);
+  }
+  RefinedAxes unrefined{description, {}};
+  for (int64_t axis : llvm::seq<int64_t>(0, description.axes.getNumAxes())) {
+    unrefined.split.push_back({axis});
+  }
+  return unrefined;
+}
+
+// Whether `string` has a label for every key axis, with its full extent.
+bool stringFitsKey(const CanonicalString &string,
+                   llvm::ArrayRef<uint64_t> labelExtents) {
+  if (string.getLabels().size() != labelExtents.size()) {
+    return false;
+  }
+  for (auto [index, label] : llvm::enumerate(string.getLabels())) {
+    if (label != index || string.getLabelExtent(index) != labelExtents[index]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The extents each coarse axis of `refined` became, as a recorded choice
+// stores them.
+llvm::SmallVector<llvm::SmallVector<int64_t>>
+getRefinedExtents(const RefinedAxes &refined) {
+  return llvm::map_to_vector(
+      refined.split, [&](llvm::ArrayRef<int64_t> pieces) {
+        return llvm::map_to_vector(pieces, [&](int64_t piece) {
+          return refined.description.axes.getAxisExtent(piece);
+        });
+      });
+}
+
+// A description interned in the context's derivation cache: its key, where
+// its axes went in the key, and the key's axis extents.
+struct InternedKey {
+  KeyId id;
+  llvm::SmallVector<KeyAxisRef> axisMap;
+  llvm::SmallVector<uint64_t> extents;
+};
+
+// The helpers below work on an access to the derivation cache, which holds
+// the cache's lock for as long as it lives. A choice path takes one access for
+// all of its cache work, and nothing it calls asks for the cache again, since
+// the mutex isn't recursive.
+InternedKey internKey(DerivationCache::Access &derivation, Operation *op,
+                      const GrammarDescription &description) {
+  auto [keyId, keyAxisMap] = derivation.expander.intern(
+      TypedDescription{description, llvm::to_vector(op->getOperandTypes()),
+                       llvm::to_vector(op->getResultTypes())});
+  llvm::SmallVector<uint64_t> extents(
+      derivation.expander.key(keyId).getRoles().getAxisExtents());
+  return InternedKey{keyId, std::move(keyAxisMap), std::move(extents)};
+}
+
+// The key's base string.
+CanonicalString getBaseString(DerivationCache::Access &derivation, KeyId key) {
+  return StringDomain::terminal(derivation.expander.key(key));
+}
+
+// The key's frontier, valid once the access is released (see
+// ParetoDerivationEngine::set). Fails, after the engine's diagnostic.
+FailureOr<llvm::ArrayRef<ParetoEntry>>
+lookupFrontier(DerivationCache::Access &derivation, Operation *op, KeyId key) {
+  return derivation.engine.set(key, op->getLoc());
 }
 
 } // namespace
+
+ShardyLogicalAxisAnalysis::OperatorChoice ShardyLogicalAxisAnalysis::makeChoice(
+    GrammarDescription description, llvm::SmallVector<KeyAxisRef> axisMap,
+    CanonicalString chosen, const CanonicalString &incoming,
+    ShardingChoiceAttr record) {
+  bool tightens = !StringDomain::dominates(chosen, incoming);
+  return OperatorChoice{std::move(description), std::move(axisMap),
+                        std::move(chosen), tightens, record};
+}
+
+ShardyLogicalAxisAnalysis::OperatorChoice ShardyLogicalAxisAnalysis::baseChoice(
+    const GrammarDescription &description,
+    llvm::ArrayRef<NeighbourTensor> neighbours) {
+  llvm::SmallVector<KeyAxisRef> identity = llvm::map_to_vector(
+      llvm::seq<int64_t>(0, description.axes.getNumAxes()),
+      [](int64_t axis) { return KeyAxisRef::keyAxis(axis); });
+  llvm::SmallVector<uint64_t> extents(description.axes.getAxisExtents());
+  CanonicalString incoming = projectNeighbours(
+      axisConstraints, Neighbourhood{description, identity, neighbours},
+      extents);
+  return makeChoice(description, std::move(identity),
+                    StringDomain::terminal(description), incoming,
+                    ShardingChoiceAttr());
+}
+
+std::optional<ShardyLogicalAxisAnalysis::OperatorChoice>
+ShardyLogicalAxisAnalysis::replayChoice(
+    Operation *op, const GrammarDescription &description,
+    ShardingChoiceAttr recorded, llvm::ArrayRef<NeighbourTensor> neighbours) {
+  llvm::SmallVector<llvm::SmallVector<int64_t>> pieces;
+  for (DenseI64ArrayAttr axisPieces : recorded.getAxes()) {
+    pieces.emplace_back(axisPieces.asArrayRef());
+  }
+  FailureOr<RefinedAxes> refined = refineAxesToExtents(description, pieces);
+  if (failed(refined)) {
+    op->emitError() << kShardingChoiceAttrName
+                    << " axes do not refine this operator's axes";
+    valid = false;
+    return std::nullopt;
+  }
+  CanonicalString chosen = getChosenString(recorded);
+  InternedKey key;
+  {
+    DerivationCache::Access derivation =
+        getDerivationCache(op->getContext()).use();
+    key = internKey(derivation, op, refined->description);
+    if (!stringFitsKey(chosen, key.extents)) {
+      op->emitError() << kShardingChoiceAttrName
+                      << " string does not fit this operator's key axes";
+      valid = false;
+      return std::nullopt;
+    }
+    // A recorded string is replayed only if the operator could have derived
+    // it: the base string, or a member of its frontier. The frontier is looked
+    // up only when the string is not the base string.
+    if (chosen != getBaseString(derivation, key.id)) {
+      FailureOr<llvm::ArrayRef<ParetoEntry>> frontier =
+          lookupFrontier(derivation, op, key.id);
+      if (failed(frontier)) {
+        valid = false;
+        return std::nullopt;
+      }
+      if (llvm::none_of(*frontier, [&](const ParetoEntry &entry) {
+            return entry.value == chosen;
+          })) {
+        op->emitError() << kShardingChoiceAttrName
+                        << " string is not derivable for this operator";
+        valid = false;
+        return std::nullopt;
+      }
+    }
+  }
+  Neighbourhood hood{refined->description, key.axisMap, neighbours};
+  CanonicalString incoming =
+      projectNeighbours(axisConstraints, hood, key.extents);
+  return makeChoice(std::move(refined->description), std::move(key.axisMap),
+                    std::move(chosen), incoming, ShardingChoiceAttr());
+}
+
+std::optional<ShardyLogicalAxisAnalysis::OperatorChoice>
+ShardyLogicalAxisAnalysis::selectChoice(
+    Operation *op, const GrammarDescription &description,
+    llvm::ArrayRef<NeighbourTensor> neighbours) {
+  RefinedAxes refined = refineByNeighbours(description, neighbours);
+  InternedKey key;
+  FailureOr<llvm::ArrayRef<ParetoEntry>> frontier = failure();
+  {
+    DerivationCache::Access derivation =
+        getDerivationCache(op->getContext()).use();
+    key = internKey(derivation, op, refined.description);
+    frontier = lookupFrontier(derivation, op, key.id);
+  }
+  if (failed(frontier)) {
+    valid = false;
+    return std::nullopt;
+  }
+  Neighbourhood hood{refined.description, key.axisMap, neighbours};
+  CanonicalString incoming =
+      projectNeighbours(axisConstraints, hood, key.extents);
+  size_t index = selectString(axisConstraints, *frontier, incoming, hood);
+  CanonicalString chosen = (*frontier)[index].value;
+  ShardingChoiceAttr record =
+      makeShardingChoice(op->getContext(), getRefinedExtents(refined), chosen);
+  return makeChoice(std::move(refined.description), std::move(key.axisMap),
+                    std::move(chosen), incoming, record);
+}
 
 // Chooses the string `op`'s record is instantiated from.
 //
 // - The base path: the base string of the description, for a kind without
 //   rules or when operators aren't derived.
-// - The derived path: the description is refined by the neighbours' digit
-//   extents, interned in the context's cache, and its frontier selected from
-//   (selectString). The frontier is on the key's axes, so the neighbours'
-//   digits are projected onto those axes to compare against it.
+// - The replay path: an op already carrying a ShardingChoiceAttr takes the
+//   recorded string on the recorded refinement, with no selection. Each
+//   analysis build sees different IR (casts, reshards), so selecting again
+//   could pick another string than the one earlier passes already acted on.
+// - The select path: otherwise the string comes from the op's derivation
+//   frontier, and is recorded by writeChoices.
 std::optional<ShardyLogicalAxisAnalysis::OperatorChoice>
 ShardyLogicalAxisAnalysis::chooseString(
     PropagationState &state, Operation *op,
@@ -1141,52 +1323,27 @@ ShardyLogicalAxisAnalysis::chooseString(
                                         .getRules(description.kind.getValue())
                                         .empty();
   if (!derive) {
-    llvm::SmallVector<KeyAxisRef> identity = llvm::map_to_vector(
-        llvm::seq<int64_t>(0, description.axes.getNumAxes()),
-        [](int64_t axis) { return KeyAxisRef::keyAxis(axis); });
-    llvm::SmallVector<uint64_t> extents(description.axes.getAxisExtents());
-    CanonicalString chosen = StringDomain::terminal(description);
-    CanonicalString incoming = projectNeighbours(
-        axisConstraints, Neighbourhood{description, identity, neighbours},
-        extents);
-    bool tightens = !StringDomain::dominates(chosen, incoming);
-    return OperatorChoice{description, std::move(identity), std::move(chosen),
-                          tightens};
+    return baseChoice(description, neighbours);
   }
+  if (auto recorded =
+          op->getAttrOfType<ShardingChoiceAttr>(kShardingChoiceAttrName)) {
+    return replayChoice(op, description, recorded, neighbours);
+  }
+  return selectChoice(op, description, neighbours);
+}
 
-  GrammarDescription refined = refineByNeighbours(description, neighbours);
-  // The cache's expander and engine are used under its lock, which is held
-  // only for this derivation: the key's axes are read here, and the frontier
-  // stays valid once the lock is released (see ParetoDerivationEngine::set).
-  // The cache's mutex isn't recursive, so nothing in this block asks for the
-  // cache again.
-  llvm::SmallVector<KeyAxisRef> axisMap;
-  llvm::SmallVector<uint64_t> extents;
-  llvm::ArrayRef<ParetoEntry> frontier;
-  {
-    DerivationCache::Access derivation =
-        getDerivationCache(op->getContext()).use();
-    auto [keyId, keyAxisMap] = derivation.expander.intern(
-        TypedDescription{refined, llvm::to_vector(op->getOperandTypes()),
-                         llvm::to_vector(op->getResultTypes())});
-    FailureOr<llvm::ArrayRef<ParetoEntry>> set =
-        derivation.engine.set(keyId, op->getLoc());
-    if (failed(set)) {
-      valid = false;
-      return std::nullopt;
+void ShardyLogicalAxisAnalysis::writeChoices() const {
+  for (const auto &[op, record] : records) {
+    ShardingChoiceAttr choice = record.choice.record;
+    // An op can already carry its record when a pass reuses an analysis that
+    // an earlier pass preserved and wrote. A preserved analysis may only hold
+    // ops that pass left in place: records exist only for derived ops, and
+    // Materialize erases only reshards. A pass that erases derived ops must
+    // not preserve the analysis.
+    if (choice && !op->hasAttr(kShardingChoiceAttrName)) {
+      op->setAttr(kShardingChoiceAttrName, choice);
     }
-    axisMap = std::move(keyAxisMap);
-    frontier = *set;
-    llvm::append_range(
-        extents, derivation.expander.key(keyId).getRoles().getAxisExtents());
   }
-  Neighbourhood hood{refined, axisMap, neighbours};
-  CanonicalString incoming = projectNeighbours(axisConstraints, hood, extents);
-  size_t index = selectString(axisConstraints, frontier, incoming, hood);
-  CanonicalString chosen = frontier[index].value;
-  bool tightens = !StringDomain::dominates(chosen, incoming);
-  return OperatorChoice{std::move(refined), std::move(axisMap),
-                        std::move(chosen), tightens};
 }
 
 // Visits one operator: chooses its string, builds its record, and merges its

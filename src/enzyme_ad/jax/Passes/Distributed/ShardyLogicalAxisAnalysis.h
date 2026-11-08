@@ -26,12 +26,6 @@
 
 namespace mlir::enzyme::distributed {
 
-// Module attribute that makes the axis analysis take each operator's string
-// from its derivation frontier (see ShardyLogicalAxisAnalysis::chooseString)
-// instead of from its base case. Set by convert-main-to-distributed-function.
-inline constexpr llvm::StringLiteral kDeriveOperatorsAttr =
-    "distributed.derive_operators";
-
 // The callee's argument that operand `operandNumber` of `call` binds, and the
 // value that result `resultNumber` of `call` takes from the callee's
 // terminator.
@@ -73,6 +67,12 @@ public:
   ShardyLogicalAxisAnalysis() = default;
 
   bool isValid() const { return valid; }
+
+  // Records on each op the choice this build selected for it, as
+  // #distributed.sharding_choice, so that later builds replay it. The analysis
+  // never edits IR itself; passes get theirs through withRecordedChoices. Ops
+  // that carry a record already are left as they are.
+  void writeChoices() const;
 
   using SymbolsPerPartitioningAxis =
       llvm::SmallVector<llvm::SmallVector<axis::AxisSymbol>>;
@@ -159,6 +159,10 @@ private:
     // Whether `chosen` admits less than the incoming state at its visit: its
     // settled neighbours' constraints projected onto its key axes.
     bool tightens;
+    // The choice as writeChoices records it on the op: set for a string
+    // selected from a frontier, null when the choice was read from the op or
+    // is the base string.
+    ShardingChoiceAttr record;
   };
   // What the analysis knows about one describable op: its choice, and the
   // symbols the chosen string was instantiated on. The symbols of an op, and
@@ -226,13 +230,33 @@ private:
   llvm::SmallVector<NeighbourTensor>
   getNeighbourTensors(const PropagationState &state,
                       llvm::ArrayRef<unsigned> edgeIndices, Operation *op);
-  // Chooses the string `op` is instantiated from. Without `derive-operators`,
-  // or for a kind without rules, that is the base string. Otherwise the op's
-  // description is refined by its neighbours' digits, its key's frontier is
-  // derived, and selectString picks from it. Fails, after the engine's
-  // diagnostic, with `valid` cleared.
+  // Chooses the string `op` is instantiated from, by one of three paths: the
+  // base string (a kind without rules, or without `derive-operators`), the
+  // choice recorded on the op (replayChoice), or a selection from the op's
+  // derivation frontier (selectChoice). Fails, after a diagnostic, with
+  // `valid` cleared.
   std::optional<OperatorChoice>
   chooseString(PropagationState &state, Operation *op,
+               llvm::ArrayRef<NeighbourTensor> neighbours);
+  // The choice of `chosen` on `description`, whose `tightens` is read off the
+  // neighbours' state `incoming` on the key's axes.
+  static OperatorChoice makeChoice(GrammarDescription description,
+                                   llvm::SmallVector<KeyAxisRef> axisMap,
+                                   CanonicalString chosen,
+                                   const CanonicalString &incoming,
+                                   ShardingChoiceAttr record);
+  OperatorChoice baseChoice(const GrammarDescription &description,
+                            llvm::ArrayRef<NeighbourTensor> neighbours);
+  // The recorded choice, with no selection. The description is refined to the
+  // recorded extents instead of by the neighbours.
+  std::optional<OperatorChoice>
+  replayChoice(Operation *op, const GrammarDescription &description,
+               ShardingChoiceAttr recorded,
+               llvm::ArrayRef<NeighbourTensor> neighbours);
+  // The description refined by its neighbours' digits, its key's frontier
+  // derived, and selectString's pick from it.
+  std::optional<OperatorChoice>
+  selectChoice(Operation *op, const GrammarDescription &description,
                llvm::ArrayRef<NeighbourTensor> neighbours);
   void mergeEdge(PropagationEdge &edge);
   // The operator whose record a produced value reads, looking through calls to
@@ -289,6 +313,14 @@ private:
   bool valid = true;
   ShardyLogicalAxisAnalysis *analysis = nullptr;
 };
+
+// Records the choices the analysis selected (see
+// ShardyLogicalAxisAnalysis::writeChoices) and returns it. A pass wraps its
+// getAnalysis<MainFunctionShardyLogicalAxisAnalysis>() in this, so that the
+// next analysis build replays what this one chose. The analyses themselves
+// stay read-only.
+const MainFunctionShardyLogicalAxisAnalysis &
+withRecordedChoices(const MainFunctionShardyLogicalAxisAnalysis &mainAnalysis);
 
 // Shared debug-dump helpers, usable from any pass in the distributed
 // pipeline. Both walk `block` linearly (no recursion into nested regions)

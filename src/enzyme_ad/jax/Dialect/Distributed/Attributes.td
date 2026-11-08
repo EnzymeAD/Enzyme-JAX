@@ -51,6 +51,42 @@ def IndexedTensorShardingPerValueAttr : AttrDef<DistributedDialect, "IndexedTens
   }];
 }
 
+// The string the axis analysis chose for an operator, recorded on it as the
+// discardable attribute `distributed.sharding_choice` so that every later
+// analysis build replays the choice instead of selecting again.
+//
+// - axes: per coarse operator axis of the op's description, the extents of the
+//   axes it was refined into by its neighbours' digits, major-first.
+// - labels, pieces, overlaps: the chosen CanonicalString on the key's axes.
+//   pieces[i] lists labels[i]'s pieces, major-first, as (extent, class) pairs,
+//   with class -1 for a local piece. overlaps lists class pairs.
+// getChosenString and makeShardingChoice (DerivationStrings.h) convert from
+// and to a CanonicalString. The verifier checks all that does not depend on
+// the operator.
+//
+// Known limitation: a rewrite that recreates the op between two analysis
+// builds (a canonicalizer fold, say) drops the record, and the next build
+// selects afresh.
+def ShardingChoiceAttr : AttrDef<DistributedDialect, "ShardingChoice"> {
+  let summary = "Recorded choice of an operator's sharding string";
+  let cppNamespace = "::mlir::enzyme::distributed";
+  let mnemonic = "sharding_choice";
+
+  let parameters = (ins
+    EmptyableArrayRefParameter<"DenseI64ArrayAttr">:$axes,
+    "DenseI64ArrayAttr":$labels,
+    EmptyableArrayRefParameter<"DenseI64ArrayAttr">:$pieces,
+    "DenseI64ArrayAttr":$overlaps
+  );
+
+  let assemblyFormat = [{
+    `<` `axes` `=` $axes `,` `labels` `=` $labels `,` `pieces` `=` $pieces
+    `,` `overlaps` `=` $overlaps `>`
+  }];
+
+  let genVerifyDecl = 1;
+}
+
 // The operator axes of a grammar operator and how each of its tensor
 // positions reads them, modeled on #sdy.op_sharding_rule and printed in the
 // same syntax. A 32-point DFT split as Cooley-Tukey is

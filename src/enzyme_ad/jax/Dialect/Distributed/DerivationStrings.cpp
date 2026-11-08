@@ -3,6 +3,7 @@
 #include "src/enzyme_ad/jax/Dialect/Axis/IncrementalAxisConstraints.h"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallSet.h"
@@ -10,6 +11,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <limits>
 #include <numeric>
 #include <tuple>
 
@@ -47,7 +49,6 @@ numberClasses(ArrayRef<SmallVector<StringPiece>> pieces) {
   return numbers;
 }
 
-#ifndef NDEBUG
 // See CanonicalString::get.
 bool classesAreWellFormed(ArrayRef<SmallVector<StringPiece>> pieces) {
   DenseMap<unsigned, uint64_t> extents;
@@ -66,7 +67,6 @@ bool classesAreWellFormed(ArrayRef<SmallVector<StringPiece>> pieces) {
   }
   return true;
 }
-#endif
 
 // Adds strings to a solution and reads strings back from it. Strings connect
 // only through their labels: each string's classes get fresh symbols.
@@ -323,6 +323,148 @@ CanonicalString::get(SmallVector<Label> labels,
       std::unique(result.overlaps.begin(), result.overlaps.end()),
       result.overlaps.end());
   return result;
+}
+
+ShardingChoiceAttr
+makeShardingChoice(MLIRContext *context,
+                   ArrayRef<SmallVector<int64_t>> refinedExtents,
+                   const CanonicalString &chosen) {
+  Builder builder(context);
+  SmallVector<DenseI64ArrayAttr> axes =
+      llvm::map_to_vector(refinedExtents, [&](ArrayRef<int64_t> extents) {
+        return builder.getDenseI64ArrayAttr(extents);
+      });
+  SmallVector<int64_t> labels;
+  SmallVector<DenseI64ArrayAttr> pieces;
+  for (size_t index = 0; index < chosen.getLabels().size(); ++index) {
+    labels.push_back(chosen.getLabels()[index]);
+    SmallVector<int64_t> flat;
+    for (const StringPiece &piece : chosen.getPieces(index)) {
+      flat.push_back(piece.extent);
+      flat.push_back(piece.stringClass ? int64_t(*piece.stringClass) : -1);
+    }
+    pieces.push_back(builder.getDenseI64ArrayAttr(flat));
+  }
+  SmallVector<int64_t> overlaps;
+  for (auto [lhs, rhs] : chosen.getOverlaps())
+    overlaps.append({lhs, rhs});
+  return ShardingChoiceAttr::get(context, axes,
+                                 builder.getDenseI64ArrayAttr(labels), pieces,
+                                 builder.getDenseI64ArrayAttr(overlaps));
+}
+
+namespace {
+
+// The pieces of a ShardingChoiceAttr's labels, from their flat
+// (extent, class) pairs.
+SmallVector<SmallVector<StringPiece>>
+readPieces(ArrayRef<DenseI64ArrayAttr> flatPieces) {
+  SmallVector<SmallVector<StringPiece>> pieces;
+  for (DenseI64ArrayAttr flat : flatPieces) {
+    SmallVector<StringPiece> &labelPieces = pieces.emplace_back();
+    for (unsigned i = 0; i < flat.size(); i += 2) {
+      std::optional<unsigned> stringClass;
+      if (flat[i + 1] >= 0)
+        stringClass = flat[i + 1];
+      labelPieces.push_back({static_cast<uint64_t>(flat[i]), stringClass});
+    }
+  }
+  return pieces;
+}
+
+// Whether the product of `extents` fits an int64.
+bool productFits(ArrayRef<int64_t> extents) {
+  int64_t product = 1;
+  for (int64_t extent : extents)
+    if (llvm::MulOverflow(product, extent, product))
+      return false;
+  return true;
+}
+
+} // namespace
+
+// Everything a choice can be checked for without its operator, so that
+// getChosenString and the refinement read it without re-checking, and no
+// product of extents overflows.
+LogicalResult ShardingChoiceAttr::verify(
+    function_ref<InFlightDiagnostic()> emitError,
+    ArrayRef<DenseI64ArrayAttr> axes, DenseI64ArrayAttr labels,
+    ArrayRef<DenseI64ArrayAttr> pieces, DenseI64ArrayAttr overlaps) {
+  for (auto [axis, extents] : llvm::enumerate(axes)) {
+    // A single piece of extent 1 is an operator axis of extent 1, which stays
+    // an axis; any other piece is a split of an axis and has extent above 1.
+    bool unitAxis = extents.size() == 1 && extents[0] == 1;
+    if (extents.empty() ||
+        (!unitAxis && llvm::any_of(extents.asArrayRef(),
+                                   [](int64_t extent) { return extent < 2; })))
+      return emitError() << "refined axes of axis " << axis
+                         << " must be a single extent 1 or extents of at "
+                            "least 2";
+    if (!productFits(extents.asArrayRef()))
+      return emitError() << "refined axes of axis " << axis
+                         << " have a product that overflows";
+  }
+  if (labels.size() != static_cast<int64_t>(pieces.size()))
+    return emitError() << "expected one pieces list per label, got "
+                       << labels.size() << " labels and " << pieces.size()
+                       << " lists";
+  if (llvm::any_of(labels.asArrayRef(),
+                   [](int64_t label) { return label < 0; }))
+    return emitError() << "labels must not be negative";
+  SmallVector<int64_t> sortedLabels(labels.asArrayRef());
+  llvm::sort(sortedLabels);
+  if (llvm::adjacent_find(sortedLabels) != sortedLabels.end())
+    return emitError() << "labels must be distinct";
+  for (auto [label, list] : llvm::zip_equal(labels.asArrayRef(), pieces)) {
+    if (list.size() % 2 != 0)
+      return emitError() << "pieces of label " << label
+                         << " must be (extent, class) pairs";
+    SmallVector<int64_t> extents;
+    for (unsigned i = 0; i < list.size(); i += 2) {
+      if (list[i] < 2)
+        return emitError() << "a piece of label " << label
+                           << " must have extent of at least 2";
+      // Classes are narrowed to unsigned (see readPieces), so a larger value
+      // would wrap and merge distinct classes.
+      if (list[i + 1] < -1 ||
+          list[i + 1] >= std::numeric_limits<int32_t>::max())
+        return emitError() << "a piece of label " << label << " has class "
+                           << list[i + 1]
+                           << ", expected -1 (local) or a class number";
+      extents.push_back(list[i]);
+    }
+    if (!productFits(extents))
+      return emitError() << "pieces of label " << label
+                         << " have a product that overflows";
+  }
+  SmallVector<SmallVector<StringPiece>> decoded = readPieces(pieces);
+  if (!classesAreWellFormed(decoded))
+    return emitError() << "classes must have one extent each and at most one "
+                          "piece per label";
+  DenseSet<int64_t> classes;
+  for (ArrayRef<StringPiece> labelPieces : decoded)
+    for (const StringPiece &piece : labelPieces)
+      if (piece.stringClass)
+        classes.insert(*piece.stringClass);
+  if (overlaps.size() % 2 != 0)
+    return emitError() << "overlaps must be pairs of classes";
+  for (unsigned i = 0; i < overlaps.size(); i += 2)
+    if (overlaps[i] == overlaps[i + 1] || !classes.contains(overlaps[i]) ||
+        !classes.contains(overlaps[i + 1]))
+      return emitError() << "overlaps must join two distinct classes that "
+                            "have pieces";
+  return success();
+}
+
+CanonicalString getChosenString(ShardingChoiceAttr choice) {
+  ArrayRef<int64_t> labels = choice.getLabels().asArrayRef();
+  SmallVector<Overlap> overlaps;
+  ArrayRef<int64_t> flat = choice.getOverlaps().asArrayRef();
+  for (unsigned i = 0; i < flat.size(); i += 2)
+    overlaps.push_back(
+        {static_cast<unsigned>(flat[i]), static_cast<unsigned>(flat[i + 1])});
+  return CanonicalString::get(SmallVector<Label>(labels),
+                              readPieces(choice.getPieces()), overlaps);
 }
 
 uint64_t CanonicalString::getLabelExtent(size_t index) const {

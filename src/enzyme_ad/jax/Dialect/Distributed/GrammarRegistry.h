@@ -145,6 +145,14 @@ refineAxesByAll(const GrammarDescription &description,
                 ArrayRef<SmallVector<DigitLists>> operandDigits,
                 ArrayRef<SmallVector<DigitLists>> resultDigits);
 
+// The same split given directly: `pieces[axis]` lists the extents `axis`
+// becomes, major-first. A split has extents of at least 2, and an axis left
+// whole is its own single extent. Fails if a list doesn't multiply to the
+// axis's extent, or `pieces` doesn't cover the description's axes.
+FailureOr<RefinedAxes>
+refineAxesToExtents(const GrammarDescription &description,
+                    ArrayRef<SmallVector<int64_t>> pieces);
+
 // Describes ops of some pattern as a registered grammar kind, or returns
 // nullopt. A recognizer leaves the description's signature empty; recognize()
 // fills it in from the kind's entry.
