@@ -26,8 +26,10 @@ def ConvertMainToDistributedFunctionPass
            "Keep a local operator digit apart from the non-local tensor digit "
            "it meets at an edge, instead of making the tensor's whole class "
            "local, so the tensor stays sharded and materialization gathers "
-           "it at the edge. Records distributed.local_edge_breaks on the "
-           "module for the later axis analyses, like derive-operators">,
+           "it at the edge. Without it, an op that runs unsharded (gather, "
+           "scatter) localizes every dimension it meets. Records "
+           "distributed.local_edge_breaks on the module for the later axis "
+           "analyses, like derive-operators">,
     ListOption<"meshPrimes", "mesh-primes", "int64_t",
                "The prime atoms of the target mesh's axis sizes, against "
                "which the axis analysis prices a break: breaking a digit "
@@ -58,26 +60,6 @@ def ConvertMainToDistributedFunctionPass
     axes and indexed sharding metadata, then rewrites the function body to a
     distributed.function with a distributed.yield terminator. If main has
     already been converted, the pass leaves it unchanged.
-  }];
-}
-
-def IsolateGatherScatterPass
-    : Pass<"distributed-isolate-gather-scatter", "::mlir::ModuleOp"> {
-  let summary = "Surrounds each gather and scatter with reshard points that "
-                "break every dimension.";
-  let dependentDialects = ["mlir::sdy::SdyDialect",
-                           "mlir::stablehlo::StablehloDialect"];
-  let description = [{
-    Gather and scatter run unsharded: their synthesized sharding rule
-    makes every factor need-replication (getOrSynthesizeOpShardingRule), and
-    the axis analysis localizes need-replication factors together with every
-    dimension unified with them. A reshard point on each tensor operand and
-    result gives the op's side of every dimension its own logical axis, so
-    the rest of the program can still shard, with a collective at each point
-    where the two sides differ.
-
-    Only ops directly in the main function's body are isolated; the axis
-    analysis treats an op in a nested region as part of its enclosing op.
   }];
 }
 

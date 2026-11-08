@@ -163,9 +163,9 @@ getOrSynthesizeOpShardingRule(::mlir::Operation *op) {
     // Shardy lowers a gather or scatter whose indexed operand dimension is
     // sharded by masking local indices, which needs index constants of the
     // index element type and asserts on i32 indices. Making every factor
-    // need-replication means the op runs on whole tensors; the reshard points
-    // distributed-isolate-gather-scatter places around it keep that from
-    // localizing its neighbours.
+    // need-replication means the op runs on whole tensors. With
+    // local-edge-breaks (the default) the axis analysis breaks at its edges,
+    // so that doesn't localize its neighbours.
     if (runsUnsharded(op)) {
       SmallVector<int64_t> allFactors =
           llvm::to_vector(llvm::seq<int64_t>(0, shardingRule.getNumFactors()));

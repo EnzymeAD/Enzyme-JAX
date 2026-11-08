@@ -54,10 +54,8 @@ void registerShardyToDistributedPipeline() {
         pm.addPass(mlir::sdy::createInsertExplicitReshardsPass());
         // Merge duplicated computation (e.g. per-layer masks, per-projection
         // tables) before materialization binds each copy to its own axes.
-        // Only copies with equal sdy.sharding merge. Runs before the
-        // gather/scatter isolation so CSE cannot fold two isolated ops.
+        // Only copies with equal sdy.sharding merge.
         pm.addPass(createCSEPass());
-        pm.addPass(createIsolateGatherScatterPass());
         ConvertMainToDistributedFunctionPassOptions convertOptions;
         convertOptions.deriveOperators = options.deriveOperators;
         convertOptions.localEdgeBreaks = options.localEdgeBreaks;
