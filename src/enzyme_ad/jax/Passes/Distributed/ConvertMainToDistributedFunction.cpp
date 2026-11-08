@@ -415,6 +415,10 @@ struct ConvertMainToDistributedFunctionPass
       return;
     }
 
+    if (reportBreaks) {
+      axisAnalysis.printBreakReport(llvm::errs());
+    }
+
     // Snapshot the functions first: conversion erases the analyzed ops.
     SmallVector<func::FuncOp> funcs;
     for (Operation *func : axisAnalysis.getAnalyzedFunctions()) {

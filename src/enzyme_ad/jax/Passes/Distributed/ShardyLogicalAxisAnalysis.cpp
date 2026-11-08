@@ -1453,6 +1453,156 @@ void ShardyLogicalAxisAnalysis::mergeEdge(PropagationEdge &edge) {
                                axisConstraints);
 }
 
+static StringRef
+getConflictName(axis::IncrementalAxisConstraints::MergeConflict conflict) {
+  using MergeConflict = axis::IncrementalAxisConstraints::MergeConflict;
+  switch (conflict) {
+  case MergeConflict::Overlap:
+    return "overlap";
+  case MergeConflict::Order:
+    return "order";
+  case MergeConflict::Unaligned:
+    return "unaligned";
+  case MergeConflict::Local:
+    return "local";
+  case MergeConflict::None:
+    break;
+  }
+  llvm_unreachable("a break has a conflict");
+}
+
+// The digits of a resolved string that meet the stretch of `extent` digits
+// whose minor-most has stride `stride`, major-first. A digit that straddles a
+// bound of the stretch is included whole.
+static llvm::SmallVector<axis::AxisSymbol>
+getStretchDigits(llvm::ArrayRef<axis::AxisSymbol> symbols, uint64_t stride,
+                 uint64_t extent) {
+  llvm::SmallVector<uint64_t> extents = llvm::map_to_vector(
+      symbols, [](axis::AxisSymbol symbol) { return symbol.getExtent(); });
+  llvm::SmallVector<axis::AxisSymbol> digits;
+  for (auto [symbol, digitStride] :
+       llvm::zip_equal(symbols, axis::digitStrides(extents))) {
+    if (symbol.getExtent() != 1 && digitStride < stride * extent &&
+        digitStride * symbol.getExtent() > stride) {
+      digits.push_back(symbol);
+    }
+  }
+  return digits;
+}
+
+void ShardyLogicalAxisAnalysis::printBreakReport(llvm::raw_ostream &os) {
+  // One line per break, e.g.
+  //   break reason=overlap func=@main from=stablehlo.transpose#0
+  //     to=stablehlo.add(1) tensor=tensor<8x8xf32> dim=0 stride=1
+  //     from-digits=8 to-digits=8 from-loc=loc(...) to-loc=loc(...)
+  // For an edge, `from` is the produced value (`op#result`, `arg#N`) and `to`
+  // is the use (`op(operand)`). For a resharding op, `from` is its input use
+  // and `to` its result value. The digits are each side's extents in the
+  // stretch, major-first, with `L` marking a local digit. Reading the final
+  // solution changes nothing: `conflicts` only plans a meet, and `resolve` only
+  // canonicalizes.
+  unsigned numBreaks = 0;
+  auto printDigits = [&](llvm::ArrayRef<axis::AxisSymbol> digits) {
+    llvm::interleave(
+        digits, os,
+        [&](axis::AxisSymbol digit) {
+          os << digit.getExtent() << (isUnshardable(digit) ? "L" : "");
+        },
+        "x");
+  };
+  auto printBreak = [&](StringRef reason, Value tensor, StringRef from,
+                        StringRef to, Location fromLoc, Location toLoc,
+                        unsigned dim, uint64_t stride, uint64_t extent,
+                        llvm::ArrayRef<axis::AxisSymbol> fromString,
+                        llvm::ArrayRef<axis::AxisSymbol> toString) {
+    llvm::SmallVector<axis::AxisSymbol> fromDigits =
+        getStretchDigits(fromString, stride, extent);
+    llvm::SmallVector<axis::AxisSymbol> toDigits =
+        getStretchDigits(toString, stride, extent);
+    ++numBreaks;
+    Operation *func = tensor.getParentBlock()->getParentOp();
+    os << "break reason=" << reason << " func=@"
+       << cast<SymbolOpInterface>(func).getName() << " from=" << from
+       << " to=" << to << " tensor=" << tensor.getType() << " dim=" << dim
+       << " stride=" << stride << " from-digits=";
+    printDigits(fromDigits);
+    os << " to-digits=";
+    printDigits(toDigits);
+    os << " from-loc=" << fromLoc << " to-loc=" << toLoc << "\n";
+  };
+  auto describeValue = [](Value value) {
+    if (auto arg = dyn_cast<BlockArgument>(value)) {
+      return ("arg#" + llvm::Twine(arg.getArgNumber())).str();
+    }
+    auto result = cast<OpResult>(value);
+    return (result.getOwner()->getName().getStringRef() + "#" +
+            llvm::Twine(result.getResultNumber()))
+        .str();
+  };
+  auto describeUse = [](OpOperand &use) {
+    return (use.getOwner()->getName().getStringRef() + "(" +
+            llvm::Twine(use.getOperandNumber()) + ")")
+        .str();
+  };
+
+  os << "===== Break report: @" << cast<SymbolOpInterface>(sdy_func).getName()
+     << " =====\n";
+  // Walks the edges mergeEdge merged, by consumer in block order, and reads
+  // each dimension's still-distinct stretches off the final solution.
+  for (Operation *func : analyzedFuncs) {
+    for (Operation &op : func->getRegion(0).front()) {
+      for (OpOperand &use : op.getOpOperands()) {
+        std::optional<TensorAxesToPartitionAxes> producerMapping =
+            getProducerTensorPartitionDims(use.get());
+        std::optional<TensorAxesToPartitionAxes> consumerMapping =
+            getTensorPartitionDims(use);
+        if (!producerMapping || !consumerMapping) {
+          continue;
+        }
+        for (auto [dim, producerDim, consumerDim] :
+             llvm::enumerate(*producerMapping, *consumerMapping)) {
+          for (const axis::IncrementalAxisConstraints::ConflictRange &range :
+               axisConstraints.conflicts(producerDim, consumerDim)) {
+            printBreak(getConflictName(range.conflict), use.get(),
+                       describeValue(use.get()), describeUse(use),
+                       use.get().getLoc(), op.getLoc(), dim, range.stride,
+                       range.extent, axisConstraints.resolve(producerDim),
+                       axisConstraints.resolve(consumerDim));
+          }
+        }
+      }
+      // A resharding op gives its input and result their own symbols up front
+      // (see buildInitialSymbolsFor), so its sides never conflict in a merge.
+      // A dimension is broken if they still resolve differently, i.e. no
+      // later merge joined them.
+      std::optional<ReshardingOp> reshard = getReshardingOp(&op);
+      if (!reshard) {
+        continue;
+      }
+      const DimToSymbol &lhsSymbols = reshardLHSSymbols.at(&op);
+      const DimToSymbol &rhsSymbols = reshardRHSSymbols.at(&op);
+      StringRef reason = isReshardPoint(&op) ? "reshard-point" : "reshard";
+      OpOperand &input =
+          *llvm::find_if(op.getOpOperands(), [&](OpOperand &use) {
+            return use.get() == reshard->input;
+          });
+      for (auto [dim, lhs, rhs] : llvm::enumerate(lhsSymbols, rhsSymbols)) {
+        llvm::SmallVector<axis::AxisSymbol> lhsDigits =
+            axisConstraints.resolve(lhs);
+        llvm::SmallVector<axis::AxisSymbol> rhsDigits =
+            axisConstraints.resolve(rhs);
+        if (lhsDigits == rhsDigits) {
+          continue;
+        }
+        printBreak(reason, reshard->result, describeUse(input),
+                   describeValue(reshard->result), op.getLoc(), op.getLoc(),
+                   dim, /*stride=*/1, lhs.getExtent(), lhsDigits, rhsDigits);
+      }
+    }
+  }
+  os << "===== End break report: " << numBreaks << " breaks =====\n";
+}
+
 // Prints one symbol as its resolved SSA factor name, falling back to a
 // synthetic "aN" name when no factor has been assigned yet (e.g. mid-rewrite).
 static void printAxisSymbol(llvm::raw_ostream &os,

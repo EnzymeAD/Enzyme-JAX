@@ -32,6 +32,11 @@ struct ShardyToDistributedPipelineOptions
       llvm::cl::desc("Keep local operator digits apart from the tensor digits "
                      "they meet (see convert-main-to-distributed-function)"),
       llvm::cl::init(false)};
+  Option<bool> reportBreaks{
+      *this, "report-breaks",
+      llvm::cl::desc("Print every break the axis analysis leaves (see "
+                     "convert-main-to-distributed-function)"),
+      llvm::cl::init(false)};
 };
 } // namespace
 
@@ -52,6 +57,7 @@ void registerShardyToDistributedPipeline() {
         ConvertMainToDistributedFunctionPassOptions convertOptions;
         convertOptions.deriveOperators = options.deriveOperators;
         convertOptions.localEdgeBreaks = options.localEdgeBreaks;
+        convertOptions.reportBreaks = options.reportBreaks;
         pm.addPass(createConvertMainToDistributedFunctionPass(convertOptions));
         MaterializeDistributedCollectivesPassOptions materializeOptions;
         materializeOptions.dumpValueAxes = options.dumpValueAxes;

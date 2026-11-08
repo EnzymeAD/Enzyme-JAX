@@ -34,6 +34,12 @@ def ConvertMainToDistributedFunctionPass
            "final state its chosen string does not dominate, and remarks on "
            "each operator whose choice tightened the state it saw at its "
            "visit">,
+    Option<"reportBreaks", "report-breaks", "bool", "false",
+           "Print to stderr, before conversion, every break the axis "
+           "analysis leaves: per stretch of a tensor dimension whose producer "
+           "and consumer digits stay distinct, its edge, tensor, digits and "
+           "reason (a merge conflict: local, order, overlap or unaligned; or "
+           "a reshard or reshard point)">,
   ];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "sdy::SdyDialect",

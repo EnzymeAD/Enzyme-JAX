@@ -127,6 +127,18 @@ public:
   // string; coverage by the union of the operator's frontier strings is not
   // checked. Fails if any operator gets an error.
   LogicalResult verifyCoverage();
+  // Debug report of every break the analysis leaves: each stretch of a
+  // tensor dimension whose producer and consumer digits stay distinct, one
+  // line per stretch under a header naming the analyzed function.
+  //
+  // Breaks are read off the final solution:
+  // - Edge: the stretches a meet of the edge's two sides would still find in
+  //   conflict, with that conflict as the reason.
+  // - Resharding op: the dimensions whose two sides got their own symbols and
+  //   were not joined by a later merge.
+  //
+  // Walks the analyzed IR, so it must run before any rewrite.
+  void printBreakReport(llvm::raw_ostream &os);
   // Redirects analysis bookkeeping from one op to another after a rewrite.
   void markRewrite(Operation *from, Operation *to);
 
