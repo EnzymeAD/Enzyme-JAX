@@ -896,7 +896,9 @@ static std::pair<uint64_t, uint64_t> getTensorWeight(Operation *op) {
  *    break lands on a lighter one.
  *  - An edge merges exactly once, when its second endpoint settles, with
  *    producer and consumer in their own roles whichever side was visited last.
- *    Edges between endpoints settled up front merge before the first visit.
+ *    Edges between endpoints settled up front merge before the first visit;
+ *    a visit merges its own edges largest tensor first, so a conflict between
+ *    them breaks the smaller tensor.
  *  - Reshards, casts, anchors, block arguments and callee arguments are
  *    settled up front. A call has no symbols of its own: it reads its callee's
  *    argument and return symbols.
@@ -1410,6 +1412,19 @@ void ShardyLogicalAxisAnalysis::visitOperator(PropagationState &state,
       ready.push_back(index);
     }
   }
+  // The visit's edges merge largest tensor first, ties in edge order: the edge
+  // merged later keeps a conflict, so the break lands on the smaller tensor.
+  // An edge that becomes ready at a later visit still merges after these. The
+  // selection sandbox merges the neighbours in this order too.
+  auto edgeBytes = [&](unsigned index) {
+    std::optional<double> bytes =
+        staticTensorBytes(state.edges[index].producer.getType());
+    assert(bytes && "a described op's tensors are statically shaped");
+    return *bytes;
+  };
+  llvm::stable_sort(ready, [&](unsigned lhs, unsigned rhs) {
+    return edgeBytes(lhs) > edgeBytes(rhs);
+  });
 
   llvm::SmallVector<NeighbourTensor> neighbours =
       getNeighbourTensors(state, ready, op);
