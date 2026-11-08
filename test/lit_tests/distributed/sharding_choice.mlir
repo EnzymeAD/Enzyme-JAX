@@ -38,8 +38,7 @@
 // CLUSTER-NEXT: partitioning axes: {{.*}} {{\[}}{{a[0-9]+}}:2 {{a[0-9]+}}:2 {{a[0-9]+}}:2 ] {{\[}}[[OUT1:a[0-9]+]]:2 [[OUT2:a[0-9]+]]:4 ]
 // CLUSTER: op: {{.*}}stablehlo.fft{{.*}}length = [4, 8]
 // CLUSTER-NEXT: partitioning axes: {{.*}} {{\[}}[[OUT1]]:2 ] {{\[}}[[OUT2]]:4 ]
-sdy.mesh @mesh = <["x"=2]>
-func.func @main(%a: tensor<4x8xcomplex<f32>> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>}) -> tensor<4x8xcomplex<f32>> {
+func.func @main(%a: tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>> {
   %0 = stablehlo.fft %a, type = FFT, length = [8] : (tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
   %1 = stablehlo.fft %0, type = FFT, length = [4, 8] : (tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
   %2 = stablehlo.add %1, %1 : tensor<4x8xcomplex<f32>>

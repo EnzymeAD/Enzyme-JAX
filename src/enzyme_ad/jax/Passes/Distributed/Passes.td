@@ -11,11 +11,13 @@ def StripShardyPass : Pass<"distributed-strip-shardy", "::mlir::ModuleOp"> {
     The first step of shardy-to-distributed-pipeline: the pipeline derives
     every layout itself, so nothing after it may see a Shardy layout. Erases
     sdy.mesh, every sdy.* attribute except sdy.sharding_rule (on ops and on
-    function arguments and results), replaces sdy.sharding_constraint,
-    sdy.reshard and sdy.propagation_barrier by their operand, erases
-    sdy.sharding_group and turns sdy.constant into stablehlo.constant. Any
-    other Shardy op (a manual computation, a collective, a named computation)
-    is an error.
+    the arguments and results of functions and calls), replaces
+    sdy.sharding_constraint, sdy.reshard and sdy.propagation_barrier by their
+    operand, erases sdy.sharding_group and turns sdy.constant into
+    stablehlo.constant. Any other Shardy op (a manual computation, a
+    collective, a named computation) is an error, and so are shardings on a
+    call to an external declaration or on the declaration it calls: the
+    pipeline cannot reshard that function and does not keep its contract.
   }];
 }
 
@@ -74,7 +76,9 @@ def ConvertMainToDistributedFunctionPass
     Shardy logical-axis analysis to build distributed.function partitioning
     axes and indexed sharding metadata, then rewrites the function body to a
     distributed.function with a distributed.yield terminator. If main has
-    already been converted, the pass leaves it unchanged.
+    already been converted, the pass leaves it unchanged. The module may carry
+    no Shardy IR but operator sharding rules (run distributed-strip-shardy
+    first); anything else is an error.
   }];
 }
 

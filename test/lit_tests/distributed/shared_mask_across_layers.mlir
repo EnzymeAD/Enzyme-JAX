@@ -1,5 +1,5 @@
-// RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --sdy-propagation-pipeline --shardy-to-distributed-pipeline %s | FileCheck %s --check-prefix=IOTA
-// RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --sdy-propagation-pipeline --shardy-to-distributed-pipeline %s | FileCheck %s --check-prefix=MASK
+// RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline %s | FileCheck %s --check-prefix=IOTA
+// RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline %s | FileCheck %s --check-prefix=MASK
 
 // Two attention layers each build the same causal mask from an iota. The
 // pipeline merges the copies before it assigns any axes, so one mask feeds

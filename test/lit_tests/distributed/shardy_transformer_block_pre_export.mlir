@@ -1,5 +1,5 @@
-// RUN: enzymexlamlir-opt --sdy-propagation-pipeline --shardy-to-distributed-pipeline %s -o /dev/null
-// RUN: enzymexlamlir-opt --sdy-propagation-pipeline --distributed-strip-shardy --convert-main-to-distributed-function --materialize-distributed-collectives --canonicalize --cse --cluster-distributed-kernels %s -o /dev/null
+// RUN: enzymexlamlir-opt --shardy-to-distributed-pipeline %s -o /dev/null
+// RUN: enzymexlamlir-opt --distributed-strip-shardy --convert-main-to-distributed-function --materialize-distributed-collectives --canonicalize --cse --cluster-distributed-kernels %s -o /dev/null
 
 module @shardy_transformer_block_pre_export {
   sdy.mesh @mesh = <["data"=4, "tile"=4, "model"=2]>

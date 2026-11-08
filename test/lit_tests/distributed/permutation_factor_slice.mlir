@@ -11,9 +11,9 @@
 // informational remark here, but that's suppressed in release builds along
 // with the rest of this analysis's per-op diagnostics, so it isn't checked
 // below.)
-// RUN: enzymexlamlir-opt --sdy-propagation-pipeline --convert-main-to-distributed-function --materialize-distributed-collectives %s | FileCheck %s
+// RUN: enzymexlamlir-opt --convert-main-to-distributed-function --materialize-distributed-collectives %s | FileCheck %s
 
-// RUN: enzymexlamlir-opt --sdy-propagation-pipeline --shardy-to-distributed-pipeline %s | FileCheck %s --check-prefix=FULL --implicit-check-not="DeviceLocalAxis 1 :"
+// RUN: enzymexlamlir-opt --shardy-to-distributed-pipeline %s | FileCheck %s --check-prefix=FULL --implicit-check-not="DeviceLocalAxis 1 :"
 
 // The unshardable dimension is materialized as a device-local axis of the
 // slice operand's size, 3. On the slice's result it has size 1, which is no
@@ -24,10 +24,8 @@
 // FULL: distributed.DeviceLocalAxis 3
 
 module @permutation_factor_slice {
-  sdy.mesh @mesh = <["tp"=4]>
-
   func.func @main(
-      %arg0: tensor<3x8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"tp"}, {}]>},
+      %arg0: tensor<3x8x8xf32>,
       %arg1: tensor<8xf32>)
       -> (tensor<8xf32>) {
     // Static index 0 picks one of the 3 stacked layers; Shardy tags this

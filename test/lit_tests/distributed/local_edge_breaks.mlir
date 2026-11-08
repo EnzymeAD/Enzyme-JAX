@@ -1,9 +1,9 @@
-// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --sdy-propagation-pipeline --convert-main-to-distributed-function --materialize-distributed-collectives=dump-value-axes=true %s 2>&1 >/dev/null | FileCheck %s --check-prefix=BREAK
-// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --sdy-propagation-pipeline --convert-main-to-distributed-function=local-edge-breaks=false --materialize-distributed-collectives=dump-value-axes=true %s 2>&1 >/dev/null | FileCheck %s --check-prefix=SPREAD
-// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --sdy-propagation-pipeline --shardy-to-distributed-pipeline %s 2>/dev/null | FileCheck %s --check-prefix=IR --implicit-check-not=distributed.local_edge_breaks
-// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --sdy-propagation-pipeline --shardy-to-distributed-pipeline=local-edge-breaks=false %s 2>/dev/null | FileCheck %s --check-prefix=NOBREAK
-// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --sdy-propagation-pipeline --convert-main-to-distributed-function %s 2>/dev/null | FileCheck %s --check-prefix=ATTR
-// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --sdy-propagation-pipeline --convert-main-to-distributed-function=local-edge-breaks=false %s 2>/dev/null | FileCheck %s --check-prefix=ATTR-OFF
+// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --convert-main-to-distributed-function --materialize-distributed-collectives=dump-value-axes=true %s 2>&1 >/dev/null | FileCheck %s --check-prefix=BREAK
+// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --convert-main-to-distributed-function=local-edge-breaks=false --materialize-distributed-collectives=dump-value-axes=true %s 2>&1 >/dev/null | FileCheck %s --check-prefix=SPREAD
+// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline %s 2>/dev/null | FileCheck %s --check-prefix=IR --implicit-check-not=distributed.local_edge_breaks
+// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=local-edge-breaks=false %s 2>/dev/null | FileCheck %s --check-prefix=NOBREAK
+// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --convert-main-to-distributed-function %s 2>/dev/null | FileCheck %s --check-prefix=ATTR
+// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --convert-main-to-distributed-function=local-edge-breaks=false %s 2>/dev/null | FileCheck %s --check-prefix=ATTR-OFF
 
 // With local-edge-breaks, a local operator digit stays apart from the sharded
 // tensor digit it meets: the tensor keeps its global axis and
@@ -30,8 +30,7 @@
 // ATTR: module @two_iota attributes {distributed.local_edge_breaks}
 // ATTR-OFF: module @two_iota {
 module @two_iota {
-  sdy.mesh @mesh = <["a"=4]>
-  func.func @main(%x: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}, {}]>}) -> tensor<8x8xf32> {
+  func.func @main(%x: tensor<8x8xf32>) -> tensor<8x8xf32> {
     %i1 = stablehlo.iota dim = 1 : tensor<8x8xf32>
     %y = stablehlo.add %x, %i1 : tensor<8x8xf32>
     %i0 = stablehlo.iota dim = 0 : tensor<8x8xf32>
@@ -59,8 +58,7 @@ module @two_iota {
 // NOBREAK-LABEL: module @sort_dimension
 // NOBREAK-NOT: distributed.Collective
 module @sort_dimension {
-  sdy.mesh @mesh = <["a"=4]>
-  func.func @main(%x: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}, {}]>}) -> tensor<8x8xf32> {
+  func.func @main(%x: tensor<8x8xf32>) -> tensor<8x8xf32> {
     %e = stablehlo.exponential %x : tensor<8x8xf32>
     %s = "stablehlo.sort"(%e) ({
     ^bb0(%a: tensor<f32>, %b: tensor<f32>):
@@ -93,8 +91,7 @@ module @sort_dimension {
 // NOBREAK-LABEL: module @concat_dimension
 // NOBREAK-NOT: distributed.Collective
 module @concat_dimension {
-  sdy.mesh @mesh = <["a"=4]>
-  func.func @main(%x: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}, {}]>}, %y: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}, {}]>}) -> tensor<16x8xf32> {
+  func.func @main(%x: tensor<8x8xf32>, %y: tensor<8x8xf32>) -> tensor<16x8xf32> {
     %e = stablehlo.exponential %x : tensor<8x8xf32>
     %c = stablehlo.concatenate %e, %y, dim = 0 : (tensor<8x8xf32>, tensor<8x8xf32>) -> tensor<16x8xf32>
     %t = stablehlo.exponential %c : tensor<16x8xf32>
@@ -125,8 +122,7 @@ module @concat_dimension {
 // NOBREAK-LABEL: module @sort_minor_of_reshaped
 // NOBREAK-NOT: distributed.Collective
 module @sort_minor_of_reshaped {
-  sdy.mesh @mesh = <["a"=4]>
-  func.func @main(%x: tensor<64xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}]>}) -> tensor<64xf32> {
+  func.func @main(%x: tensor<64xf32>) -> tensor<64xf32> {
     %e = stablehlo.exponential %x : tensor<64xf32>
     %r = stablehlo.reshape %e : (tensor<64xf32>) -> tensor<8x8xf32>
     %s = "stablehlo.sort"(%r) ({

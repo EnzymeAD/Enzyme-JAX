@@ -1,5 +1,5 @@
-// RUN: enzymexlamlir-opt --sdy-propagation-pipeline --shardy-to-distributed-pipeline %s | FileCheck %s
-// RUN: enzymexlamlir-opt --sdy-propagation-pipeline --shardy-to-distributed-pipeline %s | enzymexlamlir-opt --canonicalize-sharded-factor-order | FileCheck %s --check-prefix=CANON
+// RUN: enzymexlamlir-opt --shardy-to-distributed-pipeline %s | FileCheck %s
+// RUN: enzymexlamlir-opt --shardy-to-distributed-pipeline %s | enzymexlamlir-opt --canonicalize-sharded-factor-order | FileCheck %s --check-prefix=CANON
 
 // A call is localized: its operands and results are per-device shards, bound
 // to the callee's axes by casts to and from the global neighbors. Between the
@@ -20,6 +20,9 @@
 // CHECK-NOT: func.func
 // CHECK-NOT: func.call
 // CHECK: "distributed.DistributedFunction"
+// CHECK-SAME: sym_name = "mlp"
+// CHECK: distributed.DistributedKernel
+// CHECK: "distributed.DistributedFunction"
 // CHECK-SAME: sym_name = "main"
 // CHECK-NOT: distributed.DistributedKernel
 // CHECK: distributed.CastGlobalToLocal
@@ -30,9 +33,6 @@
 // CHECK: distributed.DistributedCall @mlp 
 // CHECK: distributed.CastLocalToGlobal
 // CHECK-NOT: distributed.DistributedKernel
-// CHECK: "distributed.DistributedFunction"
-// CHECK-SAME: sym_name = "mlp"
-// CHECK: distributed.DistributedKernel
 module @calls {
   sdy.mesh @mesh = <["x"=2]>
 

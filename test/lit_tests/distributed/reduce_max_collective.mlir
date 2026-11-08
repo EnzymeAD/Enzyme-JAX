@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --sdy-propagation-pipeline --shardy-to-distributed-pipeline %s | FileCheck %s
+// RUN: enzymexlamlir-opt --shardy-to-distributed-pipeline %s | FileCheck %s
 
 // A max-reduction over a sharded dimension: each device reduces its shard
 // with max, so the collective combining the partial results across devices

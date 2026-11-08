@@ -378,6 +378,16 @@ struct ConvertMainToDistributedFunctionPass
       }
     }
 
+    // The pass reads only operator sharding rules from Shardy and would
+    // silently ignore any other Shardy IR.
+    if (Operation *shardy = findShardyIR(moduleOp)) {
+      shardy->emitError() << "Shardy IR other than sdy.sharding_rule reaches "
+                             "convert-main-to-distributed-function; run "
+                             "distributed-strip-shardy first";
+      signalPassFailure();
+      return;
+    }
+
     // The options are the single source of truth for every later analysis
     // build, so they are recorded before anything else can return.
     auto recordFlag = [&](StringRef name, bool enabled) {

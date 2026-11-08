@@ -95,8 +95,8 @@ def export_shardy_module(fn, *avals):
 
 
 def search_pipeline_prefix(physical_mesh_config_path, beam_size):
-    """Propagation, conversion to the distributed dialect and the
-    sharding/scheduling search, up to the winner's lowering."""
+    """Conversion to the distributed dialect and the sharding/scheduling
+    search, up to the winner's lowering."""
     return [
         # The search runs its lowering pipeline once per scored candidate and
         # relies on op verification/remarks to reject bad candidates. MLIR's
@@ -104,7 +104,6 @@ def search_pipeline_prefix(physical_mesh_config_path, beam_size):
         # cost scale with IR size per candidate, which dominates runtime once
         # the beam explores more than a handful of them.
         "--mlir-print-op-on-diagnostic=false",
-        "--sdy-propagation-pipeline",
         "--shardy-to-distributed-pipeline",
         "--cse",
         "--canonicalize",

@@ -1,5 +1,5 @@
 // RUN: rm -rf %t.dir && mkdir -p %t.dir
-// RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --sdy-propagation-pipeline --shardy-to-distributed-pipeline --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=testmod" --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh2 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --distributed-search-strategies="search-strategy=random search-samples=8 search-seed=1" %s -o /dev/null 2>/dev/null
+// RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=testmod" --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh2 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --distributed-search-strategies="search-strategy=random search-samples=8 search-seed=1" %s -o /dev/null 2>/dev/null
 // RUN: find %t.dir/testmod-*/Candidates -name info.json | xargs grep -oh "\"scored_sequence\":[0-9]*" | cut -d: -f2 > %t.seqs
 // RUN: find %t.dir/testmod-*/Candidates -name info.json | xargs grep -oh "\"scored_at_ms\":[0-9]*" | cut -d: -f2 > %t.times
 // RUN: paste %t.seqs %t.times | sort -n -k1,1 > %t.pairs

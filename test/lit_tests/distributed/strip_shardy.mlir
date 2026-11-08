@@ -69,3 +69,42 @@ func.func @negative_manual_computation(%x: tensor<8xf32>) -> tensor<8xf32> {
   } : (tensor<8xf32>) -> tensor<8xf32>
   return %0 : tensor<8xf32>
 }
+
+// -----
+
+// Shardings on a call to a function defined in the module are stripped like
+// the callee's own; other per-value attributes stay, and an array left with
+// only empty dictionaries goes.
+// CHECK-LABEL: func.func @strip_call_to_defined_function
+// CHECK: call @defined(%{{.*}}) {arg_attrs = [{foo.keep}]} :
+sdy.mesh @mesh = <["a"=2]>
+func.func private @defined(%h: tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}]>}) -> tensor<8xf32> {
+  return %h : tensor<8xf32>
+}
+func.func @strip_call_to_defined_function(%x: tensor<8xf32>) -> tensor<8xf32> {
+  %y = "func.call"(%x) <{callee = @defined, arg_attrs = [{sdy.sharding = #sdy.sharding<@mesh, [{"a"}]>, foo.keep}], res_attrs = [{sdy.sharding = #sdy.sharding<@mesh, [{}]>}]}> : (tensor<8xf32>) -> tensor<8xf32>
+  return %y : tensor<8xf32>
+}
+
+// -----
+
+// Shardings on a call to an external declaration are a contract the pipeline
+// cannot keep, so they are rejected rather than dropped.
+sdy.mesh @mesh = <["a"=2]>
+func.func private @external(%h: tensor<8xf32>) -> tensor<8xf32>
+func.func @negative_sharded_call_to_external(%x: tensor<8xf32>) -> tensor<8xf32> {
+  // expected-error @+1 {{'func.call' op calls an external function with Shardy shardings on its arguments or results; freezing the sharding contract of a function the distributed pipeline cannot reshard is not supported}}
+  %y = "func.call"(%x) <{callee = @external, arg_attrs = [{sdy.sharding = #sdy.sharding<@mesh, [{"a"}]>}]}> : (tensor<8xf32>) -> tensor<8xf32>
+  return %y : tensor<8xf32>
+}
+
+// -----
+
+// The same holds when the shardings are on the external declaration.
+sdy.mesh @mesh = <["a"=2]>
+func.func private @external(%h: tensor<8xf32>) -> (tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}]>})
+func.func @negative_call_to_sharded_external(%x: tensor<8xf32>) -> tensor<8xf32> {
+  // expected-error @+1 {{calls an external function with Shardy shardings}}
+  %y = func.call @external(%x) : (tensor<8xf32>) -> tensor<8xf32>
+  return %y : tensor<8xf32>
+}

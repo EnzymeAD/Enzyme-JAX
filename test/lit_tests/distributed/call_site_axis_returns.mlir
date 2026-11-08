@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --split-input-file --sdy-propagation-pipeline --convert-main-to-distributed-function="dump-value-axes=true" -o /dev/null %s 2>&1 | FileCheck %s
+// RUN: enzymexlamlir-opt --split-input-file --convert-main-to-distributed-function="dump-value-axes=true" -o /dev/null %s 2>&1 | FileCheck %s
 
 // How a callee's returned value is traced back to the symbols its call results
 // carry: directly a block argument, or another call's result.
@@ -18,16 +18,14 @@
 // CHECK-NEXT: %arg0 : {{\[}}[[P0]]{{\]}} {{\[}}[[P1]]{{\]}}
 // CHECK-NEXT: ===== End Logical Axes per Value =====
 module @passthrough {
-  sdy.mesh @mesh = <["x"=2]>
-
   func.func private @id(%h: tensor<8x8xf32>) -> tensor<8x8xf32> {
     return %h : tensor<8x8xf32>
   }
 
   func.func @main(
-      %x: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>},
-      %y: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>},
-      %w: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>})
+      %x: tensor<8x8xf32>,
+      %y: tensor<8x8xf32>,
+      %w: tensor<8x8xf32>)
       -> tensor<8x8xf32> {
     %a = func.call @id(%x) : (tensor<8x8xf32>) -> tensor<8x8xf32>
     %b = func.call @id(%y) : (tensor<8x8xf32>) -> tensor<8x8xf32>
@@ -64,8 +62,6 @@ module @passthrough {
 // CHECK-NEXT: %0 : {{\[}}[[A]]{{\]}}
 // CHECK-NEXT: %1 : {{\[}}[[H]]{{\]}}
 module @nested {
-  sdy.mesh @mesh = <["x"=2]>
-
   func.func private @mlp(%h: tensor<8xf32>, %wa: tensor<16x8xf32>,
                          %wb: tensor<8x16xf32>) -> tensor<8xf32> {
     %t = stablehlo.dot_general %wa, %h, contracting_dims = [1] x [0]
@@ -83,11 +79,11 @@ module @nested {
   }
 
   func.func @main(
-      %x: tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>},
-      %wa1: tensor<16x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>},
-      %wb1: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"x"}]>},
-      %wa2: tensor<16x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>},
-      %wb2: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"x"}]>})
+      %x: tensor<8xf32>,
+      %wa1: tensor<16x8xf32>,
+      %wb1: tensor<8x16xf32>,
+      %wa2: tensor<16x8xf32>,
+      %wb2: tensor<8x16xf32>)
       -> tensor<8xf32> {
     %a = func.call @outer(%x, %wa1, %wb1)
         : (tensor<8xf32>, tensor<16x8xf32>, tensor<8x16xf32>) -> tensor<8xf32>

@@ -4,10 +4,8 @@
 // of a propagation edge: the analysis gives that reshard point no symbols, so
 // the analysis completes and the value keeps its own axis.
 module @reshard_in_region_use {
-  sdy.mesh @mesh = <["x"=2]>
-
   func.func @main(
-      %x: tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+      %x: tensor<8xf32>,
       %p: tensor<i1>) -> tensor<8xf32> {
     %0 = "stablehlo.if"(%p) ({
       %r = stablehlo.custom_call @enzymexla_reshard_point(%x) {sdy.sharding_rule = #sdy.op_sharding_rule<([i])->([j]) {i=8, j=8}, custom>} : (tensor<8xf32>) -> tensor<8xf32>

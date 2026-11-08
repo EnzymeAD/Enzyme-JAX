@@ -23,6 +23,12 @@ void registerShardyToDistributedPipeline();
 // failing op's own diagnostic. Independent of any PassManager verifier setting.
 LogicalResult verifyDistributedOps(Operation *root);
 
+// The first op under `root`, outermost first, that distributed-strip-shardy
+// would remove or change: a Shardy op, or an op carrying an sdy.* attribute
+// other than sdy.sharding_rule, on itself or on an argument or result of a
+// function or call. Null if there is none.
+Operation *findShardyIR(Operation *root);
+
 // Lowering pipeline run on a fully-decided distributed-search candidate,
 // either for scoring (a disposable clone, see cloneAndApplyDecisions in
 // SearchStrategies.cpp) or as the real final lowering of the search's

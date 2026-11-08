@@ -13,8 +13,7 @@
 // CHECK: ===== End break report: 2 breaks =====
 // LOCAL-LABEL: ===== Break report: @main
 module @x_plus_xt {
-  sdy.mesh @mesh = <["a"=4]>
-  func.func @main(%x: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}, {}]>}) -> tensor<8x8xf32> {
+  func.func @main(%x: tensor<8x8xf32>) -> tensor<8x8xf32> {
     %xt = stablehlo.transpose %x, dims = [1, 0] : (tensor<8x8xf32>) -> tensor<8x8xf32>
     %sum = stablehlo.add %x, %xt : tensor<8x8xf32>
     return %sum : tensor<8x8xf32>
@@ -29,8 +28,7 @@ module @x_plus_xt {
 // CHECK-NEXT: ===== End break report: 1 breaks =====
 // LOCAL-LABEL: ===== Break report: @main
 module @order {
-  sdy.mesh @mesh = <["a"=2]>
-  func.func @main(%x: tensor<4x2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}, {}]>}) -> tensor<8xf32> {
+  func.func @main(%x: tensor<4x2xf32>) -> tensor<8xf32> {
     %f = stablehlo.reshape %x : (tensor<4x2xf32>) -> tensor<8xf32>
     %xt = stablehlo.transpose %x, dims = [1, 0] : (tensor<4x2xf32>) -> tensor<2x4xf32>
     %g = stablehlo.reshape %xt : (tensor<2x4xf32>) -> tensor<8xf32>
@@ -48,8 +46,7 @@ module @order {
 // CHECK: ===== End break report: 2 breaks =====
 // LOCAL-LABEL: ===== Break report: @main
 module @unaligned_part {
-  sdy.mesh @mesh = <["a"=2]>
-  func.func @main(%x: tensor<4x6xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}, {}]>}, %y: tensor<24xf32>) -> tensor<24xf32> {
+  func.func @main(%x: tensor<4x6xf32>, %y: tensor<24xf32>) -> tensor<24xf32> {
     %f = stablehlo.reshape %x : (tensor<4x6xf32>) -> tensor<24xf32>
     %yr = stablehlo.reshape %y : (tensor<24xf32>) -> tensor<6x4xf32>
     %yt = stablehlo.transpose %yr, dims = [1, 0] : (tensor<6x4xf32>) -> tensor<4x6xf32>
@@ -70,8 +67,7 @@ module @unaligned_part {
 // LOCAL-DAG: break reason=local func=@main from=stablehlo.iota#0 to=stablehlo.add(1) tensor=tensor<8x8xf32> dim=0 stride=1 from-digits=8L to-digits=8
 // LOCAL: ===== End break report: 2 breaks =====
 module @two_iota {
-  sdy.mesh @mesh = <["a"=4]>
-  func.func @main(%x: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}, {}]>}) -> tensor<8x8xf32> {
+  func.func @main(%x: tensor<8x8xf32>) -> tensor<8x8xf32> {
     %i1 = stablehlo.iota dim = 1 : tensor<8x8xf32>
     %y = stablehlo.add %x, %i1 : tensor<8x8xf32>
     %i0 = stablehlo.iota dim = 0 : tensor<8x8xf32>
@@ -90,8 +86,7 @@ module @two_iota {
 // LOCAL-DAG: break reason=local func=@main from=func.call#0 to=stablehlo.exponential(0) tensor=tensor<8x8xf32> dim=0 stride=1 from-digits=8L to-digits=8
 // LOCAL: ===== End break report: 2 breaks =====
 module @callee_sort {
-  sdy.mesh @mesh = <["a"=4]>
-  func.func @main(%x: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}, {}]>}) -> tensor<8x8xf32> {
+  func.func @main(%x: tensor<8x8xf32>) -> tensor<8x8xf32> {
     %s = func.call @sort_rows(%x) : (tensor<8x8xf32>) -> tensor<8x8xf32>
     %e = stablehlo.exponential %s : tensor<8x8xf32>
     return %e : tensor<8x8xf32>
@@ -114,8 +109,7 @@ module @callee_sort {
 // CHECK-NEXT: ===== End break report: 1 breaks =====
 // LOCAL-LABEL: ===== Break report: @main
 module @reshard_point {
-  sdy.mesh @mesh = <["a"=2, "b"=2]>
-  func.func @main(%x: tensor<8x4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}, {"b"}]>}) -> tensor<8x4xf32> {
+  func.func @main(%x: tensor<8x4xf32>) -> tensor<8x4xf32> {
     %b = stablehlo.custom_call @enzymexla_reshard_point(%x) {sdy.sharding_rule = #sdy.op_sharding_rule<([i, j])->([k, j]) {i=8, j=4, k=8}, custom>} : (tensor<8x4xf32>) -> tensor<8x4xf32>
     %n = stablehlo.negate %b : tensor<8x4xf32>
     return %n : tensor<8x4xf32>
@@ -129,8 +123,7 @@ module @reshard_point {
 // CHECK-NEXT: ===== End break report: 0 breaks =====
 // LOCAL-LABEL: ===== Break report: @main
 module @reshard_point_merged_sides {
-  sdy.mesh @mesh = <["a"=2, "b"=2]>
-  func.func @main(%x: tensor<8x4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}, {"b"}]>}) -> tensor<8x4xf32> {
+  func.func @main(%x: tensor<8x4xf32>) -> tensor<8x4xf32> {
     %e = stablehlo.exponential %x : tensor<8x4xf32>
     %b = stablehlo.custom_call @enzymexla_reshard_point(%e) {sdy.sharding_rule = #sdy.op_sharding_rule<([i, j])->([k, j]) {i=8, j=4, k=8}, custom>} : (tensor<8x4xf32>) -> tensor<8x4xf32>
     %n = stablehlo.negate %b : tensor<8x4xf32>

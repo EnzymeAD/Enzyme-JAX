@@ -6,17 +6,15 @@
 // shared sequence-split symbol, which violates the CastGlobalToLocal
 // "disjoint factor groups" invariant. This should compile cleanly once that
 // invariant violation is fixed.
-// RUN: enzymexlamlir-opt --sdy-propagation-pipeline --convert-main-to-distributed-function --materialize-distributed-collectives %s | FileCheck %s
+// RUN: enzymexlamlir-opt --convert-main-to-distributed-function --materialize-distributed-collectives %s | FileCheck %s
 
 // CHECK: distributed.DistributedYield
 
 module @attention_scores_disjoint_repro {
-  sdy.mesh @mesh = <["data"=4, "tile"=4, "model"=2]>
-
   func.func @main(
-      %arg0: tensor<128x512xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"data"}, {"tile"}]>},
-      %arg1: tensor<512x512xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"tile"}, {"model"}]>},
-      %arg2: tensor<512x512xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"tile"}, {"model"}]>})
+      %arg0: tensor<128x512xf32>,
+      %arg1: tensor<512x512xf32>,
+      %arg2: tensor<512x512xf32>)
       -> (tensor<8x8x16x16xf32>) {
     // Q and K projections share the same sequence-dim input but use distinct
     // hidden weight matrices, so their hidden-dim reshape splits get distinct

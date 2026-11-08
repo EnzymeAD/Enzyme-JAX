@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --sdy-propagation-pipeline --shardy-to-distributed-pipeline %s | FileCheck %s
+// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline %s | FileCheck %s
 
 // Shardy has no rule for stablehlo.iota, so the compiler synthesizes one: the
 // iota dimension needs replication and every other dimension is pointwise. The

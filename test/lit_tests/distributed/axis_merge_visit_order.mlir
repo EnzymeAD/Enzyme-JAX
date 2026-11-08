@@ -5,10 +5,8 @@
 // reduce, broadcast and add settle with shared axes, and the conflict breaks at
 // the small exp, which keeps the reduce's row axis on its operand and result.
 module @conflict_breaks_on_small_op {
-  sdy.mesh @mesh = <["x"=2]>
-
   func.func @main(
-      %x: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>})
+      %x: tensor<8x8xf32>)
       -> tensor<8x8xf32> {
     %zero = stablehlo.constant dense<0.0> : tensor<f32>
     %sums = stablehlo.reduce(%x init: %zero) applies stablehlo.add across dimensions = [1] : (tensor<8x8xf32>, tensor<f32>) -> tensor<8xf32>
@@ -28,15 +26,13 @@ module @conflict_breaks_on_small_op {
 // first in block order, but @f is called twice, so its exp weighs double and
 // settles first: its argument is COL and the break lands in @main.
 module @call_count_decides_break {
-  sdy.mesh @mesh = <["x"=2]>
-
   func.func private @f(%a: tensor<8xf32>) -> tensor<8xf32> {
     %e = stablehlo.exponential %a : tensor<8xf32>
     return %e : tensor<8xf32>
   }
 
   func.func @main(
-      %x: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>},
+      %x: tensor<8x8xf32>,
       %s: tensor<8xf32>) -> tensor<8x8xf32> {
     %zero = stablehlo.constant dense<0.0> : tensor<f32>
     %sums = stablehlo.reduce(%x init: %zero) applies stablehlo.add across dimensions = [1] : (tensor<8x8xf32>, tensor<f32>) -> tensor<8xf32>

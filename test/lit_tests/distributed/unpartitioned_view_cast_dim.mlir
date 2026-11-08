@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --sdy-propagation-pipeline --shardy-to-distributed-pipeline %s -o /dev/null
+// RUN: enzymexlamlir-opt --shardy-to-distributed-pipeline %s -o /dev/null
 
 // Building a matrix out of scalars concatenates along dimensions that must stay
 // local. Their view casts and anchors carry those dimensions as device-local

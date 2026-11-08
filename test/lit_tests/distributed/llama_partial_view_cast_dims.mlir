@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --sdy-propagation-pipeline --shardy-to-distributed-pipeline %s -o /dev/null
+// RUN: enzymexlamlir-opt --shardy-to-distributed-pipeline %s -o /dev/null
 
 // A shrunk llama forward pass (24 wide, 6 heads, 2 layers, exported from
 // test/distributed_llama.py). Some dimensions mix shardable and unshardable

@@ -8,10 +8,8 @@
 
 // A conflict between a small and a large operand breaks the small one.
 module @break_smaller_operand {
-  sdy.mesh @mesh = <["x"=2]>
-
   func.func @main(
-      %x: tensor<8x8x64xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}, {}]>})
+      %x: tensor<8x8x64xf32>)
       -> tensor<8x72xf32> {
     %zero = stablehlo.constant dense<0.0> : tensor<f32>
     %small = stablehlo.reduce(%x init: %zero) applies stablehlo.add across dimensions = [2] : (tensor<8x8x64xf32>, tensor<f32>) -> tensor<8x8xf32>
@@ -33,10 +31,8 @@ module @break_smaller_operand {
 // The same with the concatenate's operands swapped: operand order doesn't
 // change which tensor breaks.
 module @break_smaller_operand_swapped {
-  sdy.mesh @mesh = <["x"=2]>
-
   func.func @main(
-      %x: tensor<8x8x64xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}, {}]>})
+      %x: tensor<8x8x64xf32>)
       -> tensor<8x72xf32> {
     %zero = stablehlo.constant dense<0.0> : tensor<f32>
     %small = stablehlo.reduce(%x init: %zero) applies stablehlo.add across dimensions = [2] : (tensor<8x8x64xf32>, tensor<f32>) -> tensor<8x8xf32>

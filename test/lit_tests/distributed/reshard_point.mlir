@@ -1,6 +1,6 @@
-// RUN: enzymexlamlir-opt --sdy-propagation-pipeline --shardy-to-distributed-pipeline=dump-value-axes=true %s 2>&1 >/dev/null | FileCheck %s --check-prefix=DUMP
-// RUN: enzymexlamlir-opt --sdy-propagation-pipeline --shardy-to-distributed-pipeline %s | FileCheck %s
-// RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --sdy-propagation-pipeline --shardy-to-distributed-pipeline --cse --canonicalize --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e6, device_mem_bandwidth = 1.0e9}"' --distributed-search-strategies="search-strategy=beam beam-size=8 fail-on-bad-candidate" %s 2>/dev/null | FileCheck %s --check-prefix=SEARCH
+// RUN: enzymexlamlir-opt --shardy-to-distributed-pipeline=dump-value-axes=true %s 2>&1 >/dev/null | FileCheck %s --check-prefix=DUMP
+// RUN: enzymexlamlir-opt --shardy-to-distributed-pipeline %s | FileCheck %s
+// RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline --cse --canonicalize --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e6, device_mem_bandwidth = 1.0e9}"' --distributed-search-strategies="search-strategy=beam beam-size=8 fail-on-bad-candidate" %s 2>/dev/null | FileCheck %s --check-prefix=SEARCH
 
 // A reshard point on the key sequence ahead of a grouped-query KV repeat.
 // Its rule breaks dim 1 (factor j on the operand, l on the result) and passes

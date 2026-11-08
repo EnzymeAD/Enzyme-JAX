@@ -1,5 +1,5 @@
-// RUN: enzymexlamlir-opt --split-input-file --sdy-propagation-pipeline --shardy-to-distributed-pipeline=dump-value-axes=true %s 2>&1 >/dev/null | FileCheck %s --check-prefix=DUMP
-// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --sdy-propagation-pipeline --shardy-to-distributed-pipeline --cse --canonicalize --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh16 device_target \"cpu\" axes [!distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>]"' --distributed-search-strategies="search-strategy=beam beam-size=4 search-samples=8 search-seed=0" --distributed-search-lowering-pipeline %s 2>/dev/null | FileCheck %s --check-prefix=LOWER
+// RUN: enzymexlamlir-opt --split-input-file --shardy-to-distributed-pipeline=dump-value-axes=true %s 2>&1 >/dev/null | FileCheck %s --check-prefix=DUMP
+// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline --cse --canonicalize --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh16 device_target \"cpu\" axes [!distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>]"' --distributed-search-strategies="search-strategy=beam beam-size=4 search-samples=8 search-seed=0" --distributed-search-lowering-pipeline %s 2>/dev/null | FileCheck %s --check-prefix=LOWER
 
 // Gather and scatter run unsharded: every factor of their rule needs
 // replication. Their local digits stop at their own edges, so only the gather
@@ -61,12 +61,12 @@ module @scatter_i32_indices {
 
 // -----
 
-// A gather whose result Shardy reshards for a sharding constraint converts.
+// A gather whose result feeds a sharding constraint converts.
 // DUMP: ===== Logical Axes per Value =====
 // DUMP: ===== End Logical Axes per Value =====
-// LOWER-LABEL: module @gather_feeds_explicit_reshard
+// LOWER-LABEL: module @gather_feeds_sharding_constraint
 // LOWER: "stablehlo.gather"
-module @gather_feeds_explicit_reshard {
+module @gather_feeds_sharding_constraint {
   sdy.mesh @mesh = <["x"=4]>
   func.func public @main(%emb: tensor<512x64xf32>, %ids: tensor<8x1x1xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}, {}]>}, %w: tensor<64x64xf32>) -> tensor<8x1x64xf32> {
     %g = "stablehlo.gather"(%emb, %ids) <{dimension_numbers = #stablehlo.gather<offset_dims = [2], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 2>, indices_are_sorted = false, slice_sizes = array<i64: 1, 64>}> : (tensor<512x64xf32>, tensor<8x1x1xi32>) -> tensor<8x1x64xf32>

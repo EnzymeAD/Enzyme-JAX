@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --sdy-propagation-pipeline --convert-main-to-distributed-function="dump-value-axes=true" %s 2>&1 | FileCheck %s
+// RUN: enzymexlamlir-opt --convert-main-to-distributed-function="dump-value-axes=true" %s 2>&1 | FileCheck %s
 
 // Two call sites of one callee: the callee's argument and result axes are
 // shared, so both calls' weights (and the activation flowing through) unify.
@@ -13,8 +13,6 @@
 // CHECK-NEXT: %0 : {{\[}}[[H]]{{\]}}
 // CHECK-NEXT: %1 : {{\[}}[[H]]{{\]}}
 module @two_call_sites {
-  sdy.mesh @mesh = <["x"=2]>
-
   func.func private @mlp(%h: tensor<8xf32>, %wa: tensor<16x8xf32>,
                          %wb: tensor<8x16xf32>) -> tensor<8xf32> {
     %t = stablehlo.dot_general %wa, %h, contracting_dims = [1] x [0]
@@ -25,11 +23,11 @@ module @two_call_sites {
   }
 
   func.func @main(
-      %x: tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>},
-      %wa1: tensor<16x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>},
-      %wb1: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"x"}]>},
-      %wa2: tensor<16x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>},
-      %wb2: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"x"}]>})
+      %x: tensor<8xf32>,
+      %wa1: tensor<16x8xf32>,
+      %wb1: tensor<8x16xf32>,
+      %wa2: tensor<16x8xf32>,
+      %wb2: tensor<8x16xf32>)
       -> tensor<8xf32> {
     %a = func.call @mlp(%x, %wa1, %wb1)
         : (tensor<8xf32>, tensor<16x8xf32>, tensor<8x16xf32>) -> tensor<8xf32>
