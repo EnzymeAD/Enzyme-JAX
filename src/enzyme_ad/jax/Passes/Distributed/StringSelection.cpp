@@ -134,16 +134,12 @@ SandboxScore scoreCandidate(axis::IncrementalAxisConstraints &solution,
             axis::IncrementalAxisConstraints::MergeConflict::None) {
           continue;
         }
-        uint64_t extent = 1;
-        for (const auto &slice : stretch.lhs) {
-          extent *= slice.extent;
-        }
         auto &[bytes, product] =
             broken
                 .try_emplace({int64_t(neighbour.isResult), neighbour.tensor},
                              neighbour.bytes, 1)
                 .first->second;
-        product *= extent;
+        product *= stretch.extent();
       }
     }
   }

@@ -78,30 +78,6 @@ static Type getLocalTypeForValue(
   return getLocalTensorType(rankedType, partitioningAxes);
 }
 
-static std::optional<TensorPartitioningAxes>
-getPartitioningForValue(Value value, ShardyLogicalAxisAnalysis &axisAnalysis) {
-  if (auto result = dyn_cast<OpResult>(value)) {
-    return axisAnalysis.getTensorPartitionDims(result);
-  }
-  if (auto arg = dyn_cast<BlockArgument>(value)) {
-    return axisAnalysis.getTensorPartitionDims(arg);
-  }
-  return std::nullopt;
-}
-
-// Historically this walked through a neighboring
-// builtin.unrealized_conversion_cast when direct analysis failed. That fallback
-// is gone: ShardyLogicalAxisAnalysis now dispatches directly through
-// DistributedCastGlobalToLocalOp, CastLocalToGlobalOp, and AnchorPartitioningOp
-// (their partitioning_axes are ground truth), so a value produced by any of
-// those already resolves via getPartitioningForValue itself -- no cast-shaped
-// op is opaque to the analysis anymore.
-static std::optional<TensorPartitioningAxes>
-getPartitioningForValueOrCastNeighborhood(
-    Value value, ShardyLogicalAxisAnalysis &axisAnalysis) {
-  return getPartitioningForValue(value, axisAnalysis);
-}
-
 // Determines whether `value` is already at the distributed dialect's LOCAL
 // (per-device shard) scope as opposed to GLOBAL (full-tensor) scope, by
 // walking back through scope-preserving ops. This can no longer be read off
@@ -668,7 +644,7 @@ struct ClusterDistributedKernelsPass
         // ever unioned it back to the value's true identity, which would
         // silently materialize a phantom partitioning axis if tried first.
         auto maybePartitioning =
-            getPartitioningForValueOrCastNeighborhood(input, axisAnalysis);
+            axisAnalysis.getProducerTensorPartitionDims(input);
         if (!maybePartitioning) {
           maybePartitioning = axisAnalysis.getTensorPartitionDims(
               *representativeInputUse[input]);
@@ -721,7 +697,7 @@ struct ClusterDistributedKernelsPass
       kernelResultTypes.reserve(kernelOutputs.size());
       for (Value output : kernelOutputs) {
         auto maybePartitioning =
-            getPartitioningForValueOrCastNeighborhood(output, axisAnalysis);
+            axisAnalysis.getProducerTensorPartitionDims(output);
         if (!maybePartitioning && isa<RankedTensorType>(output.getType())) {
           insertBefore->emitError()
               << "missing sharding for ranked kernel output value " << output;
@@ -884,8 +860,7 @@ struct ClusterDistributedKernelsPass
               // op hasn't been erased yet (that happens below), so its
               // partitioning is still resolvable here.
               auto maybePartitioning =
-                  getPartitioningForValueOrCastNeighborhood(oldValue,
-                                                            axisAnalysis);
+                  axisAnalysis.getProducerTensorPartitionDims(oldValue);
               if (!maybePartitioning) {
                 insertBefore->emitError()
                     << "missing sharding to cast kernel result back to its "

@@ -426,9 +426,7 @@ IncrementalAxisConstraints::conflicts(llvm::ArrayRef<AxisSymbol> a,
   // The stride of everything minor to the stretches visited so far.
   uint64_t stride = extentOfList(resolve(a));
   for (const MeetStretch &stretch : plan.stretches) {
-    uint64_t extent = 1;
-    for (const SymbolSlice &slice : stretch.lhs)
-      extent *= slice.extent;
+    uint64_t extent = stretch.extent();
     stride /= extent;
     if (stretch.conflict != MergeConflict::None)
       ranges.push_back({stride, extent, stretch.conflict});

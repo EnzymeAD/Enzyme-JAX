@@ -254,7 +254,7 @@ FailureOr<GrammarDescription> recognize(Operation *op) {
 
 void warnIfCustomRuleReductionsAreAdditions(Operation *op) {
   FailureOr<GrammarDescription> description = recognize(op);
-  if (failed(description) || !description->kind.getValue().starts_with("sdy."))
+  if (failed(description) || !isShardyKind(description->kind.getValue()))
     return;
   OpShardingRuleAndReductionKind rule = getOrSynthesizeOpShardingRule(op);
   if (rule.rule.getIsCustomRule() && !rule.rule.getReductionFactors().empty())

@@ -56,15 +56,6 @@ static TV_FactorGroup getOrCreatePartitioningAxisGroup(
   return axis::viewFactorsAsProduct(factor, axisBuilder, axisLoc);
 }
 
-// The analysis' partitioning axes for a global value, if it has any.
-static std::optional<TensorPartitioningAxes>
-getValueDims(ShardyLogicalAxisAnalysis &axisAnalysis, Value value) {
-  if (auto result = dyn_cast<OpResult>(value)) {
-    return axisAnalysis.getTensorPartitionDims(result);
-  }
-  return axisAnalysis.getTensorPartitionDims(cast<BlockArgument>(value));
-}
-
 // Builds per-dimension sharding indices against a stable partitioning-axis
 // table.
 static IndexedTensorShardingAttr buildIndexedShardingAttr(
@@ -148,7 +139,7 @@ static LogicalResult convertFunctionToDistributedFunction(
     }
 
     std::optional<TensorPartitioningAxes> maybePartitioning =
-        getValueDims(axisAnalysis, operand.get());
+        axisAnalysis.getProducerTensorPartitionDims(operand.get());
     if (!maybePartitioning) {
       mainFunc.emitError() << "missing partitioning mapping for return operand "
                            << operand.getOperandNumber();
@@ -258,7 +249,7 @@ struct ConvertMainToDistributedFunctionPass
       std::optional<TensorPartitioningAxes> dims;
       SmallVector<Value> groups;
       if (isa<RankedTensorType>(value.getType())) {
-        dims = getValueDims(axisAnalysis, value);
+        dims = axisAnalysis.getProducerTensorPartitionDims(value);
         if (!dims) {
           return false;
         }

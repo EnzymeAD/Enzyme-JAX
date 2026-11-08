@@ -124,6 +124,14 @@ public:
   struct MeetStretch {
     llvm::SmallVector<SymbolSlice> lhs, rhs;
     MergeConflict conflict;
+
+    // The number of digits the stretch covers.
+    uint64_t extent() const {
+      uint64_t extent = 1;
+      for (const SymbolSlice &slice : lhs)
+        extent *= slice.extent;
+      return extent;
+    }
   };
   // How a meet would cut and merge two strings, read before anything changes.
   struct MeetPlan {

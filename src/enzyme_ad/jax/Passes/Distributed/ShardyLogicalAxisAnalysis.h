@@ -104,6 +104,10 @@ public:
   getTensorPartitionDims(OpOperand &use);
   std::optional<TensorAxesToPartitionAxes>
   getTensorPartitionDims(BlockArgument arg);
+  // The producer's view of a value: a block argument's own axes, or an op
+  // result's as its producer sees them.
+  std::optional<TensorAxesToPartitionAxes>
+  getProducerTensorPartitionDims(Value value);
   // Associates a resolved logical axis with its canonical serialized factor.
   // Distinct factors may not be assigned to the same resolved logical axis,
   // unless they are equivalent or the axis is local and both are device-local.
@@ -280,7 +284,6 @@ private:
   // (including the callee's argument for a call), empty without a mapping.
   std::optional<Operation *> resolveConsumer(OpOperand &use,
                                              const PropagationState &state);
-  std::optional<TensorAxesToPartitionAxes> getProducerMapping(Value value);
   void validateLogicalAxisAssignments();
   // Internal implementation for either a producer (lhs) or consumer (rhs) of a
   // tensor. The generic-op overload below dispatches to the overloads for an

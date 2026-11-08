@@ -366,6 +366,14 @@ ShardyLogicalAxisAnalysis::getTensorPartitionDims(BlockArgument arg) {
   return it->second;
 }
 
+std::optional<ShardyLogicalAxisAnalysis::TensorAxesToPartitionAxes>
+ShardyLogicalAxisAnalysis::getProducerTensorPartitionDims(Value value) {
+  if (auto arg = dyn_cast<BlockArgument>(value)) {
+    return getTensorPartitionDims(arg);
+  }
+  return getTensorPartitionDims(cast<OpResult>(value));
+}
+
 // Whether two SSA factors denote the same axis factor. Axis ops without side
 // effects (factor, segment, product, and physical mesh axis lookups) are
 // values: two such ops with equivalent operands are interchangeable, and CSE
@@ -742,7 +750,7 @@ ShardyLogicalAxisAnalysis::getTensorPartitionDimsForCall(CallOpInterface call,
   if (!isLHS) {
     return getTensorPartitionDims(getCalleeArgument(call, valueIdx));
   }
-  return getProducerMapping(getCalleeReturnedValue(call, valueIdx));
+  return getProducerTensorPartitionDims(getCalleeReturnedValue(call, valueIdx));
 }
 
 static void mergeProducedAndConsumedAxes(
@@ -843,14 +851,6 @@ ShardyLogicalAxisAnalysis::resolveConsumer(OpOperand &use,
     return nullptr;
   }
   return std::nullopt;
-}
-
-std::optional<ShardyLogicalAxisAnalysis::TensorAxesToPartitionAxes>
-ShardyLogicalAxisAnalysis::getProducerMapping(Value value) {
-  if (auto arg = dyn_cast<BlockArgument>(value)) {
-    return getTensorPartitionDims(arg);
-  }
-  return getTensorPartitionDims(cast<OpResult>(value));
 }
 
 // The visit-order weight of an op: bytes of its largest tensor, then total
@@ -1046,7 +1046,7 @@ ShardyLogicalAxisAnalysis::getNeighbourTensors(
                          ? edge.use->getOperandNumber()
                          : cast<OpResult>(edge.producerEnd).getResultNumber();
     std::optional<TensorAxesToPartitionAxes> digits =
-        opIsConsumer ? getProducerMapping(edge.producer)
+        opIsConsumer ? getProducerTensorPartitionDims(edge.producer)
                      : getTensorPartitionDims(*edge.use);
     assert(digits && "an edge joins two mapped tensors");
     Type type =
@@ -1422,7 +1422,7 @@ void ShardyLogicalAxisAnalysis::mergeEdge(PropagationEdge &edge) {
   assert(!edge.merged && "an edge merges once");
   edge.merged = true;
   std::optional<TensorAxesToPartitionAxes> producerMapping =
-      getProducerMapping(edge.producer);
+      getProducerTensorPartitionDims(edge.producer);
   std::optional<TensorAxesToPartitionAxes> consumerMapping =
       getTensorPartitionDims(*edge.use);
   assert(producerMapping && consumerMapping &&

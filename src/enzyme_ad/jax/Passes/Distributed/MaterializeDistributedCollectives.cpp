@@ -136,12 +136,8 @@ struct MaterializeDistributedCollectivesPass
       }
 
       std::optional<ShardyLogicalAxisAnalysis::TensorAxesToPartitionAxes>
-          maybePartitioning;
-      if (auto result = dyn_cast<OpResult>(value)) {
-        maybePartitioning = axisAnalysis.getTensorPartitionDims(result);
-      } else if (auto argument = dyn_cast<BlockArgument>(value)) {
-        maybePartitioning = axisAnalysis.getTensorPartitionDims(argument);
-      }
+          maybePartitioning =
+              axisAnalysis.getProducerTensorPartitionDims(value);
       if (!maybePartitioning || maybePartitioning->size() !=
                                     sharding.getDimPartitioningAxes().size()) {
         function.emitError()
@@ -270,14 +266,9 @@ struct MaterializeDistributedCollectivesPass
   void recordReturnedAxes(DistributedFunctionOp function) {
     for (OpOperand &operand :
          function.getBody().front().getTerminator()->getOpOperands()) {
-      std::optional<ShardyLogicalAxisAnalysis::TensorAxesToPartitionAxes> axes;
-      if (auto result = dyn_cast<OpResult>(operand.get())) {
-        axes = axisAnalysis.getTensorPartitionDims(result);
-      } else {
-        axes = axisAnalysis.getTensorPartitionDims(
-            cast<BlockArgument>(operand.get()));
-      }
-      if (axes) {
+      if (std::optional<ShardyLogicalAxisAnalysis::TensorAxesToPartitionAxes>
+              axes =
+                  axisAnalysis.getProducerTensorPartitionDims(operand.get())) {
         returnedAxes[&operand] = std::move(*axes);
       }
     }
