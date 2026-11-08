@@ -28,6 +28,13 @@ def ConvertMainToDistributedFunctionPass
            "local, so the tensor stays sharded and materialization gathers "
            "it at the edge. Records distributed.local_edge_breaks on the "
            "module for the later axis analyses, like derive-operators">,
+    ListOption<"meshPrimes", "mesh-primes", "int64_t",
+               "The prime atoms of the target mesh's axis sizes, against "
+               "which the axis analysis prices a break: breaking a digit "
+               "with none of them as a factor costs nothing. Each must be a "
+               "prime. Records distributed.mesh_primes on the module for the "
+               "later axis analyses, like derive-operators. Default (empty): "
+               "2">,
     Option<"verifyShardingCoverage", "verify-sharding-coverage", "bool",
            "false",
            "Debug check of the axis analysis: errors on each operator whose "

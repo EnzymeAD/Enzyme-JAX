@@ -164,6 +164,14 @@ ShardyLogicalAxisAnalysis::ShardyLogicalAxisAnalysis(Operation *sdy_func)
   if (ModuleOp module = sdy_func->getParentOfType<ModuleOp>()) {
     deriveOperators = module->hasAttr(kDeriveOperatorsAttr);
     axisConstraints.setLocalEdgeBreaks(module->hasAttr(kLocalEdgeBreaksAttr));
+    if (auto primes =
+            module->getAttrOfType<DenseI64ArrayAttr>(kMeshPrimesAttr)) {
+      meshPrimes.assign(primes.asArrayRef().begin(), primes.asArrayRef().end());
+      // convert-main-to-distributed-function checks the primes it records.
+      assert(llvm::all_of(primes.asArrayRef(),
+                          [](int64_t prime) { return prime > 1; }) &&
+             "mesh primes are primes");
+    }
   }
   collectAnalyzedFunctions();
   // Every function's symbols must exist before any union runs, since a call
@@ -1348,7 +1356,8 @@ ShardyLogicalAxisAnalysis::selectChoice(
   Neighbourhood hood{refined.description, key.axisMap, neighbours};
   CanonicalString incoming =
       projectNeighbours(axisConstraints, hood, key.extents);
-  size_t index = selectString(axisConstraints, *frontier, incoming, hood);
+  size_t index =
+      selectString(axisConstraints, *frontier, incoming, hood, meshPrimes);
   CanonicalString chosen = (*frontier)[index].value;
   ShardingChoiceAttr record =
       makeShardingChoice(op->getContext(), getRefinedExtents(refined), chosen);

@@ -86,6 +86,18 @@ static IndexedTensorShardingAttr buildIndexedShardingAttr(
       DenseI64ArrayAttr::get(ctx, llvm::ArrayRef<int64_t>{}));
 }
 
+static bool isPrime(int64_t value) {
+  if (value < 2) {
+    return false;
+  }
+  for (int64_t divisor = 2; divisor <= value / divisor; ++divisor) {
+    if (value % divisor == 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Replaces a func.func with a distributed.function and preserves sharding
 // intent.
 static LogicalResult convertFunctionToDistributedFunction(
@@ -359,8 +371,17 @@ struct ConvertMainToDistributedFunctionPass
   void runOnOperation() override {
     ModuleOp moduleOp = getOperation();
 
+    for (int64_t prime : meshPrimes) {
+      if (!isPrime(prime)) {
+        emitError(moduleOp.getLoc())
+            << "mesh-primes: " << prime << " is not a prime";
+        signalPassFailure();
+        return;
+      }
+    }
+
     // The options are the single source of truth for every later analysis
-    // build, so they are recorded before anything can return.
+    // build, so they are recorded before anything else can return.
     auto recordFlag = [&](StringRef name, bool enabled) {
       if (enabled) {
         moduleOp->setAttr(name, UnitAttr::get(moduleOp.getContext()));
@@ -370,6 +391,15 @@ struct ConvertMainToDistributedFunctionPass
     };
     recordFlag(kDeriveOperatorsAttr, deriveOperators);
     recordFlag(kLocalEdgeBreaksAttr, localEdgeBreaks);
+    // An empty option leaves the attribute absent, which the analysis reads as
+    // the default.
+    if (meshPrimes.empty()) {
+      moduleOp->removeAttr(kMeshPrimesAttr);
+    } else {
+      moduleOp->setAttr(kMeshPrimesAttr,
+                        DenseI64ArrayAttr::get(moduleOp.getContext(),
+                                               llvm::to_vector(meshPrimes)));
+    }
 
     const auto &mainFunctionAnalysis = getAnalysis<FindMainFunctionAnalysis>();
     if (!mainFunctionAnalysis.isValid()) {

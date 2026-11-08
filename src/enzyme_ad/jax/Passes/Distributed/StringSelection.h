@@ -35,19 +35,47 @@ struct Neighbourhood {
   llvm::ArrayRef<NeighbourTensor> tensors;
 };
 
+// A conflicting stretch of a neighbour dimension: the tensor stays distinct
+// across the edge over those digits, so moving it between the two sides costs
+// a collective once the digits are bound to the mesh. The source is the
+// producer's side of the edge, the destination the consumer's.
+struct BreakTerm {
+  enum class Kind {
+    // The source's digits are local: each device takes its part. Free.
+    Slice,
+    // The destination's digits are local: each device gathers the whole.
+    Gather,
+    // Both sides are global and distinct.
+    Reshard,
+  };
+  // The global bytes of the broken tensor.
+  double bytes;
+  Kind kind;
+  // The extents of each side's non-local digits in the stretch, major-first:
+  // the digits a binding can put mesh atoms on.
+  llvm::SmallVector<uint64_t> source, destination;
+};
+
+// The largest divisor of `extent` whose prime factors are all in `primes`.
+uint64_t largestSmoothDivisor(uint64_t extent, llvm::ArrayRef<uint64_t> primes);
+
+// What a break could cost in bytes moved once its digits are bound:
+// `bytes * (1 - 1/p)`, where p is the most of the mesh a binding could put on
+// the source's non-local digits, the product of their largest
+// `meshPrimes`-smooth divisors. A digit no mesh axis can split (65 against {2})
+// adds nothing, and a Slice is free.
+double potential(const BreakTerm &term, llvm::ArrayRef<uint64_t> meshPrimes);
+
 // How a candidate string fares against the state of the neighbourhood, to be
 // minimized lexicographically, in the order of the fields: the global digits
 // newly made local, then the breaks, then the fusions, then the added
-// overlaps. Breaks compare by the sizes of the tensors they break, largest
-// first, and by the digits broken only when those sizes are all equal.
+// overlaps.
 struct SandboxScore {
   // The product of the extents of the distinct global roots the candidate
   // newly makes local; 0 if none.
   uint64_t newLocalExtent = 0;
-  // Per tensor the candidate breaks, its bytes and the product of the extents
-  // of the digits broken on it; the largest tensor first. A shorter list
-  // that is a prefix of a longer one is smaller.
-  llvm::SmallVector<std::pair<double, uint64_t>> breaks;
+  // The summed potential of the candidate's breaks.
+  double breaks = 0;
   // Merges of distinct global classes.
   uint64_t fusions = 0;
   // Pairs of distinct global classes the candidate newly makes overlap.
@@ -59,11 +87,13 @@ struct SandboxScore {
 // Applies `candidate`, a string on the key's axes, to a sandbox copy of the
 // neighbourhood in `solution`, as a visit would: instantiates it on fresh
 // symbols and merges each neighbour dimension with a partial meet. Measures
-// what that does to the neighbours' digits (the global classes). `solution` is
-// not changed.
+// what that does to the neighbours' digits (the global classes), pricing
+// breaks against the mesh's prime atoms `meshPrimes`. `solution` is not
+// changed.
 SandboxScore scoreCandidate(axis::IncrementalAxisConstraints &solution,
                             const Neighbourhood &hood,
-                            const CanonicalString &candidate);
+                            const CanonicalString &candidate,
+                            llvm::ArrayRef<uint64_t> meshPrimes);
 
 // Selects among the frontier of the operator's key: the first string that
 // dominates `incoming` (the state of the neighbours on the key's axes), which
@@ -71,7 +101,8 @@ SandboxScore scoreCandidate(axis::IncrementalAxisConstraints &solution,
 // scores best (scoreCandidate), the earliest on a tie.
 size_t selectString(axis::IncrementalAxisConstraints &solution,
                     llvm::ArrayRef<ParetoEntry> frontier,
-                    const CanonicalString &incoming, const Neighbourhood &hood);
+                    const CanonicalString &incoming, const Neighbourhood &hood,
+                    llvm::ArrayRef<uint64_t> meshPrimes);
 
 } // namespace mlir::enzyme::distributed
 

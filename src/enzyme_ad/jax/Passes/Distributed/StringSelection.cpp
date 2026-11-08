@@ -9,29 +9,33 @@
 
 namespace mlir::enzyme::distributed {
 
+uint64_t largestSmoothDivisor(uint64_t extent,
+                              llvm::ArrayRef<uint64_t> primes) {
+  uint64_t divisor = 1;
+  for (uint64_t prime : primes) {
+    while (extent % prime == 0) {
+      extent /= prime;
+      divisor *= prime;
+    }
+  }
+  return divisor;
+}
+
+double potential(const BreakTerm &term, llvm::ArrayRef<uint64_t> meshPrimes) {
+  if (term.kind == BreakTerm::Kind::Slice) {
+    return 0;
+  }
+  uint64_t shardableExtent = 1;
+  for (uint64_t extent : term.source) {
+    shardableExtent *= largestSmoothDivisor(extent, meshPrimes);
+  }
+  return term.bytes * (1 - 1.0 / shardableExtent);
+}
+
 bool SandboxScore::operator<(const SandboxScore &other) const {
-  if (newLocalExtent != other.newLocalExtent) {
-    return newLocalExtent < other.newLocalExtent;
-  }
-  // Breaks compare by the bytes of the tensors they break first, so breaking a
-  // further tensor costs more than breaking more digits of one already
-  // broken, and only then by the digits broken.
-  size_t common = std::min(breaks.size(), other.breaks.size());
-  for (size_t index = 0; index < common; ++index) {
-    if (breaks[index].first != other.breaks[index].first) {
-      return breaks[index].first < other.breaks[index].first;
-    }
-  }
-  if (breaks.size() != other.breaks.size()) {
-    return breaks.size() < other.breaks.size();
-  }
-  for (size_t index = 0; index < common; ++index) {
-    if (breaks[index].second != other.breaks[index].second) {
-      return breaks[index].second < other.breaks[index].second;
-    }
-  }
-  return std::tie(fusions, addedOverlaps) <
-         std::tie(other.fusions, other.addedOverlaps);
+  return std::tie(newLocalExtent, breaks, fusions, addedOverlaps) <
+         std::tie(other.newLocalExtent, other.breaks, other.fusions,
+                  other.addedOverlaps);
 }
 
 namespace {
@@ -85,11 +89,42 @@ struct GlobalPieces {
   }
 };
 
+// The break a conflicting stretch of a meet leaves, read from the plan before
+// it is applied, while each slice's symbol is a root of its side. `lhs` is the
+// producer's side. A side counts as local only when all its digits in the
+// stretch are; a mixed source is priced on its non-local digits alone, since a
+// local digit holds no mesh atoms.
+BreakTerm
+makeBreakTerm(axis::IncrementalAxisConstraints &state,
+              const axis::IncrementalAxisConstraints::MeetStretch &stretch,
+              double bytes) {
+  using Slice = axis::IncrementalAxisConstraints::SymbolSlice;
+  auto isLocalSide = [&](llvm::ArrayRef<Slice> side) {
+    return llvm::all_of(
+        side, [&](const Slice &slice) { return state.isLocal(slice.symbol); });
+  };
+  auto nonLocalExtents = [&](llvm::ArrayRef<Slice> side) {
+    llvm::SmallVector<uint64_t> extents;
+    for (const Slice &slice : side) {
+      if (!state.isLocal(slice.symbol)) {
+        extents.push_back(slice.extent);
+      }
+    }
+    return extents;
+  };
+  BreakTerm::Kind kind = isLocalSide(stretch.lhs)   ? BreakTerm::Kind::Slice
+                         : isLocalSide(stretch.rhs) ? BreakTerm::Kind::Gather
+                                                    : BreakTerm::Kind::Reshard;
+  return {bytes, kind, nonLocalExtents(stretch.lhs),
+          nonLocalExtents(stretch.rhs)};
+}
+
 } // namespace
 
 SandboxScore scoreCandidate(axis::IncrementalAxisConstraints &solution,
                             const Neighbourhood &hood,
-                            const CanonicalString &candidate) {
+                            const CanonicalString &candidate,
+                            llvm::ArrayRef<uint64_t> meshPrimes) {
   llvm::SmallVector<axis::AxisSymbol> allDigits;
   for (const NeighbourTensor &neighbour : hood.tensors) {
     for (const auto &dimDigits : neighbour.digits) {
@@ -113,10 +148,7 @@ SandboxScore scoreCandidate(axis::IncrementalAxisConstraints &solution,
       instantiateAxes(state, hood.description, hood.axisMap, candidate);
   addTensorOverlaps(state, hood.description, axisSymbols);
 
-  // The breaks per tensor of the operator: its bytes and the product of the
-  // extents of the digits that stay distinct.
-  llvm::DenseMap<std::pair<int64_t, int64_t>, std::pair<double, uint64_t>>
-      broken;
+  SandboxScore score;
   for (const NeighbourTensor &neighbour : hood.tensors) {
     auto opDims = getDimSymbols(hood.description, axisSymbols,
                                 neighbour.isResult, neighbour.tensor);
@@ -126,28 +158,23 @@ SandboxScore scoreCandidate(axis::IncrementalAxisConstraints &solution,
           llvm::map_to_vector(neighbourDigits, [&](axis::AxisSymbol digit) {
             return sandbox.mirrorOf.at(digit);
           });
-      // The sides of the real merge: the producer first.
+      // The sides of the real merge: the producer first, so each stretch's
+      // `lhs` is its break's source.
       llvm::SmallVector<axis::AxisSymbol> opDigits = state.resolve(opDim);
       axis::IncrementalAxisConstraints::MeetPlan plan =
-          neighbour.isResult
-              ? state.partialMeetNoLocalize(opDigits, mirroredDigits)
-              : state.partialMeetNoLocalize(mirroredDigits, opDigits);
+          neighbour.isResult ? state.planMeet(opDigits, mirroredDigits)
+                             : state.planMeet(mirroredDigits, opDigits);
       for (const auto &stretch : plan.stretches) {
-        if (stretch.conflict ==
+        if (stretch.conflict !=
             axis::IncrementalAxisConstraints::MergeConflict::None) {
-          continue;
+          score.breaks += potential(
+              makeBreakTerm(state, stretch, neighbour.bytes), meshPrimes);
         }
-        auto &[bytes, product] =
-            broken
-                .try_emplace({int64_t(neighbour.isResult), neighbour.tensor},
-                             neighbour.bytes, 1)
-                .first->second;
-        product *= stretch.extent();
       }
+      state.applyMeet(plan, /*localizeConflicts=*/false);
     }
   }
 
-  SandboxScore score;
   GlobalPieces after(state, globals);
   // Each newly local root counts once, even when several classes share it.
   llvm::DenseSet<axis::AxisSymbol> newlyLocal;
@@ -167,10 +194,6 @@ SandboxScore scoreCandidate(axis::IncrementalAxisConstraints &solution,
       score.newLocalExtent *= root.getExtent();
     }
   }
-  for (const auto &[tensorKey, tensorBreak] : broken) {
-    score.breaks.push_back(tensorBreak);
-  }
-  llvm::sort(score.breaks, std::greater<>());
   score.fusions = after.countFusions();
   // Only pairs that overlap after the candidate and not before count: a merge
   // can also drop a class, and with it a pair that overlapped.
@@ -182,8 +205,8 @@ SandboxScore scoreCandidate(axis::IncrementalAxisConstraints &solution,
 
 size_t selectString(axis::IncrementalAxisConstraints &solution,
                     llvm::ArrayRef<ParetoEntry> frontier,
-                    const CanonicalString &incoming,
-                    const Neighbourhood &hood) {
+                    const CanonicalString &incoming, const Neighbourhood &hood,
+                    llvm::ArrayRef<uint64_t> meshPrimes) {
   assert(!frontier.empty() && "a key has at least its base string");
   for (auto [index, entry] : llvm::enumerate(frontier)) {
     if (StringDomain::dominates(entry.value, incoming)) {
@@ -191,9 +214,11 @@ size_t selectString(axis::IncrementalAxisConstraints &solution,
     }
   }
   size_t best = 0;
-  SandboxScore bestScore = scoreCandidate(solution, hood, frontier[0].value);
+  SandboxScore bestScore =
+      scoreCandidate(solution, hood, frontier[0].value, meshPrimes);
   for (size_t index = 1; index < frontier.size(); ++index) {
-    SandboxScore score = scoreCandidate(solution, hood, frontier[index].value);
+    SandboxScore score =
+        scoreCandidate(solution, hood, frontier[index].value, meshPrimes);
     if (score < bestScore) {
       best = index;
       bestScore = std::move(score);

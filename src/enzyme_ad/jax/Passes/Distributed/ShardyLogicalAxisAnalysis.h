@@ -220,6 +220,9 @@ private:
   // Whether operator strings come from derivation frontiers (see
   // kDeriveOperatorsAttr).
   bool deriveOperators = false;
+  // The mesh's prime atoms, against which selection prices breaks (see
+  // kMeshPrimesAttr).
+  llvm::SmallVector<uint64_t> meshPrimes = {2};
 
 #ifndef NDEBUG
   // getReductionAxes's debug-only informational remark, emitted only once: an
