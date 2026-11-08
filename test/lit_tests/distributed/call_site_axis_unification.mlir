@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --sdy-propagation-pipeline --sdy-insert-explicit-reshards --convert-main-to-distributed-function="dump-value-axes=true" %s 2>&1 | FileCheck %s
+// RUN: enzymexlamlir-opt --sdy-propagation-pipeline --convert-main-to-distributed-function="dump-value-axes=true" %s 2>&1 | FileCheck %s
 
 // Two call sites of one callee: the callee's argument and result axes are
 // shared, so both calls' weights (and the activation flowing through) unify.

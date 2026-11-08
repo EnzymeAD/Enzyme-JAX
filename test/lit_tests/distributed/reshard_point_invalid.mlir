@@ -14,7 +14,6 @@ func.func @main(%x: tensor<4x4xf32>) -> tensor<4x4xf32> {
 
 // expected-error @+1 {{failed to build module-scoped main logical axis analysis}}
 func.func @main(%x: tensor<4x4xf32>) -> tensor<4x4xf32> {
-  // expected-warning @+2 {{unknown to SDY sharding rule registry}}
   // expected-error @+1 {{enzymexla_reshard_point: expected an sdy.sharding_rule naming the broken dimensions}}
   %b = stablehlo.custom_call @enzymexla_reshard_point(%x) : (tensor<4x4xf32>) -> tensor<4x4xf32>
   return %b : tensor<4x4xf32>

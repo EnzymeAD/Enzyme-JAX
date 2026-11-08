@@ -56,59 +56,6 @@ static bool isNoncomputationalOp(Operation *op) {
          op->getName().getDialectNamespace() == "axis";
 }
 
-bool structurallyEqual(sdy::DimensionShardingAttr a,
-                       sdy::DimensionShardingAttr b) {
-  ArrayRef<AxisRefAttr> a_axes = a.getAxes();
-  ArrayRef<AxisRefAttr> b_axes = b.getAxes();
-  if (a_axes.size() != b_axes.size()) {
-    return false;
-  }
-  for (size_t i = 0; i < a_axes.size(); ++i) {
-    // TODO: equality for axis ref attr?
-    // Does shardy already have?
-    if (a_axes[i] != b_axes[i]) {
-      return false;
-    }
-  }
-  return true;
-}
-
-// Per dimension of a resharding op's tensor, whether the op may change that
-// dimension's sharding, i.e. whether its two sides get distinct symbols.
-//   - A reshard point says so itself (see getReshardPointBrokenDims).
-//   - An sdy.reshard touches exactly the dimensions whose Shardy sharding
-//     differs across it. These shardings only recover the reshard's own
-//     structure, not any value's physical axis, so without them its
-//     semantics are unknown, which is fatal.
-// Emits an error and returns nullopt on failure.
-static std::optional<llvm::SmallVector<bool>>
-getReshardedDims(ReshardingOp reshard) {
-  if (isReshardPoint(reshard.op)) {
-    FailureOr<llvm::SmallVector<bool>> broken =
-        getReshardPointBrokenDims(reshard.op);
-    if (failed(broken)) {
-      return std::nullopt;
-    }
-    return *broken;
-  }
-  TensorShardingAttr inSharding = getSharding(reshard.input);
-  TensorShardingAttr outSharding = getSharding(reshard.result);
-  if (!inSharding || !outSharding) {
-    reshard.op->emitError()
-        << "could not recover a sharding for this reshard's "
-        << (!inSharding ? "input" : "result")
-        << "; axis analysis cannot determine the reshard's semantics "
-           "without it";
-    return std::nullopt;
-  }
-  llvm::SmallVector<bool> resharded;
-  for (auto [inDim, outDim] : llvm::zip_equal(inSharding.getDimShardings(),
-                                              outSharding.getDimShardings())) {
-    resharded.push_back(!structurallyEqual(inDim, outDim));
-  }
-  return resharded;
-}
-
 RankedTensorType getLocalTensorType(
     RankedTensorType globalType,
     llvm::ArrayRef<llvm::SmallVector<axis::AxisSymbol>> partitioningAxes) {
@@ -645,9 +592,9 @@ void ShardyLogicalAxisAnalysis::buildInitialSymbolsFor(
     Operation *op = &opRef;
 
     if (std::optional<ReshardingOp> reshard = getReshardingOp(op)) {
-      std::optional<llvm::SmallVector<bool>> reshardedDims =
-          getReshardedDims(*reshard);
-      if (!reshardedDims) {
+      FailureOr<llvm::SmallVector<bool>> reshardedDims =
+          getReshardPointBrokenDims(op);
+      if (failed(reshardedDims)) {
         valid = false;
         return;
       }
@@ -1590,7 +1537,6 @@ void ShardyLogicalAxisAnalysis::printBreakReport(llvm::raw_ostream &os) {
       }
       const DimToSymbol &lhsSymbols = reshardLHSSymbols.at(&op);
       const DimToSymbol &rhsSymbols = reshardRHSSymbols.at(&op);
-      StringRef reason = isReshardPoint(&op) ? "reshard-point" : "reshard";
       OpOperand &input =
           *llvm::find_if(op.getOpOperands(), [&](OpOperand &use) {
             return use.get() == reshard->input;
@@ -1603,7 +1549,7 @@ void ShardyLogicalAxisAnalysis::printBreakReport(llvm::raw_ostream &os) {
         if (lhsDigits == rhsDigits) {
           continue;
         }
-        printBreak(reason, reshard->result, describeUse(input),
+        printBreak("reshard-point", reshard->result, describeUse(input),
                    describeValue(reshard->result), op.getLoc(), op.getLoc(),
                    dim, /*stride=*/1, lhs.getExtent(), lhsDigits, rhsDigits);
       }

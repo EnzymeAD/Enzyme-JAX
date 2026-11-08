@@ -1,14 +1,14 @@
 // RUN: enzymexlamlir-opt --shardy-to-distributed-pipeline %s | FileCheck %s
 
-// A reshard feeding the return. The function result is delivered in the
-// reshard's output axes, so erasing the reshard must leave a collective between
-// the negate and the return.
+// A reshard point feeding the return, breaking both dimensions. The function
+// result is delivered in the reshard point's output axes, so erasing it must
+// leave a collective between the negate and the return.
 
 module {
   sdy.mesh @mesh = <["x"=2]>
   func.func @main(%x: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>}) -> (tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"x"}]>}) {
     %0 = stablehlo.negate %x {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} : tensor<8x8xf32>
-    %1 = sdy.reshard %0 <@mesh, [{}, {"x"}]> : tensor<8x8xf32>
+    %1 = stablehlo.custom_call @enzymexla_reshard_point(%0) {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>]>, sdy.sharding_rule = #sdy.op_sharding_rule<([i, j])->([k, l]) {i=8, j=8, k=8, l=8}, custom>} : (tensor<8x8xf32>) -> tensor<8x8xf32>
     return %1 : tensor<8x8xf32>
   }
 }

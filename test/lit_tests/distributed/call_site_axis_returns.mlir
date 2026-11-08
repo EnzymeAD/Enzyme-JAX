@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --split-input-file --sdy-propagation-pipeline --sdy-insert-explicit-reshards --convert-main-to-distributed-function="dump-value-axes=true" -o /dev/null %s 2>&1 | FileCheck %s
+// RUN: enzymexlamlir-opt --split-input-file --sdy-propagation-pipeline --convert-main-to-distributed-function="dump-value-axes=true" -o /dev/null %s 2>&1 | FileCheck %s
 
 // How a callee's returned value is traced back to the symbols its call results
 // carry: directly a block argument, or another call's result.

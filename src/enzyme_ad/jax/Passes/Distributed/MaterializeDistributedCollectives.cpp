@@ -34,10 +34,10 @@ static llvm::SmallVector<Value> asValues(const RangeT &groups) {
   return values;
 }
 
-// Removes resharding ops (sdy.reshard and reshard points) after we have
-// committed to rebuilding them: each dimension they reshard left distinct
-// symbols on the producer and consumer sides, so the conflict detection
-// below places a collective on that edge exactly when the sides differ.
+// Removes reshard points after we have committed to rebuilding them: each
+// dimension they reshard left distinct symbols on the producer and consumer
+// sides, so the conflict detection below places a collective on that edge
+// exactly when the sides differ.
 static void removeExistingReshards(Operation *scopeOp) {
   std::vector<Operation *> toRemove;
   scopeOp->walk([&](Operation *op) {
@@ -260,9 +260,9 @@ struct MaterializeDistributedCollectivesPass
 
   // Records the axes of every value `function` returns, as the function's
   // result axes. A terminator has no sharding rule of its own, so once a
-  // sdy.reshard feeding it is erased, these are the only record of the axes
+  // reshard point feeding it is erased, these are the only record of the axes
   // the result must be delivered in, which may differ from the reshard
-  // input's.
+  // point's input's.
   void recordReturnedAxes(DistributedFunctionOp function) {
     for (OpOperand &operand :
          function.getBody().front().getTerminator()->getOpOperands()) {
@@ -337,7 +337,7 @@ struct MaterializeDistributedCollectivesPass
         };
 
     // A function argument's axes differ from a consumer's where the two were
-    // kept apart: across an erased sdy.reshard, or at a break where
+    // kept apart: across an erased reshard point, or at a break where
     // propagation left a conflicting edge unmerged. Such a use needs a
     // collective like any op result's.
     for (BlockArgument arg : mainBlock->getArguments()) {

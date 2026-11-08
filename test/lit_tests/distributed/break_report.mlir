@@ -138,19 +138,3 @@ module @reshard_point_merged_sides {
     return %s : tensor<8x4xf32>
   }
 }
-
-// -----
-
-// An sdy.reshard breaks the dimensions whose sharding it changes (dim 1).
-// CHECK-LABEL: ===== Break report: @main
-// CHECK-NEXT: break reason=reshard func=@main from=sdy.reshard(0) to=sdy.reshard#0 tensor=tensor<8x4xf32> dim=1 stride=1 from-digits=4 to-digits=4
-// CHECK-NEXT: ===== End break report: 1 breaks =====
-// LOCAL-LABEL: ===== Break report: @main
-module @sdy_reshard {
-  sdy.mesh @mesh = <["a"=2, "b"=2]>
-  func.func @main(%x: tensor<8x4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}, {}]>}) -> tensor<8x4xf32> {
-    %r = sdy.reshard %x <@mesh, [{"a"}, {"b"}]> : tensor<8x4xf32>
-    %n = stablehlo.negate %r : tensor<8x4xf32>
-    return %n : tensor<8x4xf32>
-  }
-}

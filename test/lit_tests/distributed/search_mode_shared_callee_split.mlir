@@ -3,9 +3,9 @@
 
 // A layer written once and called twice, whose body splits the hidden
 // dimension of its activation (16 -> 4x4). Shardy shards the callee arguments
-// differently from main's arguments, so propagation inserts reshards on main's
-// arguments feeding the calls; each needs a collective before the call. Both
-// call sites share the callee's axes.
+// differently from main's arguments and puts sdy.reshards between them; those
+// are dropped and break nothing, so main's arguments take the callee's axes and
+// feed both calls without a collective. Both call sites share those axes.
 
 module {
   sdy.mesh @mesh = <["tile"=2, "model"=2]>
@@ -24,17 +24,17 @@ module {
   }
 }
 
-// CHECK: sym_name = "main"
+// CHECK: "distributed.DistributedFunction"(%[[A0:[0-9]+]], %[[A1:[0-9]+]], %[[A2:[0-9]+]], %[[A3:[0-9]+]])
+// CHECK-SAME: sym_name = "main"
 // CHECK: ^bb0(%[[X:.*]]: tensor<8x16xf32>, %{{.*}}: tensor<16x16xf32>, %{{.*}}: tensor<16x16xf32>, %[[COS:.*]]: tensor<8x4x4xf32>):
 // CHECK-DAG: %[[COSL:.*]] = distributed.CastGlobalToLocal %[[COS]]
 // CHECK-DAG: %[[XL:.*]] = distributed.CastGlobalToLocal %[[X]]
-// CHECK: distributed.Collective %[[XL]] {{.*}} reduces ()
-// CHECK: distributed.Collective %[[COSL]] {{.*}} reduces ()
-// CHECK: distributed.DistributedCall @layer
+// CHECK-NOT: distributed.Collective
+// CHECK: distributed.DistributedCall @layer (%[[XL]] : tensor<1x1xf32>, %{{.*}} : tensor<1x1xf32>, %[[COSL]] : tensor<1x1x1xf32>)
 // CHECK-NEXT: ->
-// CHECK-NEXT: axes (%[[A0:[0-9]+]] : !axis.factor_group<8>, %[[A1:[0-9]+]] : !axis.factor_group<16>, %[[A2:[0-9]+]] : !axis.factor_group<4>, %[[A3:[0-9]+]] : !axis.factor_group<4>)
-// CHECK: distributed.Collective %[[COSL]] {{.*}} reduces ()
-// CHECK: distributed.DistributedCall @layer
+// CHECK-NEXT: axes (%[[A0]] : !axis.factor_group<8>, %[[A1]] : !axis.factor_group<16>, %[[A2]] : !axis.factor_group<4>, %[[A3]] : !axis.factor_group<4>)
+// CHECK-NOT: distributed.Collective
+// CHECK: distributed.DistributedCall @layer (%{{.*}} : tensor<1x1xf32>, %{{.*}} : tensor<1x1xf32>, %[[COSL]] : tensor<1x1x1xf32>)
 // CHECK-NEXT: ->
 // CHECK-NEXT: axes (%[[A0]] : !axis.factor_group<8>, %[[A1]] : !axis.factor_group<16>, %[[A2]] : !axis.factor_group<4>, %[[A3]] : !axis.factor_group<4>)
 // CHECK: "distributed.DistributedFunction"(%[[A0]], %[[A1]], %[[A2]], %[[A3]])

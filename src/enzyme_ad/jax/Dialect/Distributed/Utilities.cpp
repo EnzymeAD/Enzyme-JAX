@@ -348,9 +348,6 @@ getReshardPointBrokenDims(::mlir::Operation *op) {
 }
 
 std::optional<ReshardingOp> getReshardingOp(::mlir::Operation *op) {
-  if (auto reshard = dyn_cast<::mlir::sdy::ReshardOp>(op)) {
-    return ReshardingOp{op, reshard.getInput(), reshard.getResult()};
-  }
   if (isReshardPoint(op)) {
     return ReshardingOp{op, op->getOperand(0), op->getResult(0)};
   }

@@ -11,7 +11,7 @@
 // informational remark here, but that's suppressed in release builds along
 // with the rest of this analysis's per-op diagnostics, so it isn't checked
 // below.)
-// RUN: enzymexlamlir-opt --sdy-propagation-pipeline --sdy-insert-explicit-reshards --convert-main-to-distributed-function --materialize-distributed-collectives %s | FileCheck %s
+// RUN: enzymexlamlir-opt --sdy-propagation-pipeline --convert-main-to-distributed-function --materialize-distributed-collectives %s | FileCheck %s
 
 // RUN: enzymexlamlir-opt --sdy-propagation-pipeline --shardy-to-distributed-pipeline %s | FileCheck %s --check-prefix=FULL --implicit-check-not="DeviceLocalAxis 1 :"
 

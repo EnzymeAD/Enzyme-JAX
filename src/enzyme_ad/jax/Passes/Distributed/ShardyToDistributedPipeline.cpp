@@ -47,11 +47,10 @@ struct ShardyToDistributedPipelineOptions
 void registerShardyToDistributedPipeline() {
   PassPipelineRegistration<ShardyToDistributedPipelineOptions>(
       "shardy-to-distributed-pipeline",
-      "Run the Shardy-to-distributed conversion pipeline from explicit "
-      "reshards through kernel clustering. End result: all computation "
+      "Run the Shardy-to-distributed conversion pipeline from a Shardy-sharded "
+      "module through kernel clustering. End result: all computation "
       "distributed on maximal logical axes",
       [](OpPassManager &pm, const ShardyToDistributedPipelineOptions &options) {
-        pm.addPass(mlir::sdy::createInsertExplicitReshardsPass());
         // Merge duplicated computation (e.g. per-layer masks, per-projection
         // tables) before materialization binds each copy to its own axes.
         // Only copies with equal sdy.sharding merge.

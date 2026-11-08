@@ -6,7 +6,7 @@
 // shared sequence-split symbol, which violates the CastGlobalToLocal
 // "disjoint factor groups" invariant. This should compile cleanly once that
 // invariant violation is fixed.
-// RUN: enzymexlamlir-opt --sdy-propagation-pipeline --sdy-insert-explicit-reshards --convert-main-to-distributed-function --materialize-distributed-collectives %s | FileCheck %s
+// RUN: enzymexlamlir-opt --sdy-propagation-pipeline --convert-main-to-distributed-function --materialize-distributed-collectives %s | FileCheck %s
 
 // CHECK: distributed.DistributedYield
 

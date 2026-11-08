@@ -122,9 +122,9 @@ bool runsUnsharded(::mlir::Operation *op);
 ::mlir::FailureOr<::llvm::SmallVector<bool>>
 getReshardPointBrokenDims(::mlir::Operation *op);
 
-// An op that only moves one tensor between shardings: an sdy.reshard or a
-// reshard point. Collective materialization replaces it with its input and
-// places whatever collective the two sides' axes then require.
+// An op that only moves one tensor between shardings: a reshard point.
+// Collective materialization replaces it with its input and places whatever
+// collective the two sides' axes then require.
 struct ReshardingOp {
   ::mlir::Operation *op;
   ::mlir::Value input;

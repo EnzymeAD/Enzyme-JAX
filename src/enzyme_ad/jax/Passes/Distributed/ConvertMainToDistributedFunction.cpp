@@ -5,6 +5,7 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Operation.h"
 
+#include "shardy/dialect/sdy/ir/dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
@@ -178,15 +179,6 @@ static LogicalResult convertFunctionToDistributedFunction(
   OpBuilder builder(ctx);
   builder.setInsertionPoint(mainFunc);
 
-  // ShardyLogicalAxisAnalysis's reshard-identity check (buildInitialSymbols
-  // in ShardyLogicalAxisAnalysis.cpp) needs a reshard operand's real
-  // sdy.sharding to know which dimensions the reshard touches, and this is
-  // the last point with the mesh's axis names in hand to preserve it -- once
-  // conversion finishes, only our own logical-axis symbols remain. Nothing
-  // else consults these attrs on this op (LowerKernels writes its own fresh
-  // sdy.sharding on kernel bodies later, from our own derived metadata), so
-  // passing them through unchanged doesn't create a second, driftable source
-  // of truth.
   auto distributedFunction = builder.create<DistributedFunctionOp>(
       mainFunc.getLoc(), mainFunc.getSymNameAttr(),
       TypeAttr::get(mainFunc.getFunctionType()),
@@ -425,6 +417,15 @@ struct ConvertMainToDistributedFunctionPass
       signalPassFailure();
       return;
     }
+
+    // Propagation places its own breaks, and an sdy.reshard written by the
+    // user can't be told apart from one Shardy inserted, so every
+    // sdy.reshard is dropped. A user who wants a break writes a reshard
+    // point (see kReshardPointTarget).
+    moduleOp.walk([](mlir::sdy::ReshardOp reshard) {
+      reshard.getResult().replaceAllUsesWith(reshard.getInput());
+      reshard.erase();
+    });
 
     axisBuilder = OpBuilder(moduleOp.getContext());
     axisBuilder->setInsertionPointToStart(&moduleOp.getBodyRegion().front());

@@ -48,15 +48,17 @@ def ConvertMainToDistributedFunctionPass
            "analysis leaves: per stretch of a tensor dimension whose producer "
            "and consumer digits stay distinct, its edge, tensor, digits and "
            "reason (a merge conflict: local, order, overlap or unaligned; or "
-           "a reshard or reshard point)">,
+           "a reshard point)">,
   ];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "sdy::SdyDialect",
     "enzyme::distributed::DistributedDialect"
   ];
   let description = [{
-    Expects a unique func.func @main with a single block. Uses the current
-    Shardy logical-axis analysis to build distributed.function partitioning
+    Expects a unique func.func @main with a single block. First replaces every
+    sdy.reshard with its operand: breaks come from propagation and reshard
+    points, not from Shardy's reshards. Uses the current Shardy logical-axis
+    analysis to build distributed.function partitioning
     axes and indexed sharding metadata, then rewrites the function body to a
     distributed.function with a distributed.yield terminator. If main has
     already been converted, the pass leaves it unchanged.
@@ -65,7 +67,7 @@ def ConvertMainToDistributedFunctionPass
 
 def MaterializeDistributedCollectivesPass
     : Pass<"materialize-distributed-collectives", "::mlir::ModuleOp"> {
-  let summary = "Replace Shardy reshards with distributed collectives.";
+  let summary = "Replace reshard points with distributed collectives.";
   let options = [
     Option<"dumpValueAxes", "dump-value-axes", "bool", "false",
            "Print ShardyLogicalAxisAnalysis axis symbols for each SSA value "
@@ -79,9 +81,9 @@ def MaterializeDistributedCollectivesPass
     "enzyme::distributed::DistributedDialect", "mlir::func::FuncDialect"
   ];
   let description = [{
-    Runs on the unique main function-like op, removes explicit sdy.reshard
-    operations, then materializes distributed collectives for reduction and
-    layout conflicts inferred from Shardy logical-axis analysis.
+    Runs on the unique main function-like op, removes reshard points, then
+    materializes distributed collectives for reduction and layout conflicts
+    inferred from Shardy logical-axis analysis.
   }];
 }
 
