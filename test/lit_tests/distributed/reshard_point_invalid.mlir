@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --shardy-to-distributed-pipeline --split-input-file --verify-diagnostics %s
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --shardy-to-distributed-pipeline --split-input-file --verify-diagnostics %s
 
 // A reshard point's rule comes straight from a frontend, so a factor shared by
 // both sides must sit on the same dimension of each.

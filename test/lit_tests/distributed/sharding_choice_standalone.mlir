@@ -1,5 +1,5 @@
-// RUN: enzymexlamlir-opt --materialize-distributed-collectives %s 2>/dev/null | FileCheck %s --check-prefix=MATERIALIZE
-// RUN: enzymexlamlir-opt --cluster-distributed-kernels %s 2>/dev/null | FileCheck %s --check-prefix=CLUSTER
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --materialize-distributed-collectives %s 2>/dev/null | FileCheck %s --check-prefix=MATERIALIZE
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --cluster-distributed-kernels %s 2>/dev/null | FileCheck %s --check-prefix=CLUSTER
 
 // Materialize and Cluster run on already-converted IR whose module has no
 // func.func, so they must load the dialects the derivation cache builds on

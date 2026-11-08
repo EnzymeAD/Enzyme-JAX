@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --shardy-to-distributed-pipeline %s -o /dev/null
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --shardy-to-distributed-pipeline %s -o /dev/null
 
 // A shrunk llama forward pass (24 wide, 6 heads, 2 layers, exported from
 // test/distributed_llama.py). Some dimensions mix shardable and unshardable

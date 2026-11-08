@@ -220,9 +220,9 @@ private:
   // Whether operator strings come from derivation frontiers (see
   // kDeriveOperatorsAttr).
   bool deriveOperators = false;
-  // The mesh's prime atoms, against which selection prices breaks (see
-  // kMeshPrimesAttr).
-  llvm::SmallVector<uint64_t> meshPrimes = {2};
+  // The primes of the module's PhysicalMesh, against which selection prices
+  // breaks (see potential in StringSelection.h).
+  llvm::SmallVector<uint64_t> meshPrimes;
 
 #ifndef NDEBUG
   // getReductionAxes's debug-only informational remark, emitted only once: an
@@ -244,8 +244,10 @@ private:
   // The symbol anchored to a frozen SSA axis factor, created on first use.
   std::optional<axis::AxisSymbol>
   getOrCreateSymbolForFactor(mlir::TypedValue<axis::AxisFactorType> factor);
-  // A converted function argument's axes, recovered from the function's own
-  // sharding metadata. Empty for a function that is not yet converted.
+  // The frozen axes an argument starts from, if any: a converted function's
+  // argument takes them from the function's sharding metadata, and an
+  // unconverted function's argument whose only use is an AnchorPartitioning
+  // takes them from that anchor. Empty for any other argument.
   std::optional<TensorAxesToPartitionAxes>
   getFrozenArgumentAxes(Operation *func, mlir::BlockArgument arg);
   // Builds every described op's record and merges every edge, visiting

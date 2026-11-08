@@ -1,5 +1,5 @@
-// RUN: enzymexlamlir-opt --shardy-to-distributed-pipeline %s -o /dev/null
-// RUN: enzymexlamlir-opt --distributed-strip-shardy --convert-main-to-distributed-function --materialize-distributed-collectives --canonicalize --cse --cluster-distributed-kernels %s -o /dev/null
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --shardy-to-distributed-pipeline %s -o /dev/null
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --distributed-strip-shardy --convert-main-to-distributed-function --materialize-distributed-collectives --canonicalize --cse --cluster-distributed-kernels %s -o /dev/null
 
 module @shardy_transformer_block_pre_export {
   sdy.mesh @mesh = <["data"=4, "tile"=4, "model"=2]>

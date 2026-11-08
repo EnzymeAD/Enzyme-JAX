@@ -1,5 +1,5 @@
-// RUN: enzymexlamlir-opt --shardy-to-distributed-pipeline %s | FileCheck %s
-// RUN: enzymexlamlir-opt --shardy-to-distributed-pipeline %s | enzymexlamlir-opt --canonicalize-sharded-factor-order | FileCheck %s --check-prefix=CANON
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --shardy-to-distributed-pipeline %s | FileCheck %s
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --shardy-to-distributed-pipeline %s | enzymexlamlir-opt --canonicalize-sharded-factor-order | FileCheck %s --check-prefix=CANON
 
 // A call is localized: its operands and results are per-device shards, bound
 // to the callee's axes by casts to and from the global neighbors. Between the

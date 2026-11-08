@@ -1,19 +1,19 @@
 // -- Smoke tests and IR dump checks for the distributed pass chain.
-// RUN: enzymexlamlir-opt --distributed-strip-shardy --convert-main-to-distributed-function --materialize-distributed-collectives --cluster-distributed-kernels="dump-logical-axes=true" -split-input-file -o /dev/null %s 2>&1 | FileCheck %s
-// RUN: enzymexlamlir-opt --distributed-strip-shardy --convert-main-to-distributed-function --materialize-distributed-collectives --cluster-distributed-kernels="dump-logical-axes=true" --mlir-print-ir-after=cluster-distributed-kernels -split-input-file -o /dev/null %s 2>&1 | FileCheck %s --check-prefix=CHAIN
-// RUN: enzymexlamlir-opt --distributed-strip-shardy --convert-main-to-distributed-function --mlir-print-ir-after=convert-main-to-distributed-function -split-input-file -o /dev/null %s 2>&1 | FileCheck %s --check-prefix=CONVERT
-// RUN: enzymexlamlir-opt --distributed-strip-shardy --convert-main-to-distributed-function --materialize-distributed-collectives --mlir-print-ir-after=materialize-distributed-collectives -split-input-file -o /dev/null %s 2>&1 | FileCheck %s --check-prefix=MATERIALIZE
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --distributed-strip-shardy --convert-main-to-distributed-function --materialize-distributed-collectives --cluster-distributed-kernels="dump-logical-axes=true" -split-input-file -o /dev/null %s 2>&1 | FileCheck %s
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --distributed-strip-shardy --convert-main-to-distributed-function --materialize-distributed-collectives --cluster-distributed-kernels="dump-logical-axes=true" --mlir-print-ir-after=cluster-distributed-kernels -split-input-file -o /dev/null %s 2>&1 | FileCheck %s --check-prefix=CHAIN
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --distributed-strip-shardy --convert-main-to-distributed-function --mlir-print-ir-after=convert-main-to-distributed-function -split-input-file -o /dev/null %s 2>&1 | FileCheck %s --check-prefix=CONVERT
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --distributed-strip-shardy --convert-main-to-distributed-function --materialize-distributed-collectives --mlir-print-ir-after=materialize-distributed-collectives -split-input-file -o /dev/null %s 2>&1 | FileCheck %s --check-prefix=MATERIALIZE
 
 // -- Pipeline equivalence: the bundled pipeline must match the explicit pass chain.
-// RUN: enzymexlamlir-opt --shardy-to-distributed-pipeline --canonicalize --stabilize-axis-order -split-input-file %s -o - > %t.pipeline
-// RUN: enzymexlamlir-opt --distributed-strip-shardy --convert-main-to-distributed-function --materialize-distributed-collectives --canonicalize --cse --cluster-distributed-kernels --distributed-drop-sharding-choice --canonicalize --stabilize-axis-order -split-input-file %s -o - > %t.explicit
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --shardy-to-distributed-pipeline --canonicalize --stabilize-axis-order -split-input-file %s -o - > %t.pipeline
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --distributed-strip-shardy --convert-main-to-distributed-function --materialize-distributed-collectives --canonicalize --cse --cluster-distributed-kernels --distributed-drop-sharding-choice --canonicalize --stabilize-axis-order -split-input-file %s -o - > %t.explicit
 // RUN: diff -u %t.explicit %t.pipeline
 
-// RUN: enzymexlamlir-opt --split-input-file --shardy-to-distributed-pipeline %s 2>&1 | FileCheck %s --check-prefix=NO-UNSUPPORTED-OPS --implicit-check-not="Operation has no sharding rule"
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --shardy-to-distributed-pipeline %s 2>&1 | FileCheck %s --check-prefix=NO-UNSUPPORTED-OPS --implicit-check-not="Operation has no sharding rule"
 // NO-UNSUPPORTED-OPS: module @x_plus_xt_2d
 
 // -- Stage-by-stage equivalence: pipeline must match round-tripping to file
-// RUN: enzymexlamlir-opt --distributed-strip-shardy -split-input-file %s -o %t.stage1
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --distributed-strip-shardy -split-input-file %s -o %t.stage1
 // RUN: enzymexlamlir-opt --convert-main-to-distributed-function -split-input-file %t.stage1 -o %t.stage2
 // RUN: enzymexlamlir-opt --materialize-distributed-collectives --canonicalize --cse -split-input-file %t.stage2 -o %t.stage3
 // RUN: enzymexlamlir-opt --cluster-distributed-kernels --distributed-drop-sharding-choice --canonicalize --stabilize-axis-order -split-input-file %t.stage3 -o %t.stage4

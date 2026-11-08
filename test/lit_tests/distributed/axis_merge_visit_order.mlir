@@ -5,6 +5,7 @@
 // reduce, broadcast and add settle with shared axes, and the conflict breaks at
 // the small exp, which keeps the reduce's row axis on its operand and result.
 module @conflict_breaks_on_small_op {
+  distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
   func.func @main(
       %x: tensor<8x8xf32>)
       -> tensor<8x8xf32> {
@@ -26,6 +27,7 @@ module @conflict_breaks_on_small_op {
 // first in block order, but @f is called twice, so its exp weighs double and
 // settles first: its argument is COL and the break lands in @main.
 module @call_count_decides_break {
+  distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
   func.func private @f(%a: tensor<8xf32>) -> tensor<8xf32> {
     %e = stablehlo.exponential %a : tensor<8xf32>
     return %e : tensor<8xf32>

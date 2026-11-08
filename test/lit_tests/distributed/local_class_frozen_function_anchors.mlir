@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --materialize-distributed-collectives %s | FileCheck %s
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --materialize-distributed-collectives %s | FileCheck %s
 
 // A distributed function whose frozen argument shardings put two arguments on
 // distinct device-local axes seeds one local class (the sort's dimension) with

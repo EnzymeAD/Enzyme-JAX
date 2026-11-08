@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --convert-main-to-distributed-function --materialize-distributed-collectives --cluster-distributed-kernels %s -o /dev/null 2>&1 | FileCheck %s
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --convert-main-to-distributed-function --materialize-distributed-collectives --cluster-distributed-kernels %s -o /dev/null 2>&1 | FileCheck %s
 
 // Each analysis build queries the op's description again, but the warning
 // about a custom rule's reduction factors comes once per op. (-verify-diagnostics

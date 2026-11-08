@@ -1,6 +1,6 @@
-// RUN: enzymexlamlir-opt --split-input-file --convert-main-to-distributed-function="report-breaks=true local-edge-breaks=false" -o /dev/null %s 2>&1 | FileCheck %s
-// RUN: enzymexlamlir-opt --split-input-file --convert-main-to-distributed-function=report-breaks=true -o /dev/null %s 2>&1 | FileCheck %s --check-prefix=LOCAL
-// RUN: enzymexlamlir-opt --split-input-file --convert-main-to-distributed-function -o /dev/null %s 2>&1 | FileCheck %s --check-prefix=OFF --allow-empty
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --convert-main-to-distributed-function="report-breaks=true local-edge-breaks=false" -o /dev/null %s 2>&1 | FileCheck %s
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --convert-main-to-distributed-function=report-breaks=true -o /dev/null %s 2>&1 | FileCheck %s --check-prefix=LOCAL
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --convert-main-to-distributed-function -o /dev/null %s 2>&1 | FileCheck %s --check-prefix=OFF --allow-empty
 
 // Each case checks a report's breaks (reason, edge, tensor, digits) and its
 // count; without the option there is no report.

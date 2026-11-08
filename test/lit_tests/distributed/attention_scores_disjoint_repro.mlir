@@ -6,7 +6,7 @@
 // shared sequence-split symbol, which violates the CastGlobalToLocal
 // "disjoint factor groups" invariant. This should compile cleanly once that
 // invariant violation is fixed.
-// RUN: enzymexlamlir-opt --convert-main-to-distributed-function --materialize-distributed-collectives %s | FileCheck %s
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --convert-main-to-distributed-function --materialize-distributed-collectives %s | FileCheck %s
 
 // CHECK: distributed.DistributedYield
 

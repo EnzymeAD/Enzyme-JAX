@@ -1,5 +1,5 @@
-// RUN: enzymexlamlir-opt --distributed-strip-shardy --convert-main-to-distributed-function=report-breaks=true %s 2>&1 | FileCheck %s
-// RUN: enzymexlamlir-opt --shardy-to-distributed-pipeline=report-breaks=true %s 2>&1 | FileCheck %s --check-prefix=PIPE
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --distributed-strip-shardy --convert-main-to-distributed-function=report-breaks=true %s 2>&1 | FileCheck %s
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --shardy-to-distributed-pipeline=report-breaks=true %s 2>&1 | FileCheck %s --check-prefix=PIPE
 
 // An sdy.reshard that transposes the mesh axes is replaced by its operand, so
 // both add operands read the argument and nothing breaks.

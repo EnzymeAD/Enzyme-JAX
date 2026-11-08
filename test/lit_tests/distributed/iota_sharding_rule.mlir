@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline %s | FileCheck %s
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline %s | FileCheck %s
 
 // Shardy has no rule for stablehlo.iota, so the compiler synthesizes one: the
 // iota dimension needs replication and every other dimension is pointwise. The

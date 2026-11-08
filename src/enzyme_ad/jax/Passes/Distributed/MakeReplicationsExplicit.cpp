@@ -22,12 +22,7 @@ using TV_FactorGroup = TypedValue<axis::FactorGroupType>;
 // use it as the device universe to subtract from later.
 TV_FactorGroup buildFullMeshFactorGroup(PhysicalMeshOp physicalMesh,
                                         OpBuilder &builder, Location loc) {
-  SmallVector<Type> axisTypes;
-  for (Attribute axisAttr : physicalMesh.getAxesAttr()) {
-    axisTypes.push_back(cast<TypeAttr>(axisAttr).getValue());
-  }
-  auto getAxesOp = builder.create<GetPhysicalMeshAxesOp>(
-      loc, axisTypes, FlatSymbolRefAttr::get(physicalMesh.getSymNameAttr()));
+  auto getAxesOp = buildGetPhysicalMeshAxes(builder, loc, physicalMesh);
   auto factors = axis::viewAxesAsFactors(getAxesOp.getAxes(), builder, loc);
   return axis::viewFactorsAsProduct(factors, builder, loc);
 }

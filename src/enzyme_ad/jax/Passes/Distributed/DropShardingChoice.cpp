@@ -17,7 +17,6 @@ struct DropShardingChoicePass
     ModuleOp module = getOperation();
     module->removeAttr(kDeriveOperatorsAttr);
     module->removeAttr(kLocalEdgeBreaksAttr);
-    module->removeAttr(kMeshPrimesAttr);
     module->walk(
         [](Operation *op) { op->removeAttr(kShardingChoiceAttrName); });
   }

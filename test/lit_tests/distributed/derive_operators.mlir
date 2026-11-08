@@ -1,5 +1,5 @@
-// RUN: enzymexlamlir-opt --split-input-file --convert-main-to-distributed-function=dump-operation-axes %s 2>&1 >/dev/null | FileCheck %s --check-prefixes=BOTH,OFF
-// RUN: enzymexlamlir-opt --split-input-file --convert-main-to-distributed-function="dump-operation-axes derive-operators" %s 2>&1 >/dev/null | FileCheck %s --check-prefixes=BOTH,ON
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --convert-main-to-distributed-function=dump-operation-axes %s 2>&1 >/dev/null | FileCheck %s --check-prefixes=BOTH,OFF
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --convert-main-to-distributed-function="dump-operation-axes derive-operators" %s 2>&1 >/dev/null | FileCheck %s --check-prefixes=BOTH,ON
 
 // With derive-operators, an operator of a kind that has rewrite rules (a dft)
 // takes its axes from its derivation frontier instead of its base case. The

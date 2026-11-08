@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --split-input-file --cluster-distributed-kernels --cse %s | FileCheck %s
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --cluster-distributed-kernels --cse %s | FileCheck %s
 
 // A sort's dimension is local, and one symbol covers it on every operand and
 // result. Two operands anchored to distinct device-local axes therefore merge

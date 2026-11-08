@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --convert-main-to-distributed-function="dump-value-axes=true" -o /dev/null %s 2>&1 | FileCheck %s
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --convert-main-to-distributed-function="dump-value-axes=true" -o /dev/null %s 2>&1 | FileCheck %s
 
 // A top-level value used by a reshard point inside a region is not an endpoint
 // of a propagation edge: the analysis gives that reshard point no symbols, so

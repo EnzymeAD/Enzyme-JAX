@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --convert-main-to-distributed-function --split-input-file --verify-diagnostics %s | FileCheck %s
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --convert-main-to-distributed-function --split-input-file --verify-diagnostics %s | FileCheck %s
 
 // A mesh with no users is rejected.
 module @negative_unused_mesh {

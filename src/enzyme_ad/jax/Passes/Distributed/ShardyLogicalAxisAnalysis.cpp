@@ -108,18 +108,17 @@ ShardyLogicalAxisAnalysis::ShardyLogicalAxisAnalysis(Operation *sdy_func)
   assert(sdy_func && sdy_func->getNumRegions() == 1 &&
          sdy_func->getRegion(0).hasOneBlock() &&
          "axis analysis currently only supports single-block main ops");
-  if (ModuleOp module = sdy_func->getParentOfType<ModuleOp>()) {
-    deriveOperators = module->hasAttr(kDeriveOperatorsAttr);
-    axisConstraints.setLocalEdgeBreaks(module->hasAttr(kLocalEdgeBreaksAttr));
-    if (auto primes =
-            module->getAttrOfType<DenseI64ArrayAttr>(kMeshPrimesAttr)) {
-      meshPrimes.assign(primes.asArrayRef().begin(), primes.asArrayRef().end());
-      // convert-main-to-distributed-function checks the primes it records.
-      assert(llvm::all_of(primes.asArrayRef(),
-                          [](int64_t prime) { return prime > 1; }) &&
-             "mesh primes are primes");
-    }
+  ModuleOp module = sdy_func->getParentOfType<ModuleOp>();
+  deriveOperators = module->hasAttr(kDeriveOperatorsAttr);
+  axisConstraints.setLocalEdgeBreaks(module->hasAttr(kLocalEdgeBreaksAttr));
+  // String selection prices breaks against the mesh's primes, so the module
+  // must already carry its PhysicalMesh.
+  FailureOr<PhysicalMeshOp> physicalMesh = findUniquePhysicalMesh(module);
+  if (failed(physicalMesh)) {
+    valid = false;
+    return;
   }
+  meshPrimes = getMeshPrimes(*physicalMesh);
   collectAnalyzedFunctions();
   // Every function's symbols must exist before any union runs, since a call
   // reads the callee's argument and return symbols.
@@ -519,6 +518,17 @@ ShardyLogicalAxisAnalysis::getFrozenArgumentAxes(Operation *func,
                                                  BlockArgument arg) {
   auto function = dyn_cast<DistributedFunctionOp>(func);
   if (!function) {
+    // A pinned argument's anchor states its whole layout, local digits
+    // included, as a converted function's metadata does. Only an anchor in
+    // the argument's own block counts: ConvertMain hoists just that block's
+    // axis metadata to module scope, so a nested anchor's axes could not be
+    // the function's partitioning axes.
+    if (arg.hasOneUse()) {
+      auto anchor = dyn_cast<AnchorPartitioningOp>(*arg.user_begin());
+      if (anchor && anchor->getBlock() == arg.getOwner()) {
+        return getTensorPartitionDimsFromPartitioningAxes(anchor);
+      }
+    }
     return std::nullopt;
   }
   IndexedTensorShardingAttr sharding =
@@ -558,8 +568,8 @@ void ShardyLogicalAxisAnalysis::buildInitialSymbolsFor(
       continue;
     }
 
-    // A converted function's axes are already frozen in its metadata, so its
-    // arguments start from exactly those factors, as a cast's would.
+    // A converted function's arguments and pinned arguments have frozen
+    // axes, so they start from exactly those factors, as a cast's would.
     if (auto anchored = getFrozenArgumentAxes(func, arg)) {
       axisConstraints.overlap(flattenNested(*anchored));
       argToPartitioningAxes[arg] = std::move(*anchored);
@@ -746,6 +756,21 @@ void ShardyLogicalAxisAnalysis::validateLogicalAxisAssignments() {
       sdy_func->emitError()
           << "unified logical axis has distinct SSA factor anchors "
           << it->second << " and " << factor;
+      valid = false;
+      return;
+    }
+  }
+
+  // A local class is materialized as a device-local axis, so an anchor on a
+  // shardable or physical factor contradicts it. A class with anchors of both
+  // kinds was rejected above, so the kept anchor's kind is the class's.
+  for (const auto &[symbol, factor] : resolvedSymbolToFactor) {
+    auto factorType = cast<axis::AxisFactorType>(factor.getType());
+    if (axisConstraints.isLocal(symbol) &&
+        !isa<DeviceLocalAxisType>(factorType.getAxisType())) {
+      sdy_func->emitError()
+          << "device-local logical axis is anchored to the shardable factor "
+          << factor;
       valid = false;
       return;
     }

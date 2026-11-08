@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --split-input-file --convert-main-to-distributed-function=derive-operators --verify-diagnostics %s
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --convert-main-to-distributed-function=derive-operators --verify-diagnostics %s
 
 // A well-formed recorded choice can still not suit its operator. The analysis
 // rejects it, and the conversion reports that it has no analysis.

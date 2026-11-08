@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --cluster-distributed-kernels --canonicalize --stabilize-axis-order %s -o - | FileCheck %s
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --cluster-distributed-kernels --canonicalize --stabilize-axis-order %s -o - | FileCheck %s
 
 // This is the canonicalized, CSE'd post-materialization form of a sharded
 // reduction. Clustering must reuse the existing <8> logical axis.

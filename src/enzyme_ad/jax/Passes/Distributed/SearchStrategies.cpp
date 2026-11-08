@@ -182,7 +182,9 @@ findAllLogicalAxes(ModuleOp moduleOp) {
   return logicalAxes;
 }
 
-static llvm::SmallVector<SharedOpRef<AxisFactorOp>>
+// The pipeline's CSE deletes an unused module-level GetPhysicalMeshAxes, so
+// the search builds one from the module's PhysicalMesh when none is left.
+static FailureOr<llvm::SmallVector<SharedOpRef<AxisFactorOp>>>
 findAllPhysicalAxes(ModuleOp moduleOp, mlir::OpBuilder &builder, Location loc) {
   llvm::SmallVector<SharedOpRef<AxisFactorOp>> physicalFactors;
   GetPhysicalMeshAxesOp getAxesOp = nullptr;
@@ -191,9 +193,16 @@ findAllPhysicalAxes(ModuleOp moduleOp, mlir::OpBuilder &builder, Location loc) {
     getAxesOp = op;
     count++;
   });
-
-  assert(getAxesOp && count == 1 &&
-         "Expected exactly one GetPhysicalMeshAxesOp");
+  assert(count <= 1 && "Expected at most one GetPhysicalMeshAxesOp");
+  if (!getAxesOp) {
+    FailureOr<PhysicalMeshOp> physicalMesh = findUniquePhysicalMesh(moduleOp);
+    if (failed(physicalMesh)) {
+      return failure();
+    }
+    OpBuilder moduleBuilder = OpBuilder::atBlockBegin(moduleOp.getBody());
+    getAxesOp = buildGetPhysicalMeshAxes(moduleBuilder, physicalMesh->getLoc(),
+                                         *physicalMesh);
+  }
 
   auto factorValues = viewAxesAsFactors(getAxesOp.getAxes(), builder, loc);
   for (TypedValue<AxisFactorType> axisValue : factorValues) {
@@ -1775,8 +1784,12 @@ struct DistributedSearchStrategiesPass
     auto overlap = LogicalAxisOverlap(moduleOp);
 
     auto logicalAxes = findAllLogicalAxes(moduleOp);
-    llvm::SmallVector<SharedOpRef<AxisFactorOp>> physicalAxes =
+    FailureOr<llvm::SmallVector<SharedOpRef<AxisFactorOp>>> foundPhysicalAxes =
         findAllPhysicalAxes(moduleOp, builder, moduleOp.getLoc());
+    if (failed(foundPhysicalAxes))
+      return signalPassFailure();
+    llvm::SmallVector<SharedOpRef<AxisFactorOp>> physicalAxes =
+        std::move(*foundPhysicalAxes);
 
     // Orders axes by estimateAxisImportance so the fixed per-generation
     // decision sequence spends beam search's pruning budget on the axes most

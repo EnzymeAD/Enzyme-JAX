@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --shardy-to-distributed-pipeline %s | FileCheck %s
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --shardy-to-distributed-pipeline %s | FileCheck %s
 
 // Grouped-query attention scores from a fully sharded KV cache: keys and mask
 // are stored with the sequence sharded over "tile"; reshard points on their

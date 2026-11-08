@@ -1,5 +1,5 @@
-// RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline %s | FileCheck %s --check-prefix=IOTA
-// RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline %s | FileCheck %s --check-prefix=MASK
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline %s | FileCheck %s --check-prefix=IOTA
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline %s | FileCheck %s --check-prefix=MASK
 
 // Two attention layers each build the same causal mask from an iota. The
 // pipeline merges the copies before it assigns any axes, so one mask feeds

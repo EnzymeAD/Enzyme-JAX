@@ -104,10 +104,11 @@ def search_pipeline_prefix(physical_mesh_config_path, beam_size):
         # cost scale with IR size per candidate, which dominates runtime once
         # the beam explores more than a handful of them.
         "--mlir-print-op-on-diagnostic=false",
+        # First: the pipeline's axis analysis prices breaks against the mesh.
+        f"--insert-physical-mesh=configuration-file={physical_mesh_config_path}",
         "--shardy-to-distributed-pipeline",
         "--cse",
         "--canonicalize",
-        f"--insert-physical-mesh=configuration-file={physical_mesh_config_path}",
         f"--distributed-search-strategies=search-strategy=beam beam-size={beam_size}",
         "--cse",
         "--canonicalize",

@@ -3,6 +3,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Parser/Parser.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "llvm/Support/MemoryBuffer.h"
 
 #include <limits>
@@ -81,15 +82,7 @@ struct InsertPhysicalMeshPass
         moduleOp.getBody(),
         std::next(moduleOp.getBodyRegion().front().begin()));
 
-    auto meshSymRef = FlatSymbolRefAttr::get(meshOp.getSymNameAttr());
-    SmallVector<Type> axisTypes;
-    for (Attribute axisAttr : meshOp.getAxesAttr()) {
-      auto typeAttr = cast<TypeAttr>(axisAttr);
-      axisTypes.push_back(typeAttr.getValue());
-    }
-
-    builder.create<GetPhysicalMeshAxesOp>(meshOp.getLoc(), axisTypes,
-                                          meshSymRef);
+    buildGetPhysicalMeshAxes(builder, meshOp.getLoc(), meshOp);
   }
 };
 

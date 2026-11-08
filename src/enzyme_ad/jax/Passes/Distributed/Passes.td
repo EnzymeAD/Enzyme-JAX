@@ -47,13 +47,6 @@ def ConvertMainToDistributedFunctionPass
            "scatter) localizes every dimension it meets. Records "
            "distributed.local_edge_breaks on the module for the later axis "
            "analyses, like derive-operators">,
-    ListOption<"meshPrimes", "mesh-primes", "int64_t",
-               "The prime atoms of the target mesh's axis sizes, against "
-               "which the axis analysis prices a break: breaking a digit "
-               "with none of them as a factor costs nothing. Each must be a "
-               "prime. Records distributed.mesh_primes on the module for the "
-               "later axis analyses, like derive-operators. Default (empty): "
-               "2">,
     Option<"verifyShardingCoverage", "verify-sharding-coverage", "bool",
            "false",
            "Debug check of the axis analysis: errors on each operator whose "
@@ -78,7 +71,10 @@ def ConvertMainToDistributedFunctionPass
     distributed.function with a distributed.yield terminator. If main has
     already been converted, the pass leaves it unchanged. The module may carry
     no Shardy IR but operator sharding rules (run distributed-strip-shardy
-    first); anything else is an error.
+    first); anything else is an error. The module must carry its
+    distributed.PhysicalMesh, whose axis extents' primes the analysis prices
+    breaks against. Axis metadata written in a converted body (an anchor's
+    factors) moves to module scope.
   }];
 }
 
@@ -161,7 +157,10 @@ def DistributedVerifyKernelsPass
     Fails with the op's own diagnostic when any DistributedKernelOp,
     DistributedFunctionOp or DistributedCallOp is invalid (e.g. overlapping
     partitioning-axis slots, or a tensor sharded twice along one axis), even
-    when the pass manager's per-pass verifier is disabled.
+    when the pass manager's per-pass verifier is disabled. Also fails when a
+    kernel's partitioning_axes hold a factor of a physical mesh axis, which
+    the search expects none of: the pass checks the output of
+    shardy-to-distributed-pipeline, not of the search.
   }];
   let dependentDialects = ["enzyme::distributed::DistributedDialect"];
 }

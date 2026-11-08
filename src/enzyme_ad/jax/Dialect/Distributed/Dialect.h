@@ -69,12 +69,6 @@ inline constexpr llvm::StringLiteral kDeriveOperatorsAttr =
 // convert-main-to-distributed-function.
 inline constexpr llvm::StringLiteral kLocalEdgeBreaksAttr =
     "distributed.local_edge_breaks";
-// The module attribute (a DenseI64ArrayAttr) listing the mesh's prime atoms,
-// against which the axis analysis prices a break (see potential in
-// StringSelection.h). Absent means {2}. Set by
-// convert-main-to-distributed-function.
-inline constexpr llvm::StringLiteral kMeshPrimesAttr =
-    "distributed.mesh_primes";
 // The discardable op attribute holding a ShardingChoiceAttr.
 inline constexpr llvm::StringLiteral kShardingChoiceAttrName =
     "distributed.sharding_choice";

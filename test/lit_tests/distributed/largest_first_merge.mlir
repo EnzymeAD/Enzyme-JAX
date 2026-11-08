@@ -8,6 +8,7 @@
 
 // A conflict between a small and a large operand breaks the small one.
 module @break_smaller_operand {
+  distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
   func.func @main(
       %x: tensor<8x8x64xf32>)
       -> tensor<8x72xf32> {
@@ -31,6 +32,7 @@ module @break_smaller_operand {
 // The same with the concatenate's operands swapped: operand order doesn't
 // change which tensor breaks.
 module @break_smaller_operand_swapped {
+  distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
   func.func @main(
       %x: tensor<8x8x64xf32>)
       -> tensor<8x72xf32> {

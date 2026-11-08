@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --shardy-to-distributed-pipeline %s | FileCheck %s
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --shardy-to-distributed-pipeline %s | FileCheck %s
 
 // A max-reduction over a sharded dimension: each device reduces its shard
 // with max, so the collective combining the partial results across devices

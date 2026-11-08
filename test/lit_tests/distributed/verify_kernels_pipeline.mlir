@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt %s --split-input-file --mlir-very-unsafe-disable-verifier-on-parsing --verify-each=0 --shardy-to-distributed-pipeline --verify-diagnostics -o /dev/null
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' %s --split-input-file --mlir-very-unsafe-disable-verifier-on-parsing --verify-each=0 --shardy-to-distributed-pipeline --verify-diagnostics -o /dev/null
 
 // The frontend pipeline ends with the explicit kernel verification.
 

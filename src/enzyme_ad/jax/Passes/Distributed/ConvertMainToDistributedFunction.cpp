@@ -6,6 +6,7 @@
 #include "mlir/IR/Operation.h"
 
 #include "shardy/dialect/sdy/ir/dialect.h"
+#include "src/enzyme_ad/jax/Dialect/Axis/Traits.h"
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
@@ -28,10 +29,11 @@ using TV_FactorGroup = mlir::TypedValue<mlir::enzyme::axis::FactorGroupType>;
 using TensorPartitioningAxes =
     ShardyLogicalAxisAnalysis::SymbolsPerPartitioningAxis;
 
-// Lazily materializes one axis value per logical symbol: a LogicalMeshAxesOp,
-// or a DeviceLocalAxisOp for a symbol that must never be sharded across the
-// mesh. Keeping the latter in each tensor's axes, rather than omitting them,
-// preserves the position of every factor within its dimension.
+// Lazily materializes one axis value per logical symbol: the SSA factor an
+// anchor bound it to, else a LogicalMeshAxesOp, or a DeviceLocalAxisOp for a
+// symbol that must never be sharded across the mesh. Device-local axes stay
+// in each tensor's axes so every factor keeps its position within its
+// dimension.
 static TV_AxisFactor getOrCreateLogicalAxisForSymbol(
     axis::AxisSymbol symbol, ShardyLogicalAxisAnalysis &axisAnalysis,
     OpBuilder &axisBuilder, Location axisLoc,
@@ -39,6 +41,11 @@ static TV_AxisFactor getOrCreateLogicalAxisForSymbol(
   auto it = symbolToLogicalAxis.find(symbol);
   if (it != symbolToLogicalAxis.end()) {
     return it->second;
+  }
+  if (Value anchored = axisAnalysis.getLogicalAxis(symbol)) {
+    auto factor = cast<TV_AxisFactor>(anchored);
+    symbolToLogicalAxis[symbol] = factor;
+    return factor;
   }
   auto as_factor =
       createLogicalAxisFactor(symbol, axisAnalysis, axisBuilder, axisLoc);
@@ -85,18 +92,6 @@ static IndexedTensorShardingAttr buildIndexedShardingAttr(
   return IndexedTensorShardingAttr::get(
       ctx, dimPartitioningAxes,
       DenseI64ArrayAttr::get(ctx, llvm::ArrayRef<int64_t>{}));
-}
-
-static bool isPrime(int64_t value) {
-  if (value < 2) {
-    return false;
-  }
-  for (int64_t divisor = 2; divisor <= value / divisor; ++divisor) {
-    if (value % divisor == 0) {
-      return false;
-    }
-  }
-  return true;
 }
 
 // Replaces a func.func with a distributed.function and preserves sharding
@@ -369,15 +364,6 @@ struct ConvertMainToDistributedFunctionPass
   void runOnOperation() override {
     ModuleOp moduleOp = getOperation();
 
-    for (int64_t prime : meshPrimes) {
-      if (!isPrime(prime)) {
-        emitError(moduleOp.getLoc())
-            << "mesh-primes: " << prime << " is not a prime";
-        signalPassFailure();
-        return;
-      }
-    }
-
     // The pass reads only operator sharding rules from Shardy and would
     // silently ignore any other Shardy IR.
     if (Operation *shardy = findShardyIR(moduleOp)) {
@@ -399,15 +385,6 @@ struct ConvertMainToDistributedFunctionPass
     };
     recordFlag(kDeriveOperatorsAttr, deriveOperators);
     recordFlag(kLocalEdgeBreaksAttr, localEdgeBreaks);
-    // An empty option leaves the attribute absent, which the analysis reads as
-    // the default.
-    if (meshPrimes.empty()) {
-      moduleOp->removeAttr(kMeshPrimesAttr);
-    } else {
-      moduleOp->setAttr(kMeshPrimesAttr,
-                        DenseI64ArrayAttr::get(moduleOp.getContext(),
-                                               llvm::to_vector(meshPrimes)));
-    }
 
     const auto &mainFunctionAnalysis = getAnalysis<FindMainFunctionAnalysis>();
     if (!mainFunctionAnalysis.isValid()) {
@@ -498,6 +475,23 @@ struct ConvertMainToDistributedFunctionPass
       signalPassFailure();
       return;
     }
+    hoistAxisMetadata(moduleOp);
+  }
+
+  // Moves the axis metadata at the top of each distributed function body (an
+  // anchor's factors, written inside the body) to module scope, where the
+  // pipeline's CSE merges it with the module's own, leaving one
+  // GetPhysicalMeshAxes for the search.
+  static void hoistAxisMetadata(ModuleOp moduleOp) {
+    Operation *moduleFront = &moduleOp.getBody()->front();
+    moduleOp.walk([&](DistributedFunctionOp function) {
+      for (Operation &op :
+           llvm::make_early_inc_range(function.getBody().front())) {
+        if (op.hasTrait<OpTrait::enzyme::axis::MetadataTrait>()) {
+          op.moveBefore(moduleFront);
+        }
+      }
+    });
   }
 };
 

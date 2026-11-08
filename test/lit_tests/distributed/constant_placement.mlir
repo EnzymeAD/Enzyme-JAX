@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --shardy-to-distributed-pipeline %s | FileCheck %s
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --shardy-to-distributed-pipeline %s | FileCheck %s
 
 // Constants are computation of the body that uses them: the pipeline clusters
 // a scalar reduction init and a non-scalar constant into kernels, and none is

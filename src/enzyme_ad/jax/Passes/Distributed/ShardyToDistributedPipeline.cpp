@@ -31,10 +31,6 @@ struct ShardyToDistributedPipelineOptions
       llvm::cl::desc("Keep local operator digits apart from the tensor digits "
                      "they meet (see convert-main-to-distributed-function)"),
       llvm::cl::init(true)};
-  ListOption<int64_t> meshPrimes{
-      *this, "mesh-primes",
-      llvm::cl::desc("The mesh's prime atoms, against which breaks are priced "
-                     "(see convert-main-to-distributed-function)")};
   Option<bool> reportBreaks{
       *this, "report-breaks",
       llvm::cl::desc("Print every break the axis analysis leaves (see "
@@ -57,8 +53,6 @@ void registerShardyToDistributedPipeline() {
         ConvertMainToDistributedFunctionPassOptions convertOptions;
         convertOptions.deriveOperators = options.deriveOperators;
         convertOptions.localEdgeBreaks = options.localEdgeBreaks;
-        convertOptions.meshPrimes.assign(options.meshPrimes.begin(),
-                                         options.meshPrimes.end());
         convertOptions.reportBreaks = options.reportBreaks;
         pm.addPass(createConvertMainToDistributedFunctionPass(convertOptions));
         MaterializeDistributedCollectivesPassOptions materializeOptions;

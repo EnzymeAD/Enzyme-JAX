@@ -1,5 +1,5 @@
-// RUN: enzymexlamlir-opt %s | FileCheck %s --check-prefix=ROUNDTRIP
-// RUN: enzymexlamlir-opt --convert-main-to-distributed-function="derive-operators dump-operation-axes" -o /dev/null %s 2>&1 | FileCheck %s --check-prefix=REPLAY
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' %s | FileCheck %s --check-prefix=ROUNDTRIP
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --convert-main-to-distributed-function="derive-operators dump-operation-axes" -o /dev/null %s 2>&1 | FileCheck %s --check-prefix=REPLAY
 
 // A recorded choice prints and parses back unchanged.
 // ROUNDTRIP: stablehlo.fft %{{.*}}length = [8] {distributed.sharding_choice = #distributed.sharding_choice<axes = {{.*}}, labels = [0, 1], pieces = {{.*}}, overlaps = []>}

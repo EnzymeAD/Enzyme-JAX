@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --materialize-distributed-collectives --cluster-distributed-kernels %s 2>/dev/null | FileCheck %s
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --materialize-distributed-collectives --cluster-distributed-kernels %s 2>/dev/null | FileCheck %s
 
 // Cluster run directly after Materialize reuses the analysis Materialize
 // preserved, which already wrote the fft's record. The fft has no record in

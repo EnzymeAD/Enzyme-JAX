@@ -1,5 +1,5 @@
 // RUN: rm -rf %t.dir && mkdir -p %t.dir
-// RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline --cse --canonicalize --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh1 device_target \"cpu\" axes [!distributed.physical_comm_axis<1, 1>] {device_flops = 1.0e12, device_mem_bandwidth = 1.0e11}"' --distributed-search-strategies="search-strategy=beam beam-size=4 dump-kernel-modules-to=%t.dir" %s -o /dev/null
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh1 device_target \"cpu\" axes [!distributed.physical_comm_axis<1, 1>] {device_flops = 1.0e12, device_mem_bandwidth = 1.0e11}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline --cse --canonicalize --distributed-search-strategies="search-strategy=beam beam-size=4 dump-kernel-modules-to=%t.dir" %s -o /dev/null
 // RUN: cat %t.dir/*.mlir | FileCheck %s
 
 // The softmax kernel reads its input twice (max and subtract). Those reads

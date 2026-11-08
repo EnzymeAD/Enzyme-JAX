@@ -1,6 +1,6 @@
-// RUN: enzymexlamlir-opt --split-input-file --convert-main-to-distributed-function=derive-operators %s | FileCheck %s --check-prefix=WRITE
-// RUN: enzymexlamlir-opt --split-input-file --convert-main-to-distributed-function="derive-operators dump-operation-axes" -o /dev/null %s 2>&1 | FileCheck %s --check-prefix=AGREE
-// RUN: enzymexlamlir-opt --split-input-file --convert-main-to-distributed-function=derive-operators --materialize-distributed-collectives=dump-operation-axes -o /dev/null %s 2>&1 | FileCheck %s --check-prefix=AGREE
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --convert-main-to-distributed-function=derive-operators %s | FileCheck %s --check-prefix=WRITE
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --convert-main-to-distributed-function="derive-operators dump-operation-axes" -o /dev/null %s 2>&1 | FileCheck %s --check-prefix=AGREE
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --convert-main-to-distributed-function=derive-operators --materialize-distributed-collectives=dump-operation-axes -o /dev/null %s 2>&1 | FileCheck %s --check-prefix=AGREE
 
 // An operator axis of extent 1 is recorded as the single extent 1 and replayed
 // as the same axis, so the axes of the other pieces keep their numbers. The

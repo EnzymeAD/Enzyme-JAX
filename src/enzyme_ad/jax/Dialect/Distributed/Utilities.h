@@ -44,6 +44,15 @@ getDenseDeviceCount(::llvm::ArrayRef<PhysicalCommAxisType> physicalAxes);
 ::mlir::FailureOr<::mlir::enzyme::distributed::PhysicalMeshOp>
 findUniquePhysicalMesh(::mlir::ModuleOp moduleOp);
 
+// Builds a GetPhysicalMeshAxes exposing every axis of `physicalMesh`.
+GetPhysicalMeshAxesOp buildGetPhysicalMeshAxes(::mlir::OpBuilder &builder,
+                                               ::mlir::Location loc,
+                                               PhysicalMeshOp physicalMesh);
+
+// The distinct primes dividing the extents of `physicalMesh`'s axes, in
+// increasing order: the mesh atoms a binding can put on a tensor digit.
+::llvm::SmallVector<uint64_t> getMeshPrimes(PhysicalMeshOp physicalMesh);
+
 template <typename OpTy>
 ::mlir::FailureOr<OpTy> resolveSymbolOpFromAttr(::mlir::Operation *from,
                                                 ::mlir::Attribute opAttr) {

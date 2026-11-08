@@ -1,8 +1,8 @@
-// RUN: enzymexlamlir-opt --convert-main-to-distributed-function=derive-operators %s | FileCheck %s --check-prefix=WRITE
-// RUN: enzymexlamlir-opt --convert-main-to-distributed-function %s | FileCheck %s --check-prefix=OFF
-// RUN: enzymexlamlir-opt --convert-main-to-distributed-function="derive-operators dump-operation-axes" -o /dev/null %s 2>&1 | FileCheck %s --check-prefix=AGREE
-// RUN: enzymexlamlir-opt --convert-main-to-distributed-function=derive-operators --materialize-distributed-collectives=dump-operation-axes -o /dev/null %s 2>&1 | FileCheck %s --check-prefix=AGREE
-// RUN: enzymexlamlir-opt --convert-main-to-distributed-function=derive-operators --materialize-distributed-collectives --canonicalize --cluster-distributed-kernels=dump-logical-axes -o /dev/null %s 2>&1 | FileCheck %s --check-prefix=CLUSTER
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --convert-main-to-distributed-function=derive-operators %s | FileCheck %s --check-prefix=WRITE
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --convert-main-to-distributed-function %s | FileCheck %s --check-prefix=OFF
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --convert-main-to-distributed-function="derive-operators dump-operation-axes" -o /dev/null %s 2>&1 | FileCheck %s --check-prefix=AGREE
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --convert-main-to-distributed-function=derive-operators --materialize-distributed-collectives=dump-operation-axes -o /dev/null %s 2>&1 | FileCheck %s --check-prefix=AGREE
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --convert-main-to-distributed-function=derive-operators --materialize-distributed-collectives --canonicalize --cluster-distributed-kernels=dump-logical-axes -o /dev/null %s 2>&1 | FileCheck %s --check-prefix=CLUSTER
 
 // The choice the axis analysis makes for an operator that goes through the
 // derivation engine is recorded on it, and every later analysis build replays

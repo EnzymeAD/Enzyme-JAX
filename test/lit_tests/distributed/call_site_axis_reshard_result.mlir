@@ -39,6 +39,7 @@
 // LOWER: sym_name = "main"
 // LOWER-NOT: distributed.Collective
 module @reshard_point_result {
+  distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
   func.func private @re(
       %h: tensor<8x8xf32>)
       -> tensor<8x8xf32> {

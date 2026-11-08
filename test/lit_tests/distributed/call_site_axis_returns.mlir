@@ -18,6 +18,7 @@
 // CHECK-NEXT: %arg0 : {{\[}}[[P0]]{{\]}} {{\[}}[[P1]]{{\]}}
 // CHECK-NEXT: ===== End Logical Axes per Value =====
 module @passthrough {
+  distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
   func.func private @id(%h: tensor<8x8xf32>) -> tensor<8x8xf32> {
     return %h : tensor<8x8xf32>
   }
@@ -62,6 +63,7 @@ module @passthrough {
 // CHECK-NEXT: %0 : {{\[}}[[A]]{{\]}}
 // CHECK-NEXT: %1 : {{\[}}[[H]]{{\]}}
 module @nested {
+  distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
   func.func private @mlp(%h: tensor<8xf32>, %wa: tensor<16x8xf32>,
                          %wb: tensor<8x16xf32>) -> tensor<8xf32> {
     %t = stablehlo.dot_general %wa, %h, contracting_dims = [1] x [0]

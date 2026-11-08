@@ -1,10 +1,11 @@
-// RUN: enzymexlamlir-opt --convert-main-to-distributed-function=mesh-primes=2,4 --verify-diagnostics %s
-// RUN: enzymexlamlir-opt --convert-main-to-distributed-function=mesh-primes=1 --verify-diagnostics %s
-// RUN: enzymexlamlir-opt --shardy-to-distributed-pipeline=mesh-primes=6 --verify-diagnostics %s
+// RUN: enzymexlamlir-opt --convert-main-to-distributed-function --verify-diagnostics %s
+// RUN: enzymexlamlir-opt --shardy-to-distributed-pipeline --verify-diagnostics %s
 
-// Each mesh prime must be a prime; the pipeline forwards the option.
-// expected-error @below {{is not a prime}}
-module @single_add {
+// The axis analysis reads the mesh primes from the module's PhysicalMesh, so a
+// module without one is rejected.
+// expected-error @below {{expected exactly one distributed physical mesh in module, found 0}}
+module @no_physical_mesh {
+  // expected-error @below {{failed to build module-scoped main logical axis analysis}}
   func.func @main(%x: tensor<8xf32>) -> tensor<8xf32> {
     %y = stablehlo.add %x, %x : tensor<8xf32>
     return %y : tensor<8xf32>

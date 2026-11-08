@@ -13,6 +13,7 @@
 // CHECK-NEXT: %0 : {{\[}}[[H]]{{\]}}
 // CHECK-NEXT: %1 : {{\[}}[[H]]{{\]}}
 module @two_call_sites {
+  distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
   func.func private @mlp(%h: tensor<8xf32>, %wa: tensor<16x8xf32>,
                          %wb: tensor<8x16xf32>) -> tensor<8xf32> {
     %t = stablehlo.dot_general %wa, %h, contracting_dims = [1] x [0]

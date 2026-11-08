@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --convert-main-to-distributed-function=local-edge-breaks=false --materialize-distributed-collectives -verify-diagnostics=only-expected %s
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --convert-main-to-distributed-function=local-edge-breaks=false --materialize-distributed-collectives -verify-diagnostics=only-expected %s
 
 // A local class tolerates several anchors only when all are device-local. A
 // mesh-backed anchor merged with a device-local one is still a conflict. The

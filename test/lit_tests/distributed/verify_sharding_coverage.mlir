@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --split-input-file --convert-main-to-distributed-function="derive-operators verify-sharding-coverage" -verify-diagnostics %s
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --convert-main-to-distributed-function="derive-operators verify-sharding-coverage" -verify-diagnostics %s
 
 // A derived fft: its argument's digits are free, which admit more than any
 // string of the fft (each has a device-local digit), so the choice tightens.
