@@ -6,7 +6,7 @@
 
 // -- Pipeline equivalence: the bundled pipeline must match the explicit pass chain.
 // RUN: enzymexlamlir-opt --sdy-propagation-pipeline --shardy-to-distributed-pipeline --canonicalize --stabilize-axis-order -split-input-file %s -o - > %t.pipeline
-// RUN: enzymexlamlir-opt --sdy-propagation-pipeline --sdy-insert-explicit-reshards --convert-main-to-distributed-function --materialize-distributed-collectives --sdy-drop-sharding-and-mesh --canonicalize --cse --cluster-distributed-kernels --canonicalize --stabilize-axis-order -split-input-file %s -o - > %t.explicit
+// RUN: enzymexlamlir-opt --sdy-propagation-pipeline --sdy-insert-explicit-reshards --convert-main-to-distributed-function --materialize-distributed-collectives --sdy-drop-sharding-and-mesh --canonicalize --cse --cluster-distributed-kernels --distributed-drop-sharding-choice --canonicalize --stabilize-axis-order -split-input-file %s -o - > %t.explicit
 // RUN: diff -u %t.explicit %t.pipeline
 
 // RUN: enzymexlamlir-opt --split-input-file --sdy-propagation-pipeline --shardy-to-distributed-pipeline %s 2>&1 | FileCheck %s --check-prefix=NO-UNSUPPORTED-OPS --implicit-check-not="Operation has no sharding rule"
@@ -16,7 +16,7 @@
 // RUN: enzymexlamlir-opt --sdy-propagation-pipeline --sdy-insert-explicit-reshards -split-input-file %s -o %t.stage1
 // RUN: enzymexlamlir-opt --convert-main-to-distributed-function -split-input-file %t.stage1 -o %t.stage2
 // RUN: enzymexlamlir-opt --materialize-distributed-collectives --sdy-drop-sharding-and-mesh --canonicalize --cse -split-input-file %t.stage2 -o %t.stage3
-// RUN: enzymexlamlir-opt --cluster-distributed-kernels --canonicalize --stabilize-axis-order -split-input-file %t.stage3 -o %t.stage4
+// RUN: enzymexlamlir-opt --cluster-distributed-kernels --distributed-drop-sharding-choice --canonicalize --stabilize-axis-order -split-input-file %t.stage3 -o %t.stage4
 // RUN: diff -u %t.stage4 %t.pipeline
 
 // 2D mesh sharding on both X axes.
@@ -35,7 +35,7 @@ module @x_plus_xt_2d {
 // CHECK: op: %{{.*}} = stablehlo.add %{{.*}} : tensor<4x4xf32>
 // CHECK-NEXT:     partitioning axes: [a[[A2D:[0-9]+]]:4 ] [a[[B2D:[0-9]+]]:4 ]
 // CHECK-NOT: partitioning axes: [a[[A2D]]:4 ] [a[[A2D]]:4 ]
-// CONVERT-LABEL: module @x_plus_xt_2d {
+// CONVERT-LABEL: module @x_plus_xt_2d
 // CONVERT-NOT: func.func @main
 // CONVERT: distributed.DistributedYield
 
@@ -93,12 +93,12 @@ module @reduce_over_sharded_axis {
   }
 }
 
-// CHAIN-LABEL: module @reduce_over_sharded_axis {
+// CHAIN-LABEL: module @reduce_over_sharded_axis
 // CHAIN: distributed.Collective
 // CHAIN-SAME: reduces (%{{.*}})
 // CHAIN-SAME: maps %{{.*}} : !axis.map
 
-// MATERIALIZE-LABEL: module @reduce_over_sharded_axis {
+// MATERIALIZE-LABEL: module @reduce_over_sharded_axis
 // MATERIALIZE: distributed.Collective
 // MATERIALIZE-SAME: reduces (%{{.*}})
 // MATERIALIZE-SAME: maps %{{.*}} : !axis.map
@@ -123,7 +123,7 @@ module @reduce_then_conflict_chain {
   }
 }
 
-// CHAIN-LABEL: module @reduce_then_conflict_chain {
+// CHAIN-LABEL: module @reduce_then_conflict_chain
 // CHAIN: distributed.Collective
 // CHAIN-SAME: reduces (%{{.*}})
 // CHAIN-SAME: maps %{{.*}} : !axis.map
@@ -132,7 +132,7 @@ module @reduce_then_conflict_chain {
 // CHAIN-SAME: reduces ()
 // CHAIN-SAME: maps %{{.*}} : !axis.map
 
-// MATERIALIZE-LABEL: module @reduce_then_conflict_chain {
+// MATERIALIZE-LABEL: module @reduce_then_conflict_chain
 // MATERIALIZE: distributed.Collective
 // MATERIALIZE-SAME: reduces (%{{.*}})
 // MATERIALIZE-SAME: maps %{{.*}} : !axis.map
@@ -165,7 +165,7 @@ module @test_single_kernel {
   }
 }
 
-// CHAIN-LABEL: module @test_single_kernel {
+// CHAIN-LABEL: module @test_single_kernel
 // CHAIN: %[[KERNEL:.*]]:2 = distributed.DistributedKernel
 // CHAIN: stablehlo.add {{.*}}distributed.argument_shardings{{.*}}distributed.output_shardings
 // CHAIN: stablehlo.add {{.*}}distributed.argument_shardings{{.*}}distributed.output_shardings

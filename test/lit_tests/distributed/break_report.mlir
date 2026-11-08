@@ -1,5 +1,5 @@
-// RUN: enzymexlamlir-opt --split-input-file --convert-main-to-distributed-function=report-breaks=true -o /dev/null %s 2>&1 | FileCheck %s
-// RUN: enzymexlamlir-opt --split-input-file --convert-main-to-distributed-function="report-breaks=true local-edge-breaks=true" -o /dev/null %s 2>&1 | FileCheck %s --check-prefix=LOCAL
+// RUN: enzymexlamlir-opt --split-input-file --convert-main-to-distributed-function="report-breaks=true local-edge-breaks=false" -o /dev/null %s 2>&1 | FileCheck %s
+// RUN: enzymexlamlir-opt --split-input-file --convert-main-to-distributed-function=report-breaks=true -o /dev/null %s 2>&1 | FileCheck %s --check-prefix=LOCAL
 // RUN: enzymexlamlir-opt --split-input-file --convert-main-to-distributed-function -o /dev/null %s 2>&1 | FileCheck %s --check-prefix=OFF --allow-empty
 
 // Each case checks a report's breaks (reason, edge, tensor, digits) and its

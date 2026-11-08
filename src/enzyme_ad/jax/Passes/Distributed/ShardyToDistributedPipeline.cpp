@@ -31,7 +31,7 @@ struct ShardyToDistributedPipelineOptions
       *this, "local-edge-breaks",
       llvm::cl::desc("Keep local operator digits apart from the tensor digits "
                      "they meet (see convert-main-to-distributed-function)"),
-      llvm::cl::init(false)};
+      llvm::cl::init(true)};
   ListOption<int64_t> meshPrimes{
       *this, "mesh-primes",
       llvm::cl::desc("The mesh's prime atoms, against which breaks are priced "

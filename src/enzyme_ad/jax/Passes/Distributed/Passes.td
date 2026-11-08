@@ -22,7 +22,7 @@ def ConvertMainToDistributedFunctionPass
            "cluster-distributed-kernels read; distributed-drop-sharding-choice "
            "removes it after them. Operators that derive (a dft) can become "
            "sharded, and nothing after the analysis lowers them yet">,
-    Option<"localEdgeBreaks", "local-edge-breaks", "bool", "false",
+    Option<"localEdgeBreaks", "local-edge-breaks", "bool", "true",
            "Keep a local operator digit apart from the non-local tensor digit "
            "it meets at an edge, instead of making the tensor's whole class "
            "local, so the tensor stays sharded and materialization gathers "

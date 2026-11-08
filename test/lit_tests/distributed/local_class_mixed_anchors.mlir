@@ -1,7 +1,9 @@
-// RUN: enzymexlamlir-opt --convert-main-to-distributed-function --materialize-distributed-collectives -verify-diagnostics=only-expected %s
+// RUN: enzymexlamlir-opt --convert-main-to-distributed-function=local-edge-breaks=false --materialize-distributed-collectives -verify-diagnostics=only-expected %s
 
 // A local class tolerates several anchors only when all are device-local. A
-// mesh-backed anchor merged with a device-local one is still a conflict.
+// mesh-backed anchor merged with a device-local one is still a conflict. The
+// merge needs the sort's local digit to spread into the mesh-anchored operand,
+// so the local edge rule is off.
 module @sort_operands_with_mesh_and_local_anchors {
   // expected-error @below {{unified logical axis has distinct SSA factor anchors}}
   // expected-error @below {{failed to build module-scoped main logical axis analysis}}

@@ -54,13 +54,13 @@ func.func @main(%a: tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>> {
 
 // -----
 
-// An fft between two pads that leave its dimension device-local: the neighbours
-// are already local, so a frontier string dominates what they say. The fft
-// takes it without localizing anything else, and its axes are the pads' own,
-// cut into digits.
-// ON: %[[PADDED:[0-9]+]] = stablehlo.pad %{{[^,]+}}, %[[ZERO:[^,]+]]{{.*}} : {{\[}}{{a[0-9]+}}{{\]}} {{\[}}{{a[0-9]+}}(unshardable){{\]}} {{\[}}[[X:a[0-9]+]](unshardable), [[Y:a[0-9]+]](unshardable), [[Z:a[0-9]+]](unshardable){{\]}}
-// ON: %[[FFT:[0-9]+]] = stablehlo.fft %[[PADDED]], type = FFT, length = [8]{{.*}} : {{\[}}{{a[0-9]+}}{{\]}} {{\[}}[[X]](unshardable), [[Y]](unshardable), [[Z]](unshardable){{\]}} {{\[}}[[P:a[0-9]+]](unshardable), [[Q:a[0-9]+]](unshardable){{\]}}
-// ON: stablehlo.pad %[[FFT]], %[[ZERO]]{{.*}} : {{\[}}{{a[0-9]+}}{{\]}} {{\[}}[[P]](unshardable), [[Q]](unshardable){{\]}}
+// An fft between two pads that leave its dimension device-local. The pads'
+// local digits stop at the fft's edges: the fft shares only the digit its own
+// string makes local, and its other digits stay shardable, broken from the
+// pads' local ones.
+// ON: %[[PADDED:[0-9]+]] = stablehlo.pad %{{[^,]+}}, %[[ZERO:[^,]+]]{{.*}} : {{\[}}{{a[0-9]+}}{{\]}} {{\[}}{{a[0-9]+}}(unshardable){{\]}} {{\[}}[[X:a[0-9]+]](unshardable), {{a[0-9]+}}(unshardable){{\]}}
+// ON: %[[FFT:[0-9]+]] = stablehlo.fft %[[PADDED]], type = FFT, length = [8]{{.*}} : {{\[}}{{a[0-9]+}}{{\]}} {{\[}}[[X]](unshardable), {{a[0-9]+}}, {{a[0-9]+}}{{\]}} {{\[}}[[P:a[0-9]+]](unshardable), {{a[0-9]+}}{{\]}}
+// ON: stablehlo.pad %[[FFT]], %[[ZERO]]{{.*}} : {{\[}}{{a[0-9]+}}{{\]}} {{\[}}[[P]](unshardable), {{a[0-9]+}}(unshardable){{\]}}
 func.func @main(%a: tensor<4x10xcomplex<f32>>, %z: tensor<complex<f32>>) -> tensor<4x12xcomplex<f32>> {
   %u = stablehlo.pad %a, %z, low = [0, -1], high = [0, -1], interior = [0, 0] : (tensor<4x10xcomplex<f32>>, tensor<complex<f32>>) -> tensor<4x8xcomplex<f32>>
   %f = stablehlo.fft %u, type = FFT, length = [8] : (tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
@@ -74,11 +74,12 @@ func.func @main(%a: tensor<4x10xcomplex<f32>>, %z: tensor<complex<f32>>) -> tens
 // device-local and passes dim 1 through from the argument, a global digit. The
 // fft takes a frontier string that dominates what the pad says, the second of
 // the frontier: the global digit stays whole and shardable on its input, with
-// no new local piece and no break, and on the output only the dimension the
-// second pad leaves local is cut.
-// ON: %[[PADDED:[0-9]+]] = stablehlo.pad %{{[^,]+}}, %[[ZERO:[^,]+]]{{.*}} : {{\[}}{{a[0-9]+}}(unshardable){{\]}} {{\[}}[[GLOBAL:a[0-9]+]]{{\]}} {{\[}}[[X:a[0-9]+]](unshardable), [[Y:a[0-9]+]](unshardable){{\]}}
-// ON: %[[FFT:[0-9]+]] = stablehlo.fft %[[PADDED]], type = FFT, length = [4, 8]{{.*}} : {{\[}}[[X]](unshardable), [[Y]](unshardable){{\]}} {{\[}}[[GLOBAL]]{{\]}} {{\[}}[[OUT:a[0-9]+]]{{\]}} {{\[}}[[P:a[0-9]+]](unshardable), [[Q:a[0-9]+]](unshardable){{\]}}
-// ON: stablehlo.pad %[[FFT]], %[[ZERO]]{{.*}} : {{\[}}[[OUT]]{{\]}} {{\[}}[[P]](unshardable), [[Q]](unshardable){{\]}}
+// no new local piece and no break. On dim 0 and on the output the fft shares
+// only the digit its own string makes local with the pads, and its other digit
+// stays shardable, broken from the pads' local ones.
+// ON: %[[PADDED:[0-9]+]] = stablehlo.pad %{{[^,]+}}, %[[ZERO:[^,]+]]{{.*}} : {{\[}}{{a[0-9]+}}(unshardable){{\]}} {{\[}}[[GLOBAL:a[0-9]+]]{{\]}} {{\[}}[[X:a[0-9]+]](unshardable), {{a[0-9]+}}(unshardable){{\]}}
+// ON: %[[FFT:[0-9]+]] = stablehlo.fft %[[PADDED]], type = FFT, length = [4, 8]{{.*}} : {{\[}}[[X]](unshardable), {{a[0-9]+}}{{\]}} {{\[}}[[GLOBAL]]{{\]}} {{\[}}[[OUT:a[0-9]+]]{{\]}} {{\[}}[[P:a[0-9]+]](unshardable), {{a[0-9]+}}{{\]}}
+// ON: stablehlo.pad %[[FFT]], %[[ZERO]]{{.*}} : {{\[}}[[OUT]]{{\]}} {{\[}}[[P]](unshardable), {{a[0-9]+}}(unshardable){{\]}}
 func.func @main(%a: tensor<6x8xcomplex<f32>>, %z: tensor<complex<f32>>) -> tensor<4x12xcomplex<f32>> {
   %u = stablehlo.pad %a, %z, low = [-1, 0], high = [-1, 0], interior = [0, 0] : (tensor<6x8xcomplex<f32>>, tensor<complex<f32>>) -> tensor<4x8xcomplex<f32>>
   %f = stablehlo.fft %u, type = FFT, length = [4, 8] : (tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
@@ -93,10 +94,12 @@ func.func @main(%a: tensor<6x8xcomplex<f32>>, %z: tensor<complex<f32>>) -> tenso
 // both dimensions (through the broadcast). Every string puts one local piece
 // on the input and one on the output; the third string puts the input's on
 // the already-local dim 1, so it localizes less of the global digits than the
-// first, which cuts dim 0, and wins. Its input dim 0 stays whole.
-// ON: %[[PADDED:[0-9]+]] = stablehlo.pad %{{[^,]+}}, %[[ZERO:[^,]+]]{{.*}} : {{\[}}[[ROW:a[0-9]+]]{{\]}} {{\[}}{{a[0-9]+}}(unshardable){{\]}} {{\[}}[[X:a[0-9]+]](unshardable), [[Y:a[0-9]+]](unshardable){{\]}}
-// ON: stablehlo.fft %[[PADDED]], type = FFT, length = [4, 8]{{.*}} : {{\[}}[[ROW]]{{\]}} {{\[}}[[X]](unshardable), [[Y]](unshardable){{\]}} {{\[}}[[L:a[0-9]+]](unshardable), [[S:a[0-9]+]]{{\]}} {{\[}}[[WHOLE:a[0-9]+]]{{\]}}
-// ON: stablehlo.broadcast_in_dim{{.*}} : {{\[}}{{a[0-9]+}}{{\]}} {{\[}}[[L]](unshardable), [[S]]{{\]}} {{\[}}[[WHOLE]]{{\]}}
+// first, which cuts dim 0, and wins. Its input dim 0 stays whole. Its local
+// pieces stop at its edges, so the broadcast keeps a shardable digit where the
+// fft's output is local.
+// ON: %[[PADDED:[0-9]+]] = stablehlo.pad %{{[^,]+}}, %[[ZERO:[^,]+]]{{.*}} : {{\[}}[[ROW:a[0-9]+]]{{\]}} {{\[}}{{a[0-9]+}}(unshardable){{\]}} {{\[}}[[X:a[0-9]+]](unshardable), {{a[0-9]+}}(unshardable){{\]}}
+// ON: stablehlo.fft %[[PADDED]], type = FFT, length = [4, 8]{{.*}} : {{\[}}[[ROW]]{{\]}} {{\[}}[[X]](unshardable), {{a[0-9]+}}{{\]}} {{\[}}{{a[0-9]+}}(unshardable), [[S:a[0-9]+]]{{\]}} {{\[}}[[WHOLE:a[0-9]+]]{{\]}}
+// ON: stablehlo.broadcast_in_dim{{.*}} : {{\[}}{{a[0-9]+}}{{\]}} {{\[}}{{a[0-9]+}}, [[S]]{{\]}} {{\[}}[[WHOLE]]{{\]}}
 func.func @main(%a: tensor<4x10xcomplex<f32>>, %z: tensor<complex<f32>>) -> tensor<3x4x8xcomplex<f32>> {
   %u = stablehlo.pad %a, %z, low = [0, -1], high = [0, -1], interior = [0, 0] : (tensor<4x10xcomplex<f32>>, tensor<complex<f32>>) -> tensor<4x8xcomplex<f32>>
   %f = stablehlo.fft %u, type = FFT, length = [4, 8] : (tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
@@ -107,13 +110,15 @@ func.func @main(%a: tensor<4x10xcomplex<f32>>, %z: tensor<complex<f32>>) -> tens
 // -----
 
 // Neighbours that cut one axis incompatibly: an fft's batch dimension of 6
-// takes digits 3.2 from its producer (the 6-point fft's first string) and 2.3
-// from its consumer (the second 6-point fft). Those cuts don't nest, so the fft
-// keeps its axes coarse: its batch axis is a single axis, which resolves to
-// the producer's digits, and the analysis completes with the digits staying
-// distinct on the consumer side.
-// ON: %[[SLICE:[0-9]+]] = stablehlo.slice{{.*}} : {{\[}}[[A:a[0-9]+]](unshardable), [[B:a[0-9]+]]{{\]}}
-// ON: stablehlo.fft %[[SLICE]], type = FFT, length = [4]{{.*}} : {{\[}}[[A]](unshardable), [[B]]{{\]}} {{\[}}{{[^]]*}}{{\]}} {{\[}}{{[^]]*}}{{\]}}{{$}}
+// takes its digits in one order (2.3 or 3.2) from its producer, a 6-point fft,
+// and in the other from its consumer, a second 6-point fft that takes the same
+// string. Those cuts don't nest, so the fft keeps its axes coarse: its batch
+// axis is a single axis, which resolves to the producer's digits, and the
+// analysis completes with the digits staying distinct on the consumer side.
+// ON: %[[PRODUCED:[0-9]+]] = stablehlo.transpose %{{[0-9]+}}{{.*}} : {{\[}}[[A:a[0-9]+]], [[B:a[0-9]+]]{{\]}} {{\[}}{{a[0-9]+}}{{\]}}{{$}}
+// ON: %[[SLICE:[0-9]+]] = stablehlo.slice %[[PRODUCED]]{{.*}} : {{\[}}[[A]], [[B]]{{\]}}
+// ON: stablehlo.fft %[[SLICE]], type = FFT, length = [4]{{.*}} : {{\[}}[[A]], [[B]]{{\]}} {{\[}}{{[^]]*}}{{\]}} {{\[}}{{[^]]*}}{{\]}}{{$}}
+// ON: stablehlo.pad %{{[0-9]+}}{{.*}} : {{\[}}{{a[0-9]+}}, {{a[0-9]+}}{{\]}}
 func.func @main(%x: tensor<8x6xcomplex<f32>>, %z: tensor<complex<f32>>) -> tensor<8x6xcomplex<f32>> {
   %a = stablehlo.fft %x, type = FFT, length = [6] : (tensor<8x6xcomplex<f32>>) -> tensor<8x6xcomplex<f32>>
   %t1 = stablehlo.transpose %a, dims = [1, 0] : (tensor<8x6xcomplex<f32>>) -> tensor<6x8xcomplex<f32>>

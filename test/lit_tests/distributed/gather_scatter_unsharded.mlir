@@ -2,8 +2,8 @@
 // RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --sdy-propagation-pipeline --shardy-to-distributed-pipeline --cse --canonicalize --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh16 device_target \"cpu\" axes [!distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>]"' --distributed-search-strategies="search-strategy=beam beam-size=4 search-samples=8 search-seed=0" --distributed-search-lowering-pipeline %s 2>/dev/null | FileCheck %s --check-prefix=LOWER
 
 // Gather and scatter run unsharded: every factor of their rule needs
-// replication. The reshard points around them keep their neighbours
-// shardable, so only the values between those points are unshardable.
+// replication. Their local digits stop at their own edges, so only the gather
+// or scatter result is unshardable; its operands stay shardable.
 
 // An embedding lookup with i32 indices feeding a dot. The table, the indices,
 // the weight and the dot keep shardable axes.
@@ -11,8 +11,8 @@
 // DUMP-NEXT: %arg0 : {{\[}}%{{[0-9]+}}{{\]}} {{\[}}%{{[0-9]+}}{{\]}}{{$}}
 // DUMP-NEXT: %arg1 : {{\[}}%{{[0-9]+}}{{\]}} [] []{{$}}
 // DUMP-NEXT: %arg2 : {{\[}}%{{[0-9]+}}{{\]}} {{\[}}%{{[0-9]+}}{{\]}}{{$}}
-// DUMP-NEXT: %{{[0-9]+}} : {{\[}}a{{[0-9]+}}(unshardable){{\]}} {{\[}}a{{[0-9]+}}(unshardable){{\]}}{{$}}
-// DUMP-NEXT: %{{[0-9]+}} : {{\[}}a{{[0-9]+}}(unshardable){{\]}} [] []{{$}}
+// DUMP-NEXT: %{{[0-9]+}} : {{\[}}a{{[0-9]+}}{{\]}} {{\[}}a{{[0-9]+}}{{\]}}{{$}}
+// DUMP-NEXT: %{{[0-9]+}} : {{\[}}a{{[0-9]+}}{{\]}} [] []{{$}}
 // DUMP-NEXT: %{{[0-9]+}} : {{\[}}a{{[0-9]+}}(unshardable){{\]}} [] {{\[}}a{{[0-9]+}}(unshardable){{\]}}{{$}}
 // DUMP-NEXT: %{{[0-9]+}} : {{\[}}[[BATCH:a[0-9]+]]{{\]}} [] {{\[}}%{{[0-9]+}}{{\]}}{{$}}
 // DUMP-NEXT: %{{[0-9]+}} : {{\[}}[[BATCH]]{{\]}} [] {{\[}}%{{[0-9]+}}{{\]}}{{$}}
@@ -42,9 +42,9 @@ module @gather_i32_indices {
 // DUMP-NEXT: %arg1 : {{\[}}%{{[0-9]+}}{{\]}} []{{$}}
 // DUMP-NEXT: %arg2 : {{\[}}%{{[0-9]+}}{{\]}} {{\[}}%{{[0-9]+}}{{\]}}{{$}}
 // DUMP-NEXT: %arg3 : {{\[}}%{{[0-9]+}}{{\]}} {{\[}}%{{[0-9]+}}{{\]}}{{$}}
-// DUMP-NEXT: %{{[0-9]+}} : {{\[}}a{{[0-9]+}}(unshardable){{\]}} {{\[}}a{{[0-9]+}}(unshardable){{\]}}{{$}}
-// DUMP-NEXT: %{{[0-9]+}} : {{\[}}a{{[0-9]+}}(unshardable){{\]}} []{{$}}
-// DUMP-NEXT: %{{[0-9]+}} : {{\[}}a{{[0-9]+}}(unshardable){{\]}} {{\[}}a{{[0-9]+}}(unshardable){{\]}}{{$}}
+// DUMP-NEXT: %{{[0-9]+}} : {{\[}}a{{[0-9]+}}{{\]}} {{\[}}a{{[0-9]+}}{{\]}}{{$}}
+// DUMP-NEXT: %{{[0-9]+}} : {{\[}}a{{[0-9]+}}{{\]}} []{{$}}
+// DUMP-NEXT: %{{[0-9]+}} : {{\[}}a{{[0-9]+}}{{\]}} {{\[}}a{{[0-9]+}}{{\]}}{{$}}
 // DUMP-NEXT: %{{[0-9]+}} : {{\[}}a{{[0-9]+}}(unshardable){{\]}} {{\[}}a{{[0-9]+}}(unshardable){{\]}}{{$}}
 // DUMP-NEXT: %{{[0-9]+}} : {{\[}}[[ROWS:a[0-9]+]]{{\]}} {{\[}}%{{[0-9]+}}{{\]}}{{$}}
 // DUMP-NEXT: %{{[0-9]+}} : {{\[}}[[ROWS]]{{\]}} {{\[}}%{{[0-9]+}}{{\]}}{{$}}

@@ -95,10 +95,10 @@ def take_after_matmul(x, w, idx):
 
 
 def strided(x):
-    """The iota's dimension is unshardable, so only the minor digit of `x`'s
-    `4 * M` dimension can be sharded: a strided entry boundary, which the
-    export relays out in its global entry."""
-    y = jnp.reshape(constrain(x, "a"), (4, -1))
+    """No power-of-two mesh axis can bind the major digit 3 of `x`'s `3 * M`
+    dimension, so only its minor digit can be sharded: a strided entry
+    boundary, which the export relays out in its global entry."""
+    y = jnp.reshape(constrain(x, "a"), (3, -1))
     y = y + jax.lax.broadcasted_iota(jnp.float32, y.shape, 0)
     return (jnp.tanh(y),)
 
@@ -126,7 +126,7 @@ WORKLOADS = {
         [((16 * N, 256), jnp.float32), ((256,), jnp.float32), ((64,), jnp.int32)],
         index_bound=16 * N,
     ),
-    "strided": Workload(strided, [((64 * N,), jnp.float32)]),
+    "strided": Workload(strided, [((48 * N,), jnp.float32)]),
 }
 
 MESHES = {

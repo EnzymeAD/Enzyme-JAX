@@ -1,8 +1,9 @@
-// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --sdy-propagation-pipeline --convert-main-to-distributed-function=local-edge-breaks=true --materialize-distributed-collectives=dump-value-axes=true %s 2>&1 >/dev/null | FileCheck %s --check-prefix=BREAK
-// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --sdy-propagation-pipeline --convert-main-to-distributed-function --materialize-distributed-collectives=dump-value-axes=true %s 2>&1 >/dev/null | FileCheck %s --check-prefix=SPREAD
-// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --sdy-propagation-pipeline --shardy-to-distributed-pipeline=local-edge-breaks=true %s 2>/dev/null | FileCheck %s --check-prefix=IR --implicit-check-not=distributed.local_edge_breaks
-// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --sdy-propagation-pipeline --shardy-to-distributed-pipeline %s 2>/dev/null | FileCheck %s --check-prefix=NOBREAK
-// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --sdy-propagation-pipeline --convert-main-to-distributed-function=local-edge-breaks=true %s 2>/dev/null | FileCheck %s --check-prefix=ATTR
+// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --sdy-propagation-pipeline --convert-main-to-distributed-function --materialize-distributed-collectives=dump-value-axes=true %s 2>&1 >/dev/null | FileCheck %s --check-prefix=BREAK
+// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --sdy-propagation-pipeline --convert-main-to-distributed-function=local-edge-breaks=false --materialize-distributed-collectives=dump-value-axes=true %s 2>&1 >/dev/null | FileCheck %s --check-prefix=SPREAD
+// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --sdy-propagation-pipeline --shardy-to-distributed-pipeline %s 2>/dev/null | FileCheck %s --check-prefix=IR --implicit-check-not=distributed.local_edge_breaks
+// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --sdy-propagation-pipeline --shardy-to-distributed-pipeline=local-edge-breaks=false %s 2>/dev/null | FileCheck %s --check-prefix=NOBREAK
+// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --sdy-propagation-pipeline --convert-main-to-distributed-function %s 2>/dev/null | FileCheck %s --check-prefix=ATTR
+// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --sdy-propagation-pipeline --convert-main-to-distributed-function=local-edge-breaks=false %s 2>/dev/null | FileCheck %s --check-prefix=ATTR-OFF
 
 // With local-edge-breaks, a local operator digit stays apart from the sharded
 // tensor digit it meets: the tensor keeps its global axis and
@@ -27,6 +28,7 @@
 // NOBREAK-LABEL: module @two_iota
 // NOBREAK-NOT: distributed.Collective
 // ATTR: module @two_iota attributes {distributed.local_edge_breaks}
+// ATTR-OFF: module @two_iota {
 module @two_iota {
   sdy.mesh @mesh = <["a"=4]>
   func.func @main(%x: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}, {}]>}) -> tensor<8x8xf32> {

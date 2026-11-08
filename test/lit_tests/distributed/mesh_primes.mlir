@@ -3,7 +3,7 @@
 
 // The mesh primes are recorded on the module for the later axis analyses; the
 // default leaves the attribute absent.
-// ATTR: module @single_add attributes {distributed.mesh_primes = array<i64: 2, 3>}
+// ATTR: module @single_add attributes {{.*}}distributed.mesh_primes = array<i64: 2, 3>
 // DEFAULT-NOT: mesh_primes
 // DEFAULT: module @single_add
 // DEFAULT-NOT: mesh_primes
