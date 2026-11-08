@@ -44,7 +44,9 @@ using namespace mlir::enzyme::axis;
  * To discover efficient distribution plans, search over mappings from logical
  * axes to either physical device axes, temporal pipelines (TODO), or
  * within-device axes (i.e. serialization, though we don't care if the device
- * chooses to internally parallelize.) We use beam search for this:
+ * chooses to internally parallelize.) The search strategy is selectable (MCTS
+ * by default; beam, random and two-stage surrogate otherwise), over a shared
+ * decision tree:
  *  - Ahead of search, freeze an order of axes to decide. This deduplicates
  *    search effort, since different decision orders lead to the same result.
  *    This should attempt to place "expensive" / impactful axes earlier in the
@@ -55,7 +57,6 @@ using namespace mlir::enzyme::axis;
  *  - Decide factors from outermost / least contiguous to innermost. This means
  *    that we serialize local chunks of tensors. (Not a hard invariant: reshapes
  *    can introduce strides)
- *  - Currently doing fixed budget beam, may change in the future
  *  - TODO: figure out how we can avoid invoking the device cost model for
  *    identical / unchanged kernels. Should only need to recalculate kernels
  *    and collectives affected by the latest decision.
@@ -1861,6 +1862,12 @@ struct DistributedSearchStrategiesPass
       moduleOp.emitWarning()
           << "distributed-search-strategies: mcts-greedy-complete-after only "
              "applies to search-strategy=mcts and is ignored for '"
+          << searchStrategy << "'";
+    }
+    if (beamSize.hasValue() && searchStrategy != "beam") {
+      moduleOp.emitWarning()
+          << "distributed-search-strategies: beam-size only applies to "
+             "search-strategy=beam and is ignored for '"
           << searchStrategy << "'";
     }
     if (surrogateTarget != "log" && surrogateTarget != "linear") {

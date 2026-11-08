@@ -109,7 +109,7 @@ def search_pipeline_prefix(physical_mesh_config_path, beam_size):
         "--cse",
         "--canonicalize",
         f"--insert-physical-mesh=configuration-file={physical_mesh_config_path}",
-        f"--distributed-search-strategies=beam-size={beam_size}",
+        f"--distributed-search-strategies=search-strategy=beam beam-size={beam_size}",
         "--cse",
         "--canonicalize",
         "--stabilize-axis-order",
