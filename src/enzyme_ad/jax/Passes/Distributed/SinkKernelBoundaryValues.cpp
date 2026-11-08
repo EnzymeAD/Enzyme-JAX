@@ -33,8 +33,7 @@ namespace {
 //   same reason buildKernelBodyModule re-closes over implicit captures when
 //   building a kernel's standalone module), so anything defined in an enclosing
 //   scope already dominates, and is visible to, every sibling kernel including
-//   consumer; greedy folding routinely leaves an identical constant in exactly
-//   this state, commoned up just above the kernels that use it.
+//   consumer.
 //
 // `chain` collects the ops to clone in dependency order (each op's operands
 // already visited before the op itself), for replaying with a single

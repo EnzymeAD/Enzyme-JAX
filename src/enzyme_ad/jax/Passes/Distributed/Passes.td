@@ -4,6 +4,21 @@
 include "mlir/Pass/PassBase.td"
 
 
+def StripShardyPass : Pass<"distributed-strip-shardy", "::mlir::ModuleOp"> {
+  let summary = "Removes all Shardy IR except operator sharding rules.";
+  let dependentDialects = ["mlir::stablehlo::StablehloDialect"];
+  let description = [{
+    The first step of shardy-to-distributed-pipeline: the pipeline derives
+    every layout itself, so nothing after it may see a Shardy layout. Erases
+    sdy.mesh, every sdy.* attribute except sdy.sharding_rule (on ops and on
+    function arguments and results), replaces sdy.sharding_constraint,
+    sdy.reshard and sdy.propagation_barrier by their operand, erases
+    sdy.sharding_group and turns sdy.constant into stablehlo.constant. Any
+    other Shardy op (a manual computation, a collective, a named computation)
+    is an error.
+  }];
+}
+
 def ConvertMainToDistributedFunctionPass
     : Pass<"convert-main-to-distributed-function", "::mlir::ModuleOp"> {
   let summary = "Convert the main func.func into distributed.function.";
@@ -55,10 +70,8 @@ def ConvertMainToDistributedFunctionPass
     "enzyme::distributed::DistributedDialect"
   ];
   let description = [{
-    Expects a unique func.func @main with a single block. First replaces every
-    sdy.reshard with its operand: breaks come from propagation and reshard
-    points, not from Shardy's reshards. Uses the current Shardy logical-axis
-    analysis to build distributed.function partitioning
+    Expects a unique func.func @main with a single block. Uses the current
+    Shardy logical-axis analysis to build distributed.function partitioning
     axes and indexed sharding metadata, then rewrites the function body to a
     distributed.function with a distributed.yield terminator. If main has
     already been converted, the pass leaves it unchanged.

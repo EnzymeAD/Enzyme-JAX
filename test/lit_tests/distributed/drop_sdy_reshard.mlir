@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --convert-main-to-distributed-function=report-breaks=true %s 2>&1 | FileCheck %s
+// RUN: enzymexlamlir-opt --distributed-strip-shardy --convert-main-to-distributed-function=report-breaks=true %s 2>&1 | FileCheck %s
 // RUN: enzymexlamlir-opt --shardy-to-distributed-pipeline=report-breaks=true %s 2>&1 | FileCheck %s --check-prefix=PIPE
 
 // An sdy.reshard that transposes the mesh axes is replaced by its operand, so

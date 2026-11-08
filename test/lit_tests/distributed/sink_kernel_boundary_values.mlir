@@ -5,14 +5,15 @@
 // no longer needs the first's result as an ordinary operand. The pruning
 // canonicalizations then drop the now-dead result/operand pair: the first
 // kernel keeps only its genuinely-consumed result, and the second keeps none
-// of its own operands.
+// of its own operands. Each kernel keeps its own copy of the constant: the
+// canonicalizer does not hoist constants out of kernel bodies.
 // CHECK-LABEL: func.func @sinks_constant
-// CHECK: %[[CST:.*]] = stablehlo.constant
 // CHECK: %[[K1:.*]] = distributed.DistributedKernel (%{{.*}} : tensor<8xf32>) <
 // CHECK-NEXT: -> (tensor<8xf32>)
 // CHECK: %[[K2:.*]] = distributed.DistributedKernel () <
 // CHECK-NEXT: -> (tensor<8xf32>)
 // CHECK-NEXT: axes ()
+// CHECK-NEXT: %[[CST:.*]] = stablehlo.constant
 // CHECK-NEXT: stablehlo.multiply %[[CST]], %[[CST]]
 // CHECK: stablehlo.add %[[K1]], %[[K2]]
 func.func @sinks_constant(%in: tensor<8xf32>) -> tensor<8xf32> {

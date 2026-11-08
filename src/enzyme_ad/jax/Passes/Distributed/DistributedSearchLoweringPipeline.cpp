@@ -110,10 +110,9 @@ void buildDistributedSearchLoweringPipeline(OpPassManager &pm,
   // candidate ultimately chosen, so it alone stays behind finalizeSchedule
   // (or reorderForLogging, see that parameter's doc comment).
   pm.addPass(createInlineKernelsPass());
-  // Kernel costing splices each kernel's standalone module back in, and that
-  // module carries its own copy of every value the kernel captured from
-  // outside (buildKernelBodyModule). Once inlined, those copies share one
-  // block, so CSE merges them and erases the outer original they replaced.
+  // Once inlined, kernel bodies share one block, so CSE merges the identical
+  // constants each kernel keeps for itself, and any copy of a value a kernel
+  // captured from outside (buildKernelBodyModule) with its outer original.
   pm.addPass(createCSEPass());
   {
     DumpDistributedLoggingCheckpointPassOptions checkpointOptions;

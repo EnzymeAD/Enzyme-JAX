@@ -424,19 +424,17 @@ FailureOr<ModuleOp> buildKernelBodyModule(DistributedKernelOp kernelOp) {
   mapping.map(kernelBody.getArguments(), entry->getArguments());
   builder.setInsertionPointToStart(entry);
 
-  // A kernel body need not be isolated from above: e.g. CSE commons up a
-  // constant used by several sibling kernels and hoists the single copy
-  // just outside all of them. The standalone module built here must be
+  // A kernel body need not be isolated from above, so it may use values
+  // defined in the enclosing body. The standalone module built here must be
   // self-contained regardless, so any operand not already mapped (i.e. not
   // one of the body's own block args or an already-cloned op's result) is
-  // materialized by cloning its defining op first, recursively -- always
-  // safe for the kind of side-effect-free op CSE would have hoisted this
-  // way. Plain recursion over defining ops (rather than a region-ancestor
-  // utility like makeRegionIsolatedFromAbove) is what makes this work at
-  // all here: by the time a capture is discovered, the func body has
-  // already been detached into a brand new, disconnected module, so any
-  // check relying on the two actually sharing a region tree would vacuously
-  // find nothing to capture.
+  // materialized by cloning its defining op first, recursively; captures are
+  // expected to be side-effect-free ops such as constants. Plain recursion over
+  // defining ops (rather than a region-ancestor utility like
+  // makeRegionIsolatedFromAbove) is what makes this work at all here: by the
+  // time a capture is discovered, the func body has already been detached into
+  // a brand new, disconnected module, so any check relying on the two actually
+  // sharing a region tree would vacuously find nothing to capture.
   bool ok = true;
   std::function<void(Value)> materialize =
       [&](Value value) {

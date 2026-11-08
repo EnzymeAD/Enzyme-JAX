@@ -3,7 +3,6 @@
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Pass/PassOptions.h"
 #include "mlir/Transforms/Passes.h"
-#include "shardy/dialect/sdy/transforms/export/passes.h"
 
 namespace mlir::enzyme::distributed {
 
@@ -51,9 +50,9 @@ void registerShardyToDistributedPipeline() {
       "module through kernel clustering. End result: all computation "
       "distributed on maximal logical axes",
       [](OpPassManager &pm, const ShardyToDistributedPipelineOptions &options) {
+        pm.addPass(createStripShardyPass());
         // Merge duplicated computation (e.g. per-layer masks, per-projection
         // tables) before materialization binds each copy to its own axes.
-        // Only copies with equal sdy.sharding merge.
         pm.addPass(createCSEPass());
         ConvertMainToDistributedFunctionPassOptions convertOptions;
         convertOptions.deriveOperators = options.deriveOperators;
@@ -68,18 +67,16 @@ void registerShardyToDistributedPipeline() {
         pm.addPass(
             createMaterializeDistributedCollectivesPass(materializeOptions));
         pm.addPass(createCanonicalizerPass());
-        // Materialization has laid out each copy of duplicated computation
-        // separately, and only their sdy.sharding tells apart copies with
-        // different layouts, so it must stay until after CSE. Identical source
-        // ops were already merged before the analysis, so a recorded
-        // distributed.sharding_choice only separates ops the analysis saw as
-        // distinct.
+        // Merges what materialization and canonicalization made equal. Copies
+        // laid out differently differ in their operands or in their recorded
+        // distributed.sharding_choice, so they stay apart. Identical source ops
+        // were already merged before the analysis, so a recorded choice only
+        // separates ops the analysis saw as distinct.
         pm.addPass(createCSEPass());
         pm.addPass(createClusterDistributedKernelsPass());
         // The last analysis build was Cluster's; the search never sees the
         // recorded choices.
         pm.addPass(createDropShardingChoicePass());
-        pm.addPass(mlir::sdy::createDropShardingAndMeshPass());
         pm.addPass(createDistributedVerifyKernelsPass());
       });
 }

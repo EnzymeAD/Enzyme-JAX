@@ -83,3 +83,32 @@ module @two_distinct_device_local_axes_not_cse {
   %h = distributed.Collective %input : tensor<1xf32> on %p1 : !axis.factor_group<4> to tensor<1xf32> on %p2 : !axis.factor_group<4> reduces () maps %m : !axis.map
   %v = distributed.Await %h : !distributed.asynch_handle<tensor<1xf32>> -> tensor<1xf32>
 }
+
+// -----
+
+// The folder behind --canonicalize keeps each constant in the
+// DistributedFunction or DistributedKernel body that holds it, instead of
+// hoisting it to the module (neither op is IsolatedFromAbove).
+// CHECK-LABEL: module @constants_stay_in_function_and_kernel_bodies
+// CHECK-NOT: stablehlo.constant
+// CHECK: "distributed.DistributedFunction"
+// CHECK: stablehlo.constant dense<2.000000e+00>
+// CHECK: distributed.DistributedKernel
+// CHECK-NOT: distributed.DistributedYield
+// CHECK: stablehlo.constant dense<1.000000e+00>
+module @constants_stay_in_function_and_kernel_bodies {
+  "distributed.DistributedFunction"() <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[]] : unreduced_axes = []>]>, function_type = (tensor<8xf32>) -> tensor<8xf32>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[]] : unreduced_axes = []>]>, sym_name = "main"}> ({
+  ^bb0(%arg0: tensor<8xf32>):
+    %k = distributed.DistributedKernel (%arg0 : tensor<8xf32>) <[<dim_partitioning_axes = [[]] : unreduced_axes = []>]>
+        -> (tensor<8xf32>) <[<dim_partitioning_axes = [[]] : unreduced_axes = []>]>
+        axes () {
+    ^bb0(%a: tensor<8xf32>):
+      %one = stablehlo.constant dense<1.0> : tensor<8xf32>
+      %s = stablehlo.add %a, %one : tensor<8xf32>
+      distributed.DistributedYield (%s : tensor<8xf32>)
+    }
+    %two = stablehlo.constant dense<2.0> : tensor<8xf32>
+    %r = stablehlo.multiply %k, %two : tensor<8xf32>
+    distributed.DistributedYield (%r : tensor<8xf32>)
+  }) : () -> ()
+}

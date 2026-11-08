@@ -15,6 +15,8 @@
 // CANON-NOT: not yet supported
 // CANON: distributed.DistributedCall @mlp
 
+// With the mesh stripped, the module's first op is a function that conversion
+// replaces; the axis ops placed before it must survive the replacement.
 // CHECK-NOT: func.func
 // CHECK-NOT: func.call
 // CHECK: "distributed.DistributedFunction"

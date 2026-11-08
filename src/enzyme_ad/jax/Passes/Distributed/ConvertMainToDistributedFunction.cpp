@@ -201,6 +201,12 @@ static LogicalResult convertFunctionToDistributedFunction(
   axisAnalysis.markRewrite(movedReturnOp, yieldOp);
   movedReturnOp.erase();
 
+  // Axis ops go before the module's first op. When that op is this function,
+  // its replacement takes over as the anchor, so the insertion point outlives
+  // the erase.
+  if (axisBuilder.getInsertionPoint() == Block::iterator(mainFunc)) {
+    axisBuilder.setInsertionPoint(distributedFunction);
+  }
   mainFunc.erase();
   return success();
 }
@@ -417,15 +423,6 @@ struct ConvertMainToDistributedFunctionPass
       signalPassFailure();
       return;
     }
-
-    // Propagation places its own breaks, and an sdy.reshard written by the
-    // user can't be told apart from one Shardy inserted, so every
-    // sdy.reshard is dropped. A user who wants a break writes a reshard
-    // point (see kReshardPointTarget).
-    moduleOp.walk([](mlir::sdy::ReshardOp reshard) {
-      reshard.getResult().replaceAllUsesWith(reshard.getInput());
-      reshard.erase();
-    });
 
     axisBuilder = OpBuilder(moduleOp.getContext());
     axisBuilder->setInsertionPointToStart(&moduleOp.getBodyRegion().front());

@@ -5,10 +5,28 @@
 #include "Dialect.h"
 #include "GrammarRegistry.h"
 
+#include "mlir/Interfaces/FoldInterfaces.h"
 #include "shardy/dialect/sdy/ir/parsers.h"
 #include "shardy/dialect/sdy/ir/printers.h"
 
 namespace mlir::enzyme::distributed {
+
+namespace {
+// Keeps constants in the DistributedFunction or DistributedKernel body that
+// uses them: a function's constant is clustered into a kernel, and a kernel's
+// is sharded with it. Neither op is IsolatedFromAbove, so greedy folding would
+// otherwise hoist constants to the enclosing isolated region (the module, for
+// a DistributedFunction), where they are never clustered and the exported
+// func.func cannot reach them.
+struct DistributedFoldInterface : public DialectFoldInterface {
+  using DialectFoldInterface::DialectFoldInterface;
+
+  bool shouldMaterializeInto(Region *region) const final {
+    return isa<DistributedFunctionOp, DistributedKernelOp>(
+        region->getParentOp());
+  }
+};
+} // namespace
 
 // OperatorAxesAttr prints its axis extents as #sdy.op_sharding_rule prints its
 // factor sizes (`{i=4, j=8}`), through custom<FactorSizes>.
@@ -144,6 +162,7 @@ void mlir::enzyme::distributed::DistributedDialect::initialize() {
 #define GET_OP_LIST
 #include "src/enzyme_ad/jax/Dialect/Distributed/DistributedOps.cpp.inc"
       >();
+  addInterfaces<DistributedFoldInterface>();
   grammarRegistry = std::make_unique<GrammarRegistry>();
   registerBuiltinGrammarEntries(*grammarRegistry);
   derivationCache = std::make_unique<DerivationCache>(getContext());
