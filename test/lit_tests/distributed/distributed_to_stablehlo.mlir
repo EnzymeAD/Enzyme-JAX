@@ -491,3 +491,42 @@ module {
   }) : (!axis.factor_group<2>) -> ()
   distributed.PhysicalMesh @m device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]
 }
+
+// -----
+
+// A non-entry function whose declared dimension has a device-local factor
+// major to a physical one is strided over the devices. It only runs inside the
+// per-device program, so it exports in its local types. Its casts name only
+// the physical factor, as the lowering pipeline emits them.
+// CHECK-LABEL: func.func private @f(
+// CHECK-SAME: %[[LOCAL:.*]]: tensor<2xf32>) -> tensor<2xf32>
+// CHECK: %[[NEGATED:.*]] = stablehlo.negate %[[LOCAL]]
+// CHECK: return %[[NEGATED]]
+// CHECK-LABEL: func.func private @main_per_device(
+// CHECK-SAME: %[[TILE:.*]]: tensor<2xf32>
+// CHECK: call @f(%[[TILE]]) : (tensor<2xf32>) -> tensor<2xf32>
+module {
+  %axes:2 = distributed.GetPhysicalMeshAxes @m : !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>
+  %p1 = axis.factor %axes#1 : !distributed.physical_comm_axis<2, 1><2, 1>
+  %over_p1 = axis.product (%p1 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %local = distributed.DeviceLocalAxis 2 : <2>
+  %local_factor = axis.factor %local : !distributed.device_local_axis<2><2, 1>
+  %over_local = axis.product (%local_factor : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  "distributed.DistributedFunction"(%over_local, %over_p1) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>, function_type = (tensor<4xf32>) -> tensor<4xf32>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>, sym_name = "f", sym_visibility = "private"}> ({
+  ^bb0(%arg0: tensor<4xf32>):
+    %tile = distributed.CastGlobalToLocal %arg0 axes (%over_p1 : !axis.factor_group<2>) : tensor<4xf32> -> tensor<2xf32>
+    %negated = stablehlo.negate %tile : tensor<2xf32>
+    %out = distributed.CastLocalToGlobal %negated axes (%over_p1 : !axis.factor_group<2>) : tensor<2xf32> -> tensor<4xf32>
+    distributed.DistributedYield (%out : tensor<4xf32>)
+  }) : (!axis.factor_group<2>, !axis.factor_group<2>) -> ()
+  "distributed.DistributedFunction"(%over_p1) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, function_type = (tensor<4xf32>) -> tensor<4xf32>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, sym_name = "main"}> ({
+  ^bb0(%arg0: tensor<4xf32>):
+    %tile = distributed.CastGlobalToLocal %arg0 axes (%over_p1 : !axis.factor_group<2>) : tensor<4xf32> -> tensor<2xf32>
+    %r = distributed.DistributedCall @f (%tile : tensor<2xf32>) <[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
+      -> (tensor<2xf32>) <[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
+      axes (%over_p1 : !axis.factor_group<2>)
+    %out = distributed.CastLocalToGlobal %r axes (%over_p1 : !axis.factor_group<2>) : tensor<2xf32> -> tensor<4xf32>
+    distributed.DistributedYield (%out : tensor<4xf32>)
+  }) : (!axis.factor_group<2>) -> ()
+  distributed.PhysicalMesh @m device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]
+}

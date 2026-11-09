@@ -78,7 +78,7 @@ struct HoistedOps {
 // How one argument or result crosses the boundary: the layout entering or
 // leaving the per-device function, the HloSharding of the caller's global
 // value, and the ops moving into @main, if any. Without hoisted ops the
-// caller's sharding is the layout's, and the declared layout must not be
+// caller's sharding is the layout's, so an entry's declared layout must not be
 // strided (SplitDigits).
 struct BoundaryValue {
   BoundaryLayout layout;
@@ -505,7 +505,9 @@ findEpilogues(DistributedFunctionOp function,
 // - a sharded argument used at its global type, other than returned as a
 //   result of the same layout;
 // - a sharded result without a CastLocalToGlobal;
-// - a strided declared layout on a value without hoisted ops.
+// - a strided declared layout on an entry value without hoisted ops. A
+//   non-entry function is called inside the per-device program and exports
+//   only local types, so its striding needs no HloSharding.
 FailureOr<FunctionBoundary> analyzeBoundary(DistributedFunctionOp function,
                                             uint64_t deviceCount,
                                             bool isEntry) {
@@ -571,7 +573,7 @@ FailureOr<FunctionBoundary> analyzeBoundary(DistributedFunctionOp function,
       value.hoisted = std::move(it->second);
       continue;
     }
-    if (value.strided)
+    if (isEntry && value.strided)
       return emitInterleavedError(function);
     bool isSharded = value.layout.localType != argument.getType();
     for (Operation *user : argument.getUsers()) {
@@ -612,7 +614,7 @@ FailureOr<FunctionBoundary> analyzeBoundary(DistributedFunctionOp function,
       value.hoisted = std::move(it->second);
       continue;
     }
-    if (value.strided)
+    if (isEntry && value.strided)
       return emitInterleavedError(function);
     if (auto argument = dyn_cast<BlockArgument>(returned)) {
       const BoundaryValue &argumentValue =
