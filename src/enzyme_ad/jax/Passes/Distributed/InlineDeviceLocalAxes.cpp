@@ -142,9 +142,11 @@ computeDeviceLocalGrowthFactor(ValueRange partitioningAxes,
 }
 
 // Where a DeviceLocalAxis sits within one specific binding: which tensor
-// dimension, and what stride among its (contiguous, minor-most -- this
-// pass's own precondition) sibling DeviceLocalAxis factors on that same
-// dimension. Stride is computed here rather than read off the factor's own
+// dimension, and its stride among the DeviceLocalAxis factors on that
+// dimension, major-first. This is not yet the stride in the grown local
+// dimension: planDeviceLocalReplacements scales it by the extent of the
+// dimension's original local remainder, which sits below them at stride 1.
+// The stride is computed here rather than read off the factor's own
 // axis::getFactorStride, which is relative to its declaring axis, not to
 // this position.
 struct AxisBinding {
