@@ -101,6 +101,33 @@ module @concat_dimension {
 
 // -----
 
+// The fft's transformed dimension is local. With the rule, it is gathered into
+// the fft and sliced out of it into a fresh global axis; without it, the
+// dimension is local from the argument on.
+// BREAK-LABEL: ===== Logical Axes per Value
+// BREAK-NEXT: %arg0 : [%[[ROW:[0-9]+]]] [%[[COL:[0-9]+]]]
+// BREAK-NEXT: %{{[0-9]+}} : [%[[ROW]]] [%[[COL]]]
+// BREAK-NEXT: %{{[0-9]+}} : [%[[ROW]]] [a{{[0-9]+}}(unshardable)]
+// BREAK-NEXT: %{{[0-9]+}} : [%[[ROW]]] [a{{[0-9]+}}]
+// SPREAD-LABEL: ===== Logical Axes per Value
+// SPREAD-NEXT: %arg0 : [%{{[0-9]+}}] [%{{[0-9]+}}(unshardable)]
+// IR-LABEL: module @fft_dimension
+// IR: distributed.Collective
+// IR: stablehlo.fft
+// IR: distributed.Collective
+// NOBREAK-LABEL: module @fft_dimension
+// NOBREAK-NOT: distributed.Collective
+module @fft_dimension {
+  func.func @main(%x: tensor<8x8xcomplex<f32>>) -> tensor<8x8xcomplex<f32>> {
+    %a = stablehlo.exponential %x : tensor<8x8xcomplex<f32>>
+    %f = stablehlo.fft %a, type = FFT, length = [8] : (tensor<8x8xcomplex<f32>>) -> tensor<8x8xcomplex<f32>>
+    %b = stablehlo.exponential %f : tensor<8x8xcomplex<f32>>
+    return %b : tensor<8x8xcomplex<f32>>
+  }
+}
+
+// -----
+
 // The sort makes only the minor 8 of the reshaped dimension local. With the
 // rule, the dimension splits: the major 8 stays one sharded axis from the
 // argument through the sort, and only the minor piece breaks, gathered before
