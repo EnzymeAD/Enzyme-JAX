@@ -11,9 +11,11 @@ logical axes and the entry/result layouts freely. Most workloads therefore
 build in a structural reason for one (a contraction over a sharded
 dimension, a value used both as itself and transposed, ...), with enough
 compute that sharding pays. Others instead freeze a layout that forces a
-particular lowering path, such as a sharded constant. Nothing asserts which
-collectives a winner uses, since the search may legitimately choose another
-decomposition; each case logs the kinds it exported.
+particular lowering path, such as a sharded constant. Most cases don't assert
+which collectives a winner uses, since the search may legitimately choose
+another decomposition, and only log the kinds they exported; a case whose
+coverage depends on the decomposition pins the counts of the kinds that show
+it.
 
 Two cost settings on the same 16-device physical mesh reach different
 winners: the default roofline favours gathers, slices and replication, while
@@ -23,7 +25,7 @@ workload runs under both.
 
 import os
 import re
-from typing import Callable, NamedTuple
+from typing import Callable, NamedTuple, Optional
 
 import numpy as np
 from absl.testing import absltest, parameterized
@@ -129,6 +131,15 @@ def constant_reordered(x):
     return (jnp.reshape(y, x.shape),)
 
 
+def local_digits_split(x):
+    """A vector sharded on one mesh axis, reshaped to (4, 4, 16) with the last
+    dimension sharded on both: the vector's dimension carries two device-local
+    digits (the reshape's 4 and 16 factors) beside its mesh digit, and the
+    collectives around the kernel place them into the local tile. Strides in
+    the wrong order transpose that tile."""
+    return (jnp.reshape(jnp.tanh(x), (4, 4, 16)),)
+
+
 class Workload(NamedTuple):
     fn: Callable
     # One (shape, dtype) per argument; an integer argument is an index into
@@ -145,6 +156,10 @@ class Workload(NamedTuple):
     expects_communication: bool = True
     # Whether the winner must slice a sharded constant (dynamic_slice).
     expects_constant_slice: bool = False
+    # Collective kinds whose exported counts must match exactly, for a case
+    # that covers a layout only one decomposition produces; other kinds are
+    # free.
+    expected_kinds: Optional[dict] = None
 
 
 WORKLOADS = {
@@ -204,6 +219,19 @@ WORKLOADS = {
         result_specs=(PartitionSpec(None, ("a", "b")),),
         expects_communication=False,
         expects_constant_slice=True,
+    ),
+    # Frozen so that the vector's dimension carries two device-local digits
+    # (its 4 and 16 factors) next to its one mesh digit. Both cost settings
+    # keep the digits on one dimension through a collective (the relabeling
+    # at the entry, a local slice, or the all-to-all into the reshaped
+    # layout); a winner resharding the reshaped tensor instead would move
+    # them on separate dimensions, so the all-to-all count is pinned.
+    "local_digits_split": Workload(
+        local_digits_split,
+        [((4 * 4 * 16,), jnp.float32)],
+        argument_specs=(PartitionSpec("b"),),
+        result_specs=(PartitionSpec(None, None, ("a", "b")),),
+        expected_kinds={"all_to_all": 1},
     ),
 }
 
@@ -300,6 +328,12 @@ class DistributedNumericsTest(parameterized.TestCase):
         assert_all_close(
             actual, expected, TOLERANCE, TOLERANCE, context=f"Exported {kinds}."
         )
+        if workload.expected_kinds is not None:
+            self.assertEqual(
+                {kind: kinds.get(kind, 0) for kind in workload.expected_kinds},
+                workload.expected_kinds,
+                "the winner's decomposition does not cover this case's layout",
+            )
 
 
 if __name__ == "__main__":

@@ -20,8 +20,10 @@
  *    factors there are invisible (LowerKernelsPass's isShardableFactor
  *    already ignores them) and never need touching.
  *  - CanonicalizeShardedFactorOrderPass guarantees DeviceLocalAxis factors
- *    are contiguous and minor-most per dimension, so growing a dimension by
- *    their combined extent is always an unambiguous multiply.
+ *    are contiguous and minor-most among each dimension's partitioning
+ *    factors, so growing a dimension by their combined extent is always an
+ *    unambiguous multiply. Within the grown local dimension they sit major
+ *    to the dimension's original local extent, which stays at stride 1.
  *  - This pass only grows a value an op *owns* (its own result); operands
  *    are never grown directly. Every consumer of a value needing growth
  *    trusts that value's own producer to have already grown it, and
@@ -159,15 +161,17 @@ struct AxisBinding {
 using AxisToDimensionMap = llvm::DenseMap<Value, AxisBinding>;
 
 // Converts one getBindingInfoForOperand/Result result (per dimension, the
-// factor-group values contributing to it) into an AxisToDimensionMap.
+// factor-group values contributing to it) into an AxisToDimensionMap. A
+// dimension's factor list is major-first (as axis.product defines it), so
+// its first device-local factor gets the largest stride and its last stride
+// 1. Mesh factors sharing the dimension occupy none of its device-local
+// sub-range, so they don't take part.
 static AxisToDimensionMap
 axisToDimensionMapFromBinding(ArrayRef<SmallVector<Value>> binding) {
   AxisToDimensionMap axisToDim;
   for (auto [dim, factorGroups] : llvm::enumerate(binding)) {
-    // Only DeviceLocalAxis factors advance the running stride: a mesh
-    // factor sharing the slot doesn't occupy any of this dimension's
-    // device-local sub-range.
-    int64_t stride = 1;
+    SmallVector<Value> deviceLocalAxes;
+    SmallVector<uint64_t> extents;
     for (Value factorGroupValue : factorGroups) {
       auto factorGroup =
           dyn_cast<TypedValue<axis::FactorGroupType>>(factorGroupValue);
@@ -184,10 +188,14 @@ axisToDimensionMapFromBinding(ArrayRef<SmallVector<Value>> binding) {
             !isa<DeviceLocalAxisType>(provenance->getType())) {
           continue;
         }
-        axisToDim.try_emplace(*provenance,
-                              AxisBinding{static_cast<unsigned>(dim), stride});
-        stride *= axis::getFactorExtent(factor);
+        deviceLocalAxes.push_back(*provenance);
+        extents.push_back(axis::getFactorExtent(factor));
       }
+    }
+    for (auto [axis, stride] :
+         llvm::zip_equal(deviceLocalAxes, axis::digitStrides(extents))) {
+      axisToDim.try_emplace(axis, AxisBinding{static_cast<unsigned>(dim),
+                                              static_cast<int64_t>(stride)});
     }
   }
   return axisToDim;
@@ -376,18 +384,21 @@ static void applyCollectiveOutputType(DistributedCollectiveOp collectiveOp,
   }
 }
 
-// Where a single factor's same-extent replacement should go: which tensor
-// dimension, and what stride within it.
+// Where a single factor's same-extent replacement goes: which tensor
+// dimension, and its stride within the grown dimension. The dimension's
+// anchor (its local remainder) is the minor-most part of that dimension, at
+// stride 1, so a replacement's stride is its stride among the dimension's
+// device-local factors times the anchor's extent.
 struct DeviceLocalReplacementSite {
   unsigned dim;
   int64_t stride;
 };
 
 // A plan for rewriting one mapping side: which factor positions (indices
-// into the factor list) need to become a ShapeAxisType factor instead of a
+// into the factor list) become a ShapeAxisType factor instead of a
 // DeviceLocalAxisType one, and each affected dimension's combined
-// DeviceLocalAxis extent (needed to place that dimension's own original
-// anchor above them).
+// DeviceLocalAxis extent (what the dimension has grown by, checked against
+// the target type when its anchor is rebuilt).
 struct MappingReplacementPlan {
   llvm::DenseMap<size_t, DeviceLocalReplacementSite> perFactor;
   llvm::DenseMap<unsigned, int64_t> combinedExtentPerDim;
@@ -395,18 +406,22 @@ struct MappingReplacementPlan {
 
 // Figures out where each DeviceLocalAxis factor in one mapping side's flat
 // factor list belongs: which tensor dimension and what stride its
-// same-extent replacement should have there. Prefers `axisToDim` per
-// factor; falls back to the positional scan (named by that dimension's own
-// trailing ShapeAxisType anchor in this same list, with DeviceLocalAxis
-// factors placed minor-most in their existing relative order -- this
-// pass's own contiguous/minor-most precondition) for whichever factors
-// axisToDim doesn't know about.
+// same-extent replacement has there. A factor's dimension comes from
+// `axisToDim`, or positionally for factors axisToDim doesn't know about: a
+// dimension's ShapeAxisType anchor follows its factors in the list (how
+// MaterializeDistributedCollectives builds a mapping), and the pending
+// device-local factors before it are that dimension's, listed major-first.
+// Strides among a dimension's device-local factors are scaled by its
+// anchor's extent when the anchor is reached; a dimension whose anchor isn't
+// listed (an extent-1 anchor canonicalized away) needs no scaling.
 static FailureOr<MappingReplacementPlan> planDeviceLocalReplacements(
     llvm::ArrayRef<TypedValue<axis::AxisFactorType>> factors,
     const AxisToDimensionMap &axisToDim) {
   MappingReplacementPlan plan;
+  // Positions resolved through axisToDim, per dimension, awaiting the
+  // dimension's anchor for their scaling.
+  llvm::DenseMap<unsigned, SmallVector<size_t>> boundIndicesPerDim;
   SmallVector<size_t> pendingIndices;
-  int64_t pendingStride = 1;
   for (auto [idx, factor] : llvm::enumerate(factors)) {
     auto provenance = axis::getFactorProvenanceAxis(factor);
     if (failed(provenance)) {
@@ -417,9 +432,7 @@ static FailureOr<MappingReplacementPlan> planDeviceLocalReplacements(
       if (dimIt != axisToDim.end()) {
         unsigned dim = dimIt->second.dim;
         plan.perFactor[idx] = {dim, dimIt->second.stride};
-        // A real ShapeAxis anchor still present later in this list needs
-        // this dimension's combined extent to shift its own stride -- the
-        // same tally the positional pendingStride below feeds.
+        boundIndicesPerDim[dim].push_back(idx);
         auto [extentIt, inserted] =
             plan.combinedExtentPerDim.try_emplace(dim, 1);
         extentIt->second *= axis::getFactorExtent(factor);
@@ -433,15 +446,30 @@ static FailureOr<MappingReplacementPlan> planDeviceLocalReplacements(
       continue;
     }
     unsigned dim = shapeAxisType.getAxisIndex();
-    for (size_t pendingIdx : pendingIndices) {
-      plan.perFactor[pendingIdx] = {dim, pendingStride};
-      pendingStride *= axis::getFactorExtent(factors[pendingIdx]);
+    int64_t anchorExtent = axis::getFactorExtent(factor);
+    auto boundIt = boundIndicesPerDim.find(dim);
+    if (boundIt != boundIndicesPerDim.end()) {
+      for (size_t boundIdx : boundIt->second) {
+        plan.perFactor[boundIdx].stride *= anchorExtent;
+      }
+      boundIndicesPerDim.erase(boundIt);
     }
     if (!pendingIndices.empty()) {
-      plan.combinedExtentPerDim[dim] = pendingStride;
+      SmallVector<uint64_t> extents;
+      int64_t combinedExtent = 1;
+      for (size_t pendingIdx : pendingIndices) {
+        int64_t extent = axis::getFactorExtent(factors[pendingIdx]);
+        extents.push_back(extent);
+        combinedExtent *= extent;
+      }
+      for (auto [pendingIdx, stride] :
+           llvm::zip_equal(pendingIndices, axis::digitStrides(extents))) {
+        plan.perFactor[pendingIdx] = {dim, static_cast<int64_t>(stride) *
+                                               anchorExtent};
+      }
+      plan.combinedExtentPerDim[dim] = combinedExtent;
     }
     pendingIndices.clear();
-    pendingStride = 1;
   }
   if (!pendingIndices.empty()) {
     // DeviceLocalAxis factor(s) with no anchor to name their dimension,
@@ -459,14 +487,17 @@ static FailureOr<MappingReplacementPlan> planDeviceLocalReplacements(
 // never reordered.
 //
 // A DeviceLocalAxis factor is never dropped or merged: it's REPLACED with a
-// same-extent ShapeAxisType factor. The dimension's original anchor keeps
-// its own original extent -- never touched -- but its stride shifts to sit
-// above the replacement factors. Relabeling like this, rather than merging
-// DeviceLocalAxis's extent into the anchor, is what lets a downstream
-// lowering still see a genuine scatter or gather (a tensor dimension
-// trading places with a mesh dimension) instead of silently collapsing it.
-// It also means this side's own total extent never changes, which keeps
-// axis.map's own lhs/rhs extent invariant satisfied automatically.
+// same-extent ShapeAxisType factor. The dimension's original anchor (the
+// local remainder, which Materialize lists after the dimension's other
+// factors) keeps its own extent and is the minor-most part of the grown
+// dimension, at stride 1; the replacement factors sit above it, at the
+// strides the plan assigns.
+// Relabeling like this, rather than merging DeviceLocalAxis's extent into
+// the anchor, is what lets a downstream lowering still see a genuine
+// scatter or gather (a tensor dimension trading places with a mesh
+// dimension) instead of silently collapsing it. It also means this side's
+// own total extent never changes, which keeps axis.map's own lhs/rhs extent
+// invariant satisfied automatically.
 //
 // Returns the (possibly unchanged) rebuilt value, whether anything actually
 // changed, and whether any DeviceLocalAxis factor was found on this side at
@@ -558,11 +589,10 @@ static FailureOr<std::tuple<Value, bool, bool>> rebuildMappingFactorsForTarget(
       return failure();
     }
     changed = true;
-    rebuilt.push_back(
-        builder
-            .create<axis::AxisFactorOp>(loc, getCanonicalAxis(dim),
-                                        oldAnchorExtent, deviceLocalTotalExtent)
-            .getResult());
+    rebuilt.push_back(builder
+                          .create<axis::AxisFactorOp>(
+                              loc, getCanonicalAxis(dim), oldAnchorExtent, 1)
+                          .getResult());
   }
 
   Value result = changed
