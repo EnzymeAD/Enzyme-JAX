@@ -231,14 +231,22 @@ struct OpenPeel {
   bool sharded;
 };
 
+// The shape of a tensor with one dimension per digit of `digits`, each of the
+// extent `extentOf` gives.
+SmallVector<int64_t> shapeOf(ArrayRef<int> digits,
+                             function_ref<uint64_t(int)> extentOf) {
+  return llvm::map_to_vector(digits, [&](int digit) {
+    return static_cast<int64_t>(extentOf(digit));
+  });
+}
+
 // The chain tensor's shape between steps: one dimension per local digit, in
 // the model's order, holding the digit's pieces no open peel holds.
 SmallVector<int64_t> digitShape(const ChainDigitModel &model,
                                 const PeelShards &shards) {
-  SmallVector<int64_t> shape;
-  for (int digit : model.local())
-    shape.push_back(static_cast<int64_t>(shards.tensorExtent(model, digit)));
-  return shape;
+  return shapeOf(model.local(), [&](int digit) {
+    return shards.tensorExtent(model, digit);
+  });
 }
 
 SmallVector<int64_t> withUnitDimension(SmallVector<int64_t> shape,
@@ -247,9 +255,12 @@ SmallVector<int64_t> withUnitDimension(SmallVector<int64_t> shape,
   return shape;
 }
 
-// The local digits, in local order, that stay local from the peel opened by
-// chain[scatterIndex] until the all-gather on the same atom closes it. The
-// steps in between then find every digit they act on whole.
+// The local digits, in local order, that may donate to the peel opened by
+// chain[scatterIndex]: those that stay local from its scatter until the
+// all-gather on the same atom closes it, so the steps in between find every
+// digit they act on whole. An input digit of a piece that has not been
+// relabeled is left out: until the relabel, the digit is only part of its
+// piece's index, so the peel cannot shard it.
 SmallVector<int> peelFreeDigits(const ChainDigitModel &model,
                                 ArrayRef<PrimitiveStep> chain,
                                 size_t scatterIndex) {
@@ -267,7 +278,7 @@ SmallVector<int> peelFreeDigits(const ChainDigitModel &model,
   assert(close < chain.size() && "an all-gather on its atom closes a peel");
   SmallVector<int> free;
   for (int digit : model.local())
-    if (!leaving.count(digit))
+    if (!leaving.count(digit) && !model.isPendingPieceInput(digit))
       free.push_back(digit);
   return free;
 }
@@ -276,6 +287,35 @@ Value transposeTo(OpBuilder &builder, Location loc, Value tensor,
                   ArrayRef<int64_t> permutation) {
   return builder.create<stablehlo::TransposeOp>(
       loc, tensor, builder.getDenseI64ArrayAttr(permutation));
+}
+
+// Relabels a piece in `current`, which has one dimension per local digit. The
+// input digits at `lhsPositions` (in lhs order) become the output digits of
+// extents `rhsExtents`, placed at the lowest of those positions. A transpose
+// first moves the input digits together at that position, in lhs order, unless
+// they already are, and the other dimensions keep their order.
+Value buildPieceRelabel(OpBuilder &builder, Location loc, Value current,
+                        ArrayRef<size_t> lhsPositions,
+                        ArrayRef<int64_t> rhsExtents) {
+  ArrayRef<int64_t> shape = cast<RankedTensorType>(current.getType()).getShape();
+  size_t first = *llvm::min_element(lhsPositions);
+  SmallVector<int64_t> permutation;
+  for (size_t dimension = 0; dimension < shape.size(); ++dimension)
+    if (!llvm::is_contained(lhsPositions, dimension))
+      permutation.push_back(static_cast<int64_t>(dimension));
+  permutation.insert(permutation.begin() + first, lhsPositions.begin(),
+                     lhsPositions.end());
+  SmallVector<int64_t> relabeled = applyPermutation(shape, permutation);
+  if (!isIdentityPermutation(permutation))
+    current = transposeTo(builder, loc, current, permutation);
+  assert(llvm::product_of(ArrayRef<int64_t>(relabeled).slice(
+             first, lhsPositions.size())) == llvm::product_of(rhsExtents) &&
+         "a relabel keeps the piece's extent");
+  relabeled.erase(relabeled.begin() + first,
+                  relabeled.begin() + first + lhsPositions.size());
+  relabeled.insert(relabeled.begin() + first, rhsExtents.begin(),
+                   rhsExtents.end());
+  return reshapeToDigits(builder, loc, current, relabeled);
 }
 
 // A peel's reduce-scatter on `current`, a tensor whose elements are in
@@ -331,9 +371,14 @@ Value buildPeelGather(OpBuilder &builder, Location loc, Value current,
 // transpose fixes that before the final reshape to the result type. All of
 // these reshapes only regroup row-major elements, so they move no data.
 //
+// A piece relabel (buildPieceRelabel) is emitted where the model reports it:
+// before the first step when the piece's input digits start local, otherwise
+// right after the gather that makes the last of them local. A piece always
+// has a mesh digit on one side, so its chain is never empty.
+//
 // An empty chain moves nothing between devices, but may still relabel the
-// tile's digits: it lowers to that transpose and reshape alone, or to the
-// input itself when the layouts already agree.
+// tile's digits: it lowers to the final transpose and reshape, or to the input
+// itself when the layouts already agree.
 //
 // A peel's scatter shards prime factors of the digits that stay local until
 // its gather (peelFreeDigits, PeelShards::take), merged into one dimension,
@@ -365,6 +410,24 @@ void lowerCollectivePlan(const CollectivePlan &plan,
   SmallVector<OpenPeel> peels;
   int nextPeelId = 0;
   Value current = plan.inputPort;
+  auto modelExtent = [&](int digit) { return model->extent(digit); };
+  // Emits the relabels the model reported for its latest create() or apply().
+  // `current` has one dimension per local digit as of just before them.
+  auto emitRelabels = [&]() {
+    for (const PieceRelabel &relabel : model->relabels()) {
+      SmallVector<int64_t> rhsExtents = shapeOf(relabel.rhsDigits, modelExtent);
+      current = buildPieceRelabel(builder, loc, current, relabel.lhsPositions,
+                                  rhsExtents);
+    }
+    assert((model->relabels().empty() ||
+            cast<RankedTensorType>(current.getType()).getShape() ==
+                ArrayRef<int64_t>(digitShape(*model, shards))) &&
+           "after its relabels the tensor has one dimension per local digit");
+  };
+  if (!model->relabels().empty())
+    current = reshapeToDigits(builder, loc, current,
+                              shapeOf(model->inputOrder(), modelExtent));
+  emitRelabels();
   auto toDigitShape = [&](Value tensor) {
     return reshapeToDigits(builder, loc, tensor, digitShape(*model, shards));
   };
@@ -451,6 +514,10 @@ void lowerCollectivePlan(const CollectivePlan &plan,
     bool applied = model->apply(step, why);
     assert(applied && "a planned chain realizes its collective");
     (void)applied;
+    assert((step.kind != PrimitiveKind::AllToAll || model->relabels().empty()) &&
+           "a piece's mesh atoms are only gathered, as the decomposition never "
+           "fuses a piece component into an all-to-all");
+    emitRelabels();
   }
 
   const std::vector<int> &outputOrder = model->outputOrder();
@@ -510,17 +577,6 @@ struct LowerCollectivesPass
         collective.emitError()
             << "distributed-lower-collectives: could not plan collective ("
             << failureReason << ")";
-        signalPassFailure();
-        return;
-      }
-      // TODO: emit the piece relabels (ChainDigitModel::relabels(): a reshape,
-      // plus a transpose when the input digits are not adjacent) between the
-      // chain's steps. Until then the digit shape the lowering tracks would
-      // diverge from the tensor after a relabel.
-      if (!plan->normalized.pieces.empty()) {
-        collective.emitError()
-            << "distributed-lower-collectives: lowering a collective with an "
-               "indivisible piece is unsupported";
         signalPassFailure();
         return;
       }

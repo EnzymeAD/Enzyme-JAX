@@ -372,6 +372,9 @@ struct PieceRelabel {
   // consecutive and increasing, realizing the relabel needs a transpose that
   // makes them so before the reshape.
   std::vector<size_t> lhsPositions;
+  // The output digits, in the piece's rhs order. A digit's extent is fixed, so
+  // ChainDigitModel::extent gives them whenever they are needed.
+  std::vector<int> rhsDigits;
 };
 
 // The symbolic model behind verifyChainRealizesCollective, applied one step at
@@ -413,10 +416,17 @@ public:
 
   const std::vector<int> &local() const { return localDigits; }
   const std::vector<int> &outputOrder() const { return outputDigits; }
+  // The local digits of the input tile, before any relabel: the layout of the
+  // chain's input.
+  const std::vector<int> &inputOrder() const { return inputDigits; }
   uint64_t extent(int digit) const { return extents[digit]; }
   // The piece relabels the latest create() or apply() performed, in order.
   const std::vector<PieceRelabel> &relabels() const { return lastRelabels; }
 
+  // Whether `digit` is an input digit of a piece that has not been relabeled.
+  // Such a digit is only a part of its piece's row-major index until the
+  // relabel, so it cannot be split.
+  bool isPendingPieceInput(int digit) const;
   // Position of the local digit `digit` in local().
   size_t dimensionOf(int digit) const;
   // Where a gathered `digit` joins local(). A digit on a piece's input side
@@ -480,7 +490,7 @@ private:
   // Mesh atoms currently holding a peel's scattered shard (D17), keyed by
   // their own coordinate rather than a digit in `occupant` or `localDigits`.
   std::vector<bool> selfScattered;
-  std::vector<int> localDigits, outputDigits;
+  std::vector<int> localDigits, outputDigits, inputDigits;
   // Per piece (D18): the digits of its input side in lhs order, the fresh
   // digits of its output side in rhs order, and whether it has been relabeled.
   std::vector<std::vector<int>> pieceInDigits, pieceOutDigits;

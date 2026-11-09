@@ -1353,6 +1353,7 @@ bool ChainDigitModel::setup(std::string &why) {
     outputDigits.push_back(digit);
   }
   expectedFinalPayload = elementBytes * outputElements;
+  inputDigits = localDigits;
   // Pieces whose input digits are all local from the start relabel up front.
   for (size_t k = 0; k < pieceInDigits.size(); ++k)
     relabelIfComplete(k);
@@ -1478,6 +1479,13 @@ void ChainDigitModel::gatherIntoTile(int digit) {
     relabelIfComplete(place->piece);
 }
 
+bool ChainDigitModel::isPendingPieceInput(int digit) const {
+  for (size_t k = 0; k < pieceInDigits.size(); ++k)
+    if (!relabeled[k] && llvm::is_contained(pieceInDigits[k], digit))
+      return true;
+  return false;
+}
+
 // Relabels piece `k` if its input digits are all local and it has not been
 // relabeled: its input digits leave local() and its output digits take the
 // lowest position they held, in rhs order. The payload is unchanged, as both
@@ -1487,11 +1495,12 @@ void ChainDigitModel::relabelIfComplete(size_t k) {
   if (relabeled[k] || !llvm::all_of(pieceInDigits[k],
                                     [&](int digit) { return isLocal(digit); }))
     return;
-  PieceRelabel relabel{k, {}};
+  PieceRelabel relabel{k, {}, {}};
   for (int digit : pieceInDigits[k])
     relabel.lhsPositions.push_back(dimensionOf(digit));
   size_t at = *std::min_element(relabel.lhsPositions.begin(),
                                 relabel.lhsPositions.end());
+  relabel.rhsDigits = pieceOutDigits[k];
   for (int digit : pieceInDigits[k])
     llvm::erase(localDigits, digit);
   localDigits.insert(localDigits.begin() + at, pieceOutDigits[k].begin(),
