@@ -111,7 +111,7 @@ MESH = AbstractMesh(
 # 128-device physical mesh with hand-written tests using a 32-device logical
 # one).
 PHYSICAL_MESH_CONFIG = (
-    'distributed.PhysicalMesh @mesh448 device_target "cpu" axes '
+    'distributed.PhysicalMesh @physical_mesh device_target "cpu" axes '
     "[!distributed.physical_comm_axis<4, 32>,"
     "!distributed.physical_comm_axis<4, 8>, "
     "!distributed.physical_comm_axis<8, 1>]"

@@ -43,17 +43,19 @@ struct InsertPhysicalMeshPass
       return;
     }
 
-    Block *block = &moduleOp.getBodyRegion().front();
+    // Parse into a detached block so a rejected configuration leaves the
+    // module untouched.
+    Block configBlock;
     ParserConfig parserConfig = ParserConfig(moduleOp.getContext(), false);
 
     // Read the configuration
     LogicalResult parseResult = mlir::success();
     if (hasFile) {
       parseResult =
-          mlir::parseSourceFile(configurationFile, block, parserConfig);
+          mlir::parseSourceFile(configurationFile, &configBlock, parserConfig);
     } else {
-      parseResult =
-          mlir::parseSourceString(configurationString, block, parserConfig);
+      parseResult = mlir::parseSourceString(configurationString, &configBlock,
+                                            parserConfig);
     }
 
     if (failed(parseResult)) {
@@ -65,8 +67,9 @@ struct InsertPhysicalMeshPass
 
     // Assert that we read an actual PhysicalMeshOp from the configuration
     // Relies on parsing into a block inserting at the back
-    auto lastInsertedOp = &block->back();
-    PhysicalMeshOp meshOp = dyn_cast<PhysicalMeshOp>(lastInsertedOp);
+    PhysicalMeshOp meshOp = configBlock.empty()
+                                ? PhysicalMeshOp()
+                                : dyn_cast<PhysicalMeshOp>(configBlock.back());
     if (!meshOp) {
       // technically we don't know if the last inserted op is the only op added,
       // but that's fine for our purposes.
@@ -75,6 +78,22 @@ struct InsertPhysicalMeshPass
       signalPassFailure();
       return;
     }
+
+    // Any existing definition is a clash, even one a later pass removes (such
+    // as an sdy.mesh): references to the name would otherwise be ambiguous.
+    if (Operation *existing =
+            SymbolTable::lookupSymbolIn(moduleOp, meshOp.getSymNameAttr())) {
+      InFlightDiagnostic diag =
+          moduleOp.emitError()
+          << "insert-physical-mesh: symbol @" << meshOp.getSymName()
+          << " is already defined by '" << existing->getName() << "'";
+      diag.attachNote(existing->getLoc()) << "defined here";
+      signalPassFailure();
+      return;
+    }
+
+    Block *block = &moduleOp.getBodyRegion().front();
+    block->getOperations().splice(block->end(), configBlock.getOperations());
 
     // Create a GetPhysicalMeshAxesOp to expose the mesh axes
     OpBuilder builder(moduleOp.getContext());

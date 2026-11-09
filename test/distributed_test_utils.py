@@ -36,7 +36,7 @@ NUM_DEVICES = 16
 # A 16-device physical mesh for --insert-physical-mesh: two axes of 4, the
 # first major (stride 4).
 PHYSICAL_MESH_16 = (
-    'distributed.PhysicalMesh @mesh16 device_target "cpu" axes '
+    'distributed.PhysicalMesh @physical_mesh device_target "cpu" axes '
     "[!distributed.physical_comm_axis<4, 4>, "
     "!distributed.physical_comm_axis<4, 1>]"
 )
