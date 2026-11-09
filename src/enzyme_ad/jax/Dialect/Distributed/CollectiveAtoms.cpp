@@ -9,6 +9,43 @@ namespace mlir::enzyme::distributed {
 namespace {
 using TV_AxisFactor = TypedValue<axis::AxisFactorType>;
 using TV_FactorGroup = TypedValue<axis::FactorGroupType>;
+
+// Merges each maximal run of adjacent factors over one axis whose strides
+// chain major-first (a factor's stride is the next one's stride times its
+// extent) into one factor of the combined extent. The run enumerates the
+// same indices in the same order as its factors do, so the group's index
+// space is unchanged; only the cuts between the run's factors disappear.
+//
+// Those cuts are what a mapping side acquires when a dimension that is whole
+// on that side carries the digits of a reshape elsewhere in the program
+// (288 as 2*3*48, say). They describe no data movement of their own, but
+// they would still have to nest with the other side's cuts of that dimension
+// (16*18, say), which can make the pair indivisible for no reason.
+// Replicate factors each have their own axis key and so never merge.
+void mergeChainedFactors(ResolvedGroup &group) {
+  // Compacts in place: `kept` is the number of factors written so far, the
+  // last of which is the run being grown.
+  size_t kept = 0;
+  for (const ResolvedFactor &factor : group) {
+    if (kept > 0) {
+      ResolvedFactor &run = group[kept - 1];
+      if (run.key == factor.key &&
+          run.stride == factor.stride * factor.extent) {
+        run.extent *= factor.extent;
+        run.stride = factor.stride;
+        continue;
+      }
+    }
+    group[kept++] = factor;
+  }
+  group.truncate(kept);
+}
+
+// Registers every factor of `group` as a cut source of `atoms`.
+void registerFactors(CollectiveAtoms &atoms, const ResolvedGroup &group) {
+  for (const ResolvedFactor &factor : group)
+    atoms.addFactor(factor);
+}
 } // namespace
 
 FailureOr<CollectiveFactors> resolveCollectiveFactors(
@@ -18,7 +55,9 @@ FailureOr<CollectiveFactors> resolveCollectiveFactors(
     std::map<AxisKey, TypedValue<axis::AxisTypeInterface>> &axisProvenance,
     size_t &nextReplicateId, CollectiveResolutionError &error) {
   // Resolves a group's factors onto axes; extent-1 factors carry no data and
-  // are dropped. `tileSpace` is the tile a shape-axis factor refers to.
+  // are dropped. `tileSpace` is the tile a shape-axis factor refers to. The
+  // caller registers the result as cut sources (registerFactors), after any
+  // merging it wants.
   auto resolveGroup = [&](TV_FactorGroup group,
                           AtomSpace tileSpace) -> FailureOr<ResolvedGroup> {
     auto factors = axis::getProductProvenanceFactors(group);
@@ -59,14 +98,12 @@ FailureOr<CollectiveFactors> resolveCollectiveFactors(
                                 "or replication axis");
         return failure();
       }
-      ResolvedFactor resolvedFactor{
-          key, extent, static_cast<uint64_t>(axis::getFactorStride(factor)),
-          *provenance};
-      atoms.addFactor(resolvedFactor);
-      resolved.push_back(resolvedFactor);
+      resolved.push_back({key, extent,
+                          static_cast<uint64_t>(axis::getFactorStride(factor)),
+                          *provenance});
       // try_emplace keeps the first provenance seen for a key, matching this
       // function's resolution order (reduction groups, then each mapping
-      // pair's lhs and rhs, then the mesh operands) -- every factor over the
+      // pair's lhs and rhs, then the mesh operands). Every factor over the
       // same key shares one provenance axis, so which occurrence wins
       // doesn't otherwise matter.
       axisProvenance.try_emplace(key, *provenance);
@@ -79,6 +116,7 @@ FailureOr<CollectiveFactors> resolveCollectiveFactors(
     auto resolved = resolveGroup(cast<TV_FactorGroup>(group), spaces.input);
     if (failed(resolved))
       return failure();
+    registerFactors(atoms, *resolved);
     result.reductionGroups.push_back(std::move(*resolved));
   }
 
@@ -94,6 +132,13 @@ FailureOr<CollectiveFactors> resolveCollectiveFactors(
     auto rhs = resolveGroup(rhsGroup, spaces.output);
     if (failed(lhs) || failed(rhs))
       return failure();
+    // Only a mapping side merges: a reduction group or mesh operand lists
+    // digits that are each meaningful on their own. Merging comes before
+    // registering, so the cuts inside a run never become constraints.
+    mergeChainedFactors(*lhs);
+    mergeChainedFactors(*rhs);
+    registerFactors(atoms, *lhs);
+    registerFactors(atoms, *rhs);
     result.pairs.push_back({std::move(*lhs), std::move(*rhs)});
   }
 
@@ -108,11 +153,13 @@ FailureOr<CollectiveFactors> resolveCollectiveFactors(
       resolveGroup(collective.getInputMesh(), AtomSpace::Mesh);
   if (failed(inputMeshFactors))
     return failure();
+  registerFactors(atoms, *inputMeshFactors);
   result.inputMeshFactors = std::move(*inputMeshFactors);
   auto outputMeshFactors =
       resolveGroup(collective.getOutputMesh(), AtomSpace::Mesh);
   if (failed(outputMeshFactors))
     return failure();
+  registerFactors(atoms, *outputMeshFactors);
   result.outputMeshFactors = std::move(*outputMeshFactors);
   return result;
 }

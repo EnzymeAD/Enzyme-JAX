@@ -704,3 +704,81 @@ module @unrecognized_reduction_body {
   }
   %v39 = distributed.Await %h38 : !distributed.asynch_handle<tensor<4xf32>> -> tensor<4xf32>
 }
+
+// -----
+
+// All-gather then slice on a mesh axis of 4, where the gathered 24 is written as chained digits (3,8),(8,1) and cut 4*6 by the input, still fuses into one all-to-all.
+// IR-LABEL: module @gather_then_slice_through_chained_run
+// IR: distributed.Collective
+// IR-NOT: distributed.Collective
+// PLAN: remark: mesh0.0: extent 4 stride 1 in tile(out0.0) out tile(in1.0) => tile-to-tile
+// PLAN-NEXT: in0.0: extent 6 pairs out0.1
+// PLAN-NEXT: in1.0: extent 4 pairs mesh0.0
+// PLAN-NEXT: in1.1: extent 6 pairs out1.0
+// PLAN-NEXT: out0.0: extent 4 pairs mesh0.0
+// PLAN-NEXT: out0.1: extent 6 pairs in0.0
+// PLAN-NEXT: out1.0: extent 6 pairs in1.1
+module @gather_then_slice_through_chained_run {
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>]
+
+  func.func @main() {
+    return
+  }
+
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<4, 1>
+
+  %in0 = axis.getaxis tensor<6x24xf32> 0
+  %in1 = axis.getaxis tensor<6x24xf32> 1
+  %mid0 = axis.getaxis tensor<24x24xf32> 0
+  %mid1 = axis.getaxis tensor<24x24xf32> 1
+  %out0 = axis.getaxis tensor<24x6xf32> 0
+  %out1 = axis.getaxis tensor<24x6xf32> 1
+  %in = tensor.empty() : tensor<6x24xf32>
+
+  %c1_pm_in = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <4, 1>
+  %c1_mesh_in = axis.product (%c1_pm_in : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>)
+  %c1_pm_out = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <4, 1>
+  %c1_mesh_out = axis.product (%c1_pm_out : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>)
+  %c1_p4 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <4, 1>
+  %c1_in0_6 = axis.factor %in0 : !axis.shape_axis<tensor<6x24xf32>, 0> <6, 1>
+  %c1_mid0_3 = axis.factor %mid0 : !axis.shape_axis<tensor<24x24xf32>, 0> <3, 8>
+  %c1_mid0_8 = axis.factor %mid0 : !axis.shape_axis<tensor<24x24xf32>, 0> <8, 1>
+  %c1_in1_24 = axis.factor %in1 : !axis.shape_axis<tensor<6x24xf32>, 1> <24, 1>
+  %c1_mid1_24 = axis.factor %mid1 : !axis.shape_axis<tensor<24x24xf32>, 1> <24, 1>
+  %c1_rep = distributed.ReplicationAxis 4 : !distributed.replication_axis<4>
+  %c1_rep4 = axis.factor %c1_rep : !distributed.replication_axis<4> <4, 1>
+  %c1_p4_out = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <4, 1>
+  %c1_lhs0 = axis.product (%c1_p4 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>, %c1_in0_6 : !axis.axis_factor<!axis.shape_axis<tensor<6x24xf32>, 0>, 6, 1>)
+  %c1_rhs0 = axis.product (%c1_mid0_3 : !axis.axis_factor<!axis.shape_axis<tensor<24x24xf32>, 0>, 3, 8>, %c1_mid0_8 : !axis.axis_factor<!axis.shape_axis<tensor<24x24xf32>, 0>, 8, 1>)
+  %c1_lhs1 = axis.product (%c1_in1_24 : !axis.axis_factor<!axis.shape_axis<tensor<6x24xf32>, 1>, 24, 1>)
+  %c1_rhs1 = axis.product (%c1_mid1_24 : !axis.axis_factor<!axis.shape_axis<tensor<24x24xf32>, 1>, 24, 1>)
+  %c1_lhs2 = axis.product (%c1_rep4 : !axis.axis_factor<!distributed.replication_axis<4>, 4, 1>)
+  %c1_rhs2 = axis.product (%c1_p4_out : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>)
+  %c1_map = axis.map %c1_lhs0, %c1_lhs1, %c1_lhs2 to %c1_rhs0, %c1_rhs1, %c1_rhs2 : [!axis.factor_group<24>, !axis.factor_group<24>, !axis.factor_group<4>] [!axis.factor_group<24>, !axis.factor_group<24>, !axis.factor_group<4>]
+  %c1_h = distributed.Collective %in : tensor<6x24xf32> on %c1_mesh_in : !axis.factor_group<4> to tensor<24x24xf32> on %c1_mesh_out : !axis.factor_group<4> reduces () maps %c1_map : !axis.map
+  %mid = distributed.Await %c1_h : !distributed.asynch_handle<tensor<24x24xf32>> -> tensor<24x24xf32>
+
+  %c2_pm_in = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <4, 1>
+  %c2_mesh_in = axis.product (%c2_pm_in : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>)
+  %c2_pm_out = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <4, 1>
+  %c2_mesh_out = axis.product (%c2_pm_out : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>)
+  %c2_mid0_3 = axis.factor %mid0 : !axis.shape_axis<tensor<24x24xf32>, 0> <3, 8>
+  %c2_mid0_8 = axis.factor %mid0 : !axis.shape_axis<tensor<24x24xf32>, 0> <8, 1>
+  %c2_out0_3 = axis.factor %out0 : !axis.shape_axis<tensor<24x6xf32>, 0> <3, 8>
+  %c2_out0_8 = axis.factor %out0 : !axis.shape_axis<tensor<24x6xf32>, 0> <8, 1>
+  %c2_mid1_24 = axis.factor %mid1 : !axis.shape_axis<tensor<24x24xf32>, 1> <24, 1>
+  %c2_p4 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <4, 1>
+  %c2_out1_6 = axis.factor %out1 : !axis.shape_axis<tensor<24x6xf32>, 1> <6, 1>
+  %c2_p4_in = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <4, 1>
+  %c2_rep = distributed.ReplicationAxis 4 : !distributed.replication_axis<4>
+  %c2_rep4 = axis.factor %c2_rep : !distributed.replication_axis<4> <4, 1>
+  %c2_lhs0 = axis.product (%c2_mid0_3 : !axis.axis_factor<!axis.shape_axis<tensor<24x24xf32>, 0>, 3, 8>, %c2_mid0_8 : !axis.axis_factor<!axis.shape_axis<tensor<24x24xf32>, 0>, 8, 1>)
+  %c2_rhs0 = axis.product (%c2_out0_3 : !axis.axis_factor<!axis.shape_axis<tensor<24x6xf32>, 0>, 3, 8>, %c2_out0_8 : !axis.axis_factor<!axis.shape_axis<tensor<24x6xf32>, 0>, 8, 1>)
+  %c2_lhs1 = axis.product (%c2_mid1_24 : !axis.axis_factor<!axis.shape_axis<tensor<24x24xf32>, 1>, 24, 1>)
+  %c2_rhs1 = axis.product (%c2_p4 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>, %c2_out1_6 : !axis.axis_factor<!axis.shape_axis<tensor<24x6xf32>, 1>, 6, 1>)
+  %c2_lhs2 = axis.product (%c2_p4_in : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>)
+  %c2_rhs2 = axis.product (%c2_rep4 : !axis.axis_factor<!distributed.replication_axis<4>, 4, 1>)
+  %c2_map = axis.map %c2_lhs0, %c2_lhs1, %c2_lhs2 to %c2_rhs0, %c2_rhs1, %c2_rhs2 : [!axis.factor_group<24>, !axis.factor_group<24>, !axis.factor_group<4>] [!axis.factor_group<24>, !axis.factor_group<24>, !axis.factor_group<4>]
+  %c2_h = distributed.Collective %mid : tensor<24x24xf32> on %c2_mesh_in : !axis.factor_group<4> to tensor<24x6xf32> on %c2_mesh_out : !axis.factor_group<4> reduces () maps %c2_map : !axis.map
+  %out = distributed.Await %c2_h : !distributed.asynch_handle<tensor<24x6xf32>> -> tensor<24x6xf32>
+}

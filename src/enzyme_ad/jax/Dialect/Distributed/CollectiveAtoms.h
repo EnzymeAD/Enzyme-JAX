@@ -203,7 +203,9 @@ struct CollectiveResolutionError {
 // factor. Each factor of a reduction group, a mapping pair, or the
 // collective's own input_mesh/output_mesh operand is resolved to one of these
 // and registered as a cut source, so the common atom basis respects a mesh
-// operand's own cuts too; extent-1 factors carry no data and are dropped.
+// operand's own cuts too; extent-1 factors carry no data and are dropped, and
+// a mapping side's chained same-axis run counts as one factor (see
+// resolveCollectiveFactors).
 // Replicate axes are numbered in resolution order: reduction groups first,
 // then each mapping pair's lhs followed by its rhs, then input_mesh and
 // output_mesh last. (In practice a mesh operand holds only physical factors
@@ -234,7 +236,11 @@ FailureOr<CollectiveResolution> resolveCollectiveAtoms(
 // Resolves every factor of `collective` (reduction groups first, then each
 // mapping pair's lhs and rhs, then input_mesh and output_mesh, the order that
 // numbers replicate axes) and registers each as a cut source of `atoms`, which
-// must already have its mesh and tile axes added. `axisProvenance` and
+// must already have its mesh and tile axes added. On a mapping side, a run of
+// adjacent factors over one axis whose strides chain major-first is one
+// factor of the combined extent, so the returned pairs may hold fewer,
+// coarser factors than the axis.map lists; the cuts inside a merged run are
+// not registered as cut sources. `axisProvenance` and
 // `nextReplicateId` are shared across calls so replicate axes of different
 // collectives stay distinct. Does not refine `atoms`; the caller passes every
 // pair of every collective sharing the space to CollectiveAtoms::refine.
@@ -271,17 +277,25 @@ AtomicOperands buildAtomicOperands(const CollectiveResolution &resolution,
                                    ArrayRef<PhysicalCommAxisType> meshAxisTypes,
                                    OpBuilder &builder, Location loc);
 
-// Whether every factor `resolution` resolved already IS one atom -- the
-// property distributed-atomize-collectives's rewrite establishes, and
-// nothing here re-derives: a factor resolves to more than one atom exactly
-// when some other factor mentioned anywhere in the collective cuts partway
-// through it, which is what property (iii) ("equal or disjoint") rules out.
-// Given that, a mesh operand whose factors are each already one atom is
-// automatically disjoint (distinct atoms never overlap) and, since a mesh
-// axis is always registered at its full physical extent (regardless of what
-// the mesh operand's own factors happen to cover -- see
-// resolveCollectiveAtoms's own initial atoms.addAxis calls), covering every
-// one of its atoms is exactly covering the whole axis: this is property (i).
+// Whether every factor `resolution` resolved is already one atom, and every
+// mapping pair is one factor to one factor: the property
+// distributed-atomize-collectives's rewrite establishes.
+//
+// Atomicity is judged on the resolution, not on the axis.map's own factor
+// count: a mapping side listing a chained same-axis run is one resolved
+// factor (see resolveCollectiveFactors), so such a pair counts as one factor
+// to one factor when that merged factor is one atom. Atomize's rewrite
+// nevertheless emits one factor per atom, so IR it has produced is atomic in
+// both senses.
+//
+// Nothing here re-derives the "equal or disjoint" property: a factor resolves
+// to more than one atom exactly when some other factor mentioned anywhere in
+// the collective cuts partway through it. Given that, a mesh operand whose
+// factors are each already one atom is automatically disjoint (distinct atoms
+// never overlap) and, since a mesh axis is always registered at its full
+// physical extent regardless of what the mesh operand's own factors cover
+// (see resolveCollectiveAtoms's initial atoms.addAxis calls), covering every
+// one of its atoms is exactly covering the whole axis.
 bool isCollectiveAtomic(const CollectiveResolution &resolution);
 
 } // namespace mlir::enzyme::distributed
