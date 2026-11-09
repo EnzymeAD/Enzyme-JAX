@@ -134,7 +134,7 @@ public:
   // Breaks are read off the final solution:
   // - Edge: the stretches a meet of the edge's two sides would still find in
   //   conflict, with that conflict as the reason.
-  // - Resharding op: the dimensions whose two sides got their own symbols and
+  // - Reshard point: the dimensions whose two sides got their own symbols and
   //   were not joined by a later merge.
   //
   // Walks the analyzed IR, so it must run before any rewrite.
@@ -205,9 +205,9 @@ private:
   struct PropagationState;
   llvm::DenseMap<Operation *, OperatorRecord> records;
   BlockArgumentToPartitionAxes argToPartitioningAxes;
-  // Input (LHS) and result (RHS) symbols of each resharding op (see
-  // getReshardingOp), one per dimension. A dimension the op may reshard gets
-  // distinct symbols on its two sides; any other shares one.
+  // Input (LHS) and result (RHS) symbols of each reshard point, one per
+  // dimension. A dimension the point breaks gets distinct symbols on its two
+  // sides; any other shares one.
   llvm::DenseMap<Operation *, DimToSymbol> reshardLHSSymbols;
   llvm::DenseMap<Operation *, DimToSymbol> reshardRHSSymbols;
   // Explicit view casts assign logical axes to serialized SSA factors.
@@ -303,12 +303,12 @@ private:
                                              const PropagationState &state);
   void validateLogicalAxisAssignments();
   // Internal implementation for either a producer (lhs) or consumer (rhs) of a
-  // tensor. The generic-op overload below dispatches to the overloads for an
-  // operator record and for a resharding op, depending on the op.
+  // tensor. The generic-op overload below dispatches to these, for an operator
+  // record and for a reshard point, depending on the op.
   TensorAxesToPartitionAxes getTensorPartitionDims(const OperatorRecord &record,
                                                    bool isLHS, int valueIdx);
   std::optional<TensorAxesToPartitionAxes>
-  getTensorPartitionDims(ReshardingOp reshard, bool isLHS);
+  getReshardPointPartitionDims(Operation *reshard, bool isLHS);
   // Mapping for a view cast or anchor `op`, read from its explicit
   // partitioning_axes operands.
   std::optional<TensorAxesToPartitionAxes>
@@ -381,13 +381,24 @@ mlir::RankedTensorType getLocalTensorType(
 // across the mesh, otherwise a LogicalMeshAxesOp. Device-local axes stay in a
 // tensor's axes so every factor keeps its position within its dimension.
 //
-// Always creates a new op. Callers own their symbol-to-factor cache (and any
-// reuse of axes the wider analysis already knows about) and call this only on
-// a cache miss.
+// Always creates a new op. Most callers want getOrCreateLogicalAxisFactor,
+// which reuses existing factors.
 mlir::TypedValue<mlir::enzyme::axis::AxisFactorType>
 createLogicalAxisFactor(axis::AxisSymbol symbol,
                         ShardyLogicalAxisAnalysis &axisAnalysis,
                         mlir::OpBuilder &builder, mlir::Location loc);
+
+// Returns the one axis factor for `symbol`, creating it on first request.
+// `symbolToFactor` is the caller's cache and is updated on a miss. The factor
+// is the SSA value an anchor bound the symbol to in `axisAnalysis` if there is
+// one, otherwise a new factor from createLogicalAxisFactor.
+mlir::TypedValue<mlir::enzyme::axis::AxisFactorType>
+getOrCreateLogicalAxisFactor(
+    axis::AxisSymbol symbol, ShardyLogicalAxisAnalysis &axisAnalysis,
+    mlir::OpBuilder &builder, mlir::Location loc,
+    llvm::DenseMap<axis::AxisSymbol,
+                   mlir::TypedValue<mlir::enzyme::axis::AxisFactorType>>
+        &symbolToFactor);
 
 } // namespace mlir::enzyme::distributed
 

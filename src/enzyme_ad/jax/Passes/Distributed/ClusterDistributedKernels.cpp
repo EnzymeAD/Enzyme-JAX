@@ -241,26 +241,9 @@ struct ClusterDistributedKernelsPass
 
   ClusterDistributedKernelsPass() = default;
 
-  // Materializes an axis value for a symbol not already anchored in the IR: a
-  // LogicalMeshAxesOp, or a DeviceLocalAxisOp for a symbol that must never be
-  // sharded across the mesh.
   TV_AxisFactor getOrCreateLogicalAxisForSymbol(axis::AxisSymbol symbol) {
-    // if present, return
-    auto it = symbolToLogicalAxis.find(symbol);
-    if (it != symbolToLogicalAxis.end()) {
-      return it->second;
-    }
-    if (Value logicalAxis = axisAnalysis.getLogicalAxis(symbol)) {
-      auto factor = cast<TV_AxisFactor>(logicalAxis);
-      symbolToLogicalAxis[symbol] = factor;
-      return factor;
-    }
-    // otherwise, we need to instantiate a new axis,
-    // then turn it into a factor.
-    auto as_factor =
-        createLogicalAxisFactor(symbol, axisAnalysis, *axis_builder, *axis_loc);
-    symbolToLogicalAxis[symbol] = as_factor;
-    return as_factor;
+    return getOrCreateLogicalAxisFactor(symbol, axisAnalysis, *axis_builder,
+                                        *axis_loc, symbolToLogicalAxis);
   }
 
   llvm::SmallVector<TV_AxisFactor>

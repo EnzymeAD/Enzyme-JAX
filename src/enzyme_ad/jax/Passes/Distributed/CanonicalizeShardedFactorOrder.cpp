@@ -1346,7 +1346,7 @@ struct CanonicalizeShardedFactorOrderPass
             break; // fall through to the exotic-op check below
           }
 
-          if (getReshardingOp(op)) {
+          if (isReshardPoint(op)) {
             if (seenUnimplementedReshard.insert(op->getName()).second) {
               op->emitRemark() << op->getName()
                                << ": collective canonicalizing rewrite not yet "

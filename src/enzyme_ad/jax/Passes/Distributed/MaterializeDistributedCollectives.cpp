@@ -41,9 +41,9 @@ static llvm::SmallVector<Value> asValues(const RangeT &groups) {
 static void removeExistingReshards(Operation *scopeOp) {
   std::vector<Operation *> toRemove;
   scopeOp->walk([&](Operation *op) {
-    if (std::optional<ReshardingOp> reshard = getReshardingOp(op)) {
+    if (isReshardPoint(op)) {
       toRemove.push_back(op);
-      reshard->result.replaceAllUsesWith(reshard->input);
+      op->getResult(0).replaceAllUsesWith(op->getOperand(0));
     }
   });
   for (Operation *op : toRemove) {

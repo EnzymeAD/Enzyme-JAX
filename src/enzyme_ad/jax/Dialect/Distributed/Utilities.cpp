@@ -177,7 +177,7 @@ getOrSynthesizeOpShardingRule(::mlir::Operation *op) {
   if (!op ||
       isa<::mlir::CallOpInterface, PartitioningAnchorOpInterface,
           DistributedCollectiveOp, DistributedAwait>(op) ||
-      getReshardingOp(op)) {
+      isReshardPoint(op)) {
     return {};
   }
 
@@ -419,13 +419,6 @@ getReshardPointBrokenDims(::mlir::Operation *op) {
     return fail("expected only pass-through factors");
   }
   return broken;
-}
-
-std::optional<ReshardingOp> getReshardingOp(::mlir::Operation *op) {
-  if (isReshardPoint(op)) {
-    return ReshardingOp{op, op->getOperand(0), op->getResult(0)};
-  }
-  return std::nullopt;
 }
 
 CollectiveAndAwait

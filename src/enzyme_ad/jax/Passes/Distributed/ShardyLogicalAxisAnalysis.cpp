@@ -228,7 +228,7 @@ void ShardyLogicalAxisAnalysis::markRewrite(Operation *from, Operation *to) {
 llvm::SmallVector<axis::AxisSymbol>
 ShardyLogicalAxisAnalysis::getReductionAxes(OpResult result) {
   Operation *op = result.getOwner();
-  // Ops without a record (resharding ops, for one) reduce nothing.
+  // Ops without a record (reshard points, for one) reduce nothing.
   auto it = records.find(op);
   if (it == records.end()) {
     return {};
@@ -601,16 +601,16 @@ void ShardyLogicalAxisAnalysis::buildInitialSymbolsFor(
   for (Operation &opRef : bodyBlock.getOperations()) {
     Operation *op = &opRef;
 
-    if (std::optional<ReshardingOp> reshard = getReshardingOp(op)) {
+    if (isReshardPoint(op)) {
       FailureOr<llvm::SmallVector<bool>> reshardedDims =
           getReshardPointBrokenDims(op);
       if (failed(reshardedDims)) {
         valid = false;
         return;
       }
-      auto type = cast<RankedTensorType>(reshard->result.getType());
-      assert(type.hasStaticShape() && reshard->input.getType() == type &&
-             "a resharding op keeps its static tensor type");
+      auto type = cast<RankedTensorType>(op->getResult(0).getType());
+      assert(type.hasStaticShape() && op->getOperand(0).getType() == type &&
+             "a reshard point keeps its static tensor type");
       auto &lhs_list = reshardLHSSymbols[op];
       auto &rhs_list = reshardRHSSymbols[op];
       for (auto [dimIdx, resharded] : llvm::enumerate(*reshardedDims)) {
@@ -673,12 +673,12 @@ ShardyLogicalAxisAnalysis::getTensorPartitionDims(const OperatorRecord &record,
 }
 
 std::optional<ShardyLogicalAxisAnalysis::TensorAxesToPartitionAxes>
-ShardyLogicalAxisAnalysis::getTensorPartitionDims(ReshardingOp reshard,
-                                                  bool isLHS) {
-  // A reshard the analysis did not visit (one nested in a region) has no
+ShardyLogicalAxisAnalysis::getReshardPointPartitionDims(Operation *reshard,
+                                                        bool isLHS) {
+  // A reshard point the analysis did not visit (one nested in a region) has no
   // symbols and so no mapping.
   auto &symbolMap = isLHS ? reshardRHSSymbols : reshardLHSSymbols;
-  auto symbolIt = symbolMap.find(reshard.op);
+  auto symbolIt = symbolMap.find(reshard);
   if (symbolIt == symbolMap.end()) {
     return std::nullopt;
   }
@@ -697,8 +697,8 @@ ShardyLogicalAxisAnalysis::getTensorPartitionDims(Operation *op, bool isLHS,
           AnchorPartitioningOp>(op)) {
     return getTensorPartitionDimsFromPartitioningAxes(op);
   }
-  if (std::optional<ReshardingOp> reshard = getReshardingOp(op)) {
-    return getTensorPartitionDims(*reshard, isLHS);
+  if (isReshardPoint(op)) {
+    return getReshardPointPartitionDims(op, isLHS);
   }
   // A localized DistributedCall is a call like any other: its operands and
   // results carry the callee's argument and result axes, and are bound to
@@ -785,7 +785,7 @@ void ShardyLogicalAxisAnalysis::validateLogicalAxisAssignments() {
 }
 
 static bool isSettledUpFront(Operation *op) {
-  return getReshardingOp(op).has_value() ||
+  return isReshardPoint(op) ||
          isa<DistributedCastGlobalToLocalOp, DistributedCastLocalToGlobalOp,
              AnchorPartitioningOp>(op);
 }
@@ -1477,7 +1477,7 @@ void ShardyLogicalAxisAnalysis::printBreakReport(llvm::raw_ostream &os) {
   //     to=stablehlo.add(1) tensor=tensor<8x8xf32> dim=0 stride=1
   //     from-digits=8 to-digits=8 from-loc=loc(...) to-loc=loc(...)
   // For an edge, `from` is the produced value (`op#result`, `arg#N`) and `to`
-  // is the use (`op(operand)`). For a resharding op, `from` is its input use
+  // is the use (`op(operand)`). For a reshard point, `from` is its input use
   // and `to` its result value. The digits are each side's extents in the
   // stretch, major-first, with `L` marking a local digit. Reading the final
   // solution changes nothing: `conflicts` only plans a meet, and `resolve` only
@@ -1552,20 +1552,17 @@ void ShardyLogicalAxisAnalysis::printBreakReport(llvm::raw_ostream &os) {
           }
         }
       }
-      // A resharding op gives its input and result their own symbols up front
+      // A reshard point gives its input and result their own symbols up front
       // (see buildInitialSymbolsFor), so its sides never conflict in a merge.
       // A dimension is broken if they still resolve differently, i.e. no
       // later merge joined them.
-      std::optional<ReshardingOp> reshard = getReshardingOp(&op);
-      if (!reshard) {
+      if (!isReshardPoint(&op)) {
         continue;
       }
       const DimToSymbol &lhsSymbols = reshardLHSSymbols.at(&op);
       const DimToSymbol &rhsSymbols = reshardRHSSymbols.at(&op);
-      OpOperand &input =
-          *llvm::find_if(op.getOpOperands(), [&](OpOperand &use) {
-            return use.get() == reshard->input;
-          });
+      OpOperand &input = op.getOpOperand(0);
+      Value result = op.getResult(0);
       for (auto [dim, lhs, rhs] : llvm::enumerate(lhsSymbols, rhsSymbols)) {
         llvm::SmallVector<axis::AxisSymbol> lhsDigits =
             axisConstraints.resolve(lhs);
@@ -1574,9 +1571,9 @@ void ShardyLogicalAxisAnalysis::printBreakReport(llvm::raw_ostream &os) {
         if (lhsDigits == rhsDigits) {
           continue;
         }
-        printBreak("reshard-point", reshard->result, describeUse(input),
-                   describeValue(reshard->result), op.getLoc(), op.getLoc(),
-                   dim, /*stride=*/1, lhs.getExtent(), lhsDigits, rhsDigits);
+        printBreak("reshard-point", result, describeUse(input),
+                   describeValue(result), op.getLoc(), op.getLoc(), dim,
+                   /*stride=*/1, lhs.getExtent(), lhsDigits, rhsDigits);
       }
     }
   }
@@ -1666,5 +1663,23 @@ createLogicalAxisFactor(axis::AxisSymbol symbol,
         builder.create<LogicalMeshAxesOp>(loc, symbol.getExtent()).getAxis();
   }
   return axis::viewAxisAsFactor(axisValue, builder, loc);
+}
+
+TypedValue<axis::AxisFactorType> getOrCreateLogicalAxisFactor(
+    axis::AxisSymbol symbol, ShardyLogicalAxisAnalysis &axisAnalysis,
+    OpBuilder &builder, Location loc,
+    llvm::DenseMap<axis::AxisSymbol, TypedValue<axis::AxisFactorType>>
+        &symbolToFactor) {
+  if (auto it = symbolToFactor.find(symbol); it != symbolToFactor.end()) {
+    return it->second;
+  }
+  TypedValue<axis::AxisFactorType> factor;
+  if (Value anchored = axisAnalysis.getLogicalAxis(symbol)) {
+    factor = cast<TypedValue<axis::AxisFactorType>>(anchored);
+  } else {
+    factor = createLogicalAxisFactor(symbol, axisAnalysis, builder, loc);
+  }
+  symbolToFactor[symbol] = factor;
+  return factor;
 }
 } // namespace mlir::enzyme::distributed

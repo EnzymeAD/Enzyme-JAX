@@ -29,38 +29,14 @@ using TV_FactorGroup = mlir::TypedValue<mlir::enzyme::axis::FactorGroupType>;
 using TensorPartitioningAxes =
     ShardyLogicalAxisAnalysis::SymbolsPerPartitioningAxis;
 
-// Lazily materializes one axis value per logical symbol: the SSA factor an
-// anchor bound it to, else a LogicalMeshAxesOp, or a DeviceLocalAxisOp for a
-// symbol that must never be sharded across the mesh. Device-local axes stay
-// in each tensor's axes so every factor keeps its position within its
-// dimension.
-static TV_AxisFactor getOrCreateLogicalAxisForSymbol(
-    axis::AxisSymbol symbol, ShardyLogicalAxisAnalysis &axisAnalysis,
-    OpBuilder &axisBuilder, Location axisLoc,
-    llvm::DenseMap<axis::AxisSymbol, TV_AxisFactor> &symbolToLogicalAxis) {
-  auto it = symbolToLogicalAxis.find(symbol);
-  if (it != symbolToLogicalAxis.end()) {
-    return it->second;
-  }
-  if (Value anchored = axisAnalysis.getLogicalAxis(symbol)) {
-    auto factor = cast<TV_AxisFactor>(anchored);
-    symbolToLogicalAxis[symbol] = factor;
-    return factor;
-  }
-  auto as_factor =
-      createLogicalAxisFactor(symbol, axisAnalysis, axisBuilder, axisLoc);
-  symbolToLogicalAxis[symbol] = as_factor;
-  return as_factor;
-}
-
 // Wraps one logical axis factor as a factor-group operand for function
 // metadata.
 static TV_FactorGroup getOrCreatePartitioningAxisGroup(
     axis::AxisSymbol symbol, ShardyLogicalAxisAnalysis &axisAnalysis,
     OpBuilder &axisBuilder, Location axisLoc,
     llvm::DenseMap<axis::AxisSymbol, TV_AxisFactor> &symbolToLogicalAxis) {
-  auto factor = getOrCreateLogicalAxisForSymbol(
-      symbol, axisAnalysis, axisBuilder, axisLoc, symbolToLogicalAxis);
+  auto factor = getOrCreateLogicalAxisFactor(symbol, axisAnalysis, axisBuilder,
+                                             axisLoc, symbolToLogicalAxis);
   return axis::viewFactorsAsProduct(factor, axisBuilder, axisLoc);
 }
 
@@ -231,9 +207,8 @@ struct ConvertMainToDistributedFunctionPass
     for (const auto &dimSymbols : dims) {
       SmallVector<Value> factors;
       for (axis::AxisSymbol symbol : dimSymbols) {
-        factors.push_back(getOrCreateLogicalAxisForSymbol(
-            symbol, axisAnalysis, *axisBuilder, *axisLoc,
-            symbolToLogicalAxis));
+        factors.push_back(getOrCreateLogicalAxisFactor(
+            symbol, axisAnalysis, *axisBuilder, *axisLoc, symbolToLogicalAxis));
       }
       groups.push_back(
           axis::viewFactorsAsProduct(factors, *axisBuilder, *axisLoc));

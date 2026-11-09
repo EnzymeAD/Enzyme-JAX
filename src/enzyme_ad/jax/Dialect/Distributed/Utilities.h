@@ -143,17 +143,6 @@ bool runsUnsharded(::mlir::Operation *op);
 ::mlir::FailureOr<::llvm::SmallVector<bool>>
 getReshardPointBrokenDims(::mlir::Operation *op);
 
-// An op that only moves one tensor between shardings: a reshard point.
-// Collective materialization replaces it with its input and places whatever
-// collective the two sides' axes then require.
-struct ReshardingOp {
-  ::mlir::Operation *op;
-  ::mlir::Value input;
-  ::mlir::Value result;
-};
-
-std::optional<ReshardingOp> getReshardingOp(::mlir::Operation *op);
-
 struct CollectiveAndAwait {
   ::mlir::enzyme::distributed::DistributedCollectiveOp collective;
   ::mlir::enzyme::distributed::DistributedAwait await;
