@@ -237,6 +237,9 @@ struct MakeReplicationsExplicitPass
     GreedyRewriteConfig config;
     config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Disabled);
     if (failed(applyPatternsGreedily(module, std::move(patterns), config))) {
+      mlir::emitError(module.getLoc())
+          << "distributed-make-replications-explicit: greedy rewrite did not "
+             "converge";
       signalPassFailure();
       return;
     }

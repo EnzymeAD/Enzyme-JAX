@@ -26,8 +26,8 @@
 // exact, complete byte content for this fixture's winning candidate, not a
 // partial match (scored_at_ms varies run to run, so it alone is matched
 // loosely). heuristic_score is the negation of summary.total_time
-// (scoreLowered computes score = 0.0 - result.makespan), so the exact-text pin
-// also cross-checks the two literals against each other. This candidate fully
+// (scoreLoweredModule computes score = 0.0 - result.makespan), so the
+// exact-text pin also cross-checks the two literals against each other. This candidate fully
 // serializes both logical axes within one device (see the PARENTINFO comment
 // below), so no communication remains by the 03-final checkpoint and both
 // collectives counts are 0. Its two dot_generals are 1x2 . 2x1, flops=4

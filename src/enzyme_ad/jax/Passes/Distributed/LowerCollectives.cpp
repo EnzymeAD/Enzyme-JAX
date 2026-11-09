@@ -567,13 +567,9 @@ struct LowerCollectivesPass
       std::optional<CollectivePlan> plan = planCollective(
           collective, meshAxisTypes, params, failureReason, PlanOptions{});
       if (!plan) {
-        // A hard pass failure, not a diagnostic recorded for the caller to
-        // inspect: a search candidate this happens on simply fails to lower
-        // (StrategyScorer::score already treats a failed lowering pipeline
-        // as an infeasible, -infinity-scored candidate), and the eventual
-        // winner is never expected to reach this pass with an unplannable
-        // collective at all, since it was already lowered successfully once
-        // during scoring.
+        // Fails the pass rather than continuing. A search candidate with an
+        // unplannable collective fails to lower, and a candidate that lowers
+        // has every collective planned.
         collective.emitError()
             << "distributed-lower-collectives: could not plan collective ("
             << failureReason << ")";

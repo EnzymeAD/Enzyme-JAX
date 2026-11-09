@@ -15,7 +15,7 @@
 
 // llvm::json sorts Main/info.json's keys alphabetically, so this pins the
 // exact, complete byte content for this fixture, not a partial match.
-// INFOJSON: {"best_candidate_uid":13,"commit_or_version":"deadbeef","finalized_candidate_uids":[5,7,11,10,12,6,8,9,13],"input_module_name":"testmod","num_candidates_infeasible":0,"num_candidates_pipeline_errored":0,"num_candidates_scored":12,"num_logical_axes":2}
+// INFOJSON: {"best_candidate_uid":13,"commit_or_version":"deadbeef","finalized_candidate_uids":[5,7,11,10,12,6,8,9,13],"input_module_name":"testmod","num_candidates_pipeline_errored":0,"num_candidates_scored":12,"num_logical_axes":2}
 
 // Each scored candidate's dumped clone carries its own uid, which varies per
 // candidate, so this pins only the attribute's shape. The checkpoint-dump

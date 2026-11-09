@@ -984,7 +984,7 @@ static std::string describeTimeline(const TimelineResult &result,
   return text;
 }
 
-// The ScheduleGraph and TimelineResult a feasible scoreLowered() call builds
+// The ScheduleGraph and TimelineResult a scoreLoweredModule() call builds
 // to compute its makespan, kept so per-candidate logging can serialize them.
 struct ScoredSchedule {
   ScheduleGraph graph;
@@ -1146,9 +1146,9 @@ static llvm::json::Array axisBindingsToJson(const StrategySearchNode &node) {
 // plus schedule.json when `schedule` is present (a feasible, fully simulated
 // candidate).
 //
-// Called for every scored candidate, including a pipeline failure or an
-// infeasible collective graph. Both have no `schedule`, so their info.json
-// has no `summary` block and no schedule.json is written.
+// Called for every scored candidate, failed ones included. A failed candidate
+// (pipeline or schedule graph) has no `schedule`, so its info.json has no
+// `summary` block and no schedule.json is written.
 // `numCollectivesBefore`/`numCollectivesAfter` are absent when the pipeline
 // did not reach both counting checkpoints (see
 // DumpDistributedLoggingCheckpointPass), as always happens on a pipeline
@@ -1159,7 +1159,7 @@ static llvm::json::Array axisBindingsToJson(const StrategySearchNode &node) {
 // distinct from the candidate's uid/parent_uid (search-tree shape).
 static LogicalResult writeCandidateLog(
     ModuleOp originalModule, llvm::StringRef loggingRoot,
-    const StrategySearchNode &node, bool pipelineOk, double heuristicScore,
+    const StrategySearchNode &node, bool candidateOk, double heuristicScore,
     const std::optional<ScoredSchedule> &schedule,
     std::optional<int64_t> numCollectivesBefore,
     std::optional<int64_t> numCollectivesAfter, int64_t scoredSequence,
@@ -1178,7 +1178,7 @@ static LogicalResult writeCandidateLog(
       node.getParentUid()
           ? llvm::json::Value(static_cast<int64_t>(*node.getParentUid()))
           : llvm::json::Value(nullptr);
-  info["pipeline_ok"] = pipelineOk;
+  info["pipeline_ok"] = candidateOk;
   info["heuristic_score"] = jsonDoubleOrNull(heuristicScore);
   info["num_collectives_before"] = jsonInt64OrNull(numCollectivesBefore);
   info["num_collectives_after"] = jsonInt64OrNull(numCollectivesAfter);
@@ -1219,20 +1219,24 @@ static LogicalResult writeCandidateLog(
 }
 
 // Scores a module that lowered successfully, describing the score in `note`.
-// A feasible module's graph and timeline are returned in `schedule` for
-// logging; an infeasible module scores -infinity, leaves `schedule` unset, and
-// reports why in `planFailure`.
+// The graph and timeline are returned in `schedule` for logging.
+//
+// The schedule graph can still be infeasible after a successful pipeline, and
+// no pass reports that. The reason is left in `note` instead:
+//   - an unresolvable or cyclic call, or an infeasible callee graph
+//   - no unique physical mesh
+// An unplannable collective cannot reach here, since LowerCollectives fails the
+// pipeline first. The module then scores -infinity and leaves `schedule` unset,
+// which the caller treats as a failed candidate.
 static double scoreLoweredModule(ModuleOp lowered, std::string &note,
-                                 std::optional<ScoredSchedule> &schedule,
-                                 std::string &planFailure) {
+                                 std::optional<ScoredSchedule> &schedule) {
   // `lowered` is a disposable, one-shot clone with no surrounding
   // AnalysisManager to cache through (see cloneAndApplyDecisions). The graph
   // is built directly with buildScheduleGraph, which returns it by value so
   // it can be moved into `schedule` below.
   ScheduleGraph graph = buildScheduleGraph(lowered);
   if (!graph.feasible) {
-    planFailure = graph.failureReason;
-    note = "collective planning failed: " + graph.failureReason;
+    note = "schedule graph infeasible (" + graph.failureReason + ")";
     return -std::numeric_limits<double>::infinity();
   }
   // The graph build has already found the unique physical mesh.
@@ -1264,11 +1268,9 @@ class StrategyScorer : public BeamSearchScorerBase<StrategySearchNode> {
   BeamSearchQueueBase<StrategySearchNode> &queue;
   StrategyCompleterBase &completer;
   size_t numScored = 0;
-  size_t numPlanFailures = 0;
-  std::string firstPlanFailure;
-  // Candidates whose nested PassManager in cloneAndApplyDecisions failed
-  // (pipelineOk=false). numPlanFailures separately counts candidates that
-  // lowered but scored -infinity because a collective could not be planned.
+  // Candidates that failed to produce a schedule: the nested PassManager in
+  // cloneAndApplyDecisions failed (pipelineOk=false) or the lowered module's
+  // schedule graph was infeasible.
   size_t numPipelineErrors = 0;
   // Start time for scored_at_ms: candidates log elapsed time since this
   // search run started (steady_clock, immune to wall-clock adjustments)
@@ -1294,23 +1296,9 @@ public:
         failOnBadCandidate(failOnBadCandidate),
         sawBadCandidate(sawBadCandidate), queue(queue), completer(completer) {}
 
-  // Search statistics: candidates scored, how many of those lowered but had a
-  // collective that could not be planned, and the first such reason.
+  // Search statistics: candidates scored, and how many failed.
   size_t getNumScored() const { return numScored; }
-  size_t getNumPlanFailures() const { return numPlanFailures; }
-  const std::string &getFirstPlanFailure() const { return firstPlanFailure; }
   size_t getNumPipelineErrors() const { return numPipelineErrors; }
-
-  // Scores a lowered search candidate (see scoreLoweredModule), counting an
-  // infeasible one in the search statistics.
-  double scoreLowered(ModuleOp lowered, std::string &note,
-                      std::optional<ScoredSchedule> &schedule) {
-    std::string planFailure;
-    double score = scoreLoweredModule(lowered, note, schedule, planFailure);
-    if (!schedule && numPlanFailures++ == 0)
-      firstPlanFailure = planFailure;
-    return score;
-  }
 
   // Applies and lowers the candidate's decisions on a clone, then scores it.
   // Pipeline:
@@ -1333,9 +1321,17 @@ public:
   // parameters come from the physical mesh's metadata, else abstract
   // defaults.
   //
-  // A candidate is infeasible, and scores -infinity, if its lowering pipeline
-  // fails or any of its collectives cannot be planned.
+  // A candidate fails if its lowering pipeline fails (including a collective
+  // that cannot be planned) or its schedule graph is infeasible. A failure
+  // ends the search with a pass failure under fail-on-bad-candidate, the
+  // default. With it off, the candidate scores -infinity.
   double score(const std::shared_ptr<StrategySearchNode> &node) override {
+    // After an abort nothing uses a score (the queue ignores pushes and the
+    // runners stop), so skip the lowering a sibling in the same batch would
+    // cost. Skipped candidates are neither counted nor logged.
+    if (sawBadCandidate)
+      return -std::numeric_limits<double>::infinity();
+
     // Complete decisions on a throwaway clone so scoring can see a fully
     // decided candidate without narrowing what the real search explores.
     // clone() keeps `node`'s uid: the copy is discarded after scoring and is
@@ -1349,12 +1345,16 @@ public:
                                dumpKernelModulesTo, pipelineOk);
 
     ++numScored;
-    if (!pipelineOk)
-      ++numPipelineErrors;
     std::string note;
     std::optional<ScoredSchedule> schedule;
-    double result = pipelineOk ? scoreLowered(*clonedModule, note, schedule)
-                               : -std::numeric_limits<double>::infinity();
+    double result = pipelineOk
+                        ? scoreLoweredModule(*clonedModule, note, schedule)
+                        : -std::numeric_limits<double>::infinity();
+    // A schedule exists only for a candidate whose pipeline succeeded and
+    // whose schedule graph is feasible.
+    const bool candidateOk = schedule.has_value();
+    if (!candidateOk)
+      ++numPipelineErrors;
     bestScoreSoFar = std::max(bestScoreSoFar, result);
 
     // Stamped by the 02-before-collectives and 03-final checkpoints (see
@@ -1385,35 +1385,38 @@ public:
       // here.
       if (failed(writeCandidateLog(
               originalModule, loggingRoot.getValue(), *completedNode,
-              pipelineOk, result, schedule, numCollectivesBefore,
+              candidateOk, result, schedule, numCollectivesBefore,
               numCollectivesAfter, static_cast<int64_t>(numScored), elapsedMs,
               bestScoreSoFar))) {
         // A write failure (already reported by writeCandidateLog) indicates a
         // broken logging destination, e.g. a full or unwritable disk. Abort
-        // the whole search, as fail-on-bad-candidate does for a pipeline
-        // failure, since continuing would silently drop logged data.
+        // the whole search, as fail-on-bad-candidate does for a failed
+        // candidate, since continuing would silently drop logged data.
         sawBadCandidate = true;
         queue.abort();
       }
     }
 
     if (dumpCandidates)
-      dumpSearchModule("Search candidate", *clonedModule, pipelineOk,
+      dumpSearchModule("Search candidate", *clonedModule, candidateOk,
                        node->getUid(), node->getParentUid(), result, note);
 
-    if (!pipelineOk && failOnBadCandidate && !sawBadCandidate) {
+    if (!candidateOk && failOnBadCandidate && !sawBadCandidate) {
       sawBadCandidate = true;
-      // Always show this one candidate's IR, even without dump-candidates,
-      // since it's the whole reason failOnBadCandidate exists: surfacing the
-      // bug immediately instead of it being masked by the search discarding
-      // the candidate and moving on.
-      if (!dumpCandidates)
-        dumpSearchModule("Search candidate", *clonedModule, pipelineOk,
-                         node->getUid(), node->getParentUid(), result, note);
-      originalModule.emitError()
+      // A failed pipeline has already reported its cause; a failed schedule
+      // graph has not, so its reason is reported here. The candidate's IR can
+      // be many MB, so it is printed only on request. The errors are emitted
+      // on a bare location, since an op-based emitError would attach the
+      // whole module as a note.
+      if (pipelineOk)
+        mlir::emitError(originalModule.getLoc())
+            << "distributed-search-strategies: " << note;
+      mlir::emitError(originalModule.getLoc())
           << "distributed-search-strategies: failing outright because "
-             "fail-on-bad-candidate is set and a search candidate's "
-             "lowering pipeline failed (see the printed candidate IR above)";
+             "fail-on-bad-candidate is set and search candidate uid="
+          << node->getUid()
+          << " failed; rerun with dump-candidates or "
+             "--set-distributed-logging=root=<dir> to get its IR";
       // Discard the rest of the beam so the search stops now rather than
       // exploring and scoring every remaining candidate first.
       queue.abort();
@@ -1454,8 +1457,6 @@ static LogicalResult writeMainInfoJson(
   info["num_candidates_scored"] = static_cast<int64_t>(scorer.getNumScored());
   info["num_candidates_pipeline_errored"] =
       static_cast<int64_t>(scorer.getNumPipelineErrors());
-  info["num_candidates_infeasible"] =
-      static_cast<int64_t>(scorer.getNumPlanFailures());
 
   llvm::SmallString<128> finalPath(loggingRoot);
   llvm::sys::path::append(finalPath, "Main", "info.json");
@@ -1892,7 +1893,7 @@ struct DistributedSearchStrategiesPass
 
     // `queue` is built here regardless of which strategy runs:
     //  - StrategyScorer::score() sets `sawBadCandidate` and calls
-    //    queue.abort() together on a pipeline failure under
+    //    queue.abort() together on a failed candidate under
     //    fail-on-bad-candidate (see StrategyScorer::score).
     //  - Only the beam strategy actually pushes/pops `queue`, but every
     //    strategy still needs a queue to construct the shared `scorer` below,
@@ -1972,23 +1973,14 @@ struct DistributedSearchStrategiesPass
       llvm::errs() << "distributed-search-strategies: scored "
                    << scorer.getNumScored() << " candidates\n";
 
-    // An infeasible collective scores its candidate -infinity, so a search
-    // that hits one everywhere would silently degrade; report the count once.
-    if (scorer.getNumPlanFailures() > 0)
-      moduleOp.emitRemark()
-          << "distributed-search-strategies: " << scorer.getNumPlanFailures()
-          << " of " << scorer.getNumScored()
-          << " scored candidates had a collective that could not be planned "
-             "(first reason: "
-          << scorer.getFirstPlanFailure() << ")";
-
-    // A hard pipeline failure (a bug or config error) is a different failure
-    // mode than an infeasible collective above, so it is counted separately.
+    // Reached with failures only when fail-on-bad-candidate is off, where a
+    // failing candidate scores -infinity; report the count once so a search
+    // that hits failures everywhere does not silently degrade.
     if (scorer.getNumPipelineErrors() > 0)
       moduleOp.emitRemark()
           << "distributed-search-strategies: " << scorer.getNumPipelineErrors()
           << " of " << scorer.getNumScored()
-          << " scored candidates had a hard lowering-pipeline failure";
+          << " scored candidates failed (lowering pipeline or schedule graph)";
 
     // `driver.getFinalized()` is populated only by the beam strategy, via
     // BeamSearchDriver::run(); other strategies leave it empty and track
@@ -2016,10 +2008,10 @@ struct DistributedSearchStrategiesPass
         std::string note;
         std::optional<ScoredSchedule> schedule;
         if (pipelineOk)
-          scorer.scoreLowered(*clonedModule, note, schedule);
+          scoreLoweredModule(*clonedModule, note, schedule);
         dumpSearchModule("Finalized search candidate", *clonedModule,
-                         pipelineOk, node->getUid(), node->getParentUid(),
-                         node->score, note);
+                         schedule.has_value(), node->getUid(),
+                         node->getParentUid(), node->score, note);
       }
     }
 
@@ -2033,25 +2025,24 @@ struct DistributedSearchStrategiesPass
         std::string note;
         std::optional<ScoredSchedule> schedule;
         if (pipelineOk)
-          scorer.scoreLowered(*clonedModule, note, schedule);
-        dumpSearchModule("Best search candidate", *clonedModule, pipelineOk,
-                         best->getUid(), best->getParentUid(), best->score,
-                         note);
+          scoreLoweredModule(*clonedModule, note, schedule);
+        dumpSearchModule("Best search candidate", *clonedModule,
+                         schedule.has_value(), best->getUid(),
+                         best->getParentUid(), best->score, note);
       } else {
         llvm::errs() << "// Best search candidate: none found (no finalized "
                         "candidates)\n";
       }
     }
 
-    // An infeasible finalized candidate still scores -infinity (see
-    // StrategyScorer::score) rather than being dropped, so it can still win
-    // when nothing else finalizes; treat that the same as no candidate at all
-    // rather than committing known-bad decisions.
+    // With fail-on-bad-candidate off, a failed finalized candidate still
+    // scores -infinity (see StrategyScorer::score) rather than being dropped,
+    // so it can still win when nothing else finalizes; treat that the same as
+    // no candidate at all rather than committing known-bad decisions.
     if (!best || best->score == -std::numeric_limits<double>::infinity()) {
-      moduleOp.emitError()
+      mlir::emitError(moduleOp.getLoc())
           << "distributed-search-strategies: no viable candidate found "
-             "(every explored candidate failed lowering or collective "
-             "planning)";
+             "(every explored candidate failed)";
       return signalPassFailure();
     }
 

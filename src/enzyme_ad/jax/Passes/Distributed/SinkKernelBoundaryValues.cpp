@@ -184,8 +184,10 @@ struct SinkKernelBoundaryValuesPass
     patterns.add<SinkKernelBoundaryValues>(context);
     GreedyRewriteConfig config;
     config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Disabled);
-    if (failed(applyPatternsGreedily(getOperation(), std::move(patterns),
-                                     config))) {
+    ModuleOp module = getOperation();
+    if (failed(applyPatternsGreedily(module, std::move(patterns), config))) {
+      mlir::emitError(module.getLoc())
+          << "sink-kernel-boundary-values: greedy rewrite did not converge";
       signalPassFailure();
     }
   }

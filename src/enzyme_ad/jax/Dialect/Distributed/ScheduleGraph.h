@@ -114,9 +114,8 @@ struct ScheduleGraph {
   // False if any atomic distributed.Collective could not be planned, any
   // call's callee could not be resolved to a single-block function-like op,
   // a call cycle was found, or a callee's own graph was itself infeasible;
-  // `nodes` is then empty rather than a partial graph, matching how
-  // StrategyScorer::scoreLowered already treats an unplannable collective as
-  // infeasible rather than scoring around it.
+  // `nodes` is then empty rather than a partial graph, so callers treat the
+  // module as infeasible rather than scoring around it.
   bool feasible = true;
   std::string failureReason;
 };
@@ -125,10 +124,9 @@ struct ScheduleGraph {
 // "main", func.func or distributed.DistributedFunction), which must have run
 // the lowering pipeline's atomize-collectives step and contain a unique
 // physical mesh: its optional performance attributes give the mesh cost
-// parameters (see MeshCostMetadata.h), the same ones
-// StrategyScorer::scoreLowered already reads, so this graph's costs cannot
-// disagree with the existing isolated score. Compute nodes take their
-// durations from distributed.latency (CostBackend.h).
+// parameters (see MeshCostMetadata.h), the same ones the distributed search's
+// scorer reads, so this graph's costs cannot disagree with the search's score.
+// Compute nodes take their durations from distributed.latency (CostBackend.h).
 //
 // Module-level ops outside any function (axis-algebra metadata, and, in
 // practice, the atomic collectives and kernels themselves once

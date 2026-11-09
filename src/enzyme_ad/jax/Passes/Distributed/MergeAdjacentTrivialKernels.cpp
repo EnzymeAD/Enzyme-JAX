@@ -309,8 +309,10 @@ struct MergeAdjacentTrivialKernelsPass
     GreedyRewriteConfig config;
     config.setMaxIterations(GreedyRewriteConfig::kNoLimit);
     config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Disabled);
-    if (failed(applyPatternsGreedily(getOperation(), std::move(patterns),
-                                     config))) {
+    ModuleOp module = getOperation();
+    if (failed(applyPatternsGreedily(module, std::move(patterns), config))) {
+      mlir::emitError(module.getLoc())
+          << "merge-adjacent-trivial-kernels: greedy rewrite did not converge";
       signalPassFailure();
     }
   }

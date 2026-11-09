@@ -97,6 +97,8 @@ struct DropIdentityCollectivesPass
     config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Disabled);
     if (failed(applyPatternsGreedily(module, std::move(dropUnitFactorPatterns),
                                      config))) {
+      mlir::emitError(module.getLoc())
+          << "drop-identity-collectives: unit-factor cleanup did not converge";
       signalPassFailure();
       return;
     }
@@ -114,6 +116,8 @@ struct DropIdentityCollectivesPass
     RewritePatternSet patterns(context);
     patterns.add<DropIdentityCollective>(context);
     if (failed(applyPatternsGreedily(module, std::move(patterns), config))) {
+      mlir::emitError(module.getLoc())
+          << "drop-identity-collectives: greedy rewrite did not converge";
       signalPassFailure();
     }
   }

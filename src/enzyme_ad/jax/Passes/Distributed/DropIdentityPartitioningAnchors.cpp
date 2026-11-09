@@ -70,8 +70,11 @@ struct DropIdentityPartitioningAnchorsPass
 
     GreedyRewriteConfig config;
     config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Disabled);
-    if (failed(applyPatternsGreedily(getOperation(), std::move(patterns),
-                                     config))) {
+    ModuleOp module = getOperation();
+    if (failed(applyPatternsGreedily(module, std::move(patterns), config))) {
+      mlir::emitError(module.getLoc())
+          << "drop-identity-partitioning-anchors: greedy rewrite did not "
+             "converge";
       signalPassFailure();
     }
   }

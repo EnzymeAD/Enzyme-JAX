@@ -110,7 +110,7 @@ def search_pipeline_prefix(physical_mesh_config_path, beam_size, whole_program=F
         conversion += "=whole-program=true"
     return [
         # The search runs its lowering pipeline once per scored candidate and
-        # relies on op verification/remarks to reject bad candidates. MLIR's
+        # rejects a candidate whose lowering pipeline or schedule fails. MLIR's
         # default of attaching a full op dump to every diagnostic makes that
         # cost scale with IR size per candidate, which dominates runtime once
         # the beam explores more than a handful of them.
