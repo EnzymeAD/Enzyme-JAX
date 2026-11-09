@@ -1,5 +1,6 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
 
+#include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 #include "stablehlo/dialect/StablehloOps.h"
 
 namespace mlir::enzyme::distributed {
@@ -165,10 +166,320 @@ std::optional<GrammarDescription> recognizeComplexFft(Operation *op) {
       params, /*signature=*/{}};
 }
 
+int64_t getExtent(const TensorAssignment &tensor, DigitPlace place) {
+  return tensor.dims[place.dimension][place.digit];
+}
+
+SmallVector<DigitPlace> getLocalDigits(const TensorAssignment &tensor) {
+  SmallVector<DigitPlace> digits;
+  for (ArrayRef<DigitPlace> dimension : tensor.localOrder)
+    digits.append(dimension.begin(), dimension.end());
+  return digits;
+}
+
+// A dft's logical dimensions by role. A dimension with no axis has extent 1
+// and takes no part.
+struct DftDimensions {
+  // The batch dimensions carried through, as (input, output) dimension pairs.
+  SmallVector<std::pair<int64_t, int64_t>> batch;
+  // The transformed dimensions on each side, which pair up in order.
+  SmallVector<int64_t> inputTransformed, outputTransformed;
+
+  // The output dimension paired with batch input dimension `inputDimension`,
+  // or nullopt if it isn't a batch dimension.
+  std::optional<int64_t> outputOf(int64_t inputDimension) const {
+    for (auto [input, output] : batch)
+      if (input == inputDimension)
+        return output;
+    return std::nullopt;
+  }
+};
+
+// Nullopt when a batch dimension of one side has no counterpart on the other
+// with the same axes.
+std::optional<DftDimensions> getDftDimensions(OperatorAxesAttr roles) {
+  llvm::BitVector bothSided = getBothSidedAxes(roles);
+  SmallVector<int64_t> batch[2];
+  DftDimensions dimensions;
+  for (bool isResult : {false, true}) {
+    ArrayRef<sdy::DimMappingAttr> dims =
+        roles.getMappings(isResult)[0].getDimMappings();
+    for (auto [dimension, mapping] : llvm::enumerate(dims)) {
+      ArrayRef<int64_t> axes = mapping.getFactorIndices();
+      if (axes.empty())
+        continue;
+      if (bothSided.test(axes.front()))
+        batch[isResult].push_back(dimension);
+      else
+        (isResult ? dimensions.outputTransformed : dimensions.inputTransformed)
+            .push_back(dimension);
+    }
+  }
+  if (batch[0].size() != batch[1].size())
+    return std::nullopt;
+  auto axesOf = [&](bool isResult, int64_t dimension) {
+    return roles.getMappings(isResult)[0]
+        .getDimMappings()[dimension]
+        .getFactorIndices();
+  };
+  for (int64_t input : batch[0]) {
+    auto *output = llvm::find_if(batch[1], [&](int64_t candidate) {
+      return axesOf(true, candidate) == axesOf(false, input);
+    });
+    if (output == batch[1].end())
+      return std::nullopt;
+    dimensions.batch.emplace_back(input, *output);
+  }
+  return dimensions;
+}
+
+// The local program of a dft, as the sequence of steps it takes.
+//
+// Input side: the local input is reshaped to one dimension per local digit and
+// transposed so that the batch digits come first, then each transformed
+// dimension's digits major to minor. Merging each transformed dimension's
+// digits gives the fft's [batch..., N_0, N_1, ...] operand.
+//
+// Output side: the output's digits may be split and ordered differently, so the
+// steps are a reshape to [batch digits..., output transformed digits...], a
+// transpose to the output's local digit order, and a reshape to its local
+// shape.
+//
+// A reshape or transpose that would do nothing is left out.
+struct DftStep {
+  enum class Kind { Reshape, Transpose, Fft };
+  Kind kind;
+  SmallVector<int64_t, 4> operandShape, resultShape;
+  // Transpose only: result dimension i is operand dimension permutation[i].
+  SmallVector<int64_t, 4> permutation;
+  // Fft only.
+  SmallVector<int64_t, 4> fftLength;
+};
+
+struct DftPlan {
+  bool inverse;
+  SmallVector<DftStep> steps;
+};
+
+DftPlan planDft(Operation *op, const TermAssignment &assignment) {
+  auto [roles, params] = getRolesAndParams(op);
+  std::optional<DftDimensions> dimensions = getDftDimensions(roles);
+  assert(dimensions && "admits checks the batch dimensions pair up");
+  const TensorAssignment &input = assignment.inputs[0];
+  const TensorAssignment &output = assignment.outputs[0];
+
+  DftPlan plan{isInverse(params), {}};
+  Type elementType = getElementTypes(op).first.front();
+  SmallVector<int64_t, 4> shape(getLocalType(input, elementType).getShape());
+  auto reshape = [&](ArrayRef<int64_t> target) {
+    if (shape == target)
+      return;
+    plan.steps.push_back({DftStep::Kind::Reshape,
+                          shape,
+                          SmallVector<int64_t, 4>(target),
+                          {},
+                          {}});
+    shape.assign(target.begin(), target.end());
+  };
+  auto transpose = [&](ArrayRef<int64_t> permutation) {
+    if (llvm::is_sorted(permutation))
+      return;
+    SmallVector<int64_t, 4> result;
+    for (int64_t source : permutation)
+      result.push_back(shape[source]);
+    plan.steps.push_back({DftStep::Kind::Transpose,
+                          shape,
+                          result,
+                          SmallVector<int64_t, 4>(permutation),
+                          {}});
+    shape = result;
+  };
+
+  // Input side: local digits, then the batch digits and the transformed ones.
+  SmallVector<DigitPlace> inputDigits = getLocalDigits(input);
+  auto inputIndexOf = [&](DigitPlace place) -> int64_t {
+    return llvm::find(inputDigits, place) - inputDigits.begin();
+  };
+  SmallVector<int64_t> digitShape;
+  for (DigitPlace place : inputDigits)
+    digitShape.push_back(getExtent(input, place));
+  reshape(digitShape);
+
+  SmallVector<DigitPlace> batchDigits;
+  SmallVector<int64_t> inputPermutation, operandShape;
+  for (DigitPlace place : inputDigits)
+    if (dimensions->outputOf(place.dimension)) {
+      batchDigits.push_back(place);
+      inputPermutation.push_back(inputIndexOf(place));
+      operandShape.push_back(getExtent(input, place));
+    }
+  SmallVector<int64_t> fftLength;
+  for (int64_t dimension : dimensions->inputTransformed) {
+    for (int64_t digit = 0, count = input.dims[dimension].size(); digit < count;
+         ++digit)
+      inputPermutation.push_back(inputIndexOf({dimension, digit}));
+    fftLength.push_back(getDimensionSize(input.dims[dimension]));
+  }
+  operandShape.append(fftLength);
+  transpose(inputPermutation);
+  reshape(operandShape);
+
+  // The fft keeps the operand's shape.
+  plan.steps.push_back({DftStep::Kind::Fft,
+                        shape,
+                        shape,
+                        {},
+                        SmallVector<int64_t, 4>(ArrayRef<int64_t>(fftLength))});
+
+  // Output side: [batch digits..., output transformed digits...], back to the
+  // output's local digit order.
+  SmallVector<int64_t> resultDigitShape;
+  for (DigitPlace place : batchDigits)
+    resultDigitShape.push_back(getExtent(input, place));
+  SmallVector<int64_t> transformedStart;
+  for (int64_t dimension : dimensions->outputTransformed) {
+    transformedStart.push_back(resultDigitShape.size());
+    llvm::append_range(resultDigitShape, output.dims[dimension]);
+  }
+  reshape(resultDigitShape);
+
+  SmallVector<int64_t> outputPermutation;
+  for (DigitPlace place : getLocalDigits(output)) {
+    if (auto position =
+            llvm::find(dimensions->outputTransformed, place.dimension);
+        position != dimensions->outputTransformed.end()) {
+      outputPermutation.push_back(
+          transformedStart[position - dimensions->outputTransformed.begin()] +
+          place.digit);
+      continue;
+    }
+    // A batch digit: the input's digit of the paired dimension.
+    // dftAdmits paired every output batch dimension that has digits.
+    auto pair = llvm::find_if(dimensions->batch, [&](auto candidate) {
+      return candidate.second == place.dimension;
+    });
+    assert(pair != dimensions->batch.end() &&
+           "an output batch digit's dimension must pair with an input's");
+    auto *inputDigit =
+        llvm::find(batchDigits, DigitPlace{pair->first, place.digit});
+    assert(inputDigit != batchDigits.end() &&
+           "a paired output batch digit must have the input's digit local");
+    outputPermutation.push_back(inputDigit - batchDigits.begin());
+  }
+  transpose(outputPermutation);
+  reshape(getLocalType(output, elementType).getShape());
+  return plan;
+}
+
+bool dftAdmits(Operation *op, const TermAssignment &assignment) {
+  auto [roles, params] = getRolesAndParams(op);
+  if (roles.getMappings(false).size() != 1 ||
+      roles.getMappings(true).size() != 1)
+    return false;
+  auto [inputTypes, outputTypes] = getElementTypes(op);
+  if (!isa<ComplexType>(inputTypes.front()) ||
+      inputTypes.front() != outputTypes.front())
+    return false;
+  std::optional<DftDimensions> dimensions = getDftDimensions(roles);
+  if (!dimensions || dimensions->inputTransformed.empty() ||
+      dimensions->inputTransformed.size() > 3)
+    return false;
+
+  const TensorAssignment &input = assignment.inputs[0];
+  const TensorAssignment &output = assignment.outputs[0];
+  for (auto [inputDimension, outputDimension] : dimensions->batch)
+    if (input.dims[inputDimension] != output.dims[outputDimension])
+      return false;
+  // A mesh digit is unheld on both sides or holds the same digit of paired
+  // batch dimensions; in particular no digit of a transformed dimension is
+  // held.
+  for (auto [heldInput, heldOutput] :
+       llvm::zip_equal(input.layout, output.layout)) {
+    if (!heldInput && !heldOutput)
+      continue;
+    if (!heldInput || !heldOutput)
+      return false;
+    std::optional<int64_t> paired = dimensions->outputOf(heldInput->dimension);
+    if (!paired || DigitPlace{*paired, heldInput->digit} != *heldOutput)
+      return false;
+  }
+  return true;
+}
+
+FailureOr<SmallVector<Value>> dftLower(LoweringContext &context, Operation *op,
+                                       const TermAssignment &assignment,
+                                       ValueRange localInputs) {
+  OpBuilder &builder = context.builder;
+  DftPlan plan = planDft(op, assignment);
+  Value value = localInputs[0];
+  for (const DftStep &step : plan.steps) {
+    auto type = cast<RankedTensorType>(value.getType()).clone(step.resultShape);
+    switch (step.kind) {
+    case DftStep::Kind::Reshape:
+      value = builder.create<stablehlo::ReshapeOp>(context.loc, type, value);
+      break;
+    case DftStep::Kind::Transpose:
+      value = builder.create<stablehlo::TransposeOp>(
+          context.loc, type, value,
+          builder.getDenseI64ArrayAttr(step.permutation));
+      break;
+    case DftStep::Kind::Fft:
+      value = builder.create<stablehlo::FftOp>(
+          context.loc, type, value,
+          plan.inverse ? stablehlo::FftType::IFFT : stablehlo::FftType::FFT,
+          step.fftLength);
+      break;
+    }
+  }
+  return SmallVector<Value>{value};
+}
+
+FailureOr<SmallVector<Part, 4>> dftParts(Operation *op,
+                                         const TermAssignment &assignment) {
+  MLIRContext *context = op->getContext();
+  OpBuilder builder(context);
+  DftPlan plan = planDft(op, assignment);
+  Type elementType = getElementTypes(op).first.front();
+  SmallVector<Part, 4> parts;
+  for (const DftStep &step : plan.steps) {
+    StringRef kind;
+    SmallVector<NamedAttribute> attributes;
+    switch (step.kind) {
+    case DftStep::Kind::Reshape:
+      kind = "stablehlo.reshape";
+      break;
+    case DftStep::Kind::Transpose:
+      kind = "stablehlo.transpose";
+      attributes.push_back(builder.getNamedAttr(
+          "permutation", builder.getDenseI64ArrayAttr(step.permutation)));
+      break;
+    case DftStep::Kind::Fft:
+      kind = "stablehlo.fft";
+      attributes.push_back(builder.getNamedAttr(
+          "fft_type", stablehlo::FftTypeAttr::get(
+                          context, plan.inverse ? stablehlo::FftType::IFFT
+                                                : stablehlo::FftType::FFT)));
+      attributes.push_back(builder.getNamedAttr(
+          "fft_length", builder.getDenseI64ArrayAttr(step.fftLength)));
+      break;
+    }
+    Type operandType = RankedTensorType::get(step.operandShape, elementType);
+    Type resultType = RankedTensorType::get(step.resultShape, elementType);
+    parts.push_back(Part{makeKernel(kind, ArrayRef<Type>(operandType),
+                                    ArrayRef<Type>(resultType),
+                                    builder.getDictionaryAttr(attributes))});
+  }
+  return parts;
+}
+
 } // namespace
 
 void registerDftKind(GrammarRegistry &registry) {
-  registry.registerEntry("dft", {dftSignature, dftPeelBatch, dftVerify});
+  GrammarKindEntry entry{dftSignature, dftPeelBatch, dftVerify};
+  entry.admits = dftAdmits;
+  entry.lower = dftLower;
+  entry.parts = dftParts;
+  registry.registerEntry("dft", std::move(entry));
   registry.registerRecognizer(recognizeComplexFft);
   registerDftRules(registry);
 }

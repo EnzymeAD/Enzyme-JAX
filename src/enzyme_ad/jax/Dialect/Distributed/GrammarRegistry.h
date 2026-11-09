@@ -278,6 +278,12 @@ struct DigitPlace {
   int64_t digit;
 };
 
+inline bool operator==(DigitPlace lhs, DigitPlace rhs) {
+  return lhs.dimension == rhs.dimension && lhs.digit == rhs.digit;
+}
+
+inline bool operator!=(DigitPlace lhs, DigitPlace rhs) { return !(lhs == rhs); }
+
 // One tensor's assignment.
 struct TensorAssignment {
   // dims[dimension] = the extents of the dimension's digits, major to minor.
@@ -304,6 +310,9 @@ int64_t getDigitWeight(const TensorAssignment &tensor, DigitPlace place);
 SmallVector<SmallVector<DigitPlace>>
 getNaturalLocalOrder(ArrayRef<SmallVector<int64_t>> dims,
                      ArrayRef<std::optional<DigitPlace>> layout);
+
+// The size of a dimension with digits of the given extents: their product.
+int64_t getDimensionSize(ArrayRef<int64_t> digitExtents);
 
 // The global type of the tensor, and the type of one device's local tensor,
 // with element type `elementType`. The local shape is the product of the
@@ -443,6 +452,43 @@ struct GrammarKindEntry {
       Operation *op, const TermAssignment &assignment)>
       parts;
 };
+
+// Whether two assignments of one tensor are identical: digits, held places and
+// local order.
+bool sameTensorAssignment(const TensorAssignment &lhs,
+                          const TensorAssignment &rhs);
+
+// The Kernel part of an operator of kind `kind` (an op name) with the given
+// operand and result tensor types and attributes. partsByLowering builds the
+// Kernel of each emitted op this way, so a hand-written part with the same
+// fields compares equal to it.
+Part::Kernel makeKernel(StringRef kind, TypeRange operandTypes,
+                        TypeRange resultTypes, DictionaryAttr attributes);
+
+// Builds the i64 tensor of type `indexType` (the local shape) holding, for each
+// element of a device's local tensor, the weighted sum of the tensor's digits:
+// each digit contributes its value times `weightOf(place)`.
+//
+// - A held digit's value is this device's coordinate on its mesh digit.
+// - A local digit's value is read off the element's position along its local
+//   dimension.
+// - Digits of weight 0 are skipped, and a local dimension with no digit of
+//   non-zero weight gets no position.
+//
+// With the row-major stride weights this is the global flat index. With the
+// weights of one dimension it is the global index along that dimension.
+Value buildIndexFromDigits(LoweringContext &context,
+                           const TensorAssignment &tensor,
+                           RankedTensorType indexType,
+                           function_ref<int64_t(DigitPlace)> weightOf);
+
+// Appends one Kernel per op that buildIndexFromDigits emits, in emission order,
+// without building IR. It is written apart from the builder so that comparing a
+// kind's parts with its lowering catches drift between the two.
+void appendIndexParts(MLIRContext *context, const TensorAssignment &tensor,
+                      RankedTensorType indexType,
+                      function_ref<int64_t(DigitPlace)> weightOf,
+                      SmallVectorImpl<Part> &parts);
 
 // The entry's events for `roles`: its events hook, or deriveEvents of its base
 // signature.

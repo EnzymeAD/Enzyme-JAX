@@ -60,24 +60,145 @@ Type getElementType(Type type) {
 }
 
 // The Kernel part for one emitted StableHLO op.
-Part::Kernel makeKernel(Operation &op) {
+Part::Kernel makeKernelFromOp(Operation &op) {
+  return makeKernel(op.getName().getStringRef(), op.getOperandTypes(),
+                    op.getResultTypes(), op.getAttrDictionary());
+}
+
+} // namespace
+
+Part::Kernel makeKernel(StringRef kind, TypeRange operandTypes,
+                        TypeRange resultTypes, DictionaryAttr attributes) {
   Part::Kernel kernel;
-  kernel.kind = op.getName().getStringRef().str();
-  for (Type type : op.getOperandTypes()) {
+  kernel.kind = kind.str();
+  for (Type type : operandTypes) {
     auto tensor = cast<RankedTensorType>(type);
     kernel.operandShapes.emplace_back(tensor.getShape());
     kernel.operandElementTypes.push_back(tensor.getElementType());
   }
-  for (Type type : op.getResultTypes()) {
+  for (Type type : resultTypes) {
     auto tensor = cast<RankedTensorType>(type);
     kernel.resultShapes.emplace_back(tensor.getShape());
     kernel.resultElementTypes.push_back(tensor.getElementType());
   }
-  kernel.attributes = op.getAttrDictionary();
+  kernel.attributes = attributes;
   return kernel;
 }
 
-} // namespace
+bool sameTensorAssignment(const TensorAssignment &lhs,
+                          const TensorAssignment &rhs) {
+  return lhs.dims == rhs.dims && lhs.layout == rhs.layout &&
+         lhs.localOrder == rhs.localOrder;
+}
+
+Value buildIndexFromDigits(LoweringContext &context,
+                           const TensorAssignment &tensor,
+                           RankedTensorType indexType,
+                           function_ref<int64_t(DigitPlace)> weightOf) {
+  OpBuilder &builder = context.builder;
+  Location loc = context.loc;
+  auto splat = [&](RankedTensorType type, int64_t value) -> Value {
+    return builder.create<stablehlo::ConstantOp>(
+        loc, DenseElementsAttr::get(type, builder.getI64IntegerAttr(value)));
+  };
+  auto scalarType = RankedTensorType::get({}, builder.getI64Type());
+
+  // The held digits contribute one device-dependent scalar.
+  Value held = splat(scalarType, 0);
+  for (auto [place, coordinate] :
+       llvm::zip_equal(tensor.layout, context.deviceCoordinates)) {
+    if (!place || weightOf(*place) == 0)
+      continue;
+    Value weight = splat(scalarType, weightOf(*place));
+    Value scaled = builder.create<stablehlo::MulOp>(loc, coordinate, weight);
+    held = builder.create<stablehlo::AddOp>(loc, held, scaled);
+  }
+  Value index = builder.create<stablehlo::BroadcastInDimOp>(
+      loc, indexType, held, builder.getDenseI64ArrayAttr({}));
+
+  // Each local digit contributes its value along its local dimension.
+  for (auto [localDimension, places] : llvm::enumerate(tensor.localOrder)) {
+    if (llvm::all_of(places,
+                     [&](DigitPlace place) { return weightOf(place) == 0; }))
+      continue;
+    SmallVector<uint64_t> extents;
+    for (DigitPlace place : places)
+      extents.push_back(tensor.dims[place.dimension][place.digit]);
+    SmallVector<uint64_t> localStrides = axis::digitStrides(extents);
+    Value position = builder.create<stablehlo::IotaOp>(
+        loc, indexType, builder.getI64IntegerAttr(localDimension));
+    for (auto [place, extent, localStride] :
+         llvm::zip_equal(places, extents, localStrides)) {
+      if (weightOf(place) == 0)
+        continue;
+      Value localWeight = splat(indexType, localStride);
+      Value quotient =
+          builder.create<stablehlo::DivOp>(loc, position, localWeight);
+      Value digit = builder.create<stablehlo::RemOp>(loc, quotient,
+                                                     splat(indexType, extent));
+      Value scaled = builder.create<stablehlo::MulOp>(
+          loc, digit, splat(indexType, weightOf(place)));
+      index = builder.create<stablehlo::AddOp>(loc, index, scaled);
+    }
+  }
+  return index;
+}
+
+void appendIndexParts(MLIRContext *context, const TensorAssignment &tensor,
+                      RankedTensorType indexType,
+                      function_ref<int64_t(DigitPlace)> weightOf,
+                      SmallVectorImpl<Part> &parts) {
+  OpBuilder builder(context);
+  auto scalarType = RankedTensorType::get({}, builder.getI64Type());
+  auto add = [&](StringRef kind, ArrayRef<Type> operands, Type result,
+                 ArrayRef<NamedAttribute> attributes = {}) {
+    parts.push_back(Part{makeKernel(kind, operands, ArrayRef<Type>(result),
+                                    builder.getDictionaryAttr(attributes))});
+  };
+  auto splat = [&](RankedTensorType type, int64_t value) {
+    add("stablehlo.constant", {}, type,
+        {builder.getNamedAttr(
+            "value",
+            DenseElementsAttr::get(type, builder.getI64IntegerAttr(value)))});
+  };
+
+  splat(scalarType, 0);
+  for (const std::optional<DigitPlace> &place : tensor.layout) {
+    if (!place || weightOf(*place) == 0)
+      continue;
+    splat(scalarType, weightOf(*place));
+    add("stablehlo.multiply", {scalarType, scalarType}, scalarType);
+    add("stablehlo.add", {scalarType, scalarType}, scalarType);
+  }
+  add("stablehlo.broadcast_in_dim", {scalarType}, indexType,
+      {builder.getNamedAttr("broadcast_dimensions",
+                            builder.getDenseI64ArrayAttr({}))});
+
+  for (auto [localDimension, places] : llvm::enumerate(tensor.localOrder)) {
+    if (llvm::all_of(places,
+                     [&](DigitPlace place) { return weightOf(place) == 0; }))
+      continue;
+    SmallVector<uint64_t> extents;
+    for (DigitPlace place : places)
+      extents.push_back(tensor.dims[place.dimension][place.digit]);
+    SmallVector<uint64_t> localStrides = axis::digitStrides(extents);
+    add("stablehlo.iota", {}, indexType,
+        {builder.getNamedAttr("iota_dimension",
+                              builder.getI64IntegerAttr(localDimension))});
+    for (auto [place, extent, localStride] :
+         llvm::zip_equal(places, extents, localStrides)) {
+      if (weightOf(place) == 0)
+        continue;
+      splat(indexType, localStride);
+      add("stablehlo.divide", {indexType, indexType}, indexType);
+      splat(indexType, extent);
+      add("stablehlo.remainder", {indexType, indexType}, indexType);
+      splat(indexType, weightOf(place));
+      add("stablehlo.multiply", {indexType, indexType}, indexType);
+      add("stablehlo.add", {indexType, indexType}, indexType);
+    }
+  }
+}
 
 // The element types of `op`'s inputs and outputs, per tensor position. A
 // GrammarTermOp's inputs are its tensor operands (its other operands are axes),
@@ -120,23 +241,22 @@ getNaturalLocalOrder(ArrayRef<SmallVector<int64_t>> dims,
   for (auto [dimension, digits] : llvm::enumerate(dims))
     for (int64_t digit = 0, count = digits.size(); digit < count; ++digit) {
       DigitPlace place{(int64_t)dimension, digit};
-      bool held =
-          llvm::any_of(layout, [&](const std::optional<DigitPlace> &at) {
-            return at && at->dimension == place.dimension &&
-                   at->digit == place.digit;
-          });
-      if (!held)
+      if (!llvm::is_contained(layout, place))
         order[dimension].push_back(place);
     }
   return order;
+}
+
+int64_t getDimensionSize(ArrayRef<int64_t> digitExtents) {
+  return std::accumulate(digitExtents.begin(), digitExtents.end(), int64_t(1),
+                         std::multiplies<int64_t>());
 }
 
 RankedTensorType getGlobalType(const TensorAssignment &tensor,
                                Type elementType) {
   SmallVector<int64_t> shape;
   for (ArrayRef<int64_t> digits : tensor.dims)
-    shape.push_back(std::accumulate(digits.begin(), digits.end(), int64_t(1),
-                                    std::multiplies<int64_t>()));
+    shape.push_back(getDimensionSize(digits));
   return RankedTensorType::get(shape, elementType);
 }
 
@@ -252,7 +372,7 @@ partsByLowering(const GrammarKindEntry &entry, Operation *op,
       parts.push_back(Part{std::move(*normal)});
     } else if (isa_and_nonnull<stablehlo::StablehloDialect>(
                    emittedOp.getDialect())) {
-      parts.push_back(Part{makeKernel(emittedOp)});
+      parts.push_back(Part{makeKernelFromOp(emittedOp)});
     }
   }
   return parts;

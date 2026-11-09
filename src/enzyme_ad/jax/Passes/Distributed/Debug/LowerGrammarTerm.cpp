@@ -23,8 +23,6 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/DistributedToStablehlo.h"
 #include "src/enzyme_ad/jax/Utils.h"
 
-#include <numeric>
-
 namespace mlir::enzyme::distributed {
 
 #define GEN_PASS_DEF_LOWERGRAMMARTERMPASS
@@ -43,23 +41,6 @@ constexpr StringLiteral kPerDeviceEntryName = "main_per_device";
 constexpr StringLiteral kScaleKind = "test_scale";
 constexpr StringLiteral kNegateKind = "test_negate";
 
-bool sameTensorAssignment(const TensorAssignment &lhs,
-                          const TensorAssignment &rhs) {
-  auto samePlace = [](const std::optional<DigitPlace> &a,
-                      const std::optional<DigitPlace> &b) {
-    return a.has_value() == b.has_value() &&
-           (!a || (a->dimension == b->dimension && a->digit == b->digit));
-  };
-  auto sameLocal = [](ArrayRef<DigitPlace> a, ArrayRef<DigitPlace> b) {
-    return llvm::equal(a, b, [](DigitPlace x, DigitPlace y) {
-      return x.dimension == y.dimension && x.digit == y.digit;
-    });
-  };
-  return lhs.dims == rhs.dims &&
-         llvm::equal(lhs.layout, rhs.layout, samePlace) &&
-         llvm::equal(lhs.localOrder, rhs.localOrder, sameLocal);
-}
-
 // A splat of one in `type`, whatever its element type.
 Value createOnes(OpBuilder &builder, Location loc, RankedTensorType type) {
   return builder.create<stablehlo::ConstantOp>(
@@ -71,14 +52,6 @@ Value createOnes(OpBuilder &builder, Location loc, RankedTensorType type) {
 // contributes its value times its flat weight whether it is held or local.
 Value buildGlobalIndex(LoweringContext &context, const TensorAssignment &tensor,
                        RankedTensorType indexType) {
-  OpBuilder &builder = context.builder;
-  Location loc = context.loc;
-  auto splat = [&](RankedTensorType type, int64_t value) -> Value {
-    return builder.create<stablehlo::ConstantOp>(
-        loc, DenseElementsAttr::get(type, builder.getI64IntegerAttr(value)));
-  };
-  auto scalarType = RankedTensorType::get({}, builder.getI64Type());
-
   SmallVector<uint64_t> flatExtents;
   SmallVector<size_t> firstDigit;
   for (ArrayRef<int64_t> digits : tensor.dims) {
@@ -86,44 +59,10 @@ Value buildGlobalIndex(LoweringContext &context, const TensorAssignment &tensor,
     flatExtents.append(digits.begin(), digits.end());
   }
   SmallVector<uint64_t> flatWeights = axis::digitStrides(flatExtents);
-  auto getFlatWeight = [&](DigitPlace place) -> int64_t {
-    return flatWeights[firstDigit[place.dimension] + place.digit];
-  };
-
-  // The held digits contribute one device-dependent scalar.
-  Value held = splat(scalarType, 0);
-  for (auto [place, coordinate] :
-       llvm::zip_equal(tensor.layout, context.deviceCoordinates)) {
-    if (!place)
-      continue;
-    Value weight = splat(scalarType, getFlatWeight(*place));
-    Value scaled = builder.create<stablehlo::MulOp>(loc, coordinate, weight);
-    held = builder.create<stablehlo::AddOp>(loc, held, scaled);
-  }
-  Value index = builder.create<stablehlo::BroadcastInDimOp>(
-      loc, indexType, held, builder.getDenseI64ArrayAttr({}));
-
-  // Each local digit contributes its value along its local dimension.
-  for (auto [localDimension, places] : llvm::enumerate(tensor.localOrder)) {
-    SmallVector<uint64_t> extents;
-    for (DigitPlace place : places)
-      extents.push_back(tensor.dims[place.dimension][place.digit]);
-    SmallVector<uint64_t> localStrides = axis::digitStrides(extents);
-    Value position = builder.create<stablehlo::IotaOp>(
-        loc, indexType, builder.getI64IntegerAttr(localDimension));
-    for (auto [place, extent, localStride] :
-         llvm::zip_equal(places, extents, localStrides)) {
-      Value localWeight = splat(indexType, localStride);
-      Value quotient =
-          builder.create<stablehlo::DivOp>(loc, position, localWeight);
-      Value digit = builder.create<stablehlo::RemOp>(loc, quotient,
-                                                     splat(indexType, extent));
-      Value scaled = builder.create<stablehlo::MulOp>(
-          loc, digit, splat(indexType, getFlatWeight(place)));
-      index = builder.create<stablehlo::AddOp>(loc, index, scaled);
-    }
-  }
-  return index;
+  return buildIndexFromDigits(
+      context, tensor, indexType, [&](DigitPlace place) {
+        return (int64_t)flatWeights[firstDigit[place.dimension] + place.digit];
+      });
 }
 
 // Test-only: multiplies each element by one plus its global flat index. The
@@ -250,6 +189,33 @@ std::optional<std::string> describePartDifference(const Part &actual,
   return std::nullopt;
 }
 
+// One entry per part. A kernel prints on one line: its op name, operand and
+// result types, and attributes. A collective prints `part collective` with its
+// element width, followed by its normal form on the lines after.
+std::string printPart(const Part &part) {
+  std::string text;
+  llvm::raw_string_ostream os(text);
+  if (auto *collective = std::get_if<NormalizedCollective>(&part.content)) {
+    os << "part collective, element bytes " << collective->elementBytes << "\n"
+       << describeNormalizedCollective(*collective);
+    return text;
+  }
+  const auto &kernel = std::get<Part::Kernel>(part.content);
+  auto printTypes = [&](ArrayRef<SmallVector<int64_t>> shapes,
+                        ArrayRef<Type> elementTypes) {
+    llvm::interleaveComma(
+        llvm::zip_equal(shapes, elementTypes), os, [&](auto pair) {
+          os << RankedTensorType::get(std::get<0>(pair), std::get<1>(pair));
+        });
+  };
+  os << "part " << kernel.kind << " (";
+  printTypes(kernel.operandShapes, kernel.operandElementTypes);
+  os << ") -> (";
+  printTypes(kernel.resultShapes, kernel.resultElementTypes);
+  os << ") " << kernel.attributes;
+  return text;
+}
+
 // Fails with an error on `term` unless the kind's parts are what lowering
 // emits. `mutate` optionally breaks the kind's parts first, to see that the
 // check catches it.
@@ -365,8 +331,7 @@ Boundary getBoundary(const TensorAssignment &tensor, const TermMesh &mesh,
     for (int64_t digit = 0, count = digits.size(); digit < count; ++digit)
       for (auto [held, meshDigit] :
            llvm::zip_equal(tensor.layout, mesh.digits)) {
-        if (!held || held->dimension != (int64_t)dimension ||
-            held->digit != digit)
+        if (!held || *held != DigitPlace{(int64_t)dimension, digit})
           continue;
         place(*held);
         tile *= meshDigit.extent;
@@ -468,8 +433,7 @@ struct LowerGrammarTermPass
                  << name << " of the assignment has " << tensor.dims.size()
                  << " dimensions, but the term's has " << rank;
         for (auto [dimension, digits] : llvm::enumerate(tensor.dims)) {
-          int64_t size = std::accumulate(digits.begin(), digits.end(),
-                                         int64_t(1), std::multiplies<>());
+          int64_t size = getDimensionSize(digits);
           int64_t expected = roles.getDimExtent(isOutput, position, dimension);
           if (size != expected)
             return term.emitError() << name << " of the assignment has size "
@@ -489,6 +453,15 @@ struct LowerGrammarTermPass
     if (entry->admits && !entry->admits(term, *assignment))
       return term.emitError() << "the kind's base case does not admit this "
                                  "assignment";
+    if (printParts) {
+      if (!entry->parts)
+        return term.emitError() << "the kind has no parts to print";
+      FailureOr<SmallVector<Part, 4>> parts = entry->parts(term, *assignment);
+      if (failed(parts))
+        return term.emitError() << "computing the kind's parts failed";
+      for (const Part &part : *parts)
+        llvm::errs() << printPart(part) << "\n";
+    }
     if (checkParts && failed(verifyParts(*entry, term, *assignment, mutate)))
       return failure();
 

@@ -1087,7 +1087,8 @@ def LowerGrammarTermPass
       of `@main` are replicated, so XLA does the slicing and gathering.
 
     The pass registers the kinds `test_scale` (no parts) and `test_negate`
-    (hand-written parts) for exercising the harness; the built-in kinds have no
+    (hand-written parts) for exercising the harness. The built-in kinds that
+    have a base case (`dft`, `twiddle`) are lowered by it; the others have no
     lowering. The PhysicalMesh is erased from the output unless the lowering
     left other distributed ops.
   }];
@@ -1100,6 +1101,8 @@ def LowerGrammarTermPass
     Option<"checkParts", "check-parts", "bool", "false",
            "Fail unless the kind's parts equal those read off its lowering "
            "(partsByLowering)">,
+    Option<"printParts", "print-parts", "bool", "false",
+           "Print the kind's parts to stderr, one entry per part">,
     Option<"mutate", "mutate", "std::string", "\"\"",
            "Deliberately break the test, to see the checks catch it: "
            "`lowering` adds one to every output of the lowering; `part` "

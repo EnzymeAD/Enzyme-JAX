@@ -269,10 +269,10 @@ func.func @negative_kind_without_lowering(%arg: !distributed.tensor<f32>) -> !di
   %bf = axis.factor %b : !distributed.logical_mesh_axis<2><2, 1>
   %ap = axis.product(%af : !f2)
   %bp = axis.product(%bf : !f2)
-  %x = distributed.Tensor axes(%af : !f2, %bf : !f2) : !distributed.tensor<f32>
-  // expected-error@+1 {{the kind twiddle has no lowering}}
-  %t = distributed.GrammarTerm "twiddle"(%x) axes(%ap : !axis.factor_group<2>, %bp : !axis.factor_group<2>) roles <([i, j])->([i, j]) {i=2, j=2}> {distributed.term_assignment = {mesh = @physical_mesh, digits = [array<i64: 0, 1, 2>, array<i64: 1, 1, 2>], inputs = [{dims = [array<i64: 2>, array<i64: 2>], layout = [array<i64: 0, 0>, array<i64: 1, 0>]}], outputs = [{dims = [array<i64: 2>, array<i64: 2>], layout = [array<i64: 0, 0>, array<i64: 1, 0>]}]}} : (!distributed.tensor<f32>) -> !distributed.term_output
-  %y = distributed.Tensor of %t axes(%af : !f2, %bf : !f2) : !distributed.tensor<f32>
+  %x = distributed.Tensor axes(%af : !f2) : !distributed.tensor<f32>
+  // expected-error@+1 {{the kind relayout has no lowering}}
+  %t = distributed.GrammarTerm "relayout"(%x) axes(%ap : !axis.factor_group<2>, %bp : !axis.factor_group<2>) roles <([i])->([j]) {i=2, j=2}> {distributed.term_assignment = {mesh = @physical_mesh, digits = [array<i64: 0, 1, 2>, array<i64: 1, 1, 2>], inputs = [{dims = [array<i64: 2>], layout = [array<i64: 0, 0>, array<i64>]}], outputs = [{dims = [array<i64: 2>], layout = [array<i64: 0, 0>, array<i64>]}]}} : (!distributed.tensor<f32>) -> !distributed.term_output
+  %y = distributed.Tensor of %t axes(%bf : !f2) : !distributed.tensor<f32>
   return %y : !distributed.tensor<f32>
 }
 

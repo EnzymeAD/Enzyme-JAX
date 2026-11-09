@@ -314,8 +314,15 @@ def assert_all_close(actual, expected, rtol, atol, context=""):
             continue
         if np.allclose(got, want, rtol=rtol, atol=atol):
             continue
-        error = np.abs(got.astype(np.float64) - want.astype(np.float64))
-        relative = error / np.maximum(np.abs(want.astype(np.float64)), 1e-30)
+        # Complex values keep their imaginary parts: a cast to float64 would
+        # drop them.
+        widened = (
+            np.complex128
+            if np.iscomplexobj(got) or np.iscomplexobj(want)
+            else np.float64
+        )
+        error = np.abs(got.astype(widened) - want.astype(widened))
+        relative = error / np.maximum(np.abs(want.astype(widened)), 1e-30)
         failures.append(
             f"result {index}: max abs error {error.max():.3g}, max rel error "
             f"{relative.max():.3g} (rtol={rtol}, atol={atol})"

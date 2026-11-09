@@ -32,6 +32,19 @@ void registerRelayoutKind(GrammarRegistry &registry);
 // (Common.cpp).
 llvm::BitVector getBothSidedAxes(OperatorAxesAttr roles);
 
+// The roles and params of a base case's op.
+struct RolesAndParams {
+  OperatorAxesAttr roles;
+  DictionaryAttr params;
+};
+
+// The roles and params of `op`, a GrammarTermOp or a program op that
+// recognize() describes (Common.cpp).
+RolesAndParams getRolesAndParams(Operation *op);
+
+// Whether `params` marks the inverse of a dft or twiddle (Common.cpp).
+bool isInverse(DictionaryAttr params);
+
 } // namespace mlir::enzyme::distributed
 
 #endif // ENZYME_AD_JAX_DIALECT_DISTRIBUTED_GRAMMARKINDS_GRAMMARKINDS_H

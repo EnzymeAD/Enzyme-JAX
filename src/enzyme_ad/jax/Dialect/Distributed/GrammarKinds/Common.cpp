@@ -13,4 +13,19 @@ llvm::BitVector getBothSidedAxes(OperatorAxesAttr roles) {
   return onInput;
 }
 
+RolesAndParams getRolesAndParams(Operation *op) {
+  if (auto term = dyn_cast<GrammarTermOp>(op))
+    return {term.getRoles(), term.getParams().value_or(nullptr)};
+  FailureOr<GrammarDescription> description = recognize(op);
+  assert(succeeded(description) && "a base case is lowered for a described op");
+  return {description->axes, description->params};
+}
+
+bool isInverse(DictionaryAttr params) {
+  if (!params)
+    return false;
+  auto inverse = params.getAs<BoolAttr>("inverse");
+  return inverse && inverse.getValue();
+}
+
 } // namespace mlir::enzyme::distributed
