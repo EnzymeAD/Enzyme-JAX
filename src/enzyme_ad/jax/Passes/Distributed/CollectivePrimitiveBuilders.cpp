@@ -1,5 +1,6 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/CollectivePrimitiveBuilders.h"
 
+#include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/NormalizedCollective.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 
@@ -370,31 +371,23 @@ Value buildLocalSliceStep(OpBuilder &builder, Location loc, Value operand,
                           const PrimitiveStep &step, int64_t dimension,
                           ArrayRef<PhysicalCommAxisType> meshAxisTypes) {
   const StepAtom &atom = step.atoms.front();
-  PhysicalCommAxisType axisType = meshAxisTypes[atom.axis];
   RankedTensorType resultType =
       shrinkDimension(operand.getType(), dimension, extentOf(step));
 
-  // Decode the atom's own digit from stablehlo.partition_id. A device id is
-  // the sum of coordinate * idStride over every axis, and within one axis the
-  // coordinate is the sum of digit * the digit's own atom stride (see
-  // StepAtom's field comment, CollectiveCost.h). Inverting both terms at once
-  // gives digit = (id / (idStride * atom.stride)) % atom.extent.
+  // The atom's own digit of this device's coordinate.
+  Value axisCoordinate =
+      decodeDeviceCoordinates(
+          builder, loc,
+          {MeshDigit{atom.axis, static_cast<int64_t>(atom.stride),
+                     static_cast<int64_t>(atom.extent)}},
+          meshAxisTypes)
+          .front();
   Type indexElementType = builder.getI64Type();
   auto scalarIndexType = RankedTensorType::get({}, indexElementType);
   auto constIndex = [&](int64_t value) -> Value {
     return builder.create<stablehlo::ConstantOp>(
         loc, DenseIntElementsAttr::get(scalarIndexType, value));
   };
-  Value partitionId = builder.create<stablehlo::PartitionIdOp>(loc);
-  Value partitionIdSigned =
-      builder.create<stablehlo::ConvertOp>(loc, scalarIndexType, partitionId);
-  Value deviceStride = constIndex(static_cast<int64_t>(atom.stride) *
-                                  static_cast<int64_t>(axisType.getIdStride()));
-  Value extent = constIndex(static_cast<int64_t>(atom.extent));
-  Value axisCoordinate = builder.create<stablehlo::RemOp>(
-      loc,
-      builder.create<stablehlo::DivOp>(loc, partitionIdSigned, deviceStride),
-      extent);
   Value chunkSize = constIndex(resultType.getDimSize(dimension));
   Value start =
       builder.create<stablehlo::MulOp>(loc, axisCoordinate, chunkSize);

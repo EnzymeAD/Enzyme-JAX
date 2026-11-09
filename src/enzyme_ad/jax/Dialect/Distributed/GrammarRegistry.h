@@ -3,10 +3,12 @@
 
 #include "DerivationIR.h"
 #include "Dialect.h"
+#include "NormalizedCollective.h"
 #include "src/enzyme_ad/jax/Utils.h"
 #include "llvm/ADT/StringMap.h"
 
 #include <functional>
+#include <variant>
 
 namespace mlir::enzyme::distributed {
 
@@ -205,6 +207,156 @@ struct PeeledBatch {
   SmallVector<int64_t> innerAxes;
 };
 
+// What a grammar operator does along one of its operator axes when the axis is
+// held by a mesh digit, for the search's per-axis event tables. Taken from
+// eventsOf: the kind's events hook, or deriveEvents when it has none.
+// - Free: the digit stays held with no communication.
+// - Change: the digit can't stay held through the operator, so a layout change
+//   is needed around it.
+// - Reduce: the digit is held on partial results and combined by a reduction.
+// - Exchange: the operator itself communicates over the digit.
+struct AxisEvent {
+  enum class Kind { Free, Change, Reduce, Exchange };
+
+  static AxisEvent free() { return AxisEvent(Kind::Free); }
+  static AxisEvent change() { return AxisEvent(Kind::Change); }
+  static AxisEvent reduce(stablehlo::ReduceOpKind reduceKind) {
+    return AxisEvent(Kind::Reduce, reduceKind);
+  }
+  static AxisEvent exchange() { return AxisEvent(Kind::Exchange); }
+
+  Kind kind;
+  // Meaningful for Reduce only.
+  stablehlo::ReduceOpKind reduceKind;
+
+  bool operator==(const AxisEvent &other) const {
+    return kind == other.kind && reduceKind == other.reduceKind;
+  }
+
+private:
+  explicit AxisEvent(Kind kind, stablehlo::ReduceOpKind reduceKind =
+                                    stablehlo::ReduceOpKind::Unknown)
+      : kind(kind), reduceKind(reduceKind) {}
+};
+
+// Prints `free`, `change`, `reduce(add)` or `exchange`.
+llvm::raw_ostream &operator<<(llvm::raw_ostream &os, const AxisEvent &event);
+
+// The default events of a base signature: parallel -> Free, local -> Change,
+// reduce -> Reduce(kind), custom-terminal -> Exchange. A custom axis is
+// shardable only through derivation, so it has no base-case event and counts as
+// Change. A kind whose operator these defaults don't describe supplies its own
+// events hook.
+SmallVector<AxisEvent> deriveEvents(const BaseSignature &signature);
+
+// One mesh digit of a term's assignment: a digit of a physical axis of the
+// term's mesh.
+struct MeshDigit {
+  // Index of the physical axis in the mesh's axis order.
+  size_t axis;
+  // Stride of the digit within its physical axis (a device's coordinate on the
+  // digit is (axis coordinate / stride) % extent).
+  int64_t stride;
+  int64_t extent;
+};
+
+// The mesh a term is assigned on: a PhysicalMesh symbol and digits covering
+// each of its physical axes whole, in physical axis order. A digit that no
+// tensor holds is unheld everywhere (every tensor is replicated or reduced over
+// it), so the digits are the same for every op on the mesh. A digit's physical
+// axis is (symbol, axis).
+struct TermMesh {
+  FlatSymbolRefAttr symbol;
+  SmallVector<MeshDigit> digits;
+};
+
+// Where a mesh digit sits on a tensor: digit `digit` (major-first) of
+// dimension `dimension`, indexing TensorAssignment::dims.
+struct DigitPlace {
+  int64_t dimension;
+  int64_t digit;
+};
+
+// One tensor's assignment.
+struct TensorAssignment {
+  // dims[dimension] = the extents of the dimension's digits, major to minor.
+  // They multiply to the dimension's global size, and fix each digit's weight
+  // (see getDigitWeight): 2*2*4 and 4*2*2 are different tensors.
+  SmallVector<SmallVector<int64_t>> dims;
+  // Per mesh digit of the term, where the tensor holds it; nullopt if the
+  // tensor doesn't hold it (the tensor is replicated or reduced over it).
+  SmallVector<std::optional<DigitPlace>> layout;
+  // The digits a device's local tensor consists of (those no mesh digit holds),
+  // as places: localOrder[local dimension] = the digits of that local
+  // dimension, major to minor. A dimension whose digits are all held is an
+  // empty entry, of extent 1. Every digit of `dims` appears exactly once across
+  // `layout` and `localOrder`.
+  SmallVector<SmallVector<DigitPlace>> localOrder;
+};
+
+// The product of the extents of the digits of `place`'s dimension that are
+// minor to it: the stride of the digit within the dimension.
+int64_t getDigitWeight(const TensorAssignment &tensor, DigitPlace place);
+
+// The natural local order of a tensor with digits `dims` held at `layout`:
+// one local dimension per logical dimension, its unheld digits in digit order.
+SmallVector<SmallVector<DigitPlace>>
+getNaturalLocalOrder(ArrayRef<SmallVector<int64_t>> dims,
+                     ArrayRef<std::optional<DigitPlace>> layout);
+
+// The global type of the tensor, and the type of one device's local tensor,
+// with element type `elementType`. The local shape is the product of the
+// extents of each local dimension's digits.
+RankedTensorType getGlobalType(const TensorAssignment &tensor,
+                               Type elementType);
+RankedTensorType getLocalType(const TensorAssignment &tensor, Type elementType);
+
+// An op's full assignment: the mesh digits it uses and, per tensor position
+// (see OperatorAxesAttr), how each tensor is laid out on them.
+struct TermAssignment {
+  TermMesh mesh;
+  SmallVector<TensorAssignment> inputs;
+  SmallVector<TensorAssignment> outputs;
+};
+
+// A device's coordinate on each of `digits`, as `tensor<i64>` values decoded
+// from stablehlo.partition_id: (id / (idStride * stride)) % extent, where
+// `physicalAxes` are the mesh's axis types in physical order.
+SmallVector<Value>
+decodeDeviceCoordinates(OpBuilder &builder, Location loc,
+                        ArrayRef<MeshDigit> digits,
+                        ArrayRef<PhysicalCommAxisType> physicalAxes);
+
+// What a base case's `lower` builds with. A lower that emits collectives
+// materialises the mesh's axis values itself, with GetPhysicalMeshAxes on
+// `assignment.mesh.symbol`.
+struct LoweringContext {
+  OpBuilder &builder;
+  Location loc;
+  // Per mesh digit of the assignment, this device's coordinate on it as a
+  // `tensor<i64>` scalar (see decodeDeviceCoordinates).
+  SmallVector<Value> deviceCoordinates;
+};
+
+// One priced piece of a base case's cost.
+struct Part {
+  // A local StableHLO operator, keyed like the cost cache: its kind, operand
+  // and result shapes and element types, and the attributes that decide its
+  // cost. Plain data; regions aren't recorded.
+  struct Kernel {
+    // The op's name.
+    std::string kind;
+    SmallVector<SmallVector<int64_t>> operandShapes;
+    SmallVector<Type> operandElementTypes;
+    SmallVector<SmallVector<int64_t>> resultShapes;
+    SmallVector<Type> resultElementTypes;
+    // The op's attributes (an fft's length, a dot_general's contracting
+    // dimensions, an iota's dimension).
+    DictionaryAttr attributes;
+  };
+  std::variant<Kernel, NormalizedCollective> content;
+};
+
 // One grammar operator kind, covering both compute and communication
 // operators. Its hooks name inputs and outputs by tensor position (see
 // OperatorAxesAttr), whether or not a tensor is bound there.
@@ -236,11 +388,52 @@ struct GrammarKindEntry {
   std::function<SmallVector<SmallVector<int64_t>>(OperatorAxesAttr roles,
                                                   DictionaryAttr params)>
       dependence;
-  // Placeholder for how the kind lowers to local HLO and collectives. Its real
-  // signature, which needs the term's full tensor assignments, is designed
-  // with the first lowering that uses it. Null for every kind until then.
-  void (*lower)() = nullptr;
+  // Events per operator axis, from the roles and params. Null means
+  // deriveEvents of the kind's base signature (see eventsOf).
+  std::function<SmallVector<AxisEvent>(OperatorAxesAttr roles,
+                                       DictionaryAttr params)>
+      events;
+  // Extent conditions beyond the signature under which the base case lowers
+  // `op` at `assignment`. Null means always.
+  std::function<bool(Operation *op, const TermAssignment &assignment)> admits;
+  // Emits `op`'s per-device code at `assignment`: local StableHLO at per-device
+  // shapes and physical-axis collectives, from the local input values to the
+  // local outputs, whose types are the assignment's local types. `op` is a
+  // program op that recognize() describes or a GrammarTermOp; it is read, not
+  // modified. Null until the kind has codegen.
+  std::function<FailureOr<SmallVector<Value>>(
+      LoweringContext &context, Operation *op, const TermAssignment &assignment,
+      ValueRange localInputs)>
+      lower;
+  // The parts `op` costs at `assignment`, without building IR in the program.
+  // partsByLowering is the default implementation for a kind with `lower`.
+  // Null until the kind has parts.
+  std::function<FailureOr<SmallVector<Part, 4>>(
+      Operation *op, const TermAssignment &assignment)>
+      parts;
 };
+
+// The entry's events for `roles`: its events hook, or deriveEvents of its base
+// signature.
+SmallVector<AxisEvent> eventsOf(const GrammarKindEntry &entry,
+                                OperatorAxesAttr roles, DictionaryAttr params);
+
+// Reads parts off lowering. Lowers `op` (a program op or a GrammarTermOp) with
+// `entry.lower` into scratch IR on local-typed inputs, in a module holding a
+// copy of the assignment's PhysicalMesh. Returns a Kernel per emitted StableHLO
+// op and the normal form of each distributed collective emitted; other ops
+// (axis values, awaits) aren't priced.
+//
+// A `lower` read this way must emit atomic collectives (each one a single
+// DistributedCollective with its one DistributedAwait), since each is priced as
+// one normalized collective.
+//
+// Fails if the entry has no `lower`, the lowering fails, or the mesh symbol
+// doesn't resolve. A collective that can't be normalized fails with an error
+// on `op` giving the reason.
+FailureOr<SmallVector<Part, 4>>
+partsByLowering(const GrammarKindEntry &entry, Operation *op,
+                const TermAssignment &assignment);
 
 // The grammar kinds known in one MLIRContext, keyed by GrammarTerm kind. The
 // DistributedDialect owns it and registers the built-in kinds; any other code

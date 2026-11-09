@@ -1062,6 +1062,10 @@ def PrintGrammarOperatorsPass
     Option<"canonical", "canonical", "bool", "false",
            "Also print the description with its axes canonicalized "
            "(canonicalizeAxes)">,
+    Option<"events", "events", "bool", "false",
+           "Also print the events of each operator axis (the kind's events "
+           "hook, or those derived from the signature for an sdy. kind), "
+           "and for each registered grammar term">,
   ];
 }
 
