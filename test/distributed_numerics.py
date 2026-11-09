@@ -2,15 +2,18 @@
 
 Each workload is exported to Shardy-annotated StableHLO, searched, finalized
 and exported by distributed-to-stablehlo, then run on 16 XLA CPU devices from
-global inputs and compared with the unsharded reference. Only numerical agreement is checked.
+global inputs and compared with the unsharded reference. Beyond numerical
+agreement, a case checks only what its workload exists to exercise: that a
+frozen boundary costs communication, or that a sharded constant is sliced.
 
 Sharding constraints alone do not force communication: the search binds
-logical axes and the entry/result layouts freely. Each workload therefore
-builds in a structural reason for one (a contraction over a sharded
+logical axes and the entry/result layouts freely. Most workloads therefore
+build in a structural reason for one (a contraction over a sharded
 dimension, a value used both as itself and transposed, ...), with enough
-compute that sharding pays. Nothing asserts which collectives a winner uses,
-since the search may legitimately choose another decomposition; each case
-logs the kinds it exported.
+compute that sharding pays. Others instead freeze a layout that forces a
+particular lowering path, such as a sharded constant. Nothing asserts which
+collectives a winner uses, since the search may legitimately choose another
+decomposition; each case logs the kinds it exported.
 
 Two cost settings on the same 16-device physical mesh reach different
 winners: the default roofline favours gathers, slices and replication, while
@@ -19,6 +22,7 @@ workload runs under both.
 """
 
 import os
+import re
 from typing import Callable, NamedTuple
 
 import numpy as np
@@ -103,6 +107,28 @@ def strided(x):
     return (jnp.tanh(y),)
 
 
+CONSTANT_ROWS = 2
+CONSTANT_COLUMNS = NUM_DEVICES
+# Distinct values, so a device reading another device's tile of a constant
+# computes a visibly wrong result.
+CONSTANT = np.arange(CONSTANT_ROWS * CONSTANT_COLUMNS, dtype=np.float32)
+
+
+def constant_sharded(x):
+    """A non-splat constant multiplied into a sharded vector: each device
+    slices its own tile out of the global literal."""
+    return (x * CONSTANT,)
+
+
+def constant_reordered(x):
+    """A constant applied after a reshape merges an unsharded major dimension
+    with a sharded minor one: the merged dimension's device-local factor sits
+    major to its sharded factor, so the constant's literal must be permuted
+    into the canonical factor order before each device slices its tile."""
+    y = jnp.reshape(x, (-1,)) * CONSTANT
+    return (jnp.reshape(y, x.shape),)
+
+
 class Workload(NamedTuple):
     fn: Callable
     # One (shape, dtype) per argument; an integer argument is an index into
@@ -114,6 +140,11 @@ class Workload(NamedTuple):
     # boundary; None leaves the boundary to the search.
     argument_specs: tuple = None
     result_specs: tuple = None
+    # Whether a frozen boundary is declared unlike what the search would pick,
+    # so that keeping it must cost communication.
+    expects_communication: bool = True
+    # Whether the winner must slice a sharded constant (dynamic_slice).
+    expects_constant_slice: bool = False
 
 
 WORKLOADS = {
@@ -156,6 +187,24 @@ WORKLOADS = {
         argument_specs=(PartitionSpec(None, "b"),),
         result_specs=(PartitionSpec(("a", "b"), None),),
     ),
+    # Frozen so that the constant is sharded rather than replicated; the
+    # boundaries match the computation, so they need no communication.
+    "constant_sharded": Workload(
+        constant_sharded,
+        [((CONSTANT_ROWS * CONSTANT_COLUMNS,), jnp.float32)],
+        argument_specs=(PartitionSpec(("a", "b")),),
+        result_specs=(PartitionSpec(("a", "b")),),
+        expects_communication=False,
+        expects_constant_slice=True,
+    ),
+    "constant_reordered": Workload(
+        constant_reordered,
+        [((CONSTANT_ROWS, CONSTANT_COLUMNS), jnp.float32)],
+        argument_specs=(PartitionSpec(None, ("a", "b")),),
+        result_specs=(PartitionSpec(None, ("a", "b")),),
+        expects_communication=False,
+        expects_constant_slice=True,
+    ),
 }
 
 MESHES = {
@@ -170,6 +219,18 @@ def named_shardings(specs):
 
 def main_signature(text):
     return next(line for line in text.splitlines() if "func.func public @main" in line)
+
+
+def slices_a_constant(text):
+    """Whether some dynamic_slice reads a non-splat f32 constant: a list
+    literal, or a large one printed as hex. Collectives also lower to
+    dynamic_slices, and Shardy slices its own integer offset tables, so
+    neither a bare dynamic_slice nor an integer literal is evidence."""
+    names = re.findall(
+        r"(%[\w.]+) = stablehlo\.constant dense<[\[\"][^>]*> : tensor<[\dx]*f32>",
+        text,
+    )
+    return any(f"stablehlo.dynamic_slice {name}," in text for name in names)
 
 
 def concrete_inputs(workload, seed=0):
@@ -220,8 +281,13 @@ class DistributedNumericsTest(parameterized.TestCase):
         )
         kinds = exported_collective_kinds(export)
         print(f"{workload_name} ({mesh_name}): exported {kinds or 'no communication'}")
-        if frozen:
+        if frozen and workload.expects_communication:
             self.assertTrue(kinds, "a frozen boundary exported no communication")
+        if workload.expects_constant_slice:
+            self.assertTrue(
+                slices_a_constant(export),
+                "the constant was not sliced (the search may have kept it replicated)",
+            )
 
         inputs = concrete_inputs(workload)
         expected = run_reference(

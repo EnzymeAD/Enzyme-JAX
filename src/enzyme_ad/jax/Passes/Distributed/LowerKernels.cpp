@@ -87,6 +87,9 @@ static void splitPartitioningAxesByShardability(
 struct KernelMesh {
   llvm::SmallVector<mlir::sdy::MeshAxisAttr> axes;
   llvm::SmallVector<llvm::SmallVector<mlir::sdy::AxisRefAttr>> slotAxes;
+  // Whether stablehlo.partition_id, decoded row-major over `axes`, gives each
+  // device's real position on this mesh. False for a synthetic mesh.
+  bool hasRealDeviceNumbering = false;
 
   bool isShardable(int64_t slot) const { return !slotAxes[slot].empty(); }
 };
@@ -160,6 +163,7 @@ buildPhysicalKernelMesh(DistributedKernelOp kernelOp,
   }
 
   KernelMesh mesh;
+  mesh.hasRealDeviceNumbering = true;
   mesh.slotAxes.resize(shardableParts.size());
   llvm::DenseMap<Value, mlir::sdy::AxisRefAttr> atomOfFactor;
   for (auto [axisIndex, axisType] : llvm::enumerate(physicalAxes)) {
@@ -457,6 +461,74 @@ static void stripPlaceholderAllReduces(ModuleOp shardyModule) {
     allReduce.getResult(0).replaceAllUsesWith(allReduce.getOperand(0));
     allReduce.erase();
   }
+}
+
+// Shardy's ConvertGlobalToLocal lowers a constant by its sharding only when it
+// is an sdy.constant: a splat becomes a local splat, and a dense literal
+// becomes the global literal plus a dynamic_slice of the device's tile, offset
+// by stablehlo.partition_id. A stablehlo.constant is only retyped, keeping the
+// global literal, so every sharded constant (one whose local type differs from
+// its global type) must be converted or rejected:
+// - a splat is converted wherever it is and on any mesh: its lowering does
+//   not depend on which device runs it;
+// - a dense literal is converted only on a mesh with real device numbering,
+//   where partition_id decodes to the device's real position (on a synthetic
+//   mesh the slice would take the wrong tile), and only directly in the kernel
+//   body, where HoistKernelPartitionId can hoist the partition_id the slice
+//   reads;
+// - any other dense literal is an error. Verification is no backstop, since
+//   the search lowers candidates with the verifier off.
+//
+// The sdy.constant copies every attribute so ConvertGlobalToLocal can read its
+// sdy.sharding; the constant ConvertGlobalToLocal emits in its place carries
+// none of them.
+static LogicalResult convertConstantsToShardy(ModuleOp shardyModule,
+                                              const KernelMesh &mesh) {
+  auto shardyFunc = shardyModule.lookupSymbol<func::FuncOp>("kernel");
+  assert(shardyFunc && "buildKernelBodyModule always builds @kernel");
+  Block &body = shardyFunc.getBody().front();
+  auto meshAttr =
+      mlir::sdy::MeshAttr::get(shardyModule.getContext(), mesh.axes);
+  bool allConverted = true;
+  llvm::SmallVector<stablehlo::ConstantOp> constants;
+  shardyFunc.walk([&](stablehlo::ConstantOp constant) {
+    mlir::sdy::TensorShardingAttr sharding =
+        mlir::sdy::getSharding(constant.getResult());
+    auto globalType = cast<RankedTensorType>(constant.getType());
+    if (!sharding ||
+        sharding.getLocalTensorType(globalType, meshAttr) == globalType) {
+      return;
+    }
+    if (constant.getValue().isSplat()) {
+      constants.push_back(constant);
+      return;
+    }
+    if (!mesh.hasRealDeviceNumbering) {
+      constant.emitError()
+          << "distributed-lower-kernels: can't slice this sharded constant: "
+             "its kernel's mesh has no device numbering to pick its tile by";
+      allConverted = false;
+      return;
+    }
+    if (constant->getBlock() != &body) {
+      constant.emitError()
+          << "distributed-lower-kernels: can't slice this sharded constant: "
+             "it is nested in a region, where the partition_id its slice "
+             "reads can't be hoisted out of the kernel";
+      allConverted = false;
+      return;
+    }
+    constants.push_back(constant);
+  });
+  for (stablehlo::ConstantOp constant : constants) {
+    OpBuilder builder(constant);
+    auto replacement = builder.create<mlir::sdy::ConstantOp>(
+        constant.getLoc(), constant->getResultTypes(), ValueRange(),
+        constant->getAttrs());
+    constant.replaceAllUsesWith(replacement.getResult());
+    constant.erase();
+  }
+  return success(allConverted);
 }
 
 /**
@@ -814,6 +886,8 @@ struct LowerKernelsPass : public impl::LowerKernelsPassBase<LowerKernelsPass> {
     }
     ModuleOp shardyModule = *shardyModuleOrFailure;
     constructShardyAttributes(kernelOp, shardyModule, mesh);
+    bool constantsConverted =
+        succeeded(convertConstantsToShardy(shardyModule, mesh));
     // debug logging option
     if (dumpShardyModules) {
       llvm::dbgs() << "Dumping Shardy module:\n";
@@ -821,6 +895,7 @@ struct LowerKernelsPass : public impl::LowerKernelsPassBase<LowerKernelsPass> {
     }
     // Transform and copy back the module
     bool lowered =
+        constantsConverted &&
         succeeded(runShardyLowering(shardyModule, verifyShardyLowering));
     stripPlaceholderAllReduces(shardyModule);
     if (dumpLoweredModules) {
