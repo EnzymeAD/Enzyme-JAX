@@ -134,9 +134,10 @@ const char *toString(ReductionKind kind);
 
 // Builds the normal form of an atomic collective.
 //
-// `resolution` must satisfy isCollectiveAtomic. Every mesh atom must appear
-// on both sides of a mapping pair or reduction (explicit replication has run),
-// and reductions must be over mesh atoms only; violations are asserted, not
+// `resolution` must satisfy isCollectiveAtomic with every piece aligned (an
+// indivisible piece has no normal form). Every mesh atom must appear on both
+// sides of a mapping pair or reduction (explicit replication has run), and
+// reductions must be over mesh atoms only; violations are asserted, not
 // reported. `reductionKind` must be None exactly when there are no reduction
 // groups.
 NormalizedCollective
@@ -147,8 +148,8 @@ buildNormalizedCollective(const CollectiveResolution &resolution,
 
 // Reads the tile shapes, element width and reduction kinds off `collective`,
 // resolves it, and builds its normal form. On failure (a structural
-// resolution error, no common atoms, or a resolution that is not atomic)
-// returns nullopt and sets `failureReason`.
+// resolution error, no common atoms, a resolution that is not atomic, or an
+// indivisible piece) returns nullopt and sets `failureReason`.
 std::optional<NormalizedCollective>
 normalizeCollective(DistributedCollectiveOp collective,
                     ArrayRef<PhysicalCommAxisType> meshAxisTypes,

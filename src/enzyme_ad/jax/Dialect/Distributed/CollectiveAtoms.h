@@ -48,12 +48,33 @@ struct ResolvedFactor {
 };
 using ResolvedGroup = SmallVector<ResolvedFactor>;
 
+// One stretch of a mapping pair's index space, as the atoms each side covers
+// it with (major-first). An aligned piece relabels one atom to one atom. An
+// indivisible piece (3*2 against 2*3, or a 4-mesh digit against a local 3)
+// keeps several atoms per side: no finer cut makes its sides agree, so it is
+// moved as one unit.
+struct AtomPiece {
+  SmallVector<AtomLabel> lhs, rhs;
+
+  bool aligned() const { return lhs.size() == 1 && rhs.size() == 1; }
+};
+// A pair's pieces, major-first.
+using PairPieces = SmallVector<AtomPiece>;
+
+inline bool hasIndivisiblePiece(ArrayRef<PairPieces> pairPieces) {
+  return llvm::any_of(pairPieces, [](const PairPieces &pieces) {
+    return !llvm::all_of(
+        pieces, [](const AtomPiece &piece) { return piece.aligned(); });
+  });
+}
+
 // The common atoms of every factor a collective mentions (see
 // axis::computeCommonAtomsAndMappingSplits), addressed by axis keys.
 //
 // Reshaping an expanded tensor to one dim per atom exposes every factor as
-// whole dims, and a mapping pair then becomes a per-atom relabeling: the k-th
-// atom of its lhs pairs with the k-th of its rhs.
+// whole dims, and a mapping pair then becomes a relabeling of its pieces:
+// atom to atom where the piece is aligned, atom run to atom run where it is
+// indivisible.
 //
 // Assumes each group's index space is row-major over its factors,
 // major-first.
@@ -73,17 +94,35 @@ public:
     others.push_back(toAtomFactor(factor));
   }
 
-  LogicalResult
+  // Cuts the axes to the common atoms of every registered factor and of the
+  // pieces of `pairs`, and returns each pair's pieces in pair order. Fails
+  // when no common basis exists (see computeCommonAtomsAndMappingSplits).
+  FailureOr<SmallVector<PairPieces>>
   refine(ArrayRef<std::pair<ResolvedGroup, ResolvedGroup>> pairs) {
     SmallVector<axis::AtomFactorPair> atomPairs;
     for (const auto &[lhs, rhs] : pairs)
       atomPairs.push_back({toAtomGroup(lhs), toAtomGroup(rhs)});
-    auto result =
-        axis::computeCommonAtomsAndMappingSplits(extents, atomPairs, others);
+    SmallVector<axis::PairAtomPieces> atomPieces;
+    auto result = axis::computeCommonAtomsAndMappingSplits(extents, atomPairs,
+                                                           others, &atomPieces);
     if (failed(result))
       return failure();
     atoms.emplace(std::move(*result));
-    return success();
+
+    SmallVector<PairPieces> pieces;
+    for (auto [pair, pairAtomPieces] : llvm::zip_equal(pairs, atomPieces)) {
+      SmallVector<AtomLabel> lhsLabels = labelsOf(pair.first);
+      SmallVector<AtomLabel> rhsLabels = labelsOf(pair.second);
+      PairPieces &pairPieces = pieces.emplace_back();
+      for (const axis::ExtentPiece &piece : pairAtomPieces) {
+        AtomPiece &atomPiece = pairPieces.emplace_back();
+        for (const axis::SplitExtentSlice &slice : piece.lhs)
+          atomPiece.lhs.push_back(lhsLabels[slice.extentIdx]);
+        for (const axis::SplitExtentSlice &slice : piece.rhs)
+          atomPiece.rhs.push_back(rhsLabels[slice.extentIdx]);
+      }
+    }
+    return pieces;
   }
 
   SmallVector<AtomLabel> labelsOf(const ResolvedFactor &factor) const {
@@ -142,6 +181,8 @@ struct CollectiveResolution {
   SmallVector<ResolvedGroup> reductionGroups;
   // One (lhs, rhs) group pair per mapping pair, in mapping order.
   SmallVector<std::pair<ResolvedGroup, ResolvedGroup>> pairs;
+  // The pieces of each entry of `pairs`.
+  SmallVector<PairPieces> pairPieces;
   // The collective's own input_mesh/output_mesh factors, resolved the same
   // way as any other factor and folded into `atoms` as cut sources (so the
   // common atom basis also respects a mesh operand's own cuts), but kept
@@ -185,10 +226,12 @@ struct CollectiveResolutionError {
     // mesh, or an axis that is not physical, tensor or replication (logical or
     // device-local residue). `reasons` has one message per problem found.
     Structural,
-    // Every factor resolved but no common atom basis exists: a mapping pair is
-    // indivisible or an axis's cuts do not nest, as for a 3*2 factor pair
-    // mapped against 2*3. Valid input can end up here. `reasons` has one
-    // message that completes "could not split into common atoms (...)".
+    // Every factor resolved but no common atom basis exists: the cuts on some
+    // axis do not nest (2 and 3 on an axis of 6), or a mapping pair's sides
+    // have unequal extent products or can't be cut to match. Valid input can
+    // end up here. `reasons` has one message that completes "could not split
+    // into common atoms (...)". An indivisible mapping pair resolves to an
+    // indivisible piece and is not reported here.
     NoCommonAtoms,
   };
   Kind kind = Kind::Structural;
@@ -215,7 +258,7 @@ struct CollectiveResolutionError {
 //
 // `meshAxisTypes` is the module's physical mesh; `inputTile` and `outputTile`
 // are the local tile shapes on either side. They index independent axis
-// spaces (InTile/OutTile) and need not have equal rank -- a collective may
+// spaces (InTile/OutTile) and need not have equal rank: a collective may
 // reshape, as when a gather's output has more dims than its per-device input.
 //
 // Assumes each group's index space is row-major over its factors,
@@ -264,27 +307,32 @@ struct AtomicOperands {
 // Builds fresh axis.factor/axis.product/axis.map values expressing
 // `resolution` at atom granularity: one factor per atom (extent-1 atoms
 // dropped), input_mesh/output_mesh covering every atom of every mesh axis,
-// one product per reduction group, and one single-factor pair per atom
-// position of every mapping pair, all in one axis.map. The values are built
-// at module scope and are never shared with existing IR, so a caller can
-// assign them to a collective without disturbing others that use the old
-// operands. Replicate atoms get a fresh, exactly-sized ReplicationAxis.
+// one product per reduction group, and one pair per piece of every mapping
+// pair, all in one axis.map. An aligned piece gives a single-factor pair; an
+// indivisible piece keeps one factor per atom on each side. The values are
+// built at module scope and are never shared with existing IR, so a caller
+// can assign them to a collective without disturbing other collectives that
+// use their own operands. Replicate atoms get a fresh, exactly-sized
+// ReplicationAxis.
 //
-// `resolution` needs `atoms`, `axisProvenance`, `reductionGroups` and `pairs`
-// (each group/pair's atoms must have equal extents position by position);
-// `builder`'s location only matters for op locations.
+// `resolution` needs `atoms`, `axisProvenance`, `reductionGroups` and
+// `pairPieces`; `builder`'s location only matters for op locations.
 AtomicOperands buildAtomicOperands(const CollectiveResolution &resolution,
                                    ArrayRef<PhysicalCommAxisType> meshAxisTypes,
                                    OpBuilder &builder, Location loc);
 
-// Whether every factor `resolution` resolved is already one atom, and every
-// mapping pair is one factor to one factor: the property
-// distributed-atomize-collectives's rewrite establishes.
+// Whether every reduction and mesh-operand factor `resolution` resolved is
+// already one atom, and every mapping pair is one piece: the property
+// distributed-atomize-collectives's rewrite establishes. A pair that is one
+// aligned piece relates one atom to one atom; a pair that is one indivisible
+// piece relates one run of atoms to another and is atomic too, since no finer
+// form exists.
 //
 // Atomicity is judged on the resolution, not on the axis.map's own factor
 // count: a mapping side listing a chained same-axis run is one resolved
-// factor (see resolveCollectiveFactors), so such a pair counts as one factor
-// to one factor when that merged factor is one atom. Atomize's rewrite
+// factor (see resolveCollectiveFactors), so an aligned pair written as such a
+// run counts as one atom to one atom, and a run of atoms inside an
+// indivisible piece is one factor spanning them. Atomize's rewrite
 // nevertheless emits one factor per atom, so IR it has produced is atomic in
 // both senses.
 //

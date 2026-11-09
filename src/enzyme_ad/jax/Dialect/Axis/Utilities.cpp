@@ -1455,6 +1455,28 @@ FailureOr<bool> cutGroupAt(const CommonAtoms &atoms,
   }
   return added;
 }
+
+// The pieces of `pair` over its sides' atoms at the fixpoint, where every
+// piece border is already an atom border on both sides.
+PairAtomPieces pairPiecesAtFixpoint(const CommonAtoms &atoms,
+                                    const AtomFactorPair &pair) {
+  auto lhsExtents = atoms.extentsOf(pair.lhs);
+  auto rhsExtents = atoms.extentsOf(pair.rhs);
+  PairAtomPieces pieces = alignExtents(lhsExtents, rhsExtents);
+#ifndef NDEBUG
+  auto wholeAtoms = [](ArrayRef<SplitExtentSlice> slices,
+                       ArrayRef<uint64_t> extents) {
+    return llvm::all_of(slices, [&](const SplitExtentSlice &slice) {
+      return slice.stride == 1 && slice.subExtent == extents[slice.extentIdx];
+    });
+  };
+  for (const ExtentPiece &piece : pieces)
+    assert(wholeAtoms(piece.lhs, lhsExtents) &&
+           wholeAtoms(piece.rhs, rhsExtents) &&
+           "a piece border is not an atom border at the fixpoint");
+#endif
+  return pieces;
+}
 } // namespace
 
 FailureOr<CommonAtoms> computeCommonAtoms(ArrayRef<uint64_t> axisExtents,
@@ -1465,10 +1487,10 @@ FailureOr<CommonAtoms> computeCommonAtoms(ArrayRef<uint64_t> axisExtents,
   return applyCuts(axisExtents, cuts);
 }
 
-FailureOr<CommonAtoms>
-computeCommonAtomsAndMappingSplits(ArrayRef<uint64_t> axisExtents,
-                                   ArrayRef<AtomFactorPair> pairs,
-                                   ArrayRef<AtomFactor> otherFactors) {
+FailureOr<CommonAtoms> computeCommonAtomsAndMappingSplits(
+    ArrayRef<uint64_t> axisExtents, ArrayRef<AtomFactorPair> pairs,
+    ArrayRef<AtomFactor> otherFactors,
+    llvm::SmallVector<PairAtomPieces> *pairPieces) {
   AxisCuts cuts(axisExtents.size());
   for (const AtomFactor &factor : otherFactors)
     addFactorCuts(cuts, factor);
@@ -1490,24 +1512,28 @@ computeCommonAtomsAndMappingSplits(ArrayRef<uint64_t> axisExtents,
       if (llvm::product_of(lhsExtents) != llvm::product_of(rhsExtents))
         return failure();
       // The pieces of the pair's index space that both sides must break at.
-      // Their borders, as strides, are where each side needs a cut.
+      // Their borders, as strides, are where each side needs a cut. Nothing
+      // is cut inside a piece, so once every border is an atom border the
+      // pair adds no cuts even if a piece is indivisible.
       auto pieceExtents = llvm::map_to_vector(
           alignExtents(lhsExtents, rhsExtents),
           [](const ExtentPiece &piece) { return piece.extent(); });
       llvm::SmallVector<uint64_t> bounds = digitStrides(pieceExtents);
-      bool added = false;
       for (const AtomFactorGroup *group : {&lhs, &rhs}) {
         FailureOr<bool> groupAdded = cutGroupAt(*atoms, *group, bounds, cuts);
         if (failed(groupAdded))
           return failure();
-        added |= *groupAdded;
+        changed |= *groupAdded;
       }
-      if (!added)
-        return failure(); // indivisible pair
-      changed = true;
     }
-    if (!changed)
-      return atoms;
+    if (changed)
+      continue;
+    if (pairPieces) {
+      pairPieces->clear();
+      for (const AtomFactorPair &pair : pairs)
+        pairPieces->push_back(pairPiecesAtFixpoint(*atoms, pair));
+    }
+    return atoms;
   }
 }
 

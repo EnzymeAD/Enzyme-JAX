@@ -117,3 +117,36 @@ module @different_mesh_axes {
   %h32 = distributed.Collective %v18 : tensor<4xf32> on %mesh20 : !axis.factor_group<2> to tensor<4xf32> on %mesh22 : !axis.factor_group<2> reduces () maps %map31 : !axis.map
   %v33 = distributed.Await %h32 : !distributed.asynch_handle<tensor<4xf32>> -> tensor<4xf32>
 }
+
+// -----
+
+// The chain (P2, in0:3) -> (mid0:3, P2) then (mid0:3, P2) -> (P2, out0:3): each collective is one indivisible piece (2*3 against 3*2), which composition cannot relate atom to atom, so the chain is left alone.
+// IR-LABEL: module @chain_with_indivisible_piece
+// IR: distributed.Collective
+// IR: distributed.Collective
+// IR-NOT: distributed.Collective
+// REMARK: remark: fuse-collectives: not fused with the preceding collective (a mapping pair has an indivisible piece in the joint space)
+module @chain_with_indivisible_piece {
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  func.func @main() { return }
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %p2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %mesh = axis.product (%p2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %ax_in = axis.getaxis tensor<3xf32> 0
+  %ax_mid = axis.getaxis tensor<3xf32> 0
+  %ax_out = axis.getaxis tensor<3xf32> 0
+  %in3 = axis.factor %ax_in : !axis.shape_axis<tensor<3xf32>, 0> <3, 1>
+  %mid3 = axis.factor %ax_mid : !axis.shape_axis<tensor<3xf32>, 0> <3, 1>
+  %out3 = axis.factor %ax_out : !axis.shape_axis<tensor<3xf32>, 0> <3, 1>
+  %in = tensor.empty() : tensor<3xf32>
+  %lhs1 = axis.product (%p2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %in3 : !axis.axis_factor<!axis.shape_axis<tensor<3xf32>, 0>, 3, 1>)
+  %rhs1 = axis.product (%mid3 : !axis.axis_factor<!axis.shape_axis<tensor<3xf32>, 0>, 3, 1>, %p2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %map1 = axis.map %lhs1 to %rhs1 : [!axis.factor_group<6>] [!axis.factor_group<6>]
+  %h1 = distributed.Collective %in : tensor<3xf32> on %mesh : !axis.factor_group<2> to tensor<3xf32> on %mesh : !axis.factor_group<2> reduces () maps %map1 : !axis.map
+  %v1 = distributed.Await %h1 : !distributed.asynch_handle<tensor<3xf32>> -> tensor<3xf32>
+  %lhs2 = axis.product (%mid3 : !axis.axis_factor<!axis.shape_axis<tensor<3xf32>, 0>, 3, 1>, %p2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %rhs2 = axis.product (%p2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %out3 : !axis.axis_factor<!axis.shape_axis<tensor<3xf32>, 0>, 3, 1>)
+  %map2 = axis.map %lhs2 to %rhs2 : [!axis.factor_group<6>] [!axis.factor_group<6>]
+  %h2 = distributed.Collective %v1 : tensor<3xf32> on %mesh : !axis.factor_group<2> to tensor<3xf32> on %mesh : !axis.factor_group<2> reduces () maps %map2 : !axis.map
+  %v2 = distributed.Await %h2 : !distributed.asynch_handle<tensor<3xf32>> -> tensor<3xf32>
+}

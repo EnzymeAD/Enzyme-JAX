@@ -176,8 +176,8 @@ FailureOr<CollectiveResolution> resolveCollectiveAtoms(
     atoms.addAxis({AtomSpace::Mesh, a}, meshAxisTypes[a].getExtent());
   // InTile and OutTile are independent axis spaces (one indexed by the input
   // tensor's own rank, the other by the output's), so they are registered in
-  // separate loops rather than one shared by index -- a collective may
-  // reshape and have the two tiles differ in rank.
+  // separate loops rather than one shared by index, since a collective may
+  // reshape and give the two tiles different ranks.
   for (size_t j = 0; j < inputTile.size(); ++j)
     atoms.addAxis({AtomSpace::InTile, j}, inputTile[j]);
   for (size_t j = 0; j < outputTile.size(); ++j)
@@ -194,12 +194,15 @@ FailureOr<CollectiveResolution> resolveCollectiveAtoms(
   resolution.inputMeshFactors = std::move(factors->inputMeshFactors);
   resolution.outputMeshFactors = std::move(factors->outputMeshFactors);
 
-  if (failed(atoms.refine(resolution.pairs))) {
+  FailureOr<SmallVector<PairPieces>> pieces = atoms.refine(resolution.pairs);
+  if (failed(pieces)) {
     error.kind = CollectiveResolutionError::Kind::NoCommonAtoms;
-    error.reasons.push_back("a mapping pair is indivisible, or an axis's "
-                            "factor boundaries are not nested");
+    error.reasons.push_back(
+        "an axis's factor boundaries are not nested, or a mapping pair's sides "
+        "can't be cut to match");
     return failure();
   }
+  resolution.pairPieces = std::move(*pieces);
   return resolution;
 }
 
@@ -285,24 +288,20 @@ AtomicOperands buildAtomicOperands(const CollectiveResolution &resolution,
         axis::viewFactorsAsProduct(factors, builder, loc));
   }
 
-  // Mapping: one atomic (single-factor) pair per atom position of every
-  // original pair, all collected into ONE fresh axis.map, never one axis.map
-  // per original pair. A pair's lhs/rhs atom runs are positionally aligned
-  // one-to-one by computeCommonAtomsAndMappingSplits, so the two extents at a
-  // given position always agree and either both or neither side is skipped.
+  // Mapping: one pair per piece of every original pair, all collected into a
+  // single fresh axis.map. A piece never holds an extent-1 atom (alignExtents
+  // leaves those out), so no piece is skipped here.
   SmallVector<Value> mappingLhs, mappingRhs;
-  for (const auto &[lhsGroup, rhsGroup] : resolution.pairs) {
-    SmallVector<AtomLabel> lhsLabels = atoms.labelsOf(lhsGroup);
-    SmallVector<AtomLabel> rhsLabels = atoms.labelsOf(rhsGroup);
-    for (auto [lhsLabel, rhsLabel] : llvm::zip_equal(lhsLabels, rhsLabels)) {
-      if (atoms.extentOf(lhsLabel) == 1)
-        continue;
-      TV_AxisFactor lhsFactor =
-          buildAtomFactor(resolution, lhsLabel, builder, loc);
-      TV_AxisFactor rhsFactor =
-          buildAtomFactor(resolution, rhsLabel, builder, loc);
-      mappingLhs.push_back(axis::viewFactorsAsProduct(lhsFactor, builder, loc));
-      mappingRhs.push_back(axis::viewFactorsAsProduct(rhsFactor, builder, loc));
+  for (const PairPieces &pieces : resolution.pairPieces) {
+    for (const AtomPiece &piece : pieces) {
+      SmallVector<TV_AxisFactor> lhsFactors =
+          buildAtomFactors(resolution, piece.lhs, builder, loc);
+      SmallVector<TV_AxisFactor> rhsFactors =
+          buildAtomFactors(resolution, piece.rhs, builder, loc);
+      mappingLhs.push_back(
+          axis::viewFactorsAsProduct(lhsFactors, builder, loc));
+      mappingRhs.push_back(
+          axis::viewFactorsAsProduct(rhsFactors, builder, loc));
     }
   }
   operands.mapping = builder
@@ -324,12 +323,11 @@ bool isCollectiveAtomic(const CollectiveResolution &resolution) {
   for (const ResolvedGroup &group : resolution.reductionGroups)
     if (!allOneAtom(group))
       return false;
-  // A mapping pair also needs exactly one factor per side: a two-factor
-  // side where each factor happens to already be one atom still isn't one
-  // factor to one factor.
-  for (const auto &[lhs, rhs] : resolution.pairs)
-    if (lhs.size() != 1 || rhs.size() != 1 || !oneAtom(lhs.front()) ||
-        !oneAtom(rhs.front()))
+  // A mapping pair must be exactly one piece. The factors on each side are
+  // not checked atom by atom: a piece lists its atoms, and a chained
+  // same-axis run may resolve to one factor (see resolveCollectiveFactors).
+  for (const PairPieces &pieces : resolution.pairPieces)
+    if (pieces.size() != 1)
       return false;
   if (!allOneAtom(resolution.inputMeshFactors) ||
       !allOneAtom(resolution.outputMeshFactors))

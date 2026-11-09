@@ -379,9 +379,15 @@ refineAxesByAll(const GrammarDescription &description,
       }
     }
   }
-  FailureOr<axis::CommonAtoms> atoms =
-      axis::computeCommonAtomsAndMappingSplits(atomAxisExtents, pairs);
+  // The operator axes can express a dimension's digits only if every piece is
+  // one digit to one digit. An indivisible piece (axes 3*2 against digits 2*3)
+  // rules out every refinement.
+  SmallVector<axis::PairAtomPieces> pairPieces;
+  FailureOr<axis::CommonAtoms> atoms = axis::computeCommonAtomsAndMappingSplits(
+      atomAxisExtents, pairs, /*otherFactors=*/{}, &pairPieces);
   if (failed(atoms))
+    return failure();
+  if (axis::hasIndivisiblePiece(pairPieces))
     return failure();
 
   SmallVector<SmallVector<int64_t>> pieces;

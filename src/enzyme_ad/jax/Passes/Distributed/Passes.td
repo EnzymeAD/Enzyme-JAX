@@ -890,7 +890,9 @@ def AtomizeCollectivesPass
     atomic when:
 
       * every mesh atom appears once in input_mesh and once in output_mesh,
-      * every mapping pair relates one factor to one factor, and
+      * every mapping pair is one piece: one factor to one factor, or, for
+        an indivisible piece (3*2 against 2*3, where no cut makes the two
+        sides agree), one run of atom factors to another, and
       * on each axis, any two factors the collective mentions (mesh,
         reduction or mapping) are either equal or disjoint.
 
@@ -900,10 +902,10 @@ def AtomizeCollectivesPass
     collective as atomic for other passes to check.
 
     Expects distributed-make-replications-explicit to have run. A collective
-    with no common atom basis (a mapping pair that cannot be split into equal
-    atoms, such as 3*2 against 2*3, or cuts on an axis that do not nest) is
-    left unrewritten with a remark; the pass still succeeds, since such a
-    collective is an infeasible sharding candidate rather than a bug.
+    with no common atom basis (cuts on an axis that do not nest, such as 2
+    and 3 on an axis of 6) is left unrewritten with a remark; the pass still
+    succeeds, since such a collective is an infeasible sharding candidate
+    rather than a bug.
   }];
 }
 
@@ -941,7 +943,9 @@ def FuseCollectivesPass
     another user, the reduction bodies are not the same recognized kind, a C2
     reduction traces back to a device-local tile atom of C1's input (the model
     only reduces over mesh atoms), the two collectives touch different mesh
-    axes, or the joint atom space cannot be built.
+    axes, the joint atom space cannot be built, or a mapping pair has an
+    indivisible piece in the joint space (composition relates atoms one to
+    one).
 
     Expects distributed-make-replications-explicit to have run, so that every
     mesh atom appears on both sides of both collectives. Idempotent.
@@ -1016,8 +1020,10 @@ def PrintCollectivePlanPass
     NormalizedCollective: each mesh atom with its (in, out) roles and the
     communication primitive those roles call for, the tile atoms, the input
     payload size in bytes, and each reduction group's kind. Does not change
-    the IR. A collective that is not atomic or cannot be resolved gets a remark
-    saying so; run distributed-atomize-collectives first.
+    the IR. A collective that is not atomic or cannot be resolved gets a
+    remark saying so; run distributed-atomize-collectives first. A collective
+    with an indivisible piece also gets a remark, since atomizing does not
+    remove that piece.
 
     With chain=true, a second remark per collective gives the chain the
     decomposer chose (each step's kind, atoms, payloads, latency, per-axis

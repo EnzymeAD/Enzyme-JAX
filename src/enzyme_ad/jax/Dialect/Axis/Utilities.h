@@ -481,19 +481,36 @@ private:
 computeCommonAtoms(llvm::ArrayRef<uint64_t> axisExtents,
                    llvm::ArrayRef<AtomFactor> factors);
 
+// The pieces (alignExtents) of one pair over its sides' atoms: a slice's
+// `extentIdx` is a position in the atoms the side's group covers (the order
+// of CommonAtoms::extentsOf), and every slice is one whole atom.
+using PairAtomPieces = llvm::SmallVector<ExtentPiece>;
+
+// Whether any piece of any pair is indivisible (not one atom to one atom).
+inline bool hasIndivisiblePiece(llvm::ArrayRef<PairAtomPieces> pairPieces) {
+  return llvm::any_of(pairPieces, [](const PairAtomPieces &pieces) {
+    return !llvm::all_of(
+        pieces, [](const ExtentPiece &piece) { return piece.aligned(); });
+  });
+}
+
 // computeCommonAtoms over the factors of `pairs` and `otherFactors`, where
-// each pair's lhs and rhs group must also decompose identically: the k-th
-// atom on one side then has the same extent as the k-th on the other.
+// each pair's lhs and rhs group are also cut at the borders of their common
+// pieces (alignExtents over the two sides' atoms), so that every piece is a
+// run of whole atoms on both sides. An aligned piece is then one atom to one
+// atom. An indivisible piece (3*2 against 2*3) keeps several atoms per side.
 //
 // The two requirements interact, since cutting an atom to line up one pair
 // can break another pair or force more cuts elsewhere. Cuts are only ever
 // added, so this iterates to the coarsest basis satisfying both. Fails when
-// that basis does not exist, that is when a pair is indivisible
-// (alignExtents leaves 3*2 against 2*3 as one piece) or the cuts on
-// some axis do not nest.
+// that basis does not exist: the cuts on some axis do not nest, or a pair's
+// sides have unequal extent products or can't be cut to match. When
+// `pairPieces` is given it receives every pair's pieces at the fixpoint, in
+// pair order.
 ::mlir::FailureOr<CommonAtoms> computeCommonAtomsAndMappingSplits(
     llvm::ArrayRef<uint64_t> axisExtents, llvm::ArrayRef<AtomFactorPair> pairs,
-    llvm::ArrayRef<AtomFactor> otherFactors = {});
+    llvm::ArrayRef<AtomFactor> otherFactors = {},
+    llvm::SmallVector<PairAtomPieces> *pairPieces = nullptr);
 
 // Atoms of factor values, numbered across their roots, sorted and without
 // duplicates. Two factors share a digit exactly when their atom sets meet.

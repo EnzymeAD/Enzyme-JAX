@@ -148,6 +148,8 @@ buildNormalizedCollective(const CollectiveResolution &resolution,
                           ReductionKind reductionKind) {
   assert(isCollectiveAtomic(resolution) &&
          "buildNormalizedCollective requires an atomic collective");
+  assert(!hasIndivisiblePiece(resolution.pairPieces) &&
+         "buildNormalizedCollective does not model indivisible pieces");
   assert((reductionKind == ReductionKind::None) ==
              resolution.reductionGroups.empty() &&
          "reduction kind must be None exactly when there are no reductions");
@@ -187,58 +189,61 @@ buildNormalizedCollective(const CollectiveResolution &resolution,
       (void)inserted;
     }
 
-  for (const auto &[lhsGroup, rhsGroup] : resolution.pairs) {
-    AtomLabel lhs = atomOf(atoms, lhsGroup.front());
-    AtomLabel rhs = atomOf(atoms, rhsGroup.front());
-    if (!isLive(lhs))
-      continue;
+  // Each pair is one aligned piece (see isCollectiveAtomic), so its lhs and rhs
+  // are single atoms. A piece never holds an extent-1 atom, so no liveness
+  // check is needed here.
+  for (const PairPieces &pairPieces : resolution.pairPieces) {
+    for (const AtomPiece &piece : pairPieces) {
+      AtomLabel lhs = piece.lhs.front();
+      AtomLabel rhs = piece.rhs.front();
 
-    if (lhs.space == AtomSpace::Mesh) {
-      MeshAtomRole role;
-      switch (rhs.space) {
-      case AtomSpace::OutTile:
-        role = {AtomRole::Tile, rhs};
-        break;
-      case AtomSpace::Mesh:
-        role = {AtomRole::Mesh, rhs};
-        break;
-      case AtomSpace::Replicate:
-        role = {AtomRole::Replicate};
-        break;
-      case AtomSpace::InTile:
-      case AtomSpace::MidTile:
-        llvm_unreachable("a pair's rhs is never an input-tile atom");
+      if (lhs.space == AtomSpace::Mesh) {
+        MeshAtomRole role;
+        switch (rhs.space) {
+        case AtomSpace::OutTile:
+          role = {AtomRole::Tile, rhs};
+          break;
+        case AtomSpace::Mesh:
+          role = {AtomRole::Mesh, rhs};
+          break;
+        case AtomSpace::Replicate:
+          role = {AtomRole::Replicate};
+          break;
+        case AtomSpace::InTile:
+        case AtomSpace::MidTile:
+          llvm_unreachable("a pair's rhs is never an input-tile atom");
+        }
+        bool inserted = inRoles.try_emplace(keyOf(lhs), role).second;
+        assert(inserted && "mesh atom's input digit goes to two places");
+        (void)inserted;
+      } else if (lhs.space == AtomSpace::InTile) {
+        tilePartner[keyOf(lhs)] = rhs;
+      } else {
+        assert(lhs.space == AtomSpace::Replicate);
       }
-      bool inserted = inRoles.try_emplace(keyOf(lhs), role).second;
-      assert(inserted && "mesh atom's input digit goes to two places");
-      (void)inserted;
-    } else if (lhs.space == AtomSpace::InTile) {
-      tilePartner[keyOf(lhs)] = rhs;
-    } else {
-      assert(lhs.space == AtomSpace::Replicate);
-    }
 
-    if (rhs.space == AtomSpace::Mesh) {
-      MeshAtomRole role;
-      switch (lhs.space) {
-      case AtomSpace::InTile:
-        role = {AtomRole::Tile, lhs};
-        break;
-      case AtomSpace::Mesh:
-        role = {AtomRole::Mesh, lhs};
-        break;
-      case AtomSpace::Replicate:
-        role = {AtomRole::Replicate};
-        break;
-      case AtomSpace::OutTile:
-      case AtomSpace::MidTile:
-        llvm_unreachable("a pair's lhs is never an output-tile atom");
+      if (rhs.space == AtomSpace::Mesh) {
+        MeshAtomRole role;
+        switch (lhs.space) {
+        case AtomSpace::InTile:
+          role = {AtomRole::Tile, lhs};
+          break;
+        case AtomSpace::Mesh:
+          role = {AtomRole::Mesh, lhs};
+          break;
+        case AtomSpace::Replicate:
+          role = {AtomRole::Replicate};
+          break;
+        case AtomSpace::OutTile:
+        case AtomSpace::MidTile:
+          llvm_unreachable("a pair's lhs is never an output-tile atom");
+        }
+        bool inserted = outRoles.try_emplace(keyOf(rhs), role).second;
+        assert(inserted && "mesh atom's output digit comes from two places");
+        (void)inserted;
+      } else if (rhs.space == AtomSpace::OutTile) {
+        tilePartner[keyOf(rhs)] = lhs;
       }
-      bool inserted = outRoles.try_emplace(keyOf(rhs), role).second;
-      assert(inserted && "mesh atom's output digit comes from two places");
-      (void)inserted;
-    } else if (rhs.space == AtomSpace::OutTile) {
-      tilePartner[keyOf(rhs)] = lhs;
     }
   }
 
@@ -307,6 +312,12 @@ normalizeCollective(DistributedCollectiveOp collective,
   }
   if (!isCollectiveAtomic(*resolution)) {
     failureReason = "collective is not atomic";
+    return std::nullopt;
+  }
+  // The normal form relates atoms one to one, so an indivisible piece has no
+  // normal form.
+  if (hasIndivisiblePiece(resolution->pairPieces)) {
+    failureReason = "collective has an indivisible piece";
     return std::nullopt;
   }
 

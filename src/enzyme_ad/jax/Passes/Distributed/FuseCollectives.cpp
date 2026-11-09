@@ -58,19 +58,16 @@ struct FusionPlan {
   Region *reductionBody = nullptr;
 };
 
-// Flattens a collective's mapping pairs to atom-to-atom pairs, in mapping
-// order. Every pair's two sides have the same atom extents position by
-// position (the joint refinement guarantees it).
-SmallVector<AtomPair> flattenPairs(const CollectiveFactors &factors,
-                                   const CollectiveAtoms &atoms) {
+// Flattens a collective's mapping pairs, given as their pieces, to
+// atom-to-atom pairs in mapping order. Every piece must be aligned (planFusion
+// skips a chain with an indivisible piece before getting here).
+SmallVector<AtomPair> flattenPairs(ArrayRef<PairPieces> pairPieces) {
   SmallVector<AtomPair> result;
-  for (const auto &[lhs, rhs] : factors.pairs) {
-    SmallVector<AtomLabel> lhsLabels = atoms.labelsOf(lhs);
-    SmallVector<AtomLabel> rhsLabels = atoms.labelsOf(rhs);
-    for (auto [lhsLabel, rhsLabel] : llvm::zip_equal(lhsLabels, rhsLabels))
-      if (atoms.extentOf(lhsLabel) != 1)
-        result.push_back({lhsLabel, rhsLabel});
-  }
+  for (const PairPieces &pieces : pairPieces)
+    for (const AtomPiece &piece : pieces) {
+      assert(piece.aligned() && "an indivisible piece cannot be composed");
+      result.push_back({piece.lhs.front(), piece.rhs.front()});
+    }
   return result;
 }
 
@@ -263,14 +260,25 @@ planFusion(Chain chain, ArrayRef<PhysicalCommAxisType> meshAxisTypes,
   SmallVector<std::pair<ResolvedGroup, ResolvedGroup>> allPairs =
       firstFactors->pairs;
   allPairs.append(secondFactors->pairs.begin(), secondFactors->pairs.end());
-  if (failed(atoms.refine(allPairs))) {
+  FailureOr<SmallVector<PairPieces>> pieces = atoms.refine(allPairs);
+  if (failed(pieces)) {
     skipReason = "the pair has no common atom basis";
     return std::nullopt;
   }
+  // Composition relates atoms one to one; an indivisible piece, whether a
+  // collective's own or one the joint space creates, has no such form.
+  if (hasIndivisiblePiece(*pieces)) {
+    skipReason = "a mapping pair has an indivisible piece in the joint space";
+    return std::nullopt;
+  }
+  ArrayRef<PairPieces> firstPieces =
+      ArrayRef(*pieces).take_front(firstFactors->pairs.size());
+  ArrayRef<PairPieces> secondPieces =
+      ArrayRef(*pieces).drop_front(firstFactors->pairs.size());
 
-  plan.firstPairs = flattenPairs(*firstFactors, atoms);
+  plan.firstPairs = flattenPairs(firstPieces);
   plan.firstReduced = flattenReduced(*firstFactors, atoms);
-  plan.secondPairs = flattenPairs(*secondFactors, atoms);
+  plan.secondPairs = flattenPairs(secondPieces);
   std::optional<Composition> composition =
       composeCollectives(plan.firstPairs, plan.firstReduced, plan.secondPairs,
                          flattenReduced(*secondFactors, atoms), skipReason);
@@ -291,8 +299,12 @@ planFusion(Chain chain, ArrayRef<PhysicalCommAxisType> meshAxisTypes,
     // when there is a reduced atom to attach it to.
     plan.reductionBody = nullptr;
   }
-  for (const auto &[lhs, rhs] : composition->pairs)
+  // Each composed pair is one aligned piece, so `pairs` and `pairPieces` stay
+  // parallel.
+  for (const auto &[lhs, rhs] : composition->pairs) {
     fused.pairs.push_back({{atomFactor(fused, lhs)}, {atomFactor(fused, rhs)}});
+    fused.pairPieces.push_back({AtomPiece{{lhs}, {rhs}}});
+  }
   assert((plan.reductionBody != nullptr) == !composition->reduced.empty() &&
          "a fused collective reduces exactly when one of the two did");
   return plan;
@@ -335,13 +347,9 @@ void assertFusionPreservesMeaning(
   for (const auto &[lhs, rhs] : plan.composition.pairs)
     expected.push_back({comparableAtom(plan.fused.atoms, lhs),
                         comparableAtom(plan.fused.atoms, rhs)});
-  for (const auto &[lhsGroup, rhsGroup] : post->pairs) {
-    SmallVector<AtomLabel> lhsLabels = post->atoms.labelsOf(lhsGroup);
-    SmallVector<AtomLabel> rhsLabels = post->atoms.labelsOf(rhsGroup);
-    for (auto [lhs, rhs] : llvm::zip_equal(lhsLabels, rhsLabels))
-      actual.push_back(
-          {comparableAtom(post->atoms, lhs), comparableAtom(post->atoms, rhs)});
-  }
+  for (const auto &[lhs, rhs] : flattenPairs(post->pairPieces))
+    actual.push_back(
+        {comparableAtom(post->atoms, lhs), comparableAtom(post->atoms, rhs)});
   assert(expected == actual &&
          "fuse-collectives: the fused collective's pairs are not the "
          "composition of the originals");

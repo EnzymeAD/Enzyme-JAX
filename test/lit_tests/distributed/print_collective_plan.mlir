@@ -459,3 +459,26 @@ module @permute {
   %h = distributed.Collective %in : tensor<4xf32> on %mesh_in : !axis.factor_group<4> to tensor<4xf32> on %mesh_out : !axis.factor_group<4> reduces () maps %map : !axis.map
   %v = distributed.Await %h : !distributed.asynch_handle<tensor<4xf32>> -> tensor<4xf32>
 }
+
+// -----
+
+// A coprime swap (P2, in0:3) -> (out0:3, P2) is one indivisible piece. It is atomic, but the normal form relates atoms one to one, so no plan exists with or without atomizing first.
+// CHECK: print-collective-plan: no plan (collective has an indivisible piece)
+// RAW: print-collective-plan: no plan (collective has an indivisible piece)
+module @indivisible_piece {
+  distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  func.func @main() { return }
+  %p = distributed.GetPhysicalMeshAxes @mesh : !distributed.physical_comm_axis<2, 1>
+  %p2 = axis.factor %p : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %mesh = axis.product (%p2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %in0 = axis.getaxis tensor<3xf32> 0
+  %in0_3 = axis.factor %in0 : !axis.shape_axis<tensor<3xf32>, 0> <3, 1>
+  %lhs = axis.product (%p2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %in0_3 : !axis.axis_factor<!axis.shape_axis<tensor<3xf32>, 0>, 3, 1>)
+  %out0 = axis.getaxis tensor<3xf32> 0
+  %out0_3 = axis.factor %out0 : !axis.shape_axis<tensor<3xf32>, 0> <3, 1>
+  %rhs = axis.product (%out0_3 : !axis.axis_factor<!axis.shape_axis<tensor<3xf32>, 0>, 3, 1>, %p2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %map = axis.map %lhs to %rhs : [!axis.factor_group<6>] [!axis.factor_group<6>]
+  %local = tensor.empty() : tensor<3xf32>
+  %h = distributed.Collective %local : tensor<3xf32> on %mesh : !axis.factor_group<2> to tensor<3xf32> on %mesh : !axis.factor_group<2> reduces () maps %map : !axis.map
+  %v = distributed.Await %h : !distributed.asynch_handle<tensor<3xf32>> -> tensor<3xf32>
+}

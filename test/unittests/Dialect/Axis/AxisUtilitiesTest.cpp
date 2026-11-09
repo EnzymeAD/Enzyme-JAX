@@ -208,10 +208,53 @@ TEST(ComputeCommonAtomsAndMappingSplitsTest, CutPropagatesAcrossPairs) {
   EXPECT_EQ(atomList(common->atomsOf(2)), (AtomList{{2, 2}, {2, 1}}));
 }
 
-// 2*3 against 3*2 has no common basis.
-TEST(ComputeCommonAtomsAndMappingSplitsTest, IndivisiblePairFails) {
+// 2*3 against 3*2 has no finer common cut, so the pair succeeds as one
+// indivisible piece of 6 covering both atoms on each side.
+TEST(ComputeCommonAtomsAndMappingSplitsTest, IndivisiblePairIsOnePiece) {
   AtomFactorPair pair{{{0, 2, 3}, {0, 3, 1}}, {{1, 3, 2}, {1, 2, 1}}};
-  EXPECT_TRUE(failed(computeCommonAtomsAndMappingSplits({6, 6}, {pair})));
+  llvm::SmallVector<PairAtomPieces> pairPieces;
+  auto common =
+      computeCommonAtomsAndMappingSplits({6, 6}, {pair},
+                                         /*otherFactors=*/{}, &pairPieces);
+  ASSERT_TRUE(succeeded(common));
+  EXPECT_EQ(atomList(common->atomsOf(0)), (AtomList{{2, 3}, {3, 1}}));
+  EXPECT_EQ(atomList(common->atomsOf(1)), (AtomList{{3, 2}, {2, 1}}));
+  ASSERT_EQ(pairPieces.size(), 1u);
+  ASSERT_EQ(pairPieces[0].size(), 1u);
+  const ExtentPiece &piece = pairPieces[0][0];
+  EXPECT_EQ(piece.lhs.size(), 2u);
+  EXPECT_EQ(piece.rhs.size(), 2u);
+  EXPECT_EQ(piece.extent(), 6u);
+  EXPECT_FALSE(piece.aligned());
+  EXPECT_TRUE(hasIndivisiblePiece(pairPieces));
+}
+
+// A pair whose sides line up piece by piece reports only aligned pieces.
+TEST(ComputeCommonAtomsAndMappingSplitsTest, AlignedPairHasNoIndivisiblePiece) {
+  AtomFactorPair pair{{{0, 4, 1}}, {{1, 2, 2}, {1, 2, 1}}};
+  llvm::SmallVector<PairAtomPieces> pairPieces;
+  auto common =
+      computeCommonAtomsAndMappingSplits({4, 4}, {pair},
+                                         /*otherFactors=*/{}, &pairPieces);
+  ASSERT_TRUE(succeeded(common));
+  ASSERT_EQ(pairPieces.size(), 1u);
+  EXPECT_EQ(pairPieces[0].size(), 2u);
+  EXPECT_FALSE(hasIndivisiblePiece(pairPieces));
+}
+
+// Two pairs cut axis 0 at 3 and at 4 (both extent 12), which do not nest, so
+// no common basis exists even though each pair alone is valid.
+TEST(ComputeCommonAtomsAndMappingSplitsTest, NonNestingAxisCutsFail) {
+  AtomFactorPair first{{{0, 4, 3}, {0, 3, 1}}, {{1, 12, 1}}};
+  AtomFactorPair second{{{0, 3, 4}, {0, 4, 1}}, {{1, 12, 1}}};
+  EXPECT_TRUE(
+      failed(computeCommonAtomsAndMappingSplits({12, 12}, {first, second})));
+}
+
+// A pair whose sides cover different index spaces (6 against 4) fails.
+TEST(ComputeCommonAtomsAndMappingSplitsTest, UnequalSideProductsFail) {
+  AtomFactorPair pair{{{0, 6, 1}}, {{1, 4, 1}}};
+  EXPECT_TRUE(failed(computeCommonAtomsAndMappingSplits({6, 4}, {pair})));
 }
 
 } // namespace

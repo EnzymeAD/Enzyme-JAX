@@ -117,15 +117,15 @@ ComparableAtom comparableAtom(const CollectiveResolution &resolution,
           resolution.atoms.extentOf(label)};
 }
 
-// Whether `before` and `after` cover the same atoms, related the same way,
-// ignoring how many mapping-pair or reduction-group *operands* each one
-// happens to bucket them into. Atomizing only ever refines that bucketing
-// (splitting a pair or group that spans several atoms into one-atom pieces);
-// it never changes which atom exists or which atom relates to which, so this
-// is the right notion of "unchanged meaning" for the rewrite's self-check --
-// stricter than comparing extents alone, but looser than exact textual
-// equality of describeResolution's own pair/group line boundaries, since the
-// rewrite is expected to move those boundaries.
+// Whether `before` and `after` cover the same atoms and relate them the same
+// way, ignoring how atoms are bucketed into mapping-pair and reduction-group
+// operands. Atomizing only changes that bucketing: a mapping pair spanning
+// several pieces becomes one pair per piece. It never changes which atoms exist
+// or which piece relates which atoms.
+//
+// This is the rewrite's self-check. It is stricter than comparing extents
+// alone, but looser than textual equality of describeResolution's pair and
+// group lines, since the rewrite moves those line boundaries.
 bool haveEquivalentAtomStructure(ArrayRef<PhysicalCommAxisType> meshAxisTypes,
                                  ArrayRef<int64_t> inputTile,
                                  ArrayRef<int64_t> outputTile,
@@ -152,7 +152,7 @@ bool haveEquivalentAtomStructure(ArrayRef<PhysicalCommAxisType> meshAxisTypes,
       return false;
 
   // Flattened across every group/pair, dropping which original operand each
-  // atom came from -- exactly the bucketing the rewrite is allowed to move.
+  // atom came from, which is the bucketing the rewrite may change.
   auto flattenedReductionAtoms = [](const CollectiveResolution &r) {
     SmallVector<ComparableAtom> atoms;
     for (const ResolvedGroup &group : r.reductionGroups)
@@ -163,29 +163,33 @@ bool haveEquivalentAtomStructure(ArrayRef<PhysicalCommAxisType> meshAxisTypes,
   if (flattenedReductionAtoms(before) != flattenedReductionAtoms(after))
     return false;
 
-  auto flattenedPairAtoms = [](const CollectiveResolution &r) {
-    SmallVector<std::pair<ComparableAtom, ComparableAtom>> pairs;
-    for (const auto &[lhsGroup, rhsGroup] : r.pairs) {
-      SmallVector<AtomLabel> lhsLabels = r.atoms.labelsOf(lhsGroup);
-      SmallVector<AtomLabel> rhsLabels = r.atoms.labelsOf(rhsGroup);
-      for (auto [lhsLabel, rhsLabel] : llvm::zip_equal(lhsLabels, rhsLabels))
-        pairs.emplace_back(comparableAtom(r, lhsLabel),
-                           comparableAtom(r, rhsLabel));
-    }
-    return pairs;
+  // One entry per piece: its lhs atoms against its rhs atoms.
+  using ComparablePiece =
+      std::pair<SmallVector<ComparableAtom>, SmallVector<ComparableAtom>>;
+  auto flattenedPieces = [](const CollectiveResolution &r) {
+    SmallVector<ComparablePiece> pieces;
+    for (const PairPieces &pairPieces : r.pairPieces)
+      for (const AtomPiece &piece : pairPieces) {
+        ComparablePiece &comparable = pieces.emplace_back();
+        for (const AtomLabel &label : piece.lhs)
+          comparable.first.push_back(comparableAtom(r, label));
+        for (const AtomLabel &label : piece.rhs)
+          comparable.second.push_back(comparableAtom(r, label));
+      }
+    return pieces;
   };
-  return flattenedPairAtoms(before) == flattenedPairAtoms(after);
+  return flattenedPieces(before) == flattenedPieces(after);
 }
 
 // Rewrites `collective`'s own input_mesh/output_mesh/reduction_groups/
 // mapping operands into atomic form: one factor per atom, with every mesh
-// atom appearing once on each mesh operand and every mapping pair relating
-// exactly one factor to one factor. This re-expresses the collective's
-// existing index-space coverage on a finer, common basis; it never changes
-// what the collective computes, only how finely its own operands cut the
-// axes they already cut. `resolution` must be `collective`'s own resolution,
-// from a call already made by the caller (resolveCollectiveAtoms is not
-// cheap enough to justify calling it twice for the same collective).
+// atom appearing once on each mesh operand and every mapping pair being one
+// piece (one factor to one factor when aligned). This re-expresses the
+// collective's existing index-space coverage on a finer, common basis; it never
+// changes what the collective computes, only how finely its own operands cut
+// the axes they already cut. `resolution` must be `collective`'s own
+// resolution, from a call already made by the caller (resolveCollectiveAtoms is
+// not cheap enough to justify calling it twice for the same collective).
 //
 // Every fresh factor/product/map is built independently at each use site,
 // even where two sites end up describing the same atom (e.g. input_mesh and
@@ -250,18 +254,18 @@ struct AtomizeCollectivesPass
           // Structural errors (a factor group not built from axis.product, a
           // factor with no provenance axis, or a physical axis outside the
           // module's mesh) are exactly what the op verifier and this pass's
-          // own precondition -- running after
-          // distributed-make-replications-explicit, against the same single
-          // physical mesh -- already rule out for IR that reaches this pass.
+          // precondition rule out for IR that reaches this pass. The pass runs
+          // after distributed-make-replications-explicit, against the same
+          // single physical mesh.
           llvm::report_fatal_error(
               llvm::Twine("distributed-atomize-collectives: "
                           "resolveCollectiveAtoms hit a structural error on "
                           "verifier-legal IR: ") +
               llvm::join(error.reasons, "; "));
         }
-        // An indivisible mapping pair or non-nesting cuts: a legitimate
-        // infeasible sharding candidate, not a bug (see this pass's own
-        // description in Passes.td).
+        // Cuts on an axis that do not nest: a legitimate infeasible sharding
+        // candidate, not a bug (see this pass's own description in
+        // Passes.td).
         collective->emitRemark()
             << "atomize-collectives: could not split into common atoms ("
             << error.reasons.front() << ")";
@@ -270,13 +274,11 @@ struct AtomizeCollectivesPass
 
       atomizeCollective(collective, *resolution, meshAxisTypes);
 
-      // Re-resolve the now-rewritten collective rather than trusting that
-      // `resolution` still describes it: the remark is a standing debugging
-      // aid that should describe the collective as it now stands, and
-      // re-resolving it for real (not just reusing `resolution`) turns
-      // printing it into a strong self-check on the rewrite itself --
+      // Re-resolve the rewritten collective instead of reusing `resolution`.
+      // The remark below describes the rewritten collective, so resolving it
+      // for real makes printing the remark a self-check on the rewrite.
       // input_object/output_type are untouched by the rewrite, so
-      // inputTile/outputTile are still valid for it.
+      // inputTile/outputTile remain valid.
       CollectiveResolutionError postError;
       FailureOr<CollectiveResolution> postResolution = resolveCollectiveAtoms(
           collective, meshAxisTypes, inputTile, outputTile, postError);
