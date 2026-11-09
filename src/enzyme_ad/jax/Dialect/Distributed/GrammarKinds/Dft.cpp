@@ -166,10 +166,6 @@ std::optional<GrammarDescription> recognizeComplexFft(Operation *op) {
       params, /*signature=*/{}};
 }
 
-int64_t getExtent(const TensorAssignment &tensor, DigitPlace place) {
-  return tensor.dims[place.dimension][place.digit];
-}
-
 SmallVector<DigitPlace> getLocalDigits(const TensorAssignment &tensor) {
   SmallVector<DigitPlace> digits;
   for (ArrayRef<DigitPlace> dimension : tensor.localOrder)
@@ -302,7 +298,7 @@ DftPlan planDft(Operation *op, const TermAssignment &assignment) {
   };
   SmallVector<int64_t> digitShape;
   for (DigitPlace place : inputDigits)
-    digitShape.push_back(getExtent(input, place));
+    digitShape.push_back(getDigitExtent(input, place));
   reshape(digitShape);
 
   SmallVector<DigitPlace> batchDigits;
@@ -311,7 +307,7 @@ DftPlan planDft(Operation *op, const TermAssignment &assignment) {
     if (dimensions->outputOf(place.dimension)) {
       batchDigits.push_back(place);
       inputPermutation.push_back(inputIndexOf(place));
-      operandShape.push_back(getExtent(input, place));
+      operandShape.push_back(getDigitExtent(input, place));
     }
   SmallVector<int64_t> fftLength;
   for (int64_t dimension : dimensions->inputTransformed) {
@@ -335,7 +331,7 @@ DftPlan planDft(Operation *op, const TermAssignment &assignment) {
   // output's local digit order.
   SmallVector<int64_t> resultDigitShape;
   for (DigitPlace place : batchDigits)
-    resultDigitShape.push_back(getExtent(input, place));
+    resultDigitShape.push_back(getDigitExtent(input, place));
   SmallVector<int64_t> transformedStart;
   for (int64_t dimension : dimensions->outputTransformed) {
     transformedStart.push_back(resultDigitShape.size());

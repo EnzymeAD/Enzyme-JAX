@@ -308,6 +308,13 @@ struct TensorAssignment {
   SmallVector<SmallVector<DigitPlace>> localOrder;
 };
 
+// The extent of the digit at `place`.
+int64_t getDigitExtent(const TensorAssignment &tensor, DigitPlace place);
+
+// The extents of the digits at `places`, in order, as digitStrides takes them.
+SmallVector<uint64_t> getDigitExtents(const TensorAssignment &tensor,
+                                      ArrayRef<DigitPlace> places);
+
 // The product of the extents of the digits of `place`'s dimension that are
 // minor to it: the stride of the digit within the dimension.
 int64_t getDigitWeight(const TensorAssignment &tensor, DigitPlace place);
@@ -341,6 +348,11 @@ struct TermAssignment {
 // and its outputs are term_outputs; their element types are on the tensor
 // nodes that define them.
 std::pair<SmallVector<Type>, SmallVector<Type>> getElementTypes(Operation *op);
+
+// The physical mesh `assignment` names. parseTermAssignment resolved the
+// symbol, so it is a PhysicalMesh.
+PhysicalMeshOp getAssignmentMesh(Operation *op,
+                                 const TermAssignment &assignment);
 
 // The mesh's physical axis types, in physical order.
 SmallVector<PhysicalCommAxisType> getPhysicalAxes(PhysicalMeshOp mesh);

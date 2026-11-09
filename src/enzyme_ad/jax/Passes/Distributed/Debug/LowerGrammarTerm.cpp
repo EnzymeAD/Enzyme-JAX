@@ -100,14 +100,9 @@ FailureOr<SmallVector<Part, 4>>
 testNegateParts(Operation *op, const TermAssignment &assignment) {
   RankedTensorType local =
       getLocalType(assignment.inputs[0], getElementTypes(op).first.front());
-  Part::Kernel kernel;
-  kernel.kind = "stablehlo.negate";
-  kernel.operandShapes.emplace_back(local.getShape());
-  kernel.operandElementTypes.push_back(local.getElementType());
-  kernel.resultShapes.emplace_back(local.getShape());
-  kernel.resultElementTypes.push_back(local.getElementType());
-  kernel.attributes = DictionaryAttr::get(op->getContext());
-  return SmallVector<Part, 4>{Part{std::move(kernel)}};
+  return SmallVector<Part, 4>{Part{makeKernel(
+      "stablehlo.negate", ArrayRef<Type>(local), ArrayRef<Type>(local),
+      DictionaryAttr::get(op->getContext()))}};
 }
 
 // Registers an elementwise test kind: parallel on every axis, one input and one
@@ -480,9 +475,7 @@ struct LowerGrammarTermPass
     if (checkParts && failed(verifyParts(*entry, term, *assignment, mutate)))
       return failure();
 
-    // parseTermAssignment resolved the symbol, so it names a PhysicalMesh.
-    PhysicalMeshOp mesh =
-        *resolveSymbolOpFromAttr<PhysicalMeshOp>(term, assignment->mesh.symbol);
+    PhysicalMeshOp mesh = getAssignmentMesh(term, *assignment);
     SmallVector<PhysicalCommAxisType> physicalAxes = getPhysicalAxes(mesh);
     if (!numbersDevicesDensely(physicalAxes))
       return mesh.emitError() << "expected the physical axes to number devices "

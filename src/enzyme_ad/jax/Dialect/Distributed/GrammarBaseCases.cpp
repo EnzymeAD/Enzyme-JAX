@@ -48,7 +48,7 @@ bool coversEachDigitOnce(const TensorAssignment &tensor) {
 bool heldExtentsMatchMesh(const TensorAssignment &tensor,
                           ArrayRef<MeshDigit> digits) {
   for (auto [place, digit] : llvm::zip_equal(tensor.layout, digits))
-    if (place && tensor.dims[place->dimension][place->digit] != digit.extent)
+    if (place && getDigitExtent(tensor, *place) != digit.extent)
       return false;
   return true;
 }
@@ -121,9 +121,7 @@ Value buildIndexFromDigits(LoweringContext &context,
     if (llvm::all_of(places,
                      [&](DigitPlace place) { return weightOf(place) == 0; }))
       continue;
-    SmallVector<uint64_t> extents;
-    for (DigitPlace place : places)
-      extents.push_back(tensor.dims[place.dimension][place.digit]);
+    SmallVector<uint64_t> extents = getDigitExtents(tensor, places);
     SmallVector<uint64_t> localStrides = axis::digitStrides(extents);
     Value position = builder.create<stablehlo::IotaOp>(
         loc, indexType, builder.getI64IntegerAttr(localDimension));
@@ -178,9 +176,7 @@ void appendIndexParts(MLIRContext *context, const TensorAssignment &tensor,
     if (llvm::all_of(places,
                      [&](DigitPlace place) { return weightOf(place) == 0; }))
       continue;
-    SmallVector<uint64_t> extents;
-    for (DigitPlace place : places)
-      extents.push_back(tensor.dims[place.dimension][place.digit]);
+    SmallVector<uint64_t> extents = getDigitExtents(tensor, places);
     SmallVector<uint64_t> localStrides = axis::digitStrides(extents);
     add("stablehlo.iota", {}, indexType,
         {builder.getNamedAttr("iota_dimension",
@@ -228,6 +224,22 @@ SmallVector<PhysicalCommAxisType> getPhysicalAxes(PhysicalMeshOp mesh) {
   });
 }
 
+int64_t getDigitExtent(const TensorAssignment &tensor, DigitPlace place) {
+  return tensor.dims[place.dimension][place.digit];
+}
+
+SmallVector<uint64_t> getDigitExtents(const TensorAssignment &tensor,
+                                      ArrayRef<DigitPlace> places) {
+  return llvm::map_to_vector(places, [&](DigitPlace place) -> uint64_t {
+    return getDigitExtent(tensor, place);
+  });
+}
+
+PhysicalMeshOp getAssignmentMesh(Operation *op,
+                                 const TermAssignment &assignment) {
+  return *resolveSymbolOpFromAttr<PhysicalMeshOp>(op, assignment.mesh.symbol);
+}
+
 int64_t getDigitWeight(const TensorAssignment &tensor, DigitPlace place) {
   SmallVector<uint64_t> extents(tensor.dims[place.dimension].begin(),
                                 tensor.dims[place.dimension].end());
@@ -268,7 +280,7 @@ RankedTensorType getLocalType(const TensorAssignment &tensor,
   for (ArrayRef<DigitPlace> dimension : tensor.localOrder) {
     int64_t size = 1;
     for (DigitPlace place : dimension)
-      size *= tensor.dims[place.dimension][place.digit];
+      size *= getDigitExtent(tensor, place);
     shape.push_back(size);
   }
   return RankedTensorType::get(shape, elementType);

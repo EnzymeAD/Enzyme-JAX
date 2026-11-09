@@ -123,10 +123,8 @@ private:
                                        RankedTensorType localType) {
     LocalDimensions local;
     for (auto [localDimension, places] : llvm::enumerate(tensor.localOrder)) {
-      SmallVector<uint64_t> extents;
-      for (DigitPlace place : places)
-        extents.push_back(tensor.dims[place.dimension][place.digit]);
-      local.strides.push_back(axis::digitStrides(extents));
+      local.strides.push_back(
+          axis::digitStrides(getDigitExtents(tensor, places)));
       if (places.empty()) {
         local.axes.push_back(Value());
         continue;
@@ -165,8 +163,7 @@ private:
         continue;
       size_t position = at - places.begin();
       return builder.create<axis::AxisFactorOp>(
-          loc, local.axes[localDimension],
-          tensor.dims[place.dimension][place.digit],
+          loc, local.axes[localDimension], getDigitExtent(tensor, place),
           local.strides[localDimension][position]);
     }
     llvm_unreachable("a digit is held by a mesh digit or in the local order");
@@ -259,12 +256,6 @@ buildRelayoutCollective(OpBuilder &builder, Location loc, PhysicalMeshOp mesh,
       atomic.reductionGroups, atomic.mapping, outputType);
   eraseDraft();
   return created.await.getValue();
-}
-
-// The mesh the term's assignment names, which parseTermAssignment resolved.
-PhysicalMeshOp getAssignmentMesh(Operation *op,
-                                 const TermAssignment &assignment) {
-  return *resolveSymbolOpFromAttr<PhysicalMeshOp>(op, assignment.mesh.symbol);
 }
 
 // A relayout is the identity on values, so a device's output is its input
