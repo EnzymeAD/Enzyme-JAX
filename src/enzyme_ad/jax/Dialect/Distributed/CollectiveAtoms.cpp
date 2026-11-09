@@ -258,9 +258,9 @@ AtomicOperands buildAtomicOperands(const CollectiveResolution &resolution,
   const CollectiveAtoms &atoms = resolution.atoms;
   AtomicOperands operands;
 
-  // Every op built below is pure axis-algebra metadata and belongs at module
-  // scope.
-  axis::ModuleScopeGuard moduleScope(builder);
+  // Every op built below is pure axis-algebra metadata, placed by the guard
+  // where the collective can use it.
+  axis::IsolatedScopeGuard isolatedScope(builder);
 
   // input_mesh/output_mesh: every mesh atom, axis 0's atoms then axis 1's,
   // and so on, assembled into one product. Built twice (once per side)

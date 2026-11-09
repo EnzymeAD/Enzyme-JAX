@@ -40,6 +40,7 @@ constexpr StringLiteral kPerDeviceEntryName = "main_per_device";
 
 constexpr StringLiteral kScaleKind = "test_scale";
 constexpr StringLiteral kNegateKind = "test_negate";
+constexpr StringLiteral kUnloweredKind = "test_unlowered";
 
 // A splat of one in `type`, whatever its element type.
 Value createOnes(OpBuilder &builder, Location loc, RankedTensorType type) {
@@ -143,11 +144,12 @@ void registerTestKind(GrammarRegistry &registry, StringRef name,
 
 // Registers the test kinds in the context's grammar registry, skipping any
 // already present. test_scale has no parts; test_negate's parts are written by
-// hand.
+// hand; test_unlowered has no lowering.
 void ensureTestKinds(MLIRContext *context) {
   GrammarRegistry &registry = getGrammarRegistry(context);
   registerTestKind(registry, kScaleKind, lowerTestScale);
   registerTestKind(registry, kNegateKind, lowerTestNegate, testNegateParts);
+  registerTestKind(registry, kUnloweredKind, nullptr);
 }
 
 //===----------------------------------------------------------------------===//
@@ -231,12 +233,25 @@ LogicalResult verifyParts(const GrammarKindEntry &entry, GrammarTermOp term,
   if (failed(lowered))
     return term.emitError() << "lowering the term to read off its parts failed";
   if (mutate == "part") {
-    auto *kernel = llvm::find_if(*parts, [](Part &part) {
-      return std::holds_alternative<Part::Kernel>(part.content);
-    });
-    if (kernel == parts->end())
-      return term.emitError() << "mutate=part found no kernel part to alter";
-    std::get<Part::Kernel>(kernel->content).resultShapes.front().push_back(1);
+    // Alters the first part that can change: a kernel with results gets another
+    // result dimension, and a collective gets a payload size that always
+    // differs.
+    bool altered = false;
+    for (Part &part : *parts) {
+      if (auto *kernel = std::get_if<Part::Kernel>(&part.content)) {
+        if (kernel->resultShapes.empty())
+          continue;
+        kernel->resultShapes.front().push_back(1);
+      } else {
+        NormalizedCollective &collective =
+            std::get<NormalizedCollective>(part.content);
+        collective.payloadBytes = collective.payloadBytes * 2 + 1;
+      }
+      altered = true;
+      break;
+    }
+    if (!altered)
+      return term.emitError() << "mutate=part found no part to alter";
   } else if (mutate == "drop-part") {
     if (parts->empty())
       return term.emitError() << "mutate=drop-part found no part to drop";
@@ -589,6 +604,18 @@ struct LowerGrammarTermPass
       op->dropAllReferences();
     for (Operation *op : previous)
       op->erase();
+    if (lowerCollectives) {
+      OpPassManager lowering(ModuleOp::getOperationName());
+      lowering.addPass(createLowerCollectivesPass());
+      if (failed(runPipeline(lowering, module)))
+        return failure();
+      SmallVector<Operation *> axisOps;
+      module.walk([&](Operation *op) {
+        if (isAxisAlgebraOp(op))
+          axisOps.push_back(op);
+      });
+      eraseUnusedAxisOps(axisOps);
+    }
     bool meshInUse = false;
     module.walk([&](Operation *op) {
       meshInUse |=

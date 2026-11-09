@@ -40,6 +40,16 @@ bool numbersDevicesDensely(::llvm::ArrayRef<PhysicalCommAxisType> physicalAxes);
 uint64_t
 getDenseDeviceCount(::llvm::ArrayRef<PhysicalCommAxisType> physicalAxes);
 
+// Whether `op` is axis algebra: an axis-dialect op, GetPhysicalMeshAxes or
+// ReplicationAxis. These are pure metadata, so one without uses can go.
+bool isAxisAlgebraOp(::mlir::Operation *op);
+
+// Erases the axis-algebra ops among `candidates` that have no uses. Erasing one
+// can leave its operands' defining ops unused, so those are erased in turn.
+// The order of `candidates` doesn't matter. Every candidate must not have been
+// erased yet.
+void eraseUnusedAxisOps(::llvm::ArrayRef<::mlir::Operation *> candidates);
+
 // Finds the unique distributed physical mesh in the module.
 ::mlir::FailureOr<::mlir::enzyme::distributed::PhysicalMeshOp>
 findUniquePhysicalMesh(::mlir::ModuleOp moduleOp);

@@ -9,7 +9,10 @@ global operator, computed with numpy. The kinds under test are:
   index, so a wrong digit weight, device coordinate or local order of any
   dimension changes the values;
 - `dft`: a complex FFT or IFFT over the transformed dimensions;
-- `twiddle`: multiplies the element at (a, b) by w^(a*b).
+- `twiddle`: multiplies the element at (a, b) by w^(a*b);
+- `relayout`: the identity on values, from one layout to another, so the
+  collectives its lowering emits (lowered to StableHLO with `lower-collectives`)
+  must move every element to where the output layout holds it.
 
 Outputs expose every replica's copy (`expose-replicas`), so a result that is
 wrong on only some devices of a replica group is compared too.
@@ -275,6 +278,20 @@ def twiddle_case(devices, inverse=False, **spec):
     )  # fmt: skip
 
 
+def relayout_reference(case, x):
+    return x
+
+
+def relayout_case(devices, input, output):
+    """A relayout of a rank-2 tensor whose sides share no operator axis."""
+    return make_case(
+        devices, input, output, kind="relayout", parts_kind="relayout",
+        element="f32", dtype=np.float32, reference=relayout_reference,
+        tolerance=1e-6, roles=(["a", "b"], ["c", "d"]),
+        lower_options="lower-collectives",
+    )  # fmt: skip
+
+
 CASES = {
     # Each mesh digit holds the major digit of one dimension.
     "scale_held_major_4": scale_case(4,
@@ -413,6 +430,59 @@ CASES = {
     "twiddle_inverse_mixed_8": twiddle_case(8, inverse=True,
         dims=[[2, 2, 2], [2, 2, 2]], layout=[(0, 1), (1, 2), (1, 0)],
         local=[[(1, 1), (0, 2)], [(0, 0)]]),
+
+    # Both digits move from dimension 0 to dimension 1: all-to-alls.
+    "relayout_all_to_all_4": relayout_case(4,
+        tensor([[2, 2], [8]], [(0, 0), (0, 1)]),
+        tensor([[4], [2, 2, 2]], [(1, 0), (1, 1)])),
+    # One digit is dropped: an all-gather.
+    "relayout_all_gather_4": relayout_case(4,
+        tensor([[2, 2], [8]], [(0, 0), (0, 1)]),
+        tensor([[2, 2], [8]], [(0, 0), None])),
+    # One digit is taken on: a local slice.
+    "relayout_local_slice_4": relayout_case(4,
+        tensor([[2, 2], [8]], [(0, 0), None]),
+        tensor([[2, 2], [8]], [(0, 0), (0, 1)])),
+    # The two mesh digits trade places on the tensor.
+    "relayout_swap_mesh_digits_4": relayout_case(4,
+        tensor([[2, 2], [8]], [(0, 0), (0, 1)]),
+        tensor([[2, 2], [8]], [(0, 1), (0, 0)])),
+    # A local dimension of 4 becomes two mesh digits of 2.
+    "relayout_local_to_mesh_4": relayout_case(4,
+        tensor([[4], [8]], [None, None]),
+        tensor([[2, 2], [8]], [(0, 0), (0, 1)])),
+    # The output's local digits are merged into one dimension, minor digit first.
+    "relayout_local_order_4": relayout_case(4,
+        tensor([[2, 2], [2, 4]], [(0, 0), (1, 0)]),
+        tensor([[2, 2], [2, 4]], [(0, 0), (1, 0)],
+               local=[[(1, 1), (0, 1)]])),
+    # A local dimension of 6 is cut as 2*3 on the input and 3*2 on the output,
+    # with a mesh digit held on dimension 0.
+    "relayout_unaligned_local_4": relayout_case(4,
+        tensor([[2], [2, 3]], [(0, 0), None]),
+        tensor([[2], [3, 2]], [(0, 0), None])),
+    # The same cuts, where a mesh digit of 2 takes the major 2 on the input and
+    # the minor 2 on the output.
+    "relayout_unaligned_with_mesh_4": relayout_case(4,
+        tensor([[2], [2, 3]], [(0, 0), (1, 0)]),
+        tensor([[2], [3, 2]], [(0, 0), (1, 1)])),
+    # Three digits move from dimension 0 to dimension 1.
+    "relayout_all_to_all_8": relayout_case(8,
+        tensor([[2, 2, 2], [8]], [(0, 0), (0, 1), (0, 2)]),
+        tensor([[8], [2, 2, 2]], [(1, 0), (1, 1), (1, 2)])),
+    # Two of three digits are dropped.
+    "relayout_all_gather_8": relayout_case(8,
+        tensor([[2, 2, 2], [8]], [(0, 0), (0, 1), (0, 2)]),
+        tensor([[2, 2, 2], [8]], [(0, 0), None, None])),
+    # The digits of the 4-way axis trade places.
+    "relayout_swap_mesh_digits_8": relayout_case(8,
+        tensor([[2, 2, 2], [8]], [(0, 0), (0, 1), (0, 2)]),
+        tensor([[2, 2, 2], [8]], [(0, 0), (0, 2), (0, 1)])),
+    # Unaligned cuts of a local dimension, with two mesh digits held and one
+    # replicated.
+    "relayout_unaligned_with_mesh_8": relayout_case(8,
+        tensor([[2], [2, 3]], [(0, 0), (1, 0), None]),
+        tensor([[2], [3, 2]], [(0, 0), (1, 1), None])),
 }  # fmt: skip
 
 
@@ -420,7 +490,9 @@ class GrammarTermNumericsTest(parameterized.TestCase):
     def run_case(self, name, options=""):
         case = CASES[name]
         export = lower_term(
-            term_module(case, case["kind"]), case["mesh"], "expose-replicas " + options
+            term_module(case, case["kind"]),
+            case["mesh"],
+            f"expose-replicas {case.get('lower_options', '')} {options}",
         )
         rng = np.random.default_rng(0)
         shape = global_shape(case["input"])

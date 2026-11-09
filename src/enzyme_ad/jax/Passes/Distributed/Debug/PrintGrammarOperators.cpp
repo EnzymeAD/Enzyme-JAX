@@ -24,18 +24,19 @@ struct PrintGrammarOperatorsPass
 
   void runOnOperation() override {
     getOperation()->walk([&](Operation *op) {
-      // Grammar terms of derivation IR aren't program ops; they have events
-      // only.
+      // Grammar terms of derivation IR aren't program ops; they have sharding
+      // types only.
       if (auto term = dyn_cast<GrammarTermOp>(op)) {
         const GrammarKindEntry *entry =
             getGrammarRegistry(op->getContext()).lookup(term.getKind());
-        if (events && entry) {
+        if (shardingTypes && entry) {
           std::string text;
           llvm::raw_string_ostream os(text);
-          os << "term " << term.getKind() << " events: [";
-          llvm::interleaveComma(eventsOf(*entry, term.getRoles(),
-                                         term.getParams().value_or(nullptr)),
-                                os);
+          os << "term " << term.getKind() << " sharding types: [";
+          llvm::interleaveComma(
+              shardingTypesOf(*entry, term.getRoles(),
+                              term.getParams().value_or(nullptr)),
+              os);
           os << "]";
           op->emitRemark() << text;
         }
@@ -56,15 +57,16 @@ struct PrintGrammarOperatorsPass
         printAxesAndSignature(os, canonicalizeAxes(*description).description);
       }
 
-      if (events) {
+      if (shardingTypes) {
         const GrammarKindEntry *entry =
             getGrammarRegistry(op->getContext()).lookup(description->kind);
         // Ops described through their Shardy rule have no entry.
-        SmallVector<AxisEvent> axisEvents =
-            entry ? eventsOf(*entry, description->axes, description->params)
-                  : deriveEvents(description->signature);
-        os << "\nevents: [";
-        llvm::interleaveComma(axisEvents, os);
+        SmallVector<AxisShardingType> axisShardingTypes =
+            entry ? shardingTypesOf(*entry, description->axes,
+                                    description->params)
+                  : deriveShardingTypes(description->signature);
+        os << "\nsharding types: [";
+        llvm::interleaveComma(axisShardingTypes, os);
         os << "]";
       }
 

@@ -552,10 +552,9 @@ static bool canonicalizeCastPartitioningAxes(CastOpTy castOp,
   SmallVector<Value> newPartitioningAxes(partitioningAxes.begin(),
                                          partitioningAxes.end());
   bool changed = false;
-  // Only ever used to rebuild an axis.product below, so module-scoped for
-  // its whole lifetime here.
+  // The builder only creates the axis.product rebuilt below.
   OpBuilder builder(castOp);
-  axis::ModuleScopeGuard moduleScope(builder);
+  axis::IsolatedScopeGuard isolatedScope(builder);
 
   for (auto [dim, factorGroupValue] : llvm::enumerate(partitioningAxes)) {
     auto factorGroup =

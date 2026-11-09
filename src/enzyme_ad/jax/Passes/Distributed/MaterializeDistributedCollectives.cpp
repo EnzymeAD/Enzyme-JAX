@@ -414,9 +414,10 @@ struct MaterializeDistributedCollectivesPass
     llvm::SmallVector<Value> reductionGroupValues;
     mlir::enzyme::axis::AxisMapOp mapping;
     {
-      // axis.product/axis.map are pure metadata and belong at module scope,
-      // unlike the real collective/await ops built below.
-      axis::ModuleScopeGuard moduleScope(builder);
+      // axis.product/axis.map are pure metadata and go where the guard places
+      // them, while the collective and await ops below stay at the builder's
+      // position.
+      axis::IsolatedScopeGuard isolatedScope(builder);
       if (!collectiveReductionDims.empty()) {
         auto reductionGroup =
             builder

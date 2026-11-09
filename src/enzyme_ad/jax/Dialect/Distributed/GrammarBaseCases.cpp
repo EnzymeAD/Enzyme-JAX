@@ -299,65 +299,38 @@ decodeDeviceCoordinates(OpBuilder &builder, Location loc,
   return coordinates;
 }
 
-FailureOr<SmallVector<Part, 4>>
-partsByLowering(const GrammarKindEntry &entry, Operation *op,
-                const TermAssignment &assignment) {
-  if (!entry.lower)
-    return failure();
-
-  MLIRContext *context = op->getContext();
+FailureOr<SmallVector<Part, 4>> partsOfScratchEmission(
+    PhysicalMeshOp mesh, ArrayRef<MeshDigit> digits, TypeRange localInputTypes,
+    Location loc,
+    function_ref<FailureOr<SmallVector<Value>>(LoweringContext &, ValueRange)>
+        emit) {
+  MLIRContext *context = mesh.getContext();
   context->getOrLoadDialect<stablehlo::StablehloDialect>();
-  Location loc = op->getLoc();
-
-  FailureOr<PhysicalMeshOp> mesh =
-      resolveSymbolOpFromAttr<PhysicalMeshOp>(op, assignment.mesh.symbol);
-  if (failed(mesh))
-    return op->emitError() << "unknown physical mesh "
-                           << assignment.mesh.symbol;
-  SmallVector<PhysicalCommAxisType> physicalAxes = getPhysicalAxes(*mesh);
-
-  for (const TensorAssignment &tensor : llvm::concat<const TensorAssignment>(
-           assignment.inputs, assignment.outputs))
-    assert(heldExtentsMatchMesh(tensor, assignment.mesh.digits) &&
-           "a held mesh digit must have the extent of its place in dims");
-
-  // Scratch IR: a module holding a copy of the mesh, so that the axis values a
-  // lowering materialises from its symbol resolve, and a function whose
-  // arguments are the local-typed inputs and whose body receives the lowering.
-  // Nothing of it outlives this call.
-  auto [inputElementTypes, outputElementTypes] = getElementTypes(op);
   context->getOrLoadDialect<func::FuncDialect>();
+  SmallVector<PhysicalCommAxisType> physicalAxes = getPhysicalAxes(mesh);
+
+  // Scratch IR: a module holding a copy of the mesh, so that the axis values
+  // `emit` materialises from its symbol resolve, and a function whose
+  // arguments are the local-typed inputs and whose body receives the emission.
+  // Nothing of it outlives this call.
   OpBuilder builder(context);
   OwningOpRef<ModuleOp> scratch = ModuleOp::create(loc);
   builder.setInsertionPointToStart(scratch->getBody());
-  builder.clone(**mesh);
-  SmallVector<Type> localInputTypes;
-  for (auto [tensor, elementType] :
-       llvm::zip_equal(assignment.inputs, inputElementTypes))
-    localInputTypes.push_back(getLocalType(tensor, elementType));
+  builder.clone(*mesh);
   auto function = builder.create<func::FuncOp>(
       loc, "scratch", builder.getFunctionType(localInputTypes, {}));
   Block *body = function.addEntryBlock();
   builder.setInsertionPointToStart(body);
   SmallVector<Value> localInputs(body->args_begin(), body->args_end());
 
-  LoweringContext lowering{builder, loc,
-                           decodeDeviceCoordinates(builder, loc,
-                                                   assignment.mesh.digits,
-                                                   physicalAxes)};
-  // Only what lowering emits counts, not the mesh copy or the coordinate
+  LoweringContext lowering{
+      builder, loc,
+      decodeDeviceCoordinates(builder, loc, digits, physicalAxes)};
+  // Only what `emit` builds counts, not the mesh copy or the coordinate
   // decoding before it.
   size_t setupOps = body->getOperations().size();
-  FailureOr<SmallVector<Value>> outputs =
-      entry.lower(lowering, op, assignment, localInputs);
-  if (failed(outputs))
+  if (failed(emit(lowering, localInputs)))
     return failure();
-  assert(outputs->size() == assignment.outputs.size() &&
-         "lower must return one value per output position");
-  for (auto [output, tensor, elementType] :
-       llvm::zip_equal(*outputs, assignment.outputs, outputElementTypes))
-    assert(output.getType() == getLocalType(tensor, elementType) &&
-           "lower's output must have the assignment's local type");
   builder.create<func::ReturnOp>(loc);
   assert(succeeded(verify(*scratch)) && "scratch IR must verify");
 
@@ -368,7 +341,7 @@ partsByLowering(const GrammarKindEntry &entry, Operation *op,
       std::optional<NormalizedCollective> normal =
           normalizeCollective(collective, physicalAxes, reason);
       if (!normal)
-        return op->emitError() << reason;
+        return mlir::emitError(loc) << reason;
       parts.push_back(Part{std::move(*normal)});
     } else if (isa_and_nonnull<stablehlo::StablehloDialect>(
                    emittedOp.getDialect())) {
@@ -376,6 +349,47 @@ partsByLowering(const GrammarKindEntry &entry, Operation *op,
     }
   }
   return parts;
+}
+
+FailureOr<SmallVector<Part, 4>>
+partsByLowering(const GrammarKindEntry &entry, Operation *op,
+                const TermAssignment &assignment) {
+  if (!entry.lower)
+    return failure();
+
+  FailureOr<PhysicalMeshOp> mesh =
+      resolveSymbolOpFromAttr<PhysicalMeshOp>(op, assignment.mesh.symbol);
+  if (failed(mesh))
+    return op->emitError() << "unknown physical mesh "
+                           << assignment.mesh.symbol;
+
+  for (const TensorAssignment &tensor : llvm::concat<const TensorAssignment>(
+           assignment.inputs, assignment.outputs))
+    assert(heldExtentsMatchMesh(tensor, assignment.mesh.digits) &&
+           "a held mesh digit must have the extent of its place in dims");
+
+  auto [inputElementTypes, outputElementTypes] = getElementTypes(op);
+  SmallVector<Type> localInputTypes;
+  for (auto [tensor, elementType] :
+       llvm::zip_equal(assignment.inputs, inputElementTypes))
+    localInputTypes.push_back(getLocalType(tensor, elementType));
+
+  return partsOfScratchEmission(
+      *mesh, assignment.mesh.digits, localInputTypes, op->getLoc(),
+      [&](LoweringContext &lowering,
+          ValueRange localInputs) -> FailureOr<SmallVector<Value>> {
+        FailureOr<SmallVector<Value>> outputs =
+            entry.lower(lowering, op, assignment, localInputs);
+        if (failed(outputs))
+          return failure();
+        assert(outputs->size() == assignment.outputs.size() &&
+               "lower must return one value per output position");
+        for (auto [output, tensor, elementType] :
+             llvm::zip_equal(*outputs, assignment.outputs, outputElementTypes))
+          assert(output.getType() == getLocalType(tensor, elementType) &&
+                 "lower's output must have the assignment's local type");
+        return outputs;
+      });
 }
 
 namespace {

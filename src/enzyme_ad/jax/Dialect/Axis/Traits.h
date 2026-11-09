@@ -11,7 +11,7 @@ namespace mlir::OpTrait::enzyme::axis {
 //   op. Pipeline passes rely on it: ReorderSchedule's
 //   reorderBlockByAdmission keeps the metadata before the first anchor op as
 //   a fixed prefix. Nothing verifies this placement, so pipeline code must
-//   keep creating axis ops through ModuleScopeGuard.
+//   keep creating axis ops through IsolatedScopeGuard.
 // - In derivation IR, they sit inside the derivation's func.func container.
 template <typename ConcreteType>
 class MetadataTrait : public OpTrait::TraitBase<ConcreteType, MetadataTrait> {};

@@ -84,12 +84,11 @@ struct MakeCollectiveReplicationsExplicit
     llvm::SmallVector<TV_AxisFactor> missingInputMeshFactors;
     llvm::SmallVector<TV_AxisFactor> missingOutputMeshFactors;
 
-    // Every axis-algebra op below is pure metadata and belongs at module
-    // scope, mirroring the ModuleScopeGuard convention used throughout the
-    // rest of this dialect's lowering passes -- built directly at module
-    // scope from the start, so (unlike a TemporaryOpGuard) nothing here
-    // needs to be individually kept alive past this function.
-    axis::ModuleScopeGuard moduleScope(rewriter);
+    // Every axis-algebra op below is pure metadata, placed by the guard in the
+    // module body or where the builder is inside an isolated op. They are
+    // inserted directly, not into a scratch block, so none needs to be kept
+    // alive past this function.
+    axis::IsolatedScopeGuard isolatedScope(rewriter);
 
     TV_FactorGroup fullMesh =
         buildFullMeshFactorGroup(physicalMesh, rewriter, loc);

@@ -258,7 +258,7 @@ func.func @negative_kind_rejects_assignment(%arg: !distributed.tensor<f32>) -> !
 
 // -----
 
-// A built-in kind without a lowering can't be lowered.
+// A kind without a lowering can't be lowered.
 !a2 = !distributed.logical_mesh_axis<2>
 !f2 = !axis.axis_factor<!a2, 2, 1>
 distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]
@@ -270,8 +270,8 @@ func.func @negative_kind_without_lowering(%arg: !distributed.tensor<f32>) -> !di
   %ap = axis.product(%af : !f2)
   %bp = axis.product(%bf : !f2)
   %x = distributed.Tensor axes(%af : !f2) : !distributed.tensor<f32>
-  // expected-error@+1 {{the kind relayout has no lowering}}
-  %t = distributed.GrammarTerm "relayout"(%x) axes(%ap : !axis.factor_group<2>, %bp : !axis.factor_group<2>) roles <([i])->([j]) {i=2, j=2}> {distributed.term_assignment = {mesh = @physical_mesh, digits = [array<i64: 0, 1, 2>, array<i64: 1, 1, 2>], inputs = [{dims = [array<i64: 2>], layout = [array<i64: 0, 0>, array<i64>]}], outputs = [{dims = [array<i64: 2>], layout = [array<i64: 0, 0>, array<i64>]}]}} : (!distributed.tensor<f32>) -> !distributed.term_output
+  // expected-error@+1 {{the kind test_unlowered has no lowering}}
+  %t = distributed.GrammarTerm "test_unlowered"(%x) axes(%ap : !axis.factor_group<2>, %bp : !axis.factor_group<2>) roles <([i])->([j]) {i=2, j=2}> {distributed.term_assignment = {mesh = @physical_mesh, digits = [array<i64: 0, 1, 2>, array<i64: 1, 1, 2>], inputs = [{dims = [array<i64: 2>], layout = [array<i64: 0, 0>, array<i64>]}], outputs = [{dims = [array<i64: 2>], layout = [array<i64: 0, 0>, array<i64>]}]}} : (!distributed.tensor<f32>) -> !distributed.term_output
   %y = distributed.Tensor of %t axes(%bf : !f2) : !distributed.tensor<f32>
   return %y : !distributed.tensor<f32>
 }

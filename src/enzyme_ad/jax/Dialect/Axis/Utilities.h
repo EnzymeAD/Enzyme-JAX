@@ -248,25 +248,32 @@ public:
   }
 };
 
-// RAII: temporarily repositions `builder` to the start of the enclosing
-// module's body for this guard's lifetime, restoring the builder's prior
-// insertion point on destruction. Use around axis::Axis*Op/DeviceLocalAxis/
-// LogicalMeshAxes creation calls made through a builder that's otherwise
-// positioned locally (e.g. right before the real, tensor-valued op it's
-// building axis metadata for). In pipeline IR, axis-algebra ops belong in the
-// module body by convention; derivation IR instead keeps them in its func.func
-// container and doesn't use this guard.
-class ModuleScopeGuard {
+// RAII: moves `builder` to the start of the module body when the nearest
+// enclosing op that is isolated from above is the module; otherwise leaves it
+// in place. The insertion point is restored on destruction. Use around
+// axis::Axis*Op/DeviceLocalAxis/LogicalMeshAxes creation calls made through a
+// builder that's otherwise positioned locally (e.g. right before the real,
+// tensor-valued op it's building axis metadata for).
+//
+// - Module-level pipeline IR keeps axis-algebra ops at the start of the module
+//   body by convention. That body is a graph region, so ops may be built there
+//   in any order.
+// - Inside an op isolated from above, such as a func.func, values from outside
+//   can't be used, so the builder stays where it is. That body is ordered, so
+//   ops built across several guarded stretches must come in dependency order.
+// Derivation IR keeps axis ops in its func.func container and doesn't use this
+// guard.
+class IsolatedScopeGuard {
   ::mlir::OpBuilder::InsertionGuard insertionGuard;
 
 public:
-  explicit ModuleScopeGuard(::mlir::OpBuilder &builder)
+  explicit IsolatedScopeGuard(::mlir::OpBuilder &builder)
       : insertionGuard(builder) {
-    ::mlir::Operation *anchor = builder.getInsertionBlock()->getParentOp();
-    auto moduleOp = ::mlir::isa<::mlir::ModuleOp>(anchor)
-                        ? ::mlir::cast<::mlir::ModuleOp>(anchor)
-                        : anchor->getParentOfType<::mlir::ModuleOp>();
-    builder.setInsertionPointToStart(&moduleOp.getBodyRegion().front());
+    ::mlir::Operation *scope = builder.getInsertionBlock()->getParentOp();
+    while (!scope->hasTrait<::mlir::OpTrait::IsIsolatedFromAbove>())
+      scope = scope->getParentOp();
+    if (auto moduleOp = ::mlir::dyn_cast<::mlir::ModuleOp>(scope))
+      builder.setInsertionPointToStart(&moduleOp.getBodyRegion().front());
   }
 };
 

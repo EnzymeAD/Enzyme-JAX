@@ -180,43 +180,46 @@ llvm::raw_ostream &operator<<(llvm::raw_ostream &os,
   llvm_unreachable("covered switch");
 }
 
-llvm::raw_ostream &operator<<(llvm::raw_ostream &os, const AxisEvent &event) {
-  switch (event.kind) {
-  case AxisEvent::Kind::Free:
+llvm::raw_ostream &operator<<(llvm::raw_ostream &os,
+                              const AxisShardingType &shardingType) {
+  switch (shardingType.kind) {
+  case AxisShardingType::Kind::Free:
     return os << "free";
-  case AxisEvent::Kind::Change:
-    return os << "change";
-  case AxisEvent::Kind::Reduce:
-    return os << "reduce(" << reduceKindName(event.reduceKind) << ")";
-  case AxisEvent::Kind::Exchange:
-    return os << "exchange";
+  case AxisShardingType::Kind::Localize:
+    return os << "localize";
+  case AxisShardingType::Kind::Reduce:
+    return os << "reduce(" << reduceKindName(shardingType.reduceKind) << ")";
+  case AxisShardingType::Kind::Communicate:
+    return os << "communicate";
   }
   llvm_unreachable("covered switch");
 }
 
-SmallVector<AxisEvent> deriveEvents(const BaseSignature &signature) {
-  return llvm::map_to_vector(signature.axes,
-                             [](const AxisSignature &axis) -> AxisEvent {
-                               switch (axis.getKind()) {
-                               case AxisSignature::Kind::Parallel:
-                                 return AxisEvent::free();
-                               case AxisSignature::Kind::Reduce:
-                                 return AxisEvent::reduce(axis.getReduceKind());
-                               case AxisSignature::Kind::CustomTerminal:
-                                 return AxisEvent::exchange();
-                               case AxisSignature::Kind::Local:
-                               case AxisSignature::Kind::Custom:
-                                 return AxisEvent::change();
-                               }
-                               llvm_unreachable("covered switch");
-                             });
+SmallVector<AxisShardingType>
+deriveShardingTypes(const BaseSignature &signature) {
+  return llvm::map_to_vector(
+      signature.axes, [](const AxisSignature &axis) -> AxisShardingType {
+        switch (axis.getKind()) {
+        case AxisSignature::Kind::Parallel:
+          return AxisShardingType::free();
+        case AxisSignature::Kind::Reduce:
+          return AxisShardingType::reduce(axis.getReduceKind());
+        case AxisSignature::Kind::CustomTerminal:
+          return AxisShardingType::communicate();
+        case AxisSignature::Kind::Local:
+        case AxisSignature::Kind::Custom:
+          return AxisShardingType::localize();
+        }
+        llvm_unreachable("covered switch");
+      });
 }
 
-SmallVector<AxisEvent> eventsOf(const GrammarKindEntry &entry,
-                                OperatorAxesAttr roles, DictionaryAttr params) {
-  if (entry.events)
-    return entry.events(roles, params);
-  return deriveEvents(entry.getBaseSignature(roles, params));
+SmallVector<AxisShardingType> shardingTypesOf(const GrammarKindEntry &entry,
+                                              OperatorAxesAttr roles,
+                                              DictionaryAttr params) {
+  if (entry.shardingTypes)
+    return entry.shardingTypes(roles, params);
+  return deriveShardingTypes(entry.getBaseSignature(roles, params));
 }
 
 void GrammarRegistry::registerEntry(StringRef kind, GrammarKindEntry entry) {

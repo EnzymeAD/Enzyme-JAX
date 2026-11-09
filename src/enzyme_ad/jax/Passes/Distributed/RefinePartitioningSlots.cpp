@@ -50,7 +50,7 @@ remapShardings(IndexedTensorShardingPerValueAttr attr,
 void refineKernel(DistributedKernelOp kernelOp) {
   OpBuilder builder(kernelOp.getContext());
   builder.setInsertionPoint(kernelOp);
-  axis::ModuleScopeGuard moduleScope(builder);
+  axis::IsolatedScopeGuard isolatedScope(builder);
 
   SmallVector<Value> newSlots;
   SmallVector<SmallVector<int64_t>> newIndices;

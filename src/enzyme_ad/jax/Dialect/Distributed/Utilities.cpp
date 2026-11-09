@@ -10,6 +10,7 @@
 #include "shardy/dialect/sdy/transforms/propagation/op_sharding_rule_builder.h"
 #include "shardy/dialect/sdy/transforms/propagation/op_sharding_rule_registry.h"
 #include "stablehlo/dialect/StablehloOps.h"
+#include "llvm/ADT/SetVector.h"
 
 #include <functional>
 
@@ -122,6 +123,26 @@ FailureOr<PhysicalMeshOp> findUniquePhysicalMesh(ModuleOp moduleOp) {
   }
 
   return physicalMesh;
+}
+
+bool isAxisAlgebraOp(Operation *op) {
+  return isa<axis::AxisDialect>(op->getDialect()) ||
+         isa<GetPhysicalMeshAxesOp, ReplicationAxisOp>(op);
+}
+
+void eraseUnusedAxisOps(ArrayRef<Operation *> candidates) {
+  // An op is only erased once it has no uses, so no live op refers to an erased
+  // one and no erased op is ever re-inserted into `pending`.
+  llvm::SetVector<Operation *> pending(candidates.begin(), candidates.end());
+  while (!pending.empty()) {
+    Operation *op = pending.pop_back_val();
+    if (!isAxisAlgebraOp(op) || !op->use_empty())
+      continue;
+    for (Value operand : op->getOperands())
+      if (Operation *definition = operand.getDefiningOp())
+        pending.insert(definition);
+    op->erase();
+  }
 }
 
 GetPhysicalMeshAxesOp buildGetPhysicalMeshAxes(OpBuilder &builder, Location loc,

@@ -1062,10 +1062,10 @@ def PrintGrammarOperatorsPass
     Option<"canonical", "canonical", "bool", "false",
            "Also print the description with its axes canonicalized "
            "(canonicalizeAxes)">,
-    Option<"events", "events", "bool", "false",
-           "Also print the events of each operator axis (the kind's events "
-           "hook, or those derived from the signature for an sdy. kind), "
-           "and for each registered grammar term">,
+    Option<"shardingTypes", "sharding-types", "bool", "false",
+           "Also print the sharding types of each operator axis (the kind's "
+           "shardingTypes hook, or those derived from the signature for an "
+           "sdy. kind), and for each registered grammar term">,
   ];
 }
 
@@ -1086,11 +1086,13 @@ def LowerGrammarTermPass
       manual program, and the results leave the same way. Arguments and results
       of `@main` are replicated, so XLA does the slicing and gathering.
 
-    The pass registers the kinds `test_scale` (no parts) and `test_negate`
-    (hand-written parts) for exercising the harness. The built-in kinds that
-    have a base case (`dft`, `twiddle`) are lowered by it; the others have no
-    lowering. The PhysicalMesh is erased from the output unless the lowering
-    left other distributed ops.
+    The pass registers the kinds `test_scale` (no parts), `test_negate`
+    (hand-written parts) and `test_unlowered` (no lowering) for exercising the
+    harness. The built-in kinds that have a base case (`dft`, `twiddle`,
+    `relayout`) are lowered by it; the others have no lowering. The
+    PhysicalMesh is erased from the output unless the lowering left other
+    distributed ops, such as the collectives of a relayout, which
+    `lower-collectives` lowers to StableHLO.
   }];
   let dependentDialects = [
     "enzyme::distributed::DistributedDialect",
@@ -1106,12 +1108,17 @@ def LowerGrammarTermPass
     Option<"mutate", "mutate", "std::string", "\"\"",
            "Deliberately break the test, to see the checks catch it: "
            "`lowering` adds one to every output of the lowering; `part` "
-           "alters a kernel of the parts, and `drop-part` drops the last "
-           "part, before check-parts compares them">,
+           "alters the first part (a kernel's result shape, or a "
+           "collective's payload), and `drop-part` drops the last part, "
+           "before check-parts compares them">,
     Option<"exposeReplicas", "expose-replicas", "bool", "false",
            "Give each output of @main a leading dimension over the mesh "
            "digits the output doesn't hold, so every replica's copy is "
            "returned, not one per replica group">,
+    Option<"lowerCollectives", "lower-collectives", "bool", "false",
+           "Lower the collectives the term's lowering emitted to StableHLO "
+           "(distributed-lower-collectives) and drop the axis values left "
+           "unused, so the result holds no distributed ops">,
   ];
 }
 

@@ -208,46 +208,53 @@ struct PeeledBatch {
 };
 
 // What a grammar operator does along one of its operator axes when the axis is
-// held by a mesh digit, for the search's per-axis event tables. Taken from
-// eventsOf: the kind's events hook, or deriveEvents when it has none.
+// held by a mesh digit. The search reads these per-axis sharding types through
+// shardingTypesOf: the kind's shardingTypes hook, or deriveShardingTypes when
+// it has none.
 // - Free: the digit stays held with no communication.
-// - Change: the digit can't stay held through the operator, so a layout change
-//   is needed around it.
-// - Reduce: the digit is held on partial results and combined by a reduction.
-// - Exchange: the operator itself communicates over the digit.
-struct AxisEvent {
-  enum class Kind { Free, Change, Reduce, Exchange };
+// - Localize: the digit can't stay held through the operator, so the axis must
+//   be local and a layout change is needed around the operator.
+// - Reduce: the digit is held on partial results, combined by a reduction.
+// - Communicate: the operator itself communicates over the digit.
+struct AxisShardingType {
+  enum class Kind { Free, Localize, Reduce, Communicate };
 
-  static AxisEvent free() { return AxisEvent(Kind::Free); }
-  static AxisEvent change() { return AxisEvent(Kind::Change); }
-  static AxisEvent reduce(stablehlo::ReduceOpKind reduceKind) {
-    return AxisEvent(Kind::Reduce, reduceKind);
+  static AxisShardingType free() { return AxisShardingType(Kind::Free); }
+  static AxisShardingType localize() {
+    return AxisShardingType(Kind::Localize);
   }
-  static AxisEvent exchange() { return AxisEvent(Kind::Exchange); }
+  static AxisShardingType reduce(stablehlo::ReduceOpKind reduceKind) {
+    return AxisShardingType(Kind::Reduce, reduceKind);
+  }
+  static AxisShardingType communicate() {
+    return AxisShardingType(Kind::Communicate);
+  }
 
   Kind kind;
   // Meaningful for Reduce only.
   stablehlo::ReduceOpKind reduceKind;
 
-  bool operator==(const AxisEvent &other) const {
+  bool operator==(const AxisShardingType &other) const {
     return kind == other.kind && reduceKind == other.reduceKind;
   }
 
 private:
-  explicit AxisEvent(Kind kind, stablehlo::ReduceOpKind reduceKind =
-                                    stablehlo::ReduceOpKind::Unknown)
+  explicit AxisShardingType(Kind kind, stablehlo::ReduceOpKind reduceKind =
+                                           stablehlo::ReduceOpKind::Unknown)
       : kind(kind), reduceKind(reduceKind) {}
 };
 
-// Prints `free`, `change`, `reduce(add)` or `exchange`.
-llvm::raw_ostream &operator<<(llvm::raw_ostream &os, const AxisEvent &event);
+// Prints `free`, `localize`, `reduce(add)` or `communicate`.
+llvm::raw_ostream &operator<<(llvm::raw_ostream &os,
+                              const AxisShardingType &shardingType);
 
-// The default events of a base signature: parallel -> Free, local -> Change,
-// reduce -> Reduce(kind), custom-terminal -> Exchange. A custom axis is
-// shardable only through derivation, so it has no base-case event and counts as
-// Change. A kind whose operator these defaults don't describe supplies its own
-// events hook.
-SmallVector<AxisEvent> deriveEvents(const BaseSignature &signature);
+// The default sharding types of a base signature: parallel -> Free, local ->
+// Localize, reduce -> Reduce(kind), custom-terminal -> Communicate. A custom
+// axis is shardable only through derivation, so it has no base-case sharding
+// type and counts as Localize. A kind whose operator these defaults don't
+// describe supplies its own shardingTypes hook.
+SmallVector<AxisShardingType>
+deriveShardingTypes(const BaseSignature &signature);
 
 // One mesh digit of a term's assignment: a digit of a physical axis of the
 // term's mesh.
@@ -428,11 +435,11 @@ struct GrammarKindEntry {
   std::function<SmallVector<SmallVector<int64_t>>(OperatorAxesAttr roles,
                                                   DictionaryAttr params)>
       dependence;
-  // Events per operator axis, from the roles and params. Null means
-  // deriveEvents of the kind's base signature (see eventsOf).
-  std::function<SmallVector<AxisEvent>(OperatorAxesAttr roles,
-                                       DictionaryAttr params)>
-      events;
+  // Sharding types per operator axis, from the roles and params. Null means
+  // deriveShardingTypes of the kind's base signature (see shardingTypesOf).
+  std::function<SmallVector<AxisShardingType>(OperatorAxesAttr roles,
+                                              DictionaryAttr params)>
+      shardingTypes;
   // Extent conditions beyond the signature under which the base case lowers
   // `op` at `assignment`. Null means always.
   std::function<bool(Operation *op, const TermAssignment &assignment)> admits;
@@ -490,10 +497,11 @@ void appendIndexParts(MLIRContext *context, const TensorAssignment &tensor,
                       function_ref<int64_t(DigitPlace)> weightOf,
                       SmallVectorImpl<Part> &parts);
 
-// The entry's events for `roles`: its events hook, or deriveEvents of its base
-// signature.
-SmallVector<AxisEvent> eventsOf(const GrammarKindEntry &entry,
-                                OperatorAxesAttr roles, DictionaryAttr params);
+// The entry's sharding types for `roles`: its shardingTypes hook, or
+// deriveShardingTypes of its base signature.
+SmallVector<AxisShardingType> shardingTypesOf(const GrammarKindEntry &entry,
+                                              OperatorAxesAttr roles,
+                                              DictionaryAttr params);
 
 // Reads parts off lowering. Lowers `op` (a program op or a GrammarTermOp) with
 // `entry.lower` into scratch IR on local-typed inputs, in a module holding a
@@ -506,11 +514,25 @@ SmallVector<AxisEvent> eventsOf(const GrammarKindEntry &entry,
 // one normalized collective.
 //
 // Fails if the entry has no `lower`, the lowering fails, or the mesh symbol
-// doesn't resolve. A collective that can't be normalized fails with an error
-// on `op` giving the reason.
+// doesn't resolve. A collective that can't be normalized fails with an error at
+// `op`'s location giving the reason.
 FailureOr<SmallVector<Part, 4>>
 partsByLowering(const GrammarKindEntry &entry, Operation *op,
                 const TermAssignment &assignment);
+
+// partsByLowering's scratch IR for any emission: reads the parts off what
+// `emit` builds from the local inputs, in a module holding a copy of `mesh` and
+// a function whose arguments have `localInputTypes`. `emit` follows the same
+// contract as a `lower` (atomic collectives only).
+// - `digits` are the mesh digits that the device coordinates handed to `emit`
+//   (LoweringContext::deviceCoordinates) are decoded for.
+// - `loc` is the location of every scratch op, including those `emit` builds
+//   (LoweringContext::loc), and of every error.
+FailureOr<SmallVector<Part, 4>> partsOfScratchEmission(
+    PhysicalMeshOp mesh, ArrayRef<MeshDigit> digits, TypeRange localInputTypes,
+    Location loc,
+    function_ref<FailureOr<SmallVector<Value>>(LoweringContext &, ValueRange)>
+        emit);
 
 // The grammar kinds known in one MLIRContext, keyed by GrammarTerm kind. The
 // DistributedDialect owns it and registers the built-in kinds; any other code

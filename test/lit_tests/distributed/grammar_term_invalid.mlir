@@ -497,6 +497,26 @@ func.func @negative_relayout_extents() {
 
 // -----
 
+// A relayout moves elements without changing them, so its sides have one
+// element type.
+!a8 = !distributed.logical_mesh_axis<8>
+!f8 = !axis.axis_factor<!a8, 8, 1>
+func.func @negative_relayout_element_types() {
+  %n = distributed.LogicalMeshAxes 8 : !a8
+  %k = distributed.LogicalMeshAxes 8 : !a8
+  %nf = axis.factor %n : !distributed.logical_mesh_axis<8><8, 1>
+  %kf = axis.factor %k : !distributed.logical_mesh_axis<8><8, 1>
+  %ni = axis.product(%nf : !f8)
+  %ki = axis.product(%kf : !f8)
+  %x = distributed.Tensor axes(%nf : !f8) : !distributed.tensor<f32>
+  // expected-error @+1 {{a relayout's input and output have different element types, 'f32' and 'f16'}}
+  %o = distributed.GrammarTerm "relayout"(%x) axes(%ni : !axis.factor_group<8>, %ki : !axis.factor_group<8>) roles <([i])->([j]) {i=8, j=8}> : (!distributed.tensor<f32>) -> !distributed.term_output
+  %y = distributed.Tensor of %o axes(%kf : !f8) : !distributed.tensor<f16>
+  return
+}
+
+// -----
+
 // A dft dimension is batch or transformed as a whole: [b n] mixes the
 // both-sided b with the input-only n.
 !a8 = !distributed.logical_mesh_axis<8>

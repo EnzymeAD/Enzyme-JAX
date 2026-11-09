@@ -617,7 +617,7 @@ static bool inlineDeviceLocalAxesInCast(CastOpTy castOp,
   SmallVector<Value> newPartitioningAxes(partitioningAxes.begin(),
                                          partitioningAxes.end());
   OpBuilder builder(castOp);
-  axis::ModuleScopeGuard moduleScope(builder);
+  axis::IsolatedScopeGuard isolatedScope(builder);
 
   Value localSide = localSideIsOwnResult ? Value(castOp.getOutput())
                                          : Value(castOp.getInput());
@@ -679,7 +679,7 @@ static bool inlineDeviceLocalAxesInAnchor(AnchorPartitioningOp anchorOp) {
   SmallVector<Value> newPartitioningAxes(partitioningAxes.begin(),
                                          partitioningAxes.end());
   OpBuilder builder(anchorOp);
-  axis::ModuleScopeGuard moduleScope(builder);
+  axis::IsolatedScopeGuard isolatedScope(builder);
   bool changed = false;
 
   for (auto [dim, factorGroupValue] : llvm::enumerate(partitioningAxes)) {
@@ -756,7 +756,7 @@ static FailureOr<int64_t> stripDeviceLocalFactorsFromSlot(OpTy op,
   }
   OpBuilder builder(op.getContext());
   builder.setInsertionPoint(op);
-  axis::ModuleScopeGuard moduleScope(builder);
+  axis::IsolatedScopeGuard isolatedScope(builder);
   Value newSlot = axis::viewFactorsAsProduct(kept, builder, op.getLoc());
   op.getPartitioningAxesMutable()
       .slice(static_cast<unsigned>(idx), 1)
@@ -1128,7 +1128,7 @@ inlineDeviceLocalAxesInCollective(DistributedCollectiveOp collectiveOp,
   RankedTensorType currentOutputType;
   Value finalMapping;
   {
-  axis::ModuleScopeGuard moduleScope(builder);
+  axis::IsolatedScopeGuard isolatedScope(builder);
   auto stripGroup = [&](TypedValue<axis::FactorGroupType> group)
       -> FailureOr<std::pair<Value, bool>> {
     auto split = splitOutDeviceLocalFactors(group);

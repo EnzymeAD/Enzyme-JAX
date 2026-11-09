@@ -28,6 +28,20 @@ void registerTwiddleKind(GrammarRegistry &registry);
 // Registers the `relayout` kind (Relayout.cpp).
 void registerRelayoutKind(GrammarRegistry &registry);
 
+// The normal form of the collective a relayout of a tensor from layout `input`
+// to layout `output` costs on `termMesh`, or nullopt when the layouts are
+// identical and nothing moves. It needs no term op: it builds the collective
+// in scratch IR (see partsOfScratchEmission) at `loc` and normalizes it, so a
+// caller with two layouts gets the same collective that relayout's `lower`
+// emits (Relayout.cpp).
+// Fails, with an error at `loc`, if the layouts' cuts don't nest into common
+// atoms, or if the emitted collective can't be normalized.
+FailureOr<std::optional<NormalizedCollective>>
+collectiveFromLayouts(PhysicalMeshOp mesh, const TermMesh &termMesh,
+                      const TensorAssignment &input,
+                      const TensorAssignment &output, Type elementType,
+                      Location loc);
+
 // The operator axes that occur on both an input and an output of `roles`
 // (Common.cpp).
 llvm::BitVector getBothSidedAxes(OperatorAxesAttr roles);
