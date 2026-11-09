@@ -1,4 +1,4 @@
-#include "GrammarRegistry.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 

@@ -1,0 +1,37 @@
+// The built-in grammar kinds. Each kind has a file holding its signature,
+// checks and recognizer, and its base case where it has one; a kind's rules
+// may have a file of their own (DftRules.cpp). Builtin.cpp registers them all.
+
+#ifndef ENZYME_AD_JAX_DIALECT_DISTRIBUTED_GRAMMARKINDS_GRAMMARKINDS_H
+#define ENZYME_AD_JAX_DIALECT_DISTRIBUTED_GRAMMARKINDS_GRAMMARKINDS_H
+
+#include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
+
+#include "llvm/ADT/BitVector.h"
+
+namespace mlir::enzyme::distributed {
+
+// Registers the kinds, recognizers and rules the distributed compiler itself
+// defines.
+void registerBuiltinGrammarEntries(GrammarRegistry &registry);
+
+// Registers the `dft` kind, the recognizer of complex FFT and IFFT ops as
+// `dft`, and the rules on it (Dft.cpp).
+void registerDftKind(GrammarRegistry &registry);
+
+// Registers the rules on `dft`; the kind must be registered (DftRules.cpp).
+void registerDftRules(GrammarRegistry &registry);
+
+// Registers the `twiddle` kind (Twiddle.cpp).
+void registerTwiddleKind(GrammarRegistry &registry);
+
+// Registers the `relayout` kind (Relayout.cpp).
+void registerRelayoutKind(GrammarRegistry &registry);
+
+// The operator axes that occur on both an input and an output of `roles`
+// (Common.cpp).
+llvm::BitVector getBothSidedAxes(OperatorAxesAttr roles);
+
+} // namespace mlir::enzyme::distributed
+
+#endif // ENZYME_AD_JAX_DIALECT_DISTRIBUTED_GRAMMARKINDS_GRAMMARKINDS_H

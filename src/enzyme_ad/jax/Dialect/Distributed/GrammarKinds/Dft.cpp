@@ -1,24 +1,10 @@
-#include "GrammarRegistry.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
 
 #include "stablehlo/dialect/StablehloOps.h"
-#include "llvm/ADT/BitVector.h"
 
 namespace mlir::enzyme::distributed {
 
 namespace {
-
-// The axes that occur on both an input and an output. For a DFT such an axis
-// is a batch axis carried through; any other axis is transformed.
-llvm::BitVector getBothSidedAxes(OperatorAxesAttr roles) {
-  llvm::BitVector onInput(roles.getNumAxes()), onOutput(roles.getNumAxes());
-  for (bool isResult : {false, true})
-    for (sdy::TensorMappingAttr mapping : roles.getMappings(isResult))
-      for (sdy::DimMappingAttr dim : mapping.getDimMappings())
-        for (int64_t axis : dim.getFactorIndices())
-          (isResult ? onOutput : onInput).set(axis);
-  onInput &= onOutput;
-  return onInput;
-}
 
 // Whether `axes` holds some axis of `set` and some axis outside it.
 bool mixes(ArrayRef<int64_t> axes, const llvm::BitVector &set) {
@@ -136,66 +122,6 @@ LogicalResult dftVerify(GrammarTermOp term) {
   return success();
 }
 
-// Twiddles scale each element by a constant of its global index, so every
-// axis shards without communication.
-BaseSignature twiddleSignature(OperatorAxesAttr axes, DictionaryAttr) {
-  return BaseSignature{
-      SmallVector<AxisSignature>(axes.getNumAxes(), AxisSignature::parallel())};
-}
-
-// A twiddle is <([a, b])->([a, b])>: it multiplies the element at (a, b) by
-// w^(a·b), where w is the primitive N-th root of unity for N = |a|·|b|
-// (conjugated when `inverse`). The roles alone determine N and which digits
-// are paired, so they must have exactly this form.
-LogicalResult twiddleVerify(GrammarTermOp term) {
-  OperatorAxesAttr roles = term.getRoles();
-  auto isPair = [](sdy::TensorMappingAttr mapping) {
-    ArrayRef<sdy::DimMappingAttr> dims = mapping.getDimMappings();
-    return dims.size() == 2 && dims[0].getFactorIndices().size() == 1 &&
-           dims[1].getFactorIndices().size() == 1;
-  };
-  ArrayRef<sdy::TensorMappingAttr> inputs = roles.getMappings(false);
-  ArrayRef<sdy::TensorMappingAttr> outputs = roles.getMappings(true);
-  if (inputs.size() != 1 || outputs.size() != 1 || !isPair(inputs[0]) ||
-      inputs[0] != outputs[0])
-    return term.emitOpError()
-           << "a twiddle's roles must be <([a, b])->([a, b])>";
-  return success();
-}
-
-// A relayout moves its input onto fresh axes: input logical dimension i holds
-// the same elements as output dimension i, in another layout. Its sides share
-// no axis, so under the tensor rule nothing ties them, and every axis is
-// sharded by whatever collective lowers it.
-BaseSignature relayoutSignature(OperatorAxesAttr axes, DictionaryAttr) {
-  return BaseSignature{SmallVector<AxisSignature>(
-      axes.getNumAxes(), AxisSignature::customTerminal())};
-}
-
-// One input and one output, the same number of logical dimensions, paired
-// dimensions of equal extent, and no axis on both sides.
-LogicalResult relayoutVerify(GrammarTermOp term) {
-  OperatorAxesAttr roles = term.getRoles();
-  ArrayRef<sdy::TensorMappingAttr> inputs = roles.getMappings(false);
-  ArrayRef<sdy::TensorMappingAttr> outputs = roles.getMappings(true);
-  if (inputs.size() != 1 || outputs.size() != 1)
-    return term.emitOpError() << "a relayout has one input and one output";
-  ArrayRef<sdy::DimMappingAttr> inputDims = inputs[0].getDimMappings();
-  ArrayRef<sdy::DimMappingAttr> outputDims = outputs[0].getDimMappings();
-  if (inputDims.size() != outputDims.size())
-    return term.emitOpError()
-           << "a relayout's input and output have different ranks";
-  if (getBothSidedAxes(roles).any())
-    return term.emitOpError() << "a relayout's input and output share an axis";
-  for (int64_t dim = 0; dim < static_cast<int64_t>(inputDims.size()); ++dim)
-    if (roles.getDimExtent(/*isResult=*/false, 0, dim) !=
-        roles.getDimExtent(/*isResult=*/true, 0, dim))
-      return term.emitOpError()
-             << "a relayout's dimension " << dim
-             << " has different extents on its input and output";
-  return success();
-}
-
 // A complex FFT or IFFT over its minor k dimensions is a k-dimensional DFT.
 // Each transformed dimension becomes an input axis and an output axis of the
 // same extent, input dimension i paired with output dimension i; the other
@@ -241,12 +167,8 @@ std::optional<GrammarDescription> recognizeComplexFft(Operation *op) {
 
 } // namespace
 
-void registerBuiltinGrammarEntries(GrammarRegistry &registry) {
+void registerDftKind(GrammarRegistry &registry) {
   registry.registerEntry("dft", {dftSignature, dftPeelBatch, dftVerify});
-  registry.registerEntry(
-      "twiddle", {twiddleSignature, /*peelBatch=*/nullptr, twiddleVerify});
-  registry.registerEntry(
-      "relayout", {relayoutSignature, /*peelBatch=*/nullptr, relayoutVerify});
   registry.registerRecognizer(recognizeComplexFft);
   registerDftRules(registry);
 }

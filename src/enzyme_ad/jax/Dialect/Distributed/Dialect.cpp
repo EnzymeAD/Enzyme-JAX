@@ -3,6 +3,7 @@
 #include "CostBackend.h"
 #include "DerivationCache.h"
 #include "Dialect.h"
+#include "GrammarKinds/GrammarKinds.h"
 #include "GrammarRegistry.h"
 
 #include "mlir/Interfaces/FoldInterfaces.h"
