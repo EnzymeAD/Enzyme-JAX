@@ -261,9 +261,10 @@ struct MeshDigit {
 };
 
 // The mesh a term is assigned on: a PhysicalMesh symbol and digits covering
-// each of its physical axes whole, in physical axis order. A digit that no
-// tensor holds is unheld everywhere (every tensor is replicated or reduced over
-// it), so the digits are the same for every op on the mesh. A digit's physical
+// each of its physical axes whole, in physical axis order and major-first
+// within an axis. A digit that no tensor holds is unheld everywhere (every
+// tensor is replicated or reduced over it), so the digits are the same for
+// every op on the mesh. A digit's physical
 // axis is (symbol, axis).
 struct TermMesh {
   FlatSymbolRefAttr symbol;
@@ -318,6 +319,36 @@ struct TermAssignment {
   SmallVector<TensorAssignment> inputs;
   SmallVector<TensorAssignment> outputs;
 };
+
+// The element types of `op`'s inputs and outputs, per tensor position. A
+// GrammarTermOp's inputs are its tensor operands (its other operands are axes),
+// and its outputs are term_outputs; their element types are on the tensor
+// nodes that define them.
+std::pair<SmallVector<Type>, SmallVector<Type>> getElementTypes(Operation *op);
+
+// The mesh's physical axis types, in physical order.
+SmallVector<PhysicalCommAxisType> getPhysicalAxes(PhysicalMeshOp mesh);
+
+// Reads a TermAssignment from `attribute`, the discardable attribute a test
+// harness puts on a term, validating it against the physical mesh it names.
+// Emits an error on `op` and fails for anything the base-case helpers
+// (getLocalType, partsByLowering) would assert on. The attribute is a
+// dictionary:
+//
+//   {mesh = @sym,
+//    digits = [array<i64: axis, stride, extent>, ...],
+//    inputs = [<tensor>, ...], outputs = [<tensor>, ...]}
+//   <tensor> = {dims = [array<i64: extents major to minor>, ...],
+//               layout = [array<i64: dimension, digit> | array<i64>, ...],
+//               local = [array<i64: dimension, digit, ...>, ...]}
+//
+// - `digits` list the mesh digits, each physical axis's digits major-first.
+// - `layout` has one entry per mesh digit: the place that holds it, or an
+//   empty array if the tensor doesn't.
+// - `local` is optional and defaults to getNaturalLocalOrder; each entry is
+//   one local dimension's places, flattened as (dimension, digit) pairs.
+FailureOr<TermAssignment> parseTermAssignment(Operation *op,
+                                              DictionaryAttr attribute);
 
 // A device's coordinate on each of `digits`, as `tensor<i64>` values decoded
 // from stablehlo.partition_id: (id / (idStride * stride)) % extent, where

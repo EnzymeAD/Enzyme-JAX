@@ -1069,6 +1069,49 @@ def PrintGrammarOperatorsPass
   ];
 }
 
+def LowerGrammarTermPass
+    : Pass<"distributed-lower-grammar-term", "::mlir::ModuleOp"> {
+  let summary = "Test pass: lowers one grammar term under a TermAssignment "
+                "to a per-device program behind a global XLA entry.";
+  let description = [{
+    Finds the one GrammarTerm carrying a `distributed.term_assignment`
+    attribute (see parseTermAssignment), lowers it with its kind's base case,
+    and replaces the module's functions by:
+
+    - `@main_per_device`, the term's per-device program at local shapes;
+    - `@main`, the global-shaped entry XLA compiles with SPMD partitioning.
+      It wraps the per-device program in the sharding custom calls
+      distributed-to-stablehlo uses: each argument is relaid into a tile-major
+      boundary tensor, tiled by the held mesh digits, and entered into the
+      manual program, and the results leave the same way. Arguments and results
+      of `@main` are replicated, so XLA does the slicing and gathering.
+
+    The pass registers the kinds `test_scale` (no parts) and `test_negate`
+    (hand-written parts) for exercising the harness; the built-in kinds have no
+    lowering. The PhysicalMesh is erased from the output unless the lowering
+    left other distributed ops.
+  }];
+  let dependentDialects = [
+    "enzyme::distributed::DistributedDialect",
+    "stablehlo::StablehloDialect",
+    "func::FuncDialect",
+  ];
+  let options = [
+    Option<"checkParts", "check-parts", "bool", "false",
+           "Fail unless the kind's parts equal those read off its lowering "
+           "(partsByLowering)">,
+    Option<"mutate", "mutate", "std::string", "\"\"",
+           "Deliberately break the test, to see the checks catch it: "
+           "`lowering` adds one to every output of the lowering; `part` "
+           "alters a kernel of the parts, and `drop-part` drops the last "
+           "part, before check-parts compares them">,
+    Option<"exposeReplicas", "expose-replicas", "bool", "false",
+           "Give each output of @main a leading dimension over the mesh "
+           "digits the output doesn't hold, so every replica's copy is "
+           "returned, not one per replica group">,
+  ];
+}
+
 def PrintDerivationsPass
     : Pass<"distributed-print-derivations", "::mlir::ModuleOp"> {
   let summary = "Debug pass: reports each op's derivation key and its "

@@ -10,6 +10,7 @@
 // each argument and result carrying its tiled HloSharding. The boundary
 // casts become the function signatures' local types and are erased.
 
+#include "src/enzyme_ad/jax/Passes/Distributed/DistributedToStablehlo.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
@@ -35,15 +36,8 @@ namespace mlir::enzyme::distributed {
 
 namespace {
 
-constexpr StringLiteral kShardingAttrName = "mhlo.sharding";
-constexpr StringLiteral kManualSharding = "{manual}";
-constexpr StringLiteral kReplicatedSharding = "{replicated}";
 constexpr StringLiteral kEntryName = "main";
 constexpr StringLiteral kPerDeviceEntryName = "main_per_device";
-
-// The device-id digits each tensor dimension is split over, one list per
-// dimension, its first digit the most significant.
-using DimensionDigits = SmallVector<SmallVector<axis::AxisAtom>>;
 
 // How one function argument or result crosses the local/global boundary: the
 // per-device type, and the HloSharding of the global value.
@@ -173,6 +167,8 @@ LogicalResult emitInterleavedError(Operation *op) {
                             "to be major to its device-local factors";
 }
 
+} // namespace
+
 // The HloSharding of a global tensor tiled over `digits` on `deviceCount`
 // densely numbered devices, in XLA's iota notation:
 //
@@ -248,6 +244,8 @@ std::string formatHloSharding(const DimensionDigits &digits,
   os << "}";
   return sharding;
 }
+
+namespace {
 
 // The layout of a value of `globalType` whose dimensions are split over
 // `digits`.
@@ -779,6 +777,8 @@ func::FuncOp exportFunction(DistributedFunctionOp function,
   return exported;
 }
 
+} // namespace
+
 Value createShardingCustomCall(OpBuilder &builder, Location loc,
                                StringRef target, Value operand, Type resultType,
                                StringRef sharding) {
@@ -791,6 +791,8 @@ Value createShardingCustomCall(OpBuilder &builder, Location loc,
                                          ValueRange{operand}, attrs)
       .getResult(0);
 }
+
+namespace {
 
 // Inserts the detached `hoisted` ops at `builder`'s insertion point, reading
 // `replacement` where they read `from`, and returns their `to` value.

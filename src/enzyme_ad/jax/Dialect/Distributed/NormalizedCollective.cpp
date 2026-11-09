@@ -2,6 +2,7 @@
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include "src/enzyme_ad/jax/Utils.h"
 
@@ -394,8 +395,8 @@ normalizeCollective(DistributedCollectiveOp collective,
           }
 
   Type elementType = inputType.getElementType();
-  // A complex element is two components (ComputeCost.h's R7 counts it
-  // the same way); getIntOrFloatBitWidth asserts on a complex type.
+  // A complex element is two components, each as wide as its element type;
+  // getIntOrFloatBitWidth asserts on a complex type.
   unsigned bits = isa<ComplexType>(elementType)
                       ? 2 * cast<ComplexType>(elementType)
                                 .getElementType()
@@ -438,6 +439,87 @@ normalizeCollective(DistributedCollectiveOp collective,
   }
   return buildNormalizedCollective(*resolution, inputTile, outputTile,
                                    elementBytes, kind);
+}
+
+namespace {
+
+// Same `<space><axis>.<atom>` handle as distributed-atomize-collectives's
+// remarks, so the two passes' output can be read side by side.
+void printLabel(llvm::raw_ostream &os, const AtomLabel &label) {
+  switch (label.space) {
+  case AtomSpace::Mesh:
+    os << "mesh";
+    break;
+  case AtomSpace::InTile:
+    os << "in";
+    break;
+  case AtomSpace::OutTile:
+    os << "out";
+    break;
+  case AtomSpace::Replicate:
+    os << "replicate";
+    break;
+  case AtomSpace::MidTile:
+    os << "mid";
+    break;
+  }
+  os << label.axis << "." << label.atom;
+}
+
+void printRole(llvm::raw_ostream &os, const MeshAtomRole &role) {
+  os << toString(role.kind);
+  if (role.kind == AtomRole::Tile || role.kind == AtomRole::Mesh) {
+    os << "(";
+    printLabel(os, role.partner);
+    os << ")";
+  } else if (role.kind == AtomRole::Piece) {
+    os << "(" << role.place->piece << ")[" << role.place->position << "]";
+  }
+}
+
+void printLabels(llvm::raw_ostream &os, ArrayRef<AtomLabel> labels) {
+  llvm::interleaveComma(labels, os,
+                        [&](const AtomLabel &label) { printLabel(os, label); });
+}
+
+} // namespace
+
+// One line per mesh atom, tile atom and indivisible piece, then the reduction
+// and payload.
+std::string
+describeNormalizedCollective(const NormalizedCollective &normalized) {
+  std::string message;
+  llvm::raw_string_ostream os(message);
+  for (const MeshAtom &atom : normalized.meshAtoms) {
+    os << "mesh" << atom.axis << "." << atom.atom << ": extent " << atom.extent
+       << " stride " << atom.stride << " in ";
+    printRole(os, atom.in);
+    os << " out ";
+    printRole(os, atom.out);
+    os << " => " << toString(classify(atom)) << "\n";
+  }
+  for (const TileAtom &tile : normalized.tileAtoms) {
+    os << (tile.isInput ? "in" : "out") << tile.dim << "." << tile.atom
+       << ": extent " << tile.extent;
+    if (tile.partner) {
+      os << " pairs ";
+      printLabel(os, *tile.partner);
+    }
+    if (tile.place)
+      os << " in piece " << tile.place->piece << " at " << tile.place->position;
+    os << "\n";
+  }
+  for (const auto &[index, piece] : llvm::enumerate(normalized.pieces)) {
+    os << "piece" << index << ": extent " << piece.extent << " lhs ";
+    printLabels(os, piece.lhs);
+    os << " rhs ";
+    printLabels(os, piece.rhs);
+    os << (piece.meshOnly() ? " (mesh only)" : "") << "\n";
+  }
+  if (normalized.reductionKind != ReductionKind::None)
+    os << "reduction: " << toString(normalized.reductionKind) << "\n";
+  os << "payload bytes: " << normalized.payloadBytes << "\n";
+  return message;
 }
 
 } // namespace mlir::enzyme::distributed

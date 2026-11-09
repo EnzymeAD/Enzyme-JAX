@@ -147,6 +147,20 @@ py_test(
 )
 
 py_test(
+    name = "distributed_grammar_term_numerics",
+    srcs = [
+        "distributed_grammar_term_numerics.py",
+        "distributed_test_utils.py",
+        "test_utils.py",
+        "xprof_utils.py",
+    ],
+    data = ["//:enzymexlamlir-opt"],
+    imports = ["."],
+    tags = ["exclusive"],
+    deps = TEST_DEPS,
+)
+
+py_test(
     name = "llama",
     timeout = "eternal",
     srcs = [
@@ -242,6 +256,7 @@ test_suite(
     name = "python_tests",
     tests = [
         ":bench_vs_xla",
+        ":distributed_grammar_term_numerics",
         ":distributed_llama",
         ":distributed_numerics",
         ":jaxmd",

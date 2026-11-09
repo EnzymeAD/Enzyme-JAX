@@ -5,6 +5,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Verifier.h"
+#include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 #include "stablehlo/dialect/StablehloOps.h"
 
 #include <functional>
@@ -52,37 +53,10 @@ bool heldExtentsMatchMesh(const TensorAssignment &tensor,
   return true;
 }
 
-// The mesh's physical axis types, in physical order.
-SmallVector<PhysicalCommAxisType> getPhysicalAxes(PhysicalMeshOp mesh) {
-  return llvm::map_to_vector(mesh.getAxesAttr(), [](Attribute axis) {
-    return cast<PhysicalCommAxisType>(cast<TypeAttr>(axis).getValue());
-  });
-}
-
 Type getElementType(Type type) {
   if (auto derivation = dyn_cast<DerivationTensorType>(type))
     return derivation.getElementType();
   return cast<ShapedType>(type).getElementType();
-}
-
-// The element types of `op`'s inputs and outputs, per tensor position. A
-// GrammarTermOp's outputs are term_outputs; their element types are on the
-// tensor nodes that define them.
-std::pair<SmallVector<Type>, SmallVector<Type>> getElementTypes(Operation *op) {
-  SmallVector<Type> inputs;
-  for (Value operand : op->getOperands())
-    inputs.push_back(getElementType(operand.getType()));
-  SmallVector<Type> outputs;
-  if (auto term = dyn_cast<GrammarTermOp>(op)) {
-    for (int64_t position = 0, count = term.getOutputs().size();
-         position < count; ++position)
-      outputs.push_back(
-          getElementType(term.getTensor(true, position).getType()));
-  } else {
-    for (Type type : op->getResultTypes())
-      outputs.push_back(getElementType(type));
-  }
-  return {inputs, outputs};
 }
 
 // The Kernel part for one emitted StableHLO op.
@@ -105,12 +79,38 @@ Part::Kernel makeKernel(Operation &op) {
 
 } // namespace
 
+// The element types of `op`'s inputs and outputs, per tensor position. A
+// GrammarTermOp's inputs are its tensor operands (its other operands are axes),
+// and its outputs are term_outputs; their element types are on the tensor
+// nodes that define them.
+std::pair<SmallVector<Type>, SmallVector<Type>> getElementTypes(Operation *op) {
+  SmallVector<Type> inputs, outputs;
+  if (auto term = dyn_cast<GrammarTermOp>(op)) {
+    for (Value input : term.getInputs())
+      inputs.push_back(getElementType(input.getType()));
+    for (int64_t position = 0, count = term.getOutputs().size();
+         position < count; ++position)
+      outputs.push_back(
+          getElementType(term.getTensor(true, position).getType()));
+    return {inputs, outputs};
+  }
+  for (Value operand : op->getOperands())
+    inputs.push_back(getElementType(operand.getType()));
+  for (Type type : op->getResultTypes())
+    outputs.push_back(getElementType(type));
+  return {inputs, outputs};
+}
+
+SmallVector<PhysicalCommAxisType> getPhysicalAxes(PhysicalMeshOp mesh) {
+  return llvm::map_to_vector(mesh.getAxesAttr(), [](Attribute axis) {
+    return cast<PhysicalCommAxisType>(cast<TypeAttr>(axis).getValue());
+  });
+}
+
 int64_t getDigitWeight(const TensorAssignment &tensor, DigitPlace place) {
-  ArrayRef<int64_t> digits = tensor.dims[place.dimension];
-  int64_t weight = 1;
-  for (int64_t extent : digits.drop_front(place.digit + 1))
-    weight *= extent;
-  return weight;
+  SmallVector<uint64_t> extents(tensor.dims[place.dimension].begin(),
+                                tensor.dims[place.dimension].end());
+  return axis::digitStrides(extents)[place.digit];
 }
 
 SmallVector<SmallVector<DigitPlace>>
@@ -256,6 +256,183 @@ partsByLowering(const GrammarKindEntry &entry, Operation *op,
     }
   }
   return parts;
+}
+
+namespace {
+
+// A dictionary entry that is an array of arrays of integers.
+std::optional<SmallVector<SmallVector<int64_t>>>
+getIntegerLists(Operation *op, DictionaryAttr dictionary, StringRef name,
+                const Twine &where) {
+  auto lists = dictionary.getAs<ArrayAttr>(name);
+  if (!lists) {
+    op->emitError() << where << " needs an array `" << name << "`";
+    return std::nullopt;
+  }
+  SmallVector<SmallVector<int64_t>> result;
+  for (Attribute element : lists) {
+    auto list = dyn_cast<DenseI64ArrayAttr>(element);
+    if (!list) {
+      op->emitError() << where << " `" << name
+                      << "` must hold array<i64: ...> entries";
+      return std::nullopt;
+    }
+    result.emplace_back(list.asArrayRef());
+  }
+  return result;
+}
+
+// The mesh digits must cover each physical axis whole, major-first, with the
+// axes in physical order.
+LogicalResult verifyMeshDigits(Operation *op, ArrayRef<MeshDigit> digits,
+                               ArrayRef<PhysicalCommAxisType> physicalAxes) {
+  size_t next = 0;
+  for (auto [axisIndex, axis] : llvm::enumerate(physicalAxes)) {
+    int64_t remaining = axis.getExtent();
+    while (remaining > 1) {
+      if (next == digits.size() || digits[next].axis != axisIndex ||
+          digits[next].extent < 2 || remaining % digits[next].extent != 0 ||
+          digits[next].stride != remaining / digits[next].extent)
+        return op->emitError()
+               << "mesh digits must cover physical axis " << axisIndex
+               << " whole, major-first, with strides that follow from the "
+                  "extents";
+      remaining /= digits[next].extent;
+      ++next;
+    }
+  }
+  if (next != digits.size())
+    return op->emitError() << "mesh digits has digits beyond the physical axes";
+  return success();
+}
+
+FailureOr<TensorAssignment>
+parseTensorAssignment(Operation *op, DictionaryAttr dictionary,
+                      ArrayRef<MeshDigit> meshDigits, const Twine &where) {
+  TensorAssignment tensor;
+  std::optional<SmallVector<SmallVector<int64_t>>> dims =
+      getIntegerLists(op, dictionary, "dims", where);
+  std::optional<SmallVector<SmallVector<int64_t>>> layout =
+      getIntegerLists(op, dictionary, "layout", where);
+  if (!dims || !layout)
+    return failure();
+  for (ArrayRef<int64_t> digits : *dims) {
+    if (llvm::any_of(digits, [](int64_t extent) { return extent < 2; }))
+      return op->emitError() << where << " has a digit extent below 2";
+    tensor.dims.emplace_back(digits);
+  }
+
+  if (layout->size() != meshDigits.size())
+    return op->emitError() << where << " `layout` has " << layout->size()
+                           << " entries, expected one per mesh digit ("
+                           << meshDigits.size() << ")";
+  auto parsePlace = [&](ArrayRef<int64_t> pair,
+                        const Twine &what) -> std::optional<DigitPlace> {
+    if (pair.size() != 2 || pair[0] < 0 ||
+        pair[0] >= (int64_t)tensor.dims.size() || pair[1] < 0 ||
+        pair[1] >= (int64_t)tensor.dims[pair[0]].size()) {
+      op->emitError() << where << " " << what
+                      << " must be (dimension, digit) naming a digit of `dims`";
+      return std::nullopt;
+    }
+    return DigitPlace{pair[0], pair[1]};
+  };
+  for (auto [index, entry] : llvm::enumerate(*layout)) {
+    if (entry.empty()) {
+      tensor.layout.push_back(std::nullopt);
+      continue;
+    }
+    std::optional<DigitPlace> place =
+        parsePlace(entry, "`layout` entry " + Twine(index));
+    if (!place)
+      return failure();
+    tensor.layout.push_back(place);
+  }
+
+  if (dictionary.contains("local")) {
+    std::optional<SmallVector<SmallVector<int64_t>>> local =
+        getIntegerLists(op, dictionary, "local", where);
+    if (!local)
+      return failure();
+    for (ArrayRef<int64_t> flattened : *local) {
+      if (flattened.size() % 2 != 0)
+        return op->emitError()
+               << where << " `local` entries must be (dimension, digit) pairs";
+      SmallVector<DigitPlace> &dimension = tensor.localOrder.emplace_back();
+      for (size_t at = 0; at < flattened.size(); at += 2) {
+        std::optional<DigitPlace> place =
+            parsePlace(flattened.slice(at, 2), "`local` place");
+        if (!place)
+          return failure();
+        dimension.push_back(*place);
+      }
+    }
+  } else {
+    tensor.localOrder = getNaturalLocalOrder(tensor.dims, tensor.layout);
+  }
+
+  // The helpers' preconditions, checked here since the attribute is input.
+  if (!coversEachDigitOnce(tensor))
+    return op->emitError() << where
+                           << " must place each digit of `dims` exactly once, "
+                              "in `layout` or `local`";
+  if (!heldExtentsMatchMesh(tensor, meshDigits))
+    return op->emitError() << where
+                           << " holds a mesh digit at a place whose extent "
+                              "differs from the mesh digit's";
+  return tensor;
+}
+
+} // namespace
+
+FailureOr<TermAssignment> parseTermAssignment(Operation *op,
+                                              DictionaryAttr attribute) {
+  TermAssignment assignment;
+  auto symbol = attribute.getAs<FlatSymbolRefAttr>("mesh");
+  if (!symbol)
+    return op->emitError() << "the term assignment needs a `mesh` symbol";
+  assignment.mesh.symbol = symbol;
+  FailureOr<PhysicalMeshOp> mesh =
+      resolveSymbolOpFromAttr<PhysicalMeshOp>(op, symbol);
+  if (failed(mesh))
+    return op->emitError() << "unknown physical mesh " << symbol;
+
+  std::optional<SmallVector<SmallVector<int64_t>>> digits =
+      getIntegerLists(op, attribute, "digits", "the term assignment");
+  if (!digits)
+    return failure();
+  SmallVector<PhysicalCommAxisType> physicalAxes = getPhysicalAxes(*mesh);
+  for (ArrayRef<int64_t> digit : *digits) {
+    if (digit.size() != 3 || digit[0] < 0 ||
+        digit[0] >= (int64_t)physicalAxes.size())
+      return op->emitError() << "a mesh digit must be (physical axis, stride, "
+                                "extent) naming a physical axis of the mesh";
+    assignment.mesh.digits.push_back(
+        MeshDigit{(size_t)digit[0], digit[1], digit[2]});
+  }
+  if (failed(verifyMeshDigits(op, assignment.mesh.digits, physicalAxes)))
+    return failure();
+
+  for (bool isOutput : {false, true}) {
+    StringRef name = isOutput ? "outputs" : "inputs";
+    auto tensors = attribute.getAs<ArrayAttr>(name);
+    if (!tensors)
+      return op->emitError()
+             << "the term assignment needs an array `" << name << "`";
+    for (auto [position, element] : llvm::enumerate(tensors)) {
+      auto dictionary = dyn_cast<DictionaryAttr>(element);
+      if (!dictionary)
+        return op->emitError() << name << " entries must be dictionaries";
+      FailureOr<TensorAssignment> tensor =
+          parseTensorAssignment(op, dictionary, assignment.mesh.digits,
+                                getTensorPositionName(isOutput, position));
+      if (failed(tensor))
+        return failure();
+      (isOutput ? assignment.outputs : assignment.inputs)
+          .push_back(std::move(*tensor));
+    }
+  }
+  return assignment;
 }
 
 } // namespace mlir::enzyme::distributed

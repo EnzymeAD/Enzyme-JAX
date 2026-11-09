@@ -179,6 +179,13 @@ const char *toString(AtomRole role);
 const char *toString(RolePair pair);
 const char *toString(ReductionKind kind);
 
+// One line per mesh atom (extent, stride and in/out roles with their partners
+// or piece places), tile atom (extent, partner, piece place) and indivisible
+// piece, then the reduction kind and payload bytes. Two collectives with equal
+// descriptions and element bytes have equal normal forms.
+std::string
+describeNormalizedCollective(const NormalizedCollective &normalized);
+
 // Builds the normal form of an atomic collective.
 //
 // `resolution` must satisfy isCollectiveAtomic. An aligned piece relates one
