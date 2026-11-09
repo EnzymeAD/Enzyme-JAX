@@ -37,6 +37,12 @@ struct ShardyToDistributedPipelineOptions
                      "argument and result shardings are not frozen (see "
                      "distributed-freeze-contracts)"),
       llvm::cl::init(false)};
+  Option<bool> convertShardyBreaks{
+      *this, "convert-shardy-breaks",
+      llvm::cl::desc("Keep the input's sdy.reshard and sdy.propagation_barrier "
+                     "ops as reshard points instead of dropping them (see "
+                     "distributed-convert-shardy-breaks)"),
+      llvm::cl::init(false)};
   Option<bool> reportBreaks{
       *this, "report-breaks",
       llvm::cl::desc("Print every break the axis analysis leaves (see "
@@ -52,6 +58,11 @@ void registerShardyToDistributedPipeline() {
       "module through kernel clustering. End result: all computation "
       "distributed on maximal logical axes",
       [](OpPassManager &pm, const ShardyToDistributedPipelineOptions &options) {
+        // Precedes the freeze, which hides main's argument shardings behind
+        // its anchor and reshard point: a reshard of an argument would then
+        // find no source sharding and break every dimension.
+        if (options.convertShardyBreaks)
+          pm.addPass(createConvertShardyBreaksPass());
         // Reads the declared shardings, so it precedes the strip.
         if (!options.wholeProgram)
           pm.addPass(createFreezeContractsPass());

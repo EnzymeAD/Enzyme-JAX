@@ -116,8 +116,9 @@ bool isShardedExternalCall(Operation *op, SymbolTableCollection &symbols) {
 }
 
 // Shardy ops the pipeline knows how to drop: annotations that are identities
-// on their operand, the mesh they refer to, and Shardy's constant. A
-// propagation barrier is dropped without becoming a break in the pipeline.
+// on their operand, the mesh they refer to, and Shardy's constant. Reshards
+// and propagation barriers are dropped unless distributed-convert-shardy-breaks
+// has already turned them into reshard points.
 bool isStrippableOp(Operation *op) {
   return isa<mlir::sdy::MeshOp, mlir::sdy::ShardingConstraintOp,
              mlir::sdy::ReshardOp, mlir::sdy::PropagationBarrierOp,

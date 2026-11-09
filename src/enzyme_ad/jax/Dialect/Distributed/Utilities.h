@@ -122,6 +122,13 @@ inline constexpr ::llvm::StringLiteral kReshardPointTarget =
 bool isReshardPoint(::mlir::Operation *op);
 
 // Builds a reshard point on `input` (a statically shaped tensor) that breaks
+// the dimensions set in `brokenDims` (one entry per dimension) and passes the
+// others through.
+::mlir::Value buildReshardPoint(::mlir::OpBuilder &builder,
+                                ::mlir::Location loc, ::mlir::Value input,
+                                ::llvm::ArrayRef<bool> brokenDims);
+
+// Builds a reshard point on `input` (a statically shaped tensor) that breaks
 // every dimension.
 ::mlir::Value buildReshardPointBreakingEveryDimension(
     ::mlir::OpBuilder &builder, ::mlir::Location loc, ::mlir::Value input);

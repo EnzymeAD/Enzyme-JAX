@@ -3,6 +3,36 @@
 
 include "mlir/Pass/PassBase.td"
 
+def ConvertShardyBreaksPass
+    : Pass<"distributed-convert-shardy-breaks", "::mlir::ModuleOp"> {
+  let summary = "Turns Shardy reshards and propagation barriers into reshard "
+                "points.";
+  let dependentDialects = ["mlir::stablehlo::StablehloDialect"];
+  let description = [{
+    Keeps the breaks a frontend wrote in Shardy as breaks of the distributed
+    pipeline, which otherwise drops them in distributed-strip-shardy. Each
+    sdy.reshard becomes an enzymexla_reshard_point that breaks the dimensions
+    whose sharding the reshard changes and passes the others through:
+    resharding a 2-D tensor from {"a"}, {"b"} to {"a"}, {"c"} breaks only
+    dimension 1.
+
+    A dimension's sharding is its list of axis refs (sub-axes included, in
+    order); replicated and unreduced axes and priorities don't count. The
+    operand's sharding is read through any propagation barriers. Every
+    dimension is broken when:
+      - the operand has no sharding, as for any op result the frontend left
+        unannotated (the pipeline runs without Shardy propagation);
+      - the two shardings name different meshes;
+      - a dimension is open on either side.
+    Each sdy.propagation_barrier becomes a reshard point breaking every
+    dimension; its allowed direction is ignored, since reshard points are
+    undirected.
+
+    The reshard's target layout is not kept: the search chooses both sides.
+    Rejected with a diagnostic: a reshard or barrier on a value that is not a
+    statically shaped ranked tensor.
+  }];
+}
 
 def FreezeContractsPass
     : Pass<"distributed-freeze-contracts", "::mlir::ModuleOp"> {
@@ -46,8 +76,10 @@ def StripShardyPass : Pass<"distributed-strip-shardy", "::mlir::ModuleOp"> {
   let summary = "Removes all Shardy IR except operator sharding rules.";
   let dependentDialects = ["mlir::stablehlo::StablehloDialect"];
   let description = [{
-    The first step of shardy-to-distributed-pipeline: the pipeline derives
-    every layout itself, so nothing after it may see a Shardy layout. Erases
+    Runs in shardy-to-distributed-pipeline once the passes that read Shardy
+    IR (distributed-convert-shardy-breaks, distributed-freeze-contracts) are
+    done: the pipeline derives every layout itself, so nothing after it may
+    see a Shardy layout. Erases
     sdy.mesh, every sdy.* attribute except sdy.sharding_rule (on ops and on
     the arguments and results of functions and calls), replaces
     sdy.sharding_constraint, sdy.reshard and sdy.propagation_barrier by their

@@ -315,22 +315,31 @@ bool isReshardPoint(::mlir::Operation *op) {
   return customCall && customCall.getCallTargetName() == kReshardPointTarget;
 }
 
-::mlir::Value buildReshardPointBreakingEveryDimension(
-    ::mlir::OpBuilder &builder, ::mlir::Location loc, ::mlir::Value input) {
+::mlir::Value buildReshardPoint(::mlir::OpBuilder &builder,
+                                ::mlir::Location loc, ::mlir::Value input,
+                                ::llvm::ArrayRef<bool> brokenDims) {
   auto type = cast<RankedTensorType>(input.getType());
+  assert(type.hasStaticShape() && "a reshard point needs a static shape");
+  assert(brokenDims.size() == static_cast<size_t>(type.getRank()) &&
+         "expected one entry per dimension");
   MLIRContext *context = builder.getContext();
-  // Operand dimension d maps to factor d and result dimension d to factor
-  // rank + d, so no factor is shared across the op.
-  int64_t rank = type.getRank();
-  ::llvm::SmallVector<int64_t> factorSizes;
+  // Operand dimension d maps to factor d. The result shares that factor when
+  // d passes through and takes a fresh factor, numbered from the rank on, when
+  // d is broken.
+  ::llvm::SmallVector<int64_t> factorSizes(type.getShape());
   ::llvm::SmallVector<::mlir::sdy::DimMappingAttr> operandDims, resultDims;
-  for (int64_t dim = 0; dim < rank; ++dim) {
-    operandDims.push_back(::mlir::sdy::DimMappingAttr::get(context, {dim}));
+  for (auto [dim, broken] : ::llvm::enumerate(brokenDims)) {
+    int64_t operandFactor = dim;
+    int64_t resultFactor = operandFactor;
+    if (broken) {
+      resultFactor = factorSizes.size();
+      factorSizes.push_back(type.getDimSize(dim));
+    }
+    operandDims.push_back(
+        ::mlir::sdy::DimMappingAttr::get(context, {operandFactor}));
     resultDims.push_back(
-        ::mlir::sdy::DimMappingAttr::get(context, {rank + dim}));
+        ::mlir::sdy::DimMappingAttr::get(context, {resultFactor}));
   }
-  factorSizes.append(type.getShape().begin(), type.getShape().end());
-  factorSizes.append(type.getShape().begin(), type.getShape().end());
   auto rule = ::mlir::sdy::OpShardingRuleAttr::get(
       context, factorSizes,
       {::mlir::sdy::TensorMappingAttr::get(context, operandDims)},
@@ -343,6 +352,13 @@ bool isReshardPoint(::mlir::Operation *op) {
   reshardPoint.setCallTargetName(kReshardPointTarget);
   reshardPoint->setAttr(::mlir::sdy::kShardingRuleAttr, rule);
   return reshardPoint.getResult(0);
+}
+
+::mlir::Value buildReshardPointBreakingEveryDimension(
+    ::mlir::OpBuilder &builder, ::mlir::Location loc, ::mlir::Value input) {
+  int64_t rank = cast<RankedTensorType>(input.getType()).getRank();
+  return buildReshardPoint(builder, loc, input,
+                           ::llvm::SmallVector<bool>(rank, true));
 }
 
 ::mlir::FailureOr<::llvm::SmallVector<bool>>
