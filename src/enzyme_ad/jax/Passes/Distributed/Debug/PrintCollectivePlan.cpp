@@ -93,16 +93,38 @@ std::string describe(const NormalizedCollective &normalized) {
 }
 
 // Reports the decomposer's chain for `plan`, the outcome of the independent
-// semantic check, and the ports that attach the chain to the program.
+// semantic check, and the ports that attach the chain to the program. The
+// piece relabels the chain model applies between steps are listed after the
+// step that triggers them (before step 0 for a piece local from the start),
+// with the positions their input digits occupy in the local digit list at that
+// point.
 std::string describeChain(const CollectivePlan &plan,
                           const NormalizedCollective &normalized) {
   std::string message;
   llvm::raw_string_ostream os(message);
   os << "chain: " << plan.chain.size() << " steps, total duration "
      << plan.totalDuration() << "\n";
-  for (size_t i = 0; i < plan.chain.size(); ++i)
-    os << "step " << i << ": " << describeStep(plan.chain[i]);
   std::string why;
+  std::optional<ChainDigitModel> model =
+      ChainDigitModel::create(normalized, why);
+  auto printRelabels = [&] {
+    for (const PieceRelabel &relabel : model->relabels()) {
+      os << "relabel piece" << relabel.piece << " from dims ";
+      llvm::interleaveComma(relabel.lhsPositions, os);
+      os << "\n";
+    }
+  };
+  if (model)
+    printRelabels();
+  for (size_t i = 0; i < plan.chain.size(); ++i) {
+    os << "step " << i << ": " << describeStep(plan.chain[i]);
+    // Once a step fails the model, the verdict below says why; the relabels
+    // of the remaining steps are unknown.
+    if (model && model->apply(plan.chain[i], why))
+      printRelabels();
+    else
+      model.reset();
+  }
   if (verifyChainRealizesCollective(normalized, plan.chain, why))
     os << "semantics: verified\n";
   else

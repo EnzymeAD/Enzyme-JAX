@@ -124,6 +124,11 @@ bool checkReductionKind(const NormalizedCollective &collective,
 // and a reduced atom placing a digit (Q is Mesh) is one ReduceScatter unit
 // (D14). The digit they place must be local, so they wait for its source's
 // unit exactly as the slice would.
+//
+// A piece atom (D18) gathers its input digit like a Tile or Mesh one; its slice
+// waits for the gathers of every mesh atom on the piece's input side, since the
+// digit it places exists only once the whole input side is local. A component
+// with a piece is never fused.
 bool halfSplit(const NormalizedCollective &collective,
                const std::vector<size_t> &members, bool fuse, UnitSet &set,
                std::string &failureReason) {
@@ -143,10 +148,12 @@ bool halfSplit(const NormalizedCollective &collective,
     case AtomRole::Mesh:
       kind = fuse && places ? UnitKind::TileToTile : UnitKind::Gather;
       break;
+    case AtomRole::Piece:
+      assert(!fuse && "a component with a piece is not fused");
+      kind = UnitKind::Gather;
+      break;
     case AtomRole::Replicate:
       continue;
-    case AtomRole::Piece:
-      llvm_unreachable("plan rejects a collective with a piece");
     }
     mainUnit[i] = set.size();
     set.push_back({kind, {stepAtomOf(atom)}, atom.extent, {}});
@@ -163,6 +170,17 @@ bool halfSplit(const NormalizedCollective &collective,
       assert(it != mainUnit.end() &&
              "a digit that moves between atoms is gathered by its source");
       sourceLocal.push_back(it->second);
+    } else if (atom.out.kind == AtomRole::Piece) {
+      assert(!fuse && "a component with a piece is not fused");
+      for (const AtomLabel &label :
+           collective.pieces[atom.out.place->piece].lhs) {
+        if (label.space != AtomSpace::Mesh)
+          continue;
+        size_t source = meshIndexOf(collective, label);
+        // The atom's own gather is pushed once below, not here.
+        if (source != i)
+          sourceLocal.push_back(mainUnit.at(source));
+      }
     }
     auto own = mainUnit.find(i);
     if (own != mainUnit.end()) {
@@ -223,7 +241,7 @@ void pathClosure(const NormalizedCollective &collective,
   case AtomRole::Mesh:
     llvm_unreachable("the end of a path hands no digit on");
   case AtomRole::Piece:
-    llvm_unreachable("plan rejects a collective with a piece");
+    llvm_unreachable("a component with a piece has no path closure");
   }
   std::vector<StepAtom> atoms;
   for (size_t i : members)
@@ -483,12 +501,13 @@ void keepBestVariants(std::vector<Component> &components, size_t index,
 //
 // Atoms with no mesh partner have a dedicated row of their own; a (Reduced,
 // Replicate) atom's row is also offered a peel (D17) unless
-// `options.peelVariants` is off. Atoms tied by mesh partners form connected
-// components (D11): one made only of (Mesh, Mesh) atoms is a set of
-// permutation cycles, and all cycles share one permute unit (D5); any other
-// component is half-split (D11) and, unless `options.relayVariants` is off,
-// also offered as a path closure (D15). Components are ordered by their first
-// atom, with the permute component last.
+// `options.peelVariants` is off. Atoms tied by mesh partners or by a shared
+// piece form connected components (D11, D18): one made only of (Mesh, Mesh)
+// atoms is a set of permutation cycles, and all cycles share one permute unit
+// (D5); any other component is half-split (D11) and, unless
+// `options.relayVariants` is off or the component has a piece, also offered as
+// a path closure (D15) and conjugations (D16). Components are ordered by their
+// first atom, with the permute component last.
 // The variant lists are trimmed so that their product stays within
 // kMaxVariantCombinations, keeping the earliest variants of the earliest
 // components.
@@ -529,7 +548,8 @@ bool buildComponents(const NormalizedCollective &collective,
     components.push_back(std::move(component));
   };
 
-  // Union-find over the mesh-coupled atoms, joined by mesh partners.
+  // Union-find over the mesh-coupled atoms, joined by mesh partners and by
+  // membership in one piece.
   size_t numAtoms = collective.meshAtoms.size();
   std::vector<size_t> parent(numAtoms);
   for (size_t i = 0; i < numAtoms; ++i)
@@ -539,18 +559,34 @@ bool buildComponents(const NormalizedCollective &collective,
       x = parent[x] = parent[parent[x]];
     return x;
   };
+  // Piece index -> the first mesh atom seen in it.
+  std::map<size_t, size_t> pieceRepresentative;
   for (size_t i = 0; i < numAtoms; ++i) {
     const MeshAtom &atom = collective.meshAtoms[i];
     if (!isMeshCoupled(atom))
       continue;
-    for (const MeshAtomRole *role : {&atom.in, &atom.out})
+    for (const MeshAtomRole *role : {&atom.in, &atom.out}) {
       if (role->kind == AtomRole::Mesh)
         parent[find(i)] = find(meshIndexOf(collective, role->partner));
+      if (role->kind == AtomRole::Piece) {
+        auto [it, first] =
+            pieceRepresentative.try_emplace(role->place->piece, i);
+        if (!first)
+          parent[find(i)] = find(it->second);
+      }
+    }
   }
   std::map<size_t, std::vector<size_t>> members;
   for (size_t i = 0; i < numAtoms; ++i)
     if (isMeshCoupled(collective.meshAtoms[i]))
       members[find(i)].push_back(i);
+  auto hasPiece = [&](const std::vector<size_t> &group) {
+    return llvm::any_of(group, [&](size_t j) {
+      const MeshAtom &member = collective.meshAtoms[j];
+      return member.in.kind == AtomRole::Piece ||
+             member.out.kind == AtomRole::Piece;
+    });
+  };
 
   std::vector<StepAtom> permuted;
   std::set<size_t> emitted;
@@ -579,7 +615,6 @@ bool buildComponents(const NormalizedCollective &collective,
       single(UnitKind::ReduceScatter, atom);
       break;
     case RolePair::PieceMember:
-      llvm_unreachable("plan rejects a collective with a piece");
     case RolePair::ReduceThenPermute:
     case RolePair::Permute: {
       const std::vector<size_t> &group = members.at(find(i));
@@ -594,12 +629,14 @@ bool buildComponents(const NormalizedCollective &collective,
       }
       if (!emitted.insert(find(i)).second)
         break;
+      // A component with a piece has only the plain half-split (D18).
+      bool relay = options.relayVariants && !hasPiece(group);
       Component component;
       component.variants.push_back({});
-      if (!halfSplit(collective, group, options.relayVariants,
-                     component.variants.front().units, failureReason))
+      if (!halfSplit(collective, group, relay, component.variants.front().units,
+                     failureReason))
         return false;
-      if (options.relayVariants) {
+      if (relay) {
         Variant closure;
         pathClosure(collective, group, closure.units);
         component.variants.push_back(std::move(closure));
@@ -636,22 +673,24 @@ bool buildComponents(const NormalizedCollective &collective,
     product *= component.variants.size();
   }
 
-  // Tile atoms must be moved by a mesh atom or relabeled to the other side's
-  // tile; anything else (e.g. output data drawn from nowhere) has no
-  // primitive here.
+  // Tile atoms must be moved by a mesh atom, relabeled to the other side's
+  // tile, or relabeled as part of a piece; anything else (e.g. output data
+  // drawn from nowhere) has no primitive here.
   for (const TileAtom &tile : collective.tileAtoms) {
-    bool ok = false;
-    if (tile.partner) {
-      AtomSpace space = tile.partner->space;
-      ok = space == AtomSpace::Mesh ||
-           space == (tile.isInput ? AtomSpace::OutTile : AtomSpace::InTile);
-    }
+    assert(!(tile.place && tile.partner) &&
+           "a tile atom is relabeled by a piece or by a partner, not both");
+    bool ok = tile.place.has_value() ||
+              (tile.partner.has_value() &&
+               (tile.partner->space == AtomSpace::Mesh ||
+                tile.partner->space ==
+                    (tile.isInput ? AtomSpace::OutTile : AtomSpace::InTile)));
     if (!ok) {
       failureReason = std::string("unsupported ") +
                       (tile.isInput ? "input" : "output") + " tile atom " +
                       std::to_string(tile.dim) + "." +
                       std::to_string(tile.atom) +
-                      " (partner is not a mesh atom or the other tile)";
+                      " (partner is not a mesh atom or the other tile, and it "
+                      "is in no indivisible piece)";
       return false;
     }
   }
@@ -1061,11 +1100,6 @@ private:
 std::optional<std::vector<PrimitiveStep>>
 plan(const NormalizedCollective &collective, const MeshCostParams &params,
      std::string &failureReason, const PlanOptions &options) {
-  // The units below are per mesh atom; a piece relates several atoms as one.
-  if (!collective.pieces.empty()) {
-    failureReason = "collective has an indivisible piece";
-    return std::nullopt;
-  }
   std::vector<Component> components;
   if (!buildComponents(collective, params, options, components, failureReason))
     return std::nullopt;
@@ -1185,15 +1219,25 @@ size_t ChainDigitModel::meshIndex(const AtomLabel &label) const {
   return static_cast<size_t>(digit);
 }
 
+// Index in tileAtoms of the input (`isInput`) or output tile atom `label`
+// names, or nullopt when there is none.
+std::optional<size_t> ChainDigitModel::findTileAtom(const AtomLabel &label,
+                                                    bool isInput) const {
+  for (size_t i = 0; i < collective->tileAtoms.size(); ++i) {
+    const TileAtom &tile = collective->tileAtoms[i];
+    if (tile.isInput == isInput && tile.dim == label.axis &&
+        tile.atom == label.atom)
+      return i;
+  }
+  return std::nullopt;
+}
+
 int ChainDigitModel::inTileDigit(const AtomLabel &label) const {
   if (label.space != AtomSpace::InTile)
     return kNone;
-  for (size_t i = 0; i < collective->tileAtoms.size(); ++i) {
-    const TileAtom &tile = collective->tileAtoms[i];
-    if (tile.isInput && tile.dim == label.axis && tile.atom == label.atom)
-      return static_cast<int>(collective->meshAtoms.size() + i);
-  }
-  return kNone;
+  std::optional<size_t> index = findTileAtom(label, /*isInput=*/true);
+  return index ? static_cast<int>(collective->meshAtoms.size() + *index)
+               : kNone;
 }
 
 // The digit that a role brings to (out) an atom, or kNone.
@@ -1207,7 +1251,7 @@ int ChainDigitModel::digitOfOutRole(const MeshAtomRole &role) const {
   case AtomRole::Reduced:
     return kNone;
   case AtomRole::Piece:
-    llvm_unreachable("plan rejects a collective with a piece");
+    return pieceOutDigits[role.place->piece][role.place->position];
   }
   llvm_unreachable("covered switch");
 }
@@ -1231,7 +1275,10 @@ int64_t ChainDigitModel::localPayload() const {
 
 bool ChainDigitModel::setup(std::string &why) {
   size_t numMesh = collective->meshAtoms.size();
-  size_t numDigits = numMesh + collective->tileAtoms.size();
+  size_t numTile = collective->tileAtoms.size();
+  size_t numDigits = numMesh + numTile;
+  for (const IndivisiblePiece &piece : collective->pieces)
+    numDigits += piece.rhs.size();
   extents.assign(numDigits, 1);
   occupant.assign(numMesh, kNone);
   requiredOccupant.assign(numMesh, kNone);
@@ -1241,7 +1288,7 @@ bool ChainDigitModel::setup(std::string &why) {
   int64_t inputElements = 1;
   for (size_t i = 0; i < numMesh; ++i)
     extents[i] = collective->meshAtoms[i].extent;
-  for (size_t i = 0; i < collective->tileAtoms.size(); ++i) {
+  for (size_t i = 0; i < numTile; ++i) {
     const TileAtom &tile = collective->tileAtoms[i];
     extents[numMesh + i] = tile.extent;
     if (tile.isInput) {
@@ -1251,6 +1298,24 @@ bool ChainDigitModel::setup(std::string &why) {
   }
   assert(collective->payloadBytes % inputElements == 0);
   elementBytes = collective->payloadBytes / inputElements;
+
+  // A piece's output digits are fresh; each takes the extent of the atom it
+  // stands for. Its input digits are the mesh and input tile digits above.
+  int next = static_cast<int>(numMesh + numTile);
+  relabeled.assign(collective->pieces.size(), false);
+  for (const IndivisiblePiece &piece : collective->pieces) {
+    std::vector<int> &in = pieceInDigits.emplace_back();
+    for (const AtomLabel &label : piece.lhs)
+      in.push_back(label.space == AtomSpace::Mesh ? meshDigit(label)
+                                                  : inTileDigit(label));
+    std::vector<int> &out = pieceOutDigits.emplace_back();
+    for (const AtomLabel &label : piece.rhs) {
+      extents[next] = label.space == AtomSpace::Mesh
+                          ? collective->meshAtoms[meshIndex(label)].extent
+                          : outTileAtom(label).extent;
+      out.push_back(next++);
+    }
+  }
 
   for (size_t i = 0; i < numMesh; ++i) {
     const MeshAtom &atom = collective->meshAtoms[i];
@@ -1263,31 +1328,42 @@ bool ChainDigitModel::setup(std::string &why) {
       reductionPending[i] = true;
     }
     // An input digit that goes nowhere (replicated away) carries no data.
-    if (atom.in.kind == AtomRole::Tile || atom.in.kind == AtomRole::Mesh)
+    if (atom.in.kind == AtomRole::Tile || atom.in.kind == AtomRole::Mesh ||
+        atom.in.kind == AtomRole::Piece)
       occupant[i] = static_cast<int>(i);
     requiredOccupant[i] = digitOfOutRole(atom.out);
   }
   int64_t outputElements = 1;
-  for (size_t i = 0; i < collective->tileAtoms.size(); ++i) {
+  for (size_t i = 0; i < numTile; ++i) {
     const TileAtom &tile = collective->tileAtoms[i];
     if (tile.isInput)
       continue;
     outputElements *= tile.extent;
-    if (!tile.partner) {
-      why = "output tile atom without a source";
-      return false;
-    }
-    int digit = tile.partner->space == AtomSpace::Mesh
-                    ? meshDigit(*tile.partner)
-                    : inTileDigit(*tile.partner);
+    int digit = kNone;
+    if (tile.place)
+      digit = pieceOutDigits[tile.place->piece][tile.place->position];
+    else if (tile.partner)
+      digit = tile.partner->space == AtomSpace::Mesh
+                  ? meshDigit(*tile.partner)
+                  : inTileDigit(*tile.partner);
     if (digit == kNone) {
-      why = "output tile atom with an unsupported source";
+      why = "output tile atom without a supported source";
       return false;
     }
     outputDigits.push_back(digit);
   }
   expectedFinalPayload = elementBytes * outputElements;
+  // Pieces whose input digits are all local from the start relabel up front.
+  for (size_t k = 0; k < pieceInDigits.size(); ++k)
+    relabelIfComplete(k);
   return true;
+}
+
+const TileAtom &ChainDigitModel::outTileAtom(const AtomLabel &label) const {
+  assert(label.space == AtomSpace::OutTile && "expected an output tile label");
+  std::optional<size_t> index = findTileAtom(label, /*isInput=*/false);
+  assert(index && "label names no output tile atom of the collective");
+  return collective->tileAtoms[*index];
 }
 
 size_t ChainDigitModel::dimensionOf(int digit) const {
@@ -1296,7 +1372,30 @@ size_t ChainDigitModel::dimensionOf(int digit) const {
   return static_cast<size_t>(it - localDigits.begin());
 }
 
+// The place on a piece's input side of the mesh digit `digit`, if it has one.
+// Only mesh digits are gathered into the tile with such a place: a piece's
+// input tile digits start local and are never placed on a mesh atom.
+std::optional<PiecePlace> ChainDigitModel::gatheredPiecePlace(int digit) const {
+  if (static_cast<size_t>(digit) >= collective->meshAtoms.size())
+    return std::nullopt;
+  const MeshAtomRole &in = collective->meshAtoms[digit].in;
+  return in.kind == AtomRole::Piece ? in.place : std::nullopt;
+}
+
 size_t ChainDigitModel::insertPosition(int digit) const {
+  if (std::optional<PiecePlace> place = gatheredPiecePlace(digit)) {
+    // Next to the nearest local digit of the same piece: after the closest
+    // one before it in lhs order, else before the closest one after it.
+    const std::vector<int> &in = pieceInDigits[place->piece];
+    size_t position = place->position;
+    for (size_t j = position; j-- > 0;)
+      if (isLocal(in[j]))
+        return dimensionOf(in[j]) + 1;
+    for (size_t j = position + 1; j < in.size(); ++j)
+      if (isLocal(in[j]))
+        return dimensionOf(in[j]);
+    return localDigits.size();
+  }
   auto outputPosition = [&](int d) {
     return static_cast<size_t>(llvm::find(outputDigits, d) -
                                outputDigits.begin());
@@ -1370,7 +1469,39 @@ ChainDigitModel::digitToGather(const PrimitiveStep &step) const {
   return held;
 }
 
+// Moves `digit` from its mesh atom into the tile. Only the piece the digit
+// belongs to can become complete, so only it is checked for a relabel (D18).
+void ChainDigitModel::gatherIntoTile(int digit) {
+  std::optional<PiecePlace> place = gatheredPiecePlace(digit);
+  localDigits.insert(localDigits.begin() + insertPosition(digit), digit);
+  if (place)
+    relabelIfComplete(place->piece);
+}
+
+// Relabels piece `k` if its input digits are all local and it has not been
+// relabeled: its input digits leave local() and its output digits take the
+// lowest position they held, in rhs order. The payload is unchanged, as both
+// sides multiply to the piece's extent. The relabel is recorded for
+// relabels().
+void ChainDigitModel::relabelIfComplete(size_t k) {
+  if (relabeled[k] || !llvm::all_of(pieceInDigits[k],
+                                    [&](int digit) { return isLocal(digit); }))
+    return;
+  PieceRelabel relabel{k, {}};
+  for (int digit : pieceInDigits[k])
+    relabel.lhsPositions.push_back(dimensionOf(digit));
+  size_t at = *std::min_element(relabel.lhsPositions.begin(),
+                                relabel.lhsPositions.end());
+  for (int digit : pieceInDigits[k])
+    llvm::erase(localDigits, digit);
+  localDigits.insert(localDigits.begin() + at, pieceOutDigits[k].begin(),
+                     pieceOutDigits[k].end());
+  relabeled[k] = true;
+  lastRelabels.push_back(std::move(relabel));
+}
+
 bool ChainDigitModel::apply(const PrimitiveStep &step, std::string &why) {
+  lastRelabels.clear();
   if (step.payloadIn != localPayload()) {
     why = "payload in is " + std::to_string(step.payloadIn) + ", expected " +
           std::to_string(localPayload());
@@ -1401,9 +1532,7 @@ bool ChainDigitModel::applySemantics(const PrimitiveStep &step,
   switch (step.kind) {
   case PrimitiveKind::AllGather:
     if (occupant[x] != kNone) {
-      int gathered = occupant[x];
-      localDigits.insert(localDigits.begin() + insertPosition(gathered),
-                         gathered);
+      gatherIntoTile(occupant[x]);
       occupant[x] = kNone;
       return true;
     }
@@ -1432,9 +1561,7 @@ bool ChainDigitModel::applySemantics(const PrimitiveStep &step,
     }
     // The gathered digit's position is taken while the placed one is still
     // local, as the lowering's operand has both dimensions.
-    int gathered = occupant[x];
-    localDigits.insert(localDigits.begin() + insertPosition(gathered),
-                       gathered);
+    gatherIntoTile(occupant[x]);
     occupant[x] = kNone;
     return place(x, required, why);
   }

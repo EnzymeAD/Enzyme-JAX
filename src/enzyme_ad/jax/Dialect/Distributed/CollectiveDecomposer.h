@@ -41,16 +41,16 @@ namespace mlir::enzyme::distributed {
 // partner atoms' roles. Mesh-coupled components are decomposed by the
 // half-split (D11), which is the baseline every collective supports, and are
 // also offered cheaper variants: fused exchanges (D14), a path closure (D15)
-// and a conjugation onto a faster axis (D16). Tile atoms paired only with
-// tile atoms of the other side are device-local relabelings and cost
-// nothing. Not decomposed, and reported by plan() as a failure with a
-// reason:
+// and a conjugation onto a faster axis (D16). A mesh atom with a Piece role
+// (PieceMember) is mesh-coupled to the rest of its piece and only half-split
+// (D18). Tile atoms paired only with tile atoms of the other side are
+// device-local relabelings and cost nothing. Not decomposed, and reported by
+// plan() as a failure with a reason:
 //   - reductions whose body is not a single recognized associative operation
 //     (D9).
 //   - collectives with more than kMaxLiveUnits units (D7).
 //   - tile atoms whose partner is neither a mesh atom nor the other side's
-//     tile.
-//   - collectives with an indivisible piece (PieceMember atoms).
+//     tile, and that are in no piece.
 //
 // Decomposition assumptions
 // -------------------------
@@ -195,6 +195,23 @@ namespace mlir::enzyme::distributed {
 //       reaches such a step is a dead end the search discards as infeasible;
 //       the flat all-reduce variant has no such divisor, so a plan always
 //       exists.
+//   D18 Pieces. The atoms of an indivisible piece (NormalizedCollective::
+//       pieces) relate several digits as a whole, so they are planned
+//       together: the atoms of one piece are one component (joined with
+//       whatever their mesh partners join them to), half-split (D11) with
+//       fuse, path closure and conjugation off. A mesh atom whose input digit
+//       is in a piece gathers it; a mesh atom whose output digit is in a piece
+//       slices it, after its own first half (D12) and the gathers of every
+//       mesh atom on the piece's input side, so that the whole input side is
+//       local by then. Between the two, the device relabels the piece: once
+//       every input digit of the piece is local, their row-major product is
+//       reread as the piece's output digits (a reshape, plus a transpose when
+//       the input digits are not adjacent). The relabel communicates nothing
+//       and is no step of the chain; the chain model (ChainDigitModel) applies
+//       it implicitly and reports it so the lowering can emit it. Gathers and
+//       slices are priced as any other (D3, D6), so a piece costs one gather
+//       per input-side mesh atom; a mesh-only piece is gathered and sliced
+//       like any other piece.
 
 // Per-unit progress of the decomposition. Two states with equal stages are
 // equal for the purposes of every later decision (D3), so it is the memo key.
@@ -297,8 +314,9 @@ plan(const NormalizedCollective &collective, const MeshCostParams &params,
 // independently of how plan() searched.
 //
 // The model tracks where each data digit lives. Digits are the input mesh
-// atoms whose data varies along them (roles Tile and Mesh) and the input tile
-// atoms. A digit is either held on a mesh atom (its coordinate selects which
+// atoms whose data varies along them (roles Tile, Mesh and Piece), the input
+// tile atoms, and a fresh digit for each output atom of an indivisible piece.
+// A digit is either held on a mesh atom (its coordinate selects which
 // piece a device has) or local to the tile. Gathers move a digit from a mesh
 // atom into the tile, slices move a required tile digit onto a free mesh atom,
 // an all-to-all does both on one atom, and a permute moves the contents of
@@ -310,6 +328,12 @@ plan(const NormalizedCollective &collective, const MeshCostParams &params,
 // started on input atom m, which must already be local (a gather of m moved
 // it there). A gather of an atom whose input role is Mesh releases that
 // atom's own digit the same way as for a Tile role.
+//
+// A piece (D18) relates its input digits to its output digits as a whole. The
+// model relabels a piece, replacing its input digits in the tile by its output
+// digits, once every input digit is local, whether from the start or after the
+// gathers of its Piece-role mesh atoms. A slice or all-to-all may then place a
+// piece's output digit on an atom, and a gather of that atom returns it.
 //
 // A reduced input atom carries no digit; its digit is summed away by exactly
 // one all-reduce (the atom then holds replicated data, and a slice may follow)
@@ -338,20 +362,40 @@ bool verifyChainRealizesCollective(const NormalizedCollective &collective,
                                    const std::vector<PrimitiveStep> &chain,
                                    std::string &why);
 
+// A piece relabel the chain model applied (D18): piece `piece`'s input digits
+// were all local and were replaced by its output digits.
+struct PieceRelabel {
+  size_t piece;
+  // Position in the model's local() of each input digit of the piece, in the
+  // piece's lhs order, just before the relabel. The output digits take the
+  // lowest of these positions, in rhs order. When the positions are not
+  // consecutive and increasing, realizing the relabel needs a transpose that
+  // makes them so before the reshape.
+  std::vector<size_t> lhsPositions;
+};
+
 // The symbolic model behind verifyChainRealizesCollective, applied one step at
 // a time. The collective lowering shares it to view a chain's tensor with one
 // dimension per local digit.
 //
 // Digits are indexed mesh atoms first, then tile atoms in
-// NormalizedCollective::tileAtoms order. The local digits are an ordered list,
-// major-first in the row-major order of the per-device payload:
+// NormalizedCollective::tileAtoms order, then one fresh digit per atom on the
+// output side of each piece (D18), piece by piece in rhs order; a piece's
+// output digits exist only once it is relabeled. The local digits are an
+// ordered list, major-first in the row-major order of the per-device payload:
 //   - initially the input tile atoms, in (dim, atom) order;
 //   - a slice, reduce-scatter or all-to-all removes the digit it places
 //     (digitToPlace) wherever it sits;
 //   - a gather or all-to-all inserts the digit it gathers (digitToGather) at
 //     insertPosition;
 //   - an all-reduce, a permute and both halves of a peel (D17) leave the list
-//     unchanged.
+//     unchanged;
+//   - a piece whose input digits have all become local is relabeled at once:
+//     they are removed and its output digits inserted at the lowest position
+//     they held (PieceRelabel). This happens on creation for a piece with an
+//     all-local input side and otherwise right after the gather or all-to-all
+//     that completes it; relabels() lists the relabels of the latest create()
+//     or apply().
 // outputOrder is the order the output tile needs: the sources of the output
 // tile atoms in (dim, atom) order. Inserting each gathered digit after the
 // local digits that precede it there means a chain whose surviving input
@@ -370,12 +414,16 @@ public:
   const std::vector<int> &local() const { return localDigits; }
   const std::vector<int> &outputOrder() const { return outputDigits; }
   uint64_t extent(int digit) const { return extents[digit]; }
+  // The piece relabels the latest create() or apply() performed, in order.
+  const std::vector<PieceRelabel> &relabels() const { return lastRelabels; }
 
   // Position of the local digit `digit` in local().
   size_t dimensionOf(int digit) const;
-  // Where a gathered `digit` joins local(): after the last local digit that
-  // precedes it in outputOrder. A digit outside outputOrder is transient and
-  // goes minor-most.
+  // Where a gathered `digit` joins local(). A digit on a piece's input side
+  // goes next to the closest local digit of the same piece, keeping the
+  // piece's lhs order, or minor-most when none of them is local. Any other
+  // digit goes after the last local digit that precedes it in outputOrder, and
+  // minor-most when it is outside outputOrder.
   size_t insertPosition(int digit) const;
   // The digit a slice, all-to-all or reduce-scatter on a single atom moves out
   // of the tile onto that atom; nullopt for every other step, and for a peel's
@@ -402,12 +450,18 @@ private:
   int meshDigit(const AtomLabel &label) const;
   size_t meshIndex(const AtomLabel &label) const;
   int inTileDigit(const AtomLabel &label) const;
+  std::optional<size_t> findTileAtom(const AtomLabel &label,
+                                     bool isInput) const;
+  const TileAtom &outTileAtom(const AtomLabel &label) const;
+  std::optional<PiecePlace> gatheredPiecePlace(int digit) const;
   int digitOfOutRole(const MeshAtomRole &role) const;
   bool findMeshAtom(const StepAtom &atom, size_t &index,
                     std::string &why) const;
   size_t stepMeshAtom(const PrimitiveStep &step) const;
   bool isLocal(int digit) const;
   int64_t localPayload() const;
+  void gatherIntoTile(int digit);
+  void relabelIfComplete(size_t k);
   bool applySemantics(const PrimitiveStep &step, std::string &why);
   bool consumeReduction(size_t x, std::string &why);
   bool place(size_t x, int digit, std::string &why);
@@ -427,6 +481,11 @@ private:
   // their own coordinate rather than a digit in `occupant` or `localDigits`.
   std::vector<bool> selfScattered;
   std::vector<int> localDigits, outputDigits;
+  // Per piece (D18): the digits of its input side in lhs order, the fresh
+  // digits of its output side in rhs order, and whether it has been relabeled.
+  std::vector<std::vector<int>> pieceInDigits, pieceOutDigits;
+  std::vector<bool> relabeled;
+  std::vector<PieceRelabel> lastRelabels;
   int64_t elementBytes = 1;
   int64_t expectedFinalPayload = 0;
 };

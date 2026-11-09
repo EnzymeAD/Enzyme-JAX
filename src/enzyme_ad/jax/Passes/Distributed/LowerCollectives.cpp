@@ -513,6 +513,17 @@ struct LowerCollectivesPass
         signalPassFailure();
         return;
       }
+      // TODO: emit the piece relabels (ChainDigitModel::relabels(): a reshape,
+      // plus a transpose when the input digits are not adjacent) between the
+      // chain's steps. Until then the digit shape the lowering tracks would
+      // diverge from the tensor after a relabel.
+      if (!plan->normalized.pieces.empty()) {
+        collective.emitError()
+            << "distributed-lower-collectives: lowering a collective with an "
+               "indivisible piece is unsupported";
+        signalPassFailure();
+        return;
+      }
       lowerCollectivePlan(*plan, meshAxisTypes, builder);
     }
   }

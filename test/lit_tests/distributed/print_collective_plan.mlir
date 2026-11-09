@@ -463,14 +463,23 @@ module @permute {
 
 // -----
 
-// A coprime swap (P2, in0:3) -> (out0:3, P2) is one indivisible piece: the normal form lists it, and the decomposer reports no chain for it.
+// A coprime swap (P2, in0:3) -> (out0:3, P2) is one indivisible piece: the normal form lists it, and the decomposer gathers the mesh digit (priced as a gather: the payload doubles), relabels the piece once both of its input digits are local, and slices the mesh digit back.
 // CHECK: mesh0.0: extent 2 stride 1 in piece(0)[0] out piece(0)[1] => piece
 // CHECK-NEXT: in0.0: extent 3 in piece 0 at 1
 // CHECK-NEXT: out0.0: extent 3 in piece 0 at 0
 // CHECK-NEXT: piece0: extent 6 lhs mesh0.0, in0.0 rhs out0.0, mesh0.0
 // RAW: mesh0.0: extent 2 stride 1 in piece(0)[0] out piece(0)[1] => piece
 // RAW: piece0: extent 6 lhs mesh0.0, in0.0 rhs out0.0, mesh0.0
-// CHAIN: print-collective-plan: no chain (collective has an indivisible piece)
+// CHAIN: piece0: extent 6 lhs mesh0.0, in0.0 rhs out0.0, mesh0.0
+// CHAIN: chain: 2 steps
+// CHAIN-NEXT: step 0: all-gather
+// CHAIN-NEXT: atoms: axis0.0(x2)
+// CHAIN-NEXT: payload: 12 -> 24
+// CHAIN: relabel piece0 from dims 0, 1
+// CHAIN-NEXT: step 1: local-slice
+// CHAIN-NEXT: atoms: axis0.0(x2)
+// CHAIN-NEXT: payload: 24 -> 12
+// CHAIN: semantics: verified
 module @indivisible_piece {
   distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
   func.func @main() { return }
@@ -491,13 +500,27 @@ module @indivisible_piece {
 
 // -----
 
-// A mesh digit of 4 between local digits of 3 forms two indivisible pieces of extent 144, and its in and out roles name different pieces.
+// A mesh digit of 4 between local digits of 3 forms two indivisible pieces of extent 144, and its in and out roles name different pieces. The tile-to-tile atom keeps its own unit; each piece's input mesh digit is gathered next to the piece's local digit (mesh0.1 before in0.0, mesh0.2 between in1.1 and in1.2), which relabels the piece, and each output mesh digit's slice waits for the gather of its piece's input mesh digit.
 // CHECK: mesh0.0: extent 2 stride 8 in tile(out0.0) out tile(in1.0) => tile-to-tile
 // CHECK-NEXT: mesh0.1: extent 4 stride 2 in piece(0)[0] out piece(1)[0] => piece
 // CHECK-NEXT: mesh0.2: extent 2 stride 1 in piece(1)[1] out piece(0)[1] => piece
 // CHECK: piece0: extent 144 lhs mesh0.1, in0.0 rhs out0.1, mesh0.2, out0.2
 // CHECK-NEXT: piece1: extent 144 lhs in1.1, mesh0.2, in1.2 rhs mesh0.1, out1.0
-// CHAIN: no chain (collective has an indivisible piece)
+// CHAIN: piece1: extent 144 lhs in1.1, mesh0.2, in1.2 rhs mesh0.1, out1.0
+// CHAIN: chain: 5 steps
+// CHAIN-NEXT: step 0: all-to-all
+// CHAIN-NEXT: atoms: axis0.0(x2)
+// CHAIN: step 1: all-gather
+// CHAIN-NEXT: atoms: axis0.1(x4)
+// CHAIN: relabel piece0 from dims 1, 2
+// CHAIN-NEXT: step 2: all-gather
+// CHAIN-NEXT: atoms: axis0.2(x2)
+// CHAIN: relabel piece1 from dims 4, 5, 6
+// CHAIN-NEXT: step 3: local-slice
+// CHAIN-NEXT: atoms: axis0.1(x4)
+// CHAIN: step 4: local-slice
+// CHAIN-NEXT: atoms: axis0.2(x2)
+// CHAIN: semantics: verified
 module @piece_mesh_digit_between_local_digits {
   distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<16, 1>]
   func.func @main() { return }
@@ -538,8 +561,20 @@ module @piece_mesh_digit_between_local_digits {
 
 // -----
 
-// Two coprime mesh digits, (a=3, b=2) -> (b, a), form one mesh-only piece, which the printer marks.
+// Two coprime mesh digits, (a=3, b=2) -> (b, a), form one mesh-only piece, which the printer marks. It is gathered and sliced like any piece: both digits are gathered (the first minor-most, the second next to it), relabeled, and sliced back.
 // CHECK: piece0: extent 6 lhs mesh0.0, mesh1.0 rhs mesh1.0, mesh0.0 (mesh only)
+// CHAIN: piece0: extent 6 lhs mesh0.0, mesh1.0 rhs mesh1.0, mesh0.0 (mesh only)
+// CHAIN: chain: 4 steps
+// CHAIN-NEXT: step 0: all-gather
+// CHAIN-NEXT: atoms: axis0.0(x3)
+// CHAIN: step 1: all-gather
+// CHAIN-NEXT: atoms: axis1.0(x2)
+// CHAIN: relabel piece0 from dims 1, 2
+// CHAIN-NEXT: step 2: local-slice
+// CHAIN-NEXT: atoms: axis0.0(x3)
+// CHAIN: step 3: local-slice
+// CHAIN-NEXT: atoms: axis1.0(x2)
+// CHAIN: semantics: verified
 module @mesh_only_piece {
   distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<3, 2>, !distributed.physical_comm_axis<2, 1>]
   func.func @main() { return }
