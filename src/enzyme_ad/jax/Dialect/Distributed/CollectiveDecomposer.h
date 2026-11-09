@@ -50,6 +50,7 @@ namespace mlir::enzyme::distributed {
 //   - collectives with more than kMaxLiveUnits units (D7).
 //   - tile atoms whose partner is neither a mesh atom nor the other side's
 //     tile.
+//   - collectives with an indivisible piece (PieceMember atoms).
 //
 // Decomposition assumptions
 // -------------------------

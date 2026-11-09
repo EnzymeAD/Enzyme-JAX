@@ -34,6 +34,8 @@ AtomLabel atomOf(const CollectiveAtoms &atoms, const ResolvedFactor &factor) {
 // -> atom), a slice or scatter of the tile.
 RolePair classify(const MeshAtom &atom) {
   const MeshAtomRole &in = atom.in, &out = atom.out;
+  if (in.kind == AtomRole::Piece || out.kind == AtomRole::Piece)
+    return RolePair::PieceMember;
   switch (in.kind) {
   case AtomRole::Reduced:
     switch (out.kind) {
@@ -43,6 +45,8 @@ RolePair classify(const MeshAtom &atom) {
       return RolePair::ReduceScatter;
     case AtomRole::Mesh:
       return RolePair::ReduceThenPermute;
+    case AtomRole::Piece:
+      llvm_unreachable("a piece role was classified above");
     case AtomRole::Reduced:
       llvm_unreachable("an output digit is never reduced");
     }
@@ -55,6 +59,8 @@ RolePair classify(const MeshAtom &atom) {
       return RolePair::TileToTile;
     case AtomRole::Mesh:
       return RolePair::Permute;
+    case AtomRole::Piece:
+      llvm_unreachable("a piece role was classified above");
     case AtomRole::Reduced:
       llvm_unreachable("an output digit is never reduced");
     }
@@ -67,10 +73,14 @@ RolePair classify(const MeshAtom &atom) {
       return RolePair::NoOp;
     case AtomRole::Mesh:
       return RolePair::Permute;
+    case AtomRole::Piece:
+      llvm_unreachable("a piece role was classified above");
     case AtomRole::Reduced:
       llvm_unreachable("an output digit is never reduced");
     }
     llvm_unreachable("covered switch");
+  case AtomRole::Piece:
+    llvm_unreachable("a piece role was classified above");
   case AtomRole::Mesh: {
     AtomLabel self{AtomSpace::Mesh, atom.axis, atom.atom};
     if (out.kind == AtomRole::Mesh && in.partner == self && out.partner == self)
@@ -91,6 +101,8 @@ const char *toString(AtomRole role) {
     return "mesh";
   case AtomRole::Replicate:
     return "replicate";
+  case AtomRole::Piece:
+    return "piece";
   }
   llvm_unreachable("covered switch");
 }
@@ -113,6 +125,8 @@ const char *toString(RolePair pair) {
     return "no-op";
   case RolePair::Permute:
     return "permute";
+  case RolePair::PieceMember:
+    return "piece";
   }
   llvm_unreachable("covered switch");
 }
@@ -148,8 +162,6 @@ buildNormalizedCollective(const CollectiveResolution &resolution,
                           ReductionKind reductionKind) {
   assert(isCollectiveAtomic(resolution) &&
          "buildNormalizedCollective requires an atomic collective");
-  assert(!hasIndivisiblePiece(resolution.pairPieces) &&
-         "buildNormalizedCollective does not model indivisible pieces");
   assert((reductionKind == ReductionKind::None) ==
              resolution.reductionGroups.empty() &&
          "reduction kind must be None exactly when there are no reductions");
@@ -172,6 +184,8 @@ buildNormalizedCollective(const CollectiveResolution &resolution,
   // output digit (from pair rhs's), plus the partner of each tile atom.
   std::map<LabelKey, MeshAtomRole> inRoles, outRoles;
   std::map<LabelKey, AtomLabel> tilePartner;
+  // Piece index and position of each tile atom in an indivisible piece.
+  std::map<LabelKey, PiecePlace> tilePiece;
 
   for (const ResolvedGroup &group : resolution.reductionGroups)
     for (const ResolvedFactor &factor : group) {
@@ -189,11 +203,56 @@ buildNormalizedCollective(const CollectiveResolution &resolution,
       (void)inserted;
     }
 
-  // Each pair is one aligned piece (see isCollectiveAtomic), so its lhs and rhs
-  // are single atoms. A piece never holds an extent-1 atom, so no liveness
-  // check is needed here.
+  // Records an indivisible piece and gives each of its atoms a position in it.
+  // Mesh atoms get a Piece role; tile atoms are placed through `tilePiece`.
+  auto addPiece = [&](const AtomPiece &atomPiece) {
+    size_t index = result.pieces.size();
+    IndivisiblePiece &piece = result.pieces.emplace_back();
+    piece.lhs.assign(atomPiece.lhs.begin(), atomPiece.lhs.end());
+    piece.rhs.assign(atomPiece.rhs.begin(), atomPiece.rhs.end());
+    auto sideExtent = [&](ArrayRef<AtomLabel> side) {
+      uint64_t extent = 1;
+      for (const AtomLabel &label : side)
+        extent *= atoms.extentOf(label);
+      return extent;
+    };
+    piece.extent = sideExtent(piece.lhs);
+    assert(sideExtent(piece.rhs) == piece.extent &&
+           "piece sides differ in extent");
+    for (auto [side, roles] :
+         {std::pair{&piece.lhs, &inRoles}, std::pair{&piece.rhs, &outRoles}})
+      for (auto [position, label] : llvm::enumerate(*side)) {
+        assert(label.space != AtomSpace::Replicate &&
+               "normalizeCollective rejects a piece holding a replicate atom");
+        assert(atoms.extentOf(label) > 1 && "piece holds an extent-1 atom");
+        if (label.space == AtomSpace::Mesh) {
+          bool inserted =
+              roles
+                  ->try_emplace(keyOf(label),
+                                MeshAtomRole{AtomRole::Piece,
+                                             {},
+                                             PiecePlace{index, position}})
+                  .second;
+          assert(inserted && "mesh atom has two roles on one side");
+          (void)inserted;
+        } else {
+          bool inserted =
+              tilePiece.try_emplace(keyOf(label), PiecePlace{index, position})
+                  .second;
+          assert(inserted && "tile atom is in two pieces");
+          (void)inserted;
+        }
+      }
+  };
+
+  // An aligned piece relates one atom to one atom. A piece never holds an
+  // extent-1 atom, so no liveness check is needed here.
   for (const PairPieces &pairPieces : resolution.pairPieces) {
     for (const AtomPiece &piece : pairPieces) {
+      if (!piece.aligned()) {
+        addPiece(piece);
+        continue;
+      }
       AtomLabel lhs = piece.lhs.front();
       AtomLabel rhs = piece.rhs.front();
 
@@ -278,6 +337,11 @@ buildNormalizedCollective(const CollectiveResolution &resolution,
                       atoms.extentOf(label), std::nullopt};
         if (auto it = tilePartner.find(keyOf(label)); it != tilePartner.end())
           tile.partner = it->second;
+        if (auto it = tilePiece.find(keyOf(label)); it != tilePiece.end()) {
+          assert(!tile.partner &&
+                 "tile atom is in a piece and an aligned pair");
+          tile.place = it->second;
+        }
         result.tileAtoms.push_back(tile);
       }
   };
@@ -314,12 +378,20 @@ normalizeCollective(DistributedCollectiveOp collective,
     failureReason = "collective is not atomic";
     return std::nullopt;
   }
-  // The normal form relates atoms one to one, so an indivisible piece has no
+
+  // A piece's atoms are moved together; a replicated digit inside one has no
   // normal form.
-  if (hasIndivisiblePiece(resolution->pairPieces)) {
-    failureReason = "collective has an indivisible piece";
-    return std::nullopt;
-  }
+  for (const PairPieces &pairPieces : resolution->pairPieces)
+    for (const AtomPiece &piece : pairPieces)
+      if (!piece.aligned())
+        for (ArrayRef<AtomLabel> side :
+             {ArrayRef(piece.lhs), ArrayRef(piece.rhs)})
+          if (llvm::any_of(side, [](const AtomLabel &label) {
+                return label.space == AtomSpace::Replicate;
+              })) {
+            failureReason = "an indivisible piece holds a replicate atom";
+            return std::nullopt;
+          }
 
   Type elementType = inputType.getElementType();
   // A complex element is two components (ComputeCost.h's R7 counts it

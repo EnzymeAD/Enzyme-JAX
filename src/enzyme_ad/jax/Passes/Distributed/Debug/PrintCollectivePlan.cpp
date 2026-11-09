@@ -45,10 +45,18 @@ void printRole(llvm::raw_ostream &os, const MeshAtomRole &role) {
     os << "(";
     printLabel(os, role.partner);
     os << ")";
+  } else if (role.kind == AtomRole::Piece) {
+    os << "(" << role.place->piece << ")[" << role.place->position << "]";
   }
 }
 
-// One line per mesh atom, tile atom and reduction group, then the payload.
+void printLabels(llvm::raw_ostream &os, ArrayRef<AtomLabel> labels) {
+  llvm::interleaveComma(labels, os,
+                        [&](const AtomLabel &label) { printLabel(os, label); });
+}
+
+// One line per mesh atom, tile atom and indivisible piece, then the reduction
+// and payload.
 std::string describe(const NormalizedCollective &normalized) {
   std::string message;
   llvm::raw_string_ostream os(message);
@@ -67,7 +75,16 @@ std::string describe(const NormalizedCollective &normalized) {
       os << " pairs ";
       printLabel(os, *tile.partner);
     }
+    if (tile.place)
+      os << " in piece " << tile.place->piece << " at " << tile.place->position;
     os << "\n";
+  }
+  for (const auto &[index, piece] : llvm::enumerate(normalized.pieces)) {
+    os << "piece" << index << ": extent " << piece.extent << " lhs ";
+    printLabels(os, piece.lhs);
+    os << " rhs ";
+    printLabels(os, piece.rhs);
+    os << (piece.meshOnly() ? " (mesh only)" : "") << "\n";
   }
   if (normalized.reductionKind != ReductionKind::None)
     os << "reduction: " << toString(normalized.reductionKind) << "\n";

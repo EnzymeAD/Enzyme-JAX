@@ -91,10 +91,12 @@ size_t meshIndexOf(const NormalizedCollective &collective,
 
 // True for the rows whose cost depends on a mesh partner's role, which the
 // role pair alone does not determine. classify() labels them Permute (or
-// ReduceThenPermute for a reduced atom).
+// ReduceThenPermute for a reduced atom), or PieceMember for an atom of an
+// indivisible piece.
 bool isMeshCoupled(const MeshAtom &atom) {
   RolePair pair = classify(atom);
-  return pair == RolePair::Permute || pair == RolePair::ReduceThenPermute;
+  return pair == RolePair::Permute || pair == RolePair::ReduceThenPermute ||
+         pair == RolePair::PieceMember;
 }
 
 // D9: the log-round reduction algorithms need an associative and commutative
@@ -143,6 +145,8 @@ bool halfSplit(const NormalizedCollective &collective,
       break;
     case AtomRole::Replicate:
       continue;
+    case AtomRole::Piece:
+      llvm_unreachable("plan rejects a collective with a piece");
     }
     mainUnit[i] = set.size();
     set.push_back({kind, {stepAtomOf(atom)}, atom.extent, {}});
@@ -218,6 +222,8 @@ void pathClosure(const NormalizedCollective &collective,
     break;
   case AtomRole::Mesh:
     llvm_unreachable("the end of a path hands no digit on");
+  case AtomRole::Piece:
+    llvm_unreachable("plan rejects a collective with a piece");
   }
   std::vector<StepAtom> atoms;
   for (size_t i : members)
@@ -572,6 +578,8 @@ bool buildComponents(const NormalizedCollective &collective,
         return false;
       single(UnitKind::ReduceScatter, atom);
       break;
+    case RolePair::PieceMember:
+      llvm_unreachable("plan rejects a collective with a piece");
     case RolePair::ReduceThenPermute:
     case RolePair::Permute: {
       const std::vector<size_t> &group = members.at(find(i));
@@ -1053,6 +1061,11 @@ private:
 std::optional<std::vector<PrimitiveStep>>
 plan(const NormalizedCollective &collective, const MeshCostParams &params,
      std::string &failureReason, const PlanOptions &options) {
+  // The units below are per mesh atom; a piece relates several atoms as one.
+  if (!collective.pieces.empty()) {
+    failureReason = "collective has an indivisible piece";
+    return std::nullopt;
+  }
   std::vector<Component> components;
   if (!buildComponents(collective, params, options, components, failureReason))
     return std::nullopt;
@@ -1193,6 +1206,8 @@ int ChainDigitModel::digitOfOutRole(const MeshAtomRole &role) const {
   case AtomRole::Replicate:
   case AtomRole::Reduced:
     return kNone;
+  case AtomRole::Piece:
+    llvm_unreachable("plan rejects a collective with a piece");
   }
   llvm_unreachable("covered switch");
 }

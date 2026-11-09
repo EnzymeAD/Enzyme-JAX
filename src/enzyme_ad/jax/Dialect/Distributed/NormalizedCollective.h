@@ -29,6 +29,9 @@ namespace mlir::enzyme::distributed {
 //       is gathered into the local tile.
 //   out Tile: the pair is (InTile atom -> mesh atom): the tile atom is
 //       sliced or scattered onto the mesh atom.
+//   Piece: the atom is one of several atoms of an indivisible piece (see
+//       IndivisiblePiece), which relates its input-side atoms to its
+//       output-side atoms as a whole.
 enum class AtomRole {
   // In only: the atom is a member of a reduction group.
   Reduced,
@@ -39,12 +42,25 @@ enum class AtomRole {
   Mesh,
   // The digit is broadcast to, or drawn from, a replication.
   Replicate,
+  // The atom is part of an indivisible piece of the collective's `pieces`.
+  Piece,
+};
+
+// Where an atom sits in an indivisible piece: the index into
+// NormalizedCollective::pieces, and the position within the piece's side that
+// holds the atom (`lhs` for a mesh atom's in role or an input tile atom, `rhs`
+// for an out role or an output tile atom), major-first.
+struct PiecePlace {
+  size_t piece;
+  size_t position;
 };
 
 struct MeshAtomRole {
   AtomRole kind;
   // Meaningful for Tile and Mesh only.
   AtomLabel partner{AtomSpace::Mesh, 0, 0};
+  // Set for Piece only.
+  std::optional<PiecePlace> place;
 };
 
 // A mesh atom, with its extent and stride within its physical axis. Extent-1
@@ -62,13 +78,35 @@ struct MeshAtom {
 // `partner` is the atom on the other end of the pair that mentions it, if any:
 // a mesh atom (the tile digit becomes / comes from a mesh digit), a tile atom
 // of the other side (a device-local relabeling that involves no mesh
-// communication), or a replicate atom.
+// communication), or a replicate atom. A tile atom of an indivisible piece has
+// no single partner; `place` locates it in the piece instead.
 struct TileAtom {
   bool isInput;
   size_t dim;
   size_t atom;
   uint64_t extent;
   std::optional<AtomLabel> partner;
+  std::optional<PiecePlace> place;
+};
+
+// An indivisible stretch of a mapping pair: its two sides cut the same index
+// range at borders that don't nest (3*2 against 2*3, or a 4-mesh digit against
+// a local 3), so no finer atoms match one to one and the whole stretch is
+// relabeled as a unit. `lhs` and `rhs` list the atoms of each side,
+// major-first; the atoms of either side multiply to `extent`. A piece holds no
+// replicate atom.
+struct IndivisiblePiece {
+  std::vector<AtomLabel> lhs, rhs;
+  uint64_t extent;
+
+  // True when every atom of the piece is a mesh atom: the piece only permutes
+  // mesh digits and touches no tile.
+  bool meshOnly() const {
+    auto isMesh = [](const AtomLabel &label) {
+      return label.space == AtomSpace::Mesh;
+    };
+    return llvm::all_of(lhs, isMesh) && llvm::all_of(rhs, isMesh);
+  }
 };
 
 // How a collective's reduction body combines values. None means the
@@ -85,6 +123,10 @@ struct NormalizedCollective {
   // separate list: they are free, but their extents decide which tile atoms a
   // peeling reduce-scatter may target.
   std::vector<TileAtom> tileAtoms;
+  // The indivisible pieces, in mapping-pair order. Every atom in a piece has a
+  // Piece role (mesh atoms) or a `place` (tile atoms); atoms of aligned
+  // pairs are not listed here.
+  std::vector<IndivisiblePiece> pieces;
   // Bytes of the per-device input tile, the payload every primitive of the
   // decomposition starts from.
   int64_t payloadBytes = 0;
@@ -114,6 +156,8 @@ enum class RolePair {
   LocalSlice,        // (Replicate, Tile): free
   NoOp,              // (Replicate, Replicate) or a mesh atom feeding itself
   Permute,           // every other combination involving a mesh partner
+  PieceMember,       // (Piece, any) or (any, Piece): mesh-coupled through its
+                     // piece
 };
 
 // Maps an atom's roles to the primitive they call for.
@@ -123,9 +167,12 @@ enum class RolePair {
 // and (Mesh, Mesh) between two different atoms. Some of these also imply a
 // slice, gather or broadcast, and their cost depends on the partner atom's
 // role, so the decomposer resolves them per connected component (a pure
-// permutation cycle stays a permute, anything else is half-split). `atom`'s own
-// identity is needed to tell a mesh atom feeding itself (NoOp) from a genuine
-// permutation.
+// permutation cycle stays a permute, anything else is half-split). A Piece role
+// on either side is PieceMember, and such an atom is mesh-coupled to the rest
+// of its piece. A reduced atom whose out role is Piece is PieceMember too, not
+// a reduction row.
+// `atom`'s own identity is needed to tell a mesh atom feeding itself (NoOp)
+// from a genuine permutation.
 RolePair classify(const MeshAtom &atom);
 
 const char *toString(AtomRole role);
@@ -134,12 +181,13 @@ const char *toString(ReductionKind kind);
 
 // Builds the normal form of an atomic collective.
 //
-// `resolution` must satisfy isCollectiveAtomic with every piece aligned (an
-// indivisible piece has no normal form). Every mesh atom must appear on both
-// sides of a mapping pair or reduction (explicit replication has run), and
-// reductions must be over mesh atoms only; violations are asserted, not
-// reported. `reductionKind` must be None exactly when there are no reduction
-// groups.
+// `resolution` must satisfy isCollectiveAtomic. An aligned piece relates one
+// atom to one atom, as in the roles above; an indivisible piece becomes an
+// entry of `pieces` and gives its atoms Piece roles. Every mesh atom must
+// appear on both sides of a mapping pair or reduction (explicit replication has
+// run), and reductions must be over mesh atoms only; violations are asserted,
+// not reported. `reductionKind` must be None exactly when there are no
+// reduction groups.
 NormalizedCollective
 buildNormalizedCollective(const CollectiveResolution &resolution,
                           ArrayRef<int64_t> inputTile,
@@ -149,7 +197,8 @@ buildNormalizedCollective(const CollectiveResolution &resolution,
 // Reads the tile shapes, element width and reduction kinds off `collective`,
 // resolves it, and builds its normal form. On failure (a structural
 // resolution error, no common atoms, a resolution that is not atomic, or an
-// indivisible piece) returns nullopt and sets `failureReason`.
+// indivisible piece holds a replicate atom) returns nullopt and sets
+// `failureReason`.
 std::optional<NormalizedCollective>
 normalizeCollective(DistributedCollectiveOp collective,
                     ArrayRef<PhysicalCommAxisType> meshAxisTypes,
