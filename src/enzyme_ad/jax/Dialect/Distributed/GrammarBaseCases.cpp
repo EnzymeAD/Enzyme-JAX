@@ -91,6 +91,13 @@ bool sameTensorAssignment(const TensorAssignment &lhs,
          lhs.localOrder == rhs.localOrder;
 }
 
+bool sameTermAssignment(const TermAssignment &lhs, const TermAssignment &rhs) {
+  return lhs.mesh.symbol == rhs.mesh.symbol &&
+         lhs.mesh.digits == rhs.mesh.digits &&
+         llvm::equal(lhs.inputs, rhs.inputs, sameTensorAssignment) &&
+         llvm::equal(lhs.outputs, rhs.outputs, sameTensorAssignment);
+}
+
 Value buildIndexFromDigits(LoweringContext &context,
                            const TensorAssignment &tensor,
                            RankedTensorType indexType,
@@ -579,6 +586,54 @@ FailureOr<TermAssignment> parseTermAssignment(Operation *op,
     }
   }
   return assignment;
+}
+
+namespace {
+
+ArrayAttr printTensorAssignments(MLIRContext *context,
+                                 ArrayRef<TensorAssignment> tensors) {
+  Builder builder(context);
+  auto list = [&](ArrayRef<int64_t> values) {
+    return DenseI64ArrayAttr::get(context, values);
+  };
+  SmallVector<Attribute> printed;
+  for (const TensorAssignment &tensor : tensors) {
+    SmallVector<Attribute> dims, layout, local;
+    for (ArrayRef<int64_t> digits : tensor.dims)
+      dims.push_back(list(digits));
+    for (const std::optional<DigitPlace> &place : tensor.layout)
+      layout.push_back(place ? list({place->dimension, place->digit})
+                             : list({}));
+    for (ArrayRef<DigitPlace> dimension : tensor.localOrder) {
+      SmallVector<int64_t> flattened;
+      for (DigitPlace place : dimension)
+        flattened.append({place.dimension, place.digit});
+      local.push_back(list(flattened));
+    }
+    printed.push_back(builder.getDictionaryAttr(
+        {builder.getNamedAttr("dims", builder.getArrayAttr(dims)),
+         builder.getNamedAttr("layout", builder.getArrayAttr(layout)),
+         builder.getNamedAttr("local", builder.getArrayAttr(local))}));
+  }
+  return builder.getArrayAttr(printed);
+}
+
+} // namespace
+
+DictionaryAttr printTermAssignment(MLIRContext *context,
+                                   const TermAssignment &assignment) {
+  Builder builder(context);
+  SmallVector<Attribute> digits;
+  for (const MeshDigit &digit : assignment.mesh.digits)
+    digits.push_back(DenseI64ArrayAttr::get(
+        context, {(int64_t)digit.axis, digit.stride, digit.extent}));
+  return builder.getDictionaryAttr(
+      {builder.getNamedAttr("mesh", assignment.mesh.symbol),
+       builder.getNamedAttr("digits", builder.getArrayAttr(digits)),
+       builder.getNamedAttr("inputs",
+                            printTensorAssignments(context, assignment.inputs)),
+       builder.getNamedAttr(
+           "outputs", printTensorAssignments(context, assignment.outputs))});
 }
 
 } // namespace mlir::enzyme::distributed

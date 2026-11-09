@@ -1,0 +1,145 @@
+#ifndef ENZYME_AD_JAX_DIALECT_DISTRIBUTED_OP_ASSIGNMENTS_H
+#define ENZYME_AD_JAX_DIALECT_DISTRIBUTED_OP_ASSIGNMENTS_H
+
+#include "GrammarRegistry.h"
+
+#include "llvm/ADT/STLFunctionalExtras.h"
+
+namespace mlir::enzyme::distributed {
+
+// Reads the TermAssignment of an op from the IR it sits in, after
+// RefinePartitioningSlots and before any pass that folds device-local digits
+// away (CanonicalizeShardedFactorOrder, InlineDeviceLocalAxes). The
+// device-local digits are still in the slots then, so a tensor sharded as
+// `s1 L1 s2 s3 L2 s4 L3` is read with its held digits s1..s4 and local digits
+// L1 L2 L3, in global order; a dimension's remainder (its size over the product
+// of its non-replication factors) is one more local digit, at the dimension's
+// minor end.
+//
+// The reading uses an op's own axis operands and the provenance of their
+// factors. A collective's layouts come from the partitioning anchors that
+// neighbour it (the casts around it), and a kernel with no physical factor
+// uses the module's only PhysicalMesh.
+
+// One factor of a partitioning slot, with the provenance that matters for an
+// assignment.
+struct SlotFactor {
+  // - Physical: a digit run of a physical mesh axis; held by the tensor.
+  // - DeviceLocal: a digit that stays in the per-device tensor.
+  // - Replication: the tensor is replicated over it; it takes no digit.
+  enum class Kind { Physical, DeviceLocal, Replication };
+
+  Kind kind;
+  int64_t extent;
+  // Physical only: the PhysicalMesh symbol, the physical axis index, and the
+  // factor's stride within that axis.
+  FlatSymbolRefAttr mesh = {};
+  size_t axis = 0;
+  int64_t stride = 1;
+
+  bool operator==(const SlotFactor &other) const {
+    return kind == other.kind && extent == other.extent && mesh == other.mesh &&
+           axis == other.axis && stride == other.stride;
+  }
+};
+
+// The factors of a slot, major-first.
+using SlotFactors = SmallVector<SlotFactor>;
+
+// The classification of one factor by its provenance axis. Emits an error and
+// fails on a logical mesh axis (logical axes must be bound to physical ones
+// first) and on a shape axis, which a partitioning slot can't hold. A resolver
+// that rebinds only some factors can use it for the rest.
+FailureOr<SlotFactor> readFactor(TypedValue<axis::AxisFactorType> factor);
+
+// Gives the factors of a slot value, so the reading doesn't depend on where
+// they come from. readSlotFactors reads them from the IR; a search leaf can
+// supply them from its own axis map instead. A resolver emits its own error
+// before failing.
+using SlotResolver = llvm::function_ref<FailureOr<SlotFactors>(Value slot)>;
+
+// The IR-reading resolver: the factors of the axis.product `slot`, each
+// through readFactor.
+FailureOr<SlotFactors> readSlotFactors(Value slot);
+
+// The mesh together with the cut basis of its physical axes (`atoms`), which
+// maps each factor to the digits it covers.
+struct MeshBasis {
+  TermMesh mesh;
+  axis::CommonAtoms atoms;
+  // Per physical axis and atom of `atoms`, the index of the atom's digit in
+  // mesh.digits, or -1 for an atom of extent 1, which has no digit.
+  SmallVector<SmallVector<int64_t>> digitOfAtom;
+};
+
+// A kernel's slots, resolved once, and the mesh they live on. Every
+// assignmentFromIR of the kernel or of an op in its body takes it.
+struct KernelReading {
+  DistributedKernelOp kernel;
+  // The factors of each of kernel.getPartitioningAxes(). Factor extents of 1
+  // are kept.
+  SmallVector<SlotFactors> slots;
+  // The mesh of the slots' physical factors, cut at every factor border. The
+  // physical factors of extent above 1 must name one PhysicalMesh (otherwise
+  // meshFromKernel fails). A kernel with no physical factor uses the module's
+  // only PhysicalMesh.
+  MeshBasis mesh;
+};
+
+FailureOr<KernelReading> meshFromKernel(DistributedKernelOp kernel,
+                                        SlotResolver resolve = readSlotFactors);
+
+// The assignment of `op`, the kernel of `reading` or an op in its body.
+// - The kernel itself: inputs are its arguments and outputs its yielded values,
+//   at the shape of the body's block arguments and yield (the global shape),
+//   from the kernel's argument and output shardings.
+// - A body op: inputs and outputs are its operands and results, from its own
+//   distributed.argument_shardings and output_shardings.
+//
+// Per tensor, a dimension has one digit for each non-replication factor of its
+// slots (major to minor, each slot's factors major to minor), then one
+// device-local digit for the remainder. Physical factors are held. A mesh digit
+// that the tensor doesn't place is unheld: the tensor is replicated or reduced
+// over it. The local order is natural.
+//
+// unreduced_axes isn't read, so a partial-sum output reads like a replicated
+// one; the reduction it still owes is recorded where it happens, as a
+// collective's reducedDigits.
+FailureOr<TermAssignment> assignmentFromIR(Operation *op,
+                                           const KernelReading &reading);
+
+// The two layouts of a distributed.Collective, on one mesh.
+struct CollectiveLayouts {
+  // Covers every physical factor of both layouts and of the reduction.
+  TermMesh mesh;
+  // The layout of the input tensor and of the output tensor.
+  TensorAssignment input, output;
+  // The mesh digits (indices into mesh.digits, ascending) the collective
+  // reduces over. The input holds partial sums over them, so its layout
+  // doesn't hold them; the output may.
+  SmallVector<size_t> reducedDigits;
+};
+
+// Reads the two layouts of `collective` from its neighbours, as
+// MaterializeDistributedCollectives builds them: the input from the op that
+// produces its operand and the output from the ops consuming its Await, each
+// declaring per-dimension partitioning (PartitioningAnchorOpInterface: a cast,
+// an anchor or a kernel). A dimension's digits are the factors of its groups,
+// then a remainder digit of the collective's local extent. Reduced digits are
+// the physical factors of the reduction groups.
+//
+// Fails with an error when
+// - the operand isn't produced by such an op, or the result isn't consumed
+//   only by such ops through its Await (a collective fed straight from another
+//   collective's Await, say);
+// - the consumers of the result declare different layouts;
+// - a reduction group has a factor that is not physical;
+// - the factors aren't readable (see readFactor) or don't nest on a physical
+//   axis.
+FailureOr<CollectiveLayouts>
+collectiveLayouts(DistributedCollectiveOp collective,
+                  SlotResolver resolve = readSlotFactors);
+
+} // namespace mlir::enzyme::distributed
+
+#endif // ENZYME_AD_JAX_DIALECT_DISTRIBUTED_OP_ASSIGNMENTS_H

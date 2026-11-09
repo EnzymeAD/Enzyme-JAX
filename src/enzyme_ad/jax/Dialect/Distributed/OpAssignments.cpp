@@ -1,0 +1,452 @@
+#include "OpAssignments.h"
+
+#include "Utilities.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
+
+namespace mlir::enzyme::distributed {
+
+using Kind = SlotFactor::Kind;
+
+//===----------------------------------------------------------------------===//
+// Factors from the IR
+//===----------------------------------------------------------------------===//
+
+FailureOr<SlotFactor> readFactor(TypedValue<axis::AxisFactorType> factor) {
+  FailureOr<TypedValue<axis::AxisTypeInterface>> provenanceAxis =
+      axis::getFactorProvenanceAxis(factor);
+  if (failed(provenanceAxis))
+    return emitError(factor.getLoc())
+           << "a factor must come from an axis.factor of a canonical axis to "
+              "be read";
+  TypedValue<axis::AxisTypeInterface> provenance = *provenanceAxis;
+  Type type = provenance.getType();
+  SlotFactor result{Kind::DeviceLocal, axis::getFactorExtent(factor)};
+  if (isa<DeviceLocalAxisType>(type))
+    return result;
+  if (isa<ReplicationAxisType>(type)) {
+    result.kind = Kind::Replication;
+    return result;
+  }
+  if (isa<PhysicalCommAxisType>(type)) {
+    auto axisResult = cast<OpResult>(Value(provenance));
+    auto getAxes = cast<GetPhysicalMeshAxesOp>(axisResult.getOwner());
+    result.kind = Kind::Physical;
+    result.mesh = getAxes.getPhysicalMeshAttr();
+    result.axis = axisResult.getResultNumber();
+    result.stride = axis::getFactorStride(factor);
+    return result;
+  }
+  if (isa<LogicalMeshAxisType>(type))
+    return emitError(factor.getLoc())
+           << "a logical mesh axis has no physical digits; bind logical axes "
+              "to physical ones before reading assignments";
+  // The remaining axis type is a shape axis.
+  return emitError(factor.getLoc())
+         << "a partitioning slot may hold only physical, device-local and "
+            "replication factors, not a shape axis";
+}
+
+FailureOr<SlotFactors> readSlotFactors(Value slot) {
+  auto factors = axis::getProductProvenanceFactors(
+      cast<TypedValue<axis::FactorGroupType>>(slot));
+  assert(succeeded(factors) && "slot is not an axis.product");
+  SlotFactors result;
+  for (TypedValue<axis::AxisFactorType> factor : *factors) {
+    FailureOr<SlotFactor> read = readFactor(factor);
+    if (failed(read))
+      return failure();
+    result.push_back(*read);
+  }
+  return result;
+}
+
+namespace {
+
+//===----------------------------------------------------------------------===//
+// Mesh digits
+//===----------------------------------------------------------------------===//
+
+// The mesh that `physicalFactors` live on, with each physical axis cut at the
+// borders of every factor over it. The atoms of extent above 1 become digits.
+//
+// - Factors of extent above 1 must all name one PhysicalMesh.
+// - With only unit factors, the first factor's mesh is used.
+// - With no physical factor, the module's only PhysicalMesh is used.
+FailureOr<MeshBasis> buildMesh(Operation *anchor,
+                               ArrayRef<SlotFactor> physicalFactors) {
+  TermMesh mesh;
+  for (const SlotFactor &factor : physicalFactors) {
+    if (factor.extent == 1)
+      continue;
+    if (mesh.symbol && mesh.symbol != factor.mesh)
+      return anchor->emitError()
+             << "factors of both " << mesh.symbol << " and " << factor.mesh
+             << " are on one term; a term has one physical mesh";
+    mesh.symbol = factor.mesh;
+  }
+  if (!mesh.symbol && !physicalFactors.empty())
+    mesh.symbol = physicalFactors.front().mesh;
+  PhysicalMeshOp meshOp;
+  if (mesh.symbol) {
+    meshOp = *resolveSymbolOpFromAttr<PhysicalMeshOp>(anchor, mesh.symbol);
+  } else {
+    FailureOr<PhysicalMeshOp> unique =
+        findUniquePhysicalMesh(anchor->getParentOfType<ModuleOp>());
+    if (failed(unique))
+      return failure();
+    meshOp = *unique;
+    mesh.symbol = FlatSymbolRefAttr::get(meshOp.getSymNameAttr());
+  }
+
+  SmallVector<uint64_t> axisExtents;
+  for (PhysicalCommAxisType axisType : getPhysicalAxes(meshOp))
+    axisExtents.push_back(axisType.getExtent());
+  SmallVector<axis::AtomFactor> atomFactors;
+  for (const SlotFactor &factor : physicalFactors)
+    if (factor.extent > 1)
+      atomFactors.push_back(
+          {factor.axis, (uint64_t)factor.extent, (uint64_t)factor.stride});
+  FailureOr<axis::CommonAtoms> atoms =
+      axis::computeCommonAtoms(axisExtents, atomFactors);
+  if (failed(atoms))
+    return anchor->emitError()
+           << "the factors on a physical axis don't nest, so the axis has no "
+              "common digits";
+  SmallVector<SmallVector<int64_t>> digitOfAtom;
+  for (size_t axisIndex = 0; axisIndex < axisExtents.size(); ++axisIndex) {
+    SmallVector<int64_t> &digits = digitOfAtom.emplace_back();
+    for (const axis::AxisAtom &atom : atoms->atomsOf(axisIndex)) {
+      if (atom.extent == 1) {
+        digits.push_back(-1);
+        continue;
+      }
+      digits.push_back(mesh.digits.size());
+      mesh.digits.push_back(
+          MeshDigit{axisIndex, (int64_t)atom.stride, (int64_t)atom.extent});
+    }
+  }
+  return MeshBasis{std::move(mesh), std::move(*atoms), std::move(digitOfAtom)};
+}
+
+// The indices of the mesh digits the physical `factor` covers, major-first. The
+// mesh must have been cut at the factor's borders.
+SmallVector<size_t> getMeshDigits(const MeshBasis &basis,
+                                  const SlotFactor &factor) {
+  assert(factor.kind == Kind::Physical && "only a physical factor has digits");
+  axis::AtomRange range = basis.atoms.rangeOf(
+      {factor.axis, (uint64_t)factor.extent, (uint64_t)factor.stride});
+  SmallVector<size_t> digits;
+  for (size_t atom = range.first; atom < range.first + range.count; ++atom) {
+    assert(basis.digitOfAtom[factor.axis][atom] >= 0 &&
+           "a factor of extent above 1 covers only atoms of extent above 1");
+    digits.push_back(basis.digitOfAtom[factor.axis][atom]);
+  }
+  return digits;
+}
+
+// Appends the physical factors of every dimension to `physical`.
+void appendPhysical(ArrayRef<SlotFactors> dimensionFactors,
+                    SmallVectorImpl<SlotFactor> &physical) {
+  for (const SlotFactors &factors : dimensionFactors)
+    llvm::copy_if(
+        factors, std::back_inserter(physical),
+        [](const SlotFactor &factor) { return factor.kind == Kind::Physical; });
+}
+
+//===----------------------------------------------------------------------===//
+// One tensor's layout
+//===----------------------------------------------------------------------===//
+
+// The layout of a tensor whose dimension d has factors `dimensionFactors[d]`,
+// major to minor. Each dimension's list must end with its remainder (see
+// withRemainders). Factors of extent 1 take no digit, and otherwise:
+// - A physical factor takes the mesh digits it covers, all held.
+// - A device-local factor takes one local digit.
+// - A replication factor takes none.
+TensorAssignment layoutTensor(const MeshBasis &basis,
+                              ArrayRef<SlotFactors> dimensionFactors) {
+  TensorAssignment tensor;
+  tensor.layout.assign(basis.mesh.digits.size(), std::nullopt);
+  for (auto [dimension, factors] : llvm::enumerate(dimensionFactors)) {
+    SmallVector<int64_t> &digits = tensor.dims.emplace_back();
+    for (const SlotFactor &factor : factors) {
+      if (factor.extent == 1)
+        continue;
+      switch (factor.kind) {
+      case Kind::Physical:
+        for (size_t meshDigit : getMeshDigits(basis, factor)) {
+          assert(!tensor.layout[meshDigit] && "a digit is held twice");
+          tensor.layout[meshDigit] =
+              DigitPlace{(int64_t)dimension, (int64_t)digits.size()};
+          digits.push_back(basis.mesh.digits[meshDigit].extent);
+        }
+        break;
+      case Kind::DeviceLocal:
+        digits.push_back(factor.extent);
+        break;
+      case Kind::Replication:
+        break;
+      }
+    }
+  }
+  tensor.localOrder = getNaturalLocalOrder(tensor.dims, tensor.layout);
+  return tensor;
+}
+
+// `dimensionFactors` with each dimension's remainder appended as a
+// device-local factor.
+SmallVector<SlotFactors> withRemainders(ArrayRef<SlotFactors> dimensionFactors,
+                                        ArrayRef<int64_t> remainders) {
+  SmallVector<SlotFactors> result;
+  for (auto [factors, remainder] :
+       llvm::zip_equal(dimensionFactors, remainders)) {
+    SlotFactors &withRemainder = result.emplace_back(factors);
+    withRemainder.push_back(SlotFactor{Kind::DeviceLocal, remainder});
+  }
+  return result;
+}
+
+//===----------------------------------------------------------------------===//
+// Kernels and their body ops
+//===----------------------------------------------------------------------===//
+
+// The layout of a tensor of type `type` sharded by `sharding` over the
+// kernel's slots.
+TensorAssignment layoutShardedTensor(const KernelReading &reading,
+                                     IndexedTensorShardingAttr sharding,
+                                     RankedTensorType type) {
+  SmallVector<SlotFactors> dimensionFactors;
+  for (DenseI64ArrayAttr slotIndices : sharding.getDimPartitioningAxes()) {
+    SlotFactors &factors = dimensionFactors.emplace_back();
+    for (int64_t slotIndex : slotIndices.asArrayRef())
+      llvm::append_range(factors, reading.slots[slotIndex]);
+  }
+  assert((int64_t)dimensionFactors.size() == type.getRank() &&
+         "sharding has one entry per tensor dimension");
+  // A dimension's remainder is its size over the product of its
+  // non-replication factors, since a replication factor takes no digit.
+  SmallVector<int64_t> remainders;
+  for (auto [factors, size] :
+       llvm::zip_equal(dimensionFactors, type.getShape())) {
+    int64_t partitioned = 1;
+    for (const SlotFactor &factor : factors)
+      if (factor.kind != Kind::Replication)
+        partitioned *= factor.extent;
+    assert(size % partitioned == 0 &&
+           "a dimension is divisible by its partitioning factors");
+    remainders.push_back(size / partitioned);
+  }
+  return layoutTensor(reading.mesh,
+                      withRemainders(dimensionFactors, remainders));
+}
+
+void appendShardedTensors(const KernelReading &reading,
+                          IndexedTensorShardingPerValueAttr shardings,
+                          TypeRange types,
+                          SmallVectorImpl<TensorAssignment> &tensors) {
+  assert(shardings.getShardings().size() == types.size() &&
+         "one sharding per value");
+  for (auto [sharding, type] : llvm::zip_equal(shardings.getShardings(), types))
+    tensors.push_back(
+        layoutShardedTensor(reading, sharding, cast<RankedTensorType>(type)));
+}
+
+} // namespace
+
+FailureOr<KernelReading> meshFromKernel(DistributedKernelOp kernel,
+                                        SlotResolver resolve) {
+  SmallVector<SlotFactors> slots;
+  for (Value slot : kernel.getPartitioningAxes()) {
+    FailureOr<SlotFactors> factors = resolve(slot);
+    if (failed(factors))
+      return failure();
+    slots.push_back(std::move(*factors));
+  }
+  SmallVector<SlotFactor> physical;
+  appendPhysical(slots, physical);
+  FailureOr<MeshBasis> mesh = buildMesh(kernel, physical);
+  if (failed(mesh))
+    return failure();
+  return KernelReading{kernel, std::move(slots), std::move(*mesh)};
+}
+
+FailureOr<TermAssignment> assignmentFromIR(Operation *op,
+                                           const KernelReading &reading) {
+  DistributedKernelOp kernel = reading.kernel;
+  TermAssignment assignment;
+  assignment.mesh = reading.mesh.mesh;
+  if (op == kernel) {
+    Block &body = kernel.getBody().front();
+    appendShardedTensors(reading, kernel.getArgumentShardings(),
+                         body.getArgumentTypes(), assignment.inputs);
+    appendShardedTensors(reading, kernel.getOutputShardings(),
+                         body.getTerminator()->getOperandTypes(),
+                         assignment.outputs);
+    return assignment;
+  }
+  assert(op->getParentOfType<DistributedKernelOp>() == kernel &&
+         "op is not in the kernel that was read");
+  auto argumentShardings = op->getAttrOfType<IndexedTensorShardingPerValueAttr>(
+      "distributed.argument_shardings");
+  auto outputShardings = op->getAttrOfType<IndexedTensorShardingPerValueAttr>(
+      "distributed.output_shardings");
+  assert(argumentShardings && outputShardings &&
+         "a body op to read needs both sharding attributes");
+  appendShardedTensors(reading, argumentShardings, op->getOperandTypes(),
+                       assignment.inputs);
+  appendShardedTensors(reading, outputShardings, op->getResultTypes(),
+                       assignment.outputs);
+  return assignment;
+}
+
+//===----------------------------------------------------------------------===//
+// Collectives
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+using Binding = SmallVector<SmallVector<Value>>;
+
+// The factors of each dimension of a binding: its groups' factors, resolved.
+FailureOr<SmallVector<SlotFactors>> resolveBinding(const Binding &binding,
+                                                   SlotResolver resolve) {
+  SmallVector<SlotFactors> dimensionFactors;
+  for (ArrayRef<Value> groups : binding) {
+    SlotFactors &factors = dimensionFactors.emplace_back();
+    for (Value group : groups) {
+      FailureOr<SlotFactors> read = resolve(group);
+      if (failed(read))
+        return failure();
+      llvm::append_range(factors, *read);
+    }
+  }
+  return dimensionFactors;
+}
+
+// The binding the op producing the collective's operand declares for it.
+FailureOr<Binding> getInputBinding(DistributedCollectiveOp collective) {
+  Value input = collective.getInputObject();
+  auto producer =
+      dyn_cast_or_null<PartitioningAnchorOpInterface>(input.getDefiningOp());
+  if (!producer)
+    return collective.emitError()
+           << "the collective's operand isn't produced by an op that declares "
+              "its partitioning (a cast, an anchor or a kernel)";
+  // The verifier of an anchor op makes its binding resolvable.
+  return *producer.getBindingInfoForResult(cast<OpResult>(input));
+}
+
+// The bindings declared by the consumers of the collective's result, through
+// its one Await.
+FailureOr<SmallVector<Binding>>
+getOutputBindings(DistributedCollectiveOp collective) {
+  Value handle = collective.getAsyncHandle();
+  auto await = handle.hasOneUse()
+                   ? dyn_cast<DistributedAwait>(*handle.user_begin())
+                   : DistributedAwait();
+  if (!await)
+    return collective.emitError()
+           << "the collective's handle must have exactly one use, an Await";
+  SmallVector<Binding> bindings;
+  for (OpOperand &use : await.getValue().getUses()) {
+    auto consumer = dyn_cast<PartitioningAnchorOpInterface>(use.getOwner());
+    if (!consumer)
+      return collective.emitError()
+             << "a consumer of the collective's result doesn't declare its "
+                "partitioning (a cast, an anchor or a kernel)";
+    bindings.push_back(*consumer.getBindingInfoForOperand(use));
+  }
+  if (bindings.empty())
+    return collective.emitError() << "the collective's result is unused";
+  return bindings;
+}
+
+// Whether any factor of a binding's dimensions is a replication factor.
+bool hasReplication(ArrayRef<SlotFactors> dimensionFactors) {
+  return llvm::any_of(dimensionFactors, [](const SlotFactors &factors) {
+    return llvm::any_of(factors, [](const SlotFactor &factor) {
+      return factor.kind == Kind::Replication;
+    });
+  });
+}
+
+} // namespace
+
+FailureOr<CollectiveLayouts> collectiveLayouts(DistributedCollectiveOp op,
+                                               SlotResolver resolve) {
+  FailureOr<Binding> inputBinding = getInputBinding(op);
+  if (failed(inputBinding))
+    return failure();
+  FailureOr<SmallVector<Binding>> outputBindings = getOutputBindings(op);
+  if (failed(outputBindings))
+    return failure();
+
+  FailureOr<SmallVector<SlotFactors>> inputFactors =
+      resolveBinding(*inputBinding, resolve);
+  if (failed(inputFactors))
+    return failure();
+  SmallVector<SmallVector<SlotFactors>> outputFactors;
+  for (const Binding &binding : *outputBindings) {
+    FailureOr<SmallVector<SlotFactors>> factors =
+        resolveBinding(binding, resolve);
+    if (failed(factors))
+      return failure();
+    outputFactors.push_back(std::move(*factors));
+  }
+  // A dimension's remainder is its local extent, which the collective has
+  // already divided by its partitioning factors. A replication factor is not a
+  // partitioning factor, so the layouts below assume none appears on a cast or
+  // anchor; materialization never puts one there.
+  assert(!hasReplication(*inputFactors) &&
+         llvm::none_of(outputFactors, hasReplication) &&
+         "anchors of a collective carry no replication factor");
+
+  SlotFactors reduced;
+  for (Value group : op.getReductionGroups()) {
+    FailureOr<SlotFactors> factors = resolve(group);
+    if (failed(factors))
+      return failure();
+    llvm::append_range(reduced, *factors);
+  }
+  if (llvm::any_of(reduced, [](const SlotFactor &factor) {
+        return factor.extent > 1 && factor.kind != Kind::Physical;
+      }))
+    return op.emitError() << "a reduction over a factor that is not a physical "
+                             "axis has no mesh digit to record";
+
+  SmallVector<SlotFactor> physical;
+  appendPhysical(*inputFactors, physical);
+  for (ArrayRef<SlotFactors> factors : outputFactors)
+    appendPhysical(factors, physical);
+  appendPhysical(reduced, physical);
+  FailureOr<MeshBasis> basis = buildMesh(op, physical);
+  if (failed(basis))
+    return failure();
+
+  // The collective works on local tensors, whose extents are the dimensions'
+  // remainders.
+  auto inputType = cast<RankedTensorType>(op.getInputObject().getType());
+  auto outputType = cast<RankedTensorType>(op.getOutputType());
+  CollectiveLayouts layouts;
+  layouts.input =
+      layoutTensor(*basis, withRemainders(*inputFactors, inputType.getShape()));
+  // Consumers may spell the same layout with different factors, so they are
+  // compared as layouts.
+  for (auto [index, factors] : llvm::enumerate(outputFactors)) {
+    TensorAssignment output =
+        layoutTensor(*basis, withRemainders(factors, outputType.getShape()));
+    if (index > 0 && !sameTensorAssignment(layouts.output, output))
+      return op.emitError() << "the consumers of the collective's result "
+                               "declare different partitionings";
+    layouts.output = std::move(output);
+  }
+  for (const SlotFactor &factor : reduced)
+    if (factor.extent > 1)
+      llvm::append_range(layouts.reducedDigits, getMeshDigits(*basis, factor));
+  llvm::sort(layouts.reducedDigits);
+  layouts.mesh = std::move(basis->mesh);
+  return layouts;
+}
+
+} // namespace mlir::enzyme::distributed

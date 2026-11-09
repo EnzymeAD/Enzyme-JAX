@@ -265,6 +265,11 @@ struct MeshDigit {
   // digit is (axis coordinate / stride) % extent).
   int64_t stride;
   int64_t extent;
+
+  bool operator==(const MeshDigit &other) const {
+    return axis == other.axis && stride == other.stride &&
+           extent == other.extent;
+  }
 };
 
 // The mesh a term is assigned on: a PhysicalMesh symbol and digits covering
@@ -378,6 +383,12 @@ SmallVector<PhysicalCommAxisType> getPhysicalAxes(PhysicalMeshOp mesh);
 FailureOr<TermAssignment> parseTermAssignment(Operation *op,
                                               DictionaryAttr attribute);
 
+// Prints `assignment` in the attribute format above, so parseTermAssignment
+// reads back the same assignment. `local` is always written, even when it is
+// the natural order.
+DictionaryAttr printTermAssignment(MLIRContext *context,
+                                   const TermAssignment &assignment);
+
 // A device's coordinate on each of `digits`, as `tensor<i64>` values decoded
 // from stablehlo.partition_id: (id / (idStride * stride)) % extent, where
 // `physicalAxes` are the mesh's axis types in physical order.
@@ -476,6 +487,10 @@ struct GrammarKindEntry {
 // local order.
 bool sameTensorAssignment(const TensorAssignment &lhs,
                           const TensorAssignment &rhs);
+
+// Whether two assignments name the same mesh and digits and agree on every
+// tensor (see sameTensorAssignment).
+bool sameTermAssignment(const TermAssignment &lhs, const TermAssignment &rhs);
 
 // The Kernel part of an operator of kind `kind` (an op name) with the given
 // operand and result tensor types and attributes. partsByLowering builds the

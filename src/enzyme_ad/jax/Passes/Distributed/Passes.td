@@ -1069,6 +1069,31 @@ def PrintGrammarOperatorsPass
   ];
 }
 
+def PrintOpAssignmentsPass
+    : Pass<"distributed-print-op-assignments", "::mlir::ModuleOp"> {
+  let summary = "Debug pass: reports the TermAssignment read from each "
+                "kernel, kernel body op and collective as remarks.";
+  let description = [{
+    Reads the TermAssignment of each op below from the IR. The IR must come
+    after refine-partitioning-slots and before the passes that fold
+    device-local digits away (see Dialect/Distributed/OpAssignments.h). One
+    remark per:
+
+      - distributed.DistributedKernel: `kernel assignment {...}`, over its
+        arguments and yielded values;
+      - body op of a kernel with distributed.argument_shardings:
+        `assignment {...}`;
+      - distributed.Collective: `collective assignment {...} reduced [digits]`
+        with the input layout as the only input and the output layout as the
+        only output.
+
+    Each assignment is printed with printTermAssignment and read back with
+    parseTermAssignment, which must agree (asserted). A reading that fails is
+    an error and fails the pass. The IR is left unchanged.
+  }];
+  let dependentDialects = ["enzyme::distributed::DistributedDialect"];
+}
+
 def LowerGrammarTermPass
     : Pass<"distributed-lower-grammar-term", "::mlir::ModuleOp"> {
   let summary = "Test pass: lowers one grammar term under a TermAssignment "
