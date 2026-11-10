@@ -56,13 +56,12 @@ void buildDistributedSearchLoweringPipeline(OpPassManager &pm,
   // casts need to already be gone for its operand/result types to line up
   // with its body's block-args/yield, which is what marks it mergeable.
   pm.addPass(createMergeAdjacentTrivialKernelsPass());
-  // Rebuilds any constant/pure computation that crosses a kernel boundary as
-  // an ordinary operand back inside the consuming kernel's own body, so the
+  // Moves any constant/pure computation that crosses a kernel boundary as an
+  // ordinary operand into its single consuming kernel's own body, so the
   // kernel's standalone module sees the value itself rather than an opaque
   // argument. Runs after merging so it only has to handle producer/consumer
-  // pairs merging did not already fuse into one body; the CSE after it
-  // collapses a value sunk into more than one kernel from duplicate copies
-  // of its producer chain.
+  // pairs merging did not already fuse into one body. The CSE after it
+  // removes duplicate pure ops across the remaining kernel bodies.
   pm.addPass(createSinkKernelBoundaryValuesPass());
   pm.addPass(createCSEPass());
   // These two run here, after the kernel-side cleanup above and before

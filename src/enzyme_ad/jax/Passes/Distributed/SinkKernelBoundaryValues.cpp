@@ -16,8 +16,9 @@ namespace mlir::enzyme::distributed {
 namespace {
 
 // Walks `value`'s producer chain within `producer`'s body, deciding whether
-// it can be rebuilt inside `consumer`'s body without adding any new
-// cross-kernel dependency.
+// it can be moved into `consumer`'s body without adding any new cross-kernel
+// dependency. The caller moves a chain only when nothing but `consumer` reads
+// it (see `isPrivateToConsumer`), so no work is duplicated.
 //
 // - A leaf that is one of `producer`'s own block arguments corresponds to an
 //   external value (producer's operand at that index). If consumer already
@@ -25,9 +26,7 @@ namespace {
 //   appended to consumer's operands, but only when it is not another
 //   kernel's result: a function-level value (an argument cast, a constant)
 //   is available everywhere and adds no scheduling edge, whereas a kernel
-//   result would make consumer wait on a kernel it never depended on. Since
-//   this extends consumer's inputs, the caller only accepts such a chain
-//   when it is moved rather than copied (see `isPrivateToConsumer`).
+//   result would make consumer wait on a kernel it never depended on.
 // - A leaf whose defining op sits outside producer's body needs no such
 //   check. A DistributedKernelOp body need not be isolated from above (the
 //   same reason buildKernelBodyModule re-closes over implicit captures when
@@ -87,57 +86,83 @@ collectSinkableChain(DistributedKernelOp producer, DistributedKernelOp consumer,
   return true;
 }
 
-// True if `chain` (rooted at the yielded value `root`) computes something
-// only `root`'s single consumer needs, so sinking it relocates the work
-// instead of duplicating it into every kernel that reads a shared value.
-static bool isPrivateToConsumer(Value operand, Value root,
+// True if sinking `chain` relocates its work instead of duplicating it: every
+// op in it is read only by other chain ops or by a `producer` yield slot whose
+// result only `consumer` reads. `chain` is the union of all chains going from
+// `producer` to `consumer`, so privacy is judged over the union and chains
+// sharing a subexpression qualify.
+static bool isPrivateToConsumer(DistributedKernelOp producer,
+                                DistributedKernelOp consumer,
                                 const llvm::SetVector<Operation *> &chain) {
-  if (!operand.hasOneUse())
-    return false;
   for (Operation *op : chain)
-    for (Operation *user : op->getUsers())
-      if (!chain.contains(user) &&
-          !(isa<DistributedYieldOp>(user) && op == root.getDefiningOp()))
+    for (OpOperand &use : op->getUses()) {
+      Operation *user = use.getOwner();
+      if (chain.contains(user))
+        continue;
+      if (!isa<DistributedYieldOp>(user) || user->getParentOp() != producer)
         return false;
+      Value result = producer.getResult(use.getOperandNumber());
+      if (!llvm::all_of(result.getUsers(),
+                        [&](Operation *reader) { return reader == consumer; }))
+        return false;
+    }
   return true;
 }
 
-// For every operand of `kernel` produced by another DistributedKernelOp,
-// tries to rebuild the yielded value's producer chain directly inside
-// `kernel`'s own body (see collectSinkableChain), so the value no longer has
-// to cross the kernel boundary as an ordinary operand. Leaves the operand
-// list and the producer's results untouched: the block argument simply loses
-// its last use, and the existing dead-result/dead-operand canonicalizations
-// on DistributedKernelOp clean up the now-unused pair.
+// For every producer kernel whose results `kernel` reads, moves the yielded
+// values' producer chains into `kernel`'s own body (see collectSinkableChain),
+// so the values no longer cross the kernel boundary as ordinary operands.
+//
+// Chains from one producer are judged together (see `isPrivateToConsumer`): a
+// chain sinks only into its single consumer. If anything else reads it, it
+// stays, since copying would compute (and a sum-of-costs search would price)
+// the same work twice.
+//
+// The operand list and the producer's results are left untouched. The block
+// argument loses its last use, and the dead-result/dead-operand
+// canonicalizations plus EraseDeadKernel clean up the now-unused pair.
 struct SinkKernelBoundaryValues : public OpRewritePattern<DistributedKernelOp> {
   using OpRewritePattern::OpRewritePattern;
 
   LogicalResult matchAndRewrite(DistributedKernelOp kernel,
                                 PatternRewriter &rewriter) const override {
     Block &body = kernel.getBody().front();
-    bool sunkAny = false;
     // Sinking appends operands, which invalidates a live view of the list.
     SmallVector<Value> originalOperands(kernel.getArguments());
+    llvm::MapVector<DistributedKernelOp, SmallVector<size_t>> byProducer;
     for (auto [idx, operand] : llvm::enumerate(originalOperands)) {
       auto producer = operand.getDefiningOp<DistributedKernelOp>();
-      if (!producer || producer == kernel)
-        continue;
-      BlockArgument blockArg = body.getArgument(idx);
-      if (blockArg.use_empty())
-        continue;
+      if (producer && producer != kernel && !body.getArgument(idx).use_empty())
+        byProducer[producer].push_back(idx);
+    }
 
+    bool sunkAny = false;
+    for (auto &[producer, indices] : byProducer) {
       auto yieldOp =
           cast<DistributedYieldOp>(producer.getBody().front().getTerminator());
-      Value yielded =
-          yieldOp.getReturns()[cast<OpResult>(operand).getResultNumber()];
+      auto yieldedAt = [&](size_t idx) {
+        return yieldOp.getReturns()[cast<OpResult>(originalOperands[idx])
+                                        .getResultNumber()];
+      };
 
+      // The union of the chains that can individually be sunk. A scratch
+      // attempt keeps a failed chain's partial results out of the union.
       llvm::SetVector<Operation *> chain;
       DenseMap<Value, Value> leafMap;
       llvm::MapVector<Value, SmallVector<Value>> newOperands;
-      if (!collectSinkableChain(producer, kernel, yielded, chain, leafMap,
-                                newOperands))
-        continue;
-      if (!newOperands.empty() && !isPrivateToConsumer(operand, yielded, chain))
+      SmallVector<size_t> sinkable;
+      for (size_t idx : indices) {
+        llvm::SetVector<Operation *> scratchChain;
+        DenseMap<Value, Value> scratchLeaves;
+        llvm::MapVector<Value, SmallVector<Value>> scratchOperands;
+        if (!collectSinkableChain(producer, kernel, yieldedAt(idx),
+                                  scratchChain, scratchLeaves, scratchOperands))
+          continue;
+        collectSinkableChain(producer, kernel, yieldedAt(idx), chain, leafMap,
+                             newOperands);
+        sinkable.push_back(idx);
+      }
+      if (sinkable.empty() || !isPrivateToConsumer(producer, kernel, chain))
         continue;
 
       if (!newOperands.empty()) {
@@ -149,8 +174,8 @@ struct SinkKernelBoundaryValues : public OpRewritePattern<DistributedKernelOp> {
             kernel.getArgumentsMutable().append(external);
             shardings.push_back(
                 buildEmptyShardingForType(ctx, external.getType()));
-            BlockArgument arg = body.addArgument(external.getType(),
-                                                 kernel.getLoc());
+            BlockArgument arg =
+                body.addArgument(external.getType(), kernel.getLoc());
             for (Value producerArg : producerArgs)
               leafMap[producerArg] = arg;
           }
@@ -165,11 +190,38 @@ struct SinkKernelBoundaryValues : public OpRewritePattern<DistributedKernelOp> {
       rewriter.setInsertionPointToStart(&body);
       for (Operation *op : chain)
         rewriter.clone(*op, mapping);
-      Value sunk = mapping.lookupOrDefault(yielded);
-      rewriter.replaceAllUsesWith(blockArg, sunk);
+      for (size_t idx : sinkable)
+        rewriter.replaceAllUsesWith(body.getArgument(idx),
+                                    mapping.lookupOrDefault(yieldedAt(idx)));
       sunkAny = true;
     }
     return success(sunkAny);
+  }
+};
+
+// Erases a kernel none of whose results are used and whose body has no memory
+// effects, which is what remains of a producer once all its chains have been
+// sunk into their consumer. The erase lives in this pass because the kernel
+// canonicalization refuses to touch an all-dead kernel (the op declares no
+// memory effects, so it is not known to be removable).
+struct EraseDeadKernel : public OpRewritePattern<DistributedKernelOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(DistributedKernelOp kernel,
+                                PatternRewriter &rewriter) const override {
+    if (kernel.getNumResults() == 0 ||
+        !llvm::all_of(kernel.getResults(),
+                      [](Value result) { return result.use_empty(); }))
+      return failure();
+    WalkResult effectful = kernel.getBody().walk([](Operation *op) {
+      return isa<DistributedYieldOp>(op) || isMemoryEffectFree(op)
+                 ? WalkResult::advance()
+                 : WalkResult::interrupt();
+    });
+    if (effectful.wasInterrupted())
+      return failure();
+    rewriter.eraseOp(kernel);
+    return success();
   }
 };
 
@@ -181,7 +233,8 @@ struct SinkKernelBoundaryValuesPass
   void runOnOperation() override {
     MLIRContext *context = &getContext();
     RewritePatternSet patterns(context);
-    patterns.add<SinkKernelBoundaryValues>(context);
+    patterns.add<SinkKernelBoundaryValues, EraseDeadKernel>(context);
+    DistributedKernelOp::getCanonicalizationPatterns(patterns, context);
     GreedyRewriteConfig config;
     config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Disabled);
     ModuleOp module = getOperation();

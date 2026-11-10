@@ -657,9 +657,9 @@ def MergeAdjacentTrivialKernelsPass
 
 def SinkKernelBoundaryValuesPass
     : Pass<"sink-kernel-boundary-values", "::mlir::ModuleOp"> {
-  let summary = "Rebuilds a constant or arg-only pure computation inside "
-                "every consuming kernel's own body, instead of threading it "
-                "across a kernel boundary as an ordinary operand.";
+  let summary = "Moves a constant or arg-only pure computation into the one "
+                "kernel that consumes it, instead of threading it across a "
+                "kernel boundary as an ordinary operand.";
   let dependentDialects = ["enzyme::distributed::DistributedDialect"];
   let description = [{
     A kernel body stands for a single-device program on its own (the
@@ -670,9 +670,9 @@ def SinkKernelBoundaryValuesPass
     assigns a function-level constant, or a pure computation reachable only
     from a kernel's own arguments (e.g. a transpose of a weight argument),
     to whichever DistributedKernelOp first needs it; a later kernel that
-    also needs the same value receives it as an ordinary cross-kernel
-    operand instead of recomputing it, which hides from that kernel's
-    standalone module what the value actually is.
+    needs the value then receives it as an ordinary cross-kernel operand,
+    which hides from that kernel's standalone module what the value
+    actually is.
 
     For each DistributedKernelOp operand whose defining op is another
     DistributedKernelOp's result, this pass walks the corresponding yielded
@@ -680,17 +680,25 @@ def SinkKernelBoundaryValuesPass
     chain is a constant or free of memory effects, and every chain leaf that
     is a block argument corresponds to a value already present, by SSA
     identity, among the consuming kernel's own operands (so nothing sunk
-    ever needs a new cross-kernel edge), the whole chain is cloned into the
-    consuming kernel's body and its block argument's uses are redirected to
-    the clone. The producer's result and the consumer's now-unused
-    operand are left in place for the pruning/dedup canonicalizations on
-    DistributedKernelOp to remove.
+    ever needs a new cross-kernel edge), the chain is a candidate to move.
+
+    A chain sinks only into its single consumer. Privacy is judged over the
+    union of all chains from one producer to that consumer, including the
+    producer's yield slots: every op in the union must be read only by the
+    union itself or by yield slots whose results only that consumer reads.
+    A chain with several consumers, or one the producer also uses itself,
+    stays where it is, so no work is computed twice.
+
+    A sunk chain is cloned into the consuming kernel's body and the block
+    arguments' uses are redirected to the clones. The producer's result and
+    the consumer's now-unused operand are removed by the pruning
+    canonicalizations on DistributedKernelOp. The pass erases a producer
+    left with no used result and no side effects itself, because the
+    kernel canonicalization refuses to remove an all-dead kernel.
 
     Expected to run after distributed-merge-adjacent-trivial-kernels, so it
     only has to handle producer/consumer pairs merging did not already fuse
-    into one body, and before the canonicalizer that precedes
-    distributed-annotate-kernel-latency, so the dead result/operand pairs
-    it creates are cleaned up immediately.
+    into one body.
   }];
 }
 
@@ -928,7 +936,7 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"surrogatePrior", "surrogate-prior", "double", "0.0", "Weight of a surrogate prior on MCTS's UCB score, PUCT-style. 0 leaves MCTS unchanged. Default: 0.0">,
     Option<"surrogateDump", "surrogate-dump", "std::string", "\"\"", "Write the fitted surrogate weights and their training data to this path, so the fit can be checked against another solver. Default: empty">,
     Option<"surrogateTarget", "surrogate-target", "std::string", "\"log\"", "What the surrogate regresses on: 'log', which keeps every prediction positive, or 'linear'. Default: log">,
-    Option<"checkParts", "check-parts", "std::string", "\"\"", "Debug check of the leaf pricing: for the first N scored candidates ('all' for every one; empty for none), compares the parts read from the search leaf (each kernel's slots and assignment, each edge collective's layouts and normal form) with the same parts read from the candidate's IR with its decisions applied. Both readings price through the same cache, so prices are not checked independently. A difference fails the search, or with fail-on-bad-candidate off makes the candidate score -inf. Default: empty">
+    Option<"checkParts", "check-parts", "std::string", "\"\"", "Debug check of the leaf pricing: for the first N scored candidates ('all' for every one; empty for none), compares the parts read from the search leaf (each kernel's slots and assignment, each edge collective's layouts and normal form) with the same parts read from the candidate's IR with its decisions applied, and the sum of the leaf's prices with the sum of the lowered candidate's event durations. Both readings price through the same cache, so prices are not checked independently. A difference fails the search, or with fail-on-bad-candidate off makes the candidate score -inf. Default: empty">
   ];
 }
 
