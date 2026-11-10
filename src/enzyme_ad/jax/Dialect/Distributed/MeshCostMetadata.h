@@ -14,7 +14,7 @@ namespace mlir::enzyme::distributed {
 // FLOP/s, bytes/s) for readability in a mesh string; meshCostParams/
 // deviceCostParamsFromPhysicalMesh convert them once, here, into the integer
 // nanosecond/bytes-per-nanosecond representation CollectiveCost.h's footprint
-// math and the schedule simulator use throughout.
+// math uses throughout.
 
 // Per-axis bandwidth and round latency and the launch latency of `mesh`, with
 // axis extents taken from its axes. Defaults are the MeshCostParams constants.

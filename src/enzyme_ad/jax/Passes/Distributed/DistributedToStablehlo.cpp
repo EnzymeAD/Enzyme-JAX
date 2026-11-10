@@ -1,4 +1,4 @@
-// Exports a finalized distributed schedule as plain StableHLO that an XLA
+// Exports a lowered distributed program as plain StableHLO that an XLA
 // pipeline compiles with SPMD partitioning and runs on global inputs.
 //
 // The per-device program keeps its local shapes and explicit collectives.
@@ -613,7 +613,7 @@ LogicalResult verifyExportable(ModuleOp module) {
   WalkResult result = module.walk([&](Operation *op) {
     if (isa<DistributedCollectiveOp, DistributedAwait>(op)) {
       op->emitError() << "unlowered " << op->getName()
-                      << "; export a schedule finalized by "
+                      << "; export a module lowered by "
                          "distributed-search-lowering-pipeline";
       return WalkResult::interrupt();
     }

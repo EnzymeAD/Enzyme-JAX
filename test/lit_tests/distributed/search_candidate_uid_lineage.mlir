@@ -3,10 +3,9 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e6, device_mem_bandwidth = 1.0e9}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --distributed-search-strategies="search-strategy=beam beam-size=200 dump-candidates" %s -o /dev/null 2> %t.second
 // RUN: diff %t.first %t.second
 
-// This module is the independent fixture from search_schedule_overlap_score.mlir
-// (see there for how its makespans are derived), reused here only for its
-// shape. Two logical axes ("x" and "y", both extent 2) mean a search node that
-// has just decided "x" is not yet finalized, so it is scored and dumped
+// This module has two independent dot_generals, one per logical axis. The two
+// logical axes ("x" and "y", both extent 2) mean a search node that has just
+// decided "x" is not yet finalized, so it is scored and dumped
 // (dump-candidates) and then expanded again to decide "y": a two-generation
 // deep branch.
 //

@@ -57,9 +57,9 @@ struct PreparedProgram {
   // device_target, or a call cycle ("call cycle through <function>").
   // `module` must outlive the result.
   //
-  // A kernel or edge runs once per path of calls from main to its function (the
-  // schedule simulator enters a callee once per call site), and once if it sits
-  // in main or outside any function.
+  // A kernel or edge runs once per path of calls from main to its function (a
+  // callee is entered once per call site), and once if it sits in main or
+  // outside any function.
   static FailureOr<PreparedProgram> build(ModuleOp module);
 };
 

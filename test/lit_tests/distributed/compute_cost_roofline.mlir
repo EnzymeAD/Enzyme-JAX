@@ -4,8 +4,8 @@
 // distributed-print-compute-cost reports the per-op roofline of the ops in
 // each distributed kernel body: time = max(flops / F, bytes / M), with bytes
 // the operand and result bytes (ComputeCost.h). This pass's own numbers are
-// left as plain floats (only the schedule graph's per-node durations round to
-// integer nanoseconds; see CollectiveCost.h's Units note), so the arithmetic
+// left as plain floats (collective step durations round to integer
+// nanoseconds; see CollectiveCost.h's Units note), so the arithmetic
 // below is exact. The mesh declares device_flops = 1.0e11 FLOP/s and
 // device_mem_bandwidth = 1.0e11 bytes/s (SI, Ops.td); converted to this
 // model's internal FLOP/ns and bytes/ns (MeshCostMetadata.cpp divides by

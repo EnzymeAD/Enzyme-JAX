@@ -6,10 +6,8 @@
 
 namespace mlir::enzyme::distributed {
 
-void buildDistributedSearchLoweringPipeline(OpPassManager &pm,
-                                            llvm::StringRef dumpKernelModulesTo,
-                                            bool finalizeSchedule,
-                                            bool reorderForLogging) {
+void buildDistributedSearchPipelineBeforeCollectiveLowering(
+    OpPassManager &pm, llvm::StringRef dumpKernelModulesTo) {
   pm.addPass(createRefinePartitioningSlotsPass());
   // Reads each op's assignment from the refined slots.
   pm.addPass(createPerDeviceLoweringPass());
@@ -72,11 +70,9 @@ void buildDistributedSearchLoweringPipeline(OpPassManager &pm,
   // Runs after every kernel-merging/cleanup pass above, so each kernel is
   // hoisted exactly once, over its final body, rather than possibly once per
   // merged constituent. Must precede AnnotateKernelLatency
-  // unconditionally, like that pass, regardless of finalizeSchedule: a
-  // kernel's standalone module describes one device's computation in
-  // isolation, so every kernel, whether the eventual winner or a
-  // per-candidate scoring clone, needs stablehlo.partition_id hoisted out
-  // into an argument first.
+  // unconditionally, like that pass: a kernel's standalone module describes
+  // one device's computation in isolation, so every kernel needs
+  // stablehlo.partition_id hoisted out into an argument first.
   pm.addPass(createHoistKernelPartitionIdPass());
   {
     DumpDistributedLoggingCheckpointPassOptions checkpointOptions;
@@ -89,17 +85,8 @@ void buildDistributedSearchLoweringPipeline(OpPassManager &pm,
   latencyOptions.dumpKernelModulesTo = dumpKernelModulesTo.str();
   pm.addPass(createAnnotateKernelLatencyPass(latencyOptions));
 
-  // Kernel inlining and collective lowering materialize real physical IR
-  // (spliced-in kernel bodies, StableHLO op chains for collectives),
-  // but neither depends on which candidate wins the search: every
-  // candidate's ScheduleGraphAnalysis needs to see the same fully
-  // materialized shape, kernel wrappers dissolved and collectives already
-  // lowered, that scoring and finalization both cost from, so both always
-  // run here rather than being gated to the winner. Schedule reordering is
-  // different: it physically reorders ops to match a simulated admission
-  // order, which is only meaningful, and only wanted, once on the single
-  // candidate ultimately chosen, so it alone stays behind finalizeSchedule
-  // (or reorderForLogging, see that parameter's doc comment).
+  // Kernel inlining dissolves the kernel wrappers into the surrounding block,
+  // leaving each op with its distributed.latency.
   pm.addPass(createInlineKernelsPass());
   // Once inlined, kernel bodies share one block, so CSE merges the identical
   // constants each kernel keeps for itself, and any copy of a value a kernel
@@ -112,13 +99,13 @@ void buildDistributedSearchLoweringPipeline(OpPassManager &pm,
         "distributed.logging_num_collectives_before";
     pm.addPass(createDumpDistributedLoggingCheckpointPass(checkpointOptions));
   }
+}
+
+void buildDistributedSearchLoweringPipeline(
+    OpPassManager &pm, llvm::StringRef dumpKernelModulesTo) {
+  buildDistributedSearchPipelineBeforeCollectiveLowering(pm,
+                                                         dumpKernelModulesTo);
   pm.addPass(createLowerCollectivesPass());
-  if (finalizeSchedule || reorderForLogging)
-    pm.addPass(createReorderSchedulePass());
-  // This dump no-ops unless logging is active (see
-  // DumpDistributedLoggingCheckpointPass), and cloneAndApplyDecisions sets
-  // reorderForLogging exactly when logging is active. So whenever it writes
-  // anything, distributed-reorder-schedule has already run above.
   {
     DumpDistributedLoggingCheckpointPassOptions checkpointOptions;
     checkpointOptions.checkpointName = "03-final";
@@ -136,25 +123,6 @@ struct DistributedSearchLoweringPipelineOptions
       *this, "dump-kernel-modules-to",
       llvm::cl::desc("Forwarded to distributed-annotate-kernel-latency."),
       llvm::cl::init("")};
-  Option<bool> finalizeSchedule{
-      *this, "finalize-schedule",
-      llvm::cl::desc(
-          "Whether to run distributed-reorder-schedule, physically "
-          "reordering ops to match the simulated schedule, after lowering. "
-          "distributed-inline-kernels and distributed-lower-collectives "
-          "always run regardless of this option. Should normally stay "
-          "true; set to false to inspect the pipeline's output before "
-          "reordering. Default: true"),
-      llvm::cl::init(true)};
-  Option<bool> reorderForLogging{
-      *this, "reorder-for-logging",
-      llvm::cl::desc(
-          "Also run distributed-reorder-schedule when finalize-schedule is "
-          "false, so the 03-final logging checkpoint (see "
-          "DumpDistributedLoggingCheckpointPass) shows post-reorder IR even "
-          "for a candidate that is not the real winner. Has no effect when "
-          "finalize-schedule is true (its default). Default: false"),
-      llvm::cl::init(false)};
 };
 } // namespace
 
@@ -165,9 +133,7 @@ void registerDistributedSearchLoweringPipeline() {
       "axes to its sharded form.",
       [](OpPassManager &pm,
          const DistributedSearchLoweringPipelineOptions &options) {
-        buildDistributedSearchLoweringPipeline(pm, options.dumpKernelModulesTo,
-                                               options.finalizeSchedule,
-                                               options.reorderForLogging);
+        buildDistributedSearchLoweringPipeline(pm, options.dumpKernelModulesTo);
       });
 }
 

@@ -7,10 +7,10 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/ShardyLogicalAxisAnalysis.h"
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/CollectiveDecomposer.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/ComputeCost.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/CostBackend.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
-#include "src/enzyme_ad/jax/Dialect/Distributed/ScheduleGraph.h"
-#include "src/enzyme_ad/jax/Dialect/Distributed/ScheduleSimulator.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 
 #include "mlir/IR/IRMapping.h"
@@ -889,13 +889,14 @@ public:
 // The candidates' scores don't come from this lowering (they are read off the
 // search leaf, see StrategyScorer::score); it serves the debug dumps and the
 // check-parts comparison with the lowered program, so it lowers as the winner's
-// final pipeline does (per device).
+// final pipeline does (per device). With `lowerCollectives` false the pipeline
+// stops before collective lowering, leaving the collectives abstract for
+// check-parts to price.
 //
 // `node` must be non-null.
-static OwningOpRef<ModuleOp>
-cloneAndApplyDecisions(ModuleOp originalModule,
-                       const std::shared_ptr<StrategySearchNode> &node,
-                       bool disableVerifier, bool &pipelineOk) {
+static OwningOpRef<ModuleOp> cloneAndApplyDecisions(
+    ModuleOp originalModule, const std::shared_ptr<StrategySearchNode> &node,
+    bool disableVerifier, bool &pipelineOk, bool lowerCollectives = true) {
   assert(node && "a clone is made for a search node");
   IRMapping mapper;
   OwningOpRef<ModuleOp> clonedModule(
@@ -904,11 +905,10 @@ cloneAndApplyDecisions(ModuleOp originalModule,
   PassManager pm(originalModule.getContext(), ModuleOp::getOperationName());
   pm.enableVerifier(!disableVerifier);
   pm.addPass(ApplyPartialDecisions::create(node, mapper));
-  // Everything but schedule reordering runs, leaving fully materialized IR
-  // (no kernel wrappers, no abstract collectives) like the winner's.
-  buildDistributedSearchLoweringPipeline(pm, /*dumpKernelModulesTo=*/"",
-                                         /*finalizeSchedule=*/false,
-                                         /*reorderForLogging=*/false);
+  if (lowerCollectives)
+    buildDistributedSearchLoweringPipeline(pm);
+  else
+    buildDistributedSearchPipelineBeforeCollectiveLowering(pm);
   pipelineOk = succeeded(pm.run(*clonedModule));
   return clonedModule;
 }
@@ -959,21 +959,6 @@ static void dumpSearchModule(llvm::StringRef header, ModuleOp module,
   }
   module.print(llvm::errs());
   llvm::errs() << "\n";
-}
-
-// One line summarizing a feasible timeline: the makespan and how much of it
-// is spent communicating vs. computing (ScheduleSimulator.h's
-// TimelineResult), the same breakdown distributed-print-schedule-cost
-// reports for a single module.
-static std::string describeTimeline(const TimelineResult &result,
-                                    size_t numNodes) {
-  std::string text;
-  llvm::raw_string_ostream os(text);
-  os << "schedule cost: makespan=" << result.makespan << " over " << numNodes
-     << " nodes (communicating=" << result.totalCommunicationTime
-     << " computing=" << result.totalComputeTime
-     << " idle=" << result.totalComputeIdleTime << ")";
-  return text;
 }
 
 // Serializes `value` to `path` so a concurrent reader never observes a
@@ -1132,50 +1117,83 @@ writeCandidateLog(ModuleOp originalModule, llvm::StringRef loggingRoot,
                                        {"error", pricing.readError}}));
 }
 
-// Scores a module that lowered successfully by simulating its schedule graph,
-// describing the score in `note`. Nullopt, with the reason in `note`, when the
-// schedule graph is infeasible (an unresolvable or cyclic call, or no unique
-// physical mesh), which no pass reports.
-static std::optional<double> scoreLoweredModule(ModuleOp lowered,
-                                                std::string &note) {
-  // `lowered` is a disposable, one-shot clone with no surrounding
-  // AnalysisManager to cache through, so the graph is built directly.
-  ScheduleGraph graph = buildScheduleGraph(lowered);
-  if (!graph.feasible) {
-    note = "schedule graph infeasible (" + graph.failureReason + ")";
-    return std::nullopt;
-  }
-  // The graph build has already found the unique physical mesh.
-  PhysicalMeshOp physicalMesh = *findUniquePhysicalMesh(lowered);
-  MeshCostParams mesh = meshCostParamsFromPhysicalMesh(physicalMesh);
-  TimelineResult result = simulateScheduleGraph(graph, mesh);
-  note = describeTimeline(result, graph.nodes.size());
-  return 0.0 - result.makespan;
-}
-
-// The durations of a lowered module's events, with the callee events of every
-// call site counted once per call, as a call path runs them. Compute is the sum
-// of the ops' distributed.latency before the graph rounds each to a whole
-// nanosecond.
-struct EventSums {
-  double compute = 0;
-  int64_t communication = 0;
+// The prices of a lowered candidate's parts: kernels from the
+// distributed.latency each op carries, collectives from planCollective.
+struct LoweredSums {
+  double kernels = 0;
+  int64_t collectives = 0;
 };
 
-static void sumEventDurations(const ScheduleGraph &graph, EventSums &sums) {
-  for (const ScheduleEvent &event : graph.nodes) {
-    switch (event.kind) {
-    case ScheduleEventKind::Compute:
-      sums.compute += getLatency(event.op).value_or(0);
-      break;
-    case ScheduleEventKind::Communication:
-      sums.communication += event.isolatedDuration;
-      break;
-    case ScheduleEventKind::FunctionCall:
-      sumEventDurations(*event.calleeGraph, sums);
-      break;
+// The mesh a lowered candidate's collectives are planned on.
+struct LoweredMesh {
+  SmallVector<PhysicalCommAxisType> axisTypes;
+  MeshCostParams params;
+};
+
+// Adds the prices of the ops in `block` to `sums`, entering each call's callee
+// once per call, as a call path runs it. An op carrying distributed.latency is
+// one priced unit (an annotated call is not entered); an abstract collective
+// is planned and its steps' isolated durations summed. Returns why the block
+// can't be priced, empty on success.
+static std::string sumLoweredBlock(Block &block, const LoweredMesh &mesh,
+                                   LoweredSums &sums) {
+  for (Operation &op : block) {
+    if (auto collective = dyn_cast<DistributedCollectiveOp>(op)) {
+      std::string failureReason;
+      std::optional<CollectivePlan> plan = planCollective(
+          collective, mesh.axisTypes, mesh.params, failureReason);
+      if (!plan)
+        return "a collective of the lowered candidate can't be planned (" +
+               failureReason + ")";
+      sums.collectives += plan->totalDuration();
+    } else if (std::optional<double> latency = getLatency(&op)) {
+      sums.kernels += *latency;
+    } else if (auto call = dyn_cast<CallOpInterface>(op)) {
+      auto callee =
+          dyn_cast_or_null<FunctionOpInterface>(call.resolveCallable());
+      if (!callee || !callee.getCallableRegion() ||
+          !callee.getCallableRegion()->hasOneBlock())
+        return "a call of the lowered candidate has no single-block callee";
+      std::string failure =
+          sumLoweredBlock(callee.getCallableRegion()->front(), mesh, sums);
+      if (!failure.empty())
+        return failure;
     }
   }
+  return "";
+}
+
+// Adds the prices of the parts of `lowered`, reached from its main function,
+// to `sums`. Returns why they can't be priced, empty on success. `lowered` is
+// a candidate lowered up to but not through collective lowering
+// (cloneAndApplyDecisions).
+//
+// The walk covers the top-level ops of main and of the functions it calls.
+// The leaf's PreparedProgram::build also counts module-scope and nested ops,
+// which show as a spurious delta in the check-parts remark.
+static std::string sumLoweredModule(ModuleOp lowered, LoweredSums &sums) {
+  FailureOr<PhysicalMeshOp> physicalMesh = findUniquePhysicalMesh(lowered);
+  assert(succeeded(physicalMesh) && "the search pipeline keeps the mesh");
+  LoweredMesh mesh{getPhysicalAxes(*physicalMesh),
+                   meshCostParamsFromPhysicalMesh(*physicalMesh)};
+  auto main = lowered.lookupSymbol<FunctionOpInterface>(kEntryFunctionName);
+  assert(main && "the search pipeline keeps the entry function");
+  return sumLoweredBlock(main.getFunctionBody().front(), mesh, sums);
+}
+
+// The text a dump prints beside a candidate: its kernels' and collectives'
+// sums, whose total is the candidate's score negated, and the parts they come
+// from, or why the candidate isn't priced.
+static std::string describePricing(const LeafPricing &pricing) {
+  std::string note;
+  llvm::raw_string_ostream os(note);
+  if (pricing.parts)
+    os << "kernels: " << pricing.cost.kernels
+       << ", collectives: " << pricing.cost.collectives << "\n"
+       << llvm::formatv("{0:2}", partsToJson(*pricing.parts));
+  else
+    os << pricing.failure();
+  return note;
 }
 
 // What pricing a leaf needs, built once per search.
@@ -1233,6 +1251,14 @@ public:
   size_t getNumScored() const { return numScored; }
   size_t getNumFailed() const { return numFailed; }
 
+  // Completes a copy of `node`'s decisions and prices it, for the dumps of a
+  // finished search.
+  LeafPricing priceNode(const std::shared_ptr<StrategySearchNode> &node) {
+    std::shared_ptr<StrategySearchNode> completedNode = node->clone();
+    completer.complete(*completedNode);
+    return priceLeaf(*completedNode);
+  }
+
   // Reads the parts of the completed candidate from the search leaf and sums
   // their prices.
   LeafPricing priceLeaf(const StrategySearchNode &completedNode) {
@@ -1275,31 +1301,28 @@ public:
     return llvm::join(describePartsMismatch(leaf, *boundParts), "; ");
   }
 
-  // Lowers the candidate by the winner's pipeline and sums the durations of its
-  // events into `sums`. Returns why it can't, empty on success.
+  // Lowers the candidate by the winner's pipeline, up to collective lowering,
+  // and sums the prices of its kernels and collectives into `sums`. Returns why
+  // it can't, empty on success.
   std::string
-  sumLoweredEvents(const std::shared_ptr<StrategySearchNode> &completedNode,
-                   EventSums &sums) {
+  sumLoweredParts(const std::shared_ptr<StrategySearchNode> &completedNode,
+                  LoweredSums &sums) {
     bool pipelineOk;
-    OwningOpRef<ModuleOp> lowered = cloneAndApplyDecisions(
-        originalModule, completedNode, disableVerifier, pipelineOk);
+    OwningOpRef<ModuleOp> lowered =
+        cloneAndApplyDecisions(originalModule, completedNode, disableVerifier,
+                               pipelineOk, /*lowerCollectives=*/false);
     if (!pipelineOk)
       return "the winner's lowering of the candidate failed";
-    ScheduleGraph graph = buildScheduleGraph(*lowered);
-    if (!graph.feasible)
-      return "the lowered candidate's schedule graph is infeasible (" +
-             graph.failureReason + ")";
-    sumEventDurations(graph, sums);
-    return "";
+    return sumLoweredModule(*lowered, sums);
   }
 
-  // Reports how the leaf's cost differs from the event sums of the candidate
-  // lowered by the winner's pipeline. It is not a check: FuseCollectives and
+  // Reports how the leaf's cost differs from the sums of the candidate lowered
+  // by the winner's pipeline. It is not a check: FuseCollectives and
   // MergeAdjacentTrivialKernels, which the leaf's cost doesn't model, and
   // sinking a kernel's boundary chain into its consumer legitimately change the
   // sums.
   void remarkLoweredSums(const StrategySearchNode &completedNode,
-                         const LeafCost &leaf, const EventSums &sums) {
+                         const LeafCost &leaf, const LoweredSums &sums) {
     auto scientific = [](double value) {
       std::string text;
       llvm::raw_string_ostream(text) << llvm::format("%.6e", value);
@@ -1309,11 +1332,11 @@ public:
         << "distributed-search-strategies: check-parts lowered sums for "
            "search candidate uid="
         << completedNode.getUid() << ": kernels: leaf "
-        << scientific(leaf.kernels) << ", lowered " << scientific(sums.compute)
-        << ", delta " << scientific(sums.compute - leaf.kernels)
+        << scientific(leaf.kernels) << ", lowered " << scientific(sums.kernels)
+        << ", delta " << scientific(sums.kernels - leaf.kernels)
         << "; collectives: leaf " << scientific(leaf.collectives)
-        << ", lowered " << sums.communication << ", delta "
-        << sums.communication - leaf.collectives;
+        << ", lowered " << sums.collectives << ", delta "
+        << sums.collectives - leaf.collectives;
   }
 
   // Compares the priced leaf with the candidate's IR read two ways, and
@@ -1323,9 +1346,9 @@ public:
                   const LeafPricing &pricing) {
     std::string difference =
         compareWithBoundParts(completedNode, *pricing.parts);
-    EventSums sums;
+    LoweredSums sums;
     if (difference.empty())
-      difference = sumLoweredEvents(completedNode, sums);
+      difference = sumLoweredParts(completedNode, sums);
     if (difference.empty()) {
       remarkLoweredSums(*completedNode, pricing.cost, sums);
       return true;
@@ -1398,10 +1421,10 @@ public:
 
     // Every scored candidate is logged, not only finalized ones, so the search
     // tree can be reconstructed afterward (see writeCandidateLog). numScored
-    // is this candidate's 1-indexed scoredSequence. completedNode combines node's
-    // decisions with the completer's, so it reflects the physical factors this
-    // candidate used; clone() preserves node's uid/parentUid, so identity
-    // logging is unaffected by using completedNode here.
+    // is this candidate's 1-indexed scoredSequence. completedNode combines
+    // node's decisions with the completer's, so it reflects the physical
+    // factors this candidate used; clone() preserves node's uid/parentUid, so
+    // identity logging is unaffected by using completedNode here.
     if (auto loggingRoot = originalModule->getAttrOfType<StringAttr>(
             "distributed.logging_root")) {
       int64_t elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1448,17 +1471,9 @@ private:
     OwningOpRef<ModuleOp> bound =
         cloneAndBindDecisions(originalModule, completedNode, disableVerifier);
     assert(bound && "a completed leaf's decisions can be applied");
-    std::string note;
-    llvm::raw_string_ostream os(note);
-    if (pricing.parts)
-      os << "kernels: " << pricing.cost.kernels
-         << ", collectives: " << pricing.cost.collectives << "\n"
-         << llvm::formatv("{0:2}", partsToJson(*pricing.parts));
-    else
-      os << pricing.failure();
-    dumpSearchModule("Search candidate", *bound, pricing.ok(),
+    dumpSearchModule("Search candidate", *bound, std::isfinite(result),
                      completedNode->getUid(), completedNode->getParentUid(),
-                     result, note);
+                     result, describePricing(pricing));
   }
 };
 
@@ -2055,13 +2070,11 @@ struct DistributedSearchStrategiesPass
         bool pipelineOk;
         OwningOpRef<ModuleOp> clonedModule =
             cloneAndApplyDecisions(moduleOp, node, disableVerifier, pipelineOk);
-        std::string note;
-        std::optional<double> simulated;
-        if (pipelineOk)
-          simulated = scoreLoweredModule(*clonedModule, note);
+        LeafPricing pricing = scorer.priceNode(node);
         dumpSearchModule("Finalized search candidate", *clonedModule,
-                         simulated.has_value(), node->getUid(),
-                         node->getParentUid(), node->score, note);
+                         pipelineOk && std::isfinite(node->score),
+                         node->getUid(), node->getParentUid(), node->score,
+                         describePricing(pricing));
       }
     }
 
@@ -2071,13 +2084,11 @@ struct DistributedSearchStrategiesPass
         bool pipelineOk;
         OwningOpRef<ModuleOp> clonedModule =
             cloneAndApplyDecisions(moduleOp, best, disableVerifier, pipelineOk);
-        std::string note;
-        std::optional<double> simulated;
-        if (pipelineOk)
-          simulated = scoreLoweredModule(*clonedModule, note);
+        LeafPricing pricing = scorer.priceNode(best);
         dumpSearchModule("Best search candidate", *clonedModule,
-                         simulated.has_value(), best->getUid(),
-                         best->getParentUid(), best->score, note);
+                         pipelineOk && std::isfinite(best->score),
+                         best->getUid(), best->getParentUid(), best->score,
+                         describePricing(pricing));
       } else {
         llvm::errs() << "// Best search candidate: none found (no finalized "
                         "candidates)\n";

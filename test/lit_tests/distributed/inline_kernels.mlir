@@ -28,7 +28,7 @@ func.func @single_kernel(%a: tensor<4xf32>) -> tensor<4xf32> {
 //
 // Axis-algebra metadata ops sit directly in the module body rather than
 // inside a function, matching the atomic-collective examples elsewhere in
-// this directory (e.g. schedule_graph.mlir).
+// this directory (e.g. lower_collectives.mlir).
 // CHECK-LABEL: module {
 // CHECK: %[[EMPTY:.*]] = tensor.empty() : tensor<4xf32>
 // CHECK-NEXT: %[[ADD:.*]] = stablehlo.add %[[EMPTY]], %[[EMPTY]] : tensor<4xf32>

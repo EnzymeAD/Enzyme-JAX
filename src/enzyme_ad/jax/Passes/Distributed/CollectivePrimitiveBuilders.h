@@ -36,23 +36,8 @@ namespace mlir::enzyme::distributed {
 // coordinate of the device the data came from, and of a shrunk dimension each
 // device keeps the piece at its own coordinate.
 //
-// Every builder emits its step as one plain StableHLO op and tags it with a
-// "distributed.primitive_cost" dictionary attribute (see
-// buildPrimitiveCostAttr) carrying the same per-step cost fields
-// CollectiveCost.h's decomposition DP already computed, so a downstream
-// scheduler can read a step's predicted cost straight off the IR instead of
-// recomputing it via a second planCollective call. The ops are synchronous in
-// the IR: the schedule simulator models a step's overlap from its
-// dependencies, and a backend schedules the asynchrony itself.
-
-// The "distributed.primitive_cost" dictionary attribute for `step`: "kind"
-// (the PrimitiveKind's name, see CollectiveCost.h's toString), "payload_in"
-// / "payload_out" (bytes, I64), "latency" / "transfer_time" /
-// "isolated_duration" (F64), and "volume" / "rho" (F64 arrays, one entry per
-// physical mesh axis, zero on axes the step does not touch; see
-// PrimitiveStep's own field comments for exactly what each number means).
-DictionaryAttr buildPrimitiveCostAttr(OpBuilder &builder,
-                                      const PrimitiveStep &step);
+// Every builder emits its step as one plain StableHLO op. The ops are
+// synchronous in the IR: a backend schedules the asynchrony itself.
 
 // Builds explicit stablehlo replica groups of global device ids for a
 // decomposed PrimitiveStep: one group per assignment of the device-id digits
@@ -74,8 +59,8 @@ Value reshapeToDigits(OpBuilder &builder, Location loc, Value tensor,
                       ArrayRef<int64_t> shape);
 
 // One chain-materialization builder per PrimitiveKind that moves data, on a
-// digit-shaped operand (see the file comment). The result is the cost-tagged
-// op's own result, ready to feed the next step.
+// digit-shaped operand (see the file comment). The result is the step op's
+// result, ready to feed the next step.
 
 Value buildAllReduceStep(OpBuilder &builder, Location loc, Value operand,
                          const PrimitiveStep &step,
@@ -115,8 +100,8 @@ Value buildPermuteStep(OpBuilder &builder, Location loc, Value operand,
 // of `dimension` at a per-device offset computed by decoding the atom's own
 // digit out of stablehlo.partition_id (StepAtom's stride locates it within
 // its physical axis, same as createReplicaGroupsFromStepAtoms). Divides
-// `dimension` by the atom's extent. It is cost-tagged like every other step,
-// for a uniform chain shape; it costs nothing (CollectiveCost.h's
+// `dimension` by the atom's extent. It is still a step of the chain, for a
+// uniform chain shape; it costs nothing (CollectiveCost.h's
 // localSliceFootprint).
 Value buildLocalSliceStep(OpBuilder &builder, Location loc, Value operand,
                           const PrimitiveStep &step, int64_t dimension,

@@ -19,9 +19,7 @@
 // CHECK-LABEL: module @peel_element_count_mismatch {
 // CHECK: %[[IN:.+]] = tensor.empty() : tensor<1xf32>
 // CHECK: %[[FIRST:.+]] = "stablehlo.all_reduce"(%[[IN]])
-// CHECK: }) {distributed.primitive_cost = {isolated_duration = {{.*}} : f64, kind = "all-reduce", latency = {{.*}} : f64, payload_in = 4 : i64, payload_out = 4 : i64
 // CHECK: "stablehlo.all_reduce"(%[[FIRST]])
-// CHECK: }) {distributed.primitive_cost = {isolated_duration = {{.*}} : f64, kind = "all-reduce", latency = {{.*}} : f64, payload_in = 4 : i64, payload_out = 4 : i64
 // CHECK-NOT: stablehlo.reduce_scatter
 // CHECK-NOT: stablehlo.all_gather
 // CHECK-NOT: distributed.Collective

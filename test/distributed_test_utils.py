@@ -135,7 +135,7 @@ def build_export_pipeline_argv(
     return search_pipeline_prefix(
         physical_mesh_config_path, beam_size, whole_program
     ) + [
-        "--distributed-search-lowering-pipeline=finalize-schedule=true",
+        "--distributed-search-lowering-pipeline",
         "--distributed-to-stablehlo",
     ]
 

@@ -1,6 +1,7 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh2 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e6, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --distributed-search-strategies="search-strategy=beam beam-size=100 dump-candidates dump-best" %s -o /dev/null 2> %t.stderr
 // RUN: FileCheck %s < %t.stderr
 // RUN: FileCheck %s --check-prefix=PARTS < %t.stderr
+// RUN: FileCheck %s --check-prefix=BEST < %t.stderr
 
 // A candidate's score is the negated sum of what its parts cost, which this
 // fixture's parts make easy to derive by hand. The matmul contracts a
@@ -31,6 +32,11 @@
 // CHECK-DAG: // Search candidate (ok, score=-2.112000e+06):
 // CHECK-DAG: // kernels: 2.112000e+06, collectives: 0.000000e+00
 // The best candidates, and dump-best.
+// The best candidate's dump prints the sums its score is made of, which the
+// lowered IR does not show.
+// BEST: // Best search candidate (ok, score=-1.056000e+06):
+// BEST-NEXT: // uid={{[0-9]+}} parent_uid={{[0-9]+}}
+// BEST-NEXT: // kernels: 1.056000e+06, collectives: 0.000000e+00
 // CHECK-DAG: // Best search candidate (ok, score=-1.056000e+06):
 // CHECK-DAG: // Search candidate (ok, score=-1.056000e+06):
 

@@ -1,8 +1,8 @@
 // RUN: enzymexlamlir-opt --split-input-file --distributed-to-stablehlo --verify-diagnostics %s
 
-// distributed-to-stablehlo may run on IR that isn't a finalized schedule, so
+// distributed-to-stablehlo may run on IR that hasn't been lowered by the search pipeline, so
 // whatever it can't translate is a diagnostic. Each case is otherwise a
-// finalized-form module on a 2x2 mesh.
+// lowered-form module on a 2x2 mesh.
 
 // A declared sharding over a replication axis has no HloSharding.
 module {
@@ -183,7 +183,7 @@ module {
   %rhs1 = axis.product (%f7 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
   %map = axis.map %lhs0, %lhs1 to %rhs0, %rhs1 : [!axis.factor_group<4>, !axis.factor_group<2>] [!axis.factor_group<4>, !axis.factor_group<2>]
   %in = tensor.empty() : tensor<4xf32>
-  // expected-error @+1 {{unlowered distributed.Collective; export a schedule finalized by distributed-search-lowering-pipeline}}
+  // expected-error @+1 {{unlowered distributed.Collective; export a module lowered by distributed-search-lowering-pipeline}}
   %h = distributed.Collective %in : tensor<4xf32> on %mesh_in : !axis.factor_group<2> to tensor<4xf32> on %mesh_out : !axis.factor_group<2> reduces (%red0 : !axis.factor_group<2>) maps %map : !axis.map {
   ^bb0(%lhs_v: tensor<f32>, %rhs_v: tensor<f32>):
     %r = stablehlo.add %lhs_v, %rhs_v : tensor<f32>
@@ -198,7 +198,7 @@ module {
 // the module's graph region, so the walk reaches it first).
 module {
   distributed.PhysicalMesh @m device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
-  // expected-error @+1 {{unlowered distributed.Await; export a schedule finalized by distributed-search-lowering-pipeline}}
+  // expected-error @+1 {{unlowered distributed.Await; export a module lowered by distributed-search-lowering-pipeline}}
   %v = distributed.Await %h : !distributed.asynch_handle<tensor<4xf32>> -> tensor<4xf32>
   %p0 = distributed.GetPhysicalMeshAxes @m : !distributed.physical_comm_axis<2, 1>
   %rep2 = distributed.ReplicationAxis 2 : !distributed.replication_axis<2>

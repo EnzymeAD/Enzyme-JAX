@@ -21,18 +21,13 @@ struct DumpDistributedLoggingCheckpointPass
     ModuleOp moduleOp = getOperation();
 
     // Logging needs the log root plus a candidate identity:
-    // - distributed.logging_root: set by --set-distributed-logging, and
-    //   inherited by every scoring clone through ordinary attribute cloning.
-    // - distributed.logging_candidate_uid: set by cloneAndApplyDecisions on
-    //   each candidate scoring clone only. Dumps go to Candidates/<uid>/ir.
+    // - distributed.logging_root: set by --set-distributed-logging.
+    // - distributed.logging_candidate_uid: set by SearchStrategies.cpp on the
+    //   original module once the winner's decisions are applied in place, so
+    //   the winner's lowering writes under Candidates/<uid>/ir.
     //
-    // The winner-finalization run at the end of distributed-search-strategies
-    // applies the winning decisions in place on the original module, which
-    // carries logging_root but neither identity. That is the expected shape
-    // once logging is enabled: the winner's checkpoints were already captured
-    // while it was a scoring clone, and finalizing it again must not produce
-    // a second log entry. So a missing identity (with root present) is a
-    // no-op, the same as logging being off.
+    // A module with the root but no identity is not a candidate's lowering, so
+    // it is a no-op, the same as logging being off.
     auto loggingRoot =
         moduleOp->getAttrOfType<StringAttr>("distributed.logging_root");
     if (!loggingRoot)

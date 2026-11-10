@@ -358,9 +358,9 @@ Value buildPeelGather(OpBuilder &builder, Location loc, Value current,
 }
 
 // Replaces `plan`'s distributed.Collective/Await pair with the real
-// StableHLO op chain its decomposition calls for: one cost-tagged op per
-// PrimitiveStep (CollectivePrimitiveBuilders.h), each step's result threaded
-// into the next step's operand.
+// StableHLO op chain its decomposition calls for: one op per PrimitiveStep
+// (CollectivePrimitiveBuilders.h), each step's result threaded into the next
+// step's operand.
 //
 // The chain runs in digit shape (see CollectivePrimitiveBuilders.h's file
 // comment), following the plan's ChainDigitModel. A step that acts on a digit

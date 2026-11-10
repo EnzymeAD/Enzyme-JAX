@@ -1,15 +1,14 @@
 // RUN: enzymexlamlir-opt --split-input-file --distributed-to-stablehlo %s | FileCheck %s --implicit-check-not=distributed --implicit-check-not=axis --implicit-check-not=sdy
 
-// distributed-to-stablehlo turns a finalized schedule into a global-shaped
+// distributed-to-stablehlo turns a lowered distributed program into a global-shaped
 // public @main over the private per-device @main_per_device. Each argument's
 // and result's declared sharding becomes its tiled HloSharding and the
 // matching @Sharding/@SPMDFullToShardShape or @SPMDShardToFullShape custom
 // calls, and its boundary casts are erased. No
 // distributed, axis or sdy op or attribute is left in the output (the
-// implicit CHECK-NOTs), including distributed.latency and
-// distributed.primitive_cost.
+// implicit CHECK-NOTs), including distributed.latency.
 
-// A finalized dot whose contraction dimension is split, with its all-reduce,
+// A lowered dot whose contraction dimension is split, with its all-reduce,
 // on a 2x2 mesh. Device d is 2 * a + b for the coordinates a and b on the
 // axes of id stride 2 and 1:
 // - %x: columns over a, replicated over b: [1,2,2] in device order;
@@ -72,7 +71,7 @@ module {
     ^bb0(%arg2: tensor<f32>, %arg3: tensor<f32>):
       %35 = stablehlo.add %arg2, %arg3 : tensor<f32>
       stablehlo.return %35 : tensor<f32>
-    }) {distributed.primitive_cost = {isolated_duration = 6.003000e+03 : f64, kind = "all-reduce", latency = 6.000000e+03 : f64, payload_in = 128 : i64, payload_out = 128 : i64, rho = [1.000000e+00, 0.000000e+00], transfer_time = 2.560000e+00 : f64, volume = [1.280000e+02, 0.000000e+00]}} : (tensor<8x4xf32>) -> tensor<8x4xf32>
+    }) : (tensor<8x4xf32>) -> tensor<8x4xf32>
     %34 = distributed.CastLocalToGlobal %33 axes (%16 : !axis.factor_group<1>, %13 : !axis.factor_group<2>) : tensor<8x4xf32> -> tensor<8x8xf32>
     distributed.DistributedYield (%34 : tensor<8x8xf32>)
   }) : (!axis.factor_group<8>, !axis.factor_group<2>, !axis.factor_group<8>, !axis.factor_group<2>, !axis.factor_group<4>) -> ()
@@ -153,7 +152,7 @@ module {
     %c_1 = stablehlo.constant dense<1> : tensor<i64>
     %44 = stablehlo.multiply %43, %c_1 : tensor<i64>
     %c_2 = stablehlo.constant dense<0> : tensor<i64>
-    %45 = stablehlo.dynamic_slice %39, %c_2, %44, %c_2, sizes = [4, 1, 4] {distributed.primitive_cost = {isolated_duration = 0.000000e+00 : f64, kind = "local-slice", latency = 0.000000e+00 : f64, payload_in = 256 : i64, payload_out = 64 : i64, rho = [0.000000e+00, 0.000000e+00], transfer_time = 0.000000e+00 : f64, volume = [0.000000e+00, 0.000000e+00]}} : (tensor<4x4x4xf32>, tensor<i64>, tensor<i64>, tensor<i64>) -> tensor<4x1x4xf32>
+    %45 = stablehlo.dynamic_slice %39, %c_2, %44, %c_2, sizes = [4, 1, 4] : (tensor<4x4x4xf32>, tensor<i64>, tensor<i64>, tensor<i64>) -> tensor<4x1x4xf32>
     %46 = stablehlo.reshape %45 : (tensor<4x1x4xf32>) -> tensor<4x4xf32>
     %47 = distributed.DistributedCall @f (%46 : tensor<4x4xf32>) <[<dim_partitioning_axes = [[0, 1], [2, 3]] : unreduced_axes = []>]>
       -> (tensor<4x4xf32>) <[<dim_partitioning_axes = [[0, 1], [2, 3]] : unreduced_axes = []>]>

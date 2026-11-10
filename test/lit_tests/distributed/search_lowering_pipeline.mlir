@@ -1,10 +1,9 @@
-// RUN: enzymexlamlir-opt %s --distributed-search-lowering-pipeline="finalize-schedule=false" | FileCheck %s --check-prefix=NOFINAL
-// RUN: enzymexlamlir-opt %s --distributed-search-lowering-pipeline="finalize-schedule=false" 2>&1 >/dev/null | FileCheck %s --check-prefix=REMARK
+// RUN: enzymexlamlir-opt %s --distributed-search-lowering-pipeline | FileCheck %s
+// RUN: enzymexlamlir-opt %s --distributed-search-lowering-pipeline 2>&1 >/dev/null | FileCheck %s --check-prefix=REMARK
 // RUN: rm -rf %t.dir && mkdir -p %t.dir
-// RUN: enzymexlamlir-opt %s --distributed-search-lowering-pipeline="dump-kernel-modules-to=%t.dir finalize-schedule=false" -o /dev/null 2>/dev/null
+// RUN: enzymexlamlir-opt %s --distributed-search-lowering-pipeline="dump-kernel-modules-to=%t.dir" -o /dev/null 2>/dev/null
 // RUN: ls %t.dir | wc -l | FileCheck %s --check-prefix=DUMPCOUNT
 // DUMPCOUNT: 1
-// RUN: enzymexlamlir-opt %s --distributed-search-lowering-pipeline | FileCheck %s --check-prefix=FINAL
 
 // End-to-end smoke test for buildDistributedSearchLoweringPipeline
 // (--distributed-search-lowering-pipeline): a genuine physical all-reduce
@@ -22,33 +21,22 @@
 // meaninglessness, per this repo's convention for pipeline-level tests);
 // instead this checks structural anchors.
 //
-// distributed-inline-kernels and distributed-lower-collectives always run
-// regardless of finalize-schedule: every candidate reaching schedule-graph-
-// building needs the same dissolved-kernel, lowered-collective IR shape that
-// a ScheduleGraphAnalysis costs from, scoring clone or eventual winner
-// alike. So the kernel body's multiply is spliced directly into the module,
-// and the collective (never an identity, since mesh_in's reduced atom
-// becomes a fresh replicate on the output side rather than the same factor
-// back, so distributed-drop-identity-collectives must leave it in place)
-// becomes a real stablehlo.all_reduce; neither NOFINAL nor
-// FINAL sees a surviving distributed.DistributedKernel or
-// distributed.Collective.
-//
-// Only distributed-reorder-schedule stays behind finalize-schedule. This
-// module's ops already sit in simulated admission order (one straight-line
-// dependency chain, nothing to overlap or reorder), so NOFINAL and FINAL
-// check identical structural anchors here; the two RUN lines still each
-// guard that lowering succeeds whether or not that last physical-reordering
-// step runs.
+// The kernel body's multiply is spliced directly into the module by
+// distributed-inline-kernels, and the collective (never an identity, since
+// mesh_in's reduced atom becomes a fresh replicate on the output side rather
+// than the same factor back, so distributed-drop-identity-collectives must
+// leave it in place) becomes a real stablehlo.all_reduce through
+// distributed-lower-collectives. No distributed.DistributedKernel or
+// distributed.Collective survives.
 //
 // The REMARK lines are atomize's own atom-structure report, re-run against
-// the rewritten (not original) collective, checked once against the
-// finalize-schedule=false invocation. That report is a cheap, stable-ish
-// signal that atomize actually ran and succeeded on this collective,
-// following the same REMARK convention as atomize_collectives.mlir. Only the
-// tensor pair and the reduced digit's pair are checked. The pairs for mesh0.1
-// and mesh1.0, which the value is replicated over on both sides, follow from
-// how the per-device lowering rebuilds the collective and are left unpinned.
+// the rewritten (not original) collective, checked once. That report is a
+// cheap, stable-ish signal that atomize actually ran and succeeded on this
+// collective, following the same REMARK convention as atomize_collectives.mlir.
+// Only the tensor pair and the reduced digit's pair are checked. The pairs for
+// mesh0.1 and mesh1.0, which the value is replicated over on both sides,
+// follow from how the per-device lowering rebuilds the collective and are left
+// unpinned.
 module {
   distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 2>, !distributed.physical_comm_axis<2, 1>]
 
@@ -106,19 +94,13 @@ module {
   %result = distributed.CastLocalToGlobal %v axes (%none : !axis.factor_group<1>) : tensor<8xf32> -> tensor<8xf32>
 }
 
-// NOFINAL: distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 2>, !distributed.physical_comm_axis<2, 1>]
-// NOFINAL-NOT: distributed.DistributedKernel
-// NOFINAL-NOT: distributed.Collective
-// NOFINAL: stablehlo.multiply %{{.*}}, %{{.*}} : tensor<8xf32>
-// NOFINAL-NOT: distributed.argument_shardings
-// NOFINAL-NOT: distributed.output_shardings
-// NOFINAL: stablehlo.all_reduce
-
-// FINAL: distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 2>, !distributed.physical_comm_axis<2, 1>]
-// FINAL-NOT: distributed.DistributedKernel
-// FINAL-NOT: distributed.Collective
-// FINAL: stablehlo.multiply %{{.*}}, %{{.*}} : tensor<8xf32>
-// FINAL: stablehlo.all_reduce
+// CHECK: distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 2>, !distributed.physical_comm_axis<2, 1>]
+// CHECK-NOT: distributed.DistributedKernel
+// CHECK-NOT: distributed.Collective
+// CHECK: stablehlo.multiply %{{.*}}, %{{.*}} : tensor<8xf32>
+// CHECK-NOT: distributed.argument_shardings
+// CHECK-NOT: distributed.output_shardings
+// CHECK: stablehlo.all_reduce
 
 // REMARK: remark: mesh0: 2, 2
 // REMARK-NEXT: mesh1: 2

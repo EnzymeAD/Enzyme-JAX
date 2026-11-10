@@ -307,15 +307,14 @@ def DumpDistributedLoggingCheckpointPass
 
 def DistributedToStablehloPass
     : Pass<"distributed-to-stablehlo", "::mlir::ModuleOp"> {
-  let summary = "Exports a finalized distributed schedule as StableHLO with a "
+  let summary = "Exports a lowered distributed program as StableHLO with a "
                 "global, shard_map-style entry.";
   let dependentDialects = [
     "mlir::func::FuncDialect", "stablehlo::StablehloDialect"
   ];
   let description = [{
-    Runs after distributed-search-lowering-pipeline="finalize-schedule=true"
-    and produces a module that XLA compiles with SPMD partitioning and runs
-    on global inputs:
+    Runs after distributed-search-lowering-pipeline and produces a module that
+    XLA compiles with SPMD partitioning and runs on global inputs:
 
     - Each DistributedFunction becomes a func.func of the same name,
       visibility and argument/result attributes. Its argument_shardings and
@@ -334,10 +333,10 @@ def DistributedToStablehloPass
       mhlo.num_partitions (the physical mesh's device count) and
       mhlo.num_replicas = 1.
 
-    Scripts may run it on unfinalized IR, so anything it can't translate (an
-    unlowered collective, a cast away from a function boundary, a body that
-    disagrees with its declared shardings, an unreduced entry result, any
-    other distributed, axis or sdy op) is a diagnostic.
+    Scripts may run it on IR the pipeline has not lowered, so anything it can't
+    translate (an unlowered collective, a cast away from a function boundary,
+    a body that disagrees with its declared shardings, an unreduced entry
+    result, any other distributed, axis or sdy op) is a diagnostic.
   }];
 }
 
@@ -640,12 +639,9 @@ def InlineKernelsPass : Pass<"distributed-inline-kernels", "::mlir::ModuleOp"> {
     the now-empty kernel op.
 
     Runs after distributed-per-device-lowering has fully localized every kernel
-    body, for every candidate reaching schedule-graph-building (not only the
-    search's eventual winner): ScheduleGraphAnalysis needs the dissolved,
-    bare-op shape this pass produces to see real ops with real SSA
-    dependencies in place of an opaque distributed.DistributedKernel wrapper
-    (see ScheduleGraph.h), whether it's building the winner's finalized
-    schedule or scoring a still-disposable clone.
+    body. Downstream passes and readers see real ops with real SSA
+    dependencies, each carrying its distributed.latency, in place of an opaque
+    distributed.DistributedKernel wrapper.
 
     distributed.DistributedCall / distributed.DistributedFunction are a
     function-call boundary and are left untouched here. A kernel inside a
@@ -665,54 +661,16 @@ def LowerCollectivesPass
   let description = [{
     A distributed.Collective's PrimitiveStep chain (CollectiveDecomposer.h's
     planCollective) is a pure-data decomposition plan with no MLIR ops of its
-    own. This pass turns a chosen chain into a real StableHLO op chain, each
-    step's op tagged with a "distributed.primitive_cost" attribute carrying
-    that step's cost fields so a downstream scheduler can read a step's
-    predicted cost straight off the IR instead of recomputing it via a second
-    planCollective call. See CollectivePrimitiveBuilders.h
-    for the exact op chain and attribute shape.
+    own. This pass turns a chosen chain into a real StableHLO op chain; see
+    CollectivePrimitiveBuilders.h for its exact shape.
 
-    Runs for every candidate reaching schedule-graph-building (not only the
-    search's eventual winner), mirroring distributed-inline-kernels:
-    ScheduleGraphAnalysis costs a materialized StableHLO op chain, not
-    an abstract distributed.Collective/Await pair, so every candidate needs
-    this pass's output before it can be scored the same way the eventual
-    winner is. Mesh/device cost parameters come from the unique physical
-    mesh's optional metadata, else abstract defaults (MeshCostMetadata.h),
-    matching every other consumer of planCollective. Replanning a collective
-    independently per invocation, with no state shared across candidates,
-    is what makes running this pass on every disposable scoring clone safe.
-    An unplannable collective fails the pass with a diagnostic rather than
-    being skipped, since a candidate that lowered this far is expected to
-    have every collective plannable.
-  }];
-}
-
-def ReorderSchedulePass
-    : Pass<"distributed-reorder-schedule", "::mlir::ModuleOp"> {
-  let summary = "Physically reorders each block's operations to match the "
-                "admission order the event-DAG simulator predicts.";
-  let dependentDialects = [
-    "enzyme::distributed::DistributedDialect", "stablehlo::StablehloDialect"
-  ];
-  let description = [{
-    Requires the module to already be fully materialized by
-    distributed-inline-kernels and distributed-lower-collectives: it re-runs
-    ScheduleGraph.h's event-DAG builder and ScheduleSimulator.h's timeline
-    simulator over the real ops those passes produced, then reorders each
-    block so its event-bearing ops appear in simulated admission order (the
-    order events leave `ready` and start, not the order they finish).
-
-    Sorting by admission order is topologically valid by construction: the
-    simulator only admits an event once every predecessor has finished, so a
-    predecessor is always admitted no later than its successors. Ops with no
-    ScheduleEvent of their own (axis-algebra/mesh metadata, terminators)
-    travel with the preceding event-bearing op instead of being reordered
-    independently. A distributed.DistributedCall's callee
-    body is reordered too, recursively, via its own fresh simulation.
-
-    Meant to run once, winner-only, on the single search candidate the
-    search ultimately picks.
+    Mesh/device cost parameters come from the unique physical mesh's optional
+    metadata, else abstract defaults (MeshCostMetadata.h), matching every
+    other consumer of planCollective. Each collective is planned
+    independently, with no state shared across invocations. An unplannable
+    collective fails the pass with a diagnostic rather than being skipped,
+    since a candidate that lowered this far is expected to have every
+    collective plannable.
   }];
 }
 
@@ -782,7 +740,7 @@ def AnnotateKernelLatencyPass
     module, so identical kernels, within one module or across search
     candidates, reach the backend once. Afterwards
     every op of every kernel body carries distributed.latency, which is
-    what ScheduleGraph prices kernel ops from. A device_target with no
+    what the search prices kernel ops from. A device_target with no
     registered backend is an error.
   }];
 }
@@ -822,8 +780,8 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
   let options = [
     Option<"dumpCandidates", "dump-candidates", "bool", "false", "Print each scored search candidate, for debugging: the IR with its decisions applied and the parts it was priced from (each kernel's and edge collective's price). Default: false">,
     Option<"dumpKernelModulesTo", "dump-kernel-modules-to", "std::string", "\"\"", "If non-empty, write each kernel the search lowers to price it, as a standalone module of its per-device body, under this directory. A kernel already priced for another candidate is not lowered again, so it is written once. Useful for measuring how many distinct kernel shapes a real search actually visits. Default: \"\"">,
-    Option<"dumpFinalized", "dump-finalized", "bool", "false", "Print the cloned, partially-rewritten IR for each finalized search candidate, for debugging. Default: false">,
-    Option<"dumpBest", "dump-best", "bool", "false", "Print the cloned, partially-rewritten IR for the best search candidate, for debugging. Default: false">,
+    Option<"dumpFinalized", "dump-finalized", "bool", "false", "Print the lowered IR of each finalized search candidate, with its sum of part prices and its parts, for debugging. Default: false">,
+    Option<"dumpBest", "dump-best", "bool", "false", "Print the lowered IR of the best search candidate, with its sum of part prices and its parts, for debugging. Default: false">,
     Option<"disableVerifier", "disable-verifier", "bool", "true", "Disable the MLIR verifier when binding decisions onto, and running the internal lowering pipeline on, candidate clones (the dumps and check-parts), for runtime reasons. Default: true">,
     Option<"beamSize", "beam-size", "int", "100", "Maximum number of candidates retained per generation of the beam search. Default: 100">,
     Option<"logProgress", "log-progress", "bool", "false", "Log the deepest and shallowest axis-decision depth reached across the beam at each generation turnover, out of the total axis count. Useful for tracking how far a long-running search has gotten. Default: false">,
@@ -840,7 +798,7 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"surrogatePrior", "surrogate-prior", "double", "0.0", "Weight of a surrogate prior on MCTS's UCB score, PUCT-style. 0 leaves MCTS unchanged. Default: 0.0">,
     Option<"surrogateDump", "surrogate-dump", "std::string", "\"\"", "Write the fitted surrogate weights and their training data to this path, so the fit can be checked against another solver. Default: empty">,
     Option<"surrogateTarget", "surrogate-target", "std::string", "\"log\"", "What the surrogate regresses on: 'log', which keeps every prediction positive, or 'linear'. Default: log">,
-    Option<"checkParts", "check-parts", "std::string", "\"\"", "Debug check of the leaf pricing: for the first N priced candidates ('all' for every one; empty for none), compares the parts read from the search leaf (each kernel's slots and assignment, each edge collective's layouts and normal form) with the same parts read from the candidate's IR with its decisions applied. The two readings price through the same cache, so prices are not checked independently. A difference fails the search, or with fail-on-bad-candidate off is warned about, counted as a failed candidate and scores -inf. The check also lowers the candidate by the final pipeline and remarks the leaf's sums of kernel and collective prices against the sums of the lowered events (kernels before rounding to nanoseconds), with their deltas. That is not a check, since the lowering can legitimately change the program the leaf prices: FuseCollectives (which can merge chains), MergeAdjacentTrivialKernels and a boundary chain sunk into its consumer (which can duplicate it). Default: empty">
+    Option<"checkParts", "check-parts", "std::string", "\"\"", "Debug check of the leaf pricing: for the first N priced candidates ('all' for every one; empty for none), compares the parts read from the search leaf (each kernel's slots and assignment, each edge collective's layouts and normal form) with the same parts read from the candidate's IR with its decisions applied. The two readings price through the same cache, so prices are not checked independently. A difference fails the search, or with fail-on-bad-candidate off is warned about, counted as a failed candidate and scores -inf. The readings are the hard check. The check also lowers the candidate up to and including kernel inlining, sums its kernels' distributed.latency and its collectives' planCollective durations, and remarks the leaf's sums against them with their deltas. The sum delta is a remark, not a check, since the lowering can legitimately change the program the leaf prices: FuseCollectives (which can merge chains), MergeAdjacentTrivialKernels and a boundary chain sunk into its consumer (which can duplicate it). Default: empty">
   ];
 }
 
@@ -1226,51 +1184,6 @@ def PrintPrimitiveFootprintsPass
     CollectiveCost.h and reports its payloads, latency, per-axis volume and
     demand, and isolated duration as a remark on the module. It exists to
     check the cost formulas against hand-computed numbers.
-  }];
-}
-
-def PrintScheduleGraphPass
-    : Pass<"distributed-print-schedule-graph", "::mlir::ModuleOp"> {
-  let summary = "Debug pass: reports the event DAG of a lowered candidate "
-                "module (ScheduleGraph.h) as remarks.";
-  let dependentDialects = [
-    "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect"
-  ];
-  let description = [{
-    Builds the event DAG (ScheduleGraph.h): one node per op inside every
-    distributed.DistributedKernel body, lasting its distributed.latency
-    (CostBackend.h), and one node per primitive step of every atomic distributed.Collective's
-    decomposed chain (CollectiveDecomposer.h), connected by SSA def-use edges
-    (kernel and collective-chain boundaries bridged by value aliasing, not
-    rewriting). Each node gets a remark with its kind, duration and
-    predecessor node indices; the module gets a summary remark. Collective
-    cost parameters come from the unique physical mesh's optional metadata,
-    else abstract defaults (MeshCostMetadata.h). An unplannable collective
-    makes the whole graph infeasible, reported as a single remark instead of
-    per-node ones.
-  }];
-}
-
-def PrintScheduleCostPass
-    : Pass<"distributed-print-schedule-cost", "::mlir::ModuleOp"> {
-  let summary = "Debug pass: reports the simulated makespan and critical "
-                "path of a lowered candidate module (ScheduleSimulator.h) "
-                "as remarks.";
-  let dependentDialects = [
-    "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect"
-  ];
-  let description = [{
-    Builds the event DAG (ScheduleGraph.h) and runs the discrete-event,
-    max-min fair-share timeline simulator (ScheduleSimulator.h) over it: one
-    remark per top-level node reports its index, kind and simulated
-    start/finish time, and one summary remark on the module reports the
-    predicted makespan and the DAG's own critical path (source to sink node
-    indices, ignoring resource contention; see ScheduleSimulator.h). Mesh
-    cost parameters come from the unique physical mesh's optional metadata,
-    else abstract defaults (MeshCostMetadata.h), matching ScheduleGraph.h's
-    own collective costs. An unplannable collective (or any
-    other cause of ScheduleGraph infeasibility) is reported as a single
-    remark instead of a makespan.
   }];
 }
 

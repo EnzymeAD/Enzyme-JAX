@@ -1,4 +1,5 @@
 // RUN: enzymexlamlir-opt --split-input-file --distributed-atomize-collectives --distributed-lower-collectives %s | FileCheck %s
+// RUN: enzymexlamlir-opt --split-input-file --distributed-atomize-collectives --distributed-print-collective-plan=chain=true %s 2>&1 >/dev/null | FileCheck %s --check-prefix=PLAN
 
 // distributed-lower-collectives runs a collective's chain on its tile in
 // digit shape, one dimension per local digit. Each step slices, scatters,
@@ -1033,12 +1034,16 @@ module @peels_shard_separate_digits {
 // CHECK-NOT: "stablehlo.reduce_scatter"
 // CHECK: "stablehlo.all_reduce"
 // CHECK-SAME: replica_groups = dense<{{\[}}[0, 4], [1, 5], [2, 6], [3, 7]]>
-// CHECK: }) {{.*}}kind = "reduce-scatter"{{.*}}: (tensor<2x2xf32>) -> tensor<2x2xf32>
 // CHECK-NOT: "stablehlo.reduce_scatter"
 // CHECK: "stablehlo.all_to_all"
 // CHECK: "stablehlo.all_to_all"
 // CHECK-NOT: "stablehlo.all_gather"
 // CHECK-NOT: "stablehlo.reduce_scatter"
+// The planner still chooses the peel (reduce-scatter first, all-gather last);
+// the lowering drops the gather and turns the scatter into an all-reduce.
+// PLAN: {{.*}}:[[#@LINE+49]]:{{[0-9]+}}: remark: mesh0:
+// PLAN: step 0: reduce-scatter
+// PLAN: step 3: all-gather
 module @peel_falls_back_to_all_reduce {
   distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [8.0, 0.1, 0.1]}
 

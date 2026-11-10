@@ -43,32 +43,22 @@ void hoistPartitionId(DistributedKernelOp kernelOp);
 
 // Lowering pipeline run on a fully-decided distributed-search candidate: as the
 // real final lowering of the search's winner, or on a disposable clone (see
-// cloneAndApplyDecisions in SearchStrategies.cpp) for the search's dumps and
-// its check-parts comparison. It takes the candidate from physical-axis
-// sharding down through per-kernel local lowering (RefinePartitioningSlots,
-// then PerDeviceLowering), kernel-body cleanup and collective
-// fusion/atomization, and AnnotateKernelLatency.
+// cloneAndApplyDecisions in SearchStrategies.cpp) for the search's dumps. It
+// takes the candidate from physical-axis sharding down through per-kernel local
+// lowering (RefinePartitioningSlots, then PerDeviceLowering), kernel-body
+// cleanup, collective fusion/atomization, AnnotateKernelLatency, kernel
+// inlining and collective lowering.
 //
 // `dumpKernelModulesTo` is forwarded to AnnotateKernelLatency.
-//
-// distributed-inline-kernels and distributed-lower-collectives always run
-// after AnnotateKernelLatency, materializing the kernel-dissolved,
-// collective-lowered IR shape that ScheduleGraphAnalysis needs to build a
-// correct event graph from, for every candidate reaching schedule-graph-
-// building, not only the winner (see cloneAndApplyDecisions in
-// SearchStrategies.cpp for the scoring clone's own use of this pipeline).
-// `finalizeSchedule` gates only the last of the three, distributed-reorder-
-// schedule, which physically reorders ops to match the simulated schedule
-// and is meaningful just once, on the single candidate the search ultimately
-// picks; it defaults to true for the real pipeline, but per-candidate
-// scoring passes false explicitly.
-//
-// `reorderForLogging` also runs distributed-reorder-schedule when
-// `finalizeSchedule` is false, so the 03-final logging checkpoint shows
-// post-reorder IR.
 void buildDistributedSearchLoweringPipeline(
-    OpPassManager &pm, llvm::StringRef dumpKernelModulesTo = "",
-    bool finalizeSchedule = true, bool reorderForLogging = false);
+    OpPassManager &pm, llvm::StringRef dumpKernelModulesTo = "");
+
+// The prefix of that pipeline that stops before collective lowering: kernels
+// are inlined and carry their distributed.latency, and collectives are still
+// abstract, so each can be priced by planCollective.
+void buildDistributedSearchPipelineBeforeCollectiveLowering(
+    OpPassManager &pm, llvm::StringRef dumpKernelModulesTo = "");
+
 void registerDistributedSearchLoweringPipeline();
 
 #define GEN_PASS_DECL

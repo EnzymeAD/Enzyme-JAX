@@ -31,15 +31,6 @@ createUniqueStablehloChannelHandle(MLIRContext *ctx) {
                                            kCollectiveChannelType);
 }
 
-// Tags `stepOp`, the one op a lowered PrimitiveStep becomes, with the step's
-// cost (buildPrimitiveCostAttr) and returns its result.
-Value tagStepCost(OpBuilder &builder, Operation *stepOp,
-                  const PrimitiveStep &step) {
-  stepOp->setAttr("distributed.primitive_cost",
-                  buildPrimitiveCostAttr(builder, step));
-  return stepOp->getResult(0);
-}
-
 // `type` with `dimension` divided by `extent`: the piece of it one device
 // keeps.
 RankedTensorType shrinkDimension(Type type, int64_t dimension, int64_t extent) {
@@ -65,34 +56,6 @@ int64_t extentOf(const PrimitiveStep &step) {
 }
 
 } // namespace
-
-DictionaryAttr buildPrimitiveCostAttr(OpBuilder &builder,
-                                      const PrimitiveStep &step) {
-  SmallVector<NamedAttribute> fields;
-  fields.push_back(
-      builder.getNamedAttr("kind", builder.getStringAttr(toString(step.kind))));
-  fields.push_back(builder.getNamedAttr(
-      "payload_in", builder.getI64IntegerAttr(step.payloadIn)));
-  fields.push_back(builder.getNamedAttr(
-      "payload_out", builder.getI64IntegerAttr(step.payloadOut)));
-  fields.push_back(
-      builder.getNamedAttr("latency", builder.getF64FloatAttr(step.latency)));
-  fields.push_back(builder.getNamedAttr(
-      "transfer_time", builder.getF64FloatAttr(step.transferTime)));
-  fields.push_back(builder.getNamedAttr(
-      "isolated_duration", builder.getF64FloatAttr(step.isolatedDuration())));
-  fields.push_back(builder.getNamedAttr(
-      "volume", builder.getArrayAttr(llvm::to_vector<4>(
-                    llvm::map_range(step.volume, [&](double v) -> Attribute {
-                      return builder.getF64FloatAttr(v);
-                    })))));
-  fields.push_back(builder.getNamedAttr(
-      "rho", builder.getArrayAttr(llvm::to_vector<4>(
-                 llvm::map_range(step.rho, [&](double r) -> Attribute {
-                   return builder.getF64FloatAttr(r);
-                 })))));
-  return builder.getDictionaryAttr(fields);
-}
 
 DenseIntElementsAttr
 createReplicaGroupsFromStepAtoms(ArrayRef<StepAtom> atoms,
@@ -148,7 +111,7 @@ Value buildAllReduceStep(OpBuilder &builder, Location loc, Value operand,
       /*use_global_device_ids=*/true);
   IRMapping mapper;
   reductionBody.cloneInto(&allReduceOp.getComputation(), mapper);
-  return tagStepCost(builder, allReduceOp, step);
+  return allReduceOp->getResult(0);
 }
 
 Value buildReduceScatterStep(OpBuilder &builder, Location loc, Value operand,
@@ -166,7 +129,7 @@ Value buildReduceScatterStep(OpBuilder &builder, Location loc, Value operand,
       /*use_global_device_ids=*/true);
   IRMapping mapper;
   reductionBody.cloneInto(&reduceScatterOp.getComputation(), mapper);
-  return tagStepCost(builder, reduceScatterOp, step);
+  return reduceScatterOp->getResult(0);
 }
 
 Value buildAllGatherStep(OpBuilder &builder, Location loc, Value operand,
@@ -182,7 +145,7 @@ Value buildAllGatherStep(OpBuilder &builder, Location loc, Value operand,
       static_cast<uint64_t>(dimension), replicaGroups,
       createUniqueStablehloChannelHandle(builder.getContext()),
       /*use_global_device_ids=*/true);
-  return tagStepCost(builder, allGatherOp, step);
+  return allGatherOp->getResult(0);
 }
 
 Value buildAllToAllStep(OpBuilder &builder, Location loc, Value operand,
@@ -201,7 +164,7 @@ Value buildAllToAllStep(OpBuilder &builder, Location loc, Value operand,
       static_cast<uint64_t>(splitDimension),
       static_cast<uint64_t>(concatDimension), static_cast<uint64_t>(extent),
       replicaGroups, createUniqueStablehloChannelHandle(builder.getContext()));
-  return tagStepCost(builder, allToAllOp, step);
+  return allToAllOp->getResult(0);
 }
 
 namespace {
@@ -364,7 +327,7 @@ Value buildPermuteStep(OpBuilder &builder, Location loc, Value operand,
   auto permuteOp = builder.create<stablehlo::CollectivePermuteOp>(
       loc, operand.getType(), operand, sourceTargetPairs,
       createUniqueStablehloChannelHandle(builder.getContext()));
-  return tagStepCost(builder, permuteOp, step);
+  return permuteOp->getResult(0);
 }
 
 Value buildLocalSliceStep(OpBuilder &builder, Location loc, Value operand,
@@ -407,7 +370,7 @@ Value buildLocalSliceStep(OpBuilder &builder, Location loc, Value operand,
   auto sliceOp = builder.create<stablehlo::DynamicSliceOp>(
       loc, resultType, operand, startIndices,
       builder.getDenseI64ArrayAttr(resultType.getShape()));
-  return tagStepCost(builder, sliceOp, step);
+  return sliceOp->getResult(0);
 }
 
 } // namespace mlir::enzyme::distributed

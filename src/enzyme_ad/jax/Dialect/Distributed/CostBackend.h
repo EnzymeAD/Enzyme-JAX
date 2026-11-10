@@ -16,8 +16,7 @@ namespace mlir::enzyme::distributed {
 
 // Discardable attribute holding a schedulable op's single-device latency: an
 // f64 count of nanoseconds, at least 0 (checked by
-// DistributedDialect::verifyOperationAttribute). ScheduleGraph prices a
-// Compute node from it alone.
+// DistributedDialect::verifyOperationAttribute). It is the op's whole price.
 inline constexpr llvm::StringLiteral kLatencyAttrName = "distributed.latency";
 
 // The latency `op` carries, if any.

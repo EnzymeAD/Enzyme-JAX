@@ -3,11 +3,10 @@
 // distributed-lower-collectives replaces an atomic distributed.Collective/
 // Await pair with the real StableHLO op chain its decomposition plan
 // (planCollective, CollectiveDecomposer.h) calls for: one plain StableHLO op
-// per PrimitiveStep, each tagged with a distributed.primitive_cost dictionary
-// attribute carrying that step's own cost fields. Every RUN line atomizes the
-// input first, since planCollective requires an atomic collective. CHECK
-// lines below only pin the shape that matters (the op chain and its cost
-// attribute); the atomization preamble above it is left unchecked.
+// per PrimitiveStep. Every RUN line atomizes the input first, since
+// planCollective requires an atomic collective. CHECK lines below only pin the
+// shape that matters (the op chain); the atomization preamble above it is left
+// unchecked.
 
 // All-reduce: a single stablehlo.all_reduce.
 // CHECK-LABEL: module @all_reduce {
@@ -16,7 +15,7 @@
 // CHECK-SAME: replica_groups = dense<{{\[}}[0, 1]]> : tensor<1x2xi64>
 // CHECK-SAME: use_global_device_ids
 // CHECK:   stablehlo.add
-// CHECK: }) {distributed.primitive_cost = {isolated_duration = {{.*}} : f64, kind = "all-reduce", latency = {{.*}} : f64, payload_in = 16 : i64, payload_out = 16 : i64, rho = [1.000000e+00], transfer_time = {{.*}} : f64, volume = [{{.*}}]}} : (tensor<4xf32>) -> tensor<4xf32>
+// CHECK: }) : (tensor<4xf32>) -> tensor<4xf32>
 // CHECK-NOT: distributed.Collective
 // CHECK-NOT: distributed.Await
 module @all_reduce {
@@ -67,7 +66,7 @@ module @all_reduce {
 // CHECK-SAME: scatter_dimension = 0
 // CHECK-SAME: use_global_device_ids
 // CHECK:   stablehlo.maximum
-// CHECK: }) {distributed.primitive_cost = {isolated_duration = {{.*}} : f64, kind = "reduce-scatter", latency = {{.*}} : f64, payload_in = 16 : i64, payload_out = 8 : i64, rho = [1.000000e+00], transfer_time = {{.*}} : f64, volume = [{{.*}}]}} : (tensor<2x2xf32>) -> tensor<1x2xf32>
+// CHECK: }) : (tensor<2x2xf32>) -> tensor<1x2xf32>
 // CHECK: stablehlo.reshape %[[SCATTERED]] : (tensor<1x2xf32>) -> tensor<2xf32>
 // CHECK-NOT: distributed.Collective
 // CHECK-NOT: distributed.Await
@@ -114,7 +113,7 @@ module @reduce_scatter {
 // CHECK: %[[GATHERED:.+]] = "stablehlo.all_gather"(%[[DIGITS]])
 // CHECK-SAME: all_gather_dim = 0
 // CHECK-SAME: use_global_device_ids
-// CHECK-SAME: {distributed.primitive_cost = {isolated_duration = {{.*}} : f64, kind = "all-gather", latency = {{.*}} : f64, payload_in = 8 : i64, payload_out = 16 : i64, rho = [1.000000e+00], transfer_time = {{.*}} : f64, volume = [{{.*}}]}} : (tensor<1x2xf32>) -> tensor<2x2xf32>
+// CHECK-SAME: : (tensor<1x2xf32>) -> tensor<2x2xf32>
 // CHECK: stablehlo.reshape %[[GATHERED]] : (tensor<2x2xf32>) -> tensor<4xf32>
 // CHECK-NOT: distributed.Collective
 // CHECK-NOT: distributed.Await
@@ -161,7 +160,7 @@ module @all_gather {
 // CHECK-SAME: concat_dimension = 2
 // CHECK-SAME: split_count = 2
 // CHECK-SAME: split_dimension = 0
-// CHECK-SAME: {distributed.primitive_cost = {isolated_duration = {{.*}} : f64, kind = "all-to-all", latency = {{.*}} : f64, payload_in = 16 : i64, payload_out = 16 : i64, rho = [1.000000e+00], transfer_time = {{.*}} : f64, volume = [{{.*}}]}} : (tensor<2x2x1xf32>) -> tensor<1x2x2xf32>
+// CHECK-SAME: : (tensor<2x2x1xf32>) -> tensor<1x2x2xf32>
 // CHECK: stablehlo.reshape %[[EXCHANGED]] : (tensor<1x2x2xf32>) -> tensor<2x2xf32>
 // CHECK-NOT: distributed.Collective
 // CHECK-NOT: distributed.Await
@@ -208,7 +207,7 @@ module @tile_to_tile {
 // CHECK: %[[IN:.+]] = tensor.empty() : tensor<4xf32>
 // CHECK: "stablehlo.collective_permute"(%[[IN]])
 // CHECK-SAME: source_target_pairs = dense<{{\[}}[0, 0], [1, 2], [2, 1], [3, 3]]> : tensor<4x2xi64>
-// CHECK-SAME: {distributed.primitive_cost = {isolated_duration = {{.*}} : f64, kind = "permute", latency = {{.*}} : f64, payload_in = 16 : i64, payload_out = 16 : i64, rho = [1.000000e+00, 1.000000e+00], transfer_time = {{.*}} : f64, volume = [{{.*}}, {{.*}}]}} : (tensor<4xf32>) -> tensor<4xf32>
+// CHECK-SAME: : (tensor<4xf32>) -> tensor<4xf32>
 // CHECK-NOT: distributed.Collective
 // CHECK-NOT: distributed.Await
 module @permute {
@@ -248,9 +247,8 @@ module @permute {
 
 // -----
 
-// Local slice: no StableHLO collective, just a cost-tagged
-// stablehlo.dynamic_slice at the per-device coordinate along the mesh axis,
-// decoded from stablehlo.partition_id (id / idStride % extent). It cuts the
+// Local slice: no StableHLO collective, just a stablehlo.dynamic_slice at the per-device coordinate along the mesh
+// axis, decoded from stablehlo.partition_id (id / idStride % extent). It cuts the
 // input's major digit, dimension 0 of the digit-shaped operand.
 // CHECK-LABEL: module @local_slice {
 // CHECK: %[[IN:.+]] = tensor.empty() : tensor<4xf32>
@@ -265,7 +263,7 @@ module @permute {
 // CHECK: %[[START_IDX:.+]] = stablehlo.multiply %[[COORD]], %[[CHUNK]] : tensor<i64>
 // CHECK: %[[ZERO:.+]] = stablehlo.constant dense<0> : tensor<i64>
 // CHECK: %[[SLICED:.+]] = stablehlo.dynamic_slice %[[DIGITS]], %[[START_IDX]], %[[ZERO]], sizes = [1, 2]
-// CHECK-SAME: {distributed.primitive_cost = {isolated_duration = 0.000000e+00 : f64, kind = "local-slice", latency = 0.000000e+00 : f64, payload_in = 16 : i64, payload_out = 8 : i64, rho = [0.000000e+00], transfer_time = 0.000000e+00 : f64, volume = [0.000000e+00]}} : (tensor<2x2xf32>, tensor<i64>, tensor<i64>) -> tensor<1x2xf32>
+// CHECK-SAME: : (tensor<2x2xf32>, tensor<i64>, tensor<i64>) -> tensor<1x2xf32>
 // CHECK: stablehlo.reshape %[[SLICED]] : (tensor<1x2xf32>) -> tensor<2xf32>
 // CHECK-NOT: distributed.Collective
 // CHECK-NOT: distributed.Await
@@ -313,9 +311,7 @@ module @local_slice {
 // CHECK: %[[DIGITS:.+]] = stablehlo.reshape %[[IN]] : (tensor<64xi8>) -> tensor<4x16xi8>
 // CHECK: %[[SCATTERED:.+]] = "stablehlo.reduce_scatter"(%[[DIGITS]])
 // CHECK-SAME: scatter_dimension = 0
-// CHECK: }) {distributed.primitive_cost = {isolated_duration = 7.001000e+03 : f64, kind = "reduce-scatter", latency = {{.*}} : f64, payload_in = 64 : i64, payload_out = 16 : i64
 // CHECK: "stablehlo.all_reduce"(%[[SCATTERED]])
-// CHECK: }) {distributed.primitive_cost = {isolated_duration = 7.001000e+03 : f64, kind = "all-reduce", latency = {{.*}} : f64, payload_in = 16 : i64, payload_out = 16 : i64
 // CHECK-NOT: distributed.Collective
 // CHECK-NOT: distributed.Await
 module @peel_not_cheaper_uniform_bandwidth {
@@ -374,7 +370,7 @@ module @peel_not_cheaper_uniform_bandwidth {
 // CHECK-SAME: replica_groups = dense<{{\[}}[0, 1], [2, 3]]> : tensor<2x2xi64>
 // CHECK-SAME: use_global_device_ids
 // CHECK:   stablehlo.add
-// CHECK: }) {distributed.primitive_cost = {isolated_duration = {{.*}} : f64, kind = "all-reduce", latency = {{.*}} : f64, payload_in = 8 : i64, payload_out = 8 : i64, rho = [1.000000e+00], transfer_time = {{.*}} : f64, volume = [{{.*}}]}} : (tensor<8xi8>) -> tensor<8xi8>
+// CHECK: }) : (tensor<8xi8>) -> tensor<8xi8>
 // CHECK-NOT: distributed.Collective
 // CHECK-NOT: distributed.Await
 module @partial_axis_all_reduce {
@@ -614,7 +610,7 @@ module @all_reduce_minor_axis {
 // CHECK: %[[IN:.+]] = tensor.empty() : tensor<8xf32>
 // CHECK: "stablehlo.collective_permute"(%[[IN]])
 // CHECK-SAME: source_target_pairs = dense<{{\[}}[0, 0], [1, 4], [2, 1], [3, 5], [4, 2], [5, 6], [6, 3], [7, 7]]> : tensor<8x2xi64>
-// CHECK-SAME: {distributed.primitive_cost = {isolated_duration = {{.*}} : f64, kind = "permute", latency = {{.*}} : f64, payload_in = 32 : i64, payload_out = 32 : i64, rho = [{{.*}}, {{.*}}, {{.*}}], transfer_time = {{.*}} : f64, volume = [{{.*}}, {{.*}}, {{.*}}]}} : (tensor<8xf32>) -> tensor<8xf32>
+// CHECK-SAME: : (tensor<8xf32>) -> tensor<8xf32>
 // CHECK-NOT: distributed.Collective
 // CHECK-NOT: distributed.Await
 module @permute3 {

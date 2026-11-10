@@ -461,7 +461,7 @@ std::shared_ptr<Node> runMcts(
       path.push_back(node);
     }
 
-    // Simulate.
+    // Rollout: complete the leaf with random or greedy steps.
     auto leaf = node;
     int randomSteps = 0;
     while (!leaf->finalized() &&

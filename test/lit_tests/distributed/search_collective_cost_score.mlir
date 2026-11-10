@@ -19,8 +19,7 @@
 //
 // A dot_general's roofline time is max(flops/F, bytes/M) (ComputeCost.cpp);
 // at this shape bytes/M is negligible next to flops/F, so the kernel's latency
-// is 2*M*N*K/F ns, not rounded (it is rounded only where the schedule
-// simulation takes an event duration):
+// is 2*M*N*K/F ns, not rounded:
 //
 //   - unsharded 64x128 . 128x64:             2*64*64*128/1e6 = 1.048576
 //   - contracting unsharded, one output dim  2*64*32*128/1e6 = 0.524288
