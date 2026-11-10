@@ -1,10 +1,10 @@
-// RUN: enzymexlamlir-opt %s --distributed-search-lowering-pipeline="finalize-schedule=false" | FileCheck %s --check-prefix=NOFINAL
-// RUN: enzymexlamlir-opt %s --distributed-search-lowering-pipeline="finalize-schedule=false" 2>&1 >/dev/null | FileCheck %s --check-prefix=REMARK
+// RUN: enzymexlamlir-opt %s --distributed-search-lowering-pipeline="per-device-lowering=false finalize-schedule=false" | FileCheck %s --check-prefix=NOFINAL
+// RUN: enzymexlamlir-opt %s --distributed-search-lowering-pipeline="per-device-lowering=false finalize-schedule=false" 2>&1 >/dev/null | FileCheck %s --check-prefix=REMARK
 // RUN: rm -rf %t.dir && mkdir -p %t.dir
-// RUN: enzymexlamlir-opt %s --distributed-search-lowering-pipeline="dump-kernel-modules-to=%t.dir finalize-schedule=false" -o /dev/null 2>/dev/null
+// RUN: enzymexlamlir-opt %s --distributed-search-lowering-pipeline="per-device-lowering=false dump-kernel-modules-to=%t.dir finalize-schedule=false" -o /dev/null 2>/dev/null
 // RUN: ls %t.dir | wc -l | FileCheck %s --check-prefix=DUMPCOUNT
 // DUMPCOUNT: 1
-// RUN: enzymexlamlir-opt %s --distributed-search-lowering-pipeline | FileCheck %s --check-prefix=FINAL
+// RUN: enzymexlamlir-opt %s --distributed-search-lowering-pipeline="per-device-lowering=false" | FileCheck %s --check-prefix=FINAL
 
 // End-to-end smoke test for buildDistributedSearchLoweringPipeline
 // (--distributed-search-lowering-pipeline), which otherwise has no lit
@@ -28,6 +28,9 @@
 // structural churn at every stage make that brittle to the point of
 // meaninglessness, per this repo's convention for pipeline-level tests);
 // instead this checks structural anchors.
+//
+// Every run sets per-device-lowering=false: the all-reduce's result is unused,
+// which the per-device lowering rejects.
 //
 // distributed-inline-kernels and distributed-lower-collectives always run
 // regardless of finalize-schedule: every candidate reaching schedule-graph-
@@ -93,7 +96,7 @@ module {
       -> (tensor<8xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[]] : unreduced_axes = []>]>
       axes () {
   ^bb0(%a: tensor<8xf32>):
-    %c = stablehlo.multiply %a, %a {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[]] : unreduced_axes = []>]>} : tensor<8xf32>
+    %c = stablehlo.multiply %a, %a {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[]] : unreduced_axes = []>, <dim_partitioning_axes = [[]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[]] : unreduced_axes = []>]>} : tensor<8xf32>
     distributed.DistributedYield (%c : tensor<8xf32>)
   }
 

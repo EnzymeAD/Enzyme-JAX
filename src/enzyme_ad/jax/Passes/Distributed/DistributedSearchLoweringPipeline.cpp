@@ -191,8 +191,8 @@ struct DistributedSearchLoweringPipelineOptions
           "(canonicalize-sharded-factor-order, inline-device-local-axes, "
           "lower-kernels). It does not lower logical axes: "
           "lower-logical-axes has no effect with it, and a logical axis "
-          "fails the pass. Default: false"),
-      llvm::cl::init(false)};
+          "fails the pass. Default: true"),
+      llvm::cl::init(true)};
 };
 } // namespace
 

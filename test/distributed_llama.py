@@ -128,8 +128,9 @@ def build_pipeline_argv(physical_mesh_config_path, kernel_modules_dir=""):
     args = search_pipeline_prefix(
         physical_mesh_config_path, SEARCH_BEAM_SIZE, WHOLE_PROGRAM
     )
-    # The registered pipeline is exactly what the search scores each candidate
-    # with, so the real lowering cannot drift from it.
+    # The registered pipeline is what the search scores each candidate with,
+    # except that candidates lower their kernels through the kernel-level chain
+    # and this final lowering uses the per-device default.
     if kernel_modules_dir:
         args.append(
             f"--distributed-search-lowering-pipeline=dump-kernel-modules-to={kernel_modules_dir}"

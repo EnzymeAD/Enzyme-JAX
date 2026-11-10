@@ -926,15 +926,25 @@ static OwningOpRef<ModuleOp> cloneAndApplyDecisions(
   // buildDistributedSearchLoweringPipeline): scoring needs the same fully
   // materialized IR shape (no kernel wrappers, no abstract collectives) that
   // ScheduleGraphAnalysis builds its cost graph from on the eventual winner,
-  // so a candidate's simulated score can never disagree with how it would
-  // actually be costed once chosen. Only schedule reordering (a physical IR
-  // rewrite with nothing left for scoring to read afterward) is gated to the
-  // winner alone, except that it also runs for every candidate when logging
-  // is active (reorderForLogging), so each 03-final checkpoint is
-  // post-reorder.
+  // so a candidate is scored on the IR shape the winner is costed on. Only
+  // schedule reordering (a physical IR rewrite with nothing left for scoring
+  // to read afterward) is gated to the winner alone, except that it also runs
+  // for every candidate when logging is active (reorderForLogging), so each
+  // 03-final checkpoint is post-reorder.
+  //
+  // Candidates lower their kernels through the kernel-level normalization
+  // chain, not the per-device lowering of the winner's final pipeline. The
+  // per-device lowering rejects some kernels the chain accepts
+  // (position-dependent or multi-factor strided dimensions, ops without a
+  // sharding rule, operands whose layout disagrees with their producer,
+  // strided entry boundaries the export can't express), and under
+  // fail-on-bad-candidate one rejected candidate would abort the search. On
+  // kernels both accept, the two lower to equivalent per-device programs; a
+  // winner the chain accepts can still fail the final lowering.
   buildDistributedSearchLoweringPipeline(
       pm, /*lowerLogicalAxes=*/false, dumpKernelModulesTo,
-      /*finalizeSchedule=*/false, /*reorderForLogging=*/loggingActive);
+      /*finalizeSchedule=*/false, /*reorderForLogging=*/loggingActive,
+      /*perDeviceLowering=*/false);
   pipelineOk = succeeded(pm.run(*clonedModule));
   return clonedModule;
 }

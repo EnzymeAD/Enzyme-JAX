@@ -10,7 +10,9 @@
 // description). Every checkpoint-dump instance in the pipeline must see
 // logging_root present and logging_candidate_uid absent, and do nothing: no
 // crash and no stray log entry.
-// RUN: enzymexlamlir-opt %s --set-distributed-logging="root=%t.dir module-name=winner" --distributed-search-lowering-pipeline -o %t.out.mlir
+// The input's collective result is unused, which the per-device lowering
+// rejects, so this run sets per-device-lowering=false.
+// RUN: enzymexlamlir-opt %s --set-distributed-logging="root=%t.dir module-name=winner" --distributed-search-lowering-pipeline="per-device-lowering=false" -o %t.out.mlir
 // RUN: FileCheck %s < %t.out.mlir
 // RUN: find %t.dir/winner-*/Candidates -mindepth 1 | wc -l | FileCheck %s --check-prefix=NOCANDIDATES
 
@@ -64,7 +66,7 @@ module {
       -> (tensor<8xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[]] : unreduced_axes = []>]>
       axes () {
   ^bb0(%a: tensor<8xf32>):
-    %c = stablehlo.multiply %a, %a {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[]] : unreduced_axes = []>]>} : tensor<8xf32>
+    %c = stablehlo.multiply %a, %a {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[]] : unreduced_axes = []>, <dim_partitioning_axes = [[]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[]] : unreduced_axes = []>]>} : tensor<8xf32>
     distributed.DistributedYield (%c : tensor<8xf32>)
   }
 

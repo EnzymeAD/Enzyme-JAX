@@ -33,10 +33,9 @@ Operation *findShardyIR(Operation *root);
 // either for scoring (a disposable clone, see cloneAndApplyDecisions in
 // SearchStrategies.cpp) or as the real final lowering of the search's
 // winner. It takes the candidate from physical-axis sharding down through
-// per-kernel local lowering (RefinePartitioningSlots,
-// CanonicalizeShardedFactorOrder, InlineDeviceLocalAxes, LowerKernels),
-// kernel-body cleanup and collective fusion/atomization, and
-// AnnotateKernelLatency.
+// per-kernel local lowering (RefinePartitioningSlots, then PerDeviceLowering
+// or the kernel-level chain, see `perDeviceLowering`), kernel-body cleanup
+// and collective fusion/atomization, and AnnotateKernelLatency.
 //
 // `lowerLogicalAxes` should normally stay true: candidates reaching this
 // pipeline are expected to already have every logical axis decided (e.g. by
@@ -64,11 +63,11 @@ Operation *findShardyIR(Operation *root);
 // `perDeviceLowering` replaces CanonicalizeShardedFactorOrder,
 // InlineDeviceLocalAxes and LowerKernels with PerDeviceLowering, which lowers
 // each kernel and edge collective from the sharding assignment it declares.
-// It is off by default.
+// It is on by default; false selects the kernel-level normalization chain.
 void buildDistributedSearchLoweringPipeline(
     OpPassManager &pm, bool lowerLogicalAxes = true,
     llvm::StringRef dumpKernelModulesTo = "", bool finalizeSchedule = true,
-    bool reorderForLogging = false, bool perDeviceLowering = false);
+    bool reorderForLogging = false, bool perDeviceLowering = true);
 void registerDistributedSearchLoweringPipeline();
 
 #define GEN_PASS_DECL
