@@ -4,6 +4,7 @@
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/Pass/PassManager.h"
 
+#include "src/enzyme_ad/jax/Dialect/Distributed/CollectiveCost.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/CostBackend.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/CostCache.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
@@ -44,10 +45,11 @@ private:
 // `kernelModule` printed without locations.
 std::string printWithoutLocations(ModuleOp kernelModule);
 
-// Writes `kernelModule`, the simplified module buildKernelBodyModule built from
-// `kernelOp`, as a new file under `directory`, which is created if needed.
-LogicalResult dumpKernelModule(DistributedKernelOp kernelOp,
-                               ModuleOp kernelModule, StringRef directory);
+// Writes `kernelModule`, the simplified module built from `op` (a kernel, or
+// the operator a derivation unit's term is lowered for), as a new file
+// `<stem>-<unique>.mlir` under `directory`, which is created if needed.
+LogicalResult dumpKernelModule(Operation *op, ModuleOp kernelModule,
+                               StringRef directory, StringRef stem = "kernel");
 
 // The key of the text level of the CostCache: a digest of the backend, the
 // target and the simplified kernel module, which together determine the
@@ -106,8 +108,11 @@ struct KernelCost {
   std::optional<double> latency;
   // Why the kernel can't be priced; set exactly when `latency` is empty.
   std::string rejection;
-  // Whether the structural level of the cache already held the kernel.
+  // Whether the structural level of the cache already held the kernel (the
+  // unit level, for a derivation unit).
   bool cached = false;
+  // For a derivation unit, its plan and price as cached.
+  std::optional<CostCache::UnitEntry> unit;
 };
 
 // A kernel's canonical slots: for each slot in order, its factors of extent
@@ -120,6 +125,14 @@ struct KernelCost {
 // `[s(axis 1, 2)], [L2], [s(axis 0, 2)]` and `[s(axis 0, 2)], [L2],
 // [s(axis 1, 2)]` both print as `[d0:2][L2][d1:2]`.
 std::string canonicalSlots(const KernelReading &reading);
+
+// Everything that determines a kernel's lowering besides its slots: its
+// standalone body module, shardings and types, hashed. Fails with an error on
+// the kernel when its body module can't be built.
+FailureOr<std::string> kernelFingerprint(DistributedKernelOp kernel);
+
+// The SHA-256 of `text`, in hex: how the cache levels' keys are digested.
+std::string sha256Hex(llvm::StringRef text);
 
 // Prices a kernel's lowered single-device program through the shared
 // CostCache, without lowering the module the kernel sits in.
@@ -144,6 +157,9 @@ std::string canonicalSlots(const KernelReading &reading);
 // shares one simplifier PassManager, which is fine while the search is
 // single-threaded. Only the CostCache maps are safe to use concurrently.
 //
+// A kernel marked as a derivation unit is priced from its fixed plan instead
+// (priceUnit), through the unit level of the cache.
+//
 // Needs the func, axis, distributed, stablehlo and Shardy dialects loaded.
 class KernelCostQuery {
 public:
@@ -162,7 +178,31 @@ private:
   FailureOr<std::string> lower(DistributedKernelOp kernel,
                                const KernelReading &reading);
 
+  // The cost of the derivation unit `kernel`: its plan at the contract its
+  // body op reads at `reading` (choosePlan), each term priced like a kernel,
+  // summed. A dft or twiddle term is lowered alone through its kind's base
+  // case in a scratch kernel module that the backend annotates; a relayout is
+  // the collective between its two layouts. A unit with no plan, or a term
+  // that can't be lowered or planned, is cached as rejected with the errors
+  // raised (UnitCost.cpp).
+  KernelCost priceUnit(DistributedKernelOp kernel,
+                       const KernelReading &reading);
+  // The plan of the unit whose body op is `op` and the prices of its terms.
+  // Fails with errors emitted.
+  // `unitKey` names the unit in dumped term modules.
+  FailureOr<CostCache::UnitEntry> planUnit(Operation *op,
+                                           const TermAssignment &contract,
+                                           llvm::StringRef unitKey);
+  // The latency of the base case of `entry` lowered on `op` at `assignment`,
+  // through the text level of the cache. A non-empty `dumpKernelModulesTo`
+  // writes the simplified module as `<dumpStem>-<unique>.mlir`. Fails with
+  // errors emitted.
+  FailureOr<double> lowerTerm(const GrammarKindEntry &entry, Operation *op,
+                              const TermAssignment &assignment,
+                              llvm::StringRef dumpStem);
+
   CostSetup setup;
+  MeshCostParams meshParams;
   std::string dumpKernelModulesTo;
   KernelModuleSimplifier simplifier;
 };

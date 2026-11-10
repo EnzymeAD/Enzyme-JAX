@@ -22,4 +22,23 @@ DerivationCache &getDerivationCache(MLIRContext *context) {
   return dialect->getDerivationCache();
 }
 
+InternedKey internKey(DerivationCache::Access &derivation, Operation *op,
+                      const GrammarDescription &description) {
+  auto [keyId, keyAxisMap] = derivation.expander.intern(
+      TypedDescription{description, llvm::to_vector(op->getOperandTypes()),
+                       llvm::to_vector(op->getResultTypes())});
+  SmallVector<uint64_t> extents(
+      derivation.expander.key(keyId).getRoles().getAxisExtents());
+  return InternedKey{keyId, std::move(keyAxisMap), std::move(extents)};
+}
+
+CanonicalString getBaseString(DerivationCache::Access &derivation, KeyId key) {
+  return StringDomain::terminal(derivation.expander.key(key));
+}
+
+FailureOr<ArrayRef<ParetoEntry>>
+lookupFrontier(DerivationCache::Access &derivation, Operation *op, KeyId key) {
+  return derivation.engine.set(key, op->getLoc());
+}
+
 } // namespace mlir::enzyme::distributed

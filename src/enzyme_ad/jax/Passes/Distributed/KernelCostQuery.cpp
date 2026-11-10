@@ -14,6 +14,7 @@
 #include "llvm/Support/SHA256.h"
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/PerDeviceLowering.h"
@@ -22,27 +23,27 @@ namespace mlir::enzyme::distributed {
 
 using Kind = SlotFactor::Kind;
 
-// Writes `kernelModule`, the simplified module buildKernelBodyModule built
-// from `kernelOp`, under `directory`.
+// Writes `kernelModule`, the simplified module built from `op`, under
+// `directory`.
 //
 // Dumps are written by many kernels, candidates and runs into one directory, so
 // a name keyed on an index would collide. createUniqueFile gives each an
-// atomically-created, randomly-suffixed name; nothing maps a dump back to the
-// kernel that produced it.
-LogicalResult dumpKernelModule(DistributedKernelOp kernelOp,
-                               ModuleOp kernelModule, StringRef directory) {
+// atomically-created, randomly-suffixed name after `stem`; nothing but the stem
+// maps a dump back to what produced it.
+LogicalResult dumpKernelModule(Operation *op, ModuleOp kernelModule,
+                               StringRef directory, StringRef stem) {
   if (auto ec = llvm::sys::fs::create_directories(directory)) {
-    return kernelOp.emitError() << "failed to create kernel dump directory '"
-                                << directory << "': " << ec.message();
+    return op->emitError() << "failed to create kernel dump directory '"
+                           << directory << "': " << ec.message();
   }
 
   SmallString<128> model(directory);
-  llvm::sys::path::append(model, "kernel-%%%%%%.mlir");
+  llvm::sys::path::append(model, stem + "-%%%%%%.mlir");
 
   int fd;
   SmallString<128> path;
   if (auto ec = llvm::sys::fs::createUniqueFile(model, fd, path)) {
-    return kernelOp.emitError()
+    return op->emitError()
            << "failed to create a unique kernel dump file under '" << directory
            << "': " << ec.message();
   }
@@ -88,7 +89,7 @@ std::string printWithoutLocations(ModuleOp kernelModule) {
   return text;
 }
 
-static std::string sha256Hex(StringRef text) {
+std::string sha256Hex(StringRef text) {
   return llvm::toHex(llvm::SHA256::hash(llvm::arrayRefFromStringRef(text)));
 }
 
@@ -167,10 +168,6 @@ std::string canonicalSlots(const KernelReading &reading) {
   return text;
 }
 
-namespace {
-
-// Everything that determines a kernel's lowering besides its slots: its
-// standalone body module, shardings and types, hashed.
 FailureOr<std::string> kernelFingerprint(DistributedKernelOp kernel) {
   FailureOr<ModuleOp> body = buildKernelBodyModule(kernel);
   if (failed(body))
@@ -186,6 +183,8 @@ FailureOr<std::string> kernelFingerprint(DistributedKernelOp kernel) {
   llvm::interleaveComma(kernel.getResultTypes(), os);
   return sha256Hex(text);
 }
+
+namespace {
 
 // The product, built at `builder`, of the factors of `slot` that take a digit:
 // physical factors of `meshAxes` and device-local factors, each on a new axis.
@@ -270,7 +269,9 @@ FailureOr<ScratchKernel> buildScratchKernel(PhysicalMeshOp mesh,
 
 KernelCostQuery::KernelCostQuery(CostSetup setup,
                                  llvm::StringRef dumpKernelModulesTo)
-    : setup(std::move(setup)), dumpKernelModulesTo(dumpKernelModulesTo.str()),
+    : setup(std::move(setup)),
+      meshParams(meshCostParamsFromPhysicalMesh(this->setup.mesh)),
+      dumpKernelModulesTo(dumpKernelModulesTo.str()),
       simplifier(this->setup.mesh.getContext()) {}
 
 FailureOr<std::string> KernelCostQuery::lower(DistributedKernelOp kernel,
@@ -316,8 +317,7 @@ KernelCost KernelCostQuery::price(DistributedKernelOp kernel,
   // Checked before the structural cache: a unit and an ordinary kernel with
   // the same text would otherwise share an entry.
   if (kernel->hasAttr(kDerivationUnitAttrName))
-    return KernelCost{std::nullopt, "a derivation unit has no price yet",
-                      /*cached=*/false};
+    return priceUnit(kernel, reading);
   CostCache &cache = getCostCache(kernel.getContext());
   ErrorCollector errors(kernel.getContext(), "the kernel can't be lowered");
 

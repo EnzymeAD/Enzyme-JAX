@@ -191,8 +191,6 @@ FailureOr<KernelPart> readKernelPart(DistributedKernelOp kernel,
   return part;
 }
 
-namespace {
-
 std::string meshParamsKey(const MeshCostParams &params) {
   std::string text;
   llvm::raw_string_ostream os(text);
@@ -210,9 +208,6 @@ std::string meshParamsKey(const MeshCostParams &params) {
   return text;
 }
 
-// The cost of `normalized` on a mesh with `params`, memoized in the CostCache
-// under the normal form and the parameters, which determine the plan.
-// `cached` says whether the memo already held it.
 CostCache::CollectiveEntry
 priceNormalized(const NormalizedCollective &normalized,
                 const MeshCostParams &params, MLIRContext *context,
@@ -243,6 +238,8 @@ priceNormalized(const NormalizedCollective &normalized,
   cache.insertCollective(key, entry);
   return entry;
 }
+
+namespace {
 
 // The part of `edge`, or nullopt when it is an identity. A part whose reduction
 // the per-device lowering can't carry has no normal form and says why in
@@ -330,6 +327,11 @@ FailureOr<LeafParts> leafParts(const PreparedProgram &program,
   return parts;
 }
 
+// A derivation unit's price is a kernel latency that includes its relayout
+// terms' collective costs, so those land in `kernels` here, not in
+// `collectives`. Once units are manifested into kernels and collectives the
+// breakdown will disagree with the lowered sums, which is why check-parts
+// skips unit candidates.
 LeafCost sumLeafCost(const LeafParts &parts) {
   LeafCost cost;
   for (const KernelPart &part : parts.kernels) {
@@ -401,6 +403,10 @@ void expectEqual(SmallVectorImpl<std::string> &mismatches, StringRef what,
 
 } // namespace
 
+// A derivation unit is compared like any kernel, on its slots and its price.
+// Its plan's terms aren't compared: until units are manifested, the bound
+// program holds the same unit kernel, which prices through the same cache
+// entry, so comparing its terms would compare the entry with itself.
 SmallVector<std::string> describeKernelMismatch(const KernelPart &leaf,
                                                 const KernelPart &bound) {
   SmallVector<std::string> mismatches;
@@ -489,7 +495,7 @@ llvm::json::Value partsToJson(const LeafParts &parts) {
   llvm::json::Array kernels;
   for (const KernelPart &part : parts.kernels) {
     llvm::json::Object entry;
-    entry["kind"] = "kernel";
+    entry["kind"] = part.cost.unit ? "unit" : "kernel";
     entry["location"] = mlir::debugString(part.kernel->getLoc());
     entry["multiplicity"] = part.multiplicity;
     entry["slots"] = part.canonicalSlots;
@@ -511,6 +517,16 @@ llvm::json::Value partsToJson(const LeafParts &parts) {
     } else {
       entry["rejected"] = part.cost.rejection;
       entry["cache"] = "rejected";
+    }
+    // A unit's `latency` above is its total, relayout terms included; they are
+    // reported here, not under `collectives`.
+    if (part.cost.unit) {
+      llvm::json::Array terms;
+      for (const CostCache::UnitEntry::Term &term : part.cost.unit->terms)
+        terms.push_back(llvm::json::Object{{"kind", term.kind},
+                                           {"assignment", term.assignment},
+                                           {"latency", term.latency}});
+      entry["terms"] = std::move(terms);
     }
     kernels.push_back(std::move(entry));
   }

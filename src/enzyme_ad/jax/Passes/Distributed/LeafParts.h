@@ -115,6 +115,18 @@ FailureOr<KernelPart> readKernelPart(DistributedKernelOp kernel,
 FailureOr<LeafParts> leafParts(const PreparedProgram &program,
                                KernelCostQuery &query, SlotResolver resolve);
 
+// The mesh cost parameters as text, at full precision, for keying what they
+// determine.
+std::string meshParamsKey(const MeshCostParams &params);
+
+// The cost of `normalized` on a mesh with `params`, memoized in the CostCache
+// under the normal form and the parameters, which determine the plan.
+// `cached` says whether the memo already held it.
+CostCache::CollectiveEntry
+priceNormalized(const NormalizedCollective &normalized,
+                const MeshCostParams &params, MLIRContext *context,
+                bool &cached);
+
 // What a leaf costs: the sums of multiplicity times price over its kernels and
 // over its collectives, in nanoseconds. Kernels are priced in doubles and
 // collectives in whole nanoseconds, as their prices are produced.

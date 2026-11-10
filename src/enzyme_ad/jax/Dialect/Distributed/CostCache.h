@@ -8,6 +8,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace mlir::enzyme::distributed {
 
@@ -48,9 +49,33 @@ public:
     std::string unplannable;
   };
 
-  // The plan the search chose for a unit (a kernel that is planned as a
-  // whole). Only lookupUnit exists; no insert is provided.
-  struct UnitPlan {};
+  // A derivation unit's fixed plan and its price, or why it has none
+  // (choosePlan in UnitPlan.h).
+  struct UnitEntry {
+    // One term of the plan, in IR order.
+    struct Term {
+      std::string kind;
+      // Its TermAssignment, printed (printTermAssignment).
+      std::string assignment;
+      // Its input and output tensors in the short form of
+      // describeTensorPlacement, `<input> -> <output>`.
+      std::string placement;
+      // Nanoseconds: a dft's or twiddle's annotated latency, or a relayout's
+      // collective cost.
+      double latency = 0;
+    };
+    // The plan's refined key in the context's DerivationCache and the index
+    // of its string in the key's frontier, which give its derivation
+    // (ParetoDerivationEngine::derivation).
+    unsigned key = 0;
+    unsigned frontierIndex = 0;
+    std::vector<Term> terms;
+    // The sum of the terms' latencies; empty when the unit was rejected.
+    std::optional<double> latency;
+    // Why the unit has no plan or no price; set exactly when `latency` is
+    // empty.
+    std::string rejection;
+  };
 
   // Structural kernel level: a key over a kernel's fingerprint, canonical
   // slots, backend and target, to its text key or rejection.
@@ -68,7 +93,13 @@ public:
   std::optional<CollectiveEntry> lookupCollective(llvm::StringRef key);
   void insertCollective(llvm::StringRef key, CollectiveEntry entry);
 
-  std::optional<UnitPlan> lookupUnit(llvm::StringRef key);
+  // Unit level: a key over a unit's fingerprint, its contract with its mesh
+  // digits' identity, the backend, target and mesh cost parameters, to its
+  // plan and price. Mesh identity stays in the key, unlike the kernel levels:
+  // a plan's relayouts are collectives, whose price depends on which physical
+  // axes they cross.
+  std::optional<UnitEntry> lookupUnit(llvm::StringRef key);
+  void insertUnit(llvm::StringRef key, UnitEntry entry);
 
 private:
   template <typename Entry> struct Level {
@@ -91,7 +122,7 @@ private:
   Level<StructuralEntry> structural;
   Level<AnnotatedKernel> annotated;
   Level<CollectiveEntry> collectives;
-  Level<UnitPlan> units;
+  Level<UnitEntry> units;
 };
 
 // The cache of the DistributedDialect, which must be loaded in `context`.

@@ -1346,6 +1346,21 @@ public:
                   const LeafPricing &pricing) {
     std::string difference =
         compareWithBoundParts(completedNode, *pricing.parts);
+    // A derivation unit has no lowering until units are manifested, so a
+    // candidate holding one is compared only on its readings; its unit's plan
+    // isn't compared either (describeKernelMismatch).
+    if (difference.empty() &&
+        llvm::any_of(pricing.parts->kernels, [](const KernelPart &part) {
+          return part.cost.unit.has_value();
+        })) {
+      mlir::emitRemark(originalModule.getLoc())
+          << "distributed-search-strategies: check-parts compares search "
+             "candidate uid="
+          << completedNode->getUid()
+          << " on its readings only: it holds a derivation unit, which isn't "
+             "lowered yet";
+      return true;
+    }
     LoweredSums sums;
     if (difference.empty())
       difference = sumLoweredParts(completedNode, sums);

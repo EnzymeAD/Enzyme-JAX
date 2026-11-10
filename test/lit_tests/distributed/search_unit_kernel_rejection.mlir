@@ -1,12 +1,13 @@
 // RUN: enzymexlamlir-opt --verify-each --distributed-search-strategies="search-strategy=beam beam-size=50 max-decision-extent=2" --verify-diagnostics %s -o /dev/null
 
-// The module is hand-built because the pipeline's default path never produces a
-// unit kernel. A kernel marked as a derivation unit has no price, so a
-// candidate holding one fails: the error names the candidate and the kernel,
-// and by default ends the search. The kernel itself is an elementwise negate
-// that any candidate could price, so the unit mark is the only reason for the
-// failure.
-// expected-error-re@+2 {{search candidate uid={{[0-9]+}}: kernel at {{.*}} can't be priced: a derivation unit has no price yet}}
+// A derivation unit is priced from its fixed plan, so a unit with no plan
+// fails the candidate holding it: the error names the candidate, the kernel and
+// why it has no plan, and by default ends the search. The module is hand-built
+// because clustering marks only operators whose chosen derivation differs from
+// their base case. Its unit is an elementwise negate, which any candidate could
+// price as an ordinary kernel but which has no derivation rules, so the unit
+// mark is the only reason for the failure.
+// expected-error-re@+2 {{search candidate uid={{[0-9]+}}: kernel at {{.*}} can't be priced: {{.*}}a derivation unit's operator (sdy.stablehlo.negate) has no derivation rules}}
 // expected-error@+1 {{failing outright because fail-on-bad-candidate is set and search candidate uid=}}
 module {
   %a_axis = distributed.LogicalMeshAxes 2 : <2>

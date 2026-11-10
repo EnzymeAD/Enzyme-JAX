@@ -1,0 +1,143 @@
+// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-print-unit-plans %s 2>&1 >/dev/null | FileCheck %s
+
+// Each derivation unit's fixed plan: the contract its bound slots give its fft
+// as a string on the refined key's axes, the first frontier string dominating
+// it, and the materialized terms with the contract's mesh digits placed on
+// them, each priced. A placement lists each dimension's digit extents, a held digit
+// suffixed @<mesh digit>; a term's dimensions are its role dimensions, then
+// one per batch digit it carries, then the unit's own batch dimensions.
+
+// A 64-point fft whose input digit c0(16) is bound finer than the chosen
+// string's piece, as 2*2*4 with the two major digits held: the key is refined
+// to the contract's digits, so the contract holds two key axes. The held
+// digits ride the first dft as batch, the first relayout top-aligns them on its
+// output, and later relayouts gather everything onto the contract's local
+// output.
+// CHECK-LABEL: remark: unit plan: contract 0:[L=2], 1:[c0=2], 2:[c1=2], 3:[L=4], 4:[L=2], 5:[L=2], 6:[L=32] overlaps c0/c1 chose 0:{{.*}} cost 42021.964{{$}}
+// CHECK-NEXT: term 0 dft: (2)(2@0)(2@1)(4)(2) -> (2)(2@0)(2@1)(4)(2)
+// CHECK: term 2 relayout: (2)(2@0 2@1)(4)(2) -> (2@0)(2 2@1)(4)(2)
+!p0 = !distributed.physical_comm_axis<2, 2>
+!p1 = !distributed.physical_comm_axis<2, 1>
+distributed.PhysicalMesh @mesh4 device_target "cpu" axes [!p0, !p1]
+func.func @fft64_finer_contract(%x: tensor<1xcomplex<f32>>) -> tensor<1xcomplex<f32>> {
+  %mesh:2 = distributed.GetPhysicalMeshAxes @mesh4 : !p0, !p1
+  %l0 = distributed.DeviceLocalAxis 2 : <2>
+  %f0 = axis.factor %l0 : !distributed.device_local_axis<2><2, 1>
+  %s0 = axis.product (%f0 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %f1 = axis.factor %mesh#0 : !distributed.physical_comm_axis<2, 2><2, 1>
+  %s1 = axis.product (%f1 : !axis.axis_factor<!p0, 2, 1>)
+  %f2 = axis.factor %mesh#1 : !distributed.physical_comm_axis<2, 1><2, 1>
+  %s2 = axis.product (%f2 : !axis.axis_factor<!p1, 2, 1>)
+  %l3 = distributed.DeviceLocalAxis 4 : <4>
+  %f3 = axis.factor %l3 : !distributed.device_local_axis<4><4, 1>
+  %s3 = axis.product (%f3 : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>)
+  %l4 = distributed.DeviceLocalAxis 2 : <2>
+  %f4 = axis.factor %l4 : !distributed.device_local_axis<2><2, 1>
+  %s4 = axis.product (%f4 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %l5 = distributed.DeviceLocalAxis 2 : <2>
+  %f5 = axis.factor %l5 : !distributed.device_local_axis<2><2, 1>
+  %s5 = axis.product (%f5 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %l6 = distributed.DeviceLocalAxis 32 : <32>
+  %f6 = axis.factor %l6 : !distributed.device_local_axis<32><32, 1>
+  %s6 = axis.product (%f6 : !axis.axis_factor<!distributed.device_local_axis<32>, 32, 1>)
+  %y = distributed.DistributedKernel (%x : tensor<1xcomplex<f32>>) <[<dim_partitioning_axes = [[0, 1, 2, 3, 4]] : unreduced_axes = []>]>
+    -> (tensor<1xcomplex<f32>>) <[<dim_partitioning_axes = [[5, 6]] : unreduced_axes = []>]>
+    axes (%s0 : !axis.factor_group<2>, %s1 : !axis.factor_group<2>, %s2 : !axis.factor_group<2>, %s3 : !axis.factor_group<4>, %s4 : !axis.factor_group<2>, %s5 : !axis.factor_group<2>, %s6 : !axis.factor_group<32>) {
+  ^bb0(%arg: tensor<64xcomplex<f32>>):
+    %f = stablehlo.fft %arg, type = FFT, length = [64] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2, 3, 4]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[5, 6]] : unreduced_axes = []>]>} : (tensor<64xcomplex<f32>>) -> tensor<64xcomplex<f32>>
+    distributed.DistributedYield (%f : tensor<64xcomplex<f32>>)
+  } {distributed.derivation_unit}
+  return %y : tensor<1xcomplex<f32>>
+}
+
+// -----
+
+// A 4x8 fft, length [8], with its batch dimension held by mesh digit 1 and an
+// input digit by mesh digit 0. The batch is peeled from the key, so it isn't in
+// the contract string, and every term carries it as its last dimension. The
+// unit costs the sum of its terms (0.128 + 0.617 + 6001 + 0.128 + 0.873 + 6001
+// + 0.171), dominated by the two relayouts that move mesh digit 0. Each
+// relayout is one all-to-all over the size-2 axis of that digit: the launch
+// latency (5000 ns) plus one round (1000 ns), plus the transfer of the half of
+// the 16 local complex<f32> elements (128 B) that moves, 64 B at the mesh's
+// 50 B/ns port bandwidth (1.28 ns, rounded to 1 ns): 6001 ns.
+// CHECK-LABEL: remark: unit plan: contract 0:[L=2], 1:[c0=2], 2:[L=2], 3:[L=2], 4:[L=4] chose 0: {{.*}} cost 12003.917{{$}}
+// CHECK-NEXT: term 0 dft: (2)(2@0)(2)(2@1 2) -> (2)(2@0)(2)(2@1 2) cost 0.128{{$}}
+// CHECK-NEXT: term 1 twiddle: {{.*}} cost 0.617{{$}}
+// CHECK-NEXT: term 2 relayout: {{.*}} cost 6001.000{{$}}
+// CHECK-NEXT: term 3 dft: {{.*}} cost 0.128{{$}}
+// CHECK-NEXT: term 4 twiddle: {{.*}} cost 0.873{{$}}
+// CHECK-NEXT: term 5 relayout: {{.*}} cost 6001.000{{$}}
+// CHECK-NEXT: term 6 dft: (2)(4)(2@1 2) -> (2)(4)(2@1 2) cost 0.171{{$}}
+!p0 = !distributed.physical_comm_axis<2, 2>
+!p1 = !distributed.physical_comm_axis<2, 1>
+distributed.PhysicalMesh @mesh4 device_target "cpu" axes [!p0, !p1]
+func.func @fft2d_held_batch_and_input(%x: tensor<1x1xcomplex<f32>>) -> tensor<1x1xcomplex<f32>> {
+  %mesh:2 = distributed.GetPhysicalMeshAxes @mesh4 : !p0, !p1
+  %f0 = axis.factor %mesh#1 : !distributed.physical_comm_axis<2, 1><2, 1>
+  %l1 = distributed.DeviceLocalAxis 2 : <2>
+  %f1 = axis.factor %l1 : !distributed.device_local_axis<2><2, 1>
+  %s0 = axis.product (%f0 : !axis.axis_factor<!p1, 2, 1>, %f1 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %l2 = distributed.DeviceLocalAxis 2 : <2>
+  %f2 = axis.factor %l2 : !distributed.device_local_axis<2><2, 1>
+  %s1 = axis.product (%f2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %f3 = axis.factor %mesh#0 : !distributed.physical_comm_axis<2, 2><2, 1>
+  %s2 = axis.product (%f3 : !axis.axis_factor<!p0, 2, 1>)
+  %l4 = distributed.DeviceLocalAxis 2 : <2>
+  %f4 = axis.factor %l4 : !distributed.device_local_axis<2><2, 1>
+  %s3 = axis.product (%f4 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %l5 = distributed.DeviceLocalAxis 2 : <2>
+  %f5 = axis.factor %l5 : !distributed.device_local_axis<2><2, 1>
+  %s4 = axis.product (%f5 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %l6 = distributed.DeviceLocalAxis 4 : <4>
+  %f6 = axis.factor %l6 : !distributed.device_local_axis<4><4, 1>
+  %s5 = axis.product (%f6 : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>)
+  %y = distributed.DistributedKernel (%x : tensor<1x1xcomplex<f32>>) <[<dim_partitioning_axes = [[0], [1, 2, 3]] : unreduced_axes = []>]>
+    -> (tensor<1x1xcomplex<f32>>) <[<dim_partitioning_axes = [[0], [4, 5]] : unreduced_axes = []>]>
+    axes (%s0 : !axis.factor_group<4>, %s1 : !axis.factor_group<2>, %s2 : !axis.factor_group<2>, %s3 : !axis.factor_group<2>, %s4 : !axis.factor_group<2>, %s5 : !axis.factor_group<4>) {
+  ^bb0(%arg: tensor<4x8xcomplex<f32>>):
+    %f = stablehlo.fft %arg, type = FFT, length = [8] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1, 2, 3]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [4, 5]] : unreduced_axes = []>]>} : (tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
+    distributed.DistributedYield (%f : tensor<4x8xcomplex<f32>>)
+  } {distributed.derivation_unit}
+  return %y : tensor<1x1xcomplex<f32>>
+}
+
+// -----
+
+// The same fft with its output held and its input local: the last relayout's
+// output takes the contract output's holding, which the last dft carries.
+// CHECK-LABEL: remark: unit plan: contract 0:[L=2], 1:[L=2], 2:[L=2], 3:[L=2], 4:[c0=2], 5:[c1=2] overlaps c0/c1 chose 0:
+// CHECK: term 5 relayout: (2)(2)(2)(4) -> (2@0)(2)(2@1)(4)
+// CHECK-NEXT: term 6 dft: (2)(2@0)(2@1)(4) -> (2)(2@0)(2@1)(4)
+!p0 = !distributed.physical_comm_axis<2, 2>
+!p1 = !distributed.physical_comm_axis<2, 1>
+distributed.PhysicalMesh @mesh4 device_target "cpu" axes [!p0, !p1]
+func.func @fft2d_held_output(%x: tensor<1x1xcomplex<f32>>) -> tensor<1x1xcomplex<f32>> {
+  %mesh:2 = distributed.GetPhysicalMeshAxes @mesh4 : !p0, !p1
+  %l0 = distributed.DeviceLocalAxis 4 : <4>
+  %f0 = axis.factor %l0 : !distributed.device_local_axis<4><4, 1>
+  %s0 = axis.product (%f0 : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>)
+  %l1 = distributed.DeviceLocalAxis 2 : <2>
+  %f1 = axis.factor %l1 : !distributed.device_local_axis<2><2, 1>
+  %s1 = axis.product (%f1 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %l2 = distributed.DeviceLocalAxis 2 : <2>
+  %f2 = axis.factor %l2 : !distributed.device_local_axis<2><2, 1>
+  %s2 = axis.product (%f2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %l3 = distributed.DeviceLocalAxis 2 : <2>
+  %f3 = axis.factor %l3 : !distributed.device_local_axis<2><2, 1>
+  %s3 = axis.product (%f3 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %l4 = distributed.DeviceLocalAxis 2 : <2>
+  %f4 = axis.factor %l4 : !distributed.device_local_axis<2><2, 1>
+  %s4 = axis.product (%f4 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %f5 = axis.factor %mesh#0 : !distributed.physical_comm_axis<2, 2><2, 1>
+  %f6 = axis.factor %mesh#1 : !distributed.physical_comm_axis<2, 1><2, 1>
+  %s5 = axis.product (%f5 : !axis.axis_factor<!p0, 2, 1>, %f6 : !axis.axis_factor<!p1, 2, 1>)
+  %y = distributed.DistributedKernel (%x : tensor<1x1xcomplex<f32>>) <[<dim_partitioning_axes = [[0], [1, 2, 3]] : unreduced_axes = []>]>
+    -> (tensor<1x1xcomplex<f32>>) <[<dim_partitioning_axes = [[0], [4, 5]] : unreduced_axes = []>]>
+    axes (%s0 : !axis.factor_group<4>, %s1 : !axis.factor_group<2>, %s2 : !axis.factor_group<2>, %s3 : !axis.factor_group<2>, %s4 : !axis.factor_group<2>, %s5 : !axis.factor_group<4>) {
+  ^bb0(%arg: tensor<4x8xcomplex<f32>>):
+    %f = stablehlo.fft %arg, type = FFT, length = [8] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1, 2, 3]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [4, 5]] : unreduced_axes = []>]>} : (tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
+    distributed.DistributedYield (%f : tensor<4x8xcomplex<f32>>)
+  } {distributed.derivation_unit}
+  return %y : tensor<1x1xcomplex<f32>>
+}

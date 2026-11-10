@@ -38,8 +38,11 @@ void CostCache::insertCollective(llvm::StringRef key, CollectiveEntry entry) {
   collectives.insert(key, std::move(entry));
 }
 
-std::optional<CostCache::UnitPlan> CostCache::lookupUnit(llvm::StringRef key) {
+std::optional<CostCache::UnitEntry> CostCache::lookupUnit(llvm::StringRef key) {
   return units.lookup(key);
+}
+void CostCache::insertUnit(llvm::StringRef key, UnitEntry entry) {
+  units.insert(key, std::move(entry));
 }
 
 CostCache &getCostCache(MLIRContext *context) {

@@ -1130,6 +1130,35 @@ def LowerGrammarTermPass
   ];
 }
 
+def PrintUnitPlansPass
+    : Pass<"distributed-print-unit-plans", "::mlir::ModuleOp"> {
+  let summary = "Debug pass: reports the fixed plan of each derivation unit "
+                "as remarks.";
+  let description = [{
+    For each distributed.DistributedKernel marked distributed.derivation_unit,
+    reads the contract of its body op from the kernel's slots, chooses its
+    plan (choosePlan in UnitPlan.h) and prices it as the search does
+    (KernelCostQuery). One remark per unit:
+
+      unit plan: contract <string> chose <index>: <string> by <derivation>
+          cost <nanoseconds>
+        term <i> <kind>: <input placement> -> <output placement> cost <ns>
+
+    where a placement lists each dimension's digit extents, a held digit
+    suffixed `@<mesh digit>`, and the unit's cost is the sum of its terms'. A
+    unit with no plan or no price is an error carrying the reason (e.g. no
+    frontier string dominates its contract), and fails the pass.
+
+    The IR must be bound (every factor physical or device-local). It is left
+    unchanged.
+  }];
+  let dependentDialects = [
+    "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
+    "mlir::func::FuncDialect", "mlir::stablehlo::StablehloDialect",
+    "mlir::sdy::SdyDialect"
+  ];
+}
+
 def PrintDerivationsPass
     : Pass<"distributed-print-derivations", "::mlir::ModuleOp"> {
   let summary = "Debug pass: reports each op's derivation key and its "

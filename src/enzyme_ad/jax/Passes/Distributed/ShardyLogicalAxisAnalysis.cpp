@@ -1150,40 +1150,6 @@ getRefinedExtents(const RefinedAxes &refined) {
       });
 }
 
-// A description interned in the context's derivation cache: its key, where
-// its axes went in the key, and the key's axis extents.
-struct InternedKey {
-  KeyId id;
-  llvm::SmallVector<KeyAxisRef> axisMap;
-  llvm::SmallVector<uint64_t> extents;
-};
-
-// The helpers below work on an access to the derivation cache, which holds
-// the cache's lock for as long as it lives. A choice path takes one access for
-// all of its cache work, and nothing it calls asks for the cache again, since
-// the mutex isn't recursive.
-InternedKey internKey(DerivationCache::Access &derivation, Operation *op,
-                      const GrammarDescription &description) {
-  auto [keyId, keyAxisMap] = derivation.expander.intern(
-      TypedDescription{description, llvm::to_vector(op->getOperandTypes()),
-                       llvm::to_vector(op->getResultTypes())});
-  llvm::SmallVector<uint64_t> extents(
-      derivation.expander.key(keyId).getRoles().getAxisExtents());
-  return InternedKey{keyId, std::move(keyAxisMap), std::move(extents)};
-}
-
-// The key's base string.
-CanonicalString getBaseString(DerivationCache::Access &derivation, KeyId key) {
-  return StringDomain::terminal(derivation.expander.key(key));
-}
-
-// The key's frontier, valid once the access is released (see
-// ParetoDerivationEngine::set). Fails, after the engine's diagnostic.
-FailureOr<llvm::ArrayRef<ParetoEntry>>
-lookupFrontier(DerivationCache::Access &derivation, Operation *op, KeyId key) {
-  return derivation.engine.set(key, op->getLoc());
-}
-
 } // namespace
 
 bool ShardyLogicalAxisAnalysis::choosesDerivedString(Operation *op) const {

@@ -64,6 +64,32 @@ private:
 // The cache of the DistributedDialect, which must be loaded in `context`.
 DerivationCache &getDerivationCache(MLIRContext *context);
 
+// A description interned in the context's derivation cache: its key, where
+// its axes went in the key, and the key's axis extents.
+struct InternedKey {
+  KeyId id;
+  SmallVector<KeyAxisRef> axisMap;
+  SmallVector<uint64_t> extents;
+};
+
+// The helpers below work on an access to the derivation cache, which holds
+// the cache's lock for as long as it lives. A caller takes one access for all
+// of its cache work, and nothing it calls asks for the cache again, since the
+// mutex isn't recursive.
+
+// The key of `description`, which describes `op` (whose operand and result
+// types join the key).
+InternedKey internKey(DerivationCache::Access &derivation, Operation *op,
+                      const GrammarDescription &description);
+
+// The key's base string.
+CanonicalString getBaseString(DerivationCache::Access &derivation, KeyId key);
+
+// The key's frontier, valid once the access is released (see
+// ParetoDerivationEngine::set). Fails, after the engine's diagnostic at `op`.
+FailureOr<ArrayRef<ParetoEntry>>
+lookupFrontier(DerivationCache::Access &derivation, Operation *op, KeyId key);
+
 } // namespace mlir::enzyme::distributed
 
 #endif // ENZYME_AD_JAX_DIALECT_DISTRIBUTED_DERIVATION_CACHE_H
