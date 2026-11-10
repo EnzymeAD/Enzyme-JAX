@@ -226,6 +226,9 @@ public:
   // The root symbols that overlap some root digit of a symbol or string.
   OverlapSet overlapping(AxisSymbol symbol);
   OverlapSet overlapping(llvm::ArrayRef<AxisSymbol> symbols);
+  // The same for a root symbol, without a copy. The reference is valid until
+  // the next call on this solution.
+  const OverlapSet &overlappingOfRoot(AxisSymbol root);
   // Whether some root digit of the symbol is local.
   bool isLocal(AxisSymbol symbol);
 
@@ -242,7 +245,6 @@ private:
 
   void appendOverlaps(const OverlapSet &from, AxisSymbol to);
   void resolveInto(AxisSymbol symbol, llvm::SmallVector<AxisSymbol> &result);
-  OverlapSet overlappingOfRoot(AxisSymbol root);
 };
 
 } // namespace mlir::enzyme::axis

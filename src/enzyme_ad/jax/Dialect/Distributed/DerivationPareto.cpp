@@ -14,20 +14,25 @@ using Value = StringDomain::Value;
 constexpr unsigned kUnchosen = std::numeric_limits<unsigned>::max();
 
 // Drops every item another item dominates (keeping the first of equal ones),
-// orders the rest best first, and over `maxSetSize` keeps the best.
+// orders the rest best first, and over `maxSetSize` keeps the best. Counts
+// its dominance tests in `statistics`.
 template <typename T, typename GetValue>
 void prune(std::vector<T> &items, GetValue valueOf, unsigned maxSetSize,
-           llvm::function_ref<void(size_t dropped)> onEvict) {
+           llvm::function_ref<void(size_t dropped)> onEvict,
+           DerivationStatistics &statistics) {
+  auto dominates = [&](const Value &lhs, const Value &rhs) {
+    ++statistics.dominanceChecks;
+    return StringDomain::dominates(lhs, rhs);
+  };
   std::vector<T> kept;
   for (T &item : items) {
     const Value &value = valueOf(item);
     if (llvm::any_of(kept, [&](const T &other) {
-          return StringDomain::dominates(valueOf(other), value);
+          return dominates(valueOf(other), value);
         }))
       continue;
-    llvm::erase_if(kept, [&](const T &other) {
-      return StringDomain::dominates(value, valueOf(other));
-    });
+    llvm::erase_if(
+        kept, [&](const T &other) { return dominates(value, valueOf(other)); });
     kept.push_back(std::move(item));
   }
   // No two kept strings are equal, and rankLess is total on distinct ones.
@@ -65,11 +70,14 @@ struct Factor {
 class Eliminator {
 public:
   Eliminator(const StepGraph &graph, unsigned maxSetSize,
-             llvm::function_ref<void(size_t)> onEvict)
-      : graph(graph), maxSetSize(maxSetSize), onEvict(onEvict) {}
+             llvm::function_ref<void(size_t)> onEvict,
+             DerivationStatistics &statistics)
+      : graph(graph), maxSetSize(maxSetSize), onEvict(onEvict),
+        statistics(statistics) {}
 
   std::vector<EliminatedString> run(ArrayRef<SmallVector<Value>> sets) {
     assert(sets.size() == graph.occurrences.size() && "one set per occurrence");
+    ++statistics.steps;
     SmallVector<Factor> factors = buildFactors(sets);
 
     if (llvm::all_of(factors, [](const Factor &factor) {
@@ -191,6 +199,8 @@ private:
         result.items.push_back({StringDomain::combine(left.value, right.value),
                                 std::move(children)});
       }
+    ++statistics.products;
+    statistics.productStrings += result.items.size();
     pruneItems(result.items, /*capped=*/false);
     return result;
   }
@@ -213,20 +223,25 @@ private:
         [](const EliminatedString &item) -> const Value & {
           return item.value;
         },
-        capped ? maxSetSize : 0, onEvict);
+        capped ? maxSetSize : 0, onEvict, statistics);
   }
 
   const StepGraph &graph;
   unsigned maxSetSize;
   llvm::function_ref<void(size_t)> onEvict;
+  DerivationStatistics &statistics;
 };
 
 } // namespace
 
 std::vector<EliminatedString>
 eliminate(const StepGraph &graph, ArrayRef<SmallVector<Value>> sets,
-          unsigned maxSetSize, llvm::function_ref<void(size_t)> onEvict) {
-  return Eliminator(graph, maxSetSize, onEvict).run(sets);
+          unsigned maxSetSize, llvm::function_ref<void(size_t)> onEvict,
+          DerivationStatistics *statistics) {
+  DerivationStatistics ignored;
+  return Eliminator(graph, maxSetSize, onEvict,
+                    statistics ? *statistics : ignored)
+      .run(sets);
 }
 
 void printStep(raw_ostream &os, BottomUpExpander &expander, StepRef ref) {
@@ -246,9 +261,12 @@ ParetoDerivationEngine::ParetoDerivationEngine(BottomUpExpander &expander,
 
 FailureOr<ArrayRef<ParetoEntry>> ParetoDerivationEngine::set(KeyId id,
                                                              Location loc) {
+  ++lookups;
   auto it = sets.find(id);
-  if (it != sets.end())
+  if (it != sets.end()) {
+    ++hits;
     return ArrayRef<ParetoEntry>(it->second);
+  }
 
   bool reentered = llvm::is_contained(stack, id);
   if (reentered || stack.size() >= options.maxDepth) {
@@ -271,6 +289,7 @@ FailureOr<ArrayRef<ParetoEntry>> ParetoDerivationEngine::set(KeyId id,
     return failure();
   auto [position, inserted] = sets.try_emplace(id, std::move(*derived));
   assert(inserted && "a key is derived once");
+  derivationOrder.push_back(id);
   return ArrayRef<ParetoEntry>(position->second);
 }
 
@@ -281,6 +300,8 @@ ParetoDerivationEngine::derive(KeyId id, Location loc) {
   assert(steps.front().isBase() && "a key's first step is its base step");
 
   unsigned evicted = 0;
+  // Counts this key's own work; sub-keys derived meanwhile keep their own.
+  DerivationStatistics statistics;
   auto warnEviction = [&](size_t dropped, StepRef where) {
     evicted += dropped;
     InFlightDiagnostic diagnostic = emitWarning(loc);
@@ -321,9 +342,9 @@ ParetoDerivationEngine::derive(KeyId id, Location loc) {
           *childSet, [](const ParetoEntry &entry) { return entry.value; }));
     }
     StepRef ref{id, stepIndex};
-    for (EliminatedString &string :
-         eliminate(*graph, childSets, options.maxSetSize,
-                   [&](size_t dropped) { warnEviction(dropped, ref); }))
+    for (EliminatedString &string : eliminate(
+             *graph, childSets, options.maxSetSize,
+             [&](size_t dropped) { warnEviction(dropped, ref); }, &statistics))
       entries.push_back(
           {std::move(string.value), Witness{ref, std::move(string.children)}});
   }
@@ -332,9 +353,13 @@ ParetoDerivationEngine::derive(KeyId id, Location loc) {
       entries,
       [](const ParetoEntry &entry) -> const Value & { return entry.value; },
       options.maxSetSize,
-      [&](size_t dropped) { warnEviction(dropped, StepRef{id, 0}); });
+      [&](size_t dropped) {
+        warnEviction(dropped, StepRef{id, 0});
+      },
+      statistics);
   if (evicted != 0)
     evictionCounts[id] = evicted;
+  keyStatistics[id] = statistics;
   return entries;
 }
 

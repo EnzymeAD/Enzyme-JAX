@@ -1210,6 +1210,12 @@ def PrintDerivationsPass
     cache at the default max-set-size; any other value derives in a private
     engine over the cache's expander, where only repeats within the run are
     cached. The program is left unchanged.
+
+    With `statistics=1`, a remark on the module counts the work the
+    pass's derivations did: keys derived, set lookups with their cache hits
+    and misses, rule steps, factor products with the strings they formed, and
+    dominance tests. `statistics=2` adds the same counts for each key derived,
+    in the order its set was completed.
   }];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
@@ -1219,6 +1225,9 @@ def PrintDerivationsPass
     Option<"maxSetSize", "max-set-size", "unsigned", "8",
            "The most strings kept per key and per elimination frontier; 0 "
            "keeps every non-dominated string">,
+    Option<"statistics", "statistics", "unsigned", "0",
+           "1 reports the work the pass's derivations did; 2 also reports it "
+           "per key">,
   ];
 }
 

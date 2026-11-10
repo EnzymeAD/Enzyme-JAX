@@ -40,6 +40,25 @@ struct ParetoOptions {
   unsigned stepsPerRule = 0;
 };
 
+// Counts of the work derivation does, for finding where its time goes.
+struct DerivationStatistics {
+  // Rule steps eliminated.
+  uint64_t steps = 0;
+  // Pairwise products of factors, and the strings they form before pruning.
+  uint64_t products = 0;
+  uint64_t productStrings = 0;
+  // Dominance tests while pruning.
+  uint64_t dominanceChecks = 0;
+
+  DerivationStatistics &operator+=(const DerivationStatistics &other) {
+    steps += other.steps;
+    products += other.products;
+    productStrings += other.productStrings;
+    dominanceChecks += other.dominanceChecks;
+    return *this;
+  }
+};
+
 // One string a step achieves on its key's axes, and the index into each
 // occurrence's set it was derived from.
 struct EliminatedString {
@@ -57,11 +76,13 @@ struct EliminatedString {
 // identify; nothing else links occurrences.
 //
 // Over `maxSetSize` (0: unbounded), a frontier keeps its best strings by rank
-// and reports how many it dropped to `onEvict`.
+// and reports how many it dropped to `onEvict`. The work done is added to
+// `statistics` if given.
 std::vector<EliminatedString>
 eliminate(const StepGraph &graph,
           ArrayRef<SmallVector<StringDomain::Value>> sets, unsigned maxSetSize,
-          llvm::function_ref<void(size_t dropped)> onEvict = {});
+          llvm::function_ref<void(size_t dropped)> onEvict = {},
+          DerivationStatistics *statistics = nullptr);
 
 // Prints a step as `base` or `<rule>(<choice>)`.
 void printStep(raw_ostream &os, BottomUpExpander &expander, StepRef ref);
@@ -101,6 +122,18 @@ public:
   // have succeeded.
   Derivation derivation(KeyId id, unsigned index);
 
+  // Statistics. Every set() call is a lookup; one that finds its key already
+  // derived is a hit, any other is a miss.
+  uint64_t setLookups() const { return lookups; }
+  uint64_t setHits() const { return hits; }
+  // The keys derived so far, each when its set was complete, so a key comes
+  // after the keys it derived on the way.
+  ArrayRef<KeyId> derivedKeys() const { return derivationOrder; }
+  // The work deriving the key's own set took, not counting its sub-keys'.
+  const DerivationStatistics &statistics(KeyId id) const {
+    return keyStatistics.at(id);
+  }
+
 private:
   FailureOr<std::vector<ParetoEntry>> derive(KeyId id, Location loc);
   void printChain(raw_ostream &os, KeyId last) const;
@@ -110,6 +143,9 @@ private:
   // Node-based, so a set handed out stays put while later keys are added.
   std::unordered_map<KeyId, std::vector<ParetoEntry>> sets;
   DenseMap<KeyId, unsigned> evictionCounts;
+  uint64_t lookups = 0, hits = 0;
+  SmallVector<KeyId> derivationOrder;
+  DenseMap<KeyId, DerivationStatistics> keyStatistics;
   // The keys being derived, outermost first.
   SmallVector<KeyId> stack;
 };

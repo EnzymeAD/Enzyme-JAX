@@ -1,11 +1,14 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --convert-main-to-distributed-function=dump-operation-axes %s 2>&1 >/dev/null | FileCheck %s --check-prefixes=BOTH,OFF
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --convert-main-to-distributed-function="dump-operation-axes derive-operators" %s 2>&1 >/dev/null | FileCheck %s --check-prefixes=BOTH,ON
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --convert-main-to-distributed-function="dump-operation-axes derive-operators" --distributed-check-dominance %s 2>&1 >/dev/null | FileCheck %s --check-prefixes=BOTH,ON
 
 // With derive-operators, an operator of a kind that has rewrite rules (a dft)
 // takes its axes from its derivation frontier instead of its base case. The
 // dumps list, per operator axis, its logical axes; `(unshardable)` marks the
 // device-local ones. The dump has no per-function labels, so each case is
-// anchored on its operator's types.
+// anchored on its operator's types. With --distributed-check-dominance the
+// derivations check each dominance answer against the meet, and the dumps
+// are the same.
 
 // An 8-point fft: without the option, a dft's axes are device-local. Derived,
 // its input is cut into digits of 2, 2 and 2 and its output into 2 and 4, each with one

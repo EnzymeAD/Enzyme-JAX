@@ -7,6 +7,8 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallSet.h"
+#include "llvm/Support/CommandLine.h"
+#include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -75,13 +77,17 @@ public:
   explicit StringWorkspace(IncrementalAxisConstraints &constraints)
       : constraints(constraints) {}
 
-  // Adds the string's constraints on its labels.
+  // Adds the string's constraints on its labels. A label's first occurrence
+  // takes its pieces as its symbols; later occurrences meet them.
   void add(const CanonicalString &value) {
     SmallVector<SmallVector<AxisSymbol>> pieceSymbols = instantiate(value);
-    for (auto [index, label] : llvm::enumerate(value.getLabels()))
-      if (!pieceSymbols[index].empty())
-        constraints.meet({labelSymbol(label, value.getLabelExtent(index))},
-                         pieceSymbols[index]);
+    for (auto [index, label] : llvm::enumerate(value.getLabels())) {
+      if (pieceSymbols[index].empty())
+        continue;
+      auto [it, inserted] = labels.try_emplace(label, pieceSymbols[index]);
+      if (!inserted)
+        constraints.meet(it->second, pieceSymbols[index]);
+    }
   }
 
   // One symbol per piece of the string, per label: one per class, shared by
@@ -109,7 +115,11 @@ public:
   std::optional<AxisSymbol> addLabel(Label label, uint64_t extent) {
     if (extent == 1)
       return std::nullopt;
-    return labelSymbol(label, extent);
+    AxisSymbol symbol = AxisSymbol::create(extent);
+    [[maybe_unused]] bool inserted =
+        labels.try_emplace(label, SmallVector<AxisSymbol>{symbol}).second;
+    assert(inserted && "a label is added once");
+    return symbol;
   }
 
   // Identifies `label` with `digits`, major-first, whose symbols are shared
@@ -129,32 +139,31 @@ public:
     for (DigitId digit : digits)
       if (digitExtents[digit] != 1)
         symbols.push_back(digitSymbol(digit, digitExtents[digit]));
-    constraints.meet({it->second}, symbols);
+    constraints.meet(it->second, symbols);
   }
 
   // The string the constraints leave on `targets` of the workspace's labels.
   CanonicalString readBack(ArrayRef<Label> targets) {
-    return read(targets, labels);
+    return read(targets, [&](Label label) -> ArrayRef<AxisSymbol> {
+      auto it = labels.find(label);
+      return it == labels.end() ? ArrayRef<AxisSymbol>() : it->second;
+    });
   }
   // The string the constraints leave on `digits`.
   CanonicalString readBackDigits(ArrayRef<DigitId> digits) {
-    return read(digits, digitSymbols);
+    return read(digits, [&](DigitId digit) -> ArrayRef<AxisSymbol> {
+      auto it = digitSymbols.find(digit);
+      return it == digitSymbols.end() ? ArrayRef<AxisSymbol>() : it->second;
+    });
   }
 
 private:
-  AxisSymbol labelSymbol(Label label, uint64_t extent) {
-    return getOrCreate(labels, label, extent);
-  }
   AxisSymbol digitSymbol(DigitId digit, uint64_t extent) {
-    return getOrCreate(digitSymbols, digit, extent);
-  }
-  static AxisSymbol getOrCreate(DenseMap<size_t, AxisSymbol> &symbols,
-                                size_t name, uint64_t extent) {
-    auto it = symbols.find(name);
-    if (it != symbols.end())
+    auto it = digitSymbols.find(digit);
+    if (it != digitSymbols.end())
       return it->second;
     AxisSymbol symbol = AxisSymbol::create(extent);
-    symbols.try_emplace(name, symbol);
+    digitSymbols.try_emplace(digit, symbol);
     return symbol;
   }
 
@@ -184,8 +193,10 @@ private:
     return result;
   }
 
-  CanonicalString read(ArrayRef<size_t> names,
-                       const DenseMap<size_t, AxisSymbol> &symbols) {
+  // `symbolsOf` gives each name its symbols, major-first.
+  CanonicalString
+  read(ArrayRef<size_t> names,
+       llvm::function_ref<ArrayRef<AxisSymbol>(size_t)> symbolsOf) {
     SmallVector<Label> resultLabels(names);
     SmallVector<SmallVector<StringPiece>> pieces;
     DenseMap<AxisSymbol, unsigned> rootClasses;
@@ -193,10 +204,7 @@ private:
     for (size_t name : names) {
       SmallVector<StringPiece> &labelPieces = pieces.emplace_back();
       // Unit labels and digits get no symbol, and read back with no pieces.
-      auto it = symbols.find(name);
-      if (it == symbols.end())
-        continue;
-      for (AxisSymbol root : constraints.resolve(it->second)) {
+      for (AxisSymbol root : constraints.resolve(symbolsOf(name))) {
         if (constraints.isLocal(root)) {
           labelPieces.push_back({root.getExtent(), std::nullopt});
           continue;
@@ -211,7 +219,7 @@ private:
 
     SmallVector<Overlap> overlaps;
     for (auto [rootClass, root] : llvm::enumerate(roots))
-      for (AxisSymbol other : constraints.overlapping(root)) {
+      for (AxisSymbol other : constraints.overlappingOfRoot(root)) {
         auto it = rootClasses.find(other);
         if (it != rootClasses.end() && it->second > rootClass)
           overlaps.emplace_back(rootClass, it->second);
@@ -221,7 +229,8 @@ private:
   }
 
   IncrementalAxisConstraints &constraints;
-  DenseMap<size_t, AxisSymbol> labels;
+  // Each label's symbols, major-first.
+  DenseMap<size_t, SmallVector<AxisSymbol>> labels;
   DenseMap<size_t, AxisSymbol> digitSymbols;
 };
 
@@ -257,6 +266,153 @@ SmallVector<uint64_t> structureOf(const CanonicalString &value) {
     structure.push_back(rhs);
   }
   return structure;
+}
+
+llvm::cl::opt<bool> checkDominance(
+    "distributed-check-dominance", llvm::cl::Hidden,
+    llvm::cl::desc("Check every dominance answer the string structure "
+                   "settles against the meet, and abort on a mismatch"));
+
+// The strides a piece covers within its label, from the stride of its
+// minor-most digit (`low`) to that times its extent (`high`).
+struct PieceStrides {
+  uint64_t low, high;
+};
+
+SmallVector<PieceStrides> stridesOf(ArrayRef<StringPiece> pieces) {
+  SmallVector<PieceStrides> strides(pieces.size());
+  uint64_t low = 1;
+  for (size_t index = pieces.size(); index-- > 0;) {
+    strides[index] = {low, low * pieces[index].extent};
+    low = strides[index].high;
+  }
+  return strides;
+}
+
+// A stretch of a `lhs` class as the `rhs` of a dominance test cuts it, in
+// strides relative to the class: a class of `rhs`, or local.
+struct ClassStretch {
+  uint64_t low, high;
+  std::optional<unsigned> rhsClass;
+
+  bool operator==(const ClassStretch &other) const {
+    return low == other.low && high == other.high && rhsClass == other.rhsClass;
+  }
+};
+
+// Decides `combine(lhs, rhs) == rhs` from the strings alone, for strings on
+// the same labels, or returns nullopt for a layout it doesn't settle.
+//
+// The meet identifies each label with the pieces of both sides. Every lhs
+// class is one symbol, cut wherever some rhs piece inside it ends, so it ends
+// up cut the same way, and its stretches have the same classes, everywhere it
+// occurs. `rhs` is the meet exactly when the meet adds nothing to it:
+// - every rhs class piece lies inside one lhs class piece (an output piece
+//   lies inside one digit of each side, and lhs local stays local);
+// - each lhs class is cut into the same stretches, of the same rhs classes or
+//   local, at every occurrence;
+// - an rhs class doesn't join two stretches of one lhs class, or of two
+//   overlapping lhs classes: either is a class overlapping itself, which is
+//   local;
+// - rhs has every overlap the meet inherits from lhs: between the stretches
+//   of two overlapping lhs classes, and between two stretches of one class,
+//   which are digits of one symbol, unless their extents are coprime.
+//
+// A stretch here is the plain intersection of two pieces' strides, accepted
+// when its bounds divide each other and the lhs piece's, where the meet
+// aligns digits by the lcm and gcd of their strides. The two agree only
+// because of the canonical form and the order of the checks:
+// - an rhs class piece is first checked to nest in one lhs class piece, so its
+//   stretch is the whole piece, never a fragment the meet would cut further;
+// - rhs local pieces are coalesced, so a local stretch is a whole run of
+//   local, not a split of one whose parts divide where the run doesn't.
+// On a label of 12, lhs [3 | 4] against rhs [4 | 3] is left to the meet: the
+// minor rhs 3 nests in the minor lhs 4 but doesn't divide it.
+std::optional<bool> dominatesByStructure(const CanonicalString &lhs,
+                                         const CanonicalString &rhs) {
+  // Each lhs class's stretches, as its first occurrence has them.
+  DenseMap<unsigned, SmallVector<ClassStretch>> lhsClassStretches;
+  // Each rhs class's stretches of lhs classes: (lhs class, low, high).
+  DenseMap<unsigned, SmallVector<std::tuple<unsigned, uint64_t, uint64_t>>>
+      origins;
+  DenseMap<unsigned, uint64_t> rhsClassExtents;
+
+  for (size_t index = 0; index < lhs.getLabels().size(); ++index) {
+    ArrayRef<StringPiece> lhsPieces = lhs.getPieces(index);
+    ArrayRef<StringPiece> rhsPieces = rhs.getPieces(index);
+    if (lhs.getLabelExtent(index) != rhs.getLabelExtent(index))
+      return std::nullopt;
+    SmallVector<PieceStrides> lhsStrides = stridesOf(lhsPieces);
+    SmallVector<PieceStrides> rhsStrides = stridesOf(rhsPieces);
+
+    for (auto [lhsPiece, lhsRange] : llvm::zip_equal(lhsPieces, lhsStrides)) {
+      SmallVector<ClassStretch> stretches;
+      for (auto [rhsPiece, rhsRange] : llvm::zip_equal(rhsPieces, rhsStrides)) {
+        uint64_t low = std::max(lhsRange.low, rhsRange.low);
+        uint64_t high = std::min(lhsRange.high, rhsRange.high);
+        if (low >= high)
+          continue;
+        if (rhsPiece.stringClass) {
+          // An rhs class across an lhs border, or on lhs local, is cut or
+          // localized by the meet.
+          if (!lhsPiece.stringClass || low != rhsRange.low ||
+              high != rhsRange.high)
+            return false;
+          rhsClassExtents.try_emplace(*rhsPiece.stringClass, rhsPiece.extent);
+        }
+        if (!lhsPiece.stringClass)
+          continue;
+        if (low % lhsRange.low != 0 || lhsRange.high % high != 0 ||
+            high % low != 0)
+          return std::nullopt;
+        stretches.push_back(
+            {low / lhsRange.low, high / lhsRange.low, rhsPiece.stringClass});
+      }
+      if (!lhsPiece.stringClass)
+        continue;
+      auto [it, inserted] =
+          lhsClassStretches.try_emplace(*lhsPiece.stringClass, stretches);
+      if (!inserted && it->second != stretches)
+        return false;
+      if (!inserted)
+        continue;
+      for (const ClassStretch &stretch : stretches)
+        if (stretch.rhsClass)
+          origins[*stretch.rhsClass].emplace_back(*lhsPiece.stringClass,
+                                                  stretch.low, stretch.high);
+    }
+  }
+
+  auto lhsOverlap = [&](unsigned first, unsigned second) {
+    return llvm::binary_search(
+        lhs.getOverlaps(),
+        Overlap(std::min(first, second), std::max(first, second)));
+  };
+  // Whether the meet makes stretches of these lhs classes overlap.
+  auto inherited = [&](std::tuple<unsigned, uint64_t, uint64_t> first,
+                       std::tuple<unsigned, uint64_t, uint64_t> second) {
+    if (std::get<0>(first) == std::get<0>(second))
+      return first != second;
+    return lhsOverlap(std::get<0>(first), std::get<0>(second));
+  };
+  for (auto &[rhsClass, classOrigins] : origins)
+    for (auto [position, origin] : llvm::enumerate(classOrigins))
+      for (const auto &other : ArrayRef(classOrigins).drop_front(position + 1))
+        if (inherited(origin, other))
+          return false;
+  for (auto &[first, firstOrigins] : origins)
+    for (auto &[second, secondOrigins] : origins) {
+      if (first >= second ||
+          std::gcd(rhsClassExtents.at(first), rhsClassExtents.at(second)) ==
+              1 ||
+          llvm::binary_search(rhs.getOverlaps(), Overlap(first, second)))
+        continue;
+      for (const auto &origin : firstOrigins)
+        for (const auto &other : secondOrigins)
+          if (inherited(origin, other))
+            return false;
+    }
+  return true;
 }
 
 } // namespace
@@ -578,7 +734,7 @@ MirroredConstraints mirror(IncrementalAxisConstraints &solution,
       result.constraints.localize({it->second});
   }
   for (AxisSymbol root : roots)
-    for (AxisSymbol other : solution.overlapping(root)) {
+    for (AxisSymbol other : solution.overlappingOfRoot(root)) {
       auto it = result.mirrorOf.find(other);
       if (it != result.mirrorOf.end())
         result.constraints.overlap({result.mirrorOf.at(root), it->second});
@@ -716,7 +872,19 @@ bool StringDomain::dominates(const CanonicalString &lhs,
                              const CanonicalString &rhs) {
   assert(lhs.getLabels() == rhs.getLabels() &&
          "dominance compares strings on the same labels");
-  return lhs == rhs || combine(lhs, rhs) == rhs;
+  if (lhs == rhs)
+    return true;
+  std::optional<bool> decided = dominatesByStructure(lhs, rhs);
+  if (!decided)
+    return combine(lhs, rhs) == rhs;
+  if (checkDominance && *decided != (combine(lhs, rhs) == rhs)) {
+    std::string text;
+    llvm::raw_string_ostream os(text);
+    os << "structural dominance of " << lhs << " over " << rhs << " is "
+       << (*decided ? "true" : "false") << ", the meet disagrees";
+    llvm::report_fatal_error(llvm::StringRef(text));
+  }
+  return *decided;
 }
 
 bool StringDomain::rankLess(const CanonicalString &lhs,

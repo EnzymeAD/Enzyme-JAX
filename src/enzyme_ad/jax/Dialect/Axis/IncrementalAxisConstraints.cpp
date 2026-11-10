@@ -77,7 +77,7 @@ bool IncrementalAxisConstraints::isLocal(AxisSymbol symbol) {
   return false;
 }
 
-IncrementalAxisConstraints::OverlapSet
+const IncrementalAxisConstraints::OverlapSet &
 IncrementalAxisConstraints::overlappingOfRoot(AxisSymbol root) {
   assert(root == resolve(root).front() && "symbol must be a root symbol");
   auto &overlapping = overlappingSymbols[root];
@@ -122,9 +122,12 @@ IncrementalAxisConstraints::overlapping(AxisSymbol symbol) {
 
 IncrementalAxisConstraints::OverlapSet
 IncrementalAxisConstraints::overlapping(llvm::ArrayRef<AxisSymbol> symbols) {
+  llvm::SmallVector<AxisSymbol> roots = resolve(symbols);
+  if (roots.size() == 1)
+    return overlappingOfRoot(roots.front());
   OverlapSet result;
-  for (AxisSymbol root : resolve(symbols)) {
-    auto rootOverlaps = overlappingOfRoot(root);
+  for (AxisSymbol root : roots) {
+    const OverlapSet &rootOverlaps = overlappingOfRoot(root);
     result.insert(rootOverlaps.begin(), rootOverlaps.end());
   }
   return result;
@@ -164,14 +167,15 @@ void IncrementalAxisConstraints::factorInto(AxisSymbol symbol,
   // before the factorization is recorded: afterwards `symbol` resolves to its
   // pieces, and the set would be the union of the pieces' own overlaps,
   // handing every piece its siblings' unrelated conflicts.
-  OverlapSet overlaps = overlapping(symbol);
+  overlappingOfRoot(symbol);
+  OverlapSet overlaps = std::move(overlappingSymbols[symbol]);
+  overlappingSymbols.erase(symbol);
 
   factorizations[symbol] =
       llvm::SmallVector<AxisSymbol>(pieces.begin(), pieces.end());
   for (AxisSymbol piece : pieces) {
     appendOverlaps(overlaps, piece);
   }
-  overlappingSymbols.erase(symbol);
   overlap(pieces);
 }
 
@@ -179,24 +183,19 @@ void IncrementalAxisConstraints::meetSymbols(AxisSymbol a, AxisSymbol b) {
   assert(a == resolve(a).front() && "symbol must be a root symbol");
   assert(b == resolve(b).front() && "symbol must be a root symbol");
 
-  auto overlapA = overlapping(a);
-  auto overlapB = overlapping(b);
   // Two overlapping digits can't be told apart once merged, so the class can
   // only be local.
   bool local = localSymbols.contains(a) || localSymbols.contains(b) ||
-               overlapA.contains(b);
+               overlappingOfRoot(a).contains(b);
+  overlappingOfRoot(b);
 
-  auto newLeader = *symbolUnion.unionSets(a, b);
-  if (!(newLeader == a)) {
-    appendOverlaps(overlapA, newLeader);
-    overlappingSymbols.erase(a);
-    localSymbols.erase(a);
-  }
-  if (!(newLeader == b)) {
-    appendOverlaps(overlapB, newLeader);
-    overlappingSymbols.erase(b);
-    localSymbols.erase(b);
-  }
+  // The leader keeps its own set and takes over the other root's.
+  AxisSymbol newLeader = *symbolUnion.unionSets(a, b);
+  AxisSymbol merged = newLeader == a ? b : a;
+  OverlapSet mergedOverlaps = std::move(overlappingSymbols[merged]);
+  overlappingSymbols.erase(merged);
+  localSymbols.erase(merged);
+  appendOverlaps(mergedOverlaps, newLeader);
   if (local) {
     localSymbols.insert(newLeader);
   }
@@ -311,11 +310,16 @@ IncrementalAxisConstraints::planMeet(llvm::ArrayRef<AxisSymbol> a,
 
   // Every piece some digit of each side contains. The pieces of one digit lie
   // on a chain with its bounds, so they never overlap each other.
-  llvm::SmallVector<OverlapSet> rhsOverlaps = llvm::map_to_vector(
-      rhsDigits, [&](const Digit &digit) { return overlapping(digit.symbol); });
+  // Refreshing a digit's overlap set may add an entry to overlappingSymbols,
+  // so the sets are read by reference only once every digit's is fresh.
+  for (const Digit &digit : llvm::concat<const Digit>(lhsDigits, rhsDigits))
+    overlappingOfRoot(digit.symbol);
+  auto overlapsOf = [&](const Digit &digit) -> const OverlapSet & {
+    return overlappingSymbols.find(digit.symbol)->second;
+  };
   llvm::SmallVector<SharedPiece> pieces;
   for (auto [lhsIndex, lhsDigit] : llvm::enumerate(lhsDigits)) {
-    OverlapSet lhsOverlaps = overlapping(lhsDigit.symbol);
+    const OverlapSet &lhsOverlaps = overlapsOf(lhsDigit);
     for (auto [rhsIndex, rhsDigit] : llvm::enumerate(rhsDigits)) {
       auto range =
           sharedRange(lhsDigit.low, lhsDigit.high, rhsDigit.low, rhsDigit.high);
@@ -326,7 +330,7 @@ IncrementalAxisConstraints::planMeet(llvm::ArrayRef<AxisSymbol> a,
           misplaced.contains(rhsDigit.symbol))
         conflict = MergeConflict::Order;
       else if (lhsOverlaps.contains(rhsDigit.symbol) ||
-               rhsOverlaps[rhsIndex].contains(lhsDigit.symbol))
+               overlapsOf(rhsDigit).contains(lhsDigit.symbol))
         conflict = MergeConflict::Overlap;
       else if (localEdgeBreaks && applyLocalEdgeBreaks &&
                localSymbols.contains(lhsDigit.symbol) !=

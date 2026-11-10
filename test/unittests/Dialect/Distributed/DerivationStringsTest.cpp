@@ -8,8 +8,11 @@
 
 #include "src/enzyme_ad/jax/Dialect/Axis/IncrementalAxisConstraints.h"
 
+#include "llvm/ADT/Sequence.h"
 #include "llvm/Support/raw_ostream.h"
 #include "gtest/gtest.h"
+
+#include <functional>
 
 namespace mlir::enzyme::distributed {
 
@@ -378,6 +381,122 @@ TEST(StringCombineTest, KeepsTheSharedPieceOfMisalignedDigits) {
 TEST(StringDominatesTest, EqualStringsDominateEachOther) {
   CanonicalString value = string({0}, {{piece(4, 0)}});
   EXPECT_TRUE(StringDomain::dominates(value, value));
+}
+
+// The ordered factorings of `extent` into at most `maxPieces` pieces above 1,
+// major-first.
+SmallVector<SmallVector<uint64_t>> factorings(uint64_t extent,
+                                              unsigned maxPieces) {
+  SmallVector<SmallVector<uint64_t>> result = {{extent}};
+  if (maxPieces == 1)
+    return result;
+  for (uint64_t major = 2; major < extent; ++major) {
+    if (extent % major != 0)
+      continue;
+    for (SmallVector<uint64_t> rest :
+         factorings(extent / major, maxPieces - 1)) {
+      rest.insert(rest.begin(), major);
+      result.push_back(std::move(rest));
+    }
+  }
+  return result;
+}
+
+// Every string on labels 0, 1, ... of `extents` with at most `maxPieces`
+// pieces per label: each piece local, a new class, or a class of equal extent
+// from an earlier label that isn't on this one yet; then either no overlaps
+// or every overlap between classes of different labels (pieces of one label
+// overlap anyway). Strings equal after canonicalization appear once.
+SmallVector<CanonicalString> allStrings(ArrayRef<uint64_t> extents,
+                                        unsigned maxPieces) {
+  SmallVector<SmallVector<SmallVector<uint64_t>>> labelFactorings;
+  for (uint64_t extent : extents)
+    labelFactorings.push_back(factorings(extent, maxPieces));
+  Labels labels =
+      llvm::to_vector(llvm::seq<CanonicalString::Label>(0, extents.size()));
+
+  SmallVector<CanonicalString> result;
+  auto addUnique = [&](CanonicalString value) {
+    if (!llvm::is_contained(result, value))
+      result.push_back(std::move(value));
+  };
+  // The classes made so far, by extent and label.
+  Pieces pieces(extents.size());
+  SmallVector<uint64_t> classExtents;
+  SmallVector<size_t> classLabels;
+  // Chooses label `label`'s factoring at position 0, then classes its pieces
+  // from position 1 on.
+  std::function<void(size_t, size_t)> assign = [&](size_t label,
+                                                   size_t position) {
+    if (label == extents.size()) {
+      addUnique(string(labels, pieces));
+      Overlaps across;
+      for (unsigned first = 0; first < classExtents.size(); ++first)
+        for (unsigned second = first + 1; second < classExtents.size();
+             ++second)
+          if (classLabels[first] != classLabels[second])
+            across.push_back({first, second});
+      if (!across.empty())
+        addUnique(string(labels, pieces, across));
+      return;
+    }
+    if (position == 0) {
+      for (const SmallVector<uint64_t> &factoring : labelFactorings[label]) {
+        pieces[label].clear();
+        for (uint64_t extent : factoring)
+          pieces[label].push_back(local(extent));
+        assign(label, 1);
+      }
+      return;
+    }
+    if (position > pieces[label].size())
+      return assign(label + 1, 0);
+    StringPiece &current = pieces[label][position - 1];
+    assign(label, position + 1);
+    // A class appears at most once per label.
+    auto onThisLabel = [&](unsigned existing) {
+      return llvm::any_of(ArrayRef(pieces[label]).take_front(position - 1),
+                          [&](const StringPiece &other) {
+                            return other.stringClass == existing;
+                          });
+    };
+    for (unsigned existing = 0; existing < classExtents.size(); ++existing) {
+      if (classLabels[existing] == label ||
+          classExtents[existing] != current.extent || onThisLabel(existing))
+        continue;
+      current.stringClass = existing;
+      assign(label, position + 1);
+    }
+    current.stringClass = classExtents.size();
+    classExtents.push_back(current.extent);
+    classLabels.push_back(label);
+    assign(label, position + 1);
+    classExtents.pop_back();
+    classLabels.pop_back();
+    current.stringClass = std::nullopt;
+  };
+  assign(0, 0);
+  return result;
+}
+
+// `dominates` settles most pairs from the strings' structure, and must agree
+// with its definition, that the meet adds nothing to `rhs`, on every pair of
+// small strings. They cover both cut orders of a label (12 as [3 4] and
+// [4 3]), factorings that don't align, classes shared across labels, and
+// labels of coprime extent, whose cross overlaps canonicalization drops.
+TEST(StringDominatesTest, AgreesWithTheMeetOnSmallStrings) {
+  SmallVector<SmallVector<uint64_t>> labelExtents = {
+      {2}, {3}, {4}, {6}, {8}, {9}, {12}, {4, 4}, {6, 4}, {2, 3}, {4, 3}};
+  for (ArrayRef<uint64_t> extents : labelExtents) {
+    SmallVector<CanonicalString> strings =
+        allStrings(extents, extents.size() == 1 ? 3 : 2);
+    for (const CanonicalString &lhs : strings)
+      for (const CanonicalString &rhs : strings)
+        EXPECT_EQ(StringDomain::dominates(lhs, rhs),
+                  StringDomain::combine(lhs, rhs) == rhs)
+            << "lhs " << ::testing::PrintToString(lhs) << ", rhs "
+            << ::testing::PrintToString(rhs);
+  }
 }
 
 // Less local extent ranks first, even against merges and overlaps.

@@ -2,13 +2,16 @@
 // RUN: enzymexlamlir-opt --split-input-file --distributed-print-derivations=max-set-size=1 %s 2>&1 >/dev/null | FileCheck %s --check-prefix=ONE
 // RUN: enzymexlamlir-opt --split-input-file --pass-pipeline='builtin.module(distributed-print-derivations,distributed-print-derivations)' %s 2>&1 >/dev/null | FileCheck %s --check-prefix=TWICE
 // RUN: enzymexlamlir-opt --split-input-file --pass-pipeline='builtin.module(distributed-print-derivations,distributed-print-derivations{max-set-size=1})' %s 2>&1 >/dev/null | FileCheck %s --check-prefix=MIXED
+// RUN: enzymexlamlir-opt --split-input-file --distributed-print-derivations --distributed-check-dominance %s 2>&1 >/dev/null | FileCheck %s
 
 // distributed-print-derivations reports each described op's propagation key
 // and the strings its derivations achieve, best first, each with the step its
 // witness takes. The Shardy-described kinds have no rules, so each of their
 // sets is just the base step's string: an axis the base case shards gets its
 // own class, and every pair of axes overlaps. A dft derives through the
-// block rule.
+// block rule. With --distributed-check-dominance every dominance answer the
+// strings' structure settles is checked against the meet, and the sets are
+// the same.
 
 // A contraction: every axis is base-shardable, and each pair shares a tensor.
 // CHECK: remark: derivations of sdy.stablehlo.dot_general
@@ -75,6 +78,21 @@ func.func @reduce_max(%a: tensor<4x8xf32>) -> tensor<4xf32> {
 func.func @fft(%a: tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>> {
   %0 = stablehlo.fft %a, type = FFT, length = [8] : (tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
   return %0 : tensor<4x8xcomplex<f32>>
+}
+
+// -----
+
+// A 16-point fft, whose sets have more splits to prune: 16 as 2·8, 4·4 and
+// 8·2, with 8 split again inside. Each of the three strings factors the
+// sharded 16 differently, so none dominates another.
+// CHECK: remark: derivations of dft roles #distributed.operator_axes<([i])->([j]) {i=16, j=16}>
+// CHECK-NEXT: 0: 0:[L=2 c0=4 c1=2], 1:[L=2 c2=8] overlaps c0/c1 by block(array<i64: 8>)
+// CHECK-NEXT: 1: 0:[L=2 c0=8], 1:[L=2 c1=4 c2=2] overlaps c1/c2 by block(array<i64: 2>)
+// CHECK-NEXT: 2: 0:[L=2 c0=2 c1=4], 1:[L=2 c2=2 c3=4] overlaps c0/c1, c2/c3 by block(array<i64: 4>)
+// CHECK-NOT: {{^ +3: }}
+func.func @fft_16(%a: tensor<16xcomplex<f32>>) -> tensor<16xcomplex<f32>> {
+  %0 = stablehlo.fft %a, type = FFT, length = [16] : (tensor<16xcomplex<f32>>) -> tensor<16xcomplex<f32>>
+  return %0 : tensor<16xcomplex<f32>>
 }
 
 // -----
