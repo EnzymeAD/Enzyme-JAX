@@ -1,5 +1,5 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --shardy-to-distributed-pipeline="derive-operators whole-program=true" %s 2>/dev/null | FileCheck %s --check-prefixes=CHECK,UNIT
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --shardy-to-distributed-pipeline=whole-program=true %s 2>/dev/null | FileCheck %s
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --shardy-to-distributed-pipeline="derive-operators=false whole-program=true" %s 2>/dev/null | FileCheck %s
 
 // The recorded choices and the derive-operators flag only keep the analysis
 // builds of the conversion passes consistent, so neither reaches the search.

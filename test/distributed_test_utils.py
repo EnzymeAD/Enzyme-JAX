@@ -104,7 +104,8 @@ def export_shardy_module(fn, *avals, in_shardings=None, out_shardings=None):
 def search_pipeline_prefix(physical_mesh_config_path, beam_size, whole_program=False):
     """Conversion to the distributed dialect and the sharding/scheduling
     search, up to the winner's lowering. Unless `whole_program`, main's
-    declared argument and result shardings are kept as a contract."""
+    declared argument and result shardings are kept as a contract. A
+    `beam_size` of None runs the pass's default search (MCTS)."""
     conversion = "--shardy-to-distributed-pipeline"
     if whole_program:
         conversion += "=whole-program=true"
@@ -113,14 +114,15 @@ def search_pipeline_prefix(physical_mesh_config_path, beam_size, whole_program=F
         # rejects a candidate whose lowering pipeline or schedule fails. MLIR's
         # default of attaching a full op dump to every diagnostic makes that
         # cost scale with IR size per candidate, which dominates runtime once
-        # the beam explores more than a handful of them.
+        # the search explores more than a handful of them.
         "--mlir-print-op-on-diagnostic=false",
         # First: the pipeline's axis analysis prices breaks against the mesh.
         f"--insert-physical-mesh=configuration-file={physical_mesh_config_path}",
         conversion,
         "--cse",
         "--canonicalize",
-        f"--distributed-search-strategies=search-strategy=beam beam-size={beam_size}",
+        "--distributed-search-strategies"
+        + ("" if beam_size is None else f"=search-strategy=beam beam-size={beam_size}"),
         "--cse",
         "--canonicalize",
         "--stabilize-axis-order",

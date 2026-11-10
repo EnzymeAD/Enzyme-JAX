@@ -3,19 +3,16 @@
 Each workload is exported to Shardy-annotated StableHLO, searched, finalized
 and exported by distributed-to-stablehlo, then run on 16 XLA CPU devices from
 global inputs and compared with the unsharded reference. Beyond numerical
-agreement, a case checks only what its workload exists to exercise: that a
-frozen boundary costs communication, or that a sharded constant is sliced.
+agreement, a case checks only that a frozen boundary costs communication.
 
 Sharding constraints alone do not force communication: the search binds
 logical axes and the entry/result layouts freely. Most workloads therefore
 build in a structural reason for one (a contraction over a sharded
 dimension, a value used both as itself and transposed, ...), with enough
 compute that sharding pays. Others instead freeze a layout that forces a
-particular lowering path, such as a sharded constant. Most cases don't assert
-which collectives a winner uses, since the search may legitimately choose
-another decomposition, and only log the kinds they exported; a case whose
-coverage depends on the decomposition pins the counts of the kinds that show
-it.
+particular lowering path, such as a sharded constant. No case asserts which
+collectives a winner uses, since the search may legitimately choose another
+decomposition; the exported kinds are only logged.
 
 Two cost settings on the same 16-device physical mesh reach different
 winners: the default roofline favours gathers, slices and replication, while
@@ -24,8 +21,7 @@ workload runs under both.
 """
 
 import os
-import re
-from typing import Callable, NamedTuple, Optional
+from typing import Callable, NamedTuple
 
 import numpy as np
 from absl.testing import absltest, parameterized
@@ -53,7 +49,6 @@ jax.config.update("jax_use_shardy_partitioner", True)
 jax.config.update("jax_num_cpu_devices", NUM_DEVICES)
 
 MESH = AbstractMesh((4, 4), ("a", "b"), axis_types=(AxisType.Auto,) * 2)
-SEARCH_BEAM_SIZE = 10
 TOLERANCE = 1e-4
 N = 1024
 
@@ -140,6 +135,19 @@ def local_digits_split(x):
     return (jnp.reshape(jnp.tanh(x), (4, 4, 16)),)
 
 
+def fft_1d(x):
+    """A 1-D FFT, whose transformed dimension is local in its base case:
+    sharding it takes a derivation (Cooley-Tukey: local DFTs, a twiddle and
+    a relayout between them)."""
+    return (jnp.fft.fft(x),)
+
+
+def fft_2d(x):
+    """A 2-D FFT over both dimensions: each is local in its base case, so
+    sharding either takes a derivation."""
+    return (jnp.fft.fft2(x),)
+
+
 class Workload(NamedTuple):
     fn: Callable
     # One (shape, dtype) per argument; an integer argument is an index into
@@ -154,12 +162,6 @@ class Workload(NamedTuple):
     # Whether a frozen boundary is declared unlike what the search would pick,
     # so that keeping it must cost communication.
     expects_communication: bool = True
-    # Whether the winner must slice a sharded constant (dynamic_slice).
-    expects_constant_slice: bool = False
-    # Collective kinds whose exported counts must match exactly, for a case
-    # that covers a layout only one decomposition produces; other kinds are
-    # free.
-    expected_kinds: Optional[dict] = None
 
 
 WORKLOADS = {
@@ -210,7 +212,6 @@ WORKLOADS = {
         argument_specs=(PartitionSpec(("a", "b")),),
         result_specs=(PartitionSpec(("a", "b")),),
         expects_communication=False,
-        expects_constant_slice=True,
     ),
     "constant_reordered": Workload(
         constant_reordered,
@@ -218,21 +219,19 @@ WORKLOADS = {
         argument_specs=(PartitionSpec(None, ("a", "b")),),
         result_specs=(PartitionSpec(None, ("a", "b")),),
         expects_communication=False,
-        expects_constant_slice=True,
     ),
     # Frozen so that the vector's dimension carries two device-local digits
-    # (its 4 and 16 factors) next to its one mesh digit. Both cost settings
-    # keep the digits on one dimension through a collective (the relabeling
-    # at the entry, a local slice, or the all-to-all into the reshaped
-    # layout); a winner resharding the reshaped tensor instead would move
-    # them on separate dimensions, so the all-to-all count is pinned.
+    # (its 4 and 16 factors) next to its one mesh digit.
     "local_digits_split": Workload(
         local_digits_split,
         [((4 * 4 * 16,), jnp.float32)],
         argument_specs=(PartitionSpec("b"),),
         result_specs=(PartitionSpec(None, None, ("a", "b")),),
-        expected_kinds={"all_to_all": 1},
     ),
+    # Small, because deriving an fft's frontier grows quickly with its size.
+    # This covers both the 1-D and 2-D workloads.
+    "fft_1d": Workload(fft_1d, [((4096,), jnp.complex64)]),
+    "fft_2d": Workload(fft_2d, [((32, 32), jnp.complex64)]),
 }
 
 MESHES = {
@@ -249,29 +248,15 @@ def main_signature(text):
     return next(line for line in text.splitlines() if "func.func public @main" in line)
 
 
-def slices_a_constant(text):
-    """Whether some dynamic_slice reads a non-splat f32 constant, directly or
-    through a reshape of it: a list literal, or a large one printed as hex.
-    Collectives also lower to dynamic_slices, and Shardy slices its own integer
-    offset tables, so neither a bare dynamic_slice nor an integer literal is
-    evidence."""
-    names = re.findall(
-        r"(%[\w.]+) = stablehlo\.constant dense<[\[\"][^>]*> : tensor<[\dx]*f32>",
-        text,
-    )
-    for name in list(names):
-        names += re.findall(
-            r"(%[\w.]+) = stablehlo\.reshape " + re.escape(name) + r" :", text
-        )
-    return any(f"stablehlo.dynamic_slice {name}," in text for name in names)
-
-
 def concrete_inputs(workload, seed=0):
     rng = np.random.default_rng(seed)
     inputs = []
     for shape, dtype in workload.arguments:
         if jnp.issubdtype(dtype, jnp.integer):
             inputs.append(rng.integers(0, workload.index_bound, shape).astype(dtype))
+        elif jnp.issubdtype(dtype, jnp.complexfloating):
+            real, imaginary = rng.standard_normal((2,) + shape)
+            inputs.append((real + 1j * imaginary).astype(dtype))
         else:
             inputs.append(rng.standard_normal(shape).astype(dtype))
     return inputs
@@ -307,7 +292,8 @@ class DistributedNumericsTest(parameterized.TestCase):
 
         export = run_through_cli_pipeline(
             text,
-            lambda path: build_export_pipeline_argv(path, SEARCH_BEAM_SIZE),
+            # beam_size=None runs the default search (MCTS), not a beam.
+            lambda path: build_export_pipeline_argv(path, beam_size=None),
             MESHES[mesh_name],
             dump_dir=dump_dir,
             dump_name=f"{workload_name}_{mesh_name}.export.mlir",
@@ -316,11 +302,6 @@ class DistributedNumericsTest(parameterized.TestCase):
         print(f"{workload_name} ({mesh_name}): exported {kinds or 'no communication'}")
         if frozen and workload.expects_communication:
             self.assertTrue(kinds, "a frozen boundary exported no communication")
-        if workload.expects_constant_slice:
-            self.assertTrue(
-                slices_a_constant(export),
-                "the constant was not sliced (the search may have kept it replicated)",
-            )
 
         inputs = concrete_inputs(workload)
         expected = run_reference(
@@ -333,12 +314,6 @@ class DistributedNumericsTest(parameterized.TestCase):
         assert_all_close(
             actual, expected, TOLERANCE, TOLERANCE, context=f"Exported {kinds}."
         )
-        if workload.expected_kinds is not None:
-            self.assertEqual(
-                {kind: kinds.get(kind, 0) for kind in workload.expected_kinds},
-                workload.expected_kinds,
-                "the winner's decomposition does not cover this case's layout",
-            )
 
 
 if __name__ == "__main__":

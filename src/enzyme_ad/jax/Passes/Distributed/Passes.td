@@ -101,14 +101,16 @@ def ConvertMainToDistributedFunctionPass
     Option<"dumpOperationAxes", "dump-operation-axes", "bool", "false",
            "Print ShardyLogicalAxisAnalysis axis symbols for each operation "
            "in main, before conversion">,
-    Option<"deriveOperators", "derive-operators", "bool", "false",
+    Option<"deriveOperators", "derive-operators", "bool", "true",
            "Take each operator's string from its derivation frontier instead "
            "of its base case, for kinds that have rewrite rules. Records "
            "distributed.derive_operators on the module, which the axis "
            "analyses of materialize-distributed-collectives and "
            "cluster-distributed-kernels read; distributed-drop-sharding-choice "
            "removes it after them. Operators that derive (a dft) can become "
-           "sharded, and nothing after the analysis lowers them yet">,
+           "sharded; they manifest as term kernels and edge "
+           "collectives in distributed-search-lowering-pipeline. On by "
+           "default">,
     Option<"localEdgeBreaks", "local-edge-breaks", "bool", "true",
            "Keep a local operator digit apart from the non-local tensor digit "
            "it meets at an edge, instead of making the tensor's whole class "

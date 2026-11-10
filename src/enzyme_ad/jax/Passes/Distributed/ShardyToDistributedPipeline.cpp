@@ -24,8 +24,9 @@ struct ShardyToDistributedPipelineOptions
   Option<bool> deriveOperators{
       *this, "derive-operators",
       llvm::cl::desc("Take operator strings from derivation frontiers (see "
-                     "convert-main-to-distributed-function)"),
-      llvm::cl::init(false)};
+                     "convert-main-to-distributed-function); on by "
+                     "default"),
+      llvm::cl::init(true)};
   Option<bool> localEdgeBreaks{
       *this, "local-edge-breaks",
       llvm::cl::desc("Keep local operator digits apart from the tensor digits "

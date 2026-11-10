@@ -1,5 +1,5 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --split-input-file --verify-each --convert-main-to-distributed-function=derive-operators --materialize-distributed-collectives --cluster-distributed-kernels %s | FileCheck %s --check-prefix=ON
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --split-input-file --verify-each --convert-main-to-distributed-function --materialize-distributed-collectives --cluster-distributed-kernels %s | FileCheck %s --check-prefix=OFF
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --split-input-file --verify-each --convert-main-to-distributed-function=derive-operators=false --materialize-distributed-collectives --cluster-distributed-kernels %s | FileCheck %s --check-prefix=OFF
 
 // With derive-operators, an operator whose chosen string differs from its base
 // string is clustered alone into a kernel marked as a unit

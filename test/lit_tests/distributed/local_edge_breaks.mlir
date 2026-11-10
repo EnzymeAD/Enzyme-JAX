@@ -1,9 +1,9 @@
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --mlir-print-op-on-diagnostic=false --convert-main-to-distributed-function --materialize-distributed-collectives=dump-value-axes=true %s 2>&1 >/dev/null | FileCheck %s --check-prefix=BREAK
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --mlir-print-op-on-diagnostic=false --convert-main-to-distributed-function=local-edge-breaks=false --materialize-distributed-collectives=dump-value-axes=true %s 2>&1 >/dev/null | FileCheck %s --check-prefix=SPREAD
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline %s 2>/dev/null | FileCheck %s --check-prefix=IR --implicit-check-not=distributed.local_edge_breaks
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=local-edge-breaks=false %s 2>/dev/null | FileCheck %s --check-prefix=NOBREAK
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --mlir-print-op-on-diagnostic=false --convert-main-to-distributed-function %s 2>/dev/null | FileCheck %s --check-prefix=ATTR
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --mlir-print-op-on-diagnostic=false --convert-main-to-distributed-function=local-edge-breaks=false %s 2>/dev/null | FileCheck %s --check-prefix=ATTR-OFF
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --mlir-print-op-on-diagnostic=false --convert-main-to-distributed-function=derive-operators=false --materialize-distributed-collectives=dump-value-axes=true %s 2>&1 >/dev/null | FileCheck %s --check-prefix=BREAK
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --mlir-print-op-on-diagnostic=false --convert-main-to-distributed-function="local-edge-breaks=false derive-operators=false" --materialize-distributed-collectives=dump-value-axes=true %s 2>&1 >/dev/null | FileCheck %s --check-prefix=SPREAD
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=derive-operators=false %s 2>/dev/null | FileCheck %s --check-prefix=IR --implicit-check-not=distributed.local_edge_breaks
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="local-edge-breaks=false derive-operators=false" %s 2>/dev/null | FileCheck %s --check-prefix=NOBREAK
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --mlir-print-op-on-diagnostic=false --convert-main-to-distributed-function=derive-operators=false %s 2>/dev/null | FileCheck %s --check-prefix=ATTR
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --mlir-print-op-on-diagnostic=false --convert-main-to-distributed-function="local-edge-breaks=false derive-operators=false" %s 2>/dev/null | FileCheck %s --check-prefix=ATTR-OFF
 
 // With local-edge-breaks, a local operator digit stays apart from the sharded
 // tensor digit it meets: the tensor keeps its global axis and
@@ -103,7 +103,9 @@ module @concat_dimension {
 
 // The fft's transformed dimension is local. With the rule, it is gathered into
 // the fft and sliced out of it into a fresh global axis; without it, the
-// dimension is local from the argument on.
+// dimension is local from the argument on. The runs keep
+// derive-operators off, so the fft keeps its base string instead of becoming
+// a derivation unit.
 // BREAK-LABEL: ===== Logical Axes per Value
 // BREAK-NEXT: %arg0 : [%[[ROW:[0-9]+]]] [%[[COL:[0-9]+]]]
 // BREAK-NEXT: %{{[0-9]+}} : [%[[ROW]]] [%[[COL]]]
