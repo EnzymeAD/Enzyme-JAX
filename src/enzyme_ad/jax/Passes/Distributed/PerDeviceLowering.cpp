@@ -9,6 +9,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/PerDeviceLowering.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ShardyKernelLowering.h"
 
 namespace mlir::enzyme::distributed {
@@ -136,10 +137,8 @@ using PlannedOp = std::variant<KernelPlan, CollectivePlan, AnchorPlan>;
 // changes.
 using Readings = std::vector<PlannedOp>;
 
-// Reports an error on `op` and returns false if a tensor it takes or yields is
-// not ranked, since the per-device lowering types tensors by their dimensions.
-// Partitioning axes operands are skipped, and a call also checks its callee's
-// results.
+} // namespace
+
 bool checkRankedTensors(Operation *op) {
   bool ranked =
       llvm::all_of(op->getOperandTypes(),
@@ -156,6 +155,8 @@ bool checkRankedTensors(Operation *op) {
     op->emitError() << "the per-device lowering reads ranked tensors only";
   return ranked;
 }
+
+namespace {
 
 //===----------------------------------------------------------------------===//
 // Classifying body ops
@@ -1100,6 +1101,18 @@ private:
     return true;
   }
 };
+
+} // namespace
+
+LogicalResult lowerKernelPerDevice(DistributedKernelOp kernel,
+                                   const ShardyKernelLoweringOptions &options) {
+  Readings readings;
+  if (!readKernel(kernel, readings))
+    return failure();
+  return success(ModuleRewriter(options).rewrite(readings));
+}
+
+namespace {
 
 struct PerDeviceLoweringPass
     : public impl::PerDeviceLoweringPassBase<PerDeviceLoweringPass> {

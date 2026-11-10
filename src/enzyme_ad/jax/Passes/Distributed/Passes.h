@@ -29,6 +29,18 @@ LogicalResult verifyDistributedOps(Operation *root);
 // function or call. Null if there is none.
 Operation *findShardyIR(Operation *root);
 
+// Splits every slot of `kernelOp` whose factors mix sharded and local kinds
+// into one slot per maximal same-kind run, and rewrites all references.
+void refineKernel(DistributedKernelOp kernelOp);
+
+// Removes distributed.argument_shardings and distributed.output_shardings from
+// every op in `kernelOp`'s body. They are stale once the kernel is lowered.
+void dropKernelBodyShardingAttrs(DistributedKernelOp kernelOp);
+
+// Hoists the stablehlo.partition_id ops in `kernelOp`'s body into one kernel
+// operand, so the body reads as a standalone single-device program.
+void hoistPartitionId(DistributedKernelOp kernelOp);
+
 // Lowering pipeline run on a fully-decided distributed-search candidate,
 // either for scoring (a disposable clone, see cloneAndApplyDecisions in
 // SearchStrategies.cpp) or as the real final lowering of the search's

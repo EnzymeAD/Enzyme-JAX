@@ -1,0 +1,32 @@
+#ifndef ENZYME_AD_JAX_PASSES_DISTRIBUTED_PER_DEVICE_LOWERING_H
+#define ENZYME_AD_JAX_PASSES_DISTRIBUTED_PER_DEVICE_LOWERING_H
+
+#include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/ShardyKernelLowering.h"
+
+namespace mlir::enzyme::distributed {
+
+// Reports an error on `op` and returns false if a tensor it takes or yields is
+// not ranked, since the per-device lowering types tensors by their dimensions.
+// Partitioning axes operands are skipped, and a call also checks its callee's
+// results.
+bool checkRankedTensors(Operation *op);
+
+// Lowers one kernel as distributed-per-device-lowering does: reads its
+// assignment and classifies its body ops, then rewrites it to the per-device
+// types of its operands and results, with base-case ops lowered directly and
+// the rest through Shardy. `kernel` must already have its slots refined
+// (refineKernel).
+//
+// Only the kernel, its slots and the mesh are read, so the result is the one
+// the pass produces for the same kernel in a module. The checks the pass makes
+// on edges to neighbouring casts, anchors and calls pass vacuously for a
+// kernel whose operands are function arguments and whose results are only
+// returned. Reports errors on the kernel's ops and returns failure when
+// something can't be lowered.
+LogicalResult lowerKernelPerDevice(DistributedKernelOp kernel,
+                                   const ShardyKernelLoweringOptions &options);
+
+} // namespace mlir::enzyme::distributed
+
+#endif // ENZYME_AD_JAX_PASSES_DISTRIBUTED_PER_DEVICE_LOWERING_H

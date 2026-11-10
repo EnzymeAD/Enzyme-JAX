@@ -847,10 +847,10 @@ def AnnotateKernelLatencyPass
     (buildKernelBodyModule), canonicalizes it and runs CSE, has the
     CostBackend registered for the unique physical mesh's device_target
     annotate it (CostBackend.h), and splices the result back into the
-    kernel (spliceKernelBodyModule). Annotated modules are cached in
-    process, keyed by the backend, its target and the simplified module, so
-    identical kernels, within one module or across search candidates, reach
-    the backend once. Afterwards
+    kernel (spliceKernelBodyModule). Annotated modules are cached in the
+    context's CostCache, keyed by the backend, its target and the simplified
+    module, so identical kernels, within one module or across search
+    candidates, reach the backend once. Afterwards
     every op of every kernel body carries distributed.latency, which is
     what ScheduleGraph prices kernel ops from. A device_target with no
     registered backend is an error.
@@ -1142,6 +1142,37 @@ def PrintGrammarOperatorsPass
            "Also print the sharding types of each operator axis (the kind's "
            "shardingTypes hook, or those derived from the signature for an "
            "sdy. kind), and for each registered grammar term">,
+  ];
+}
+
+def PrintKernelCostsPass
+    : Pass<"distributed-print-kernel-costs", "::mlir::ModuleOp"> {
+  let summary = "Debug pass: reports the cost of each distributed kernel's "
+                "lowered single-device program as remarks.";
+  let description = [{
+    Prices each distributed.DistributedKernel through KernelCostQuery, which
+    lowers the kernel alone, as distributed-per-device-lowering would, and
+    sums the cost backend's latencies of its ops. One remark per kernel:
+    `kernel cost <nanoseconds> slots <canonical slots>`, where the canonical
+    slots are the part of the kernel's slots that its lowering depends on (see
+    canonicalSlots in KernelCostQuery.h). A kernel that can't be lowered is an
+    error carrying the lowering's own diagnostics, and fails the pass.
+
+    The IR must be bound (every factor physical or device-local) and not yet
+    lowered. It is left unchanged. Kernels share the context's CostCache, so a
+    kernel with the same canonical key as an earlier one is a cache hit, which
+    -mlir-pass-statistics counts.
+  }];
+  let dependentDialects = [
+    "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
+    "mlir::func::FuncDialect", "mlir::stablehlo::StablehloDialect",
+    "mlir::sdy::SdyDialect"
+  ];
+  let statistics = [
+    Statistic<"numKernelQueryHits", "kernel-query-hits",
+              "Kernels whose price was in the cache">,
+    Statistic<"numKernelQueryMisses", "kernel-query-misses",
+              "Kernels lowered and priced afresh">
   ];
 }
 

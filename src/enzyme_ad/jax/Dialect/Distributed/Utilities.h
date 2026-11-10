@@ -2,6 +2,7 @@
 #define ENZYME_AD_JAX_DIALECT_DISTRIBUTED_UTILITIES_H
 
 #include "Dialect.h"
+#include "mlir/IR/IRMapping.h"
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 #include "src/enzyme_ad/jax/Utils.h"
 
@@ -282,6 +283,21 @@ bool isTriviallyLocalKernel(DistributedKernelOp kernelOp);
 IndexedTensorShardingAttr buildEmptyShardingForType(::mlir::MLIRContext *ctx,
                                                     ::mlir::Type type);
 
+// Makes `value` available to the ops that `builder` is about to clone with
+// `mapping`, when it is defined outside the region being cloned: clones its
+// defining op, recursively, before the insertion point and records the clone in
+// `mapping`. A value already in `mapping` is left alone. Captures are expected
+// to be side-effect-free ops such as constants. Fails, with an error emitted on
+// `errorAnchor`, for a value with no defining op (an outer block argument).
+//
+// Recursion over defining ops, rather than a region-ancestor utility, is what
+// makes this work when the clone target is a disconnected module: a check
+// relying on the two sharing a region tree would vacuously find no capture.
+::mlir::LogicalResult cloneCapturedDefinition(::mlir::OpBuilder &builder,
+                                              ::mlir::IRMapping &mapping,
+                                              ::mlir::Value value,
+                                              ::mlir::Operation *errorAnchor);
+
 // Builds a standalone module containing one func.func ("kernel") whose
 // signature and body mirror kernelOp's body block: argument types from the
 // block's own arguments, result types from its DistributedYield operands,
@@ -300,8 +316,8 @@ IndexedTensorShardingAttr buildEmptyShardingForType(::mlir::MLIRContext *ctx,
 // outside all of them), so any such captured value is pulled in by cloning
 // its defining op, recursively, making the returned module self-contained.
 // Fails (with a diagnostic already emitted on kernelOp) if a capture has no
-// defining op to clone -- an outer block argument -- which should not occur
-// for a well-formed kernel body.
+// defining op to clone, which happens for an outer block argument and should
+// not occur for a well-formed kernel body.
 //
 // On success the caller owns the returned module and is responsible for
 // erasing it.

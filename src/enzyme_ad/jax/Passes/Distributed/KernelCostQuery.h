@@ -1,0 +1,127 @@
+#ifndef ENZYME_AD_JAX_PASSES_DISTRIBUTED_KERNEL_COST_QUERY_H
+#define ENZYME_AD_JAX_PASSES_DISTRIBUTED_KERNEL_COST_QUERY_H
+
+#include "mlir/Pass/PassManager.h"
+
+#include "src/enzyme_ad/jax/Dialect/Distributed/CostBackend.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/CostCache.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
+
+#include <optional>
+#include <string>
+
+namespace mlir::enzyme::distributed {
+
+// The mesh a module's kernels are costed on, and the backend and target that
+// cost them.
+struct CostSetup {
+  PhysicalMeshOp mesh;
+  CostBackend *backend;
+  CostTarget target;
+};
+
+// The setup of the unique physical mesh in `module`. Emits an error and fails
+// when there is no unique mesh or no backend is registered for its
+// device_target, which is user input.
+FailureOr<CostSetup> resolveCostSetup(ModuleOp module);
+
+// Canonicalization and CSE of a kernel's standalone module, so kernels that
+// differ only in incidental ways (dead ops, duplicate subexpressions, op order
+// canonicalization fixes) share a cache entry. Region simplification stays off,
+// as in the lowering pipeline, so @kernel's block arguments, and with them its
+// signature, are kept.
+class KernelModuleSimplifier {
+public:
+  explicit KernelModuleSimplifier(MLIRContext *context);
+  LogicalResult operator()(ModuleOp kernelModule);
+
+private:
+  PassManager passManager;
+};
+
+// `kernelModule` printed without locations.
+std::string printWithoutLocations(ModuleOp kernelModule);
+
+// The key of the text level of the CostCache: a digest of the backend, the
+// target and the simplified kernel module, which together determine the
+// backend's output.
+std::string kernelTextKey(const CostBackend &backend, const CostTarget &target,
+                          ModuleOp simplifiedKernelModule);
+
+// Has `backend` annotate the simplified `kernelModule` in place and records the
+// result in the text level of `cache` under `textKey`. Fails with the
+// backend's diagnostic.
+FailureOr<CostCache::AnnotatedKernel> annotateAndCache(CostCache &cache,
+                                                       llvm::StringRef textKey,
+                                                       CostBackend &backend,
+                                                       const CostTarget &target,
+                                                       ModuleOp kernelModule);
+
+// What KernelCostQuery::price returns.
+struct KernelCost {
+  // The sum of distributed.latency over the kernel's lowered ops, in
+  // nanoseconds. Empty when the kernel was rejected.
+  std::optional<double> latency;
+  // Why the kernel can't be priced; set exactly when `latency` is empty.
+  std::string rejection;
+  // Whether the structural level of the cache already held the kernel.
+  bool cached = false;
+};
+
+// A kernel's canonical slots: for each slot in order, its factors of extent
+// above 1, as
+// - `d<id>:<extent>` for each mesh digit a physical factor covers, where the
+//   ids number the digits by first appearance across the slots, so which
+//   physical axis holds a digit doesn't matter, only which factors share one;
+// - `L<extent>` for a device-local factor.
+// Replication factors take no digit and are dropped. For example the slots
+// `[s(axis 1, 2)], [L2], [s(axis 0, 2)]` and `[s(axis 0, 2)], [L2],
+// [s(axis 1, 2)]` both print as `[d0:2][L2][d1:2]`.
+std::string canonicalSlots(const KernelReading &reading);
+
+// Prices a kernel's lowered single-device program through the shared
+// CostCache, without lowering the module the kernel sits in.
+//
+// A kernel's per-device program is a function of its text and the factors of
+// its slots, so the structural level keys on those: a digest of the kernel's
+// body, shardings and types, canonicalSlots, and the backend and target. A hit
+// gives the text key of the lowered, simplified kernel module, which the text
+// level of the cache maps to the backend's output. On a miss the kernel is
+// lowered in a scratch module and annotated, as the search's final lowering
+// would lower it:
+// - the scratch module holds a clone of the mesh and a function whose
+//   arguments have the kernel operands' per-device types, returning the
+//   kernel's results; the kernel is cloned into it over slots rebuilt from the
+//   reading's factors;
+// - refineKernel, lowerKernelPerDevice and hoistPartitionId run on the clone,
+//   then its body module is simplified and annotated.
+// A kernel that can't be lowered is cached as rejected, with the diagnostics
+// the lowering emitted.
+//
+// Not thread-safe: the query installs a context-wide diagnostic handler and
+// shares one simplifier PassManager, which is fine while the search is
+// single-threaded. Only the CostCache maps are safe to use concurrently.
+//
+// Needs the func, axis, distributed, stablehlo and Shardy dialects loaded.
+class KernelCostQuery {
+public:
+  explicit KernelCostQuery(CostSetup setup);
+
+  // The cost of `kernel`, whose slots `reading` gives (meshFromKernel).
+  KernelCost price(DistributedKernelOp kernel, const KernelReading &reading);
+
+private:
+  // Lowers `kernel` at `reading` in a scratch module and annotates it through
+  // the text level, returning the text key of its simplified module. Fails with
+  // errors emitted when the kernel can't be lowered or annotated.
+  FailureOr<std::string> lower(DistributedKernelOp kernel,
+                               const KernelReading &reading);
+
+  CostSetup setup;
+  KernelModuleSimplifier simplifier;
+};
+
+} // namespace mlir::enzyme::distributed
+
+#endif // ENZYME_AD_JAX_PASSES_DISTRIBUTED_KERNEL_COST_QUERY_H

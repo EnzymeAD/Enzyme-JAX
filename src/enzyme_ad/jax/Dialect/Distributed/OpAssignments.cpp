@@ -186,8 +186,8 @@ FailureOr<MeshBasis> buildMesh(Operation *anchor,
   return MeshBasis{std::move(mesh), std::move(*atoms), std::move(digitOfAtom)};
 }
 
-// The indices of the mesh digits the physical `factor` covers, major-first. The
-// mesh must have been cut at the factor's borders.
+} // namespace
+
 SmallVector<size_t> getMeshDigits(const MeshBasis &basis,
                                   const SlotFactor &factor) {
   assert(factor.kind == Kind::Physical && "only a physical factor has digits");
@@ -201,6 +201,8 @@ SmallVector<size_t> getMeshDigits(const MeshBasis &basis,
   }
   return digits;
 }
+
+namespace {
 
 // Appends the physical factors of every dimension to `physical`.
 void appendPhysical(ArrayRef<SlotFactors> dimensionFactors,

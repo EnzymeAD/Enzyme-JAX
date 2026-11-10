@@ -5,6 +5,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/AttrTypeSubElements.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/Transforms/RegionUtils.h"
 #include "shardy/dialect/sdy/ir/dialect.h"
 #include "shardy/dialect/sdy/ir/utils.h"
 #include "shardy/dialect/sdy/transforms/propagation/op_sharding_rule_builder.h"
@@ -499,6 +500,23 @@ IndexedTensorShardingAttr buildEmptyShardingForType(::mlir::MLIRContext *ctx,
   return IndexedTensorShardingAttr::get(ctx, dimPartitioningAxes, emptyAxes);
 }
 
+LogicalResult cloneCapturedDefinition(OpBuilder &builder, IRMapping &mapping,
+                                      Value value, Operation *errorAnchor) {
+  if (mapping.contains(value))
+    return success();
+  Operation *definingOp = value.getDefiningOp();
+  if (!definingOp)
+    return errorAnchor->emitError()
+           << "kernel body captures a value with no defining op (an outer "
+              "block argument), which cannot be inlined into a standalone "
+              "module";
+  for (Value operand : definingOp->getOperands())
+    if (failed(cloneCapturedDefinition(builder, mapping, operand, errorAnchor)))
+      return failure();
+  builder.clone(*definingOp, mapping);
+  return success();
+}
+
 FailureOr<ModuleOp> buildKernelBodyModule(DistributedKernelOp kernelOp) {
   OpBuilder builder(kernelOp.getContext());
   auto module = ModuleOp::create(kernelOp.getLoc());
@@ -517,60 +535,22 @@ FailureOr<ModuleOp> buildKernelBodyModule(DistributedKernelOp kernelOp) {
   mapping.map(kernelBody.getArguments(), entry->getArguments());
   builder.setInsertionPointToStart(entry);
 
-  // A kernel body need not be isolated from above, so it may use values
-  // defined in the enclosing body. The standalone module built here must be
-  // self-contained regardless, so any operand not already mapped (i.e. not
-  // one of the body's own block args or an already-cloned op's result) is
-  // materialized by cloning its defining op first, recursively; captures are
-  // expected to be side-effect-free ops such as constants. Plain recursion over
-  // defining ops (rather than a region-ancestor utility like
-  // makeRegionIsolatedFromAbove) is what makes this work at all here: by the
-  // time a capture is discovered, the func body has already been detached into
-  // a brand new, disconnected module, so any check relying on the two actually
-  // sharing a region tree would vacuously find nothing to capture.
-  bool ok = true;
-  std::function<void(Value)> materialize =
-      [&](Value value) {
-        if (!ok || mapping.contains(value)) {
-          return;
-        }
-        Operation *definingOp = value.getDefiningOp();
-        if (!definingOp) {
-          kernelOp.emitError()
-              << "kernel body captures a value with no defining op (an outer "
-                 "block argument), which cannot be inlined into a standalone "
-                 "module";
-          ok = false;
-          return;
-        }
-        for (Value operand : definingOp->getOperands()) {
-          materialize(operand);
-        }
-        if (ok) {
-          builder.clone(*definingOp, mapping);
-        }
-      };
-
-  for (Operation &op : kernelBody.without_terminator()) {
-    for (Value operand : op.getOperands()) {
-      materialize(operand);
-    }
-    if (!ok) {
-      break;
-    }
-    builder.clone(op, mapping);
-  }
+  // Captures, including those used from nested regions, are materialized by
+  // cloneCapturedDefinition (see its comment) ahead of the body.
+  llvm::SetVector<Value> captured;
+  getUsedValuesDefinedAbove(kernelOp.getBody(), captured);
+  bool ok = llvm::all_of(captured, [&](Value value) {
+    return succeeded(
+        cloneCapturedDefinition(builder, mapping, value, kernelOp));
+  });
+  if (ok)
+    for (Operation &op : kernelBody.without_terminator())
+      builder.clone(op, mapping);
 
   SmallVector<Value> results;
-  if (ok) {
-    results.reserve(yield.getReturns().size());
-    for (Value v : yield.getReturns()) {
-      materialize(v);
-      if (ok) {
-        results.push_back(mapping.lookup(v));
-      }
-    }
-  }
+  if (ok)
+    for (Value value : yield.getReturns())
+      results.push_back(mapping.lookup(value));
   if (!ok) {
     module.erase();
     return failure();

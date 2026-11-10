@@ -45,6 +45,8 @@ remapShardings(IndexedTensorShardingPerValueAttr attr,
   return IndexedTensorShardingPerValueAttr::get(attr.getContext(), shardings);
 }
 
+} // namespace
+
 // Splits every slot of `kernelOp` whose factors mix sharded and local kinds
 // into one slot per maximal same-kind run, and rewrites all references.
 void refineKernel(DistributedKernelOp kernelOp) {
@@ -98,6 +100,8 @@ void refineKernel(DistributedKernelOp kernelOp) {
     }
   });
 }
+
+namespace {
 
 struct RefinePartitioningSlotsPass
     : public impl::RefinePartitioningSlotsPassBase<

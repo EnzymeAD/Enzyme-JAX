@@ -1,0 +1,333 @@
+#include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
+
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/Diagnostics.h"
+#include "mlir/IR/IRMapping.h"
+#include "mlir/IR/SymbolTable.h"
+#include "mlir/Transforms/Passes.h"
+#include "mlir/Transforms/RegionUtils.h"
+#include "shardy/dialect/sdy/ir/utils.h"
+#include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/SHA256.h"
+
+#include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/PerDeviceLowering.h"
+
+namespace mlir::enzyme::distributed {
+
+using Kind = SlotFactor::Kind;
+
+FailureOr<CostSetup> resolveCostSetup(ModuleOp module) {
+  FailureOr<PhysicalMeshOp> mesh = findUniquePhysicalMesh(module);
+  if (failed(mesh))
+    return failure(); // Diagnostic already emitted.
+  StringRef deviceTarget = mesh->getDeviceTarget();
+  CostBackend *backend = lookupCostBackend(deviceTarget);
+  if (!backend)
+    return mesh->emitError()
+           << "no cost backend registered for device_target '" << deviceTarget
+           << "' (registered: "
+           << llvm::join(registeredCostBackendNames(), ", ") << ")";
+  return CostSetup{
+      *mesh, backend,
+      CostTarget{deviceTarget.str(), deviceCostParamsFromPhysicalMesh(*mesh)}};
+}
+
+KernelModuleSimplifier::KernelModuleSimplifier(MLIRContext *context)
+    : passManager(context, ModuleOp::getOperationName()) {
+  GreedyRewriteConfig canonicalizeConfig;
+  canonicalizeConfig.setRegionSimplificationLevel(
+      GreedySimplifyRegionLevel::Disabled);
+  passManager.addPass(createCanonicalizerPass(canonicalizeConfig));
+  passManager.addPass(createCSEPass());
+}
+
+LogicalResult KernelModuleSimplifier::operator()(ModuleOp kernelModule) {
+  return passManager.run(kernelModule);
+}
+
+std::string printWithoutLocations(ModuleOp kernelModule) {
+  std::string text;
+  llvm::raw_string_ostream os(text);
+  kernelModule.print(os, OpPrintingFlags().enableDebugInfo(false));
+  return text;
+}
+
+static std::string sha256Hex(StringRef text) {
+  return llvm::toHex(llvm::SHA256::hash(llvm::arrayRefFromStringRef(text)));
+}
+
+std::string kernelTextKey(const CostBackend &backend, const CostTarget &target,
+                          ModuleOp simplifiedKernelModule) {
+  std::string text;
+  llvm::raw_string_ostream os(text);
+  os << backend.name() << "\n"
+     << target.cacheKey() << "\n"
+     << printWithoutLocations(simplifiedKernelModule);
+  return sha256Hex(text);
+}
+
+// The sum of distributed.latency over @kernel's top-level ops. Fails with an
+// error on the first op the backend left unannotated.
+static FailureOr<double> sumKernelLatency(ModuleOp kernelModule) {
+  auto kernel = SymbolTable(kernelModule).lookup<func::FuncOp>("kernel");
+  double total = 0;
+  for (Operation &op : kernel.getBody().front().without_terminator()) {
+    std::optional<double> latency = getLatency(&op);
+    if (!latency)
+      return op.emitError()
+             << "a cost backend must annotate every top-level op of @kernel "
+                "with distributed.latency";
+    total += *latency;
+  }
+  return total;
+}
+
+FailureOr<CostCache::AnnotatedKernel> annotateAndCache(CostCache &cache,
+                                                       llvm::StringRef textKey,
+                                                       CostBackend &backend,
+                                                       const CostTarget &target,
+                                                       ModuleOp kernelModule) {
+  [[maybe_unused]] FunctionType signature = SymbolTable(kernelModule)
+                                                .lookup<func::FuncOp>("kernel")
+                                                .getFunctionType();
+  if (failed(backend.annotate(kernelModule, target)))
+    return failure();
+  assert(SymbolTable(kernelModule)
+                 .lookup<func::FuncOp>("kernel")
+                 .getFunctionType() == signature &&
+         "a cost backend must keep @kernel's signature");
+  FailureOr<double> latency = sumKernelLatency(kernelModule);
+  if (failed(latency))
+    return failure();
+  CostCache::AnnotatedKernel entry{printWithoutLocations(kernelModule),
+                                   *latency};
+  cache.insertAnnotated(textKey, entry);
+  return entry;
+}
+
+std::string canonicalSlots(const KernelReading &reading) {
+  // Ids of the mesh digits, numbered by first appearance.
+  DenseMap<size_t, size_t> digitIds;
+  std::string text;
+  llvm::raw_string_ostream os(text);
+  for (const SlotFactors &slot : reading.slots) {
+    SmallVector<std::string> entries;
+    for (const SlotFactor &factor : slot) {
+      if (factor.extent == 1 || factor.kind == Kind::Replication)
+        continue;
+      if (factor.kind == Kind::DeviceLocal) {
+        entries.push_back("L" + std::to_string(factor.extent));
+        continue;
+      }
+      for (size_t digit : getMeshDigits(reading.mesh, factor)) {
+        size_t id = digitIds.try_emplace(digit, digitIds.size()).first->second;
+        entries.push_back(
+            "d" + std::to_string(id) + ":" +
+            std::to_string(reading.mesh.mesh.digits[digit].extent));
+      }
+    }
+    os << "[" << llvm::join(entries, " ") << "]";
+  }
+  return text;
+}
+
+namespace {
+
+// Collects the errors emitted while it is alive, with their locations and
+// notes, so a rejection can be cached and reported at the place that asked.
+// Other diagnostics pass through.
+class ErrorCollector {
+public:
+  explicit ErrorCollector(MLIRContext *context)
+      : handler(context, [this](Diagnostic &diagnostic) {
+          if (diagnostic.getSeverity() != DiagnosticSeverity::Error)
+            return failure();
+          llvm::raw_string_ostream os(messages);
+          if (!messages.empty())
+            os << "; ";
+          os << diagnostic.getLocation() << ": " << diagnostic.str();
+          for (Diagnostic &note : diagnostic.getNotes())
+            os << " (note " << note.getLocation() << ": " << note.str() << ")";
+          return success();
+        }) {}
+
+  // The errors joined, or a generic reason when the failure emitted none.
+  std::string str() const {
+    return messages.empty() ? "the kernel can't be lowered" : messages;
+  }
+
+private:
+  std::string messages;
+  ScopedDiagnosticHandler handler;
+};
+
+// Everything that determines a kernel's lowering besides its slots: its
+// standalone body module, shardings and types, hashed.
+FailureOr<std::string> kernelFingerprint(DistributedKernelOp kernel) {
+  FailureOr<ModuleOp> body = buildKernelBodyModule(kernel);
+  if (failed(body))
+    return failure();
+  OwningOpRef<ModuleOp> bodyModule(*body);
+  std::string text;
+  llvm::raw_string_ostream os(text);
+  os << printWithoutLocations(*bodyModule) << "\n"
+     << kernel.getArgumentShardings() << "\n"
+     << kernel.getOutputShardings() << "\n";
+  llvm::interleaveComma(kernel.getOperandTypes(), os);
+  os << "\n";
+  llvm::interleaveComma(kernel.getResultTypes(), os);
+  return sha256Hex(text);
+}
+
+// The product, built at `builder`, of the factors of `slot` that take a digit:
+// physical factors of `meshAxes` and device-local factors, each on a new axis.
+// Replication factors and factors of extent 1 are left out.
+Value buildSlot(OpBuilder &builder, Location loc, const SlotFactors &slot,
+                ValueRange meshAxes) {
+  SmallVector<TypedValue<axis::AxisFactorType>> factors;
+  for (const SlotFactor &factor : slot) {
+    if (factor.extent == 1 || factor.kind == Kind::Replication)
+      continue;
+    Value axisValue;
+    int64_t stride = 1;
+    if (factor.kind == Kind::Physical) {
+      axisValue = meshAxes[factor.axis];
+      stride = factor.stride;
+    } else {
+      axisValue = builder.create<DeviceLocalAxisOp>(loc, factor.extent);
+    }
+    factors.push_back(builder.create<axis::AxisFactorOp>(
+        loc, axisValue, factor.extent, stride));
+  }
+  return axis::viewFactorsAsProduct(factors, builder, loc);
+}
+
+// A scratch module holding a clone of `kernel` and what it needs to be lowered
+// alone: see KernelCostQuery.
+struct ScratchKernel {
+  OwningOpRef<ModuleOp> module;
+  DistributedKernelOp kernel;
+};
+
+FailureOr<ScratchKernel> buildScratchKernel(PhysicalMeshOp mesh,
+                                            DistributedKernelOp kernel,
+                                            const KernelReading &reading) {
+  FailureOr<TermAssignment> assignment = assignmentFromIR(kernel, reading);
+  if (failed(assignment))
+    return failure();
+
+  auto localTypes = [](ValueRange values,
+                       ArrayRef<TensorAssignment> assignments) {
+    SmallVector<Type> types;
+    for (auto [value, tensor] : llvm::zip_equal(values, assignments))
+      types.push_back(getLocalType(
+          tensor, cast<RankedTensorType>(value.getType()).getElementType()));
+    return types;
+  };
+  SmallVector<Type> operandTypes =
+      localTypes(kernel.getArguments(), assignment->inputs);
+  SmallVector<Type> resultTypes =
+      localTypes(kernel.getResults(), assignment->outputs);
+
+  Location loc = kernel.getLoc();
+  OwningOpRef<ModuleOp> module(ModuleOp::create(loc));
+  OpBuilder builder = OpBuilder::atBlockBegin(module->getBody());
+  auto meshClone = cast<PhysicalMeshOp>(builder.clone(*mesh));
+  auto function = builder.create<func::FuncOp>(
+      loc, "scratch", builder.getFunctionType(operandTypes, resultTypes));
+  builder.setInsertionPointToStart(function.addEntryBlock());
+  GetPhysicalMeshAxesOp meshAxes =
+      buildGetPhysicalMeshAxes(builder, loc, meshClone);
+
+  IRMapping mapping;
+  mapping.map(kernel.getArguments(), function.getArguments());
+  for (auto [slot, factors] :
+       llvm::zip_equal(kernel.getPartitioningAxes(), reading.slots))
+    mapping.map(slot, buildSlot(builder, loc, factors, meshAxes->getResults()));
+  // The body need not be isolated from above.
+  llvm::SetVector<Value> captured;
+  getUsedValuesDefinedAbove(kernel.getBody(), captured);
+  for (Value value : captured)
+    if (failed(cloneCapturedDefinition(builder, mapping, value, kernel)))
+      return failure();
+
+  auto clone = cast<DistributedKernelOp>(builder.clone(*kernel, mapping));
+  for (auto [result, type] : llvm::zip_equal(clone.getResults(), resultTypes))
+    result.setType(type);
+  builder.create<func::ReturnOp>(loc, clone.getResults());
+  return ScratchKernel{std::move(module), clone};
+}
+
+} // namespace
+
+KernelCostQuery::KernelCostQuery(CostSetup setup)
+    : setup(std::move(setup)), simplifier(this->setup.mesh.getContext()) {}
+
+FailureOr<std::string> KernelCostQuery::lower(DistributedKernelOp kernel,
+                                              const KernelReading &reading) {
+  if (!checkRankedTensors(kernel))
+    return failure();
+  FailureOr<ScratchKernel> scratch =
+      buildScratchKernel(setup.mesh, kernel, reading);
+  if (failed(scratch))
+    return failure();
+  DistributedKernelOp clone = scratch->kernel;
+  refineKernel(clone);
+  if (failed(lowerKernelPerDevice(clone, ShardyKernelLoweringOptions())))
+    return failure();
+  // The lowering is the last reader of these attributes, as in the lowering
+  // pipeline.
+  dropKernelBodyShardingAttrs(clone);
+  sdy::removeShardingRules(clone);
+  hoistPartitionId(clone);
+
+  FailureOr<ModuleOp> built = buildKernelBodyModule(clone);
+  if (failed(built))
+    return failure();
+  OwningOpRef<ModuleOp> kernelModule(*built);
+  if (failed(simplifier(*kernelModule)))
+    return failure();
+
+  CostCache &cache = getCostCache(kernel.getContext());
+  std::string textKey =
+      kernelTextKey(*setup.backend, setup.target, *kernelModule);
+  if (!cache.lookupAnnotated(textKey) &&
+      failed(annotateAndCache(cache, textKey, *setup.backend, setup.target,
+                              *kernelModule)))
+    return failure();
+  return textKey;
+}
+
+KernelCost KernelCostQuery::price(DistributedKernelOp kernel,
+                                  const KernelReading &reading) {
+  CostCache &cache = getCostCache(kernel.getContext());
+  ErrorCollector errors(kernel.getContext());
+
+  FailureOr<std::string> fingerprint = kernelFingerprint(kernel);
+  if (failed(fingerprint))
+    return KernelCost{std::nullopt, errors.str(), /*cached=*/false};
+  std::string key =
+      sha256Hex(*fingerprint + "\n" + canonicalSlots(reading) + "\n" +
+                setup.backend->name().str() + "\n" + setup.target.cacheKey());
+
+  std::optional<CostCache::StructuralEntry> entry = cache.lookupStructural(key);
+  bool cached = entry.has_value();
+  if (!entry) {
+    FailureOr<std::string> textKey = lower(kernel, reading);
+    entry = failed(textKey)
+                ? CostCache::StructuralEntry{std::nullopt, errors.str()}
+                : CostCache::StructuralEntry{std::move(*textKey), ""};
+    cache.insertStructural(key, *entry);
+  }
+  if (!entry->textKey)
+    return KernelCost{std::nullopt, entry->rejection, cached};
+  std::optional<double> latency = cache.lookupAnnotatedLatency(*entry->textKey);
+  assert(latency && "the text level is filled before the structural level");
+  return KernelCost{latency, "", cached};
+}
+
+} // namespace mlir::enzyme::distributed

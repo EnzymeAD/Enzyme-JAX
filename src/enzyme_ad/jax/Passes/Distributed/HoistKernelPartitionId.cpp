@@ -10,8 +10,6 @@ namespace mlir::enzyme::distributed {
 #define GEN_PASS_DEF_HOISTKERNELPARTITIONIDPASS
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h.inc"
 
-namespace {
-
 // stablehlo.partition_id shows up inside a DistributedKernelOp body as a
 // side effect of Shardy's own local lowering (see LowerKernels.cpp's comment
 // on where it comes from), not something this dialect introduces itself. Its
@@ -54,6 +52,8 @@ void hoistPartitionId(DistributedKernelOp kernelOp) {
     partitionId.erase();
   }
 }
+
+namespace {
 
 struct HoistKernelPartitionIdPass
     : public impl::HoistKernelPartitionIdPassBase<HoistKernelPartitionIdPass> {

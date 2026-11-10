@@ -1,0 +1,51 @@
+#include "CostCache.h"
+
+#include "Dialect.h"
+
+namespace mlir::enzyme::distributed {
+
+std::optional<CostCache::StructuralEntry>
+CostCache::lookupStructural(llvm::StringRef key) {
+  return structural.lookup(key);
+}
+void CostCache::insertStructural(llvm::StringRef key, StructuralEntry entry) {
+  structural.insert(key, std::move(entry));
+}
+
+std::optional<CostCache::AnnotatedKernel>
+CostCache::lookupAnnotated(llvm::StringRef textKey) {
+  return annotated.lookup(textKey);
+}
+void CostCache::insertAnnotated(llvm::StringRef textKey,
+                                AnnotatedKernel entry) {
+  annotated.insert(textKey, std::move(entry));
+}
+
+std::optional<double>
+CostCache::lookupAnnotatedLatency(llvm::StringRef textKey) {
+  std::lock_guard<std::mutex> lock(annotated.mutex);
+  auto it = annotated.entries.find(textKey);
+  if (it == annotated.entries.end())
+    return std::nullopt;
+  return it->second.latency;
+}
+
+std::optional<CostCache::CollectiveEntry>
+CostCache::lookupCollective(llvm::StringRef key) {
+  return collectives.lookup(key);
+}
+void CostCache::insertCollective(llvm::StringRef key, CollectiveEntry entry) {
+  collectives.insert(key, std::move(entry));
+}
+
+std::optional<CostCache::UnitPlan> CostCache::lookupUnit(llvm::StringRef key) {
+  return units.lookup(key);
+}
+
+CostCache &getCostCache(MLIRContext *context) {
+  auto *dialect = context->getLoadedDialect<DistributedDialect>();
+  assert(dialect && "the distributed dialect must be loaded");
+  return dialect->getCostCache();
+}
+
+} // namespace mlir::enzyme::distributed

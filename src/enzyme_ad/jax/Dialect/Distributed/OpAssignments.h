@@ -117,6 +117,12 @@ struct KernelReading {
   MeshBasis mesh;
 };
 
+// The indices into basis.mesh.digits of the digits the physical `factor`
+// covers, major-first. `basis` must have been cut at the factor's borders,
+// which meshFromKernel does for every factor of the kernel's slots.
+SmallVector<size_t> getMeshDigits(const MeshBasis &basis,
+                                  const SlotFactor &factor);
+
 // The factors of each dimension of a tensor that `sharding` partitions over the
 // kernel's slots, major-first.
 SmallVector<SlotFactors> getShardingFactors(const KernelReading &reading,

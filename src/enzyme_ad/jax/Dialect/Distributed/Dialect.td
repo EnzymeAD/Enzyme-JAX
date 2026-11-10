@@ -22,10 +22,14 @@ def DistributedDialect : Dialect {
     GrammarRegistry &getGrammarRegistry();
     // The derivation frontiers shared by the whole context.
     DerivationCache &getDerivationCache();
+    // The memo of backend kernel costs and collective costs shared by the
+    // whole context.
+    CostCache &getCostCache();
 
   private:
     std::unique_ptr<GrammarRegistry> grammarRegistry;
     std::unique_ptr<DerivationCache> derivationCache;
+    std::unique_ptr<CostCache> costCache;
 
   public:
   }];
