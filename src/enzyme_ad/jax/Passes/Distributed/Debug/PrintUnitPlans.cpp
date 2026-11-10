@@ -18,6 +18,14 @@ std::string formatLatency(double latency) {
   return llvm::formatv("{0:f3}", latency).str();
 }
 
+// The shape of a device's local tensor, `2x1x4`: the priced local type's shape.
+std::string formatLocalShape(const TensorAssignment &tensor, Type elementType) {
+  return llvm::join(
+      llvm::map_range(getLocalType(tensor, elementType).getShape(),
+                      [](int64_t extent) { return std::to_string(extent); }),
+      "x");
+}
+
 struct PrintUnitPlansPass
     : public impl::PrintUnitPlansPassBase<PrintUnitPlansPass> {
   using PrintUnitPlansPassBase::PrintUnitPlansPassBase;
@@ -62,14 +70,20 @@ struct PrintUnitPlansPass
     assert(cost.unit->frontierIndex == plan->plan.frontierIndex &&
            "the cached plan is the printed one");
 
+    Type elementType = Float32Type::get(unit.getContext());
     InFlightDiagnostic remark = unit.emitRemark();
     remark << "unit plan: contract " << mlir::debugString(plan->contract)
            << " chose " << plan->plan.frontierIndex << ": "
            << mlir::debugString(plan->chosen) << " by " << plan->derivationText
            << " cost " << formatLatency(*cost.latency);
-    for (auto [index, term] : llvm::enumerate(cost.unit->terms))
+    for (auto [index, term, assignment] :
+         llvm::enumerate(cost.unit->terms, plan->plan.assignments))
       remark << "\n  term " << index << " " << term.kind << ": "
-             << term.placement << " cost " << formatLatency(term.latency);
+             << term.placement << " local "
+             << formatLocalShape(assignment.inputs.front(), elementType)
+             << " -> "
+             << formatLocalShape(assignment.outputs.front(), elementType)
+             << " cost " << formatLatency(term.latency);
     return success();
   }
 };

@@ -3,9 +3,12 @@
 // Each derivation unit's fixed plan: the contract its bound slots give its fft
 // as a string on the refined key's axes, the first frontier string dominating
 // it, and the materialized terms with the contract's mesh digits placed on
-// them, each priced. A placement lists each dimension's digit extents, a held digit
-// suffixed @<mesh digit>; a term's dimensions are its role dimensions, then
-// one per batch digit it carries, then the unit's own batch dimensions.
+// them, each priced. Each term's tensors are stored as their canonical local
+// tile: one local dimension per dimension of the term's tensor, holding its
+// unheld digits, printed after `local` as the local extents. A placement lists
+// each dimension's digit extents, a held digit suffixed @<mesh digit>; a term's
+// dimensions are its role dimensions, then one per batch digit it carries, then
+// the unit's own batch dimensions.
 
 // A 64-point fft whose input digit c0(16) is bound finer than the chosen
 // string's piece, as 2*2*4 with the two major digits held: the key is refined
@@ -13,9 +16,14 @@
 // digits ride the first dft as batch, the first relayout top-aligns them on its
 // output, and later relayouts gather everything onto the contract's local
 // output.
-// CHECK-LABEL: remark: unit plan: contract 0:[L=2], 1:[c0=2], 2:[c1=2], 3:[L=4], 4:[L=2], 5:[L=2], 6:[L=32] overlaps c0/c1 chose 0:{{.*}} cost 42021.964{{$}}
-// CHECK-NEXT: term 0 dft: (2)(2@0)(2@1)(4)(2) -> (2)(2@0)(2@1)(4)(2)
-// CHECK: term 2 relayout: (2)(2@0 2@1)(4)(2) -> (2@0)(2 2@1)(4)(2)
+// CHECK-LABEL: remark: unit plan: contract 0:[L=2], 1:[c0=2], 2:[c1=2], 3:[L=4], 4:[L=2], 5:[L=2], 6:[L=32] overlaps c0/c1 chose 0:{{.*}} cost 42022.391{{$}}
+// CHECK-NEXT: term 0 dft: (2)(2@0)(2@1)(4)(2) -> (2)(2@0)(2@1)(4)(2) local 2x1x1x4x2 -> 2x1x1x4x2 cost 0.256{{$}}
+// CHECK: term 2 relayout: (2)(2@0 2@1)(4)(2) -> (2@0)(2 2@1)(4)(2) local 2x1x4x2 -> 1x2x4x2 cost 6001.000{{$}}
+// CHECK: term 13 twiddle: (2 2@1 8)(2@0) -> (2 2@1 8)(2@0) local 16x1 -> 16x1 cost 1.737{{$}}
+// CHECK-NEXT: term 14 relayout: (2 2@1 8)(2@0) -> (32)(2) local 16x1 -> 32x2 cost 12008.000{{$}}
+// The last dft is priced at its canonical tile, whatever local order the
+// contract gives its output.
+// CHECK-NEXT: term 15 dft: (2)(32) -> (2)(32) local 2x32 -> 2x32 cost 1.024{{$}}
 !p0 = !distributed.physical_comm_axis<2, 2>
 !p1 = !distributed.physical_comm_axis<2, 1>
 distributed.PhysicalMesh @mesh4 device_target "cpu" axes [!p0, !p1]
@@ -56,19 +64,19 @@ func.func @fft64_finer_contract(%x: tensor<1xcomplex<f32>>) -> tensor<1xcomplex<
 // input digit by mesh digit 0. The batch is peeled from the key, so it isn't in
 // the contract string, and every term carries it as its last dimension. The
 // unit costs the sum of its terms (0.128 + 0.617 + 6001 + 0.128 + 0.873 + 6001
-// + 0.171), dominated by the two relayouts that move mesh digit 0. Each
+// + 0.256), dominated by the two relayouts that move mesh digit 0. Each
 // relayout is one all-to-all over the size-2 axis of that digit: the launch
 // latency (5000 ns) plus one round (1000 ns), plus the transfer of the half of
 // the 16 local complex<f32> elements (128 B) that moves, 64 B at the mesh's
 // 50 B/ns port bandwidth (1.28 ns, rounded to 1 ns): 6001 ns.
-// CHECK-LABEL: remark: unit plan: contract 0:[L=2], 1:[c0=2], 2:[L=2], 3:[L=2], 4:[L=4] chose 0: {{.*}} cost 12003.917{{$}}
-// CHECK-NEXT: term 0 dft: (2)(2@0)(2)(2@1 2) -> (2)(2@0)(2)(2@1 2) cost 0.128{{$}}
-// CHECK-NEXT: term 1 twiddle: {{.*}} cost 0.617{{$}}
-// CHECK-NEXT: term 2 relayout: {{.*}} cost 6001.000{{$}}
+// CHECK-LABEL: remark: unit plan: contract 0:[L=2], 1:[c0=2], 2:[L=2], 3:[L=2], 4:[L=4] chose 0: {{.*}} cost 12004.003{{$}}
+// CHECK-NEXT: term 0 dft: (2)(2@0)(2)(2@1 2) -> (2)(2@0)(2)(2@1 2) local 2x1x2x2 -> 2x1x2x2 cost 0.128{{$}}
+// CHECK-NEXT: term 1 twiddle: {{.*}} local 2x1x2x2 -> 2x1x2x2 cost 0.617{{$}}
+// CHECK-NEXT: term 2 relayout: {{.*}} local 2x1x2x2 -> 1x2x2x2 cost 6001.000{{$}}
 // CHECK-NEXT: term 3 dft: {{.*}} cost 0.128{{$}}
-// CHECK-NEXT: term 4 twiddle: {{.*}} cost 0.873{{$}}
-// CHECK-NEXT: term 5 relayout: {{.*}} cost 6001.000{{$}}
-// CHECK-NEXT: term 6 dft: (2)(4)(2@1 2) -> (2)(4)(2@1 2) cost 0.171{{$}}
+// CHECK-NEXT: term 4 twiddle: {{.*}} local 2x2x2 -> 2x2x2 cost 0.873{{$}}
+// CHECK-NEXT: term 5 relayout: {{.*}} local 2x2x2 -> 4x2x2 cost 6001.000{{$}}
+// CHECK-NEXT: term 6 dft: (2)(4)(2@1 2) -> (2)(4)(2@1 2) local 2x4x2 -> 2x4x2 cost 0.256{{$}}
 !p0 = !distributed.physical_comm_axis<2, 2>
 !p1 = !distributed.physical_comm_axis<2, 1>
 distributed.PhysicalMesh @mesh4 device_target "cpu" axes [!p0, !p1]
@@ -107,8 +115,8 @@ func.func @fft2d_held_batch_and_input(%x: tensor<1x1xcomplex<f32>>) -> tensor<1x
 // The same fft with its output held and its input local: the last relayout's
 // output takes the contract output's holding, which the last dft carries.
 // CHECK-LABEL: remark: unit plan: contract 0:[L=2], 1:[L=2], 2:[L=2], 3:[L=2], 4:[c0=2], 5:[c1=2] overlaps c0/c1 chose 0:
-// CHECK: term 5 relayout: (2)(2)(2)(4) -> (2@0)(2)(2@1)(4)
-// CHECK-NEXT: term 6 dft: (2)(2@0)(2@1)(4) -> (2)(2@0)(2@1)(4)
+// CHECK: term 5 relayout: (2)(2)(2)(4) -> (2@0)(2)(2@1)(4) local 2x2x2x4 -> 1x2x1x4
+// CHECK-NEXT: term 6 dft: (2)(2@0)(2@1)(4) -> (2)(2@0)(2@1)(4) local 2x1x1x4 -> 2x1x1x4
 !p0 = !distributed.physical_comm_axis<2, 2>
 !p1 = !distributed.physical_comm_axis<2, 1>
 distributed.PhysicalMesh @mesh4 device_target "cpu" axes [!p0, !p1]

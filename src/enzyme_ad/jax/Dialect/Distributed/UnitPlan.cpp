@@ -134,16 +134,14 @@ void printDerivation(raw_ostream &os, BottomUpExpander &expander,
 //
 // The plan is a chain of single-input, single-output terms (dft, twiddle,
 // relayout) from the unit's input to its output. A tensor's placement is a
-// Holding, the mesh digit (or local) of every plan digit, plus how its local
-// digits are stored. The contract fixes the two ends and the rule below
-// determines the tensors between:
+// Holding, the mesh digit (or local) of every plan digit. The contract fixes
+// the two ends and the rule below determines the tensors between:
 //
 // - Boundary tensors (the unit's input and output). Each mesh digit the
 //   contract places at some digit of a tensor holds the plan digit that
 //   contract digit stands for. That must be a single atom of the derivation
 //   or a digit of the unit's peeled batch; a contract digit that the
-//   derivation cuts into several atoms isn't supported. The contract's local
-//   order gives the storage.
+//   derivation cuts into several atoms isn't supported.
 // - A dft or twiddle output. Every mesh digit of the input stays on the same
 //   plan digit, so batch digits and digits the term only passes through keep
 //   their holder. A mesh digit on a digit the term transforms (an atom that
@@ -157,10 +155,12 @@ void printDerivation(raw_ostream &os, BottomUpExpander &expander,
 //   free atom of the same extent that the terms up to the next relayout keep.
 //   A mesh digit with no such atom is dropped, which makes the relayout
 //   gather it. Batch digits keep their holder either way.
-// - Storage of an intermediate tensor's local digits. They form one local
-//   dimension in the tensor's natural order (the unit's batch digits, then its
-//   atoms), except that a twiddle that changes neither digits nor holding
-//   keeps its input's storage.
+//
+// Each term position gets the canonical local tile of that term's own
+// dimensions: its global dimensions in order, with the held digits elided
+// (getNaturalLocalOrder). The producer and consumer of one derivation tensor
+// may view it through different groupings of its digits; free reshape and
+// transpose glue reconciles them at lowering.
 
 // A digit of a plan: an atom of its derivation IR (ids 0 to numAtoms - 1), or a
 // digit of the unit's own batch, which its key peels and the derivation IR
@@ -316,20 +316,12 @@ SmallVector<PlanDigit> digitsOfContractPlace(const PlanDigits &digits,
   return digits.rootAtoms[ref.index];
 }
 
-// Where one tensor of the plan sits: which mesh digit holds each of its
-// digits, and its local digits as local dimensions, major to minor.
-struct TensorPlacement {
-  Holding holding;
-  SmallVector<SmallVector<PlanDigit>> storage;
-};
-
-// The placement of a boundary tensor, from the contract.
-FailureOr<TensorPlacement>
-placeBoundary(Operation *op, const PlanDigits &digits,
-              const ContractAxes &aligned, ArrayRef<KeyAxisRef> axisMap,
-              size_t position, const TensorAssignment &tensor) {
-  TensorPlacement placement;
-  placement.holding.assign(digits.extents.size(), std::nullopt);
+// The holding of a boundary tensor, from the contract.
+FailureOr<Holding> placeBoundary(Operation *op, const PlanDigits &digits,
+                                 const ContractAxes &aligned,
+                                 ArrayRef<KeyAxisRef> axisMap, size_t position,
+                                 const TensorAssignment &tensor) {
+  Holding holding(digits.extents.size(), std::nullopt);
   for (auto [meshDigit, place] : llvm::enumerate(tensor.layout)) {
     if (!place)
       continue;
@@ -338,25 +330,9 @@ placeBoundary(Operation *op, const PlanDigits &digits,
     if (held.size() != 1)
       return op->emitError() << "not yet implemented: a plan whose derivation "
                                 "cuts a digit the contract holds";
-    placement.holding[held.front()] = meshDigit;
+    holding[held.front()] = meshDigit;
   }
-  for (ArrayRef<DigitPlace> localDimension : tensor.localOrder) {
-    SmallVector<PlanDigit> &stored = placement.storage.emplace_back();
-    for (DigitPlace place : localDimension)
-      llvm::append_range(stored, digitsOfContractPlace(digits, aligned, axisMap,
-                                                       position, place));
-  }
-  return placement;
-}
-
-// One local dimension of the unheld digits of `order`.
-SmallVector<SmallVector<PlanDigit>> storeLocally(ArrayRef<PlanDigit> order,
-                                                 const Holding &holding) {
-  SmallVector<SmallVector<PlanDigit>> storage(1);
-  for (PlanDigit digit : order)
-    if (!holding[digit])
-      storage.front().push_back(digit);
-  return storage;
+  return holding;
 }
 
 // The derivation as a chain of single-input, single-output terms, with each
@@ -391,16 +367,6 @@ FailureOr<TermChain> readChain(Operation *op, func::FuncOp func) {
 }
 
 bool isRelayout(GrammarTermOp term) { return term.getKind() == "relayout"; }
-
-// Whether two tensors hold the same atoms, in any order.
-bool sameDigits(const PlanDigits &digits, DerivationTensorOp lhs,
-                DerivationTensorOp rhs) {
-  SmallVector<PlanDigit> lhsAtoms = digits.tensorAtoms.lookup(lhs);
-  SmallVector<PlanDigit> rhsAtoms = digits.tensorAtoms.lookup(rhs);
-  llvm::sort(lhsAtoms);
-  llvm::sort(rhsAtoms);
-  return lhsAtoms == rhsAtoms;
-}
 
 // Whether the terms consuming `tensor`, followed to the unit's output, are all
 // dft or twiddle terms: nothing relays the tensor out again.
@@ -445,12 +411,12 @@ Holding placeRelayoutOutput(const TermChain &chain, const PlanDigits &digits,
                             DerivationTensorOp input,
                             const Holding &inputHolding,
                             DerivationTensorOp output,
-                            const Holding &outputContract,
+                            const Holding &outputHolding,
                             const TermMesh &mesh) {
   Holding holding(digits.extents.size(), std::nullopt);
   if (reachesOutputUnrelaid(chain, output)) {
     for (PlanDigit digit : digits.naturalOrder(output))
-      holding[digit] = outputContract[digit];
+      holding[digit] = outputHolding[digit];
     return holding;
   }
   for (PlanDigit digit : digits.unitBatchDigits())
@@ -477,8 +443,7 @@ Holding placeRelayoutOutput(const TermChain &chain, const PlanDigits &digits,
 TensorAssignment layOutTensor(const PlanDigits &digits,
                               ArrayRef<SmallVector<PlanDigit>> roleDims,
                               ArrayRef<PlanDigit> batchAtoms,
-                              const TensorPlacement &placement,
-                              const TermMesh &mesh) {
+                              const Holding &holding, const TermMesh &mesh) {
   SmallVector<SmallVector<PlanDigit>> dimensions(roleDims.begin(),
                                                  roleDims.end());
   for (PlanDigit atom : batchAtoms)
@@ -497,14 +462,9 @@ TensorAssignment layOutTensor(const PlanDigits &digits,
   }
   tensor.layout.assign(mesh.digits.size(), std::nullopt);
   for (auto [digit, place] : places)
-    if (std::optional<size_t> meshDigit = placement.holding[digit])
+    if (std::optional<size_t> meshDigit = holding[digit])
       tensor.layout[*meshDigit] = place;
-  for (ArrayRef<PlanDigit> localDimension : placement.storage)
-    tensor.localOrder.push_back(
-        llvm::map_to_vector(localDimension, [&](PlanDigit digit) {
-          assert(places.count(digit) && "a tensor stores only its own digits");
-          return places.lookup(digit);
-        }));
+  tensor.localOrder = getNaturalLocalOrder(tensor.dims, tensor.layout);
   return tensor;
 }
 
@@ -563,15 +523,15 @@ LogicalResult placeTerms(Operation *op, MaterializedPlan &materialized,
                          const TermAssignment &contract) {
   const TermMesh &mesh = contract.mesh;
   size_t outputPosition = contract.inputs.size();
-  FailureOr<TensorPlacement> inputPlacement = placeBoundary(
+  FailureOr<Holding> inputHolding = placeBoundary(
       op, digits, aligned, axisMap, /*position=*/0, contract.inputs.front());
-  FailureOr<TensorPlacement> outputPlacement = placeBoundary(
+  FailureOr<Holding> outputHolding = placeBoundary(
       op, digits, aligned, axisMap, outputPosition, contract.outputs.front());
-  if (failed(inputPlacement) || failed(outputPlacement))
+  if (failed(inputHolding) || failed(outputHolding))
     return failure();
 
-  DenseMap<Operation *, TensorPlacement> placements;
-  placements[chain.input] = *inputPlacement;
+  DenseMap<Operation *, Holding> holdings;
+  holdings[chain.input] = *inputHolding;
 
   OpBuilder batchedBuilder(op->getContext());
   // Detached: the builder has no insertion point yet.
@@ -585,44 +545,35 @@ LogicalResult placeTerms(Operation *op, MaterializedPlan &materialized,
     GrammarTermOp term = chain.terms[index];
     DerivationTensorOp input = term.getTensor(/*isOutput=*/false, 0);
     DerivationTensorOp output = term.getTensor(/*isOutput=*/true, 0);
-    auto found = placements.find(input);
-    if (found == placements.end())
+    auto found = holdings.find(input);
+    if (found == holdings.end())
       return op->emitError()
              << "not yet implemented: a plan whose terms don't form a chain";
-    const TensorPlacement &inputSide = found->second;
+    const Holding &inputSide = found->second;
 
-    TensorPlacement outputSide;
+    Holding outputSide;
     if (isRelayout(term)) {
-      outputSide.holding =
-          placeRelayoutOutput(chain, digits, input, inputSide.holding, output,
-                              outputPlacement->holding, mesh);
+      outputSide = placeRelayoutOutput(chain, digits, input, inputSide, output,
+                                       *outputHolding, mesh);
     } else {
-      outputSide.holding.assign(digits.extents.size(), std::nullopt);
+      outputSide.assign(digits.extents.size(), std::nullopt);
       SmallVector<PlanDigit> outputAtoms = digits.tensorAtoms.lookup(output);
       for (PlanDigit digit : digits.naturalOrder(input)) {
-        if (!inputSide.holding[digit])
+        if (!inputSide[digit])
           continue;
         if (digit < digits.numAtoms && !llvm::is_contained(outputAtoms, digit))
           return op->emitError()
                  << "the plan's " << term.getKind() << " term " << index
                  << " transforms a digit held by mesh digit "
-                 << *inputSide.holding[digit];
-        outputSide.holding[digit] = inputSide.holding[digit];
+                 << *inputSide[digit];
+        outputSide[digit] = inputSide[digit];
       }
     }
     if (output == chain.output) {
-      if (outputSide.holding != outputPlacement->holding)
+      if (outputSide != *outputHolding)
         return op->emitError()
                << "the plan's last term doesn't produce the contract's output "
                   "layout";
-      outputSide = *outputPlacement;
-    } else if (!isRelayout(term) && sameDigits(digits, input, output) &&
-               outputSide.holding == inputSide.holding) {
-      // An elementwise term (a twiddle) keeps its input's layout.
-      outputSide.storage = inputSide.storage;
-    } else {
-      outputSide.storage =
-          storeLocally(digits.naturalOrder(output), outputSide.holding);
     }
 
     // Batch atoms in the input's order, so that paired dimensions line up.
@@ -667,7 +618,7 @@ LogicalResult placeTerms(Operation *op, MaterializedPlan &materialized,
     materialized.plan.kinds.push_back(term.getKind().str());
     materialized.plan.assignments.push_back(std::move(assignment));
     materialized.loweringOps.push_back(loweringOp);
-    placements[output] = std::move(outputSide);
+    holdings[output] = std::move(outputSide);
   }
   return success();
 }
