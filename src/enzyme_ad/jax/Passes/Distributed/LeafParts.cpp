@@ -42,7 +42,7 @@ leafResolver(const LeafBindings &bindings) {
         assert(axis::getFactorExtent(factor) ==
                    axis::getAxisExtent(*provenance) &&
                "a logical factor covers its whole axis before binding");
-        int64_t decidedExtent = 1;
+        [[maybe_unused]] int64_t decidedExtent = 1;
         for (TypedValue<axis::AxisFactorType> decidedFactor : decided->second)
           decidedExtent *= axis::getFactorExtent(decidedFactor);
         assert(decidedExtent == axis::getAxisExtent(*provenance) &&

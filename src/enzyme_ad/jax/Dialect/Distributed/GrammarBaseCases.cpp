@@ -390,8 +390,9 @@ partsByLowering(const GrammarKindEntry &entry, Operation *op,
     return op->emitError() << "unknown physical mesh "
                            << assignment.mesh.symbol;
 
-  for (const TensorAssignment &tensor : llvm::concat<const TensorAssignment>(
-           assignment.inputs, assignment.outputs))
+  for ([[maybe_unused]] const TensorAssignment &tensor :
+       llvm::concat<const TensorAssignment>(assignment.inputs,
+                                            assignment.outputs))
     assert(heldExtentsMatchMesh(tensor, assignment.mesh.digits) &&
            "a held mesh digit must have the extent of its place in dims");
 
@@ -411,7 +412,7 @@ partsByLowering(const GrammarKindEntry &entry, Operation *op,
           return failure();
         assert(outputs->size() == assignment.outputs.size() &&
                "lower must return one value per output position");
-        for (auto [output, tensor, elementType] :
+        for ([[maybe_unused]] auto [output, tensor, elementType] :
              llvm::zip_equal(*outputs, assignment.outputs, outputElementTypes))
           assert(output.getType() == getLocalType(tensor, elementType) &&
                  "lower's output must have the assignment's local type");
