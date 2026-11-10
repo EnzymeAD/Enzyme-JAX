@@ -320,6 +320,9 @@ struct ClusterDistributedKernelsPass
     //   ops stay outside kernels and act as boundaries.
     // - Candidate ops are first bucketed by partitioning-axis basis
     //   (flattened, sorted unique AxisSymbol set).
+    // - An operator derived under derive-operators (its chosen string is not
+    //   its base string) is the only member of its bucket, so it becomes a
+    //   singleton kernel marked with kDerivationUnitAttrName.
     // - Each bucket is processed in block order. A color starts from the first
     //   uncolored op, then repeatedly sweeps remaining bucket members.
     // - A candidate is accepted if it does not violate topology boundaries of
@@ -334,6 +337,9 @@ struct ClusterDistributedKernelsPass
     // color and the block is topologically reordered.
     using PartitioningAxes =
         ShardyLogicalAxisAnalysis::SymbolsPerPartitioningAxis;
+
+    // The derived operators, each of which becomes a unit kernel.
+    llvm::SmallPtrSet<Operation *, 4> derivedUnits;
 
     struct BucketState {
       llvm::SmallVector<Operation *> pending;
@@ -463,7 +469,14 @@ struct ClusterDistributedKernelsPass
         continue;
       }
       PartitioningAxes axes = axisAnalysis.getPartitioningAxes(op);
-      std::string key = canonicalBasisKey(axes);
+      // A derived operator gets a bucket of its own, so it is clustered alone.
+      std::string key;
+      if (axisAnalysis.choosesDerivedString(op)) {
+        derivedUnits.insert(op);
+        key = "unit:" + std::to_string(derivedUnits.size());
+      } else {
+        key = canonicalBasisKey(axes);
+      }
 
       auto it = keyToBucket.find(key);
       if (it == keyToBucket.end()) {
@@ -542,6 +555,9 @@ struct ClusterDistributedKernelsPass
         continue;
       }
 
+      bool isUnit = derivedUnits.contains(color.members.front());
+      assert((!isUnit || color.members.size() == 1) &&
+             "a derived operator is clustered alone");
       llvm::DenseSet<Operation *> memberSet(color.members.begin(),
                                             color.members.end());
 
@@ -783,6 +799,9 @@ struct ClusterDistributedKernelsPass
           insertBefore->getLoc(), TypeRange(kernelResultTypes),
           ValueRange(kernelInputOperands), ValueRange(kernelPartitioningAxes),
           inputShardingsAttr, outputShardingsAttr);
+
+      if (isUnit)
+        kernel->setAttr(kDerivationUnitAttrName, UnitAttr::get(ctx));
 
       Region &kernelBody = kernel->getRegion(0);
       if (kernelBody.empty()) {

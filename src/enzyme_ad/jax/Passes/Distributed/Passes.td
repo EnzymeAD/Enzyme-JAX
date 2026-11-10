@@ -186,6 +186,11 @@ def ClusterDistributedKernelsPass
     operations into distributed.kernel regions while preserving SSA/topological
     ordering constraints. This pass assumes conversion to distributed.function
     and distributed collective materialization have already run.
+
+    An operator whose chosen string differs from its base string (see
+    derive-operators) is clustered alone, and its kernel carries the unit
+    attribute `distributed.derivation_unit`. The attribute is the only trace
+    of the derivation that outlives distributed-drop-sharding-choice.
   }];
 }
 

@@ -810,3 +810,26 @@ module @negative_constant_without_device_numbering {
     distributed.DistributedYield (%c : tensor<8xi32>)
   }
 }
+
+// -----
+
+// A kernel marked as a derivation unit has no per-device lowering yet, even
+// though the same kernel lowers unmarked.
+module @negative_derivation_unit {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %slot = axis.product (%f : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %in = stablehlo.constant dense<1.0> : tensor<4xf32>
+  // expected-error@below {{no lowering for a derivation unit yet}}
+  %r = distributed.DistributedKernel (%in : tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
+    -> (tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
+    axes (%slot : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<8xf32>):
+    %n = stablehlo.negate %arg0 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>} : tensor<8xf32>
+    distributed.DistributedYield (%n : tensor<8xf32>)
+  } {distributed.derivation_unit}
+}

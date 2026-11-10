@@ -1,13 +1,16 @@
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --shardy-to-distributed-pipeline="derive-operators whole-program=true" %s 2>/dev/null | FileCheck %s
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --shardy-to-distributed-pipeline="derive-operators whole-program=true" %s 2>/dev/null | FileCheck %s --check-prefixes=CHECK,UNIT
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --split-input-file --shardy-to-distributed-pipeline=whole-program=true %s 2>/dev/null | FileCheck %s
 
 // The recorded choices and the derive-operators flag only keep the analysis
-// builds of the conversion passes consistent, so none of them reaches the
-// search. The fft chain is the one whose conversion records choices (see
+// builds of the conversion passes consistent, so neither reaches the search.
+// The one trace of a derivation that does is the unit mark on the kernel of a
+// derived operator (checked with the option on only).
+// The fft chain is the one whose conversion records choices (see
 // sharding_choice.mlir).
 // CHECK-NOT: derive_operators
 // CHECK: DistributedFunction
 // CHECK-NOT: sharding_choice
+// UNIT: distributed.derivation_unit
 // CHECK: // -----
 sdy.mesh @mesh = <["x"=2]>
 func.func @main(%a: tensor<4x8xcomplex<f32>> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>}) -> tensor<4x8xcomplex<f32>> {

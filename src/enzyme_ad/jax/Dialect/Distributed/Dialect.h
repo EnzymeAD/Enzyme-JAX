@@ -74,6 +74,11 @@ inline constexpr llvm::StringLiteral kLocalEdgeBreaksAttr =
 // The discardable op attribute holding a ShardingChoiceAttr.
 inline constexpr llvm::StringLiteral kShardingChoiceAttrName =
     "distributed.sharding_choice";
+// Discardable unit attribute marking a singleton DistributedKernelOp that holds
+// an operator whose chosen string differs from its base string (a derived
+// operator). Set by cluster-distributed-kernels.
+inline constexpr llvm::StringLiteral kDerivationUnitAttrName =
+    "distributed.derivation_unit";
 } // namespace mlir::enzyme::distributed
 
 #endif // ENZYME_AD_JAX_DIALECT_DISTRIBUTED_DIALECT_H

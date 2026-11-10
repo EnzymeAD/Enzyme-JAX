@@ -74,6 +74,11 @@ public:
   // that carry a record already are left as they are.
   void writeChoices() const;
 
+  // Whether `op`'s chosen string differs from the base string of its
+  // refined key, which only happens for an operator derived under
+  // kDeriveOperatorsAttr. False for an op without a record.
+  bool choosesDerivedString(Operation *op) const;
+
   using SymbolsPerPartitioningAxis =
       llvm::SmallVector<llvm::SmallVector<axis::AxisSymbol>>;
   using TensorAxesToPartitionAxes =

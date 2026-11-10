@@ -1186,6 +1186,21 @@ lookupFrontier(DerivationCache::Access &derivation, Operation *op, KeyId key) {
 
 } // namespace
 
+bool ShardyLogicalAxisAnalysis::choosesDerivedString(Operation *op) const {
+  auto it = records.find(op);
+  if (!deriveOperators || it == records.end())
+    return false;
+  const OperatorChoice &choice = it->second.choice;
+  if (getGrammarRegistry(op->getContext())
+          .getRules(choice.description.kind.getValue())
+          .empty())
+    return false;
+  DerivationCache::Access derivation =
+      getDerivationCache(op->getContext()).use();
+  InternedKey key = internKey(derivation, op, choice.description);
+  return choice.chosen != getBaseString(derivation, key.id);
+}
+
 ShardyLogicalAxisAnalysis::OperatorChoice ShardyLogicalAxisAnalysis::makeChoice(
     GrammarDescription description, llvm::SmallVector<KeyAxisRef> axisMap,
     CanonicalString chosen, const CanonicalString &incoming,

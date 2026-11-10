@@ -594,6 +594,11 @@ bool readBodyOp(Operation *op, KernelPlan &plan, DeclarationCache &cache) {
 // Reads a kernel's assignment and classifies its body ops. Reports an error and
 // returns false for anything the per-device lowering can't lower.
 bool readKernel(DistributedKernelOp kernel, Readings &readings) {
+  if (kernel->hasAttr(kDerivationUnitAttrName)) {
+    kernel.emitError() << "the per-device lowering has no lowering for a "
+                          "derivation unit yet";
+    return false;
+  }
   if (!checkRankedTensors(kernel))
     return false;
   FailureOr<KernelReading> reading = meshFromKernel(kernel);

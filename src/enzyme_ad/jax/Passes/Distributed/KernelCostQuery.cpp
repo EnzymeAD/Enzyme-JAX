@@ -313,6 +313,11 @@ FailureOr<std::string> KernelCostQuery::lower(DistributedKernelOp kernel,
 
 KernelCost KernelCostQuery::price(DistributedKernelOp kernel,
                                   const KernelReading &reading) {
+  // Checked before the structural cache: a unit and an ordinary kernel with
+  // the same text would otherwise share an entry.
+  if (kernel->hasAttr(kDerivationUnitAttrName))
+    return KernelCost{std::nullopt, "a derivation unit has no price yet",
+                      /*cached=*/false};
   CostCache &cache = getCostCache(kernel.getContext());
   ErrorCollector errors(kernel.getContext(), "the kernel can't be lowered");
 
