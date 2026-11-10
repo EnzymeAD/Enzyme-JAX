@@ -201,8 +201,9 @@ module @negative_conflicting_consumers {
 
 // -----
 
-// A collective reducing over a physical mesh digit isn't lowered by this pass.
-module @negative_physical_reduction {
+// A reduction over a physical digit whose body isn't an associative reduction
+// can't be carried by the rebuilt collective.
+module @negative_unknown_reduction_body {
   func.func @main() {
     return
   }
@@ -216,10 +217,10 @@ module @negative_physical_reduction {
   %map = axis.map %held to %held : [!axis.factor_group<8>] [!axis.factor_group<8>]
   %global = stablehlo.constant dense<1.0> : tensor<8xf32>
   %in = distributed.CastGlobalToLocal %global axes (%held : !axis.factor_group<8>) : tensor<8xf32> -> tensor<1xf32>
-  // expected-error@below {{a collective reducing over a physical mesh digit isn't lowered by the per-device lowering}}
+  // expected-error@below {{the reduction body of this collective isn't a known associative reduction, so the per-device lowering can't carry it}}
   %h = distributed.Collective %in : tensor<1xf32> on %mesh_in : <128> to tensor<1xf32> on %held : <8> reduces (%reduced : !axis.factor_group<16>) maps %map : !axis.map {
   ^bb0(%a: tensor<f32>, %b: tensor<f32>):
-    %s = stablehlo.maximum %a, %b : tensor<f32>
+    %s = stablehlo.subtract %a, %b : tensor<f32>
     stablehlo.return %s : tensor<f32>
   }
   %out = distributed.Await %h : <tensor<1xf32>> -> tensor<1xf32>
@@ -383,4 +384,37 @@ module @negative_dense_constant_nested {
     }
     distributed.DistributedYield (%w : tensor<i32>)
   }
+}
+
+// -----
+
+// A collective with two reduction groups: the rebuilt one carries a single
+// group, so the pass says so rather than merging them.
+module @negative_two_reduction_groups {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]
+  %p:2 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>
+  %f2a = axis.factor %p#0 : !distributed.physical_comm_axis<2, 2> <2, 1>
+  %f2b = axis.factor %p#1 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %group_a = axis.product (%f2a : !axis.axis_factor<!distributed.physical_comm_axis<2, 2>, 2, 1>)
+  %group_b = axis.product (%f2b : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %mesh_in = axis.product (%f2a : !axis.axis_factor<!distributed.physical_comm_axis<2, 2>, 2, 1>, %f2b : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %none = axis.product ()
+  %map = axis.map %none to %none : [!axis.factor_group<1>] [!axis.factor_group<1>]
+  %global = stablehlo.constant dense<1.0> : tensor<1xf32>
+  %in = distributed.CastGlobalToLocal %global axes (%none : !axis.factor_group<1>) : tensor<1xf32> -> tensor<1xf32>
+  // expected-error@below {{the per-device lowering carries one reduction group per collective}}
+  %h = distributed.Collective %in : tensor<1xf32> on %mesh_in : <4> to tensor<1xf32> on %none : <1> reduces (%group_a : !axis.factor_group<2>, %group_b : !axis.factor_group<2>) maps %map : !axis.map {
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }, {
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.maximum %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }
+  %out = distributed.Await %h : <tensor<1xf32>> -> tensor<1xf32>
+  %result = distributed.CastLocalToGlobal %out axes (%none : !axis.factor_group<1>) : tensor<1xf32> -> tensor<1xf32>
 }

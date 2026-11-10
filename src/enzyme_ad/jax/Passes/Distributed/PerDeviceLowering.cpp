@@ -74,6 +74,14 @@ RankedTensorType perDeviceType(RankedTensorType global,
   return RankedTensorType::get(shape, global.getElementType());
 }
 
+// Whether `factor` is a factor of a physical axis with extent above 1, which
+// divides a device's tensor or is reduced by a collective. Device-local factors
+// stay inside a device.
+bool isPhysicalFactor(TypedValue<axis::AxisFactorType> factor) {
+  return axis::getFactorExtent(factor) > 1 &&
+         isa<PhysicalCommAxisType>(factor.getType().getAxisType());
+}
+
 // The product of the physical factors of `group` with extent above 1, built at
 // module scope.
 Value physicalOnlyGroup(OpBuilder &builder, Location loc, Value group) {
@@ -84,8 +92,7 @@ Value physicalOnlyGroup(OpBuilder &builder, Location loc, Value group) {
   assert(succeeded(factors) && "a partitioning slot is an axis.product");
   SmallVector<TypedValue<axis::AxisFactorType>> physical;
   for (TypedValue<axis::AxisFactorType> factor : *factors)
-    if (axis::getFactorExtent(factor) > 1 &&
-        isa<PhysicalCommAxisType>(factor.getType().getAxisType()))
+    if (isPhysicalFactor(factor))
       physical.push_back(factor);
   return axis::viewFactorsAsProduct(physical, builder, loc);
 }
@@ -131,6 +138,9 @@ struct AnchorPlan {
 struct CollectivePlan {
   DistributedCollectiveOp collective;
   CollectiveLayouts layouts;
+  // The body of the one reduction group over physical digits, which the
+  // rebuilt collective carries. Null when no physical digit is reduced.
+  Region *reductionBody = nullptr;
 };
 
 // One op phase 0 read: a kernel, an edge collective, or a cast, anchor or call.
@@ -274,17 +284,57 @@ bool readKernel(DistributedKernelOp kernel, Readings &readings) {
   return true;
 }
 
+// Whether `group` has a physical factor of extent above 1. Device-local factors
+// don't count, since the kernel producing the operand has already reduced them.
+bool hasPhysicalFactor(Value group) {
+  FailureOr<SmallVector<TypedValue<axis::AxisFactorType>>> factors =
+      axis::getProductProvenanceFactors(
+          cast<TypedValue<axis::FactorGroupType>>(group));
+  assert(succeeded(factors) && "a reduction group is an axis.product");
+  return llvm::any_of(*factors, isPhysicalFactor);
+}
+
+// The body of the one reduction group of `collective` that reduces over
+// physical digits, which the rebuilt collective carries. Reports an error on
+// `collective` and returns null if there are several such groups or the body
+// isn't one that stablehlo::classifyReduceBlockKind recognizes.
+Region *getCarriedReductionBody(DistributedCollectiveOp collective) {
+  Region *carried = nullptr;
+  for (auto [group, body] : llvm::zip_equal(collective.getReductionGroups(),
+                                            collective.getReductionBodies())) {
+    if (!hasPhysicalFactor(group))
+      continue;
+    if (carried) {
+      collective.emitError() << "the per-device lowering carries one "
+                                "reduction group per collective";
+      return nullptr;
+    }
+    carried = &body;
+  }
+  assert(carried && "a reduced digit comes from a physical reduction group");
+  if (stablehlo::classifyReduceBlockKind(carried->front()) ==
+      stablehlo::ReduceOpKind::Unknown) {
+    collective.emitError()
+        << "the reduction body of this collective isn't a known associative "
+           "reduction, so the per-device lowering can't carry it";
+    return nullptr;
+  }
+  return carried;
+}
+
 bool readCollective(DistributedCollectiveOp collective, Readings &readings) {
   FailureOr<CollectiveLayouts> layouts = collectiveLayouts(collective);
   if (failed(layouts))
     return false;
+  // A reduction over device-local factors alone leaves no digit to carry.
+  Region *reductionBody = nullptr;
   if (!layouts->reducedDigits.empty()) {
-    collective.emitError()
-        << "a collective reducing over a physical mesh digit isn't lowered "
-           "by the per-device lowering";
-    return false;
+    reductionBody = getCarriedReductionBody(collective);
+    if (!reductionBody)
+      return false;
   }
-  readings.push_back(CollectivePlan{collective, std::move(*layouts)});
+  readings.push_back(
+      CollectivePlan{collective, std::move(*layouts), reductionBody});
   return true;
 }
 
@@ -494,8 +544,10 @@ private:
     return true;
   }
 
-  // Replaces the collective with the one that moves its input layout to its
-  // output layout, or with its input when the layouts agree.
+  // Replaces the collective with a relayout that moves its input layout to its
+  // output layout and reduces over its reduced digits, or with its input when
+  // neither is needed. A reduction over device-local factors alone has no
+  // digits here, since the kernel producing the operand already reduced them.
   bool rewriteCollective(const CollectivePlan &plan) {
     DistributedCollectiveOp collective = plan.collective;
     const CollectiveLayouts &layouts = plan.layouts;
@@ -503,7 +555,8 @@ private:
         cast<DistributedAwait>(*collective.getAsyncHandle().user_begin());
     Value input = collective.getInputObject();
     Value moved = input;
-    if (!sameTensorAssignment(layouts.input, layouts.output)) {
+    if (!sameTensorAssignment(layouts.input, layouts.output) ||
+        !layouts.reducedDigits.empty()) {
       Type elementType =
           cast<RankedTensorType>(input.getType()).getElementType();
       assert(input.getType() == getLocalType(layouts.input, elementType) &&
@@ -511,9 +564,13 @@ private:
       auto mesh = *resolveSymbolOpFromAttr<PhysicalMeshOp>(collective,
                                                            layouts.mesh.symbol);
       OpBuilder builder(collective);
+      std::optional<RelayoutReduction> reduction;
+      if (!layouts.reducedDigits.empty())
+        reduction.emplace(layouts.reducedDigits, *plan.reductionBody);
       FailureOr<Value> relaid = buildRelayoutCollective(
           builder, collective.getLoc(), mesh, layouts.mesh, layouts.input,
-          layouts.output, input, getLocalType(layouts.output, elementType));
+          layouts.output, input, getLocalType(layouts.output, elementType),
+          reduction);
       if (failed(relaid))
         return false;
       moved = *relaid;

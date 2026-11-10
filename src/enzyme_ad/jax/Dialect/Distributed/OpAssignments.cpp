@@ -376,6 +376,33 @@ bool hasReplication(ArrayRef<SlotFactors> dimensionFactors) {
   });
 }
 
+// Whether `cast` keeps its input's type. A cast's result type is its input's
+// with each dimension divided by its factors' extents, so a cast whose factors
+// all have extent 1 is an identity.
+template <typename CastOp> bool isIdentityCast(CastOp cast) {
+  return cast.getInput().getType() == cast.getOutput().getType();
+}
+
+// The value that holds the data of `value` before ops that only restate its
+// layout: anchors and identity casts.
+Value lookThroughLayoutOnlyOps(Value value) {
+  while (Operation *definition = value.getDefiningOp()) {
+    if (auto anchor = dyn_cast<AnchorPartitioningOp>(definition))
+      value = anchor.getInput();
+    else if (auto toLocal =
+                 dyn_cast<DistributedCastGlobalToLocalOp>(definition);
+             toLocal && isIdentityCast(toLocal))
+      value = toLocal.getInput();
+    else if (auto toGlobal =
+                 dyn_cast<DistributedCastLocalToGlobalOp>(definition);
+             toGlobal && isIdentityCast(toGlobal))
+      value = toGlobal.getInput();
+    else
+      break;
+  }
+  return value;
+}
+
 } // namespace
 
 FailureOr<CollectiveLayouts> collectiveLayouts(DistributedCollectiveOp op,
@@ -409,12 +436,11 @@ FailureOr<CollectiveLayouts> collectiveLayouts(DistributedCollectiveOp op,
 
   // A device-local factor of a reduction group was already reduced by the
   // kernel producing the operand, so the collective records no digit for it.
-  // Only the physical factors are kept. Anchors only restate their operand's
-  // layout, so the producer is found through them. A cast reduces nothing, so a
-  // device-local reduction factor behind one is an error.
-  Value produced = op.getInputObject();
-  while (auto anchor = produced.getDefiningOp<AnchorPartitioningOp>())
-    produced = anchor.getInput();
+  // Only the physical factors are kept. Anchors and identity casts only
+  // restate the layout, so the producer is found through them. Any other
+  // producer, including a cast that changes the type, has reduced nothing, so
+  // a device-local reduction factor behind one is an error.
+  Value produced = lookThroughLayoutOnlyOps(op.getInputObject());
   bool producedByKernel =
       isa_and_nonnull<DistributedKernelOp>(produced.getDefiningOp());
   SlotFactors reduced;
@@ -467,7 +493,15 @@ FailureOr<CollectiveLayouts> collectiveLayouts(DistributedCollectiveOp op,
     if (factor.extent > 1)
       llvm::append_range(layouts.reducedDigits, getMeshDigits(*basis, factor));
   llvm::sort(layouts.reducedDigits);
+  layouts.reducedDigits.erase(llvm::unique(layouts.reducedDigits),
+                              layouts.reducedDigits.end());
   layouts.mesh = std::move(basis->mesh);
+  // The input holds partial sums over a reduced digit, so a layout that also
+  // holds it as a partitioning factor is inconsistent.
+  for (size_t digit : layouts.reducedDigits)
+    if (layouts.input.layout[digit])
+      return op.emitError() << "the collective reduces over a mesh digit that "
+                               "its input is partitioned by";
   return layouts;
 }
 

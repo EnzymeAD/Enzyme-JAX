@@ -10,6 +10,14 @@
 // RUN: enzymexlamlir-opt %S/per_device_differential/constant_sharded_4dev.mlir.txt --distributed-search-lowering-pipeline="finalize-schedule=false per-device-lowering=true" --distributed-to-stablehlo --cse --canonicalize -o %t.constant_sharded.new
 // RUN: diff -u %t.constant_sharded.old %t.constant_sharded.new
 
+// RUN: enzymexlamlir-opt %S/per_device_differential/softmax_both_4dev.mlir.txt --distributed-search-lowering-pipeline="finalize-schedule=false" --distributed-to-stablehlo --cse --canonicalize -o %t.softmax_both.old
+// RUN: enzymexlamlir-opt %S/per_device_differential/softmax_both_4dev.mlir.txt --distributed-search-lowering-pipeline="finalize-schedule=false per-device-lowering=true" --distributed-to-stablehlo --cse --canonicalize -o %t.softmax_both.new
+// RUN: diff -u %t.softmax_both.old %t.softmax_both.new
+
+// RUN: enzymexlamlir-opt %S/per_device_differential/search_logging_axis_tags.mlir.txt --distributed-search-lowering-pipeline="finalize-schedule=false" --distributed-to-stablehlo --cse --canonicalize -o %t.search_logging_axis_tags.old
+// RUN: enzymexlamlir-opt %S/per_device_differential/search_logging_axis_tags.mlir.txt --distributed-search-lowering-pipeline="finalize-schedule=false per-device-lowering=true" --distributed-to-stablehlo --cse --canonicalize -o %t.search_logging_axis_tags.new
+// RUN: diff -u %t.search_logging_axis_tags.old %t.search_logging_axis_tags.new
+
 // The kernel fixtures have no distributed function to export, so they are
 // compared as the pipeline leaves them, after the same cse and canonicalize.
 // RUN: enzymexlamlir-opt %S/per_device_differential/op_assignments_kernels.mlir.txt --split-input-file --distributed-search-lowering-pipeline="finalize-schedule=false" --cse --canonicalize -o %t.kernels.old
@@ -29,6 +37,11 @@
 //   and drops later.
 // - local_digits_split: an all-to-all.
 // - constant_sharded: a dense constant sliced per device.
+// - search_logging_axis_tags: an all-reduce over a physical digit, and a
+//   reduction over a device-local factor behind an identity cast.
+// - softmax_both: reductions over a device-local factor, reductions over a mix
+//   of physical and device-local factors (which reduce over the physical digits
+//   alone), and a relayout.
 // - op_assignments_kernels: the single_axis, two_axes and replication cases of
 //   op_assignments_kernels.mlir. The others are left out because the two
 //   lowerings can't be compared on them:

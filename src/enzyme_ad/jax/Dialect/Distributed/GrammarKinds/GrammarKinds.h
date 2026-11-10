@@ -28,6 +28,18 @@ void registerTwiddleKind(GrammarRegistry &registry);
 // Registers the `relayout` kind (Relayout.cpp).
 void registerRelayoutKind(GrammarRegistry &registry);
 
+// A reduction a relayout's collective carries: the mesh digits it reduces over
+// (indices into TermMesh::digits, ascending and unique) and the body that
+// combines two scalars, which the collective's reduction bodies are cloned
+// from. It borrows both, so it is only valid for the call it is passed to.
+struct RelayoutReduction {
+  RelayoutReduction(ArrayRef<size_t> digits, Region &body)
+      : digits(digits), body(body) {}
+
+  ArrayRef<size_t> digits;
+  Region &body;
+};
+
 // The normal form of the collective a relayout of a tensor from layout `input`
 // to layout `output` costs on `termMesh`, or nullopt when the layouts are
 // identical and nothing moves. It needs no term op: it builds the collective
@@ -49,11 +61,17 @@ collectiveFromLayouts(PhysicalMeshOp mesh, const TermMesh &termMesh,
 //
 // The collective is built over common atoms, so it is priced as one normalized
 // collective.
-FailureOr<Value>
-buildRelayoutCollective(OpBuilder &builder, Location loc, PhysicalMeshOp mesh,
-                        const TermMesh &termMesh, const TensorAssignment &input,
-                        const TensorAssignment &output, Value localInput,
-                        RankedTensorType outputType);
+//
+// With `reduction`, the collective also reduces over the given digits of
+// `termMesh`, which `input` must not hold, with the given body instead of
+// replicating them on the input. The output may hold a reduced digit (a
+// reduce-scatter) or replicate over it (an all-reduce).
+FailureOr<Value> buildRelayoutCollective(
+    OpBuilder &builder, Location loc, PhysicalMeshOp mesh,
+    const TermMesh &termMesh, const TensorAssignment &input,
+    const TensorAssignment &output, Value localInput,
+    RankedTensorType outputType,
+    std::optional<RelayoutReduction> reduction = std::nullopt);
 
 // The operator axes that occur on both an input and an output of `roles`
 // (Common.cpp).

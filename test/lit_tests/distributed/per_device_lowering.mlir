@@ -133,6 +133,167 @@ module @collective_relayout_rebuilt {
 
 // -----
 
+// A tensor of 8 held by an axis of 8 is reduced with a maximum over an axis of
+// 16 it isn't held on: the collective is rebuilt with that group and its body,
+// and is an all-reduce since the output is replicated over the axis.
+// CHECK-LABEL: module @collective_reduction_rebuilt
+// CHECK: distributed.Collective %{{.*}} : tensor<1xf32> on %{{.*}} : <128> to tensor<1xf32> on %{{.*}} : <128> reduces (%{{.*}} : !axis.factor_group<16>) maps
+// CHECK: stablehlo.maximum
+// CHECK: distributed.Await %{{.*}} : <tensor<1xf32>> -> tensor<1xf32>
+module @collective_reduction_rebuilt {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<8, 16>, !distributed.physical_comm_axis<16, 1>]
+  %p:2 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<8, 16>, !distributed.physical_comm_axis<16, 1>
+  %f8 = axis.factor %p#0 : !distributed.physical_comm_axis<8, 16> <8, 1>
+  %f16 = axis.factor %p#1 : !distributed.physical_comm_axis<16, 1> <16, 1>
+  %held = axis.product (%f8 : !axis.axis_factor<!distributed.physical_comm_axis<8, 16>, 8, 1>)
+  %mesh_in = axis.product (%f8 : !axis.axis_factor<!distributed.physical_comm_axis<8, 16>, 8, 1>, %f16 : !axis.axis_factor<!distributed.physical_comm_axis<16, 1>, 16, 1>)
+  %reduced = axis.product (%f16 : !axis.axis_factor<!distributed.physical_comm_axis<16, 1>, 16, 1>)
+  %map = axis.map %held to %held : [!axis.factor_group<8>] [!axis.factor_group<8>]
+  %global = stablehlo.constant dense<1.0> : tensor<8xf32>
+  %in = distributed.CastGlobalToLocal %global axes (%held : !axis.factor_group<8>) : tensor<8xf32> -> tensor<1xf32>
+  %h = distributed.Collective %in : tensor<1xf32> on %mesh_in : <128> to tensor<1xf32> on %held : <8> reduces (%reduced : !axis.factor_group<16>) maps %map : !axis.map {
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.maximum %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }
+  %out = distributed.Await %h : <tensor<1xf32>> -> tensor<1xf32>
+  %result = distributed.CastLocalToGlobal %out axes (%held : !axis.factor_group<8>) : tensor<1xf32> -> tensor<8xf32>
+}
+
+// -----
+
+// A reduction group of a physical factor and a device-local one: the kernel's
+// dot_general sums the device-local part on each device, so the rebuilt
+// collective reduces over the physical factor of 2 alone, with the original
+// body.
+// CHECK-LABEL: module @collective_mixed_reduction_rebuilt
+// CHECK: stablehlo.dot_general
+// CHECK: distributed.Collective %{{.*}} : tensor<1xf32> on %{{.*}} : <4> to tensor<1xf32> on %{{.*}} : <4> reduces (%{{.*}} : !axis.factor_group<2>) maps
+// CHECK: stablehlo.add
+module @collective_mixed_reduction_rebuilt {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]
+  %p:2 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>
+  %f2a = axis.factor %p#0 : !distributed.physical_comm_axis<2, 2> <2, 1>
+  %f2b = axis.factor %p#1 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %local_axis = distributed.DeviceLocalAxis 8 : !distributed.device_local_axis<8>
+  %l8 = axis.factor %local_axis : !distributed.device_local_axis<8> <8, 1>
+  %batch = axis.product (%f2a : !axis.axis_factor<!distributed.physical_comm_axis<2, 2>, 2, 1>)
+  %summed = axis.product (%f2b : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %l8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %mesh_in = axis.product (%f2a : !axis.axis_factor<!distributed.physical_comm_axis<2, 2>, 2, 1>, %f2b : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %l8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %map = axis.map %batch to %batch : [!axis.factor_group<2>] [!axis.factor_group<2>]
+  %x = stablehlo.constant dense<1.0> : tensor<2x16xf32>
+  %w = stablehlo.constant dense<1.0> : tensor<16xf32>
+  %x_local = distributed.CastGlobalToLocal %x axes (%batch : !axis.factor_group<2>, %summed : !axis.factor_group<16>) : tensor<2x16xf32> -> tensor<1x1xf32>
+  %w_local = distributed.CastGlobalToLocal %w axes (%summed : !axis.factor_group<16>) : tensor<16xf32> -> tensor<1xf32>
+  %r = distributed.DistributedKernel (%x_local : tensor<1x1xf32>, %w_local : tensor<1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[1]] : unreduced_axes = []>]>
+    -> (tensor<1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
+    axes (%batch : !axis.factor_group<2>, %summed : !axis.factor_group<16>) {
+  ^bb0(%arg0: tensor<2x16xf32>, %arg1: tensor<16xf32>):
+    %d = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>} : (tensor<2x16xf32>, tensor<16xf32>) -> tensor<2xf32>
+    distributed.DistributedYield (%d : tensor<2xf32>)
+  }
+  %h = distributed.Collective %r : tensor<1xf32> on %mesh_in : <32> to tensor<1xf32> on %batch : <2> reduces (%summed : !axis.factor_group<16>) maps %map : !axis.map {
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }
+  %out = distributed.Await %h : <tensor<1xf32>> -> tensor<1xf32>
+  %result = distributed.CastLocalToGlobal %out axes (%batch : !axis.factor_group<2>) : tensor<1xf32> -> tensor<2xf32>
+}
+
+// -----
+
+// A physical reduction group beside a device-local one: the kernel's
+// dot_general sums the device-local part on each device, so the rebuilt
+// collective carries the physical group alone, with its body.
+// CHECK-LABEL: module @collective_physical_and_device_local_groups_rebuilt
+// CHECK: stablehlo.dot_general
+// CHECK: distributed.Collective %{{.*}} : tensor<1xf32> on %{{.*}} : <4> to tensor<1xf32> on %{{.*}} : <4> reduces (%{{.*}} : !axis.factor_group<2>) maps
+// CHECK: stablehlo.add
+module @collective_physical_and_device_local_groups_rebuilt {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]
+  %p:2 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>
+  %f2a = axis.factor %p#0 : !distributed.physical_comm_axis<2, 2> <2, 1>
+  %f2b = axis.factor %p#1 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %local_axis = distributed.DeviceLocalAxis 8 : !distributed.device_local_axis<8>
+  %l8 = axis.factor %local_axis : !distributed.device_local_axis<8> <8, 1>
+  %batch = axis.product (%f2a : !axis.axis_factor<!distributed.physical_comm_axis<2, 2>, 2, 1>)
+  %summed = axis.product (%f2b : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %l8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %physical = axis.product (%f2b : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %device_local = axis.product (%l8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %mesh_in = axis.product (%f2a : !axis.axis_factor<!distributed.physical_comm_axis<2, 2>, 2, 1>, %f2b : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %l8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %map = axis.map %batch to %batch : [!axis.factor_group<2>] [!axis.factor_group<2>]
+  %x = stablehlo.constant dense<1.0> : tensor<2x16xf32>
+  %w = stablehlo.constant dense<1.0> : tensor<16xf32>
+  %x_local = distributed.CastGlobalToLocal %x axes (%batch : !axis.factor_group<2>, %summed : !axis.factor_group<16>) : tensor<2x16xf32> -> tensor<1x1xf32>
+  %w_local = distributed.CastGlobalToLocal %w axes (%summed : !axis.factor_group<16>) : tensor<16xf32> -> tensor<1xf32>
+  %r = distributed.DistributedKernel (%x_local : tensor<1x1xf32>, %w_local : tensor<1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[1]] : unreduced_axes = []>]>
+    -> (tensor<1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
+    axes (%batch : !axis.factor_group<2>, %summed : !axis.factor_group<16>) {
+  ^bb0(%arg0: tensor<2x16xf32>, %arg1: tensor<16xf32>):
+    %d = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>} : (tensor<2x16xf32>, tensor<16xf32>) -> tensor<2xf32>
+    distributed.DistributedYield (%d : tensor<2xf32>)
+  }
+  %h = distributed.Collective %r : tensor<1xf32> on %mesh_in : <32> to tensor<1xf32> on %batch : <2> reduces (%physical : !axis.factor_group<2>, %device_local : !axis.factor_group<8>) maps %map : !axis.map {
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }, {
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }
+  %out = distributed.Await %h : <tensor<1xf32>> -> tensor<1xf32>
+  %result = distributed.CastLocalToGlobal %out axes (%batch : !axis.factor_group<2>) : tensor<1xf32> -> tensor<2xf32>
+}
+
+// -----
+
+// A tensor of 8 whose partial sums over an axis of 4 are summed and scattered:
+// the output holds the reduced digit, so the rebuilt collective is a
+// reduce-scatter with the original body.
+// CHECK-LABEL: module @collective_reduce_scatter_rebuilt
+// CHECK: distributed.Collective %{{.*}} : tensor<8xf32> on %{{.*}} : <4> to tensor<2xf32> on %{{.*}} : <4> reduces (%{{.*}} : !axis.factor_group<4>) maps
+// CHECK: stablehlo.add
+// CHECK: distributed.Await %{{.*}} : <tensor<2xf32>> -> tensor<2xf32>
+module @collective_reduce_scatter_rebuilt {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>]
+  %p = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<4, 1>
+  %f4 = axis.factor %p : !distributed.physical_comm_axis<4, 1> <4, 1>
+  %held = axis.product (%f4 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>)
+  %none = axis.product ()
+  %tile_in = axis.getaxis tensor<8xf32> 0
+  %tile_out = axis.getaxis tensor<2xf32> 0
+  %lhs_tile = axis.factor %tile_in : !axis.shape_axis<tensor<8xf32>, 0> <8, 1>
+  %rhs_tile = axis.factor %tile_out : !axis.shape_axis<tensor<2xf32>, 0> <2, 1>
+  %lhs = axis.product (%lhs_tile : !axis.axis_factor<!axis.shape_axis<tensor<8xf32>, 0>, 8, 1>)
+  %rhs = axis.product (%f4 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>, %rhs_tile : !axis.axis_factor<!axis.shape_axis<tensor<2xf32>, 0>, 2, 1>)
+  %map = axis.map %lhs to %rhs : [!axis.factor_group<8>] [!axis.factor_group<8>]
+  %global = stablehlo.constant dense<1.0> : tensor<8xf32>
+  %in = distributed.CastGlobalToLocal %global axes (%none : !axis.factor_group<1>) : tensor<8xf32> -> tensor<8xf32>
+  %h = distributed.Collective %in : tensor<8xf32> on %held : <4> to tensor<2xf32> on %held : <4> reduces (%held : !axis.factor_group<4>) maps %map : !axis.map {
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }
+  %out = distributed.Await %h : <tensor<2xf32>> -> tensor<2xf32>
+  %result = distributed.CastLocalToGlobal %out axes (%held : !axis.factor_group<4>) : tensor<2xf32> -> tensor<8xf32>
+}
+
+// -----
+
 // A reduction over a device-local factor needs no collective: the kernel's
 // dot_general already summed the whole dimension on each device, so the Await's
 // consumer takes the kernel's result.

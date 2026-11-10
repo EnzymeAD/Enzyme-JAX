@@ -58,19 +58,31 @@ LogicalResult relayoutVerify(GrammarTermOp term) {
 //   replication factor: the digit maps to one when the input doesn't hold it,
 //   and one maps to the digit when the output doesn't.
 // - A digit neither side holds gets both pairs, so it is unchanged.
+// - A digit the collective reduces over is not held by the input, which has
+//   partial sums over it. It joins the reduction group instead of mapping to a
+//   replication factor, and the output side is as above: held (a
+//   reduce-scatter) or replicated (an all-reduce).
 class RelayoutPairs {
 public:
   RelayoutPairs(OpBuilder &builder, Location loc, PhysicalMeshOp mesh,
                 const TermMesh &termMesh, const TensorAssignment &input,
                 const TensorAssignment &output, RankedTensorType inputType,
-                RankedTensorType outputType)
+                RankedTensorType outputType, ArrayRef<size_t> reducedDigits)
       : builder(builder), loc(loc), termMesh(termMesh), input(input),
-        output(output) {
+        output(output), reducedDigits(reducedDigits) {
     axis::IsolatedScopeGuard isolatedScope(builder);
     GetPhysicalMeshAxesOp axes = buildGetPhysicalMeshAxes(builder, loc, mesh);
     meshAxes.append(axes.getAxes().begin(), axes.getAxes().end());
     addDimensionPairs(inputType, outputType);
     addReplicationPairs();
+  }
+
+  // The group of the reduced digits' factors, or null when none is reduced.
+  Value buildReductionGroup() {
+    if (reductionFactors.empty())
+      return Value();
+    axis::IsolatedScopeGuard isolatedScope(builder);
+    return product(reductionFactors);
   }
 
   // The product of every mesh digit, the mesh of both sides.
@@ -101,9 +113,12 @@ private:
   Location loc;
   const TermMesh &termMesh;
   const TensorAssignment &input, &output;
+  ArrayRef<size_t> reducedDigits;
   SmallVector<Value> meshAxes;
   // The mapping's pairs, as lhs[i] -> rhs[i].
   SmallVector<Value> lhs, rhs;
+  // The mesh factors of the reduced digits.
+  SmallVector<Value> reductionFactors;
 
   Value meshFactor(const MeshDigit &digit) {
     return builder.create<axis::AxisFactorOp>(loc, meshAxes[digit.axis],
@@ -188,9 +203,11 @@ private:
   }
 
   void addReplicationPairs() {
-    for (auto [digit, inputHeld, outputHeld] :
-         llvm::zip_equal(termMesh.digits, input.layout, output.layout)) {
-      if (!inputHeld) {
+    for (auto [index, digit, inputHeld, outputHeld] :
+         llvm::enumerate(termMesh.digits, input.layout, output.layout)) {
+      if (llvm::binary_search(reducedDigits, index)) {
+        reductionFactors.push_back(meshFactor(digit));
+      } else if (!inputHeld) {
         Value source = meshFactor(digit);
         Value replica = replicationFactor(digit.extent);
         lhs.push_back(product(source));
@@ -212,21 +229,45 @@ FailureOr<Value>
 buildRelayoutCollective(OpBuilder &builder, Location loc, PhysicalMeshOp mesh,
                         const TermMesh &termMesh, const TensorAssignment &input,
                         const TensorAssignment &output, Value localInput,
-                        RankedTensorType outputType) {
+                        RankedTensorType outputType,
+                        std::optional<RelayoutReduction> reduction) {
+  assert(
+      (!reduction || llvm::none_of(reduction->digits,
+                                   [&](size_t digit) {
+                                     return input.layout[digit].has_value();
+                                   })) &&
+      "the input has partial sums over a reduced digit, so it can't hold it");
   auto inputType = cast<RankedTensorType>(localInput.getType());
   SmallVector<PhysicalCommAxisType> physicalAxes = getPhysicalAxes(mesh);
 
   RelayoutPairs pairs(builder, loc, mesh, termMesh, input, output, inputType,
-                      outputType);
+                      outputType,
+                      reduction ? reduction->digits : ArrayRef<size_t>());
   Value meshProduct = pairs.buildMesh();
+  Value reductionGroup = pairs.buildReductionGroup();
   Value mapping = pairs.buildMapping();
+  SmallVector<Value> draftGroups;
+  if (reductionGroup)
+    draftGroups.push_back(reductionGroup);
+  // Atom resolution reads the reduction group, so the draft's bodies are filled
+  // as the final collective's are.
+  auto cloneReductionBodies = [&](DistributedCollectiveOp collective) {
+    if (reduction)
+      for (Region &body : collective.getReductionBodies()) {
+        IRMapping mapper;
+        reduction->body.cloneInto(&body, mapper);
+      }
+  };
   // The draft is over the layouts' own factors. resolveCollectiveAtoms splits
   // it into their common atoms, and the collective is rebuilt over those.
   CollectiveAndAwait draft =
       createCollectiveAndAwait(builder, loc, localInput, meshProduct,
-                               meshProduct, {}, mapping, outputType);
+                               meshProduct, draftGroups, mapping, outputType);
+  cloneReductionBodies(draft.collective);
   SmallVector<Operation *> draftOperands{meshProduct.getDefiningOp(),
                                          mapping.getDefiningOp()};
+  if (reductionGroup)
+    draftOperands.push_back(reductionGroup.getDefiningOp());
   // The draft only supplies the atoms, so it is erased on both paths.
   auto eraseDraft = [&] {
     draft.await->erase();
@@ -252,6 +293,7 @@ buildRelayoutCollective(OpBuilder &builder, Location loc, PhysicalMeshOp mesh,
       builder, loc, localInput, atomic.inputMesh, atomic.outputMesh,
       atomic.reductionGroups, atomic.mapping, outputType);
   eraseDraft();
+  cloneReductionBodies(created.collective);
   return created.await.getValue();
 }
 

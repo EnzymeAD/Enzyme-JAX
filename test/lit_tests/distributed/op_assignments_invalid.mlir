@@ -349,3 +349,32 @@ module @negative_device_local_reduction_from_cast {
   %out = distributed.Await %h : <tensor<4xf32>> -> tensor<4xf32>
   %result = distributed.CastLocalToGlobal %out axes (%none : !axis.factor_group<1>) : tensor<4xf32> -> tensor<4xf32>
 }
+
+// -----
+
+// A cast partitioning the input by an axis the collective also reduces over: the
+// input can't both hold the digit and have partial sums over it.
+module @negative_reduction_over_partitioned_digit {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f2 = axis.factor %p : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %group = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %none = axis.product ()
+  %tile = axis.getaxis tensor<2xf32> 0
+  %tile_factor = axis.factor %tile : !axis.shape_axis<tensor<2xf32>, 0> <2, 1>
+  %tile_group = axis.product (%tile_factor : !axis.axis_factor<!axis.shape_axis<tensor<2xf32>, 0>, 2, 1>)
+  %map = axis.map %tile_group to %tile_group : [!axis.factor_group<2>] [!axis.factor_group<2>]
+  %global = stablehlo.constant dense<1.0> : tensor<4xf32>
+  %in = distributed.CastGlobalToLocal %global axes (%group : !axis.factor_group<2>) : tensor<4xf32> -> tensor<2xf32>
+  // expected-error@below {{the collective reduces over a mesh digit that its input is partitioned by}}
+  %h = distributed.Collective %in : tensor<2xf32> on %group : <2> to tensor<2xf32> on %none : <1> reduces (%group : !axis.factor_group<2>) maps %map : !axis.map {
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }
+  %out = distributed.Await %h : <tensor<2xf32>> -> tensor<2xf32>
+  %result = distributed.CastLocalToGlobal %out axes (%none : !axis.factor_group<1>) : tensor<2xf32> -> tensor<2xf32>
+}

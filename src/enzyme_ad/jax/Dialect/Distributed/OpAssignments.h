@@ -127,9 +127,9 @@ struct CollectiveLayouts {
   TermMesh mesh;
   // The layout of the input tensor and of the output tensor.
   TensorAssignment input, output;
-  // The mesh digits (indices into mesh.digits, ascending) the collective
-  // reduces over. The input holds partial sums over them, so its layout
-  // doesn't hold them; the output may.
+  // The mesh digits (indices into mesh.digits, ascending and unique) the
+  // collective reduces over. The input holds partial sums over them, so its
+  // layout doesn't hold them; the output may.
   SmallVector<size_t> reducedDigits;
 };
 
@@ -141,7 +141,7 @@ struct CollectiveLayouts {
 // then a remainder digit of the collective's local extent. Reduced digits are
 // the physical factors of the reduction groups. A device-local factor of a
 // reduction group has no digit, since the kernel producing the operand
-// (possibly behind anchors) has already reduced over it.
+// (possibly behind anchors and identity casts) has already reduced over it.
 //
 // Fails with an error when
 // - the operand isn't produced by such an op, or the result isn't consumed
@@ -150,6 +150,7 @@ struct CollectiveLayouts {
 // - the consumers of the result declare different layouts;
 // - a reduction group has a replication factor, or a device-local factor
 //   while no kernel produced the operand;
+// - the input layout is partitioned by a digit the collective reduces over;
 // - the factors aren't readable (see readFactor) or don't nest on a physical
 //   axis.
 FailureOr<CollectiveLayouts>
