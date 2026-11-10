@@ -60,10 +60,15 @@ Operation *findShardyIR(Operation *root);
 // `finalizeSchedule` is false, so the 03-final logging checkpoint shows
 // post-reorder IR for a non-winning candidate too. cloneAndApplyDecisions
 // passes true exactly when logging is active, for every candidate.
+//
+// `perDeviceLowering` replaces CanonicalizeShardedFactorOrder,
+// InlineDeviceLocalAxes and LowerKernels with PerDeviceLowering, which lowers
+// each kernel and edge collective from the sharding assignment it declares.
+// It is off by default.
 void buildDistributedSearchLoweringPipeline(
     OpPassManager &pm, bool lowerLogicalAxes = true,
     llvm::StringRef dumpKernelModulesTo = "", bool finalizeSchedule = true,
-    bool reorderForLogging = false);
+    bool reorderForLogging = false, bool perDeviceLowering = false);
 void registerDistributedSearchLoweringPipeline();
 
 #define GEN_PASS_DECL

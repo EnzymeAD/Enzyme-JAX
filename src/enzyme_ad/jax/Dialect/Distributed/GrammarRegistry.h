@@ -624,6 +624,11 @@ GrammarRegistry &getGrammarRegistry(MLIRContext *context);
 // realized by resharding around it.
 FailureOr<GrammarDescription> recognize(Operation *op);
 
+// The first registered recognizer's description of `op`, with its base
+// signature, or nullopt when none matches. Unlike recognize(), this does not
+// fall back to the op's Shardy rule.
+std::optional<GrammarDescription> recognizeRegistered(Operation *op);
+
 // A custom Shardy rule (JAX custom_partitioning, for one) does not say how its
 // reduction factors combine, so recognize() describes them as additions.
 // Warns on `op` when that is the case. Descriptions are queried repeatedly, so

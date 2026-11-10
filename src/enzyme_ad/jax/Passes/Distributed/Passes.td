@@ -450,6 +450,63 @@ def LowerKernelsPass : Pass<"distributed-lower-kernels", "::mlir::ModuleOp"> {
   }];
 }
 
+def PerDeviceLoweringPass
+    : Pass<"distributed-per-device-lowering", "::mlir::ModuleOp"> {
+  let summary = "Lowers kernels and edge collectives to per-device form from "
+                "the sharding assignment each op declares.";
+  let dependentDialects = [
+    "enzyme::distributed::DistributedDialect", "enzyme::axis::AxisDialect",
+    "sdy::SdyDialect", "mlir::func::FuncDialect",
+    "stablehlo::StablehloDialect"
+  ];
+  let options = [
+    Option<"verifyShardyLowering", "verify-shardy-lowering", "bool", "false", "Run the MLIR verifier between the internal Shardy lowering passes (see distributed-lower-kernels). Default: false">,
+    Option<"dumpShardyModules", "dump-shardy-modules", "bool", "false", "Print the Shardy module created for each distributed kernel">,
+    Option<"dumpLoweredModules", "dump-lowered-modules", "bool", "false", "Print each kernel's module after Shardy lowering, for debugging">,
+  ];
+  let description = [{
+    Lowers kernels and edge collectives to per-device form, reading each op's
+    sharding assignment (see Dialect/Distributed/OpAssignments.h) from the IR
+    after refine-partitioning-slots.
+
+    Phase 0 reads everything without changing the IR and reports every problem
+    it can foresee, so these fail the pass before anything is rewritten:
+    - a logical axis anywhere it reads;
+    - a dimension that lists a device-local factor major to a physical one (on
+      a kernel, a kernel body op, a cast, an anchor or a call), since the
+      lowering tiles each dimension as one block;
+    - a kernel result, or a cast, anchor or call tensor, that is not a ranked
+      tensor;
+    - a non-splat constant of such a layout, whose literal would need permuting;
+    - a collective that can't be read from its anchors;
+    - a collective reducing over a physical mesh digit, which this pass does
+      not lower;
+    - a registered base-case operator (dft) that is not alone in its kernel or
+      whose assignment its base case does not admit.
+
+    Failures inside phase 1's builders (Shardy lowering of a kernel body, a
+    base case's lowering, a relayout whose layouts share no atoms) are not
+    foreseen by phase 0 and fail the pass on a partially rewritten module.
+
+    Phase 1 rewrites the ops phase 0 read, in program order. Every value's local
+    type becomes its per-device type, dividing each dimension by its physical
+    factors only, since device-local factors stay inside a device's tensor:
+
+    - casts and anchors keep the physical factors of their partitioning
+      axes and retype their local side;
+    - a kernel's body is lowered through Shardy, over its physical factors,
+      or through the base case of the one registered operator it holds; its
+      remaining partitioning axes become empty products;
+    - an edge collective is rebuilt as one atomic collective moving its input
+      layout to its output layout, or disappears when nothing moves. A
+      reduction over a device-local factor needs no collective: the producing
+      kernel's op already reduced the whole dimension.
+
+    The passes after it in distributed-search-lowering-pipeline, from
+    drop-kernel-body-sharding-attrs on, run on its output.
+  }];
+}
+
 def DropKernelBodyShardingAttrsPass
     : Pass<"drop-kernel-body-sharding-attrs", "::mlir::ModuleOp"> {
   let summary = "Drops the per-op distributed.argument_shardings/"

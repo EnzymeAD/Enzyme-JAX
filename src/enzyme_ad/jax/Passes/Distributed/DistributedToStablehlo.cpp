@@ -131,7 +131,7 @@ getDimensionDigits(Operation *diagnosticOp,
   SplitDigits split;
   for (ArrayRef<Value> groups : groupsPerDimension) {
     SmallVector<axis::AxisAtom> &dimension = split.digits.emplace_back();
-    bool afterDeviceLocal = false;
+    InterleavingScan interleaving;
     for (Value group : groups) {
       auto factors = axis::getProductProvenanceFactors(
           cast<TypedValue<axis::FactorGroupType>>(group));
@@ -143,7 +143,7 @@ getDimensionDigits(Operation *diagnosticOp,
           continue;
         Type axisType = factor.getType().getAxisType();
         if (isa<DeviceLocalAxisType>(axisType)) {
-          afterDeviceLocal = true;
+          interleaving.visitDeviceLocal(extent);
           continue;
         }
         auto physicalAxis = dyn_cast<PhysicalCommAxisType>(axisType);
@@ -152,19 +152,15 @@ getDimensionDigits(Operation *diagnosticOp,
                  << "expected partitioning axes over physical mesh and "
                     "device-local axes, found "
                  << axisType;
-        split.interleaved |= afterDeviceLocal;
+        interleaving.visitPhysical(extent);
         dimension.push_back(
             {extent, static_cast<uint64_t>(axis::getFactorStride(factor)) *
                          physicalAxis.getIdStride()});
       }
     }
+    split.interleaved |= interleaving.isInterleaved();
   }
   return split;
-}
-
-LogicalResult emitInterleavedError(Operation *op) {
-  return op->emitError() << "expected the physical factors of each dimension "
-                            "to be major to its device-local factors";
 }
 
 } // namespace
@@ -296,7 +292,7 @@ FailureOr<BoundaryLayout> getCastLayout(Operation *castOp, Type localType,
   if (failed(split))
     return failure();
   if (split->interleaved)
-    return emitInterleavedError(castOp);
+    return emitInterleavedLayoutError(castOp);
   return BoundaryLayout{localType,
                         formatHloSharding(split->digits, deviceCount)};
 }
@@ -572,7 +568,7 @@ FailureOr<FunctionBoundary> analyzeBoundary(DistributedFunctionOp function,
       continue;
     }
     if (isEntry && value.strided)
-      return emitInterleavedError(function);
+      return emitInterleavedLayoutError(function);
     bool isSharded = value.layout.localType != argument.getType();
     for (Operation *user : argument.getUsers()) {
       auto castOp = dyn_cast<DistributedCastGlobalToLocalOp>(user);
@@ -613,7 +609,7 @@ FailureOr<FunctionBoundary> analyzeBoundary(DistributedFunctionOp function,
       continue;
     }
     if (isEntry && value.strided)
-      return emitInterleavedError(function);
+      return emitInterleavedLayoutError(function);
     if (auto argument = dyn_cast<BlockArgument>(returned)) {
       const BoundaryValue &argumentValue =
           boundary.arguments[argument.getArgNumber()];

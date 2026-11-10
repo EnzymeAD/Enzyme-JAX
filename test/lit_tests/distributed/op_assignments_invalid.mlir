@@ -172,41 +172,6 @@ module @negative_conflicting_consumers {
 
 // -----
 
-// A reduction over a device-local factor has no mesh digit to record.
-module @negative_local_reduction {
-  func.func @main() {
-    return
-  }
-  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
-  %p = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
-  %f2 = axis.factor %p : !distributed.physical_comm_axis<2, 1> <2, 1>
-  %group = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
-  %none = axis.product ()
-  %tile_in = axis.getaxis tensor<2xf32> 0
-  %tile_out = axis.getaxis tensor<4xf32> 0
-  %lhs_tile = axis.factor %tile_in : !axis.shape_axis<tensor<2xf32>, 0> <2, 1>
-  %rhs_tile = axis.factor %tile_out : !axis.shape_axis<tensor<4xf32>, 0> <4, 1>
-  %lhs = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %lhs_tile : !axis.axis_factor<!axis.shape_axis<tensor<2xf32>, 0>, 2, 1>)
-  %rhs = axis.product (%rhs_tile : !axis.axis_factor<!axis.shape_axis<tensor<4xf32>, 0>, 4, 1>)
-  %map = axis.map %lhs to %rhs : [!axis.factor_group<4>] [!axis.factor_group<4>]
-  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
-  %fl = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
-  %local_group = axis.product (%fl : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
-  %mesh_in = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %fl : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
-  %global = stablehlo.constant dense<1.0> : tensor<4xf32>
-  %in = distributed.CastGlobalToLocal %global axes (%group : !axis.factor_group<2>) : tensor<4xf32> -> tensor<2xf32>
-  // expected-error@below {{a reduction over a factor that is not a physical axis has no mesh digit to record}}
-  %h = distributed.Collective %in : tensor<2xf32> on %mesh_in : <4> to tensor<4xf32> on %none : <1> reduces (%local_group : !axis.factor_group<2>) maps %map : !axis.map {
-  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
-    %s = stablehlo.add %a, %b : tensor<f32>
-    stablehlo.return %s : tensor<f32>
-  }
-  %out = distributed.Await %h : <tensor<4xf32>> -> tensor<4xf32>
-  %result = distributed.CastLocalToGlobal %out axes (%none : !axis.factor_group<1>) : tensor<4xf32> -> tensor<4xf32>
-}
-
-// -----
-
 // Factors of one physical axis whose borders don't nest (2 and 3 on an axis of
 // 6) leave no common digits.
 module @negative_non_nesting_factors {
@@ -312,4 +277,75 @@ module @negative_two_awaits {
   %first = distributed.Await %h : <tensor<4xf32>> -> tensor<4xf32>
   %second = distributed.Await %h : <tensor<4xf32>> -> tensor<4xf32>
   %result = distributed.CastLocalToGlobal %first axes (%none : !axis.factor_group<1>) : tensor<4xf32> -> tensor<4xf32>
+}
+
+// -----
+
+// A reduction over a replication factor has no mesh digit to record.
+module @negative_replication_reduction {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f2 = axis.factor %p : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %group = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %none = axis.product ()
+  %tile_in = axis.getaxis tensor<2xf32> 0
+  %tile_out = axis.getaxis tensor<4xf32> 0
+  %lhs_tile = axis.factor %tile_in : !axis.shape_axis<tensor<2xf32>, 0> <2, 1>
+  %rhs_tile = axis.factor %tile_out : !axis.shape_axis<tensor<4xf32>, 0> <4, 1>
+  %lhs = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %lhs_tile : !axis.axis_factor<!axis.shape_axis<tensor<2xf32>, 0>, 2, 1>)
+  %rhs = axis.product (%rhs_tile : !axis.axis_factor<!axis.shape_axis<tensor<4xf32>, 0>, 4, 1>)
+  %map = axis.map %lhs to %rhs : [!axis.factor_group<4>] [!axis.factor_group<4>]
+  %local_axis = distributed.ReplicationAxis 2 : !distributed.replication_axis<2>
+  %fl = axis.factor %local_axis : !distributed.replication_axis<2> <2, 1>
+  %local_group = axis.product (%fl : !axis.axis_factor<!distributed.replication_axis<2>, 2, 1>)
+  %mesh_in = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %fl : !axis.axis_factor<!distributed.replication_axis<2>, 2, 1>)
+  %global = stablehlo.constant dense<1.0> : tensor<4xf32>
+  %in = distributed.CastGlobalToLocal %global axes (%group : !axis.factor_group<2>) : tensor<4xf32> -> tensor<2xf32>
+  // expected-error@below {{a reduction over a replication factor has no mesh digit to record}}
+  %h = distributed.Collective %in : tensor<2xf32> on %mesh_in : <4> to tensor<4xf32> on %none : <1> reduces (%local_group : !axis.factor_group<2>) maps %map : !axis.map {
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }
+  %out = distributed.Await %h : <tensor<4xf32>> -> tensor<4xf32>
+  %result = distributed.CastLocalToGlobal %out axes (%none : !axis.factor_group<1>) : tensor<4xf32> -> tensor<4xf32>
+}
+
+// -----
+
+// A reduction over a device-local factor needs a kernel to have reduced it; an
+// operand produced by a cast has not been reduced.
+module @negative_device_local_reduction_from_cast {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f2 = axis.factor %p : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %group = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %none = axis.product ()
+  %tile_in = axis.getaxis tensor<2xf32> 0
+  %tile_out = axis.getaxis tensor<4xf32> 0
+  %lhs_tile = axis.factor %tile_in : !axis.shape_axis<tensor<2xf32>, 0> <2, 1>
+  %rhs_tile = axis.factor %tile_out : !axis.shape_axis<tensor<4xf32>, 0> <4, 1>
+  %lhs = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %lhs_tile : !axis.axis_factor<!axis.shape_axis<tensor<2xf32>, 0>, 2, 1>)
+  %rhs = axis.product (%rhs_tile : !axis.axis_factor<!axis.shape_axis<tensor<4xf32>, 0>, 4, 1>)
+  %map = axis.map %lhs to %rhs : [!axis.factor_group<4>] [!axis.factor_group<4>]
+  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %fl = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
+  %local_group = axis.product (%fl : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %mesh_in = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %fl : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %global = stablehlo.constant dense<1.0> : tensor<4xf32>
+  %in = distributed.CastGlobalToLocal %global axes (%group : !axis.factor_group<2>) : tensor<4xf32> -> tensor<2xf32>
+  // expected-error@below {{a reduction over a device-local factor must follow the kernel that reduced it locally}}
+  %h = distributed.Collective %in : tensor<2xf32> on %mesh_in : <4> to tensor<4xf32> on %none : <1> reduces (%local_group : !axis.factor_group<2>) maps %map : !axis.map {
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }
+  %out = distributed.Await %h : <tensor<4xf32>> -> tensor<4xf32>
+  %result = distributed.CastLocalToGlobal %out axes (%none : !axis.factor_group<1>) : tensor<4xf32> -> tensor<4xf32>
 }

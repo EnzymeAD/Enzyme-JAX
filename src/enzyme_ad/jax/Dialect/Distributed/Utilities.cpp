@@ -16,6 +16,11 @@
 
 namespace mlir::enzyme::distributed {
 
+LogicalResult emitInterleavedLayoutError(Operation *op) {
+  return op->emitError() << "expected the physical factors of each dimension "
+                            "to be major to its device-local factors";
+}
+
 using namespace ::mlir::enzyme::axis;
 
 namespace {

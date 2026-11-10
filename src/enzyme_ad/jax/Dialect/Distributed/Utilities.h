@@ -40,6 +40,27 @@ bool numbersDevicesDensely(::llvm::ArrayRef<PhysicalCommAxisType> physicalAxes);
 uint64_t
 getDenseDeviceCount(::llvm::ArrayRef<PhysicalCommAxisType> physicalAxes);
 
+// Emits, on `op`, the error for a dimension that lists a device-local factor
+// major to a physical one. Such a layout gives each device strided elements,
+// which neither a tiled HloSharding nor Shardy's contiguous tiling expresses.
+::mlir::LogicalResult emitInterleavedLayoutError(::mlir::Operation *op);
+
+// Detects, over the factors of one dimension listed major-first, a
+// device-local factor major to a physical one. Factors of extent 1 hold no
+// digit and don't count; replication factors are not reported to it.
+class InterleavingScan {
+public:
+  void visitDeviceLocal(uint64_t extent) { afterDeviceLocal |= extent > 1; }
+  void visitPhysical(uint64_t extent) {
+    interleaved |= afterDeviceLocal && extent > 1;
+  }
+  bool isInterleaved() const { return interleaved; }
+
+private:
+  bool afterDeviceLocal = false;
+  bool interleaved = false;
+};
+
 // Whether `op` is axis algebra: an axis-dialect op, GetPhysicalMeshAxes or
 // ReplicationAxis. These are pure metadata, so one without uses can go.
 bool isAxisAlgebraOp(::mlir::Operation *op);

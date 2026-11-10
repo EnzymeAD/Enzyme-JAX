@@ -61,6 +61,18 @@ FailureOr<SlotFactors> readSlotFactors(Value slot) {
   return result;
 }
 
+SmallVector<SlotFactors>
+getShardingFactors(const KernelReading &reading,
+                   IndexedTensorShardingAttr sharding) {
+  SmallVector<SlotFactors> dimensionFactors;
+  for (DenseI64ArrayAttr slotIndices : sharding.getDimPartitioningAxes()) {
+    SlotFactors &factors = dimensionFactors.emplace_back();
+    for (int64_t slotIndex : slotIndices.asArrayRef())
+      llvm::append_range(factors, reading.slots[slotIndex]);
+  }
+  return dimensionFactors;
+}
+
 namespace {
 
 //===----------------------------------------------------------------------===//
@@ -216,12 +228,8 @@ SmallVector<SlotFactors> withRemainders(ArrayRef<SlotFactors> dimensionFactors,
 TensorAssignment layoutShardedTensor(const KernelReading &reading,
                                      IndexedTensorShardingAttr sharding,
                                      RankedTensorType type) {
-  SmallVector<SlotFactors> dimensionFactors;
-  for (DenseI64ArrayAttr slotIndices : sharding.getDimPartitioningAxes()) {
-    SlotFactors &factors = dimensionFactors.emplace_back();
-    for (int64_t slotIndex : slotIndices.asArrayRef())
-      llvm::append_range(factors, reading.slots[slotIndex]);
-  }
+  SmallVector<SlotFactors> dimensionFactors =
+      getShardingFactors(reading, sharding);
   assert((int64_t)dimensionFactors.size() == type.getRank() &&
          "sharding has one entry per tensor dimension");
   // A dimension's remainder is its size over the product of its
@@ -304,11 +312,6 @@ FailureOr<TermAssignment> assignmentFromIR(Operation *op,
 // Collectives
 //===----------------------------------------------------------------------===//
 
-namespace {
-
-using Binding = SmallVector<SmallVector<Value>>;
-
-// The factors of each dimension of a binding: its groups' factors, resolved.
 FailureOr<SmallVector<SlotFactors>> resolveBinding(const Binding &binding,
                                                    SlotResolver resolve) {
   SmallVector<SlotFactors> dimensionFactors;
@@ -323,6 +326,8 @@ FailureOr<SmallVector<SlotFactors>> resolveBinding(const Binding &binding,
   }
   return dimensionFactors;
 }
+
+namespace {
 
 // The binding the op producing the collective's operand declares for it.
 FailureOr<Binding> getInputBinding(DistributedCollectiveOp collective) {
@@ -402,18 +407,35 @@ FailureOr<CollectiveLayouts> collectiveLayouts(DistributedCollectiveOp op,
          llvm::none_of(outputFactors, hasReplication) &&
          "anchors of a collective carry no replication factor");
 
+  // A device-local factor of a reduction group was already reduced by the
+  // kernel producing the operand, so the collective records no digit for it.
+  // Only the physical factors are kept. Anchors only restate their operand's
+  // layout, so the producer is found through them. A cast reduces nothing, so a
+  // device-local reduction factor behind one is an error.
+  Value produced = op.getInputObject();
+  while (auto anchor = produced.getDefiningOp<AnchorPartitioningOp>())
+    produced = anchor.getInput();
+  bool producedByKernel =
+      isa_and_nonnull<DistributedKernelOp>(produced.getDefiningOp());
   SlotFactors reduced;
   for (Value group : op.getReductionGroups()) {
     FailureOr<SlotFactors> factors = resolve(group);
     if (failed(factors))
       return failure();
-    llvm::append_range(reduced, *factors);
+    for (const SlotFactor &factor : *factors) {
+      if (factor.extent > 1 && factor.kind == Kind::Replication)
+        return op.emitError() << "a reduction over a replication factor has "
+                                 "no mesh digit to record";
+      if (factor.extent > 1 && factor.kind == Kind::DeviceLocal &&
+          !producedByKernel)
+        return op.emitError()
+               << "a reduction over a device-local factor must follow the "
+                  "kernel that reduced it locally; this operand doesn't "
+                  "come from a kernel";
+      if (factor.kind == Kind::Physical)
+        reduced.push_back(factor);
+    }
   }
-  if (llvm::any_of(reduced, [](const SlotFactor &factor) {
-        return factor.extent > 1 && factor.kind != Kind::Physical;
-      }))
-    return op.emitError() << "a reduction over a factor that is not a physical "
-                             "axis has no mesh digit to record";
 
   SmallVector<SlotFactor> physical;
   appendPhysical(*inputFactors, physical);

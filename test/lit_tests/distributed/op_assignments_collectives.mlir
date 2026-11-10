@@ -142,6 +142,48 @@ module @anchor_neighbours {
 
 // -----
 
+// A reduction over a device-local factor records no mesh digit, since the
+// kernel that produced the operand has already reduced over it.
+// CHECK-LABEL: remark: collective assignment
+// CHECK-SAME: reduced []
+module @reduce_over_device_local_factor {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f2 = axis.factor %p : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %group = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %none = axis.product ()
+  %tile_in = axis.getaxis tensor<2xf32> 0
+  %tile_out = axis.getaxis tensor<4xf32> 0
+  %lhs_tile = axis.factor %tile_in : !axis.shape_axis<tensor<2xf32>, 0> <2, 1>
+  %rhs_tile = axis.factor %tile_out : !axis.shape_axis<tensor<4xf32>, 0> <4, 1>
+  %lhs = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %lhs_tile : !axis.axis_factor<!axis.shape_axis<tensor<2xf32>, 0>, 2, 1>)
+  %rhs = axis.product (%rhs_tile : !axis.axis_factor<!axis.shape_axis<tensor<4xf32>, 0>, 4, 1>)
+  %map = axis.map %lhs to %rhs : [!axis.factor_group<4>] [!axis.factor_group<4>]
+  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %fl = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
+  %local_group = axis.product (%fl : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %mesh_in = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %fl : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %local = stablehlo.constant dense<1.0> : tensor<2xf32>
+  %in = distributed.DistributedKernel (%local : tensor<2xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
+    -> (tensor<2xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
+    axes (%group : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<4xf32>):
+    distributed.DistributedYield (%arg0 : tensor<4xf32>)
+  }
+  %h = distributed.Collective %in : tensor<2xf32> on %mesh_in : <4> to tensor<4xf32> on %none : <1> reduces (%local_group : !axis.factor_group<2>) maps %map : !axis.map {
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }
+  %out = distributed.Await %h : <tensor<4xf32>> -> tensor<4xf32>
+  %result = distributed.CastLocalToGlobal %out axes (%none : !axis.factor_group<1>) : tensor<4xf32> -> tensor<4xf32>
+}
+
+// -----
+
 // The producer may be a kernel, and the consumers (a cast and a kernel) may
 // spell the same layout with different factors: the physical digit of 4 is
 // one factor on the cast and two on the kernel's slots. The layouts agree. The

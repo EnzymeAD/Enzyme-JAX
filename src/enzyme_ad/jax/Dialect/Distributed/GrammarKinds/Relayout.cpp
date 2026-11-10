@@ -206,13 +206,8 @@ private:
   }
 };
 
-// Emits the one collective that moves `localInput` from layout `input` to
-// layout `output` on `mesh`, and returns its result. Fails, with an error at
-// `loc`, when the layouts' cuts don't nest into common atoms.
-//
-// The collective is built over common atoms, so it is priced as one normalized
-// collective. A draft over the layouts' own factors is resolved to those atoms
-// first, then replaced.
+} // namespace
+
 FailureOr<Value>
 buildRelayoutCollective(OpBuilder &builder, Location loc, PhysicalMeshOp mesh,
                         const TermMesh &termMesh, const TensorAssignment &input,
@@ -225,6 +220,8 @@ buildRelayoutCollective(OpBuilder &builder, Location loc, PhysicalMeshOp mesh,
                       outputType);
   Value meshProduct = pairs.buildMesh();
   Value mapping = pairs.buildMapping();
+  // The draft is over the layouts' own factors. resolveCollectiveAtoms splits
+  // it into their common atoms, and the collective is rebuilt over those.
   CollectiveAndAwait draft =
       createCollectiveAndAwait(builder, loc, localInput, meshProduct,
                                meshProduct, {}, mapping, outputType);
@@ -257,6 +254,8 @@ buildRelayoutCollective(OpBuilder &builder, Location loc, PhysicalMeshOp mesh,
   eraseDraft();
   return created.await.getValue();
 }
+
+namespace {
 
 // A relayout is the identity on values, so a device's output is its input
 // moved by one collective, or the input itself when both layouts agree.

@@ -278,7 +278,7 @@ SmallVector<SmallVector<int64_t>> getDependence(MLIRContext *context,
       roles.getMappings(/*isResult=*/true).size(), allInputs);
 }
 
-FailureOr<GrammarDescription> recognize(Operation *op) {
+std::optional<GrammarDescription> recognizeRegistered(Operation *op) {
   const GrammarRegistry &registry = getGrammarRegistry(op->getContext());
   for (const GrammarRecognizer &recognizer : registry.getRecognizers()) {
     std::optional<GrammarDescription> description = recognizer(op);
@@ -289,8 +289,14 @@ FailureOr<GrammarDescription> recognize(Operation *op) {
     assert(entry && "recognizer produced an unregistered grammar kind");
     description->signature =
         entry->getBaseSignature(description->axes, description->params);
-    return *description;
+    return description;
   }
+  return std::nullopt;
+}
+
+FailureOr<GrammarDescription> recognize(Operation *op) {
+  if (std::optional<GrammarDescription> description = recognizeRegistered(op))
+    return *description;
   return describeByShardyRule(op);
 }
 

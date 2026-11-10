@@ -62,6 +62,14 @@ using SlotResolver = llvm::function_ref<FailureOr<SlotFactors>(Value slot)>;
 // through readFactor.
 FailureOr<SlotFactors> readSlotFactors(Value slot);
 
+// The per-dimension factor groups an anchor op declares for one of its values.
+using Binding = SmallVector<SmallVector<Value>>;
+
+// The factors of each dimension of `binding`, major-first: the factors of its
+// groups, concatenated, each read through `resolve`.
+FailureOr<SmallVector<SlotFactors>>
+resolveBinding(const Binding &binding, SlotResolver resolve = readSlotFactors);
+
 // The mesh together with the cut basis of its physical axes (`atoms`), which
 // maps each factor to the digits it covers.
 struct MeshBasis {
@@ -85,6 +93,11 @@ struct KernelReading {
   // only PhysicalMesh.
   MeshBasis mesh;
 };
+
+// The factors of each dimension of a tensor that `sharding` partitions over the
+// kernel's slots, major-first.
+SmallVector<SlotFactors> getShardingFactors(const KernelReading &reading,
+                                            IndexedTensorShardingAttr sharding);
 
 FailureOr<KernelReading> meshFromKernel(DistributedKernelOp kernel,
                                         SlotResolver resolve = readSlotFactors);
@@ -126,14 +139,17 @@ struct CollectiveLayouts {
 // declaring per-dimension partitioning (PartitioningAnchorOpInterface: a cast,
 // an anchor or a kernel). A dimension's digits are the factors of its groups,
 // then a remainder digit of the collective's local extent. Reduced digits are
-// the physical factors of the reduction groups.
+// the physical factors of the reduction groups. A device-local factor of a
+// reduction group has no digit, since the kernel producing the operand
+// (possibly behind anchors) has already reduced over it.
 //
 // Fails with an error when
 // - the operand isn't produced by such an op, or the result isn't consumed
 //   only by such ops through its Await (a collective fed straight from another
 //   collective's Await, say);
 // - the consumers of the result declare different layouts;
-// - a reduction group has a factor that is not physical;
+// - a reduction group has a replication factor, or a device-local factor
+//   while no kernel produced the operand;
 // - the factors aren't readable (see readFactor) or don't nest on a physical
 //   axis.
 FailureOr<CollectiveLayouts>

@@ -42,6 +42,19 @@ collectiveFromLayouts(PhysicalMeshOp mesh, const TermMesh &termMesh,
                       const TensorAssignment &output, Type elementType,
                       Location loc);
 
+// Emits, at `builder`'s insertion point, the one atomic collective that moves
+// `localInput` from layout `input` to layout `output` on `termMesh`, and
+// returns its result, of type `outputType`. Fails, with an error at `loc`, if
+// the layouts' cuts don't nest into common atoms.
+//
+// The collective is built over common atoms, so it is priced as one normalized
+// collective.
+FailureOr<Value>
+buildRelayoutCollective(OpBuilder &builder, Location loc, PhysicalMeshOp mesh,
+                        const TermMesh &termMesh, const TensorAssignment &input,
+                        const TensorAssignment &output, Value localInput,
+                        RankedTensorType outputType);
+
 // The operator axes that occur on both an input and an output of `roles`
 // (Common.cpp).
 llvm::BitVector getBothSidedAxes(OperatorAxesAttr roles);

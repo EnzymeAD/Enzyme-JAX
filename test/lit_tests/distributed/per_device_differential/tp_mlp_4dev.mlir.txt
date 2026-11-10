@@ -1,0 +1,91 @@
+// The search's result for a two-layer tensor-parallel MLP on 4 devices, with its
+// logical axes bound to physical ones. Both of its collectives reduce over a
+// device-local factor.
+module @jit_tp_mlp attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} {
+  %0 = axis.product (%14 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %15 : !axis.axis_factor<!distributed.physical_comm_axis<2, 2>, 2, 1>)
+  %1 = axis.product (%16 : !axis.axis_factor<!distributed.device_local_axis<256>, 256, 1>)
+  %2 = axis.product (%14 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %15 : !axis.axis_factor<!distributed.physical_comm_axis<2, 2>, 2, 1>)
+  %3 = axis.product (%16 : !axis.axis_factor<!distributed.device_local_axis<256>, 256, 1>)
+  %4 = distributed.DeviceLocalAxis 4096 : <4096>
+  %5 = distributed.DeviceLocalAxis 256 : <256>
+  %6 = distributed.DeviceLocalAxis 1024 : <1024>
+  %7:2 = distributed.GetPhysicalMeshAxes @physical_mesh : !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>
+  %8 = axis.product ()
+  %9 = axis.product (%10 : !axis.axis_factor<!distributed.device_local_axis<1024>, 1024, 1>)
+  %10 = axis.factor %6 : !distributed.device_local_axis<1024><1024, 1>
+  %11 = axis.product (%12 : !axis.axis_factor<!distributed.device_local_axis<4096>, 4096, 1>)
+  %12 = axis.factor %4 : !distributed.device_local_axis<4096><4096, 1>
+  %13 = axis.product (%14 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %15 : !axis.axis_factor<!distributed.physical_comm_axis<2, 2>, 2, 1>, %16 : !axis.axis_factor<!distributed.device_local_axis<256>, 256, 1>)
+  %14 = axis.factor %7#1 : !distributed.physical_comm_axis<2, 1><2, 1>
+  %15 = axis.factor %7#0 : !distributed.physical_comm_axis<2, 2><2, 1>
+  %16 = axis.factor %5 : !distributed.device_local_axis<256><256, 1>
+  %17 = axis.product (%12 : !axis.axis_factor<!distributed.device_local_axis<4096>, 4096, 1>, %10 : !axis.axis_factor<!distributed.device_local_axis<1024>, 1024, 1>)
+  %18 = axis.map %11 to %11 : [!axis.factor_group<4096>] [!axis.factor_group<4096>]
+  %19 = axis.product (%14 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %15 : !axis.axis_factor<!distributed.physical_comm_axis<2, 2>, 2, 1>, %16 : !axis.axis_factor<!distributed.device_local_axis<256>, 256, 1>, %12 : !axis.axis_factor<!distributed.device_local_axis<4096>, 4096, 1>)
+  %20 = axis.map %13 to %13 : [!axis.factor_group<1024>] [!axis.factor_group<1024>]
+  "distributed.DistributedFunction"(%9, %11, %13) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0]] : unreduced_axes = []>, <dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[1], [2]] : unreduced_axes = []>]>, function_type = (tensor<1x1024xf32>, tensor<1024x4096xf32>, tensor<4096x1024xf32>) -> tensor<1x1024xf32>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [2]] : unreduced_axes = []>]>, res_attrs = [{jax.result_info = "result[0]"}], sym_name = "main", sym_visibility = "public"}> ({
+  ^bb0(%arg0: tensor<1x1024xf32>, %arg1: tensor<1024x4096xf32>, %arg2: tensor<4096x1024xf32>):
+    %21:2 = distributed.DistributedKernel () <[]>
+      -> (tensor<f32>, tensor<f32>) <[<dim_partitioning_axes = [] : unreduced_axes = []>, <dim_partitioning_axes = [] : unreduced_axes = []>]>
+      axes () {
+      %cst = stablehlo.constant {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [] : unreduced_axes = []>]>} dense<6.400000e+01> : tensor<f32>
+      %cst_0 = stablehlo.constant {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [] : unreduced_axes = []>]>} dense<3.200000e+01> : tensor<f32>
+      distributed.DistributedYield (%cst : tensor<f32>, %cst_0 : tensor<f32>)
+    }
+    %22 = distributed.CastGlobalToLocal %arg0 axes (%8 : !axis.factor_group<1>, %9 : !axis.factor_group<1024>) : tensor<1x1024xf32> -> tensor<1x1xf32>
+    %23 = distributed.CastGlobalToLocal %arg1 axes (%9 : !axis.factor_group<1024>, %11 : !axis.factor_group<4096>) : tensor<1024x4096xf32> -> tensor<1x1xf32>
+    %24 = distributed.DistributedKernel (%22 : tensor<1x1xf32>, %23 : tensor<1x1xf32>) <[<dim_partitioning_axes = [[], [0]] : unreduced_axes = []>, <dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+      -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[], [1]] : unreduced_axes = []>]>
+      axes (%9 : !axis.factor_group<1024>, %11 : !axis.factor_group<4096>) {
+    ^bb0(%arg3: tensor<1x1024xf32>, %arg4: tensor<1024x4096xf32>):
+      %39 = stablehlo.dot_general %arg3, %arg4, contracting_dims = [1] x [0], precision = [DEFAULT, DEFAULT] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0]] : unreduced_axes = []>, <dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [1]] : unreduced_axes = []>]>, sdy.sharding_rule = #sdy.op_sharding_rule<([i, k], [k, j])->([i, j]) {i=1, j=4096, k=1024} reduction={k}>} : (tensor<1x1024xf32>, tensor<1024x4096xf32>) -> tensor<1x4096xf32>
+      distributed.DistributedYield (%39 : tensor<1x4096xf32>)
+    }
+    %25 = distributed.CastGlobalToLocal %arg2 axes (%11 : !axis.factor_group<4096>, %13 : !axis.factor_group<1024>) : tensor<4096x1024xf32> -> tensor<1x1xf32>
+    %26 = distributed.AnchorPartitioning %24 axes (%8 : !axis.factor_group<1>, %11 : !axis.factor_group<4096>) : tensor<1x1xf32>
+    %27 = distributed.Collective %26 : tensor<1x1xf32> on %17 : <4194304> to tensor<1x1xf32> on %11 : <4096> reduces (%9 : !axis.factor_group<1024>) maps %18 : !axis.map {
+    ^bb0(%arg3: tensor<f32>, %arg4: tensor<f32>):
+      %39 = stablehlo.add %arg3, %arg4 : tensor<f32>
+      stablehlo.return %39 : tensor<f32>
+    }
+    %28 = distributed.Await %27 : <tensor<1x1xf32>> -> tensor<1x1xf32>
+    %29 = distributed.AnchorPartitioning %28 axes (%8 : !axis.factor_group<1>, %11 : !axis.factor_group<4096>) : tensor<1x1xf32>
+    %30 = distributed.DistributedKernel (%21#1 : tensor<f32>, %29 : tensor<1x1xf32>) <[<dim_partitioning_axes = [] : unreduced_axes = []>, <dim_partitioning_axes = [[], [0]] : unreduced_axes = []>]>
+      -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[], [0]] : unreduced_axes = []>]>
+      axes (%11 : !axis.factor_group<4096>) {
+    ^bb0(%arg3: tensor<f32>, %arg4: tensor<1x4096xf32>):
+      %39 = stablehlo.broadcast_in_dim %arg3, dims = [] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0]] : unreduced_axes = []>]>, sdy.sharding_rule = #sdy.op_sharding_rule<([])->([i, j]) {i=1, j=4096}>} : (tensor<f32>) -> tensor<1x4096xf32>
+      %40 = stablehlo.divide %arg4, %39 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0]] : unreduced_axes = []>, <dim_partitioning_axes = [[], [0]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0]] : unreduced_axes = []>]>, sdy.sharding_rule = #sdy.op_sharding_rule<([i, j], [i, j])->([i, j]) {i=1, j=4096}>} : tensor<1x4096xf32>
+      %41 = stablehlo.tanh %40 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0]] : unreduced_axes = []>]>, sdy.sharding_rule = #sdy.op_sharding_rule<([i, j])->([i, j]) {i=1, j=4096}>} : tensor<1x4096xf32>
+      distributed.DistributedYield (%41 : tensor<1x4096xf32>)
+    }
+    %31 = distributed.AnchorPartitioning %30 axes (%8 : !axis.factor_group<1>, %11 : !axis.factor_group<4096>) : tensor<1x1xf32>
+    %32 = distributed.DistributedKernel (%31 : tensor<1x1xf32>, %25 : tensor<1x1xf32>) <[<dim_partitioning_axes = [[], [0]] : unreduced_axes = []>, <dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>]>
+      -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[], [1, 2]] : unreduced_axes = []>]>
+      axes (%11 : !axis.factor_group<4096>, %2 : !axis.factor_group<4>, %3 : !axis.factor_group<256>) {
+    ^bb0(%arg3: tensor<1x4096xf32>, %arg4: tensor<4096x1024xf32>):
+      %39 = stablehlo.dot_general %arg3, %arg4, contracting_dims = [1] x [0], precision = [DEFAULT, DEFAULT] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0]] : unreduced_axes = []>, <dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [1, 2]] : unreduced_axes = []>]>, sdy.sharding_rule = #sdy.op_sharding_rule<([i, k], [k, j])->([i, j]) {i=1, j=1024, k=4096} reduction={k}>} : (tensor<1x4096xf32>, tensor<4096x1024xf32>) -> tensor<1x1024xf32>
+      distributed.DistributedYield (%39 : tensor<1x1024xf32>)
+    }
+    %33 = distributed.AnchorPartitioning %32 axes (%8 : !axis.factor_group<1>, %13 : !axis.factor_group<1024>) : tensor<1x1xf32>
+    %34 = distributed.Collective %33 : tensor<1x1xf32> on %19 : <4194304> to tensor<1x1xf32> on %13 : <1024> reduces (%11 : !axis.factor_group<4096>) maps %20 : !axis.map {
+    ^bb0(%arg3: tensor<f32>, %arg4: tensor<f32>):
+      %39 = stablehlo.add %arg3, %arg4 : tensor<f32>
+      stablehlo.return %39 : tensor<f32>
+    }
+    %35 = distributed.Await %34 : <tensor<1x1xf32>> -> tensor<1x1xf32>
+    %36 = distributed.AnchorPartitioning %35 axes (%8 : !axis.factor_group<1>, %13 : !axis.factor_group<1024>) : tensor<1x1xf32>
+    %37 = distributed.DistributedKernel (%21#0 : tensor<f32>, %36 : tensor<1x1xf32>) <[<dim_partitioning_axes = [] : unreduced_axes = []>, <dim_partitioning_axes = [[], [0, 1]] : unreduced_axes = []>]>
+      -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[], [0, 1]] : unreduced_axes = []>]>
+      axes (%0 : !axis.factor_group<4>, %1 : !axis.factor_group<256>) {
+    ^bb0(%arg3: tensor<f32>, %arg4: tensor<1x1024xf32>):
+      %39 = stablehlo.broadcast_in_dim %arg3, dims = [] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0, 1]] : unreduced_axes = []>]>, sdy.sharding_rule = #sdy.op_sharding_rule<([])->([i, j]) {i=1, j=1024}>} : (tensor<f32>) -> tensor<1x1024xf32>
+      %40 = stablehlo.divide %arg4, %39 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0, 1]] : unreduced_axes = []>, <dim_partitioning_axes = [[], [0, 1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0, 1]] : unreduced_axes = []>]>, sdy.sharding_rule = #sdy.op_sharding_rule<([i, j], [i, j])->([i, j]) {i=1, j=1024}>} : tensor<1x1024xf32>
+      distributed.DistributedYield (%40 : tensor<1x1024xf32>)
+    }
+    %38 = distributed.CastLocalToGlobal %37 axes (%8 : !axis.factor_group<1>, %13 : !axis.factor_group<1024>) : tensor<1x1xf32> -> tensor<1x1024xf32>
+    distributed.DistributedYield (%38 : tensor<1x1024xf32>)
+  }) : (!axis.factor_group<1024>, !axis.factor_group<4096>, !axis.factor_group<1024>) -> ()
+  distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]
+}
+
