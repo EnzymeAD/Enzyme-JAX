@@ -135,12 +135,17 @@ static LogicalResult convertFunctionToDistributedFunction(
   }
 
   // Rebuild partitioning axis SSA operands in the same index order used above.
-  SmallVector<Value> orderedPartitioningAxes(
+  // The map is hashed on global symbol ids, so ops are created in index order
+  // rather than in map iteration order to keep the emitted IR deterministic.
+  SmallVector<axis::AxisSymbol> symbolsByIndex(
       symbolToPartitioningAxisIdx.size());
-  for (const auto &[symbol, idx] : symbolToPartitioningAxisIdx) {
-    orderedPartitioningAxes[idx] = getOrCreatePartitioningAxisGroup(
-        symbol, axisAnalysis, axisBuilder, axisLoc, symbolToLogicalAxis);
-  }
+  for (const auto &[symbol, idx] : symbolToPartitioningAxisIdx)
+    symbolsByIndex[idx] = symbol;
+  SmallVector<Value> orderedPartitioningAxes;
+  orderedPartitioningAxes.reserve(symbolsByIndex.size());
+  for (axis::AxisSymbol symbol : symbolsByIndex)
+    orderedPartitioningAxes.push_back(getOrCreatePartitioningAxisGroup(
+        symbol, axisAnalysis, axisBuilder, axisLoc, symbolToLogicalAxis));
 
   auto argShardingsAttr =
       IndexedTensorShardingPerValueAttr::get(ctx, argumentShardings);
