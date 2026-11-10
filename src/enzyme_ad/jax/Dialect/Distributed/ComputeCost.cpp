@@ -6,6 +6,7 @@
 #include "llvm/ADT/StringMap.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace mlir::enzyme::distributed {
 
@@ -133,6 +134,23 @@ std::optional<OpCost> costOp(Operation *op) {
         conv.getDimensionNumbers().getKernelOutputFeatureDimension());
     cost.flops =
         2 * resultNumel * (numelOf(kernel) / static_cast<double>(outFeatures));
+    return cost;
+  }
+  if (auto fft = dyn_cast<stablehlo::FftOp>(op)) {
+    // A transform along an axis of size n over the whole tensor runs
+    // (elements / n) transforms of 5 n log2(n) flops each, so
+    // 5 * elements * log2(n) per fft axis, summed over the axes of
+    // fft_length. A real transform (RFFT input, IRFFT result) does about
+    // half the work of a complex one over the same number of real elements.
+    bool real = fft.getFftType() == stablehlo::FftType::RFFT ||
+                fft.getFftType() == stablehlo::FftType::IRFFT;
+    Type transformed = fft.getFftType() == stablehlo::FftType::IRFFT
+                           ? fft.getResult().getType()
+                           : fft.getOperand().getType();
+    double logSum = 0;
+    for (int64_t length : fft.getFftLength())
+      logSum += std::log2(static_cast<double>(length));
+    cost.flops = (real ? 2.5 : 5.0) * numelOf(transformed) * logSum;
     return cost;
   }
   if (isa<stablehlo::ReduceOp, stablehlo::ReduceWindowOp>(op)) {
