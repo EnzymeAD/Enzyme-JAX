@@ -1994,11 +1994,15 @@ bool ChainDigitModel::checkFinal(std::string &why) const {
   return true;
 }
 
-int64_t CollectivePlan::totalDuration() const {
+int64_t totalDuration(ArrayRef<PrimitiveStep> chain) {
   int64_t total = 0;
   for (const PrimitiveStep &step : chain)
     total += step.isolatedDuration();
   return total;
+}
+
+int64_t CollectivePlan::totalDuration() const {
+  return distributed::totalDuration(chain);
 }
 
 std::optional<CollectivePlan>

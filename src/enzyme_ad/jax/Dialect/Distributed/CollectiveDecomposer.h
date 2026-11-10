@@ -526,6 +526,9 @@ private:
   int64_t expectedFinalPayload = 0;
 };
 
+// The sum of the isolated durations of `chain`, in ns.
+int64_t totalDuration(ArrayRef<PrimitiveStep> chain);
+
 // The decomposition of one distributed.Collective together with the SSA values
 // it attaches to. The chain is strictly sequential, so these two ports and the
 // step order are the only dependencies a whole-program scheduler needs:

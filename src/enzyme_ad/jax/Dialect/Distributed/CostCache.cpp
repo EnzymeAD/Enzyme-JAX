@@ -30,12 +30,37 @@ CostCache::lookupAnnotatedLatency(llvm::StringRef textKey) {
   return it->second.latency;
 }
 
+namespace {
+// The target and key as one map key; the NUL cannot occur in a canonical key.
+std::string collectiveMapKey(llvm::StringRef target, llvm::StringRef key) {
+  std::string combined = target.str();
+  combined.push_back('\0');
+  combined += key;
+  return combined;
+}
+} // namespace
+
 std::optional<CostCache::CollectiveEntry>
 CostCache::lookupCollective(llvm::StringRef key) {
   return collectives.lookup(key);
 }
 void CostCache::insertCollective(llvm::StringRef key, CollectiveEntry entry) {
   collectives.insert(key, std::move(entry));
+}
+
+std::shared_ptr<const Frontier>
+CostCache::lookupCollectiveFrontier(llvm::StringRef target,
+                                    llvm::StringRef key) {
+  return collectiveFrontiers.lookup(collectiveMapKey(target, key))
+      .value_or(nullptr);
+}
+std::shared_ptr<const Frontier>
+CostCache::insertCollectiveFrontier(llvm::StringRef target, llvm::StringRef key,
+                                    Frontier frontier) {
+  std::string mapKey = collectiveMapKey(target, key);
+  collectiveFrontiers.insert(
+      mapKey, std::make_shared<const Frontier>(std::move(frontier)));
+  return *collectiveFrontiers.lookup(mapKey);
 }
 
 std::optional<CostCache::UnitEntry> CostCache::lookupUnit(llvm::StringRef key) {
