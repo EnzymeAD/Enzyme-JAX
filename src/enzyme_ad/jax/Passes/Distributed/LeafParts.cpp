@@ -490,6 +490,36 @@ FailureOr<std::string> readTermAssignment(DistributedKernelOp kernel) {
       printTermAssignment(kernel.getContext(), *assignment));
 }
 
+// `assignment` without the mesh digits that no tensor holds. A collective's
+// layouts list only the digits its neighbours' factors cut, while a plan's
+// list every prime digit of the mesh, so the two agree on the held digits only.
+TermAssignment withoutUnheldDigits(const TermAssignment &assignment) {
+  size_t numDigits = assignment.mesh.digits.size();
+  SmallVector<bool> isHeld(numDigits, false);
+  for (const TensorAssignment &tensor : llvm::concat<const TensorAssignment>(
+           assignment.inputs, assignment.outputs))
+    for (size_t digit = 0; digit < numDigits; ++digit)
+      isHeld[digit] |= tensor.layout[digit].has_value();
+  TermAssignment result;
+  result.mesh.symbol = assignment.mesh.symbol;
+  for (size_t digit = 0; digit < numDigits; ++digit)
+    if (isHeld[digit])
+      result.mesh.digits.push_back(assignment.mesh.digits[digit]);
+  auto keepHeld = [&](const TensorAssignment &tensor) {
+    TensorAssignment kept = tensor;
+    kept.layout.clear();
+    for (size_t digit = 0; digit < numDigits; ++digit)
+      if (isHeld[digit])
+        kept.layout.push_back(tensor.layout[digit]);
+    return kept;
+  };
+  for (const TensorAssignment &tensor : assignment.inputs)
+    result.inputs.push_back(keepHeld(tensor));
+  for (const TensorAssignment &tensor : assignment.outputs)
+    result.outputs.push_back(keepHeld(tensor));
+  return result;
+}
+
 // What differs between the unit `leaf` priced and the kernels and edges its
 // plan became in the bound program. Each dft or twiddle term must be one kernel
 // whose term reads the priced assignment exactly and lowers. Each run of
@@ -557,14 +587,19 @@ SmallVector<std::string> describeUnitMismatch(const KernelPart &leaf,
     ++numEdges;
     const CollectivePart &edge = *found->second;
     multiplicityOf(&edge, first);
-    DictionaryAttr layouts =
-        printTermAssignment(context, TermAssignment{edge.layouts.mesh,
-                                                    {edge.layouts.input},
-                                                    {edge.layouts.output}});
-    if (layouts != expected)
+    FailureOr<TermAssignment> priced =
+        parseTermAssignment(leaf.kernel, expected);
+    assert(succeeded(priced) && "the cache records parseable assignments");
+    DictionaryAttr layouts = printTermAssignment(
+        context,
+        withoutUnheldDigits(TermAssignment{
+            edge.layouts.mesh, {edge.layouts.input}, {edge.layouts.output}}));
+    DictionaryAttr pricedLayouts =
+        printTermAssignment(context, withoutUnheldDigits(*priced));
+    if (layouts != pricedLayouts)
       mismatches.push_back(name + "'s edge moves " +
                            mlir::debugString(layouts) + ", priced " +
-                           mlir::debugString(expected));
+                           mlir::debugString(pricedLayouts));
     if (!edge.layouts.reducedDigits.empty())
       mismatches.push_back(name + "'s edge reduces");
     if (index - first == 1 &&

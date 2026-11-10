@@ -1,10 +1,12 @@
 #include "UnitPlan.h"
 
 #include "DerivationIR.h"
+#include "Utilities.h"
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 
 #include "mlir/Support/DebugStringHelper.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/MathExtras.h"
 
 namespace mlir::enzyme::distributed {
 
@@ -153,8 +155,11 @@ void printDerivation(raw_ostream &os, BottomUpExpander &expander,
 //   with it. Otherwise it keeps the input's mesh digits where they fit: each
 //   one, in the order it sits on the input, moves to the major-most still
 //   free atom of the same extent that the terms up to the next relayout keep.
-//   A mesh digit with no such atom is dropped, which makes the relayout
-//   gather it. Batch digits keep their holder either way.
+//   A mesh digit with no atom of its extent but a free composite atom it
+//   divides takes the major part of that atom: the atom is cut in every
+//   tensor of the plan that carries it and the plan is placed again on the
+//   finer digits. A mesh digit with neither is dropped, which makes the
+//   relayout gather it. Batch digits keep their holder either way.
 //
 // Each term position gets the canonical local tile of that term's own
 // dimensions: its global dimensions in order, with the held digits elided
@@ -186,6 +191,34 @@ struct PlanDigits {
   // its role dimensions, major-first.
   DenseMap<Operation *, SmallVector<SmallVector<SmallVector<PlanDigit>>>>
       roleDims;
+
+  // Cuts atom `atom` into a major part of extent `topExtent` (which keeps the
+  // id) and a minor part of the rest (a new atom, numbered after the others),
+  // in every tensor, root and role dimension that lists it. Batch digits are
+  // renumbered to stay after the atoms.
+  void splitAtom(PlanDigit atom, uint64_t topExtent) {
+    PlanDigit minor = numAtoms;
+    extents.insert(extents.begin() + minor, extents[atom] / topExtent);
+    extents[atom] = topExtent;
+    ++numAtoms;
+    auto split = [&](SmallVectorImpl<PlanDigit> &list) {
+      auto *found = llvm::find(list, atom);
+      if (found != list.end())
+        list.insert(found + 1, minor);
+    };
+    for (auto &list : rootAtoms)
+      split(list);
+    for (auto &entry : tensorAtoms)
+      split(entry.second);
+    for (auto &entry : roleDims)
+      for (auto &position : entry.second)
+        for (auto &dimension : position)
+          split(dimension);
+    for (auto &dimension : unitBatchDims)
+      for (PlanDigit &digit : dimension)
+        if (digit >= minor)
+          ++digit;
+  }
 
   SmallVector<PlanDigit> unitBatchDigits() const {
     SmallVector<PlanDigit> digits;
@@ -398,21 +431,38 @@ SmallVector<PlanDigit> carriedToNextRelayout(const TermChain &chain,
   return kept;
 }
 
+// A mesh digit a relayout of the plan gathers for lack of any atom to carry it.
+struct DroppedDigit {
+  size_t meshDigit;
+  int64_t extent;
+};
+
+// Whether the search's debugging output is on (--set-distributed-logging).
+bool isDebugLoggingOn(Operation *op) {
+  ModuleOp module = op->getParentOfType<ModuleOp>();
+  return module && module->hasAttr("distributed.logging_root");
+}
+
 // The holding of a relayout's output.
 // - When the terms after it reach the unit's output with no other relayout,
 //   it is the contract output's holding on the digits it shares with the
 //   output: those terms carry it there unchanged.
 // - Otherwise the mesh digits its input holds on atoms are carried over, in
 //   the order they sit on the input, each onto the major-most free atom of the
-//   output of the same extent that the following terms keep (top-aligned). A
-//   mesh digit with no such atom is dropped, so the relayout gathers it.
+//   output of the same extent that the following terms keep (top-aligned).
+//   - A mesh digit with no such atom but a free composite atom it divides cuts
+//     that atom into a major part of the digit's extent and a minor rest, in
+//     every tensor of `digits`, and sets `didSplit`; the returned holding is
+//     then unfinished and the caller places the plan again.
+//   - A mesh digit with neither is dropped, so the relayout gathers it, and is
+//     appended to `drops`.
 // The unit's batch digits keep their holding either way.
-Holding placeRelayoutOutput(const TermChain &chain, const PlanDigits &digits,
-                            DerivationTensorOp input,
-                            const Holding &inputHolding,
-                            DerivationTensorOp output,
-                            const Holding &outputHolding,
-                            const TermMesh &mesh) {
+Holding
+placeRelayoutOutput(const TermChain &chain, PlanDigits &digits, bool &didSplit,
+                    SmallVectorImpl<DroppedDigit> &drops,
+                    DerivationTensorOp input, const Holding &inputHolding,
+                    DerivationTensorOp output, const Holding &outputHolding,
+                    const TermMesh &mesh) {
   Holding holding(digits.extents.size(), std::nullopt);
   if (reachesOutputUnrelaid(chain, output)) {
     for (PlanDigit digit : digits.naturalOrder(output))
@@ -430,8 +480,23 @@ Holding placeRelayoutOutput(const TermChain &chain, const PlanDigits &digits,
       return static_cast<int64_t>(digits.extents[candidate]) ==
              mesh.digits[*meshDigit].extent;
     });
-    if (target == free.end())
+    if (target == free.end()) {
+      // No atom of the digit's extent: cut a free atom it divides, which the
+      // caller places again on the finer plan digits.
+      const MeshDigit &meshExtent = mesh.digits[*meshDigit];
+      assert(meshExtent.extent >= 2 &&
+             "a held mesh digit has extent at least 2");
+      auto *composite = llvm::find_if(free, [&](PlanDigit candidate) {
+        return digits.extents[candidate] % meshExtent.extent == 0;
+      });
+      if (composite != free.end()) {
+        digits.splitAtom(*composite, meshExtent.extent);
+        didSplit = true;
+        return holding;
+      }
+      drops.push_back({*meshDigit, mesh.digits[*meshDigit].extent});
       continue;
+    }
     holding[*target] = meshDigit;
     free.erase(target);
   }
@@ -507,11 +572,26 @@ GrammarTermOp buildBatchedDft(OpBuilder &builder, GrammarTermOp term,
 // Fails, with an error at `op`, when a term transforms a held digit, the last
 // term's output doesn't match the contract, or a term doesn't admit its
 // assignment.
-LogicalResult placeTerms(Operation *op, MaterializedPlan &materialized,
-                         const PlanDigits &digits, const TermChain &chain,
-                         const ContractAxes &aligned,
-                         ArrayRef<KeyAxisRef> axisMap,
-                         const TermAssignment &contract) {
+//
+// When a relayout would gather a held mesh digit for lack of an atom of its
+// extent but a free composite atom is divisible by it, placeRelayoutOutput cuts
+// that atom in `digits` (every tensor of the plan then lists the finer digits)
+// and sets `didSplit`; the caller places the whole plan again. The mesh digits
+// the round's relayouts gather are left in `drops`.
+LogicalResult placeTermsOnce(Operation *op, MaterializedPlan &materialized,
+                             PlanDigits &digits, bool &didSplit,
+                             SmallVectorImpl<DroppedDigit> &drops,
+                             const TermChain &chain,
+                             const ContractAxes &aligned,
+                             ArrayRef<KeyAxisRef> axisMap,
+                             const TermAssignment &contract) {
+  materialized.plan.kinds.clear();
+  materialized.plan.assignments.clear();
+  materialized.loweringOps.clear();
+  materialized.terms.clear();
+  materialized.termViews.clear();
+  materialized.batchExtents.clear();
+  drops.clear();
   const TermMesh &mesh = contract.mesh;
   size_t outputPosition = contract.inputs.size();
   FailureOr<Holding> inputHolding = placeBoundary(
@@ -544,8 +624,10 @@ LogicalResult placeTerms(Operation *op, MaterializedPlan &materialized,
 
     Holding outputSide;
     if (isRelayout(term)) {
-      outputSide = placeRelayoutOutput(chain, digits, input, inputSide, output,
-                                       *outputHolding, mesh);
+      outputSide = placeRelayoutOutput(chain, digits, didSplit, drops, input,
+                                       inputSide, output, *outputHolding, mesh);
+      if (didSplit)
+        return success();
     } else {
       outputSide.assign(digits.extents.size(), std::nullopt);
       SmallVector<PlanDigit> outputAtoms = digits.tensorAtoms.lookup(output);
@@ -636,6 +718,32 @@ LogicalResult placeTerms(Operation *op, MaterializedPlan &materialized,
   return success();
 }
 
+// Places the plan's terms, repeating placeTermsOnce on the finer digits for as
+// long as it cuts an atom. When logging is on, a placed plan reports the mesh
+// digits its relayouts gather.
+LogicalResult placeTerms(Operation *op, MaterializedPlan &materialized,
+                         PlanDigits &digits, const TermChain &chain,
+                         const ContractAxes &aligned,
+                         ArrayRef<KeyAxisRef> axisMap,
+                         const TermAssignment &contract) {
+  // Each round cuts one more atom, so the rounds end.
+  while (true) {
+    bool didSplit = false;
+    SmallVector<DroppedDigit> drops;
+    LogicalResult placed =
+        placeTermsOnce(op, materialized, digits, didSplit, drops, chain,
+                       aligned, axisMap, contract);
+    if (didSplit)
+      continue;
+    if (succeeded(placed) && isDebugLoggingOn(op))
+      for (const DroppedDigit &drop : drops)
+        op->emitRemark() << "the plan's relayout gathers mesh digit "
+                         << drop.meshDigit << ": no free atom of extent "
+                         << drop.extent;
+    return placed;
+  }
+}
+
 } // namespace
 
 FailureOr<CanonicalString> contractString(Operation *op,
@@ -659,7 +767,6 @@ struct ContractOnKey {
   const GrammarDescription &refined;
   const ContractAxes &aligned;
   const InternedKey &key;
-  const CanonicalString &string;
 };
 
 // The plan of the frontier string `frontierIndex` (whose value is `chosen`):
@@ -679,7 +786,6 @@ FailureOr<MaterializedPlan> planOnString(Operation *op,
     plan.frontierIndex = frontierIndex;
     plan.derivation =
         derivation.engine.derivation(onKey.key.id, plan.frontierIndex);
-    materialized.contract = onKey.string;
     materialized.chosen = chosen;
     llvm::raw_string_ostream os(materialized.derivationText);
     printDerivation(os, derivation.expander, plan.derivation);
@@ -706,8 +812,133 @@ FailureOr<MaterializedPlan> planOnString(Operation *op,
 
 } // namespace
 
+TermAssignment refineToPrimeMesh(const TermAssignment &contract) {
+  TermAssignment refined;
+  refined.mesh.symbol = contract.mesh.symbol;
+  // primeDigits[old mesh digit] = the new mesh digits, major-first.
+  SmallVector<SmallVector<size_t>> primeDigits;
+  for (const MeshDigit &digit : contract.mesh.digits) {
+    SmallVector<int64_t> primes(
+        llvm::map_to_vector(getPrimeFactors(digit.extent), [](uint64_t prime) {
+          return static_cast<int64_t>(prime);
+        }));
+    if (primes.empty())
+      primes.push_back(1);
+    SmallVector<MeshDigit> pieces(primes.size());
+    int64_t stride = digit.stride;
+    for (size_t index = primes.size(); index-- > 0;) {
+      pieces[index] = MeshDigit{digit.axis, stride, primes[index]};
+      stride *= primes[index];
+    }
+    auto &indices = primeDigits.emplace_back();
+    for (const MeshDigit &piece : pieces) {
+      indices.push_back(refined.mesh.digits.size());
+      refined.mesh.digits.push_back(piece);
+    }
+  }
+
+  auto refineTensor = [&](const TensorAssignment &tensor) {
+    // Per old digit, the new digit indices within its dimension.
+    SmallVector<SmallVector<SmallVector<int64_t>>> newIndices;
+    TensorAssignment result;
+    for (auto [dimension, extents] : llvm::enumerate(tensor.dims)) {
+      auto &dimensionIndices = newIndices.emplace_back();
+      SmallVector<int64_t> &dimensionExtents = result.dims.emplace_back();
+      for (auto [digit, extent] : llvm::enumerate(extents)) {
+        std::optional<size_t> held = getHoldingMeshDigit(
+            tensor, DigitPlace{static_cast<int64_t>(dimension),
+                               static_cast<int64_t>(digit)});
+        assert((!held || contract.mesh.digits[*held].extent >= 2) &&
+               "a held mesh digit has extent at least 2");
+        auto &indices = dimensionIndices.emplace_back();
+        ArrayRef<size_t> pieces =
+            held ? ArrayRef<size_t>(primeDigits[*held]) : ArrayRef<size_t>();
+        if (pieces.size() <= 1) {
+          indices.push_back(dimensionExtents.size());
+          dimensionExtents.push_back(extent);
+          continue;
+        }
+        assert(extent == contract.mesh.digits[*held].extent &&
+               "a held digit has its mesh digit's extent");
+        for (size_t piece : pieces) {
+          indices.push_back(dimensionExtents.size());
+          dimensionExtents.push_back(refined.mesh.digits[piece].extent);
+        }
+      }
+    }
+    result.layout.assign(refined.mesh.digits.size(), std::nullopt);
+    for (auto [meshDigit, place] : llvm::enumerate(tensor.layout)) {
+      if (!place)
+        continue;
+      ArrayRef<int64_t> indices = newIndices[place->dimension][place->digit];
+      for (auto [piece, index] :
+           llvm::zip_equal(primeDigits[meshDigit], indices))
+        result.layout[piece] = DigitPlace{place->dimension, index};
+    }
+    for (ArrayRef<DigitPlace> dimension : tensor.localOrder) {
+      auto &places = result.localOrder.emplace_back();
+      for (DigitPlace place : dimension)
+        for (int64_t index : newIndices[place.dimension][place.digit])
+          places.push_back(DigitPlace{place.dimension, index});
+    }
+    return result;
+  };
+  for (const TensorAssignment &tensor : contract.inputs)
+    refined.inputs.push_back(refineTensor(tensor));
+  for (const TensorAssignment &tensor : contract.outputs)
+    refined.outputs.push_back(refineTensor(tensor));
+  return refined;
+}
+
+namespace {
+
+FailureOr<RefinedAxes>
+refineToContractDigits(const GrammarDescription &description,
+                       const TermAssignment &contract) {
+  auto dimsOf = [](ArrayRef<TensorAssignment> tensors) {
+    return llvm::map_to_vector(
+        tensors, [](const TensorAssignment &tensor) { return tensor.dims; });
+  };
+  return refineAxes(description, dimsOf(contract.inputs),
+                    dimsOf(contract.outputs));
+}
+
+// The string of `contract` on the key its own digits refine `description` to.
+// choosePlan uses it for the contract as read, which the unit's boundary keeps,
+// while its plan is placed on the prime refinement and so on another key.
+FailureOr<CanonicalString> stringOnOwnKey(Operation *op,
+                                          const GrammarDescription &description,
+                                          const TermAssignment &contract) {
+  FailureOr<RefinedAxes> refined =
+      refineToContractDigits(description, contract);
+  if (failed(refined))
+    return op->emitError()
+           << "the unit's contract doesn't refine its operator's axes";
+  InternedKey key;
+  {
+    DerivationCache::Access derivation =
+        getDerivationCache(op->getContext()).use();
+    key = internKey(derivation, op, refined->description);
+  }
+  return contractString(op, refined->description, key.axisMap, key.extents,
+                        contract);
+}
+
+} // namespace
+
 FailureOr<MaterializedPlan> choosePlan(Operation *op,
-                                       const TermAssignment &contract) {
+                                       const TermAssignment &readContract) {
+  for (const MeshDigit &digit : readContract.mesh.digits)
+    if (!llvm::isPowerOf2_64(digit.extent) &&
+        getDerivationCache(op->getContext())
+            .markWarned(op, digit.axis, digit.stride, digit.extent))
+      op->emitWarning() << "a unit's mesh digit of extent " << digit.extent
+                        << " (axis " << digit.axis << ", stride "
+                        << digit.stride
+                        << ") is not a power of two: mixed radices are not "
+                           "supported, and the plan splits it into "
+                           "nondecreasing primes";
+  const TermAssignment contract = refineToPrimeMesh(readContract);
   FailureOr<TypedDescription> described = describe(op);
   if (failed(described))
     return failure();
@@ -716,16 +947,16 @@ FailureOr<MaterializedPlan> choosePlan(Operation *op,
     return op->emitError() << "a derivation unit's operator (" << kind
                            << ") has no derivation rules";
 
-  auto dimsOf = [](ArrayRef<TensorAssignment> tensors) {
-    return llvm::map_to_vector(
-        tensors, [](const TensorAssignment &tensor) { return tensor.dims; });
-  };
   FailureOr<RefinedAxes> refined =
-      refineAxes(described->description, dimsOf(contract.inputs),
-                 dimsOf(contract.outputs));
+      refineToContractDigits(described->description, contract);
   if (failed(refined))
     return op->emitError()
            << "the unit's contract doesn't refine its operator's axes";
+  FailureOr<CanonicalString> readOnItsKey =
+      stringOnOwnKey(op, described->description, readContract);
+  if (failed(readOnItsKey))
+    return failure();
+  const CanonicalString readString = std::move(*readOnItsKey);
   FailureOr<ContractAxes> aligned =
       alignContractAxes(op, refined->description, contract);
   if (failed(aligned))
@@ -756,13 +987,13 @@ FailureOr<MaterializedPlan> choosePlan(Operation *op,
   if (dominating.empty())
     return op->emitError() << "no derivation of " << kind
                            << " admits this contract: "
-                           << mlir::debugString(*string);
+                           << mlir::debugString(readString);
 
   // Dominance is on the key's strings alone: it ignores the unit's peeled
   // batch axes and where placement puts the contract's mesh digits, so a
   // dominating string's derivation can still fail to place. Each is tried in
   // frontier order and the first that places is the plan.
-  ContractOnKey onKey{contract, refined->description, *aligned, key, *string};
+  ContractOnKey onKey{contract, refined->description, *aligned, key};
   std::string failures;
   for (auto &[frontierIndex, chosen] : dominating) {
     std::string message;
@@ -777,13 +1008,15 @@ FailureOr<MaterializedPlan> choosePlan(Operation *op,
           });
       placed = planOnString(op, onKey, frontierIndex, chosen);
     }
-    if (succeeded(placed))
+    if (succeeded(placed)) {
+      placed->contract = readString;
       return placed;
+    }
     failures += "\n  string " + std::to_string(frontierIndex) + ": " + message;
   }
   return op->emitError() << "no derivation of " << kind
                          << " places this contract: "
-                         << mlir::debugString(*string)
+                         << mlir::debugString(readString)
                          << "; every dominating string fails:" << failures;
 }
 

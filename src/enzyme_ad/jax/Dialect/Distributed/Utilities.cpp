@@ -161,19 +161,24 @@ GetPhysicalMeshAxesOp buildGetPhysicalMeshAxes(OpBuilder &builder, Location loc,
       loc, axisTypes, FlatSymbolRefAttr::get(physicalMesh.getSymNameAttr()));
 }
 
+SmallVector<uint64_t> getPrimeFactors(uint64_t extent) {
+  SmallVector<uint64_t> primes;
+  for (uint64_t divisor = 2; divisor <= extent / divisor; ++divisor) {
+    for (; extent % divisor == 0; extent /= divisor)
+      primes.push_back(divisor);
+  }
+  if (extent > 1)
+    primes.push_back(extent);
+  return primes;
+}
+
 SmallVector<uint64_t> getMeshPrimes(PhysicalMeshOp physicalMesh) {
   SmallVector<uint64_t> primes;
-  for (Attribute axisAttr : physicalMesh.getAxesAttr()) {
-    uint64_t extent =
-        cast<PhysicalCommAxisType>(cast<TypeAttr>(axisAttr).getValue())
-            .getExtent();
-    for (uint64_t divisor = 2; divisor <= extent / divisor; ++divisor) {
-      for (; extent % divisor == 0; extent /= divisor)
-        primes.push_back(divisor);
-    }
-    if (extent > 1)
-      primes.push_back(extent);
-  }
+  for (Attribute axisAttr : physicalMesh.getAxesAttr())
+    llvm::append_range(primes,
+                       getPrimeFactors(cast<PhysicalCommAxisType>(
+                                           cast<TypeAttr>(axisAttr).getValue())
+                                           .getExtent()));
   llvm::sort(primes);
   primes.erase(llvm::unique(primes), primes.end());
   return primes;

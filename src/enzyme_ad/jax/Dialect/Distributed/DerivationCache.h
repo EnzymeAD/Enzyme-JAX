@@ -6,6 +6,8 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
+#include <tuple>
 
 namespace mlir::enzyme::distributed {
 
@@ -46,6 +48,16 @@ public:
 
   Access use() { return Access(*this); }
 
+  // Records that `unit` has warned about the mesh digit (axis, stride, extent)
+  // and returns whether this is the first time, so that a warning about a unit
+  // is emitted once per context however many times its plan is chosen. Takes
+  // its own lock, so it is safe while an Access is held.
+  bool markWarned(const Operation *unit, size_t axis, int64_t stride,
+                  int64_t extent) {
+    std::lock_guard<std::mutex> guard(warnedMutex);
+    return warnedDigits.emplace(unit, axis, stride, extent).second;
+  }
+
 private:
   // The caller holds the mutex.
   BottomUpExpander &ensureCreated();
@@ -59,6 +71,9 @@ private:
   std::optional<ParetoDerivationEngine> engine;
   // The registry's rule count when the expander was created.
   size_t numRulesAtCreation = 0;
+  std::mutex warnedMutex;
+  std::set<std::tuple<const Operation *, size_t, int64_t, int64_t>>
+      warnedDigits;
 };
 
 // The cache of the DistributedDialect, which must be loaded in `context`.

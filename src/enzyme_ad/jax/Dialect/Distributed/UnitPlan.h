@@ -59,8 +59,10 @@ using PlanView = SmallVector<SmallVector<size_t>>;
 // A plan together with its derivation IR, which the plan's terms live in.
 struct MaterializedPlan {
   Plan plan;
-  // The contract's string and the chosen string, on the key's axes.
+  // The contract's string as read, on the key its own digits refine the
+  // operator to (not the prime key the plan is placed on).
   CanonicalString contract;
+  // The chosen frontier string, on the plan's key (the prime refinement).
   CanonicalString chosen;
   // The derivation, printed step by step (printStep), children in brackets.
   std::string derivationText;
@@ -111,12 +113,26 @@ FailureOr<CanonicalString> contractString(Operation *op,
                                           ArrayRef<uint64_t> keyExtents,
                                           const TermAssignment &contract);
 
+// `contract` on the prime mesh: each mesh digit factored into its primes,
+// nondecreasing major-first (the strides continue from the digit's own, minor
+// digit last), and every tensor digit a mesh digit holds split into the same
+// primes, each held by its prime mesh digit. A mesh digit of extent 1 is kept.
+// Unheld digits and the device-to-tile map are unchanged. choosePlan places a
+// plan on this, so a held digit rides atoms of any prime extent.
+TermAssignment refineToPrimeMesh(const TermAssignment &contract);
+
 // The plan of the unit whose one body op is `op`, at `contract`
 // (assignmentFromIR of `op`). Fails, with an error at `op`, when no frontier
 // string dominates the contract ("no derivation of <kind> admits this
 // contract"), when the operator has no derivation rules, or when no dominating
 // string's derivation places ("no derivation of <kind> places this contract",
 // listing why each failed).
+//
+// The plan is placed on the prime mesh (refineToPrimeMesh), so its
+// assignments' mesh digits are the primes of `contract`'s; the contract as
+// read stays the unit's boundary, which the prime form leaves an identity. A
+// mesh digit that isn't a power of two warns at `op`: mixed radices aren't
+// supported, and the plan goes on with its nondecreasing primes.
 //
 // Takes the context's DerivationCache, so the caller must not hold it.
 FailureOr<MaterializedPlan> choosePlan(Operation *op,

@@ -169,6 +169,10 @@ GetPhysicalMeshAxesOp buildGetPhysicalMeshAxes(::mlir::OpBuilder &builder,
                                                ::mlir::Location loc,
                                                PhysicalMeshOp physicalMesh);
 
+// The prime factors of `extent` with multiplicity, in nondecreasing order
+// (empty for 1).
+::llvm::SmallVector<uint64_t> getPrimeFactors(uint64_t extent);
+
 // The distinct primes dividing the extents of `physicalMesh`'s axes, in
 // increasing order: the mesh atoms a binding can put on a tensor digit.
 ::llvm::SmallVector<uint64_t> getMeshPrimes(PhysicalMeshOp physicalMesh);

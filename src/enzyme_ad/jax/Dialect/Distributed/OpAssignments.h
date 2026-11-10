@@ -179,8 +179,9 @@ AssignmentSlots assignmentToIR(OpBuilder &builder, Location loc,
 // Whether `lhs` and `rhs`, the per-dimension factors that two ops declare for
 // one value of type `type`, describe the same layout. They are compared as
 // layouts on a mesh cut at every border of either, since the same layout may
-// be spelled with different factors. Emits an error at `at` and fails when the
-// factors don't live on one mesh or don't nest.
+// be spelled with different factors, and adjacent device-local factors are
+// one local digit however they are split. Emits an error at `at` and fails
+// when the factors don't live on one mesh or don't nest.
 FailureOr<bool> haveSameLayout(Operation *at, ArrayRef<SlotFactors> lhs,
                                ArrayRef<SlotFactors> rhs,
                                RankedTensorType type);

@@ -526,6 +526,31 @@ Value lookThroughLayoutOnlyOps(Value value) {
 
 } // namespace
 
+namespace {
+
+// `dimensionFactors` with each run of adjacent device-local factors (extent 1
+// ones dropped) merged into one, so that spelling a local digit as one factor
+// or as several gives the same digits.
+SmallVector<SlotFactors>
+mergeAdjacentDeviceLocal(ArrayRef<SlotFactors> dimensionFactors) {
+  SmallVector<SlotFactors> merged;
+  for (const SlotFactors &factors : dimensionFactors) {
+    SlotFactors &result = merged.emplace_back();
+    for (const SlotFactor &factor : factors) {
+      if (factor.extent == 1)
+        continue;
+      if (factor.kind == Kind::DeviceLocal && !result.empty() &&
+          result.back().kind == Kind::DeviceLocal)
+        result.back().extent *= factor.extent;
+      else
+        result.push_back(factor);
+    }
+  }
+  return merged;
+}
+
+} // namespace
+
 FailureOr<bool> haveSameLayout(Operation *at, ArrayRef<SlotFactors> lhs,
                                ArrayRef<SlotFactors> rhs,
                                RankedTensorType type) {
@@ -536,8 +561,10 @@ FailureOr<bool> haveSameLayout(Operation *at, ArrayRef<SlotFactors> lhs,
   if (failed(basis))
     return failure();
   return sameTensorAssignment(
-      layoutTensor(*basis, withRemainders(lhs, type.getShape())),
-      layoutTensor(*basis, withRemainders(rhs, type.getShape())));
+      layoutTensor(*basis, mergeAdjacentDeviceLocal(
+                               withRemainders(lhs, type.getShape()))),
+      layoutTensor(*basis, mergeAdjacentDeviceLocal(
+                               withRemainders(rhs, type.getShape()))));
 }
 
 FailureOr<CollectiveLayouts> collectiveLayouts(DistributedCollectiveOp op,
