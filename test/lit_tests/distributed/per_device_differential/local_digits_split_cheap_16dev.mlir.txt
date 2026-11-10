@@ -1,0 +1,58 @@
+// The search's result for the local-digits-split workload on 16 devices, with its
+// logical axes bound to physical ones. The kernel lists device-local digits
+// major to the physical ones, and the reshape splits one. One edge is an
+// all-to-all.
+module @jit_local_digits_split attributes {mhlo.num_partitions = 16 : i32, mhlo.num_replicas = 1 : i32} {
+  %0 = distributed.DeviceLocalAxis 4 : <4>
+  %1 = distributed.DeviceLocalAxis 4 : <4>
+  %2:2 = distributed.GetPhysicalMeshAxes @physical_mesh : !distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>
+  %3 = distributed.DeviceLocalAxis 64 : <64>
+  %4 = distributed.DeviceLocalAxis 4 : <4>
+  %5 = distributed.DeviceLocalAxis 4 : <4>
+  %6 = axis.product (%7 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>, %8 : !axis.axis_factor<!distributed.device_local_axis<64>, 64, 1>)
+  %7 = axis.factor %2#1 : !distributed.physical_comm_axis<4, 1><4, 1>
+  %8 = axis.factor %3 : !distributed.device_local_axis<64><64, 1>
+  %9 = axis.product (%10 : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>, %11 : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>, %12 : !axis.axis_factor<!distributed.physical_comm_axis<4, 4>, 4, 1>, %13 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>)
+  %10 = axis.factor %0 : !distributed.device_local_axis<4><4, 1>
+  %11 = axis.factor %1 : !distributed.device_local_axis<4><4, 1>
+  %12 = axis.factor %2#0 : !distributed.physical_comm_axis<4, 4><4, 1>
+  %13 = axis.factor %2#1 : !distributed.physical_comm_axis<4, 1><4, 1>
+  %14 = axis.map %15 to %9 : [!axis.factor_group<256>] [!axis.factor_group<256>]
+  %15 = axis.product (%7 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>, %8 : !axis.axis_factor<!distributed.device_local_axis<64>, 64, 1>)
+  %16 = axis.product (%10 : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>)
+  %17 = axis.product (%11 : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>)
+  %18 = axis.product (%12 : !axis.axis_factor<!distributed.physical_comm_axis<4, 4>, 4, 1>, %13 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>)
+  %19 = axis.product (%20 : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>, %21 : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>, %22 : !axis.axis_factor<!distributed.physical_comm_axis<4, 4>, 4, 1>, %7 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>)
+  %20 = axis.factor %4 : !distributed.device_local_axis<4><4, 1>
+  %21 = axis.factor %5 : !distributed.device_local_axis<4><4, 1>
+  %22 = axis.factor %2#0 : !distributed.physical_comm_axis<4, 4><4, 1>
+  %23 = axis.map %9 to %19 : [!axis.factor_group<256>] [!axis.factor_group<256>]
+  %24 = axis.product (%20 : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>)
+  %25 = axis.product (%21 : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>)
+  %26 = axis.product (%22 : !axis.axis_factor<!distributed.physical_comm_axis<4, 4>, 4, 1>, %7 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>)
+  %27 = axis.product (%13 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>)
+  %28 = axis.product (%8 : !axis.axis_factor<!distributed.device_local_axis<64>, 64, 1>)
+  %29 = axis.product (%12 : !axis.axis_factor<!distributed.physical_comm_axis<4, 4>, 4, 1>)
+  "distributed.DistributedFunction"(%27, %28, %24, %25, %29) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>, function_type = (tensor<256xf32>) -> tensor<4x4x16xf32>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[2], [3], [4, 0]] : unreduced_axes = []>]>, res_attrs = [{jax.result_info = "result[0]"}], sym_name = "main", sym_visibility = "public"}> ({
+  ^bb0(%arg0: tensor<256xf32>):
+    %30 = distributed.AnchorPartitioning %arg0 axes (%6 : !axis.factor_group<256>) : tensor<256xf32>
+    %31 = distributed.CastGlobalToLocal %30 axes (%6 : !axis.factor_group<256>) : tensor<256xf32> -> tensor<1xf32>
+    %32 = distributed.Collective %31 : tensor<1xf32> on %6 : <256> to tensor<1xf32> on %9 : <256> reduces () maps %14 : !axis.map 
+    %33 = distributed.Await %32 : <tensor<1xf32>> -> tensor<1xf32>
+    %34 = distributed.AnchorPartitioning %33 axes (%9 : !axis.factor_group<256>) : tensor<1xf32>
+    %35 = distributed.DistributedKernel (%34 : tensor<1xf32>) <[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>
+      -> (tensor<1x1x1xf32>) <[<dim_partitioning_axes = [[0], [1], [2]] : unreduced_axes = []>]>
+      axes (%16 : !axis.factor_group<4>, %17 : !axis.factor_group<4>, %18 : !axis.factor_group<16>) {
+    ^bb0(%arg1: tensor<256xf32>):
+      %39 = stablehlo.tanh %arg1 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>, sdy.sharding_rule = #sdy.op_sharding_rule<([i])->([i]) {i=256}>} : tensor<256xf32>
+      %40 = stablehlo.reshape %39 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1], [2]] : unreduced_axes = []>]>, sdy.sharding_rule = #sdy.op_sharding_rule<([ijk])->([i, j, k]) {i=4, j=4, k=16}>} : (tensor<256xf32>) -> tensor<4x4x16xf32>
+      distributed.DistributedYield (%40 : tensor<4x4x16xf32>)
+    }
+    %36 = distributed.Collective %35 : tensor<1x1x1xf32> on %9 : <256> to tensor<1x1x1xf32> on %19 : <256> reduces () maps %23 : !axis.map 
+    %37 = distributed.Await %36 : <tensor<1x1x1xf32>> -> tensor<1x1x1xf32>
+    %38 = distributed.CastLocalToGlobal %37 axes (%24 : !axis.factor_group<4>, %25 : !axis.factor_group<4>, %26 : !axis.factor_group<16>) : tensor<1x1x1xf32> -> tensor<4x4x16xf32>
+    distributed.DistributedYield (%38 : tensor<4x4x16xf32>)
+  }) : (!axis.factor_group<4>, !axis.factor_group<64>, !axis.factor_group<4>, !axis.factor_group<4>, !axis.factor_group<4>) -> ()
+  distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>] {axis_bandwidths = [1.000000e+10, 1.000000e+10], axis_latencies = [9.9999999999999995E-7, 9.9999999999999995E-7], device_flops = 1.000000e+12 : f64, device_mem_bandwidth = 1.000000e+11 : f64, launch_latency = 9.9999999999999995E-7 : f64}
+}
+

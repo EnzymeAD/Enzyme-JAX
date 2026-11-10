@@ -7,6 +7,7 @@
 #include "src/enzyme_ad/jax/Utils.h"
 #include "llvm/ADT/StringMap.h"
 
+#include <deque>
 #include <functional>
 #include <variant>
 
@@ -481,6 +482,9 @@ struct GrammarKindEntry {
   std::function<FailureOr<SmallVector<Part, 4>>(
       Operation *op, const TermAssignment &assignment)>
       parts;
+  // What the per-device lowering reports on an op whose `admits` is false.
+  // Empty means the default message.
+  std::string admitsRejection;
 };
 
 // Whether two assignments of one tensor are identical: digits, held places and
@@ -577,6 +581,23 @@ public:
   void registerRecognizer(GrammarRecognizer recognizer);
   ArrayRef<GrammarRecognizer> getRecognizers() const { return recognizers; }
 
+  // Registers a base case that only the per-device lowering knows, for an op
+  // the search describes through its Shardy rule.
+  //
+  // Recognizing the op must not change that description, so this is not a
+  // registered kind or recognizer:
+  // - no recognize() or term can name the entry;
+  // - the entry has no base signature and is never priced;
+  // - `recognizes` picks the ops the entry lowers, and the entry sets `admits`,
+  //   `admitsRejection` and `lower`.
+  using LoweringOnlyRecognizer = std::function<bool(Operation *op)>;
+  void registerLoweringOnlyEntry(LoweringOnlyRecognizer recognizes,
+                                 GrammarKindEntry entry);
+
+  // The entry of the first lowering-only registration that recognizes `op`, or
+  // null.
+  const GrammarKindEntry *lookupLoweringOnlyEntry(Operation *op) const;
+
   // Rules attach to registered kinds only, so registering one on any other
   // kind (including a `sdy.` kind) is a programming error.
   RuleId registerRule(StringRef kind, DerivationRule rule);
@@ -589,6 +610,9 @@ public:
 private:
   llvm::StringMap<GrammarKindEntry> entries;
   SmallVector<GrammarRecognizer> recognizers;
+  // A deque keeps the entries' addresses stable across registrations.
+  std::deque<std::pair<LoweringOnlyRecognizer, GrammarKindEntry>>
+      loweringOnlyEntries;
   // Indexed by RuleId.
   SmallVector<DerivationRule> rules;
   llvm::StringMap<SmallVector<RuleId>> rulesByKind;

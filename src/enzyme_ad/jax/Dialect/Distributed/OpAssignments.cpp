@@ -405,6 +405,20 @@ Value lookThroughLayoutOnlyOps(Value value) {
 
 } // namespace
 
+FailureOr<bool> haveSameLayout(Operation *at, ArrayRef<SlotFactors> lhs,
+                               ArrayRef<SlotFactors> rhs,
+                               RankedTensorType type) {
+  SmallVector<SlotFactor> physical;
+  appendPhysical(lhs, physical);
+  appendPhysical(rhs, physical);
+  FailureOr<MeshBasis> basis = buildMesh(at, physical);
+  if (failed(basis))
+    return failure();
+  return sameTensorAssignment(
+      layoutTensor(*basis, withRemainders(lhs, type.getShape())),
+      layoutTensor(*basis, withRemainders(rhs, type.getShape())));
+}
+
 FailureOr<CollectiveLayouts> collectiveLayouts(DistributedCollectiveOp op,
                                                SlotResolver resolve) {
   FailureOr<Binding> inputBinding = getInputBinding(op);

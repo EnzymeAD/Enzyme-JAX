@@ -28,6 +28,10 @@ void registerTwiddleKind(GrammarRegistry &registry);
 // Registers the `relayout` kind (Relayout.cpp).
 void registerRelayoutKind(GrammarRegistry &registry);
 
+// Registers the per-device base case of `stablehlo.reshape` (Reshape.cpp). The
+// search describes reshapes through their Shardy rule, not through this kind.
+void registerReshapeKind(GrammarRegistry &registry);
+
 // A reduction a relayout's collective carries: the mesh digits it reduces over
 // (indices into TermMesh::digits, ascending and unique) and the body that
 // combines two scalars, which the collective's reduction bodies are cloned

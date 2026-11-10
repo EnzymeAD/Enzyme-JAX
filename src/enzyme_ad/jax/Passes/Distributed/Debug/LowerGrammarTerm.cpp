@@ -31,7 +31,6 @@ namespace mlir::enzyme::distributed {
 namespace {
 
 constexpr StringLiteral kAssignmentAttrName = "distributed.term_assignment";
-constexpr StringLiteral kEntryName = "main";
 constexpr StringLiteral kPerDeviceEntryName = "main_per_device";
 
 //===----------------------------------------------------------------------===//
@@ -548,7 +547,8 @@ struct LowerGrammarTermPass
       globalOutputs.push_back(type);
     }
     auto entryFunction = builder.create<func::FuncOp>(
-        loc, kEntryName, builder.getFunctionType(globalInputs, globalOutputs));
+        loc, kEntryFunctionName,
+        builder.getFunctionType(globalInputs, globalOutputs));
     Attribute replicated = builder.getDictionaryAttr({builder.getNamedAttr(
         kShardingAttrName, builder.getStringAttr(kReplicatedSharding))});
     entryFunction.setAllArgAttrs(

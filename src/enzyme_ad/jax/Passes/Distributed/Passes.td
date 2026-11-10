@@ -472,17 +472,30 @@ def PerDeviceLoweringPass
     Phase 0 reads everything without changing the IR and reports every problem
     it can foresee, so these fail the pass before anything is rewritten:
     - a logical axis anywhere it reads;
-    - a dimension that lists a device-local factor major to a physical one (on
-      a kernel, a kernel body op, a cast, an anchor or a call), since the
-      lowering tiles each dimension as one block;
+    - a strided layout (a dimension listing a device-local factor major to a
+      physical one) that Shardy can't lower for the op that carries it: an op
+      with a position-dependent or multi-factor dimension that holds a mesh
+      digit, an op with no sharding rule, a non-splat constant (its literal
+      would need permuting), or a base-case op that is nested in a region or
+      declares unreduced axes;
+    - a value declared differently, with either declaration strided, by its
+      producer and its consumer (a body op, the kernel's results, or a cast,
+      anchor, call or kernel across the kernel's boundary);
+    - a strided layout on a cast at the entry function's boundary, which the
+      exported HloSharding can't express;
     - a kernel result, or a cast, anchor or call tensor, that is not a ranked
       tensor;
-    - a non-splat constant of such a layout, whose literal would need permuting;
     - a collective that can't be read from its anchors;
     - a collective reducing over a physical mesh digit, which this pass does
       not lower;
-    - a registered base-case operator (dft) that is not alone in its kernel or
-      whose assignment its base case does not admit.
+    - a base-case operator (dft, or a strided reshape) whose assignment its
+      base case does not admit.
+
+    Phase 0 classifies each kernel body op. A strided op that is
+    relabel-invariant (see the classification in PerDeviceLowering.cpp) is left
+    to Shardy, which lowers each dimension over its physical factors. An op with
+    a registered base case (dft), or a strided reshape, is lowered by that base
+    case.
 
     Failures inside phase 1's builders (Shardy lowering of a kernel body, a
     base case's lowering, a relayout whose layouts share no atoms) are not
@@ -495,8 +508,9 @@ def PerDeviceLoweringPass
     - casts and anchors keep the physical factors of their partitioning
       axes and retype their local side;
     - a kernel's body is lowered through Shardy, over its physical factors,
-      or through the base case of the one registered operator it holds; its
-      remaining partitioning axes become empty products;
+      after each op with a base case is wrapped in a manual computation of its
+      per-device code, which Shardy inlines; the kernel's remaining
+      partitioning axes become empty products;
     - an edge collective is rebuilt as one atomic collective moving its input
       layout to its output layout, or disappears when nothing moves. A
       reduction over a device-local factor needs no collective: the producing

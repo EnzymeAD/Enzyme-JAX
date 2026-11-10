@@ -4,103 +4,7 @@
 // before it changes anything, and fails with the reason for each one it can't
 // lower.
 
-// A kernel whose dimension lists a device-local factor between two physical
-// ones: Shardy can't tile it as one block, so the kernel and the body op that
-// carries the layout are both reported.
-module @negative_strided_kernel {
-  func.func @main() {
-    return
-  }
-  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>]
-  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<4, 1>
-  %high = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 2>
-  %low = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 1>
-  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
-  %local = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
-  %slot_high = axis.product (%high : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>)
-  %slot_local = axis.product (%local : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
-  %slot_low = axis.product (%low : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>)
-  %in = stablehlo.constant dense<1.0> : tensor<4xf32>
-  // expected-error@below {{expected the physical factors of each dimension to be major to its device-local factors}}
-  %r = distributed.DistributedKernel (%in : tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>
-    -> (tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>
-    axes (%slot_high : !axis.factor_group<2>, %slot_local : !axis.factor_group<2>, %slot_low : !axis.factor_group<2>) {
-  ^bb0(%arg0: tensor<32xf32>):
-    // expected-error@below {{expected the physical factors of each dimension to be major to its device-local factors}}
-    %n = stablehlo.negate %arg0 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>} : tensor<32xf32>
-    distributed.DistributedYield (%n : tensor<32xf32>)
-  }
-}
-
-// -----
-
-// A boundary cast with a device-local factor major to a physical one: export
-// couldn't describe it with a tiled sharding either.
-module @negative_strided_cast {
-  func.func @main() {
-    return
-  }
-  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
-  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
-  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
-  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
-  %l2 = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
-  %group = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
-  %global = stablehlo.constant dense<1.0> : tensor<8xf32>
-  // expected-error@below {{expected the physical factors of each dimension to be major to its device-local factors}}
-  %local = distributed.CastGlobalToLocal %global axes (%group : !axis.factor_group<4>) : tensor<8xf32> -> tensor<2xf32>
-}
-
-// -----
-
-// An anchor with a device-local factor major to a physical one: the lowering
-// retypes the anchored tensor by its physical factors only, which would read
-// the strided layout as a contiguous one.
-module @negative_strided_anchor {
-  func.func @main() {
-    return
-  }
-  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
-  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
-  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
-  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
-  %l2 = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
-  %group = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
-  %local = stablehlo.constant dense<1.0> : tensor<2xf32>
-  // expected-error@below {{expected the physical factors of each dimension to be major to its device-local factors}}
-  %anchored = distributed.AnchorPartitioning %local axes (%group : !axis.factor_group<4>) : tensor<2xf32>
-}
-
-// -----
-
-// A call with a device-local factor major to a physical one on its argument:
-// its results would be retyped as if the layout were contiguous.
-module @negative_strided_call {
-  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
-  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
-  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
-  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
-  %l2 = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
-  %group = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
-  "distributed.DistributedFunction"(%group) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, function_type = (tensor<8xf32>) -> tensor<8xf32>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, sym_name = "callee"}> ({
-  ^bb0(%arg0: tensor<8xf32>):
-    distributed.DistributedYield (%arg0 : tensor<8xf32>)
-  }) : (!axis.factor_group<4>) -> ()
-  "distributed.DistributedFunction"() <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, function_type = () -> (), output_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, sym_name = "main"}> ({
-    %local = stablehlo.constant dense<1.0> : tensor<2xf32>
-    // expected-error@below {{expected the physical factors of each dimension to be major to its device-local factors}}
-    %result = distributed.DistributedCall @callee (%local : tensor<2xf32>) <[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
-      -> (tensor<2xf32>) <[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
-      axes (%group : !axis.factor_group<4>)
-    distributed.DistributedYield ()
-  }) : () -> ()
-}
-
-// -----
-
-// A non-splat constant with such a layout would need its literal permuted,
-// which the per-device lowering doesn't do. Its kernel is reported for the
-// layout as well.
+// A strided non-splat constant is rejected, since its literal would need permuting.
 module @negative_constant_reordered {
   func.func @main() {
     return
@@ -112,7 +16,6 @@ module @negative_constant_reordered {
   %l2 = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
   %slot_local = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
   %slot_held = axis.product (%f4 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>)
-  // expected-error@below {{expected the physical factors of each dimension to be major to its device-local factors}}
   %r = distributed.DistributedKernel () #distributed.indexed_tensor_sharding_per_value<[]>
     -> (tensor<1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
     axes (%slot_local : !axis.factor_group<2>, %slot_held : !axis.factor_group<4>) {
@@ -229,33 +132,6 @@ module @negative_unknown_reduction_body {
 
 // -----
 
-// A registered base-case operator (an fft) shares its kernel with another op: the
-// pass doesn't split kernels, so it says so.
-module @negative_fft_mixed_kernel {
-  func.func @main() {
-    return
-  }
-  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
-  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
-  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
-  %batch = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
-  %none = axis.product ()
-  %global = stablehlo.constant dense<(1.0, 0.0)> : tensor<2x8xcomplex<f32>>
-  %in = distributed.CastGlobalToLocal %global axes (%batch : !axis.factor_group<2>, %none : !axis.factor_group<1>) : tensor<2x8xcomplex<f32>> -> tensor<1x8xcomplex<f32>>
-  %r = distributed.DistributedKernel (%in : tensor<1x8xcomplex<f32>>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], []] : unreduced_axes = []>]>
-    -> (tensor<1x8xcomplex<f32>>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], []] : unreduced_axes = []>]>
-    axes (%batch : !axis.factor_group<2>) {
-  ^bb0(%arg0: tensor<2x8xcomplex<f32>>):
-    // expected-error@below {{a registered base-case operator must be alone in its kernel}}
-    %t = stablehlo.fft %arg0, type = FFT, length = [8] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], []] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], []] : unreduced_axes = []>]>} : (tensor<2x8xcomplex<f32>>) -> tensor<2x8xcomplex<f32>>
-    %n = stablehlo.negate %t {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], []] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], []] : unreduced_axes = []>]>} : tensor<2x8xcomplex<f32>>
-    distributed.DistributedYield (%n : tensor<2x8xcomplex<f32>>)
-  }
-  %out = distributed.CastLocalToGlobal %r axes (%batch : !axis.factor_group<2>, %none : !axis.factor_group<1>) : tensor<1x8xcomplex<f32>> -> tensor<2x8xcomplex<f32>>
-}
-
-// -----
-
 // An fft over a dimension that a physical axis holds isn't admitted by its base
 // case, which transforms whole dimensions.
 module @negative_fft_transform_held {
@@ -278,33 +154,6 @@ module @negative_fft_transform_held {
     distributed.DistributedYield (%t : tensor<2x8xcomplex<f32>>)
   }
   %out = distributed.CastLocalToGlobal %r axes (%none : !axis.factor_group<1>, %split : !axis.factor_group<2>) : tensor<2x4xcomplex<f32>> -> tensor<2x8xcomplex<f32>>
-}
-
-// -----
-
-// A base-case operator whose own sharding differs from its kernel's: the
-// lowering retypes the kernel by its own sharding but builds the operator from
-// the operator's, so the two must agree.
-module @negative_fft_sharding_differs_from_kernel {
-  func.func @main() {
-    return
-  }
-  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
-  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
-  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
-  %batch = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
-  %none = axis.product ()
-  %global = stablehlo.constant dense<(1.0, 0.0)> : tensor<2x8xcomplex<f32>>
-  %in = distributed.CastGlobalToLocal %global axes (%batch : !axis.factor_group<2>, %none : !axis.factor_group<1>) : tensor<2x8xcomplex<f32>> -> tensor<1x8xcomplex<f32>>
-  %r = distributed.DistributedKernel (%in : tensor<1x8xcomplex<f32>>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], []] : unreduced_axes = []>]>
-    -> (tensor<1x8xcomplex<f32>>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], []] : unreduced_axes = []>]>
-    axes (%batch : !axis.factor_group<2>) {
-  ^bb0(%arg0: tensor<2x8xcomplex<f32>>):
-    // expected-error@below {{the sharding of this operator differs from its kernel's}}
-    %t = stablehlo.fft %arg0, type = FFT, length = [8] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], []] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], []] : unreduced_axes = []>]>} : (tensor<2x8xcomplex<f32>>) -> tensor<2x8xcomplex<f32>>
-    distributed.DistributedYield (%t : tensor<2x8xcomplex<f32>>)
-  }
-  %out = distributed.CastLocalToGlobal %r axes (%batch : !axis.factor_group<2>, %none : !axis.factor_group<1>) : tensor<1x8xcomplex<f32>> -> tensor<2x8xcomplex<f32>>
 }
 
 // -----
@@ -417,4 +266,477 @@ module @negative_two_reduction_groups {
   }
   %out = distributed.Await %h : <tensor<1xf32>> -> tensor<1xf32>
   %result = distributed.CastLocalToGlobal %out axes (%none : !axis.factor_group<1>) : tensor<1xf32> -> tensor<1xf32>
+}
+
+// -----
+
+// A position-dependent op over a dimension that holds a mesh digit is rejected.
+module @negative_position_dependent_strided {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<4, 1>
+  %high = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 2>
+  %low = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 1>
+  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %local = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
+  %slot_high = axis.product (%high : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>)
+  %slot_local = axis.product (%local : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %slot_low = axis.product (%low : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>)
+  %group_all = axis.product (%high : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>, %local : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %low : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>)
+  %g_in = stablehlo.constant dense<1.0> : tensor<32xf32>
+  %in = distributed.CastGlobalToLocal %g_in axes (%group_all : !axis.factor_group<8>) : tensor<32xf32> -> tensor<4xf32>
+  %r = distributed.DistributedKernel (%in : tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>
+    -> (tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>
+    axes (%slot_high : !axis.factor_group<2>, %slot_local : !axis.factor_group<2>, %slot_low : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<32xf32>):
+    // expected-error@below {{this operator's dimension 0 is position-dependent and holds a mesh digit; the per-device lowering has no base case for it}}
+    %v = stablehlo.reverse %arg0, dims = [0] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>} : tensor<32xf32>
+    distributed.DistributedYield (%v : tensor<32xf32>)
+  }
+}
+
+// -----
+
+// An op with no base case, whose mesh-digit dimension maps to several factors, is rejected.
+module @negative_multi_factor_dimension_strided {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<4, 1>
+  %high = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 2>
+  %low = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 1>
+  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %local = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
+  %slot_high = axis.product (%high : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>)
+  %slot_local = axis.product (%local : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %slot_low = axis.product (%low : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>)
+  %group_all = axis.product (%high : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>, %local : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %low : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>)
+  %g_in = stablehlo.constant dense<1.0> : tensor<32xf32>
+  %in = distributed.CastGlobalToLocal %g_in axes (%group_all : !axis.factor_group<8>) : tensor<32xf32> -> tensor<4xf32>
+  %r = distributed.DistributedKernel (%in : tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>
+    -> (tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>
+    axes (%slot_high : !axis.factor_group<2>, %slot_local : !axis.factor_group<2>, %slot_low : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<32xf32>):
+    // expected-error@below {{this operator's dimension 0 maps to several factors of its sharding rule and holds a mesh digit; the per-device lowering has no base case for it}}
+    %v = stablehlo.negate %arg0 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>, sdy.sharding_rule = #sdy.op_sharding_rule<([ij])->([ij]) {i=8, j=4}>} : tensor<32xf32>
+    distributed.DistributedYield (%v : tensor<32xf32>)
+  }
+}
+
+// -----
+
+// A tanh whose operand orders the slots differently from the negate producing it is rejected.
+module @negative_operand_differs_from_producer {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<4, 1>
+  %high = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 2>
+  %low = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 1>
+  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %local = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
+  %slot_high = axis.product (%high : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>)
+  %slot_local = axis.product (%local : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %slot_low = axis.product (%low : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>)
+  %group_all = axis.product (%high : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>, %local : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %low : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>)
+  %g_in = stablehlo.constant dense<1.0> : tensor<32xf32>
+  %in = distributed.CastGlobalToLocal %g_in axes (%group_all : !axis.factor_group<8>) : tensor<32xf32> -> tensor<4xf32>
+  %r = distributed.DistributedKernel (%in : tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>
+    -> (tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1, 0, 2]] : unreduced_axes = []>]>
+    axes (%slot_high : !axis.factor_group<2>, %slot_local : !axis.factor_group<2>, %slot_low : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<32xf32>):
+    %n = stablehlo.negate %arg0 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>} : tensor<32xf32>
+    // expected-error@below {{operand 0 of this operator declares a different partitioning than its producer, so one device's tiles don't line up}}
+    %t = stablehlo.tanh %n {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1, 0, 2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1, 0, 2]] : unreduced_axes = []>]>} : tensor<32xf32>
+    distributed.DistributedYield (%t : tensor<32xf32>)
+  }
+}
+
+// -----
+
+// A tanh whose operand and result order the slots of one factor differently is rejected.
+module @negative_factor_dimensions_differ {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<4, 1>
+  %high = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 2>
+  %low = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 1>
+  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %local = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
+  %slot_high = axis.product (%high : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>)
+  %slot_local = axis.product (%local : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %slot_low = axis.product (%low : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>)
+  %group_all = axis.product (%high : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>, %local : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %low : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>)
+  %g_in = stablehlo.constant dense<1.0> : tensor<32xf32>
+  %in = distributed.CastGlobalToLocal %g_in axes (%group_all : !axis.factor_group<8>) : tensor<32xf32> -> tensor<4xf32>
+  %r = distributed.DistributedKernel (%in : tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>
+    -> (tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1, 0, 2]] : unreduced_axes = []>]>
+    axes (%slot_high : !axis.factor_group<2>, %slot_local : !axis.factor_group<2>, %slot_low : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<32xf32>):
+    // expected-error@below {{dimensions of this operator that its sharding rule maps to one factor declare different partitionings, so one device's tiles don't line up}}
+    %t = stablehlo.tanh %arg0 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1, 0, 2]] : unreduced_axes = []>]>} : tensor<32xf32>
+    distributed.DistributedYield (%t : tensor<32xf32>)
+  }
+}
+
+// -----
+
+// A reshape whose held digit is minor in its operand and major in its result is rejected.
+module @negative_reshape_digits_differ {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<8, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<8, 1>
+  %f8 = axis.factor %p0 : !distributed.physical_comm_axis<8, 1> <8, 1>
+  %local_axis_a = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %local_a = axis.factor %local_axis_a : !distributed.device_local_axis<2> <2, 1>
+  %local_axis_b = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %local_b = axis.factor %local_axis_b : !distributed.device_local_axis<2> <2, 1>
+  %slot_a = axis.product (%local_a : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %slot_b = axis.product (%local_b : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %slot_held = axis.product (%f8 : !axis.axis_factor<!distributed.physical_comm_axis<8, 1>, 8, 1>)
+  %group_all = axis.product (%local_a : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %local_b : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f8 : !axis.axis_factor<!distributed.physical_comm_axis<8, 1>, 8, 1>)
+  %g_in = stablehlo.constant dense<1.0> : tensor<32xf32>
+  %in = distributed.CastGlobalToLocal %g_in axes (%group_all : !axis.factor_group<32>) : tensor<32xf32> -> tensor<1xf32>
+  %r = distributed.DistributedKernel (%in : tensor<1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[2], [0, 1]] : unreduced_axes = []>]>
+    axes (%slot_a : !axis.factor_group<2>, %slot_b : !axis.factor_group<2>, %slot_held : !axis.factor_group<8>) {
+  ^bb0(%arg0: tensor<32xf32>):
+    // expected-error@below {{the digits of this reshape's operand and result don't line up, so one device's tile isn't a reshape of its operand's}}
+    %r0 = stablehlo.reshape %arg0 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[2], [0, 1]] : unreduced_axes = []>]>} : (tensor<32xf32>) -> tensor<8x4xf32>
+    distributed.DistributedYield (%r0 : tensor<8x4xf32>)
+  }
+}
+
+// -----
+
+// A strided custom call, which has no sharding rule, is rejected.
+module @negative_no_sharding_rule_strided {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<4, 1>
+  %high = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 2>
+  %low = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 1>
+  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %local = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
+  %slot_high = axis.product (%high : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>)
+  %slot_local = axis.product (%local : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %slot_low = axis.product (%low : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>)
+  %group_all = axis.product (%high : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>, %local : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %low : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>)
+  %g_in = stablehlo.constant dense<1.0> : tensor<32xf32>
+  %in = distributed.CastGlobalToLocal %g_in axes (%group_all : !axis.factor_group<8>) : tensor<32xf32> -> tensor<4xf32>
+  %r = distributed.DistributedKernel (%in : tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>
+    -> (tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>
+    axes (%slot_high : !axis.factor_group<2>, %slot_local : !axis.factor_group<2>, %slot_low : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<32xf32>):
+    // expected-warning@+2 {{custom call @foo is unknown to SDY sharding rule registry}}
+    // expected-error@below {{the per-device lowering has no sharding rule for this operator, so it can't tell whether its tiles line up}}
+    %c = stablehlo.custom_call @foo(%arg0) {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>} : (tensor<32xf32>) -> tensor<32xf32>
+    distributed.DistributedYield (%c : tensor<32xf32>)
+  }
+}
+
+// -----
+
+// A base-case reshape nested in a region is rejected, since its coordinates can't be hoisted.
+module @negative_base_case_nested_in_region {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<8, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<8, 1>
+  %f8 = axis.factor %p0 : !distributed.physical_comm_axis<8, 1> <8, 1>
+  %local_axis_a = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %local_a = axis.factor %local_axis_a : !distributed.device_local_axis<2> <2, 1>
+  %local_axis_b = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %local_b = axis.factor %local_axis_b : !distributed.device_local_axis<2> <2, 1>
+  %slot_a = axis.product (%local_a : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %slot_b = axis.product (%local_b : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %slot_held = axis.product (%f8 : !axis.axis_factor<!distributed.physical_comm_axis<8, 1>, 8, 1>)
+  %group_all = axis.product (%local_a : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %local_b : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f8 : !axis.axis_factor<!distributed.physical_comm_axis<8, 1>, 8, 1>)
+  %g_in = stablehlo.constant dense<1.0> : tensor<32xf32>
+  %in = distributed.CastGlobalToLocal %g_in axes (%group_all : !axis.factor_group<32>) : tensor<32xf32> -> tensor<1xf32>
+  %r = distributed.DistributedKernel (%in : tensor<1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>
+    -> (tensor<1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>
+    axes (%slot_a : !axis.factor_group<2>, %slot_b : !axis.factor_group<2>, %slot_held : !axis.factor_group<8>) {
+  ^bb0(%arg0: tensor<32xf32>):
+    %w = stablehlo.while(%i = %arg0) : tensor<32xf32>
+    cond {
+      %t = stablehlo.constant dense<true> : tensor<i1>
+      stablehlo.return %t : tensor<i1>
+    } do {
+      // expected-error@below {{this operator's base case must be lowered directly in its kernel's body, not nested in a region, so that the device coordinates it reads can be hoisted}}
+      %r0 = stablehlo.reshape %i {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1], [2]] : unreduced_axes = []>]>} : (tensor<32xf32>) -> tensor<2x2x8xf32>
+      // expected-error@below {{this operator's base case must be lowered directly in its kernel's body, not nested in a region, so that the device coordinates it reads can be hoisted}}
+      %r1 = stablehlo.reshape %r0 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1], [2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>} : (tensor<2x2x8xf32>) -> tensor<32xf32>
+      stablehlo.return %r1 : tensor<32xf32>
+    }
+    distributed.DistributedYield (%w : tensor<32xf32>)
+  }
+}
+
+// -----
+
+// A strided entry-argument cast is rejected, since export can't describe its layout.
+module @negative_strided_entry_cast {
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %l2 = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
+  %group = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  "distributed.DistributedFunction"() <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[]] : unreduced_axes = []>]>, function_type = (tensor<8xf32>) -> (), output_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, sym_name = "main"}> ({
+  ^bb0(%arg0: tensor<8xf32>):
+    // expected-error@below {{expected the physical factors of each dimension to be major to its device-local factors}}
+    %local = distributed.CastGlobalToLocal %arg0 axes (%group : !axis.factor_group<4>) : tensor<8xf32> -> tensor<2xf32>
+    distributed.DistributedYield ()
+  }) : () -> ()
+}
+
+// -----
+
+// A strided tanh feeding a negate whose operand orders the slots differently is rejected.
+module @negative_strided_producer_contiguous_consumer {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<4, 1>
+  %high = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 2>
+  %low = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 1>
+  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %local = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
+  %slot_high = axis.product (%high : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>)
+  %slot_local = axis.product (%local : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %slot_low = axis.product (%low : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>)
+  %group_all = axis.product (%high : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>, %local : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %low : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>)
+  %g_in = stablehlo.constant dense<1.0> : tensor<32xf32>
+  %in = distributed.CastGlobalToLocal %g_in axes (%group_all : !axis.factor_group<8>) : tensor<32xf32> -> tensor<4xf32>
+  %r = distributed.DistributedKernel (%in : tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>
+    -> (tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 2, 1]] : unreduced_axes = []>]>
+    axes (%slot_high : !axis.factor_group<2>, %slot_local : !axis.factor_group<2>, %slot_low : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<32xf32>):
+    %t = stablehlo.tanh %arg0 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>} : tensor<32xf32>
+    // expected-error@below {{operand 0 of this operator declares a different partitioning than its producer, so one device's tiles don't line up}}
+    %n = stablehlo.negate %t {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 2, 1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 2, 1]] : unreduced_axes = []>]>} : tensor<32xf32>
+    distributed.DistributedYield (%n : tensor<32xf32>)
+  }
+}
+
+// -----
+
+// A base-case reshape whose operand orders its slots differently from the producer is rejected.
+module @negative_rewritten_operand_differs_from_producer {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<8, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<8, 1>
+  %f8 = axis.factor %p0 : !distributed.physical_comm_axis<8, 1> <8, 1>
+  %local_axis_a = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %local_a = axis.factor %local_axis_a : !distributed.device_local_axis<2> <2, 1>
+  %local_axis_b = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %local_b = axis.factor %local_axis_b : !distributed.device_local_axis<2> <2, 1>
+  %slot_a = axis.product (%local_a : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %slot_b = axis.product (%local_b : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %slot_held = axis.product (%f8 : !axis.axis_factor<!distributed.physical_comm_axis<8, 1>, 8, 1>)
+  %group_all = axis.product (%local_a : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %local_b : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f8 : !axis.axis_factor<!distributed.physical_comm_axis<8, 1>, 8, 1>)
+  %g_in = stablehlo.constant dense<1.0> : tensor<32xf32>
+  %in = distributed.CastGlobalToLocal %g_in axes (%group_all : !axis.factor_group<32>) : tensor<32xf32> -> tensor<1xf32>
+  %r = distributed.DistributedKernel (%in : tensor<1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1, 0, 2]] : unreduced_axes = []>]>
+    -> (tensor<1x1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1], [2]] : unreduced_axes = []>]>
+    axes (%slot_a : !axis.factor_group<2>, %slot_b : !axis.factor_group<2>, %slot_held : !axis.factor_group<8>) {
+  ^bb0(%arg0: tensor<32xf32>):
+    %n = stablehlo.negate %arg0 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1, 0, 2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1, 0, 2]] : unreduced_axes = []>]>} : tensor<32xf32>
+    // expected-error@below {{operand 0 of this operator declares a different partitioning than its producer, so one device's tiles don't line up}}
+    %r0 = stablehlo.reshape %n {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1], [2]] : unreduced_axes = []>]>} : (tensor<32xf32>) -> tensor<2x2x8xf32>
+    distributed.DistributedYield (%r0 : tensor<2x2x8xf32>)
+  }
+}
+
+// -----
+
+// A kernel that yields a value with slots ordered differently from its result is rejected.
+module @negative_yield_differs_from_kernel_result {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<4, 1>
+  %high = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 2>
+  %low = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 1>
+  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %local = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
+  %slot_high = axis.product (%high : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>)
+  %slot_local = axis.product (%local : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %slot_low = axis.product (%low : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>)
+  %group_all = axis.product (%high : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>, %local : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %low : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>)
+  %g_in = stablehlo.constant dense<1.0> : tensor<32xf32>
+  %in = distributed.CastGlobalToLocal %g_in axes (%group_all : !axis.factor_group<8>) : tensor<32xf32> -> tensor<4xf32>
+  %r = distributed.DistributedKernel (%in : tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>
+    -> (tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1, 0, 2]] : unreduced_axes = []>]>
+    axes (%slot_high : !axis.factor_group<2>, %slot_local : !axis.factor_group<2>, %slot_low : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<32xf32>):
+    %t = stablehlo.tanh %arg0 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>} : tensor<32xf32>
+    // expected-error@below {{value 0 yielded by this kernel is declared with a different partitioning than the kernel's result, so one device's tiles don't line up}}
+    distributed.DistributedYield (%t : tensor<32xf32>)
+  }
+}
+
+// -----
+
+// A strided entry cast of a value that a reshape computes is rejected.
+module @negative_strided_prologue_cast {
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %l2 = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
+  %group = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %none = axis.product ()
+  "distributed.DistributedFunction"() <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[]] : unreduced_axes = []>]>, function_type = (tensor<8xf32>) -> (), output_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, sym_name = "main"}> ({
+  ^bb0(%arg0: tensor<8xf32>):
+    %view = stablehlo.reshape %arg0 : (tensor<8xf32>) -> tensor<2x4xf32>
+    // expected-error@below {{expected the physical factors of each dimension to be major to its device-local factors}}
+    %local = distributed.CastGlobalToLocal %view axes (%none : !axis.factor_group<1>, %group : !axis.factor_group<4>) : tensor<2x4xf32> -> tensor<2x1xf32>
+    distributed.DistributedYield ()
+  }) : () -> ()
+}
+
+// -----
+
+// A strided entry cast whose global value reaches the result through a reshape is rejected.
+module @negative_strided_epilogue_cast {
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %l2 = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
+  %group = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  "distributed.DistributedFunction"() <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[]] : unreduced_axes = []>]>, function_type = (tensor<8xf32>) -> tensor<2x4xf32>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], []] : unreduced_axes = []>]>, sym_name = "main"}> ({
+  ^bb0(%arg0: tensor<8xf32>):
+    %local = stablehlo.constant dense<1.0> : tensor<2xf32>
+    // expected-error@below {{expected the physical factors of each dimension to be major to its device-local factors}}
+    %global = distributed.CastLocalToGlobal %local axes (%group : !axis.factor_group<4>) : tensor<2xf32> -> tensor<8xf32>
+    %view = stablehlo.reshape %global : (tensor<8xf32>) -> tensor<2x4xf32>
+    distributed.DistributedYield (%view : tensor<2x4xf32>)
+  }) : () -> ()
+}
+
+// -----
+
+// A strided cast feeding a kernel argument declared with the physical factor first is rejected.
+module @negative_cast_layout_differs_from_kernel_operand {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %l2 = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
+  %strided = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %slot_phys = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %slot_local = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %global = stablehlo.constant dense<1.0> : tensor<8xf32>
+  %in = distributed.CastGlobalToLocal %global axes (%strided : !axis.factor_group<4>) : tensor<8xf32> -> tensor<2xf32>
+  // expected-error@below {{operand 0 of this operator is declared with a different partitioning than its producer declares, so one device's tiles don't line up}}
+  %r = distributed.DistributedKernel (%in : tensor<2xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
+    -> (tensor<2xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
+    axes (%slot_phys : !axis.factor_group<2>, %slot_local : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<8xf32>):
+    %n = stablehlo.negate %arg0 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>} : tensor<8xf32>
+    distributed.DistributedYield (%n : tensor<8xf32>)
+  }
+}
+
+// -----
+
+// A strided cast consuming a kernel result declared with the physical factor first is rejected.
+module @negative_kernel_result_layout_differs_from_cast {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %l2 = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
+  %strided = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %slot_phys = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %slot_local = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %c = stablehlo.constant dense<1.0> : tensor<2xf32>
+  %r = distributed.DistributedKernel (%c : tensor<2xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
+    -> (tensor<2xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
+    axes (%slot_phys : !axis.factor_group<2>, %slot_local : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<8xf32>):
+    %n = stablehlo.negate %arg0 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>} : tensor<8xf32>
+    distributed.DistributedYield (%n : tensor<8xf32>)
+  }
+  // expected-error@below {{operand 0 of this operator is declared with a different partitioning than its producer declares, so one device's tiles don't line up}}
+  %out = distributed.CastLocalToGlobal %r axes (%strided : !axis.factor_group<4>) : tensor<2xf32> -> tensor<8xf32>
+}
+
+// -----
+
+// A base-case reshape whose result declares an unreduced axis is rejected.
+module @negative_base_case_with_unreduced_axes {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<8, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<8, 1>
+  %f8 = axis.factor %p0 : !distributed.physical_comm_axis<8, 1> <8, 1>
+  %local_axis_a = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %local_a = axis.factor %local_axis_a : !distributed.device_local_axis<2> <2, 1>
+  %local_axis_b = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %local_b = axis.factor %local_axis_b : !distributed.device_local_axis<2> <2, 1>
+  %slot_a = axis.product (%local_a : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %slot_b = axis.product (%local_b : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %slot_held = axis.product (%f8 : !axis.axis_factor<!distributed.physical_comm_axis<8, 1>, 8, 1>)
+  %group_all = axis.product (%local_a : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %local_b : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f8 : !axis.axis_factor<!distributed.physical_comm_axis<8, 1>, 8, 1>)
+  %g_in = stablehlo.constant dense<1.0> : tensor<32xf32>
+  %in = distributed.CastGlobalToLocal %g_in axes (%group_all : !axis.factor_group<32>) : tensor<32xf32> -> tensor<1xf32>
+  %r = distributed.DistributedKernel (%in : tensor<1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>
+    -> (tensor<1x1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1], []] : unreduced_axes = [2]>]>
+    axes (%slot_a : !axis.factor_group<2>, %slot_b : !axis.factor_group<2>, %slot_held : !axis.factor_group<8>) {
+  ^bb0(%arg0: tensor<32xf32>):
+    // expected-error@below {{this operator is lowered by its base case, which doesn't carry unreduced axes}}
+    %r0 = stablehlo.reshape %arg0 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1], []] : unreduced_axes = [2]>]>} : (tensor<32xf32>) -> tensor<2x2x8xf32>
+    distributed.DistributedYield (%r0 : tensor<2x2x8xf32>)
+  }
+}
+
+// -----
+
+// A base-case fft without the sharding attributes its layout is read from is rejected.
+module @negative_base_case_without_shardings {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %batch = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %none = axis.product ()
+  %global = stablehlo.constant dense<(1.0, 0.0)> : tensor<2x8xcomplex<f32>>
+  %in = distributed.CastGlobalToLocal %global axes (%batch : !axis.factor_group<2>, %none : !axis.factor_group<1>) : tensor<2x8xcomplex<f32>> -> tensor<1x8xcomplex<f32>>
+  %r = distributed.DistributedKernel (%in : tensor<1x8xcomplex<f32>>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], []] : unreduced_axes = []>]>
+    -> (tensor<1x8xcomplex<f32>>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], []] : unreduced_axes = []>]>
+    axes (%batch : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<2x8xcomplex<f32>>):
+    // expected-error@below {{this operator is lowered by its base case, which needs its distributed.argument_shardings attribute}}
+    %t = stablehlo.fft %arg0, type = FFT, length = [8] : (tensor<2x8xcomplex<f32>>) -> tensor<2x8xcomplex<f32>>
+    distributed.DistributedYield (%t : tensor<2x8xcomplex<f32>>)
+  }
+  %out = distributed.CastLocalToGlobal %r axes (%batch : !axis.factor_group<2>, %none : !axis.factor_group<1>) : tensor<1x8xcomplex<f32>> -> tensor<2x8xcomplex<f32>>
 }

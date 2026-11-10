@@ -25,11 +25,17 @@ struct ShardyKernelLoweringOptions {
 // - each slot holding a shardable factor becomes the product of its remaining
 //   factors.
 //
-// Shardy tiles a dimension as contiguous blocks over its sharding axes, so
-// each dimension's shardable factors must be major to its device-local
-// factors. A replication factor takes no digit, so where it sits doesn't
-// matter. Callers must establish this. CanonicalizeShardedFactorOrder does so,
-// and the per-device lowering rejects a layout that breaks it.
+// Shardy tiles each dimension as contiguous blocks over the physical factors of
+// its slot list, and the local type is the device's tensor in natural local
+// order. An op lowers correctly when its device tile matches that contiguous
+// view, even with a device-local factor major to a physical one. Callers
+// establish this in one of two ways:
+// - PerDeviceLowering leaves Shardy only such relabel-invariant ops, and wraps
+//   every other op with a base case in a distributed.ManualComputation, which
+//   Shardy inlines;
+// - CanonicalizeShardedFactorOrder puts every shardable factor major to the
+//   device-local ones.
+// A replication factor takes no digit, so where it sits doesn't matter.
 //
 // Fails, with errors already emitted, when a sharded dense constant can't be
 // sliced or Shardy's pipeline fails. The body is still spliced back, so a

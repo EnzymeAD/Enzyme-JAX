@@ -681,4 +681,79 @@ LogicalResult spliceKernelBodyModule(DistributedKernelOp kernelOp,
   return success();
 }
 
+bool isHoistable(Operation *op) {
+  return isa_and_present<stablehlo::StablehloDialect>(op->getDialect()) &&
+         op->getNumRegions() == 0 && isMemoryEffectFree(op) &&
+         !isa<stablehlo::PartitionIdOp, stablehlo::ReplicaIdOp,
+              stablehlo::AllGatherOp, stablehlo::AllToAllOp,
+              stablehlo::CollectivePermuteOp, stablehlo::CollectiveBroadcastOp,
+              stablehlo::CustomCallOp, stablehlo::RngOp>(op);
+}
+
+HoistableSlice getHoistableSlice(Value root, Block &body) {
+  HoistableSlice slice;
+  llvm::SmallPtrSet<Operation *, 8> seen;
+  SmallVector<Value> worklist{root};
+  while (!worklist.empty()) {
+    Value value = worklist.pop_back_val();
+    Operation *producer = value.getDefiningOp();
+    if (!producer || producer->getBlock() != &body || !isHoistable(producer)) {
+      slice.sources.insert(value);
+      continue;
+    }
+    if (!seen.insert(producer).second)
+      continue;
+    if (producer->getNumOperands() == 0) {
+      slice.clonedOps.push_back(producer);
+      continue;
+    }
+    slice.ops.push_back(producer);
+    llvm::append_range(worklist, producer->getOperands());
+  }
+  auto isBefore = [](Operation *lhs, Operation *rhs) {
+    return lhs->isBeforeInBlock(rhs);
+  };
+  llvm::sort(slice.ops, isBefore);
+  llvm::sort(slice.clonedOps, isBefore);
+  return slice;
+}
+
+BlockArgument getSoleArgumentSource(const HoistableSlice &slice) {
+  if (slice.sources.size() != 1)
+    return nullptr;
+  return dyn_cast<BlockArgument>(slice.sources[0]);
+}
+
+HoistableEpilogue getHoistableEpilogue(Value castOutput, Operation *yield) {
+  HoistableEpilogue slice;
+  SmallVector<Value> worklist{castOutput};
+  while (!worklist.empty()) {
+    Value value = worklist.pop_back_val();
+    for (OpOperand &use : value.getUses()) {
+      Operation *user = use.getOwner();
+      if (user == yield)
+        slice.returns.push_back(&use);
+      else if (!isHoistable(user))
+        slice.escapes = true;
+      else if (slice.ops.insert(user))
+        llvm::append_range(worklist, user->getResults());
+    }
+  }
+  return slice;
+}
+
+bool isEntryBoundaryCast(Operation *op) {
+  auto function = dyn_cast_or_null<DistributedFunctionOp>(op->getParentOp());
+  if (!function || function.getSymName() != kEntryFunctionName)
+    return false;
+  Block &body = function.getBody().front();
+  if (auto toLocal = dyn_cast<DistributedCastGlobalToLocalOp>(op))
+    return static_cast<bool>(
+        getSoleArgumentSource(getHoistableSlice(toLocal.getInput(), body)));
+  if (auto toGlobal = dyn_cast<DistributedCastLocalToGlobalOp>(op))
+    return !getHoistableEpilogue(toGlobal.getOutput(), body.getTerminator())
+                .returns.empty();
+  return false;
+}
+
 } // namespace mlir::enzyme::distributed

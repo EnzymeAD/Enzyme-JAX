@@ -1,5 +1,6 @@
 #include "llvm/ADT/SetVector.h"
 
+#include <memory>
 #include <variant>
 #include <vector>
 
@@ -24,9 +25,10 @@ using Kind = SlotFactor::Kind;
 //===----------------------------------------------------------------------===//
 
 // Whether some dimension lists a device-local factor of extent above 1 before a
-// physical factor of extent above 1. Shardy and the exported tiled HloSharding
-// both give each device one contiguous block per dimension, which cannot
-// express that strided layout.
+// physical factor of extent above 1: a device's elements are then not one
+// contiguous block of the dimension. Such a layout needs checking wherever the
+// lowering reads a device's tile as a block, and the exported HloSharding of a
+// boundary tensor can't express it.
 bool hasInterleavedDimension(ArrayRef<SlotFactors> dimensionFactors) {
   return llvm::any_of(dimensionFactors, [](const SlotFactors &factors) {
     InterleavingScan scan;
@@ -38,14 +40,6 @@ bool hasInterleavedDimension(ArrayRef<SlotFactors> dimensionFactors) {
     }
     return scan.isInterleaved();
   });
-}
-
-bool hasInterleavedTensor(const KernelReading &reading,
-                          IndexedTensorShardingPerValueAttr shardings) {
-  return llvm::any_of(
-      shardings.getShardings(), [&](IndexedTensorShardingAttr sharding) {
-        return hasInterleavedDimension(getShardingFactors(reading, sharding));
-      });
 }
 
 // The product of the extents of each dimension's physical factors: how much
@@ -97,10 +91,9 @@ Value physicalOnlyGroup(OpBuilder &builder, Location loc, Value group) {
   return axis::viewFactorsAsProduct(physical, builder, loc);
 }
 
-// The base-case entry of the grammar kind `op` is an instance of, or null when
-// no registered recognizer matches `op` or the matched kind has no base case.
-// The first matching recognizer decides.
-const GrammarKindEntry *getBaseCaseEntry(Operation *op) {
+// The base case of an ordinary registered grammar kind that `op` is an
+// instance of (dft), or null.
+const GrammarKindEntry *getRegisteredBaseCase(Operation *op) {
   std::optional<GrammarDescription> description = recognizeRegistered(op);
   if (!description)
     return nullptr;
@@ -109,20 +102,34 @@ const GrammarKindEntry *getBaseCaseEntry(Operation *op) {
   return entry->lower ? entry : nullptr;
 }
 
+// The base case that lowers a strided `op` in place of Shardy, or null: an
+// ordinary registered kind's, or else a lowering-only one (reshape).
+const GrammarKindEntry *getBaseCaseEntry(Operation *op) {
+  if (const GrammarKindEntry *entry = getRegisteredBaseCase(op))
+    return entry;
+  return getGrammarRegistry(op->getContext()).lookupLoweringOnlyEntry(op);
+}
+
 //===----------------------------------------------------------------------===//
 // Phase 0: reading
 //===----------------------------------------------------------------------===//
+
+// A body op that a base case lowers in place of Shardy, with the assignment it
+// lowers at.
+struct RewrittenOp {
+  Operation *op;
+  const GrammarKindEntry *entry;
+  TermAssignment assignment;
+};
 
 // What phase 0 reads of one kernel.
 struct KernelPlan {
   DistributedKernelOp kernel;
   KernelReading reading;
   TermAssignment assignment;
-  // The kernel's registered base-case operator, if any. It lowers the kernel in
-  // place of Shardy, under `baseCaseAssignment`.
-  Operation *baseCaseOp = nullptr;
-  const GrammarKindEntry *baseCase = nullptr;
-  TermAssignment baseCaseAssignment;
+  // The body ops whose base case lowers them, in program order. The rest of the
+  // body goes through Shardy.
+  std::vector<RewrittenOp> rewritten;
 };
 
 // What phase 0 reads of one cast, anchor or call: for each tensor operand and
@@ -171,115 +178,454 @@ bool checkRankedTensors(Operation *op) {
   return ranked;
 }
 
-// Reports an error on `op` if one of `shardings` has a dimension that Shardy
-// and the exported HloSharding can't express. A non-splat constant gets its
-// own message, since its literal would need permuting, which this pass doesn't
-// do.
-bool checkTiling(Operation *op, const KernelReading &reading,
-                 ArrayRef<IndexedTensorShardingPerValueAttr> shardings) {
-  if (llvm::none_of(shardings, [&](IndexedTensorShardingPerValueAttr perValue) {
-        return hasInterleavedTensor(reading, perValue);
-      }))
+//===----------------------------------------------------------------------===//
+// Classifying body ops
+//===----------------------------------------------------------------------===//
+//
+// A tensor is strided when a dimension lists a device-local digit major to a
+// mesh digit, so a device's elements are not one contiguous block of that
+// dimension. Shardy tiles every dimension as contiguous blocks over its physical
+// factors, which is also how a device's tile is laid out in natural local order.
+//
+// An op is relabel-invariant when, in its sharding rule:
+// - no dimension that holds a mesh digit maps to several factors;
+// - every factor that maps to a dimension holding a mesh digit is pass-through
+//   or a reduction (not need-replication or permutation, which would need index
+//   offsets or halo exchange);
+// - each such factor has the same ordered slot list on every dimension it maps
+//   to.
+//
+// Shardy's lowering of a relabel-invariant op on the contiguous view computes
+// the device's tile of the strided op, so such an op is left to Shardy. Any
+// other strided op is lowered by its base case, or rejected.
+//
+// Whether the op is relabel-invariant or rewritten, each value must be declared
+// with the same slot lists by its producer and by each consumer (including the
+// kernel's results) whenever either declaration is strided, so that both sides
+// enumerate a device's elements in the same order. This also holds across a
+// kernel boundary to or from a cast, anchor or call (see checkEdgeLayouts).
+
+constexpr StringLiteral kArgumentShardings = "distributed.argument_shardings";
+constexpr StringLiteral kOutputShardings = "distributed.output_shardings";
+
+// The per-value shardings an op declares under one attribute, with the factors
+// of each dimension of each, resolved once.
+struct DeclaredShardings {
+  ArrayRef<IndexedTensorShardingAttr> shardings;
+  SmallVector<SmallVector<SlotFactors>> factors;
+
+  bool isStrided() const {
+    return llvm::any_of(factors, [](ArrayRef<SlotFactors> dimensions) {
+      return hasInterleavedDimension(dimensions);
+    });
+  }
+};
+
+DeclaredShardings
+readDeclaredShardings(IndexedTensorShardingPerValueAttr attribute,
+                      const KernelReading &reading) {
+  DeclaredShardings declared;
+  if (!attribute)
+    return declared;
+  declared.shardings = attribute.getShardings();
+  for (IndexedTensorShardingAttr sharding : declared.shardings)
+    declared.factors.push_back(getShardingFactors(reading, sharding));
+  return declared;
+}
+
+// What an op declares for its operands and results.
+struct OpShardings {
+  DeclaredShardings operands;
+  DeclaredShardings results;
+
+  bool isStrided() const { return operands.isStrided() || results.isStrided(); }
+};
+
+// What a kernel's body ops, and the kernel itself, declare, each resolved once
+// however many consumers read it.
+class DeclarationCache {
+public:
+  DeclarationCache(DistributedKernelOp kernel, const KernelReading &reading)
+      : kernel(kernel), reading(reading),
+        kernelArguments(
+            readDeclaredShardings(kernel.getArgumentShardings(), reading)),
+        kernelResults(
+            readDeclaredShardings(kernel.getOutputShardings(), reading)) {}
+
+  const KernelReading &getReading() const { return reading; }
+  DistributedKernelOp getKernel() const { return kernel; }
+  const DeclaredShardings &getKernelResults() const { return kernelResults; }
+
+  // What a body op declares.
+  const OpShardings &get(Operation *op) {
+    std::unique_ptr<OpShardings> &entry = byOp[op];
+    if (!entry)
+      entry = std::make_unique<OpShardings>(
+          OpShardings{readDeclaredShardings(
+                          op->getAttrOfType<IndexedTensorShardingPerValueAttr>(
+                              kArgumentShardings),
+                          reading),
+                      readDeclaredShardings(
+                          op->getAttrOfType<IndexedTensorShardingPerValueAttr>(
+                              kOutputShardings),
+                          reading)});
+    return *entry;
+  }
+
+  // The sharding, and its factors, that the producer of `value` declares for
+  // it: a body op's output sharding, or the kernel's argument sharding for a
+  // block argument. Null sharding when the producer declares none.
+  std::pair<IndexedTensorShardingAttr, ArrayRef<SlotFactors>>
+  getProducerDeclaration(Value value) {
+    if (auto argument = dyn_cast<BlockArgument>(value)) {
+      if (argument.getOwner() != &kernel.getBody().front())
+        return {};
+      unsigned index = argument.getArgNumber();
+      return {kernelArguments.shardings[index], kernelArguments.factors[index]};
+    }
+    auto result = cast<OpResult>(value);
+    const DeclaredShardings &results = get(result.getOwner()).results;
+    if (results.shardings.empty())
+      return {};
+    assert(result.getResultNumber() < results.shardings.size() &&
+           "an op declares a sharding for each result");
+    return {results.shardings[result.getResultNumber()],
+            results.factors[result.getResultNumber()]};
+  }
+
+private:
+  DistributedKernelOp kernel;
+  const KernelReading &reading;
+  DeclaredShardings kernelArguments;
+  DeclaredShardings kernelResults;
+  // Boxed so that a reference stays valid as the map grows.
+  DenseMap<Operation *, std::unique_ptr<OpShardings>> byOp;
+};
+
+// Whether a dimension with these factors is held by a mesh digit.
+bool holdsDigit(const SlotFactors &factors) {
+  return llvm::any_of(factors, [](const SlotFactor &factor) {
+    return factor.kind == Kind::Physical && factor.extent > 1;
+  });
+}
+
+// Whether `value`, which a consumer declares with `declared` (its factors are
+// `declaredFactors`), is declared the same way by its producer, or neither
+// declaration is strided.
+bool linesUpWithProducer(Value value, IndexedTensorShardingAttr declared,
+                         ArrayRef<SlotFactors> declaredFactors,
+                         DeclarationCache &cache) {
+  auto [produced, producedFactors] = cache.getProducerDeclaration(value);
+  if (!produced || produced.getDimPartitioningAxes().equals(
+                       declared.getDimPartitioningAxes()))
     return true;
+  return !hasInterleavedDimension(declaredFactors) &&
+         !hasInterleavedDimension(producedFactors);
+}
+
+// Reports an error on `op` and returns false if an operand of it is declared
+// differently than by its producer, with either declaration strided.
+bool checkOperandsLineUp(Operation *op, const OpShardings &shardings,
+                         DeclarationCache &cache) {
+  if (shardings.operands.shardings.empty())
+    return true;
+  assert(shardings.operands.shardings.size() == op->getNumOperands() &&
+         "a body op declares a sharding for each operand");
+  for (auto [index, operand] : llvm::enumerate(op->getOperands())) {
+    if (!linesUpWithProducer(operand, shardings.operands.shardings[index],
+                             shardings.operands.factors[index], cache)) {
+      op->emitError() << "operand " << index
+                      << " of this operator declares a different partitioning "
+                         "than its producer, so one device's tiles don't line "
+                         "up";
+      return false;
+    }
+  }
+  return true;
+}
+
+// Reports an error on the kernel's terminator and returns false if a value it
+// yields is declared differently than the kernel's result, with either
+// declaration strided.
+bool checkYieldLinesUp(DistributedYieldOp yield, DeclarationCache &cache) {
+  const DeclaredShardings &results = cache.getKernelResults();
+  for (auto [index, value] : llvm::enumerate(yield.getReturns())) {
+    if (!linesUpWithProducer(value, results.shardings[index],
+                             results.factors[index], cache)) {
+      yield.emitError() << "value " << index
+                        << " yielded by this kernel is declared with a "
+                           "different partitioning than the kernel's result, "
+                           "so one device's tiles don't line up";
+      return false;
+    }
+  }
+  return true;
+}
+
+// Reports an error on `use`'s owner and returns false if the value `use` reads
+// is declared differently by the cast, anchor, call or kernel that produces
+// it, with either declaration strided. The two declare their tensor by
+// bindings of axes, so they are compared as layouts. Edges through a
+// collective are left to its own layouts.
+bool checkEdgeLayouts(OpOperand &use) {
+  Value value = use.get();
+  auto type = dyn_cast<RankedTensorType>(value.getType());
+  auto producer =
+      dyn_cast_or_null<PartitioningAnchorOpInterface>(value.getDefiningOp());
+  auto consumer = dyn_cast<PartitioningAnchorOpInterface>(use.getOwner());
+  if (!type || !producer || !consumer)
+    return true;
+  FailureOr<Binding> produced =
+      producer.getBindingInfoForResult(cast<OpResult>(value));
+  FailureOr<Binding> consumed = consumer.getBindingInfoForOperand(use);
+  assert(succeeded(produced) && succeeded(consumed) &&
+         "an anchor op declares a binding for its tensor");
+  FailureOr<SmallVector<SlotFactors>> producedFactors =
+      resolveBinding(*produced);
+  FailureOr<SmallVector<SlotFactors>> consumedFactors =
+      resolveBinding(*consumed);
+  if (failed(producedFactors) || failed(consumedFactors))
+    return false;
+  if (!hasInterleavedDimension(*producedFactors) &&
+      !hasInterleavedDimension(*consumedFactors))
+    return true;
+  FailureOr<bool> same =
+      haveSameLayout(use.getOwner(), *producedFactors, *consumedFactors, type);
+  if (failed(same))
+    return false;
+  if (!*same)
+    use.getOwner()->emitError()
+        << "operand " << use.getOperandNumber()
+        << " of this operator is declared with a different partitioning than "
+           "its producer declares, so one device's tiles don't line up";
+  return *same;
+}
+
+// A dimension of one of an op's tensors, that a factor of its sharding rule
+// maps to.
+struct FactorDimension {
+  IndexedTensorShardingAttr sharding;
+  int64_t dimension;
+  bool holdsDigit;
+
+  ArrayRef<int64_t> getSlots() const {
+    return sharding.getDimPartitioningAxes()[dimension].asArrayRef();
+  }
+};
+
+// Calls `visit(mapping, sharding, factors)` for each operand and result of the
+// rule, with the sharding the op declares for it and that sharding's factors.
+template <typename Visit>
+void forEachMappedTensor(sdy::OpShardingRuleAttr rule,
+                         const OpShardings &shardings, Visit visit) {
+  assert(shardings.operands.shardings.size() == rule.getNumOperands() &&
+         shardings.results.shardings.size() == rule.getNumResults() &&
+         "a body op declares a sharding for each operand and result");
+  for (auto [index, sharding] : llvm::enumerate(shardings.operands.shardings))
+    visit(rule.getOperandMapping(index), sharding,
+          shardings.operands.factors[index]);
+  for (auto [index, sharding] : llvm::enumerate(shardings.results.shardings))
+    visit(rule.getResultMapping(index), sharding,
+          shardings.results.factors[index]);
+}
+
+// The dimensions that `factor` maps to across `op`'s operands and results.
+SmallVector<FactorDimension> getFactorDimensions(sdy::OpShardingRuleAttr rule,
+                                                 int64_t factor,
+                                                 const OpShardings &shardings) {
+  SmallVector<FactorDimension> dimensions;
+  forEachMappedTensor(
+      rule, shardings,
+      [&](sdy::TensorMappingAttr mapping, IndexedTensorShardingAttr sharding,
+          ArrayRef<SlotFactors> factors) {
+        assert(mapping.getRank() == factors.size() &&
+               "a sharding declares each dimension of its tensor");
+        for (auto [dimension, dimMapping] :
+             llvm::enumerate(mapping.getDimMappings()))
+          if (llvm::is_contained(dimMapping.getFactorIndices(), factor))
+            dimensions.push_back(
+                {sharding, (int64_t)dimension, holdsDigit(factors[dimension])});
+      });
+  return dimensions;
+}
+
+// Reports an error on `op` and returns false if a dimension of it that maps to
+// several factors of its sharding rule holds a mesh digit.
+bool checkSingleFactorDimensions(Operation *op, sdy::OpShardingRuleAttr rule,
+                                 const OpShardings &shardings) {
+  bool ok = true;
+  forEachMappedTensor(
+      rule, shardings,
+      [&](sdy::TensorMappingAttr mapping, IndexedTensorShardingAttr,
+          ArrayRef<SlotFactors> factors) {
+        for (auto [dimension, dimMapping] :
+             llvm::enumerate(mapping.getDimMappings()))
+          if (ok && dimMapping.getFactorIndices().size() > 1 &&
+              holdsDigit(factors[dimension])) {
+            op->emitError()
+                << "this operator's dimension " << dimension
+                << " maps to several factors of its sharding rule and holds a "
+                   "mesh digit; the per-device lowering has no base case for "
+                   "it";
+            ok = false;
+          }
+      });
+  return ok;
+}
+
+// Reports an error on `op` and returns false unless Shardy's lowering of the
+// strided `op` gives each device its tile of it (see the section comment).
+bool checkRelabelInvariant(Operation *op, const OpShardings &shardings) {
+  sdy::OpShardingRuleAttr rule = getOrSynthesizeOpShardingRule(op).rule;
+  if (!rule) {
+    op->emitError() << "the per-device lowering has no sharding rule for this "
+                       "operator, so it can't tell whether its tiles line up";
+    return false;
+  }
+  if (!checkSingleFactorDimensions(op, rule, shardings))
+    return false;
+
+  for (int64_t factor = 0; factor < rule.getNumFactors(); ++factor) {
+    SmallVector<FactorDimension> dimensions =
+        getFactorDimensions(rule, factor, shardings);
+    const auto *held = llvm::find_if(
+        dimensions, [](const FactorDimension &d) { return d.holdsDigit; });
+    if (held == dimensions.end())
+      continue;
+    if (!rule.isPassThroughFactor(factor) && !rule.isReductionFactor(factor)) {
+      op->emitError() << "this operator's dimension " << held->dimension
+                      << " is position-dependent and holds a mesh digit; the "
+                         "per-device lowering has no base case for it";
+      return false;
+    }
+    for (const FactorDimension &dimension : dimensions)
+      if (dimension.getSlots() != held->getSlots()) {
+        op->emitError()
+            << "dimensions of this operator that its sharding rule maps to "
+               "one factor declare different partitionings, so one device's "
+               "tiles don't line up";
+        return false;
+      }
+  }
+  return true;
+}
+
+// Records `op` as lowered by `entry`, at the assignment its shardings declare.
+// Reports an error and returns false if the entry doesn't admit the
+// assignment, or the op declares unreduced axes, which the manual computation
+// around the base case can't carry.
+bool recordRewritten(Operation *op, const GrammarKindEntry *entry,
+                     KernelPlan &plan) {
+  // The attributes come from an earlier pass, but IR written by hand may lack
+  // them. Phase 1 and assignmentFromIR rely on both being present.
+  for (StringRef name : {kArgumentShardings, kOutputShardings})
+    if (!op->getAttrOfType<IndexedTensorShardingPerValueAttr>(name)) {
+      op->emitError() << "this operator is lowered by its base case, which "
+                         "needs its "
+                      << name << " attribute";
+      return false;
+    }
+  for (StringRef name : {kArgumentShardings, kOutputShardings})
+    for (IndexedTensorShardingAttr sharding :
+         cast<IndexedTensorShardingPerValueAttr>(op->getAttr(name))
+             .getShardings())
+      if (!sharding.getUnreducedAxes().empty()) {
+        op->emitError() << "this operator is lowered by its base case, which "
+                           "doesn't carry unreduced axes";
+        return false;
+      }
+  FailureOr<TermAssignment> assignment = assignmentFromIR(op, plan.reading);
+  if (failed(assignment))
+    return false;
+  if (entry->admits && !entry->admits(op, *assignment)) {
+    op->emitError() << (entry->admitsRejection.empty()
+                            ? "the base case of this operator doesn't admit "
+                              "its assignment, for instance a transformed "
+                              "dimension held by a mesh digit; the search "
+                              "must make it local"
+                            : entry->admitsRejection);
+    return false;
+  }
+  plan.rewritten.push_back({op, entry, std::move(*assignment)});
+  return true;
+}
+
+// Classifies one body op of `plan`'s kernel. Reports an error and returns false
+// for an op the per-device lowering can't lower. Otherwise the op is either
+// recorded for its base case or left to Shardy:
+// - Not strided: only an ordinary registered kind (such as dft) directly in the
+//   kernel's body keeps its base case; everything else is left to Shardy.
+// - Strided with a base case (a registered kind, or reshape): the base case is
+//   used. The op must sit directly in the kernel's body, because the device
+//   coordinates its code reads are hoisted only out of that block.
+// - Strided without a base case: the op must be relabel-invariant, and is left
+//   to Shardy.
+bool readBodyOp(Operation *op, KernelPlan &plan, DeclarationCache &cache) {
+  const OpShardings &shardings = cache.get(op);
+  if (!checkOperandsLineUp(op, shardings, cache))
+    return false;
+  bool topLevel = op->getBlock() == &plan.kernel.getBody().front();
+
+  if (!shardings.isStrided()) {
+    const GrammarKindEntry *entry =
+        topLevel ? getRegisteredBaseCase(op) : nullptr;
+    return !entry || recordRewritten(op, entry, plan);
+  }
+
+  const GrammarKindEntry *entry = getBaseCaseEntry(op);
+  if (entry) {
+    if (!topLevel) {
+      op->emitError() << "this operator's base case must be lowered directly "
+                         "in its kernel's body, not nested in a region, so "
+                         "that the device coordinates it reads can be hoisted";
+      return false;
+    }
+    return recordRewritten(op, entry, plan);
+  }
+  // A dense literal with a strided layout would have to be permuted, which this
+  // pass doesn't do.
   auto constant = dyn_cast<stablehlo::ConstantOp>(op);
-  if (constant && !constant.getValue().isSplat())
+  if (constant && !constant.getValue().isSplat()) {
     op->emitError() << "this constant's literal would have to be permuted to "
                        "tile it with a device-local factor major to a "
                        "physical one; the per-device lowering doesn't "
                        "reorder constants";
-  else
-    (void)emitInterleavedLayoutError(op);
-  return false;
+    return false;
+  }
+  return checkRelabelInvariant(op, shardings);
 }
 
-// Whether the operands of `op` that are the kernel's block arguments, and the
-// results of `op` that the kernel yields, have the sharding the kernel declares
-// for them. `opAssignment` is `op`'s own assignment.
-bool agreesWithKernel(Operation *op, const TermAssignment &opAssignment,
-                      const KernelPlan &plan) {
-  DistributedKernelOp kernel = plan.kernel;
-  Operation *yield = kernel.getBody().front().getTerminator();
-  for (auto [operand, input] :
-       llvm::zip_equal(op->getOperands(), opAssignment.inputs))
-    if (auto argument = dyn_cast<BlockArgument>(operand))
-      if (!sameTensorAssignment(
-              input, plan.assignment.inputs[argument.getArgNumber()]))
-        return false;
-  for (auto [result, output] :
-       llvm::zip_equal(op->getResults(), opAssignment.outputs))
-    for (OpOperand &use : result.getUses())
-      if (use.getOwner() == yield &&
-          !sameTensorAssignment(
-              output, plan.assignment.outputs[use.getOperandNumber()]))
-        return false;
-  return true;
-}
-
-// Reads a kernel's assignment and, if it holds one, its base-case operator.
-// Reports an error and returns false for anything the per-device lowering
-// can't lower.
+// Reads a kernel's assignment and classifies its body ops. Reports an error and
+// returns false for anything the per-device lowering can't lower.
 bool readKernel(DistributedKernelOp kernel, Readings &readings) {
   if (!checkRankedTensors(kernel))
     return false;
   FailureOr<KernelReading> reading = meshFromKernel(kernel);
   if (failed(reading))
     return false;
-  bool ok =
-      checkTiling(kernel, *reading,
-                  {kernel.getArgumentShardings(), kernel.getOutputShardings()});
-  // RefinePartitioningSlots annotates ops nested in the body's regions too.
-  kernel.getBody().walk([&](Operation *op) {
-    SmallVector<IndexedTensorShardingPerValueAttr> shardings;
-    for (StringRef name :
-         {"distributed.argument_shardings", "distributed.output_shardings"})
-      if (auto attr =
-              op->getAttrOfType<IndexedTensorShardingPerValueAttr>(name))
-        shardings.push_back(attr);
-    ok &= checkTiling(op, *reading, shardings);
-  });
-  if (!ok)
-    return false;
-
   FailureOr<TermAssignment> assignment = assignmentFromIR(kernel, *reading);
   if (failed(assignment))
     return false;
-  KernelPlan plan{kernel, std::move(*reading), std::move(*assignment)};
+  KernelPlan plan{kernel, std::move(*reading), std::move(*assignment), {}};
+  DeclarationCache cache(kernel, plan.reading);
 
-  // A base case is lowered only when its operator is the kernel's sole body op,
-  // since this pass doesn't split kernels.
-  Block &body = kernel.getBody().front();
-  for (Operation &op : body.without_terminator()) {
-    const GrammarKindEntry *entry = getBaseCaseEntry(&op);
-    if (!entry)
-      continue;
-    if (!llvm::hasSingleElement(body.without_terminator())) {
-      op.emitError() << "a registered base-case operator must be alone in its "
-                        "kernel; the per-device lowering doesn't split "
-                        "kernels";
-      return false;
-    }
-    FailureOr<TermAssignment> opAssignment =
-        assignmentFromIR(&op, plan.reading);
-    if (failed(opAssignment))
-      return false;
-    if (entry->admits && !entry->admits(&op, *opAssignment)) {
-      op.emitError() << "the base case of this operator doesn't admit its "
-                        "assignment, for instance a transformed dimension "
-                        "held by a mesh digit; the search must make it local";
-      return false;
-    }
-    // The base case builds at the operator's own assignment, while the kernel's
-    // operands and results take their per-device types from the kernel's. The
-    // two must agree.
-    if (!agreesWithKernel(&op, *opAssignment, plan)) {
-      op.emitError() << "the sharding of this operator differs from its "
-                        "kernel's at the kernel's arguments or results";
-      return false;
-    }
-    plan.baseCaseOp = &op;
-    plan.baseCase = entry;
-    plan.baseCaseAssignment = std::move(*opAssignment);
-  }
+  // The edges into and out of the kernel, from and to casts, anchors and calls.
+  bool ok = true;
+  for (OpOperand &operand : kernel->getOpOperands())
+    ok &= checkEdgeLayouts(operand);
+  for (OpResult result : kernel->getResults())
+    for (OpOperand &use : result.getUses())
+      if (!isa<DistributedKernelOp>(use.getOwner()))
+        ok &= checkEdgeLayouts(use);
+
+  // RefinePartitioningSlots annotates ops nested in the body's regions too.
+  kernel.getBody().walk(
+      [&](Operation *op) { ok &= readBodyOp(op, plan, cache); });
+  ok &= checkYieldLinesUp(
+      cast<DistributedYieldOp>(kernel.getBody().front().getTerminator()),
+      cache);
+  if (!ok)
+    return false;
   readings.push_back(std::move(plan));
   return true;
 }
@@ -338,20 +684,22 @@ bool readCollective(DistributedCollectiveOp collective, Readings &readings) {
   return true;
 }
 
-// Reads what a cast, anchor or call declares for its tensors: the factors
-// must be readable, and each dimension must be tiled as one block, as the
-// lowering retypes a tensor by its physical factors only.
+// Reads what a cast, anchor or call declares for its tensors, which must have
+// readable factors. The lowering retypes a tensor by its physical factors alone,
+// so a strided layout is fine here. Only an entry boundary cast must be tiled as
+// one block, because the exported HloSharding can't express a strided layout.
 bool readAnchor(PartitioningAnchorOpInterface anchor, Readings &readings) {
   Operation *op = anchor;
   if (!checkRankedTensors(op))
     return false;
   bool ok = true;
+  bool boundary = isEntryBoundaryCast(op);
   // The physical extents of each dimension of the tensor `binding` describes.
   auto read = [&](FailureOr<Binding> binding) {
     assert(succeeded(binding) &&
            "an anchor op declares a binding for its tensor");
     FailureOr<SmallVector<SlotFactors>> factors = resolveBinding(*binding);
-    if (failed(factors) || hasInterleavedDimension(*factors)) {
+    if (failed(factors) || (boundary && hasInterleavedDimension(*factors))) {
       if (succeeded(factors))
         (void)emitInterleavedLayoutError(op);
       ok = false;
@@ -472,33 +820,92 @@ private:
     kernel.getPartitioningAxesMutable().assign(slots);
   }
 
-  // Lowers the one registered operator of the kernel through its base case,
-  // at the kernel's per-device types.
-  bool lowerBaseCase(DistributedKernelOp kernel, const KernelPlan &plan) {
-    Block &body = kernel.getBody().front();
-    for (auto [argument, operand] :
-         llvm::zip_equal(body.getArguments(), kernel.getArguments()))
-      argument.setType(operand.getType());
-    Operation *op = plan.baseCaseOp;
-    Operation *previous = op->getPrevNode();
+  // The slots, as indices into the kernel's partitioning axes, that some
+  // dimension of `shardings` lists and that have a physical factor of extent
+  // above 1: the ones a manual computation over those shardings divides by.
+  SmallVector<int64_t>
+  getManualSlots(const KernelReading &reading,
+                 ArrayRef<IndexedTensorShardingPerValueAttr> shardings) {
+    llvm::SmallSetVector<int64_t, 8> manual;
+    for (IndexedTensorShardingPerValueAttr perValue : shardings)
+      for (IndexedTensorShardingAttr sharding : perValue.getShardings())
+        for (DenseI64ArrayAttr slots : sharding.getDimPartitioningAxes())
+          for (int64_t slot : slots.asArrayRef())
+            if (holdsDigit(reading.slots[slot]))
+              manual.insert(slot);
+    SmallVector<int64_t> sorted = manual.takeVector();
+    llvm::sort(sorted);
+    return sorted;
+  }
+
+  // `shardings` with every slot outside `keep` removed from its dimensions. A
+  // slot outside `keep` has no physical factor above 1, so a manual computation
+  // doesn't divide by it.
+  IndexedTensorShardingPerValueAttr
+  keepSlots(IndexedTensorShardingPerValueAttr shardings,
+            ArrayRef<int64_t> keep) {
+    MLIRContext *context = shardings.getContext();
+    SmallVector<IndexedTensorShardingAttr> kept;
+    for (IndexedTensorShardingAttr sharding : shardings.getShardings()) {
+      SmallVector<DenseI64ArrayAttr> dimensions;
+      for (DenseI64ArrayAttr slots : sharding.getDimPartitioningAxes()) {
+        SmallVector<int64_t> keptSlots;
+        llvm::copy_if(
+            slots.asArrayRef(), std::back_inserter(keptSlots),
+            [&](int64_t slot) { return llvm::is_contained(keep, slot); });
+        dimensions.push_back(DenseI64ArrayAttr::get(context, keptSlots));
+      }
+      kept.push_back(IndexedTensorShardingAttr::get(
+          context, dimensions, sharding.getUnreducedAxes()));
+    }
+    return IndexedTensorShardingPerValueAttr::get(context, kept);
+  }
+
+  // Replaces `rewritten.op` by a manual computation over the same operands and
+  // shardings, whose body is the base case's per-device code at natural local
+  // types. Shardy inlines it with the rest of the kernel, so the base case's
+  // op sits among ops Shardy lowers. If the base case fails, the op stays.
+  bool wrapInManualComputation(const RewrittenOp &rewritten,
+                               const KernelReading &reading) {
+    Operation *op = rewritten.op;
+    Location loc = op->getLoc();
+    auto argumentShardings = cast<IndexedTensorShardingPerValueAttr>(
+        op->getAttr(kArgumentShardings));
+    auto outputShardings =
+        cast<IndexedTensorShardingPerValueAttr>(op->getAttr(kOutputShardings));
+    SmallVector<int64_t> manualSlots =
+        getManualSlots(reading, {argumentShardings, outputShardings});
+
     OpBuilder builder(op);
-    PhysicalMeshOp mesh = getAssignmentMesh(op, plan.baseCaseAssignment);
+    auto manual = builder.create<DistributedManualComputationOp>(
+        loc, op->getResultTypes(), op->getOperands(),
+        builder.getDenseI64ArrayAttr(manualSlots),
+        keepSlots(argumentShardings, manualSlots),
+        keepSlots(outputShardings, manualSlots));
+    SmallVector<Type> localTypes;
+    for (auto [operand, input] :
+         llvm::zip_equal(op->getOperands(), rewritten.assignment.inputs))
+      localTypes.push_back(getLocalType(
+          input, cast<RankedTensorType>(operand.getType()).getElementType()));
+    Block *body =
+        builder.createBlock(&manual.getBody(), {}, localTypes,
+                            SmallVector<Location>(localTypes.size(), loc));
+    OpBuilder bodyBuilder = OpBuilder::atBlockBegin(body);
+    PhysicalMeshOp mesh = getAssignmentMesh(op, rewritten.assignment);
     LoweringContext context{
-        builder, op->getLoc(),
-        decodeDeviceCoordinates(builder, op->getLoc(),
-                                plan.baseCaseAssignment.mesh.digits,
+        bodyBuilder, loc,
+        decodeDeviceCoordinates(bodyBuilder, loc,
+                                rewritten.assignment.mesh.digits,
                                 getPhysicalAxes(mesh))};
-    FailureOr<SmallVector<Value>> outputs = plan.baseCase->lower(
-        context, op, plan.baseCaseAssignment, op->getOperands());
+    FailureOr<SmallVector<Value>> outputs = rewritten.entry->lower(
+        context, op, rewritten.assignment, body->getArguments());
     if (failed(outputs)) {
-      // `lower` has reported its error. Erase the ops it and the coordinate
-      // decoding built, leaving `op` in place.
-      while (op->getPrevNode() != previous)
-        op->getPrevNode()->erase();
+      // `lower` has reported its error.
+      manual.erase();
       return false;
     }
-    for (auto [result, output] : llvm::zip_equal(op->getResults(), *outputs))
-      result.replaceAllUsesWith(output);
+    bodyBuilder.create<DistributedYieldOp>(loc, TypeRange{}, *outputs);
+    op->replaceAllUsesWith(manual.getOutputs());
     op->erase();
     return true;
   }
@@ -509,11 +916,10 @@ private:
          llvm::zip_equal(kernel.getResults(), plan.assignment.outputs))
       result.setType(getLocalType(
           output, cast<RankedTensorType>(result.getType()).getElementType()));
-    bool lowered =
-        plan.baseCaseOp
-            ? lowerBaseCase(kernel, plan)
-            : succeeded(lowerKernelBodyThroughShardy(kernel, shardyOptions));
-    if (!lowered)
+    for (const RewrittenOp &rewritten : plan.rewritten)
+      if (!wrapInManualComputation(rewritten, plan.reading))
+        return false;
+    if (failed(lowerKernelBodyThroughShardy(kernel, shardyOptions)))
       return false;
     emptyKernelSlots(kernel);
 

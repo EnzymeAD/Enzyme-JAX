@@ -239,6 +239,19 @@ void GrammarRegistry::registerRecognizer(GrammarRecognizer recognizer) {
   recognizers.push_back(std::move(recognizer));
 }
 
+void GrammarRegistry::registerLoweringOnlyEntry(
+    LoweringOnlyRecognizer recognizes, GrammarKindEntry entry) {
+  loweringOnlyEntries.emplace_back(std::move(recognizes), std::move(entry));
+}
+
+const GrammarKindEntry *
+GrammarRegistry::lookupLoweringOnlyEntry(Operation *op) const {
+  for (const auto &[recognizes, entry] : loweringOnlyEntries)
+    if (recognizes(op))
+      return &entry;
+  return nullptr;
+}
+
 RuleId GrammarRegistry::registerRule(StringRef kind, DerivationRule rule) {
   assert(lookup(kind) && "rules attach to registered grammar kinds only");
   RuleId id = rules.size();

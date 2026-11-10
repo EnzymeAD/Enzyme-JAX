@@ -36,7 +36,6 @@ namespace mlir::enzyme::distributed {
 
 namespace {
 
-constexpr StringLiteral kEntryName = "main";
 constexpr StringLiteral kPerDeviceEntryName = "main_per_device";
 
 // How one function argument or result crosses the local/global boundary: the
@@ -297,53 +296,8 @@ FailureOr<BoundaryLayout> getCastLayout(Operation *castOp, Type localType,
                         formatHloSharding(split->digits, deviceCount)};
 }
 
-// Ops that can move from the entry's body into the global @main: StableHLO
-// ops without regions or memory effects whose results don't depend on the
-// device, so @main computes the same global values.
-bool isHoistable(Operation *op) {
-  return isa_and_present<stablehlo::StablehloDialect>(op->getDialect()) &&
-         op->getNumRegions() == 0 && isMemoryEffectFree(op) &&
-         !isa<stablehlo::PartitionIdOp, stablehlo::ReplicaIdOp,
-              stablehlo::AllGatherOp, stablehlo::AllToAllOp,
-              stablehlo::CollectivePermuteOp, stablehlo::CollectiveBroadcastOp,
-              stablehlo::CustomCallOp, stablehlo::RngOp>(op);
-}
-
 bool isBefore(Operation *lhs, Operation *rhs) {
   return lhs->isBeforeInBlock(rhs);
-}
-
-// The hoistable ops at the top level of a block that a value is computed from.
-struct BackwardSlice {
-  SmallVector<Operation *> ops;           // with operands, in program order
-  SmallVector<Operation *> clonedOps;     // operand-free, in program order
-  llvm::SmallSetVector<Value, 2> sources; // values outside the slice it reads
-};
-
-// The slice of the hoistable ops in `body` that `root` is computed from.
-BackwardSlice getHoistableSlice(Value root, Block &body) {
-  BackwardSlice slice;
-  llvm::SmallPtrSet<Operation *, 8> seen;
-  SmallVector<Value> worklist{root};
-  while (!worklist.empty()) {
-    Value value = worklist.pop_back_val();
-    Operation *producer = value.getDefiningOp();
-    if (!producer || producer->getBlock() != &body || !isHoistable(producer)) {
-      slice.sources.insert(value);
-      continue;
-    }
-    if (!seen.insert(producer).second)
-      continue;
-    if (producer->getNumOperands() == 0) {
-      slice.clonedOps.push_back(producer);
-      continue;
-    }
-    slice.ops.push_back(producer);
-    llvm::append_range(worklist, producer->getOperands());
-  }
-  llvm::sort(slice.ops, isBefore);
-  llvm::sort(slice.clonedOps, isBefore);
-  return slice;
 }
 
 // Whether every user of `value` is in `members` or is `allowed`.
@@ -378,10 +332,10 @@ findPrologues(DistributedFunctionOp function,
           castsOf[entry.first].push_back(castOp);
       continue;
     }
-    BackwardSlice slice = getHoistableSlice(castOp.getInput(), body);
-    if (slice.sources.size() != 1 || !isa<BlockArgument>(slice.sources[0]))
+    HoistableSlice slice = getHoistableSlice(castOp.getInput(), body);
+    BlockArgument argument = getSoleArgumentSource(slice);
+    if (!argument)
       continue;
-    auto argument = cast<BlockArgument>(slice.sources[0]);
     HoistedOps &prologue = prologues[argument.getArgNumber()];
     if (prologue.to)
       return function.emitError()
@@ -435,22 +389,10 @@ findEpilogues(DistributedFunctionOp function,
     Value castOutput = castOp.getOutput();
     if (llvm::none_of(castOutput.getUsers(), isHoistable))
       continue;
-    llvm::SetVector<Operation *> ops;
-    SmallVector<OpOperand *> returns;
-    bool escapes = false;
-    SmallVector<Value> worklist{castOutput};
-    while (!worklist.empty()) {
-      Value value = worklist.pop_back_val();
-      for (OpOperand &use : value.getUses()) {
-        Operation *user = use.getOwner();
-        if (user == yield)
-          returns.push_back(&use);
-        else if (!isHoistable(user))
-          escapes = true;
-        else if (ops.insert(user))
-          llvm::append_range(worklist, user->getResults());
-      }
-    }
+    HoistableEpilogue slice = getHoistableEpilogue(castOutput, yield);
+    llvm::SetVector<Operation *> &ops = slice.ops;
+    SmallVector<OpOperand *> &returns = slice.returns;
+    bool escapes = slice.escapes;
     // A global value that never reaches the yield is a relayout inside the
     // body, which the stray-cast check reports.
     if (returns.empty())
@@ -833,7 +775,8 @@ void buildGlobalEntry(func::FuncOp perDevice, FunctionType globalType,
                       const FunctionBoundary &boundary) {
   OpBuilder builder(perDevice);
   Location loc = perDevice.getLoc();
-  auto entry = func::FuncOp::create(builder, loc, kEntryName, globalType);
+  auto entry =
+      func::FuncOp::create(builder, loc, kEntryFunctionName, globalType);
 
   auto withSharding = [&](DictionaryAttr attrs, StringRef sharding) {
     NamedAttrList list(attrs);
@@ -936,7 +879,7 @@ struct DistributedToStablehloPass
     std::vector<std::pair<DistributedFunctionOp, FunctionBoundary>> functions;
     llvm::SmallPtrSet<Operation *, 16> boundaryCasts;
     for (auto function : module.getOps<DistributedFunctionOp>()) {
-      bool isEntry = function.getSymName() == kEntryName;
+      bool isEntry = function.getSymName() == kEntryFunctionName;
       FailureOr<FunctionBoundary> boundary =
           analyzeBoundary(function, deviceCount, isEntry);
       if (failed(boundary))
@@ -948,7 +891,7 @@ struct DistributedToStablehloPass
     }
     if (!entry) {
       module.emitError() << "expected a distributed.DistributedFunction named @"
-                         << kEntryName;
+                         << kEntryFunctionName;
       return signalPassFailure();
     }
     if (failed(verifyEntryResultsReduced(entry)))

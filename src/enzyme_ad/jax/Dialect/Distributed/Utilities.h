@@ -5,6 +5,8 @@
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 #include "src/enzyme_ad/jax/Utils.h"
 
+#include "llvm/ADT/SetVector.h"
+
 #include <memory>
 
 namespace mlir::enzyme::distributed {
@@ -70,6 +72,57 @@ bool isAxisAlgebraOp(::mlir::Operation *op);
 // The order of `candidates` doesn't matter. Every candidate must not have been
 // erased yet.
 void eraseUnusedAxisOps(::llvm::ArrayRef<::mlir::Operation *> candidates);
+
+// Ops that can move from an entry function's body into the global scope:
+// StableHLO ops without regions or memory effects whose results don't depend on
+// the device, so global scope computes the same global values. Partition and
+// replica ids, collectives, custom calls and rng ops are never hoisted. The
+// export hoists ops around the entry's boundary casts (DistributedToStablehlo).
+bool isHoistable(::mlir::Operation *op);
+
+// The hoistable ops at the top level of a block that a value is computed from.
+struct HoistableSlice {
+  // Hoistable ops with operands, in program order. They move to global scope.
+  ::llvm::SmallVector<::mlir::Operation *> ops;
+  // Hoistable ops without operands, in program order. They are cloned into
+  // global scope, since per-device code may also read them.
+  ::llvm::SmallVector<::mlir::Operation *> clonedOps;
+  // The values outside the slice that it reads.
+  ::llvm::SmallSetVector<::mlir::Value, 2> sources;
+};
+
+// The slice of the hoistable ops in `body` that `root` is computed from.
+HoistableSlice getHoistableSlice(::mlir::Value root, ::mlir::Block &body);
+
+// The name of the entry function, which is entered from outside the
+// distributed program.
+constexpr ::llvm::StringLiteral kEntryFunctionName = "main";
+
+// The one function argument that `slice` computes its root from, or null when
+// it reads anything else or several arguments. This is how the export finds the
+// argument a prologue starts from.
+::mlir::BlockArgument getSoleArgumentSource(const HoistableSlice &slice);
+
+// The ops downstream of a CastLocalToGlobal's `castOutput` that the export
+// moves into global scope ahead of the entry's `yield`.
+struct HoistableEpilogue {
+  // The hoistable ops reached from the cast's output, in discovery order.
+  ::llvm::SetVector<::mlir::Operation *> ops;
+  // The uses by `yield` of values the walk reaches.
+  ::llvm::SmallVector<::mlir::OpOperand *> returns;
+  // Whether some reached value is used by anything else.
+  bool escapes = false;
+};
+HoistableEpilogue getHoistableEpilogue(::mlir::Value castOutput,
+                               ::mlir::Operation *yield);
+
+// Whether `op` is a boundary cast of the entry function. Such a cast sits at
+// the top of the entry's body and is one of:
+// - a CastGlobalToLocal whose input is an argument, or is computed from one
+//   argument by hoistable ops;
+// - a CastLocalToGlobal whose output reaches the entry's yield, directly or
+//   through hoistable ops.
+bool isEntryBoundaryCast(::mlir::Operation *op);
 
 // Finds the unique distributed physical mesh in the module.
 ::mlir::FailureOr<::mlir::enzyme::distributed::PhysicalMeshOp>

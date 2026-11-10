@@ -405,3 +405,38 @@ module @call_boundary {
       axes (%group : !axis.factor_group<8>)
   %out = distributed.CastLocalToGlobal %call axes (%group : !axis.factor_group<8>) : tensor<2xf32> -> tensor<16xf32>
 }
+
+// -----
+
+// An unstrided fft nested in a conditional branch is left to Shardy, not the dft base case.
+// CHECK-LABEL: module @kernel_dft_nested_in_region
+// CHECK: ^bb0(%{{.*}}: tensor<1x8xcomplex<f32>>):
+// CHECK: "stablehlo.if"
+// CHECK: stablehlo.fft %{{.*}}, type = FFT, length = [8] {{.*}} : (tensor<1x8xcomplex<f32>>) -> tensor<1x8xcomplex<f32>>
+// CHECK-NOT: distributed.ManualComputation
+module @kernel_dft_nested_in_region {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %batch = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %none = axis.product ()
+  %global = stablehlo.constant dense<(1.0, 0.0)> : tensor<2x8xcomplex<f32>>
+  %in = distributed.CastGlobalToLocal %global axes (%batch : !axis.factor_group<2>, %none : !axis.factor_group<1>) : tensor<2x8xcomplex<f32>> -> tensor<1x8xcomplex<f32>>
+  %r = distributed.DistributedKernel (%in : tensor<1x8xcomplex<f32>>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], []] : unreduced_axes = []>]>
+    -> (tensor<1x8xcomplex<f32>>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], []] : unreduced_axes = []>]>
+    axes (%batch : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<2x8xcomplex<f32>>):
+    %pred = stablehlo.constant dense<true> : tensor<i1>
+    %w = "stablehlo.if"(%pred) ({
+      %f = stablehlo.fft %arg0, type = FFT, length = [8] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], []] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], []] : unreduced_axes = []>]>} : (tensor<2x8xcomplex<f32>>) -> tensor<2x8xcomplex<f32>>
+      stablehlo.return %f : tensor<2x8xcomplex<f32>>
+    }, {
+      stablehlo.return %arg0 : tensor<2x8xcomplex<f32>>
+    }) {distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], []] : unreduced_axes = []>]>} : (tensor<i1>) -> tensor<2x8xcomplex<f32>>
+    distributed.DistributedYield (%w : tensor<2x8xcomplex<f32>>)
+  }
+  %out = distributed.CastLocalToGlobal %r axes (%batch : !axis.factor_group<2>, %none : !axis.factor_group<1>) : tensor<1x8xcomplex<f32>> -> tensor<2x8xcomplex<f32>>
+}

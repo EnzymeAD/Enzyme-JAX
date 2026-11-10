@@ -386,16 +386,16 @@ static void insertPlaceholderAllReduces(
   }
 }
 
-// Translates every distributed.ManualComputation in `shardyModule` (built by
-// CanonicalizeShardedFactorOrderPass's wrapReshapeInLocalManualComputation)
-// into a real sdy.manual_computation. This op's
-// argument_shardings/output_shardings/ manual_axes are ODS-declared arguments
-// (stored under their own plain attribute names, e.g. "argument_shardings" --
-// NOT the "distributed."- prefixed discardable attributes
-// constructShardyAttributes's generic opsToProcess walk below scans for), so
-// this must run as its own pass over the module rather than folding into that
-// walk; the two don't interact either way regardless of ordering, since the
-// string keys never collide.
+// Translates every distributed.ManualComputation in `shardyModule` into a real
+// sdy.manual_computation. These are built by
+// CanonicalizeShardedFactorOrderPass's wrapReshapeInLocalManualComputation and
+// by PerDeviceLowering around an op that a base case lowers.
+//
+// The op's argument_shardings, output_shardings and manual_axes are ODS-declared
+// arguments stored under plain attribute names. constructShardyAttributes's
+// generic walk scans for "distributed."-prefixed discardable attributes instead,
+// so this runs as its own pass over the module. The two don't interact in either
+// order, since their string keys never collide.
 static void convertManualComputationsToShardy(ModuleOp shardyModule,
                                               StringRef meshName,
                                               const KernelMesh &mesh) {
@@ -528,14 +528,18 @@ static LogicalResult convertConstantsToShardy(ModuleOp shardyModule,
  * Constructs the Shardy sharding attributes for the module based on the
  * sharding factors per dimension.
  *
- * Note: implemented along the logic that a sharding dimension is either
- * embarassingly parallel or an associative reduction, so even if the paralleism
- * isn't contiguous the rewrite is the same (with different operand tensors /
- * blocks passed in from the collectives). This depends on
- * CanonicalizeShardedFactorOrderPass having already put every dimension's
- * sharded factors in major-most position (see the doc comment above
- * runShardyLowering) -- without that precondition this would not hold up to
- * all sharding dimensions.
+ * Shardy takes a flat number of shards per dimension, so it is handed only the
+ * physical factors of each dimension's slot list and tiles the dimension as one
+ * contiguous block over them, even where device-local factors sit between.
+ * That is correct for an embarrassingly parallel op or an associative reduction,
+ * since a device's tile enumerates the same elements in the same order on both
+ * sides of the op. Callers must establish this:
+ * - PerDeviceLowering leaves Shardy only such relabel-invariant ops, and wraps
+ *   the rest in manual computations;
+ * - CanonicalizeShardedFactorOrderPass puts every dimension's sharded factors
+ *   major-most.
+ * Ops that depend on position (communication, slicing) must not reach Shardy
+ * at a layout where it matters.
  */
 static void constructShardyAttributes(DistributedKernelOp originalKernel,
                                       ModuleOp shardyModule,
@@ -776,29 +780,6 @@ static void copyShardyModuleToKernelAndErase(ModuleOp shardyModule,
 
   shardyModule.erase();
 }
-
-/**
- * When sharding over an axis, we expect to see groups in the form
- * <sharding_axes> * serialize_axis, where serialize axis is the contiguousmost
- * (i.e. minor-most). We can have multiple axes on the same tensor dimension
- * (induced from i.e. a reshape), leading to a composite sharding along the
- * lines of <sharding_axes> * serialize_ax * <sharding_axes> * serialize_ax --
- * this doesn't play very nice with Shardy rewrite capabilities, which just
- * takes a number of dims to shard over.
- *
- * CanonicalizeShardedFactorOrderPass is expected to have already run and
- * established that every dimension's sharded (sub-)axes form a major-most
- * prefix with the serialize/local factors an implicit minor-most remainder --
- * i.e. the "<sharding_axes> * serialize_ax * <sharding_axes> * serialize_ax"
- * composite case above never actually reaches this pass with the serialize
- * axes anywhere but the end. That's what justifies treating the axis as
- * either embarrassingly parallel (pass through) or an associative reduction
- * (reassociated, with the serialize axes shifted to the end) and just taking
- * the total parallelism over the axis as a flat shard count below: it's a
- * consequence of the upstream invariant, not an unverified hope about ops
- * that don't parallelize. However, we will still have to be very careful
- * about communication and slicing ops.
- */
 
 /**
  * Invokes Shardy's ConvertGlobalToLocal pass and then drop the mesh/sharding
