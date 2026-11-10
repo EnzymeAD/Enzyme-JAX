@@ -98,6 +98,10 @@ struct LeafParts {
   // Indices into PreparedProgram::edges of the edges that move nothing: they
   // lower to their input, so they have no part.
   SmallVector<size_t> identityEdges;
+  // Indices into PreparedProgram::edges of the edges that
+  // distributed-manifest-units built from units' plans
+  // (kDerivationTermAttrName).
+  SmallVector<size_t> manifestedEdges;
 };
 
 // Reads `kernel`'s slots through `resolve`, and prices it through `query`
@@ -146,6 +150,10 @@ LeafCost sumLeafCost(const LeafParts &parts);
 // What differs between the parts of the same program read two ways (the leaf's
 // resolver against the factors in IR the decisions were applied to), one
 // description per difference, empty when they agree.
+//
+// The bound program has its derivation units manifested: each unit of the leaf
+// is compared term by term with the kernels and edges its plan became
+// (describeUnitMismatch), and the other parts one to one.
 SmallVector<std::string> describePartsMismatch(const LeafParts &leaf,
                                                const LeafParts &bound);
 SmallVector<std::string> describeKernelMismatch(const KernelPart &leaf,

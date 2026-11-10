@@ -438,18 +438,23 @@ Holding placeRelayoutOutput(const TermChain &chain, const PlanDigits &digits,
   return holding;
 }
 
-// The assignment of one tensor position of a term: its role dimensions, one
-// dimension per batch atom in `batchAtoms` order, the unit's batch dimensions.
-TensorAssignment layOutTensor(const PlanDigits &digits,
-                              ArrayRef<SmallVector<PlanDigit>> roleDims,
-                              ArrayRef<PlanDigit> batchAtoms,
-                              const Holding &holding, const TermMesh &mesh) {
-  SmallVector<SmallVector<PlanDigit>> dimensions(roleDims.begin(),
-                                                 roleDims.end());
+// The dimensions of one tensor position of a term, as plan digits: its role
+// dimensions, one dimension per batch atom in `batchAtoms` order, the unit's
+// batch dimensions.
+PlanView termDimensions(const PlanDigits &digits,
+                        ArrayRef<SmallVector<PlanDigit>> roleDims,
+                        ArrayRef<PlanDigit> batchAtoms) {
+  PlanView dimensions(roleDims.begin(), roleDims.end());
   for (PlanDigit atom : batchAtoms)
     dimensions.push_back({atom});
   llvm::append_range(dimensions, digits.unitBatchDims);
+  return dimensions;
+}
 
+// The assignment of a tensor with `dimensions`, holding `holding`.
+TensorAssignment layOutTensor(const PlanDigits &digits,
+                              const PlanView &dimensions,
+                              const Holding &holding, const TermMesh &mesh) {
   TensorAssignment tensor;
   DenseMap<PlanDigit, DigitPlace> places;
   for (auto [dimension, dimensionDigits] : llvm::enumerate(dimensions)) {
@@ -468,37 +473,23 @@ TensorAssignment layOutTensor(const PlanDigits &digits,
   return tensor;
 }
 
-// A copy of the dft `term` whose roles also list `batchExtents` as both-sided
-// axes, appended as dimensions after its own, built at `builder`.
+// A copy of the dft `term` with the batched roles of `batchExtents`
+// (getBatchedRoles), built at `builder`.
 GrammarTermOp buildBatchedDft(OpBuilder &builder, GrammarTermOp term,
                               ArrayRef<int64_t> batchExtents) {
-  OperatorAxesAttr roles = term.getRoles();
-  SmallVector<int64_t> extents(roles.getAxisExtents());
-  auto withBatch = [&](bool isOutput) {
-    SmallVector<SmallVector<int64_t>> dimensions;
-    for (sdy::DimMappingAttr dimension :
-         roles.getMappings(isOutput)[0].getDimMappings())
-      dimensions.emplace_back(dimension.getFactorIndices());
-    for (size_t batch = 0; batch < batchExtents.size(); ++batch)
-      dimensions.push_back({roles.getNumAxes() + static_cast<int64_t>(batch)});
-    return dimensions;
-  };
-  SmallVector<SmallVector<int64_t>> inputDims = withBatch(false);
-  SmallVector<SmallVector<int64_t>> outputDims = withBatch(true);
-  llvm::append_range(extents, batchExtents);
-  auto batchedRoles = OperatorAxesAttr::get(term.getContext(), extents,
-                                            {inputDims}, {outputDims});
-
+  OperatorAxesAttr batchedRoles =
+      getBatchedRoles(term.getRoles(), batchExtents);
   DerivationBuilder derivation(builder, term.getLoc());
   SmallVector<AxisFactor> factors;
   SmallVector<OperatorAxis> operatorAxes;
-  for (int64_t extent : extents) {
+  for (int64_t extent : batchedRoles.getAxisExtents()) {
     factors.push_back(derivation.newAxis(extent));
     operatorAxes.push_back(derivation.product({factors.back()}));
   }
   SmallVector<AxisFactor> inputFactors;
-  for (ArrayRef<int64_t> dimension : inputDims)
-    for (int64_t axis : dimension)
+  for (sdy::DimMappingAttr dimension :
+       batchedRoles.getMappings(/*isResult=*/false)[0].getDimMappings())
+    for (int64_t axis : dimension.getFactorIndices())
       inputFactors.push_back(factors[axis]);
   Type elementType = getElementTypes(term).first.front();
   DerivationTensor input = derivation.input(elementType, inputFactors);
@@ -586,26 +577,28 @@ LogicalResult placeTerms(Operation *op, MaterializedPlan &materialized,
           return !llvm::is_contained(roleAtoms, digit);
         }));
 
+    std::array<PlanView, 2> views = {
+        termDimensions(digits, roleDims[0], batchAtoms),
+        termDimensions(digits, roleDims[1], batchAtoms)};
     TermAssignment assignment;
     assignment.mesh = mesh;
     assignment.inputs.push_back(
-        layOutTensor(digits, roleDims[0], batchAtoms, inputSide, mesh));
+        layOutTensor(digits, views[0], inputSide, mesh));
     assignment.outputs.push_back(
-        layOutTensor(digits, roleDims[1], batchAtoms, outputSide, mesh));
+        layOutTensor(digits, views[1], outputSide, mesh));
 
-    Operation *loweringOp = term;
-    if (term.getKind() == "dft") {
-      SmallVector<int64_t> batchExtents;
-      for (PlanDigit atom : batchAtoms)
-        batchExtents.push_back(digits.extents[atom]);
-      for (ArrayRef<PlanDigit> dimension : digits.unitBatchDims) {
-        int64_t extent = 1;
-        for (PlanDigit digit : dimension)
-          extent *= digits.extents[digit];
-        batchExtents.push_back(extent);
-      }
-      loweringOp = buildBatchedDft(batchedBuilder, term, batchExtents);
+    SmallVector<int64_t> batchExtents;
+    for (PlanDigit atom : batchAtoms)
+      batchExtents.push_back(digits.extents[atom]);
+    for (ArrayRef<PlanDigit> dimension : digits.unitBatchDims) {
+      int64_t extent = 1;
+      for (PlanDigit digit : dimension)
+        extent *= digits.extents[digit];
+      batchExtents.push_back(extent);
     }
+    Operation *loweringOp = term;
+    if (term.getKind() == "dft")
+      loweringOp = buildBatchedDft(batchedBuilder, term, batchExtents);
     const GrammarKindEntry *entry = registry.lookup(term.getKind());
     assert(entry && "a derivation's terms are of registered kinds");
     if (entry->admits && !entry->admits(loweringOp, assignment))
@@ -618,7 +611,27 @@ LogicalResult placeTerms(Operation *op, MaterializedPlan &materialized,
     materialized.plan.kinds.push_back(term.getKind().str());
     materialized.plan.assignments.push_back(std::move(assignment));
     materialized.loweringOps.push_back(loweringOp);
+    materialized.terms.push_back(term);
+    materialized.termViews.push_back(std::move(views));
+    materialized.batchExtents.push_back(std::move(batchExtents));
     holdings[output] = std::move(outputSide);
+  }
+  materialized.digitExtents.assign(digits.extents.begin(),
+                                   digits.extents.end());
+  for (bool isOutput : {false, true}) {
+    size_t position = isOutput ? outputPosition : 0;
+    const TensorAssignment &tensor =
+        isOutput ? contract.outputs.front() : contract.inputs.front();
+    PlanView &view = materialized.boundaryViews[isOutput];
+    for (auto [dimension, extents] : llvm::enumerate(tensor.dims)) {
+      SmallVector<PlanDigit> &dimensionDigits = view.emplace_back();
+      for (size_t digit = 0; digit < extents.size(); ++digit)
+        llvm::append_range(
+            dimensionDigits,
+            digitsOfContractPlace(digits, aligned, axisMap, position,
+                                  DigitPlace{static_cast<int64_t>(dimension),
+                                             static_cast<int64_t>(digit)}));
+    }
   }
   return success();
 }
@@ -772,6 +785,25 @@ FailureOr<MaterializedPlan> choosePlan(Operation *op,
                          << " places this contract: "
                          << mlir::debugString(*string)
                          << "; every dominating string fails:" << failures;
+}
+
+OperatorAxesAttr getBatchedRoles(OperatorAxesAttr roles,
+                                 ArrayRef<int64_t> batchExtents) {
+  SmallVector<int64_t> extents(roles.getAxisExtents());
+  auto withBatch = [&](bool isOutput) {
+    SmallVector<SmallVector<int64_t>> dimensions;
+    for (sdy::DimMappingAttr dimension :
+         roles.getMappings(isOutput)[0].getDimMappings())
+      dimensions.emplace_back(dimension.getFactorIndices());
+    for (size_t batch = 0; batch < batchExtents.size(); ++batch)
+      dimensions.push_back({roles.getNumAxes() + static_cast<int64_t>(batch)});
+    return dimensions;
+  };
+  SmallVector<SmallVector<int64_t>> inputDims = withBatch(false);
+  SmallVector<SmallVector<int64_t>> outputDims = withBatch(true);
+  llvm::append_range(extents, batchExtents);
+  return OperatorAxesAttr::get(roles.getContext(), extents, {inputDims},
+                               {outputDims});
 }
 
 std::string describeTensorPlacement(const TensorAssignment &tensor) {

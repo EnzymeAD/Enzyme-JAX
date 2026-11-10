@@ -914,18 +914,21 @@ static OwningOpRef<ModuleOp> cloneAndApplyDecisions(
 }
 
 // Clones `originalModule` and applies `node`'s decisions to the clone, without
-// lowering it: the IR the leaf's parts are checked against. Null when applying
-// the decisions fails.
+// lowering it: the IR the leaf's parts are checked against. With
+// `manifestUnits` its derivation units are then replaced by their plans, as
+// the winner's lowering replaces them. Null when either fails.
 static OwningOpRef<ModuleOp>
 cloneAndBindDecisions(ModuleOp originalModule,
                       const std::shared_ptr<StrategySearchNode> &node,
-                      bool disableVerifier) {
+                      bool disableVerifier, bool manifestUnits = false) {
   IRMapping mapper;
   OwningOpRef<ModuleOp> clonedModule(
       cast<ModuleOp>(originalModule->clone(mapper)));
   PassManager pm(originalModule.getContext(), ModuleOp::getOperationName());
   pm.enableVerifier(!disableVerifier);
   pm.addPass(ApplyPartialDecisions::create(node, mapper));
+  if (manifestUnits)
+    pm.addPass(createManifestUnitsPass());
   if (failed(pm.run(*clonedModule)))
     return nullptr;
   return clonedModule;
@@ -1286,9 +1289,11 @@ public:
       const std::shared_ptr<StrategySearchNode> &completedNode,
       const LeafParts &leaf) {
     OwningOpRef<ModuleOp> bound =
-        cloneAndBindDecisions(originalModule, completedNode, disableVerifier);
+        cloneAndBindDecisions(originalModule, completedNode, disableVerifier,
+                              /*manifestUnits=*/true);
     if (!bound)
-      return "applying the decisions to a clone failed";
+      return "applying the decisions to a clone or manifesting its units "
+             "failed";
     ErrorCollector errors(originalModule.getContext(),
                           "the bound program's parts can't be read");
     FailureOr<PreparedProgram> boundProgram = PreparedProgram::build(*bound);
@@ -1346,21 +1351,6 @@ public:
                   const LeafPricing &pricing) {
     std::string difference =
         compareWithBoundParts(completedNode, *pricing.parts);
-    // A derivation unit has no lowering until units are manifested, so a
-    // candidate holding one is compared only on its readings; its unit's plan
-    // isn't compared either (describeKernelMismatch).
-    if (difference.empty() &&
-        llvm::any_of(pricing.parts->kernels, [](const KernelPart &part) {
-          return part.cost.unit.has_value();
-        })) {
-      mlir::emitRemark(originalModule.getLoc())
-          << "distributed-search-strategies: check-parts compares search "
-             "candidate uid="
-          << completedNode->getUid()
-          << " on its readings only: it holds a derivation unit, which isn't "
-             "lowered yet";
-      return true;
-    }
     LoweredSums sums;
     if (difference.empty())
       difference = sumLoweredParts(completedNode, sums);

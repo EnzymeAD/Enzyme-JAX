@@ -1,5 +1,6 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 
+#include "mlir/AsmParser/AsmParser.h"
 #include "mlir/Interfaces/CallInterfaces.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Support/DebugStringHelper.h"
@@ -12,6 +13,8 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/PerDeviceLowering.h"
 
 #include "llvm/ADT/StringExtras.h"
+
+#include <map>
 
 namespace mlir::enzyme::distributed {
 
@@ -304,6 +307,22 @@ readCollectivePart(const PreparedProgram::Edge &edge, SlotResolver resolve,
 
 } // namespace
 
+namespace {
+
+// The unit and term a manifested kernel or edge stands for, or nullopt for a
+// part of the program itself. An edge's tag is on its Await.
+std::optional<std::pair<int64_t, int64_t>> getManifestedTerm(Operation *op) {
+  if (auto collective = dyn_cast<DistributedCollectiveOp>(op))
+    op = *collective.getAsyncHandle().user_begin();
+  auto tag = op->getAttrOfType<DenseI64ArrayAttr>(kDerivationTermAttrName);
+  if (!tag)
+    return std::nullopt;
+  assert(tag.size() == 2 && "a manifested part names its unit and term");
+  return std::make_pair(tag[0], tag[1]);
+}
+
+} // namespace
+
 FailureOr<LeafParts> leafParts(const PreparedProgram &program,
                                KernelCostQuery &query, SlotResolver resolve) {
   LeafParts parts;
@@ -319,6 +338,8 @@ FailureOr<LeafParts> leafParts(const PreparedProgram &program,
         readCollectivePart(edge, resolve, program.meshParams);
     if (failed(part))
       return failure();
+    if (getManifestedTerm(edge.op))
+      parts.manifestedEdges.push_back(index);
     if (*part)
       parts.collectives.push_back(std::move(**part));
     else
@@ -329,9 +350,8 @@ FailureOr<LeafParts> leafParts(const PreparedProgram &program,
 
 // A derivation unit's price is a kernel latency that includes its relayout
 // terms' collective costs, so those land in `kernels` here, not in
-// `collectives`. Once units are manifested into kernels and collectives the
-// breakdown will disagree with the lowered sums, which is why check-parts
-// skips unit candidates.
+// `collectives`; the lowered program has them as edge collectives, so the
+// breakdown of check-parts' lowered sums differs.
 LeafCost sumLeafCost(const LeafParts &parts) {
   LeafCost cost;
   for (const KernelPart &part : parts.kernels) {
@@ -403,10 +423,6 @@ void expectEqual(SmallVectorImpl<std::string> &mismatches, StringRef what,
 
 } // namespace
 
-// A derivation unit is compared like any kernel, on its slots and its price.
-// Its plan's terms aren't compared: until units are manifested, the bound
-// program holds the same unit kernel, which prices through the same cache
-// entry, so comparing its terms would compare the entry with itself.
 SmallVector<std::string> describeKernelMismatch(const KernelPart &leaf,
                                                 const KernelPart &bound) {
   SmallVector<std::string> mismatches;
@@ -451,27 +467,172 @@ describeCollectiveMismatch(const CollectivePart &leaf,
   return mismatches;
 }
 
+// The kernels and edges one unit's plan became, by the index of the term
+// each stands for (an edge's first relayout).
+struct ManifestedUnit {
+  std::map<int64_t, const KernelPart *> kernels;
+  std::map<int64_t, const CollectivePart *> edges;
+};
+
+// The printed assignment of the distributed.Term in the body of `kernel`, a
+// manifested term kernel, read from its slots.
+FailureOr<std::string> readTermAssignment(DistributedKernelOp kernel) {
+  FailureOr<KernelReading> reading = meshFromKernel(kernel);
+  if (failed(reading))
+    return failure();
+  auto terms = kernel.getBody().front().getOps<TermOp>();
+  assert(llvm::hasSingleElement(terms) && "a term kernel holds one term");
+  FailureOr<TermAssignment> assignment =
+      assignmentFromIR(*terms.begin(), *reading);
+  if (failed(assignment))
+    return failure();
+  return mlir::debugString(
+      printTermAssignment(kernel.getContext(), *assignment));
+}
+
+// What differs between the unit `leaf` priced and the kernels and edges its
+// plan became in the bound program. Each dft or twiddle term must be one kernel
+// whose term reads the priced assignment exactly and lowers. Each run of
+// relayouts must be one edge moving the run's first input layout to its last
+// output layout, or none when the two agree; a run of one relayout must cost
+// what it was priced at. A term kernel's latency isn't compared: its glue is
+// priced at 0.
+SmallVector<std::string> describeUnitMismatch(const KernelPart &leaf,
+                                              const ManifestedUnit &bound) {
+  SmallVector<std::string> mismatches;
+  const CostCache::UnitEntry &entry = *leaf.cost.unit;
+  MLIRContext *context = leaf.kernel->getContext();
+  auto parse = [&](const std::string &text) {
+    return cast<DictionaryAttr>(parseAttribute(text, context));
+  };
+  auto multiplicityOf = [&](auto *part, size_t term) {
+    if (part->multiplicity != leaf.multiplicity)
+      mismatches.push_back("term " + std::to_string(term) +
+                           " runs a different number of times");
+  };
+
+  size_t numKernels = 0, numEdges = 0;
+  for (size_t index = 0; index < entry.terms.size();) {
+    const CostCache::UnitEntry::Term &term = entry.terms[index];
+    std::string name = "term " + std::to_string(index) + " (" + term.kind + ")";
+    if (term.kind != "relayout") {
+      auto found = bound.kernels.find(index);
+      ++index;
+      if (found == bound.kernels.end()) {
+        mismatches.push_back(name + " has no kernel");
+        continue;
+      }
+      ++numKernels;
+      const KernelPart &kernel = *found->second;
+      multiplicityOf(&kernel, index - 1);
+      if (!kernel.cost.latency)
+        mismatches.push_back(
+            name + "'s kernel can't be lowered: " + kernel.cost.rejection);
+      FailureOr<std::string> assignment = readTermAssignment(kernel.kernel);
+      if (failed(assignment))
+        mismatches.push_back(name + "'s assignment can't be read");
+      else if (*assignment != term.assignment)
+        mismatches.push_back(name + "'s kernel holds assignment " +
+                             *assignment + ", priced " + term.assignment);
+      continue;
+    }
+
+    size_t first = index;
+    while (index < entry.terms.size() && entry.terms[index].kind == "relayout")
+      ++index;
+    NamedAttrList merged(parse(entry.terms[first].assignment));
+    merged.set("outputs",
+               parse(entry.terms[index - 1].assignment).get("outputs"));
+    DictionaryAttr expected = merged.getDictionary(context);
+    auto found = bound.edges.find(first);
+    if (expected.get("inputs") == expected.get("outputs")) {
+      if (found != bound.edges.end())
+        mismatches.push_back(name + " moves nothing but has an edge");
+      continue;
+    }
+    if (found == bound.edges.end()) {
+      mismatches.push_back(name + " has no edge");
+      continue;
+    }
+    ++numEdges;
+    const CollectivePart &edge = *found->second;
+    multiplicityOf(&edge, first);
+    DictionaryAttr layouts =
+        printTermAssignment(context, TermAssignment{edge.layouts.mesh,
+                                                    {edge.layouts.input},
+                                                    {edge.layouts.output}});
+    if (layouts != expected)
+      mismatches.push_back(name + "'s edge moves " +
+                           mlir::debugString(layouts) + ", priced " +
+                           mlir::debugString(expected));
+    if (!edge.layouts.reducedDigits.empty())
+      mismatches.push_back(name + "'s edge reduces");
+    if (index - first == 1 &&
+        (!edge.cost || static_cast<double>(*edge.cost) != term.latency))
+      mismatches.push_back(
+          name + "'s edge costs " +
+          (edge.cost ? std::to_string(*edge.cost) : edge.unplannable) +
+          ", priced " + std::to_string(term.latency));
+  }
+  if (numKernels != bound.kernels.size() || numEdges != bound.edges.size())
+    mismatches.push_back("the unit's plan became parts that no term stands "
+                         "for");
+  return mismatches;
+}
+
 } // namespace
 
 SmallVector<std::string> describePartsMismatch(const LeafParts &leaf,
                                                const LeafParts &bound) {
   SmallVector<std::string> mismatches;
-  if (leaf.kernels.size() != bound.kernels.size() ||
-      leaf.collectives.size() != bound.collectives.size() ||
-      leaf.identityEdges != bound.identityEdges) {
+  // The bound program's own parts, and its units' manifested ones.
+  std::map<int64_t, ManifestedUnit> units;
+  SmallVector<const KernelPart *> kernels;
+  SmallVector<const CollectivePart *> collectives;
+  for (const KernelPart &part : bound.kernels) {
+    if (auto term = getManifestedTerm(part.kernel))
+      units[term->first].kernels[term->second] = &part;
+    else
+      kernels.push_back(&part);
+  }
+  for (const CollectivePart &part : bound.collectives) {
+    if (auto term = getManifestedTerm(part.collective))
+      units[term->first].edges[term->second] = &part;
+    else
+      collectives.push_back(&part);
+  }
+  // Numbered as if the manifested edges weren't there.
+  SmallVector<size_t> identityEdges;
+  for (size_t index : bound.identityEdges)
+    identityEdges.push_back(
+        index - llvm::count_if(bound.manifestedEdges, [&](size_t manifested) {
+          return manifested < index;
+        }));
+  size_t numUnits = llvm::count_if(leaf.kernels, [](const KernelPart &part) {
+    return part.cost.unit.has_value();
+  });
+  if (leaf.kernels.size() - numUnits != kernels.size() ||
+      numUnits != units.size() ||
+      leaf.collectives.size() != collectives.size() ||
+      leaf.identityEdges != identityEdges) {
     mismatches.push_back("the leaf and the bound program have different "
-                         "kernels, collectives or identity edges");
+                         "kernels, units, collectives or identity edges");
     return mismatches;
   }
-  for (auto [index, kernels] :
-       llvm::enumerate(llvm::zip_equal(leaf.kernels, bound.kernels)))
-    for (std::string &mismatch :
-         describeKernelMismatch(std::get<0>(kernels), std::get<1>(kernels)))
-      mismatches.push_back("kernel " + std::to_string(index) + " " + mismatch);
+  const KernelPart *const *nextKernel = kernels.begin();
+  auto nextUnit = units.begin();
+  for (auto [index, part] : llvm::enumerate(leaf.kernels)) {
+    std::string name = "kernel " + std::to_string(index) + " ";
+    SmallVector<std::string> found =
+        part.cost.unit ? describeUnitMismatch(part, (nextUnit++)->second)
+                       : describeKernelMismatch(part, **nextKernel++);
+    for (std::string &mismatch : found)
+      mismatches.push_back(name + mismatch);
+  }
   for (auto [index, collectives] :
-       llvm::enumerate(llvm::zip_equal(leaf.collectives, bound.collectives)))
+       llvm::enumerate(llvm::zip_equal(leaf.collectives, collectives)))
     for (std::string &mismatch : describeCollectiveMismatch(
-             std::get<0>(collectives), std::get<1>(collectives)))
+             std::get<0>(collectives), *std::get<1>(collectives)))
       mismatches.push_back("collective " + std::to_string(index) + " " +
                            mismatch);
   return mismatches;

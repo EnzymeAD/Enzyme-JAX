@@ -8,6 +8,9 @@ namespace mlir::enzyme::distributed {
 
 void buildDistributedSearchPipelineBeforeCollectiveLowering(
     OpPassManager &pm, llvm::StringRef dumpKernelModulesTo) {
+  // Replaces derivation units by their plans' term kernels and edges, which
+  // the slot refinement and the per-device lowering then treat like any other.
+  pm.addPass(createManifestUnitsPass());
   pm.addPass(createRefinePartitioningSlotsPass());
   // Reads each op's assignment from the refined slots.
   pm.addPass(createPerDeviceLoweringPass());

@@ -13,6 +13,26 @@
 
 namespace mlir::enzyme::distributed {
 
+FailureOr<std::string> unitCacheKey(DistributedKernelOp unit,
+                                    const TermAssignment &contract,
+                                    const CostSetup &setup,
+                                    const MeshCostParams &meshParams) {
+  FailureOr<std::string> fingerprint = kernelFingerprint(unit);
+  if (failed(fingerprint))
+    return failure();
+  // The mesh enters the key through its device numbering as well as its
+  // parameters: two meshes of the same shape and different axis strides place
+  // the contract's digits on different devices.
+  std::string meshStrides;
+  for (PhysicalCommAxisType axis : getPhysicalAxes(setup.mesh))
+    meshStrides += std::to_string(axis.getIdStride()) + ",";
+  return sha256Hex(
+      *fingerprint + "\n" +
+      mlir::debugString(printTermAssignment(unit.getContext(), contract)) +
+      "\n" + setup.backend->name().str() + "\n" + setup.target.cacheKey() +
+      "\n" + meshParamsKey(meshParams) + "\nid strides " + meshStrides);
+}
+
 KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
                                       const KernelReading &reading) {
   MLIRContext *context = kernel.getContext();
@@ -27,32 +47,21 @@ KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
   // A unit is a singleton kernel: its body is the one op and the yield.
   Operation *op = &kernel.getBody().front().front();
   FailureOr<TermAssignment> contract = assignmentFromIR(op, reading);
-  FailureOr<std::string> fingerprint = failure();
+  FailureOr<std::string> key = failure();
   if (succeeded(contract))
-    fingerprint = kernelFingerprint(kernel);
-  if (failed(contract) || failed(fingerprint)) {
+    key = unitCacheKey(kernel, *contract, setup, meshParams);
+  if (failed(contract) || failed(key)) {
     KernelCost cost{std::nullopt, errors.str(), /*cached=*/false};
     cost.unit = rejected();
     return cost;
   }
-  // The mesh enters the key through its device numbering as well as its
-  // parameters: two meshes of the same shape and different axis strides place
-  // the contract's digits on different devices.
-  std::string meshStrides;
-  for (PhysicalCommAxisType axis : getPhysicalAxes(setup.mesh))
-    meshStrides += std::to_string(axis.getIdStride()) + ",";
-  std::string key = sha256Hex(
-      *fingerprint + "\n" +
-      mlir::debugString(printTermAssignment(context, *contract)) + "\n" +
-      setup.backend->name().str() + "\n" + setup.target.cacheKey() + "\n" +
-      meshParamsKey(meshParams) + "\nid strides " + meshStrides);
 
-  std::optional<CostCache::UnitEntry> entry = cache.lookupUnit(key);
+  std::optional<CostCache::UnitEntry> entry = cache.lookupUnit(*key);
   bool cached = entry.has_value();
   if (!entry) {
-    FailureOr<CostCache::UnitEntry> planned = planUnit(op, *contract, key);
+    FailureOr<CostCache::UnitEntry> planned = planUnit(op, *contract, *key);
     entry = succeeded(planned) ? std::move(*planned) : rejected();
-    cache.insertUnit(key, *entry);
+    cache.insertUnit(*key, *entry);
   }
   KernelCost cost{entry->latency, entry->rejection, cached};
   cost.unit = std::move(*entry);

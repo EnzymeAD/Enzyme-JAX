@@ -134,6 +134,15 @@ FailureOr<std::string> kernelFingerprint(DistributedKernelOp kernel);
 // The SHA-256 of `text`, in hex: how the cache levels' keys are digested.
 std::string sha256Hex(llvm::StringRef text);
 
+// The key of the derivation unit `unit` in the unit level of the CostCache,
+// at `contract` (assignmentFromIR of its body op), on the mesh, backend and
+// target of `setup` with `meshParams`. Fails with an error on the unit when its
+// fingerprint can't be built.
+FailureOr<std::string> unitCacheKey(DistributedKernelOp unit,
+                                    const TermAssignment &contract,
+                                    const CostSetup &setup,
+                                    const MeshCostParams &meshParams);
+
 // Prices a kernel's lowered single-device program through the shared
 // CostCache, without lowering the module the kernel sits in.
 //

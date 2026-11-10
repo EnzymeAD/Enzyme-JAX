@@ -378,6 +378,38 @@ def RefinePartitioningSlotsPass
   }];
 }
 
+def ManifestUnitsPass
+    : Pass<"distributed-manifest-units", "::mlir::ModuleOp"> {
+  let summary = "Replaces each derivation unit by its fixed plan: one kernel "
+                "per dft or twiddle term and one edge collective per run of "
+                "relayouts.";
+  let description = [{
+    For each distributed.DistributedKernel marked distributed.derivation_unit,
+    reads the contract of its body op from the kernel's slots, chooses its plan
+    (choosePlan in UnitPlan.h) and replaces the unit by the plan in program
+    form, so the per-device lowering lowers the program the search priced:
+
+    - each dft or twiddle term becomes a kernel whose slots bind every digit
+      of the term's assignment (assignmentToIR) and whose body holds the term
+      as a distributed.Term, beside free reshape and transpose glue that
+      converts the kernel's operand from its producer's view and, in the last
+      kernel, its result to the unit's output view;
+    - each run of consecutive relayouts becomes one edge collective between
+      the kernels around it, or nothing when its two layouts agree.
+
+    When the search priced the unit, the plan must be the one it cached
+    (asserted). Manifested kernels and edges carry
+    distributed.derivation_term = array<i64: unit, term>. Runs on bound IR
+    (every factor physical or device-local), before
+    refine-partitioning-slots.
+  }];
+  let dependentDialects = [
+    "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
+    "mlir::func::FuncDialect", "mlir::stablehlo::StablehloDialect",
+    "mlir::sdy::SdyDialect"
+  ];
+}
+
 def PerDeviceLoweringPass
     : Pass<"distributed-per-device-lowering", "::mlir::ModuleOp"> {
   let summary = "Lowers kernels and edge collectives to per-device form from "

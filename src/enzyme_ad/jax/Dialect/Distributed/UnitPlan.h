@@ -3,6 +3,7 @@
 
 #include "DerivationCache.h"
 
+#include <array>
 #include <string>
 #include <vector>
 
@@ -48,6 +49,13 @@ struct Plan {
   std::vector<TermAssignment> assignments;
 };
 
+// A tensor of a plan seen through one grouping of its digits: per dimension,
+// the plan digits it consists of, major-first. A plan digit is an atom of the
+// plan's derivation IR or a digit of the unit's own batch; its extent is
+// MaterializedPlan::digitExtents[digit]. Two views of one tensor list the same
+// digits, so converting between them is a reshape and a transpose.
+using PlanView = SmallVector<SmallVector<size_t>>;
+
 // A plan together with its derivation IR, which the plan's terms live in.
 struct MaterializedPlan {
   Plan plan;
@@ -64,7 +72,27 @@ struct MaterializedPlan {
   // held in `batchedTerms`.
   SmallVector<Operation *> loweringOps;
   OwningOpRef<func::FuncOp> batchedTerms;
+
+  // How the manifest lays the plan out as program tensors (ManifestUnits.cpp).
+  // - Per term, in IR order: the term in the derivation IR, the views of its
+  //   input and output (the dimensions of its assignment's tensors), and the
+  //   extents of its batch dimensions, which follow its role dimensions
+  //   (getBatchedRoles).
+  // - The views of the contract's input and output: each contract digit is
+  //   the plan digits it stands for, none for a digit of extent 1.
+  SmallVector<GrammarTermOp> terms;
+  SmallVector<std::array<PlanView, 2>> termViews;
+  SmallVector<SmallVector<int64_t>> batchExtents;
+  std::array<PlanView, 2> boundaryViews;
+  SmallVector<uint64_t> digitExtents;
 };
+
+// `roles`, the roles of a one-input, one-output term, with one both-sided axis
+// of each of `batchExtents` appended to its axes and, in order, as dimensions
+// after its own on both sides: the roles of the term applied to tensors that
+// carry a batch.
+OperatorAxesAttr getBatchedRoles(OperatorAxesAttr roles,
+                                 ArrayRef<int64_t> batchExtents);
 
 // The string of `contract` on the axes of the key that `refined`'s axes went
 // to through `axisMap` (as internKey returns it); `keyExtents` are the key

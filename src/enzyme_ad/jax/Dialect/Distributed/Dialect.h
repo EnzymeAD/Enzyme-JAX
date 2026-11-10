@@ -79,6 +79,14 @@ inline constexpr llvm::StringLiteral kShardingChoiceAttrName =
 // operator). Set by cluster-distributed-kernels.
 inline constexpr llvm::StringLiteral kDerivationUnitAttrName =
     "distributed.derivation_unit";
+// Discardable attribute marking a kernel, or the Await of an edge collective,
+// that distributed-manifest-units built from a derivation unit's plan, as
+// array<i64: unit, term>: the unit's position among the module's units and the
+// index of the term (an edge's first relayout) in its plan. The Await carries
+// it because a Collective prints its attributes after its reduction bodies,
+// where a collective without reductions doesn't parse them back.
+inline constexpr llvm::StringLiteral kDerivationTermAttrName =
+    "distributed.derivation_term";
 } // namespace mlir::enzyme::distributed
 
 #endif // ENZYME_AD_JAX_DIALECT_DISTRIBUTED_DIALECT_H
