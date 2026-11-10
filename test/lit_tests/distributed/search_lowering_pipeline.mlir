@@ -1,36 +1,26 @@
-// RUN: enzymexlamlir-opt %s --distributed-search-lowering-pipeline="per-device-lowering=false finalize-schedule=false" | FileCheck %s --check-prefix=NOFINAL
-// RUN: enzymexlamlir-opt %s --distributed-search-lowering-pipeline="per-device-lowering=false finalize-schedule=false" 2>&1 >/dev/null | FileCheck %s --check-prefix=REMARK
+// RUN: enzymexlamlir-opt %s --distributed-search-lowering-pipeline="finalize-schedule=false" | FileCheck %s --check-prefix=NOFINAL
+// RUN: enzymexlamlir-opt %s --distributed-search-lowering-pipeline="finalize-schedule=false" 2>&1 >/dev/null | FileCheck %s --check-prefix=REMARK
 // RUN: rm -rf %t.dir && mkdir -p %t.dir
-// RUN: enzymexlamlir-opt %s --distributed-search-lowering-pipeline="per-device-lowering=false dump-kernel-modules-to=%t.dir finalize-schedule=false" -o /dev/null 2>/dev/null
+// RUN: enzymexlamlir-opt %s --distributed-search-lowering-pipeline="dump-kernel-modules-to=%t.dir finalize-schedule=false" -o /dev/null 2>/dev/null
 // RUN: ls %t.dir | wc -l | FileCheck %s --check-prefix=DUMPCOUNT
 // DUMPCOUNT: 1
-// RUN: enzymexlamlir-opt %s --distributed-search-lowering-pipeline="per-device-lowering=false" | FileCheck %s --check-prefix=FINAL
+// RUN: enzymexlamlir-opt %s --distributed-search-lowering-pipeline | FileCheck %s --check-prefix=FINAL
 
 // End-to-end smoke test for buildDistributedSearchLoweringPipeline
-// (--distributed-search-lowering-pipeline), which otherwise has no lit
-// coverage: a genuine physical all-reduce (mesh0's upper sub-factor of
-// physical_comm_axis<4,2> is reduced then replicated back across it, the
-// "reduced -> replicate" row of the atomic-form design) sitting downstream
-// of a real DistributedKernel, run through all sixteen non-finalization
-// passes in the pipeline. The kernel is intentionally unsharded (an
-// embarrassingly parallel elementwise op, dim_partitioning_axes = [[]]) so
-// RefinePartitioningSlots/CanonicalizeShardedFactorOrder/
-// InlineDeviceLocalAxes -- whose own preconditions are about how
-// DeviceLocalAxis slots are laid out -- have nothing to do here; there is no
-// DeviceLocalAxis in this module at all, only genuine physical mesh axes,
-// so those three passes and the DistributedKernel-shrinking passes around
-// distributed-lower-kernels are exercised as pure pass-throughs and the
-// interesting rewriting happens in distributed-make-replications-explicit
-// and distributed-atomize-collectives right before the final
-// distributed-annotate-kernel-latency.
+// (--distributed-search-lowering-pipeline): a genuine physical all-reduce
+// (mesh0's upper sub-factor of physical_comm_axis<4,2> is reduced then
+// replicated back across it, the "reduced -> replicate" row of the atomic-form
+// design) downstream of a real DistributedKernel. The kernel is intentionally
+// unsharded (an embarrassingly parallel elementwise op,
+// dim_partitioning_axes = [[]]) and the module has no DeviceLocalAxis, so
+// per-device lowering keeps every shape whole and only rebuilds the collective
+// from its two layouts; the interesting rewriting happens in
+// distributed-make-replications-explicit and distributed-atomize-collectives.
 //
 // The full pipeline's IR is not pinned line by line (SSA numbering and
 // structural churn at every stage make that brittle to the point of
 // meaninglessness, per this repo's convention for pipeline-level tests);
 // instead this checks structural anchors.
-//
-// Every run sets per-device-lowering=false: the all-reduce's result is unused,
-// which the per-device lowering rejects.
 //
 // distributed-inline-kernels and distributed-lower-collectives always run
 // regardless of finalize-schedule: every candidate reaching schedule-graph-
@@ -55,7 +45,10 @@
 // the rewritten (not original) collective, checked once against the
 // finalize-schedule=false invocation. That report is a cheap, stable-ish
 // signal that atomize actually ran and succeeded on this collective,
-// following the same REMARK convention as atomize_collectives.mlir.
+// following the same REMARK convention as atomize_collectives.mlir. Only the
+// tensor pair and the reduced digit's pair are checked. The pairs for mesh0.1
+// and mesh1.0, which the value is replicated over on both sides, follow from
+// how the per-device lowering rebuilds the collective and are left unpinned.
 module {
   distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 2>, !distributed.physical_comm_axis<2, 1>]
 
@@ -89,6 +82,8 @@ module {
   %lhs_group_3 = axis.product (%tf0 : !axis.axis_factor<!axis.shape_axis<tensor<8xf32>, 0>, 8, 1>)
   %rhs_group_3 = axis.product (%tf0 : !axis.axis_factor<!axis.shape_axis<tensor<8xf32>, 0>, 8, 1>)
 
+  %none = axis.product ()
+
   %mapping = axis.map %lhs_group_0, %lhs_group_1, %lhs_group_2, %lhs_group_3 to %rhs_group_0, %rhs_group_1, %rhs_group_2, %rhs_group_3 : [!axis.factor_group<2>, !axis.factor_group<2>, !axis.factor_group<2>, !axis.factor_group<8>] [!axis.factor_group<2>, !axis.factor_group<2>, !axis.factor_group<2>, !axis.factor_group<8>]
 
   %input = stablehlo.constant dense<1.0> : tensor<8xf32>
@@ -106,6 +101,9 @@ module {
     stablehlo.return %s : tensor<f32>
   }
   %v = distributed.Await %h : !distributed.asynch_handle<tensor<8xf32>> -> tensor<8xf32>
+  // The per-device lowering rejects an unused collective result; the cast back
+  // to a global value gives it a use.
+  %result = distributed.CastLocalToGlobal %v axes (%none : !axis.factor_group<1>) : tensor<8xf32> -> tensor<8xf32>
 }
 
 // NOFINAL: distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 2>, !distributed.physical_comm_axis<2, 1>]
@@ -127,7 +125,5 @@ module {
 // REMARK-NEXT: in0: 8
 // REMARK-NEXT: out0: 8
 // REMARK-NEXT: reduction0: mesh0.0
-// REMARK-NEXT: pair0: replicate0.0 -> mesh0.0
-// REMARK-NEXT: pair1: mesh0.1 -> mesh0.1
-// REMARK-NEXT: pair2: mesh1.0 -> mesh1.0
-// REMARK-NEXT: pair3: in0.0 -> out0.0
+// REMARK-DAG: : in0.0 -> out0.0
+// REMARK-DAG: : replicate{{[0-9]+}}.0 -> mesh0.0

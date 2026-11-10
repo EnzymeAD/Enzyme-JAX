@@ -1,7 +1,7 @@
 // RUN: enzymexlamlir-opt %s --drop-kernel-body-sharding-attrs | FileCheck %s
 
 // distributed.argument_shardings/output_shardings on ops inside a kernel
-// body are stale once distributed-lower-kernels has consumed them; this
+// body are stale once the kernel has been lowered; this
 // pass drops them unconditionally.
 // CHECK-LABEL: func.func @drops_body_sharding_attrs
 // CHECK: stablehlo.add %arg0, %arg0 : tensor<4xf32>

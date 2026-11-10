@@ -182,8 +182,7 @@ module @negative_kernel_operand_not_per_device {
 
 // -----
 
-// A sharded dense constant Shardy can't slice, nested in a region: the error is
-// the one distributed-lower-kernels gives.
+// A sharded dense constant Shardy can't slice, nested in a region.
 module @negative_dense_constant_nested {
   func.func @main() {
     return

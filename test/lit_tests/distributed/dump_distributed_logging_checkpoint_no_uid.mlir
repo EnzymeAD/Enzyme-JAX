@@ -5,9 +5,7 @@
 // search stamps its winner's uid on the module after binding the winner's
 // decisions). The checkpoint-dump passes of a pipeline run on a module with a
 // root and no uid must do nothing: no crash and no stray log entry.
-// The input's collective result is unused, which the per-device lowering
-// rejects, so this run sets per-device-lowering=false.
-// RUN: enzymexlamlir-opt %s --set-distributed-logging="root=%t.dir module-name=winner" --distributed-search-lowering-pipeline="per-device-lowering=false" -o %t.out.mlir
+// RUN: enzymexlamlir-opt %s --set-distributed-logging="root=%t.dir module-name=winner" --distributed-search-lowering-pipeline -o %t.out.mlir
 // RUN: FileCheck %s < %t.out.mlir
 // RUN: find %t.dir/winner-*/Candidates -mindepth 1 | wc -l | FileCheck %s --check-prefix=NOCANDIDATES
 
@@ -71,4 +69,8 @@ module {
     stablehlo.return %s : tensor<f32>
   }
   %v = distributed.Await %h : !distributed.asynch_handle<tensor<8xf32>> -> tensor<8xf32>
+  // The per-device lowering rejects an unused collective result; the cast back
+  // to a global value gives it a use.
+  %none = axis.product ()
+  %result = distributed.CastLocalToGlobal %v axes (%none : !axis.factor_group<1>) : tensor<8xf32> -> tensor<8xf32>
 }

@@ -1,6 +1,6 @@
-// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-search-lowering-pipeline="finalize-schedule=false per-device-lowering=true" %s | FileCheck %s --implicit-check-not=distributed.Collective --implicit-check-not=distributed.DistributedKernel
+// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-search-lowering-pipeline="finalize-schedule=false" %s | FileCheck %s --implicit-check-not=distributed.Collective --implicit-check-not=distributed.DistributedKernel
 
-// With per-device-lowering, an edge collective reaches the pipeline's collective
+// With per-device lowering, an edge collective reaches the pipeline's collective
 // lowering as the one atomic collective between its two layouts, and ends as
 // the StableHLO primitive for that movement, with no distributed op left. The
 // inputs are refined-form IR, as for distributed-per-device-lowering.

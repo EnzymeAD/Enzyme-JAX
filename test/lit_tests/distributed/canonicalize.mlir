@@ -1,8 +1,7 @@
 // RUN: enzymexlamlir-opt --canonicalize --cse %s | FileCheck %s
 
 // General home for testing --canonicalize/--cse behavior on the distributed
-// dialect's own ops (as opposed to a specific pass like
-// canonicalize-sharded-factor-order.mlir).
+// dialect's own ops, as opposed to the tests of a specific pass.
 
 // LogicalMeshAxesOp and DeviceLocalAxisOp share the exact same
 // canonicalization story (see PruneUnusedMetadataAxis in AxisOps.cpp):
