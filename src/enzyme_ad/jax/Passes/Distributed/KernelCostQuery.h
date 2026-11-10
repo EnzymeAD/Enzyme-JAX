@@ -1,6 +1,7 @@
 #ifndef ENZYME_AD_JAX_PASSES_DISTRIBUTED_KERNEL_COST_QUERY_H
 #define ENZYME_AD_JAX_PASSES_DISTRIBUTED_KERNEL_COST_QUERY_H
 
+#include "mlir/IR/Diagnostics.h"
 #include "mlir/Pass/PassManager.h"
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/CostBackend.h"
@@ -57,6 +58,35 @@ FailureOr<CostCache::AnnotatedKernel> annotateAndCache(CostCache &cache,
                                                        CostBackend &backend,
                                                        const CostTarget &target,
                                                        ModuleOp kernelModule);
+
+// Collects the errors emitted while it is alive, with their locations and
+// notes, so a failure can be cached or reported at the place that asked. Other
+// diagnostics pass through.
+class ErrorCollector {
+public:
+  // `fallback` is what str() says when a failure emitted no error.
+  ErrorCollector(MLIRContext *context, std::string fallback)
+      : fallback(std::move(fallback)),
+        handler(context, [this](Diagnostic &diagnostic) {
+          if (diagnostic.getSeverity() != DiagnosticSeverity::Error)
+            return failure();
+          llvm::raw_string_ostream os(messages);
+          if (!messages.empty())
+            os << "; ";
+          os << diagnostic.getLocation() << ": " << diagnostic.str();
+          for (Diagnostic &note : diagnostic.getNotes())
+            os << " (note " << note.getLocation() << ": " << note.str() << ")";
+          return success();
+        }) {}
+
+  // The errors joined, or the fallback when none was emitted.
+  std::string str() const { return messages.empty() ? fallback : messages; }
+
+private:
+  std::string fallback;
+  std::string messages;
+  ScopedDiagnosticHandler handler;
+};
 
 // What KernelCostQuery::price returns.
 struct KernelCost {

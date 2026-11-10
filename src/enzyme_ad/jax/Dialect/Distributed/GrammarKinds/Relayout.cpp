@@ -337,8 +337,9 @@ FailureOr<std::optional<NormalizedCollective>>
 collectiveFromLayouts(PhysicalMeshOp mesh, const TermMesh &termMesh,
                       const TensorAssignment &input,
                       const TensorAssignment &output, Type elementType,
-                      Location loc) {
-  if (sameTensorAssignment(input, output))
+                      Location loc,
+                      std::optional<RelayoutReduction> reduction) {
+  if (!reduction && sameTensorAssignment(input, output))
     return std::optional<NormalizedCollective>();
   RankedTensorType inputType = getLocalType(input, elementType);
   RankedTensorType outputType = getLocalType(output, elementType);
@@ -348,7 +349,7 @@ collectiveFromLayouts(PhysicalMeshOp mesh, const TermMesh &termMesh,
           ValueRange localInputs) -> FailureOr<SmallVector<Value>> {
         FailureOr<Value> moved = buildRelayoutCollective(
             context.builder, context.loc, mesh, termMesh, input, output,
-            localInputs[0], outputType);
+            localInputs[0], outputType, reduction);
         if (failed(moved))
           return failure();
         return SmallVector<Value>{*moved};

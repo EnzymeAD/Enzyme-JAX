@@ -12,6 +12,15 @@ namespace mlir::enzyme::distributed {
 // results.
 bool checkRankedTensors(Operation *op);
 
+// The body of the one reduction group of `collective` that reduces over
+// physical digits, which a per-device collective carries; the factors of its
+// groups are read through `resolve`. Reports an error on `collective` and
+// returns null if there are several such groups or the body isn't one that
+// stablehlo::classifyReduceBlockKind recognizes. The collective must reduce
+// over some physical digit.
+Region *getCarriedReductionBody(DistributedCollectiveOp collective,
+                                SlotResolver resolve = readSlotFactors);
+
 // Lowers one kernel as distributed-per-device-lowering does: reads its
 // assignment and classifies its body ops, then rewrites it to the per-device
 // types of its operands and results, with base-case ops lowered directly and

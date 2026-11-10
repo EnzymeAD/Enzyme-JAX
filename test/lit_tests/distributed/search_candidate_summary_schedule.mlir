@@ -1,11 +1,15 @@
 // RUN: rm -rf %t.dir && mkdir -p %t.dir
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=testmod" --distributed-search-strategies="search-strategy=beam beam-size=200" %s -o /dev/null
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=testmod" --distributed-search-strategies="search-strategy=beam beam-size=200 check-parts=all" %s -o /dev/null
 // RUN: find %t.dir/testmod-*/Candidates -mindepth 1 -maxdepth 1 | wc -l | FileCheck %s --check-prefix=CANDIDATECOUNT
 // RUN: find %t.dir/testmod-*/Candidates -name info.json | wc -l | FileCheck %s --check-prefix=INFOCOUNT
 // RUN: find %t.dir/testmod-*/Candidates -name schedule.json | wc -l | FileCheck %s --check-prefix=SCHEDULECOUNT
 // RUN: cat %t.dir/testmod-*/Candidates/13/info.json | FileCheck %s --check-prefix=WINNERINFO
 // RUN: cat %t.dir/testmod-*/Candidates/13/schedule.json | FileCheck %s --check-prefix=WINNERSCHEDULE
 // RUN: cat %t.dir/testmod-*/Candidates/4/info.json | FileCheck %s --check-prefix=PARENTINFO
+
+// The search runs with check-parts=all, which fails it if any candidate's
+// parts read from the search's decisions differ from the parts read from its
+// IR with the decisions applied (see search_leaf_parts.mlir).
 
 // This module is the same tiny 2-logical-axis fixture
 // search_candidate_uid_lineage.mlir uses (reused for its shape only, per this

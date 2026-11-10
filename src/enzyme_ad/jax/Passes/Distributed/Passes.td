@@ -927,7 +927,8 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"surrogatePool", "surrogate-pool", "unsigned", "0", "For search-strategy=twostage: how many candidates to rank with the surrogate before exactly evaluating the best K. Ranking needs no IR lowering, so the pool should exceed K. 0 means 10x K. Default: 0">,
     Option<"surrogatePrior", "surrogate-prior", "double", "0.0", "Weight of a surrogate prior on MCTS's UCB score, PUCT-style. 0 leaves MCTS unchanged. Default: 0.0">,
     Option<"surrogateDump", "surrogate-dump", "std::string", "\"\"", "Write the fitted surrogate weights and their training data to this path, so the fit can be checked against another solver. Default: empty">,
-    Option<"surrogateTarget", "surrogate-target", "std::string", "\"log\"", "What the surrogate regresses on: 'log', which keeps every prediction positive, or 'linear'. Default: log">
+    Option<"surrogateTarget", "surrogate-target", "std::string", "\"log\"", "What the surrogate regresses on: 'log', which keeps every prediction positive, or 'linear'. Default: log">,
+    Option<"checkParts", "check-parts", "std::string", "\"\"", "Debug check of the leaf pricing: for the first N scored candidates ('all' for every one; empty for none), compares the parts read from the search leaf (each kernel's slots and assignment, each edge collective's layouts and normal form) with the same parts read from the candidate's IR with its decisions applied. Both readings price through the same cache, so prices are not checked independently. A difference fails the search, or with fail-on-bad-candidate off makes the candidate score -inf. Default: empty">
   ];
 }
 

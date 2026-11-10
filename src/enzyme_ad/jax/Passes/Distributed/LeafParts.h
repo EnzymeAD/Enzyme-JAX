@@ -1,0 +1,129 @@
+#ifndef ENZYME_AD_JAX_PASSES_DISTRIBUTED_LEAF_PARTS_H
+#define ENZYME_AD_JAX_PASSES_DISTRIBUTED_LEAF_PARTS_H
+
+#include "src/enzyme_ad/jax/Dialect/Distributed/CollectiveCost.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/NormalizedCollective.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
+
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/Support/JSON.h"
+
+#include <functional>
+#include <optional>
+#include <string>
+#include <vector>
+
+// The pieces a candidate is priced from, computed from a completed search leaf
+// without binding the leaf's decisions into IR or running the lowering passes:
+// each kernel's price at its slot assignment, and each edge collective's
+// layouts and normal form.
+
+namespace mlir::enzyme::distributed {
+
+// The factors the search decided for each logical axis, major-first. Every
+// logical axis a slot of the program uses must have its full extent covered
+// (a completed leaf does), by physical factors of the module's
+// GetPhysicalMeshAxes and by device-local factors.
+using LeafBindings =
+    llvm::DenseMap<Value, SmallVector<TypedValue<axis::AxisFactorType>>>;
+
+// The resolver of the slots of the unbound program under `bindings`: a slot's
+// logical factor reads as the factors decided for its axis, and every other
+// factor as readFactor does. It gives what readSlotFactors gives on the module
+// with the decisions applied, so the readers of OpAssignments.h run on the
+// unbound program unchanged. `bindings` must outlive the resolver.
+std::function<FailureOr<SlotFactors>(Value)>
+leafResolver(const LeafBindings &bindings);
+
+// What is fixed across the leaves of one search: the program's kernels and edge
+// collectives, how many times each runs, and the mesh and cost setup.
+struct PreparedProgram {
+  struct Kernel {
+    DistributedKernelOp op;
+    int64_t multiplicity;
+  };
+  struct Edge {
+    DistributedCollectiveOp op;
+    int64_t multiplicity;
+  };
+
+  CostSetup setup;
+  MeshCostParams meshParams;
+  // In program order. Ops no call path from main reaches are left out.
+  SmallVector<Kernel> kernels;
+  SmallVector<Edge> edges;
+
+  // Emits an error and fails when there is no unique mesh, no backend for its
+  // device_target, or a call cycle ("call cycle through <function>").
+  // `module` must outlive the result.
+  //
+  // A kernel or edge runs once per path of calls from main to its function (the
+  // schedule simulator enters a callee once per call site), and once if it sits
+  // in main or outside any function.
+  static FailureOr<PreparedProgram> build(ModuleOp module);
+};
+
+// One kernel at a leaf.
+struct KernelPart {
+  DistributedKernelOp kernel;
+  int64_t multiplicity = 1;
+  // The factors of each of the kernel's slots, and the assignment of its
+  // operands and results they give.
+  SmallVector<SlotFactors> slots;
+  TermAssignment assignment;
+  // The part of the slots the kernel's lowering depends on (canonicalSlots).
+  std::string canonicalSlots;
+  // Empty until priced.
+  KernelCost cost;
+};
+
+// One edge collective at a leaf that is not an identity: its layouts differ, or
+// it reduces over a mesh digit.
+struct CollectivePart {
+  DistributedCollectiveOp collective;
+  int64_t multiplicity = 1;
+  CollectiveLayouts layouts;
+  NormalizedCollective normalized;
+  // The sum of the plan's step durations in nanoseconds, or why the collective
+  // can't be planned.
+  std::optional<int64_t> cost;
+  std::string unplannable;
+};
+
+struct LeafParts {
+  std::vector<KernelPart> kernels;
+  std::vector<CollectivePart> collectives;
+  // Indices into PreparedProgram::edges of the edges that move nothing: they
+  // lower to their input, so they have no part.
+  SmallVector<size_t> identityEdges;
+};
+
+// Reads `kernel`'s slots through `resolve`, and prices it through `query`
+// unless that is null.
+FailureOr<KernelPart> readKernelPart(DistributedKernelOp kernel,
+                                     int64_t multiplicity, SlotResolver resolve,
+                                     KernelCostQuery *query = nullptr);
+
+// The parts of the program at the leaf `resolve` reads. Kernels are priced
+// through `query`, collectives through plan() memoized in the CostCache. A
+// kernel that can't be lowered, a collective that can't be planned and a
+// reduction the per-device lowering can't carry are recorded in their parts,
+// not failures. Fails, with errors emitted, only when a slot or an edge's
+// layouts can't be read.
+FailureOr<LeafParts> leafParts(const PreparedProgram &program,
+                               KernelCostQuery &query, SlotResolver resolve);
+
+// What differs between the parts of the same program read two ways (the leaf's
+// resolver against the factors in IR the decisions were applied to), one
+// description per difference, empty when they agree.
+SmallVector<std::string> describePartsMismatch(const LeafParts &leaf,
+                                               const LeafParts &bound);
+SmallVector<std::string> describeKernelMismatch(const KernelPart &leaf,
+                                                const KernelPart &bound);
+
+// The parts as the JSON of a candidate's parts.json.
+llvm::json::Value partsToJson(const LeafParts &parts);
+
+} // namespace mlir::enzyme::distributed
+
+#endif // ENZYME_AD_JAX_PASSES_DISTRIBUTED_LEAF_PARTS_H

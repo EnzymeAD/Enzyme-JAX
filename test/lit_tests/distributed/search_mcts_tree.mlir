@@ -1,9 +1,14 @@
 // RUN: rm -rf %t.a && mkdir -p %t.a
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh448 device_target \"cpu\" axes [!distributed.physical_comm_axis<4, 32>,!distributed.physical_comm_axis<4, 8>, !distributed.physical_comm_axis<8, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.a module-name=testmod" --distributed-search-strategies="search-strategy=mcts search-samples=32 search-seed=1" %s -o /dev/null 2>/dev/null
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh448 device_target \"cpu\" axes [!distributed.physical_comm_axis<4, 32>,!distributed.physical_comm_axis<4, 8>, !distributed.physical_comm_axis<8, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.a module-name=testmod" --distributed-search-strategies="search-strategy=mcts search-samples=32 search-seed=1 check-parts=all" %s -o /dev/null 2>/dev/null
 // RUN: rm -rf %t.b && mkdir -p %t.b
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh448 device_target \"cpu\" axes [!distributed.physical_comm_axis<4, 32>,!distributed.physical_comm_axis<4, 8>, !distributed.physical_comm_axis<8, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.b module-name=testmod" --distributed-search-strategies="search-strategy=mcts search-samples=32 search-seed=1" %s -o /dev/null 2>/dev/null
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh448 device_target \"cpu\" axes [!distributed.physical_comm_axis<4, 32>,!distributed.physical_comm_axis<4, 8>, !distributed.physical_comm_axis<8, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.b module-name=testmod" --distributed-search-strategies="search-strategy=mcts search-samples=32 search-seed=1 check-parts=all" %s -o /dev/null 2>/dev/null
 // RUN: diff %t.a/testmod-*/Main/info.json %t.b/testmod-*/Main/info.json
 // RUN: cat %t.a/testmod-*/Main/info.json | FileCheck %s
+
+// Both searches run with check-parts=all, which fails them if any candidate's
+// parts read from the search's decisions differ from the parts read from its
+// IR with the decisions applied. On this 3-axis mesh the decisions split axes
+// over several physical factors and device-local factors.
 
 // MCTS keeps its per-node statistics in a llvm::DenseMap<const Node *,
 // UctStats<Node>>, which moves every value when it grows, so nothing may hold

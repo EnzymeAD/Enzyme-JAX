@@ -1,4 +1,5 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/BeamSearchDriver.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LogicalAxisOverlap.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ReplayTree.h"
@@ -17,6 +18,7 @@
 #include "mlir/Support/DebugStringHelper.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/Path.h"
@@ -858,9 +860,9 @@ public:
       auto availableSnapshot = node.getAvailableSpace(); // stable copy
       bool took = false;
       for (auto physicalFactor : availableSnapshot) {
-        int64_t chunk = nextChunkSize(
-            extentRemaining, getFactorExtent(physicalFactor->get()),
-            maxDecisionExtent);
+        int64_t chunk = nextChunkSize(extentRemaining,
+                                      getFactorExtent(physicalFactor->get()),
+                                      maxDecisionExtent);
         if (chunk == 1)
           continue;
         applyChunkDecision(node, physicalFactor,
@@ -946,6 +948,24 @@ static OwningOpRef<ModuleOp> cloneAndApplyDecisions(
       /*finalizeSchedule=*/false, /*reorderForLogging=*/loggingActive,
       /*perDeviceLowering=*/false);
   pipelineOk = succeeded(pm.run(*clonedModule));
+  return clonedModule;
+}
+
+// Clones `originalModule` and applies `node`'s decisions to the clone, without
+// lowering it: the IR the leaf's parts are checked against. Null when applying
+// the decisions fails.
+static OwningOpRef<ModuleOp>
+cloneAndBindDecisions(ModuleOp originalModule,
+                      const std::shared_ptr<StrategySearchNode> &node,
+                      bool disableVerifier) {
+  IRMapping mapper;
+  OwningOpRef<ModuleOp> clonedModule(
+      cast<ModuleOp>(originalModule->clone(mapper)));
+  PassManager pm(originalModule.getContext(), ModuleOp::getOperationName());
+  pm.enableVerifier(!disableVerifier);
+  pm.addPass(ApplyPartialDecisions::create(node, mapper));
+  if (failed(pm.run(*clonedModule)))
+    return nullptr;
   return clonedModule;
 }
 
@@ -1136,8 +1156,8 @@ appendScheduleNodes(const ScheduleGraph &graph, const TimelineResult &timeline,
 static llvm::json::Array axisBindingsToJson(const StrategySearchNode &node) {
   llvm::json::Array result;
   for (TypedValue<LogicalMeshAxisType> axis : node.getAxes()) {
-    auto loggingId =
-        axis.getDefiningOp()->getAttrOfType<IntegerAttr>("distributed.logging_id");
+    auto loggingId = axis.getDefiningOp()->getAttrOfType<IntegerAttr>(
+        "distributed.logging_id");
     assert(loggingId && "writeLogicalAxesJson stamps every LogicalMeshAxesOp "
                         "in the module before the search that builds `axes` "
                         "runs");
@@ -1154,7 +1174,7 @@ static llvm::json::Array axisBindingsToJson(const StrategySearchNode &node) {
 
 // Writes info.json into Candidates/<uid>/ for one scored search candidate,
 // plus schedule.json when `schedule` is present (a feasible, fully simulated
-// candidate).
+// candidate) and parts.json when `parts` is (see leafParts).
 //
 // Called for every scored candidate, failed ones included. A failed candidate
 // (pipeline or schedule graph) has no `schedule`, so its info.json has no
@@ -1173,7 +1193,8 @@ static LogicalResult writeCandidateLog(
     const std::optional<ScoredSchedule> &schedule,
     std::optional<int64_t> numCollectivesBefore,
     std::optional<int64_t> numCollectivesAfter, int64_t scoredSequence,
-    int64_t scoredAtMs, double runningBestScore) {
+    int64_t scoredAtMs, double runningBestScore,
+    const std::optional<llvm::json::Value> &parts) {
   llvm::SmallString<128> candidateDir(loggingRoot);
   llvm::sys::path::append(candidateDir, "Candidates",
                           llvm::Twine(node.getUid()));
@@ -1211,6 +1232,13 @@ static LogicalResult writeCandidateLog(
   if (failed(writeJsonAtomically(originalModule, infoPath,
                                  llvm::json::Value(std::move(info)))))
     return failure();
+
+  if (parts) {
+    llvm::SmallString<128> partsPath(candidateDir);
+    llvm::sys::path::append(partsPath, "parts.json");
+    if (failed(writeJsonAtomically(originalModule, partsPath, *parts)))
+      return failure();
+  }
 
   if (!schedule)
     return success();
@@ -1268,6 +1296,18 @@ static std::optional<int64_t> getLoggedCollectiveCount(ModuleOp module,
   return std::nullopt;
 }
 
+// What reading a leaf's parts needs, built once per search.
+struct LeafPartsContext {
+  LeafPartsContext(PreparedProgram preparedProgram, size_t checks)
+      : program(std::move(preparedProgram)), query(program.setup),
+        checksRemaining(checks) {}
+
+  PreparedProgram program;
+  KernelCostQuery query;
+  // How many more candidates check-parts compares.
+  size_t checksRemaining;
+};
+
 class StrategyScorer : public BeamSearchScorerBase<StrategySearchNode> {
   ModuleOp originalModule;
   bool dumpCandidates;
@@ -1277,6 +1317,8 @@ class StrategyScorer : public BeamSearchScorerBase<StrategySearchNode> {
   bool &sawBadCandidate;
   BeamSearchQueueBase<StrategySearchNode> &queue;
   StrategyCompleterBase &completer;
+  // Null when no leaf parts are wanted (no logging, no check-parts).
+  LeafPartsContext *partsContext;
   size_t numScored = 0;
   // Candidates that failed to produce a schedule: the nested PassManager in
   // cloneAndApplyDecisions failed (pipelineOk=false) or the lowered module's
@@ -1299,16 +1341,98 @@ public:
                  bool disableVerifier, llvm::StringRef dumpKernelModulesTo,
                  bool failOnBadCandidate, bool &sawBadCandidate,
                  BeamSearchQueueBase<StrategySearchNode> &queue,
-                 StrategyCompleterBase &completer)
+                 StrategyCompleterBase &completer,
+                 LeafPartsContext *partsContext)
       : originalModule(originalModule), dumpCandidates(dumpCandidates),
         disableVerifier(disableVerifier),
         dumpKernelModulesTo(dumpKernelModulesTo),
         failOnBadCandidate(failOnBadCandidate),
-        sawBadCandidate(sawBadCandidate), queue(queue), completer(completer) {}
+        sawBadCandidate(sawBadCandidate), queue(queue), completer(completer),
+        partsContext(partsContext) {}
 
   // Search statistics: candidates scored, and how many failed.
   size_t getNumScored() const { return numScored; }
   size_t getNumPipelineErrors() const { return numPipelineErrors; }
+
+  // Reads the parts of the completed candidate from the search leaf, and
+  // returns them as the content of its parts.json. With `check`, also compares
+  // them with the parts read from the IR the decisions are applied to (the
+  // slots, assignments, layouts and normal forms; both sides price through the
+  // same cache, so prices are not independently checked). A difference is
+  // reported by reportPartsMismatch and sets `mismatch`. A leaf whose parts
+  // can't be read gets an error entry instead, since scoring doesn't depend on
+  // parts.
+  llvm::json::Value
+  readLeafParts(const std::shared_ptr<StrategySearchNode> &completedNode,
+                bool check, bool &mismatch) {
+    uint64_t uid = completedNode->getUid();
+
+    LeafBindings bindings;
+    for (auto &[axis, factors] : completedNode->getPartialDecisions())
+      bindings[axis] = factors;
+    std::function<FailureOr<SlotFactors>(Value)> resolve =
+        leafResolver(bindings);
+    std::string readError;
+    FailureOr<LeafParts> parts = failure();
+    {
+      ErrorCollector errors(originalModule.getContext(),
+                            "the leaf's parts can't be read");
+      parts = leafParts(partsContext->program, partsContext->query, resolve);
+      readError = errors.str();
+    }
+    if (failed(parts)) {
+      if (check) {
+        reportPartsMismatch(uid,
+                            "the leaf's parts can't be read: " + readError);
+        mismatch = true;
+      }
+      return llvm::json::Object{{"error", readError}};
+    }
+    if (check) {
+      std::string difference = compareWithBoundParts(completedNode, *parts);
+      if (!difference.empty()) {
+        reportPartsMismatch(uid, difference);
+        mismatch = true;
+      }
+    }
+    return partsToJson(*parts);
+  }
+
+  // What differs between `leaf` and the parts read from the candidate's IR with
+  // its decisions applied, empty if nothing.
+  std::string compareWithBoundParts(
+      const std::shared_ptr<StrategySearchNode> &completedNode,
+      const LeafParts &leaf) {
+    OwningOpRef<ModuleOp> bound =
+        cloneAndBindDecisions(originalModule, completedNode, disableVerifier);
+    if (!bound)
+      return "applying the decisions to a clone failed";
+    ErrorCollector errors(originalModule.getContext(),
+                          "the bound program's parts can't be read");
+    FailureOr<PreparedProgram> boundProgram = PreparedProgram::build(*bound);
+    if (failed(boundProgram))
+      return errors.str();
+    FailureOr<LeafParts> boundParts =
+        leafParts(*boundProgram, partsContext->query, readSlotFactors);
+    if (failed(boundParts))
+      return errors.str();
+    return llvm::join(describePartsMismatch(leaf, *boundParts), "; ");
+  }
+
+  // Reports a check-parts failure. Like a bad candidate, it ends the search
+  // under fail-on-bad-candidate; without it the candidate scores -infinity.
+  void reportPartsMismatch(uint64_t uid, const std::string &difference) {
+    if (sawBadCandidate)
+      return;
+    mlir::emitError(originalModule.getLoc())
+        << "distributed-search-strategies: check-parts mismatch for search "
+           "candidate uid="
+        << uid << ": " << difference;
+    if (failOnBadCandidate) {
+      sawBadCandidate = true;
+      queue.abort();
+    }
+  }
 
   // Applies and lowers the candidate's decisions on a clone, then scores it.
   // Pipeline:
@@ -1365,7 +1489,6 @@ public:
     const bool candidateOk = schedule.has_value();
     if (!candidateOk)
       ++numPipelineErrors;
-    bestScoreSoFar = std::max(bestScoreSoFar, result);
 
     // Stamped by the 02-before-collectives and 03-final checkpoints (see
     // DumpDistributedLoggingCheckpointPass), so absent on a pipeline failure
@@ -1378,12 +1501,30 @@ public:
           *clonedModule, "distributed.logging_num_collectives_after");
     }
 
+    // The parts are read only if something consumes them: the candidate log,
+    // or a check-parts comparison, which only a candidate that lowered takes
+    // (a failed one reports its own error).
+    auto loggingRoot =
+        originalModule->getAttrOfType<StringAttr>("distributed.logging_root");
+    std::optional<llvm::json::Value> parts;
+    if (partsContext) {
+      bool check = candidateOk && partsContext->checksRemaining > 0;
+      if (check)
+        --partsContext->checksRemaining;
+      if (check || loggingRoot) {
+        bool mismatch = false;
+        parts = readLeafParts(completedNode, check, mismatch);
+        if (mismatch)
+          result = -std::numeric_limits<double>::infinity();
+      }
+    }
+    bestScoreSoFar = std::max(bestScoreSoFar, result);
+
     // Every scored candidate is logged, not only finalized ones, so the search
     // tree can be reconstructed afterward (see writeCandidateLog). numScored
     // was already incremented above, so it doubles directly as this
     // candidate's 1-indexed scoredSequence.
-    if (auto loggingRoot = originalModule->getAttrOfType<StringAttr>(
-            "distributed.logging_root")) {
+    if (loggingRoot) {
       int64_t elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                               std::chrono::steady_clock::now() - startTime)
                               .count();
@@ -1397,7 +1538,7 @@ public:
               originalModule, loggingRoot.getValue(), *completedNode,
               candidateOk, result, schedule, numCollectivesBefore,
               numCollectivesAfter, static_cast<int64_t>(numScored), elapsedMs,
-              bestScoreSoFar))) {
+              bestScoreSoFar, parts))) {
         // A write failure (already reported by writeCandidateLog) indicates a
         // broken logging destination, e.g. a full or unwritable disk. Abort
         // the whole search, as fail-on-bad-candidate does for a failed
@@ -1863,9 +2004,30 @@ struct DistributedSearchStrategiesPass
     StrategyInOrderCompleter completer(overlap, builder, physicalAxes,
                                        moduleOp.getLoc(), maxDecisionExtent);
     bool sawBadCandidate = false;
+
+    // Leaf parts are read for the candidate logs and for check-parts.
+    size_t partsToCheck = 0;
+    if (checkParts == "all") {
+      partsToCheck = std::numeric_limits<size_t>::max();
+    } else if (!checkParts.empty() &&
+               llvm::StringRef(checkParts).getAsInteger(10, partsToCheck)) {
+      moduleOp.emitError() << "distributed-search-strategies: check-parts "
+                              "must be empty, 'all' or a count, got '"
+                           << checkParts << "'";
+      return signalPassFailure();
+    }
+    std::optional<LeafPartsContext> partsContext;
+    if (partsToCheck > 0 || moduleOp->hasAttr("distributed.logging_root")) {
+      FailureOr<PreparedProgram> program = PreparedProgram::build(moduleOp);
+      if (failed(program))
+        return signalPassFailure();
+      partsContext.emplace(std::move(*program), partsToCheck);
+    }
+
     StrategyScorer scorer(moduleOp, dumpCandidates, disableVerifier,
                           dumpKernelModulesTo, failOnBadCandidate,
-                          sawBadCandidate, queue, completer);
+                          sawBadCandidate, queue, completer,
+                          partsContext ? &*partsContext : nullptr);
 
     if (uctBackup != "mean" && uctBackup != "max") {
       moduleOp.emitError() << "distributed-search-strategies: unknown "

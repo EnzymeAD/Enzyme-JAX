@@ -137,34 +137,6 @@ std::string canonicalSlots(const KernelReading &reading) {
 
 namespace {
 
-// Collects the errors emitted while it is alive, with their locations and
-// notes, so a rejection can be cached and reported at the place that asked.
-// Other diagnostics pass through.
-class ErrorCollector {
-public:
-  explicit ErrorCollector(MLIRContext *context)
-      : handler(context, [this](Diagnostic &diagnostic) {
-          if (diagnostic.getSeverity() != DiagnosticSeverity::Error)
-            return failure();
-          llvm::raw_string_ostream os(messages);
-          if (!messages.empty())
-            os << "; ";
-          os << diagnostic.getLocation() << ": " << diagnostic.str();
-          for (Diagnostic &note : diagnostic.getNotes())
-            os << " (note " << note.getLocation() << ": " << note.str() << ")";
-          return success();
-        }) {}
-
-  // The errors joined, or a generic reason when the failure emitted none.
-  std::string str() const {
-    return messages.empty() ? "the kernel can't be lowered" : messages;
-  }
-
-private:
-  std::string messages;
-  ScopedDiagnosticHandler handler;
-};
-
 // Everything that determines a kernel's lowering besides its slots: its
 // standalone body module, shardings and types, hashed.
 FailureOr<std::string> kernelFingerprint(DistributedKernelOp kernel) {
@@ -305,7 +277,7 @@ FailureOr<std::string> KernelCostQuery::lower(DistributedKernelOp kernel,
 KernelCost KernelCostQuery::price(DistributedKernelOp kernel,
                                   const KernelReading &reading) {
   CostCache &cache = getCostCache(kernel.getContext());
-  ErrorCollector errors(kernel.getContext());
+  ErrorCollector errors(kernel.getContext(), "the kernel can't be lowered");
 
   FailureOr<std::string> fingerprint = kernelFingerprint(kernel);
   if (failed(fingerprint))

@@ -626,25 +626,24 @@ bool readKernel(DistributedKernelOp kernel, Readings &readings) {
   return true;
 }
 
+} // namespace
+
 // Whether `group` has a physical factor of extent above 1. Device-local factors
 // don't count, since the kernel producing the operand has already reduced them.
-bool hasPhysicalFactor(Value group) {
-  FailureOr<SmallVector<TypedValue<axis::AxisFactorType>>> factors =
-      axis::getProductProvenanceFactors(
-          cast<TypedValue<axis::FactorGroupType>>(group));
-  assert(succeeded(factors) && "a reduction group is an axis.product");
-  return llvm::any_of(*factors, isPhysicalFactor);
+static bool hasPhysicalFactor(Value group, SlotResolver resolve) {
+  FailureOr<SlotFactors> factors = resolve(group);
+  assert(succeeded(factors) && "collectiveLayouts already read this group");
+  return llvm::any_of(*factors, [](const SlotFactor &factor) {
+    return factor.kind == SlotFactor::Kind::Physical && factor.extent > 1;
+  });
 }
 
-// The body of the one reduction group of `collective` that reduces over
-// physical digits, which the rebuilt collective carries. Reports an error on
-// `collective` and returns null if there are several such groups or the body
-// isn't one that stablehlo::classifyReduceBlockKind recognizes.
-Region *getCarriedReductionBody(DistributedCollectiveOp collective) {
+Region *getCarriedReductionBody(DistributedCollectiveOp collective,
+                                SlotResolver resolve) {
   Region *carried = nullptr;
   for (auto [group, body] : llvm::zip_equal(collective.getReductionGroups(),
                                             collective.getReductionBodies())) {
-    if (!hasPhysicalFactor(group))
+    if (!hasPhysicalFactor(group, resolve))
       continue;
     if (carried) {
       collective.emitError() << "the per-device lowering carries one "
@@ -663,6 +662,8 @@ Region *getCarriedReductionBody(DistributedCollectiveOp collective) {
   }
   return carried;
 }
+
+namespace {
 
 bool readCollective(DistributedCollectiveOp collective, Readings &readings) {
   FailureOr<CollectiveLayouts> layouts = collectiveLayouts(collective);

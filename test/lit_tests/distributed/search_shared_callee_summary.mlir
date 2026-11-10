@@ -1,9 +1,16 @@
 // RUN: rm -rf %t.dir && mkdir -p %t.dir
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e6, device_mem_bandwidth = 1.0e9}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=testmod" --distributed-search-strategies="search-strategy=beam beam-size=8" %s -o /dev/null 2>/dev/null
-// RUN: uid=$(sed -n 's/.*"best_candidate_uid":\([0-9]*\).*/\1/p' %t.dir/testmod-*/Main/info.json) && cat %t.dir/testmod-*/Candidates/$uid/info.json > %t.winner.json && cat %t.dir/testmod-*/Candidates/$uid/schedule.json > %t.schedule.json
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e6, device_mem_bandwidth = 1.0e9}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=testmod" --distributed-search-strategies="search-strategy=beam beam-size=8 check-parts=all" %s -o /dev/null 2>/dev/null
+// RUN: uid=$(sed -n 's/.*"best_candidate_uid":\([0-9]*\).*/\1/p' %t.dir/testmod-*/Main/info.json) && cat %t.dir/testmod-*/Candidates/$uid/info.json > %t.winner.json && cat %t.dir/testmod-*/Candidates/$uid/schedule.json > %t.schedule.json && cat %t.dir/testmod-*/Candidates/$uid/parts.json > %t.parts.json
 // RUN: FileCheck %s --check-prefix=WINNER < %t.winner.json
 // RUN: FileCheck %s --check-prefix=SCHEDULE < %t.schedule.json
 // RUN: test $(sed -n 's/.*"total_time":\([0-9]*\).*/\1/p' %t.winner.json) -le 2176000
+// RUN: FileCheck %s --check-prefix=CALLS --implicit-check-not='"multiplicity":1,' < %t.parts.json
+
+// The search runs with check-parts=all (see search_leaf_parts.mlir). A function
+// called from two call sites runs its kernels and edges once per call path, so
+// every kernel and collective in the winner's parts.json has multiplicity 2
+// here, since main calls the layer twice.
+// CALLS: "multiplicity":2
 
 // The shared-callee fixture of search_mode_shared_callee_split.mlir: one
 // layer function called twice from main. This checks that a search winner's
