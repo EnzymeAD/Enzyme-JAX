@@ -355,6 +355,80 @@ FailureOr<TermAssignment> assignmentFromIR(Operation *op,
   return assignment;
 }
 
+// Whether `digits` are what buildMesh reads back from slots for a mesh with
+// physical axes `meshAxes`: the digits of each axis of extent above 1, in axis
+// order and major-first within an axis, whose extents multiply to the axis.
+static bool isReadBackMeshDigits(ValueRange meshAxes,
+                                 ArrayRef<MeshDigit> digits) {
+  size_t next = 0;
+  for (auto [axisIndex, axisValue] : llvm::enumerate(meshAxes)) {
+    int64_t remaining =
+        cast<PhysicalCommAxisType>(axisValue.getType()).getExtent();
+    for (; next < digits.size() && digits[next].axis == axisIndex; ++next) {
+      const MeshDigit &digit = digits[next];
+      if (digit.extent < 2 || digit.stride * digit.extent != remaining)
+        return false;
+      remaining = digit.stride;
+    }
+    if (remaining != 1)
+      return false;
+  }
+  return next == digits.size();
+}
+
+AssignmentSlots assignmentToIR(OpBuilder &builder, Location loc,
+                               ValueRange meshAxes,
+                               const TermAssignment &assignment) {
+  assert(isReadBackMeshDigits(meshAxes, assignment.mesh.digits) &&
+         "the mesh digits must be those a kernel's slots read back");
+  MLIRContext *context = builder.getContext();
+  AssignmentSlots result;
+  auto buildSlot = [&](TypedValue<axis::AxisFactorType> factor) {
+    result.slots.push_back(axis::viewFactorsAsProduct(factor, builder, loc));
+    return (int64_t)result.slots.size() - 1;
+  };
+  for (const MeshDigit &digit : assignment.mesh.digits)
+    buildSlot(builder.create<axis::AxisFactorOp>(loc, meshAxes[digit.axis],
+                                                 digit.extent, digit.stride));
+
+  auto shardTensor = [&](const TensorAssignment &tensor) {
+    assert(tensor.localOrder ==
+               getNaturalLocalOrder(tensor.dims, tensor.layout) &&
+           "a kernel reads only the natural local order");
+    // The mesh digit holding each place, if any.
+    DenseMap<std::pair<int64_t, int64_t>, int64_t> holder;
+    for (auto [meshDigit, place] : llvm::enumerate(tensor.layout))
+      if (place)
+        holder[{place->dimension, place->digit}] = meshDigit;
+    SmallVector<DenseI64ArrayAttr> dimensions;
+    for (auto [dimension, extents] : llvm::enumerate(tensor.dims)) {
+      SmallVector<int64_t> slots;
+      for (auto [digit, extent] : llvm::enumerate(extents)) {
+        assert(extent > 1 && "a digit of extent 1 doesn't read back");
+        auto held = holder.find({(int64_t)dimension, (int64_t)digit});
+        if (held != holder.end()) {
+          slots.push_back(held->second);
+          continue;
+        }
+        Value localAxis = builder.create<DeviceLocalAxisOp>(loc, extent);
+        slots.push_back(
+            buildSlot(axis::viewAxisAsFactor(localAxis, builder, loc)));
+      }
+      dimensions.push_back(DenseI64ArrayAttr::get(context, slots));
+    }
+    return IndexedTensorShardingAttr::get(context, dimensions,
+                                          DenseI64ArrayAttr::get(context, {}));
+  };
+  auto shardAll = [&](ArrayRef<TensorAssignment> tensors) {
+    SmallVector<IndexedTensorShardingAttr> shardings =
+        llvm::map_to_vector(tensors, shardTensor);
+    return IndexedTensorShardingPerValueAttr::get(context, shardings);
+  };
+  result.inputs = shardAll(assignment.inputs);
+  result.outputs = shardAll(assignment.outputs);
+  return result;
+}
+
 //===----------------------------------------------------------------------===//
 // Collectives
 //===----------------------------------------------------------------------===//

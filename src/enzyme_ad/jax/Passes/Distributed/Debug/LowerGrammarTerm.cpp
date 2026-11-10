@@ -116,16 +116,19 @@ void registerTestKind(GrammarRegistry &registry, StringRef name,
     return BaseSignature{SmallVector<AxisSignature>(axes.getNumAxes(),
                                                     AxisSignature::parallel())};
   };
-  entry.verify = [](GrammarTermOp term) -> LogicalResult {
-    if (term.getInputs().size() != 1 || term.getOutputs().size() != 1)
-      return term.emitError()
-             << term.getKind() << " takes one input and one output, found "
-             << term.getInputs().size() << " and " << term.getOutputs().size();
-    auto [inputs, outputs] = getElementTypes(term);
-    if (inputs.front() != outputs.front())
-      return term.emitError() << term.getKind() << " needs an output of the "
-                              << "input's element type " << inputs.front()
-                              << ", found " << outputs.front();
+  entry.verify =
+      [name = name.str()](const GrammarVerifyInput &input) -> LogicalResult {
+    if (input.inputElementTypes.size() != 1 ||
+        input.outputElementTypes.size() != 1)
+      return input.emitError()
+             << name << " takes one input and one output, found "
+             << input.inputElementTypes.size() << " and "
+             << input.outputElementTypes.size();
+    if (input.inputElementTypes.front() != input.outputElementTypes.front())
+      return input.emitError()
+             << name << " needs an output of the input's element type "
+             << input.inputElementTypes.front() << ", found "
+             << input.outputElementTypes.front();
     return success();
   };
   entry.admits = [](Operation *, const TermAssignment &assignment) {
@@ -457,7 +460,7 @@ struct LowerGrammarTermPass
     if (!entry || !entry->lower)
       return term.emitError()
              << "the kind " << term.getKind() << " has no lowering";
-    if (entry->verify && failed(entry->verify(term)))
+    if (entry->verify && failed(verifyGrammarKind(term, *entry)))
       return failure();
     if (entry->admits && !entry->admits(term, *assignment))
       return term.emitError() << "the kind's base case does not admit this "

@@ -444,6 +444,21 @@ struct Part {
   std::variant<Kernel, NormalizedCollective> content;
 };
 
+// What a kind's `verify` checks, independent of which op carries the term.
+struct GrammarVerifyInput {
+  OperatorAxesAttr roles;
+  DictionaryAttr params;
+  // The element types of each input and output tensor position.
+  ArrayRef<Type> inputElementTypes, outputElementTypes;
+  // Whether each tensor also has batch dimensions after the kind's own role
+  // dimensions, each spelled as both-sided axes in the roles (TermOp). A
+  // GrammarTermOp's roles hold only the kind's own dimensions, its batch being
+  // on its tensors.
+  bool hasBatchDimensions;
+  // Starts an error on the op that carries the term.
+  function_ref<InFlightDiagnostic()> emitError;
+};
+
 // One grammar operator kind, covering both compute and communication
 // operators. Its hooks name inputs and outputs by tensor position (see
 // OperatorAxesAttr), whether or not a tensor is bound there.
@@ -455,11 +470,11 @@ struct GrammarKindEntry {
   // on an input carrying it, as a term's batch does.
   std::function<PeeledBatch(OperatorAxesAttr roles, DictionaryAttr params)>
       peelBatch;
-  // Kind-specific checks, run by GrammarTermOp's verifier after its own. Null
-  // when the kind has none. Reports errors on the term, never asserts: parsed
-  // IR reaches it. Diagnostics name tensor positions with
-  // getTensorPositionName.
-  std::function<LogicalResult(GrammarTermOp term)> verify;
+  // Kind-specific checks, run by the verifiers of GrammarTermOp and TermOp
+  // after their own. Null when the kind has none. Reports errors through
+  // `input.emitError`, never asserts: parsed IR reaches it. Diagnostics name
+  // tensor positions with getTensorPositionName.
+  std::function<LogicalResult(const GrammarVerifyInput &input)> verify;
   // Per output tensor position, the input tensor positions it depends on. Null
   // when every output depends on every input.
   // - It must over-approximate the kind's true dependence: an output's batch
@@ -549,6 +564,10 @@ void appendIndexParts(MLIRContext *context, const TensorAssignment &tensor,
                       RankedTensorType indexType,
                       function_ref<int64_t(DigitPlace)> weightOf,
                       SmallVectorImpl<Part> &parts);
+
+// Runs `entry`'s kind-specific `verify`, which must be set, on `term`.
+LogicalResult verifyGrammarKind(GrammarTermOp term,
+                                const GrammarKindEntry &entry);
 
 // The entry's sharding types for `roles`: its shardingTypes hook, or
 // deriveShardingTypes of its base signature.

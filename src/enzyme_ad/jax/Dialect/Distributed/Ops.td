@@ -552,4 +552,42 @@ def GrammarTermOp : DistributedOp<"GrammarTerm", [AttrSizedOperandSegments]> {
     DerivationTensorOp getTensor(bool isOutput, int64_t tensorPosition);
   }];
 }
+
+def TermOp : DistributedOp<"Term", [Pure]> {
+  let summary = "A grammar operator applied to program tensors";
+  let description = [{
+    One term of a derivation in program form: a grammar operator applied to
+    ranked tensors in a kernel's body, which the per-device lowering lowers
+    through its kind's base case like any other body op.
+
+      %y = distributed.Term "dft"(%x) roles <([i, b])->([j, b]) {i=8, j=8, b=4}>
+             : (tensor<8x4xcomplex<f32>>) -> tensor<8x4xcomplex<f32>>
+
+    - `kind` names a registered operator with a base case (a `lower` hook).
+    - `roles` gives every dimension of every input and output as an ordered
+      list of operator axes, as GrammarTerm's roles do for its role
+      dimensions. A term's batch, which a GrammarTerm leaves to its tensors,
+      is spelled out here as both-sided axes after the term's own role
+      dimensions, so each tensor's rank is its number of role dimensions.
+    - `params` holds kind-specific parameters, opaque to the verifier.
+
+    The verifier checks that the kind is registered, that
+    the roles have one tensor position per input and output, that each
+    tensor's dimensions are its role dimensions, each of the size of its axes'
+    product, and then the kind's own checks on the roles, with the batch
+    dimensions following the kind's own.
+  }];
+  let arguments = (ins
+    Variadic<AnyStaticShapeTensor>:$inputs,
+    StrAttr:$kind,
+    OperatorAxesAttr:$roles,
+    OptionalAttr<DictionaryAttr>:$params
+  );
+  let results = (outs Variadic<AnyStaticShapeTensor>:$outputs);
+  let assemblyFormat = [{
+    $kind `(` $inputs `)` `roles` $roles (`params` $params^)? attr-dict `:`
+    functional-type($inputs, $outputs)
+  }];
+  let hasVerifier = 1;
+}
 #endif // ENZYME_AD_JAX_DIALECT_DISTRIBUTED_OPS_TD

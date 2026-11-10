@@ -391,8 +391,59 @@ LogicalResult GrammarTermOp::verify() {
   const GrammarKindEntry *entry =
       getGrammarRegistry(getContext()).lookup(getKind());
   if (entry && entry->verify)
-    return entry->verify(*this);
+    return verifyGrammarKind(*this, *entry);
   return success();
+}
+
+LogicalResult verifyGrammarKind(GrammarTermOp term,
+                                const GrammarKindEntry &entry) {
+  auto [inputTypes, outputTypes] = getElementTypes(term);
+  return entry.verify(GrammarVerifyInput{
+      term.getRoles(), term.getParamsAttr(), inputTypes, outputTypes,
+      /*hasBatchDimensions=*/false, [&] { return term.emitOpError(); }});
+}
+
+LogicalResult TermOp::verify() {
+  const GrammarKindEntry *entry =
+      getGrammarRegistry(getContext()).lookup(getKind());
+  if (!entry)
+    return emitOpError() << "names an unregistered grammar kind '" << getKind()
+                         << "'";
+  assert(entry->lower && "every registered grammar kind has a base case");
+  OperatorAxesAttr roles = getRoles();
+  for (bool isOutput : {false, true}) {
+    ArrayRef<sdy::TensorMappingAttr> mappings = roles.getMappings(isOutput);
+    TypeRange types = isOutput ? TypeRange(getOutputs().getTypes())
+                               : TypeRange(getInputs().getTypes());
+    StringRef side = isOutput ? "output" : "input";
+    if (mappings.size() != types.size())
+      return emitOpError() << "has " << types.size() << " " << side
+                           << "s but its roles list " << mappings.size();
+    for (auto [position, mapping, type] : llvm::enumerate(mappings, types)) {
+      auto tensorType = cast<RankedTensorType>(type);
+      ArrayRef<sdy::DimMappingAttr> dims = mapping.getDimMappings();
+      if ((int64_t)dims.size() != tensorType.getRank())
+        return emitOpError() << side << " " << position << " has rank "
+                             << tensorType.getRank() << " but its roles list "
+                             << dims.size() << " dimensions";
+      for (auto [dimension, dimMapping] : llvm::enumerate(dims)) {
+        int64_t size = 1;
+        for (int64_t axis : dimMapping.getFactorIndices())
+          size *= roles.getAxisExtent(axis);
+        if (size != tensorType.getDimSize(dimension))
+          return emitOpError()
+                 << side << " " << position << "'s dimension " << dimension
+                 << " has size " << tensorType.getDimSize(dimension)
+                 << " but its role axes multiply to " << size;
+      }
+    }
+  }
+  if (!entry->verify)
+    return success();
+  auto [inputTypes, outputTypes] = getElementTypes(*this);
+  return entry->verify(GrammarVerifyInput{
+      roles, getParamsAttr(), inputTypes, outputTypes,
+      /*hasBatchDimensions=*/true, [&] { return emitOpError(); }});
 }
 
 SmallVector<SmallVector<Value>> GrammarTermOp::getOperatorAxisFactors() {

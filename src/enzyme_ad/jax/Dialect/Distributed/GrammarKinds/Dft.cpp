@@ -95,8 +95,8 @@ PeeledBatch dftPeelBatch(OperatorAxesAttr roles, DictionaryAttr params) {
 // transformed dimensions pair up in order, the i-th on the input with the
 // i-th on the output, so both sides have as many and paired ones agree in
 // extent.
-LogicalResult dftVerify(GrammarTermOp term) {
-  OperatorAxesAttr roles = term.getRoles();
+LogicalResult dftVerify(const GrammarVerifyInput &input) {
+  OperatorAxesAttr roles = input.roles;
   llvm::BitVector bothSided = getBothSidedAxes(roles);
   SmallVector<int64_t> transformedExtents[2];
   for (bool isResult : {false, true}) {
@@ -105,7 +105,7 @@ LogicalResult dftVerify(GrammarTermOp term) {
       for (auto [dim, dimMapping] : llvm::enumerate(mapping.getDimMappings())) {
         ArrayRef<int64_t> axes = dimMapping.getFactorIndices();
         if (mixes(axes, bothSided))
-          return term.emitOpError()
+          return input.emitError()
                  << getTensorPositionName(isResult, position) << " dimension "
                  << dim
                  << " mixes axes on both sides with axes on one side, which "
@@ -117,7 +117,7 @@ LogicalResult dftVerify(GrammarTermOp term) {
     }
   }
   if (transformedExtents[0] != transformedExtents[1])
-    return term.emitOpError()
+    return input.emitError()
            << "a dft's transformed input and output dimensions must pair up "
               "in order with equal extents";
   return success();

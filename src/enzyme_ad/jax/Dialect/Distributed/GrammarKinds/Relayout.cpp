@@ -19,29 +19,28 @@ BaseSignature relayoutSignature(OperatorAxesAttr axes, DictionaryAttr) {
 
 // One input and one output of one element type, the same number of logical
 // dimensions, paired dimensions of equal extent, and no axis on both sides.
-LogicalResult relayoutVerify(GrammarTermOp term) {
-  OperatorAxesAttr roles = term.getRoles();
+LogicalResult relayoutVerify(const GrammarVerifyInput &input) {
+  OperatorAxesAttr roles = input.roles;
   ArrayRef<sdy::TensorMappingAttr> inputs = roles.getMappings(false);
   ArrayRef<sdy::TensorMappingAttr> outputs = roles.getMappings(true);
   if (inputs.size() != 1 || outputs.size() != 1)
-    return term.emitOpError() << "a relayout has one input and one output";
+    return input.emitError() << "a relayout has one input and one output";
   ArrayRef<sdy::DimMappingAttr> inputDims = inputs[0].getDimMappings();
   ArrayRef<sdy::DimMappingAttr> outputDims = outputs[0].getDimMappings();
   if (inputDims.size() != outputDims.size())
-    return term.emitOpError()
+    return input.emitError()
            << "a relayout's input and output have different ranks";
-  auto [inputElementTypes, outputElementTypes] = getElementTypes(term);
-  if (inputElementTypes.front() != outputElementTypes.front())
-    return term.emitOpError()
+  if (input.inputElementTypes.front() != input.outputElementTypes.front())
+    return input.emitError()
            << "a relayout's input and output have different element types, "
-           << inputElementTypes.front() << " and "
-           << outputElementTypes.front();
+           << input.inputElementTypes.front() << " and "
+           << input.outputElementTypes.front();
   if (getBothSidedAxes(roles).any())
-    return term.emitOpError() << "a relayout's input and output share an axis";
+    return input.emitError() << "a relayout's input and output share an axis";
   for (int64_t dim = 0; dim < static_cast<int64_t>(inputDims.size()); ++dim)
     if (roles.getDimExtent(/*isResult=*/false, 0, dim) !=
         roles.getDimExtent(/*isResult=*/true, 0, dim))
-      return term.emitOpError()
+      return input.emitError()
              << "a relayout's dimension " << dim
              << " has different extents on its input and output";
   return success();

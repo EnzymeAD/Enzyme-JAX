@@ -19,20 +19,24 @@ BaseSignature twiddleSignature(OperatorAxesAttr axes, DictionaryAttr) {
 // A twiddle is <([a, b])->([a, b])>: it multiplies the element at (a, b) by
 // w^(a·b), where w is the primitive N-th root of unity for N = |a|·|b|
 // (conjugated when `inverse`). The roles alone determine N and which digits
-// are paired, so they must have exactly this form.
-LogicalResult twiddleVerify(GrammarTermOp term) {
-  OperatorAxesAttr roles = term.getRoles();
-  auto isPair = [](sdy::TensorMappingAttr mapping) {
+// are paired, so they must have exactly this form, followed, where a term
+// spells out its batch, by batch dimensions on both sides alike.
+LogicalResult twiddleVerify(const GrammarVerifyInput &input) {
+  ArrayRef<sdy::TensorMappingAttr> inputs = input.roles.getMappings(false);
+  ArrayRef<sdy::TensorMappingAttr> outputs = input.roles.getMappings(true);
+  auto isPairThenBatch = [&](sdy::TensorMappingAttr mapping) {
     ArrayRef<sdy::DimMappingAttr> dims = mapping.getDimMappings();
-    return dims.size() == 2 && dims[0].getFactorIndices().size() == 1 &&
+    if (dims.size() < 2 || (!input.hasBatchDimensions && dims.size() != 2))
+      return false;
+    return dims[0].getFactorIndices().size() == 1 &&
            dims[1].getFactorIndices().size() == 1;
   };
-  ArrayRef<sdy::TensorMappingAttr> inputs = roles.getMappings(false);
-  ArrayRef<sdy::TensorMappingAttr> outputs = roles.getMappings(true);
-  if (inputs.size() != 1 || outputs.size() != 1 || !isPair(inputs[0]) ||
-      inputs[0] != outputs[0])
-    return term.emitOpError()
-           << "a twiddle's roles must be <([a, b])->([a, b])>";
+  if (inputs.size() != 1 || outputs.size() != 1 ||
+      !isPairThenBatch(inputs[0]) || inputs[0] != outputs[0])
+    return input.emitError()
+           << "a twiddle's roles must be <([a, b])->([a, b])>"
+           << (input.hasBatchDimensions ? ", followed by batch dimensions"
+                                        : "");
   return success();
 }
 

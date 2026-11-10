@@ -293,6 +293,17 @@ SmallVector<SmallVector<int64_t>> getDependence(MLIRContext *context,
 
 std::optional<GrammarDescription> recognizeRegistered(Operation *op) {
   const GrammarRegistry &registry = getGrammarRegistry(op->getContext());
+  // A program-form term states its kind, roles and params itself.
+  if (auto term = dyn_cast<TermOp>(op)) {
+    GrammarDescription description{term.getKindAttr(),
+                                   term.getRoles(),
+                                   term.getParams().value_or(nullptr),
+                                   {}};
+    description.signature =
+        registry.lookup(term.getKind())
+            ->getBaseSignature(description.axes, description.params);
+    return description;
+  }
   for (const GrammarRecognizer &recognizer : registry.getRecognizers()) {
     std::optional<GrammarDescription> description = recognizer(op);
     if (!description)

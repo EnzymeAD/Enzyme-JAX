@@ -148,6 +148,34 @@ FailureOr<KernelReading> meshFromKernel(DistributedKernelOp kernel,
 FailureOr<TermAssignment> assignmentFromIR(Operation *op,
                                            const KernelReading &reading);
 
+// The partitioning slots and shardings that bind `assignment` by SSA: the
+// inverse of assignmentFromIR for a body op.
+struct AssignmentSlots {
+  // A kernel's partitioning axes.
+  SmallVector<Value> slots;
+  // The body op's distributed.argument_shardings and output_shardings over
+  // `slots`.
+  IndexedTensorShardingPerValueAttr inputs, outputs;
+};
+
+// Builds, at `builder`, one slot per mesh digit of `assignment` (a factor of
+// `meshAxes`, the results of a GetPhysicalMeshAxes of its mesh), whether or
+// not a tensor holds it, then one slot per local digit of each tensor (a
+// factor of a new DeviceLocalAxis). Each dimension lists its digits' slots
+// major to minor.
+//
+// assignmentFromIR on a body op carrying these shardings, in a kernel with
+// these slots, gives `assignment` back, provided:
+// - each tensor's local order is natural and its digits have extent above 1;
+// - the mesh digits are the ones the reading builds: those of each physical
+//   axis of extent above 1, in axis order, major-first within an axis, with
+//   extents multiplying to the axis's.
+// Every digit is its own factor, so adjacent local digits stay apart, and
+// every mesh digit has a slot, so the reading's mesh keeps the unheld ones.
+AssignmentSlots assignmentToIR(OpBuilder &builder, Location loc,
+                               ValueRange meshAxes,
+                               const TermAssignment &assignment);
+
 // Whether `lhs` and `rhs`, the per-dimension factors that two ops declare for
 // one value of type `type`, describe the same layout. They are compared as
 // layouts on a mesh cut at every border of either, since the same layout may

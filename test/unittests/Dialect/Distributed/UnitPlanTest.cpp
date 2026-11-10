@@ -1,13 +1,19 @@
-// Unit tests for a derivation unit's contract string: the contract a unit's
-// bound slots give its fft, read as a string on the key's axes once the
-// description is refined to the contract's digits. Expectations follow the
-// rule by hand: one piece per key axis, a class per holding mesh digit, local
-// otherwise, and an overlap between the classes of distinct mesh digits.
+// Unit tests for a derivation unit's plan:
+// - the contract string: the contract a unit's bound slots give its fft, read
+//   as a string on the key's axes once the description is refined to the
+//   contract's digits. Expectations follow the rule by hand: one piece per key
+//   axis, a class per holding mesh digit, local otherwise, and an overlap
+//   between the classes of distinct mesh digits;
+// - the plan's term assignments bound by SSA: assignmentToIR, read back with
+//   assignmentFromIR, gives each term's assignment unchanged.
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/UnitPlan.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Diagnostics.h"
+#include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Support/DebugStringHelper.h"
 #include "stablehlo/dialect/StablehloOps.h"
@@ -155,6 +161,230 @@ TEST_F(UnitPlanTest, MisalignedContractFails) {
   EXPECT_TRUE(failed(contractString(fft, refined->description, axisMap,
                                     keyExtents, contract)));
   EXPECT_NE(errors.find("don't line up"), std::string::npos) << errors;
+}
+
+// The units of print_unit_plans.mlir, each a module holding one unit kernel.
+constexpr const char *kPrintedUnits[] = {
+    R"mlir(
+!p0 = !distributed.physical_comm_axis<2, 2>
+!p1 = !distributed.physical_comm_axis<2, 1>
+distributed.PhysicalMesh @mesh4 device_target "cpu" axes [!p0, !p1]
+func.func @fft64_finer_contract(%x: tensor<1xcomplex<f32>>) -> tensor<1xcomplex<f32>> {
+  %mesh:2 = distributed.GetPhysicalMeshAxes @mesh4 : !p0, !p1
+  %l0 = distributed.DeviceLocalAxis 2 : <2>
+  %f0 = axis.factor %l0 : !distributed.device_local_axis<2><2, 1>
+  %s0 = axis.product (%f0 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %f1 = axis.factor %mesh#0 : !distributed.physical_comm_axis<2, 2><2, 1>
+  %s1 = axis.product (%f1 : !axis.axis_factor<!p0, 2, 1>)
+  %f2 = axis.factor %mesh#1 : !distributed.physical_comm_axis<2, 1><2, 1>
+  %s2 = axis.product (%f2 : !axis.axis_factor<!p1, 2, 1>)
+  %l3 = distributed.DeviceLocalAxis 4 : <4>
+  %f3 = axis.factor %l3 : !distributed.device_local_axis<4><4, 1>
+  %s3 = axis.product (%f3 : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>)
+  %l4 = distributed.DeviceLocalAxis 2 : <2>
+  %f4 = axis.factor %l4 : !distributed.device_local_axis<2><2, 1>
+  %s4 = axis.product (%f4 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %l5 = distributed.DeviceLocalAxis 2 : <2>
+  %f5 = axis.factor %l5 : !distributed.device_local_axis<2><2, 1>
+  %s5 = axis.product (%f5 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %l6 = distributed.DeviceLocalAxis 32 : <32>
+  %f6 = axis.factor %l6 : !distributed.device_local_axis<32><32, 1>
+  %s6 = axis.product (%f6 : !axis.axis_factor<!distributed.device_local_axis<32>, 32, 1>)
+  %y = distributed.DistributedKernel (%x : tensor<1xcomplex<f32>>) <[<dim_partitioning_axes = [[0, 1, 2, 3, 4]] : unreduced_axes = []>]>
+    -> (tensor<1xcomplex<f32>>) <[<dim_partitioning_axes = [[5, 6]] : unreduced_axes = []>]>
+    axes (%s0 : !axis.factor_group<2>, %s1 : !axis.factor_group<2>, %s2 : !axis.factor_group<2>, %s3 : !axis.factor_group<4>, %s4 : !axis.factor_group<2>, %s5 : !axis.factor_group<2>, %s6 : !axis.factor_group<32>) {
+  ^bb0(%arg: tensor<64xcomplex<f32>>):
+    %f = stablehlo.fft %arg, type = FFT, length = [64] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2, 3, 4]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[5, 6]] : unreduced_axes = []>]>} : (tensor<64xcomplex<f32>>) -> tensor<64xcomplex<f32>>
+    distributed.DistributedYield (%f : tensor<64xcomplex<f32>>)
+  } {distributed.derivation_unit}
+  return %y : tensor<1xcomplex<f32>>
+}
+)mlir",
+    R"mlir(
+!p0 = !distributed.physical_comm_axis<2, 2>
+!p1 = !distributed.physical_comm_axis<2, 1>
+distributed.PhysicalMesh @mesh4 device_target "cpu" axes [!p0, !p1]
+func.func @fft2d_held_batch_and_input(%x: tensor<1x1xcomplex<f32>>) -> tensor<1x1xcomplex<f32>> {
+  %mesh:2 = distributed.GetPhysicalMeshAxes @mesh4 : !p0, !p1
+  %f0 = axis.factor %mesh#1 : !distributed.physical_comm_axis<2, 1><2, 1>
+  %l1 = distributed.DeviceLocalAxis 2 : <2>
+  %f1 = axis.factor %l1 : !distributed.device_local_axis<2><2, 1>
+  %s0 = axis.product (%f0 : !axis.axis_factor<!p1, 2, 1>, %f1 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %l2 = distributed.DeviceLocalAxis 2 : <2>
+  %f2 = axis.factor %l2 : !distributed.device_local_axis<2><2, 1>
+  %s1 = axis.product (%f2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %f3 = axis.factor %mesh#0 : !distributed.physical_comm_axis<2, 2><2, 1>
+  %s2 = axis.product (%f3 : !axis.axis_factor<!p0, 2, 1>)
+  %l4 = distributed.DeviceLocalAxis 2 : <2>
+  %f4 = axis.factor %l4 : !distributed.device_local_axis<2><2, 1>
+  %s3 = axis.product (%f4 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %l5 = distributed.DeviceLocalAxis 2 : <2>
+  %f5 = axis.factor %l5 : !distributed.device_local_axis<2><2, 1>
+  %s4 = axis.product (%f5 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %l6 = distributed.DeviceLocalAxis 4 : <4>
+  %f6 = axis.factor %l6 : !distributed.device_local_axis<4><4, 1>
+  %s5 = axis.product (%f6 : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>)
+  %y = distributed.DistributedKernel (%x : tensor<1x1xcomplex<f32>>) <[<dim_partitioning_axes = [[0], [1, 2, 3]] : unreduced_axes = []>]>
+    -> (tensor<1x1xcomplex<f32>>) <[<dim_partitioning_axes = [[0], [4, 5]] : unreduced_axes = []>]>
+    axes (%s0 : !axis.factor_group<4>, %s1 : !axis.factor_group<2>, %s2 : !axis.factor_group<2>, %s3 : !axis.factor_group<2>, %s4 : !axis.factor_group<2>, %s5 : !axis.factor_group<4>) {
+  ^bb0(%arg: tensor<4x8xcomplex<f32>>):
+    %f = stablehlo.fft %arg, type = FFT, length = [8] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1, 2, 3]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [4, 5]] : unreduced_axes = []>]>} : (tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
+    distributed.DistributedYield (%f : tensor<4x8xcomplex<f32>>)
+  } {distributed.derivation_unit}
+  return %y : tensor<1x1xcomplex<f32>>
+}
+)mlir",
+    R"mlir(
+!p0 = !distributed.physical_comm_axis<2, 2>
+!p1 = !distributed.physical_comm_axis<2, 1>
+distributed.PhysicalMesh @mesh4 device_target "cpu" axes [!p0, !p1]
+func.func @fft2d_held_output(%x: tensor<1x1xcomplex<f32>>) -> tensor<1x1xcomplex<f32>> {
+  %mesh:2 = distributed.GetPhysicalMeshAxes @mesh4 : !p0, !p1
+  %l0 = distributed.DeviceLocalAxis 4 : <4>
+  %f0 = axis.factor %l0 : !distributed.device_local_axis<4><4, 1>
+  %s0 = axis.product (%f0 : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>)
+  %l1 = distributed.DeviceLocalAxis 2 : <2>
+  %f1 = axis.factor %l1 : !distributed.device_local_axis<2><2, 1>
+  %s1 = axis.product (%f1 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %l2 = distributed.DeviceLocalAxis 2 : <2>
+  %f2 = axis.factor %l2 : !distributed.device_local_axis<2><2, 1>
+  %s2 = axis.product (%f2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %l3 = distributed.DeviceLocalAxis 2 : <2>
+  %f3 = axis.factor %l3 : !distributed.device_local_axis<2><2, 1>
+  %s3 = axis.product (%f3 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %l4 = distributed.DeviceLocalAxis 2 : <2>
+  %f4 = axis.factor %l4 : !distributed.device_local_axis<2><2, 1>
+  %s4 = axis.product (%f4 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %f5 = axis.factor %mesh#0 : !distributed.physical_comm_axis<2, 2><2, 1>
+  %f6 = axis.factor %mesh#1 : !distributed.physical_comm_axis<2, 1><2, 1>
+  %s5 = axis.product (%f5 : !axis.axis_factor<!p0, 2, 1>, %f6 : !axis.axis_factor<!p1, 2, 1>)
+  %y = distributed.DistributedKernel (%x : tensor<1x1xcomplex<f32>>) <[<dim_partitioning_axes = [[0], [1, 2, 3]] : unreduced_axes = []>]>
+    -> (tensor<1x1xcomplex<f32>>) <[<dim_partitioning_axes = [[0], [4, 5]] : unreduced_axes = []>]>
+    axes (%s0 : !axis.factor_group<4>, %s1 : !axis.factor_group<2>, %s2 : !axis.factor_group<2>, %s3 : !axis.factor_group<2>, %s4 : !axis.factor_group<2>, %s5 : !axis.factor_group<4>) {
+  ^bb0(%arg: tensor<4x8xcomplex<f32>>):
+    %f = stablehlo.fft %arg, type = FFT, length = [8] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1, 2, 3]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [4, 5]] : unreduced_axes = []>]>} : (tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
+    distributed.DistributedYield (%f : tensor<4x8xcomplex<f32>>)
+  } {distributed.derivation_unit}
+  return %y : tensor<1x1xcomplex<f32>>
+}
+)mlir",
+    R"mlir(
+!p0 = !distributed.physical_comm_axis<4, 1>
+distributed.PhysicalMesh @mesh4 device_target "cpu" axes [!p0]
+func.func @fft64_finer_contract(%x: tensor<1xcomplex<f32>>) -> tensor<1xcomplex<f32>> {
+  %mesh = distributed.GetPhysicalMeshAxes @mesh4 : !p0
+  %l0 = distributed.DeviceLocalAxis 2 : <2>
+  %f0 = axis.factor %l0 : !distributed.device_local_axis<2><2, 1>
+  %s0 = axis.product (%f0 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %f1 = axis.factor %mesh : !distributed.physical_comm_axis<4, 1><2, 2>
+  %s1 = axis.product (%f1 : !axis.axis_factor<!p0, 2, 2>)
+  %f2 = axis.factor %mesh : !distributed.physical_comm_axis<4, 1><2, 1>
+  %s2 = axis.product (%f2 : !axis.axis_factor<!p0, 2, 1>)
+  %l3 = distributed.DeviceLocalAxis 4 : <4>
+  %f3 = axis.factor %l3 : !distributed.device_local_axis<4><4, 1>
+  %s3 = axis.product (%f3 : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>)
+  %l4 = distributed.DeviceLocalAxis 2 : <2>
+  %f4 = axis.factor %l4 : !distributed.device_local_axis<2><2, 1>
+  %s4 = axis.product (%f4 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %l5 = distributed.DeviceLocalAxis 2 : <2>
+  %f5 = axis.factor %l5 : !distributed.device_local_axis<2><2, 1>
+  %s5 = axis.product (%f5 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %l6 = distributed.DeviceLocalAxis 32 : <32>
+  %f6 = axis.factor %l6 : !distributed.device_local_axis<32><32, 1>
+  %s6 = axis.product (%f6 : !axis.axis_factor<!distributed.device_local_axis<32>, 32, 1>)
+  %y = distributed.DistributedKernel (%x : tensor<1xcomplex<f32>>) <[<dim_partitioning_axes = [[0, 1, 2, 3, 4]] : unreduced_axes = []>]>
+    -> (tensor<1xcomplex<f32>>) <[<dim_partitioning_axes = [[5, 6]] : unreduced_axes = []>]>
+    axes (%s0 : !axis.factor_group<2>, %s1 : !axis.factor_group<2>, %s2 : !axis.factor_group<2>, %s3 : !axis.factor_group<4>, %s4 : !axis.factor_group<2>, %s5 : !axis.factor_group<2>, %s6 : !axis.factor_group<32>) {
+  ^bb0(%arg: tensor<64xcomplex<f32>>):
+    %f = stablehlo.fft %arg, type = FFT, length = [64] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2, 3, 4]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[5, 6]] : unreduced_axes = []>]>} : (tensor<64xcomplex<f32>>) -> tensor<64xcomplex<f32>>
+    distributed.DistributedYield (%f : tensor<64xcomplex<f32>>)
+  } {distributed.derivation_unit}
+  return %y : tensor<1xcomplex<f32>>
+}
+)mlir"};
+
+// Every term of each unit's plan, bound by assignmentToIR in a new kernel and
+// read back by assignmentFromIR, is the plan's assignment: each digit gets its
+// own factor (adjacent local digits stay apart) and every mesh digit its slot
+// (the reading's mesh keeps unheld digits).
+TEST(UnitPlanRoundTripTest, PlanTermsReadBackFromTheirSlots) {
+  MLIRContext context;
+  context.loadDialect<DistributedDialect, axis::AxisDialect,
+                      stablehlo::StablehloDialect, func::FuncDialect>();
+  for (const char *source : kPrintedUnits) {
+    OwningOpRef<ModuleOp> module =
+        parseSourceString<ModuleOp>(source, &context);
+    ASSERT_TRUE(module);
+    DistributedKernelOp unit;
+    module->walk([&](DistributedKernelOp kernel) { unit = kernel; });
+    ASSERT_TRUE(unit);
+    FailureOr<KernelReading> unitReading = meshFromKernel(unit);
+    ASSERT_TRUE(succeeded(unitReading));
+    Operation *fft = &unit.getBody().front().front();
+    FailureOr<TermAssignment> contract = assignmentFromIR(fft, *unitReading);
+    ASSERT_TRUE(succeeded(contract));
+    FailureOr<MaterializedPlan> plan = choosePlan(fft, *contract);
+    ASSERT_TRUE(succeeded(plan));
+
+    PhysicalMeshOp mesh = getAssignmentMesh(fft, *contract);
+    OpBuilder builder(unit);
+    Location loc = unit.getLoc();
+    GetPhysicalMeshAxesOp meshAxes =
+        buildGetPhysicalMeshAxes(builder, loc, mesh);
+    for (auto [index, assignment] : llvm::enumerate(plan->plan.assignments)) {
+      AssignmentSlots bound =
+          assignmentToIR(builder, loc, meshAxes->getResults(), assignment);
+      // Global types from the digits; the kernel's operands and results
+      // divide them by every factor, which leaves extent 1 everywhere.
+      auto globalTypes = [&](ArrayRef<TensorAssignment> tensors) {
+        return llvm::map_to_vector(tensors, [&](const TensorAssignment &t) {
+          SmallVector<int64_t> shape;
+          for (ArrayRef<int64_t> digits : t.dims)
+            shape.push_back(getDimensionSize(digits));
+          return (Type)RankedTensorType::get(shape, builder.getF32Type());
+        });
+      };
+      auto unitTypes = [](ArrayRef<Type> types) {
+        return llvm::map_to_vector(types, [](Type type) {
+          auto ranked = cast<RankedTensorType>(type);
+          return (Type)ranked.clone(SmallVector<int64_t>(ranked.getRank(), 1));
+        });
+      };
+      SmallVector<Type> inputTypes = globalTypes(assignment.inputs);
+      SmallVector<Type> outputTypes = globalTypes(assignment.outputs);
+      SmallVector<Value> operands;
+      for (Type type : unitTypes(inputTypes))
+        operands.push_back(builder.create<stablehlo::ConstantOp>(
+            loc,
+            DenseElementsAttr::get(
+                cast<ShapedType>(type),
+                builder.getZeroAttr(cast<ShapedType>(type).getElementType()))));
+      auto kernel = builder.create<DistributedKernelOp>(
+          loc, TypeRange(unitTypes(outputTypes)), ValueRange(operands),
+          ValueRange(bound.slots), bound.inputs, bound.outputs);
+      Block *body =
+          builder.createBlock(&kernel.getBody(), {}, inputTypes,
+                              SmallVector<Location>(inputTypes.size(), loc));
+      OpBuilder bodyBuilder = OpBuilder::atBlockBegin(body);
+      auto bodyOp = bodyBuilder.create<UnrealizedConversionCastOp>(
+          loc, TypeRange(outputTypes), body->getArguments());
+      bodyOp->setAttr("distributed.argument_shardings", bound.inputs);
+      bodyOp->setAttr("distributed.output_shardings", bound.outputs);
+      bodyBuilder.create<DistributedYieldOp>(loc, TypeRange{},
+                                             bodyOp.getResults());
+      builder.setInsertionPointAfter(kernel);
+      ASSERT_TRUE(succeeded(verify(kernel))) << "term " << index;
+
+      FailureOr<KernelReading> reading = meshFromKernel(kernel);
+      ASSERT_TRUE(succeeded(reading));
+      FailureOr<TermAssignment> readBack = assignmentFromIR(bodyOp, *reading);
+      ASSERT_TRUE(succeeded(readBack));
+      EXPECT_EQ(readBack->mesh.symbol, assignment.mesh.symbol);
+      EXPECT_EQ(mlir::debugString(printTermAssignment(&context, *readBack)),
+                mlir::debugString(printTermAssignment(&context, assignment)))
+          << "term " << index << " (" << plan->plan.kinds[index] << ")";
+    }
+  }
 }
 
 } // namespace
