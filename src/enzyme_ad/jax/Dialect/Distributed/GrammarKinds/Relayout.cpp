@@ -159,10 +159,8 @@ private:
     for (int64_t digit = 0, count = tensor.dims[dimension].size();
          digit < count; ++digit) {
       DigitPlace place{dimension, digit};
-      auto held = llvm::find(tensor.layout, place);
-      if (held != tensor.layout.end())
-        factors.push_back(
-            meshFactor(termMesh.digits[held - tensor.layout.begin()]));
+      if (std::optional<size_t> held = getHoldingMeshDigit(tensor, place))
+        factors.push_back(meshFactor(termMesh.digits[*held]));
       else
         factors.push_back(localFactor(tensor, local, place));
     }

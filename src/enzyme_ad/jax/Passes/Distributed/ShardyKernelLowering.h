@@ -38,8 +38,10 @@ struct ShardyKernelLoweringOptions {
 // A replication factor takes no digit, so where it sits doesn't matter.
 //
 // Fails, with errors already emitted, when a sharded dense constant can't be
-// sliced or Shardy's pipeline fails. The body is still spliced back, so a
-// caller lowering many kernels can report every failure in one run.
+// sliced (including one whose tile isn't a contiguous block of the literal), an
+// iota is strided along its own dimension, or Shardy's pipeline fails. The body
+// is still spliced back, so a caller lowering many kernels can report every
+// failure in one run.
 LogicalResult
 lowerKernelBodyThroughShardy(DistributedKernelOp kernel,
                              const ShardyKernelLoweringOptions &options);

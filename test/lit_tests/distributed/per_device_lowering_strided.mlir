@@ -357,3 +357,153 @@ module @dft_in_mixed_kernel {
   }
   %out = distributed.CastLocalToGlobal %r axes (%batch : !axis.factor_group<2>, %none : !axis.factor_group<1>) : tensor<1x8xcomplex<f32>> -> tensor<2x8xcomplex<f32>>
 }
+
+// -----
+
+// A dense literal strided by a device-local factor is sliced per digit.
+// CHECK-LABEL: module @constant_strided
+// CHECK: stablehlo.partition_id
+// CHECK: %[[COORD:.*]] = stablehlo.remainder %{{.*}}, %{{.*}} : tensor<i64>
+// CHECK: %[[ZERO:.*]] = stablehlo.constant dense<0> : tensor<i64>
+// CHECK: stablehlo.constant dense<[1.000000e+00, 2.000000e+00, 3.000000e+00,
+// CHECK: %[[VIEW:.*]] = stablehlo.reshape %{{.*}} : (tensor<8xf32>) -> tensor<2x4xf32>
+// CHECK: %[[TILE:.*]] = stablehlo.dynamic_slice %[[VIEW]], %[[ZERO]], %[[COORD]], sizes = [2, 1] :
+// CHECK: stablehlo.reshape %[[TILE]] : (tensor<2x1xf32>) -> tensor<2xf32>
+// CHECK-NOT: distributed.ManualComputation
+module @constant_strided {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<4, 1>
+  %f4 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <4, 1>
+  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %l2 = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
+  %slot_local = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %slot_held = axis.product (%f4 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>)
+  %r = distributed.DistributedKernel () #distributed.indexed_tensor_sharding_per_value<[]>
+    -> (tensor<1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
+    axes (%slot_local : !axis.factor_group<2>, %slot_held : !axis.factor_group<4>) {
+    %c = stablehlo.constant {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>} dense<[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]> : tensor<8xf32>
+    distributed.DistributedYield (%c : tensor<8xf32>)
+  }
+}
+
+// -----
+
+// A dense literal on a contiguous layout is left to Shardy's slice.
+// CHECK-LABEL: module @negative_constant_contiguous
+// CHECK: stablehlo.constant dense<[1.000000e+00, 2.000000e+00, 3.000000e+00,
+// CHECK-NOT: (tensor<8xf32>) -> tensor<{{[0-9]+}}x
+// CHECK: stablehlo.dynamic_slice %{{.*}}, %{{.*}}, sizes = [2]
+module @negative_constant_contiguous {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<4, 1>
+  %f4 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <4, 1>
+  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %l2 = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
+  %slot_local = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %slot_held = axis.product (%f4 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>)
+  %r = distributed.DistributedKernel () #distributed.indexed_tensor_sharding_per_value<[]>
+    -> (tensor<1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
+    axes (%slot_held : !axis.factor_group<4>, %slot_local : !axis.factor_group<2>) {
+    %c = stablehlo.constant {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>} dense<[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]> : tensor<8xf32>
+    distributed.DistributedYield (%c : tensor<8xf32>)
+  }
+}
+
+// -----
+
+// A strided iota along its own dimension is built from its digits.
+// CHECK-LABEL: module @iota_held_dimension
+// CHECK: stablehlo.partition_id
+// CHECK: %[[COORD:.*]] = stablehlo.remainder %{{.*}}, %{{.*}} : tensor<i64>
+// CHECK: %[[WEIGHT:.*]] = stablehlo.constant dense<2> : tensor<i64>
+// CHECK: %[[SCALED:.*]] = stablehlo.multiply %[[COORD]], %[[WEIGHT]] : tensor<i64>
+// CHECK: stablehlo.add %{{.*}}, %[[SCALED]] : tensor<i64>
+// CHECK: stablehlo.iota dim = 0 : tensor<4xi64>
+// CHECK: %[[WEIGHT_A:.*]] = stablehlo.constant dense<8> : tensor<4xi64>
+// CHECK: %[[PART_A:.*]] = stablehlo.multiply %{{.*}}, %[[WEIGHT_A]] : tensor<4xi64>
+// CHECK: %[[SUM_A:.*]] = stablehlo.add %{{.*}}, %[[PART_A]] : tensor<4xi64>
+// CHECK: stablehlo.remainder %{{.*}}, %{{.*}} : tensor<4xi64>
+// CHECK: %[[WEIGHT_B:.*]] = stablehlo.constant dense<1> : tensor<4xi64>
+// CHECK: %[[PART_B:.*]] = stablehlo.multiply %{{.*}}, %[[WEIGHT_B]] : tensor<4xi64>
+// CHECK: %[[SUM:.*]] = stablehlo.add %[[SUM_A]], %[[PART_B]] : tensor<4xi64>
+// CHECK: stablehlo.convert %[[SUM]] : (tensor<4xi64>) -> tensor<4xf32>
+// CHECK-NOT: distributed.ManualComputation
+module @iota_held_dimension {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<4, 1>
+  %f4 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <4, 1>
+  %axis_a = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %l2a = axis.factor %axis_a : !distributed.device_local_axis<2> <2, 1>
+  %axis_b = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %l2b = axis.factor %axis_b : !distributed.device_local_axis<2> <2, 1>
+  %slot_a = axis.product (%l2a : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %slot_b = axis.product (%l2b : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %slot_held = axis.product (%f4 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>)
+  %r = distributed.DistributedKernel () #distributed.indexed_tensor_sharding_per_value<[]>
+    -> (tensor<1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>
+    axes (%slot_a : !axis.factor_group<2>, %slot_held : !axis.factor_group<4>, %slot_b : !axis.factor_group<2>) {
+    %c = stablehlo.iota dim = 0 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>} : tensor<16xf32>
+    distributed.DistributedYield (%c : tensor<16xf32>)
+  }
+}
+
+// -----
+
+// An iota strided only along another dimension is left to Shardy.
+// CHECK-LABEL: module @negative_iota_strided_other_dimension
+// CHECK-NOT: stablehlo.partition_id
+// CHECK: stablehlo.iota dim = 0 : tensor<4x2xf32>
+// CHECK-NOT: stablehlo.convert
+module @negative_iota_strided_other_dimension {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<4, 1>
+  %f4 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <4, 1>
+  %axis_a = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %l2a = axis.factor %axis_a : !distributed.device_local_axis<2> <2, 1>
+  %slot_a = axis.product (%l2a : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %slot_held = axis.product (%f4 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>)
+  %r = distributed.DistributedKernel () #distributed.indexed_tensor_sharding_per_value<[]>
+    -> (tensor<4x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0, 1]] : unreduced_axes = []>]>
+    axes (%slot_a : !axis.factor_group<2>, %slot_held : !axis.factor_group<4>) {
+    %c = stablehlo.iota dim = 0 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0, 1]] : unreduced_axes = []>]>} : tensor<4x8xf32>
+    distributed.DistributedYield (%c : tensor<4x8xf32>)
+  }
+}
+
+// -----
+
+// An iota whose held dimension is contiguous is left to Shardy.
+// CHECK-LABEL: module @negative_iota_contiguous_held_dimension
+// CHECK: stablehlo.iota dim = 0 : tensor<2xf32>
+// CHECK: stablehlo.dynamic_slice %{{.*}}, %{{.*}}, sizes = [1]
+// CHECK-NOT: stablehlo.multiply
+module @negative_iota_contiguous_held_dimension {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<4, 1>
+  %f4 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <4, 1>
+  %axis_a = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %l2a = axis.factor %axis_a : !distributed.device_local_axis<2> <2, 1>
+  %slot_a = axis.product (%l2a : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %slot_held = axis.product (%f4 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>)
+  %r = distributed.DistributedKernel () #distributed.indexed_tensor_sharding_per_value<[]>
+    -> (tensor<1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
+    axes (%slot_held : !axis.factor_group<4>, %slot_a : !axis.factor_group<2>) {
+    %c = stablehlo.iota dim = 0 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>} : tensor<8xf32>
+    distributed.DistributedYield (%c : tensor<8xf32>)
+  }
+}

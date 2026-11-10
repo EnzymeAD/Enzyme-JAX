@@ -19,11 +19,8 @@ SmallVector<HeldDigit> getDigitSequence(const TensorAssignment &tensor) {
     for (auto [digit, extent] : llvm::enumerate(extents)) {
       if (extent == 1)
         continue;
-      auto held = llvm::find(tensor.layout,
-                             DigitPlace{(int64_t)dimension, (int64_t)digit});
-      std::optional<size_t> meshDigit;
-      if (held != tensor.layout.end())
-        meshDigit = held - tensor.layout.begin();
+      std::optional<size_t> meshDigit = getHoldingMeshDigit(
+          tensor, DigitPlace{(int64_t)dimension, (int64_t)digit});
       if (!meshDigit && !sequence.empty() && !sequence.back().second)
         sequence.back().first *= extent;
       else

@@ -253,6 +253,14 @@ int64_t getDigitWeight(const TensorAssignment &tensor, DigitPlace place) {
   return axis::digitStrides(extents)[place.digit];
 }
 
+std::optional<size_t> getHoldingMeshDigit(const TensorAssignment &tensor,
+                                          DigitPlace place) {
+  auto held = llvm::find(tensor.layout, place);
+  if (held == tensor.layout.end())
+    return std::nullopt;
+  return held - tensor.layout.begin();
+}
+
 SmallVector<SmallVector<DigitPlace>>
 getNaturalLocalOrder(ArrayRef<SmallVector<int64_t>> dims,
                      ArrayRef<std::optional<DigitPlace>> layout) {

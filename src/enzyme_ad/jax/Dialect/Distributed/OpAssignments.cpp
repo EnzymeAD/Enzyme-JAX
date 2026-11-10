@@ -47,6 +47,19 @@ FailureOr<SlotFactor> readFactor(TypedValue<axis::AxisFactorType> factor) {
             "replication factors, not a shape axis";
 }
 
+bool hasInterleavedDimension(ArrayRef<SlotFactors> dimensionFactors) {
+  return llvm::any_of(dimensionFactors, [](const SlotFactors &factors) {
+    InterleavingScan scan;
+    for (const SlotFactor &factor : factors) {
+      if (factor.kind == Kind::DeviceLocal)
+        scan.visitDeviceLocal(factor.extent);
+      else if (factor.kind == Kind::Physical)
+        scan.visitPhysical(factor.extent);
+    }
+    return scan.isInterleaved();
+  });
+}
+
 FailureOr<SlotFactors> readSlotFactors(Value slot) {
   auto factors = axis::getProductProvenanceFactors(
       cast<TypedValue<axis::FactorGroupType>>(slot));

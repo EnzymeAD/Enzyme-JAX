@@ -250,14 +250,19 @@ def main_signature(text):
 
 
 def slices_a_constant(text):
-    """Whether some dynamic_slice reads a non-splat f32 constant: a list
-    literal, or a large one printed as hex. Collectives also lower to
-    dynamic_slices, and Shardy slices its own integer offset tables, so
-    neither a bare dynamic_slice nor an integer literal is evidence."""
+    """Whether some dynamic_slice reads a non-splat f32 constant, directly or
+    through a reshape of it: a list literal, or a large one printed as hex.
+    Collectives also lower to dynamic_slices, and Shardy slices its own integer
+    offset tables, so neither a bare dynamic_slice nor an integer literal is
+    evidence."""
     names = re.findall(
         r"(%[\w.]+) = stablehlo\.constant dense<[\[\"][^>]*> : tensor<[\dx]*f32>",
         text,
     )
+    for name in list(names):
+        names += re.findall(
+            r"(%[\w.]+) = stablehlo\.reshape " + re.escape(name) + r" :", text
+        )
     return any(f"stablehlo.dynamic_slice {name}," in text for name in names)
 
 

@@ -325,6 +325,22 @@ SmallVector<uint64_t> getDigitExtents(const TensorAssignment &tensor,
 // minor to it: the stride of the digit within the dimension.
 int64_t getDigitWeight(const TensorAssignment &tensor, DigitPlace place);
 
+// The weights that make buildIndexFromDigits give a tensor's index along
+// `dimension`: each digit of the dimension at its weight within it, all others
+// at zero. The returned function holds a reference to `tensor`, which must
+// outlive it.
+inline auto getDimensionWeights(const TensorAssignment &tensor,
+                                int64_t dimension) {
+  return [&tensor, dimension](DigitPlace place) -> int64_t {
+    return place.dimension == dimension ? getDigitWeight(tensor, place) : 0;
+  };
+}
+
+// The index of the mesh digit that holds the digit at `place`, or nullopt when
+// the digit stays in the device's local tensor.
+std::optional<size_t> getHoldingMeshDigit(const TensorAssignment &tensor,
+                                          DigitPlace place);
+
 // The natural local order of a tensor with digits `dims` held at `layout`:
 // one local dimension per logical dimension, its unheld digits in digit order.
 SmallVector<SmallVector<DigitPlace>>
@@ -485,6 +501,12 @@ struct GrammarKindEntry {
   // What the per-device lowering reports on an op whose `admits` is false.
   // Empty means the default message.
   std::string admitsRejection;
+  // For a lowering-only entry: whether a strided op needs this entry as its
+  // base case, given the strided dimensions of its first result (empty when
+  // only operands are strided). Null means every strided op needs it. Strided
+  // ops that don't need it are left to Shardy.
+  std::function<bool(Operation *op, ArrayRef<int64_t> stridedDimensions)>
+      needsBaseCase;
 };
 
 // Whether two assignments of one tensor are identical: digits, held places and
@@ -589,7 +611,8 @@ public:
   // - no recognize() or term can name the entry;
   // - the entry has no base signature and is never priced;
   // - `recognizes` picks the ops the entry lowers, and the entry sets `admits`,
-  //   `admitsRejection` and `lower`.
+  //   `admitsRejection` and `lower`, and `needsBaseCase` when some strided ops
+  //   are left to Shardy.
   using LoweringOnlyRecognizer = std::function<bool(Operation *op)>;
   void registerLoweringOnlyEntry(LoweringOnlyRecognizer recognizes,
                                  GrammarKindEntry entry);

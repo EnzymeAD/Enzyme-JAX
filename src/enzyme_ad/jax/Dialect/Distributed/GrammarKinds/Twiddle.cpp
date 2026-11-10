@@ -36,15 +36,6 @@ LogicalResult twiddleVerify(GrammarTermOp term) {
   return success();
 }
 
-// The weights that make buildIndexFromDigits give a tensor's index along
-// `dimension`: each digit of the dimension at its stride within it, all others
-// at zero.
-auto dimensionWeights(const TensorAssignment &tensor, int64_t dimension) {
-  return [&tensor, dimension](DigitPlace place) -> int64_t {
-    return place.dimension == dimension ? getDigitWeight(tensor, place) : 0;
-  };
-}
-
 // The angle step of a twiddle: w^(a*b) is cos and sin of a*b times this.
 double getTwiddleAngleStep(Operation *op, const TensorAssignment &tensor) {
   int64_t extent =
@@ -76,9 +67,9 @@ FailureOr<SmallVector<Value>> twiddleLower(LoweringContext &context,
   RankedTensorType realType = type.clone(realElement);
 
   Value rowIndex = buildIndexFromDigits(context, tensor, indexType,
-                                        dimensionWeights(tensor, 0));
+                                        getDimensionWeights(tensor, 0));
   Value columnIndex = buildIndexFromDigits(context, tensor, indexType,
-                                           dimensionWeights(tensor, 1));
+                                           getDimensionWeights(tensor, 1));
   Value product = builder.create<stablehlo::MulOp>(loc, rowIndex, columnIndex);
   Value realProduct =
       builder.create<stablehlo::ConvertOp>(loc, realType, product);
@@ -108,9 +99,9 @@ FailureOr<SmallVector<Part, 4>> twiddleParts(Operation *op,
   RankedTensorType realType = type.clone(realElement);
 
   SmallVector<Part, 4> parts;
-  appendIndexParts(context, tensor, indexType, dimensionWeights(tensor, 0),
+  appendIndexParts(context, tensor, indexType, getDimensionWeights(tensor, 0),
                    parts);
-  appendIndexParts(context, tensor, indexType, dimensionWeights(tensor, 1),
+  appendIndexParts(context, tensor, indexType, getDimensionWeights(tensor, 1),
                    parts);
   auto add = [&](StringRef kind, ArrayRef<Type> operands, Type result,
                  ArrayRef<NamedAttribute> attributes = {}) {

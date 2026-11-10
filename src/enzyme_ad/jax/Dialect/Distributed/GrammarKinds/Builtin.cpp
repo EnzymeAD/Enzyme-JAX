@@ -7,6 +7,8 @@ void registerBuiltinGrammarEntries(GrammarRegistry &registry) {
   registerTwiddleKind(registry);
   registerRelayoutKind(registry);
   registerReshapeKind(registry);
+  registerConstantKind(registry);
+  registerIotaKind(registry);
 }
 
 } // namespace mlir::enzyme::distributed

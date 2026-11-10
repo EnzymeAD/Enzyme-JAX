@@ -24,24 +24,6 @@ using Kind = SlotFactor::Kind;
 // Layout helpers
 //===----------------------------------------------------------------------===//
 
-// Whether some dimension lists a device-local factor of extent above 1 before a
-// physical factor of extent above 1: a device's elements are then not one
-// contiguous block of the dimension. Such a layout needs checking wherever the
-// lowering reads a device's tile as a block, and the exported HloSharding of a
-// boundary tensor can't express it.
-bool hasInterleavedDimension(ArrayRef<SlotFactors> dimensionFactors) {
-  return llvm::any_of(dimensionFactors, [](const SlotFactors &factors) {
-    InterleavingScan scan;
-    for (const SlotFactor &factor : factors) {
-      if (factor.kind == Kind::DeviceLocal)
-        scan.visitDeviceLocal(factor.extent);
-      else if (factor.kind == Kind::Physical)
-        scan.visitPhysical(factor.extent);
-    }
-    return scan.isInterleaved();
-  });
-}
-
 // The product of the extents of each dimension's physical factors: how much
 // the dimension divides by on one device.
 SmallVector<int64_t> physicalExtents(ArrayRef<SlotFactors> dimensionFactors) {
@@ -100,14 +82,6 @@ const GrammarKindEntry *getRegisteredBaseCase(Operation *op) {
   const GrammarKindEntry *entry =
       getGrammarRegistry(op->getContext()).lookup(description->kind.getValue());
   return entry->lower ? entry : nullptr;
-}
-
-// The base case that lowers a strided `op` in place of Shardy, or null: an
-// ordinary registered kind's, or else a lowering-only one (reshape).
-const GrammarKindEntry *getBaseCaseEntry(Operation *op) {
-  if (const GrammarKindEntry *entry = getRegisteredBaseCase(op))
-    return entry;
-  return getGrammarRegistry(op->getContext()).lookupLoweringOnlyEntry(op);
 }
 
 //===----------------------------------------------------------------------===//
@@ -184,8 +158,9 @@ bool checkRankedTensors(Operation *op) {
 //
 // A tensor is strided when a dimension lists a device-local digit major to a
 // mesh digit, so a device's elements are not one contiguous block of that
-// dimension. Shardy tiles every dimension as contiguous blocks over its physical
-// factors, which is also how a device's tile is laid out in natural local order.
+// dimension. Shardy tiles every dimension as contiguous blocks over its
+// physical factors, which is also how a device's tile is laid out in natural
+// local order.
 //
 // An op is relabel-invariant when, in its sharding rule:
 // - no dimension that holds a mesh digit maps to several factors;
@@ -550,49 +525,64 @@ bool recordRewritten(Operation *op, const GrammarKindEntry *entry,
   return true;
 }
 
+// The dimensions of the first result that `shardings` lists with a device-local
+// factor major to a physical one.
+SmallVector<int64_t> getStridedResultDimensions(const OpShardings &shardings) {
+  SmallVector<int64_t> dimensions;
+  if (shardings.results.factors.empty())
+    return dimensions;
+  for (auto [dimension, factors] :
+       llvm::enumerate(shardings.results.factors.front()))
+    if (hasInterleavedDimension(factors))
+      dimensions.push_back(dimension);
+  return dimensions;
+}
+
+// The base case that lowers `op` in place of Shardy, or null when Shardy
+// lowers it:
+// - An ordinary registered kind (dft) lowers its op when it is strided or
+//   directly in the kernel's body.
+// - A lowering-only entry (reshape, non-splat constant, iota) lowers a strided
+//   op, whose tile Shardy would take as a contiguous block, unless the entry
+//   says the strided dimensions are ones Shardy lowers correctly.
+const GrammarKindEntry *
+selectBaseCase(Operation *op, const OpShardings &shardings, bool topLevel) {
+  bool strided = shardings.isStrided();
+  if (const GrammarKindEntry *registered = getRegisteredBaseCase(op))
+    return strided || topLevel ? registered : nullptr;
+  const GrammarKindEntry *entry =
+      getGrammarRegistry(op->getContext()).lookupLoweringOnlyEntry(op);
+  if (!entry || !strided)
+    return nullptr;
+  if (!entry->needsBaseCase ||
+      entry->needsBaseCase(op, getStridedResultDimensions(shardings)))
+    return entry;
+  return nullptr;
+}
+
 // Classifies one body op of `plan`'s kernel. Reports an error and returns false
-// for an op the per-device lowering can't lower. Otherwise the op is either
-// recorded for its base case or left to Shardy:
-// - Not strided: only an ordinary registered kind (such as dft) directly in the
-//   kernel's body keeps its base case; everything else is left to Shardy.
-// - Strided with a base case (a registered kind, or reshape): the base case is
-//   used. The op must sit directly in the kernel's body, because the device
-//   coordinates its code reads are hoisted only out of that block.
-// - Strided without a base case: the op must be relabel-invariant, and is left
-//   to Shardy.
+// for an op the per-device lowering can't lower. Otherwise the op is either:
+// - recorded for a base case (see selectBaseCase). It must sit directly in the
+//   kernel's body, since the device coordinates its code reads are hoisted only
+//   out of that block; or
+// - left to Shardy, which a strided op may be only if it is relabel-invariant.
 bool readBodyOp(Operation *op, KernelPlan &plan, DeclarationCache &cache) {
   const OpShardings &shardings = cache.get(op);
   if (!checkOperandsLineUp(op, shardings, cache))
     return false;
+  bool strided = shardings.isStrided();
   bool topLevel = op->getBlock() == &plan.kernel.getBody().front();
 
-  if (!shardings.isStrided()) {
-    const GrammarKindEntry *entry =
-        topLevel ? getRegisteredBaseCase(op) : nullptr;
-    return !entry || recordRewritten(op, entry, plan);
-  }
-
-  const GrammarKindEntry *entry = getBaseCaseEntry(op);
-  if (entry) {
-    if (!topLevel) {
-      op->emitError() << "this operator's base case must be lowered directly "
-                         "in its kernel's body, not nested in a region, so "
-                         "that the device coordinates it reads can be hoisted";
-      return false;
-    }
-    return recordRewritten(op, entry, plan);
-  }
-  // A dense literal with a strided layout would have to be permuted, which this
-  // pass doesn't do.
-  auto constant = dyn_cast<stablehlo::ConstantOp>(op);
-  if (constant && !constant.getValue().isSplat()) {
-    op->emitError() << "this constant's literal would have to be permuted to "
-                       "tile it with a device-local factor major to a "
-                       "physical one; the per-device lowering doesn't "
-                       "reorder constants";
+  const GrammarKindEntry *entry = selectBaseCase(op, shardings, topLevel);
+  if (!entry)
+    return !strided || checkRelabelInvariant(op, shardings);
+  if (!topLevel) {
+    op->emitError() << "this operator's base case must be lowered directly in "
+                       "its kernel's body, not nested in a region, so that "
+                       "the device coordinates it reads can be hoisted";
     return false;
   }
-  return checkRelabelInvariant(op, shardings);
+  return recordRewritten(op, entry, plan);
 }
 
 // Reads a kernel's assignment and classifies its body ops. Reports an error and
@@ -685,9 +675,10 @@ bool readCollective(DistributedCollectiveOp collective, Readings &readings) {
 }
 
 // Reads what a cast, anchor or call declares for its tensors, which must have
-// readable factors. The lowering retypes a tensor by its physical factors alone,
-// so a strided layout is fine here. Only an entry boundary cast must be tiled as
-// one block, because the exported HloSharding can't express a strided layout.
+// readable factors. The lowering retypes a tensor by its physical factors
+// alone, so a strided layout is fine here. Only an entry boundary cast must be
+// tiled as one block, because the exported HloSharding can't express a strided
+// layout.
 bool readAnchor(PartitioningAnchorOpInterface anchor, Readings &readings) {
   Operation *op = anchor;
   if (!checkRankedTensors(op))

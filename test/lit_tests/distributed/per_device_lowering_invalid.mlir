@@ -4,29 +4,6 @@
 // before it changes anything, and fails with the reason for each one it can't
 // lower.
 
-// A strided non-splat constant is rejected, since its literal would need permuting.
-module @negative_constant_reordered {
-  func.func @main() {
-    return
-  }
-  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>]
-  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<4, 1>
-  %f4 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <4, 1>
-  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
-  %l2 = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
-  %slot_local = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
-  %slot_held = axis.product (%f4 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>)
-  %r = distributed.DistributedKernel () #distributed.indexed_tensor_sharding_per_value<[]>
-    -> (tensor<1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
-    axes (%slot_local : !axis.factor_group<2>, %slot_held : !axis.factor_group<4>) {
-    // expected-error@below {{this constant's literal would have to be permuted}}
-    %c = stablehlo.constant {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>} dense<[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]> : tensor<8xf32>
-    distributed.DistributedYield (%c : tensor<8xf32>)
-  }
-}
-
-// -----
-
 // A logical mesh axis has no physical digits, so a kernel over one can't be read.
 // (The pass takes physical bindings only.)
 module @negative_logical_axis {
@@ -739,4 +716,36 @@ module @negative_base_case_without_shardings {
     distributed.DistributedYield (%t : tensor<2x8xcomplex<f32>>)
   }
   %out = distributed.CastLocalToGlobal %r axes (%batch : !axis.factor_group<2>, %none : !axis.factor_group<1>) : tensor<1x8xcomplex<f32>> -> tensor<2x8xcomplex<f32>>
+}
+
+// -----
+
+// A strided base case nested in a loop body is rejected.
+module @negative_strided_constant_nested_in_region {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<4, 1>
+  %f4 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <4, 1>
+  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %l2 = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
+  %slot_local = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %slot_held = axis.product (%f4 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>)
+  %r = distributed.DistributedKernel () #distributed.indexed_tensor_sharding_per_value<[]>
+    -> (tensor<1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
+    axes (%slot_local : !axis.factor_group<2>, %slot_held : !axis.factor_group<4>) {
+    %init = stablehlo.constant dense<0.0> : tensor<8xf32>
+    %w = "stablehlo.while"(%init) ({
+    ^bb0(%i: tensor<8xf32>):
+      %t = stablehlo.constant dense<true> : tensor<i1>
+      stablehlo.return %t : tensor<i1>
+    }, {
+    ^bb0(%i: tensor<8xf32>):
+      // expected-error@below {{this operator's base case must be lowered directly in its kernel's body}}
+      %k = stablehlo.constant {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>} dense<[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]> : tensor<8xf32>
+      stablehlo.return %k : tensor<8xf32>
+    }) : (tensor<8xf32>) -> tensor<8xf32>
+    distributed.DistributedYield (%w : tensor<8xf32>)
+  }
 }

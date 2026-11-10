@@ -475,9 +475,8 @@ def PerDeviceLoweringPass
     - a strided layout (a dimension listing a device-local factor major to a
       physical one) that Shardy can't lower for the op that carries it: an op
       with a position-dependent or multi-factor dimension that holds a mesh
-      digit, an op with no sharding rule, a non-splat constant (its literal
-      would need permuting), or a base-case op that is nested in a region or
-      declares unreduced axes;
+      digit, an op with no sharding rule, or a base-case op that is nested in a
+      region or declares unreduced axes;
     - a value declared differently, with either declaration strided, by its
       producer and its consumer (a body op, the kernel's results, or a cast,
       anchor, call or kernel across the kernel's boundary);
@@ -494,8 +493,9 @@ def PerDeviceLoweringPass
     Phase 0 classifies each kernel body op. A strided op that is
     relabel-invariant (see the classification in PerDeviceLowering.cpp) is left
     to Shardy, which lowers each dimension over its physical factors. An op with
-    a registered base case (dft), or a strided reshape, is lowered by that base
-    case.
+    a registered base case (dft), a strided reshape, a strided non-splat
+    constant, or an iota strided along its own dimension is lowered by that base
+    case. Contiguous constants and other iotas stay with Shardy.
 
     Failures inside phase 1's builders (Shardy lowering of a kernel body, a
     base case's lowering, a relayout whose layouts share no atoms) are not

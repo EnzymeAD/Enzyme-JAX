@@ -70,6 +70,11 @@ using Binding = SmallVector<SmallVector<Value>>;
 FailureOr<SmallVector<SlotFactors>>
 resolveBinding(const Binding &binding, SlotResolver resolve = readSlotFactors);
 
+// Whether some dimension lists a device-local factor of extent above 1 before a
+// physical factor of extent above 1: a device's elements are then not one
+// contiguous block of the dimension.
+bool hasInterleavedDimension(ArrayRef<SlotFactors> dimensionFactors);
+
 // The mesh together with the cut basis of its physical axes (`atoms`), which
 // maps each factor to the digits it covers.
 struct MeshBasis {
