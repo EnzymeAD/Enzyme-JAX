@@ -507,7 +507,7 @@ getInterleavedDimensions(IndexedTensorShardingAttr sharding,
        dimension < rank; ++dimension) {
     SlotFactors factors = getDeclaredDimensionFactors(sharding, dimension,
                                                       kernelOp, lowerLogical);
-    if (hasInterleavedDimension(factors))
+    if (isInterleaved(factors))
       interleaved.push_back(dimension);
   }
   return interleaved;

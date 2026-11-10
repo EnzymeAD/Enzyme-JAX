@@ -47,17 +47,49 @@ FailureOr<SlotFactor> readFactor(TypedValue<axis::AxisFactorType> factor) {
             "replication factors, not a shape axis";
 }
 
+bool isInterleaved(const SlotFactors &factors) {
+  InterleavingScan scan;
+  for (const SlotFactor &factor : factors) {
+    if (factor.kind == Kind::DeviceLocal)
+      scan.visitDeviceLocal(factor.extent);
+    else if (factor.kind == Kind::Physical)
+      scan.visitPhysical(factor.extent);
+  }
+  return scan.isInterleaved();
+}
+
 bool hasInterleavedDimension(ArrayRef<SlotFactors> dimensionFactors) {
-  return llvm::any_of(dimensionFactors, [](const SlotFactors &factors) {
-    InterleavingScan scan;
+  return llvm::any_of(dimensionFactors, isInterleaved);
+}
+
+Value buildPhysicalMajorView(OpBuilder &builder, Location loc, Value value,
+                             ArrayRef<SlotFactors> dimensionFactors,
+                             bool toPhysicalMajor) {
+  auto type = cast<RankedTensorType>(value.getType());
+  SmallVector<DimReorder> reorders;
+  for (auto [dimension, factors] : llvm::enumerate(dimensionFactors)) {
+    if (!isInterleaved(factors))
+      continue;
+    DimReorder reorder;
+    reorder.dim = dimension;
+    int64_t product = 1;
     for (const SlotFactor &factor : factors) {
-      if (factor.kind == Kind::DeviceLocal)
-        scan.visitDeviceLocal(factor.extent);
-      else if (factor.kind == Kind::Physical)
-        scan.visitPhysical(factor.extent);
+      assert((factor.kind != Kind::Replication || factor.extent == 1) &&
+             "a replication factor takes no digit, which the view doesn't "
+             "model");
+      reorder.extents.push_back(factor.extent);
+      product *= factor.extent;
     }
-    return scan.isInterleaved();
-  });
+    reorder.remainder = type.getDimSize(dimension) / product;
+    for (bool physical : {true, false})
+      for (auto [position, factor] : llvm::enumerate(factors))
+        if ((factor.kind == Kind::Physical) == physical)
+          reorder.newPositions.push_back(position);
+    reorders.push_back(std::move(reorder));
+  }
+  if (reorders.empty())
+    return value;
+  return buildRelayout(builder, loc, value, reorders, toPhysicalMajor);
 }
 
 FailureOr<SlotFactors> readSlotFactors(Value slot) {

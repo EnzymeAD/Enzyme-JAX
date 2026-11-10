@@ -756,4 +756,65 @@ bool isEntryBoundaryCast(Operation *op) {
   return false;
 }
 
+void computeRelayoutPermutation(RankedTensorType type,
+                                ArrayRef<DimReorder> reorders, bool forward,
+                                SmallVectorImpl<int64_t> &splitShape,
+                                SmallVectorImpl<int64_t> &permutation) {
+  DenseMap<int64_t, const DimReorder *> byDim;
+  for (const DimReorder &r : reorders)
+    byDim[r.dim] = &r;
+
+  int64_t offset = 0;
+  for (int64_t d = 0; d < type.getRank(); ++d) {
+    auto it = byDim.find(d);
+    if (it == byDim.end()) {
+      splitShape.push_back(type.getDimSize(d));
+      permutation.push_back(offset++);
+      continue;
+    }
+    const DimReorder &r = *it->second;
+    size_t n = r.extents.size();
+    // Source view order of this dim's split pieces.
+    SmallVector<int64_t> srcExtents;
+    if (forward) {
+      srcExtents.assign(r.extents.begin(), r.extents.end());
+    } else {
+      for (int64_t pos : r.newPositions)
+        srcExtents.push_back(r.extents[pos]);
+    }
+    for (int64_t e : srcExtents)
+      splitShape.push_back(e);
+    splitShape.push_back(r.remainder);
+    // Destination piece k is source piece newPositions[k] when forward, and
+    // otherwise the source piece i with newPositions[i] == k.
+    for (size_t k = 0; k < n; ++k) {
+      if (forward) {
+        permutation.push_back(offset + r.newPositions[k]);
+      } else {
+        auto pos = llvm::find(r.newPositions, static_cast<int64_t>(k));
+        permutation.push_back(offset + (pos - r.newPositions.begin()));
+      }
+    }
+    permutation.push_back(offset + n);
+    offset += n + 1;
+  }
+}
+
+Value buildRelayout(OpBuilder &builder, Location loc, Value tensor,
+                    ArrayRef<DimReorder> reorders, bool forward) {
+  auto type = cast<RankedTensorType>(tensor.getType());
+  SmallVector<int64_t> splitShape, permutation;
+  computeRelayoutPermutation(type, reorders, forward, splitShape, permutation);
+
+  auto elem = type.getElementType();
+  Value split = builder.create<stablehlo::ReshapeOp>(
+      loc, RankedTensorType::get(splitShape, elem), tensor);
+  SmallVector<int64_t> transposedShape;
+  for (int64_t src : permutation)
+    transposedShape.push_back(splitShape[src]);
+  Value transposed = builder.create<stablehlo::TransposeOp>(
+      loc, RankedTensorType::get(transposedShape, elem), split, permutation);
+  return builder.create<stablehlo::ReshapeOp>(loc, type, transposed);
+}
+
 } // namespace mlir::enzyme::distributed

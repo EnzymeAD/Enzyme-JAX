@@ -113,6 +113,11 @@ struct AnchorPlan {
   PartitioningAnchorOpInterface anchor;
   SmallVector<SmallVector<int64_t>> operandExtents;
   SmallVector<SmallVector<int64_t>> resultExtents;
+  // For an entry boundary cast with a strided layout: the factors of each
+  // dimension of its global tensor, which phase 1 re-lays out. Empty otherwise.
+  SmallVector<SlotFactors> boundaryView;
+  // For a strided exit cast: the epilogue that the export hoists after it.
+  std::optional<HoistableEpilogue> epilogue;
 };
 
 // What phase 0 reads of one edge collective.
@@ -533,7 +538,7 @@ SmallVector<int64_t> getStridedResultDimensions(const OpShardings &shardings) {
     return dimensions;
   for (auto [dimension, factors] :
        llvm::enumerate(shardings.results.factors.front()))
-    if (hasInterleavedDimension(factors))
+    if (isInterleaved(factors))
       dimensions.push_back(dimension);
   return dimensions;
 }
@@ -674,39 +679,124 @@ bool readCollective(DistributedCollectiveOp collective, Readings &readings) {
   return true;
 }
 
+// Reports an error on the strided entry argument cast `cast` and returns false
+// if the export can't hoist the view change its argument needs, by the rule of
+// findPrologues in the export: the argument must reach exactly one cast (each
+// strided cast gets its own view, so it can't share one with another), and the
+// argument and the ops computing the cast's value must be used only by it.
+bool checkStridedPrologue(DistributedCastGlobalToLocalOp cast) {
+  Block &body = *cast->getBlock();
+  HoistableSlice slice = getHoistableSlice(cast.getInput(), body);
+  BlockArgument argument = getSoleArgumentSource(slice);
+  assert(argument && "an entry boundary cast reads exactly one argument");
+  llvm::SmallPtrSet<Operation *, 8> members(slice.ops.begin(), slice.ops.end());
+  unsigned casts = 0;
+  for (auto other : body.getOps<DistributedCastGlobalToLocalOp>())
+    if (getSoleArgumentSource(getHoistableSlice(other.getInput(), body)) ==
+        argument) {
+      members.insert(other);
+      ++casts;
+    }
+  auto usedOnlyByMembers = [&](Value value) {
+    return llvm::all_of(value.getUsers(), [&](Operation *user) {
+      return members.contains(user);
+    });
+  };
+  if (casts > 1 || !usedOnlyByMembers(argument) ||
+      !llvm::all_of(slice.ops, [&](Operation *op) {
+        return llvm::all_of(op->getResults(), usedOnlyByMembers);
+      })) {
+    cast->emitError() << "a strided argument of the entry function is also "
+                         "used by another cast or at its global type inside "
+                         "it, which the export can't express";
+    return false;
+  }
+  return true;
+}
+
+// Plans the view change of an entry boundary cast with a strided layout.
+// `factors` are those of the cast's global side: the operand of a
+// CastGlobalToLocal, or the result of a CastLocalToGlobal. Casts without a
+// strided layout record nothing.
+//
+// Reports an error on `castOp` and returns false when the view can't express
+// the layout:
+// - a replication factor above 1 is listed;
+// - an entry argument is also used elsewhere (see checkStridedPrologue);
+// - an exit cast's global value is used by anything other than the return, or
+//   is returned more than once, so the export can't hoist its epilogue.
+bool readBoundaryView(Operation *castOp, SmallVector<SlotFactors> factors,
+                      AnchorPlan &plan) {
+  if (!isEntryBoundaryCast(castOp) || !hasInterleavedDimension(factors))
+    return true;
+  auto toGlobal = dyn_cast<DistributedCastLocalToGlobalOp>(castOp);
+  for (const SlotFactors &dimension : factors)
+    for (const SlotFactor &factor : dimension)
+      if (factor.kind == SlotFactor::Kind::Replication && factor.extent > 1) {
+        castOp->emitError() << "a strided boundary cast of the entry function "
+                               "can't list a replication factor, which the "
+                               "per-device lowering's re-layout doesn't model";
+        return false;
+      }
+  if (auto toLocal = dyn_cast<DistributedCastGlobalToLocalOp>(castOp))
+    if (!checkStridedPrologue(toLocal))
+      return false;
+  if (toGlobal) {
+    HoistableEpilogue epilogue = getHoistableEpilogue(
+        toGlobal.getOutput(), toGlobal->getBlock()->getTerminator());
+    if (epilogue.escapes || epilogue.returns.size() > 1) {
+      castOp->emitError()
+          << "a strided result of the entry function is also "
+             "used inside it, or returned more than once, which "
+             "the export can't express";
+      return false;
+    }
+    plan.epilogue = std::move(epilogue);
+  }
+  plan.boundaryView = std::move(factors);
+  return true;
+}
+
 // Reads what a cast, anchor or call declares for its tensors, which must have
 // readable factors. The lowering retypes a tensor by its physical factors
-// alone, so a strided layout is fine here. Only an entry boundary cast must be
-// tiled as one block, because the exported HloSharding can't express a strided
-// layout.
+// alone, so a strided layout is fine here.
+//
+// An entry boundary cast with a strided layout also records the factors of its
+// global tensor in the plan (see readBoundaryView). The exported HloSharding
+// can't express a strided layout, so phase 1 re-lays out that tensor around the
+// cast with buildPhysicalMajorView.
 bool readAnchor(PartitioningAnchorOpInterface anchor, Readings &readings) {
   Operation *op = anchor;
   if (!checkRankedTensors(op))
     return false;
   bool ok = true;
-  bool boundary = isEntryBoundaryCast(op);
+  AnchorPlan plan{anchor, {}, {}, {}, std::nullopt};
+  // The factors of the cast's global side, which a boundary view re-lays out.
+  SmallVector<SlotFactors> globalFactors;
   // The physical extents of each dimension of the tensor `binding` describes.
-  auto read = [&](FailureOr<Binding> binding) {
+  // With `isGlobalSide`, the factors are also kept in `globalFactors`.
+  auto read = [&](FailureOr<Binding> binding, bool isGlobalSide) {
     assert(succeeded(binding) &&
            "an anchor op declares a binding for its tensor");
     FailureOr<SmallVector<SlotFactors>> factors = resolveBinding(*binding);
-    if (failed(factors) || (boundary && hasInterleavedDimension(*factors))) {
-      if (succeeded(factors))
-        (void)emitInterleavedLayoutError(op);
+    if (failed(factors)) {
       ok = false;
       return SmallVector<int64_t>();
     }
+    if (isGlobalSide)
+      globalFactors = *factors;
     return physicalExtents(*factors);
   };
-  AnchorPlan plan{anchor, {}, {}};
   for (OpOperand &operand : op->getOpOperands())
     plan.operandExtents.push_back(
         isa<RankedTensorType>(operand.get().getType())
-            ? read(anchor.getBindingInfoForOperand(operand))
+            ? read(anchor.getBindingInfoForOperand(operand),
+                   isa<DistributedCastGlobalToLocalOp>(op))
             : SmallVector<int64_t>());
   for (OpResult result : op->getResults())
-    plan.resultExtents.push_back(read(anchor.getBindingInfoForResult(result)));
-  if (!ok)
+    plan.resultExtents.push_back(read(anchor.getBindingInfoForResult(result),
+                                      isa<DistributedCastLocalToGlobalOp>(op)));
+  if (!ok || !readBoundaryView(op, std::move(globalFactors), plan))
     return false;
   readings.push_back(std::move(plan));
   return true;
@@ -767,14 +857,40 @@ private:
     axes.assign(physical);
   }
 
+  // Gives the entry's return and the epilogue ops after the cast the declared
+  // view of the cast's global value. The cast itself yields the physical-major
+  // view, which the rest of the function doesn't use.
+  void restoreDeclaredView(DistributedCastLocalToGlobalOp cast,
+                           const AnchorPlan &plan) {
+    Operation *yield = cast->getBlock()->getTerminator();
+    Value global = cast.getOutput();
+    OpBuilder builder(cast->getNextNode());
+    Value view =
+        buildPhysicalMajorView(builder, cast.getLoc(), global,
+                               plan.boundaryView, /*toPhysicalMajor=*/false);
+    global.replaceUsesWithIf(view, [&](OpOperand &use) {
+      return use.getOwner() == yield ||
+             plan.epilogue->ops.contains(use.getOwner());
+    });
+  }
+
   void rewriteAnchor(const AnchorPlan &plan) {
     Operation *op = plan.anchor;
     if (auto toLocal = dyn_cast<DistributedCastGlobalToLocalOp>(op)) {
+      if (!plan.boundaryView.empty()) {
+        OpBuilder builder(op);
+        Value view = buildPhysicalMajorView(
+            builder, op->getLoc(), toLocal.getInput(), plan.boundaryView,
+            /*toPhysicalMajor=*/true);
+        toLocal.getInputMutable().assign(view);
+      }
       keepPhysicalFactors(op, toLocal.getPartitioningAxesMutable());
       toLocal.getOutput().setType(
           perDeviceType(cast<RankedTensorType>(toLocal.getInput().getType()),
                         plan.operandExtents[0]));
     } else if (auto toGlobal = dyn_cast<DistributedCastLocalToGlobalOp>(op)) {
+      if (!plan.boundaryView.empty())
+        restoreDeclaredView(toGlobal, plan);
       keepPhysicalFactors(op, toGlobal.getPartitioningAxesMutable());
     } else if (auto anchorOp = dyn_cast<AnchorPartitioningOp>(op)) {
       keepPhysicalFactors(op, anchorOp.getPartitioningAxesMutable());

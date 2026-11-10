@@ -358,90 +358,6 @@ canonicalizeShardingMetadata(DistributedKernelOp kernelOp,
   return IndexedTensorShardingPerValueAttr::get(ctx, newShardings);
 }
 
-// How one tensor dimension's declared factor order changes: its own factors
-// (major-first, then the unpartitioned local remainder as the minor part) go
-// from the order `extents` lists to `extents` permuted by `newPositions`.
-struct DimReorder {
-  int64_t dim;
-  SmallVector<int64_t> extents;      // factor extents, original order
-  int64_t remainder;                 // local remainder extent, stays minor
-  SmallVector<int64_t> newPositions; // new order: original index per slot
-};
-
-// Splits each reordered dimension of a tensor of type `type` into
-// [factors..., remainder] and returns the shape of that split view plus the
-// permutation taking it to the other view: `toCanonical` goes from the
-// original view `g` to the canonical view `G`, and false goes back. Shared by
-// the boundary relayout (buildRelayout) and by constants, whose data is
-// permuted directly (permuteConstantToCanonicalView).
-static void computeRelayoutPermutation(RankedTensorType type,
-                                       ArrayRef<DimReorder> reorders,
-                                       bool toCanonical,
-                                       SmallVectorImpl<int64_t> &splitShape,
-                                       SmallVectorImpl<int64_t> &permutation) {
-  DenseMap<int64_t, const DimReorder *> byDim;
-  for (const DimReorder &r : reorders)
-    byDim[r.dim] = &r;
-
-  int64_t offset = 0;
-  for (int64_t d = 0; d < type.getRank(); ++d) {
-    auto it = byDim.find(d);
-    if (it == byDim.end()) {
-      splitShape.push_back(type.getDimSize(d));
-      permutation.push_back(offset++);
-      continue;
-    }
-    const DimReorder &r = *it->second;
-    size_t n = r.extents.size();
-    // Source view order of this dim's split pieces.
-    SmallVector<int64_t> srcExtents;
-    if (toCanonical) {
-      srcExtents.assign(r.extents.begin(), r.extents.end());
-    } else {
-      for (int64_t pos : r.newPositions)
-        srcExtents.push_back(r.extents[pos]);
-    }
-    for (int64_t e : srcExtents)
-      splitShape.push_back(e);
-    splitShape.push_back(r.remainder);
-    // Destination piece k comes from source piece srcOf(k).
-    for (size_t k = 0; k < n; ++k) {
-      if (toCanonical) {
-        permutation.push_back(offset + r.newPositions[k]);
-      } else {
-        auto pos = llvm::find(r.newPositions, static_cast<int64_t>(k));
-        permutation.push_back(offset + (pos - r.newPositions.begin()));
-      }
-    }
-    permutation.push_back(offset + n);
-    offset += n + 1;
-  }
-}
-
-// Re-lays out a global tensor between its original view `g` and the
-// canonical view `G` a boundary cast now declares: reshape every reordered
-// dimension into its factors, transpose them into the new order (or back),
-// and reshape to the original global type. `toCanonical` picks the direction.
-// Pure data rearrangement of the global tensor: no device owns different
-// elements in `g` and `G`.
-static Value buildRelayout(OpBuilder &builder, Location loc, Value tensor,
-                           ArrayRef<DimReorder> reorders, bool toCanonical) {
-  auto type = cast<RankedTensorType>(tensor.getType());
-  SmallVector<int64_t> splitShape, permutation;
-  computeRelayoutPermutation(type, reorders, toCanonical, splitShape,
-                             permutation);
-
-  auto elem = type.getElementType();
-  Value split = builder.create<stablehlo::ReshapeOp>(
-      loc, RankedTensorType::get(splitShape, elem), tensor);
-  SmallVector<int64_t> transposedShape;
-  for (int64_t src : permutation)
-    transposedShape.push_back(splitShape[src]);
-  Value transposed = builder.create<stablehlo::TransposeOp>(
-      loc, RankedTensorType::get(transposedShape, elem), split, permutation);
-  return builder.create<stablehlo::ReshapeOp>(loc, type, transposed);
-}
-
 // A constant generated inside a kernel is written in the original view `g`,
 // but once its dimensions' slots are reordered the sharding describes the
 // canonical view `G`. Applies the same permutation buildRelayout would, but
@@ -451,7 +367,7 @@ permuteConstantToCanonicalView(DenseElementsAttr value,
                                ArrayRef<DimReorder> reorders) {
   auto type = cast<RankedTensorType>(value.getType());
   SmallVector<int64_t> splitShape, permutation;
-  computeRelayoutPermutation(type, reorders, /*toCanonical=*/true, splitShape,
+  computeRelayoutPermutation(type, reorders, /*forward=*/true, splitShape,
                              permutation);
 
   int64_t rank = splitShape.size();
@@ -626,17 +542,17 @@ static bool canonicalizeCastPartitioningAxes(CastOpTy castOp,
     if (!reorders.empty()) {
       OpBuilder relayoutBuilder(castOp);
       if constexpr (std::is_same_v<CastOpTy, DistributedCastGlobalToLocalOp>) {
-        // caller's tensor (g) -> canonical view (G), then the cast.
+        // Relayouts the caller's tensor to the canonical view for the cast.
         Value canonical = buildRelayout(relayoutBuilder, castOp.getLoc(),
                                         castOp.getInput(), reorders,
-                                        /*toCanonical=*/true);
+                                        /*forward=*/true);
         castOp.getInputMutable().assign(canonical);
       } else {
-        // the cast yields G; hand the caller g.
+        // The cast yields the canonical view; the caller gets its original view.
         relayoutBuilder.setInsertionPointAfter(castOp);
         Value global = castOp.getOutput();
         Value original = buildRelayout(relayoutBuilder, castOp.getLoc(), global,
-                                       reorders, /*toCanonical=*/false);
+                                       reorders, /*forward=*/false);
         global.replaceUsesWithIf(original, [](OpOperand &use) {
           return isa<DistributedYieldOp>(use.getOwner());
         });

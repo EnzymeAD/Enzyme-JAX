@@ -114,7 +114,7 @@ struct HoistableEpilogue {
   bool escapes = false;
 };
 HoistableEpilogue getHoistableEpilogue(::mlir::Value castOutput,
-                               ::mlir::Operation *yield);
+                                       ::mlir::Operation *yield);
 
 // Whether `op` is a boundary cast of the entry function. Such a cast sits at
 // the top of the entry's body and is one of:
@@ -123,6 +123,41 @@ HoistableEpilogue getHoistableEpilogue(::mlir::Value castOutput,
 // - a CastLocalToGlobal whose output reaches the entry's yield, directly or
 //   through hoistable ops.
 bool isEntryBoundaryCast(::mlir::Operation *op);
+
+// How one tensor dimension's factors are reordered. The dimension is split into
+// its factors, in the order `extents` lists, followed by a local remainder that
+// stays the minor part. The factors then take the order `newPositions` gives.
+struct DimReorder {
+  // The tensor dimension.
+  int64_t dim;
+  // The factor extents, in source order.
+  ::llvm::SmallVector<int64_t> extents;
+  // The extent of the local remainder, which stays minor.
+  int64_t remainder;
+  // The new order: the source index of each factor, in the order it takes.
+  ::llvm::SmallVector<int64_t> newPositions;
+};
+
+// Splits each reordered dimension of a tensor of type `type` into
+// [factors..., remainder]. Returns the shape of that split view and the
+// permutation that takes it to the reordered view. `forward` goes from the
+// order `extents` lists to `newPositions`, and false goes back. Used by
+// buildRelayout and by code that permutes constant data directly.
+void computeRelayoutPermutation(::mlir::RankedTensorType type,
+                                ::llvm::ArrayRef<DimReorder> reorders,
+                                bool forward,
+                                ::llvm::SmallVectorImpl<int64_t> &splitShape,
+                                ::llvm::SmallVectorImpl<int64_t> &permutation);
+
+// Reorders the factors of a tensor's dimensions: reshapes every reordered
+// dimension into its factors, transposes them from the source order to the
+// order of `newPositions` (or back when `forward` is false), and reshapes to
+// the original type. It acts on the global tensor, so it implies no device
+// placement.
+::mlir::Value buildRelayout(::mlir::OpBuilder &builder, ::mlir::Location loc,
+                            ::mlir::Value tensor,
+                            ::llvm::ArrayRef<DimReorder> reorders,
+                            bool forward);
 
 // Finds the unique distributed physical mesh in the module.
 ::mlir::FailureOr<::mlir::enzyme::distributed::PhysicalMeshOp>

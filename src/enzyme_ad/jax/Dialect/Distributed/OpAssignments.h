@@ -75,6 +75,24 @@ resolveBinding(const Binding &binding, SlotResolver resolve = readSlotFactors);
 // contiguous block of the dimension.
 bool hasInterleavedDimension(ArrayRef<SlotFactors> dimensionFactors);
 
+// Whether a dimension with these factors has a device-local factor of extent
+// above 1 before a physical factor of extent above 1.
+bool isInterleaved(const SlotFactors &factors);
+
+// Re-lays out a global tensor between its declared view and its physical-major
+// view, in which each dimension lists its physical factors before its
+// device-local ones, each group keeping its relative order. `toPhysicalMajor`
+// converts from the declared view, and false converts back.
+//
+// `dimensionFactors` lists the factors of each dimension of the declared view,
+// with no replication factor above 1. In the physical-major view a device's
+// tile is one contiguous block, which a cast that keeps only physical factors
+// reads. Returns `value` itself when no dimension is interleaved. Otherwise the
+// conversion is a reshape, a transpose, and a reshape back to the global type.
+Value buildPhysicalMajorView(OpBuilder &builder, Location loc, Value value,
+                             ArrayRef<SlotFactors> dimensionFactors,
+                             bool toPhysicalMajor);
+
 // The mesh together with the cut basis of its physical axes (`atoms`), which
 // maps each factor to the digits it covers.
 struct MeshBasis {

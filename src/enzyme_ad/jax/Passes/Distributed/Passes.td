@@ -480,8 +480,10 @@ def PerDeviceLoweringPass
     - a value declared differently, with either declaration strided, by its
       producer and its consumer (a body op, the kernel's results, or a cast,
       anchor, call or kernel across the kernel's boundary);
-    - a strided layout on a cast at the entry function's boundary, which the
-      exported HloSharding can't express;
+    - a strided entry boundary cast (see phase 1) that the export can't hoist:
+      one that lists a replication factor; an entry argument that also reaches
+      another cast or is used at its global type inside the entry; a result
+      that is also used inside the entry or returned more than once;
     - a kernel result, or a cast, anchor or call tensor, that is not a ranked
       tensor;
     - a collective that can't be read from its anchors;
@@ -506,7 +508,10 @@ def PerDeviceLoweringPass
     factors only, since device-local factors stay inside a device's tensor:
 
     - casts and anchors keep the physical factors of their partitioning
-      axes and retype their local side;
+      axes and retype their local side; a strided entry boundary cast, whose
+      layout the exported HloSharding can't express, gets its global tensor
+      re-laid out to the physical-major view before the cast (an argument) or
+      back after it (a result);
     - a kernel's body is lowered through Shardy, over its physical factors,
       after each op with a base case is wrapped in a manual computation of its
       per-device code, which Shardy inlines; the kernel's remaining

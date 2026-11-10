@@ -507,3 +507,107 @@ module @negative_iota_contiguous_held_dimension {
     distributed.DistributedYield (%c : tensor<8xf32>)
   }
 }
+
+// -----
+
+// An entry's strided argument and result are re-laid out around their casts.
+// CHECK-LABEL: module @entry_boundary_strided
+// CHECK: %[[SPLIT:.*]] = stablehlo.reshape %{{.*}} : (tensor<16xf32>) -> tensor<2x2x2x2xf32>
+// CHECK: %[[PHYSICAL:.*]] = stablehlo.transpose %[[SPLIT]], dims = [2, 0, 1, 3] : (tensor<2x2x2x2xf32>) -> tensor<2x2x2x2xf32>
+// CHECK: %[[VIEW:.*]] = stablehlo.reshape %[[PHYSICAL]] : (tensor<2x2x2x2xf32>) -> tensor<16xf32>
+// CHECK: %[[LOCAL:.*]] = distributed.CastGlobalToLocal %[[VIEW]] axes (%{{.*}} : !axis.factor_group<2>) : tensor<16xf32> -> tensor<8xf32>
+// CHECK: %[[GLOBAL:.*]] = distributed.CastLocalToGlobal %[[LOCAL]] axes (%{{.*}} : !axis.factor_group<2>) : tensor<8xf32> -> tensor<16xf32>
+// CHECK: %[[RESPLIT:.*]] = stablehlo.reshape %[[GLOBAL]] : (tensor<16xf32>) -> tensor<2x2x2x2xf32>
+// CHECK: %[[DECLARED:.*]] = stablehlo.transpose %[[RESPLIT]], dims = [1, 2, 0, 3] : (tensor<2x2x2x2xf32>) -> tensor<2x2x2x2xf32>
+// CHECK: %[[RESULT:.*]] = stablehlo.reshape %[[DECLARED]] : (tensor<2x2x2x2xf32>) -> tensor<16xf32>
+// CHECK: distributed.DistributedYield (%[[RESULT]] : tensor<16xf32>)
+module @entry_boundary_strided {
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %local_axis_a = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %l2a = axis.factor %local_axis_a : !distributed.device_local_axis<2> <2, 1>
+  %local_axis_b = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %l2b = axis.factor %local_axis_b : !distributed.device_local_axis<2> <2, 1>
+  %group = axis.product (%l2a : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %l2b : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  "distributed.DistributedFunction"(%group) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, function_type = (tensor<16xf32>) -> tensor<16xf32>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, sym_name = "main"}> ({
+  ^bb0(%arg0: tensor<16xf32>):
+    %local = distributed.CastGlobalToLocal %arg0 axes (%group : !axis.factor_group<8>) : tensor<16xf32> -> tensor<2xf32>
+    %global = distributed.CastLocalToGlobal %local axes (%group : !axis.factor_group<8>) : tensor<2xf32> -> tensor<16xf32>
+    distributed.DistributedYield (%global : tensor<16xf32>)
+  }) : (!axis.factor_group<8>) -> ()
+}
+
+// -----
+
+// A strided cast in a function the program calls gets no view change.
+// CHECK-LABEL: module @callee_boundary_strided
+// CHECK-NOT: stablehlo.{{reshape|transpose}}
+// CHECK: distributed.CastGlobalToLocal %{{.*}} axes (%{{.*}} : !axis.factor_group<2>) : tensor<8xf32> -> tensor<4xf32>
+// CHECK: distributed.CastLocalToGlobal
+// CHECK-NOT: stablehlo.{{reshape|transpose}}
+module @callee_boundary_strided {
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %l2 = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
+  %group = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  "distributed.DistributedFunction"(%group) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, function_type = (tensor<8xf32>) -> tensor<8xf32>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, sym_name = "callee"}> ({
+  ^bb0(%arg0: tensor<8xf32>):
+    %local = distributed.CastGlobalToLocal %arg0 axes (%group : !axis.factor_group<4>) : tensor<8xf32> -> tensor<2xf32>
+    %global = distributed.CastLocalToGlobal %local axes (%group : !axis.factor_group<4>) : tensor<2xf32> -> tensor<8xf32>
+    distributed.DistributedYield (%global : tensor<8xf32>)
+  }) : (!axis.factor_group<4>) -> ()
+}
+
+// -----
+
+// A strided entry cast of a computed value is re-laid out in its prologue.
+// CHECK-LABEL: module @entry_prologue_strided
+// CHECK: %[[VIEW:.*]] = stablehlo.reshape %{{.*}} : (tensor<8xf32>) -> tensor<2x4xf32>
+// CHECK: %[[SPLIT:.*]] = stablehlo.reshape %[[VIEW]] : (tensor<2x4xf32>) -> tensor<2x2x2x1xf32>
+// CHECK: %[[PHYSICAL:.*]] = stablehlo.transpose %[[SPLIT]], dims = [0, 2, 1, 3] : (tensor<2x2x2x1xf32>) -> tensor<2x2x2x1xf32>
+// CHECK: %[[MAJOR:.*]] = stablehlo.reshape %[[PHYSICAL]] : (tensor<2x2x2x1xf32>) -> tensor<2x4xf32>
+// CHECK: distributed.CastGlobalToLocal %[[MAJOR]] axes (%{{.*}} : !axis.factor_group<1>, %{{.*}} : !axis.factor_group<2>) : tensor<2x4xf32> -> tensor<2x2xf32>
+module @entry_prologue_strided {
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %l2 = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
+  %group = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %none = axis.product ()
+  "distributed.DistributedFunction"(%group) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, function_type = (tensor<8xf32>) -> tensor<2x4xf32>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0]] : unreduced_axes = []>]>, sym_name = "main"}> ({
+  ^bb0(%arg0: tensor<8xf32>):
+    %view = stablehlo.reshape %arg0 : (tensor<8xf32>) -> tensor<2x4xf32>
+    %local = distributed.CastGlobalToLocal %view axes (%none : !axis.factor_group<1>, %group : !axis.factor_group<4>) : tensor<2x4xf32> -> tensor<2x1xf32>
+    %global = distributed.CastLocalToGlobal %local axes (%none : !axis.factor_group<1>, %group : !axis.factor_group<4>) : tensor<2x1xf32> -> tensor<2x4xf32>
+    distributed.DistributedYield (%global : tensor<2x4xf32>)
+  }) : (!axis.factor_group<4>) -> ()
+}
+
+// -----
+
+// A strided exit cast whose result reaches the return through a reshape.
+// CHECK-LABEL: module @entry_epilogue_strided
+// CHECK: %[[GLOBAL:.*]] = distributed.CastLocalToGlobal %{{.*}} axes (%{{.*}} : !axis.factor_group<2>) : tensor<4xf32> -> tensor<8xf32>
+// CHECK: %[[SPLIT:.*]] = stablehlo.reshape %[[GLOBAL]] : (tensor<8xf32>) -> tensor<2x2x2xf32>
+// CHECK: %[[DECLARED:.*]] = stablehlo.transpose %[[SPLIT]], dims = [1, 0, 2] : (tensor<2x2x2xf32>) -> tensor<2x2x2xf32>
+// CHECK: %[[RESTORED:.*]] = stablehlo.reshape %[[DECLARED]] : (tensor<2x2x2xf32>) -> tensor<8xf32>
+// CHECK: stablehlo.reshape %[[RESTORED]] : (tensor<8xf32>) -> tensor<2x4xf32>
+module @entry_epilogue_strided {
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %l2 = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
+  %group = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  "distributed.DistributedFunction"(%group) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, function_type = (tensor<8xf32>) -> tensor<2x4xf32>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0]] : unreduced_axes = []>]>, sym_name = "main"}> ({
+  ^bb0(%arg0: tensor<8xf32>):
+    %local = distributed.CastGlobalToLocal %arg0 axes (%group : !axis.factor_group<4>) : tensor<8xf32> -> tensor<2xf32>
+    %global = distributed.CastLocalToGlobal %local axes (%group : !axis.factor_group<4>) : tensor<2xf32> -> tensor<8xf32>
+    %view = stablehlo.reshape %global : (tensor<8xf32>) -> tensor<2x4xf32>
+    distributed.DistributedYield (%view : tensor<2x4xf32>)
+  }) : (!axis.factor_group<4>) -> ()
+}

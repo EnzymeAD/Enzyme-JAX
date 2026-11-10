@@ -10,6 +10,10 @@
 // RUN: enzymexlamlir-opt %S/per_device_differential/local_digits_split_cheap_16dev.mlir.txt --distributed-search-lowering-pipeline="finalize-schedule=false per-device-lowering=true" --distributed-to-stablehlo --cse --canonicalize -o %t.local_digits_split_cheap_16dev.new
 // RUN: diff -u %t.local_digits_split_cheap_16dev.old %t.local_digits_split_cheap_16dev.new
 
+// RUN: enzymexlamlir-opt %S/per_device_differential/strided_16dev.mlir.txt --distributed-search-lowering-pipeline="finalize-schedule=false per-device-lowering=false" --distributed-to-stablehlo --cse --canonicalize -o %t.strided_16dev.old
+// RUN: enzymexlamlir-opt %S/per_device_differential/strided_16dev.mlir.txt --distributed-search-lowering-pipeline="finalize-schedule=false per-device-lowering=true" --distributed-to-stablehlo --cse --canonicalize -o %t.strided_16dev.new
+// RUN: diff -u %t.strided_16dev.old %t.strided_16dev.new
+
 // RUN: enzymexlamlir-opt %S/per_device_differential/constant_sharded_4dev.mlir.txt --distributed-search-lowering-pipeline="finalize-schedule=false per-device-lowering=false" --distributed-to-stablehlo --cse --canonicalize -o %t.constant_sharded.old
 // RUN: enzymexlamlir-opt %S/per_device_differential/constant_sharded_4dev.mlir.txt --distributed-search-lowering-pipeline="finalize-schedule=false per-device-lowering=true" --distributed-to-stablehlo --cse --canonicalize -o %t.constant_sharded.new
 // RUN: diff -u %t.constant_sharded.old %t.constant_sharded.new
@@ -43,6 +47,8 @@
 // - local_digits_split_cheap_16dev: the same on 16 devices, where the kernel lists
 //   device-local digits major to the physical ones (a strided layout) and its
 //   reshape splits one.
+// - strided_16dev: a strided entry argument, which the lowering re-lays out around
+//   its cast and the export hoists into @main.
 // - constant_sharded: a dense constant sliced per device.
 // - search_logging_axis_tags: an all-reduce over a physical digit, and a
 //   reduction over a device-local factor behind an identity cast.

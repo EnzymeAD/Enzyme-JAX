@@ -463,24 +463,6 @@ module @negative_base_case_nested_in_region {
 
 // -----
 
-// A strided entry-argument cast is rejected, since export can't describe its layout.
-module @negative_strided_entry_cast {
-  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
-  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
-  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
-  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
-  %l2 = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
-  %group = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
-  "distributed.DistributedFunction"() <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[]] : unreduced_axes = []>]>, function_type = (tensor<8xf32>) -> (), output_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, sym_name = "main"}> ({
-  ^bb0(%arg0: tensor<8xf32>):
-    // expected-error@below {{expected the physical factors of each dimension to be major to its device-local factors}}
-    %local = distributed.CastGlobalToLocal %arg0 axes (%group : !axis.factor_group<4>) : tensor<8xf32> -> tensor<2xf32>
-    distributed.DistributedYield ()
-  }) : () -> ()
-}
-
-// -----
-
 // A strided tanh feeding a negate whose operand orders the slots differently is rejected.
 module @negative_strided_producer_contiguous_consumer {
   func.func @main() {
@@ -567,46 +549,6 @@ module @negative_yield_differs_from_kernel_result {
     // expected-error@below {{value 0 yielded by this kernel is declared with a different partitioning than the kernel's result, so one device's tiles don't line up}}
     distributed.DistributedYield (%t : tensor<32xf32>)
   }
-}
-
-// -----
-
-// A strided entry cast of a value that a reshape computes is rejected.
-module @negative_strided_prologue_cast {
-  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
-  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
-  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
-  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
-  %l2 = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
-  %group = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
-  %none = axis.product ()
-  "distributed.DistributedFunction"() <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[]] : unreduced_axes = []>]>, function_type = (tensor<8xf32>) -> (), output_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, sym_name = "main"}> ({
-  ^bb0(%arg0: tensor<8xf32>):
-    %view = stablehlo.reshape %arg0 : (tensor<8xf32>) -> tensor<2x4xf32>
-    // expected-error@below {{expected the physical factors of each dimension to be major to its device-local factors}}
-    %local = distributed.CastGlobalToLocal %view axes (%none : !axis.factor_group<1>, %group : !axis.factor_group<4>) : tensor<2x4xf32> -> tensor<2x1xf32>
-    distributed.DistributedYield ()
-  }) : () -> ()
-}
-
-// -----
-
-// A strided entry cast whose global value reaches the result through a reshape is rejected.
-module @negative_strided_epilogue_cast {
-  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
-  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
-  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
-  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
-  %l2 = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
-  %group = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
-  "distributed.DistributedFunction"() <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[]] : unreduced_axes = []>]>, function_type = (tensor<8xf32>) -> tensor<2x4xf32>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], []] : unreduced_axes = []>]>, sym_name = "main"}> ({
-  ^bb0(%arg0: tensor<8xf32>):
-    %local = stablehlo.constant dense<1.0> : tensor<2xf32>
-    // expected-error@below {{expected the physical factors of each dimension to be major to its device-local factors}}
-    %global = distributed.CastLocalToGlobal %local axes (%group : !axis.factor_group<4>) : tensor<2xf32> -> tensor<8xf32>
-    %view = stablehlo.reshape %global : (tensor<8xf32>) -> tensor<2x4xf32>
-    distributed.DistributedYield (%view : tensor<2x4xf32>)
-  }) : () -> ()
 }
 
 // -----
@@ -748,4 +690,102 @@ module @negative_strided_constant_nested_in_region {
     }) : (tensor<8xf32>) -> tensor<8xf32>
     distributed.DistributedYield (%w : tensor<8xf32>)
   }
+}
+
+// -----
+
+// An exit cast whose global value is also used inside the entry is rejected.
+module @negative_strided_exit_cast_other_use {
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %l2 = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
+  %group = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  "distributed.DistributedFunction"(%group) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, function_type = (tensor<8xf32>) -> tensor<8xf32>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, sym_name = "main"}> ({
+  ^bb0(%arg0: tensor<8xf32>):
+    %local = distributed.CastGlobalToLocal %arg0 axes (%group : !axis.factor_group<4>) : tensor<8xf32> -> tensor<2xf32>
+    // expected-error@below {{a strided result of the entry function is also used inside it}}
+    %global = distributed.CastLocalToGlobal %local axes (%group : !axis.factor_group<4>) : tensor<2xf32> -> tensor<8xf32>
+    %again = distributed.CastGlobalToLocal %global axes (%group : !axis.factor_group<4>) : tensor<8xf32> -> tensor<2xf32>
+    distributed.DistributedYield (%global : tensor<8xf32>)
+  }) : (!axis.factor_group<4>) -> ()
+}
+
+// -----
+
+// A strided entry boundary cast listing a replication factor is rejected.
+module @negative_strided_boundary_replication {
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %l2 = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
+  %replication_axis = distributed.ReplicationAxis 2 : !distributed.replication_axis<2>
+  %rep = axis.factor %replication_axis : !distributed.replication_axis<2> <2, 1>
+  %group = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %rep : !axis.axis_factor<!distributed.replication_axis<2>, 2, 1>, %f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  "distributed.DistributedFunction"(%group) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, function_type = (tensor<16xf32>) -> (), output_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, sym_name = "main"}> ({
+  ^bb0(%arg0: tensor<16xf32>):
+    // expected-error@below {{can't list a replication factor}}
+    %local = distributed.CastGlobalToLocal %arg0 axes (%group : !axis.factor_group<8>) : tensor<16xf32> -> tensor<2xf32>
+    distributed.DistributedYield ()
+  }) : (!axis.factor_group<8>) -> ()
+}
+
+// -----
+
+// A strided result of the entry function returned twice is rejected.
+module @negative_strided_exit_cast_returned_twice {
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %l2 = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
+  %group = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  "distributed.DistributedFunction"(%group) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, function_type = (tensor<8xf32>) -> (tensor<8xf32>, tensor<8xf32>), output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>, <dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, sym_name = "main"}> ({
+  ^bb0(%arg0: tensor<8xf32>):
+    %local = distributed.CastGlobalToLocal %arg0 axes (%group : !axis.factor_group<4>) : tensor<8xf32> -> tensor<2xf32>
+    // expected-error@below {{a strided result of the entry function is also used inside it}}
+    %global = distributed.CastLocalToGlobal %local axes (%group : !axis.factor_group<4>) : tensor<2xf32> -> tensor<8xf32>
+    distributed.DistributedYield (%global : tensor<8xf32>, %global : tensor<8xf32>)
+  }) : (!axis.factor_group<4>) -> ()
+}
+
+// -----
+
+// Two casts of one entry argument, one of them strided, are rejected.
+module @negative_strided_entry_argument_two_casts {
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %l2 = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
+  %group = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  "distributed.DistributedFunction"(%group) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, function_type = (tensor<8xf32>) -> tensor<8xf32>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, sym_name = "main"}> ({
+  ^bb0(%arg0: tensor<8xf32>):
+    // expected-error@below {{a strided argument of the entry function is also used by another cast or at its global type inside it}}
+    %local = distributed.CastGlobalToLocal %arg0 axes (%group : !axis.factor_group<4>) : tensor<8xf32> -> tensor<2xf32>
+    // expected-error@below {{a strided argument of the entry function is also used by another cast or at its global type inside it}}
+    %again = distributed.CastGlobalToLocal %arg0 axes (%group : !axis.factor_group<4>) : tensor<8xf32> -> tensor<2xf32>
+    %global = distributed.CastLocalToGlobal %local axes (%group : !axis.factor_group<4>) : tensor<2xf32> -> tensor<8xf32>
+    distributed.DistributedYield (%global : tensor<8xf32>)
+  }) : (!axis.factor_group<4>) -> ()
+}
+
+// -----
+
+// A strided entry argument also returned at its global type is rejected.
+module @negative_strided_entry_argument_used_globally {
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %l2 = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
+  %group = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  "distributed.DistributedFunction"(%group) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, function_type = (tensor<8xf32>) -> tensor<8xf32>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, sym_name = "main"}> ({
+  ^bb0(%arg0: tensor<8xf32>):
+    // expected-error@below {{a strided argument of the entry function is also used by another cast or at its global type inside it}}
+    %local = distributed.CastGlobalToLocal %arg0 axes (%group : !axis.factor_group<4>) : tensor<8xf32> -> tensor<2xf32>
+    distributed.DistributedYield (%arg0 : tensor<8xf32>)
+  }) : (!axis.factor_group<4>) -> ()
 }
