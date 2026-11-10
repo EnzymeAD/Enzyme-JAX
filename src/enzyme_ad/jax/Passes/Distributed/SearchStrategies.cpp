@@ -20,6 +20,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/Path.h"
 
@@ -342,7 +343,7 @@ public:
   std::size_t getTotalAxisCount() const { return axes->size(); }
   int64_t getExtentRemaining() const { return extentRemaining; }
   const auto &getAvailableSpace() const { return availableSpace; }
-  uint64_t getUid() const { return uid; }
+  uint64_t getUid() const override { return uid; }
   std::optional<uint64_t> getParentUid() const { return parentUid; }
 
   // getAxes(): every logical axis in this node's fixed decision order.
@@ -885,68 +886,30 @@ public:
 // our clone is a disconnected top-level module). Reports pipeline success
 // through `pipelineOk`.
 //
-// When `originalModule` carries distributed.logging_root, the clone also gets
-// per-candidate logging (checkpoint IR dumps and collective counts).
-// `suppressLogging` turns that off, for a caller replaying a node that was
-// already logged when it was scored.
+// The candidates' scores don't come from this lowering (they are read off the
+// search leaf, see StrategyScorer::score); it serves the debug dumps and the
+// check-parts comparison with the lowered program, so it lowers as the winner's
+// final pipeline does (per device).
 //
 // `node` must be non-null.
-static OwningOpRef<ModuleOp> cloneAndApplyDecisions(
-    ModuleOp originalModule, const std::shared_ptr<StrategySearchNode> &node,
-    bool disableVerifier, llvm::StringRef dumpKernelModulesTo, bool &pipelineOk,
-    bool suppressLogging = false) {
+static OwningOpRef<ModuleOp>
+cloneAndApplyDecisions(ModuleOp originalModule,
+                       const std::shared_ptr<StrategySearchNode> &node,
+                       bool disableVerifier, bool &pipelineOk) {
   assert(node && "a clone is made for a search node");
   IRMapping mapper;
   OwningOpRef<ModuleOp> clonedModule(
       cast<ModuleOp>(originalModule->clone(mapper)));
 
-  // The pipeline's passes learn which candidate they are working on from
-  // distributed.logging_candidate_uid on their own module, the same way they
-  // learn the log destination from distributed.logging_root. It is stamped only
-  // when logging is active, so non-logging clones carry no logging attributes.
-  bool loggingActive =
-      !suppressLogging && originalModule->hasAttr("distributed.logging_root");
-  if (loggingActive) {
-    Builder builder(originalModule.getContext());
-    (*clonedModule)
-        ->setAttr("distributed.logging_candidate_uid",
-                  builder.getI64IntegerAttr(node->getUid()));
-  }
-
   PassManager pm(originalModule.getContext(), ModuleOp::getOperationName());
   pm.enableVerifier(!disableVerifier);
   pm.addPass(ApplyPartialDecisions::create(node, mapper));
-  {
-    // Dumps the decided-but-not-yet-lowered clone, before any of
-    // buildDistributedSearchLoweringPipeline's passes run. A no-op unless
-    // logging is active, like every other checkpoint instance.
-    DumpDistributedLoggingCheckpointPassOptions checkpointOptions;
-    checkpointOptions.checkpointName = "00-after-decisions";
-    pm.addPass(createDumpDistributedLoggingCheckpointPass(checkpointOptions));
-  }
-  // Kernel inlining and collective lowering run for every candidate (see
-  // buildDistributedSearchLoweringPipeline): scoring needs the same fully
-  // materialized IR shape (no kernel wrappers, no abstract collectives) that
-  // ScheduleGraphAnalysis builds its cost graph from on the eventual winner,
-  // so a candidate is scored on the IR shape the winner is costed on. Only
-  // schedule reordering (a physical IR rewrite with nothing left for scoring
-  // to read afterward) is gated to the winner alone, except that it also runs
-  // for every candidate when logging is active (reorderForLogging), so each
-  // 03-final checkpoint is post-reorder.
-  //
-  // Candidates lower their kernels through the kernel-level normalization
-  // chain, not the per-device lowering of the winner's final pipeline. The
-  // per-device lowering rejects some kernels the chain accepts
-  // (position-dependent or multi-factor strided dimensions, ops without a
-  // sharding rule, operands whose layout disagrees with their producer,
-  // strided entry boundaries the export can't express), and under
-  // fail-on-bad-candidate one rejected candidate would abort the search. On
-  // kernels both accept, the two lower to equivalent per-device programs; a
-  // winner the chain accepts can still fail the final lowering.
+  // Everything but schedule reordering runs, leaving fully materialized IR
+  // (no kernel wrappers, no abstract collectives) like the winner's.
   buildDistributedSearchLoweringPipeline(
-      pm, /*lowerLogicalAxes=*/false, dumpKernelModulesTo,
-      /*finalizeSchedule=*/false, /*reorderForLogging=*/loggingActive,
-      /*perDeviceLowering=*/false);
+      pm, /*lowerLogicalAxes=*/false, /*dumpKernelModulesTo=*/"",
+      /*finalizeSchedule=*/false, /*reorderForLogging=*/false,
+      /*perDeviceLowering=*/true);
   pipelineOk = succeeded(pm.run(*clonedModule));
   return clonedModule;
 }
@@ -1014,13 +977,6 @@ static std::string describeTimeline(const TimelineResult &result,
   return text;
 }
 
-// The ScheduleGraph and TimelineResult a scoreLoweredModule() call builds
-// to compute its makespan, kept so per-candidate logging can serialize them.
-struct ScoredSchedule {
-  ScheduleGraph graph;
-  TimelineResult timeline;
-};
-
 // Serializes `value` to `path` so a concurrent reader never observes a
 // partially-written file. Errors are reported on `diagnosticModule`.
 static LogicalResult writeJsonAtomically(ModuleOp diagnosticModule,
@@ -1058,85 +1014,6 @@ static llvm::json::Value jsonDoubleOrNull(double value) {
                               : llvm::json::Value(nullptr);
 }
 
-// JSON `null` for an absent collectives count. The counts are stamped on a
-// candidate's clone only once its pipeline reaches the counting checkpoints
-// (see DumpDistributedLoggingCheckpointPass's count-collectives-as option), so
-// a pipeline failure leaves them unset.
-static llvm::json::Value jsonInt64OrNull(std::optional<int64_t> value) {
-  return value ? llvm::json::Value(*value) : llvm::json::Value(nullptr);
-}
-
-// Appends `graph`'s events to schedule.json's flat `nodes` list and returns
-// the output indices of the events nothing in `graph` depends on.
-//
-// A FunctionCall event is not emitted itself: its callee's events are,
-// recursively, from the call's own nested timeline shifted by the call's
-// start time, so a timeline shows what ran inside every call.
-// - `offset` is the start time of the call this scope runs under (0 at the
-//   top level).
-// - A callee event with no predecessor in its own scope depends on
-//   `entryPredecessors`, the call's own resolved predecessors.
-// - An event that depends on a call depends on the callee's sink events.
-// - `scope` names the enclosing calls, outermost first, as each node's
-//   `call_stack`.
-static llvm::SmallVector<int64_t>
-appendScheduleNodes(const ScheduleGraph &graph, const TimelineResult &timeline,
-                    int64_t offset, llvm::ArrayRef<int64_t> entryPredecessors,
-                    llvm::ArrayRef<std::string> scope,
-                    llvm::json::Array &nodes) {
-  // Output indices standing for each event of `graph` as a predecessor: the
-  // event's own index, or a call's callee sinks.
-  std::vector<llvm::SmallVector<int64_t>> outputsOf(graph.nodes.size());
-  llvm::SmallVector<bool> hasSuccessor(graph.nodes.size(), false);
-  for (size_t i = 0, e = graph.nodes.size(); i < e; ++i) {
-    const ScheduleEvent &event = graph.nodes[i];
-    llvm::SmallVector<int64_t> predecessors;
-    for (size_t pred : event.predecessors) {
-      assert(pred < i && "schedule graph events are in topological order");
-      hasSuccessor[pred] = true;
-      llvm::append_range(predecessors, outputsOf[pred]);
-    }
-    if (event.predecessors.empty())
-      llvm::append_range(predecessors, entryPredecessors);
-
-    if (event.kind == ScheduleEventKind::FunctionCall) {
-      llvm::SmallVector<std::string> calleeScope(scope.begin(), scope.end());
-      auto callee = llvm::dyn_cast_if_present<SymbolRefAttr>(
-          cast<CallOpInterface>(event.op).getCallableForCallee());
-      calleeScope.push_back(callee ? callee.getLeafReference().str()
-                                   : describeEvent(event));
-      outputsOf[i] = appendScheduleNodes(
-          *event.calleeGraph, *timeline.calleeTimelines[i],
-          offset + timeline.start[i], predecessors, calleeScope, nodes);
-      continue;
-    }
-
-    int64_t index = static_cast<int64_t>(nodes.size());
-    outputsOf[i] = {index};
-    llvm::json::Array predecessorsJson;
-    for (int64_t pred : predecessors)
-      predecessorsJson.push_back(pred);
-    llvm::json::Array callStack;
-    for (const std::string &name : scope)
-      callStack.push_back(name);
-    llvm::json::Object nodeObj;
-    nodeObj["index"] = index;
-    nodeObj["kind"] = toString(event.kind);
-    nodeObj["description"] = describeEvent(event);
-    nodeObj["start"] = offset + timeline.start[i];
-    nodeObj["finish"] = offset + timeline.finish[i];
-    nodeObj["predecessors"] = std::move(predecessorsJson);
-    nodeObj["call_stack"] = std::move(callStack);
-    nodes.push_back(std::move(nodeObj));
-  }
-
-  llvm::SmallVector<int64_t> sinks;
-  for (size_t i = 0, e = graph.nodes.size(); i < e; ++i)
-    if (!hasSuccessor[i])
-      llvm::append_range(sinks, outputsOf[i]);
-  return sinks;
-}
-
 // This candidate's own logical-axis-to-physical-factor decisions: for every
 // logical axis in `node`'s fixed decision order (identified by the
 // distributed.logging_id that writeLogicalAxesJson stamps on its
@@ -1172,29 +1049,39 @@ static llvm::json::Array axisBindingsToJson(const StrategySearchNode &node) {
   return result;
 }
 
-// Writes info.json into Candidates/<uid>/ for one scored search candidate,
-// plus schedule.json when `schedule` is present (a feasible, fully simulated
-// candidate) and parts.json when `parts` is (see leafParts).
+// What pricing a completed leaf gives.
+struct LeafPricing {
+  // Empty when the parts could not be read, which `readError` then explains.
+  std::optional<LeafParts> parts;
+  std::string readError;
+  // Meaningful only when the parts were read.
+  LeafCost cost;
+
+  // The candidate is priced: its parts were read and every part has a price.
+  bool ok() const { return parts && cost.unpriceable.empty(); }
+  // Why the candidate isn't priced, when it isn't.
+  std::string failure() const {
+    return parts ? cost.unpriceable
+                 : "the leaf's parts can't be read: " + readError;
+  }
+};
+
+// Writes info.json and parts.json into Candidates/<uid>/ for one scored search
+// candidate.
 //
-// Called for every scored candidate, failed ones included. A failed candidate
-// (pipeline or schedule graph) has no `schedule`, so its info.json has no
-// `summary` block and no schedule.json is written.
-// `numCollectivesBefore`/`numCollectivesAfter` are absent when the pipeline
-// did not reach both counting checkpoints (see
-// DumpDistributedLoggingCheckpointPass), as always happens on a pipeline
-// failure.
+// Called for every scored candidate, failed ones included. A candidate that
+// isn't priced has no `summary` block, and its parts.json shows the parts that
+// failed (or the error that stopped them being read).
 //
 // `scoredSequence`/`scoredAtMs`/`runningBestScore` record this candidate's
 // position in the order every search strategy actually scored candidates in,
 // distinct from the candidate's uid/parent_uid (search-tree shape).
-static LogicalResult writeCandidateLog(
-    ModuleOp originalModule, llvm::StringRef loggingRoot,
-    const StrategySearchNode &node, bool candidateOk, double heuristicScore,
-    const std::optional<ScoredSchedule> &schedule,
-    std::optional<int64_t> numCollectivesBefore,
-    std::optional<int64_t> numCollectivesAfter, int64_t scoredSequence,
-    int64_t scoredAtMs, double runningBestScore,
-    const std::optional<llvm::json::Value> &parts) {
+static LogicalResult
+writeCandidateLog(ModuleOp originalModule, llvm::StringRef loggingRoot,
+                  const StrategySearchNode &node, const LeafPricing &pricing,
+                  size_t numEdges, double heuristicScore,
+                  int64_t scoredSequence, int64_t scoredAtMs,
+                  double runningBestScore) {
   llvm::SmallString<128> candidateDir(loggingRoot);
   llvm::sys::path::append(candidateDir, "Candidates",
                           llvm::Twine(node.getUid()));
@@ -1209,21 +1096,25 @@ static LogicalResult writeCandidateLog(
       node.getParentUid()
           ? llvm::json::Value(static_cast<int64_t>(*node.getParentUid()))
           : llvm::json::Value(nullptr);
-  info["pipeline_ok"] = candidateOk;
+  info["priced_ok"] = pricing.ok();
   info["heuristic_score"] = jsonDoubleOrNull(heuristicScore);
-  info["num_collectives_before"] = jsonInt64OrNull(numCollectivesBefore);
-  info["num_collectives_after"] = jsonInt64OrNull(numCollectivesAfter);
+  // num_edges counts every edge collective of the program; num_collectives
+  // only those that move something (the rest lower to their input).
+  info["num_edges"] = static_cast<int64_t>(numEdges);
+  info["num_collectives"] = pricing.parts
+                                ? llvm::json::Value(static_cast<int64_t>(
+                                      pricing.parts->collectives.size()))
+                                : llvm::json::Value(nullptr);
   info["scored_sequence"] = scoredSequence;
   info["scored_at_ms"] = scoredAtMs;
   info["running_best_score"] = jsonDoubleOrNull(runningBestScore);
   info["axis_bindings"] = axisBindingsToJson(node);
 
-  if (schedule) {
+  if (pricing.ok()) {
     llvm::json::Object summary;
-    summary["compute_time"] = schedule->timeline.totalComputeTime;
-    summary["idle_time"] = schedule->timeline.totalComputeIdleTime;
-    summary["communication_time"] = schedule->timeline.totalCommunicationTime;
-    summary["total_time"] = schedule->timeline.makespan;
+    summary["compute_time"] = pricing.cost.kernels;
+    summary["communication_time"] = pricing.cost.collectives;
+    summary["total_time"] = pricing.cost.total();
     info["summary"] = std::move(summary);
   }
 
@@ -1233,74 +1124,67 @@ static LogicalResult writeCandidateLog(
                                  llvm::json::Value(std::move(info)))))
     return failure();
 
-  if (parts) {
-    llvm::SmallString<128> partsPath(candidateDir);
-    llvm::sys::path::append(partsPath, "parts.json");
-    if (failed(writeJsonAtomically(originalModule, partsPath, *parts)))
-      return failure();
-  }
-
-  if (!schedule)
-    return success();
-
-  llvm::json::Array nodes;
-  appendScheduleNodes(schedule->graph, schedule->timeline, /*offset=*/0,
-                      /*entryPredecessors=*/{}, /*scope=*/{}, nodes);
-  llvm::json::Object scheduleJson;
-  scheduleJson["makespan"] = schedule->timeline.makespan;
-  scheduleJson["nodes"] = std::move(nodes);
-
-  llvm::SmallString<128> schedulePath(candidateDir);
-  llvm::sys::path::append(schedulePath, "schedule.json");
-  return writeJsonAtomically(originalModule, schedulePath,
-                             llvm::json::Value(std::move(scheduleJson)));
+  llvm::SmallString<128> partsPath(candidateDir);
+  llvm::sys::path::append(partsPath, "parts.json");
+  return writeJsonAtomically(originalModule, partsPath,
+                             pricing.parts
+                                 ? partsToJson(*pricing.parts)
+                                 : llvm::json::Value(llvm::json::Object{
+                                       {"error", pricing.readError}}));
 }
 
-// Scores a module that lowered successfully, describing the score in `note`.
-// The graph and timeline are returned in `schedule` for logging.
-//
-// The schedule graph can still be infeasible after a successful pipeline, and
-// no pass reports that. The reason is left in `note` instead:
-//   - an unresolvable or cyclic call, or an infeasible callee graph
-//   - no unique physical mesh
-// An unplannable collective cannot reach here, since LowerCollectives fails the
-// pipeline first. The module then scores -infinity and leaves `schedule` unset,
-// which the caller treats as a failed candidate.
-static double scoreLoweredModule(ModuleOp lowered, std::string &note,
-                                 std::optional<ScoredSchedule> &schedule) {
+// Scores a module that lowered successfully by simulating its schedule graph,
+// describing the score in `note`. Nullopt, with the reason in `note`, when the
+// schedule graph is infeasible (an unresolvable or cyclic call, or no unique
+// physical mesh), which no pass reports.
+static std::optional<double> scoreLoweredModule(ModuleOp lowered,
+                                                std::string &note) {
   // `lowered` is a disposable, one-shot clone with no surrounding
-  // AnalysisManager to cache through (see cloneAndApplyDecisions). The graph
-  // is built directly with buildScheduleGraph, which returns it by value so
-  // it can be moved into `schedule` below.
+  // AnalysisManager to cache through, so the graph is built directly.
   ScheduleGraph graph = buildScheduleGraph(lowered);
   if (!graph.feasible) {
     note = "schedule graph infeasible (" + graph.failureReason + ")";
-    return -std::numeric_limits<double>::infinity();
+    return std::nullopt;
   }
   // The graph build has already found the unique physical mesh.
   PhysicalMeshOp physicalMesh = *findUniquePhysicalMesh(lowered);
   MeshCostParams mesh = meshCostParamsFromPhysicalMesh(physicalMesh);
   TimelineResult result = simulateScheduleGraph(graph, mesh);
   note = describeTimeline(result, graph.nodes.size());
-  double score = 0.0 - result.makespan;
-  schedule = ScoredSchedule{std::move(graph), std::move(result)};
-  return score;
+  return 0.0 - result.makespan;
 }
 
-// The collectives count a checkpoint pass stamped on `module` under `name`,
-// if the pipeline reached that checkpoint.
-static std::optional<int64_t> getLoggedCollectiveCount(ModuleOp module,
-                                                       llvm::StringRef name) {
-  if (auto attr = module->getAttrOfType<IntegerAttr>(name))
-    return attr.getInt();
-  return std::nullopt;
+// The durations of a lowered module's events, with the callee events of every
+// call site counted once per call, as a call path runs them. Compute is the sum
+// of the ops' distributed.latency before the graph rounds each to a whole
+// nanosecond.
+struct EventSums {
+  double compute = 0;
+  int64_t communication = 0;
+};
+
+static void sumEventDurations(const ScheduleGraph &graph, EventSums &sums) {
+  for (const ScheduleEvent &event : graph.nodes) {
+    switch (event.kind) {
+    case ScheduleEventKind::Compute:
+      sums.compute += getLatency(event.op).value_or(0);
+      break;
+    case ScheduleEventKind::Communication:
+      sums.communication += event.isolatedDuration;
+      break;
+    case ScheduleEventKind::FunctionCall:
+      sumEventDurations(*event.calleeGraph, sums);
+      break;
+    }
+  }
 }
 
-// What reading a leaf's parts needs, built once per search.
+// What pricing a leaf needs, built once per search.
 struct LeafPartsContext {
-  LeafPartsContext(PreparedProgram preparedProgram, size_t checks)
-      : program(std::move(preparedProgram)), query(program.setup),
-        checksRemaining(checks) {}
+  LeafPartsContext(PreparedProgram preparedProgram, size_t checks,
+                   llvm::StringRef dumpKernelModulesTo)
+      : program(std::move(preparedProgram)),
+        query(program.setup, dumpKernelModulesTo), checksRemaining(checks) {}
 
   PreparedProgram program;
   KernelCostQuery query;
@@ -1312,18 +1196,15 @@ class StrategyScorer : public BeamSearchScorerBase<StrategySearchNode> {
   ModuleOp originalModule;
   bool dumpCandidates;
   bool disableVerifier;
-  std::string dumpKernelModulesTo;
   bool failOnBadCandidate;
   bool &sawBadCandidate;
   BeamSearchQueueBase<StrategySearchNode> &queue;
   StrategyCompleterBase &completer;
-  // Null when no leaf parts are wanted (no logging, no check-parts).
-  LeafPartsContext *partsContext;
+  LeafPartsContext &partsContext;
   size_t numScored = 0;
-  // Candidates that failed to produce a schedule: the nested PassManager in
-  // cloneAndApplyDecisions failed (pipelineOk=false) or the lowered module's
-  // schedule graph was infeasible.
-  size_t numPipelineErrors = 0;
+  // Candidates that weren't priced: a part could not be read, lowered or
+  // planned.
+  size_t numFailed = 0;
   // Start time for scored_at_ms: candidates log elapsed time since this
   // search run started (steady_clock, immune to wall-clock adjustments)
   // rather than epoch time, so a convergence-vs-time plot doesn't need to
@@ -1338,68 +1219,44 @@ class StrategyScorer : public BeamSearchScorerBase<StrategySearchNode> {
 
 public:
   StrategyScorer(ModuleOp originalModule, bool dumpCandidates,
-                 bool disableVerifier, llvm::StringRef dumpKernelModulesTo,
-                 bool failOnBadCandidate, bool &sawBadCandidate,
+                 bool disableVerifier, bool failOnBadCandidate,
+                 bool &sawBadCandidate,
                  BeamSearchQueueBase<StrategySearchNode> &queue,
                  StrategyCompleterBase &completer,
-                 LeafPartsContext *partsContext)
+                 LeafPartsContext &partsContext)
       : originalModule(originalModule), dumpCandidates(dumpCandidates),
         disableVerifier(disableVerifier),
-        dumpKernelModulesTo(dumpKernelModulesTo),
         failOnBadCandidate(failOnBadCandidate),
         sawBadCandidate(sawBadCandidate), queue(queue), completer(completer),
         partsContext(partsContext) {}
 
   // Search statistics: candidates scored, and how many failed.
   size_t getNumScored() const { return numScored; }
-  size_t getNumPipelineErrors() const { return numPipelineErrors; }
+  size_t getNumFailed() const { return numFailed; }
 
-  // Reads the parts of the completed candidate from the search leaf, and
-  // returns them as the content of its parts.json. With `check`, also compares
-  // them with the parts read from the IR the decisions are applied to (the
-  // slots, assignments, layouts and normal forms; both sides price through the
-  // same cache, so prices are not independently checked). A difference is
-  // reported by reportPartsMismatch and sets `mismatch`. A leaf whose parts
-  // can't be read gets an error entry instead, since scoring doesn't depend on
-  // parts.
-  llvm::json::Value
-  readLeafParts(const std::shared_ptr<StrategySearchNode> &completedNode,
-                bool check, bool &mismatch) {
-    uint64_t uid = completedNode->getUid();
-
+  // Reads the parts of the completed candidate from the search leaf and sums
+  // their prices.
+  LeafPricing priceLeaf(const StrategySearchNode &completedNode) {
     LeafBindings bindings;
-    for (auto &[axis, factors] : completedNode->getPartialDecisions())
+    for (auto &[axis, factors] : completedNode.getPartialDecisions())
       bindings[axis] = factors;
-    std::function<FailureOr<SlotFactors>(Value)> resolve =
-        leafResolver(bindings);
-    std::string readError;
-    FailureOr<LeafParts> parts = failure();
-    {
-      ErrorCollector errors(originalModule.getContext(),
-                            "the leaf's parts can't be read");
-      parts = leafParts(partsContext->program, partsContext->query, resolve);
-      readError = errors.str();
-    }
+    ErrorCollector errors(originalModule.getContext(),
+                          "the leaf's parts can't be read");
+    FailureOr<LeafParts> parts = leafParts(
+        partsContext.program, partsContext.query, leafResolver(bindings));
+    LeafPricing pricing;
     if (failed(parts)) {
-      if (check) {
-        reportPartsMismatch(uid,
-                            "the leaf's parts can't be read: " + readError);
-        mismatch = true;
-      }
-      return llvm::json::Object{{"error", readError}};
+      pricing.readError = errors.str();
+      return pricing;
     }
-    if (check) {
-      std::string difference = compareWithBoundParts(completedNode, *parts);
-      if (!difference.empty()) {
-        reportPartsMismatch(uid, difference);
-        mismatch = true;
-      }
-    }
-    return partsToJson(*parts);
+    pricing.cost = sumLeafCost(*parts);
+    pricing.parts = std::move(*parts);
+    return pricing;
   }
 
   // What differs between `leaf` and the parts read from the candidate's IR with
-  // its decisions applied, empty if nothing.
+  // its decisions applied, empty if nothing. Both readings price through the
+  // same cache, so this compares what was read, not the prices.
   std::string compareWithBoundParts(
       const std::shared_ptr<StrategySearchNode> &completedNode,
       const LeafParts &leaf) {
@@ -1413,55 +1270,109 @@ public:
     if (failed(boundProgram))
       return errors.str();
     FailureOr<LeafParts> boundParts =
-        leafParts(*boundProgram, partsContext->query, readSlotFactors);
+        leafParts(*boundProgram, partsContext.query, readSlotFactors);
     if (failed(boundParts))
       return errors.str();
     return llvm::join(describePartsMismatch(leaf, *boundParts), "; ");
   }
 
-  // Reports a check-parts failure. Like a bad candidate, it ends the search
-  // under fail-on-bad-candidate; without it the candidate scores -infinity.
-  void reportPartsMismatch(uint64_t uid, const std::string &difference) {
-    if (sawBadCandidate)
-      return;
-    mlir::emitError(originalModule.getLoc())
-        << "distributed-search-strategies: check-parts mismatch for search "
-           "candidate uid="
-        << uid << ": " << difference;
-    if (failOnBadCandidate) {
-      sawBadCandidate = true;
-      queue.abort();
-    }
+  // Lowers the candidate by the winner's pipeline and sums the durations of its
+  // events into `sums`. Returns why it can't, empty on success.
+  std::string
+  sumLoweredEvents(const std::shared_ptr<StrategySearchNode> &completedNode,
+                   EventSums &sums) {
+    bool pipelineOk;
+    OwningOpRef<ModuleOp> lowered = cloneAndApplyDecisions(
+        originalModule, completedNode, disableVerifier, pipelineOk);
+    if (!pipelineOk)
+      return "the winner's lowering of the candidate failed";
+    ScheduleGraph graph = buildScheduleGraph(*lowered);
+    if (!graph.feasible)
+      return "the lowered candidate's schedule graph is infeasible (" +
+             graph.failureReason + ")";
+    sumEventDurations(graph, sums);
+    return "";
   }
 
-  // Applies and lowers the candidate's decisions on a clone, then scores it.
-  // Pipeline:
-  // - StrategyCompleterBase (StrategyInOrderCompleter) : heuristically
-  //   complete the remaining decisions on the node itself, before any IR is
-  //   cloned
-  // - ApplyPartialDecisions : materialize the (now fully-decided) decisions
-  //   onto a clone
-  // - Lowering pipeline (buildDistributedSearchLoweringPipeline) : lowers
-  //   the fully-decided clone to atomic distributed.Collective ops
-  // - ScheduleGraph + ScheduleSimulator : builds the lowered clone's event DAG
-  //   and simulates it to a predicted makespan
+  // Reports how the leaf's cost differs from the event sums of the candidate
+  // lowered by the winner's pipeline. It is not a check: FuseCollectives and
+  // MergeAdjacentTrivialKernels, which the leaf's cost doesn't model, and
+  // sinking a kernel's boundary chain into its consumer legitimately change the
+  // sums.
+  void remarkLoweredSums(const StrategySearchNode &completedNode,
+                         const LeafCost &leaf, const EventSums &sums) {
+    auto scientific = [](double value) {
+      std::string text;
+      llvm::raw_string_ostream(text) << llvm::format("%.6e", value);
+      return text;
+    };
+    mlir::emitRemark(originalModule.getLoc())
+        << "distributed-search-strategies: check-parts lowered sums for "
+           "search candidate uid="
+        << completedNode.getUid() << ": kernels: leaf "
+        << scientific(leaf.kernels) << ", lowered " << scientific(sums.compute)
+        << ", delta " << scientific(sums.compute - leaf.kernels)
+        << "; collectives: leaf " << scientific(leaf.collectives)
+        << ", lowered " << sums.communication << ", delta "
+        << sums.communication - leaf.collectives;
+  }
+
+  // Compares the priced leaf with the candidate's IR read two ways, and
+  // reports a difference like a bad candidate. Returns whether they agree. The
+  // sums of the lowered candidate are only remarked on (remarkLoweredSums).
+  bool checkParts(const std::shared_ptr<StrategySearchNode> &completedNode,
+                  const LeafPricing &pricing) {
+    std::string difference =
+        compareWithBoundParts(completedNode, *pricing.parts);
+    EventSums sums;
+    if (difference.empty())
+      difference = sumLoweredEvents(completedNode, sums);
+    if (difference.empty()) {
+      remarkLoweredSums(*completedNode, pricing.cost, sums);
+      return true;
+    }
+    std::string message = "check-parts mismatch for search candidate uid=" +
+                          std::to_string(completedNode->getUid()) + ": " +
+                          difference;
+    ++numFailed;
+    if (!reportBadCandidate(message) && !sawBadCandidate)
+      mlir::emitWarning(originalModule.getLoc())
+          << "distributed-search-strategies: " << message;
+    return false;
+  }
+
+  // Reports a candidate that can't be scored. Under fail-on-bad-candidate it
+  // ends the search (the first report is the only one) and returns true;
+  // without it the candidate scores -infinity and the caller counts it.
+  bool reportBadCandidate(const std::string &message) {
+    if (sawBadCandidate || !failOnBadCandidate)
+      return false;
+    sawBadCandidate = true;
+    // The errors are emitted on a bare location, since an op-based emitError
+    // would attach the whole module as a note.
+    mlir::emitError(originalModule.getLoc())
+        << "distributed-search-strategies: " << message;
+    // Discard the rest of the beam so the search stops now rather than
+    // exploring and scoring every remaining candidate first.
+    queue.abort();
+    return true;
+  }
+
+  // The score is the negated sum of the candidate's part prices, in
+  // nanoseconds, each multiplied by how many times its call paths run it
+  // (higher is better, as the beam maximizes). The candidate's decisions are
+  // completed on a copy of the node, its kernels and edge collectives are read
+  // at the completed slot assignment (leafParts) and priced through the shared
+  // cost cache; nothing is lowered. The sum doesn't credit independent work
+  // for overlapping.
   //
-  // The score is the negated predicted makespan (higher is better, as the
-  // beam maximizes): a discrete-event, max-min fair-share timeline simulation
-  // over the candidate's compute ops and decomposed collective steps (see
-  // ScheduleGraph.h and ScheduleSimulator.h), so independent collectives on
-  // different mesh axes and compute overlapping communication are credited
-  // with running concurrently rather than summed as if serialized. The mesh
-  // parameters come from the physical mesh's metadata, else abstract
-  // defaults.
-  //
-  // A candidate fails if its lowering pipeline fails (including a collective
-  // that cannot be planned) or its schedule graph is infeasible. A failure
-  // ends the search with a pass failure under fail-on-bad-candidate, the
-  // default. With it off, the candidate scores -infinity.
+  // A candidate fails if a kernel can't be lowered for pricing, a collective
+  // can't be planned or its parts can't be read. A failure ends the search
+  // with a pass failure under fail-on-bad-candidate, the default. With it off,
+  // the candidate scores -infinity.
   double score(const std::shared_ptr<StrategySearchNode> &node) override {
     // After an abort nothing uses a score (the queue ignores pushes and the
-    // runners stop), so skip the lowering a sibling in the same batch would
+    // runners stop), so skip the pricing a sibling in the same batch would
     // cost. Skipped candidates are neither counted nor logged.
     if (sawBadCandidate)
       return -std::numeric_limits<double>::infinity();
@@ -1473,72 +1384,34 @@ public:
     std::shared_ptr<StrategySearchNode> completedNode = node->clone();
     completer.complete(*completedNode);
 
-    bool pipelineOk;
-    OwningOpRef<ModuleOp> clonedModule =
-        cloneAndApplyDecisions(originalModule, completedNode, disableVerifier,
-                               dumpKernelModulesTo, pipelineOk);
-
     ++numScored;
-    std::string note;
-    std::optional<ScoredSchedule> schedule;
-    double result = pipelineOk
-                        ? scoreLoweredModule(*clonedModule, note, schedule)
-                        : -std::numeric_limits<double>::infinity();
-    // A schedule exists only for a candidate whose pipeline succeeded and
-    // whose schedule graph is feasible.
-    const bool candidateOk = schedule.has_value();
-    if (!candidateOk)
-      ++numPipelineErrors;
-
-    // Stamped by the 02-before-collectives and 03-final checkpoints (see
-    // DumpDistributedLoggingCheckpointPass), so absent on a pipeline failure
-    // or when logging is off.
-    std::optional<int64_t> numCollectivesBefore, numCollectivesAfter;
-    if (pipelineOk) {
-      numCollectivesBefore = getLoggedCollectiveCount(
-          *clonedModule, "distributed.logging_num_collectives_before");
-      numCollectivesAfter = getLoggedCollectiveCount(
-          *clonedModule, "distributed.logging_num_collectives_after");
-    }
-
-    // The parts are read only if something consumes them: the candidate log,
-    // or a check-parts comparison, which only a candidate that lowered takes
-    // (a failed one reports its own error).
-    auto loggingRoot =
-        originalModule->getAttrOfType<StringAttr>("distributed.logging_root");
-    std::optional<llvm::json::Value> parts;
-    if (partsContext) {
-      bool check = candidateOk && partsContext->checksRemaining > 0;
-      if (check)
-        --partsContext->checksRemaining;
-      if (check || loggingRoot) {
-        bool mismatch = false;
-        parts = readLeafParts(completedNode, check, mismatch);
-        if (mismatch)
-          result = -std::numeric_limits<double>::infinity();
-      }
+    LeafPricing pricing = priceLeaf(*completedNode);
+    double result = pricing.ok() ? 0.0 - pricing.cost.total()
+                                 : -std::numeric_limits<double>::infinity();
+    if (!pricing.ok())
+      ++numFailed;
+    else if (partsContext.checksRemaining > 0) {
+      --partsContext.checksRemaining;
+      if (!checkParts(completedNode, pricing))
+        result = -std::numeric_limits<double>::infinity();
     }
     bestScoreSoFar = std::max(bestScoreSoFar, result);
 
     // Every scored candidate is logged, not only finalized ones, so the search
     // tree can be reconstructed afterward (see writeCandidateLog). numScored
-    // was already incremented above, so it doubles directly as this
-    // candidate's 1-indexed scoredSequence.
-    if (loggingRoot) {
+    // is this candidate's 1-indexed scoredSequence. completedNode combines node's
+    // decisions with the completer's, so it reflects the physical factors this
+    // candidate used; clone() preserves node's uid/parentUid, so identity
+    // logging is unaffected by using completedNode here.
+    if (auto loggingRoot = originalModule->getAttrOfType<StringAttr>(
+            "distributed.logging_root")) {
       int64_t elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                               std::chrono::steady_clock::now() - startTime)
                               .count();
-      // completedNode combines node's decisions with the completer's and is
-      // what was cloned and lowered above, so it reflects the physical
-      // factors this candidate used; node's own decisions may still be
-      // partial at this search depth. clone() preserves node's uid/
-      // parentUid, so identity logging is unaffected by using completedNode
-      // here.
       if (failed(writeCandidateLog(
-              originalModule, loggingRoot.getValue(), *completedNode,
-              candidateOk, result, schedule, numCollectivesBefore,
-              numCollectivesAfter, static_cast<int64_t>(numScored), elapsedMs,
-              bestScoreSoFar, parts))) {
+              originalModule, loggingRoot.getValue(), *completedNode, pricing,
+              partsContext.program.edges.size(), result,
+              static_cast<int64_t>(numScored), elapsedMs, bestScoreSoFar))) {
         // A write failure (already reported by writeCandidateLog) indicates a
         // broken logging destination, e.g. a full or unwritable disk. Abort
         // the whole search, as fail-on-bad-candidate does for a failed
@@ -1549,31 +1422,44 @@ public:
     }
 
     if (dumpCandidates)
-      dumpSearchModule("Search candidate", *clonedModule, candidateOk,
-                       node->getUid(), node->getParentUid(), result, note);
+      dumpPricedCandidate(completedNode, pricing, result);
 
-    if (!candidateOk && failOnBadCandidate && !sawBadCandidate) {
-      sawBadCandidate = true;
-      // A failed pipeline has already reported its cause; a failed schedule
-      // graph has not, so its reason is reported here. The candidate's IR can
-      // be many MB, so it is printed only on request. The errors are emitted
-      // on a bare location, since an op-based emitError would attach the
-      // whole module as a note.
-      if (pipelineOk)
+    if (!pricing.ok()) {
+      std::string uid = std::to_string(node->getUid());
+      // The candidate's IR can be many MB, so it is printed only on request.
+      if (reportBadCandidate("search candidate uid=" + uid + ": " +
+                             pricing.failure()))
         mlir::emitError(originalModule.getLoc())
-            << "distributed-search-strategies: " << note;
-      mlir::emitError(originalModule.getLoc())
-          << "distributed-search-strategies: failing outright because "
-             "fail-on-bad-candidate is set and search candidate uid="
-          << node->getUid()
-          << " failed; rerun with dump-candidates or "
-             "--set-distributed-logging=root=<dir> to get its IR";
-      // Discard the rest of the beam so the search stops now rather than
-      // exploring and scoring every remaining candidate first.
-      queue.abort();
+            << "distributed-search-strategies: failing outright because "
+               "fail-on-bad-candidate is set and search candidate uid="
+            << uid
+            << " failed; rerun with dump-candidates or "
+               "--set-distributed-logging=root=<dir> to get its parts";
     }
 
     return result;
+  }
+
+private:
+  // Prints the candidate's IR with its decisions applied and the parts it was
+  // priced from.
+  void
+  dumpPricedCandidate(const std::shared_ptr<StrategySearchNode> &completedNode,
+                      const LeafPricing &pricing, double result) {
+    OwningOpRef<ModuleOp> bound =
+        cloneAndBindDecisions(originalModule, completedNode, disableVerifier);
+    assert(bound && "a completed leaf's decisions can be applied");
+    std::string note;
+    llvm::raw_string_ostream os(note);
+    if (pricing.parts)
+      os << "kernels: " << pricing.cost.kernels
+         << ", collectives: " << pricing.cost.collectives << "\n"
+         << llvm::formatv("{0:2}", partsToJson(*pricing.parts));
+    else
+      os << pricing.failure();
+    dumpSearchModule("Search candidate", *bound, pricing.ok(),
+                     completedNode->getUid(), completedNode->getParentUid(),
+                     result, note);
   }
 };
 
@@ -1606,8 +1492,7 @@ static LogicalResult writeMainInfoJson(
     finalizedUids.push_back(static_cast<int64_t>(node->getUid()));
   info["finalized_candidate_uids"] = std::move(finalizedUids);
   info["num_candidates_scored"] = static_cast<int64_t>(scorer.getNumScored());
-  info["num_candidates_pipeline_errored"] =
-      static_cast<int64_t>(scorer.getNumPipelineErrors());
+  info["num_candidates_failed"] = static_cast<int64_t>(scorer.getNumFailed());
 
   llvm::SmallString<128> finalPath(loggingRoot);
   llvm::sys::path::append(finalPath, "Main", "info.json");
@@ -2005,7 +1890,6 @@ struct DistributedSearchStrategiesPass
                                        moduleOp.getLoc(), maxDecisionExtent);
     bool sawBadCandidate = false;
 
-    // Leaf parts are read for the candidate logs and for check-parts.
     size_t partsToCheck = 0;
     if (checkParts == "all") {
       partsToCheck = std::numeric_limits<size_t>::max();
@@ -2016,18 +1900,17 @@ struct DistributedSearchStrategiesPass
                            << checkParts << "'";
       return signalPassFailure();
     }
-    std::optional<LeafPartsContext> partsContext;
-    if (partsToCheck > 0 || moduleOp->hasAttr("distributed.logging_root")) {
-      FailureOr<PreparedProgram> program = PreparedProgram::build(moduleOp);
-      if (failed(program))
-        return signalPassFailure();
-      partsContext.emplace(std::move(*program), partsToCheck);
-    }
+    // Fails once, before any candidate is priced, on an unknown device target
+    // or a call cycle.
+    FailureOr<PreparedProgram> program = PreparedProgram::build(moduleOp);
+    if (failed(program))
+      return signalPassFailure();
+    LeafPartsContext partsContext(std::move(*program), partsToCheck,
+                                  dumpKernelModulesTo);
 
     StrategyScorer scorer(moduleOp, dumpCandidates, disableVerifier,
-                          dumpKernelModulesTo, failOnBadCandidate,
-                          sawBadCandidate, queue, completer,
-                          partsContext ? &*partsContext : nullptr);
+                          failOnBadCandidate, sawBadCandidate, queue, completer,
+                          partsContext);
 
     if (uctBackup != "mean" && uctBackup != "max") {
       moduleOp.emitError() << "distributed-search-strategies: unknown "
@@ -2148,11 +2031,11 @@ struct DistributedSearchStrategiesPass
     // Reached with failures only when fail-on-bad-candidate is off, where a
     // failing candidate scores -infinity; report the count once so a search
     // that hits failures everywhere does not silently degrade.
-    if (scorer.getNumPipelineErrors() > 0)
+    if (scorer.getNumFailed() > 0)
       moduleOp.emitRemark()
-          << "distributed-search-strategies: " << scorer.getNumPipelineErrors()
+          << "distributed-search-strategies: " << scorer.getNumFailed()
           << " of " << scorer.getNumScored()
-          << " scored candidates failed (lowering pipeline or schedule graph)";
+          << " scored candidates failed (a part that can't be priced)";
 
     // `driver.getFinalized()` is populated only by the beam strategy, via
     // BeamSearchDriver::run(); other strategies leave it empty and track
@@ -2167,39 +2050,34 @@ struct DistributedSearchStrategiesPass
 
     // Only dumped once the search is complete, so finalized candidates aren't
     // interleaved with the in-progress ones dumpCandidates prints during the
-    // search itself. Each node here was already logged when scored during the
-    // search, so this replay passes suppressLogging=true: it exists only for
-    // dumpSearchModule's stderr output and must not overwrite the real
-    // Candidates/<uid>/ log.
+    // search itself. They are lowered here, as the scorer doesn't lower them.
     if (dumpFinalized) {
       for (const auto &node : driver.getFinalized()) {
         bool pipelineOk;
-        OwningOpRef<ModuleOp> clonedModule = cloneAndApplyDecisions(
-            moduleOp, node, disableVerifier, /*dumpKernelModulesTo=*/"",
-            pipelineOk, /*suppressLogging=*/true);
+        OwningOpRef<ModuleOp> clonedModule =
+            cloneAndApplyDecisions(moduleOp, node, disableVerifier, pipelineOk);
         std::string note;
-        std::optional<ScoredSchedule> schedule;
+        std::optional<double> simulated;
         if (pipelineOk)
-          scoreLoweredModule(*clonedModule, note, schedule);
+          simulated = scoreLoweredModule(*clonedModule, note);
         dumpSearchModule("Finalized search candidate", *clonedModule,
-                         schedule.has_value(), node->getUid(),
+                         simulated.has_value(), node->getUid(),
                          node->getParentUid(), node->score, note);
       }
     }
 
-    // As with dumpFinalized above, `best` was already logged during scoring.
+    // As with dumpFinalized above, `best` is lowered here for the dump.
     if (dumpBest) {
       if (best) {
         bool pipelineOk;
-        OwningOpRef<ModuleOp> clonedModule = cloneAndApplyDecisions(
-            moduleOp, best, disableVerifier, /*dumpKernelModulesTo=*/"",
-            pipelineOk, /*suppressLogging=*/true);
+        OwningOpRef<ModuleOp> clonedModule =
+            cloneAndApplyDecisions(moduleOp, best, disableVerifier, pipelineOk);
         std::string note;
-        std::optional<ScoredSchedule> schedule;
+        std::optional<double> simulated;
         if (pipelineOk)
-          scoreLoweredModule(*clonedModule, note, schedule);
+          simulated = scoreLoweredModule(*clonedModule, note);
         dumpSearchModule("Best search candidate", *clonedModule,
-                         schedule.has_value(), best->getUid(),
+                         simulated.has_value(), best->getUid(),
                          best->getParentUid(), best->score, note);
       } else {
         llvm::errs() << "// Best search candidate: none found (no finalized "
@@ -2225,6 +2103,11 @@ struct DistributedSearchStrategiesPass
     applyPm.addPass(ApplyPartialDecisions::createInPlace(best));
     if (failed(runPipeline(applyPm, moduleOp)))
       return signalPassFailure();
+    // The winner's own lowering writes its IR checkpoints under its uid; the
+    // other candidates were never lowered.
+    if (moduleOp->hasAttr("distributed.logging_root"))
+      moduleOp->setAttr("distributed.logging_candidate_uid",
+                        builder.getI64IntegerAttr(best->getUid()));
   }
 };
 

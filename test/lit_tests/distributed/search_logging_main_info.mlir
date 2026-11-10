@@ -2,27 +2,25 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=testmod commit=deadbeef" --distributed-search-strategies="search-strategy=beam beam-size=200 dump-candidates" %s -o /dev/null 2> %t.stderr
 // RUN: cat %t.dir/testmod-*/Main/info.json | FileCheck %s --check-prefix=INFOJSON
 // RUN: FileCheck %s --check-prefix=CANDIDATEUID < %t.stderr
-// RUN: grep -c "distributed.logging_candidate_uid" %t.stderr | FileCheck %s --check-prefix=UIDCOUNT
+// RUN: grep -c "^// uid=" %t.stderr | FileCheck %s --check-prefix=UIDCOUNT
 
 // This module is the same tiny 2-axis fixture search_candidate_uid_lineage.mlir
 // uses (reused for its shape only, per this suite's convention). The test
 // covers set-distributed-logging feeding distributed-search-strategies, not
 // the search decisions themselves. With --set-distributed-logging running
-// first, each of the 12 candidates scored for this fixture is stamped with its
-// own distributed.logging_candidate_uid before being dumped (dump-candidates),
-// and the search's final counts (which candidate won, how many were
-// scored/pipeline-errored/infeasible) are written once to Main/info.json.
+// first, each of the 12 candidates scored for this fixture is dumped
+// (dump-candidates) with the logging attributes the pass set, and the search's
+// final counts (which candidate won, how many were scored and how many failed)
+// are written once to Main/info.json.
 
 // llvm::json sorts Main/info.json's keys alphabetically, so this pins the
 // exact, complete byte content for this fixture, not a partial match.
-// INFOJSON: {"best_candidate_uid":13,"commit_or_version":"deadbeef","finalized_candidate_uids":[5,7,11,10,12,6,8,9,13],"input_module_name":"testmod","num_candidates_pipeline_errored":0,"num_candidates_scored":12,"num_logical_axes":2}
+// INFOJSON: {"best_candidate_uid":13,"commit_or_version":"deadbeef","finalized_candidate_uids":[9,8,6,5,12,11,10,7,13],"input_module_name":"testmod","num_candidates_failed":0,"num_candidates_scored":12,"num_logical_axes":2}
 
-// Each scored candidate's dumped clone carries its own uid, which varies per
-// candidate, so this pins only the attribute's shape. The checkpoint-dump
-// passes in the candidate's lowering pipeline have already stamped
-// logging_num_collectives_before/_after by the time dumpSearchModule prints
-// the clone; their per-candidate values are left unpinned as well.
-// CANDIDATEUID: module attributes {distributed.logging_candidate_uid = {{[0-9]+}} : i64, distributed.logging_commit = "deadbeef", distributed.logging_module_name = "testmod", distributed.logging_num_collectives_after = {{[0-9]+}} : i64, distributed.logging_num_collectives_before = {{[0-9]+}} : i64, distributed.logging_root = "{{.*}}/testmod-{{.*}}"}
+// A candidate is dumped with its decisions applied and not lowered, so its
+// module carries the logging attributes the pass set and no per-candidate
+// ones: the candidate's uid is on the dump's header line.
+// CANDIDATEUID: module attributes {distributed.logging_commit = "deadbeef", distributed.logging_module_name = "testmod", distributed.logging_root = "{{.*}}/testmod-{{.*}}"}
 
 // One dump per scored candidate.
 // UIDCOUNT: 12

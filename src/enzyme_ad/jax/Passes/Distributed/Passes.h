@@ -41,13 +41,14 @@ void dropKernelBodyShardingAttrs(DistributedKernelOp kernelOp);
 // operand, so the body reads as a standalone single-device program.
 void hoistPartitionId(DistributedKernelOp kernelOp);
 
-// Lowering pipeline run on a fully-decided distributed-search candidate,
-// either for scoring (a disposable clone, see cloneAndApplyDecisions in
-// SearchStrategies.cpp) or as the real final lowering of the search's
-// winner. It takes the candidate from physical-axis sharding down through
-// per-kernel local lowering (RefinePartitioningSlots, then PerDeviceLowering
-// or the kernel-level chain, see `perDeviceLowering`), kernel-body cleanup
-// and collective fusion/atomization, and AnnotateKernelLatency.
+// Lowering pipeline run on a fully-decided distributed-search candidate: as the
+// real final lowering of the search's winner, or on a disposable clone (see
+// cloneAndApplyDecisions in SearchStrategies.cpp) for the search's dumps and
+// its check-parts comparison. It takes the candidate from physical-axis
+// sharding down through per-kernel local lowering (RefinePartitioningSlots,
+// then PerDeviceLowering or the kernel-level chain, see `perDeviceLowering`),
+// kernel-body cleanup and collective fusion/atomization, and
+// AnnotateKernelLatency.
 //
 // `lowerLogicalAxes` should normally stay true: candidates reaching this
 // pipeline are expected to already have every logical axis decided (e.g. by
@@ -69,8 +70,7 @@ void hoistPartitionId(DistributedKernelOp kernelOp);
 //
 // `reorderForLogging` also runs distributed-reorder-schedule when
 // `finalizeSchedule` is false, so the 03-final logging checkpoint shows
-// post-reorder IR for a non-winning candidate too. cloneAndApplyDecisions
-// passes true exactly when logging is active, for every candidate.
+// post-reorder IR.
 //
 // `perDeviceLowering` replaces CanonicalizeShardedFactorOrder,
 // InlineDeviceLocalAxes and LowerKernels with PerDeviceLowering, which lowers

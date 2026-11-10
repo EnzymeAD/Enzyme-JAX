@@ -1,59 +1,47 @@
 // RUN: rm -rf %t.dir && mkdir -p %t.dir
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e6, device_mem_bandwidth = 1.0e9}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=testmod" --distributed-search-strategies="search-strategy=beam beam-size=200" %s -o /dev/null
-// RUN: ls %t.dir/testmod-*/Candidates/4/ir | FileCheck %s --check-prefix=IRFILES
-// RUN: cat %t.dir/testmod-*/Candidates/4/info.json | FileCheck %s --check-prefix=JSONCOUNTS
-// grep -c exits nonzero when it counts 0, which would fail these RUN lines
-// under lit's pipefail before FileCheck checks the "0" text; `|| true` leaves
-// the exit status to FileCheck alone.
-// RUN: (grep -c 'distributed.Collective ' %t.dir/testmod-*/Candidates/4/ir/02-before-collectives.mlir || true) | FileCheck %s --check-prefix=BEFOREIRCOUNT
-// RUN: (grep -c 'stablehlo.all_reduce' %t.dir/testmod-*/Candidates/4/ir/03-final.mlir || true) | FileCheck %s --check-prefix=AFTERIRCOUNT
-// RUN: cat %t.dir/testmod-*/Candidates/4/ir/01-before-kernel-costing.mlir | FileCheck %s --check-prefix=BEFOREORDER
-// RUN: cat %t.dir/testmod-*/Candidates/4/ir/03-final.mlir | FileCheck %s --check-prefix=AFTERORDER
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e6, device_mem_bandwidth = 1.0e9}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=testmod" --distributed-search-strategies="search-strategy=beam beam-size=200" --distributed-search-lowering-pipeline %s -o /dev/null
+// RUN: ls %t.dir/testmod-*/Candidates/13/ir | FileCheck %s --check-prefix=IRFILES
+// RUN: ls %t.dir/testmod-*/Candidates/4 | FileCheck %s --check-prefix=NONWINNER
+// RUN: cat %t.dir/testmod-*/Candidates/13/ir/01-before-kernel-costing.mlir | FileCheck %s --check-prefix=BEFORE
+// RUN: cat %t.dir/testmod-*/Candidates/13/ir/03-final.mlir | FileCheck %s --check-prefix=FINAL
 
+// The search prices candidates without lowering them, so no candidate has IR
+// checkpoints of its own. It stamps its winner's uid on the module it binds the
+// winner's decisions onto, so the final lowering that follows (the second pass
+// on the RUN line) writes the winner's checkpoints to Candidates/<uid>/ir.
+//
 // This module is the same tiny 2-logical-axis fixture
 // search_candidate_summary_schedule.mlir uses (reused for its shape only, per
-// this suite's convention): search over it is deterministic, and uid 4
-// (the eventual winner's parent) is the candidate with a real cross-device
-// collective, so it's the interesting one for exercising both the
-// collectives-count diff and the post-reorder op-order check below (the
-// winner itself, uid 13, fully serializes both logical axes within one
-// device and so has no collective to diff or overlap in the first place).
+// this suite's convention): search over it is deterministic, and its winner is
+// uid 13, which fully serializes both logical axes within one device. uid 4,
+// one of its ancestors, is a candidate with a real cross-device collective and
+// is not the winner.
 
-// 00-after-decisions is written by cloneAndApplyDecisions before the
-// candidate's lowering pipeline starts; the other three are written from
-// inside buildDistributedSearchLoweringPipeline. All four files existing
-// shows the dump pass fired at every call site for this candidate.
-// IRFILES: 00-after-decisions.mlir
-// IRFILES-NEXT: 01-before-kernel-costing.mlir
+// All three checkpoints exist, showing the dump pass fired at every call site
+// of the winner's lowering, and nothing before the first.
+// IRFILES-NOT: 00-
+// IRFILES: 01-before-kernel-costing.mlir
 // IRFILES-NEXT: 02-before-collectives.mlir
 // IRFILES-NEXT: 03-final.mlir
 
-// uid 4 has one distributed.Collective (an all-reduce over one of the two
-// logical axes) in its abstract form at the 02-before-collectives checkpoint.
-// distributed-lower-collectives rewrites it to a stablehlo.all_reduce, so
-// 03-final has one lowered collective and no abstract ones. The counts in
-// info.json cover both forms and are cross-checked against the two
-// checkpoint IR dumps.
-// JSONCOUNTS: "num_collectives_after":1
-// JSONCOUNTS: "num_collectives_before":1
-// BEFOREIRCOUNT: 1
-// AFTERIRCOUNT: 1
+// A candidate that didn't win is only logged, not lowered.
+// NONWINNER: info.json
+// NONWINNER-NEXT: parts.json
+// NONWINNER-NOT: ir
 
-// distributed-reorder-schedule runs for every logged candidate
-// (reorderForLogging), not only the search winner, so uid 4's final checkpoint
-// must already be reordered even though this candidate never finalizes. Its
-// two independent dot_generals (one feeding the all-reduce, one unrelated)
-// appear at the 01-before-kernel-costing checkpoint with the
-// all-reduce-feeding one (the (1x1xf32),(1x1xf32) contraction) second. The
-// simulated admission order swaps them, so its transfer can overlap the
-// unrelated dot, and the final checkpoint must show the opposite order.
-// reorder_schedule.mlir uses the same swap as its signal that reordering ran.
-// The final checkpoint is dumped before scoring, so its ops still carry
-// distributed.latency.
-// BEFOREORDER: dot_general %{{.*}}, %{{.*}}, contracting_dims = [1] x [0] : (tensor<1x2xf32>, tensor<2x1xf32>) -> tensor<1x1xf32>
-// BEFOREORDER: dot_general %{{.*}}, %{{.*}}, contracting_dims = [1] x [0] : (tensor<1x1xf32>, tensor<1x1xf32>) -> tensor<1x1xf32>
-// AFTERORDER: dot_general %{{.*}}, %{{.*}}, contracting_dims = [1] x [0] {{.*}}: (tensor<1x1xf32>, tensor<1x1xf32>) -> tensor<1x1xf32>
-// AFTERORDER: dot_general %{{.*}}, %{{.*}}, contracting_dims = [1] x [0] {{.*}}: (tensor<1x2xf32>, tensor<2x1xf32>) -> tensor<1x1xf32>
+// The first checkpoint still has the kernel, whose two independent
+// dot_generals nothing communicates between.
+// BEFORE: distributed.DistributedKernel
+// BEFORE: stablehlo.dot_general
+// BEFORE: stablehlo.dot_general
+
+// The final checkpoint is dumped after the kernel is costed (each dot_general
+// carries its distributed.latency: 4 FLOP at F = 1e-3 FLOP/ns is 4000ns) and
+// inlined, and counts no collective in the module, as the winner needs none.
+// FINAL: distributed.logging_num_collectives_before = 0
+// FINAL-NOT: distributed.DistributedKernel
+// FINAL: stablehlo.dot_general {{.*}}distributed.latency = 4.000000e+03
+// FINAL: stablehlo.dot_general {{.*}}distributed.latency = 4.000000e+03
 
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>

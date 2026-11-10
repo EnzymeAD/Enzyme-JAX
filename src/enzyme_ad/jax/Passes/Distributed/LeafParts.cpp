@@ -212,9 +212,11 @@ std::string meshParamsKey(const MeshCostParams &params) {
 
 // The cost of `normalized` on a mesh with `params`, memoized in the CostCache
 // under the normal form and the parameters, which determine the plan.
+// `cached` says whether the memo already held it.
 CostCache::CollectiveEntry
 priceNormalized(const NormalizedCollective &normalized,
-                const MeshCostParams &params, MLIRContext *context) {
+                const MeshCostParams &params, MLIRContext *context,
+                bool &cached) {
   CostCache &cache = getCostCache(context);
   // The description has the payload in bytes; the plan also depends on the
   // element width, which decides how an atom may split the payload.
@@ -222,8 +224,11 @@ priceNormalized(const NormalizedCollective &normalized,
                     "element bytes " + std::to_string(normalized.elementBytes) +
                     meshParamsKey(params);
   if (std::optional<CostCache::CollectiveEntry> entry =
-          cache.lookupCollective(key))
+          cache.lookupCollective(key)) {
+    cached = true;
     return *entry;
+  }
+  cached = false;
   CostCache::CollectiveEntry entry;
   std::string reason;
   std::optional<std::vector<PrimitiveStep>> chain =
@@ -293,8 +298,8 @@ readCollectivePart(const PreparedProgram::Edge &edge, SlotResolver resolve,
   part.multiplicity = edge.multiplicity;
   part.layouts = std::move(*layouts);
   part.normalized = std::move(**normalized);
-  CostCache::CollectiveEntry priced =
-      priceNormalized(part.normalized, meshParams, collective.getContext());
+  CostCache::CollectiveEntry priced = priceNormalized(
+      part.normalized, meshParams, collective.getContext(), part.cached);
   part.cost = priced.cost;
   part.unplannable = std::move(priced.unplannable);
   return std::optional<CollectivePart>(std::move(part));
@@ -323,6 +328,31 @@ FailureOr<LeafParts> leafParts(const PreparedProgram &program,
       parts.identityEdges.push_back(index);
   }
   return parts;
+}
+
+LeafCost sumLeafCost(const LeafParts &parts) {
+  LeafCost cost;
+  for (const KernelPart &part : parts.kernels) {
+    if (!part.cost.latency) {
+      if (cost.unpriceable.empty())
+        cost.unpriceable = "kernel at " +
+                           mlir::debugString(part.kernel->getLoc()) +
+                           " can't be priced: " + part.cost.rejection;
+      continue;
+    }
+    cost.kernels += part.multiplicity * *part.cost.latency;
+  }
+  for (const CollectivePart &part : parts.collectives) {
+    if (!part.cost) {
+      if (cost.unpriceable.empty())
+        cost.unpriceable = "collective at " +
+                           mlir::debugString(part.collective->getLoc()) +
+                           " can't be planned: " + part.unplannable;
+      continue;
+    }
+    cost.collectives += part.multiplicity * *part.cost;
+  }
+  return cost;
 }
 
 //===----------------------------------------------------------------------===//
@@ -459,6 +489,8 @@ llvm::json::Value partsToJson(const LeafParts &parts) {
   llvm::json::Array kernels;
   for (const KernelPart &part : parts.kernels) {
     llvm::json::Object entry;
+    entry["kind"] = "kernel";
+    entry["location"] = mlir::debugString(part.kernel->getLoc());
     entry["multiplicity"] = part.multiplicity;
     entry["slots"] = part.canonicalSlots;
     DistributedKernelOp kernel = part.kernel;
@@ -473,16 +505,21 @@ llvm::json::Value partsToJson(const LeafParts &parts) {
     for (Operation &op : body.without_terminator())
       bodyOps.push_back(op.getName().getStringRef().str());
     entry["body_ops"] = std::move(bodyOps);
-    if (part.cost.latency)
+    if (part.cost.latency) {
       entry["latency"] = *part.cost.latency;
-    else
+      entry["cache"] = part.cost.cached ? "hit" : "miss";
+    } else {
       entry["rejected"] = part.cost.rejection;
+      entry["cache"] = "rejected";
+    }
     kernels.push_back(std::move(entry));
   }
 
   llvm::json::Array collectives;
   for (const CollectivePart &part : parts.collectives) {
     llvm::json::Object entry;
+    entry["kind"] = "collective";
+    entry["location"] = mlir::debugString(part.collective->getLoc());
     entry["multiplicity"] = part.multiplicity;
     llvm::json::Array normalForm;
     SmallVector<StringRef> lines;
@@ -491,10 +528,13 @@ llvm::json::Value partsToJson(const LeafParts &parts) {
     for (StringRef line : lines)
       normalForm.push_back(line.str());
     entry["normal_form"] = std::move(normalForm);
-    if (part.cost)
+    if (part.cost) {
       entry["cost"] = *part.cost;
-    else
+      entry["cache"] = part.cached ? "hit" : "miss";
+    } else {
       entry["unplannable"] = part.unplannable;
+      entry["cache"] = "rejected";
+    }
     collectives.push_back(std::move(entry));
   }
 

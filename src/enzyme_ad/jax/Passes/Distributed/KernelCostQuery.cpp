@@ -9,6 +9,8 @@
 #include "shardy/dialect/sdy/ir/utils.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Path.h"
 #include "llvm/Support/SHA256.h"
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
@@ -19,6 +21,36 @@
 namespace mlir::enzyme::distributed {
 
 using Kind = SlotFactor::Kind;
+
+// Writes `kernelModule`, the simplified module buildKernelBodyModule built
+// from `kernelOp`, under `directory`.
+//
+// Dumps are written by many kernels, candidates and runs into one directory, so
+// a name keyed on an index would collide. createUniqueFile gives each an
+// atomically-created, randomly-suffixed name; nothing maps a dump back to the
+// kernel that produced it.
+LogicalResult dumpKernelModule(DistributedKernelOp kernelOp,
+                               ModuleOp kernelModule, StringRef directory) {
+  if (auto ec = llvm::sys::fs::create_directories(directory)) {
+    return kernelOp.emitError() << "failed to create kernel dump directory '"
+                                << directory << "': " << ec.message();
+  }
+
+  SmallString<128> model(directory);
+  llvm::sys::path::append(model, "kernel-%%%%%%.mlir");
+
+  int fd;
+  SmallString<128> path;
+  if (auto ec = llvm::sys::fs::createUniqueFile(model, fd, path)) {
+    return kernelOp.emitError()
+           << "failed to create a unique kernel dump file under '" << directory
+           << "': " << ec.message();
+  }
+  llvm::raw_fd_ostream os(fd, /*shouldClose=*/true);
+  kernelModule.print(os);
+  os << "\n";
+  return success();
+}
 
 FailureOr<CostSetup> resolveCostSetup(ModuleOp module) {
   FailureOr<PhysicalMeshOp> mesh = findUniquePhysicalMesh(module);
@@ -236,8 +268,10 @@ FailureOr<ScratchKernel> buildScratchKernel(PhysicalMeshOp mesh,
 
 } // namespace
 
-KernelCostQuery::KernelCostQuery(CostSetup setup)
-    : setup(std::move(setup)), simplifier(this->setup.mesh.getContext()) {}
+KernelCostQuery::KernelCostQuery(CostSetup setup,
+                                 llvm::StringRef dumpKernelModulesTo)
+    : setup(std::move(setup)), dumpKernelModulesTo(dumpKernelModulesTo.str()),
+      simplifier(this->setup.mesh.getContext()) {}
 
 FailureOr<std::string> KernelCostQuery::lower(DistributedKernelOp kernel,
                                               const KernelReading &reading) {
@@ -262,6 +296,9 @@ FailureOr<std::string> KernelCostQuery::lower(DistributedKernelOp kernel,
     return failure();
   OwningOpRef<ModuleOp> kernelModule(*built);
   if (failed(simplifier(*kernelModule)))
+    return failure();
+  if (!dumpKernelModulesTo.empty() &&
+      failed(dumpKernelModule(kernel, *kernelModule, dumpKernelModulesTo)))
     return failure();
 
   CostCache &cache = getCostCache(kernel.getContext());

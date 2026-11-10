@@ -275,34 +275,33 @@ def DumpDistributedLoggingCheckpointPass
   let options = [
     Option<"checkpointName", "checkpoint-name", "std::string", "\"\"",
            "This instance's checkpoint filename (e.g. "
-           "\"00-after-decisions\"), written as <checkpoint-name>.mlir.">,
+           "\"01-before-kernel-costing\"), written as <checkpoint-name>.mlir.">,
     Option<"countCollectivesAs", "count-collectives-as", "std::string", "\"\"",
            "Attribute name to stamp the module's current collective count "
            "under: abstract distributed.Collective ops plus the stablehlo "
            "collective primitives they lower to (e.g. "
            "distributed.logging_num_collectives_before), for a later reader "
-           "(StrategyScorer) to pick back up. Empty (the default) skips "
+           "to pick back up. Empty (the default) skips "
            "counting; only the 02-before-collectives and 03-final instances "
            "pass a name.">,
   ];
   let description = [{
     Reads distributed.logging_root (set by --set-distributed-logging) and
-    distributed.logging_candidate_uid (set by cloneAndApplyDecisions) off its
-    own module and, when both are present, writes the module to
+    distributed.logging_candidate_uid off its own module and, when both are
+    present, writes the module to
     <logging_root>/Candidates/<uid>/ir/<checkpoint-name>.mlir. Does nothing
-    (no directory, no file, no error) when either is absent. That is the
-    normal case for a non-logging run, and for the winner-finalization run
-    that applies a search's winning decisions directly onto the original
-    module rather than through cloneAndApplyDecisions. The winner's
-    checkpoints were already logged while it was a scoring clone, so
-    re-finalizing it must not produce a second log entry.
+    (no directory, no file, no error) when either is absent, which is the
+    normal case for a non-logging run.
 
-    One instance exists per checkpoint. cloneAndApplyDecisions inserts
-    00-after-decisions ahead of the lowering pipeline, and
-    buildDistributedSearchLoweringPipeline inserts 01-before-kernel-costing,
-    02-before-collectives and 03-final. Each instance self-gates as above, so
-    the only per-instance options are the checkpoint name and optional
-    collective counting.
+    distributed-search-strategies stamps the uid of its winner on the module
+    it binds the winner's decisions onto, so the winner's own lowering writes
+    its checkpoints and no other candidate's are written: the search prices
+    candidates without lowering them.
+
+    One instance exists per checkpoint: buildDistributedSearchLoweringPipeline
+    inserts 01-before-kernel-costing, 02-before-collectives and 03-final. Each
+    instance self-gates as above, so the only per-instance options are the
+    checkpoint name and optional collective counting.
   }];
 }
 
@@ -905,7 +904,7 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
   let summary = "Searches for distribution strategies mapping logical axes to physical execution";
   // Every dialect any pass in buildDistributedSearchLoweringPipeline
   // (SearchStrategies.cpp's cloneAndApplyDecisions runs it in a nested
-  // PassManager once per scored candidate) could ever need must be loaded
+  // PassManager for the dumps and check-parts) could ever need must be loaded
   // here, not left to that nested run's own dependent-dialect preloading:
   // this pass's runOnOperation() is already inside the outer PassManager's
   // multi-threaded execution context by the time it starts, and MLIR
@@ -916,16 +915,16 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     "sdy::SdyDialect", "stablehlo::StablehloDialect", "mlir::func::FuncDialect"
   ];
   let options = [
-    Option<"dumpCandidates", "dump-candidates", "bool", "false", "Print the cloned, partially-rewritten IR for each scored search candidate, for debugging. Default: false">,
-    Option<"dumpKernelModulesTo", "dump-kernel-modules-to", "std::string", "\"\"", "If non-empty, write each scored candidate's kernel bodies as standalone modules under this directory (see AnnotateKernelLatencyPass's own option of the same name, which this threads down into every candidate's scoring pipeline, not just the final winner's). Useful for measuring how many distinct kernel shapes a real search actually visits. Default: \"\"">,
+    Option<"dumpCandidates", "dump-candidates", "bool", "false", "Print each scored search candidate, for debugging: the IR with its decisions applied and the parts it was priced from (each kernel's and edge collective's price). Default: false">,
+    Option<"dumpKernelModulesTo", "dump-kernel-modules-to", "std::string", "\"\"", "If non-empty, write each kernel the search lowers to price it, as a standalone module of its per-device body, under this directory. A kernel already priced for another candidate is not lowered again, so it is written once. Useful for measuring how many distinct kernel shapes a real search actually visits. Default: \"\"">,
     Option<"dumpFinalized", "dump-finalized", "bool", "false", "Print the cloned, partially-rewritten IR for each finalized search candidate, for debugging. Default: false">,
     Option<"dumpBest", "dump-best", "bool", "false", "Print the cloned, partially-rewritten IR for the best search candidate, for debugging. Default: false">,
-    Option<"disableVerifier", "disable-verifier", "bool", "true", "Disable the MLIR verifier when running the internal lowering pipeline on each candidate clone during search, for runtime reasons. Default: true">,
+    Option<"disableVerifier", "disable-verifier", "bool", "true", "Disable the MLIR verifier when binding decisions onto, and running the internal lowering pipeline on, candidate clones (the dumps and check-parts), for runtime reasons. Default: true">,
     Option<"beamSize", "beam-size", "int", "100", "Maximum number of candidates retained per generation of the beam search. Default: 100">,
     Option<"logProgress", "log-progress", "bool", "false", "Log the deepest and shallowest axis-decision depth reached across the beam at each generation turnover, out of the total axis count. Useful for tracking how far a long-running search has gotten. Default: false">,
-    Option<"failOnBadCandidate", "fail-on-bad-candidate", "bool", "true", "Fail this pass outright the first time any scored candidate fails (its lowering pipeline fails or its schedule graph is infeasible), printing the cause and the candidate's uid (its IR is available through dump-candidates or --set-distributed-logging=root=<dir>). Setting this to false is a debugging opt-out: a failing candidate is instead scored -infinity and the search routes around it, with the failure count reported once at the end. Default: true">,
+    Option<"failOnBadCandidate", "fail-on-bad-candidate", "bool", "true", "Fail this pass outright the first time any scored candidate fails (one of its kernels can't be lowered for pricing, one of its collectives can't be planned, or its parts can't be read), printing the cause and the candidate's uid (its parts are available through dump-candidates or --set-distributed-logging=root=<dir>). Setting this to false is a debugging opt-out: a failing candidate is instead scored -infinity and the search routes around it, with the failure count reported once at the end. Default: true">,
     Option<"searchStrategy", "search-strategy", "std::string", "\"mcts\"", "Which search to run: 'beam', 'random', 'mcts' or 'twostage'. search-samples is the evaluation budget for the last three. Default: mcts">,
-    Option<"searchSamples", "search-samples", "unsigned", "1000", "Evaluation budget for search-strategy=random, mcts and twostage. For mcts this is an iteration budget: an iteration that revisits an already-scored node reuses its score instead of evaluating again, so the number of real lowering-pipeline invocations (Main/info.json's num_candidates_scored) can come in under this value. Default: 1000">,
+    Option<"searchSamples", "search-samples", "unsigned", "1000", "Evaluation budget for search-strategy=random, mcts and twostage. For mcts this is an iteration budget: an iteration that revisits an already-scored node reuses its score instead of evaluating again, so the number of real pricings (Main/info.json's num_candidates_scored) can come in under this value. Default: 1000">,
     Option<"searchSeed", "search-seed", "unsigned", "0", "Random seed for stochastic strategies, so a run is reproducible from its command line. Default: 0">,
     Option<"uctC", "uct-c", "double", "0.707", "MCTS exploration constant, applied to rewards normalised to [0,1]. Larger values explore more; 0 is pure exploitation. Default: 0.707">,
     Option<"uctBackup", "uct-backup", "std::string", "\"mean\"", "MCTS value backup: 'mean' for standard UCT, or 'max' for single-player MCTS. Default: mean">,
@@ -936,7 +935,7 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"surrogatePrior", "surrogate-prior", "double", "0.0", "Weight of a surrogate prior on MCTS's UCB score, PUCT-style. 0 leaves MCTS unchanged. Default: 0.0">,
     Option<"surrogateDump", "surrogate-dump", "std::string", "\"\"", "Write the fitted surrogate weights and their training data to this path, so the fit can be checked against another solver. Default: empty">,
     Option<"surrogateTarget", "surrogate-target", "std::string", "\"log\"", "What the surrogate regresses on: 'log', which keeps every prediction positive, or 'linear'. Default: log">,
-    Option<"checkParts", "check-parts", "std::string", "\"\"", "Debug check of the leaf pricing: for the first N scored candidates ('all' for every one; empty for none), compares the parts read from the search leaf (each kernel's slots and assignment, each edge collective's layouts and normal form) with the same parts read from the candidate's IR with its decisions applied, and the sum of the leaf's prices with the sum of the lowered candidate's event durations. Both readings price through the same cache, so prices are not checked independently. A difference fails the search, or with fail-on-bad-candidate off makes the candidate score -inf. Default: empty">
+    Option<"checkParts", "check-parts", "std::string", "\"\"", "Debug check of the leaf pricing: for the first N priced candidates ('all' for every one; empty for none), compares the parts read from the search leaf (each kernel's slots and assignment, each edge collective's layouts and normal form) with the same parts read from the candidate's IR with its decisions applied. The two readings price through the same cache, so prices are not checked independently. A difference fails the search, or with fail-on-bad-candidate off is warned about, counted as a failed candidate and scores -inf. The check also lowers the candidate by the final pipeline and remarks the leaf's sums of kernel and collective prices against the sums of the lowered events (kernels before rounding to nanoseconds), with their deltas. That is not a check, since the lowering can legitimately change the program the leaf prices: FuseCollectives (which can merge chains), MergeAdjacentTrivialKernels and a boundary chain sunk into its consumer (which can duplicate it). Default: empty">
   ];
 }
 

@@ -1,6 +1,15 @@
-// RUN: rm -rf %t.dir && mkdir -p %t.dir
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh1 device_target \"cpu\" axes [!distributed.physical_comm_axis<1, 1>] {device_flops = 1.0e12, device_mem_bandwidth = 1.0e11}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline --cse --canonicalize --distributed-search-strategies="search-strategy=beam beam-size=4 dump-kernel-modules-to=%t.dir" %s -o /dev/null
+// RUN: rm -rf %t.dir %t.search && mkdir -p %t.dir %t.search
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh1 device_target \"cpu\" axes [!distributed.physical_comm_axis<1, 1>] {device_flops = 1.0e12, device_mem_bandwidth = 1.0e11}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline --cse --canonicalize --distributed-search-strategies="search-strategy=beam beam-size=4" --distributed-search-lowering-pipeline="dump-kernel-modules-to=%t.dir" %s -o /dev/null
 // RUN: cat %t.dir/*.mlir | FileCheck %s
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh1 device_target \"cpu\" axes [!distributed.physical_comm_axis<1, 1>] {device_flops = 1.0e12, device_mem_bandwidth = 1.0e11}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline --cse --canonicalize --distributed-search-strategies="search-strategy=beam beam-size=4 dump-kernel-modules-to=%t.search" %s -o /dev/null
+// RUN: cat %t.search/*.mlir | FileCheck %s --check-prefix=SEARCH
+
+// The search's own dump-kernel-modules-to writes each distinct kernel it lowers
+// to price a candidate, once, on the cache miss: here the kernels of the
+// candidates' clusterings, including the reduction and the exponential side of
+// the softmax.
+// SEARCH-DAG: stablehlo.reduce(%arg0 init: %arg1) applies stablehlo.maximum
+// SEARCH-DAG: stablehlo.exponential
 
 // The softmax kernel reads its input twice (max and subtract). Those reads
 // are one kernel argument, so a fused softmax matcher sees a single value.

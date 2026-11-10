@@ -1,10 +1,12 @@
-// RUN: rm -rf %t.dir && mkdir -p %t.dir
+// RUN: enzymexlamlir-opt --distributed-search-strategies="search-strategy=beam beam-size=4" --verify-diagnostics %s -o /dev/null
 // RUN: enzymexlamlir-opt --verify-diagnostics --set-distributed-logging="root=%t.dir module-name=testmod" --distributed-search-strategies="search-strategy=random search-samples=2" %s -o /dev/null
+// RUN: enzymexlamlir-opt --distributed-search-strategies="search-strategy=mcts search-samples=4" --verify-diagnostics %s -o /dev/null
+// RUN: enzymexlamlir-opt --distributed-search-strategies="search-strategy=random search-samples=4" --verify-diagnostics %s -o /dev/null
 
-
-// Reading a leaf's parts needs a call graph without cycles. When logging or
-// check-parts is on, the search prepares the program once before it starts, and
-// a call cycle fails it there. Here @layer calls itself.
+// Reading a leaf's parts needs a call graph without cycles. The search prepares
+// the program once before scoring any candidate, for every strategy and with or
+// without logging, and a call cycle fails it there, at the call that closes the
+// cycle. Here @layer calls itself.
 module {
   %0 = axis.product (%4 : !axis.axis_factor<!distributed.logical_mesh_axis<8>, 8, 1>)
   %3 = distributed.LogicalMeshAxes 8 : <8>

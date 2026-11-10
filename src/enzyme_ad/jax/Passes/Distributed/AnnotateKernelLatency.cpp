@@ -1,7 +1,5 @@
 #include "mlir/Parser/Parser.h"
 #include "llvm/ADT/StringExtras.h"
-#include "llvm/Support/FileSystem.h"
-#include "llvm/Support/Path.h"
 
 #include <optional>
 #include <string>
@@ -16,41 +14,6 @@ namespace mlir::enzyme::distributed {
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h.inc"
 
 namespace {
-
-// Writes `kernelModule`, the simplified module buildKernelBodyModule built
-// from `kernelOp`, under `directory`.
-//
-// This pass runs once per search candidate (it sits at the end of
-// buildDistributedSearchLoweringPipeline's kernel cleanup), so a naming
-// scheme keyed only on a per-invocation kernel index would collide and
-// overwrite dumps across candidates, across sibling kernels in the same
-// walk, and across separate enzymexlamlir-opt runs sharing a directory.
-// createUniqueFile sidesteps all of that with an atomically-created,
-// randomly-suffixed name; nothing here needs to map a dump back to the
-// candidate or kernel that produced it.
-static LogicalResult dumpKernelModule(DistributedKernelOp kernelOp,
-                                      ModuleOp kernelModule,
-                                      StringRef directory) {
-  if (auto ec = llvm::sys::fs::create_directories(directory)) {
-    return kernelOp.emitError() << "failed to create kernel dump directory '"
-                                << directory << "': " << ec.message();
-  }
-
-  SmallString<128> model(directory);
-  llvm::sys::path::append(model, "kernel-%%%%%%.mlir");
-
-  int fd;
-  SmallString<128> path;
-  if (auto ec = llvm::sys::fs::createUniqueFile(model, fd, path)) {
-    return kernelOp.emitError()
-           << "failed to create a unique kernel dump file under '" << directory
-           << "': " << ec.message();
-  }
-  llvm::raw_fd_ostream os(fd, /*shouldClose=*/true);
-  kernelModule.print(os);
-  os << "\n";
-  return success();
-}
 
 // Gives `annotated`, parsed from the cache, the locations of `simplified`,
 // the module it was looked up with. The two walk as the same op sequence

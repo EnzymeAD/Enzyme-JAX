@@ -19,14 +19,14 @@
 //
 // First generation: three candidates for how "x" gets bound (chunk from one
 // physical factor, chunk from the other, or fully serialized within-device).
-// CHECK: // uid=2 parent_uid=1
-// CHECK: // uid=3 parent_uid=1
+// CHECK-DAG: // uid=2 parent_uid=1
+// CHECK-DAG: // uid=3 parent_uid=1
 
 // Second generation: uid=2 and uid=3 each get expanded to decide "y", and
-// their children must point back to the right parent (uid=5 came from uid=2,
-// uid=8 from uid=3).
-// CHECK: // uid=5 parent_uid=2
-// CHECK: // uid=8 parent_uid=3
+// their children must point back to the right parent (uid=5 came from uid=3,
+// uid=8 from uid=2).
+// CHECK-DAG: // uid=5 parent_uid=3
+// CHECK-DAG: // uid=8 parent_uid=2
 
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>

@@ -2,6 +2,7 @@
 #ifndef ENZYME_PASSES_DISTRIBUTED_BEAMSEARCHDRIVER_H
 #define ENZYME_PASSES_DISTRIBUTED_BEAMSEARCHDRIVER_H
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <queue>
@@ -15,6 +16,9 @@ class BeamSearchNodeBase {
 public:
   double score;
   virtual bool finalized() const = 0;
+  // Identifies the node, to order nodes of equal score the same way on every
+  // standard library.
+  virtual uint64_t getUid() const = 0;
   virtual ~BeamSearchNodeBase() = default;
 };
 
@@ -122,9 +126,13 @@ class BeamSearchBreadthFirstQueue : public BeamSearchQueueBase<NodeType> {
   int max_residency;
 
   std::queue<NodePtr> queue;
+  // Orders the worst node on top: the lowest score, and among equal scores the
+  // highest uid.
   struct CompareScore {
     bool operator()(const NodePtr &lhs, const NodePtr &rhs) const {
-      return lhs->score > rhs->score;
+      if (lhs->score != rhs->score)
+        return lhs->score > rhs->score;
+      return lhs->getUid() < rhs->getUid();
     }
   };
   std::priority_queue<NodePtr, std::vector<NodePtr>, CompareScore> incoming;

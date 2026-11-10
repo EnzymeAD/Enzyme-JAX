@@ -19,9 +19,9 @@
 
 // DEFAULT: "num_candidates_scored":9
 // GREEDY0: "best_candidate_uid":
-// GREEDY0-SAME: "num_candidates_pipeline_errored":0
+// GREEDY0-SAME: "num_candidates_failed":0
 // GREEDY1: "best_candidate_uid":
-// GREEDY1-SAME: "num_candidates_pipeline_errored":0
+// GREEDY1-SAME: "num_candidates_failed":0
 // REJECT: mcts-greedy-complete-after must be -1
 
 module {

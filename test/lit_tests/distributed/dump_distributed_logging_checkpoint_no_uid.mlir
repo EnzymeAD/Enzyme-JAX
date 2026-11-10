@@ -1,15 +1,10 @@
 // RUN: rm -rf %t.dir && mkdir -p %t.dir
 //
 // --set-distributed-logging stamps distributed.logging_root as it would ahead
-// of a real search, but nothing here runs cloneAndApplyDecisions (the only
-// place distributed.logging_candidate_uid is stamped). This reproduces the
-// winner-finalization run: distributed-search-strategies binds its winning
-// decisions onto the original module and hands that module to
-// distributed-search-lowering-pipeline without going through
-// cloneAndApplyDecisions (see DumpDistributedLoggingCheckpointPass's
-// description). Every checkpoint-dump instance in the pipeline must see
-// logging_root present and logging_candidate_uid absent, and do nothing: no
-// crash and no stray log entry.
+// of a real search, but nothing stamps distributed.logging_candidate_uid (the
+// search stamps its winner's uid on the module after binding the winner's
+// decisions). The checkpoint-dump passes of a pipeline run on a module with a
+// root and no uid must do nothing: no crash and no stray log entry.
 // The input's collective result is unused, which the per-device lowering
 // rejects, so this run sets per-device-lowering=false.
 // RUN: enzymexlamlir-opt %s --set-distributed-logging="root=%t.dir module-name=winner" --distributed-search-lowering-pipeline="per-device-lowering=false" -o %t.out.mlir

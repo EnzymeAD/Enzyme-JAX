@@ -88,6 +88,8 @@ struct CollectivePart {
   // can't be planned.
   std::optional<int64_t> cost;
   std::string unplannable;
+  // Whether the cost cache already held the plan's price.
+  bool cached = false;
 };
 
 struct LeafParts {
@@ -112,6 +114,22 @@ FailureOr<KernelPart> readKernelPart(DistributedKernelOp kernel,
 // layouts can't be read.
 FailureOr<LeafParts> leafParts(const PreparedProgram &program,
                                KernelCostQuery &query, SlotResolver resolve);
+
+// What a leaf costs: the sums of multiplicity times price over its kernels and
+// over its collectives, in nanoseconds. Kernels are priced in doubles and
+// collectives in whole nanoseconds, as their prices are produced.
+struct LeafCost {
+  double kernels = 0;
+  double collectives = 0;
+  // Empty when every part has a price. Otherwise it describes the first part
+  // that has none (a rejected kernel or an unplannable collective) and the
+  // sums above are not a cost.
+  std::string unpriceable;
+
+  double total() const { return kernels + collectives; }
+};
+
+LeafCost sumLeafCost(const LeafParts &parts);
 
 // What differs between the parts of the same program read two ways (the leaf's
 // resolver against the factors in IR the decisions were applied to), one

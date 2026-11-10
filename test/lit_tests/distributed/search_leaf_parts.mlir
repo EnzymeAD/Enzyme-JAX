@@ -23,10 +23,10 @@
 //   5000 + 1000 + 0 = 6000 ns, as in search_candidate_summary_schedule.mlir.
 // - The edge into the first kernel is an identity (position 0 of identity_edges),
 //   so it has no collective entry.
-// PARTS: "collectives":[{"cost":6000,"multiplicity":1,
+// PARTS: "collectives":[{"cache":"{{hit|miss}}","cost":6000,"kind":"collective","location":"loc({{[^)]*}})","multiplicity":1,
 // PARTS: "identity_edges":[0]
-// PARTS: "latency":{{[0-9.]+}}e-06,"local_inputs":["tensor<1x2xf32>","tensor<2x1xf32>"],"local_outputs":["tensor<1x1xf32>"],"multiplicity":1,"slots":"[L2]"}
-// PARTS: "latency":{{[0-9.]+}}e-06,"local_inputs":["tensor<1x1xf32>","tensor<1x1xf32>"],"local_outputs":["tensor<1x1xf32>"],"multiplicity":1,"slots":"[d0:2]"}
+// PARTS: "latency":{{[0-9.]+}}e-06,"local_inputs":["tensor<1x2xf32>","tensor<2x1xf32>"],"local_outputs":["tensor<1x1xf32>"],"location":"loc({{[^)]*}})","multiplicity":1,"slots":"[L2]"}
+// PARTS: "latency":{{[0-9.]+}}e-06,"local_inputs":["tensor<1x1xf32>","tensor<1x1xf32>"],"local_outputs":["tensor<1x1xf32>"],"location":"loc({{[^)]*}})","multiplicity":1,"slots":"[d0:2]"}
 
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>

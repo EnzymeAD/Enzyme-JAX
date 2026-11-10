@@ -44,6 +44,11 @@ private:
 // `kernelModule` printed without locations.
 std::string printWithoutLocations(ModuleOp kernelModule);
 
+// Writes `kernelModule`, the simplified module buildKernelBodyModule built from
+// `kernelOp`, as a new file under `directory`, which is created if needed.
+LogicalResult dumpKernelModule(DistributedKernelOp kernelOp,
+                               ModuleOp kernelModule, StringRef directory);
+
 // The key of the text level of the CostCache: a digest of the backend, the
 // target and the simplified kernel module, which together determine the
 // backend's output.
@@ -60,8 +65,8 @@ FailureOr<CostCache::AnnotatedKernel> annotateAndCache(CostCache &cache,
                                                        ModuleOp kernelModule);
 
 // Collects the errors emitted while it is alive, with their locations and
-// notes, so a failure can be cached or reported at the place that asked. Other
-// diagnostics pass through.
+// notes (but not the dump of the op an error is on), so a failure can be cached
+// or reported at the place that asked. Other diagnostics pass through.
 class ErrorCollector {
 public:
   // `fallback` is what str() says when a failure emitted no error.
@@ -74,8 +79,14 @@ public:
           if (!messages.empty())
             os << "; ";
           os << diagnostic.getLocation() << ": " << diagnostic.str();
-          for (Diagnostic &note : diagnostic.getNotes())
+          for (Diagnostic &note : diagnostic.getNotes()) {
+            // The op dump MLIR attaches to a diagnostic is the size of the
+            // module around it.
+            if (llvm::StringRef(note.str())
+                    .starts_with("see current operation"))
+              continue;
             os << " (note " << note.getLocation() << ": " << note.str() << ")";
+          }
           return success();
         }) {}
 
@@ -136,7 +147,10 @@ std::string canonicalSlots(const KernelReading &reading);
 // Needs the func, axis, distributed, stablehlo and Shardy dialects loaded.
 class KernelCostQuery {
 public:
-  explicit KernelCostQuery(CostSetup setup);
+  // A non-empty `dumpKernelModulesTo` has each kernel lowered on a cache miss
+  // written there (dumpKernelModule).
+  explicit KernelCostQuery(CostSetup setup,
+                           llvm::StringRef dumpKernelModulesTo = "");
 
   // The cost of `kernel`, whose slots `reading` gives (meshFromKernel).
   KernelCost price(DistributedKernelOp kernel, const KernelReading &reading);
@@ -149,6 +163,7 @@ private:
                                const KernelReading &reading);
 
   CostSetup setup;
+  std::string dumpKernelModulesTo;
   KernelModuleSimplifier simplifier;
 };
 
