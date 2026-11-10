@@ -284,14 +284,9 @@ def DistributedCastGlobalToLocalOp : DistributedOp<
     partitioning tensor dimension i. The result type is inferred by dividing
     each static input dimension by the corresponding factor-group extent.
 
-    Pure: safe because CSE only ever merges instances with literally
-    identical operands (same input value, same partitioning_axes values in
-    the same order), and axis propagation guarantees any two such instances
-    always require the identical growth decision -- so in-place mutation of
-    a result type by InlineDeviceLocalAxesPass (inlining a DeviceLocalAxis
-    factor: grow this dimension, drop that factor from partitioning_axes --
-    see that pass's own comment) never creates two structurally-identical
-    instances with diverging meaning.}];
+    Pure: CSE only ever merges instances with literally identical operands
+    (same input value, same partitioning_axes values in the same order),
+    which always mean the same reinterpretation.}];
   let arguments = (ins
     AnyTensor:$input,
     Variadic<FactorGroupType>:$partitioning_axes
@@ -338,18 +333,6 @@ def AnchorPartitioningOp : DistributedOp<
     would divide by if its never-materialized other-scope counterpart were
     ever needed) -- it never drives this op's own type the way it drives a
     Cast op's.
-
-    Because $input/$output must always match, this op cannot grow itself
-    unilaterally the way a Cast op grows its own result in place: growing
-    one side without the other would violate AllTypesMatch, and growing
-    $input directly isn't this op's call to make (it doesn't own that
-    value). Growth here is always propagated: whatever pass grows $input's
-    own defining op forward-propagates that change onto any
-    AnchorPartitioningOp directly consuming it (setting its result type to
-    match and dropping the same factor from its own partitioning_axes) --
-    the same style of propagation InlineDeviceLocalAxes.cpp's
-    applyCollectiveOutputType already does for DistributedAwait uses of a
-    grown collective, extended to also cover this op.
 
     Exists for edges where two ops meet at the same local/global scope but
     neither one already implements PartitioningAnchorOpInterface to hang the
@@ -435,20 +418,19 @@ def DistributedCollectiveOp
 def DistributedManualComputationOp
     : DistributedOp<"ManualComputation", [SingleBlock]> {
   let description = [{This project's own stand-in for Shardy's
-    sdy.manual_computation, which LowerKernels.cpp later translates it into:
-    operands/results are at the enclosing kernel's declared shape, while the
-    region's block arguments/yielded values are at the fully-divided-down
-    local shape for whichever dimensions reference a manual axis.
-    CanonicalizeShardedFactorOrderPass builds this op in place of a real
-    transpose to fix a reshape whose dimension order doesn't fit neatly with
-    shardy axis grammar.
+    sdy.manual_computation, which the Shardy lowering of a kernel translates
+    it into: operands/results are at the enclosing kernel's declared shape,
+    while the region's block arguments/yielded values are at the
+    fully-divided-down local shape for whichever dimensions reference a
+    manual axis. PerDeviceLowering wraps an op in this op where Shardy's own
+    contiguous tiling would not match the op's declared layout.
 
     manual_axes indexes into the enclosing DistributedKernelOp's shared
     partitioning_axes list (this op has no partitioning_axes of its own),
     naming which slots the region computes with at already-divided-down local
     extent; none of their factors may be DeviceLocalAxisType/
-    ReplicationAxisType, since those are never really divided by
-    LowerKernels.cpp anyway.}];
+    ReplicationAxisType, since those are never divided by
+    Shardy anyway.}];
   let arguments = (ins
     Variadic<AnyTensor>:$inputs,
     DenseI64ArrayAttr:$manual_axes,

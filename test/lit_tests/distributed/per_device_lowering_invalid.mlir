@@ -788,3 +788,25 @@ module @negative_strided_entry_argument_used_globally {
     distributed.DistributedYield (%arg0 : tensor<8xf32>)
   }) : (!axis.factor_group<4>) -> ()
 }
+
+// -----
+
+// A dense literal can only be sliced per device on a mesh whose device ids are
+// row-major over its axes, so a sharded dense constant on a strided physical
+// axis is rejected.
+module @negative_constant_without_device_numbering {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>]
+  %axes = distributed.GetPhysicalMeshAxes @physical_mesh : !distributed.physical_comm_axis<2, 2>
+  %factor = axis.factor %axes : !distributed.physical_comm_axis<2, 2><2, 1>
+  %group = axis.product (%factor : !axis.axis_factor<!distributed.physical_comm_axis<2, 2>, 2, 1>)
+  %r = distributed.DistributedKernel () #distributed.indexed_tensor_sharding_per_value<[]>
+    -> (tensor<4xi32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
+    axes (%group : !axis.factor_group<2>) {
+    // expected-error@below {{can't slice this sharded constant: its kernel's mesh has no device numbering to pick its tile by}}
+    %c = stablehlo.constant {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>} dense<[0, 1, 2, 3, 4, 5, 6, 7]> : tensor<8xi32>
+    distributed.DistributedYield (%c : tensor<8xi32>)
+  }
+}

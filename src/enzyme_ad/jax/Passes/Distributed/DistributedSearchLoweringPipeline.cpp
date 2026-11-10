@@ -7,47 +7,30 @@
 namespace mlir::enzyme::distributed {
 
 void buildDistributedSearchLoweringPipeline(OpPassManager &pm,
-                                            bool lowerLogicalAxes,
                                             llvm::StringRef dumpKernelModulesTo,
                                             bool finalizeSchedule,
-                                            bool reorderForLogging,
-                                            bool perDeviceLowering) {
-  LowerKernelsPassOptions options;
-  options.lowerLogicalAxes = lowerLogicalAxes;
+                                            bool reorderForLogging) {
   pm.addPass(createRefinePartitioningSlotsPass());
-  if (perDeviceLowering) {
-    // Reads each op's assignment from the refined slots, so it takes the place
-    // of the normalization chain and of LowerKernels below.
-    pm.addPass(createPerDeviceLoweringPass());
-  } else {
-    // CanonicalizeShardedFactorOrder must run first: both
-    // InlineDeviceLocalAxes and LowerKernels assume every DeviceLocalAxis is
-    // already contiguous and minor-most on its dimension, which is exactly
-    // the invariant this establishes.
-    pm.addPass(createCanonicalizeShardedFactorOrderPass());
-    pm.addPass(createInlineDeviceLocalAxesPass());
-  }
-  // InlineDeviceLocalAxes builds its axis-algebra ops (axis.getaxis,
+  // Reads each op's assignment from the refined slots.
+  pm.addPass(createPerDeviceLoweringPass());
+  // The per-device lowering builds its axis algebra (axis.getaxis,
   // axis.factor, axis.product, axis.map) at each rewrite site rather than a
   // shared location, so the same computation is often rebuilt at several
-  // nearby sites; those ops are Pure, so CSE collapses the duplicates. The
-  // per-device lowering builds its axis algebra the same way.
+  // nearby sites; those ops are Pure, so CSE collapses the duplicates.
   pm.addPass(createCSEPass());
   GreedyRewriteConfig canonConfig;
   canonConfig.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Disabled);
   pm.addPass(createCanonicalizerPass(canonConfig));
-  if (!perDeviceLowering)
-    pm.addPass(createLowerKernelsPass(options));
-  // distributed-lower-kernels (or the per-device lowering) is the last real
-  // consumer of kernel body ops' own distributed.argument_shardings and
-  // output_shardings and of Shardy's sharding-rule attributes; once it's done
-  // they're stale (and the former can go dangling if a later pass, e.g.
-  // merge-adjacent-trivial-kernels, shrinks or empties partitioning_axes).
+  // The per-device lowering is the last real consumer of kernel body ops' own
+  // distributed.argument_shardings and output_shardings and of Shardy's
+  // sharding-rule attributes; once it's done they're stale (and the former can
+  // go dangling if a later pass, e.g. merge-adjacent-trivial-kernels, shrinks
+  // or empties partitioning_axes).
   pm.addPass(createDropKernelBodyShardingAttrsPass());
   pm.addPass(createDropShardingRuleAttrsPass());
   // Every trivial kernel (not just ones that happen to be merge-adjacent)
   // should have its own sharding metadata blanked too, so the axis-algebra
-  // chain feeding its now-unused partitioning_axes can be swept up below.
+  // chain feeding its unused partitioning_axes can be swept up below.
   pm.addPass(createDropTrivialKernelShardingPass());
   // Can only drop anchors after inlining tensor types
   pm.addPass(createDropIdentityCollectivesPass());
@@ -146,18 +129,9 @@ void buildDistributedSearchLoweringPipeline(OpPassManager &pm,
 }
 
 namespace {
-// Pipeline-level mirror of LowerKernelsPass's lowerLogicalAxes option, for
-// CLI use (see buildDistributedSearchLoweringPipeline for the option's
-// meaning in this pipeline's context).
+// Pipeline options for CLI use; see buildDistributedSearchLoweringPipeline.
 struct DistributedSearchLoweringPipelineOptions
     : public PassPipelineOptions<DistributedSearchLoweringPipelineOptions> {
-  Option<bool> lowerLogicalAxes{
-      *this, "lower-logical-axes",
-      llvm::cl::desc(
-          "Whether to lower sharding over logical axes. Should normally "
-          "stay true: candidates reaching this pipeline are expected to "
-          "already have every logical axis decided. Default: true"),
-      llvm::cl::init(true)};
   Option<std::string> dumpKernelModulesTo{
       *this, "dump-kernel-modules-to",
       llvm::cl::desc("Forwarded to distributed-annotate-kernel-latency."),
@@ -181,17 +155,6 @@ struct DistributedSearchLoweringPipelineOptions
           "for a candidate that is not the real winner. Has no effect when "
           "finalize-schedule is true (its default). Default: false"),
       llvm::cl::init(false)};
-  Option<bool> perDeviceLowering{
-      *this, "per-device-lowering",
-      llvm::cl::desc(
-          "Lower kernels and edge collectives per op from the sharding "
-          "assignment each declares (distributed-per-device-lowering), "
-          "instead of through the kernel-level normalization chain "
-          "(canonicalize-sharded-factor-order, inline-device-local-axes, "
-          "lower-kernels). It does not lower logical axes: "
-          "lower-logical-axes has no effect with it, and a logical axis "
-          "fails the pass. Default: true"),
-      llvm::cl::init(true)};
 };
 } // namespace
 
@@ -202,10 +165,9 @@ void registerDistributedSearchLoweringPipeline() {
       "axes to its sharded form.",
       [](OpPassManager &pm,
          const DistributedSearchLoweringPipelineOptions &options) {
-        buildDistributedSearchLoweringPipeline(
-            pm, options.lowerLogicalAxes, options.dumpKernelModulesTo,
-            options.finalizeSchedule, options.reorderForLogging,
-            options.perDeviceLowering);
+        buildDistributedSearchLoweringPipeline(pm, options.dumpKernelModulesTo,
+                                               options.finalizeSchedule,
+                                               options.reorderForLogging);
       });
 }
 

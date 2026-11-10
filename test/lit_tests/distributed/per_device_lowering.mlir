@@ -440,3 +440,79 @@ module @kernel_dft_nested_in_region {
   }
   %out = distributed.CastLocalToGlobal %r axes (%batch : !axis.factor_group<2>, %none : !axis.factor_group<1>) : tensor<1x8xcomplex<f32>> -> tensor<2x8xcomplex<f32>>
 }
+
+// -----
+
+// A splat constant held over a physical axis of 2 becomes a local splat of the
+// device's 4 elements: every device's tile is the same, so no slice is built.
+// CHECK-LABEL: module @kernel_splat_constant
+// CHECK: axes (%{{.*}}) {
+// CHECK-NEXT: %[[SPLAT:.*]] = stablehlo.constant dense<7> : tensor<4xi32>
+// CHECK-NEXT: distributed.DistributedYield (%[[SPLAT]] : tensor<4xi32>)
+module @kernel_splat_constant {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %axes = distributed.GetPhysicalMeshAxes @physical_mesh : !distributed.physical_comm_axis<2, 1>
+  %factor = axis.factor %axes : !distributed.physical_comm_axis<2, 1><2, 1>
+  %group = axis.product (%factor : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %r = distributed.DistributedKernel () #distributed.indexed_tensor_sharding_per_value<[]>
+    -> (tensor<4xi32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
+    axes (%group : !axis.factor_group<2>) {
+    %c = stablehlo.constant {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>} dense<7> : tensor<8xi32>
+    distributed.DistributedYield (%c : tensor<8xi32>)
+  }
+}
+
+// -----
+
+// A dense constant whose sharding leaves its dimension whole on every device
+// keeps its literal, with no slice.
+// CHECK-LABEL: module @kernel_unsharded_constant
+// CHECK: axes (%{{.*}}) {
+// CHECK-NEXT: %[[CONSTANT:.*]] = stablehlo.constant
+// CHECK-SAME: dense<[0, 2, 4, 6, 8, 10, 12, 14]> : tensor<8xi32>
+// CHECK-NEXT: distributed.DistributedYield (%[[CONSTANT]] : tensor<8xi32>)
+module @kernel_unsharded_constant {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %axes = distributed.GetPhysicalMeshAxes @physical_mesh : !distributed.physical_comm_axis<2, 1>
+  %factor = axis.factor %axes : !distributed.physical_comm_axis<2, 1><2, 1>
+  %group = axis.product (%factor : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %r = distributed.DistributedKernel () #distributed.indexed_tensor_sharding_per_value<[]>
+    -> (tensor<8xi32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[]] : unreduced_axes = []>]>
+    axes (%group : !axis.factor_group<2>) {
+    %c = stablehlo.constant {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[]] : unreduced_axes = []>]>} dense<[0, 2, 4, 6, 8, 10, 12, 14]> : tensor<8xi32>
+    distributed.DistributedYield (%c : tensor<8xi32>)
+  }
+}
+
+// -----
+
+// A kernel partitioned over a replication axis keeps its operand, block
+// argument and result at the full extent: a replication factor divides
+// nothing, since every device holds the whole dimension. The slot is emptied.
+// CHECK-LABEL: module @kernel_replication_axis
+// CHECK: distributed.DistributedKernel (%{{.*}} : tensor<4xf32>)
+// CHECK-NEXT: -> (tensor<4xf32>)
+// CHECK-NEXT: axes (%{{.*}} : !axis.factor_group<1>) {
+// CHECK-NEXT: ^bb0(%{{.*}}: tensor<4xf32>):
+module @kernel_replication_axis {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>]
+  %repl = distributed.ReplicationAxis 4 : !distributed.replication_axis<4>
+  %rf = axis.factor %repl : !distributed.replication_axis<4><4, 1>
+  %rg = axis.product (%rf : !axis.axis_factor<!distributed.replication_axis<4>, 4, 1>)
+  %input = tensor.empty() : tensor<4xf32>
+  %r = distributed.DistributedKernel (%input : tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
+    -> (tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
+    axes (%rg : !axis.factor_group<4>) {
+  ^bb0(%arg0: tensor<4xf32>):
+    distributed.DistributedYield (%arg0 : tensor<4xf32>)
+  }
+}

@@ -906,10 +906,9 @@ cloneAndApplyDecisions(ModuleOp originalModule,
   pm.addPass(ApplyPartialDecisions::create(node, mapper));
   // Everything but schedule reordering runs, leaving fully materialized IR
   // (no kernel wrappers, no abstract collectives) like the winner's.
-  buildDistributedSearchLoweringPipeline(
-      pm, /*lowerLogicalAxes=*/false, /*dumpKernelModulesTo=*/"",
-      /*finalizeSchedule=*/false, /*reorderForLogging=*/false,
-      /*perDeviceLowering=*/true);
+  buildDistributedSearchLoweringPipeline(pm, /*dumpKernelModulesTo=*/"",
+                                         /*finalizeSchedule=*/false,
+                                         /*reorderForLogging=*/false);
   pipelineOk = succeeded(pm.run(*clonedModule));
   return clonedModule;
 }

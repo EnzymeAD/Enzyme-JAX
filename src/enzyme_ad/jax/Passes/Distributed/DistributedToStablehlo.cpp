@@ -54,7 +54,8 @@ struct BoundaryLayout {
 
 // Global-scope ops at the entry's boundary, which move into the global @main
 // so the per-device function's boundary is exactly its casts' layouts.
-// CanonicalizeShardedFactorOrder relays out strided entry boundaries this way.
+// This is how the per-device lowering's boundary relayout (its phase 1) lays
+// out a strided entry boundary.
 // - For an argument, `from` is the argument and `to` the value its
 //   CastGlobalToLocals read.
 // - For a result, `from` is a CastLocalToGlobal's output and `to` the

@@ -46,15 +46,10 @@ void hoistPartitionId(DistributedKernelOp kernelOp);
 // cloneAndApplyDecisions in SearchStrategies.cpp) for the search's dumps and
 // its check-parts comparison. It takes the candidate from physical-axis
 // sharding down through per-kernel local lowering (RefinePartitioningSlots,
-// then PerDeviceLowering or the kernel-level chain, see `perDeviceLowering`),
-// kernel-body cleanup and collective fusion/atomization, and
-// AnnotateKernelLatency.
+// then PerDeviceLowering), kernel-body cleanup and collective
+// fusion/atomization, and AnnotateKernelLatency.
 //
-// `lowerLogicalAxes` should normally stay true: candidates reaching this
-// pipeline are expected to already have every logical axis decided (e.g. by
-// the search's heuristic completer), so there should be no un-sharded
-// logical axis left to preserve. `dumpKernelModulesTo` is forwarded to
-// AnnotateKernelLatency.
+// `dumpKernelModulesTo` is forwarded to AnnotateKernelLatency.
 //
 // distributed-inline-kernels and distributed-lower-collectives always run
 // after AnnotateKernelLatency, materializing the kernel-dissolved,
@@ -71,15 +66,9 @@ void hoistPartitionId(DistributedKernelOp kernelOp);
 // `reorderForLogging` also runs distributed-reorder-schedule when
 // `finalizeSchedule` is false, so the 03-final logging checkpoint shows
 // post-reorder IR.
-//
-// `perDeviceLowering` replaces CanonicalizeShardedFactorOrder,
-// InlineDeviceLocalAxes and LowerKernels with PerDeviceLowering, which lowers
-// each kernel and edge collective from the sharding assignment it declares.
-// It is on by default; false selects the kernel-level normalization chain.
 void buildDistributedSearchLoweringPipeline(
-    OpPassManager &pm, bool lowerLogicalAxes = true,
-    llvm::StringRef dumpKernelModulesTo = "", bool finalizeSchedule = true,
-    bool reorderForLogging = false, bool perDeviceLowering = true);
+    OpPassManager &pm, llvm::StringRef dumpKernelModulesTo = "",
+    bool finalizeSchedule = true, bool reorderForLogging = false);
 void registerDistributedSearchLoweringPipeline();
 
 #define GEN_PASS_DECL

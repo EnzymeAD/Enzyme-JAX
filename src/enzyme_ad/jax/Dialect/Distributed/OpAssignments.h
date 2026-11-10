@@ -8,13 +8,11 @@
 namespace mlir::enzyme::distributed {
 
 // Reads the TermAssignment of an op from the IR it sits in, after
-// RefinePartitioningSlots and before any pass that folds device-local digits
-// away (CanonicalizeShardedFactorOrder, InlineDeviceLocalAxes). The
-// device-local digits are still in the slots then, so a tensor sharded as
-// `s1 L1 s2 s3 L2 s4 L3` is read with its held digits s1..s4 and local digits
-// L1 L2 L3, in global order; a dimension's remainder (its size over the product
-// of its non-replication factors) is one more local digit, at the dimension's
-// minor end.
+// RefinePartitioningSlots. The device-local digits are still in the slots, so a
+// tensor sharded as `s1 L1 s2 s3 L2 s4 L3` is read with its held digits s1..s4
+// and local digits L1 L2 L3, in global order; a dimension's remainder (its size
+// over the product of its non-replication factors) is one more local digit, at
+// the dimension's minor end.
 //
 // The reading uses an op's own axis operands and the provenance of their
 // factors. A collective's layouts come from the partitioning anchors that

@@ -13,7 +13,7 @@ namespace {
 // block arguments are replaced by the kernel's operands, and uses of the
 // kernel's results are replaced by the terminator's yielded values.
 //
-// By the time this pass runs, distributed-lower-kernels has resolved the
+// By the time this pass runs, distributed-per-device-lowering has resolved the
 // local/global scope distinction described in DistributedKernelOp's own doc
 // comment, so a kernel's operand/result types are guaranteed to already
 // match its body's block-arg/yield types. Inlining is therefore a pure

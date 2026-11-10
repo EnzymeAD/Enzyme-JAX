@@ -10,16 +10,17 @@ namespace mlir::enzyme::distributed {
 #define GEN_PASS_DEF_HOISTKERNELPARTITIONIDPASS
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h.inc"
 
-// stablehlo.partition_id shows up inside a DistributedKernelOp body as a
-// side effect of Shardy's own local lowering (see LowerKernels.cpp's comment
-// on where it comes from), not something this dialect introduces itself. Its
-// result is a rank-0 scalar, so hoisting it out costs nothing on the
-// local/global scope invariant DistributedKernelOp::verify() enforces: local
-// and global scope are the same type, and the new argument_shardings entry
-// has no dimensions to declare a partitioning axis over. Downstream
-// consumers that treat a kernel body as a standalone single-device program
-// (buildKernelBodyModule) then see only an ordinary scalar operand, never an
-// op whose value depends on which device runs it.
+// stablehlo.partition_id shows up inside a DistributedKernelOp body from two
+// sources: Shardy's own local lowering (a sliced constant reads it), and the
+// per-device lowering's base cases, which decode the device's digits from it
+// (decodeDeviceCoordinates). Its result is a rank-0 scalar, so hoisting it out
+// costs nothing on the local/global scope invariant
+// DistributedKernelOp::verify() enforces: local and global scope are the same
+// type, and the new argument_shardings entry has no dimensions to declare a
+// partitioning axis over. Downstream consumers that treat a kernel body as a
+// standalone single-device program (buildKernelBodyModule) then see only an
+// ordinary scalar operand, never an op whose value depends on which device runs
+// it.
 void hoistPartitionId(DistributedKernelOp kernelOp) {
   Block &body = kernelOp.getBody().front();
   SmallVector<stablehlo::PartitionIdOp> found;

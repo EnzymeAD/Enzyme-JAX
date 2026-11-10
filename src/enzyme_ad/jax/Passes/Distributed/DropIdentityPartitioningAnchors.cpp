@@ -13,9 +13,10 @@ namespace {
 // AnchorPartitioning's input/output types are always structurally identical
 // (AllTypesMatch), so every instance is a semantic no-op: it exists only to
 // keep an axis binding discoverable for earlier passes (chiefly
-// InlineDeviceLocalAxesPass). By the time this pass runs (after
-// distributed-lower-kernels), that metadata has already been fully consumed,
-// so every instance can simply be dropped to create simpler SSA chains.
+// PerDeviceLowering). By the time this pass runs (after
+// distributed-per-device-lowering), that metadata has already been fully
+// consumed, so every instance can simply be dropped to create simpler SSA
+// chains.
 struct DropAnchorPartitioning : public OpRewritePattern<AnchorPartitioningOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -28,9 +29,8 @@ struct DropAnchorPartitioning : public OpRewritePattern<AnchorPartitioningOp> {
 
 // A Cast whose input/output types already happen to be equal is doing no
 // real local/global shape change. Earlier in the pipeline such a cast may
-// still be a legitimate DeviceLocalAxis growth point for
-// InlineDeviceLocalAxesPass, so this can't be a general canonicalizer; by
-// the time this pass runs that growth has already happened. Folds to an
+// still be a point PerDeviceLowering reads, so this can't be a general
+// canonicalizer; by the time this pass runs that reading is done. Folds to an
 // AnchorPartitioningOp -- rather than a direct replace -- purely so
 // DropAnchorPartitioning above finishes the job in the same greedy fixed
 // point instead of duplicating that replacement here.

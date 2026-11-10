@@ -128,9 +128,7 @@ def build_pipeline_argv(physical_mesh_config_path, kernel_modules_dir=""):
     args = search_pipeline_prefix(
         physical_mesh_config_path, SEARCH_BEAM_SIZE, WHOLE_PROGRAM
     )
-    # The registered pipeline is what the search scores each candidate with,
-    # except that candidates lower their kernels through the kernel-level chain
-    # and this final lowering uses the per-device default.
+    # The registered pipeline is what the search scores each candidate with.
     if kernel_modules_dir:
         args.append(
             f"--distributed-search-lowering-pipeline=dump-kernel-modules-to={kernel_modules_dir}"
@@ -203,10 +201,11 @@ def build_rope_tables(pos):
     The tables are computed vectorized over the DIM//2 index, so the
     concatenates that run assemble single (2, 2) blocks. A concatenate over
     the DIM//2-sized axis would leave the affected kernels not fully lowered:
-    that axis ties into the TP-sharded model dimension, and
-    canonicalize-sharded-factor-order has no rewrite for the resulting factor
-    order (its SpecialFactor case). The identity padding is such a concatenate,
-    so it stays safe only while n_pad is 0 (N_HEADS == N_KV_HEADS).
+    that axis ties into the TP-sharded model dimension, and the per-device
+    lowering fails the concatenate with "position-dependent and holds a mesh
+    digit; the per-device lowering has no base case for it". The identity
+    padding is such a concatenate, so it stays safe only while n_pad is 0
+    (N_HEADS == N_KV_HEADS).
 
     The table is deliberately a traced computation rather than a literal: a
     kernel-local constant is not sliced down to its local shard."""

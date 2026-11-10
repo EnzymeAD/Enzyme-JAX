@@ -243,18 +243,15 @@ static bool arePartitioningsStructurallyEqual(ValueRange lhsAxes,
 // Folds a cast that round-trips straight back through its own opposite
 // (DistributedCastGlobalToLocalOp<-DistributedCastLocalToGlobalOp or vice
 // versa) when both casts declare structurally equal partitioning axes. Both
-// casts are pure relabeling with no data movement (see
-// CanonicalizeShardedFactorOrderPass's top-of-file "same materialization"
-// invariant), so reinterpreting a value one way and immediately back the
-// other under the same factor decomposition reproduces the same
-// materialization exactly.
+// casts are pure relabeling with no data movement, so reinterpreting a value
+// one way and immediately back the other under the same factor decomposition
+// reproduces the same materialization exactly.
 //
 // - Equality is structural, so distinct but identical axis.product values,
 //   which kernel, call and collective boundary casts often carry, still fold.
 // - Equality is order-sensitive: a pair whose legs list the same factors in
-//   different orders (e.g. one leg reordered by
-//   CanonicalizeShardedFactorOrderPass) is left alone, so this pattern never
-//   has to reason about factor-order equivalence.
+//   different orders is left alone, so this pattern never has to reason about
+//   factor-order equivalence.
 // - The result is an AnchorPartitioningOp instead of the original value
 //   itself, since the binding must stay discoverable at this exact edge.
 template <typename ThisOp, typename OppositeOp>
@@ -377,13 +374,11 @@ kernelBindingInfo(OpTy kernelOp, IndexedTensorShardingPerValueAttr shardings,
 // identical wherever `binding` names no factors for a dimension, and
 // otherwise globalScopeType[d] == localValue's shape[d] * (product of
 // binding[d]'s raw factor extents, EXCLUDING ReplicationAxisType provenance
-// -- a replicated axis is the same full extent on every device, so it never
-// divides the local size down from the global one, unlike a
-// DeviceLocalAxis, which does count here even though it's never physically
-// mesh-sharded). Unresolvable factor extents are skipped rather than
-// flagged (same "don't fail what we can't resolve" stance as
-// resolveCurrentSharding elsewhere in this dialect) -- this check is only
-// as strong as the axis-algebra info currently available. Rank itself is
+// (a replicated axis is the same full extent on every device, so it never
+// divides the local size down from the global one, unlike a DeviceLocalAxis,
+// which does count here even though it's never physically mesh-sharded).
+// Unresolvable factor extents are skipped rather than flagged, so this check
+// is only as strong as the available axis-algebra information. Rank itself is
 // NOT similarly best-effort: partitioning can never add or remove a
 // dimension, so a rank mismatch between the local and global views of the
 // same operand/result is always a real bug (e.g. a pass that rebuilt one
@@ -1027,10 +1022,12 @@ LogicalResult DistributedManualComputationOp::verify() {
 
   // manual_axes is the caller's own choice of which slots Shardy should
   // divide down for this op's region. A DeviceLocalAxisType/ReplicationAxisType
-  // factor is always excluded from LowerKernels.cpp's real mesh-axis sizing
-  // (parallelismPerDim), so marking one manual would just divide by 1 -- a
-  // meaningless no-op that almost certainly indicates a caller bug (the axis
-  // that needs manual, real division is the sharded one, not the local one).
+  // factor is always excluded from the mesh-axis sizing Shardy sees
+  // (see ShardyKernelLowering.cpp), so marking one manual would divide by 1.
+  // That is a meaningless no-op that almost certainly indicates a caller bug,
+  // since the axis needing manual division is the sharded one. A logical
+  // factor is not divided either, but is not rejected here: the per-device
+  // lowering rejects logical axes before it reads a manual computation.
   llvm::SmallDenseSet<int64_t> manualAxisSet;
   for (int64_t axisIndex : getManualAxes()) {
     if (axisIndex < 0 || axisIndex >= partitioningAxisCount) {
@@ -1060,7 +1057,7 @@ LogicalResult DistributedManualComputationOp::verify() {
         return emitOpError()
                << "requires manual_axes[" << axisIndex
                << "] to not be a DeviceLocalAxisType/ReplicationAxisType "
-                  "factor (never really divided by LowerKernels.cpp)";
+                  "factor (never divided by Shardy)";
       }
     }
   }

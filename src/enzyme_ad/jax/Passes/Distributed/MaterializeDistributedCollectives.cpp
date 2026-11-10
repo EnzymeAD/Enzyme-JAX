@@ -371,9 +371,10 @@ struct MaterializeDistributedCollectivesPass
   // the edge still needs a legible anchor -- see Ops.td's rule of thumb
   // above DistributedCastGlobalToLocalOp). Never leave a collective's bare
   // Await result feeding a consumer directly: passes downstream (e.g.
-  // InlineDeviceLocalAxesPass's mapping-growth logic) trust every collective
-  // boundary to be anchored this way, and an un-anchored same-type edge is
-  // indistinguishable from a genuinely un-bookended chain to them.
+  // PerDeviceLowering, which reads a collective's layouts from the anchors
+  // around it) trust every collective boundary to be anchored this way, and an
+  // un-anchored same-type edge is indistinguishable from a genuinely
+  // un-bookended chain to them.
   void rewriteUseWithValue(
       OpBuilder &builder, Location loc, OpOperand *use, Value replacement,
       llvm::ArrayRef<llvm::SmallVector<axis::AxisSymbol>> partitioningAxes) {
@@ -522,10 +523,9 @@ struct MaterializeDistributedCollectivesPass
       // A conflicting use makes materializeCollectivesForConflicts chain a
       // second (layout) collective directly off this reduction collective's
       // own await result, with no cast in between.
-      // CanonicalizeShardedFactorOrderPass and InlineDeviceLocalAxesPass both
-      // assume every collective is "bookended" by a cast -- that's their only
-      // anchor for a tensor dimension's declared factor order / DeviceLocal
-      // growth. Round-trip through a cast pair using the exact same
+      // PerDeviceLowering assumes every collective is "bookended" by a cast:
+      // that's its only anchor for a tensor dimension's declared factor
+      // order. Round-trip through a cast pair using the exact same
       // partitioning-axis operands as the local cast above, so the next
       // collective sees a properly-anchored producer. The round trip is a
       // pure relabeling (no data movement -- see this project's "same

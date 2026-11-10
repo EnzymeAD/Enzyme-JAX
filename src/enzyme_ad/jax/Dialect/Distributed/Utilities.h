@@ -304,8 +304,8 @@ IndexedTensorShardingAttr buildEmptyShardingForType(::mlir::MLIRContext *ctx,
 // and each body op cloned in verbatim (attributes included) so per-op
 // metadata like distributed.argument_shardings/output_shardings survives
 // unchanged. kernelOp itself is left untouched. Two stages need exactly this
-// kernel-body-as-a-function view for different reasons: LowerKernelsPass
-// hands it to Shardy after layering on sdy sharding attributes, while
+// kernel-body-as-a-function view for different reasons: the per-device
+// lowering hands it to Shardy after layering on sdy sharding attributes, while
 // AnnotateKernelLatency hands it to a cost backend as-is and
 // must NOT expect or add any sharding attributes of its own. The shape of the
 // module is shared here and each caller only adds what's specific to its own

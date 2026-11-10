@@ -25,25 +25,21 @@ using FactorsPerDim = llvm::SmallVector<
 // kernel ABI instead of inventing a second, synthetic ABI. Shardy itself is
 // global-shape oriented, but it will work off the *same* tensor metadata we
 // already carry on the kernel block arguments and yield values.
-static bool isShardableFactor(mlir::TypedValue<axis::AxisFactorType> factor,
-                              bool lowerLogical) {
+static bool isShardableFactor(mlir::TypedValue<axis::AxisFactorType> factor) {
   auto provenance = axis::getFactorProvenanceAxis(factor);
   assert(succeeded(provenance) &&
          "Expected factor to have a valid provenance axis");
 
-  // Only logical mesh axes are optionally shardable. Replication and
+  // Only physical mesh axes are shardable. Logical, replication and
   // device-local axes never participate in sharding lowering.
-  if (isa<LogicalMeshAxisType>((*provenance).getType())) {
-    return lowerLogical;
-  }
-
-  return !isa<DeviceLocalAxisType, ReplicationAxisType>(
+  return !isa<LogicalMeshAxisType, DeviceLocalAxisType, ReplicationAxisType>(
       (*provenance).getType());
 }
 
-static void splitPartitioningAxesByShardability(
-    DistributedKernelOp kernelOp, bool lowerLogical,
-    FactorsPerDim &shardableParts, FactorsPerDim &nonShardableParts) {
+static void
+splitPartitioningAxesByShardability(DistributedKernelOp kernelOp,
+                                    FactorsPerDim &shardableParts,
+                                    FactorsPerDim &nonShardableParts) {
   shardableParts.clear();
   nonShardableParts.clear();
 
@@ -61,7 +57,7 @@ static void splitPartitioningAxesByShardability(
     }
 
     for (mlir::TypedValue<axis::AxisFactorType> factor : *factors) {
-      if (isShardableFactor(factor, lowerLogical)) {
+      if (isShardableFactor(factor)) {
         shardable.push_back(factor);
       } else {
         nonShardable.push_back(factor);
@@ -81,8 +77,8 @@ static void splitPartitioningAxesByShardability(
 // A slot then maps to the atoms of its shardable factors, major-first, which
 // is also the order Shardy computes a dimension's tile index in.
 //
-// Otherwise (logical axes, which have no device numbering yet) each slot is a
-// single synthetic axis sized by its shardable parallelism.
+// Otherwise (no shardable factor, or a mesh whose device ids aren't row-major)
+// each slot is a single synthetic axis sized by its shardable parallelism.
 struct KernelMesh {
   llvm::SmallVector<mlir::sdy::MeshAxisAttr> axes;
   llvm::SmallVector<llvm::SmallVector<mlir::sdy::AxisRefAttr>> slotAxes;
@@ -390,8 +386,7 @@ static void insertPlaceholderAllReduces(
 
 // Translates every distributed.ManualComputation in `shardyModule` into a real
 // sdy.manual_computation. These are built by
-// CanonicalizeShardedFactorOrderPass's wrapReshapeInLocalManualComputation and
-// by PerDeviceLowering around an op that a base case lowers.
+// PerDeviceLowering around an op that a base case lowers.
 //
 // The op's argument_shardings, output_shardings and manual_axes are
 // ODS-declared arguments stored under plain attribute names.
@@ -463,7 +458,7 @@ static void stripPlaceholderAllReduces(ModuleOp shardyModule) {
 // layout checks read them:
 // - a shardable factor is physical, dividing the device's tile;
 // - any other factor, except replication which takes no digit, is device-local,
-//   staying on the device (a logical factor that isn't lowered counts here).
+//   staying on the device.
 //
 // The sdy.sharding can't show device-local factors, since they map to no mesh
 // axis, so the factors are read from the declared sharding over the kernel's
@@ -471,8 +466,7 @@ static void stripPlaceholderAllReduces(ModuleOp shardyModule) {
 // splitPartitioningAxesByShardability.
 static SlotFactors
 getDeclaredDimensionFactors(IndexedTensorShardingAttr sharding,
-                            int64_t dimension, DistributedKernelOp kernelOp,
-                            bool lowerLogical) {
+                            int64_t dimension, DistributedKernelOp kernelOp) {
   SlotFactors dimensionFactors;
   for (int64_t slot :
        sharding.getDimPartitioningAxes()[dimension].asArrayRef()) {
@@ -485,7 +479,7 @@ getDeclaredDimensionFactors(IndexedTensorShardingAttr sharding,
       auto provenance = axis::getFactorProvenanceAxis(factor);
       assert(succeeded(provenance) && "a factor has a provenance axis");
       int64_t extent = axis::getFactorExtent(factor);
-      if (isShardableFactor(factor, lowerLogical))
+      if (isShardableFactor(factor))
         dimensionFactors.push_back({SlotFactor::Kind::Physical, extent});
       else if (!isa<ReplicationAxisType>((*provenance).getType()))
         dimensionFactors.push_back({SlotFactor::Kind::DeviceLocal, extent});
@@ -497,16 +491,15 @@ getDeclaredDimensionFactors(IndexedTensorShardingAttr sharding,
 // The dimensions of a tensor declared with `sharding` whose factors are
 // interleaved (see hasInterleavedDimension). This is the Shardy side's
 // counterpart of the per-device pass's strided reading; it classifies factors
-// by shardability instead of readSlotFactors, since on the old path logical
-// factors are legal and are device-local unless lowered.
-static SmallVector<int64_t>
+// by shardability, which is all the Shardy side knows.
+[[maybe_unused]] static SmallVector<int64_t>
 getInterleavedDimensions(IndexedTensorShardingAttr sharding,
-                         DistributedKernelOp kernelOp, bool lowerLogical) {
+                         DistributedKernelOp kernelOp) {
   SmallVector<int64_t> interleaved;
   for (int64_t dimension = 0, rank = sharding.getDimPartitioningAxes().size();
        dimension < rank; ++dimension) {
-    SlotFactors factors = getDeclaredDimensionFactors(sharding, dimension,
-                                                      kernelOp, lowerLogical);
+    SlotFactors factors =
+        getDeclaredDimensionFactors(sharding, dimension, kernelOp);
     if (isInterleaved(factors))
       interleaved.push_back(dimension);
   }
@@ -524,28 +517,29 @@ static IndexedTensorShardingAttr getDeclaredResultSharding(Operation *op) {
 
 // Shardy's ConvertGlobalToLocal gives an iota that is divided along its own
 // dimension the offset of the device's contiguous block, which is the wrong
-// values when the dimension is interleaved. Reports an error on each such iota
-// in the Shardy module and returns false if there is one.
-static bool checkIotasLowerable(ModuleOp shardyModule,
-                                DistributedKernelOp kernelOp,
-                                bool lowerLogical) {
+// values when the dimension is interleaved. The per-device lowering sends every
+// such iota to its base case before Shardy sees the kernel, so none remains in
+// the Shardy module. Returns whether that holds.
+[[maybe_unused]] static bool iotasAreLowerable(ModuleOp shardyModule,
+                                               DistributedKernelOp kernelOp) {
   bool ok = true;
   shardyModule.walk([&](stablehlo::IotaOp iota) {
     // Only an iota with a sharding is lowered by Shardy as a sharded one.
     if (!mlir::sdy::getSharding(iota.getResult()))
       return;
-    SmallVector<int64_t> interleaved = getInterleavedDimensions(
-        getDeclaredResultSharding(iota), kernelOp, lowerLogical);
-    if (!isIotaDimensionStrided(iota, interleaved))
-      return;
-    int64_t dimension = iota.getIotaDimension();
-    iota.emitError()
-        << "can't lower this iota: its iota dimension " << dimension
-        << " lists a factor that stays on the device major to a physical one, "
-           "so Shardy's offset by a contiguous block per device is wrong";
-    ok = false;
+    SmallVector<int64_t> interleaved =
+        getInterleavedDimensions(getDeclaredResultSharding(iota), kernelOp);
+    ok &= !isIotaDimensionStrided(iota, interleaved);
   });
   return ok;
+}
+
+static void
+assertNotInterleaved([[maybe_unused]] Operation *op,
+                     [[maybe_unused]] DistributedKernelOp kernelOp) {
+  assert(getInterleavedDimensions(getDeclaredResultSharding(op), kernelOp)
+             .empty() &&
+         "the per-device lowering lowers interleaved constants itself");
 }
 
 // Shardy's ConvertGlobalToLocal lowers a constant by its sharding only when it
@@ -570,10 +564,9 @@ static bool checkIotasLowerable(ModuleOp shardyModule,
 // The sdy.constant copies every attribute so ConvertGlobalToLocal can read its
 // sdy.sharding; the constant ConvertGlobalToLocal emits in its place carries
 // none of them.
-static LogicalResult convertConstantsToShardy(ModuleOp shardyModule,
-                                              const KernelMesh &mesh,
-                                              DistributedKernelOp kernelOp,
-                                              bool lowerLogical) {
+static LogicalResult
+convertConstantsToShardy(ModuleOp shardyModule, const KernelMesh &mesh,
+                         [[maybe_unused]] DistributedKernelOp kernelOp) {
   auto shardyFunc = shardyModule.lookupSymbol<func::FuncOp>("kernel");
   assert(shardyFunc && "buildKernelBodyModule always builds @kernel");
   Block &body = shardyFunc.getBody().front();
@@ -593,18 +586,7 @@ static LogicalResult convertConstantsToShardy(ModuleOp shardyModule,
       constants.push_back(constant);
       return;
     }
-    SmallVector<int64_t> interleaved = getInterleavedDimensions(
-        getDeclaredResultSharding(constant), kernelOp, lowerLogical);
-    if (!interleaved.empty()) {
-      constant.emitError()
-          << "can't slice this sharded constant: dimension "
-          << interleaved.front()
-          << " lists a factor that stays on the device (device-local, or "
-             "logical and not lowered) major to a physical one, so its tile "
-             "isn't a contiguous block of the literal";
-      allConverted = false;
-      return;
-    }
+    assertNotInterleaved(constant, kernelOp);
     if (!mesh.hasRealDeviceNumbering) {
       constant.emitError()
           << "can't slice this sharded constant: "
@@ -642,13 +624,10 @@ static LogicalResult convertConstantsToShardy(ModuleOp shardyModule,
  * contiguous block over them, even where device-local factors sit between.
  * That is correct for an embarrassingly parallel op or an associative
  * reduction, since a device's tile enumerates the same elements in the same
- * order on both sides of the op. Callers must establish this:
- * - PerDeviceLowering leaves Shardy only such relabel-invariant ops, and wraps
- *   the rest in manual computations;
- * - CanonicalizeShardedFactorOrderPass puts every dimension's sharded factors
- *   major-most.
- * Ops that depend on position (communication, slicing) must not reach Shardy
- * at a layout where it matters.
+ * order on both sides of the op. PerDeviceLowering establishes this: it leaves
+ * Shardy only such relabel-invariant ops, and wraps the rest in manual
+ * computations. Ops that depend on position (communication, slicing) must not
+ * reach Shardy at a layout where it matters.
  */
 static void constructShardyAttributes(DistributedKernelOp originalKernel,
                                       ModuleOp shardyModule,
@@ -936,8 +915,8 @@ lowerKernelBodyThroughShardy(DistributedKernelOp kernelOp,
                              const ShardyKernelLoweringOptions &options) {
   FactorsPerDim shardableParts;
   FactorsPerDim nonShardableParts;
-  splitPartitioningAxesByShardability(kernelOp, options.lowerLogicalAxes,
-                                      shardableParts, nonShardableParts);
+  splitPartitioningAxesByShardability(kernelOp, shardableParts,
+                                      nonShardableParts);
   KernelMesh mesh = buildKernelMesh(kernelOp, shardableParts);
 
   // The temporary func.func is a thin wrapper: Shardy works on function-shaped
@@ -950,10 +929,10 @@ lowerKernelBodyThroughShardy(DistributedKernelOp kernelOp,
     return failure();
   ModuleOp shardyModule = *shardyModuleOrFailure;
   constructShardyAttributes(kernelOp, shardyModule, mesh);
-  bool bodyLowerable = succeeded(convertConstantsToShardy(
-      shardyModule, mesh, kernelOp, options.lowerLogicalAxes));
-  bodyLowerable &=
-      checkIotasLowerable(shardyModule, kernelOp, options.lowerLogicalAxes);
+  bool bodyLowerable =
+      succeeded(convertConstantsToShardy(shardyModule, mesh, kernelOp));
+  assert(iotasAreLowerable(shardyModule, kernelOp) &&
+         "the per-device lowering lowers interleaved iotas itself");
   if (options.dumpShardyModules) {
     llvm::dbgs() << "Dumping Shardy module:\n";
     llvm::dbgs() << shardyModule << "\n";

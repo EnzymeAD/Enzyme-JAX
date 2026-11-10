@@ -359,93 +359,18 @@ def RefinePartitioningSlotsPass
   ];
   let description = [{
     A partitioning-axis slot of a distributed.DistributedKernel is a space
-    (an axis.product) that tensor dimensions select by index. A slot whose
-    factors mix sharded and local kinds cannot be reordered relative to
-    other slots without cutting through it, so this pass replaces each such
-    slot by one slot per maximal run of same-kind factors and rewrites every
-    reference (the kernel's own shardings and the sharding attributes on body
-    ops) to the run of new slots. The replacement products are new values;
-    the original axis.product is never modified, since other users may share
-    it. Fully local and empty slots are kept.
+    (an axis.product) that tensor dimensions select by index.
+    distributed-per-device-lowering needs every slot to be purely physical or
+    purely device-local, so that a device's digits and its local tile
+    positions are never entangled in one slot. This pass replaces each slot
+    that mixes the two kinds by one slot per maximal run of same-kind factors
+    and rewrites every reference (the kernel's own shardings and the sharding
+    attributes on body ops) to the run of new slots. The replacement products
+    are new values; the original axis.product is never modified, since other
+    users may share it. Fully local and empty slots are kept.
 
-    Later passes (canonicalize-sharded-factor-order) only reorder slot
-    indices and never create slots, which requires this pass to have run
-    after every factor's kind is decided.
-  }];
-}
-
-def CanonicalizeShardedFactorOrderPass
-    : Pass<"canonicalize-sharded-factor-order", "::mlir::ModuleOp"> {
-  let summary = "Rewrites tensors so sharded factors are always major and "
-                "local factors always minor on every dimension.";
-  let dependentDialects = [
-    "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
-    "sdy::SdyDialect", "stablehlo::StablehloDialect"
-  ];
-  let description = [{
-    A tensor dimension composed of several independent factors (e.g. from a
-    reshape merging previously-separate axes) can end up with a Sharded
-    factor sandwiched between Local ones -- a pattern Shardy's
-    DimensionShardingAttr cannot represent (it requires all sharded (sub-)axes
-    to form a major-most prefix, with everything else an implicit minor-most
-    remainder). This pass establishes that invariant everywhere: every op
-    consumes and produces tensors with all sharded factors bubbled to the
-    major position of their axis, on every dimension.
-
-    Elementwise and associative-reduction ops need no rewrite: untouched
-    dimensions inherit their input's canonical order for free, determined
-    generically via Shardy's own per-op sharding rule rather than by
-    hardcoding op identity. A distributed kernel's own block arguments and
-    yielded results, and the cast ops bookending collectives
-    (distributed.CastGlobalToLocal/CastLocalToGlobal), are true fixed points
-    with no producer or consumer to defer the fix to, so they are rewritten
-    directly: a clean split at the dimension's current boundary, a transpose
-    into canonical order, and a merge back to the original shape. This is a
-    cheap, local, per-device operation (the transpose only reorders which
-    dimension index a factor occupies; it never changes which device holds
-    which data), not a cross-device communication cost.
-    distributed.Collective itself is never rewritten directly: its mesh
-    operands are flat, mesh-space groupings rather than one-per-tensor-
-    dimension, so it has no positional structure this pass can act on --
-    whatever correctness is needed around a collective lives entirely in its
-    bookending casts.
-
-    LowerKernelsPass and InlineDeviceLocalAxesPass depend on this invariant
-    already holding: they assume every DeviceLocalAxis is contiguous and
-    minor-most on its dimension, and this pass is what is expected to
-    establish that before they run.
-
-    Current status: a reshape (or other op with a dimension mapped to more
-    than one factor) whose operand or result is one of the fixed points above
-    is handled as part of that fixed point's own rewrite. One fed by an
-    arbitrary intermediate value elsewhere in a kernel body is not yet
-    handled -- doing so correctly requires tracking that value's actual
-    current factor order forward from the nearest already-fixed point,
-    rather than trusting any op's own once-computed sharding attributes,
-    which go stale as soon as an upstream fixed point is rewritten. Such ops
-    are reported with a remark identifying them, and the pass fails, so the
-    gap is visible rather than silently producing wrong results. Rewrite
-    support is added incrementally as specific op patterns are actually hit,
-    rather than guessed upfront.
-  }];
-}
-
-def LowerKernelsPass : Pass<"distributed-lower-kernels", "::mlir::ModuleOp"> {
-  let summary = "Applies sharding to distributed kernels to translate from global to sharded form.";
-  let dependentDialects = [
-    "enzyme::distributed::DistributedDialect", "sdy::SdyDialect",
-    "mlir::func::FuncDialect"
-  ];
-  let options = [ 
-    Option<"lowerLogicalAxes", "lower-logical-axes", "bool", "false", "Whether to lower sharding over logical axes. If false, logical axes will be left un-sharded. Default: false">,
-    Option<"dumpShardyModules", "dump-shardy-modules", "bool", "false", "Print Shardy modules created for each distributed kernel">,
-    Option<"dumpLoweredModules", "dump-lowered-modules", "bool", "false", "Print the per-kernel module after sharding has been localized (global-to-local conversion and Shardy lowering complete), for debugging">,
-    Option<"verifyShardyLowering", "verify-shardy-lowering", "bool", "false", "Run the MLIR verifier between the internal Shardy lowering passes. Off by default: with maximal logical parallelism (one device id per tensor element), verification can be extremely slow. Default: false">,
-  ];
-  let description = [{
-    Translates distributed kernels to their sharded form. By default, only shards over sharding factors on physical axes. Axes that have
-    been sharded over are removed from the kernel's axis mapping. Axis factors succesfully sharded over are removed from
-    the kernel's axis mapping.
+    This requires every factor's kind to be decided already, since later
+    passes do not create slots.
   }];
 }
 
@@ -459,7 +384,7 @@ def PerDeviceLoweringPass
     "stablehlo::StablehloDialect"
   ];
   let options = [
-    Option<"verifyShardyLowering", "verify-shardy-lowering", "bool", "false", "Run the MLIR verifier between the internal Shardy lowering passes (see distributed-lower-kernels). Default: false">,
+    Option<"verifyShardyLowering", "verify-shardy-lowering", "bool", "false", "Run the MLIR verifier between the internal Shardy lowering passes. Default: false">,
     Option<"dumpShardyModules", "dump-shardy-modules", "bool", "false", "Print the Shardy module created for each distributed kernel">,
     Option<"dumpLoweredModules", "dump-lowered-modules", "bool", "false", "Print each kernel's module after Shardy lowering, for debugging">,
   ];
@@ -529,18 +454,18 @@ def DropKernelBodyShardingAttrsPass
     : Pass<"drop-kernel-body-sharding-attrs", "::mlir::ModuleOp"> {
   let summary = "Drops the per-op distributed.argument_shardings/"
                 "output_shardings attributes inside every kernel body once "
-                "distributed-lower-kernels has consumed them.";
+                "distributed-per-device-lowering has consumed them.";
   let dependentDialects = ["enzyme::distributed::DistributedDialect"];
   let description = [{
     A DistributedKernelOp's body ops carry distributed.argument_shardings/
     output_shardings attributes indexing into that kernel's own
     partitioning_axes list (see DistributedKernelOp's doc comment).
-    distributed-lower-kernels is their last real consumer; once it has run,
-    they're stale bookkeeping that nothing downstream reads, and they become
-    outright dangling (indices into a slot list a later pass, e.g.
+    distributed-per-device-lowering is their last real consumer; once it has
+    run, they're stale bookkeeping that nothing downstream reads, and they
+    become outright dangling (indices into a slot list a later pass, e.g.
     merge-adjacent-trivial-kernels, may shrink or empty) if left in place.
     This pass unconditionally removes them from every op nested in a kernel
-    body, expected to run any time after distributed-lower-kernels.
+    body, expected to run any time after distributed-per-device-lowering.
   }];
 }
 
@@ -554,8 +479,8 @@ def DropShardingRuleAttrsPass
     instead of nesting it under func::FuncOp: at this point in the pipeline
     the outer function is still a distributed.DistributedFunction, not a
     func.func, so the upstream, FuncOp-anchored pass would never find
-    anything to run on. distributed-lower-kernels is the last real consumer
-    of these attributes; once it's done they're stale.
+    anything to run on. distributed-per-device-lowering is the last real
+    consumer of these attributes; once it's done they're stale.
   }];
 }
 
@@ -591,7 +516,7 @@ def DropTrivialKernelShardingPass
     lets the axis-algebra chain feeding those slots become dead code for a
     later cse/canonicalize to remove, for every trivial kernel -- not just
     ones merge-adjacent-trivial-kernels happens to fuse. Expected to run any
-    time after distributed-lower-kernels, which is what establishes
+    time after distributed-per-device-lowering, which is what establishes
     triviality in the first place.
   }];
 }
@@ -608,14 +533,12 @@ def DropIdentityPartitioningAnchorsPass
     structurally identical, so every instance is a semantic no-op: it exists
     only to keep an axis-to-tensor-axis binding discoverable for earlier
     passes that consume PartitioningAnchorOpInterface (chiefly
-    InlineDeviceLocalAxesPass). Once distributed-lower-kernels has run, that
-    metadata has already been fully consumed and no further growth will
-    occur, so every AnchorPartitioning op can simply be dropped in favor of
-    its own input, and any Cast op whose input/output types happen to
-    already be equal can be folded the same way. This pass is expected to
-    run late in the pipeline (after distributed-lower-kernels), never
-    earlier -- running it before InlineDeviceLocalAxesPass would incorrectly
-    discard bindings that pass still needs.
+    distributed-per-device-lowering). Once that pass has run, the metadata
+    has already been fully consumed, so every AnchorPartitioning op can
+    simply be dropped in favor of its own input, and any Cast op whose
+    input/output types happen to already be equal can be folded the same
+    way. This pass runs after distributed-per-device-lowering, never
+    earlier: before it, the bindings are still needed.
   }];
 }
 
@@ -629,7 +552,7 @@ def MergeAdjacentTrivialKernelsPass
   let description = [{
     A distributed.kernel is "trivial" once every operand/result's local-scope
     type equals its body block-argument/yielded-value's global-scope type --
-    i.e. distributed-lower-kernels has already divided every partitioning
+    i.e. distributed-per-device-lowering has already divided every partitioning
     axis down to an extent of 1, so no real sharding is left for that kernel
     to describe. Two trivial kernels that are immediate block neighbors are
     pure serial computation split across an unnecessary op boundary, and are
@@ -708,7 +631,7 @@ def InlineKernelsPass : Pass<"distributed-inline-kernels", "::mlir::ModuleOp"> {
     "enzyme::distributed::DistributedDialect"
   ];
   let description = [{
-    distributed-lower-kernels replaces a kernel's interior with locally-
+    distributed-per-device-lowering replaces a kernel's interior with locally-
     lowered ops but leaves the distributed.DistributedKernel wrapper op
     itself in place. This pass closes that gap: it splices each kernel
     body's operations into its parent block in the kernel's place, remaps
@@ -716,7 +639,7 @@ def InlineKernelsPass : Pass<"distributed-inline-kernels", "::mlir::ModuleOp"> {
     kernel's results with the values yielded by its terminator, and erases
     the now-empty kernel op.
 
-    Runs after distributed-lower-kernels has fully localized every kernel
+    Runs after distributed-per-device-lowering has fully localized every kernel
     body, for every candidate reaching schedule-graph-building (not only the
     search's eventual winner): ScheduleGraphAnalysis needs the dissolved,
     bare-op shape this pass produces to see real ops with real SSA
@@ -801,10 +724,10 @@ def HoistKernelPartitionIdPass
     "enzyme::distributed::DistributedDialect", "stablehlo::StablehloDialect"
   ];
   let description = [{
-    stablehlo.partition_id can end up inside a kernel body as a side effect
-    of Shardy's own local lowering (distributed-lower-kernels), not as
-    something this dialect introduces; see that pass for where it comes
-    from. Left in place, it would tie the kernel's standalone module
+    stablehlo.partition_id can end up inside a kernel body from two sources
+    in distributed-per-device-lowering: Shardy's own local lowering, and the
+    base cases that decode a device's digits from it (decodeDeviceCoordinates).
+    Left in place, it would tie the kernel's standalone module
     (buildKernelBodyModule), which describes one device's computation in
     isolation, to which device runs it.
 
@@ -816,7 +739,7 @@ def HoistKernelPartitionIdPass
     in-body occurrence to that block argument, and erases the now-dead
     op(s). A kernel with no such op is left untouched.
 
-    Expected to run after distributed-lower-kernels (where the op is
+    Expected to run after distributed-per-device-lowering (where the op is
     introduced) and before distributed-annotate-kernel-latency (where
     kernel modules are built).
   }];
@@ -845,7 +768,7 @@ def AnnotateKernelLatencyPass
               "Number of CostBackend::annotate calls">
   ];
   let description = [{
-    By the time this pass runs, distributed-lower-kernels has already
+    By the time this pass runs, distributed-per-device-lowering has already
     divided every kernel's operands/results down to local (per-device)
     sizes, so each kernel body is a plain, unsharded HLO subgraph: the
     single-device program the kernel stands for.
@@ -879,24 +802,6 @@ def DropIdentityCollectivesPass
     and produces an output type identical to its own input -- i.e. one that
     performs no real communication. Each such collective's
     distributed.Await uses are replaced directly by its own input_object.
-  }];
-}
-
-def InlineDeviceLocalAxesPass
-    : Pass<"inline-device-local-axes", "::mlir::ModuleOp"> {
-  let summary = "Inline distributed.DeviceLocalAxis markers into concrete local structure.";
-  let dependentDialects = [
-    "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect"
-  ];
-  let description = [{
-    Materializes distributed.DeviceLocalAxis markers (axis-algebra factors the
-    search process, SearchStrategies.cpp, decided to serialize entirely
-    within a device rather than shard across the mesh) into concrete local
-    structure: growing the local side of casts and a kernel's own external
-    result types by the corresponding real tensor extent, and dropping the
-    now-redundant factors from a collective's own mesh/reduction/mapping
-    bookkeeping. See InlineDeviceLocalAxes.cpp's own doc comment for the full
-    per-op breakdown.
   }];
 }
 

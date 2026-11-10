@@ -6,9 +6,6 @@
 namespace mlir::enzyme::distributed {
 
 struct ShardyKernelLoweringOptions {
-  // Whether factors of logical mesh axes are lowered too, instead of being
-  // left in their slots.
-  bool lowerLogicalAxes = false;
   bool verifyShardyLowering = false;
   bool dumpShardyModules = false;
   bool dumpLoweredModules = false;
@@ -18,9 +15,8 @@ struct ShardyKernelLoweringOptions {
 // StableHLO. The kernel's operands, results and sharding attributes are
 // untouched.
 //
-// Shardy sees only the shardable factors: physical mesh factors, plus logical
-// ones when lowerLogicalAxes. Device-local and replication factors stay in
-// their slots. In the body:
+// Shardy sees only the shardable factors: physical mesh factors. Logical,
+// device-local and replication factors stay in their slots. In the body:
 // - block arguments and yielded values shrink by their shardable factors;
 // - each slot holding a shardable factor becomes the product of its remaining
 //   factors.
@@ -28,13 +24,10 @@ struct ShardyKernelLoweringOptions {
 // Shardy tiles each dimension as contiguous blocks over the physical factors of
 // its slot list, and the local type is the device's tensor in natural local
 // order. An op lowers correctly when its device tile matches that contiguous
-// view, even with a device-local factor major to a physical one. Callers
-// establish this in one of two ways:
-// - PerDeviceLowering leaves Shardy only such relabel-invariant ops, and wraps
-//   every other op with a base case in a distributed.ManualComputation, which
-//   Shardy inlines;
-// - CanonicalizeShardedFactorOrder puts every shardable factor major to the
-//   device-local ones.
+// view, even with a device-local factor major to a physical one.
+// PerDeviceLowering leaves Shardy only such relabel-invariant ops, and wraps
+// every other op with a base case in a distributed.ManualComputation, which
+// Shardy inlines.
 // A replication factor takes no digit, so where it sits doesn't matter.
 //
 // Fails, with errors already emitted, when a sharded dense constant can't be

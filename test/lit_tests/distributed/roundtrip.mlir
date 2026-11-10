@@ -227,12 +227,10 @@ module {
 // -----
 
 // Roundtrip distributed.ManualComputation, this project's own stand-in for
-// Shardy's sdy.manual_computation (see its doc comment in Ops.td) -- built by
-// CanonicalizeShardedFactorOrderPass in place of a real transpose to fix a
-// multi-factor op's non-canonical dimension. Its own operand/result are at
-// the enclosing kernel's declared (global) shape, while its region's block
-// argument/yielded value are at the fully-divided-down local shape for
-// exactly the manual (fully-sharded, extent-4) axis.
+// Shardy's sdy.manual_computation (see its doc comment in Ops.td). Its own
+// operand/result are at the enclosing kernel's declared (global) shape, while
+// its region's block argument/yielded value are at the fully-divided-down
+// local shape for exactly the manual (fully-sharded, extent-4) axis.
 module {
   %l = distributed.LogicalMeshAxes 4 : !distributed.logical_mesh_axis<4>
   %lf = axis.factor %l : !distributed.logical_mesh_axis<4><4, 1>
