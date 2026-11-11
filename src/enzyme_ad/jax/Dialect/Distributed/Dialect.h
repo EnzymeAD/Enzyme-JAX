@@ -43,6 +43,8 @@ class DerivationCache;
 class CostCache;
 // Defined in LoweringSearch/Structure.h.
 class StructureCache;
+// Defined in LoweringSearch/Legality.h.
+class Legality;
 } // namespace mlir::enzyme::distributed
 
 // Include the dialect

@@ -28,12 +28,16 @@ def DistributedDialect : Dialect {
     // The per-key structure memo of the lowering search, used under the
     // derivation cache's access.
     StructureCache &getStructureCache();
+    // The legality table of the lowering search's explore keys, used under the
+    // derivation cache's access.
+    Legality &getLegality();
 
   private:
     std::unique_ptr<GrammarRegistry> grammarRegistry;
     std::unique_ptr<DerivationCache> derivationCache;
     std::unique_ptr<CostCache> costCache;
     std::unique_ptr<StructureCache> structureCache;
+    std::unique_ptr<Legality> legality;
 
   public:
   }];

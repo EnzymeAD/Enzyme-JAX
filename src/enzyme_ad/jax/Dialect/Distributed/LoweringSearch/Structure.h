@@ -35,6 +35,11 @@ struct SubDigit {
     return std::tie(axis, stride, extent) <
            std::tie(other.axis, other.stride, other.extent);
   }
+
+  // As `<axis>:<extent>@<stride>`.
+  void print(raw_ostream &os) const {
+    os << axis << ":" << extent << "@" << stride;
+  }
 };
 
 // What a root star does at one occurrence of a step.

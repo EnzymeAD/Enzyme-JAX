@@ -6,6 +6,7 @@
 #include "Dialect.h"
 #include "GrammarKinds/GrammarKinds.h"
 #include "GrammarRegistry.h"
+#include "LoweringSearch/Legality.h"
 #include "LoweringSearch/Structure.h"
 
 #include "mlir/Interfaces/FoldInterfaces.h"
@@ -171,6 +172,7 @@ void mlir::enzyme::distributed::DistributedDialect::initialize() {
   derivationCache = std::make_unique<DerivationCache>(getContext());
   costCache = std::make_unique<CostCache>();
   structureCache = std::make_unique<StructureCache>();
+  legality = std::make_unique<Legality>();
 }
 
 mlir::enzyme::distributed::GrammarRegistry &
@@ -191,6 +193,11 @@ mlir::enzyme::distributed::DistributedDialect::getCostCache() {
 mlir::enzyme::distributed::StructureCache &
 mlir::enzyme::distributed::DistributedDialect::getStructureCache() {
   return *structureCache;
+}
+
+mlir::enzyme::distributed::Legality &
+mlir::enzyme::distributed::DistributedDialect::getLegality() {
+  return *legality;
 }
 
 static mlir::LogicalResult verifySlotConflicts(mlir::Operation *op,

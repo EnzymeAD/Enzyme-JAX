@@ -82,17 +82,12 @@ void printApplication(raw_ostream &os, BottomUpExpander &expander,
   }
 }
 
-void printSubDigit(raw_ostream &os, SubDigit digit) {
-  os << digit.axis << ":" << digit.extent << "@" << digit.stride;
-}
-
 // The table's rows, one per input sub-digit and then none, each listing the
 // events to every output sub-digit and then none; `x` is impossible.
 void printTable(raw_ostream &os, const Table &table) {
   os << "\n  columns [";
   llvm::interleave(
-      table.outputs, os, [&](SubDigit digit) { printSubDigit(os, digit); },
-      " ");
+      table.outputs, os, [&](SubDigit digit) { digit.print(os); }, " ");
   os << (table.outputs.empty() ? "" : " ") << "none]";
   auto printRow = [&](size_t row) {
     for (size_t column = 0; column <= table.noneOutput(); ++column) {
@@ -106,7 +101,7 @@ void printTable(raw_ostream &os, const Table &table) {
   };
   for (size_t row = 0; row < table.inputs.size(); ++row) {
     os << "\n  row ";
-    printSubDigit(os, table.inputs[row]);
+    table.inputs[row].print(os);
     os << ":";
     printRow(row);
   }

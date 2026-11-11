@@ -1341,6 +1341,38 @@ def PrintStructurePass
   ];
 }
 
+def PrintExplorePass
+    : Pass<"distributed-print-explore", "::mlir::ModuleOp"> {
+  let summary = "Debug pass: reports the lowering-search explore key of each "
+                "derivation unit's operator as remarks.";
+  let description = [{
+    For each derivation unit, and each op carrying a `distributed.term_assignment`
+    dictionary (the test harness form, see parseTermAssignment), reports the
+    explore key its assignment gives the op's propagation key, as a remark on
+    the op:
+
+      explore key of <propagation key>
+        mesh digit <n>: extent <e> in <sub-digit> out <sub-digit>
+        legality: admitted | not admitted
+        samples <count>
+          sample <n>: axes [<physical axis of each mesh digit>]
+
+    The assignment is first refined to a prime mesh. Mesh digits of extent 1 and
+    mesh digits holding the op's batch are left out, and the rest are listed in
+    canonical order (by extent, then the sub-digit held at the input, then at
+    the output; `none` first). A sub-digit is `<axis>:<extent>@<stride>`.
+    Legality is whether any derivation of the key admits the two layouts. The
+    samples are the bindings of the mesh digits to the physical axes of the op's
+    mesh that the search prices the key at. A mesh digit that holds a batch
+    digit at one end and anything different at the other is an error. The
+    program is left unchanged.
+  }];
+  let dependentDialects = [
+    "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
+    "mlir::func::FuncDialect"
+  ];
+}
+
 def PrintPrimitiveFootprintsPass
     : Pass<"distributed-print-primitive-footprints", "::mlir::ModuleOp"> {
   let summary = "Test pass: prints the closed-form footprint of one primitive "
