@@ -360,9 +360,10 @@ LogicalResult manifestUnit(DistributedKernelOp unit, int64_t ordinal,
   assert(unit.getArguments().size() == 1 && unit.getNumResults() == 1 &&
          "a unit's plan is a chain from one input to one output");
   const std::array<PlanView, 2> &boundary = plan->boundaryViews;
-  for (auto [view, value] :
-       llvm::zip_equal(boundary, ArrayRef<Value>{unit.getArguments().front(),
-                                                 unit.getResult(0)})) {
+  // Named so the zipped range outlives the range-for's init statement.
+  const std::array<Value, 2> boundaryValues = {unit.getArguments().front(),
+                                               unit.getResult(0)};
+  for (auto [view, value] : llvm::zip_equal(boundary, boundaryValues)) {
     Type elementType = cast<RankedTensorType>(value.getType()).getElementType();
     if (value.getType() != getSlottedType(view, elementType))
       return unit.emitError()
