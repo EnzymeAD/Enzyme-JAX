@@ -539,13 +539,13 @@ SymbolicPlan symbolicPlanOf(const std::vector<PrimitiveStep> &chain,
     SymbolicStep symbolic;
     symbolic.kind = step.kind;
     symbolic.payloadMultiplier = reduced(step.payloadIn, inputPayload);
-    int64_t roundLatency = step.latency - binding.launch;
+    [[maybe_unused]] int64_t roundLatency = step.latency - binding.launch;
     for (const StepAtom &atom : step.atoms) {
       symbolic.digits.push_back(digitOfAtom(atom));
       symbolic.groupExtent *= atom.extent;
     }
     if (step.kind == PrimitiveKind::Permute) {
-      int64_t crossedLatency = 0;
+      [[maybe_unused]] int64_t crossedLatency = 0;
       std::vector<bool> crossed(binding.lambda.size());
       for (const StepAtom &atom : step.atoms)
         if (step.volume[atom.axis] > 0 && !crossed[atom.axis]) {
