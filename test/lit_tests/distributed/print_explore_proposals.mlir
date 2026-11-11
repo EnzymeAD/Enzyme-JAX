@@ -1,34 +1,49 @@
 // RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-print-explore=proposals=true %s 2>&1 >/dev/null | FileCheck %s
 // RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-print-explore="proposals=true explore-applications=1 explore-layouts=1" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=ONE
 // RUN: sed -n 's|^// AWK: ||p' %s > %t.awk
-// RUN: for config in "3 2" "1 1" "2 4"; do set -- $config; enzymexlamlir-opt --split-input-file --verify-each --distributed-print-explore="proposals=true explore-applications=$1 explore-layouts=$2" %s 2>&1 >/dev/null | awk -v N=$1 -v T=$2 -f %t.awk; done | FileCheck %s --check-prefix=INVARIANTS --implicit-check-not=violation
+// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-print-explore="proposals=true batch=4096" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=BATCHED
+// RUN: for config in "3 2 1" "1 1 4096" "2 4 7"; do set -- $config; enzymexlamlir-opt --split-input-file --verify-each --distributed-print-explore="proposals=true explore-applications=$1 explore-layouts=$2 batch=$3" %s 2>&1 >/dev/null | awk -v N=$1 -v T=$2 -v B=$3 -f %t.awk; done | FileCheck %s --check-prefix=INVARIANTS --implicit-check-not=violation
 
 // With `proposals`, distributed-print-explore also reports the break candidates
 // of a key (the format is in the PrintExplorePass definition in Passes.td).
 //
 // The INVARIANTS runs check what must hold for any key, in each run's
-// configuration (N applications expanded, T layouts chosen):
+// configuration (N applications expanded, T layouts chosen, unit batch B):
 //   - the survivors are the pool's candidates at its least excess, and their
 //     header names that excess;
-//   - survivors are ranked by ascending surrogate;
+//   - survivors are ranked by ascending surrogate, which is at least 1;
+//   - each survivor reports its ratio at every volume class (three, and the
+//     unit batch when B is above 1), each at least 1; for a key with one
+//     sample the best survivor of each volume class is at 1;
 //   - the chosen are the first T survivors;
 //   - the slots a candidate names exist in its application's slot list.
 // AWK: function fail(msg) { print "violation: key " keys ": " msg }
-// AWK: function flush(   i, expected) {
+// AWK: function flush(   i, j, expected) {
 // AWK:   if (keys == 0 || !havePool) return
 // AWK:   if (npool == 0) { if (nsurv != 0 || nchosen != 0) fail("survivors without a pool"); return }
 // AWK:   if (leastExcess != survivorExcess) fail("pool least excess " leastExcess " but survivors at " survivorExcess)
 // AWK:   expected = 0
 // AWK:   for (i = 1; i <= npool; i++) if (poolExcess[i] == leastExcess) { expected++; if (!(poolLine[i] in survivor)) fail("pool candidate at least excess is not a survivor: " poolLine[i]) }
 // AWK:   if (expected != nsurv) fail("survivors " nsurv " but " expected " pool candidates at the least excess")
+// AWK:   for (i = 1; i <= nsurv; i++) {
+// AWK:     if (surrogate[i] < 1 - 1e-9) fail("surrogate below 1 at " survivorLine[i])
+// AWK:     if (nratios[i] != (B > 1 ? 4 : 3)) fail(nratios[i] " ratios at " survivorLine[i])
+// AWK:     for (j = 1; j <= nratios[i]; j++) {
+// AWK:       if (ratio[i, j] < 1 - 1e-9) fail("ratio below 1 at " survivorLine[i])
+// AWK:       if (i == 1 || ratio[i, j] < least[j]) least[j] = ratio[i, j]
+// AWK:     }
+// AWK:   }
+// AWK:   if (nsurv > 0 && nsamples == 1) for (j = 1; j <= nratios[1]; j++) if (least[j] > 1 + 1e-9) fail("best ratio at volume " j " is " least[j])
 // AWK:   for (i = 2; i <= nsurv; i++) if (surrogate[i] < surrogate[i - 1]) fail("survivors not ranked by surrogate at " survivorLine[i])
 // AWK:   expected = nsurv < T ? nsurv : T
 // AWK:   if (nchosen != expected) fail("chosen " nchosen " but expected " expected)
 // AWK:   for (i = 1; i <= nchosen; i++) if (chosenLine[i] != survivorLine[i]) fail("chosen " i " is not survivor " i)
 // AWK:   checked++
 // AWK: }
-// AWK: function reset() { havePool = 0; npool = 0; nsurv = 0; nchosen = 0; delete survivor; section = "" }
+// AWK: function reset() { havePool = 0; npool = 0; nsurv = 0; nchosen = 0; delete survivor; delete nratios; delete ratio; delete least; section = ""; nsamples = 0 }
 // AWK: /remark: explore key of/ { flush(); keys++; reset() }
+// AWK: /^samples / { nsamples = $2 }
+// AWK: section == "survivors" && /^    ratio at / { nratios[nsurv]++; ratio[nsurv, nratios[nsurv]] = $NF + 0; next }
 // AWK: /^pool / { havePool = 1; section = "pool"; next }
 // AWK: /^survivors / { section = "survivors"; survivorExcess = $NF; next }
 // AWK: /^chosen / { section = "chosen"; next }
@@ -55,7 +70,24 @@
 // CHECK: remark: explore key of dft roles {{.*}}{i=16, j=16}
 // CHECK: mesh digit 0: extent 2 in 0:2@2 out 1:2@4
 // CHECK-NEXT: mesh digit 1: extent 2 in 0:2@4 out 1:2@2
-// CHECK: applications
+// A batch-free run names the three volume classes the survivors are ranked at,
+// and a run given the unit's batch adds it as a fourth that is only reported.
+// CHECK: volumes
+// CHECK-NEXT: batch 1
+// CHECK-NEXT: batch {{[0-9]+}}
+// CHECK-NEXT: batch {{[0-9]+}}
+// CHECK-NEXT: applications
+// BATCHED: volumes
+// BATCHED-NEXT: batch 1
+// BATCHED-NEXT: batch {{[0-9]+}}
+// BATCHED-NEXT: batch {{[0-9]+}}
+// BATCHED-NEXT: batch 4096 (unit)
+// BATCHED: survivors {{[0-9]+}} at excess
+// BATCHED: surrogate {{[0-9.e+-]+}}
+// BATCHED-NEXT: ratio at batch 1: {{[0-9.e+-]+}}
+// BATCHED-NEXT: ratio at batch {{[0-9]+}}: {{[0-9.e+-]+}}
+// BATCHED-NEXT: ratio at batch {{[0-9]+}}: {{[0-9.e+-]+}}
+// BATCHED-NEXT: ratio at unit batch 4096: {{[0-9.e+-]+}}
 // CHECK-DAG: expand block(array<i64: 4>)
 // CHECK-DAG: expand block(array<i64: 2>)
 // CHECK-DAG: expand block(array<i64: 8>)

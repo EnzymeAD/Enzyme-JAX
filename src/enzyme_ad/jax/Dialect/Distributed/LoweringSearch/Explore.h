@@ -26,6 +26,11 @@ struct SummaryCollective {
   Mask mask;
   SmallVector<size_t> meshDigits;
   int64_t payloadBytes;
+  // The batch elements per device the payload is repeated over, relative to the
+  // batch of the summary's own key: the product of the local batches of the
+  // child occurrences the collective was composed through. Priced at the
+  // requested batch times this.
+  int64_t batch = 1;
 };
 
 // What a plan costs at any binding of its key's mesh digits: kernels (which do
@@ -44,6 +49,11 @@ struct ChildPlan {
   unsigned index;
   // The plan's mesh digit that each mesh digit of `key` is.
   SmallVector<size_t> parentDigit;
+  // The batch elements each device holds for the occurrence, per batch element
+  // of the plan's key: the occurrence's batch digits over the mesh digits that
+  // hold them. The child key is batch-free, so its plans are priced at this
+  // times the plan's batch.
+  int64_t batch = 1;
 };
 
 // One way to derive a key.
@@ -63,17 +73,20 @@ struct FramePlan {
 struct FrontierEntry {
   FramePlan plan;
   Summary summary;
+  // The mean, over the key's samples, of the plan's price over the best price
+  // any plan of the key had at that sample.
+  double score;
 };
 
-// At most `ExploreOptions::frontierSize` entries, ordered by their mean price
-// over the key's samples.
+// At most `ExploreOptions::frontierSize` entries, ordered by their score. The
+// samples are the key's bindings at each of its volume classes.
 using ExploreFrontier = std::vector<FrontierEntry>;
 
 // U: the price in ns of `summary` with its key's mesh digits on the physical
-// axes `binding` gives, summed over the kernels and every collective. Infinite
-// when a collective cannot be planned.
+// axes `binding` gives, at `volume`: the kernels scaled by its batch and every
+// collective priced at it. Infinite when a collective cannot be planned.
 double priceSummary(const Summary &summary, const SurrogateTarget &target,
-                    const MeshBinding &binding);
+                    const MeshBinding &binding, Volume volume = {});
 
 struct ExploreOptions {
   // Applications, break layouts and the policies that propose them.
@@ -123,28 +136,29 @@ public:
   explore(DerivationCache::Access &derivation, const ExploreKey &key,
           Location loc);
 
-  // Checks U at every sample of every explored key's plans against the plan
-  // priced part by part: the base kernel, the relayout and each child plan at
-  // the binding translated into the child's mesh digits. Emits an error at
-  // `loc` for the first plan that differs, and returns how many (plan, sample)
-  // pairs were checked.
-  FailureOr<size_t> checkU(Location loc);
+  // Checks U at every sample of every explored key's plans, and at `batch`
+  // when it is above 1, against the plan priced part by part: the base kernel,
+  // the relayout and each child plan at the binding translated into the child's
+  // mesh digits. Emits an error at `loc` for the first plan that differs, and
+  // returns how many (plan, sample) pairs were checked.
+  FailureOr<size_t> checkU(Location loc, int64_t batch = 1);
 
 private:
   struct KeyHash {
     size_t operator()(const ExploreKey &key) const { return hash_value(key); }
   };
 
-  // A plan with its price at each of its key's samples.
+  // A plan with its price at each of its key's volume samples.
   struct PricedPlan {
     FramePlan plan;
     SmallVector<double> prices;
   };
 
   // The plan's price at `binding`, which gives the mesh digits of the plan's
-  // key, summed part by part: its kernel, its relayout, and each child plan at
-  // the binding translated into the child's mesh digits.
-  double partsPrice(const FramePlan &plan, const MeshBinding &binding) const;
+  // key, and `volume`, summed part by part: its kernel, its relayout, and each
+  // child plan at the binding translated into the child's mesh digits.
+  double partsPrice(const FramePlan &plan, const MeshBinding &binding,
+                    Volume volume) const;
 
   // The plan's summary: its own parts and those of its child plans, with the
   // children's mesh digits renamed to the plan's.
@@ -160,7 +174,7 @@ private:
   // that no derivation of it admits, or a child with no plan.
   LogicalResult expandCandidate(DerivationCache::Access &derivation,
                                 const ExploreKey &key,
-                                ArrayRef<MeshBinding> samples,
+                                ArrayRef<VolumeSample> samples,
                                 const ApplicationSlots &slots,
                                 const Candidate &candidate,
                                 std::vector<PricedPlan> &plans, Location loc);
@@ -168,6 +182,8 @@ private:
   ExploreTarget target;
   ExploreOptions options;
   std::unordered_map<ExploreKey, ExploreFrontier, KeyHash> memo;
+  // The volume classes each explored key was sampled at.
+  std::unordered_map<ExploreKey, SmallVector<Volume>, KeyHash> volumes;
   // The keys being explored, innermost last.
   SmallVector<ExploreKey> exploring;
 };

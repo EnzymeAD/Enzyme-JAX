@@ -1379,10 +1379,20 @@ def PrintExplorePass
                               input (derived) and output (placed), and the
                               excess, the total events the mesh digits need
                               through the relayout
+      volumes                 the volume classes the survivors are ranked at:
+                              batch multipliers from the target's latency and
+                              bandwidth (the key's tile, the payload where a
+                              launch equals the volume time, 100 times that),
+                              and `batch` as `(unit)` when it is above 1
       survivors <n> at excess <e>
-                              the candidates at the least excess with the mean
-                              price of their relayout over the samples
-                              (surrogate, ns), ranked by it
+                              the candidates at the least excess, ranked by
+                              their surrogate: the mean, over the samples at
+                              each volume class, of the relayout's price over
+                              the least price among the survivors at that
+                              sample (at least 1)
+        ratio at batch <b>: ...
+                              the same mean per volume class, and at the unit
+                              batch when given (reported only)
       chosen <n>              the first `explore-layouts` survivors
 
     Applications are ordered by the element pricer's charge frontiers (the `all`
@@ -1394,22 +1404,37 @@ def PrintExplorePass
     module needs a physical mesh with a cost backend), and its frontier is
     appended:
 
-      frontier <n>            the plans kept, ascending by mean price
+      frontier <n>            the plans kept, ascending by score
         plan <i>: <step>      `base`, or a rule step with its break
           relayout <r> in <slots> out <slots>
-          child <occurrence> <kind> plan <j>
-                              the plan of the child key's frontier that this occurrence uses
+          child <occurrence> <kind> plan <j> batch <c>
+                              the plan of the child key's frontier that this
+                              occurrence uses, priced at <c> times the parent's
+                              batch (the occurrence's local batch)
           summary: kernels <ns> collectives <m>
-            collective: mesh digits [...] payload <bytes>
-          U per sample: ...   the summary priced at each sample, in ns
+            collective: mesh digits [...] payload <bytes> bytes batch <c>
+                              the payload is per batch element; <c> is the
+                              collective's local batch, the product of the local
+                              batches of the child occurrences it came through,
+                              so it is priced at <c> times the requested batch
+          U per sample: ...   the summary priced at each sample, in ns, at the
+                              key's own tile (batch 1)
           U at binding [...]: the same at the `binding` option's axes
+          U at batch <b>: ... the same at each other volume class, and at
+                              `batch` when it is above 1
+          score: ...          the mean over the key's samples (bindings at
+                              each volume class) of the plan's price over the
+                              least any plan of the key has there
 
     In the same run the proposals use the term pricer's all-local prices
-    instead of the element pricer. `check-u` also explores the key, and fails
-    unless every explored plan's summary prices, at each sample of its key,
-    as its parts do (its kernel, its relayout and each child plan at the
-    binding renamed to the child's mesh digits); it reports `check-u: checked`,
-    or `check-u: nothing to check` when there is no plan to check.
+    instead of the element pricer.
+
+    `check-u` also explores the key and fails unless every explored plan's
+    summary prices as its parts do, at each sample of its key and each volume
+    class (and at `batch`). The parts are the kernel, the relayout, and each
+    child plan at the binding renamed to the child's mesh digits. It reports
+    `check-u: checked`, or `check-u: nothing to check` when there is no plan to
+    check.
   }];
   let options = [
     Option<"proposals", "proposals", "bool", "false",
@@ -1433,6 +1458,10 @@ def PrintExplorePass
     Option<"checkU", "check-u", "bool", "false",
            "Explore the key and fail unless U equals the parts' prices at "
            "every sample of every explored plan">,
+    Option<"batch", "batch", "int64_t", "1",
+           "The requesting unit's batch elements per device, from 1 to 2^32. "
+           "Above 1, the survivors' ratios and the frontier's U are also "
+           "reported at it, and check-u also checks it">,
     ListOption<"bindingAxes", "binding", "int64_t",
                "With `frontier`, also report U of each plan with the mesh "
                "digits on these physical axes (one per mesh digit)">,

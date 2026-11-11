@@ -81,6 +81,13 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
           "explore-applications and explore-layouts must be at least 1");
       return signalPassFailure();
     }
+    // Payload bytes times the batch must fit in 64 bits for any tile of up to
+    // a gigabyte.
+    constexpr int64_t kMaxBatch = int64_t{1} << 32;
+    if (batch < 1 || batch > kMaxBatch) {
+      getOperation()->emitError("batch must be between 1 and 2^32");
+      return signalPassFailure();
+    }
     if (frontierSize == 0) {
       getOperation()->emitError("frontier-size must be at least 1");
       return signalPassFailure();
@@ -246,7 +253,7 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
     if (failed(explored))
       return failure();
     if (checkU) {
-      FailureOr<size_t> checked = cache.checkU(op->getLoc());
+      FailureOr<size_t> checked = cache.checkU(op->getLoc(), batch);
       if (failed(checked))
         return failure();
       os << "\ncheck-u: " << (*checked != 0 ? "checked" : "nothing to check");
@@ -255,6 +262,11 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
       return success();
 
     SmallVector<MeshBinding> bindings = samples(explore, collectives.axes);
+    SmallVector<Volume> classes =
+        volumeClasses(collectives, tileBytesOf(expander, explore));
+    auto printVolume = [&](const Volume &volume) {
+      os << "batch " << volume.batch;
+    };
     os << "\nfrontier " << (*explored)->size();
     for (auto [index, entry] : llvm::enumerate(**explored)) {
       const FramePlan &plan = entry.plan;
@@ -269,7 +281,7 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
       for (const ChildPlan &child : plan.children) {
         os << "\n    child " << child.occurrence << " "
            << expander.key(child.key.key).getKind().getValue() << " plan "
-           << child.index;
+           << child.index << " batch " << child.batch;
       }
       os << "\n    summary: kernels ";
       printNumber(os, entry.summary.kernels);
@@ -278,12 +290,16 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
         os << "\n      collective: mesh digits [";
         llvm::interleave(
             collective.meshDigits, os, [&](size_t digit) { os << digit; }, " ");
-        os << "] payload " << collective.payloadBytes << " bytes";
+        os << "] payload " << collective.payloadBytes << " bytes batch "
+           << collective.batch;
       }
+      // The first volume class is the key's own tile, which `U per sample`
+      // reports; the others follow.
       os << "\n    U per sample:";
       for (const MeshBinding &binding : bindings) {
         os << " ";
-        printNumber(os, priceSummary(entry.summary, collectives, binding));
+        printNumber(os, priceSummary(entry.summary, collectives, binding,
+                                     classes.front()));
       }
       if (named) {
         os << "\n    U at binding [";
@@ -292,6 +308,21 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
         os << "]: ";
         printNumber(os, priceSummary(entry.summary, collectives, *named));
       }
+      SmallVector<Volume> others(llvm::drop_begin(classes));
+      if (batch > 1)
+        others.push_back(Volume{batch});
+      for (const Volume &volume : others) {
+        os << "\n    U at ";
+        printVolume(volume);
+        os << ":";
+        for (const MeshBinding &binding : bindings) {
+          os << " ";
+          printNumber(
+              os, priceSummary(entry.summary, collectives, binding, volume));
+        }
+      }
+      os << "\n    score: ";
+      printNumber(os, entry.score);
     }
     return success();
   }
@@ -338,6 +369,7 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
     options.frontierPolicy = lookupFrontierPolicy("soft-cover");
     options.masks = maskProposal;
     options.placement = placement;
+    options.unitBatch = batch;
     return options;
   }
 
@@ -355,6 +387,13 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
     Proposals proposals = proposeBreaks(derivation, &getContext(), explore,
                                         proposalOptions(), pricer, collectives);
 
+    os << "\nvolumes";
+    for (const Volume &volume : proposals.volumes) {
+      os << "\n  ";
+      os << "batch " << volume.batch;
+    }
+    if (batch > 1)
+      os << "\n  batch " << batch << " (unit)";
     os << "\napplications";
     for (auto [index, expanded] : llvm::enumerate(proposals.applications)) {
       os << "\n  " << (index < exploreApplications ? "expand " : "skip ");
@@ -401,6 +440,15 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
       printCandidate(scored.candidate);
       os << " surrogate ";
       printNumber(os, scored.surrogate);
+      for (auto [volume, ratio] :
+           llvm::zip_equal(proposals.volumes, scored.volumeRatios)) {
+        os << "\n    ratio at batch " << volume.batch << ": ";
+        printNumber(os, ratio);
+      }
+      if (scored.unitRatio) {
+        os << "\n    ratio at unit batch " << batch << ": ";
+        printNumber(os, *scored.unitRatio);
+      }
     }
     os << "\nchosen " << proposals.chosen.size();
     for (const Proposals::Scored &scored : proposals.chosen) {

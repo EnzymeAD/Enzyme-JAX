@@ -153,6 +153,10 @@ struct ProposalOptions {
   unsigned frontierSize = 8;
   const MaskProposal *masks = nullptr;
   const PlacementPolicy *placement = nullptr;
+  // The requesting unit's batch elements per device; 1 when there is none. The
+  // survivors are also priced at it for reporting, but the ranking uses the
+  // volume classes only.
+  int64_t unitBatch = 1;
 };
 
 // The collective that takes a relayout's input layout to its output layout, in
@@ -185,12 +189,60 @@ struct SurrogateTarget {
   ArrayRef<PhysicalCommAxisType> axes;
 };
 
+// A batch multiplier on a key's per-device tile. Keys are batch-free, so their
+// prices are evaluated at a multiplier standing for the batch elements per
+// device of a unit.
+struct Volume {
+  int64_t batch = 1;
+};
+
+// The volume classes a key is sampled at, from `tileBytes`, the key's
+// per-device input tile:
+//   - the tile itself (batch 1);
+//   - the batch at which one launch equals the volume time of a transfer at
+//     the mean bandwidth;
+//   - 100 times that batch.
+SmallVector<Volume> volumeClasses(const SurrogateTarget &target,
+                                  int64_t tileBytes);
+
+// The per-device bytes of the key's input tile: its input tensor's elements
+// over the extents of the mesh digits that hold it.
+int64_t tileBytesOf(BottomUpExpander &expander, const ExploreKey &key);
+
+// A mesh binding paired with the volume it is priced at.
+struct VolumeSample {
+  MeshBinding binding;
+  Volume volume;
+};
+
+// Every binding at every volume, volume-major.
+SmallVector<VolumeSample> volumeSamples(ArrayRef<MeshBinding> bindings,
+                                        ArrayRef<Volume> volumes);
+
 // The price in ns of `mask` with its digit `i` on the physical axis
 // `binding[meshDigits[i]]`, where `binding` is indexed by the explore key's
-// mesh digits; infinite when it cannot be planned.
+// mesh digits, and `payloadBytes` is per batch element, evaluated at `volume`;
+// infinite when it cannot be planned.
 double priceCollective(const SurrogateTarget &target, const Mask &mask,
                        ArrayRef<size_t> meshDigits, int64_t payloadBytes,
-                       ArrayRef<size_t> binding);
+                       ArrayRef<size_t> binding, Volume volume = {});
+
+// The ratio of `price` to `best`, the best price at the same sample, so 1 means
+// best and the ratio is independent of the sample's scale. With `launch` the
+// target's launch latency, let floor = max(best, launch) and
+// clamped = max(price, launch). The ratio is:
+//   - infinity when `price` is infinite;
+//   - clamped / floor when floor is above 0;
+//   - 1 when floor is 0 and clamped is 0, infinity when clamped is above 0
+//     (only a zero launch latency reaches this).
+// A price below one launch thus counts as one launch, the best is always 1,
+// every ratio is at least 1 and it is never NaN.
+double priceRatio(double price, double best, double launch);
+
+// The mean of priceRatio over the samples whose `best` is finite (a sample
+// where no candidate can be planned is left out); infinity when there are none.
+double meanPriceRatio(ArrayRef<double> prices, ArrayRef<double> best,
+                      double launch);
 
 struct Proposals {
   // The key's applications, charge order, with their estimates; the first
@@ -204,10 +256,18 @@ struct Proposals {
   std::optional<unsigned> minimumExcess;
   struct Scored {
     Candidate candidate;
-    // The mean over the key's samples of what the relayout costs, in ns;
-    // infinite when a sample cannot be planned.
+    // The mean, over the key's volume classes and bindings, of what the
+    // relayout costs over the least it costs among the survivors at that
+    // sample; infinite when a sample cannot be planned.
     double surrogate;
+    // The mean over the key's bindings of the same ratio, one per volume class
+    // in the order of `Proposals::volumes`.
+    SmallVector<double> volumeRatios;
+    // The same mean at `ProposalOptions::unitBatch`, when that is above 1.
+    std::optional<double> unitRatio;
   };
+  // The volume classes the survivors are ranked at.
+  SmallVector<Volume> volumes;
   // The candidates at the least excess, ranked by `surrogate`.
   SmallVector<Scored> survivors;
   // The first `layouts` survivors.
@@ -219,7 +279,8 @@ struct Proposals {
 //   - for each relayout of the expanded applications, the masks and placements
 //     that make the pool, deduplicated;
 //   - the survivors: the pool's candidates at the least excess, ranked by the
-//     relayout's price at the key's samples.
+//     mean, over the key's bindings and volume classes, of the relayout's
+//     price over the best survivor's at that sample.
 // The charge frontiers are priced by `pricer`, which must be the same for every
 // call.
 Proposals proposeBreaks(DerivationCache::Access &derivation,

@@ -3,6 +3,8 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/NormalizedCollective.h"
 
+#include "llvm/Support/MathExtras.h"
+
 #include <cmath>
 #include <map>
 
@@ -209,31 +211,60 @@ RelayoutCollective collectiveOfElements(const ApplicationSlots &slots,
   return result;
 }
 
-// The relayout's price at each binding, averaged.
+// The relayout's price at each binding of each volume class, and at the unit's
+// batch when there is one.
 class RelayoutSurrogate {
 public:
   RelayoutSurrogate(BottomUpExpander &expander, const SurrogateTarget &target,
-                    const ExploreKey &key)
+                    const ExploreKey &key, int64_t unitBatch)
       : expander(expander), target(target), key(key),
-        bindings(samples(key, target.axes)) {
+        bindings(samples(key, target.axes)),
+        classes(volumeClasses(target, tileBytesOf(expander, key))) {
     assert(!bindings.empty() && "a key has at least one sample");
+    if (unitBatch > 1)
+      unit = Volume{unitBatch};
   }
 
-  // Infinite when a binding cannot plan the relayout.
-  double price(StepRef step, const ApplicationSlots &slots,
-               const BreakPair &pair) const {
+  const SmallVector<Volume> &volumes() const { return classes; }
+  size_t numBindings() const { return bindings.size(); }
+
+  // The price at every binding of every class, class-major, followed by the
+  // unit's batch at every binding when there is one.
+  SmallVector<double> prices(StepRef step, const ApplicationSlots &slots,
+                             const BreakPair &pair) const {
     RelayoutCollective collective =
         relayoutCollectiveOf(expander, step, slots, key.meshExtents, pair);
-    if (collective.mask.digits.empty())
-      return 0;
-    double total = 0;
-    for (const MeshBinding &binding : bindings) {
-      total += priceCollective(target, collective.mask, collective.meshDigits,
-                               collective.payloadBytes, binding);
-      if (std::isinf(total))
-        return INFINITY;
-    }
-    return total / bindings.size();
+    SmallVector<Volume> priced = classes;
+    if (unit)
+      priced.push_back(*unit);
+    SmallVector<double> result;
+    for (const Volume &volume : priced)
+      for (const MeshBinding &binding : bindings)
+        result.push_back(collective.mask.digits.empty()
+                             ? 0.0
+                             : priceCollective(target, collective.mask,
+                                               collective.meshDigits,
+                                               collective.payloadBytes, binding,
+                                               volume));
+    return result;
+  }
+
+  // Fills a candidate's ratios from its prices and the best at each sample.
+  void score(ArrayRef<double> prices, ArrayRef<double> best,
+             Proposals::Scored &scored) const {
+    size_t count = bindings.size();
+    double launch = target.params.launchLatency;
+    scored.volumeRatios.clear();
+    for (size_t volume = 0; volume < classes.size(); ++volume)
+      scored.volumeRatios.push_back(
+          meanPriceRatio(prices.slice(volume * count, count),
+                         best.slice(volume * count, count), launch));
+    scored.surrogate =
+        meanPriceRatio(prices.take_front(classes.size() * count),
+                       best.take_front(classes.size() * count), launch);
+    if (unit)
+      scored.unitRatio = meanPriceRatio(prices.take_back(count),
+                                        best.take_back(count), launch);
   }
 
 private:
@@ -241,6 +272,8 @@ private:
   const SurrogateTarget &target;
   const ExploreKey &key;
   SmallVector<MeshBinding> bindings;
+  SmallVector<Volume> classes;
+  std::optional<Volume> unit;
 };
 
 } // namespace
@@ -261,9 +294,94 @@ RelayoutCollective relayoutCollectiveOf(BottomUpExpander &expander,
   return collectiveOfElements(slots, meshExtents, pair, elementBytes, elements);
 }
 
+SmallVector<Volume> volumeClasses(const SurrogateTarget &target,
+                                  int64_t tileBytes) {
+  assert(!target.params.bandwidth.empty() && "the target has physical axes");
+  double bandwidth = 0;
+  for (double axis : target.params.bandwidth)
+    bandwidth += axis;
+  bandwidth /= target.params.bandwidth.size();
+  double launchEqual = target.params.launchLatency * bandwidth;
+  int64_t batch = std::max<int64_t>(
+      1, static_cast<int64_t>(std::ceil(launchEqual / tileBytes)));
+  // A launch-equal payload of at most one tile makes `batch` 1, so the second
+  // class repeats the first and is dropped.
+  SmallVector<Volume> classes;
+  for (int64_t candidate : {int64_t{1}, batch, 100 * batch})
+    if (llvm::none_of(classes, [&](const Volume &seen) {
+          return seen.batch == candidate;
+        }))
+      classes.push_back(Volume{candidate});
+  return classes;
+}
+
+int64_t tileBytesOf(BottomUpExpander &expander, const ExploreKey &key) {
+  const PropagationKey &propagation = expander.key(key.key);
+  OperatorAxesAttr roles = propagation.getRoles();
+  // The first input operand's tile; keys with several input operands are not
+  // yet supported here, as elsewhere in explore.
+  int64_t elements = 1;
+  for (sdy::DimMappingAttr dimension :
+       roles.getMappings(/*isResult=*/false).front().getDimMappings())
+    for (int64_t axis : dimension.getFactorIndices())
+      elements *= roles.getAxisExtents()[axis];
+  for (size_t digit = 0; digit < key.numMeshDigits(); ++digit)
+    if (key.in[digit])
+      elements /= static_cast<int64_t>(key.meshExtents[digit]);
+  return std::max<int64_t>(1, elements) *
+         elementBytesOf(propagation.getInputElementTypes().front());
+}
+
+SmallVector<VolumeSample> volumeSamples(ArrayRef<MeshBinding> bindings,
+                                        ArrayRef<Volume> volumes) {
+  SmallVector<VolumeSample> result;
+  for (const Volume &volume : volumes)
+    for (const MeshBinding &binding : bindings)
+      result.push_back({binding, volume});
+  return result;
+}
+
+double priceRatio(double price, double best, double launch) {
+  if (!std::isfinite(price))
+    return INFINITY;
+  double floor = std::max(best, launch);
+  double clamped = std::max(price, launch);
+  if (floor == 0)
+    return clamped == 0 ? 1 : INFINITY;
+  return clamped / floor;
+}
+
+double meanPriceRatio(ArrayRef<double> prices, ArrayRef<double> best,
+                      double launch) {
+  double total = 0;
+  size_t counted = 0;
+  for (auto [price, least] : llvm::zip_equal(prices, best)) {
+    if (!std::isfinite(least))
+      continue;
+    total += priceRatio(price, least, launch);
+    ++counted;
+  }
+  return counted ? total / counted : INFINITY;
+}
+
 double priceCollective(const SurrogateTarget &target, const Mask &mask,
                        ArrayRef<size_t> meshDigits, int64_t payloadBytes,
-                       ArrayRef<size_t> binding) {
+                       ArrayRef<size_t> binding, Volume volume) {
+  Mask scaled;
+  if (volume.batch != 1) {
+    // The payload's elements at the batch. The mask's divisibility is set to
+    // their residue, which the price depends on.
+    int64_t modulus = divisibilityModulus(mask);
+    int64_t elements = payloadBytes / mask.elementBytes;
+    [[maybe_unused]] bool overflow =
+        llvm::MulOverflow(elements, volume.batch, elements) ||
+        llvm::MulOverflow(elements, mask.elementBytes, payloadBytes);
+    assert(!overflow && "a collective's payload at the batch overflows");
+    elements = payloadBytes / mask.elementBytes;
+    scaled = mask;
+    scaled.divisibility = elements % modulus;
+  }
+  const Mask &priced = volume.batch != 1 ? scaled : mask;
   CostBinding costBinding;
   costBinding.launch = target.params.launchLatency;
   std::map<size_t, size_t> denseAxis;
@@ -277,7 +395,7 @@ double priceCollective(const SurrogateTarget &target, const Mask &mask,
     costBinding.axisOf.push_back(found->second);
   }
   std::optional<int64_t> price =
-      target.memo.price(mask, costBinding, payloadBytes);
+      target.memo.price(priced, costBinding, payloadBytes);
   return price ? static_cast<double>(*price) : INFINITY;
 }
 
@@ -504,15 +622,23 @@ Proposals proposeBreaks(DerivationCache::Access &derivation,
         return lhs.excess < rhs.excess;
       })->excess;
 
-  RelayoutSurrogate surrogate(expander, target, key);
+  RelayoutSurrogate surrogate(expander, target, key, options.unitBatch);
+  result.volumes = surrogate.volumes();
+  SmallVector<SmallVector<double>> prices;
   for (const Candidate &candidate : result.pool) {
     if (candidate.excess != *result.minimumExcess)
       continue;
     StepRef step = candidate.step;
-    result.survivors.push_back(
-        {candidate, surrogate.price(step, result.slots.at(step.index),
-                                    candidate.breakPair)});
+    result.survivors.push_back({candidate, 0.0, {}, std::nullopt});
+    prices.push_back(surrogate.prices(step, result.slots.at(step.index),
+                                      candidate.breakPair));
   }
+  SmallVector<double> best(prices.front().size(), INFINITY);
+  for (const SmallVector<double> &row : prices)
+    for (auto [least, price] : llvm::zip_equal(best, row))
+      least = std::min(least, price);
+  for (auto [scored, row] : llvm::zip_equal(result.survivors, prices))
+    surrogate.score(row, best, scored);
   llvm::stable_sort(result.survivors, [](const auto &lhs, const auto &rhs) {
     return lhs.surrogate < rhs.surrogate;
   });

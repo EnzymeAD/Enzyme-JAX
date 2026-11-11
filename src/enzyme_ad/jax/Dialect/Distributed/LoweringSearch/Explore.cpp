@@ -221,29 +221,43 @@ double distanceBetween(ArrayRef<double> lhs, ArrayRef<double> rhs) {
   return worst;
 }
 
-// The plans a frontier keeps, ascending by mean price among them, from each
-// plan's prices at the key's samples (all rows the same length, at least one
-// finite entry per row):
-//   - the winner at every sample (ties to the cheaper mean, then the earlier
+// Each plan's score: the mean over the samples of its priceRatio to the least
+// price any plan has at the sample, `launch` being the target's launch latency.
+// Each sample thus weighs how far a plan is from the best there, independent of
+// the sample's scale. A sample where no plan can be planned is left out. The
+// score is infinite when the plan cannot be planned at a sample that another
+// plan can, and when every sample is left out.
+SmallVector<double> planScores(ArrayRef<SmallVector<double>> prices,
+                               double launch) {
+  size_t numSamples = prices.front().size();
+  SmallVector<double> best(numSamples, INFINITY);
+  for (const SmallVector<double> &row : prices)
+    for (auto [least, price] : llvm::zip_equal(best, row))
+      least = std::min(least, price);
+  SmallVector<double> scores;
+  for (const SmallVector<double> &row : prices)
+    scores.push_back(meanPriceRatio(row, best, launch));
+  return scores;
+}
+
+// The plans a frontier keeps, ascending by score among them, from each plan's
+// prices at the key's samples (all rows the same length, at least one finite
+// entry per row):
+//   - the winner at every sample (ties to the lower score, then the earlier
 //     plan); when they are more than `size`, the `size` farthest apart by
 //     distanceBetween, starting from the most frequent winner;
-//   - then, if there is room, plans whose mean is within `band` of the
-//     cheapest kept mean, farthest from those kept first.
+//   - then, if there is room, plans whose score is within `band` of the lowest
+//     kept score, farthest from those kept first.
 SmallVector<size_t> selectPlans(ArrayRef<SmallVector<double>> prices,
-                                unsigned size, double band) {
+                                double launch, unsigned size, double band) {
   size_t numPlans = prices.size();
   if (numPlans == 0)
     return {};
   size_t numSamples = prices.front().size();
-  auto mean = [&](size_t plan) {
-    double total = 0;
-    for (double price : prices[plan])
-      total += price;
-    return total / numSamples;
-  };
+  SmallVector<double> scores = planScores(prices, launch);
   SmallVector<size_t> order = llvm::to_vector(llvm::seq<size_t>(0, numPlans));
   llvm::stable_sort(
-      order, [&](size_t lhs, size_t rhs) { return mean(lhs) < mean(rhs); });
+      order, [&](size_t lhs, size_t rhs) { return scores[lhs] < scores[rhs]; });
   auto position = [&](size_t plan) {
     return llvm::find(order, plan) - order.begin();
   };
@@ -286,12 +300,12 @@ SmallVector<size_t> selectPlans(ArrayRef<SmallVector<double>> prices,
     double limit = INFINITY;
     double cheapest = INFINITY;
     for (size_t plan : kept)
-      cheapest = std::min(cheapest, mean(plan));
+      cheapest = std::min(cheapest, scores[plan]);
     if (std::isfinite(cheapest))
       limit = band * cheapest;
     SmallVector<size_t> rest;
     for (size_t plan : order)
-      if (!llvm::is_contained(kept, plan) && mean(plan) <= limit)
+      if (!llvm::is_contained(kept, plan) && scores[plan] <= limit)
         rest.push_back(plan);
     SmallVector<double> nearest = llvm::map_to_vector(rest, [&](size_t plan) {
       double nearestKept = INFINITY;
@@ -321,11 +335,12 @@ SmallVector<size_t> selectPlans(ArrayRef<SmallVector<double>> prices,
 } // namespace
 
 double priceSummary(const Summary &summary, const SurrogateTarget &target,
-                    const MeshBinding &binding) {
-  double total = summary.kernels;
+                    const MeshBinding &binding, Volume volume) {
+  double total = summary.kernels * volume.batch;
   for (const SummaryCollective &collective : summary.collectives)
     total += priceCollective(target, collective.mask, collective.meshDigits,
-                             collective.payloadBytes, binding);
+                             collective.payloadBytes, binding,
+                             Volume{volume.batch * collective.batch});
   return total;
 }
 
@@ -367,9 +382,10 @@ Summary ExploreCache::summaryOf(const FramePlan &plan) const {
     summary.collectives.push_back(*plan.relayout);
   for (const ChildPlan &child : plan.children) {
     const Summary &inner = memo.at(child.key)[child.index].summary;
-    summary.kernels += inner.kernels;
+    summary.kernels += inner.kernels * child.batch;
     for (const SummaryCollective &collective : inner.collectives) {
       SummaryCollective renamed = collective;
+      renamed.batch *= child.batch;
       for (size_t &digit : renamed.meshDigits)
         digit = child.parentDigit[digit];
       summary.collectives.push_back(std::move(renamed));
@@ -384,6 +400,10 @@ ExploreCache::build(DerivationCache::Access &derivation, const ExploreKey &key,
   BottomUpExpander &expander = derivation.expander;
   MLIRContext *context = loc.getContext();
   SmallVector<MeshBinding> bindings = samples(key, target.collectives.axes);
+  SmallVector<Volume> classes =
+      volumeClasses(target.collectives, tileBytesOf(expander, key));
+  SmallVector<VolumeSample> sampled = volumeSamples(bindings, classes);
+  volumes.emplace(key, classes);
   std::vector<PricedPlan> plans;
 
   if (!bindings.empty()) {
@@ -398,7 +418,8 @@ ExploreCache::build(DerivationCache::Access &derivation, const ExploreKey &key,
         PricedPlan base;
         base.plan.step = StepRef{key.key, 0};
         base.plan.kernel = *price;
-        base.prices.assign(bindings.size(), *price);
+        for (const VolumeSample &sample : sampled)
+          base.prices.push_back(*price * sample.volume.batch);
         plans.push_back(std::move(base));
       }
 
@@ -408,7 +429,7 @@ ExploreCache::build(DerivationCache::Access &derivation, const ExploreKey &key,
                         target.chargePricer, target.collectives);
       for (const Proposals::Scored &scored : proposals.chosen)
         if (failed(
-                expandCandidate(derivation, key, bindings,
+                expandCandidate(derivation, key, sampled,
                                 proposals.slots.at(scored.candidate.step.index),
                                 scored.candidate, plans, loc)))
           return failure();
@@ -418,8 +439,14 @@ ExploreCache::build(DerivationCache::Access &derivation, const ExploreKey &key,
   SmallVector<SmallVector<double>> prices = llvm::map_to_vector(
       plans, [](const PricedPlan &plan) { return plan.prices; });
   ExploreFrontier frontier;
-  for (size_t index : selectPlans(prices, options.frontierSize, options.band))
-    frontier.push_back({std::move(plans[index].plan), Summary{}});
+  SmallVector<double> scores;
+  if (!prices.empty())
+    scores = planScores(prices, target.collectives.params.launchLatency);
+  for (size_t index :
+       selectPlans(prices, target.collectives.params.launchLatency,
+                   options.frontierSize, options.band))
+    frontier.push_back(
+        {std::move(plans[index].plan), Summary{}, scores[index]});
   for (FrontierEntry &entry : frontier)
     entry.summary = summaryOf(entry.plan);
   return &memo.emplace(key, std::move(frontier)).first->second;
@@ -427,7 +454,7 @@ ExploreCache::build(DerivationCache::Access &derivation, const ExploreKey &key,
 
 LogicalResult ExploreCache::expandCandidate(
     DerivationCache::Access &derivation, const ExploreKey &key,
-    ArrayRef<MeshBinding> samples, const ApplicationSlots &slots,
+    ArrayRef<VolumeSample> samples, const ApplicationSlots &slots,
     const Candidate &candidate, std::vector<PricedPlan> &plans, Location loc) {
   BottomUpExpander &expander = derivation.expander;
   StepRef step = candidate.step;
@@ -492,6 +519,8 @@ LogicalResult ExploreCache::expandCandidate(
     unsigned occurrence;
     ChildExploreKey key;
     const ExploreFrontier *frontier;
+    // The occurrence's batch elements per device.
+    int64_t batch;
     // Per plan of the frontier, its price at each sample.
     SmallVector<SmallVector<double>> prices;
   };
@@ -510,6 +539,11 @@ LogicalResult ExploreCache::expandCandidate(
       pieces.push_back(subDigitsOfAtoms(axis, childExtents[axis], extents));
     }
     SmallVector<std::optional<ChildEnds>> ends(numDigits);
+    // The batch elements a device holds for the occurrence: its batch digits'
+    // elements over the mesh digits that hold them.
+    int64_t localBatch = 1;
+    for (DigitId digit : replicatedDigits(graph, occurrence, 0))
+      localBatch *= graph.digitExtents[digit];
     for (size_t digit = 0; digit < numDigits; ++digit) {
       std::optional<ChildHold> in =
           childHoldOf(graph, occurrence, pieces, 0, holds[index][digit]);
@@ -524,6 +558,9 @@ LogicalResult ExploreCache::expandCandidate(
         // candidate is skipped.
         if (in->kind != out->kind || !(in->batch == out->batch))
           return success();
+        assert(localBatch % static_cast<int64_t>(key.meshExtents[digit]) == 0 &&
+               "a mesh digit divides the batch it holds");
+        localBatch /= static_cast<int64_t>(key.meshExtents[digit]);
         continue;
       }
       ChildEnds held;
@@ -554,8 +591,11 @@ LogicalResult ExploreCache::expandCandidate(
       return failure();
     if ((*frontier)->empty())
       return success();
-    children.push_back(
-        {static_cast<unsigned>(index), std::move(childKey), *frontier, {}});
+    children.push_back({static_cast<unsigned>(index),
+                        std::move(childKey),
+                        *frontier,
+                        localBatch,
+                        {}});
   }
 
   // The relayout and each child plan priced at each sample.
@@ -563,10 +603,11 @@ LogicalResult ExploreCache::expandCandidate(
       relayoutCollectiveOf(expander, step, slots, key.meshExtents, pair);
   bool moves = !collective.mask.digits.empty();
   SmallVector<double> relayoutPrices =
-      llvm::map_to_vector(samples, [&](const MeshBinding &binding) {
+      llvm::map_to_vector(samples, [&](const VolumeSample &sample) {
         return moves ? priceCollective(target.collectives, collective.mask,
                                        collective.meshDigits,
-                                       collective.payloadBytes, binding)
+                                       collective.payloadBytes, sample.binding,
+                                       sample.volume)
                      : 0.0;
       });
   size_t combinations = 1;
@@ -574,12 +615,14 @@ LogicalResult ExploreCache::expandCandidate(
     combinations *= child.frontier->size();
     for (const FrontierEntry &entry : *child.frontier) {
       SmallVector<double> &row = child.prices.emplace_back();
-      for (const MeshBinding &binding : samples) {
+      for (const VolumeSample &sample : samples) {
         MeshBinding childBinding =
-            llvm::map_to_vector(child.key.parentDigit,
-                                [&](size_t parent) { return binding[parent]; });
-        row.push_back(
-            priceSummary(entry.summary, target.collectives, childBinding));
+            llvm::map_to_vector(child.key.parentDigit, [&](size_t parent) {
+              return sample.binding[parent];
+            });
+        row.push_back(priceSummary(entry.summary, target.collectives,
+                                   childBinding,
+                                   Volume{sample.volume.batch * child.batch}));
       }
     }
   }
@@ -602,7 +645,7 @@ LogicalResult ExploreCache::expandCandidate(
     for (auto [child, selected] : llvm::zip_equal(children, choice)) {
       priced.plan.children.push_back({child.occurrence, child.key.key,
                                       static_cast<unsigned>(selected),
-                                      child.key.parentDigit});
+                                      child.key.parentDigit, child.batch});
       for (auto [total, price] :
            llvm::zip_equal(priced.prices, child.prices[selected]))
         total += price;
@@ -620,35 +663,42 @@ LogicalResult ExploreCache::expandCandidate(
 }
 
 double ExploreCache::partsPrice(const FramePlan &plan,
-                                const MeshBinding &binding) const {
-  double total = plan.kernel;
+                                const MeshBinding &binding,
+                                Volume volume) const {
+  double total = plan.kernel * volume.batch;
   if (plan.relayout)
     total += priceCollective(target.collectives, plan.relayout->mask,
                              plan.relayout->meshDigits,
-                             plan.relayout->payloadBytes, binding);
+                             plan.relayout->payloadBytes, binding, volume);
   for (const ChildPlan &child : plan.children) {
     MeshBinding childBinding = llvm::map_to_vector(
         child.parentDigit, [&](size_t parent) { return binding[parent]; });
-    total += partsPrice(memo.at(child.key)[child.index].plan, childBinding);
+    total += partsPrice(memo.at(child.key)[child.index].plan, childBinding,
+                        Volume{volume.batch * child.batch});
   }
   return total;
 }
 
-FailureOr<size_t> ExploreCache::checkU(Location loc) {
+FailureOr<size_t> ExploreCache::checkU(Location loc, int64_t batch) {
   size_t checked = 0;
   for (const auto &[key, frontier] : memo) {
-    SmallVector<MeshBinding> bindings = samples(key, target.collectives.axes);
+    SmallVector<Volume> checkedVolumes = volumes.at(key);
+    if (batch > 1)
+      checkedVolumes.push_back(Volume{batch});
+    SmallVector<VolumeSample> sampled =
+        volumeSamples(samples(key, target.collectives.axes), checkedVolumes);
     for (auto [index, entry] : llvm::enumerate(frontier))
-      for (auto [sample, binding] : llvm::enumerate(bindings)) {
-        double summarised =
-            priceSummary(entry.summary, target.collectives, binding);
-        double parts = partsPrice(entry.plan, binding);
+      for (auto [sample, point] : llvm::enumerate(sampled)) {
+        double summarised = priceSummary(entry.summary, target.collectives,
+                                         point.binding, point.volume);
+        double parts = partsPrice(entry.plan, point.binding, point.volume);
         double scale = std::max({std::abs(summarised), std::abs(parts), 1.0});
         if (summarised != parts &&
             !(std::abs(summarised - parts) <= 1e-9 * scale))
           return emitError(loc)
                  << "check-u: U of plan " << index << " at sample " << sample
-                 << " is " << summarised << " but its parts price " << parts;
+                 << " (batch " << point.volume.batch << ") is " << summarised
+                 << " but its parts price " << parts;
         ++checked;
       }
   }
