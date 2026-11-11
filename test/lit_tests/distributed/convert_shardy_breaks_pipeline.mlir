@@ -9,7 +9,7 @@
 // no collective is needed.
 // DROP: ===== Logical Axes per Value =====
 // DROP-NEXT: %arg0 : {{\[}}[[T:%[0-9]+]]{{\]}} {{\[}}[[D:%[0-9]+]]{{\]}}
-// DROP-COUNT-2: %{{[0-9]+}} : {{\[}}[[T]]{{\]}} {{\[}}[[D]]{{\]}}
+// DROP-COUNT-4: %{{[0-9]+}} : {{\[}}[[T]]{{\]}} {{\[}}[[D]]{{\]}}
 // DROP-NEXT: ===== End Logical Axes per Value =====
 // DROP-NOT: distributed.Collective
 
@@ -19,7 +19,9 @@
 // BREAK: ===== Logical Axes per Value =====
 // BREAK-NEXT: %arg0 : {{\[}}[[T:%[0-9]+]]{{\]}} {{\[}}[[D:%[0-9]+]]{{\]}}
 // BREAK-NEXT: %{{[0-9]+}} : {{\[}}[[T]]{{\]}} {{\[}}[[D]]{{\]}}
-// BREAK-NEXT: %{{[0-9]+}} : {{\[}}[[T]]{{\]}} {{\[}}[[B:a[0-9]+]]{{\]}}
+// BREAK-NEXT: %{{[0-9]+}} : {{\[}}[[T]]{{\]}} {{\[}}[[B:%[0-9]+]]{{\]}}
+// BREAK-NEXT: %{{[0-9]+}} : {{\[}}[[T]]{{\]}} {{\[}}[[B]]{{\]}}
+// BREAK-NEXT: %{{[0-9]+}} : {{\[}}[[T]]{{\]}} {{\[}}[[D]]{{\]}}
 // BREAK-NEXT: %{{[0-9]+}} : {{\[}}[[T]]{{\]}} {{\[}}[[B]]{{\]}}
 // BREAK-NEXT: ===== End Logical Axes per Value =====
 // BREAK: distributed.Collective
@@ -31,9 +33,11 @@
 // FROZEN: ===== Logical Axes per Value =====
 // FROZEN-NEXT: %arg0 :
 // FROZEN-NEXT: %{{[0-9]+}} :
-// FROZEN-NEXT: %{{[0-9]+}} : {{\[}}[[T:a[0-9]+]]{{\]}} {{\[}}[[D:a[0-9]+]]{{\]}}
+// FROZEN-NEXT: %{{[0-9]+}} : {{\[}}[[T:%[0-9]+]]{{\]}} {{\[}}[[D:%[0-9]+]]{{\]}}
 // FROZEN-NEXT: %{{[0-9]+}} : {{\[}}[[T]]{{\]}} {{\[}}[[D]]{{\]}}
-// FROZEN-NEXT: %{{[0-9]+}} : {{\[}}[[T]]{{\]}} {{\[}}[[B:a[0-9]+]]{{\]}}
+// FROZEN-NEXT: %{{[0-9]+}} : {{\[}}[[T]]{{\]}} {{\[}}[[B:%[0-9]+]]{{\]}}
+// FROZEN-NEXT: %{{[0-9]+}} : {{\[}}[[T]]{{\]}} {{\[}}[[B]]{{\]}}
+// FROZEN-NEXT: %{{[0-9]+}} : {{\[}}[[T]]{{\]}} {{\[}}[[D]]{{\]}}
 // FROZEN-NEXT: %{{[0-9]+}} : {{\[}}[[T]]{{\]}} {{\[}}[[B]]{{\]}}
 // FROZEN-NEXT: ===== End Logical Axes per Value =====
 // FROZEN-COUNT-2: distributed.Collective

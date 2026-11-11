@@ -17,7 +17,7 @@ module {
 }
 
 // DUMP: %arg0 : {{\[}}[[T:%[0-9]+]]{{\]}} {{\[}}[[D:%[0-9]+]]{{\]}}
-// DUMP-COUNT-4: %{{[0-9]+}} : {{\[}}[[T]]{{\]}} {{\[}}[[D]]{{\]}}
+// DUMP-COUNT-5: %{{[0-9]+}} : {{\[}}[[T]]{{\]}} {{\[}}[[D]]{{\]}}
 // DUMP-NEXT: ===== End Logical Axes per Value =====
 
 // SEARCH: "distributed.DistributedFunction"

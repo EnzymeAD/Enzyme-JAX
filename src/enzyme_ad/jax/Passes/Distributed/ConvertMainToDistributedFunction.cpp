@@ -40,6 +40,33 @@ static TV_FactorGroup getOrCreatePartitioningAxisGroup(
   return axis::viewFactorsAsProduct(factor, axisBuilder, axisLoc);
 }
 
+// The factor-group value for one tensor dimension's axes.
+static TV_FactorGroup getDimensionAxisGroup(
+    ArrayRef<axis::AxisSymbol> dimSymbols,
+    ShardyLogicalAxisAnalysis &axisAnalysis, OpBuilder &axisBuilder,
+    Location axisLoc,
+    llvm::DenseMap<axis::AxisSymbol, TV_AxisFactor> &symbolToLogicalAxis) {
+  SmallVector<Value> factors;
+  for (axis::AxisSymbol symbol : dimSymbols) {
+    factors.push_back(getOrCreateLogicalAxisFactor(
+        symbol, axisAnalysis, axisBuilder, axisLoc, symbolToLogicalAxis));
+  }
+  return axis::viewFactorsAsProduct(factors, axisBuilder, axisLoc);
+}
+
+// One factor-group value per tensor dimension, as a cast's axes.
+static SmallVector<Value> getAxisGroups(
+    const TensorPartitioningAxes &dims, ShardyLogicalAxisAnalysis &axisAnalysis,
+    OpBuilder &axisBuilder, Location axisLoc,
+    llvm::DenseMap<axis::AxisSymbol, TV_AxisFactor> &symbolToLogicalAxis) {
+  SmallVector<Value> groups;
+  for (const auto &dimSymbols : dims) {
+    groups.push_back(getDimensionAxisGroup(
+        dimSymbols, axisAnalysis, axisBuilder, axisLoc, symbolToLogicalAxis));
+  }
+  return groups;
+}
+
 // Builds per-dimension sharding indices against a stable partitioning-axis
 // table.
 static IndexedTensorShardingAttr buildIndexedShardingAttr(
@@ -71,9 +98,10 @@ static IndexedTensorShardingAttr buildIndexedShardingAttr(
 }
 
 // Replaces a func.func with a distributed.function and preserves sharding
-// intent.
+// intent. With anchorResults, each yielded tensor passes through an
+// AnchorPartitioning naming its output contract axes (see below).
 static LogicalResult convertFunctionToDistributedFunction(
-    ModuleOp moduleOp, func::FuncOp mainFunc,
+    ModuleOp moduleOp, func::FuncOp mainFunc, bool anchorResults,
     ShardyLogicalAxisAnalysis &axisAnalysis, OpBuilder &axisBuilder,
     Location axisLoc,
     llvm::DenseMap<axis::AxisSymbol, TV_AxisFactor> &symbolToLogicalAxis) {
@@ -112,13 +140,16 @@ static LogicalResult convertFunctionToDistributedFunction(
 
   // Derive output sharding metadata from the yielded producer values.
   SmallVector<IndexedTensorShardingAttr> outputShardings;
+  SmallVector<std::optional<TensorPartitioningAxes>> outputPartitionings;
   outputShardings.reserve(returnOp.getNumOperands());
+  outputPartitionings.reserve(returnOp.getNumOperands());
   for (OpOperand &operand : returnOp->getOpOperands()) {
     auto tensorType = dyn_cast<RankedTensorType>(operand.get().getType());
     if (!tensorType) {
       outputShardings.push_back(IndexedTensorShardingAttr::get(
           ctx, SmallVector<DenseI64ArrayAttr>{},
           DenseI64ArrayAttr::get(ctx, llvm::ArrayRef<int64_t>{})));
+      outputPartitionings.push_back(std::nullopt);
       continue;
     }
 
@@ -132,6 +163,7 @@ static LogicalResult convertFunctionToDistributedFunction(
 
     outputShardings.push_back(buildIndexedShardingAttr(
         tensorType, *maybePartitioning, symbolToPartitioningAxisIdx));
+    outputPartitionings.push_back(std::move(maybePartitioning));
   }
 
   // Rebuild partitioning axis SSA operands in the same index order used above.
@@ -171,9 +203,39 @@ static LogicalResult convertFunctionToDistributedFunction(
     return failure();
   }
 
+  // An unannotated main's results are anchored to their output contract axes.
+  // ShardyLogicalAxisAnalysis anchors only arguments, through function
+  // metadata, so without the anchor the contract axes do not appear in the
+  // body and could land on any mesh factor, including one shared with another
+  // contract axis. Annotated mains already end in FreezeContracts' anchor, and
+  // a callee's results are anchored by their call site's cast.
   builder.setInsertionPoint(movedReturnOp);
-  auto yieldOp = builder.create<DistributedYieldOp>(
-      movedReturnOp.getLoc(), movedReturnOp.getOperands());
+  SmallVector<Value> yielded;
+  for (auto [operand, partitioning] :
+       llvm::zip_equal(movedReturnOp->getOpOperands(), outputPartitionings)) {
+    if (!anchorResults || !partitioning ||
+        operand.get().getDefiningOp<AnchorPartitioningOp>()) {
+      yielded.push_back(operand.get());
+      continue;
+    }
+    // Name the contract's own axis groups, not fresh products of them.
+    SmallVector<Value> groups;
+    for (const auto &dimSymbols : *partitioning) {
+      if (dimSymbols.size() == 1) {
+        groups.push_back(orderedPartitioningAxes[symbolToPartitioningAxisIdx.at(
+            dimSymbols.front())]);
+      } else {
+        groups.push_back(getDimensionAxisGroup(dimSymbols, axisAnalysis,
+                                               axisBuilder, axisLoc,
+                                               symbolToLogicalAxis));
+      }
+    }
+    yielded.push_back(builder.create<AnchorPartitioningOp>(
+        movedReturnOp.getLoc(), operand.get().getType(), operand.get(),
+        groups));
+  }
+  auto yieldOp =
+      builder.create<DistributedYieldOp>(movedReturnOp.getLoc(), yielded);
   axisAnalysis.markRewrite(movedReturnOp, yieldOp);
   movedReturnOp.erase();
 
@@ -205,22 +267,6 @@ struct ConvertMainToDistributedFunctionPass
   };
   llvm::DenseMap<Operation *, CalleeBinding> calleeBindings;
 
-  // One factor-group value per tensor dimension, as a cast's axes.
-  SmallVector<Value> getAxisGroups(const TensorPartitioningAxes &dims,
-                                   ShardyLogicalAxisAnalysis &axisAnalysis) {
-    SmallVector<Value> groups;
-    for (const auto &dimSymbols : dims) {
-      SmallVector<Value> factors;
-      for (axis::AxisSymbol symbol : dimSymbols) {
-        factors.push_back(getOrCreateLogicalAxisFactor(
-            symbol, axisAnalysis, *axisBuilder, *axisLoc, symbolToLogicalAxis));
-      }
-      groups.push_back(
-          axis::viewFactorsAsProduct(factors, *axisBuilder, *axisLoc));
-    }
-    return groups;
-  }
-
   // Computes a callee's binding once, from the analysis, for all its calls.
   FailureOr<CalleeBinding *>
   getCalleeBinding(DistributedFunctionOp callee,
@@ -238,7 +284,8 @@ struct ConvertMainToDistributedFunctionPass
         if (!dims) {
           return false;
         }
-        groups = getAxisGroups(*dims, axisAnalysis);
+        groups = getAxisGroups(*dims, axisAnalysis, *axisBuilder, *axisLoc,
+                               symbolToLogicalAxis);
       }
       dimsList.push_back(std::move(dims));
       groupsList.push_back(std::move(groups));
@@ -445,8 +492,8 @@ struct ConvertMainToDistributedFunctionPass
 
     for (func::FuncOp func : funcs) {
       if (failed(convertFunctionToDistributedFunction(
-              moduleOp, func, axisAnalysis, *axisBuilder, *axisLoc,
-              symbolToLogicalAxis))) {
+              moduleOp, func, /*anchorResults=*/func == mainFunc, axisAnalysis,
+              *axisBuilder, *axisLoc, symbolToLogicalAxis))) {
         signalPassFailure();
         return;
       }

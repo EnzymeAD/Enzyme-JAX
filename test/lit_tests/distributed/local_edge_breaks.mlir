@@ -20,6 +20,7 @@
 // BREAK-NEXT: %{{[0-9]+}} : [%[[ROW]]] [%[[COL]]]
 // BREAK-NEXT: %{{[0-9]+}} : [a{{[0-9]+}}(unshardable)] [%[[COL]]]
 // BREAK-NEXT: %{{[0-9]+}} : [%[[ROW]]] [%[[COL]]]
+// BREAK-NEXT: %{{[0-9]+}} : [%[[ROW]]] [%[[COL]]]
 // SPREAD-LABEL: ===== Logical Axes per Value
 // SPREAD-NEXT: %arg0 : [%{{[0-9]+}}(unshardable)] [%{{[0-9]+}}(unshardable)]
 // IR-LABEL: module @two_iota
@@ -48,7 +49,8 @@ module @two_iota {
 // BREAK-NEXT: %arg0 : [%[[ROW:[0-9]+]]] [%[[COL:[0-9]+]]]
 // BREAK-NEXT: %{{[0-9]+}} : [%[[ROW]]] [%[[COL]]]
 // BREAK-NEXT: %{{[0-9]+}} : [a{{[0-9]+}}(unshardable)] [%[[COL]]]
-// BREAK-NEXT: %{{[0-9]+}} : [a{{[0-9]+}}] [%[[COL]]]
+// BREAK-NEXT: %{{[0-9]+}} : [%{{[0-9]+}}] [%[[COL]]]
+// BREAK-NEXT: %{{[0-9]+}} : [%{{[0-9]+}}] [%[[COL]]]
 // SPREAD-LABEL: ===== Logical Axes per Value
 // SPREAD-NEXT: %arg0 : [%{{[0-9]+}}(unshardable)] [%{{[0-9]+}}]
 // IR-LABEL: module @sort_dimension
@@ -80,7 +82,8 @@ module @sort_dimension {
 // BREAK-NEXT: %arg1 : [%{{[0-9]+}}] [%[[COL]]]
 // BREAK-NEXT: %{{[0-9]+}} : [%[[X]]] [%[[COL]]]
 // BREAK-NEXT: %{{[0-9]+}} : [a{{[0-9]+}}(unshardable)] [%[[COL]]]
-// BREAK-NEXT: %{{[0-9]+}} : [a{{[0-9]+}}] [%[[COL]]]
+// BREAK-NEXT: %{{[0-9]+}} : [%{{[0-9]+}}] [%[[COL]]]
+// BREAK-NEXT: %{{[0-9]+}} : [%{{[0-9]+}}] [%[[COL]]]
 // SPREAD-LABEL: ===== Logical Axes per Value
 // SPREAD-NEXT: %arg0 : [%{{[0-9]+}}(unshardable)] [%{{[0-9]+}}]
 // SPREAD-NEXT: %arg1 : [%{{[0-9]+}}(unshardable)] [%{{[0-9]+}}]
@@ -110,7 +113,8 @@ module @concat_dimension {
 // BREAK-NEXT: %arg0 : [%[[ROW:[0-9]+]]] [%[[COL:[0-9]+]]]
 // BREAK-NEXT: %{{[0-9]+}} : [%[[ROW]]] [%[[COL]]]
 // BREAK-NEXT: %{{[0-9]+}} : [%[[ROW]]] [a{{[0-9]+}}(unshardable)]
-// BREAK-NEXT: %{{[0-9]+}} : [%[[ROW]]] [a{{[0-9]+}}]
+// BREAK-NEXT: %{{[0-9]+}} : [%[[ROW]]] [%{{[0-9]+}}]
+// BREAK-NEXT: %{{[0-9]+}} : [%[[ROW]]] [%{{[0-9]+}}]
 // SPREAD-LABEL: ===== Logical Axes per Value
 // SPREAD-NEXT: %arg0 : [%{{[0-9]+}}] [%{{[0-9]+}}(unshardable)]
 // IR-LABEL: module @fft_dimension
@@ -140,8 +144,9 @@ module @fft_dimension {
 // BREAK-NEXT: %{{[0-9]+}} : [%[[MAJOR]], %[[MINOR]]]
 // BREAK-NEXT: %{{[0-9]+}} : [%[[MAJOR]]] [%[[MINOR]]]
 // BREAK-NEXT: %{{[0-9]+}} : [%[[MAJOR]]] [a{{[0-9]+}}(unshardable)]
-// BREAK-NEXT: %{{[0-9]+}} : [%[[MAJOR]], a[[SORTED:[0-9]+]]]
-// BREAK-NEXT: %{{[0-9]+}} : [%[[MAJOR]], a[[SORTED]]]
+// BREAK-NEXT: %{{[0-9]+}} : [%[[MAJOR]], %[[SORTED:[0-9]+]]]
+// BREAK-NEXT: %{{[0-9]+}} : [%[[MAJOR]], %[[SORTED]]]
+// BREAK-NEXT: %{{[0-9]+}} : [%[[MAJOR]], %[[SORTED]]]
 // SPREAD-LABEL: ===== Logical Axes per Value
 // SPREAD-NEXT: %arg0 : [%{{[0-9]+}}, %{{[0-9]+}}(unshardable)]
 // IR-LABEL: module @sort_minor_of_reshaped

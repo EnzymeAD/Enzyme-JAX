@@ -20,4 +20,5 @@ module {
 // CHECK: %[[C:.*]] = distributed.Collective %[[LOCAL]] {{.*}} reduces ()
 // CHECK: %[[AWAIT:.*]] = distributed.Await %[[C]]
 // CHECK: %[[RES:.*]] = distributed.CastLocalToGlobal %[[AWAIT]]
-// CHECK: distributed.DistributedYield (%[[RES]] : tensor<8x8xf32>)
+// CHECK: %[[ANCHORED:.*]] = distributed.AnchorPartitioning %[[RES]]
+// CHECK-NEXT: distributed.DistributedYield (%[[ANCHORED]] : tensor<8x8xf32>)
