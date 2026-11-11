@@ -110,8 +110,8 @@ struct PrintCollectivePlanPass
       collective->emitRemark() << describeNormalizedCollective(*normalized);
       if (!chain)
         return;
-      // Removes the candidates whose kind is disabled, so the alternatives a
-      // cost-minimizing search never selects can still be exercised.
+      // Removes the candidates whose kind is disabled, so the alternatives
+      // that are only sometimes cheaper can be exercised on their own.
       std::vector<PrimitiveKind> disabled;
       if (disableAllToAll)
         disabled.push_back(PrimitiveKind::AllToAll);

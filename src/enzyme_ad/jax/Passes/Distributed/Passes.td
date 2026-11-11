@@ -988,10 +988,11 @@ def PrintCollectivePlanPass
     Option<"disablePeelVariants", "disable-peel-variants", "bool", "false",
            "With chain: do not offer a peel for a (Reduced, Replicate) atom, "
            "so it is always a flat all-reduce">,
-    Option<"groupedSteps", "grouped-steps", "bool", "false",
+    Option<"groupedSteps", "grouped-steps", "bool", "true",
            "With chain: also offer steps that advance several units of one "
            "kind on one physical axis at once (all-gather, all-to-all, "
-           "all-reduce, reduce-scatter)">,
+           "all-reduce, reduce-scatter); false offers single-atom steps "
+           "only">,
     Option<"kOrder", "k-order", "int64_t", "-1",
            "With chain: run the heuristic step orderer, expanding only the "
            "top N candidates of the lowest size tier at each state (N = 1 is "
@@ -1023,13 +1024,15 @@ def PrintCollectivePlanPass
     MeshCostParams over the mesh axes' extents, with the bandwidths option
     overriding per-axis bandwidth. disable-all-to-all and
     disable-reduce-scatter exercise the gather + slice and all-reduce + slice
-    alternatives, which a cost-minimizing search never selects.
+    alternatives, which the search selects only where they are cheaper (for
+    example a gather that unblocks a slice, which then shrinks the payload of
+    a later gather).
     disable-relay-variants restricts mesh-coupled components to the
     half-split so the baseline can be compared with the cheaper variants.
     disable-peel-variants restricts a (Reduced, Replicate) atom to the flat
     all-reduce so that baseline can be compared with the peel.
-    grouped-steps lets one collective advance several atoms of one physical
-    axis, priced over the product of their extents.
+    grouped-steps (on by default) lets one collective advance several atoms
+    of one physical axis, priced over the product of their extents.
     k-order, k-variant and max-states supply a PlanBudget to the decomposer;
     giving any of them (a nonnegative value) switches the heuristic step
     orderer on, with the unset ones unlimited. Without any, the search is

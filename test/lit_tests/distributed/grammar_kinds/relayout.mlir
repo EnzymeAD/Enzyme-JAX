@@ -457,7 +457,7 @@ func.func @unaligned_with_mesh(%arg: !distributed.tensor<f32>) -> !distributed.t
 
 // -----
 
-// Three digits over a 4-way and a 2-way physical axis move from dimension 0 to dimension 1.
+// Three digits over a 4-way and a 2-way physical axis move from dimension 0 to dimension 1. The two digits of the 4-way axis are one all-to-all over its four devices.
 // PART: error: part 0 differs from the lowering: collective
 // PART: payload bytes: 65
 // PART: against
@@ -471,9 +471,8 @@ func.func @unaligned_with_mesh(%arg: !distributed.tensor<f32>) -> !distributed.t
 // CHECK-NEXT: return %[[RESULT]]
 // LOWERED-LABEL: func.func private @main_per_device(
 // LOWERED-SAME: %[[ARG:.*]]: tensor<1x8xf32>) -> tensor<8x1xf32>
-// LOWERED: "stablehlo.all_to_all"({{.*}}replica_groups = dense<{{\[\[0, 4\], \[1, 5\], \[2, 6\], \[3, 7\]\]}}>
-// LOWERED: "stablehlo.all_to_all"({{.*}}replica_groups = dense<{{\[\[0, 2\], \[1, 3\], \[4, 6\], \[5, 7\]\]}}>
 // LOWERED: "stablehlo.all_to_all"({{.*}}replica_groups = dense<{{\[\[0, 1\], \[2, 3\], \[4, 5\], \[6, 7\]\]}}>
+// LOWERED: "stablehlo.all_to_all"({{.*}}replica_groups = dense<{{\[\[0, 2, 4, 6\], \[1, 3, 5, 7\]\]}}>{{.*}}split_count = 4
 // LOWERED-NOT: {{distributed\.[A-Z]}}
 // LOWERED-NOT: {{axis\.}}
 // PARTS: part collective, element bytes 4

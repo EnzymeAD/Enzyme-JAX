@@ -25,6 +25,10 @@ namespace mlir::enzyme::distributed {
 //     shrink the dimension of the digit they place by the atom's extent;
 //   - an all-gather and the concat half of an all-to-all grow an extent-1
 //     dimension the caller inserted where the gathered digit belongs;
+//   - a step over several atoms of one axis (D1, D8) does the same on one
+//     dimension that merges the atoms' digits, by the product of the extents;
+//     the caller merges the placed digits into that dimension beforehand and
+//     splits the grown one afterwards;
 //   - an all-reduce and a permute keep the operand's shape;
 //   - a peel (CollectiveDecomposer.h's D17) scatters and later gathers one
 //     dimension that the caller merged from factors of digits that stay
@@ -67,19 +71,23 @@ Value buildAllReduceStep(OpBuilder &builder, Location loc, Value operand,
                          ArrayRef<PhysicalCommAxisType> meshAxisTypes,
                          Region &reductionBody);
 
-// Divides `dimension` by the atom's extent.
+// Divides `dimension` by the product of the step's atoms' extents.
 Value buildReduceScatterStep(OpBuilder &builder, Location loc, Value operand,
                              const PrimitiveStep &step, int64_t dimension,
                              ArrayRef<PhysicalCommAxisType> meshAxisTypes,
                              Region &reductionBody);
 
-// Multiplies `dimension` by the atom's extent.
+// Multiplies `dimension` by the product of the step's atoms' extents. The
+// group's members are ordered by their atoms' coordinates, the first atom
+// most significant, so a step over several atoms leaves that dimension as the
+// atoms' digits merged in step-atom order.
 Value buildAllGatherStep(OpBuilder &builder, Location loc, Value operand,
                          const PrimitiveStep &step, int64_t dimension,
                          ArrayRef<PhysicalCommAxisType> meshAxisTypes);
 
-// Divides `splitDimension` and multiplies `concatDimension` by the atom's
-// extent.
+// Divides `splitDimension` and multiplies `concatDimension` by the product of
+// the step's atoms' extents. Both dimensions merge the atoms' digits in
+// step-atom order, as for buildAllGatherStep.
 Value buildAllToAllStep(OpBuilder &builder, Location loc, Value operand,
                         const PrimitiveStep &step, int64_t splitDimension,
                         int64_t concatDimension,

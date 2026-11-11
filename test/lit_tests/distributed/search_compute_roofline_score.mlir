@@ -16,11 +16,11 @@
 //   four-way sharded      262144 / 10 =  26214.4
 // so sharding the compute pays for a collective. Candidates (collective costs
 // as derived in search_collective_cost_score.mlir: 6164, 6328, or the
-// two-hop 12656):
+// 4-way all-reduce 7655):
 //   unsharded, no collective                       104857.6
 //   two-way sharded, no collective                  52428.8
 //   two-way sharded + 6328 all-reduce        52428.8 + 6328 = 58756.8
-//   four-way sharded + 12656 all-reduce     26214.4 + 12656 = 38870.4
+//   four-way sharded + 7655 all-reduce      26214.4 + 7655 = 33869.4
 //   four-way sharded + 6164 all-reduce       26214.4 + 6164 = 32378.4
 //   four-way sharded, no collective                  26214.4
 // The unsharded candidate is the worst of the collective-free ones and loses
@@ -34,8 +34,8 @@
 // COMPUTE-DAG: // kernels: 5.242880e+04, collectives: 0.000000e+00
 // COMPUTE-DAG: // Search candidate (ok, score=-5.875680e+04):
 // COMPUTE-DAG: // kernels: 5.242880e+04, collectives: 6.328000e+03
-// COMPUTE-DAG: // Search candidate (ok, score=-3.887040e+04):
-// COMPUTE-DAG: // kernels: 2.621440e+04, collectives: 1.265600e+04
+// COMPUTE-DAG: // Search candidate (ok, score=-3.386940e+04):
+// COMPUTE-DAG: // kernels: 2.621440e+04, collectives: 7.655000e+03
 // COMPUTE-DAG: // Search candidate (ok, score=-3.237840e+04):
 // COMPUTE-DAG: // kernels: 2.621440e+04, collectives: 6.164000e+03
 // COMPUTE-DAG: // Search candidate (ok, score=-2.621440e+04):
@@ -47,15 +47,12 @@
 // round costs 6000 + V/0.001 (launchLatency + roundLatency + V/bandwidth),
 // and compute at F = 1e12 FLOP/ns takes about a millionth of a nanosecond
 // (unsharded 1048576/1e12 = 1.048576e-06, four-way sharded 2.62144e-07). At
-// this tiny bandwidth the decomposer's cost-minimizing choice for the 4-way
-// collective flips from the two-hop all-reduce pair (the COMPUTE case above,
-// or search_collective_cost_score.mlir's mesh) to a
-// reduce-scatter/all-reduce/all-gather chain of three quarter-payload
-// (8192-byte) steps, since that minimizes total bytes moved rather than round
-// count:
+// this tiny bandwidth transfer dominates: the 4-way collective is one
+// all-reduce over both atoms of the axis, moving 2 * 3/4 * 16384 = 24576 bytes
+// in one step of 9000 latency:
 //   2-way all-reduce, 8192-byte tile:  6000 + 8192/0.001   =  8198000
 //   2-way all-reduce, 16384-byte tile: 6000 + 16384/0.001  = 16390000
-//   4-way, three 8192-byte steps:      3 * (6000 + 8192/0.001) = 24594000
+//   4-way all-reduce, 16384-byte tile: 9000 + 24576/0.001  = 24585000
 // Every candidate with a collective is dominated by it, and the winner needs
 // none (score -2.62144e-07, tied across every collective-free sharding).
 //
@@ -63,8 +60,8 @@
 // NETWORK-DAG: // kernels: 2.621440e-07, collectives: 8.198000e+06
 // NETWORK-DAG: // Search candidate (ok, score=-1.639000e+07):
 // NETWORK-DAG: // kernels: 5.242880e-07, collectives: 1.639000e+07
-// NETWORK-DAG: // Search candidate (ok, score=-2.459400e+07):
-// NETWORK-DAG: // kernels: 2.621440e-07, collectives: 2.459400e+07
+// NETWORK-DAG: // Search candidate (ok, score=-2.458500e+07):
+// NETWORK-DAG: // kernels: 2.621440e-07, collectives: 2.458500e+07
 // NETWORK-DAG: // Best search candidate (ok, score=-2.621440e-07):
 
 module {

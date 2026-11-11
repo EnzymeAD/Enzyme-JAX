@@ -50,9 +50,13 @@ RankedTensorType growDimension(Type type, int64_t dimension, int64_t extent) {
   return RankedTensorType::get(shape, ranked.getElementType());
 }
 
-int64_t extentOf(const PrimitiveStep &step) {
-  assert(step.atoms.size() == 1 && "expected one mesh atom per step (D1)");
-  return static_cast<int64_t>(step.atoms.front().extent);
+// The number of devices in each of the step's replica groups: the product of
+// its atoms' extents.
+int64_t groupExtent(const PrimitiveStep &step) {
+  int64_t extent = 1;
+  for (const StepAtom &atom : step.atoms)
+    extent *= static_cast<int64_t>(atom.extent);
+  return extent;
 }
 
 } // namespace
@@ -119,7 +123,7 @@ Value buildReduceScatterStep(OpBuilder &builder, Location loc, Value operand,
                              ArrayRef<PhysicalCommAxisType> meshAxisTypes,
                              Region &reductionBody) {
   RankedTensorType resultType =
-      shrinkDimension(operand.getType(), dimension, extentOf(step));
+      shrinkDimension(operand.getType(), dimension, groupExtent(step));
   Attribute replicaGroups =
       createReplicaGroupsFromStepAtoms(step.atoms, meshAxisTypes, builder);
 
@@ -136,7 +140,7 @@ Value buildAllGatherStep(OpBuilder &builder, Location loc, Value operand,
                          const PrimitiveStep &step, int64_t dimension,
                          ArrayRef<PhysicalCommAxisType> meshAxisTypes) {
   RankedTensorType resultType =
-      growDimension(operand.getType(), dimension, extentOf(step));
+      growDimension(operand.getType(), dimension, groupExtent(step));
   Attribute replicaGroups =
       createReplicaGroupsFromStepAtoms(step.atoms, meshAxisTypes, builder);
 
@@ -152,7 +156,7 @@ Value buildAllToAllStep(OpBuilder &builder, Location loc, Value operand,
                         const PrimitiveStep &step, int64_t splitDimension,
                         int64_t concatDimension,
                         ArrayRef<PhysicalCommAxisType> meshAxisTypes) {
-  int64_t extent = extentOf(step);
+  int64_t extent = groupExtent(step);
   RankedTensorType resultType =
       growDimension(shrinkDimension(operand.getType(), splitDimension, extent),
                     concatDimension, extent);
@@ -333,9 +337,10 @@ Value buildPermuteStep(OpBuilder &builder, Location loc, Value operand,
 Value buildLocalSliceStep(OpBuilder &builder, Location loc, Value operand,
                           const PrimitiveStep &step, int64_t dimension,
                           ArrayRef<PhysicalCommAxisType> meshAxisTypes) {
+  assert(step.atoms.size() == 1 && "a local slice has exactly one atom");
   const StepAtom &atom = step.atoms.front();
   RankedTensorType resultType =
-      shrinkDimension(operand.getType(), dimension, extentOf(step));
+      shrinkDimension(operand.getType(), dimension, groupExtent(step));
 
   // The atom's own digit of this device's coordinate.
   Value axisCoordinate =

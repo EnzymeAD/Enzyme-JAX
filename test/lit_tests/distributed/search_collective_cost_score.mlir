@@ -39,9 +39,9 @@
 //     partial tile): 6000 + round(16384/50) = 6000 + 328 = 6328, plus the
 //     0.524288 kernel: 6328.524288.
 //   - contracting sharded 4 ways: the physical axis's <2,2> x <2,1> factor
-//     decomposition makes this two sequential 2-way all-reduces of the full
-//     16384-byte tile rather than one 4-way primitive, so its cost is twice a
-//     single hop: 2 * 6328 = 12656, plus the 0.262144 kernel: 12656.262144.
+//     decomposition gives two reduced atoms of one axis, which the planner
+//     reduces in one 4-way all-reduce of the full 16384-byte tile (one launch
+//     rather than two): 7655, plus the 0.262144 kernel: 7655.262144.
 //
 // Several collective-free candidates (splitting the output 4 ways in
 // different dimension combinations) tie for the best score, -0.262144. A sum
@@ -60,9 +60,9 @@
 // A 2-way all-reduce of the 16384-byte 64x64 partial tile: 6328.
 // CHECK-DAG: // Search candidate (ok, score=-6.328524e+03):
 // CHECK-DAG: // kernels: 5.242880e-01, collectives: 6.328000e+03
-// The 4-way contracting split: two sequential 2-way all-reduces, 2 * 6328.
-// CHECK-DAG: // Search candidate (ok, score=-1.265626e+04):
-// CHECK-DAG: // kernels: 2.621440e-01, collectives: 1.265600e+04
+// The 4-way contracting split: one all-reduce over both atoms of the axis.
+// CHECK-DAG: // Search candidate (ok, score=-7.655262e+03):
+// CHECK-DAG: // kernels: 2.621440e-01, collectives: 7.655000e+03
 // The best candidates need no collective and shard the compute four ways.
 // CHECK-DAG: // Best search candidate (ok, score=-2.621440e-01):
 

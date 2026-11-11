@@ -57,9 +57,9 @@ namespace mlir::enzyme::distributed {
 // They extend the network model N1..N9 of CollectiveCost.h. Each names the
 // labels it depends on.
 //   D1  A gather, all-to-all or slice runs on one physical axis (N1, N5: only
-//       a permute spans axes) and steps are not split into rounds. By default
-//       each is one mesh atom's step. With PlanOptions::groupedSteps, a gather
-//       or all-to-all may also advance several atoms of one axis at once: the
+//       a permute spans axes) and steps are not split into rounds. A step is
+//       one mesh atom's, or, with PlanOptions::groupedSteps (the default), a
+//       gather or all-to-all may advance several atoms of one axis at once: the
 //       footprint is priced over the product of their extents (N2, N6), so a
 //       group pays one launch and at most the sum of its members' rounds. A
 //       group is offered only where, for an all-to-all or reduce-scatter, the
@@ -108,15 +108,14 @@ namespace mlir::enzyme::distributed {
 //       tile-to-tile atoms (see D10).
 //   D8  Every reduced atom is its own unit, (Reduced, Replicate) an all-reduce
 //       and (Reduced, Tile) a reduce-scatter onto that atom's tile atom (N1,
-//       N5). By default each is its own single-axis step and several reduced
-//       atoms are ordered by the DP like any other units (D6). With
-//       PlanOptions::groupedSteps, the all-reduces (or reduce-scatters) of
-//       several atoms of one axis may also be one step over the product of
-//       their extents, under the same readiness and divisibility rules as
-//       D1; a (Reduced, Tile) atom's all-reduce half joins an all-reduce
-//       group. A reduce-scatter divides the payload by its extent like a slice
-//       (D3) but costs time; an all-reduce keeps the payload. Combining values
-//       is free (N8).
+//       N5). Each is a single-axis step and several reduced atoms are ordered
+//       by the DP like any other units (D6). With PlanOptions::groupedSteps
+//       (the default), the all-reduces (or reduce-scatters) of several atoms of
+//       one axis may also be one step over the product of their extents, under
+//       the same readiness and divisibility rules as D1; a (Reduced, Tile)
+//       atom's all-reduce half joins an all-reduce group. A reduce-scatter
+//       divides the payload by its extent like a slice (D3) but costs time; an
+//       all-reduce keeps the payload. Combining values is free (N8).
 //   D9  Only reductions whose body is a single recognized associative and
 //       commutative kind (add, min, max, mul, and, or, xor) are decomposed,
 //       because the log-round algorithms combine partial results in an
@@ -304,9 +303,9 @@ struct PlanOptions {
   bool peelVariants = true;
   // Offer steps that advance several units of one kind on one physical axis
   // at once (D1, D8), besides the single-unit steps. Off, plan() returns the
-  // chains of single-atom steps. Lowering does not support chains with
-  // grouped steps.
-  bool groupedSteps = false;
+  // chains of single-atom steps. Pricing and lowering must plan with the same
+  // options so that the lowered chain is the priced one.
+  bool groupedSteps = true;
   // Unset (default): plan() runs the exact search. Set: the search is bounded
   // by the heuristic step orderer and limits in PlanBudget.
   std::optional<PlanBudget> budget;
@@ -408,8 +407,8 @@ struct PieceRelabel {
 // ordered list, major-first in the row-major order of the per-device payload:
 //   - initially the input tile atoms, in (dim, atom) order;
 //   - a slice, reduce-scatter or all-to-all removes the digit it places
-//     (digitToPlace) wherever it sits;
-//   - a gather or all-to-all inserts the digit it gathers (digitToGather) at
+//     (digitsToPlace) wherever it sits;
+//   - a gather or all-to-all inserts the digits it gathers (digitsToGather) at
 //     insertPosition;
 //   - an all-reduce, a permute and both halves of a peel (D17) leave the list
 //     unchanged;
@@ -455,14 +454,15 @@ public:
   // digit goes after the last local digit that precedes it in outputOrder, and
   // minor-most when it is outside outputOrder.
   size_t insertPosition(int digit) const;
-  // The digit a slice, all-to-all or reduce-scatter on a single atom moves out
-  // of the tile onto that atom; nullopt for every other step, and for a peel's
-  // reduce-scatter. It depends only on the atom's output role.
-  std::optional<int> digitToPlace(const PrimitiveStep &step) const;
-  // The digit a gather or all-to-all brings into the tile: the one its atom
-  // holds now. nullopt for every other step, and for a gather that closes a
-  // peel.
-  std::optional<int> digitToGather(const PrimitiveStep &step) const;
+  // The digits a slice, all-to-all or reduce-scatter moves out of the tile
+  // onto the step's atoms, one per atom in the step's atom order; empty for
+  // every other step, and for a peel's reduce-scatter. A digit depends only on
+  // its atom's output role.
+  std::vector<int> digitsToPlace(const PrimitiveStep &step) const;
+  // The digits a gather or all-to-all brings into the tile, one per atom in
+  // the step's atom order: the one each atom holds now. Empty for every other
+  // step, and for a gather that closes a peel.
+  std::vector<int> digitsToGather(const PrimitiveStep &step) const;
 
   // Checks `step`'s preconditions and payloads and advances the model. A step
   // over several atoms (D1, D8) places only digits that were local before it
@@ -489,7 +489,7 @@ private:
   int digitOfOutRole(const MeshAtomRole &role) const;
   bool findMeshAtom(const StepAtom &atom, size_t &index,
                     std::string &why) const;
-  size_t stepMeshAtom(const PrimitiveStep &step) const;
+  std::vector<size_t> stepMeshAtoms(const PrimitiveStep &step) const;
   bool isLocal(int digit) const;
   int64_t localPayload() const;
   void gatherIntoTile(int digit);

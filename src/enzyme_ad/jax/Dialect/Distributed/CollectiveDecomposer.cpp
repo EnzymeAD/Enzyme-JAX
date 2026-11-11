@@ -1627,45 +1627,56 @@ bool ChainDigitModel::findMeshAtom(const StepAtom &atom, size_t &index,
   return false;
 }
 
-// The mesh atom of a single-atom step the model has accepted or will accept.
-size_t ChainDigitModel::stepMeshAtom(const PrimitiveStep &step) const {
-  assert(step.atoms.size() == 1 && "expected a single-atom step");
-  size_t x;
-  std::string why;
-  bool found = findMeshAtom(step.atoms.front(), x, why);
-  assert(found && "the step's atom is a mesh atom of the collective");
-  (void)found;
-  return x;
+// The mesh atoms of a step the model has accepted or will accept, in the
+// step's atom order.
+std::vector<size_t>
+ChainDigitModel::stepMeshAtoms(const PrimitiveStep &step) const {
+  std::vector<size_t> meshAtoms;
+  for (const StepAtom &atom : step.atoms) {
+    size_t x;
+    std::string why;
+    bool found = findMeshAtom(atom, x, why);
+    assert(found && "the step's atom is a mesh atom of the collective");
+    (void)found;
+    meshAtoms.push_back(x);
+  }
+  return meshAtoms;
 }
 
-std::optional<int>
-ChainDigitModel::digitToPlace(const PrimitiveStep &step) const {
+std::vector<int>
+ChainDigitModel::digitsToPlace(const PrimitiveStep &step) const {
   switch (step.kind) {
   case PrimitiveKind::LocalSlice:
   case PrimitiveKind::AllToAll:
   case PrimitiveKind::ReduceScatter: {
-    int required = requiredOccupant[stepMeshAtom(step)];
-    if (required == kNone)
-      return std::nullopt;
-    return required;
+    std::vector<int> digits;
+    for (size_t x : stepMeshAtoms(step))
+      if (requiredOccupant[x] != kNone)
+        digits.push_back(requiredOccupant[x]);
+    assert((digits.empty() || digits.size() == step.atoms.size()) &&
+           "a grouped step places a digit on every atom");
+    return digits;
   }
   case PrimitiveKind::AllGather:
   case PrimitiveKind::AllReduce:
   case PrimitiveKind::Permute:
-    return std::nullopt;
+    return {};
   }
   llvm_unreachable("covered switch");
 }
 
-std::optional<int>
-ChainDigitModel::digitToGather(const PrimitiveStep &step) const {
+std::vector<int>
+ChainDigitModel::digitsToGather(const PrimitiveStep &step) const {
   if (step.kind != PrimitiveKind::AllGather &&
       step.kind != PrimitiveKind::AllToAll)
-    return std::nullopt;
-  int held = occupant[stepMeshAtom(step)];
-  if (held == kNone)
-    return std::nullopt;
-  return held;
+    return {};
+  std::vector<int> digits;
+  for (size_t x : stepMeshAtoms(step))
+    if (occupant[x] != kNone)
+      digits.push_back(occupant[x]);
+  assert((digits.empty() || digits.size() == step.atoms.size()) &&
+         "a grouped step gathers a digit from every atom");
+  return digits;
 }
 
 // Moves `digit` from its mesh atom into the tile. Only the piece the digit

@@ -64,15 +64,13 @@ module @piece_digits_in_two_dimensions {
 
 // -----
 
-// A mesh digit of 4 between local digits of 3 forms two pieces: each is relabeled right after the gather that completes it, the first from dimensions 1 and 2 (4x36 as 3x2x24) and the second from dimensions 4, 5 and 6 (3x2x24 as 4x36), and the slices follow on the new digits.
+// A mesh digit of 4 between local digits of 3 forms two pieces. The three mesh atoms share one 16-wide axis, so they are gathered by one all_gather over all 16 devices, split into the three digits. Each digit is then transposed to its position and each piece is relabeled once the digits that complete it are local: the first from dimensions 1 and 2 (4x36 as 3x2x24) and the second from the last three (3x2x24 as 4x36), and the slices follow on the new digits.
 // CHECK-LABEL: module @piece_mesh_digit_between_local_digits {
-// CHECK: %[[FIRST:.+]] = "stablehlo.all_gather"({{.*}}all_gather_dim = 1 : i64{{.*}}: (tensor<2x1x36x3x24xf32>) -> tensor<2x4x36x3x24xf32>
-// CHECK-NEXT: %[[FIRST_RELABEL:.+]] = stablehlo.reshape %[[FIRST]] : (tensor<2x4x36x3x24xf32>) -> tensor<2x3x2x24x3x24xf32>
-// CHECK-NEXT: %[[UNIT:.+]] = stablehlo.reshape %[[FIRST_RELABEL]] : (tensor<2x3x2x24x3x24xf32>) -> tensor<2x3x2x24x3x1x24xf32>
-// CHECK-NEXT: %[[SECOND:.+]] = "stablehlo.all_gather"(%[[UNIT]]) <{all_gather_dim = 5 : i64{{.*}}: (tensor<2x3x2x24x3x1x24xf32>) -> tensor<2x3x2x24x3x2x24xf32>
-// CHECK-NEXT: %[[SECOND_RELABEL:.+]] = stablehlo.reshape %[[SECOND]] : (tensor<2x3x2x24x3x2x24xf32>) -> tensor<2x3x2x24x4x36xf32>
-// CHECK: stablehlo.dynamic_slice %[[SECOND_RELABEL]], {{.*}}sizes = [2, 3, 2, 24, 1, 36] {{.*}}-> tensor<2x3x2x24x1x36xf32>
-// CHECK: stablehlo.dynamic_slice {{.*}}sizes = [2, 3, 1, 24, 36] {{.*}}-> tensor<2x3x1x24x36xf32>
+// CHECK: %[[GATHERED:.+]] = "stablehlo.all_gather"({{.*}}all_gather_dim = 4 : i64{{.*}}replica_groups = dense<{{\[\[}}0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15{{\]\]}}>{{.*}}: (tensor<36x2x3x24x1xf32>) -> tensor<36x2x3x24x16xf32>
+// CHECK-NEXT: %[[DIGITS:.+]] = stablehlo.reshape %[[GATHERED]] : (tensor<36x2x3x24x16xf32>) -> tensor<36x2x3x24x2x4x2xf32>
+// CHECK: stablehlo.reshape {{.*}} -> tensor<2x3x2x24x2x3x24x2xf32>
+// CHECK: %[[SECOND_RELABEL:.+]] = stablehlo.reshape {{.*}} -> tensor<2x3x2x24x2x4x36xf32>
+// CHECK: stablehlo.dynamic_slice %[[SECOND_RELABEL]], {{.*}}sizes = [2, 3, 2, 24, 1, 4, 36]
 module @piece_mesh_digit_between_local_digits {
   distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<16, 1>]
   func.func @main() { return }

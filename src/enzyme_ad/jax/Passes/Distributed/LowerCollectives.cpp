@@ -272,8 +272,8 @@ SmallVector<int> peelFreeDigits(const ChainDigitModel &model,
     if (step.kind == PrimitiveKind::AllGather &&
         isSameAtom(step.atoms.front(), atom))
       break;
-    if (std::optional<int> placed = model.digitToPlace(step))
-      leaving.insert(*placed);
+    for (int placed : model.digitsToPlace(step))
+      leaving.insert(placed);
   }
   assert(close < chain.size() && "an all-gather on its atom closes a peel");
   SmallVector<int> free;
@@ -289,6 +289,113 @@ Value transposeTo(OpBuilder &builder, Location loc, Value tensor,
       loc, tensor, builder.getDenseI64ArrayAttr(permutation));
 }
 
+// Device-local reshapes and transposes around a step over several atoms of
+// one axis (D1, D8). The collective acts on one dimension per group, so the
+// digits it places are merged into one dimension first and the digits it
+// gathers are split out of one afterwards (a gather's are split inline in
+// lowerGroupedGather). These extra views move no data between devices and are
+// not priced, though a backend may copy.
+
+// The placed digits merged into one dimension of a tensor.
+// The permutation of a rank-`rank` tensor that moves the dimensions
+// `positions`, in that order, to where the lowest of them was, and keeps the
+// other dimensions in order.
+SmallVector<int64_t> permutationGathering(size_t rank,
+                                          ArrayRef<size_t> positions) {
+  size_t first = *llvm::min_element(positions);
+  SmallVector<int64_t> permutation;
+  for (size_t dimension = 0; dimension < rank; ++dimension)
+    if (!llvm::is_contained(positions, dimension))
+      permutation.push_back(static_cast<int64_t>(dimension));
+  permutation.insert(permutation.begin() + first, positions.begin(),
+                     positions.end());
+  return permutation;
+}
+
+struct MergedPlacement {
+  // The elements in the merged layout, in any shape (a reshape to `shape`
+  // finishes the merge, so a caller can fold in its own reshape).
+  Value tensor;
+  SmallVector<int64_t> shape;
+  // The merged dimension of `shape`.
+  int64_t dimension;
+  // The digit of every other dimension of `shape`, in order.
+  SmallVector<int> remaining;
+};
+
+// Merges the digits `placed` of `current`, whose elements are laid out as
+// `digitShape`, one dimension per digit of `local`, into one dimension
+// holding them in `placed` order (the order of the step's atoms, so a group
+// member's index along it is its coordinate). The merged dimension sits where
+// the first of the digits was, and the other dimensions keep their order. A
+// single digit stays where it is, and nothing is emitted.
+MergedPlacement mergePlacedDigits(OpBuilder &builder, Location loc,
+                                  Value current, ArrayRef<int64_t> digitShape,
+                                  ArrayRef<int> local, ArrayRef<int> placed) {
+  SmallVector<size_t> placedPositions;
+  for (int digit : placed)
+    placedPositions.push_back(llvm::find(local, digit) - local.begin());
+
+  MergedPlacement merged;
+  for (size_t position = 0; position < local.size(); ++position) {
+    if (llvm::is_contained(placedPositions, position))
+      continue;
+    merged.shape.push_back(digitShape[position]);
+    merged.remaining.push_back(local[position]);
+  }
+  SmallVector<int64_t> permutation =
+      permutationGathering(local.size(), placedPositions);
+  // Every dimension before the first placed one is kept.
+  merged.dimension = *llvm::min_element(placedPositions);
+  int64_t placedExtent = 1;
+  for (size_t position : placedPositions)
+    placedExtent *= digitShape[position];
+  merged.shape.insert(merged.shape.begin() + merged.dimension, placedExtent);
+  merged.tensor = current;
+  if (!isIdentityPermutation(permutation))
+    merged.tensor = transposeTo(
+        builder, loc, reshapeToDigits(builder, loc, current, digitShape),
+        permutation);
+  return merged;
+}
+
+// Splits the dimension `grown` of `current`, which an all-to-all over several
+// atoms grew to the product of the extents of the digits `gathered` (in
+// step-atom order, major-first), into one dimension per digit, and drops the
+// extent-1 dimension `dropped` it shrank. `restDigits` names the digit of each
+// other dimension, in order. The digits are then transposed into `finalOrder`,
+// the model's local digits after the step.
+Value splitGatheredDigits(OpBuilder &builder, Location loc, Value current,
+                          const ChainDigitModel &model, size_t grown,
+                          size_t dropped, ArrayRef<int> restDigits,
+                          ArrayRef<int> gathered, ArrayRef<int> finalOrder) {
+  ArrayRef<int64_t> shape =
+      cast<RankedTensorType>(current.getType()).getShape();
+  SmallVector<int64_t> splitShape;
+  SmallVector<int> digits;
+  size_t rest = 0;
+  for (size_t dimension = 0; dimension < shape.size(); ++dimension) {
+    if (dimension == dropped)
+      continue;
+    if (dimension != grown) {
+      splitShape.push_back(shape[dimension]);
+      digits.push_back(restDigits[rest++]);
+      continue;
+    }
+    for (int digit : gathered) {
+      splitShape.push_back(static_cast<int64_t>(model.extent(digit)));
+      digits.push_back(digit);
+    }
+  }
+  current = reshapeToDigits(builder, loc, current, splitShape);
+  SmallVector<int64_t> permutation;
+  for (int digit : finalOrder)
+    permutation.push_back(llvm::find(digits, digit) - digits.begin());
+  if (isIdentityPermutation(permutation))
+    return current;
+  return transposeTo(builder, loc, current, permutation);
+}
+
 // Relabels a piece in `current`, which has one dimension per local digit. The
 // input digits at `lhsPositions` (in lhs order) become the output digits of
 // extents `rhsExtents`, placed at the lowest of those positions. A transpose
@@ -299,12 +406,8 @@ Value buildPieceRelabel(OpBuilder &builder, Location loc, Value current,
                         ArrayRef<int64_t> rhsExtents) {
   ArrayRef<int64_t> shape = cast<RankedTensorType>(current.getType()).getShape();
   size_t first = *llvm::min_element(lhsPositions);
-  SmallVector<int64_t> permutation;
-  for (size_t dimension = 0; dimension < shape.size(); ++dimension)
-    if (!llvm::is_contained(lhsPositions, dimension))
-      permutation.push_back(static_cast<int64_t>(dimension));
-  permutation.insert(permutation.begin() + first, lhsPositions.begin(),
-                     lhsPositions.end());
+  SmallVector<int64_t> permutation =
+      permutationGathering(shape.size(), lhsPositions);
   SmallVector<int64_t> relabeled = applyPermutation(shape, permutation);
   if (!isIdentityPermutation(permutation))
     current = transposeTo(builder, loc, current, permutation);
@@ -365,16 +468,26 @@ Value buildPeelGather(OpBuilder &builder, Location loc, Value current,
 // The chain runs in digit shape (see CollectivePrimitiveBuilders.h's file
 // comment), following the plan's ChainDigitModel. A step that acts on a digit
 // first reshapes its operand to one dimension per local digit (digitShape);
-// a gather, or an all-to-all's concat half, also gets an extent-1 dimension
-// where the model inserts the gathered digit. All-reduces and permutes take
-// any shape. If the surviving digits are not in the output tile's order, one
-// transpose fixes that before the final reshape to the result type. All of
-// these reshapes only regroup row-major elements, so they move no data.
+// a single-atom gather, or an all-to-all's concat half, also gets an extent-1
+// dimension where the model inserts the gathered digit. A grouped gather
+// instead gathers on a trailing extent-1 dimension, splits it into one
+// dimension per gathered digit and transposes each to its position. All-reduces
+// and permutes take any shape. If the surviving digits are not in the output
+// tile's order, one transpose fixes that before the final reshape to the result
+// type. All of these reshapes only regroup row-major elements, so they move no
+// data.
 //
 // A piece relabel (buildPieceRelabel) is emitted where the model reports it:
 // before the first step when the piece's input digits start local, otherwise
-// right after the gather that makes the last of them local. A piece always
-// has a mesh digit on one side, so its chain is never empty.
+// right after the gather that makes the last of them local. A grouped gather
+// brings its digits in one at a time, so a relabel can fall partway through
+// it. A piece always has a mesh digit on one side, so its chain is never
+// empty.
+//
+// A step over several atoms of one axis (D1, D8) is one collective on one
+// dimension: the digits it places are first merged into one dimension
+// (mergePlacedDigits), and the digits it gathers are split out of one
+// afterwards (lowerGroupedGather, splitGatheredDigits).
 //
 // An empty chain moves nothing between devices, but may still relabel the
 // tile's digits: it lowers to the final transpose and reshape, or to the input
@@ -412,15 +525,18 @@ void lowerCollectivePlan(const CollectivePlan &plan,
   Value current = plan.inputPort;
   auto modelExtent = [&](int digit) { return model->extent(digit); };
   // Emits the relabels the model reported for its latest create() or apply().
-  // `current` has one dimension per local digit as of just before them.
-  auto emitRelabels = [&]() {
+  // `current` has one dimension per local digit as of just before them,
+  // followed by `trailingDimensions` dimensions of digits not yet local.
+  auto emitRelabels = [&](size_t trailingDimensions = 0) {
     for (const PieceRelabel &relabel : model->relabels()) {
       SmallVector<int64_t> rhsExtents = shapeOf(relabel.rhsDigits, modelExtent);
       current = buildPieceRelabel(builder, loc, current, relabel.lhsPositions,
                                   rhsExtents);
     }
     assert((model->relabels().empty() ||
-            cast<RankedTensorType>(current.getType()).getShape() ==
+            cast<RankedTensorType>(current.getType())
+                    .getShape()
+                    .drop_back(trailingDimensions) ==
                 ArrayRef<int64_t>(digitShape(*model, shards))) &&
            "after its relabels the tensor has one dimension per local digit");
   };
@@ -436,6 +552,79 @@ void lowerCollectivePlan(const CollectivePlan &plan,
         builder, loc, tensor,
         withUnitDimension(digitShape(*model, shards), position));
   };
+  auto applyToModel = [&](const PrimitiveStep &step) {
+    std::string applyWhy;
+    bool applied = model->apply(step, applyWhy);
+    assert(applied && "a planned chain realizes its collective");
+    (void)applied;
+  };
+  // Lowers an all-gather over several atoms as one collective on a trailing
+  // dimension, split into one dimension per gathered digit. The model then
+  // takes the atoms one at a time, and each digit moves to the position the
+  // model gives it, followed by any piece relabel it completes. Consecutive
+  // moves with no relabel between them compose into one transpose. The step is
+  // applied to the model here, so the caller must not apply it again.
+  auto lowerGroupedGather = [&](const PrimitiveStep &step,
+                                ArrayRef<int> gathered) {
+    size_t localCount = model->local().size();
+    current = toDigitShapeWithUnitDimension(current, localCount);
+    current = buildAllGatherStep(builder, loc, current, step, localCount,
+                                 meshAxisTypes);
+    SmallVector<int64_t> splitShape = digitShape(*model, shards);
+    for (int digit : gathered)
+      splitShape.push_back(static_cast<int64_t>(model->extent(digit)));
+    current = reshapeToDigits(builder, loc, current, splitShape);
+
+#ifndef NDEBUG
+    // The atom-by-atom replay below must leave the model where applying the
+    // whole step does.
+    ChainDigitModel wholeStep = *model;
+    std::string wholeStepWhy;
+    bool wholeStepApplied = wholeStep.apply(step, wholeStepWhy);
+    assert(wholeStepApplied && "a planned chain realizes its collective");
+    (void)wholeStepApplied;
+#endif
+
+    // The logical layout is `current` transposed by `pending`. A relabel
+    // changes the rank, so `pending` is reset to the identity of the new rank
+    // after each flush and relabel.
+    SmallVector<int64_t> pending;
+    auto resetPending = [&]() {
+      pending = llvm::to_vector(llvm::seq<int64_t>(
+          0, cast<RankedTensorType>(current.getType()).getRank()));
+    };
+    resetPending();
+    auto flushPending = [&]() {
+      if (!isIdentityPermutation(pending))
+        current = transposeTo(builder, loc, current, pending);
+      resetPending();
+    };
+    int64_t payload = step.payloadIn;
+    for (size_t k = 0; k < gathered.size(); ++k) {
+      // The dimensions are the local digits, then the digits still to gather.
+      SmallVector<int64_t> move = llvm::to_vector(
+          llvm::seq<int64_t>(0, static_cast<int64_t>(pending.size())));
+      move.erase(move.begin() + model->local().size());
+      move.insert(move.begin() + model->insertPosition(gathered[k]),
+                  static_cast<int64_t>(model->local().size()));
+      pending = applyPermutation(ArrayRef<int64_t>(pending), move);
+
+      PrimitiveStep atomStep = step;
+      atomStep.atoms = {step.atoms[k]};
+      atomStep.payloadIn = payload;
+      payload *= static_cast<int64_t>(step.atoms[k].extent);
+      atomStep.payloadOut = payload;
+      applyToModel(atomStep);
+      if (!model->relabels().empty()) {
+        flushPending();
+        emitRelabels(gathered.size() - k - 1);
+        resetPending();
+      }
+    }
+    flushPending();
+    assert(model->local() == wholeStep.local() &&
+           "a grouped gather's atom-by-atom replay matches the whole step");
+  };
   for (size_t i = 0; i < plan.chain.size(); ++i) {
     const PrimitiveStep &step = plan.chain[i];
     switch (step.kind) {
@@ -446,10 +635,15 @@ void lowerCollectivePlan(const CollectivePlan &plan,
       break;
     case PrimitiveKind::ReduceScatter: {
       assert(reductionBody && "a ReduceScatter step implies a reduction group");
-      if (std::optional<int> digit = model->digitToPlace(step)) {
-        current = buildReduceScatterStep(builder, loc, toDigitShape(current),
-                                         step, model->dimensionOf(*digit),
-                                         meshAxisTypes, *reductionBody);
+      if (std::vector<int> placed = model->digitsToPlace(step);
+          !placed.empty()) {
+        MergedPlacement merged =
+            mergePlacedDigits(builder, loc, current, digitShape(*model, shards),
+                              model->local(), placed);
+        current = buildReduceScatterStep(
+            builder, loc,
+            reshapeToDigits(builder, loc, merged.tensor, merged.shape), step,
+            merged.dimension, meshAxisTypes, *reductionBody);
         break;
       }
       const StepAtom &atom = step.atoms.front();
@@ -468,8 +662,8 @@ void lowerCollectivePlan(const CollectivePlan &plan,
       break;
     }
     case PrimitiveKind::AllGather: {
-      std::optional<int> gathered = model->digitToGather(step);
-      if (!gathered) {
+      std::vector<int> gathered = model->digitsToGather(step);
+      if (gathered.empty()) {
         auto peel = llvm::find_if(peels, [&](const OpenPeel &open) {
           return isSameAtom(open.atom, step.atoms.front());
         });
@@ -485,21 +679,44 @@ void lowerCollectivePlan(const CollectivePlan &plan,
         peels.erase(peel);
         break;
       }
-      size_t position = model->insertPosition(*gathered);
+      if (gathered.size() > 1) {
+        lowerGroupedGather(step, gathered);
+        continue;
+      }
+      size_t position = model->insertPosition(gathered.front());
       current = toDigitShapeWithUnitDimension(current, position);
       current = buildAllGatherStep(builder, loc, current, step, position,
                                    meshAxisTypes);
       break;
     }
     case PrimitiveKind::AllToAll: {
-      size_t position = model->insertPosition(*model->digitToGather(step));
-      size_t split = model->dimensionOf(*model->digitToPlace(step));
-      if (split >= position)
-        ++split;
-      current = toDigitShapeWithUnitDimension(current, position);
-      current = buildAllToAllStep(builder, loc, current, step, split, position,
+      std::vector<int> placed = model->digitsToPlace(step);
+      std::vector<int> gathered = model->digitsToGather(step);
+      size_t position = model->insertPosition(gathered.front());
+      MergedPlacement merged =
+          mergePlacedDigits(builder, loc, current, digitShape(*model, shards),
+                            model->local(), placed);
+      // The concat dimension joins where the model puts the first gathered
+      // digit, which is before the merged dimension unless the placed digits
+      // came first.
+      size_t placedBefore = llvm::count_if(placed, [&](int digit) {
+        return model->dimensionOf(digit) < position;
+      });
+      size_t concat = (position - placedBefore) + (placedBefore ? 1 : 0);
+      size_t split = merged.dimension + (merged.dimension >= concat ? 1 : 0);
+      current = reshapeToDigits(builder, loc, merged.tensor,
+                                withUnitDimension(merged.shape, concat));
+      current = buildAllToAllStep(builder, loc, current, step, split, concat,
                                   meshAxisTypes);
-      break;
+      applyToModel(step);
+      assert(model->relabels().empty() &&
+             "a piece's mesh atoms are only gathered, as the decomposition "
+             "never fuses a piece component into an all-to-all");
+      if (placed.size() > 1)
+        current =
+            splitGatheredDigits(builder, loc, current, *model, concat, split,
+                                merged.remaining, gathered, model->local());
+      continue;
     }
     case PrimitiveKind::Permute:
       current = buildPermuteStep(builder, loc, current, step, meshAxisTypes,
@@ -508,15 +725,11 @@ void lowerCollectivePlan(const CollectivePlan &plan,
     case PrimitiveKind::LocalSlice:
       current = buildLocalSliceStep(
           builder, loc, toDigitShape(current), step,
-          model->dimensionOf(*model->digitToPlace(step)), meshAxisTypes);
+          model->dimensionOf(model->digitsToPlace(step).front()),
+          meshAxisTypes);
       break;
     }
-    bool applied = model->apply(step, why);
-    assert(applied && "a planned chain realizes its collective");
-    (void)applied;
-    assert((step.kind != PrimitiveKind::AllToAll || model->relabels().empty()) &&
-           "a piece's mesh atoms are only gathered, as the decomposition never "
-           "fuses a piece component into an all-to-all");
+    applyToModel(step);
     emitRelabels();
   }
 
