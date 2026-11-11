@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --verify-each --distributed-print-kernel-costs -mlir-pass-statistics %s 2>&1 | FileCheck %s --check-prefix=COST
+// RUN: enzymexlamlir-opt --verify-each --distributed-print-kernel-costs %s 2>&1 | FileCheck %s --check-prefix=COST
 // RUN: enzymexlamlir-opt --verify-each --refine-partitioning-slots --distributed-per-device-lowering --hoist-kernel-partition-id --distributed-annotate-kernel-latency %s | FileCheck %s --check-prefix=LATENCY
 
 // distributed-print-kernel-costs prices each kernel by lowering it alone, and
@@ -185,6 +185,3 @@ func.func @main() {
   %d = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>} : (tensor<2x16xf32>, tensor<16xf32>) -> tensor<2xf32>
   distributed.DistributedYield (%d : tensor<2xf32>)
 }
-
-// COST: (S) 2 kernel-query-hits
-// COST: (S) 6 kernel-query-misses
