@@ -142,7 +142,7 @@ FailureOr<SideHold> readHold(Operation *op,
 
 } // namespace
 
-FailureOr<ExploreKey>
+FailureOr<ChildExploreKey>
 exploreKeyOfContract(Operation *op, const GrammarDescription &description,
                      KeyId key, ArrayRef<KeyAxisRef> axisMap,
                      const TermAssignment &contract) {
@@ -151,7 +151,12 @@ exploreKeyOfContract(Operation *op, const GrammarDescription &description,
                               "one output, found "
                            << contract.inputs.size() << " and "
                            << contract.outputs.size();
-  ExploreKey explore{key, {}, {}, {}};
+  // Per contract mesh digit, what it holds in the key's sub-problem; nullopt
+  // for the digits it leaves out.
+  SmallVector<std::optional<ChildEnds>> ends(contract.mesh.digits.size());
+  SmallVector<uint64_t> extents;
+  for (const MeshDigit &digit : contract.mesh.digits)
+    extents.push_back(digit.extent);
   for (auto [index, digit] : llvm::enumerate(contract.mesh.digits)) {
     if (digit.extent == 1)
       continue;
@@ -179,11 +184,9 @@ exploreKeyOfContract(Operation *op, const GrammarDescription &description,
              "a held digit has its mesh digit's extent");
       return hold.subDigit;
     };
-    explore.meshExtents.push_back(digit.extent);
-    explore.in.push_back(held(*in));
-    explore.out.push_back(held(*out));
+    ends[index] = ChildEnds{held(*in), held(*out)};
   }
-  return canonicalExploreKey(std::move(explore));
+  return childExploreKey(key, extents, ends);
 }
 
 namespace {

@@ -10,6 +10,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Explore.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Legality.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Lookup.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Proposals.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
@@ -143,26 +144,37 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
       return failure();
     DerivationCache::Access derivation =
         getDerivationCache(&getContext()).use();
+    std::optional<UnitQuery> query;
+    if (unitQueryRequested) {
+      KeyId unitKey = internKey(derivation, op, described->description).id;
+      if (!isGrammarKind(derivation, unitKey))
+        return op->emitError("unit-query needs an op of a grammar kind");
+      FailureOr<UnitQuery> asked = unitQuery(derivation, op, contract);
+      if (failed(asked))
+        return failure();
+      query = std::move(*asked);
+    }
     auto [key, axisMap] = derivation.expander.intern(*described);
-    FailureOr<ExploreKey> explore = exploreKeyOfContract(
+    FailureOr<ChildExploreKey> read = exploreKeyOfContract(
         op, described->description, key, axisMap, contract);
-    if (failed(explore))
+    if (failed(read))
       return failure();
+    const ExploreKey &explore = read->key;
     FailureOr<bool> admitted =
         getLegality(&getContext())
-            .admits(derivation, key, explore->in, explore->out, op->getLoc());
+            .admits(derivation, key, explore.in, explore.out, op->getLoc());
     if (failed(admitted))
       return failure();
     SmallVector<MeshBinding> bindings =
-        samples(*explore, getPhysicalAxes(getAssignmentMesh(op, contract)));
+        samples(explore, getPhysicalAxes(getAssignmentMesh(op, contract)));
 
     std::string text;
     llvm::raw_string_ostream os(text);
     os << "explore key of ";
     derivation.expander.key(key).print(os);
-    if (explore->numMeshDigits() != 0)
+    if (explore.numMeshDigits() != 0)
       os << "\n";
-    explore->print(os);
+    explore.print(os);
     os << "\nlegality: " << (*admitted ? "admitted" : "not admitted");
     os << "\nsamples " << bindings.size();
     for (auto [index, binding] : llvm::enumerate(bindings)) {
@@ -172,8 +184,8 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
       os << "]";
     }
     bool proposing = proposals && *admitted && hasBreaks(derivation, key);
-    bool exploring =
-        (frontier || checkU) && *admitted && isGrammarKind(derivation, key);
+    bool exploring = (frontier || checkU || unitQueryRequested) && *admitted &&
+                     isGrammarKind(derivation, key);
     if (!proposing && !exploring) {
       op->emitRemark() << text;
       return success();
@@ -197,9 +209,9 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
       pricer = allLocalPricer(derivation);
     }
     if (proposing)
-      printProposals(os, derivation, *explore, collectives, pricer);
-    if (exploring && failed(printFrontier(os, derivation, *explore, op, mesh,
-                                          collectives, pricer)))
+      printProposals(os, derivation, explore, collectives, pricer);
+    if (exploring && failed(printFrontier(os, derivation, explore, query, op,
+                                          mesh, collectives, pricer)))
       return failure();
     op->emitRemark() << text;
     return success();
@@ -227,10 +239,13 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
     return getGrammarRegistry(kind.getContext()).lookup(kind.getValue());
   }
 
-  LogicalResult
-  printFrontier(raw_ostream &os, DerivationCache::Access &derivation,
-                const ExploreKey &explore, Operation *op, PhysicalMeshOp mesh,
-                const SurrogateTarget &collectives, const Pricer &pricer) {
+  LogicalResult printFrontier(raw_ostream &os,
+                              DerivationCache::Access &derivation,
+                              const ExploreKey &explore,
+                              const std::optional<UnitQuery> &query,
+                              Operation *op, PhysicalMeshOp mesh,
+                              const SurrogateTarget &collectives,
+                              const Pricer &pricer) {
     BottomUpExpander &expander = derivation.expander;
     std::optional<MeshBinding> named;
     if (!bindingAxes.empty()) {
@@ -257,6 +272,21 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
       if (failed(checked))
         return failure();
       os << "\ncheck-u: " << (*checked != 0 ? "checked" : "nothing to check");
+    }
+    if (query) {
+      FailureOr<Lookup> found = lookup(cache, derivation, *query, op->getLoc());
+      if (failed(found))
+        return failure();
+      os << "\nunit query";
+      os << "\n  mesh digit map [";
+      llvm::interleave(
+          query->meshDigitOf, os, [&](size_t digit) { os << digit; }, " ");
+      os << "]\n  binding [";
+      llvm::interleave(
+          query->binding, os, [&](size_t axis) { os << axis; }, " ");
+      os << "]\n  volume batch " << query->volume.batch;
+      os << "\n  lookup: plan " << found->entry << " price ";
+      printNumber(os, found->price);
     }
     if (!frontier)
       return success();
@@ -307,6 +337,14 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
             *named, os, [&](size_t axis) { os << axis; }, " ");
         os << "]: ";
         printNumber(os, priceSummary(entry.summary, collectives, *named));
+        if (batch > 1) {
+          os << "\n    U of binding [";
+          llvm::interleave(
+              *named, os, [&](size_t axis) { os << axis; }, " ");
+          os << "] at batch " << batch << ": ";
+          printNumber(os, priceSummary(entry.summary, collectives, *named,
+                                       Volume{batch}));
+        }
       }
       SmallVector<Volume> others(llvm::drop_begin(classes));
       if (batch > 1)

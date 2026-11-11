@@ -76,7 +76,8 @@ ChildExploreKey childExploreKey(KeyId key, ArrayRef<uint64_t> parentExtents,
 // A unit's contract read as an explore key, in canonical form. `description`
 // is the operator the unit lowers, interned as `key` with `axisMap` (see
 // BottomUpExpander::intern); `contract` is its assignment on a prime mesh
-// (refineToPrimeMesh).
+// (refineToPrimeMesh). The result's `parentDigit` maps each of the key's mesh
+// digits to the contract's mesh digit it came from.
 //
 // Mesh digits of extent 1 are dropped, and so is a mesh digit that holds the
 // same peeled batch digit at both ends, which isn't part of the sub-problem.
@@ -87,7 +88,7 @@ ChildExploreKey childExploreKey(KeyId key, ArrayRef<uint64_t> parentExtents,
 // - a held digit straddles two axes of its tensor's dimension;
 // - a mesh digit holds a batch digit at either end and anything different at
 //   the other (the batch would be relaid out, which the key can't describe).
-FailureOr<ExploreKey>
+FailureOr<ChildExploreKey>
 exploreKeyOfContract(Operation *op, const GrammarDescription &description,
                      KeyId key, ArrayRef<KeyAxisRef> axisMap,
                      const TermAssignment &contract);

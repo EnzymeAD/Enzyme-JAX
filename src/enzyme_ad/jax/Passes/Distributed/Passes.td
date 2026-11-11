@@ -1429,6 +1429,23 @@ def PrintExplorePass
     In the same run the proposals use the term pricer's all-local prices
     instead of the element pricer.
 
+    `unit-query` reads the op as a derivation unit at its contract (see
+    unitQuery) and explores its key, with or without `frontier`. It reports,
+    before the frontier,
+
+      unit query
+        mesh digit map [...]  the contract's mesh digit of each of the key's
+        binding [...]         the physical axis of each of the key's mesh digits
+        volume batch <b>      the unit's batch elements per device
+        lookup: plan <i> price <ns>
+                              the frontier plan with the least U at that binding
+                              and volume (lookup), and its U
+
+    An op whose contract no derivation admits is an error, with no remark. With
+    `frontier`, `binding` and a `batch` above 1, each plan also lists
+    `U of binding [...] at batch <b>`: its U at the `binding` axes and volume
+    `batch`.
+
     `check-u` also explores the key and fails unless every explored plan's
     summary prices as its parts do, at each sample of its key and each volume
     class (and at `batch`). The parts are the kernel, the relayout, and each
@@ -1455,6 +1472,9 @@ def PrintExplorePass
            "Also explore the key and report its frontier of plans">,
     Option<"frontierSize", "frontier-size", "unsigned", "4",
            "The most plans a frontier keeps">,
+    Option<"unitQueryRequested", "unit-query", "bool", "false",
+           "Also read the key as a unit's query (key, mesh digit map, "
+           "binding, volume) and report the lookup's cheapest plan">,
     Option<"checkU", "check-u", "bool", "false",
            "Explore the key and fail unless U equals the parts' prices at "
            "every sample of every explored plan">,

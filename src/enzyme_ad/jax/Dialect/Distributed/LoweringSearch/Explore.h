@@ -127,6 +127,8 @@ class ExploreCache {
 public:
   ExploreCache(ExploreTarget target, ExploreOptions options);
 
+  const ExploreTarget &getTarget() const { return target; }
+
   // The frontier of `key`, whose ends must be admitted by some derivation
   // (Legality) and which is in canonical form (canonicalExploreKey), so the
   // frontier's mesh digits are the key's. Fails, with a diagnostic at `loc`,
