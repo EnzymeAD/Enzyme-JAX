@@ -287,6 +287,132 @@ public:
   }
 };
 
+// The single chunk a decision takes from a free physical factor of extent
+// `factorExtent` for an axis with `extent` left. The chunk must divide both,
+// so it is built from the prime multiset of gcd(extent, factorExtent):
+// start at the smallest prime (always taken, even above `maxDecisionExtent`,
+// since a large prime is indivisible), then keep multiplying in the next prime
+// while the product stays <= `maxDecisionExtent`. Returns 1 when the two
+// share no divisor. Deterministic, so the search does not branch on chunk
+// size. E.g. with max 8: 8 -> 8, 16 -> 8, 12 -> 4, 9 -> 3, 11 -> 11, 30 -> 6.
+static int64_t nextChunkSize(int64_t extent, int64_t factorExtent,
+                             int64_t maxDecisionExtent) {
+  int64_t g = std::gcd(extent, factorExtent);
+  int64_t chunk = 1;
+  for (int64_t p = 2; g > 1;) {
+    if (g % p != 0) {
+      ++p;
+      continue;
+    }
+    if (chunk != 1 && chunk * p > maxDecisionExtent)
+      break;
+    chunk *= p;
+    g /= p;
+  }
+  return chunk;
+}
+
+// A chunk peeled off a physical factor: `takenFactor` is bound to the axis
+// being decided, `residualFactor` covers what's left of the physical factor
+// and goes back into the available space.
+struct ChunkDecision {
+  SharedOpRef<AxisFactorOp> takenFactor;
+  SharedOpRef<AxisFactorOp> residualFactor;
+};
+
+// Peels a chunk of extent `chunk` off of `physicalFactor`, which must have an
+// extent divisible by `chunk`. The chunk takes the high-stride digits and the
+// residual (extent / chunk) keeps the low ones.
+static ChunkDecision peelChunk(SharedOpRef<AxisFactorOp> physicalFactor,
+                               int64_t chunk, OpBuilder &builder) {
+  int64_t factorExtent = getFactorExtent(physicalFactor->get());
+  assert(factorExtent % chunk == 0 && "chunk must divide the factor's extent");
+  int64_t residualExtent = factorExtent / chunk;
+  auto takenFactor =
+      sharedOpRefFromValue<TypedValue<AxisFactorType>, AxisFactorOp>(
+          createSubfactor(physicalFactor->get(), chunk, residualExtent, builder,
+                          physicalFactor->get().getLoc()));
+  auto residualFactor =
+      sharedOpRefFromValue<TypedValue<AxisFactorType>, AxisFactorOp>(
+          createSubfactor(physicalFactor->get(), residualExtent, 1, builder,
+                          physicalFactor->get().getLoc()));
+  return ChunkDecision{takenFactor, residualFactor};
+}
+
+// A device-local factor of `extent`, with an owning ref to the axis op it
+// views. The factor is only valid while that ref is alive.
+struct DeviceLocalFactor {
+  SharedOpRef<AxisFactorOp> factor;
+  SharedOpRef<Operation *> axis;
+};
+
+static DeviceLocalFactor makeDeviceLocalFactor(OpBuilder &builder, Location loc,
+                                               int64_t extent) {
+  DeviceLocalAxisOp localizationAxis =
+      builder.create<DeviceLocalAxisOp>(loc, extent);
+  auto factor = viewAxisAsFactor(localizationAxis, builder, loc);
+  return {
+      sharedOpRefFromValue<TypedValue<AxisFactorType>, AxisFactorOp>(factor),
+      std::make_shared<OwningOpRef<Operation *>>(localizationAxis)};
+}
+
+// Position-aware chunk decisions (`positions=all`) let a chunk of a symbol's
+// digits sit at any position within the symbol, not only extending the held
+// run from the top.
+//
+// A symbol's extent is a product of prime digits, major first. A chunk holds a
+// contiguous run of those digits; its position is the product of the digits
+// above the run (`aboveExtent`), so a chunk at the top has aboveExtent 1.
+// Digits no chunk holds are device-local, so a symbol's factor list reads
+// major-first as local, chunk, local, chunk, ... Only a symbol of prime-power
+// extent p^n has freely placeable digits; any other symbol is decided as under
+// `positions=top`.
+struct PlacedChunk {
+  SharedOpRef<AxisFactorOp> factor;
+  int64_t aboveExtent;
+  int64_t extent;
+};
+
+// What a search node needs from the search to advance through a symbol's
+// factors and to close a symbol.
+struct SymbolContext {
+  LogicalAxisOverlap &overlap;
+  llvm::ArrayRef<SharedOpRef<AxisFactorOp>> totalMeshSpace;
+  OpBuilder &builder;
+  Location loc;
+  int64_t maxDecisionExtent;
+};
+
+// The chunk the factor at the node's cursor would take and the positions that
+// can hold it, most major first.
+struct ChunkOptions {
+  int64_t chunk;
+  llvm::SmallVector<int64_t> positions;
+};
+
+// Returns {p, n} when `extent` is p^n with n >= 1.
+static std::optional<std::pair<int64_t, int>> asPrimePower(int64_t extent) {
+  if (extent < 2)
+    return std::nullopt;
+  int64_t prime = 2;
+  while (extent % prime != 0)
+    ++prime;
+  int digits = 0;
+  for (; extent % prime == 0; extent /= prime)
+    ++digits;
+  if (extent != 1)
+    return std::nullopt;
+  return std::make_pair(prime, digits);
+}
+
+// The number of digits of base `prime` in `power`, a power of `prime`.
+static int digitCount(int64_t power, int64_t prime) {
+  int digits = 0;
+  for (; power > 1; power /= prime)
+    ++digits;
+  return digits;
+}
+
 class StrategySearchNode : public BeamSearchNodeBase {
 
   std::shared_ptr<const LogicalAxisOrder> axes;
@@ -296,6 +422,14 @@ class StrategySearchNode : public BeamSearchNodeBase {
 
   // Factors of the physical mesh available for this axis
   std::vector<SharedOpRef<AxisFactorOp>> availableSpace;
+
+  // Position-aware decisions only (`positions=all`): the symbol's whole
+  // extent, the chunks placed so far, and the index in `availableSpace` of the
+  // factor deciding next. The chunks join the replay tree when the symbol
+  // closes, in position order.
+  int64_t symbolExtent = 1;
+  std::vector<PlacedChunk> placed;
+  std::size_t factorCursor = 0;
 
   // Identity of this node in the search tree, so a later reader can
   // reconstruct the tree purely from these ids: `uid` names this node,
@@ -317,7 +451,8 @@ class StrategySearchNode : public BeamSearchNodeBase {
                      IdentityMode mode)
       : axes(other.axes), axisIndex(other.axisIndex), decisions(childDecisions),
         extentRemaining(other.extentRemaining),
-        availableSpace(other.availableSpace),
+        availableSpace(other.availableSpace), symbolExtent(other.symbolExtent),
+        placed(other.placed), factorCursor(other.factorCursor),
         uid(mode == IdentityMode::Branch
                 ? nextUid.fetch_add(1, std::memory_order_relaxed)
                 : other.uid),
@@ -391,6 +526,9 @@ public:
 
     auto axis = currentAxis();
     extentRemaining = getAxisExtent(axis);
+    symbolExtent = extentRemaining;
+    placed.clear();
+    factorCursor = 0;
 
     // Look up what decisions have already been made for any overlapping axes,
     // then remove those from availableSpace.
@@ -430,6 +568,116 @@ public:
     if (extentRemaining == 1) {
       setupNextAxis(overlap, totalMeshSpace, builder);
     }
+  }
+
+  // Whether the symbol's digits can be placed freely: its extent is a prime
+  // power. Any other symbol is decided as under `positions=top`.
+  bool placesFreely() const {
+    return symbolExtent == 1 || asPrimePower(symbolExtent).has_value();
+  }
+
+  // The physical factor deciding next (position-aware decisions).
+  SharedOpRef<AxisFactorOp> currentPhysicalFactor() const {
+    return availableSpace[factorCursor];
+  }
+
+  // The chunk the current factor would place and where it could go, or
+  // nullopt when it can place none (it shares no divisor with what remains, or
+  // no free run of digits is long enough). Requires a freely placeable symbol.
+  std::optional<ChunkOptions>
+  currentChunkOptions(int64_t maxDecisionExtent) const {
+    if (factorCursor >= availableSpace.size())
+      return std::nullopt;
+    int64_t chunk = nextChunkSize(
+        extentRemaining, getFactorExtent(availableSpace[factorCursor]->get()),
+        maxDecisionExtent);
+    if (chunk == 1)
+      return std::nullopt;
+    ChunkOptions options{chunk, {}};
+    auto [prime, digits] = *asPrimePower(symbolExtent);
+    uint64_t held = 0;
+    for (const PlacedChunk &chunkPlaced : placed) {
+      int first = digitCount(chunkPlaced.aboveExtent, prime);
+      int count = digitCount(chunkPlaced.extent, prime);
+      held |= ((uint64_t(1) << count) - 1) << first;
+    }
+    int chunkDigits = digitCount(chunk, prime);
+    uint64_t run = (uint64_t(1) << chunkDigits) - 1;
+    int64_t above = 1;
+    for (int first = 0; first + chunkDigits <= digits; ++first, above *= prime)
+      if (!(held & (run << first)))
+        options.positions.push_back(above);
+    if (options.positions.empty())
+      return std::nullopt;
+    return options;
+  }
+
+  // Places the current factor's next chunk at `aboveExtent`. The factor's
+  // residual takes its slot and decides next.
+  void placeChunk(const ChunkDecision &decision, int64_t aboveExtent) {
+    int64_t chunk = getFactorExtent(decision.takenFactor->get());
+    assert(extentRemaining % chunk == 0 && "chunk exceeds the free digits");
+    placed.push_back({decision.takenFactor, aboveExtent, chunk});
+    extentRemaining /= chunk;
+    availableSpace[factorCursor] = decision.residualFactor;
+  }
+
+  // Leaves the current factor unused for this symbol.
+  void skipFactor() { ++factorCursor; }
+
+  // Each free physical factor of the symbol is visited once, in the canonical
+  // order of the available space, and decides between placing its next chunk at
+  // some position and being skipped. When a factor places a chunk, its residual
+  // takes the factor's slot and decides next. This gives every set of placed
+  // chunks exactly one path.
+  //
+  // Moves forward until a factor has a decision to make, closing symbols that
+  // have none left. Leaves the node finalized, at a factor with options, or at
+  // a symbol that is not freely placeable (see `placesFreely`).
+  void settle(const SymbolContext &context) {
+    while (!finalized() && placesFreely()) {
+      if (extentRemaining == 1 || factorCursor >= availableSpace.size()) {
+        closeSymbol(context);
+        setupNextAxis(context.overlap, context.totalMeshSpace, context.builder);
+      } else if (!currentChunkOptions(context.maxDecisionExtent)) {
+        skipFactor();
+      } else {
+        return;
+      }
+    }
+  }
+
+  // Writes the symbol's factor list, major first: the placed chunks in
+  // position order, with device-local factors for the digits between them and
+  // below the last.
+  void closeSymbol(const SymbolContext &context) {
+    llvm::stable_sort(placed, [](const PlacedChunk &a, const PlacedChunk &b) {
+      return a.aboveExtent < b.aboveExtent;
+    });
+    auto &delta = decisions->getDelta();
+    auto &bound = delta.axisMapping[currentAxis()];
+    auto bind = [&](SharedOpRef<AxisFactorOp> factor) {
+      bound.push_back(
+          sharedOpRefToUniqueValue<TypedValue<AxisFactorType>, AxisFactorOp>(
+              factor));
+      delta.ownedFactors.push_back(factor);
+    };
+    auto bindLocal = [&](int64_t extent) {
+      if (extent == 1)
+        return;
+      DeviceLocalFactor local =
+          makeDeviceLocalFactor(context.builder, context.loc, extent);
+      bind(local.factor);
+      delta.supportingIR.push_back(local.axis);
+    };
+    int64_t covered = 1;
+    for (const PlacedChunk &chunk : placed) {
+      assert(chunk.aboveExtent % covered == 0 && "placed chunks overlap");
+      bindLocal(chunk.aboveExtent / covered);
+      bind(chunk.factor);
+      covered = chunk.aboveExtent * chunk.extent;
+    }
+    bindLocal(symbolExtent / covered);
   }
 
   void addFactor(SharedOpRef<AxisFactorOp> factor) {
@@ -656,59 +904,6 @@ public:
   }
 };
 
-// The single chunk a decision takes from a free physical factor of extent
-// `factorExtent` for an axis with `extent` left. The chunk must divide both,
-// so it is built from the prime multiset of gcd(extent, factorExtent):
-// start at the smallest prime (always taken, even above `maxDecisionExtent`,
-// since a large prime is indivisible), then keep multiplying in the next prime
-// while the product stays <= `maxDecisionExtent`. Returns 1 when the two
-// share no divisor. Deterministic, so the search does not branch on chunk
-// size. E.g. with max 8: 8 -> 8, 16 -> 8, 12 -> 4, 9 -> 3, 11 -> 11, 30 -> 6.
-static int64_t nextChunkSize(int64_t extent, int64_t factorExtent,
-                             int64_t maxDecisionExtent) {
-  int64_t g = std::gcd(extent, factorExtent);
-  int64_t chunk = 1;
-  for (int64_t p = 2; g > 1;) {
-    if (g % p != 0) {
-      ++p;
-      continue;
-    }
-    if (chunk != 1 && chunk * p > maxDecisionExtent)
-      break;
-    chunk *= p;
-    g /= p;
-  }
-  return chunk;
-}
-
-// A chunk peeled off a physical factor: `takenFactor` is bound to the axis
-// being decided, `residualFactor` covers what's left of the physical factor
-// and goes back into the available space.
-struct ChunkDecision {
-  SharedOpRef<AxisFactorOp> takenFactor;
-  SharedOpRef<AxisFactorOp> residualFactor;
-};
-
-// Peels a chunk of extent `chunk` off of `physicalFactor`, which must have an
-// extent divisible by `chunk`. The chunk takes the high-stride digits and the
-// residual (extent / chunk) keeps the low ones, which holds for composite
-// chunks exactly as for primes.
-static ChunkDecision peelChunk(SharedOpRef<AxisFactorOp> physicalFactor,
-                               int64_t chunk, OpBuilder &builder) {
-  int64_t factorExtent = getFactorExtent(physicalFactor->get());
-  assert(factorExtent % chunk == 0 && "chunk must divide the factor's extent");
-  int64_t residualExtent = factorExtent / chunk;
-  auto takenFactor =
-      sharedOpRefFromValue<TypedValue<AxisFactorType>, AxisFactorOp>(
-          createSubfactor(physicalFactor->get(), chunk, residualExtent, builder,
-                          physicalFactor->get().getLoc()));
-  auto residualFactor =
-      sharedOpRefFromValue<TypedValue<AxisFactorType>, AxisFactorOp>(
-          createSubfactor(physicalFactor->get(), residualExtent, 1, builder,
-                          physicalFactor->get().getLoc()));
-  return ChunkDecision{takenFactor, residualFactor};
-}
-
 // Commits a chunk decision (see peelChunk) to `node`: binds the taken
 // chunk to the axis currently being decided, and swaps the physical factor
 // it came from for its residual in the available space.
@@ -724,18 +919,54 @@ static void applyChunkDecision(StrategySearchNode &node,
 // serializing it within the device (i.e. no further physical space needed).
 static void applySerializeRemaining(StrategySearchNode &node,
                                     OpBuilder &builder, Location loc) {
-  int64_t extentRemaining = node.getExtentRemaining();
-  // spin up a fresh new owned reference to a within-device
-  // axis, factor with extent equal to remaining
-  DeviceLocalAxisOp localizationAxis =
-      builder.create<DeviceLocalAxisOp>(loc, extentRemaining);
-  auto factor = viewAxisAsFactor(localizationAxis, builder, loc);
-  SharedOpRef<AxisFactorOp> owningFactor =
-      sharedOpRefFromValue<TypedValue<AxisFactorType>, AxisFactorOp>(factor);
-  SharedOpRef<Operation *> owningAxis =
-      std::make_shared<OwningOpRef<Operation *>>(localizationAxis);
-  node.addFactor(owningFactor);
-  node.addSupportingIR(owningAxis);
+  DeviceLocalFactor local =
+      makeDeviceLocalFactor(builder, loc, node.getExtentRemaining());
+  node.addFactor(local.factor);
+  node.addSupportingIR(local.axis);
+}
+
+// Which digit positions a chunk decision may take within its symbol.
+//  - top: the chunk extends the held run from the top of the symbol, in any
+//    order of free physical factors.
+//  - all: any free run of digits, with the canonical factor order described at
+//    StrategySearchNode::settle. Symbols whose extent is not a prime power are
+//    decided as under top.
+enum class PositionMode { Top, All };
+
+// One child of a position-aware decision: placing the current factor's chunk
+// at a position, or skipping the factor.
+struct PositionCandidate {
+  int64_t chunk;
+  int64_t aboveExtent;
+  bool skip;
+};
+
+// Weights the children of a position-aware decision so the search opens the
+// more promising ones first. A higher weight ranks earlier; equal weights keep
+// the order candidates are listed in (top position first, skip last).
+class PositionPrior {
+public:
+  virtual ~PositionPrior() = default;
+  // `node` is at the decision: it names the symbol (`currentAxis`) and the
+  // physical factor (`currentPhysicalFactor`) the candidates are for.
+  virtual std::vector<double>
+  weights(const StrategySearchNode &node,
+          llvm::ArrayRef<PositionCandidate> candidates) const = 0;
+};
+
+class UniformPositionPrior : public PositionPrior {
+public:
+  std::vector<double>
+  weights(const StrategySearchNode &,
+          llvm::ArrayRef<PositionCandidate> candidates) const override {
+    return std::vector<double>(candidates.size(), 1.0);
+  }
+};
+
+static std::unique_ptr<PositionPrior> makePositionPrior(llvm::StringRef name) {
+  if (name == "uniform")
+    return std::make_unique<UniformPositionPrior>();
+  return nullptr;
 }
 
 class StrategyExplorer : public BeamSearchExplorerBase<StrategySearchNode> {
@@ -745,16 +976,83 @@ public:
   ArrayRef<SharedOpRef<AxisFactorOp>> totalMeshSpace;
   Location defaultLoc;
   int64_t maxDecisionExtent;
+  PositionMode positions;
+  const PositionPrior &prior;
   bool logProgress;
 
   StrategyExplorer(LogicalAxisOverlap &overlap, OpBuilder &builder,
                    ArrayRef<SharedOpRef<AxisFactorOp>> totalMeshSpace,
                    Location defaultLoc, int64_t maxDecisionExtent,
+                   PositionMode positions, const PositionPrior &prior,
                    bool logProgress = false)
       : BeamSearchExplorerBase<StrategySearchNode>(), overlap(overlap),
         builder(builder), totalMeshSpace(totalMeshSpace),
         defaultLoc(defaultLoc), maxDecisionExtent(maxDecisionExtent),
-        logProgress(logProgress) {}
+        positions(positions), prior(prior), logProgress(logProgress) {}
+
+  // The children of a position-aware decision for the node's current factor:
+  // one per position that can hold its next chunk, then skipping the factor,
+  // ordered by the prior.
+  std::vector<std::shared_ptr<StrategySearchNode>>
+  generatePositionCandidates(std::shared_ptr<StrategySearchNode> node) {
+    SymbolContext context{overlap, totalMeshSpace, builder, defaultLoc,
+                          maxDecisionExtent};
+    std::optional<ChunkOptions> options =
+        node->currentChunkOptions(maxDecisionExtent);
+    assert(options && "a settled node is at a factor with options");
+    ChunkDecision decision =
+        peelChunk(node->currentPhysicalFactor(), options->chunk, builder);
+
+    std::vector<std::shared_ptr<StrategySearchNode>> children;
+    std::vector<PositionCandidate> described;
+    for (int64_t aboveExtent : options->positions) {
+      auto child = node->makeChild();
+      child->placeChunk(decision, aboveExtent);
+      child->settle(context);
+      children.push_back(child);
+      described.push_back({options->chunk, aboveExtent, false});
+    }
+    auto skipChild = node->makeChild();
+    skipChild->skipFactor();
+    skipChild->settle(context);
+    children.push_back(skipChild);
+    described.push_back({options->chunk, 0, true});
+
+    std::vector<double> weights = prior.weights(*node, described);
+    assert(weights.size() == described.size() &&
+           "a prior weights every candidate");
+    if (logProgress) {
+      llvm::errs() << "distributed-search-strategies: parent at axis depth "
+                   << node->getAxisIndex() << " of "
+                   << node->getTotalAxisCount() << ", extent remaining "
+                   << node->getExtentRemaining()
+                   << ", deciding a chunk of extent " << options->chunk
+                   << " from a physical factor of extent "
+                   << getFactorExtent(node->currentPhysicalFactor()->get())
+                   << "\n";
+      for (size_t index = 0; index < children.size(); ++index) {
+        llvm::errs() << "distributed-search-strategies:   child " << index
+                     << ": ";
+        if (described[index].skip)
+          llvm::errs() << "skipped the factor";
+        else
+          llvm::errs() << "placed the chunk above extent "
+                       << described[index].aboveExtent;
+        llvm::errs() << ", now at axis depth "
+                     << children[index]->getAxisIndex() << ", weight "
+                     << weights[index] << "\n";
+      }
+    }
+    std::vector<size_t> order(children.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+      return weights[a] > weights[b];
+    });
+    std::vector<std::shared_ptr<StrategySearchNode>> ranked;
+    for (size_t index : order)
+      ranked.push_back(children[index]);
+    return ranked;
+  }
 
   virtual std::vector<std::shared_ptr<StrategySearchNode>>
   generateCandidatesFromNode(
@@ -762,6 +1060,19 @@ public:
     // For the axis being worked on, decide if we want to
     // apply a sharding axis, pipeline (TODO), or place within
     // a device.
+    if (positions == PositionMode::All && node->placesFreely())
+      return generatePositionCandidates(node);
+
+    // Under positions=all, a child that closes this symbol is moved on to the
+    // next freely placeable decision.
+    SymbolContext context{overlap, totalMeshSpace, builder, defaultLoc,
+                          maxDecisionExtent};
+    auto advance = [&](StrategySearchNode &child) {
+      child.considerNextAxis(overlap, totalMeshSpace, builder);
+      if (positions == PositionMode::All)
+        child.settle(context);
+    };
+
     const int64_t extentRemaining = node->getExtentRemaining();
 
     if (logProgress) {
@@ -788,7 +1099,7 @@ public:
         ChunkDecision decision = peelChunk(physicalFactor, chunk, builder);
         auto child = node->makeChild();
         applyChunkDecision(*child, physicalFactor, decision);
-        child->considerNextAxis(overlap, totalMeshSpace, builder);
+        advance(*child);
         if (logProgress) {
           llvm::errs() << "distributed-search-strategies:   child "
                        << candidates.size() << ": took chunk (extent " << chunk
@@ -804,7 +1115,7 @@ public:
     {
       auto child = node->makeChild();
       applySerializeRemaining(*child, builder, defaultLoc);
-      child->considerNextAxis(overlap, totalMeshSpace, builder);
+      advance(*child);
       if (logProgress) {
         llvm::errs() << "distributed-search-strategies:   child "
                      << candidates.size() << ": serialized remaining extent "
@@ -835,23 +1146,42 @@ public:
 // is fully divided; once no available factor can supply any usable chunk
 // (out of free space, or no factor shares a divisor with what's left),
 // serializes whatever extent remains within the device.
+//
+// With `PositionMode::All`, a freely placeable symbol instead gets each chunk
+// at its most major position.
 class StrategyInOrderCompleter : public StrategyCompleterBase {
   LogicalAxisOverlap &overlap;
   OpBuilder &builder;
   llvm::ArrayRef<SharedOpRef<AxisFactorOp>> totalMeshSpace;
   Location defaultLoc;
   int64_t maxDecisionExtent;
+  PositionMode positions;
 
 public:
   StrategyInOrderCompleter(
       LogicalAxisOverlap &overlap, OpBuilder &builder,
       llvm::ArrayRef<SharedOpRef<AxisFactorOp>> totalMeshSpace,
-      Location defaultLoc, int64_t maxDecisionExtent)
+      Location defaultLoc, int64_t maxDecisionExtent, PositionMode positions)
       : overlap(overlap), builder(builder), totalMeshSpace(totalMeshSpace),
-        defaultLoc(defaultLoc), maxDecisionExtent(maxDecisionExtent) {}
+        defaultLoc(defaultLoc), maxDecisionExtent(maxDecisionExtent),
+        positions(positions) {}
 
   void complete(StrategySearchNode &node) override {
+    SymbolContext context{overlap, totalMeshSpace, builder, defaultLoc,
+                          maxDecisionExtent};
     while (!node.finalized()) {
+      if (positions == PositionMode::All && node.placesFreely()) {
+        // Places each chunk at its most major position, without consulting
+        // the prior.
+        std::optional<ChunkOptions> options =
+            node.currentChunkOptions(maxDecisionExtent);
+        assert(options && "a settled node is at a factor with options");
+        node.placeChunk(
+            peelChunk(node.currentPhysicalFactor(), options->chunk, builder),
+            options->positions.front());
+        node.settle(context);
+        continue;
+      }
       int64_t extentRemaining = node.getExtentRemaining();
       assert(extentRemaining > 1 &&
              "considerNextAxis should have advanced past a done axis");
@@ -875,6 +1205,8 @@ public:
         applySerializeRemaining(node, builder, defaultLoc);
       }
       node.considerNextAxis(overlap, totalMeshSpace, builder);
+      if (positions == PositionMode::All)
+        node.settle(context);
     }
   }
 };
@@ -1903,10 +2235,32 @@ struct DistributedSearchStrategiesPass
                            << static_cast<int>(maxDecisionExtent);
       return signalPassFailure();
     }
+    if (positions != "top" && positions != "all") {
+      moduleOp.emitError() << "distributed-search-strategies: unknown "
+                              "positions '"
+                           << positions << "' (known: top, all)";
+      return signalPassFailure();
+    }
+    PositionMode positionMode =
+        positions == "all" ? PositionMode::All : PositionMode::Top;
+    std::unique_ptr<PositionPrior> prior = makePositionPrior(positionPrior);
+    if (!prior) {
+      moduleOp.emitError() << "distributed-search-strategies: unknown "
+                              "position-prior '"
+                           << positionPrior << "' (known: uniform)";
+      return signalPassFailure();
+    }
+    if (positionMode == PositionMode::All) {
+      SymbolContext context{overlap, physicalAxes, builder, moduleOp.getLoc(),
+                            maxDecisionExtent};
+      initialNode->settle(context);
+    }
     StrategyExplorer explorer(overlap, builder, physicalAxes, moduleOp.getLoc(),
-                              maxDecisionExtent, logProgress);
+                              maxDecisionExtent, positionMode, *prior,
+                              logProgress);
     StrategyInOrderCompleter completer(overlap, builder, physicalAxes,
-                                       moduleOp.getLoc(), maxDecisionExtent);
+                                       moduleOp.getLoc(), maxDecisionExtent,
+                                       positionMode);
     bool sawBadCandidate = false;
 
     size_t partsToCheck = 0;
@@ -1958,6 +2312,18 @@ struct DistributedSearchStrategiesPass
              "search-strategy=beam and is ignored for '"
           << searchStrategy << "'";
     }
+    if (positionPrior.hasValue() && positionMode == PositionMode::Top) {
+      moduleOp.emitWarning()
+          << "distributed-search-strategies: position-prior only applies to "
+             "positions=all and is ignored for 'top'";
+    }
+    if (positionMode == PositionMode::All &&
+        (searchStrategy == "twostage" || surrogatePrior > 0)) {
+      moduleOp.emitWarning()
+          << "distributed-search-strategies: the surrogate keys decisions by "
+             "axis and option index, which positions=all does not keep "
+             "stable, so its fit is unreliable";
+    }
     if (surrogateTarget != "log" && surrogateTarget != "linear") {
       moduleOp.emitError() << "distributed-search-strategies: unknown "
                               "surrogate-target '"
@@ -1992,6 +2358,10 @@ struct DistributedSearchStrategiesPass
     const std::pair<llvm::StringRef, Runner> strategies[] = {
         {"beam",
          [&] {
+           // A root that is already finalized is never expanded, so it is
+           // scored here.
+           if (initialNode->finalized())
+             initialNode->score = scorer.score(initialNode);
            driver.run();
            return driver.getBest();
          }},
