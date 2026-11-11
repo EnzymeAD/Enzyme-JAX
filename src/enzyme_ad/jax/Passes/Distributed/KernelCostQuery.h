@@ -163,13 +163,13 @@ std::string sha256Hex(llvm::StringRef text);
 
 // The key of the derivation unit `unit` in the unit level of the CostCache,
 // at `contract` (assignmentFromIR of its body op), on the mesh, backend and
-// target of `setup` with `meshParams`, for plans from `unitPlans` (and, for
-// explored plans, whether their prices are checked). Fails with
+// target of `setup` with `meshParams`, for plans from `unitPlans`. Fails with
 // an error on the unit when its fingerprint can't be built.
-FailureOr<std::string>
-unitCacheKey(DistributedKernelOp unit, const TermAssignment &contract,
-             const CostSetup &setup, const MeshCostParams &meshParams,
-             UnitPlans unitPlans, bool checkUnitPrices = false);
+FailureOr<std::string> unitCacheKey(DistributedKernelOp unit,
+                                    const TermAssignment &contract,
+                                    const CostSetup &setup,
+                                    const MeshCostParams &meshParams,
+                                    UnitPlans unitPlans);
 
 // The part of a cache key that tells meshes of the same shape apart by device
 // numbering: the id strides of `setup`'s physical axes.
@@ -254,6 +254,11 @@ private:
   // error without exploring again.
   FailureOr<CostCache::UnitEntry> exploreUnit(Operation *op,
                                               const TermAssignment &contract);
+  // The debug check of an explored unit's price (`checkUnitPrices`): the
+  // query's digit map against the contract, and the price against the chosen
+  // plan priced part by part at the unit's binding. Emits errors on failure.
+  LogicalResult checkExploredUnit(Operation *op, const TermAssignment &contract,
+                                  const CostCache::UnitEntry &entry);
   // The plan of the unit whose body op is `op` and the prices of its terms.
   // Fails with errors emitted.
   // `unitKey` names the unit in dumped term modules.

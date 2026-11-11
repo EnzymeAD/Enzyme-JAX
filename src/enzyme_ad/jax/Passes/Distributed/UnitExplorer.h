@@ -20,7 +20,9 @@ namespace mlir::enzyme::distributed {
 class UnitExplorer {
 public:
   // The explorer of `setup`, made on first use. `dumpKernelModulesTo` is the
-  // TermPricer's, and part of the explorer's identity.
+  // TermPricer's; it does not affect prices, so it is not part of the identity,
+  // and only the setup that first creates the pricer decides whether terms are
+  // dumped.
   static UnitExplorer &get(const CostSetup &setup,
                            llvm::StringRef dumpKernelModulesTo);
 

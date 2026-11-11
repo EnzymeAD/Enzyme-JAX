@@ -26,7 +26,7 @@ FailureOr<std::string> unitCacheKey(DistributedKernelOp unit,
                                     const TermAssignment &contract,
                                     const CostSetup &setup,
                                     const MeshCostParams &meshParams,
-                                    UnitPlans unitPlans, bool checkUnitPrices) {
+                                    UnitPlans unitPlans) {
   FailureOr<std::string> fingerprint = kernelFingerprint(unit);
   if (failed(fingerprint))
     return failure();
@@ -36,9 +36,7 @@ FailureOr<std::string> unitCacheKey(DistributedKernelOp unit,
       "\n" + setup.backend->name().str() + "\n" + setup.target.cacheKey() +
       "\n" + meshParamsKey(meshParams) + "\n" + meshStridesKey(setup) +
       "\nunit plans " +
-      (unitPlans == UnitPlans::Explored
-           ? (checkUnitPrices ? "explored checked" : "explored")
-           : "fixed"));
+      (unitPlans == UnitPlans::Explored ? "explored" : "fixed"));
 }
 
 KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
@@ -57,8 +55,7 @@ KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
   FailureOr<TermAssignment> contract = assignmentFromIR(op, reading);
   FailureOr<std::string> key = failure();
   if (succeeded(contract))
-    key = unitCacheKey(kernel, *contract, setup, meshParams, unitPlans,
-                       checkUnitPrices);
+    key = unitCacheKey(kernel, *contract, setup, meshParams, unitPlans);
   if (failed(contract) || failed(key)) {
     KernelCost cost{std::nullopt, errors.str(), /*cached=*/false};
     cost.unit = rejected();
@@ -76,6 +73,16 @@ KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
   }
   if (cached && unitPlans == UnitPlans::Explored)
     ++stats.answeredFromUnitCache;
+  // The check runs on every explored unit, cache hits included, and a failure
+  // is reported without being cached: it says the code is wrong, not the unit.
+  if (checkUnitPrices && entry->exploreKey &&
+      failed(checkExploredUnit(op, *contract, *entry))) {
+    CostCache::UnitEntry failedCheck;
+    failedCheck.rejection = errors.str();
+    KernelCost cost{std::nullopt, failedCheck.rejection, cached};
+    cost.unit = std::move(failedCheck);
+    return cost;
+  }
   KernelCost cost{entry->latency, entry->rejection, cached};
   cost.unit = std::move(*entry);
   return cost;
@@ -107,12 +114,6 @@ KernelCostQuery::exploreUnit(Operation *op, const TermAssignment &contract) {
     return failure();
   }
   ++stats.lookups;
-  if (checkUnitPrices &&
-      (failed(checkUnitQueryDigits(*query, primeContract, op)) ||
-       failed(cache.checkEntryPrice(query->key, found->entry, query->binding,
-                                    query->volume, found->price,
-                                    op->getLoc()))))
-    return failure();
 
   CostCache::UnitEntry entry;
   entry.source = CostCache::UnitEntry::Source::Explored;
@@ -120,6 +121,30 @@ KernelCostQuery::exploreUnit(Operation *op, const TermAssignment &contract) {
   entry.exploreEntry = found->entry;
   entry.latency = found->price;
   return entry;
+}
+
+LogicalResult
+KernelCostQuery::checkExploredUnit(Operation *op,
+                                   const TermAssignment &contract,
+                                   const CostCache::UnitEntry &entry) {
+  TermAssignment primeContract = refineToPrimeMesh(contract);
+  if (!explorer) {
+    explorer = &UnitExplorer::get(setup, dumpKernelModulesTo);
+    keysAtFirstUse = explorer->getCache().numKeys();
+  }
+  DerivationCache::Access derivation =
+      getDerivationCache(op->getContext()).use();
+  FailureOr<UnitQuery> query = unitQuery(derivation, op, primeContract);
+  if (failed(query))
+    return failure();
+  ExploreCache &cache = explorer->getCache();
+  // Present already unless the entry came from an explorer that is gone.
+  if (failed(cache.explore(derivation, query->key, op->getLoc())))
+    return failure();
+  if (failed(checkUnitQueryDigits(*query, primeContract, op)))
+    return failure();
+  return cache.checkEntryPrice(query->key, *entry.exploreEntry, query->binding,
+                               query->volume, *entry.latency, op->getLoc());
 }
 
 FailureOr<CostCache::UnitEntry>

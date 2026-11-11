@@ -25,8 +25,7 @@ ExploreTarget makeTarget(TermPricer &termPricer, CollectiveMemo &memo,
 
 UnitExplorer &UnitExplorer::get(const CostSetup &setup,
                                 llvm::StringRef dumpKernelModulesTo) {
-  std::string key = "unit explorer\n" + termPricerKey(setup) + "\ndump " +
-                    dumpKernelModulesTo.str();
+  std::string key = "unit explorer\n" + termPricerKey(setup);
   PhysicalMeshOp mesh = setup.mesh;
   // Taken before the states' lock: creating the explorer cannot ask for it
   // again.

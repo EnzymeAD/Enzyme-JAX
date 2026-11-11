@@ -213,8 +213,7 @@ struct OwnedTermPricer {
 
 std::shared_ptr<TermPricer> getTermPricer(const CostSetup &setup,
                                           llvm::StringRef dumpKernelModulesTo) {
-  std::string key = "term pricer\n" + termPricerKey(setup) + "\ndump " +
-                    dumpKernelModulesTo.str();
+  std::string key = "term pricer\n" + termPricerKey(setup);
   std::shared_ptr<void> state =
       getSetupStates(PhysicalMeshOp(setup.mesh).getContext())
           .getOrCreate(key, [&]() -> std::shared_ptr<void> {

@@ -19,8 +19,9 @@ namespace mlir::enzyme::distributed {
 // clones its module, and addresses of destroyed modules are reused.
 //
 // The state is type-erased so that this header does not depend on what the
-// passes keep (an explore cache with its term pricer). A state is destroyed
-// with the dialect, after the caches it refers to.
+// passes keep (an explore cache with its term pricer). The dialect owns the
+// states and declares them after the caches they refer to, so they are
+// destroyed first.
 class SetupStates {
 public:
   // The state under `key`, made by `create` when there is none yet.

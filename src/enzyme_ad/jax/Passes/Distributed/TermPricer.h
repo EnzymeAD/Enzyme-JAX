@@ -85,8 +85,10 @@ std::string termPricerKey(const CostSetup &setup);
 // life of the context, so searches that clone their module share one pricer per
 // mesh. The memoised pricer prices on a private clone of the mesh op, in a
 // module the memo owns and frees with the context, so it never refers to the
-// caller's IR, which may be destroyed. `dumpKernelModulesTo` is part of the
-// identity. The returned pointer keeps the pricer and its clone alive.
+// caller's IR, which may be destroyed. `dumpKernelModulesTo` does not affect
+// prices, so it is not part of the identity: only the setup that first creates
+// the pricer decides whether terms are dumped. The returned pointer keeps the
+// pricer and its clone alive.
 std::shared_ptr<TermPricer> getTermPricer(const CostSetup &setup,
                                           llvm::StringRef dumpKernelModulesTo);
 

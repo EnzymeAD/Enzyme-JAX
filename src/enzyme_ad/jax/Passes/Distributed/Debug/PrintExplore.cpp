@@ -208,8 +208,9 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
       }
       pricer = termPricer->allLocalPricer();
     }
-    if (proposing)
-      printProposals(os, derivation, explore, collectives, pricer);
+    if (proposing && failed(printProposals(op, os, derivation, explore,
+                                           collectives, pricer)))
+      return failure();
     if (exploring && failed(printFrontier(os, derivation, explore, query, op,
                                           mesh, collectives, pricer)))
       return failure();
@@ -401,13 +402,19 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
     return !ruleStepIndexesOf(derivation.expander, key).empty();
   }
 
-  void printProposals(raw_ostream &os, DerivationCache::Access &derivation,
-                      const ExploreKey &explore,
-                      const SurrogateTarget &collectives,
-                      const Pricer &pricer) {
+  // Fails, with an error at `op`, when `pricer` could not price a key the
+  // proposals needed: they would be built from zero prices.
+  LogicalResult printProposals(Operation *op, raw_ostream &os,
+                               DerivationCache::Access &derivation,
+                               const ExploreKey &explore,
+                               const SurrogateTarget &collectives,
+                               const Pricer &pricer) {
     BottomUpExpander &expander = derivation.expander;
     Proposals proposals = proposeBreaks(derivation, &getContext(), explore,
                                         proposalOptions(), pricer, collectives);
+    if (pricer.failed())
+      return op->emitError() << "proposals need a price that can't be taken: "
+                             << *pricer.failure;
 
     os << "\nvolumes";
     for (const Volume &volume : proposals.volumes) {
@@ -453,7 +460,7 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
     }
     if (!proposals.minimumExcess) {
       os << "\nno candidate";
-      return;
+      return success();
     }
     os << "\nsurvivors " << proposals.survivors.size() << " at excess "
        << *proposals.minimumExcess;
@@ -477,6 +484,7 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
       os << "\n  ";
       printCandidate(scored.candidate);
     }
+    return success();
   }
 };
 
