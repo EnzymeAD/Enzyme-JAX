@@ -34,6 +34,9 @@ def DistributedDialect : Dialect {
     // The per-key charge frontiers of the lowering search, used under the
     // derivation cache's access.
     ChargeCache &getChargeCache();
+    // The per-setup state of the passes (explorers), keyed by the setup's
+    // values, beside the cost cache they build on.
+    SetupStates &getSetupStates();
 
   private:
     std::unique_ptr<GrammarRegistry> grammarRegistry;
@@ -42,6 +45,8 @@ def DistributedDialect : Dialect {
     std::unique_ptr<StructureCache> structureCache;
     std::unique_ptr<Legality> legality;
     std::unique_ptr<ChargeCache> chargeCache;
+    // Declared last: its states refer to the caches above.
+    std::unique_ptr<SetupStates> setupStates;
 
   public:
   }];

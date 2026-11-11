@@ -8,8 +8,10 @@
 #include "stablehlo/dialect/StablehloOps.h"
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Lookup.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/UnitPlan.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/UnitExplorer.h"
 
 namespace mlir::enzyme::distributed {
 
@@ -23,7 +25,8 @@ std::string meshStridesKey(const CostSetup &setup) {
 FailureOr<std::string> unitCacheKey(DistributedKernelOp unit,
                                     const TermAssignment &contract,
                                     const CostSetup &setup,
-                                    const MeshCostParams &meshParams) {
+                                    const MeshCostParams &meshParams,
+                                    UnitPlans unitPlans, bool checkUnitPrices) {
   FailureOr<std::string> fingerprint = kernelFingerprint(unit);
   if (failed(fingerprint))
     return failure();
@@ -31,7 +34,11 @@ FailureOr<std::string> unitCacheKey(DistributedKernelOp unit,
       *fingerprint + "\n" +
       mlir::debugString(printTermAssignment(unit.getContext(), contract)) +
       "\n" + setup.backend->name().str() + "\n" + setup.target.cacheKey() +
-      "\n" + meshParamsKey(meshParams) + "\n" + meshStridesKey(setup));
+      "\n" + meshParamsKey(meshParams) + "\n" + meshStridesKey(setup) +
+      "\nunit plans " +
+      (unitPlans == UnitPlans::Explored
+           ? (checkUnitPrices ? "explored checked" : "explored")
+           : "fixed"));
 }
 
 KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
@@ -50,7 +57,8 @@ KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
   FailureOr<TermAssignment> contract = assignmentFromIR(op, reading);
   FailureOr<std::string> key = failure();
   if (succeeded(contract))
-    key = unitCacheKey(kernel, *contract, setup, meshParams);
+    key = unitCacheKey(kernel, *contract, setup, meshParams, unitPlans,
+                       checkUnitPrices);
   if (failed(contract) || failed(key)) {
     KernelCost cost{std::nullopt, errors.str(), /*cached=*/false};
     cost.unit = rejected();
@@ -60,13 +68,58 @@ KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
   std::optional<CostCache::UnitEntry> entry = cache.lookupUnit(*key);
   bool cached = entry.has_value();
   if (!entry) {
-    FailureOr<CostCache::UnitEntry> planned = planUnit(op, *contract, *key);
+    FailureOr<CostCache::UnitEntry> planned =
+        unitPlans == UnitPlans::Explored ? exploreUnit(op, *contract)
+                                         : planUnit(op, *contract, *key);
     entry = succeeded(planned) ? std::move(*planned) : rejected();
     cache.insertUnit(*key, *entry);
   }
+  if (cached && unitPlans == UnitPlans::Explored)
+    ++stats.answeredFromUnitCache;
   KernelCost cost{entry->latency, entry->rejection, cached};
   cost.unit = std::move(*entry);
   return cost;
+}
+
+FailureOr<CostCache::UnitEntry>
+KernelCostQuery::exploreUnit(Operation *op, const TermAssignment &contract) {
+  MLIRContext *context = op->getContext();
+  // Explore's mesh digits are prime, as the fixed plan's are.
+  TermAssignment primeContract = refineToPrimeMesh(contract);
+  warnNonPowerOfTwoDigits(op, contract);
+  if (!explorer) {
+    explorer = &UnitExplorer::get(setup, dumpKernelModulesTo);
+    keysAtFirstUse = explorer->getCache().numKeys();
+  }
+  // The access is held across the query and the lookup, which explore under it.
+  // Nothing called from here may take another access.
+  DerivationCache::Access derivation = getDerivationCache(context).use();
+  FailureOr<UnitQuery> query = unitQuery(derivation, op, primeContract);
+  if (failed(query))
+    return failure();
+  ExploreCache &cache = explorer->getCache();
+  FailureOr<Lookup> found = lookup(cache, derivation, *query, op->getLoc());
+  if (failed(found)) {
+    // The lookup's own error names the key; the contract it read is the
+    // unit's.
+    op->emitError() << "pricing the unit by explore failed at the contract "
+                    << query->contractText;
+    return failure();
+  }
+  ++stats.lookups;
+  if (checkUnitPrices &&
+      (failed(checkUnitQueryDigits(*query, primeContract, op)) ||
+       failed(cache.checkEntryPrice(query->key, found->entry, query->binding,
+                                    query->volume, found->price,
+                                    op->getLoc()))))
+    return failure();
+
+  CostCache::UnitEntry entry;
+  entry.source = CostCache::UnitEntry::Source::Explored;
+  entry.exploreKey = std::make_shared<const ExploreKey>(std::move(query->key));
+  entry.exploreEntry = found->entry;
+  entry.latency = found->price;
+  return entry;
 }
 
 FailureOr<CostCache::UnitEntry>

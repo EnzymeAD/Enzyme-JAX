@@ -894,9 +894,8 @@ FailureOr<CanonicalString> stringOnOwnKey(Operation *op,
 
 } // namespace
 
-FailureOr<MaterializedPlan> choosePlan(Operation *op,
-                                       const TermAssignment &readContract) {
-  for (const MeshDigit &digit : readContract.mesh.digits)
+void warnNonPowerOfTwoDigits(Operation *op, const TermAssignment &contract) {
+  for (const MeshDigit &digit : contract.mesh.digits)
     if (!llvm::isPowerOf2_64(digit.extent) &&
         getDerivationCache(op->getContext())
             .markWarned(op, digit.axis, digit.stride, digit.extent))
@@ -906,6 +905,11 @@ FailureOr<MaterializedPlan> choosePlan(Operation *op,
                         << ") is not a power of two: mixed radices are not "
                            "supported, and the plan splits it into "
                            "nondecreasing primes";
+}
+
+FailureOr<MaterializedPlan> choosePlan(Operation *op,
+                                       const TermAssignment &readContract) {
+  warnNonPowerOfTwoDigits(op, readContract);
   const TermAssignment contract = refineToPrimeMesh(readContract);
   FailureOr<TypedDescription> described = describe(op);
   if (failed(described))

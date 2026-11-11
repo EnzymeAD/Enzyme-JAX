@@ -404,11 +404,17 @@ def ManifestUnitsPass
     distributed.derivation_term = array<i64: unit, term>. Runs on bound IR
     (every factor physical or device-local), before
     refine-partitioning-slots.
+
+    With unit-plans=explored, the units were priced from explore frontiers,
+    which this pass cannot lower: any unit is an error.
   }];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
     "mlir::func::FuncDialect", "mlir::stablehlo::StablehloDialect",
     "mlir::sdy::SdyDialect"
+  ];
+  let options = [
+    Option<"unitPlans", "unit-plans", "std::string", "\"fixed\"", "Where the units' plans come from: 'fixed' (choosePlan) or 'explored' (explore frontiers, which this pass cannot lower). Default: fixed">
   ];
 }
 
@@ -839,6 +845,8 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"surrogatePrior", "surrogate-prior", "double", "0.0", "Weight of a surrogate prior on MCTS's UCB score, PUCT-style. 0 leaves MCTS unchanged. Default: 0.0">,
     Option<"surrogateDump", "surrogate-dump", "std::string", "\"\"", "Write the fitted surrogate weights and their training data to this path, so the fit can be checked against another solver. Default: empty">,
     Option<"surrogateTarget", "surrogate-target", "std::string", "\"log\"", "What the surrogate regresses on: 'log', which keeps every prediction positive, or 'linear'. Default: log">,
+    Option<"unitPlans", "unit-plans", "std::string", "\"fixed\"", "Where a derivation unit's plan, and so its price, comes from: 'fixed' (the first string of its operator that dominates its contract, priced term by term) or 'explored' (the cheapest plan of its explore key at the contract's binding). Lowering a candidate (dump-finalized, dump-best, check-parts) cannot lower an explored plan, so explored suits scoring alone. A unit that explore cannot price fails its candidate, loudly under fail-on-bad-candidate. Default: fixed">,
+    Option<"checkUnitPrices", "check-unit-prices", "bool", "false", "Debug check under unit-plans=explored: each unit's price is compared with its chosen plan priced part by part at the unit's binding, and a difference fails the unit's pricing like any other failure. Default: false">,
     Option<"checkParts", "check-parts", "std::string", "\"\"", "Debug check of the leaf pricing: for the first N priced candidates ('all' for every one; empty for none), compares the parts read from the search leaf (each kernel's slots and assignment, each edge collective's layouts and normal form) with the same parts read from the candidate's IR with its decisions applied. The two readings price through the same cache, so prices are not checked independently. A difference fails the search, or with fail-on-bad-candidate off is warned about, counted as a failed candidate and scores -inf. The readings are the hard check. The check also lowers the candidate up to and including kernel inlining, sums its kernels' distributed.latency and its collectives' planCollective durations, and remarks the leaf's sums against them with their deltas. The sum delta is a remark, not a check, since the lowering can legitimately change the program the leaf prices: FuseCollectives (which can merge chains), MergeAdjacentTrivialKernels and a boundary chain sunk into its consumer (which can duplicate it). Default: empty">
   ];
 }
@@ -1125,7 +1133,8 @@ def PrintKernelCostsPass
     Prices each distributed.DistributedKernel through KernelCostQuery, which
     lowers the kernel alone, as distributed-per-device-lowering would, and
     sums the cost backend's latencies of its ops. One remark per kernel:
-    `kernel cost <nanoseconds> slots <canonical slots>`, where the canonical
+    `kernel cost <nanoseconds> slots <canonical slots>` (with ` plan fixed` or
+    ` plan explored` after the slots for a derivation unit), where the canonical
     slots are the part of the kernel's slots that its lowering depends on (see
     canonicalSlots in KernelCostQuery.h). A kernel that can't be lowered is an
     error carrying the lowering's own diagnostics, and fails the pass.
@@ -1134,11 +1143,18 @@ def PrintKernelCostsPass
     lowered. It is left unchanged. Kernels share the context's CostCache, so a
     kernel with the same canonical key as an earlier one is a cache hit, which
     -mlir-pass-statistics counts.
+
+    A kernel marked distributed.derivation_unit is priced from the plan the
+    unit-plans option names, as the search would price it.
   }];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
     "mlir::func::FuncDialect", "mlir::stablehlo::StablehloDialect",
     "mlir::sdy::SdyDialect"
+  ];
+  let options = [
+    Option<"unitPlans", "unit-plans", "std::string", "\"fixed\"", "Where a derivation unit's plan comes from: 'fixed' or 'explored' (see distributed-search-strategies). Default: fixed">,
+    Option<"checkUnitPrices", "check-unit-prices", "bool", "false", "Under unit-plans=explored, check each unit's price against its plan priced part by part (see distributed-search-strategies). Default: false">
   ];
   let statistics = [
     Statistic<"numKernelQueryHits", "kernel-query-hits",

@@ -1225,10 +1225,14 @@ public:
 // stops before collective lowering, leaving the collectives abstract for
 // check-parts to price.
 //
+// `unitPlans` is the unit-plans option of the pipeline's manifest pass.
+//
 // `node` must be non-null.
-static OwningOpRef<ModuleOp> cloneAndApplyDecisions(
-    ModuleOp originalModule, const std::shared_ptr<StrategySearchNode> &node,
-    bool disableVerifier, bool &pipelineOk, bool lowerCollectives = true) {
+static OwningOpRef<ModuleOp>
+cloneAndApplyDecisions(ModuleOp originalModule,
+                       const std::shared_ptr<StrategySearchNode> &node,
+                       bool disableVerifier, llvm::StringRef unitPlans,
+                       bool &pipelineOk, bool lowerCollectives = true) {
   assert(node && "a clone is made for a search node");
   IRMapping mapper;
   OwningOpRef<ModuleOp> clonedModule(
@@ -1238,29 +1242,34 @@ static OwningOpRef<ModuleOp> cloneAndApplyDecisions(
   pm.enableVerifier(!disableVerifier);
   pm.addPass(ApplyPartialDecisions::create(node, mapper));
   if (lowerCollectives)
-    buildDistributedSearchLoweringPipeline(pm);
+    buildDistributedSearchLoweringPipeline(pm, "", unitPlans);
   else
-    buildDistributedSearchPipelineBeforeCollectiveLowering(pm);
+    buildDistributedSearchPipelineBeforeCollectiveLowering(pm, "", unitPlans);
   pipelineOk = succeeded(pm.run(*clonedModule));
   return clonedModule;
 }
 
 // Clones `originalModule` and applies `node`'s decisions to the clone, without
 // lowering it: the IR the leaf's parts are checked against. With
-// `manifestUnits` its derivation units are then replaced by their plans, as
-// the winner's lowering replaces them. Null when either fails.
+// `manifestUnits` its derivation units are then replaced by their plans of the
+// `unitPlans` source, as the winner's lowering replaces them. Null when either
+// fails.
 static OwningOpRef<ModuleOp>
 cloneAndBindDecisions(ModuleOp originalModule,
                       const std::shared_ptr<StrategySearchNode> &node,
-                      bool disableVerifier, bool manifestUnits = false) {
+                      bool disableVerifier, llvm::StringRef unitPlans,
+                      bool manifestUnits = false) {
   IRMapping mapper;
   OwningOpRef<ModuleOp> clonedModule(
       cast<ModuleOp>(originalModule->clone(mapper)));
   PassManager pm(originalModule.getContext(), ModuleOp::getOperationName());
   pm.enableVerifier(!disableVerifier);
   pm.addPass(ApplyPartialDecisions::create(node, mapper));
-  if (manifestUnits)
-    pm.addPass(createManifestUnitsPass());
+  if (manifestUnits) {
+    ManifestUnitsPassOptions manifestOptions;
+    manifestOptions.unitPlans = unitPlans.str();
+    pm.addPass(createManifestUnitsPass(manifestOptions));
+  }
   if (failed(pm.run(*clonedModule)))
     return nullptr;
   return clonedModule;
@@ -1534,9 +1543,11 @@ static std::string describePricing(const LeafPricing &pricing) {
 // What pricing a leaf needs, built once per search.
 struct LeafPartsContext {
   LeafPartsContext(PreparedProgram preparedProgram, size_t checks,
-                   llvm::StringRef dumpKernelModulesTo)
+                   llvm::StringRef dumpKernelModulesTo, UnitPlans unitPlans,
+                   bool checkUnitPrices)
       : program(std::move(preparedProgram)),
-        query(program.setup, dumpKernelModulesTo), checksRemaining(checks) {}
+        query(program.setup, dumpKernelModulesTo, unitPlans, checkUnitPrices),
+        checksRemaining(checks) {}
 
   PreparedProgram program;
   KernelCostQuery query;
@@ -1548,6 +1559,8 @@ class StrategyScorer : public BeamSearchScorerBase<StrategySearchNode> {
   ModuleOp originalModule;
   bool dumpCandidates;
   bool disableVerifier;
+  // The unit-plans option, for the clones the dumps and check-parts lower.
+  std::string unitPlans;
   bool failOnBadCandidate;
   bool &sawBadCandidate;
   BeamSearchQueueBase<StrategySearchNode> &queue;
@@ -1571,13 +1584,13 @@ class StrategyScorer : public BeamSearchScorerBase<StrategySearchNode> {
 
 public:
   StrategyScorer(ModuleOp originalModule, bool dumpCandidates,
-                 bool disableVerifier, bool failOnBadCandidate,
-                 bool &sawBadCandidate,
+                 bool disableVerifier, llvm::StringRef unitPlans,
+                 bool failOnBadCandidate, bool &sawBadCandidate,
                  BeamSearchQueueBase<StrategySearchNode> &queue,
                  StrategyCompleterBase &completer,
                  LeafPartsContext &partsContext)
       : originalModule(originalModule), dumpCandidates(dumpCandidates),
-        disableVerifier(disableVerifier),
+        disableVerifier(disableVerifier), unitPlans(unitPlans.str()),
         failOnBadCandidate(failOnBadCandidate),
         sawBadCandidate(sawBadCandidate), queue(queue), completer(completer),
         partsContext(partsContext) {}
@@ -1622,7 +1635,7 @@ public:
       const LeafParts &leaf) {
     OwningOpRef<ModuleOp> bound =
         cloneAndBindDecisions(originalModule, completedNode, disableVerifier,
-                              /*manifestUnits=*/true);
+                              unitPlans, /*manifestUnits=*/true);
     if (!bound)
       return "applying the decisions to a clone or manifesting its units "
              "failed";
@@ -1645,9 +1658,9 @@ public:
   sumLoweredParts(const std::shared_ptr<StrategySearchNode> &completedNode,
                   LoweredSums &sums) {
     bool pipelineOk;
-    OwningOpRef<ModuleOp> lowered =
-        cloneAndApplyDecisions(originalModule, completedNode, disableVerifier,
-                               pipelineOk, /*lowerCollectives=*/false);
+    OwningOpRef<ModuleOp> lowered = cloneAndApplyDecisions(
+        originalModule, completedNode, disableVerifier, unitPlans, pipelineOk,
+        /*lowerCollectives=*/false);
     if (!pipelineOk)
       return "the winner's lowering of the candidate failed";
     return sumLoweredModule(*lowered, sums);
@@ -1805,8 +1818,8 @@ private:
   void
   dumpPricedCandidate(const std::shared_ptr<StrategySearchNode> &completedNode,
                       const LeafPricing &pricing, double result) {
-    OwningOpRef<ModuleOp> bound =
-        cloneAndBindDecisions(originalModule, completedNode, disableVerifier);
+    OwningOpRef<ModuleOp> bound = cloneAndBindDecisions(
+        originalModule, completedNode, disableVerifier, unitPlans);
     assert(bound && "a completed leaf's decisions can be applied");
     dumpSearchModule("Search candidate", *bound, std::isfinite(result),
                      completedNode->getUid(), completedNode->getParentUid(),
@@ -2273,15 +2286,23 @@ struct DistributedSearchStrategiesPass
                            << checkParts << "'";
       return signalPassFailure();
     }
+    std::optional<UnitPlans> unitPlansSource = parseUnitPlans(unitPlans);
+    if (!unitPlansSource) {
+      moduleOp.emitError() << "distributed-search-strategies: unknown "
+                              "unit-plans '"
+                           << unitPlans << "' (known: fixed, explored)";
+      return signalPassFailure();
+    }
     // Fails once, before any candidate is priced, on an unknown device target
     // or a call cycle.
     FailureOr<PreparedProgram> program = PreparedProgram::build(moduleOp);
     if (failed(program))
       return signalPassFailure();
     LeafPartsContext partsContext(std::move(*program), partsToCheck,
-                                  dumpKernelModulesTo);
+                                  dumpKernelModulesTo, *unitPlansSource,
+                                  checkUnitPrices);
 
-    StrategyScorer scorer(moduleOp, dumpCandidates, disableVerifier,
+    StrategyScorer scorer(moduleOp, dumpCandidates, disableVerifier, unitPlans,
                           failOnBadCandidate, sawBadCandidate, queue, completer,
                           partsContext);
 
@@ -2413,6 +2434,15 @@ struct DistributedSearchStrategiesPass
       return;
     }
 
+    if (*unitPlansSource == UnitPlans::Explored) {
+      UnitExploreStats stats = partsContext.query.getUnitExploreStats();
+      mlir::emitRemark(moduleOp.getLoc())
+          << "distributed-search-strategies: explored units: "
+          << stats.keysExplored << " explore keys created, " << stats.lookups
+          << " lookups served, " << stats.answeredFromUnitCache
+          << " answered from the unit cache";
+    }
+
     if (logProgress)
       llvm::errs() << "distributed-search-strategies: scored "
                    << scorer.getNumScored() << " candidates\n";
@@ -2443,8 +2473,8 @@ struct DistributedSearchStrategiesPass
     if (dumpFinalized) {
       for (const auto &node : driver.getFinalized()) {
         bool pipelineOk;
-        OwningOpRef<ModuleOp> clonedModule =
-            cloneAndApplyDecisions(moduleOp, node, disableVerifier, pipelineOk);
+        OwningOpRef<ModuleOp> clonedModule = cloneAndApplyDecisions(
+            moduleOp, node, disableVerifier, unitPlans, pipelineOk);
         LeafPricing pricing = scorer.priceNode(node);
         dumpSearchModule("Finalized search candidate", *clonedModule,
                          pipelineOk && std::isfinite(node->score),
@@ -2457,8 +2487,8 @@ struct DistributedSearchStrategiesPass
     if (dumpBest) {
       if (best) {
         bool pipelineOk;
-        OwningOpRef<ModuleOp> clonedModule =
-            cloneAndApplyDecisions(moduleOp, best, disableVerifier, pipelineOk);
+        OwningOpRef<ModuleOp> clonedModule = cloneAndApplyDecisions(
+            moduleOp, best, disableVerifier, unitPlans, pipelineOk);
         LeafPricing pricing = scorer.priceNode(best);
         dumpSearchModule("Best search candidate", *clonedModule,
                          pipelineOk && std::isfinite(best->score),

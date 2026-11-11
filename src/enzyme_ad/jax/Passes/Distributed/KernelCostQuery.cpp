@@ -18,6 +18,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/PerDeviceLowering.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/UnitExplorer.h"
 
 namespace mlir::enzyme::distributed {
 
@@ -267,12 +268,29 @@ FailureOr<ScratchKernel> buildScratchKernel(PhysicalMeshOp mesh,
 
 } // namespace
 
+std::optional<UnitPlans> parseUnitPlans(llvm::StringRef text) {
+  if (text == "fixed")
+    return UnitPlans::Fixed;
+  if (text == "explored")
+    return UnitPlans::Explored;
+  return std::nullopt;
+}
+
 KernelCostQuery::KernelCostQuery(CostSetup setup,
-                                 llvm::StringRef dumpKernelModulesTo)
+                                 llvm::StringRef dumpKernelModulesTo,
+                                 UnitPlans unitPlans, bool checkUnitPrices)
     : setup(std::move(setup)),
       meshParams(meshCostParamsFromPhysicalMesh(this->setup.mesh)),
-      dumpKernelModulesTo(dumpKernelModulesTo.str()),
+      dumpKernelModulesTo(dumpKernelModulesTo.str()), unitPlans(unitPlans),
+      checkUnitPrices(checkUnitPrices),
       simplifier(this->setup.mesh.getContext()) {}
+
+UnitExploreStats KernelCostQuery::getUnitExploreStats() const {
+  UnitExploreStats result = stats;
+  if (explorer)
+    result.keysExplored = explorer->getCache().numKeys() - keysAtFirstUse;
+  return result;
+}
 
 FailureOr<std::string> KernelCostQuery::lower(DistributedKernelOp kernel,
                                               const KernelReading &reading) {

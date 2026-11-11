@@ -7,10 +7,13 @@
 namespace mlir::enzyme::distributed {
 
 void buildDistributedSearchPipelineBeforeCollectiveLowering(
-    OpPassManager &pm, llvm::StringRef dumpKernelModulesTo) {
+    OpPassManager &pm, llvm::StringRef dumpKernelModulesTo,
+    llvm::StringRef unitPlans) {
   // Replaces derivation units by their plans' term kernels and edges, which
   // the slot refinement and the per-device lowering then treat like any other.
-  pm.addPass(createManifestUnitsPass());
+  ManifestUnitsPassOptions manifestOptions;
+  manifestOptions.unitPlans = unitPlans.str();
+  pm.addPass(createManifestUnitsPass(manifestOptions));
   pm.addPass(createRefinePartitioningSlotsPass());
   // Reads each op's assignment from the refined slots.
   pm.addPass(createPerDeviceLoweringPass());
@@ -104,10 +107,11 @@ void buildDistributedSearchPipelineBeforeCollectiveLowering(
   }
 }
 
-void buildDistributedSearchLoweringPipeline(
-    OpPassManager &pm, llvm::StringRef dumpKernelModulesTo) {
-  buildDistributedSearchPipelineBeforeCollectiveLowering(pm,
-                                                         dumpKernelModulesTo);
+void buildDistributedSearchLoweringPipeline(OpPassManager &pm,
+                                            llvm::StringRef dumpKernelModulesTo,
+                                            llvm::StringRef unitPlans) {
+  buildDistributedSearchPipelineBeforeCollectiveLowering(
+      pm, dumpKernelModulesTo, unitPlans);
   pm.addPass(createLowerCollectivesPass());
   {
     DumpDistributedLoggingCheckpointPassOptions checkpointOptions;
@@ -126,6 +130,10 @@ struct DistributedSearchLoweringPipelineOptions
       *this, "dump-kernel-modules-to",
       llvm::cl::desc("Forwarded to distributed-annotate-kernel-latency."),
       llvm::cl::init("")};
+  Option<std::string> unitPlans{
+      *this, "unit-plans",
+      llvm::cl::desc("Forwarded to distributed-manifest-units."),
+      llvm::cl::init("fixed")};
 };
 } // namespace
 
@@ -136,7 +144,8 @@ void registerDistributedSearchLoweringPipeline() {
       "axes to its sharded form.",
       [](OpPassManager &pm,
          const DistributedSearchLoweringPipelineOptions &options) {
-        buildDistributedSearchLoweringPipeline(pm, options.dumpKernelModulesTo);
+        buildDistributedSearchLoweringPipeline(pm, options.dumpKernelModulesTo,
+                                               options.unitPlans);
       });
 }
 

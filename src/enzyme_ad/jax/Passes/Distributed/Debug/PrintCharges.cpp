@@ -157,7 +157,7 @@ struct PrintChargesPass : public impl::PrintChargesPassBase<PrintChargesPass> {
         getDerivationCache(&getContext()).use();
     BottomUpExpander &expander = derivation.expander;
     ChargeCache &cache = getChargeCache(&getContext());
-    Pricer pricer = elementPricer(expander);
+    Pricer pricer = elementPricer();
     // The frontiers `check-greedy` has compared, and how many standings that
     // took over how many keys.
     llvm::DenseSet<const ChargeFrontier *> compared;

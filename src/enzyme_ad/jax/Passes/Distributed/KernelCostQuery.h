@@ -10,10 +10,13 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
 
+#include <memory>
 #include <optional>
 #include <string>
 
 namespace mlir::enzyme::distributed {
+
+class UnitExplorer;
 
 // The mesh a module's kernels are costed on, and the backend and target that
 // cost them.
@@ -115,6 +118,30 @@ struct KernelCost {
   std::optional<CostCache::UnitEntry> unit;
 };
 
+// Where a derivation unit's plan, and so its price, comes from.
+enum class UnitPlans {
+  // The fixed plan (choosePlan): the unit's first string that dominates its
+  // contract, its terms priced one by one.
+  Fixed,
+  // The cheapest plan of the unit's explore key at the contract's binding
+  // (lookup). distributed-manifest-units cannot lower such a plan.
+  Explored,
+};
+
+// `unit-plans` option values: "fixed" and "explored". Returns nullopt for any
+// other text.
+std::optional<UnitPlans> parseUnitPlans(llvm::StringRef text);
+
+// Counters of the units priced by explore.
+struct UnitExploreStats {
+  // Keys the explore cache holds frontiers for, child keys included.
+  size_t keysExplored = 0;
+  // Units priced by a lookup in the explore cache.
+  size_t lookups = 0;
+  // Units whose price the unit level of the cost cache already held.
+  size_t answeredFromUnitCache = 0;
+};
+
 // A kernel's canonical slots: for each slot in order, its factors of extent
 // above 1, as
 // - `d<id>:<extent>` for each mesh digit a physical factor covers, where the
@@ -136,12 +163,13 @@ std::string sha256Hex(llvm::StringRef text);
 
 // The key of the derivation unit `unit` in the unit level of the CostCache,
 // at `contract` (assignmentFromIR of its body op), on the mesh, backend and
-// target of `setup` with `meshParams`. Fails with an error on the unit when its
-// fingerprint can't be built.
-FailureOr<std::string> unitCacheKey(DistributedKernelOp unit,
-                                    const TermAssignment &contract,
-                                    const CostSetup &setup,
-                                    const MeshCostParams &meshParams);
+// target of `setup` with `meshParams`, for plans from `unitPlans` (and, for
+// explored plans, whether their prices are checked). Fails with
+// an error on the unit when its fingerprint can't be built.
+FailureOr<std::string>
+unitCacheKey(DistributedKernelOp unit, const TermAssignment &contract,
+             const CostSetup &setup, const MeshCostParams &meshParams,
+             UnitPlans unitPlans, bool checkUnitPrices = false);
 
 // The part of a cache key that tells meshes of the same shape apart by device
 // numbering: the id strides of `setup`'s physical axes.
@@ -170,18 +198,27 @@ std::string meshStridesKey(const CostSetup &setup);
 // shares one simplifier PassManager, which is fine while the search is
 // single-threaded. Only the CostCache maps are safe to use concurrently.
 //
-// A kernel marked as a derivation unit is priced from its fixed plan instead
-// (priceUnit), through the unit level of the cache.
+// A kernel marked as a derivation unit is priced from its plan instead
+// (priceUnit), through the unit level of the cache: the fixed plan, or under
+// UnitPlans::Explored the cheapest explored plan at the unit's binding.
 //
 // Needs the func, axis, distributed, stablehlo and Shardy dialects loaded.
 class KernelCostQuery {
 public:
   // A non-empty `dumpKernelModulesTo` has each kernel lowered on a cache miss
-  // written there (dumpKernelModule).
+  // written there (dumpKernelModule). `checkUnitPrices` has each explored
+  // unit's price checked against its plan priced part by part, which fails the
+  // unit's pricing on a difference.
   explicit KernelCostQuery(CostSetup setup,
-                           llvm::StringRef dumpKernelModulesTo = "");
+                           llvm::StringRef dumpKernelModulesTo = "",
+                           UnitPlans unitPlans = UnitPlans::Fixed,
+                           bool checkUnitPrices = false);
 
   const CostSetup &getSetup() const { return setup; }
+  UnitPlans getUnitPlans() const { return unitPlans; }
+
+  // What pricing units by explore has done; all zero under UnitPlans::Fixed.
+  UnitExploreStats getUnitExploreStats() const;
 
   // The cost of `kernel`, whose slots `reading` gives (meshFromKernel).
   KernelCost price(DistributedKernelOp kernel, const KernelReading &reading);
@@ -202,13 +239,21 @@ private:
 
   // The cost of the derivation unit `kernel`: its plan at the contract its
   // body op reads at `reading` (choosePlan), each term priced like a kernel,
-  // summed. A dft or twiddle term is lowered alone through its kind's base
-  // case in a scratch kernel module that the backend annotates; a relayout is
-  // the collective between its two layouts. A unit with no plan, or a term
+  // summed. Under UnitPlans::Explored, exploreUnit prices the unit instead.
+  //
+  // A dft or twiddle term is lowered alone through its kind's base case in a
+  // scratch kernel module that the backend annotates; a relayout is the
+  // collective between its two layouts. A unit with no plan, or a term
   // that can't be lowered or planned, is cached as rejected with the errors
   // raised (UnitCost.cpp).
   KernelCost priceUnit(DistributedKernelOp kernel,
                        const KernelReading &reading);
+  // The unit whose body op is `op` priced by explore: its key at `contract`
+  // looked up (unitQuery, lookup). Fails with errors emitted when the lookup
+  // does, so the unit is cached as rejected and a repeat reports the same
+  // error without exploring again.
+  FailureOr<CostCache::UnitEntry> exploreUnit(Operation *op,
+                                              const TermAssignment &contract);
   // The plan of the unit whose body op is `op` and the prices of its terms.
   // Fails with errors emitted.
   // `unitKey` names the unit in dumped term modules.
@@ -219,7 +264,15 @@ private:
   CostSetup setup;
   MeshCostParams meshParams;
   std::string dumpKernelModulesTo;
+  UnitPlans unitPlans;
+  bool checkUnitPrices;
   KernelModuleSimplifier simplifier;
+  // Built on the first explored unit.
+  UnitExplorer *explorer = nullptr;
+  // The keys the explorer held when this query first used it, which it shares
+  // with every other query on the same mesh.
+  size_t keysAtFirstUse = 0;
+  UnitExploreStats stats;
 };
 
 } // namespace mlir::enzyme::distributed

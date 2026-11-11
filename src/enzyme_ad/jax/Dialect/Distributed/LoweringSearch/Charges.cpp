@@ -625,7 +625,7 @@ ApplicationFacts applicationFacts(DerivationCache::Access &derivation,
     assert(occurrence.tensorIndices.size() == 2 &&
            "an occurrence in a chain has one input and one output");
     uint64_t batch = batchExtentOf(graph, occurrence);
-    occurrencesCost += batch * pricer(occurrence.key);
+    occurrencesCost += batch * pricer(derivation, occurrence.key);
 
     if (occurrenceKey.getKind() == kRelayoutKind) {
       SubDigitMask mask(numBits);
@@ -674,7 +674,8 @@ ApplicationFacts applicationFacts(DerivationCache::Access &derivation,
     }
     facts.ends.push_back(std::move(end));
   }
-  facts.ruleAmount = std::max<Cost>(0, occurrencesCost - pricer(key));
+  facts.ruleAmount =
+      std::max<Cost>(0, occurrencesCost - pricer(derivation, key));
   return facts;
 }
 
@@ -968,10 +969,13 @@ uint64_t volumeOf(const PropagationKey &key) {
   return volume;
 }
 
-Pricer elementPricer(BottomUpExpander &expander) {
-  return [&expander](KeyId key) -> Cost {
-    return static_cast<Cost>(volumeOf(expander.key(key)));
-  };
+Pricer elementPricer() {
+  return Pricer{"element",
+                [](DerivationCache::Access &derivation, KeyId key) -> Cost {
+                  return static_cast<Cost>(
+                      volumeOf(derivation.expander.key(key)));
+                },
+                nullptr};
 }
 
 Cost blameOf(const BlameSummary &summary, const SubDigitMask &held,
@@ -1028,7 +1032,7 @@ ChargeFrontier ChargeCache::build(DerivationCache::Access &derivation,
   ChargeFrontier result;
   result.inputs = table.inputs;
   result.outputs = table.outputs;
-  result.local = pricer(key);
+  result.local = pricer(derivation, key);
   result.tolerance = tuning.toleranceFraction * result.local;
   result.space.numInputs = table.inputs.size();
   result.space.linkPrice = linkPrice;
@@ -1146,14 +1150,9 @@ const ChargeFrontier &ChargeCache::entry(DerivationCache::Access &derivation,
                                          const Pricer &pricer,
                                          const ChargeTuning &tuning) {
   assert(size >= 1 && "a frontier holds at least one seat");
-  if (!pricerType)
-    pricerType = &pricer.target_type();
-  else if (*pricerType != pricer.target_type())
-    llvm::report_fatal_error(
-        "a ChargeCache memoises frontiers for one pricer; got a different "
-        "pricer than the one it was first used with");
   assert(tuning.maxItems >= 1 && "a list keeps at least one item");
-  MemoKey memoKey{key, depth, policy.name().str(), size, linkPrice, tuning};
+  MemoKey memoKey{pricer.identity, key,   depth, policy.name().str(), size,
+                  linkPrice,       tuning};
   auto found = memo.find(memoKey);
   if (found != memo.end())
     return found->second;
@@ -1163,6 +1162,10 @@ const ChargeFrontier &ChargeCache::entry(DerivationCache::Access &derivation,
   ChargeFrontier built =
       build(derivation, key, depth, policy, size, linkPrice, pricer, tuning);
   charging.pop_back();
+  if (pricer.failed()) {
+    discarded.push_back(std::move(built));
+    return discarded.back();
+  }
   return memo.emplace(std::move(memoKey), std::move(built)).first->second;
 }
 

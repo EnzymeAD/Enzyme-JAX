@@ -141,6 +141,12 @@ FailureOr<CanonicalString> contractString(Operation *op,
 // plan on this, so a held digit rides atoms of any prime extent.
 TermAssignment refineToPrimeMesh(const TermAssignment &contract);
 
+// Warns, once per unit and digit, that `contract` has a mesh digit whose extent
+// is not a power of two: plans split it into nondecreasing primes (a mixed
+// radix is not supported). Every plan source that reads a unit's contract warns
+// through this.
+void warnNonPowerOfTwoDigits(Operation *op, const TermAssignment &contract);
+
 // The plan of the unit whose one body op is `op`, at `contract`
 // (assignmentFromIR of `op`). Fails, with an error at `op`, when neither the
 // base string nor any frontier string dominates the contract ("no derivation of

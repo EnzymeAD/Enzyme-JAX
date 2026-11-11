@@ -18,6 +18,12 @@ struct PrintKernelCostsPass
   using PrintKernelCostsPassBase::PrintKernelCostsPassBase;
 
   void runOnOperation() override {
+    std::optional<UnitPlans> source = parseUnitPlans(unitPlans);
+    if (!source) {
+      getOperation().emitError() << "unknown unit-plans '" << unitPlans
+                                 << "' (known: fixed, explored)";
+      return signalPassFailure();
+    }
     SmallVector<DistributedKernelOp> kernels;
     getOperation()->walk(
         [&](DistributedKernelOp kernel) { kernels.push_back(kernel); });
@@ -27,7 +33,7 @@ struct PrintKernelCostsPass
     if (failed(setup))
       return signalPassFailure();
 
-    KernelCostQuery query(*setup);
+    KernelCostQuery query(*setup, "", *source, checkUnitPrices);
     bool ok = true;
     for (DistributedKernelOp kernel : kernels) {
       FailureOr<KernelReading> reading = meshFromKernel(kernel);
@@ -42,10 +48,15 @@ struct PrintKernelCostsPass
         ok = false;
         continue;
       }
-      kernel.emitRemark() << "kernel cost "
-                          << llvm::formatv("{0:f3}", *cost.latency).str()
-                          << " slots " << canonicalSlots(*reading)
-                          << (cost.cached ? " cached" : "");
+      kernel.emitRemark()
+          << "kernel cost " << llvm::formatv("{0:f3}", *cost.latency).str()
+          << " slots " << canonicalSlots(*reading)
+          << (cost.unit
+                  ? (cost.unit->source == CostCache::UnitEntry::Source::Explored
+                         ? " plan explored"
+                         : " plan fixed")
+                  : "")
+          << (cost.cached ? " cached" : "");
     }
     if (!ok)
       signalPassFailure();

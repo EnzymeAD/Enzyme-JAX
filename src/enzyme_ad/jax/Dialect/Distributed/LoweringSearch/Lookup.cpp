@@ -67,11 +67,9 @@ FailureOr<UnitQuery> unitQuery(DerivationCache::Access &derivation,
                            << describeKey(derivation, key)
                            << " read from the contract " << contractText;
 
-  UnitQuery query{std::move(key),
-                  std::move(read->parentDigit),
-                  {},
-                  {},
-                  std::move(contractText)};
+  UnitQuery query{
+      std::move(key),         std::move(read->parentDigit), {}, {}, {}, {},
+      std::move(contractText)};
   for (size_t digit : query.meshDigitOf)
     query.binding.push_back(contract.mesh.digits[digit].axis);
 
@@ -89,7 +87,51 @@ FailureOr<UnitQuery> unitQuery(DerivationCache::Access &derivation,
       batch /= digit.extent;
     }
   query.volume = Volume{batch};
+  auto batchDimensions = [&](bool result) {
+    SmallVector<bool> peeled;
+    for (sdy::DimMappingAttr dimension :
+         described->description.axes.getMappings(result)[0].getDimMappings())
+      peeled.push_back(
+          llvm::all_of(dimension.getFactorIndices(), [&](int64_t factor) {
+            return interned.axisMap[factor].peeled;
+          }));
+    return peeled;
+  };
+  query.inputBatchDimension = batchDimensions(false);
+  query.outputBatchDimension = batchDimensions(true);
   return query;
+}
+
+LogicalResult checkUnitQueryDigits(const UnitQuery &query,
+                                   const TermAssignment &contract,
+                                   Operation *op) {
+  const TensorAssignment &input = contract.inputs.front();
+  const TensorAssignment &output = contract.outputs.front();
+  for (auto [digit, contractDigit] : llvm::enumerate(query.meshDigitOf)) {
+    int64_t extent = contract.mesh.digits[contractDigit].extent;
+    bool heldIn = input.layout[contractDigit].has_value();
+    bool heldOut = output.layout[contractDigit].has_value();
+    if (static_cast<int64_t>(query.key.meshExtents[digit]) != extent ||
+        query.key.in[digit].has_value() != heldIn ||
+        query.key.out[digit].has_value() != heldOut)
+      return op->emitError() << "check-unit-prices: key digit " << digit
+                             << " does not match contract digit "
+                             << contractDigit << " in " << query.contractText;
+  }
+  auto holdsBatch = [](const std::optional<DigitPlace> &place,
+                       ArrayRef<bool> batchDimension) {
+    return place && batchDimension[place->dimension];
+  };
+  for (auto [index, digit] : llvm::enumerate(contract.mesh.digits))
+    if (digit.extent != 1 && !llvm::is_contained(query.meshDigitOf, index) &&
+        !(holdsBatch(input.layout[index], query.inputBatchDimension) &&
+          holdsBatch(output.layout[index], query.outputBatchDimension)))
+      return op->emitError()
+             << "check-unit-prices: contract digit " << index
+             << " is left out of the key but does not hold a batch dimension "
+                "at both ends in "
+             << query.contractText;
+  return success();
 }
 
 FailureOr<Lookup> lookup(ExploreCache &cache,

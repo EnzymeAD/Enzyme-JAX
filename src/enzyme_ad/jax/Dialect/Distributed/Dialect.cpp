@@ -9,6 +9,7 @@
 #include "LoweringSearch/Charges.h"
 #include "LoweringSearch/Legality.h"
 #include "LoweringSearch/Structure.h"
+#include "SetupStates.h"
 
 #include "mlir/Interfaces/FoldInterfaces.h"
 #include "shardy/dialect/sdy/ir/parsers.h"
@@ -175,6 +176,7 @@ void mlir::enzyme::distributed::DistributedDialect::initialize() {
   structureCache = std::make_unique<StructureCache>();
   legality = std::make_unique<Legality>();
   chargeCache = std::make_unique<ChargeCache>(*structureCache);
+  setupStates = std::make_unique<SetupStates>();
 }
 
 mlir::enzyme::distributed::GrammarRegistry &
@@ -190,6 +192,11 @@ mlir::enzyme::distributed::DistributedDialect::getDerivationCache() {
 mlir::enzyme::distributed::CostCache &
 mlir::enzyme::distributed::DistributedDialect::getCostCache() {
   return *costCache;
+}
+
+mlir::enzyme::distributed::SetupStates &
+mlir::enzyme::distributed::DistributedDialect::getSetupStates() {
+  return *setupStates;
 }
 
 mlir::enzyme::distributed::StructureCache &

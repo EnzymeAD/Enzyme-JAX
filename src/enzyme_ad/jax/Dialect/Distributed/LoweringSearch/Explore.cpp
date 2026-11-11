@@ -412,7 +412,8 @@ ExploreCache::build(DerivationCache::Access &derivation, const ExploreKey &key,
     if (baseStepHolds(table, baseStepTable(table, propagation), key))
       if (std::optional<TermAssignment> assignment =
               baseAssignment(propagation, key, bindings.front(), target.mesh)) {
-        FailureOr<double> price = target.priceTerm(key.key, *assignment);
+        FailureOr<double> price =
+            target.priceTerm(derivation, key.key, *assignment, loc);
         if (failed(price))
           return failure();
         PricedPlan base;
@@ -427,6 +428,14 @@ ExploreCache::build(DerivationCache::Access &derivation, const ExploreKey &key,
       Proposals proposals =
           proposeBreaks(derivation, context, key, options.proposals,
                         target.chargePricer, target.collectives);
+      if (target.chargePricer.failed()) {
+        std::string reason = std::move(*target.chargePricer.failure);
+        target.chargePricer.failure->clear();
+        return emitError(loc)
+               << "the all-local price of a key that explore needs can't be "
+                  "taken: "
+               << reason;
+      }
       for (const Proposals::Scored &scored : proposals.chosen)
         if (failed(
                 expandCandidate(derivation, key, sampled,
@@ -679,6 +688,26 @@ double ExploreCache::partsPrice(const FramePlan &plan,
   return total;
 }
 
+namespace {
+// Whether two prices of the same plan agree up to rounding.
+bool pricesAgree(double first, double second) {
+  double scale = std::max({std::abs(first), std::abs(second), 1.0});
+  return first == second || std::abs(first - second) <= 1e-9 * scale;
+}
+} // namespace
+
+LogicalResult ExploreCache::checkEntryPrice(const ExploreKey &key, size_t index,
+                                            const MeshBinding &binding,
+                                            Volume volume, double price,
+                                            Location loc) const {
+  double parts = partsPrice(memo.at(key)[index].plan, binding, volume);
+  if (pricesAgree(price, parts))
+    return success();
+  return emitError(loc) << "check-unit-prices: U of plan " << index << " is "
+                        << price << " at batch " << volume.batch
+                        << " but its parts price " << parts;
+}
+
 FailureOr<size_t> ExploreCache::checkU(Location loc, int64_t batch) {
   size_t checked = 0;
   for (const auto &[key, frontier] : memo) {
@@ -692,9 +721,7 @@ FailureOr<size_t> ExploreCache::checkU(Location loc, int64_t batch) {
         double summarised = priceSummary(entry.summary, target.collectives,
                                          point.binding, point.volume);
         double parts = partsPrice(entry.plan, point.binding, point.volume);
-        double scale = std::max({std::abs(summarised), std::abs(parts), 1.0});
-        if (summarised != parts &&
-            !(std::abs(summarised - parts) <= 1e-9 * scale))
+        if (!pricesAgree(summarised, parts))
           return emitError(loc)
                  << "check-u: U of plan " << index << " at sample " << sample
                  << " (batch " << point.volume.batch << ") is " << summarised

@@ -15,6 +15,9 @@
 
 namespace mlir::enzyme::distributed {
 
+// Defined in LoweringSearch/ExploreKey.h, which this header cannot include.
+struct ExploreKey;
+
 // Exact, context-wide memo of what a cost backend and the collective cost model
 // returned, so the search and the annotate pass price an identical kernel or
 // collective once. It holds values only: plain strings and numbers, never IR
@@ -67,6 +70,16 @@ public:
       // collective cost.
       double latency = 0;
     };
+    // Where the plan came from. An explored unit has no terms and no refined
+    // key: its plan is entry `exploreEntry` of the frontier of `exploreKey`,
+    // and `latency` is that entry's price at the unit's binding.
+    enum class Source { Fixed, Explored };
+    Source source = Source::Fixed;
+    // The canonical explore key of an explored unit, in the context's
+    // DerivationCache.
+    std::shared_ptr<const ExploreKey> exploreKey;
+    // The index of the chosen entry in that key's frontier.
+    std::optional<size_t> exploreEntry;
     // The plan's refined key in the context's DerivationCache and the index
     // of its string in the key's frontier, which give its derivation
     // (ParetoDerivationEngine::derivation); no index for the base string,
@@ -74,7 +87,9 @@ public:
     unsigned key = 0;
     std::optional<unsigned> frontierIndex;
     std::vector<Term> terms;
-    // The sum of the terms' latencies; empty when the unit was rejected.
+    // The plan's price: the sum of the terms' latencies for a fixed plan, the
+    // frontier entry's price for an explored one. Empty when the unit was
+    // rejected.
     std::optional<double> latency;
     // Why the unit has no plan or no price; set exactly when `latency` is
     // empty.
@@ -119,10 +134,10 @@ public:
                            Frontier frontier);
 
   // Unit level: a key over a unit's fingerprint, its contract with its mesh
-  // digits' identity, the backend, target and mesh cost parameters, to its
-  // plan and price. Mesh identity stays in the key, unlike the kernel levels:
-  // a plan's relayouts are collectives, whose price depends on which physical
-  // axes they cross.
+  // digits' identity, the backend, target, mesh cost parameters and plan
+  // source, to its plan and price. Mesh identity stays in the key: a plan's
+  // relayouts are collectives, whose price depends on which physical axes they
+  // cross.
   std::optional<UnitEntry> lookupUnit(llvm::StringRef key);
   void insertUnit(llvm::StringRef key, UnitEntry entry);
 

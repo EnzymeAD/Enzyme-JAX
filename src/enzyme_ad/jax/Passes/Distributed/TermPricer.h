@@ -2,6 +2,7 @@
 #define ENZYME_AD_JAX_PASSES_DISTRIBUTED_TERM_PRICER_H
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/DerivationCache.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Charges.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 
 namespace mlir::enzyme::distributed {
@@ -23,7 +24,10 @@ namespace mlir::enzyme::distributed {
 // Same threading as KernelCostQuery: single-threaded.
 class TermPricer {
 public:
-  explicit TermPricer(CostSetup setup);
+  // A non-empty `dumpKernelModulesTo` has each term lowered on a cache miss
+  // written there (dumpKernelModule).
+  explicit TermPricer(CostSetup setup,
+                      llvm::StringRef dumpKernelModulesTo = "");
 
   // The latency in nanoseconds of the base case of `key`'s term at
   // `assignment`. Fails, with an error at `loc`, when the kind has no base
@@ -34,6 +38,15 @@ public:
                           std::optional<Location> loc = std::nullopt);
 
   const CostSetup &getSetup() const { return query.getSetup(); }
+
+  // Prices a key's base term with every mesh digit local, for the charge
+  // frontiers that order applications. Relayout keys cost 0: their collectives
+  // are priced apart, by the explore cache. A term that cannot be priced, or
+  // prices at infinity or NaN, costs 0 and is recorded in the pricer's failure,
+  // since the charges add prices into item amounts, which must stay finite and
+  // cannot themselves fail. The pricer refers to this TermPricer, which must
+  // outlive it; its identity names the backend, target and mesh.
+  Pricer allLocalPricer();
 
   // The price with no mesh digit holding anything, so one device computes the
   // whole term.
@@ -62,6 +75,20 @@ public:
 private:
   KernelCostQuery query;
 };
+
+// The values a TermPricer's prices depend on, as the unit cache's key lists
+// them: backend, target, mesh shape and bandwidths, id strides and axis
+// extents.
+std::string termPricerKey(const CostSetup &setup);
+
+// The TermPricer of `setup`'s mesh by value, made on first use and kept for the
+// life of the context, so searches that clone their module share one pricer per
+// mesh. The memoised pricer prices on a private clone of the mesh op, in a
+// module the memo owns and frees with the context, so it never refers to the
+// caller's IR, which may be destroyed. `dumpKernelModulesTo` is part of the
+// identity. The returned pointer keeps the pricer and its clone alive.
+std::shared_ptr<TermPricer> getTermPricer(const CostSetup &setup,
+                                          llvm::StringRef dumpKernelModulesTo);
 
 } // namespace mlir::enzyme::distributed
 

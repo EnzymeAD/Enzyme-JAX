@@ -8,6 +8,7 @@
 #include "llvm/ADT/SmallBitVector.h"
 
 #include <cmath>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -38,8 +39,27 @@ namespace mlir::enzyme::distributed {
 
 using Cost = double;
 
-// Prices a key at its all-local cost.
-using Pricer = std::function<Cost(KeyId)>;
+// Prices a key at its all-local cost, under the caller's access to the
+// derivation cache that the key belongs to. The access is a parameter so that a
+// pricer can outlive any one access.
+//
+// Charge frontiers are memoised under `identity`, which must name everything
+// the prices depend on, so two pricers with the same identity price alike.
+//
+// A pricer that cannot price a key returns 0 and records why in `failure`
+// (set only by pricers that can fail; the charges themselves cannot fail). The
+// ChargeCache does not memoise a frontier built while a failure is recorded,
+// and whoever asked for the frontier reads and clears the failure.
+struct Pricer {
+  std::string identity;
+  std::function<Cost(DerivationCache::Access &, KeyId)> price;
+  std::shared_ptr<std::string> failure;
+
+  Cost operator()(DerivationCache::Access &derivation, KeyId key) const {
+    return price(derivation, key);
+  }
+  bool failed() const { return failure && !failure->empty(); }
+};
 
 // A set of the sub-digits of a key's table, one bit per sub-digit: the inputs
 // in table order, then the outputs.
@@ -179,10 +199,8 @@ enum class ChargeDepth {
 // pricer prices every key at this.
 uint64_t volumeOf(const PropagationKey &key);
 
-// Prices every key, a relayout included, at its element count. It reads
-// `expander`, so it is usable while the caller's access to the derivation
-// cache is held.
-Pricer elementPricer(BottomUpExpander &expander);
+// Prices every key, a relayout included, at its element count.
+Pricer elementPricer();
 
 // The least overhead of holding `level`'s counts of supported sub-digits of
 // `allowed`, by greedy marginal cost; none if there is no such set.
@@ -249,10 +267,8 @@ struct ChargeTuning {
 // The charge frontiers of the keys of one expander, built on first use and
 // memoised on (key, depth, policy, size, link price, tuning).
 //
-// Callers pass their access to the derivation cache. The memo does not key on
-// the Pricer, so every call for the life of the cache must pass the same one.
-// The pricer is identified by the type of its callable (each lambda has its
-// own), and a call with a different one is a fatal error.
+// Callers pass their access to the derivation cache. The memo keys on the
+// pricer's identity.
 class ChargeCache {
 public:
   explicit ChargeCache(StructureCache &structures) : structures(structures) {}
@@ -285,8 +301,8 @@ public:
   }
 
 private:
-  using MemoKey =
-      std::tuple<KeyId, ChargeDepth, std::string, unsigned, Cost, ChargeTuning>;
+  using MemoKey = std::tuple<std::string, KeyId, ChargeDepth, std::string,
+                             unsigned, Cost, ChargeTuning>;
 
   const ChargeFrontier &entry(DerivationCache::Access &derivation, KeyId key,
                               ChargeDepth depth, const FrontierPolicy &policy,
@@ -298,9 +314,9 @@ private:
                        const ChargeTuning &tuning);
 
   StructureCache &structures;
-  // The callable type of the pricer of the first call, null before it.
-  const std::type_info *pricerType = nullptr;
   std::map<MemoKey, ChargeFrontier> memo;
+  // Frontiers built while their pricer had failed: handed out, not memoised.
+  std::deque<ChargeFrontier> discarded;
   // The keys whose frontiers are being built, innermost last.
   SmallVector<KeyId> charging;
 };

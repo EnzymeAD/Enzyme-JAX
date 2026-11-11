@@ -18,6 +18,9 @@ struct UnitQuery {
   // The unit's batch elements per device under the contract: the peeled axes'
   // extents over those of the mesh digits that hold the batch.
   Volume volume;
+  // Per dimension of the operator's input and of its output, whether every axis
+  // of the dimension is peeled batch, so a digit held there holds batch.
+  SmallVector<bool> inputBatchDimension, outputBatchDimension;
   // The contract, printed, for the errors of the lookup.
   std::string contractText;
 };
@@ -32,6 +35,20 @@ struct UnitQuery {
 //   builds legal contracts, so this indicates a bug in the caller.
 FailureOr<UnitQuery> unitQuery(DerivationCache::Access &derivation,
                                Operation *op, const TermAssignment &contract);
+
+// Debug check of a unit query's digit map against `contract`, the prime-mesh
+// contract the query was read from. The lookup's price does not depend on the
+// map being right, so this checks it directly:
+//
+// - each key digit has the extent of its contract digit, and is held at an end
+//   of the key exactly where the contract holds that digit;
+// - each contract digit the map leaves out has extent 1 or holds a digit of a
+//   batch dimension (past the operator's role dimensions) at both ends.
+//
+// Emits an error at `op` for the first difference.
+LogicalResult checkUnitQueryDigits(const UnitQuery &query,
+                                   const TermAssignment &contract,
+                                   Operation *op);
 
 // The cheapest plan of a unit's key at its binding and volume.
 struct Lookup {

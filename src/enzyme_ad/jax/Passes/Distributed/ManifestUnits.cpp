@@ -336,7 +336,8 @@ LogicalResult manifestUnit(DistributedKernelOp unit, int64_t ordinal,
   if (failed(plan))
     return failure();
 
-  FailureOr<std::string> key = unitCacheKey(unit, *contract, setup, meshParams);
+  FailureOr<std::string> key =
+      unitCacheKey(unit, *contract, setup, meshParams, UnitPlans::Fixed);
   if (failed(key))
     return failure();
   // A rejected entry may record no plan to compare with; one reaches here
@@ -455,8 +456,21 @@ struct ManifestUnitsPass
       if (kernel->hasAttr(kDerivationUnitAttrName))
         units.push_back(kernel);
     });
+    std::optional<UnitPlans> source = parseUnitPlans(unitPlans);
+    if (!source) {
+      emitError(getOperation().getLoc())
+          << "distributed-manifest-units: unknown unit-plans '" << unitPlans
+          << "' (known: fixed, explored)";
+      return signalPassFailure();
+    }
     if (units.empty())
       return;
+    if (*source == UnitPlans::Explored) {
+      emitError(units.front().getLoc())
+          << "distributed-manifest-units: the units were priced from explored "
+             "plans, which this pass cannot lower yet";
+      return signalPassFailure();
+    }
     FailureOr<CostSetup> setup = resolveCostSetup(getOperation());
     if (failed(setup))
       return signalPassFailure();

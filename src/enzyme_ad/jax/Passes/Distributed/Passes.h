@@ -49,15 +49,18 @@ void hoistPartitionId(DistributedKernelOp kernelOp);
 // cleanup, collective fusion/atomization, AnnotateKernelLatency, kernel
 // inlining and collective lowering.
 //
-// `dumpKernelModulesTo` is forwarded to AnnotateKernelLatency.
+// `dumpKernelModulesTo` is forwarded to AnnotateKernelLatency, and `unitPlans`
+// ("fixed" or "explored") to ManifestUnits.
 void buildDistributedSearchLoweringPipeline(
-    OpPassManager &pm, llvm::StringRef dumpKernelModulesTo = "");
+    OpPassManager &pm, llvm::StringRef dumpKernelModulesTo = "",
+    llvm::StringRef unitPlans = "fixed");
 
 // The prefix of that pipeline that stops before collective lowering: kernels
 // are inlined and carry their distributed.latency, and collectives are still
 // abstract, so each can be priced by planCollective.
 void buildDistributedSearchPipelineBeforeCollectiveLowering(
-    OpPassManager &pm, llvm::StringRef dumpKernelModulesTo = "");
+    OpPassManager &pm, llvm::StringRef dumpKernelModulesTo = "",
+    llvm::StringRef unitPlans = "fixed");
 
 void registerDistributedSearchLoweringPipeline();
 

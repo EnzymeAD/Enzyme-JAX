@@ -103,8 +103,8 @@ ExploreOptions defaultExploreOptions();
 
 // The price of a key's base term at an assignment, in ns; fails with its own
 // diagnostic.
-using TermPrice =
-    std::function<FailureOr<double>(KeyId, const TermAssignment &)>;
+using TermPrice = std::function<FailureOr<double>(
+    DerivationCache::Access &, KeyId, const TermAssignment &, Location)>;
 
 // What explore prices against.
 struct ExploreTarget {
@@ -118,8 +118,9 @@ struct ExploreTarget {
 };
 
 // The explored frontiers of the keys of one target, memoised on the canonical
-// explore key. It works under the derivation cache's access, whose expander
-// the keys belong to. A key that reaches itself is a fatal error.
+// explore key. Each call works under the caller's access to the derivation
+// cache, whose expander the keys belong to, so a cache can outlive any one
+// access. A key that reaches itself is a fatal error.
 //
 // Frontiers hold only the plans they keep: the alternatives a key tried are
 // not stored.
@@ -128,6 +129,9 @@ public:
   ExploreCache(ExploreTarget target, ExploreOptions options);
 
   const ExploreTarget &getTarget() const { return target; }
+
+  // How many keys the cache holds frontiers for, those of child keys included.
+  size_t numKeys() const { return memo.size(); }
 
   // The frontier of `key`, whose ends must be admitted by some derivation
   // (Legality) and which is in canonical form (canonicalExploreKey), so the
@@ -144,6 +148,14 @@ public:
   // mesh digits. Emits an error at `loc` for the first plan that differs, and
   // returns how many (plan, sample) pairs were checked.
   FailureOr<size_t> checkU(Location loc, int64_t batch = 1);
+
+  // Checks that `price`, U of plan `index` of `key`'s explored frontier at
+  // `binding` and `volume`, equals the plan priced part by part there. Emits an
+  // error at `loc` when it differs. Any binding and volume are accepted, not
+  // only the key's samples.
+  LogicalResult checkEntryPrice(const ExploreKey &key, size_t index,
+                                const MeshBinding &binding, Volume volume,
+                                double price, Location loc) const;
 
 private:
   struct KeyHash {

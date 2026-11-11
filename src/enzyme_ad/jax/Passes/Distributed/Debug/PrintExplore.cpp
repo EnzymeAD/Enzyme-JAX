@@ -198,7 +198,7 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
     SurrogateTarget collectives{memo, params, axes};
     // Exploring prices kernels with the term pricer, so the proposals of the
     // same run use the term pricer's all-local prices too.
-    Pricer pricer = elementPricer(derivation.expander);
+    Pricer pricer = elementPricer();
     if (exploring) {
       if (!termPricer) {
         FailureOr<CostSetup> setup = resolveCostSetup(getOperation());
@@ -206,7 +206,7 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
           return failure();
         termPricer = std::make_shared<TermPricer>(*setup);
       }
-      pricer = allLocalPricer(derivation);
+      pricer = termPricer->allLocalPricer();
     }
     if (proposing)
       printProposals(os, derivation, explore, collectives, pricer);
@@ -215,23 +215,6 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
       return failure();
     op->emitRemark() << text;
     return success();
-  }
-
-  // Prices a key's base term with every mesh digit local. A term that cannot
-  // be priced, or prices at infinity or NaN, is fatal: the charges add prices
-  // into item amounts, which must stay finite. Relayout keys cost 0: their
-  // collectives are priced apart, by the explore cache.
-  Pricer allLocalPricer(DerivationCache::Access &derivation) {
-    return [this, &derivation](KeyId key) -> Cost {
-      if (derivation.expander.key(key).getKind() == kRelayoutKind)
-        return 0;
-      FailureOr<double> price = termPricer->priceAllLocal(derivation, key);
-      if (failed(price) || !std::isfinite(*price))
-        llvm::report_fatal_error(
-            "the all-local price of a key is not finite, so it cannot enter "
-            "a charge");
-      return *price;
-    };
   }
 
   static bool isGrammarKind(DerivationCache::Access &derivation, KeyId key) {
@@ -255,8 +238,9 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
     }
     ExploreTarget target{
         collectives, FlatSymbolRefAttr::get(mesh.getSymNameAttr()),
-        [&](KeyId key, const TermAssignment &assignment) {
-          return termPricer->price(derivation, key, assignment, op->getLoc());
+        [&](DerivationCache::Access &access, KeyId key,
+            const TermAssignment &assignment, Location loc) {
+          return termPricer->price(access, key, assignment, loc);
         },
         pricer};
     ExploreOptions options = defaultExploreOptions();

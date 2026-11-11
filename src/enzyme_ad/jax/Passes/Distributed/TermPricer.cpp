@@ -3,12 +3,19 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Support/DebugStringHelper.h"
 
+#include <cmath>
+
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Structure.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/SetupStates.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/UnitPlan.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 
 namespace mlir::enzyme::distributed {
 
-TermPricer::TermPricer(CostSetup setup) : query(std::move(setup)) {}
+TermPricer::TermPricer(CostSetup setup, llvm::StringRef dumpKernelModulesTo)
+    : query(std::move(setup), dumpKernelModulesTo) {}
 
 TermAssignment
 TermPricer::allLocalAssignment(const PropagationKey &key,
@@ -81,6 +88,29 @@ TermPricer::holdingRoleDigit(const PropagationKey &key,
   return std::nullopt;
 }
 
+Pricer TermPricer::allLocalPricer() {
+  const CostSetup &setup = query.getSetup();
+  std::string identity = "all-local\n" + termPricerKey(setup);
+  auto failure = std::make_shared<std::string>();
+  return Pricer{
+      std::move(identity),
+      [this, failure](DerivationCache::Access &derivation, KeyId key) -> Cost {
+        if (derivation.expander.key(key).getKind() == kRelayoutKind)
+          return 0;
+        FailureOr<double> price = priceAllLocal(derivation, key);
+        if (succeeded(price) && std::isfinite(*price))
+          return *price;
+        if (failure->empty()) {
+          llvm::raw_string_ostream os(*failure);
+          os << "the all-local price of ";
+          derivation.expander.key(key).print(os);
+          os << " is not finite or can't be taken";
+        }
+        return 0;
+      },
+      failure};
+}
+
 FailureOr<double> TermPricer::priceAllLocal(DerivationCache::Access &derivation,
                                             KeyId key,
                                             std::optional<Location> loc) {
@@ -147,6 +177,52 @@ FailureOr<double> TermPricer::price(DerivationCache::Access &derivation,
   if (!entry->latency)
     return emitError(loc) << "term can't be priced: " << entry->rejection;
   return *entry->latency;
+}
+
+std::string termPricerKey(const CostSetup &setup) {
+  PhysicalMeshOp mesh = setup.mesh;
+  std::string key = setup.backend->name().str() + "\n" +
+                    setup.target.cacheKey() + "\n" +
+                    meshParamsKey(meshCostParamsFromPhysicalMesh(mesh)) + "\n" +
+                    meshStridesKey(setup) + "\nextents";
+  for (PhysicalCommAxisType axis : getPhysicalAxes(mesh))
+    key += " " + std::to_string(axis.getExtent());
+  return key;
+}
+
+namespace {
+// A TermPricer with the module that holds the clone of the mesh it prices on.
+// The module is declared first so it outlives the pricer.
+struct OwnedTermPricer {
+  OwnedTermPricer(const CostSetup &setup, llvm::StringRef dumpKernelModulesTo)
+      : module(ModuleOp::create(
+            UnknownLoc::get(PhysicalMeshOp(setup.mesh).getContext()))),
+        pricer(cloneInto(*module, setup), dumpKernelModulesTo) {}
+
+  static CostSetup cloneInto(ModuleOp module, const CostSetup &setup) {
+    OpBuilder builder = OpBuilder::atBlockBegin(module.getBody());
+    CostSetup owned = setup;
+    owned.mesh = cast<PhysicalMeshOp>(builder.clone(*setup.mesh));
+    return owned;
+  }
+
+  OwningOpRef<ModuleOp> module;
+  TermPricer pricer;
+};
+} // namespace
+
+std::shared_ptr<TermPricer> getTermPricer(const CostSetup &setup,
+                                          llvm::StringRef dumpKernelModulesTo) {
+  std::string key = "term pricer\n" + termPricerKey(setup) + "\ndump " +
+                    dumpKernelModulesTo.str();
+  std::shared_ptr<void> state =
+      getSetupStates(PhysicalMeshOp(setup.mesh).getContext())
+          .getOrCreate(key, [&]() -> std::shared_ptr<void> {
+            return std::make_shared<OwnedTermPricer>(setup,
+                                                     dumpKernelModulesTo);
+          });
+  auto *owned = static_cast<OwnedTermPricer *>(state.get());
+  return std::shared_ptr<TermPricer>(state, &owned->pricer);
 }
 
 } // namespace mlir::enzyme::distributed
