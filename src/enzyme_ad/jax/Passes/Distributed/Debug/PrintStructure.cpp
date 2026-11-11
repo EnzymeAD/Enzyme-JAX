@@ -4,6 +4,7 @@
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/DerivationCache.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/DerivationPareto.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Structure.h"
 
 namespace mlir::enzyme::distributed {
@@ -52,8 +53,8 @@ void printRole(raw_ostream &os, const OccurrenceRole &role) {
 }
 
 void printApplication(raw_ostream &os, BottomUpExpander &expander,
-                      const Application &application) {
-  os << "\n  selected ";
+                      const Application &application, StringRef label) {
+  os << "\n  " << label << " ";
   printStep(os, expander, application.step);
   os << " breaks [";
   llvm::interleaveComma(application.breaks, os);
@@ -79,6 +80,38 @@ void printApplication(raw_ostream &os, BottomUpExpander &expander,
   }
 }
 
+void printSubDigit(raw_ostream &os, SubDigit digit) {
+  os << digit.axis << ":" << digit.extent << "@" << digit.stride;
+}
+
+// The table's rows, one per input sub-digit and then none, each listing the
+// events to every output sub-digit and then none; `x` is impossible.
+void printTable(raw_ostream &os, const Table &table) {
+  os << "\n  columns [";
+  llvm::interleave(
+      table.outputs, os, [&](SubDigit digit) { printSubDigit(os, digit); },
+      " ");
+  os << (table.outputs.empty() ? "" : " ") << "none]";
+  auto printRow = [&](size_t row) {
+    for (size_t column = 0; column <= table.noneOutput(); ++column) {
+      unsigned events = table.at(row, column);
+      os << " ";
+      if (events == Table::kImpossible)
+        os << "x";
+      else
+        os << events;
+    }
+  };
+  for (size_t row = 0; row < table.inputs.size(); ++row) {
+    os << "\n  row ";
+    printSubDigit(os, table.inputs[row]);
+    os << ":";
+    printRow(row);
+  }
+  os << "\n  row none:";
+  printRow(table.noneInput());
+}
+
 struct PrintStructurePass
     : public impl::PrintStructurePassBase<PrintStructurePass> {
   using PrintStructurePassBase::PrintStructurePassBase;
@@ -89,22 +122,46 @@ struct PrintStructurePass
     BottomUpExpander &expander = derivation.expander;
     StructureCache &cache = getStructureCache(&getContext());
     getOperation()->walk([&](Operation *op) {
-      FailureOr<TypedDescription> description = describe(op);
-      if (failed(description))
-        return;
-      KeyId key = expander.intern(*description).first;
+      KeyId key;
+      if (auto term = dyn_cast<GrammarTermOp>(op)) {
+        FailureOr<KeyId> termKey = expander.intern(term);
+        if (failed(termKey))
+          return;
+        key = *termKey;
+      } else {
+        FailureOr<TypedDescription> description = describe(op);
+        if (failed(description))
+          return;
+        key = expander.intern(*description).first;
+      }
       const Structure &structure = cache.structure(derivation, key);
-      if (structure.applicationCount == 0)
-        return;
-
-      std::string text;
-      llvm::raw_string_ostream os(text);
-      os << "structure of ";
-      expander.key(key).print(os);
-      os << ": " << structure.applicationCount << " applications";
-      for (const Application &application : structure.selected)
-        printApplication(os, expander, application);
-      op->emitRemark() << text;
+      if (structure.applicationCount != 0) {
+        std::string text;
+        llvm::raw_string_ostream os(text);
+        os << "structure of ";
+        expander.key(key).print(os);
+        os << ": " << structure.applicationCount << " applications";
+        if (allApplications) {
+          for (const Application &application :
+               ::mlir::enzyme::distributed::allApplications(expander, key))
+            printApplication(os, expander, application, "application");
+        } else {
+          for (const Application &application : structure.selected)
+            printApplication(os, expander, application, "selected");
+        }
+        op->emitRemark() << text;
+      }
+      // Only registered kinds have a table.
+      StringAttr kind = expander.key(key).getKind();
+      if (tables &&
+          getGrammarRegistry(kind.getContext()).lookup(kind.getValue())) {
+        std::string text;
+        llvm::raw_string_ostream os(text);
+        os << "table of ";
+        expander.key(key).print(os);
+        printTable(os, cache.table(derivation, key));
+        op->emitRemark() << text;
+      }
     });
   }
 };

@@ -7,6 +7,7 @@
 #include "llvm/ADT/IntEqClasses.h"
 
 #include <map>
+#include <set>
 
 namespace mlir::enzyme::distributed {
 
@@ -128,25 +129,31 @@ bool fallsOnBorders(ArrayRef<axis::AxisAtom> canonical, uint64_t extent,
   return isBorder(stride) && isBorder(stride * extent);
 }
 
+// The canonical atoms of an axis of extent `extent`: its prime factors,
+// nondecreasing major-first.
+SmallVector<axis::AxisAtom> canonicalAtoms(uint64_t extent) {
+  FailureOr<SmallVector<axis::AxisAtom>> atoms = axis::applyCutsSorted(
+      extent, axis::digitStrides(getPrimeFactors(extent)));
+  assert(succeeded(atoms) && "prime strides are a divisibility chain");
+  return *atoms;
+}
+
 // The sub-digits of each atom of key axis `axis`, whose extent is `extent`
 // and whose atoms have the given extents (major-first): see SubDigit.
 SmallVector<SmallVector<SubDigit>>
 subDigitsOfAtoms(size_t axis, uint64_t extent, ArrayRef<uint64_t> atomExtents) {
-  SmallVector<uint64_t> canonicalExtents = getPrimeFactors(extent);
-  FailureOr<SmallVector<axis::AxisAtom>> canonical =
-      axis::applyCutsSorted(extent, axis::digitStrides(canonicalExtents));
-  assert(succeeded(canonical) && "prime strides are a divisibility chain");
+  SmallVector<axis::AxisAtom> canonical = canonicalAtoms(extent);
   SmallVector<uint64_t> atomStrides = axis::digitStrides(atomExtents);
 
   SmallVector<SmallVector<SubDigit>> subDigits;
   for (auto [atomExtent, atomStride] :
        llvm::zip_equal(atomExtents, atomStrides)) {
     SmallVector<SubDigit> &pieces = subDigits.emplace_back();
-    if (fallsOnBorders(*canonical, atomExtent, atomStride)) {
+    if (fallsOnBorders(canonical, atomExtent, atomStride)) {
       axis::AtomRange range =
-          axis::getFactorAtomRange(*canonical, atomExtent, atomStride);
+          axis::getFactorAtomRange(canonical, atomExtent, atomStride);
       for (axis::AxisAtom atom :
-           ArrayRef(*canonical).slice(range.first, range.count))
+           ArrayRef(canonical).slice(range.first, range.count))
         pieces.push_back({axis, atom.stride, atom.extent});
       continue;
     }
@@ -158,6 +165,18 @@ subDigitsOfAtoms(size_t axis, uint64_t extent, ArrayRef<uint64_t> atomExtents) {
   return subDigits;
 }
 
+// The sub-digits of each atom of key axis `axis` of the step whose graph is
+// `graph`.
+SmallVector<SmallVector<SubDigit>> atomSubDigits(const StepGraph &graph,
+                                                 ArrayRef<int64_t> axisExtents,
+                                                 size_t axis) {
+  SmallVector<uint64_t> atomExtents =
+      llvm::map_to_vector(graph.external[axis], [&](DigitId digit) {
+        return graph.digitExtents[digit];
+      });
+  return subDigitsOfAtoms(axis, axisExtents[axis], atomExtents);
+}
+
 // The step's classes: the sub-digits of the key's axes grouped by the role
 // tuple of their atom's root star.
 SmallVector<Class> classesOf(BottomUpExpander &expander, StepRef step,
@@ -167,10 +186,8 @@ SmallVector<Class> classesOf(BottomUpExpander &expander, StepRef step,
   SmallVector<Class> classes;
   DenseMap<DigitId, RoleTuple> roleTuples;
   for (auto [axis, digits] : llvm::enumerate(graph.external)) {
-    SmallVector<uint64_t> atomExtents = llvm::map_to_vector(
-        digits, [&](DigitId digit) { return graph.digitExtents[digit]; });
     SmallVector<SmallVector<SubDigit>> subDigits =
-        subDigitsOfAtoms(axis, axisExtents[axis], atomExtents);
+        atomSubDigits(graph, axisExtents, axis);
     std::optional<size_t> previousClass;
     for (auto [digit, pieces] : llvm::zip_equal(digits, subDigits)) {
       // An atom of extent 1 has no pieces and belongs to no class.
@@ -350,7 +367,436 @@ void checkClassCount(const Application &application) {
         Twine(application.classes.size()) + ")");
 }
 
+// The indexes of the rule steps of `key` among its steps.
+SmallVector<unsigned> ruleStepIndexesOf(BottomUpExpander &expander, KeyId key) {
+  SmallVector<unsigned> indexes;
+  for (auto [index, step] : llvm::enumerate(expander.steps(key)))
+    if (!step.isBase())
+      indexes.push_back(index);
+  return indexes;
+}
+
+//===----------------------------------------------------------------------===//
+// Event tables
+//
+// A mesh digit's journey through a key is a path of states. In an application
+// the states are the prime pieces of the step's digits (its own atoms and the
+// digits internal to its chain of occurrences) and none. Each occurrence's
+// key table, translated into those states, says what that occurrence costs the
+// digit; the product along the chain is the application's table, and a key's
+// table is the elementwise least over its base step and all applications.
+//===----------------------------------------------------------------------===//
+
+constexpr unsigned kImpossible = Table::kImpossible;
+
+unsigned addEvents(unsigned lhs, unsigned rhs) {
+  return lhs == kImpossible || rhs == kImpossible ? kImpossible : lhs + rhs;
+}
+
+// The key axes that tensors carry on each side, in order of first appearance.
+struct KeySides {
+  SmallVector<size_t> inputs, outputs;
+};
+
+KeySides keySidesOf(OperatorAxesAttr roles) {
+  auto axesOf = [&](bool isResult) {
+    SmallVector<size_t> axes;
+    for (sdy::TensorMappingAttr mapping : roles.getMappings(isResult))
+      for (sdy::DimMappingAttr dimension : mapping.getDimMappings())
+        for (int64_t axis : dimension.getFactorIndices())
+          if (!llvm::is_contained(axes, axis))
+            axes.push_back(axis);
+    return axes;
+  };
+  return {axesOf(false), axesOf(true)};
+}
+
+// The canonical sub-digits of key axis `axis`, major-first.
+SmallVector<SubDigit> canonicalSubDigits(size_t axis, uint64_t extent) {
+  return llvm::map_to_vector(canonicalAtoms(extent), [&](axis::AxisAtom atom) {
+    return SubDigit{axis, atom.stride, atom.extent};
+  });
+}
+
+// Sorts the sub-digits of one axis major-first and drops repeats.
+void sortAndUnique(SmallVector<SubDigit> &subDigits) {
+  llvm::sort(subDigits, [](const SubDigit &lhs, const SubDigit &rhs) {
+    return std::tie(rhs.stride, lhs.extent) < std::tie(lhs.stride, rhs.extent);
+  });
+  subDigits.erase(llvm::unique(subDigits), subDigits.end());
+}
+
+// A table over `axisSubDigits` (per key axis, major-first) with every entry
+// impossible.
+Table makeTable(const KeySides &sides,
+                ArrayRef<SmallVector<SubDigit>> axisSubDigits) {
+  Table table;
+  for (size_t axis : sides.inputs)
+    llvm::append_range(table.inputs, axisSubDigits[axis]);
+  for (size_t axis : sides.outputs)
+    llvm::append_range(table.outputs, axisSubDigits[axis]);
+  table.events = EventMatrix(table.inputs.size() + 1, table.outputs.size() + 1);
+  return table;
+}
+
+// The (row, column) pairs of `table` that a CustomTerminal kind pairs: input
+// dimension i's digits with output dimension i's, digit for digit (as the
+// stars pair them), where an indivisible stretch pairs all of its digits.
+std::set<std::pair<size_t, size_t>> pairedDigits(const Table &table,
+                                                 OperatorAxesAttr roles) {
+  assert(roles.getMappings(false).size() == 1 &&
+         roles.getMappings(true).size() == 1 &&
+         "a paired kind has one input and one output");
+  auto digitsOfDimension = [&](ArrayRef<SubDigit> subDigits,
+                               sdy::DimMappingAttr dimension) {
+    SmallVector<size_t> indexes;
+    for (int64_t axis : dimension.getFactorIndices())
+      for (auto [index, subDigit] : llvm::enumerate(subDigits))
+        if (subDigit.axis == static_cast<size_t>(axis))
+          indexes.push_back(index);
+    return indexes;
+  };
+  auto extentsOf = [](ArrayRef<SubDigit> subDigits, ArrayRef<size_t> indexes) {
+    return llvm::map_to_vector(
+        indexes, [&](size_t index) { return subDigits[index].extent; });
+  };
+  std::set<std::pair<size_t, size_t>> pairs;
+  for (auto [inputDimension, outputDimension] :
+       llvm::zip_equal(roles.getMappings(false).front().getDimMappings(),
+                       roles.getMappings(true).front().getDimMappings())) {
+    SmallVector<size_t> rows = digitsOfDimension(table.inputs, inputDimension);
+    SmallVector<size_t> columns =
+        digitsOfDimension(table.outputs, outputDimension);
+    for (const axis::ExtentPiece &piece : axis::alignExtents(
+             extentsOf(table.inputs, rows), extentsOf(table.outputs, columns)))
+      for (const axis::SplitExtentSlice &row : piece.lhs)
+        for (const axis::SplitExtentSlice &column : piece.rhs)
+          pairs.insert({rows[row.extentIdx], columns[column.extentIdx]});
+  }
+  return pairs;
+}
+
+// Fills `table` with the base step's events, from the key's AxisSignatures:
+// - Local: no sub-digit can be held at either end;
+// - Parallel: the same sub-digit can be held at both ends for free, and
+//   nothing else can (including holding none against a sub-digit);
+// - CustomTerminal: a paired sub-digit costs nothing, any other pair 1,
+//   including to or from none.
+// Holding none throughout is free.
+void fillBaseStep(Table &table, const PropagationKey &key) {
+  ArrayRef<AxisSignature> signatures = key.getSpec().description.signature.axes;
+  bool pairsCustomTerminal = false;
+  for (const AxisSignature &signature : signatures) {
+    switch (signature.getKind()) {
+    case AxisSignature::Kind::Local:
+    case AxisSignature::Kind::Parallel:
+      break;
+    case AxisSignature::Kind::CustomTerminal:
+      pairsCustomTerminal = true;
+      break;
+    case AxisSignature::Kind::Reduce:
+    case AxisSignature::Kind::Custom:
+      llvm::report_fatal_error(
+          "not yet implemented: event tables of a key with a reduce or custom "
+          "axis");
+    }
+  }
+  std::set<std::pair<size_t, size_t>> paired;
+  if (pairsCustomTerminal)
+    paired = pairedDigits(table, key.getRoles());
+
+  auto kindAt = [&](ArrayRef<SubDigit> subDigits, size_t index) {
+    return signatures[subDigits[index].axis].getKind();
+  };
+  for (size_t row = 0; row <= table.noneInput(); ++row) {
+    for (size_t column = 0; column <= table.noneOutput(); ++column) {
+      bool rowIsNone = row == table.noneInput();
+      bool columnIsNone = column == table.noneOutput();
+      unsigned &events = table.events.at(row, column);
+      if (rowIsNone && columnIsNone) {
+        events = 0;
+        continue;
+      }
+      std::optional<AxisSignature::Kind> rowKind, columnKind;
+      if (!rowIsNone)
+        rowKind = kindAt(table.inputs, row);
+      if (!columnIsNone)
+        columnKind = kindAt(table.outputs, column);
+      if (rowKind == AxisSignature::Kind::Local ||
+          columnKind == AxisSignature::Kind::Local)
+        continue;
+      if (rowKind == AxisSignature::Kind::Parallel ||
+          columnKind == AxisSignature::Kind::Parallel) {
+        if (!rowIsNone && !columnIsNone &&
+            table.inputs[row] == table.outputs[column])
+          events = 0;
+        continue;
+      }
+      events = paired.count({row, column}) ? 0 : 1;
+    }
+  }
+}
+
+// The states a mesh digit can be in over one application's step: each prime
+// piece of each of the step's digits, and none. A piece is addressed like a
+// SubDigit within its digit: the digit's own primes, nondecreasing
+// major-first, at the strides they give each other.
+class StepStates {
+public:
+  explicit StepStates(const StepGraph &graph) : graph(graph) {
+    for (uint64_t extent : graph.digitExtents) {
+      SmallVector<uint64_t> primes = getPrimeFactors(extent);
+      firstState.push_back(count);
+      count += primes.size();
+      pieceStrides.push_back(axis::digitStrides(primes));
+      piecePrimes.push_back(std::move(primes));
+    }
+  }
+
+  unsigned none() const { return count; }
+  unsigned size() const { return count + 1; }
+  size_t numPieces(DigitId digit) const { return piecePrimes[digit].size(); }
+  unsigned state(DigitId digit, size_t piece) const {
+    return firstState[digit] + piece;
+  }
+
+  // The state of `subDigit`, a sub-digit of a key axis whose atoms are
+  // `axisDigits`, if it is a piece of one of them. A mixed-radix axis can
+  // have sub-digits that straddle atoms, which no state stands for.
+  std::optional<unsigned> stateOf(ArrayRef<DigitId> axisDigits,
+                                  SubDigit subDigit) const {
+    SmallVector<uint64_t> atomExtents = llvm::map_to_vector(
+        axisDigits, [&](DigitId digit) { return graph.digitExtents[digit]; });
+    for (auto [digit, atomStride] :
+         llvm::zip_equal(axisDigits, axis::digitStrides(atomExtents))) {
+      uint64_t atomExtent = graph.digitExtents[digit];
+      if (subDigit.stride < atomStride ||
+          subDigit.stride >= atomStride * atomExtent ||
+          subDigit.stride % atomStride != 0)
+        continue;
+      uint64_t localStride = subDigit.stride / atomStride;
+      for (size_t piece = 0; piece < numPieces(digit); ++piece)
+        if (pieceStrides[digit][piece] == localStride &&
+            piecePrimes[digit][piece] == subDigit.extent)
+          return state(digit, piece);
+      return std::nullopt;
+    }
+    return std::nullopt;
+  }
+
+private:
+  const StepGraph &graph;
+  unsigned count = 0;
+  SmallVector<unsigned> firstState;
+  SmallVector<SmallVector<uint64_t>> piecePrimes, pieceStrides;
+};
+
+// The states of the digits that `occurrence` carries as batch on both its
+// input and its output tensor.
+SmallVector<unsigned> batchStatesOf(const StepStates &states,
+                                    const StepGraph &graph,
+                                    const StepGraph::Occurrence &occurrence) {
+  assert(occurrence.tensorIndices.size() == 2 &&
+         "an occurrence in a chain has one input and one output");
+  axis::AtomSet inputBatch = replicatedDigits(graph, occurrence, 0);
+  axis::AtomSet outputBatch = replicatedDigits(graph, occurrence, 1);
+  SmallVector<unsigned> batch;
+  for (DigitId digit : inputBatch)
+    if (llvm::is_contained(outputBatch, digit))
+      for (size_t piece = 0; piece < states.numPieces(digit); ++piece)
+        batch.push_back(states.state(digit, piece));
+  return batch;
+}
+
+// The table of an occurrence's key, and whether the key has rule steps.
+struct OccurrenceTable {
+  const Table &table;
+  bool hasRules;
+};
+
+// What `occurrence` costs a mesh digit between any two states of the step:
+// its key's table with the sub-digits translated into states, a digit it
+// carries as batch passing unchanged, and everything else impossible.
+//
+// A sub-digit of the key that no state stands for is dropped. For a key with
+// rule steps this is a layout that holds a sub-digit that an application's
+// cuts split, which is unavailable to that application. A key without rule
+// steps has only canonical sub-digits, which the digits of its axes always
+// translate while their primes are nondecreasing major-first, so a drop there
+// is a bug.
+//
+// Batch states pass through at 0 only: they are not mapped through the key's
+// none row or column.
+EventMatrix occurrenceMatrix(const StepStates &states, const StepGraph &graph,
+                             const StepGraph::Occurrence &occurrence,
+                             OccurrenceTable child) {
+  const Table &key = child.table;
+  auto translate = [&](ArrayRef<SubDigit> subDigits) {
+    SmallVector<std::optional<unsigned>> translated =
+        llvm::map_to_vector(subDigits, [&](SubDigit subDigit) {
+          std::optional<unsigned> state =
+              states.stateOf(occurrence.axes[subDigit.axis], subDigit);
+          assert((state || child.hasRules) &&
+                 "a key without rule steps translates all of its sub-digits");
+          return state;
+        });
+    translated.push_back(states.none());
+    return translated;
+  };
+  SmallVector<std::optional<unsigned>> rows = translate(key.inputs);
+  SmallVector<std::optional<unsigned>> columns = translate(key.outputs);
+
+  EventMatrix matrix(states.size(), states.size());
+  for (auto [row, from] : llvm::enumerate(rows))
+    for (auto [column, to] : llvm::enumerate(columns))
+      if (from && to)
+        matrix.at(*from, *to) =
+            std::min(matrix.at(*from, *to), key.at(row, column));
+  for (unsigned state : batchStatesOf(states, graph, occurrence))
+    matrix.at(state, state) = 0;
+  return matrix;
+}
+
+// Lowers each entry of `table` to the fewest events the application gives:
+// the product of the tables of its occurrences, in IR order, from the states
+// of the step's input digits to those of its output digits. `occurrenceTables`
+// are the tables of the occurrences' keys, in occurrence order.
+void minInApplication(Table &table, const KeySides &sides,
+                      const StepGraph &graph,
+                      ArrayRef<SmallVector<SmallVector<SubDigit>>> external,
+                      ArrayRef<OccurrenceTable> occurrenceTables) {
+  assert(graph.inputs.size() == 1 && graph.outputs.size() == 1 &&
+         "a step with an occurrence chain has one input and one output");
+  assert(
+      graph.occurrences.front().tensorIndices.front() == graph.inputs.front() &&
+      graph.occurrences.back().tensorIndices.back() == graph.outputs.front() &&
+      "the occurrences run from the step's input to its output");
+  for (size_t index = 1; index < graph.occurrences.size(); ++index)
+    assert(graph.occurrences[index - 1].tensorIndices.back() ==
+               graph.occurrences[index].tensorIndices.front() &&
+           "each occurrence's output is the next one's input");
+  StepStates states(graph);
+  // The step's external digit pieces on one side with the table index and
+  // state of each, then none.
+  auto endpoints = [&](ArrayRef<size_t> axes, ArrayRef<SubDigit> subDigits) {
+    SmallVector<std::pair<size_t, unsigned>> found;
+    for (size_t axis : axes)
+      for (auto [digit, pieces] :
+           llvm::zip_equal(graph.external[axis], external[axis])) {
+        assert(pieces.size() == states.numPieces(digit) &&
+               "an atom's sub-digits are its digit's prime pieces");
+        for (auto [piece, subDigit] : llvm::enumerate(pieces)) {
+          const SubDigit *held = llvm::find(subDigits, subDigit);
+          assert(held != subDigits.end() && "the table holds every sub-digit");
+          found.emplace_back(held - subDigits.begin(),
+                             states.state(digit, piece));
+        }
+      }
+    found.emplace_back(subDigits.size(), states.none());
+    return found;
+  };
+  auto rows = endpoints(sides.inputs, table.inputs);
+  auto columns = endpoints(sides.outputs, table.outputs);
+
+  EventMatrix path(rows.size(), states.size());
+  for (auto [row, endpoint] : llvm::enumerate(rows))
+    path.at(row, endpoint.second) = 0;
+  for (auto [occurrence, occurrenceTable] :
+       llvm::zip_equal(graph.occurrences, occurrenceTables))
+    path = path.compose(
+        occurrenceMatrix(states, graph, occurrence, occurrenceTable));
+
+  for (auto [row, rowEndpoint] : llvm::enumerate(rows))
+    for (auto [column, columnEndpoint] : llvm::enumerate(columns)) {
+      unsigned &events =
+          table.events.at(rowEndpoint.first, columnEndpoint.first);
+      events = std::min(events, path.at(row, columnEndpoint.second));
+    }
+}
+
 } // namespace
+
+EventMatrix EventMatrix::compose(const EventMatrix &next) const {
+  assert(columns == next.numRows() && "matrices compose over the same states");
+  EventMatrix product(numRows(), next.columns);
+  for (size_t row = 0, rows = numRows(); row < rows; ++row)
+    for (size_t middle = 0; middle < columns; ++middle) {
+      unsigned head = at(row, middle);
+      if (head == kImpossible)
+        continue;
+      for (size_t column = 0; column < next.columns; ++column) {
+        unsigned total = addEvents(head, next.at(middle, column));
+        product.at(row, column) = std::min(product.at(row, column), total);
+      }
+    }
+  return product;
+}
+
+Table StructureCache::buildTable(DerivationCache::Access &derivation,
+                                 KeyId key) {
+  BottomUpExpander &expander = derivation.expander;
+  const PropagationKey &propagationKey = expander.key(key);
+  assert(getGrammarRegistry(propagationKey.getKind().getContext())
+             .lookup(propagationKey.getKind().getValue()) &&
+         "tables are only built for registered kinds");
+  OperatorAxesAttr roles = propagationKey.getRoles();
+  ArrayRef<int64_t> axisExtents = roles.getAxisExtents();
+  KeySides sides = keySidesOf(roles);
+
+  SmallVector<const StepGraph *> graphs =
+      expander.graphs(key, ruleStepIndexesOf(expander, key));
+  // Per application, per key axis, the sub-digits of each atom.
+  SmallVector<SmallVector<SmallVector<SmallVector<SubDigit>>>> externals;
+  SmallVector<SmallVector<SubDigit>> axisSubDigits;
+  for (size_t axis = 0; axis < axisExtents.size(); ++axis)
+    axisSubDigits.push_back(canonicalSubDigits(axis, axisExtents[axis]));
+  for (const StepGraph *graph : graphs) {
+    auto &external = externals.emplace_back();
+    for (size_t axis = 0; axis < axisExtents.size(); ++axis) {
+      external.push_back(atomSubDigits(*graph, axisExtents, axis));
+      for (const SmallVector<SubDigit> &pieces : external.back())
+        llvm::append_range(axisSubDigits[axis], pieces);
+    }
+  }
+  for (SmallVector<SubDigit> &subDigits : axisSubDigits)
+    sortAndUnique(subDigits);
+
+  Table table = makeTable(sides, axisSubDigits);
+  fillBaseStep(table, propagationKey);
+  for (auto [graph, external] : llvm::zip_equal(graphs, externals)) {
+    SmallVector<OccurrenceTable> occurrenceTables;
+    for (const StepGraph::Occurrence &occurrence : graph->occurrences)
+      occurrenceTables.push_back(
+          {this->table(derivation, occurrence.key),
+           !ruleStepIndexesOf(expander, occurrence.key).empty()});
+    minInApplication(table, sides, *graph, external, occurrenceTables);
+  }
+  return table;
+}
+
+const Table &StructureCache::table(DerivationCache::Access &derivation,
+                                   KeyId key) {
+  auto found = tables.find(key);
+  if (found != tables.end())
+    return found->second;
+  if (llvm::is_contained(tabling, key))
+    llvm::report_fatal_error("the table of a key reaches the key itself");
+  tabling.push_back(key);
+  Table built = buildTable(derivation, key);
+  tabling.pop_back();
+  return tables.emplace(key, std::move(built)).first->second;
+}
+
+SmallVector<Application> allApplications(BottomUpExpander &expander,
+                                         KeyId key) {
+  SmallVector<unsigned> indexes = ruleStepIndexesOf(expander, key);
+  SmallVector<const StepGraph *> graphs = expander.graphs(key, indexes);
+  return llvm::map_to_vector(
+      llvm::zip_equal(indexes, graphs), [&](auto indexAndGraph) {
+        auto [index, graph] = indexAndGraph;
+        return buildApplication(expander, StepRef{key, index}, *graph);
+      });
+}
 
 const Structure &StructureCache::structure(DerivationCache::Access &derivation,
                                            KeyId key) {
@@ -363,10 +809,7 @@ const Structure &StructureCache::structure(DerivationCache::Access &derivation,
   // (empty when the choice is not an integer array).
   using Entry = std::pair<SmallVector<int64_t>, Application>;
   std::map<RuleId, std::vector<Entry>> byRule;
-  SmallVector<unsigned> ruleStepIndexes;
-  for (auto [index, step] : llvm::enumerate(expander.steps(key)))
-    if (!step.isBase())
-      ruleStepIndexes.push_back(index);
+  SmallVector<unsigned> ruleStepIndexes = ruleStepIndexesOf(expander, key);
   SmallVector<const StepGraph *> graphs = expander.graphs(key, ruleStepIndexes);
   for (auto [index, graph] : llvm::zip_equal(ruleStepIndexes, graphs)) {
     const Step &step = expander.step(StepRef{key, index});

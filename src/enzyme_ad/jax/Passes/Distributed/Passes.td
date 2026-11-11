@@ -1297,18 +1297,32 @@ def PrintDerivationsPass
 
 def PrintStructurePass
     : Pass<"distributed-print-structure", "::mlir::ModuleOp"> {
-  let summary = "Debug pass: reports the lowering-search structure of each "
-                "derivable op's key as remarks.";
+  let summary = "Debug pass: reports the lowering-search structure and event "
+                "tables of each derivable op's key as remarks.";
   let description = [{
-    One remark per op that describe() describes and whose kind has derivation
-    rules: its propagation key, its number of rule steps (applications), and for
-    each application the structure selects (at most three per rule, all of a
-    rule's when it has three or fewer), its step, its relayout occurrences
-    (breaks) and its classes. A class lists its role tuple, one entry per
+    Reports each op that describe() describes, and each grammar term, as a
+    remark on the op. The remark gives the op's propagation key, its number of
+    rule steps (applications), and for each application the structure selects
+    (at most three per rule, all of a rule's when it has three or fewer), its
+    step, its relayout occurrences (breaks) and its classes. A key without
+    rule steps gets no such remark. A class lists its role tuple, one entry per
     occurrence of the step (`idle`, `batch`, or `<uses>:<signature kinds>`),
     and per key axis the runs of sub-digits it holds, each written
-    `<extent>@<stride>` major-first. The program is left unchanged.
+    `<extent>@<stride>` major-first.
+
+    With `all-applications`, every application is listed with its classes, not
+    only the selected ones. With `tables`, each reported op's key whose kind
+    is a registered grammar kind also gets a remark with its event table: a
+    row per input sub-digit (`<axis>:<extent>@<stride>`) and one for none, and
+    a column per output sub-digit and one for none, each entry the fewest
+    events or `x` when impossible. The program is left unchanged.
   }];
+  let options = [
+    Option<"allApplications", "all-applications", "bool", "false",
+           "List every application with its classes, not only the selected">,
+    Option<"tables", "tables", "bool", "false",
+           "Also report each key's event table">,
+  ];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
     "mlir::func::FuncDialect"

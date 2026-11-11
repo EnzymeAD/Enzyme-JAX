@@ -1,13 +1,22 @@
 // RUN: enzymexlamlir-opt --split-input-file --distributed-print-structure %s 2>&1 >/dev/null | FileCheck %s
+// RUN: enzymexlamlir-opt --split-input-file --distributed-print-structure=all-applications %s 2>&1 >/dev/null | FileCheck %s --check-prefix=ALL
+// RUN: enzymexlamlir-opt --split-input-file --distributed-print-structure %s 2>&1 >/dev/null | awk '/remark: structure of/ {delete seen} /^  selected/ {total++; if (seen[$0]++) duplicates++} END {print "duplicate selections:", duplicates + 0, "of", total + 0}' | FileCheck %s --check-prefix=DISTINCT
 
-// distributed-print-structure reports, for each op whose kind has derivation
-// rules, the applications (rule steps) of its key, and for the applications
-// it selects, their classes: the sub-digits of the key's axes that the step's
-// stars give the same role tuple. A sub-digit is written <extent>@<stride>.
+// distributed-print-structure reports, for each op (or grammar term) whose key
+// has derivation rules, the applications (rule steps) of its key. For the
+// applications it selects, it reports their classes: the sub-digits of the
+// key's axes that the step's stars give the same role tuple. A sub-digit is
+// written <extent>@<stride>.
 // A dft's block step has two classes, which are its two child blocks: class 0
 // is what the first dft transforms (the input's high digits, the output's low
 // digits) and class 1 is what the second does. The roles are per occurrence of
 // the step: dft, twiddle, relayout, dft.
+//
+// With all-applications (the ALL prefix) every application is listed with its
+// classes, so those checks don't depend on which applications the selection
+// takes. The checks on the default output only count the selected
+// applications, and the DISTINCT run checks that none repeats within an op.
+// DISTINCT: duplicate selections: 0 of 17
 
 // An 8-point dft has two applications, so both are taken whole. Each class
 // holds the same number of sub-digits on both axes as its child block has.
@@ -83,16 +92,19 @@ func.func @dft_16_batched(%a: tensor<4x16xcomplex<f32>>) -> tensor<4x16xcomplex<
 // and the output axis 2; the second dimension's two blocks give a class each,
 // on axes 1 and 3.
 // CHECK: structure of dft roles {{.*}}{i=4, j=4, k=4, l=4}{{.*}}: 7 applications
-// CHECK: selected block(array<i64: 1, 2>)
-// CHECK-NEXT: class 0 roles [batch, batch, 2:custom-terminal, 2:local]
-// CHECK-NEXT: axis 0: [2@2 2@1]
-// CHECK-NEXT: axis 2: [2@2 2@1]
-// CHECK-NEXT: class 1 roles [2:local, 1:parallel, 2:custom-terminal, batch]
-// CHECK-NEXT: axis 1: [2@2]
-// CHECK-NEXT: axis 3: [2@1]
-// CHECK-NEXT: class 2 roles [batch, 1:parallel, 2:custom-terminal, 2:local]
-// CHECK-NEXT: axis 1: [2@1]
-// CHECK-NEXT: axis 3: [2@2]
+// CHECK-COUNT-3: selected block
+// CHECK-NOT: selected
+// ALL: structure of dft roles {{.*}}{i=4, j=4, k=4, l=4}{{.*}}: 7 applications
+// ALL: application block(array<i64: 1, 2>)
+// ALL-NEXT: class 0 roles [batch, batch, 2:custom-terminal, 2:local]
+// ALL-NEXT: axis 0: [2@2 2@1]
+// ALL-NEXT: axis 2: [2@2 2@1]
+// ALL-NEXT: class 1 roles [2:local, 1:parallel, 2:custom-terminal, batch]
+// ALL-NEXT: axis 1: [2@2]
+// ALL-NEXT: axis 3: [2@1]
+// ALL-NEXT: class 2 roles [batch, 1:parallel, 2:custom-terminal, 2:local]
+// ALL-NEXT: axis 1: [2@1]
+// ALL-NEXT: axis 3: [2@2]
 func.func @dft_4x4(%a: tensor<4x4xcomplex<f32>>) -> tensor<4x4xcomplex<f32>> {
   %0 = stablehlo.fft %a, type = FFT, length = [4, 4] : (tensor<4x4xcomplex<f32>>) -> tensor<4x4xcomplex<f32>>
   return %0 : tensor<4x4xcomplex<f32>>
@@ -105,20 +117,23 @@ func.func @dft_4x4(%a: tensor<4x4xcomplex<f32>>) -> tensor<4x4xcomplex<f32>> {
 // primes (3@4 on the input, 2@2 2@1 for the 4); the 4x3 split's do, and use
 // the canonical sub-digits.
 // CHECK: structure of dft roles {{.*}}{i=12, j=12}{{.*}}: 4 applications
-// CHECK: selected block(array<i64: 3>)
-// CHECK-NEXT: class 0 roles [2:local, 1:parallel, 2:custom-terminal, batch]
-// CHECK-NEXT: axis 0: [3@4]
-// CHECK-NEXT: axis 1: [3@1]
-// CHECK-NEXT: class 1 roles [batch, 1:parallel, 2:custom-terminal, 2:local]
-// CHECK-NEXT: axis 0: [2@2 2@1]
-// CHECK-NEXT: axis 1: [2@6 2@3]
-// CHECK: selected block(array<i64: 4>)
-// CHECK-NEXT: class 0
-// CHECK-NEXT: axis 0: [2@6 2@3]
-// CHECK-NEXT: axis 1: [2@2 2@1]
-// CHECK-NEXT: class 1
-// CHECK-NEXT: axis 0: [3@1]
-// CHECK-NEXT: axis 1: [3@4]
+// CHECK-COUNT-3: selected block
+// CHECK-NOT: selected
+// ALL: structure of dft roles {{.*}}{i=12, j=12}{{.*}}: 4 applications
+// ALL: application block(array<i64: 3>)
+// ALL-NEXT: class 0 roles [2:local, 1:parallel, 2:custom-terminal, batch]
+// ALL-NEXT: axis 0: [3@4]
+// ALL-NEXT: axis 1: [3@1]
+// ALL-NEXT: class 1 roles [batch, 1:parallel, 2:custom-terminal, 2:local]
+// ALL-NEXT: axis 0: [2@2 2@1]
+// ALL-NEXT: axis 1: [2@6 2@3]
+// ALL: application block(array<i64: 4>)
+// ALL-NEXT: class 0 roles
+// ALL-NEXT: axis 0: [2@6 2@3]
+// ALL-NEXT: axis 1: [2@2 2@1]
+// ALL-NEXT: class 1 roles
+// ALL-NEXT: axis 0: [3@1]
+// ALL-NEXT: axis 1: [3@4]
 func.func @dft_12(%a: tensor<12xcomplex<f32>>) -> tensor<12xcomplex<f32>> {
   %0 = stablehlo.fft %a, type = FFT, length = [12] : (tensor<12xcomplex<f32>>) -> tensor<12xcomplex<f32>>
   return %0 : tensor<12xcomplex<f32>>
@@ -141,7 +156,7 @@ func.func @dft_512x512(%a: tensor<512x512xcomplex<f32>>) -> tensor<512x512xcompl
 
 // An op whose kind has no rules has no applications and prints nothing.
 // CHECK-NOT: structure of
-func.func @elementwise(%a: tensor<4x8xf32>, %b: tensor<4x8xf32>) -> tensor<4x8xf32> {
+func.func @negative_no_rules(%a: tensor<4x8xf32>, %b: tensor<4x8xf32>) -> tensor<4x8xf32> {
   %0 = stablehlo.add %a, %b : tensor<4x8xf32>
   return %0 : tensor<4x8xf32>
 }

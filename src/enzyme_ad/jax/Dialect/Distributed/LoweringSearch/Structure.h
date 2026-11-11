@@ -3,6 +3,7 @@
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/DerivationCache.h"
 
+#include <limits>
 #include <tuple>
 #include <unordered_map>
 
@@ -84,7 +85,64 @@ struct Application {
   SmallVector<unsigned> breaks;
 };
 
-// A summary of the rule steps of a key, independent of the key's table.
+// A dense matrix of event counts, row-major, with kImpossible where no
+// events can achieve the transition.
+class EventMatrix {
+public:
+  static constexpr unsigned kImpossible = std::numeric_limits<unsigned>::max();
+
+  EventMatrix() = default;
+  EventMatrix(size_t rows, size_t columns)
+      : columns(columns), events(rows * columns, kImpossible) {}
+
+  size_t numRows() const { return columns == 0 ? 0 : events.size() / columns; }
+  size_t numColumns() const { return columns; }
+  unsigned &at(size_t row, size_t column) {
+    return events[row * columns + column];
+  }
+  unsigned at(size_t row, size_t column) const {
+    return events[row * columns + column];
+  }
+
+  // The min-plus product: the fewest events over the two matrices in turn,
+  // through any state between them.
+  EventMatrix compose(const EventMatrix &next) const;
+
+  bool operator==(const EventMatrix &other) const {
+    return columns == other.columns && events == other.events;
+  }
+
+private:
+  size_t columns = 0;
+  SmallVector<unsigned> events;
+};
+
+// The event table of a key: the fewest events a mesh digit needs over the
+// key's operator when it holds one sub-digit (or none) of the input and one
+// of the output, as the fewest over all of the key's derivations.
+//
+// A key axis on the input side contributes its sub-digits as rows, one on the
+// output side as columns; an axis on both sides is in both. Rows and columns
+// are major-first within an axis, axes in order of first appearance on the
+// side, and a final row and column stand for none: the mesh digit holds no
+// sub-digit there (it is replicated, or holds a digit of the batch the key
+// peeled). The sub-digits of an axis are its canonical ones together with
+// those the key's applications give it (see SubDigit).
+struct Table {
+  static constexpr unsigned kImpossible = EventMatrix::kImpossible;
+
+  SmallVector<SubDigit> inputs, outputs;
+  // (inputs.size() + 1) x (outputs.size() + 1).
+  EventMatrix events;
+
+  size_t noneInput() const { return inputs.size(); }
+  size_t noneOutput() const { return outputs.size(); }
+  unsigned at(size_t input, size_t output) const {
+    return events.at(input, output);
+  }
+};
+
+// A summary of the rule steps of a key.
 struct Structure {
   // The key's rule steps, base step excluded.
   size_t applicationCount = 0;
@@ -106,9 +164,26 @@ public:
   // life of the cache.
   const Structure &structure(DerivationCache::Access &derivation, KeyId key);
 
+  // The event table of `key`, over all of its derivations including the
+  // applications structure() does not select. Built on first use together
+  // with those of the keys its applications use, and without their
+  // structures. The key's kind must be a registered grammar kind: only those
+  // have a signature to build a base step from. A key that reaches itself is a
+  // fatal error.
+  const Table &table(DerivationCache::Access &derivation, KeyId key);
+
 private:
+  Table buildTable(DerivationCache::Access &derivation, KeyId key);
+
   std::unordered_map<KeyId, Structure> memo;
+  std::unordered_map<KeyId, Table> tables;
+  // The keys whose tables are being built, innermost last.
+  SmallVector<KeyId> tabling;
 };
+
+// Every application of `key`, in step order, built the way structure() builds
+// the ones it selects.
+SmallVector<Application> allApplications(BottomUpExpander &expander, KeyId key);
 
 // The cache of the DistributedDialect, which must be loaded in `context`.
 StructureCache &getStructureCache(MLIRContext *context);
