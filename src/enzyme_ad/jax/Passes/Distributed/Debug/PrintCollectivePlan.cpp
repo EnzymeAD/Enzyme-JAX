@@ -120,6 +120,7 @@ struct PrintCollectivePlanPass
       PlanOptions options;
       options.relayVariants = !disableRelayVariants;
       options.peelVariants = !disablePeelVariants;
+      options.groupedSteps = groupedSteps;
       if (kOrder >= 0 || kVariant >= 0 || maxStates >= 0) {
         PlanBudget budget;
         if (kOrder >= 0)

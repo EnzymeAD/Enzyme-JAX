@@ -56,12 +56,23 @@ namespace mlir::enzyme::distributed {
 // -------------------------
 // They extend the network model N1..N9 of CollectiveCost.h. Each names the
 // labels it depends on.
-//   D1  One step per mesh atom for gathers, all-to-alls and slices, running
-//       on that atom's axis (N1, N5: only a permute spans axes). Atoms of
-//       the same axis are not merged into one step and steps are not split
-//       into rounds. Merging cannot lower latency on a fully connected axis
-//       (N2) and only saves one launch (N6), so it would be a refinement of
-//       the same decomposition.
+//   D1  A gather, all-to-all or slice runs on one physical axis (N1, N5: only
+//       a permute spans axes) and steps are not split into rounds. By default
+//       each is one mesh atom's step. With PlanOptions::groupedSteps, a gather
+//       or all-to-all may also advance several atoms of one axis at once: the
+//       footprint is priced over the product of their extents (N2, N6), so a
+//       group pays one launch and at most the sum of its members' rounds. A
+//       group is offered only where, for an all-to-all or reduce-scatter, the
+//       element count divides by the product of the extents (D3). Only units
+//       that are ready (D12) join an all-to-all or reduce-scatter group, so no
+//       member places a digit another member still gathers; a gather or
+//       all-reduce never waits, so dependent units may share those groups. With
+//       at most four eligible units of one kind on one axis, every subset is a
+//       candidate alongside the single atoms, since a slice run between two
+//       steps shrinks the second one's payload. With more, and under a
+//       PlanBudget, only the single atoms and the largest dividing group are
+//       offered, to keep the candidate count linear. Slices are never grouped,
+//       and a peel (D17) stays single-atom.
 //   D2  Local slices communicate nothing, only shrink the payload, so they
 //       are applied as soon as they are available and never branch. Tile
 //       atoms paired with tile atoms of the other side are relabelings of
@@ -95,13 +106,17 @@ namespace mlir::enzyme::distributed {
 //       more than kMaxLiveUnits units is reported as unsupported rather than
 //       searched. Reduce-scatter atoms have the same three stages as
 //       tile-to-tile atoms (see D10).
-//   D8  Every reduced atom is its own unit and its own single-axis step,
-//       (Reduced, Replicate) an all-reduce and (Reduced, Tile) a reduce-
-//       scatter onto that atom's tile atom (N1, N5). Reduction steps are not
-//       merged across atoms or split into rounds, so several reduced atoms are
-//       ordered by the DP like any other units (D6). A reduce-scatter divides
-//       the payload by its extent like a slice (D3) but costs time; an
-//       all-reduce keeps the payload. Combining values is free (N8).
+//   D8  Every reduced atom is its own unit, (Reduced, Replicate) an all-reduce
+//       and (Reduced, Tile) a reduce-scatter onto that atom's tile atom (N1,
+//       N5). By default each is its own single-axis step and several reduced
+//       atoms are ordered by the DP like any other units (D6). With
+//       PlanOptions::groupedSteps, the all-reduces (or reduce-scatters) of
+//       several atoms of one axis may also be one step over the product of
+//       their extents, under the same readiness and divisibility rules as
+//       D1; a (Reduced, Tile) atom's all-reduce half joins an all-reduce
+//       group. A reduce-scatter divides the payload by its extent like a slice
+//       (D3) but costs time; an all-reduce keeps the payload. Combining values
+//       is free (N8).
 //   D9  Only reductions whose body is a single recognized associative and
 //       commutative kind (add, min, max, mul, and, or, xor) are decomposed,
 //       because the log-round algorithms combine partial results in an
@@ -287,6 +302,11 @@ struct PlanOptions {
   // Replicate) atom. Off, such an atom is only ever a flat all-reduce, which
   // lets tests pin that baseline.
   bool peelVariants = true;
+  // Offer steps that advance several units of one kind on one physical axis
+  // at once (D1, D8), besides the single-unit steps. Off, plan() returns the
+  // chains of single-atom steps. Lowering does not support chains with
+  // grouped steps.
+  bool groupedSteps = false;
   // Unset (default): plan() runs the exact search. Set: the search is bounded
   // by the heuristic step orderer and limits in PlanBudget.
   std::optional<PlanBudget> budget;
@@ -444,8 +464,10 @@ public:
   // peel.
   std::optional<int> digitToGather(const PrimitiveStep &step) const;
 
-  // Checks `step`'s preconditions and payloads and advances the model. On
-  // failure returns false, sets `why`, and leaves the model unusable.
+  // Checks `step`'s preconditions and payloads and advances the model. A step
+  // over several atoms (D1, D8) places only digits that were local before it
+  // and moves its payload once. On failure returns false, sets `why`, and
+  // leaves the model unusable.
   bool apply(const PrimitiveStep &step, std::string &why);
   // Checks the state after the last step against the collective's required
   // placement. The local digits are compared as a set: their order is the
@@ -473,6 +495,10 @@ private:
   void gatherIntoTile(int digit);
   void relabelIfComplete(size_t k);
   bool applySemantics(const PrimitiveStep &step, std::string &why);
+  bool checkGroupedStep(PrimitiveKind kind,
+                        const std::vector<size_t> &meshAtoms,
+                        std::string &why) const;
+  bool applyToAtom(PrimitiveKind kind, size_t x, std::string &why);
   bool consumeReduction(size_t x, std::string &why);
   bool place(size_t x, int digit, std::string &why);
   bool applyPermute(const PrimitiveStep &step, std::string &why);

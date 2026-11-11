@@ -988,6 +988,10 @@ def PrintCollectivePlanPass
     Option<"disablePeelVariants", "disable-peel-variants", "bool", "false",
            "With chain: do not offer a peel for a (Reduced, Replicate) atom, "
            "so it is always a flat all-reduce">,
+    Option<"groupedSteps", "grouped-steps", "bool", "false",
+           "With chain: also offer steps that advance several units of one "
+           "kind on one physical axis at once (all-gather, all-to-all, "
+           "all-reduce, reduce-scatter)">,
     Option<"kOrder", "k-order", "int64_t", "-1",
            "With chain: run the heuristic step orderer, expanding only the "
            "top N candidates of the lowest size tier at each state (N = 1 is "
@@ -1024,6 +1028,8 @@ def PrintCollectivePlanPass
     half-split so the baseline can be compared with the cheaper variants.
     disable-peel-variants restricts a (Reduced, Replicate) atom to the flat
     all-reduce so that baseline can be compared with the peel.
+    grouped-steps lets one collective advance several atoms of one physical
+    axis, priced over the product of their extents.
     k-order, k-variant and max-states supply a PlanBudget to the decomposer;
     giving any of them (a nonnegative value) switches the heuristic step
     orderer on, with the unset ones unlimited. Without any, the search is

@@ -9,6 +9,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <tuple>
 #include <utility>
 
 namespace mlir::enzyme::distributed {
@@ -753,25 +754,28 @@ int neutralRank(PrimitiveKind kind) {
   return kind == PrimitiveKind::AllReduce ? 0 : 1;
 }
 
-// The unit `candidate` advances: the one stage that differs from `state`.
-size_t candidateUnit(const DecomposerState &state,
-                     const CandidateStep &candidate) {
+// The units `candidate` advances: those whose stage differs from `state`. One
+// unit for an ordinary step, several for a grouped one.
+std::vector<size_t> candidateUnits(const DecomposerState &state,
+                                   const CandidateStep &candidate) {
+  std::vector<size_t> advanced;
   for (size_t i = 0; i < state.stage.size(); ++i)
     if (state.stage[i] != candidate.next.stage[i])
-      return i;
-  llvm_unreachable("a candidate step advances exactly one unit");
+      advanced.push_back(i);
+  assert(!advanced.empty() && "a candidate step advances at least one unit");
+  return advanced;
 }
 
 // Symmetry dedupe: of the candidates whose units are interchangeable, keeps
 // the first.
 //
-// A unit with no dependencies (D12) that no other unit depends on cannot be
-// told apart from another such unit by anything later in the chain, so when
-// their (kind, axis, extent) footprints also match (the same bandwidth class,
-// N1), running either first costs the same. Only branches are dropped: the
-// other units stay at their stage and candidates() offers them again once the
-// representative has run, so no chain is lost. This removes the factorial
-// blow-up on symmetric meshes.
+// A step whose units have no dependencies (D12) and are depended on by no
+// other unit cannot be told apart from another such step by anything later in
+// the chain, so when their (kind, axis, extent) footprints and unit kinds also
+// match (the same bandwidth class, N1), running either first costs the same.
+// Only branches are dropped: the other units stay at their stage and
+// candidates() offers them again once the representative has run, so no chain
+// is lost. This removes the factorial blow-up on symmetric meshes.
 //
 // It is exact, but among cost-tied chains it can return a different one than
 // the unpruned search (which keeps the earliest enumerated candidate), so it
@@ -783,18 +787,30 @@ void dedupeInterchangeable(const std::vector<Unit> &units,
   for (const Unit &unit : units)
     dependedOn.insert(unit.after.begin(), unit.after.end());
 
+  // Step kind, atoms, and the kinds of the advanced units: a tile-to-tile
+  // gather (followed by a free slice) is not interchangeable with a plain
+  // gather on the same atoms.
   using Footprint =
-      std::pair<PrimitiveKind, std::vector<std::pair<size_t, uint64_t>>>;
+      std::tuple<PrimitiveKind, std::vector<std::pair<size_t, uint64_t>>,
+                 std::vector<UnitKind>>;
   std::set<Footprint> seen;
   std::vector<CandidateStep> kept;
   for (CandidateStep &candidate : candidates) {
-    size_t unit = candidateUnit(state, candidate);
-    if (units[unit].after.empty() && !dependedOn.count(unit)) {
+    std::vector<size_t> advanced = candidateUnits(state, candidate);
+    if (llvm::all_of(advanced, [&](size_t unit) {
+          return units[unit].after.empty() && !dependedOn.count(unit);
+        })) {
       std::vector<std::pair<size_t, uint64_t>> atoms;
       for (const StepAtom &atom : candidate.step.atoms)
         atoms.emplace_back(atom.axis, atom.extent);
       llvm::sort(atoms);
-      if (!seen.emplace(candidate.step.kind, std::move(atoms)).second)
+      std::vector<UnitKind> unitKinds;
+      for (size_t unit : advanced)
+        unitKinds.push_back(units[unit].kind);
+      llvm::sort(unitKinds);
+      if (!seen.emplace(candidate.step.kind, std::move(atoms),
+                        std::move(unitKinds))
+               .second)
         continue;
     }
     kept.push_back(std::move(candidate));
@@ -853,17 +869,36 @@ CandidateFilter budgetedFilter(const CandidateFilter &callerFilter,
       };
 }
 
+// Which grouped steps (D1, D8) ChainSearch::candidates offers besides the
+// single-unit ones.
+enum class Grouping {
+  // Single-unit steps only.
+  Off,
+  // Every subset of the units that can take part in one step kind on one axis,
+  // while at most kMaxSubsetPool units are ready; beyond that, the maximal
+  // group only.
+  Subsets,
+  // The maximal group only, which keeps the candidate count linear in the
+  // ready units.
+  MaximalOnly,
+};
+
+// Most ready units of one (step kind, axis) whose every subset is offered as a
+// grouped step. A pool of r units has 2^r - r - 1 subsets of two or more, so
+// the limit bounds the offer at 11 groups.
+constexpr size_t kMaxSubsetPool = 4;
+
 // Exact DP over DecomposerState (D6, D7). Candidate generation is separate
 // from the recursion so a filter can rank or truncate candidates.
 class ChainSearch {
 public:
   ChainSearch(const std::vector<Unit> &units, int64_t payloadElements,
               int64_t elementBytes, const MeshCostParams &params,
-              const CandidateFilter &filter,
+              const CandidateFilter &filter, Grouping grouping,
               size_t maxStates = PlanBudget::kUnlimited)
       : units(units), payloadElements(payloadElements),
         elementBytes(elementBytes), params(params), filter(filter),
-        maxStates(maxStates) {}
+        grouping(grouping), maxStates(maxStates) {}
 
   // True once solve() expanded more than `maxStates` distinct states and gave
   // up; the returned cost and any extracted chain are then meaningless.
@@ -931,9 +966,11 @@ public:
   }
 
   // The steps available in `state`. A pending free step (D2) is returned
-  // alone; otherwise there is one candidate per way to advance each unit.
-  // Empty when every unit is at its final stage, and in a dead end (see
-  // solve).
+  // alone; otherwise there is one candidate per way to advance each unit,
+  // followed by the grouped steps (see addGroupedCandidates) when grouping is
+  // on. Singles come first so that, with strict comparison in solve, a tie
+  // keeps the chain the search finds without grouping. Empty when every unit
+  // is at its final stage, and in a dead end (see solve).
   std::vector<CandidateStep> candidates(const DecomposerState &state) const {
     int64_t elements = elementsOf(state);
     int64_t payload = bytesOf(elements);
@@ -956,56 +993,20 @@ public:
       return {{localSliceFootprint(unit.atoms, payload, sliced, params),
                std::move(next)}};
     }
+    // Each unit's steps, in the order a unit's own options are offered: the
+    // exchange before the gather or all-reduce that replaces it.
     for (size_t i = 0; i < units.size(); ++i) {
-      const Unit &unit = units[i];
       if (state.stage[i] != 0)
         continue;
-      // The exchange of a TileToTile or ReduceScatter unit waits for its
-      // dependencies; its gather or all-reduce does not.
-      bool ready = dependenciesDone(state, unit);
-      if (!ready && unit.kind != UnitKind::TileToTile &&
-          unit.kind != UnitKind::ReduceScatter)
-        continue;
-      switch (unit.kind) {
-      case UnitKind::Slice:
-        llvm_unreachable("ready slices are consumed as free steps above");
-      case UnitKind::Gather:
-        result.push_back({allGatherFootprint(unit.atoms, payload, params),
-                          advance(state, i, 1)});
-        break;
-      case UnitKind::TileToTile:
-        if (ready && dividesBy(elements, unit.extent))
-          result.push_back({allToAllFootprint(unit.atoms, payload, params),
-                            advance(state, i, 2)});
-        result.push_back({allGatherFootprint(unit.atoms, payload, params),
-                          advance(state, i, 1)});
-        break;
-      case UnitKind::AllReduce:
-        result.push_back({allReduceFootprint(unit.atoms, payload, params),
-                          advance(state, i, 1)});
-        break;
-      case UnitKind::SelfScatter:
-        if (dividesBy(elements, unit.extent))
-          result.push_back({reduceScatterFootprint(unit.atoms, payload, params),
-                            advance(state, i, 1)});
-        break;
-      case UnitKind::ReduceScatter:
-        if (ready && dividesBy(elements, unit.extent))
-          result.push_back({reduceScatterFootprint(unit.atoms, payload, params),
-                            advance(state, i, 2)});
-        result.push_back({allReduceFootprint(unit.atoms, payload, params),
-                          advance(state, i, 1)});
-        break;
-      case UnitKind::Permute: {
-        std::vector<double> change;
-        for (const StepAtom &atom : unit.atoms)
-          change.push_back(permuteSwapChangeFraction(atom.extent));
-        result.push_back({permuteFootprint(unit.atoms, change, payload, params),
-                          advance(state, i, 1)});
-        break;
-      }
-      }
+      for (PrimitiveKind kind :
+           {PrimitiveKind::AllToAll, PrimitiveKind::ReduceScatter,
+            PrimitiveKind::AllGather, PrimitiveKind::AllReduce,
+            PrimitiveKind::Permute})
+        if (stageViaStep(state, i, kind) && groupDivides(kind, {i}, elements))
+          result.push_back(makeStep(state, kind, {i}, payload));
     }
+    if (grouping != Grouping::Off)
+      addGroupedCandidates(state, elements, payload, result);
     if (result.size() > 1 && filter) {
       filter(state, result);
       assert(!result.empty() && "the candidate filter dropped every candidate");
@@ -1071,6 +1072,197 @@ private:
     size_t choice;
   };
 
+  // The stage unit `i`, still at stage 0, reaches by taking part in a step of
+  // `kind`; nullopt when it cannot take part in one in `state`. A group of one
+  // is the single-unit step, so this is the one place that says which unit
+  // kinds a step kind advances. Readiness matters only for the steps that
+  // place a digit (all-to-all, reduce-scatter) or wait on a peel (D17): a
+  // tile-to-tile unit's gather and a reduce-scatter unit's all-reduce never
+  // wait for the unit's dependencies.
+  std::optional<uint8_t> stageViaStep(const DecomposerState &state, size_t i,
+                                      PrimitiveKind kind) const {
+    const Unit &unit = units[i];
+    bool ready = dependenciesDone(state, unit);
+    switch (unit.kind) {
+    case UnitKind::Slice:
+      // Slices are consumed as free steps (D2).
+      return std::nullopt;
+    case UnitKind::Gather:
+      return kind == PrimitiveKind::AllGather && ready ? std::optional(1)
+                                                       : std::nullopt;
+    case UnitKind::TileToTile:
+      if (kind == PrimitiveKind::AllToAll && ready)
+        return 2;
+      return kind == PrimitiveKind::AllGather ? std::optional(1) : std::nullopt;
+    case UnitKind::AllReduce:
+      return kind == PrimitiveKind::AllReduce && ready ? std::optional(1)
+                                                       : std::nullopt;
+    case UnitKind::SelfScatter:
+      return kind == PrimitiveKind::ReduceScatter && ready ? std::optional(1)
+                                                           : std::nullopt;
+    case UnitKind::ReduceScatter:
+      if (kind == PrimitiveKind::ReduceScatter && ready)
+        return 2;
+      return kind == PrimitiveKind::AllReduce ? std::optional(1) : std::nullopt;
+    case UnitKind::Permute:
+      return kind == PrimitiveKind::Permute && ready ? std::optional(1)
+                                                     : std::nullopt;
+    }
+    llvm_unreachable("covered switch");
+  }
+
+  // Whether unit `i` may join a grouped step of `kind`: it must take part in
+  // one, and a peel (D17) stays single-atom, so neither its scatter nor its
+  // closing gather groups. Readiness is what keeps a dependent unit out of an
+  // all-to-all or reduce-scatter group: a ready unit's dependencies are
+  // already past stage 0, so no member waits for another. Gathers and
+  // all-reduces never wait, so dependent units may share those groups.
+  bool mayGroup(const DecomposerState &state, size_t i,
+                PrimitiveKind kind) const {
+    const Unit &unit = units[i];
+    return kind != PrimitiveKind::Permute &&
+           unit.kind != UnitKind::SelfScatter && !closesPeel(unit) &&
+           stageViaStep(state, i, kind);
+  }
+
+  bool closesPeel(const Unit &unit) const {
+    return llvm::any_of(unit.after, [&](size_t dep) {
+      return units[dep].kind == UnitKind::SelfScatter;
+    });
+  }
+
+  // Whether `group` as one step of `kind` splits the per-device `elements`
+  // evenly: an all-to-all or reduce-scatter divides by the product of its
+  // members' extents (D3), which is not implied by each member dividing.
+  bool groupDivides(PrimitiveKind kind, const std::vector<size_t> &group,
+                    int64_t elements) const {
+    if (kind != PrimitiveKind::AllToAll && kind != PrimitiveKind::ReduceScatter)
+      return true;
+    uint64_t product = 1;
+    for (size_t member : group)
+      product *= units[member].extent;
+    return dividesBy(elements, product);
+  }
+
+  // A largest group of `pool` that divides `elements` as a step of `kind`.
+  // Greedy would miss groups: with extents [4, 2, 2] and elements divisible by
+  // 4 but not 8, taking the 4 first rejects both 2s, yet {2, 2} divides. So
+  // this is an exact branch and bound over the pool (at most kMaxLiveUnits
+  // units), taking earlier units first so ties are deterministic. A kind with
+  // no divisibility requirement takes the whole pool.
+  std::vector<size_t> maximalGroup(PrimitiveKind kind,
+                                   const std::vector<size_t> &pool,
+                                   int64_t elements) const {
+    if (groupDivides(kind, pool, elements))
+      return pool;
+    std::vector<size_t> best, current;
+    growGroup(kind, pool, 0, elements, current, best);
+    return best;
+  }
+
+  void growGroup(PrimitiveKind kind, const std::vector<size_t> &pool,
+                 size_t next, int64_t elements, std::vector<size_t> &current,
+                 std::vector<size_t> &best) const {
+    if (current.size() > best.size())
+      best = current;
+    // Even taking every remaining unit cannot beat the best so far.
+    if (current.size() + (pool.size() - next) <= best.size())
+      return;
+    for (size_t k = next; k < pool.size(); ++k) {
+      current.push_back(pool[k]);
+      if (groupDivides(kind, current, elements))
+        growGroup(kind, pool, k + 1, elements, current, best);
+      current.pop_back();
+    }
+  }
+
+  // The groups of at least two units of `pool` to offer as steps of `kind`:
+  // every legal subset for a small pool, else the maximal group.
+  std::vector<std::vector<size_t>> groupsOf(PrimitiveKind kind,
+                                            const std::vector<size_t> &pool,
+                                            int64_t elements) const {
+    std::vector<std::vector<size_t>> groups;
+    if (grouping == Grouping::MaximalOnly || pool.size() > kMaxSubsetPool) {
+      std::vector<size_t> maximal = maximalGroup(kind, pool, elements);
+      if (maximal.size() >= 2)
+        groups.push_back(std::move(maximal));
+      return groups;
+    }
+    for (size_t mask = 1; mask < (size_t{1} << pool.size()); ++mask) {
+      std::vector<size_t> group;
+      for (size_t k = 0; k < pool.size(); ++k)
+        if (mask >> k & 1)
+          group.push_back(pool[k]);
+      if (group.size() >= 2 && groupDivides(kind, group, elements))
+        groups.push_back(std::move(group));
+    }
+    return groups;
+  }
+
+  // Appends the steps that advance several units of one kind on one physical
+  // axis at once (D1, D8): all-gather of Gather and TileToTile units (0 to 1),
+  // all-to-all of TileToTile units (0 to 2), all-reduce of AllReduce and
+  // ReduceScatter units (0 to 1), and reduce-scatter of ReduceScatter units
+  // (0 to 2). The footprints already price a step over several atoms of one
+  // axis (N1, N6), so a group is one launch where its members alone are one
+  // each.
+  void addGroupedCandidates(const DecomposerState &state, int64_t elements,
+                            int64_t payload,
+                            std::vector<CandidateStep> &result) const {
+    for (PrimitiveKind kind :
+         {PrimitiveKind::AllGather, PrimitiveKind::AllToAll,
+          PrimitiveKind::AllReduce, PrimitiveKind::ReduceScatter}) {
+      std::map<size_t, std::vector<size_t>> poolByAxis;
+      for (size_t i = 0; i < units.size(); ++i)
+        if (state.stage[i] == 0 && mayGroup(state, i, kind))
+          poolByAxis[units[i].atoms.front().axis].push_back(i);
+      for (const auto &[axis, pool] : poolByAxis) {
+        if (pool.size() < 2)
+          continue;
+        for (const std::vector<size_t> &group : groupsOf(kind, pool, elements))
+          result.push_back(makeStep(state, kind, group, payload));
+      }
+    }
+  }
+
+  // `group` run as one step of `kind`: a single unit's step is a group of
+  // one. A multi-unit step's atoms are major-first, the order the members'
+  // digits take in the step's replica groups.
+  CandidateStep makeStep(const DecomposerState &state, PrimitiveKind kind,
+                         const std::vector<size_t> &group,
+                         int64_t payload) const {
+    std::vector<StepAtom> atoms;
+    DecomposerState next = state;
+    for (size_t member : group) {
+      llvm::append_range(atoms, units[member].atoms);
+      next.stage[member] = *stageViaStep(state, member, kind);
+    }
+    if (group.size() > 1)
+      llvm::sort(atoms, [](const StepAtom &a, const StepAtom &b) {
+        return a.atom < b.atom;
+      });
+    switch (kind) {
+    case PrimitiveKind::AllGather:
+      return {allGatherFootprint(atoms, payload, params), std::move(next)};
+    case PrimitiveKind::AllToAll:
+      return {allToAllFootprint(atoms, payload, params), std::move(next)};
+    case PrimitiveKind::AllReduce:
+      return {allReduceFootprint(atoms, payload, params), std::move(next)};
+    case PrimitiveKind::ReduceScatter:
+      return {reduceScatterFootprint(atoms, payload, params), std::move(next)};
+    case PrimitiveKind::Permute: {
+      std::vector<double> change;
+      for (const StepAtom &atom : atoms)
+        change.push_back(permuteSwapChangeFraction(atom.extent));
+      return {permuteFootprint(atoms, change, payload, params),
+              std::move(next)};
+    }
+    case PrimitiveKind::LocalSlice:
+      break;
+    }
+    llvm_unreachable("local slices are free steps built by candidates()");
+  }
+
   static DecomposerState advance(DecomposerState state, size_t unit,
                                  uint8_t stage) {
     state.stage[unit] = stage;
@@ -1088,6 +1280,7 @@ private:
   int64_t elementBytes;
   const MeshCostParams &params;
   const CandidateFilter &filter;
+  Grouping grouping;
   size_t maxStates;
   bool exceeded = false;
   // One entry per distinct state expanded so far, which is what maxStates
@@ -1143,9 +1336,14 @@ plan(const NormalizedCollective &collective, const MeshCostParams &params,
     CandidateFilter budgeted;
     if (options.budget)
       budgeted = budgetedFilter(options.filter, *options.budget, units);
+    // A budget bounds the candidate count, so grouping offers only the
+    // maximal group per (kind, axis) under one.
+    Grouping grouping = !options.groupedSteps ? Grouping::Off
+                        : options.budget      ? Grouping::MaximalOnly
+                                              : Grouping::Subsets;
     ChainSearch search(
         units, collective.payloadElements(), collective.elementBytes, params,
-        options.budget ? budgeted : options.filter,
+        options.budget ? budgeted : options.filter, grouping,
         options.budget ? options.budget->maxStates : PlanBudget::kUnlimited);
     int64_t cost = search.solve(search.initialState());
     if (search.budgetExceeded()) {
@@ -1530,15 +1728,54 @@ bool ChainDigitModel::applySemantics(const PrimitiveStep &step,
                                      std::string &why) {
   if (step.kind == PrimitiveKind::Permute)
     return applyPermute(step, why);
-  if (step.atoms.size() != 1) {
-    why = "expected exactly one atom";
+  if (step.atoms.empty()) {
+    why = "a step names no atoms";
     return false;
   }
-  size_t x;
-  if (!findMeshAtom(step.atoms.front(), x, why))
+  std::vector<size_t> meshAtoms;
+  for (const StepAtom &atom : step.atoms) {
+    size_t x;
+    if (!findMeshAtom(atom, x, why))
+      return false;
+    meshAtoms.push_back(x);
+  }
+  if (meshAtoms.size() == 1)
+    return applyToAtom(step.kind, meshAtoms.front(), why);
+  if (!checkGroupedStep(step.kind, meshAtoms, why))
     return false;
+  for (size_t x : meshAtoms)
+    if (!applyToAtom(step.kind, x, why))
+      return false;
+  return true;
+}
+
+// The preconditions of a step over several atoms that the atom-by-atom
+// application cannot see: one collective places only digits that were local
+// before it starts, whereas applying atoms one at a time would let a later
+// atom place a digit an earlier atom just gathered. Slices and peels (D17) are
+// single-atom steps.
+bool ChainDigitModel::checkGroupedStep(PrimitiveKind kind,
+                                       const std::vector<size_t> &meshAtoms,
+                                       std::string &why) const {
+  if (kind == PrimitiveKind::LocalSlice) {
+    why = "a local slice has exactly one atom";
+    return false;
+  }
+  if (kind != PrimitiveKind::AllToAll && kind != PrimitiveKind::ReduceScatter)
+    return true;
+  for (size_t x : meshAtoms)
+    if (requiredOccupant[x] == kNone || !isLocal(requiredOccupant[x])) {
+      why = "the digit the output needs on the atom is not local";
+      return false;
+    }
+  return true;
+}
+
+// Applies a step of `kind` over the single mesh atom `x`.
+bool ChainDigitModel::applyToAtom(PrimitiveKind kind, size_t x,
+                                  std::string &why) {
   int required = requiredOccupant[x];
-  switch (step.kind) {
+  switch (kind) {
   case PrimitiveKind::AllGather:
     if (occupant[x] != kNone) {
       gatherIntoTile(occupant[x]);
