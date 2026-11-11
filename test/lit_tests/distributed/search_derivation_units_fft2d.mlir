@@ -14,7 +14,7 @@
 // CHECK-NOT: scored candidates failed
 // CHECK: DistributedKernel
 // CHECK: stablehlo.fft {{.*}}length = [4, 4]
-// CHECK: } {distributed.derivation_unit}
+// CHECK: } {distributed.derivation_unit{{.*}}}
 // PARTS-NOT: mismatch
 // PARTS: check-parts lowered sums for search candidate uid={{[0-9]+}}
 // PARTS-NOT: mismatch

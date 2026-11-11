@@ -575,8 +575,24 @@ DistributedCallOp::getBindingInfoForResult(OpResult result) {
 // factors cover nothing and are ignored, since the same trivial value may
 // legitimately fill several slots. Unresolvable slots are skipped, matching
 // the other best-effort checks here.
+//
+// Exception: a derivation unit kernel lists the slot pairs that conflict in
+// distributed.slot_conflicts, and only those pairs must be disjoint, since its
+// chosen string lets an input slot and an output slot share a mesh factor.
+// The dialect's attribute verifier runs before this one and fails on a
+// malformed attribute, so the entries are known to be in-range i64 pairs.
 static LogicalResult verifySlotsDisjoint(Operation *kernelOp,
                                          ValueRange partitioningAxes) {
+  auto conflicts = kernelOp->getAttrOfType<ArrayAttr>(kSlotConflictsAttrName);
+  auto mustBeDisjoint = [&](int64_t first, int64_t second) {
+    if (!conflicts)
+      return true;
+    return llvm::any_of(conflicts, [&](Attribute entry) {
+      auto pair = cast<DenseI64ArrayAttr>(entry);
+      return pair[0] == std::min(first, second) &&
+             pair[1] == std::max(first, second);
+    });
+  };
   struct SlotFactor {
     size_t slot;
     Value baseAxis;
@@ -599,7 +615,8 @@ static LogicalResult verifySlotsDisjoint(Operation *kernelOp,
       int64_t high = low * extent;
       for (const SlotFactor &other : seen) {
         if (other.slot != slotIndex && other.baseAxis == *base &&
-            low < other.high && other.low < high) {
+            low < other.high && other.low < high &&
+            mustBeDisjoint(other.slot, slotIndex)) {
           return kernelOp->emitOpError()
                  << "requires partitioning_axes slots to be disjoint, but slot "
                  << other.slot << " and slot " << slotIndex

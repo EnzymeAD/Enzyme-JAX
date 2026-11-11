@@ -81,6 +81,14 @@ inline constexpr llvm::StringLiteral kShardingChoiceAttrName =
 // operator). Set by cluster-distributed-kernels.
 inline constexpr llvm::StringLiteral kDerivationUnitAttrName =
     "distributed.derivation_unit";
+// Discardable attribute on a derivation unit kernel listing the pairs of its
+// partitioning-axis slots that may not share a physical mesh factor, as an
+// array of 2-element i64 arrays [i, j] with i < j. A kernel without it
+// conflicts on every pair of slots. Set by cluster-distributed-kernels, from
+// the unit's chosen string and its tensors. It lives only as long as the unit:
+// distributed-manifest-units erases units before any pass renumbers slots.
+inline constexpr llvm::StringLiteral kSlotConflictsAttrName =
+    "distributed.slot_conflicts";
 // Discardable attribute marking a kernel, or the Await of an edge collective,
 // that distributed-manifest-units built from a derivation unit's plan, as
 // array<i64: unit, term>: the unit's position among the module's units and the

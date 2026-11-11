@@ -79,6 +79,20 @@ public:
   // kDeriveOperatorsAttr. False for an op without a record.
   bool choosesDerivedString(Operation *op) const;
 
+  // The classes of an operator's chosen string, as the symbols they sit on.
+  struct ChosenStringClasses {
+    // Per class of the chosen string, the roots its pieces resolve to. Local
+    // pieces belong to no class and are left out.
+    llvm::SmallVector<llvm::SmallVector<axis::AxisSymbol>> classSymbols;
+    // The chosen string's overlapping class pairs.
+    llvm::SmallVector<CanonicalString::Overlap> overlaps;
+  };
+  // The classes of `op`'s chosen string, which say which of its symbols may
+  // not share a mesh factor. The roots are those getTensorPartitionDims
+  // reports for the op's tensors. Returns nullopt for an op without a record. A
+  // peeled axis (one outside the string's key) is in no class.
+  std::optional<ChosenStringClasses> getChosenStringClasses(Operation *op);
+
   using SymbolsPerPartitioningAxis =
       llvm::SmallVector<llvm::SmallVector<axis::AxisSymbol>>;
   using TensorAxesToPartitionAxes =

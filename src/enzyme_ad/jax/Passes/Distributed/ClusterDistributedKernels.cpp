@@ -304,6 +304,63 @@ struct ClusterDistributedKernelsPass
         DenseI64ArrayAttr::get(ctx, llvm::ArrayRef<int64_t>{}));
   }
 
+  // The pairs of a derivation unit's slots that may not share a physical mesh
+  // factor, as the distributed.slot_conflicts attribute. A slot is an entry of
+  // the kernel's partitioning axes, indexed by `slotOfFactor`. Two slots
+  // conflict when
+  // - they are on one tensor of the unit (its kernel boundary or its member's
+  //   operands and results, device-local slots included), since a tensor's
+  //   axes sit on distinct mesh factors; or
+  // - the member's chosen string overlaps their classes. Only the string says
+  //   which classes of different tensors conflict, so no all-pairs default
+  //   applies to a unit.
+  // A peeled axis has no class, so only the tensor rule covers it.
+  ArrayAttr
+  buildSlotConflicts(Operation *member,
+                     llvm::ArrayRef<IndexedTensorShardingAttr> tensorShardings,
+                     const llvm::DenseMap<Value, int64_t> &slotOfFactor) {
+    SmallVector<std::pair<int64_t, int64_t>> conflicts;
+    auto addConflict = [&](int64_t first, int64_t second) {
+      if (first != second)
+        conflicts.push_back({std::min(first, second), std::max(first, second)});
+    };
+
+    for (IndexedTensorShardingAttr sharding : tensorShardings) {
+      SmallVector<int64_t> tensorSlots;
+      for (DenseI64ArrayAttr dimension : sharding.getDimPartitioningAxes())
+        llvm::append_range(tensorSlots, dimension.asArrayRef());
+      for (int64_t first : tensorSlots)
+        for (int64_t second : tensorSlots)
+          addConflict(first, second);
+    }
+
+    std::optional<ShardyLogicalAxisAnalysis::ChosenStringClasses> classes =
+        axisAnalysis.getChosenStringClasses(member);
+    assert(classes && "a derivation unit's member has a chosen string");
+    auto slotsOfClass = [&](unsigned stringClass) {
+      SmallVector<int64_t> slots;
+      for (axis::AxisSymbol root : classes->classSymbols[stringClass]) {
+        auto it = slotOfFactor.find(getOrCreateLogicalAxisForSymbol(root));
+        assert(it != slotOfFactor.end() &&
+               "every symbol of a class is on one of the unit's tensors");
+        slots.push_back(it->second);
+      }
+      return slots;
+    };
+    for (auto [firstClass, secondClass] : classes->overlaps)
+      for (int64_t first : slotsOfClass(firstClass))
+        for (int64_t second : slotsOfClass(secondClass))
+          addConflict(first, second);
+
+    llvm::sort(conflicts);
+    conflicts.erase(llvm::unique(conflicts), conflicts.end());
+    SmallVector<Attribute> pairs;
+    for (auto [first, second] : conflicts)
+      pairs.push_back(DenseI64ArrayAttr::get(&getContext(),
+                                             ArrayRef<int64_t>{first, second}));
+    return ArrayAttr::get(&getContext(), pairs);
+  }
+
   LogicalResult clusterOpsIntoKernels(Block *mainBlock,
                                       PartialOrder<Operation *> &order,
                                       ShardyLogicalAxisAnalysis &axisAnalysis) {
@@ -800,8 +857,18 @@ struct ClusterDistributedKernelsPass
           ValueRange(kernelInputOperands), ValueRange(kernelPartitioningAxes),
           inputShardingsAttr, outputShardingsAttr);
 
-      if (isUnit)
+      if (isUnit) {
         kernel->setAttr(kDerivationUnitAttrName, UnitAttr::get(ctx));
+        Operation *member = orderedMembers.front();
+        SmallVector<IndexedTensorShardingAttr> tensorShardings;
+        llvm::append_range(tensorShardings, inputShardings);
+        llvm::append_range(tensorShardings, outputShardings);
+        llvm::append_range(tensorShardings, memberShardings.at(member).first);
+        llvm::append_range(tensorShardings, memberShardings.at(member).second);
+        kernel->setAttr(kSlotConflictsAttrName,
+                        buildSlotConflicts(member, tensorShardings,
+                                           factorToPartitioningAxisIdx));
+      }
 
       Region &kernelBody = kernel->getRegion(0);
       if (kernelBody.empty()) {

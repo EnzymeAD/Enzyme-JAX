@@ -14,10 +14,11 @@
 // ON: ^bb0
 // ON-NEXT: stablehlo.fft {{.*}}length = [8]
 // ON-NEXT: distributed.DistributedYield
-// ON-NEXT: } {distributed.derivation_unit}
+// ON-NEXT: } {distributed.derivation_unit{{.*}}}
 // ON-NOT: DistributedKernel
 // OFF-LABEL: DistributedFunction
 // OFF-NOT: distributed.derivation_unit
+// OFF-NOT: distributed.slot_conflicts
 func.func @main(%a: tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>> {
   %0 = stablehlo.fft %a, type = FFT, length = [8] : (tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
   return %0 : tensor<4x8xcomplex<f32>>
@@ -30,10 +31,11 @@ func.func @main(%a: tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>> {
 // ON: DistributedKernel
 // ON: stablehlo.fft {{.*}}length = [64]
 // ON-NEXT: distributed.DistributedYield
-// ON-NEXT: } {distributed.derivation_unit}
+// ON-NEXT: } {distributed.derivation_unit{{.*}}}
 // ON-NOT: DistributedKernel
 // OFF-LABEL: DistributedFunction
 // OFF-NOT: distributed.derivation_unit
+// OFF-NOT: distributed.slot_conflicts
 func.func @main(%a: tensor<64xcomplex<f32>>) -> tensor<64xcomplex<f32>> {
   %0 = stablehlo.fft %a, type = FFT, length = [64] : (tensor<64xcomplex<f32>>) -> tensor<64xcomplex<f32>>
   return %0 : tensor<64xcomplex<f32>>
@@ -49,17 +51,20 @@ func.func @main(%a: tensor<64xcomplex<f32>>) -> tensor<64xcomplex<f32>> {
 // ON-NEXT: distributed.DistributedYield
 // ON-NEXT: }
 // ON-NOT: derivation_unit
+// ON-NOT: slot_conflicts
 // ON: DistributedKernel
 // ON: stablehlo.fft
 // ON-NEXT: distributed.DistributedYield
-// ON-NEXT: } {distributed.derivation_unit}
+// ON-NEXT: } {distributed.derivation_unit{{.*}}}
 // ON: DistributedKernel
 // ON: stablehlo.negate
 // ON-NEXT: distributed.DistributedYield
 // ON-NEXT: }
 // ON-NOT: derivation_unit
+// ON-NOT: slot_conflicts
 // OFF-LABEL: DistributedFunction
 // OFF-NOT: distributed.derivation_unit
+// OFF-NOT: distributed.slot_conflicts
 func.func @main(%a: tensor<4x8xcomplex<f32>>, %b: tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>> {
   %0 = stablehlo.add %a, %b : tensor<4x8xcomplex<f32>>
   %1 = stablehlo.fft %0, type = FFT, length = [8] : (tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
@@ -76,12 +81,12 @@ func.func @main(%a: tensor<4x8xcomplex<f32>>, %b: tensor<4x8xcomplex<f32>>) -> t
 // ON: ^bb0
 // ON-NEXT: stablehlo.fft {{.*}}type = FFT
 // ON-NEXT: distributed.DistributedYield
-// ON-NEXT: } {distributed.derivation_unit}
+// ON-NEXT: } {distributed.derivation_unit{{.*}}}
 // ON: DistributedKernel
 // ON: ^bb0
 // ON-NEXT: stablehlo.fft {{.*}}type = IFFT
 // ON-NEXT: distributed.DistributedYield
-// ON-NEXT: } {distributed.derivation_unit}
+// ON-NEXT: } {distributed.derivation_unit{{.*}}}
 // ON-NOT: DistributedKernel
 // OFF-LABEL: DistributedFunction
 // OFF: DistributedKernel
@@ -89,6 +94,7 @@ func.func @main(%a: tensor<4x8xcomplex<f32>>, %b: tensor<4x8xcomplex<f32>>) -> t
 // OFF-NEXT: stablehlo.fft {{.*}}type = FFT
 // OFF-NEXT: stablehlo.fft {{.*}}type = IFFT
 // OFF-NEXT: distributed.DistributedYield
+// OFF-NOT: slot_conflicts
 func.func @main(%a: tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>> {
   %0 = stablehlo.fft %a, type = FFT, length = [8] : (tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
   %1 = stablehlo.fft %0, type = IFFT, length = [8] : (tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
@@ -101,6 +107,7 @@ func.func @main(%a: tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>> {
 // ON-LABEL: DistributedFunction
 // ON: stablehlo.add
 // ON-NOT: derivation_unit
+// ON-NOT: slot_conflicts
 func.func @main(%a: tensor<4x8xf32>, %b: tensor<4x8xf32>) -> tensor<4x8xf32> {
   %0 = stablehlo.add %a, %b : tensor<4x8xf32>
   return %0 : tensor<4x8xf32>

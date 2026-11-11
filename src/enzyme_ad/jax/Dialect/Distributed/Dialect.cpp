@@ -193,9 +193,43 @@ mlir::enzyme::distributed::DistributedDialect::getStructureCache() {
   return *structureCache;
 }
 
+static mlir::LogicalResult verifySlotConflicts(mlir::Operation *op,
+                                               mlir::Attribute value) {
+  auto kernel =
+      mlir::dyn_cast<mlir::enzyme::distributed::DistributedKernelOp>(op);
+  if (!kernel)
+    return op->emitOpError()
+           << "expects '" << mlir::enzyme::distributed::kSlotConflictsAttrName
+           << "' only on a distributed.DistributedKernel";
+  auto pairs = mlir::dyn_cast<mlir::ArrayAttr>(value);
+  if (!pairs)
+    return op->emitOpError()
+           << "expects '" << mlir::enzyme::distributed::kSlotConflictsAttrName
+           << "' to be an array of slot pairs";
+  int64_t slotCount = kernel.getPartitioningAxes().size();
+  for (mlir::Attribute entry : pairs) {
+    auto pair = mlir::dyn_cast<mlir::DenseI64ArrayAttr>(entry);
+    if (!pair || pair.size() != 2)
+      return op->emitOpError()
+             << "expects each entry of '"
+             << mlir::enzyme::distributed::kSlotConflictsAttrName
+             << "' to be a 2-element i64 array, got " << entry;
+    if (!(0 <= pair[0] && pair[0] < pair[1] && pair[1] < slotCount))
+      return op->emitOpError()
+             << "expects each pair in '"
+             << mlir::enzyme::distributed::kSlotConflictsAttrName
+             << "' to satisfy 0 <= i < j < " << slotCount
+             << " (the number of partitioning axes), got [" << pair[0] << ", "
+             << pair[1] << "]";
+  }
+  return mlir::success();
+}
+
 // Discardable attributes in this dialect's namespace are unchecked except
-// distributed.latency, whose consumers rely on it being a duration, and
-// distributed.sharding_choice, which must be a ShardingChoiceAttr.
+// distributed.latency, whose consumers rely on it being a duration,
+// distributed.sharding_choice, which must be a ShardingChoiceAttr, and
+// distributed.slot_conflicts, which must list ordered slot pairs of a kernel's
+// partitioning axes.
 mlir::LogicalResult
 mlir::enzyme::distributed::DistributedDialect::verifyOperationAttribute(
     Operation *op, NamedAttribute attribute) {
@@ -203,6 +237,8 @@ mlir::enzyme::distributed::DistributedDialect::verifyOperationAttribute(
       !isa<ShardingChoiceAttr>(attribute.getValue()))
     return op->emitOpError() << "expects '" << kShardingChoiceAttrName
                              << "' to be a #distributed.sharding_choice";
+  if (attribute.getName() == kSlotConflictsAttrName)
+    return verifySlotConflicts(op, attribute.getValue());
   if (attribute.getName() != kLatencyAttrName)
     return success();
   auto latency = dyn_cast<FloatAttr>(attribute.getValue());

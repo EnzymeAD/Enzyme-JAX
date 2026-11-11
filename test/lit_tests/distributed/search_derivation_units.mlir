@@ -18,7 +18,7 @@
 // A 4x8 fft, length [8].
 // CHECK: DistributedKernel
 // CHECK: stablehlo.fft {{.*}}length = [8]
-// CHECK: } {distributed.derivation_unit}
+// CHECK: } {distributed.derivation_unit{{.*}}}
 // PARTS-NOT: mismatch
 // PARTS: check-parts lowered sums for search candidate uid={{[0-9]+}}
 // PARTS-NOT: mismatch
@@ -34,7 +34,7 @@ func.func @main(%a: tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>> {
 // string's (c0(16) as 2*2*4 or 2*8).
 // CHECK: DistributedKernel
 // CHECK: stablehlo.fft {{.*}}length = [64]
-// CHECK: } {distributed.derivation_unit}
+// CHECK: } {distributed.derivation_unit{{.*}}}
 // PARTS-NOT: mismatch
 // PARTS: check-parts lowered sums for search candidate uid={{[0-9]+}}
 // PARTS-NOT: mismatch

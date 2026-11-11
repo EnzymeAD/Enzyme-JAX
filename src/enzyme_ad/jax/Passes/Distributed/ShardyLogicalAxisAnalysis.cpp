@@ -200,6 +200,37 @@ ShardyLogicalAxisAnalysis::getPartitioningAxes(Operation *op) {
   return result;
 }
 
+std::optional<ShardyLogicalAxisAnalysis::ChosenStringClasses>
+ShardyLogicalAxisAnalysis::getChosenStringClasses(Operation *op) {
+  auto it = records.find(op);
+  if (it == records.end())
+    return std::nullopt;
+  const OperatorRecord &record = it->second;
+  const CanonicalString &chosen = record.choice.chosen;
+
+  // A key axis is one label of the string, and instantiateAxes gave its axis
+  // one symbol per piece, in order.
+  ChosenStringClasses result;
+  for (auto [axis, ref] : llvm::enumerate(record.choice.axisMap)) {
+    if (ref.peeled)
+      continue;
+    ArrayRef<StringPiece> pieces = chosen.getPieces(ref.index);
+    const auto &symbols = record.axisSymbols[axis];
+    assert(pieces.size() == symbols.size() &&
+           "a key axis has one symbol per piece");
+    for (auto [piece, symbol] : llvm::zip_equal(pieces, symbols)) {
+      if (!piece.stringClass)
+        continue;
+      if (result.classSymbols.size() <= *piece.stringClass)
+        result.classSymbols.resize(*piece.stringClass + 1);
+      for (axis::AxisSymbol root : axisConstraints.resolve(symbol))
+        result.classSymbols[*piece.stringClass].push_back(root);
+    }
+  }
+  llvm::append_range(result.overlaps, chosen.getOverlaps());
+  return result;
+}
+
 void ShardyLogicalAxisAnalysis::markRewrite(Operation *from, Operation *to) {
   if (!from || !to || from == to) {
     return;

@@ -49,7 +49,19 @@ LogicalAxisOverlap::LogicalAxisOverlap(ModuleOp moduleOp) {
   });
 
   moduleOp.walk([&](DistributedKernelOp kernel) {
-    addMutualOverlaps(resolveLogicalAxes(kernel.getPartitioningAxes()));
+    auto conflicts = kernel->getAttrOfType<ArrayAttr>(kSlotConflictsAttrName);
+    if (!conflicts) {
+      addMutualOverlaps(resolveLogicalAxes(kernel.getPartitioningAxes()));
+      return;
+    }
+    // The verifier checked the pairs against the slot count.
+    OperandRange slots = kernel.getPartitioningAxes();
+    for (Attribute entry : conflicts) {
+      ArrayRef<int64_t> pair = cast<DenseI64ArrayAttr>(entry).asArrayRef();
+      for (auto lowAxis : resolveLogicalAxes(slots[pair[0]]))
+        for (auto highAxis : resolveLogicalAxes(slots[pair[1]]))
+          addOverlap(lowAxis, highAxis);
+    }
   });
 }
 
