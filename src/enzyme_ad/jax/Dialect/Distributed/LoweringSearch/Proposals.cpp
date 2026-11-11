@@ -440,9 +440,9 @@ Proposals proposeBreaks(DerivationCache::Access &derivation,
   BottomUpExpander &expander = derivation.expander;
   StructureCache &structures = getStructureCache(context);
   ChargeCache &charges = getChargeCache(context);
-  const ChargeFrontier &frontier =
-      charges.frontier(derivation, key.key, options.depth,
-                       *options.frontierPolicy, options.frontierSize, pricer);
+  const ChargeFrontier &frontier = charges.frontier(
+      derivation, key.key, options.depth, *options.frontierPolicy,
+      options.frontierSize, options.linkPrice, pricer);
 
   // The charge frontiers name only sub-digits of the key's table, so a held
   // sub-digit they do not name is left out of the ordering.
@@ -457,7 +457,7 @@ Proposals proposeBreaks(DerivationCache::Access &derivation,
   Proposals result;
   result.applications = charges.orderApplications(
       derivation, key.key, options.depth, *options.frontierPolicy,
-      options.frontierSize, pricer, heldInputs, heldOutputs, options.movePrice);
+      options.frontierSize, options.linkPrice, pricer, heldInputs, heldOutputs);
 
   SmallVector<Application> applications = allApplications(expander, key.key);
   for (const auto &expanded :

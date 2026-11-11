@@ -84,7 +84,7 @@ struct ExploreOptions {
   double band = 1.5;
 };
 
-// The registered pointwise-min charges, class-patterns masks and greedy
+// The registered `all` charges, class-patterns masks and greedy
 // placement. The other options keep their declared defaults.
 ExploreOptions defaultExploreOptions();
 

@@ -1,157 +1,87 @@
-// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-print-charges="policy=evict-by-local frontier-size=8" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=WAVE
-// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-print-charges="policy=evict-by-local frontier-size=1" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=K1
-// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-print-charges="policy=evict-by-local frontier-size=2" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=K2
-// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-print-charges="policy=pointwise-min frontier-size=4" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=MIN
-// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-print-charges="policy=evict-by-local frontier-size=8 depth=root" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=ROOT
-// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-print-charges="policy=evict-by-local frontier-size=8 candidates=true" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=CANDIDATES
+// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-print-charges="check-legality=true" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=SUPPORT
+// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-print-charges="depth=root" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=ROOT
+// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-print-charges="candidates=true blame=true" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=ITEMS
+// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-print-charges="candidates=true blame=true link-price=3" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=LINK
+// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-print-charges="estimates=true" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=ESTIMATE
 // RUN: sed -n 's|^// AWK: ||p' %s > %t.awk
-// RUN: for config in "pointwise-min 4" "evict-by-local 1" "evict-by-local 2" "evict-by-local 64"; do set -- $config; for depth in recursive root; do enzymexlamlir-opt --split-input-file --verify-each --distributed-print-charges="policy=$1 frontier-size=$2 depth=$depth candidates=true estimates=true" %s 2>&1 >/dev/null | awk -v K=$2 -v policy=$1 -v P=2 -f %t.awk | sed "s/^/$1 $2 $depth: /"; done; done | FileCheck %s --check-prefix=INVARIANTS --implicit-check-not=violation
+// RUN: for depth in recursive root; do for link in 1 3; do enzymexlamlir-opt --split-input-file --verify-each --distributed-print-charges="depth=$depth link-price=$link candidates=true blame=true estimates=true" %s 2>&1 >/dev/null | awk -f %t.awk | sed "s/^/$depth $link: /"; done; done | FileCheck %s --check-prefix=INVARIANTS --implicit-check-not=violation
 
 // distributed-print-charges reports the charge frontier of each op's (or
-// grammar term's) key: the summaries, each with its all-local cost, a move
-// count per end sub-digit written <axis>:<extent>@<stride>, and the steps it
-// stands for. The count pricer charges 1 per non-relayout key, so a block
-// application with two dfts and a twiddle costs 3.
+// grammar term's) key under the `all` policy: every candidate derivation of
+// the key, each with the sub-digits it supports and its overhead itemized by
+// the sub-digits that force it. A sub-digit is `in/` or `out/` and then
+// <axis>:<extent>@<stride> of the key's axis. The element pricer charges a key
+// its element count, so the overheads below are hand-derived from those.
 //
-// The numbers of the entries depend on the provisional entry rule, so only the
-// 16-point dft's square wave under evict-by-local is
-// pinned here: each block application charges a move for the sub-digits its
-// first dft uses at the input and its second uses at the output, and none for
-// the sub-digits the dfts batch. Everything else checks the shape of the
-// frontier: its size, which summaries a policy keeps, and the invariants that
-// the awk program below verifies over the six keys the remarks print (the ops' own keys) under each policy, size and
-// depth (K is the frontier size):
-//   - the frontier holds between 1 and K summaries;
-//   - best local is the least local cost over all candidates, whatever was
-//     dropped;
-//   - pointwise-min is a single summary no greater than every candidate in
-//     local cost and in every entry;
-//   - evict-by-local keeps the candidates with the K least local costs;
-//   - the estimate at a held sub-digit is the least, over the frontier's
-//     summaries, of local plus move price times the entry (move price 2);
-//   - the applications ordered at a held sub-digit are ascending, and none is
-//     cheaper than the estimate when the frontier is the pointwise-min
-//     lower bound or holds every candidate.
-// A mutation that charges batch sub-digits changes the square wave below.
-// AWK: function num(t) { sub(/^[^=]*=/, "", t); return t == "inf" ? 1e18 : t + 0 }
-// AWK: function near(a, b,   d) { d = a - b; if (d < 0) d = -d; return d <= 1e-6 * (1 + (a < 0 ? -a : a)) }
+// Support: a sub-digit is supported when some candidate can hold it, and the
+// printer checks that against Legality::admits for each sub-digit of extent 2
+// held alone. A 1-D dft of N points always transforms its top input
+// sub-digit in the first stage and writes its top output sub-digit in the
+// last, so those two are the unsupported ones. With a second transformed
+// dimension a block can transform each dimension in a separate stage, and
+// every sub-digit is supported.
+//
+// Items: the items of one block candidate, the overhead of holding each
+// sub-digit alone, and of holding a pair: a pair pays the overhead both force
+// once, so it costs less than the sum of its singletons.
+//
+// Invariants: over every printed key, at both depths and two link prices (the
+// awk program below):
+//   - the seats are distinct candidates, and all of them under `all`;
+//   - every item lies inside its candidate's support;
+//   - a held pair costs at least the more expensive singleton and at most
+//     their sum;
+//   - the estimate at a held sub-digit is the least (unsupported, cost) over
+//     the candidates, and the applications ordered at it are ascending and none
+//     is below the estimate;
+//   - no amount is infinite.
 // AWK: function fail(msg) { print "violation: key " keys ": " msg }
-// AWK: function flush(   i, j, k, s, tmp, n, best, want, h, m, v, lo) {
+// AWK: function less(u1, c1, u2, c2) { return u1 < u2 || (u1 == u2 && c1 < c2 - 1e-9) }
+// AWK: function near(a, b) { return (a - b) < 1e-9 && (b - a) < 1e-9 }
+// AWK: function flush(   c, h, s, u, v, bu, bc) {
 // AWK:   if (keys == 0) return
-// AWK:   if (ns < 1 || ns > K) fail("frontier size " ns " not in [1," K "]")
-// AWK:   lo = 1e18
-// AWK:   for (i = 1; i <= nc; i++) if (cl[i] < lo) lo = cl[i]
-// AWK:   if (nc == 0) fail("no candidates printed")
-// AWK:   if (!near(bestLocal, lo)) fail("best local " bestLocal " is not the least candidate local " lo)
-// AWK:   if (policy == "pointwise-min") {
-// AWK:     for (i = 1; i <= nc; i++) {
-// AWK:       if (sl[1] > cl[i]) fail("pointwise-min local above candidate " i)
-// AWK:       for (j = 1; j <= nin + nout; j++) if (sv[1, j] > cv[i, j]) fail("pointwise-min entry " j " above candidate " i)
+// AWK:   if (nseats != nc) fail("seats " nseats " are not all " nc " candidates under all")
+// AWK:   for (s in seat) if (s + 0 >= nc) fail("seat " s " is not a candidate")
+// AWK:   for (h in estU) {
+// AWK:     bu = 2; bc = 0
+// AWK:     for (c = 0; c < nc; c++) {
+// AWK:       if (!((c, h) in single)) continue
+// AWK:       v = single[c, h]
+// AWK:       if (v < 0) { u = 1; v = 0 } else u = 0
+// AWK:       if (bu == 2 || less(u, v, bu, bc)) { bu = u; bc = v }
 // AWK:     }
-// AWK:   } else {
-// AWK:     for (i = 1; i <= nc; i++) srt[i] = cl[i]
-// AWK:     for (i = 2; i <= nc; i++) { tmp = srt[i]; for (j = i - 1; j >= 1 && srt[j] > tmp; j--) srt[j + 1] = srt[j]; srt[j + 1] = tmp }
-// AWK:     for (i = 1; i <= ns; i++) if (!near(sl[i], srt[i])) fail("summary " i " local " sl[i] " is not the " i "-th least candidate local " srt[i])
-// AWK:   }
-// AWK:   for (h in est) {
-// AWK:     split(h, hp, SUBSEP); pos = (hp[1] == "input" ? 0 : nin) + idx[hp[1], hp[2]]
-// AWK:     want = 1e18
-// AWK:     for (i = 1; i <= ns; i++) { v = sv[i, pos] >= 1e18 ? 1e18 : sl[i] + P * sv[i, pos]; if (v < want) want = v }
-// AWK:     if (!near(est[h], want)) fail("estimate at " hp[1] " " hp[2] " is " est[h] ", the minimum over summaries is " want)
-// AWK:     if (h in firstOrder && (policy == "pointwise-min" || K >= nc) && firstOrder[h] < want) fail("an application at " hp[1] " " hp[2] " is cheaper than the estimate")
+// AWK:     if (bu != estU[h] || !near(bc, estC[h])) fail("estimate at " h " is (" estU[h] ", " estC[h] "), the least candidate is (" bu ", " bc ")")
+// AWK:     if (less(firstU[h], firstC[h], estU[h], estC[h])) fail("an application at " h " is below the estimate")
 // AWK:   }
 // AWK:   checked++
 // AWK: }
-// AWK: /remark: (charges|candidates) of/ {
-// AWK:   flush(); keys++; ns = nc = nin = nout = 0; delete est; delete lastOrder; delete firstOrder; delete idx; delete sl; delete cl; delete sv; delete cv; delete srt
-// AWK:   best = $0; sub(/.*best local /, "", best); bestLocal = best + 0; next
-// AWK: }
-// AWK: /^  (summary|candidate) local/ {
-// AWK:   kind = $1; if (kind == "summary") { ns++; cur = ns; sl[cur] = $3 + 0 } else { nc++; cur = nc; cl[cur] = $3 + 0 }
-// AWK:   next
-// AWK: }
-// AWK: /^    (input|output):/ {
-// AWK:   side = $1; n = NF - 1
-// AWK:   for (i = 2; i <= NF; i++) {
-// AWK:     v = num($i)
-// AWK:     if (side == "input:") { p = i - 1; nin = (cur == 1 && kind == "summary") ? n : nin; name = $i; sub(/=.*/, "", name); idx["input", name] = p }
-// AWK:     else { nout = (cur == 1 && kind == "summary") ? n : nout; p = nin + i - 1; name = $i; sub(/=.*/, "", name); idx["output", name] = i - 1 }
-// AWK:     if (kind == "summary") sv[cur, p] = v; else cv[cur, p] = v
-// AWK:   }
-// AWK:   next
-// AWK: }
-// AWK: /^  estimate (input|output)/ { id = $3; sub(/:$/, "", id); est[$2, id] = ($4 == "inf" ? 1e18 : $4 + 0); next }
-// AWK: /^  order (input|output)/ {
-// AWK:   id = $3; c = $NF + 0; if ($NF == "inf") c = 1e18
-// AWK:   if (($2, id) in lastOrder && c < lastOrder[$2, id]) fail("order at " $2 " " id " is not ascending")
-// AWK:   if (!(($2, id) in firstOrder)) firstOrder[$2, id] = c
-// AWK:   lastOrder[$2, id] = c; next
-// AWK: }
+// AWK: / inf( |$)/ { fail("infinite amount") }
+// AWK: /remark: charges of/ { flush(); keys++; nseats = nc = 0; delete seat; delete single; delete estU; delete estC; delete firstU; delete firstC; delete lastU; delete lastC; delete sup; next }
+// AWK: /^  seats:/ { for (i = 2; i <= NF; i++) { if ($i in seat) fail("seat " $i " twice"); seat[$i] = 1; nseats++ } next }
+// AWK: /^  candidate / { c = nc++; delete sup; next }
+// AWK: /^    support:/ { for (i = 2; i <= NF; i++) sup[$i] = 1; next }
+// AWK: /^    (compute|communication) / { for (i = 4; i <= NF; i++) if (!($i in sup)) fail("candidate " c " item over " $i " is outside its support"); if ($2 + 0 == 0) fail("zero item"); next }
+// AWK: /^    blame / { single[c, $2] = ($3 == "unsupported" ? -1 : $3 + 0); next }
+// AWK: /^    held / { a = single[c, $2]; b = single[c, $3]; h = $4 + 0; hi = a + b; lo = (a > b ? a : b); if (a < 0 || b < 0) fail("pair of an unsupported sub-digit"); if (h < lo - 1e-9 || h > hi + 1e-9) fail("pair " $2 " " $3 " costs " h " outside [" lo ", " hi "]"); next }
+// AWK: /^  estimate / { id = $2; sub(/:$/, "", id); estU[id] = $4 + 0; estC[id] = $6 + 0; next }
+// AWK: /^  order / { id = $2; u = $(NF - 2) + 0; v = $NF + 0; if (!(id in firstU)) { firstU[id] = u; firstC[id] = v } else if (less(u, v, lastU[id], lastC[id])) fail("order at " id " is not ascending"); lastU[id] = u; lastC[id] = v; next }
 // AWK: END { flush(); print "checked " checked " keys" }
 
-// 16-point dft: three applications, each a square wave over its first dft's
-// input digits and its second dft's output digits.
-// WAVE: charges of dft roles {{.*}}{i=16, j=16}{{.*}}: best local 1
-// WAVE-NEXT: summary local 1 from base
-// WAVE: summary local 3 from block(array<i64: 4>)
-// WAVE-NEXT: input: 0:2@8=1 0:2@4=1 0:2@2=0 0:2@1=0
-// WAVE-NEXT: output: 1:2@8=1 1:2@4=1 1:2@2=0 1:2@1=0
-// WAVE: summary local 3 from block(array<i64: 2>)
-// WAVE-NEXT: input: 0:2@8=1 0:2@4=0 0:2@2=0 0:2@1=0
-// WAVE-NEXT: output: 1:2@8=1 1:2@4=1 1:2@2=1 1:2@1=0
-// WAVE: summary local 3 from block(array<i64: 8>)
-// WAVE-NEXT: input: 0:2@8=1 0:2@4=1 0:2@2=1 0:2@1=0
-// WAVE-NEXT: output: 1:2@8=1 1:2@4=0 1:2@2=0 1:2@1=0
+// The seven keys below are checked under each of the four configurations.
+// INVARIANTS-COUNT-4: checked 7 keys
 
-// A frontier of one summary under evict-by-local is the base step, the least
-// local cost; of two, the base and the first block. Every key holds at most
-// K summaries.
-// K1: charges of dft roles {{.*}}{i=8, j=8}{{.*}}: best local 1
-// K1-NEXT: summary local 1 from base
-// K1-NEXT: input:
-// K1-NEXT: output:
-// K1-NEXT: %0 = stablehlo.fft
-// K2: charges of dft roles {{.*}}{i=8, j=8}{{.*}}: best local 1
-// K2-NEXT: summary local 1 from base
-// K2-NEXT: input:
-// K2-NEXT: output:
-// K2-NEXT: summary local 3 from block
-// K2-NEXT: input:
-// K2-NEXT: output:
-// K2-NEXT: %0 = stablehlo.fft
-
-// Pointwise-min keeps one summary per key whatever the size, whose local cost
-// is the best local cost, standing for several steps.
-// MIN: charges of dft roles {{.*}}{i=8, j=8}{{.*}}: best local 1
-// MIN-NEXT: summary local 1 from base*{{[0-9.]+}}, block
-// MIN-NEXT: input:
-// MIN-NEXT: output:
-// MIN-NEXT: %0 = stablehlo.fft
-
-// At the root depth the candidates are one per application, and the best
-// local cost is the same.
-// ROOT: charges of dft roles {{.*}}{i=16, j=16}{{.*}}: best local 1
-// ROOT-NEXT: summary local 1 from base
-// ROOT: summary local 3 from block
-
-// With candidates, the candidates the frontier was reduced from follow it.
-// CANDIDATES: candidates of dft roles {{.*}}{i=8, j=8}{{.*}}: best local 1
-// CANDIDATES: summary local
-// CANDIDATES: candidate local 1 from base
-// CANDIDATES: candidate local 3 from block
-
-// All six keys are checked under each of the eight configurations.
-// INVARIANTS-COUNT-8: checked 6 keys
-
-// A small power-of-two dft.
-func.func @dft_8(%a: tensor<8xcomplex<f32>>) -> tensor<8xcomplex<f32>> {
-  %0 = stablehlo.fft %a, type = FFT, length = [8] : (tensor<8xcomplex<f32>>) -> tensor<8xcomplex<f32>>
-  return %0 : tensor<8xcomplex<f32>>
-}
-
-// -----
-
-// The 16-point dft the WAVE checks pin.
+// A 16-point dft: the top sub-digit of each end is unsupported.
+// SUPPORT: charges of dft roles {{.*}}{i=16, j=16}{{.*}}: local 16 candidates {{[0-9]+}}
+// SUPPORT-NEXT: seats:
+// SUPPORT-NEXT: supported: in/0:2@4 in/0:2@2 in/0:2@1 out/1:2@4 out/1:2@2 out/1:2@1
+// SUPPORT-NEXT: unsupported: in/0:2@8 out/1:2@8
+// SUPPORT: check-legality: checked 8
+// At the root depth the children offer only their base candidates, which hold
+// nothing, so a block supports only the sub-digits it batches.
+// ROOT: charges of dft roles {{.*}}{i=16, j=16}{{.*}}: local 16 candidates {{[0-9]+}}
+// ROOT-NEXT: seats:
+// ROOT-NEXT: supported: in/0:2@4 in/0:2@2 in/0:2@1 out/1:2@4 out/1:2@2 out/1:2@1
+// ROOT-NEXT: unsupported: in/0:2@8 out/1:2@8
 func.func @dft_16(%a: tensor<16xcomplex<f32>>) -> tensor<16xcomplex<f32>> {
   %0 = stablehlo.fft %a, type = FFT, length = [16] : (tensor<16xcomplex<f32>>) -> tensor<16xcomplex<f32>>
   return %0 : tensor<16xcomplex<f32>>
@@ -159,7 +89,60 @@ func.func @dft_16(%a: tensor<16xcomplex<f32>>) -> tensor<16xcomplex<f32>> {
 
 // -----
 
+// An 8-point dft. Its block(2) candidate transforms the top input sub-digit in
+// a 2-point stage, so it supports the two below it and, at the output, only
+// the lowest. Everything it charges is one rule overhead (the stages cost 32
+// where the dft costs 8: two stages of 8, a twiddle of 8 and a relayout of 8)
+// and one exchange of the relayout's 8 elements, each paid once whatever is
+// held.
+// ITEMS: charges of dft roles {{.*}}{i=8, j=8}{{.*}}: local 8 candidates {{[0-9]+}}
+// ITEMS: candidate {{[0-9]+}} from block(array<i64: 2>)
+// ITEMS-NEXT: support: in/0:2@2 in/0:2@1 out/1:2@1
+// ITEMS-NEXT: compute 24 over: in/0:2@2 in/0:2@1 out/1:2@1
+// ITEMS-NEXT: communication 8 over: in/0:2@2 in/0:2@1 out/1:2@1
+// ITEMS-NEXT: blame in/0:2@4 unsupported
+// ITEMS-NEXT: blame in/0:2@2 32
+// ITEMS-NEXT: blame in/0:2@1 32
+// ITEMS-NEXT: blame out/1:2@4 unsupported
+// ITEMS-NEXT: blame out/1:2@2 unsupported
+// ITEMS-NEXT: blame out/1:2@1 32
+// Holding two sub-digits pays the same overhead as holding one, so the pair
+// costs 32, below the sum of its singletons (64).
+// ITEMS-NEXT: held in/0:2@2 in/0:2@1 32
+// A candidate whose 4-point stage is itself a block carries that block's
+// overhead on the sub-digits it holds, so holding one of them costs more.
+// ITEMS: compute 24 over: out/1:2@2
+// ITEMS: blame out/1:2@2 64
+// At link price 3 the exchange is paid three times over: 24 + 3 * 8.
+// LINK: candidate {{[0-9]+}} from block(array<i64: 2>)
+// LINK: blame in/0:2@2 48
+func.func @dft_8(%a: tensor<8xcomplex<f32>>) -> tensor<8xcomplex<f32>> {
+  %0 = stablehlo.fft %a, type = FFT, length = [8] : (tensor<8xcomplex<f32>>) -> tensor<8xcomplex<f32>>
+  return %0 : tensor<8xcomplex<f32>>
+}
+
+// -----
+
+// Estimates at single held sub-digits: a sub-digit no candidate supports
+// counts as unsupported (one) whatever the candidates cost, and the
+// applications are ordered by it, fewest unsupported first.
+// ESTIMATE: charges of dft roles {{.*}}{i=16, j=16}{{.*}}
+// ESTIMATE: estimate in/0:2@8: unsupported 1
+// ESTIMATE: order in/0:2@8 step block{{.*}} unsupported 1
+// ESTIMATE: estimate in/0:2@1: unsupported 0
+func.func @dft_16_estimates(%a: tensor<16xcomplex<f32>>) -> tensor<16xcomplex<f32>> {
+  %0 = stablehlo.fft %a, type = FFT, length = [16] : (tensor<16xcomplex<f32>>) -> tensor<16xcomplex<f32>>
+  return %0 : tensor<16xcomplex<f32>>
+}
+
+// -----
+
 // A larger power-of-two dft, with deeper recursion through its blocks.
+// SUPPORT: charges of dft roles {{.*}}{i=64, j=64}{{.*}}
+// SUPPORT-NEXT: seats:
+// SUPPORT-NEXT: supported:
+// SUPPORT-NEXT: unsupported: in/0:2@32 out/1:2@32
+// SUPPORT: check-legality: checked 12
 func.func @dft_64(%a: tensor<64xcomplex<f32>>) -> tensor<64xcomplex<f32>> {
   %0 = stablehlo.fft %a, type = FFT, length = [64] : (tensor<64xcomplex<f32>>) -> tensor<64xcomplex<f32>>
   return %0 : tensor<64xcomplex<f32>>
@@ -167,7 +150,13 @@ func.func @dft_64(%a: tensor<64xcomplex<f32>>) -> tensor<64xcomplex<f32>> {
 
 // -----
 
-// A two-dimensional dft.
+// A two-dimensional dft: a block may transform one dimension in each stage, so
+// every sub-digit is supported, as the legality check agrees.
+// SUPPORT: charges of dft roles {{.*}}{i=4, j=4, k=4, l=4}{{.*}}
+// SUPPORT-NEXT: seats:
+// SUPPORT-NEXT: supported: in/0:2@2 in/0:2@1 in/1:2@2 in/1:2@1 out/2:2@2 out/2:2@1 out/3:2@2 out/3:2@1
+// SUPPORT-NEXT: unsupported:{{$}}
+// SUPPORT: check-legality: checked 8
 func.func @dft_4x4(%a: tensor<4x4xcomplex<f32>>) -> tensor<4x4xcomplex<f32>> {
   %0 = stablehlo.fft %a, type = FFT, length = [4, 4] : (tensor<4x4xcomplex<f32>>) -> tensor<4x4xcomplex<f32>>
   return %0 : tensor<4x4xcomplex<f32>>
@@ -175,7 +164,12 @@ func.func @dft_4x4(%a: tensor<4x4xcomplex<f32>>) -> tensor<4x4xcomplex<f32>> {
 
 // -----
 
-// A dft over the minor dimension with a batch dimension.
+// A dft over the minor dimension with a batch dimension: the batch is peeled,
+// so the key is the 16-point one.
+// SUPPORT: charges of dft roles {{.*}}{i=16, j=16}{{.*}}
+// SUPPORT-NEXT: seats:
+// SUPPORT-NEXT: supported:
+// SUPPORT-NEXT: unsupported: in/0:2@8 out/1:2@8
 func.func @dft_16_batched(%a: tensor<4x16xcomplex<f32>>) -> tensor<4x16xcomplex<f32>> {
   %0 = stablehlo.fft %a, type = FFT, length = [16] : (tensor<4x16xcomplex<f32>>) -> tensor<4x16xcomplex<f32>>
   return %0 : tensor<4x16xcomplex<f32>>
@@ -184,6 +178,8 @@ func.func @dft_16_batched(%a: tensor<4x16xcomplex<f32>>) -> tensor<4x16xcomplex<
 // -----
 
 // A mixed-radix dft.
+// SUPPORT: charges of dft roles {{.*}}{i=12, j=12}{{.*}}
+// SUPPORT: check-legality: checked
 func.func @dft_12(%a: tensor<12xcomplex<f32>>) -> tensor<12xcomplex<f32>> {
   %0 = stablehlo.fft %a, type = FFT, length = [12] : (tensor<12xcomplex<f32>>) -> tensor<12xcomplex<f32>>
   return %0 : tensor<12xcomplex<f32>>

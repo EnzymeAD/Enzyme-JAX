@@ -3,6 +3,8 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
 
+#include <deque>
+
 namespace mlir::enzyme::distributed {
 
 namespace {
@@ -11,111 +13,121 @@ namespace {
 // Policies
 //===----------------------------------------------------------------------===//
 
-// One summary: the least local cost and, per sub-digit, the least entry over
-// the candidates, so it charges no more than any candidate does. It stands
-// for all of their steps in equal shares.
-class PointwiseMinPolicy : public FrontierPolicy {
+// Every candidate is a seat.
+class AllPolicy : public FrontierPolicy {
 public:
-  StringRef name() const override { return "pointwise-min"; }
+  StringRef name() const override { return "all"; }
 
-  SmallVector<ChargeSummary> reduce(SmallVector<ChargeSummary> candidates,
-                                    unsigned) const override {
-    ChargeSummary merged = candidates.front();
-    merged.origin.clear();
-    double share = 1.0 / candidates.size();
-    for (const ChargeSummary &candidate : candidates) {
-      merged.local = std::min(merged.local, candidate.local);
-      for (auto [entry, other] : llvm::zip_equal(merged.input, candidate.input))
-        entry = std::min(entry, other);
-      for (auto [entry, other] :
-           llvm::zip_equal(merged.output, candidate.output))
-        entry = std::min(entry, other);
-      for (auto [step, weight] : candidate.origin) {
-        auto found = llvm::find_if(merged.origin, [&](const auto &known) {
-          return known.first.key == step.key && known.first.index == step.index;
-        });
-        if (found == merged.origin.end())
-          merged.origin.emplace_back(step, weight * share);
-        else
-          found->second += weight * share;
-      }
-    }
-    return {std::move(merged)};
-  }
-};
-
-// The `size` candidates with the least local cost, earlier ones first among
-// equals.
-class EvictByLocalPolicy : public FrontierPolicy {
-public:
-  StringRef name() const override { return "evict-by-local"; }
-
-  SmallVector<ChargeSummary> reduce(SmallVector<ChargeSummary> candidates,
-                                    unsigned size) const override {
-    llvm::stable_sort(candidates,
-                      [](const ChargeSummary &lhs, const ChargeSummary &rhs) {
-                        return lhs.local < rhs.local;
-                      });
-    if (candidates.size() > size)
-      candidates.truncate(size);
-    return candidates;
+  SmallVector<unsigned> seats(ArrayRef<BlameSummary> candidates,
+                              unsigned) const override {
+    return llvm::to_vector(llvm::seq<unsigned>(0, candidates.size()));
   }
 };
 
 const SmallVector<std::unique_ptr<FrontierPolicy>> &policies() {
   static const SmallVector<std::unique_ptr<FrontierPolicy>> registered = [] {
     SmallVector<std::unique_ptr<FrontierPolicy>> all;
-    all.push_back(std::make_unique<PointwiseMinPolicy>());
-    all.push_back(std::make_unique<EvictByLocalPolicy>());
+    all.push_back(std::make_unique<AllPolicy>());
     return all;
   }();
   return registered;
 }
 
 //===----------------------------------------------------------------------===//
-// Entry rule (provisional)
+// Composition
 //
-// How a candidate's per-sub-digit move counts follow from the chosen child
-// summaries and the way the application uses each root sub-digit. The rule
-// lives in ApplicationUses (the uses) and candidateEntries() (the counts). The
-// candidate enumeration, the policies and the cache do not depend on it.
+// A rule step is a chain of occurrences from the key's input tensor to its
+// output tensor. A candidate of the key applies one step and chooses, for each
+// occurrence that reads the input tensor or writes the output tensor, a seat of
+// that occurrence's key's frontier. The candidate's items are:
 //
-// The rule: a root sub-digit held at an end of the key is held, in the
-// stage nearest that end, by every occurrence its star reaches before (input)
-// or after (output) the application's relayouts. It costs min(1, the
-// occurrence's entry for the corresponding sub-digit of the occurrence's key)
-// at each, summed, and nothing where an occurrence only carries it as batch or
-// does not touch it. Every such occurrence counts, interior ones included, so a
-// sub-digit used only by an interior occurrence is charged. At the root depth
-// every use costs one move.
+//   - the rule's compute overhead: what the occurrences cost together over the
+//     key's all-local cost, on every sub-digit the base step cannot hold;
+//   - the chosen seats' items, restricted to the side the occurrence touches,
+//     remapped to the key's sub-digits and scaled by how many times the
+//     occurrence runs;
+//   - per relayout, one communication item over every sub-digit not carried
+//     through it as batch: a relayout is where the layout changes, so holding
+//     any of them pays its exchange once.
+//
+// Its support is the sub-digits that every occurrence using them can hold. An
+// occurrence that batches a sub-digit, or does not touch it, does not use it.
+// An occurrence between the ends chooses no seat and adds no end. Relayouts
+// there still pay their exchanges, and all-Parallel stages (a twiddle) hold
+// every sub-digit.
 //===----------------------------------------------------------------------===//
 
-// The position of a sub-digit in the end lists of an occurrence's key's table.
-struct ChildEntryRef {
-  bool isOutput;
-  size_t index;
-};
+// Marks a table bit with no counterpart in the step's key.
+constexpr int kNoBit = -1;
 
-// How one non-relayout occurrence of an application uses a root sub-digit.
-struct Use {
-  // Index among the application's non-relayout occurrences.
+// An occurrence that reads the step's input tensor or writes its output
+// tensor, and how its key's sub-digits correspond to the step's key's.
+struct EndOccurrence {
   unsigned occurrence;
-  // The corresponding sub-digit of the occurrence's key. Absent when no
-  // correspondence is known (a differently factored digit), which charges one
-  // move.
-  std::optional<ChildEntryRef> childEntry;
+  // How many times the occurrence runs over the key's operand: the extent of
+  // the digits its tensors carry as batch.
+  uint64_t batch;
+  // Per bit of the occurrence's key's table, the bit of the step's key it is a
+  // piece of on the side the occurrence touches, or kNoBit.
+  SmallVector<int> keyBit;
+  // The (occurrence bit, key bit) pairs of the sub-digits the occurrence uses.
+  SmallVector<std::pair<unsigned, unsigned>> uses;
 };
 
-// Per side, per end sub-digit of the key (aligned with its table), the
-// occurrences that use it. A sub-digit the application has no piece for is
-// not held: the application cannot hold it.
-struct ApplicationUses {
-  struct Side {
-    SmallVector<SmallVector<Use>> uses;
-    SmallVector<bool> held;
-  };
-  Side input, output;
+// A relayout of the step: its exchange is paid once by any sub-digit in `mask`.
+struct RelayoutExchange {
+  SubDigitMask mask;
+  Cost amount;
 };
+
+// What a rule step contributes to every candidate that applies it, whatever
+// seats it chooses.
+struct ApplicationFacts {
+  // The key's sub-digits the step has a piece for. The others cannot be held
+  // by the step.
+  SubDigitMask held;
+  // The sub-digits an end occurrence uses without a corresponding sub-digit of
+  // its own key to hold: no seat can support them.
+  SubDigitMask blocked;
+  SmallVector<EndOccurrence> ends;
+  // The overhead of the step's occurrences over the key's all-local cost.
+  Cost ruleAmount = 0;
+  SmallVector<RelayoutExchange> exchanges;
+};
+
+// A piece of a root atom: its bit and the star it travels with.
+struct RootPiece {
+  unsigned bit;
+  bool isOutput;
+  unsigned leader;
+  // The index of the piece in its atom, and the atom's piece count.
+  size_t index, count;
+  SubDigit subDigit;
+};
+
+// How many times `occurrence` runs: the extent of the digits its input tensor
+// carries as batch.
+uint64_t batchExtentOf(const StepGraph &graph,
+                       const StepGraph::Occurrence &occurrence) {
+  uint64_t extent = 1;
+  for (DigitId digit : replicatedDigits(graph, occurrence, 0))
+    extent *= graph.digitExtents[digit];
+  return extent;
+}
+
+// Whether the star with leader `leader` is carried through `relayout` as batch
+// on both its tensors, so that it moves with no exchange.
+bool passesAsBatch(const llvm::IntEqClasses &stars, const StepGraph &graph,
+                   const StepGraph::Occurrence &relayout, unsigned leader) {
+  auto inStar = [&](DigitId digit) {
+    return stars.findLeader(digit) == leader;
+  };
+  for (const auto &digits : relayout.axes)
+    if (llvm::any_of(digits, inStar))
+      return false;
+  return llvm::any_of(replicatedDigits(graph, relayout, 0), inStar) &&
+         llvm::any_of(replicatedDigits(graph, relayout, 1), inStar);
+}
 
 // An occurrence's key table and the sub-digits of its key's axes' atoms.
 struct ChildPieces {
@@ -139,155 +151,266 @@ ChildPieces childPiecesOf(DerivationCache::Access &derivation,
   return child;
 }
 
-// How an occurrence uses one piece of a root atom.
+// How `occurrence` uses a root piece: whether it touches the piece's star and,
+// of its key's table on the piece's side, the bit of the sub-digit that is the
+// same piece of the same extent. A differently factored digit has no such
+// sub-digit.
 struct PieceUse {
-  // Some digit of the piece's star is on the occurrence's key's axes.
   bool touched = false;
-  std::optional<ChildEntryRef> childEntry;
+  std::optional<unsigned> childBit;
 };
 
-// How `occurrence` uses piece `piece` of a root atom with `pieceCount`
-// pieces, whose star's leader is `leader`: whether it touches the star, and
-// the corresponding sub-digit of its key where known. Of several, the first on
-// the side `preferOutput` names (the side of the key's end the piece is held
-// at) wins over the other side.
-PieceUse useOf(const llvm::IntEqClasses &stars, unsigned leader,
+PieceUse useOf(const llvm::IntEqClasses &stars,
                const StepGraph::Occurrence &occurrence,
-               const ChildPieces &child, size_t piece, size_t pieceCount,
-               bool preferOutput) {
+               const ChildPieces &child, const RootPiece &piece) {
   PieceUse use;
-  std::optional<ChildEntryRef> preferred, other;
+  ArrayRef<SubDigit> list =
+      piece.isOutput ? child.table.outputs : child.table.inputs;
+  unsigned offset = piece.isOutput ? child.table.inputs.size() : 0;
   for (auto [axis, digits] : llvm::enumerate(occurrence.axes))
     for (auto [atom, digit] : llvm::enumerate(digits)) {
-      if (stars.findLeader(digit) != leader)
+      if (stars.findLeader(digit) != piece.leader)
         continue;
       use.touched = true;
       const SmallVector<SubDigit> &pieces = child.axes[axis][atom];
-      if (pieces.size() != pieceCount)
+      if (pieces.size() != piece.count ||
+          pieces[piece.index].extent != piece.subDigit.extent)
         continue;
-      for (bool isOutput : {false, true}) {
-        ArrayRef<SubDigit> list =
-            isOutput ? child.table.outputs : child.table.inputs;
-        const SubDigit *found = llvm::find(list, pieces[piece]);
-        if (found == list.end())
-          continue;
-        auto &slot = isOutput == preferOutput ? preferred : other;
-        if (!slot)
-          slot = ChildEntryRef{isOutput, size_t(found - list.begin())};
-      }
+      const SubDigit *found = llvm::find(list, pieces[piece.index]);
+      if (found != list.end() && !use.childBit)
+        use.childBit = offset + (found - list.begin());
     }
-  use.childEntry = preferred ? preferred : other;
   return use;
 }
 
-ApplicationUses applicationUses(DerivationCache::Access &derivation,
-                                StructureCache &structures, KeyId key,
-                                const StepGraph &graph, const Table &table,
-                                ArrayRef<unsigned> children) {
-  BottomUpExpander &expander = derivation.expander;
-  llvm::IntEqClasses stars = pairedDigitStars(expander, graph);
-  SmallVector<ChildPieces> childPieces =
-      llvm::map_to_vector(children, [&](unsigned occurrence) {
-        return childPiecesOf(derivation, structures, graph,
-                             graph.occurrences[occurrence]);
-      });
-
-  // The children an end reaches: those before the first relayout on the input
-  // side and after the last on the output side.
-  size_t firstBreak = graph.occurrences.size();
-  int64_t lastBreak = -1;
-  for (auto [index, occurrence] : llvm::enumerate(graph.occurrences))
-    if (expander.key(occurrence.key).getKind() == kRelayoutKind) {
-      firstBreak = std::min(firstBreak, index);
-      lastBreak = index;
+// The sub-digits the base step of `key` holds: those on its Parallel axes. A
+// Local axis cannot be held and a CustomTerminal one only by a rule.
+SubDigitMask baseSupportOf(const PropagationKey &key, const Table &table) {
+  SubDigitMask support(table.inputs.size() + table.outputs.size());
+  unsigned bit = 0;
+  for (ArrayRef<SubDigit> list :
+       {ArrayRef(table.inputs), ArrayRef(table.outputs)})
+    for (SubDigit subDigit : list) {
+      switch (
+          key.getSpec().description.signature.axes[subDigit.axis].getKind()) {
+      case AxisSignature::Kind::Parallel:
+        support.set(bit);
+        break;
+      case AxisSignature::Kind::Local:
+      case AxisSignature::Kind::CustomTerminal:
+        break;
+      case AxisSignature::Kind::Reduce:
+      case AxisSignature::Kind::Custom:
+        llvm::report_fatal_error(
+            "not yet implemented: charges of a key with a reduce or custom "
+            "axis");
+      }
+      ++bit;
     }
-  auto reaches = [&](bool isOutput, unsigned occurrence) {
-    return isOutput ? static_cast<int64_t>(occurrence) > lastBreak
-                    : occurrence < firstBreak;
-  };
+  return support;
+}
 
-  ApplicationUses result;
-  result.input.uses.resize(table.inputs.size());
-  result.input.held.assign(table.inputs.size(), false);
-  result.output.uses.resize(table.outputs.size());
-  result.output.held.assign(table.outputs.size(), false);
+// Whether every axis of `key` is Parallel, so that its base step holds every
+// sub-digit.
+bool isAllParallel(const PropagationKey &key) {
+  return llvm::all_of(key.getSpec().description.signature.axes,
+                      [](const AxisSignature &axis) {
+                        return axis.getKind() == AxisSignature::Kind::Parallel;
+                      });
+}
 
+// The base candidates of `key`: its term with every mesh digit local, which
+// carries no items.
+SmallVector<BlameSummary> baseCandidatesOf(BottomUpExpander &expander,
+                                           KeyId key, const Table &table) {
+  SubDigitMask support = baseSupportOf(expander.key(key), table);
+  SmallVector<BlameSummary> candidates;
+  for (auto [index, step] : llvm::enumerate(expander.steps(key)))
+    if (step.isBase())
+      candidates.push_back(
+          {support, {}, {}, StepRef{key, static_cast<unsigned>(index)}});
+  return candidates;
+}
+
+ApplicationFacts applicationFacts(DerivationCache::Access &derivation,
+                                  StructureCache &structures, KeyId key,
+                                  const StepGraph &graph, const Table &table,
+                                  const Pricer &pricer) {
+  BottomUpExpander &expander = derivation.expander;
+  assert(graph.inputs.size() == 1 && graph.outputs.size() == 1 &&
+         "a step with an occurrence chain has one input and one output");
+  llvm::IntEqClasses stars = pairedDigitStars(expander, graph);
+  size_t numBits = table.inputs.size() + table.outputs.size();
+
+  // The step's pieces of the key's sub-digits.
+  ApplicationFacts facts;
+  facts.held = SubDigitMask(numBits);
+  facts.blocked = SubDigitMask(numBits);
+  SmallVector<RootPiece> pieces;
   ArrayRef<int64_t> axisExtents = expander.key(key).getRoles().getAxisExtents();
   for (auto [axis, digits] : llvm::enumerate(graph.external)) {
     SmallVector<SmallVector<SubDigit>> atoms =
         atomSubDigits(graph, axisExtents, axis);
-    for (auto [digit, pieces] : llvm::zip_equal(digits, atoms)) {
-      unsigned leader = stars.findLeader(digit);
-      for (auto [piece, subDigit] : llvm::enumerate(pieces))
+    for (auto [digit, atom] : llvm::zip_equal(digits, atoms))
+      for (auto [index, subDigit] : llvm::enumerate(atom))
         for (bool isOutput : {false, true}) {
           ArrayRef<SubDigit> list = isOutput ? table.outputs : table.inputs;
           const SubDigit *found = llvm::find(list, subDigit);
           if (found == list.end())
             continue;
-          size_t index = found - list.begin();
-          ApplicationUses::Side &side = isOutput ? result.output : result.input;
-          side.held[index] = true;
-          for (auto [position, occurrence] : llvm::enumerate(children)) {
-            if (!reaches(isOutput, occurrence))
-              continue;
-            PieceUse use =
-                useOf(stars, leader, graph.occurrences[occurrence],
-                      childPieces[position], piece, pieces.size(), isOutput);
-            if (use.touched)
-              side.uses[index].push_back(
-                  {static_cast<unsigned>(position), use.childEntry});
-          }
+          unsigned bit =
+              (isOutput ? table.inputs.size() : 0) + (found - list.begin());
+          facts.held.set(bit);
+          pieces.push_back({bit, isOutput, stars.findLeader(digit), index,
+                            atom.size(), subDigit});
         }
-    }
   }
+
+  Cost occurrencesCost = 0;
+  for (auto [index, occurrence] : llvm::enumerate(graph.occurrences)) {
+    const PropagationKey &occurrenceKey = expander.key(occurrence.key);
+    assert(occurrence.tensorIndices.size() == 2 &&
+           "an occurrence in a chain has one input and one output");
+    uint64_t batch = batchExtentOf(graph, occurrence);
+    occurrencesCost += batch * pricer(occurrence.key);
+
+    if (occurrenceKey.getKind() == kRelayoutKind) {
+      SubDigitMask mask(numBits);
+      mask.set();
+      for (const RootPiece &piece : pieces)
+        if (passesAsBatch(stars, graph, occurrence, piece.leader))
+          mask.reset(piece.bit);
+      facts.exchanges.push_back(
+          {std::move(mask), static_cast<Cost>(volumeOf(occurrenceKey)) *
+                                static_cast<Cost>(batch)});
+      continue;
+    }
+
+    bool readsInput = occurrence.tensorIndices.front() == graph.inputs.front();
+    bool writesOutput =
+        occurrence.tensorIndices.back() == graph.outputs.front();
+    if (!readsInput && !writesOutput) {
+      if (!isAllParallel(occurrenceKey))
+        llvm::report_fatal_error(
+            "not yet implemented: charges of a step with an interior stage "
+            "that is not all-Parallel");
+      continue;
+    }
+
+    ChildPieces child =
+        childPiecesOf(derivation, structures, graph, occurrence);
+    EndOccurrence end;
+    end.occurrence = index;
+    end.batch = batch;
+    end.keyBit.assign(child.table.inputs.size() + child.table.outputs.size(),
+                      kNoBit);
+    for (const RootPiece &piece : pieces) {
+      if (!(piece.isOutput ? writesOutput : readsInput))
+        continue;
+      PieceUse use = useOf(stars, occurrence, child, piece);
+      if (!use.touched)
+        continue;
+      if (!use.childBit) {
+        facts.blocked.set(piece.bit);
+        continue;
+      }
+      end.keyBit[*use.childBit] = piece.bit;
+      end.uses.emplace_back(*use.childBit, piece.bit);
+    }
+    facts.ends.push_back(std::move(end));
+  }
+  facts.ruleAmount = std::max<Cost>(0, occurrencesCost - pricer(key));
+  return facts;
+}
+
+// The bits of `mask`, a mask over an end occurrence's key's table, in the
+// step's key's table; those with no counterpart are dropped.
+SubDigitMask remap(const SubDigitMask &mask, ArrayRef<int> keyBit,
+                   size_t numBits) {
+  SubDigitMask result(numBits);
+  for (unsigned bit : mask.set_bits())
+    if (keyBit[bit] != kNoBit)
+      result.set(keyBit[bit]);
   return result;
 }
 
-// The move counts of a candidate that chooses `chosen[i]` for the i-th
-// non-relayout occurrence (unused at the root depth), aligned with the key's
-// table.
-void candidateEntries(const ApplicationUses &uses, ChargeDepth depth,
-                      ArrayRef<const ChargeSummary *> chosen,
-                      ChargeSummary &candidate) {
-  auto fill = [&](const ApplicationUses::Side &side,
-                  SmallVector<MoveCount> &entries) {
-    for (auto [index, held] : llvm::enumerate(side.held)) {
-      MoveCount moves = held ? 0 : kUnshardable;
-      for (const Use &use : side.uses[index]) {
-        MoveCount entry = 1;
-        if (depth == ChargeDepth::Recursive && use.childEntry) {
-          const ChargeSummary &summary = *chosen[use.occurrence];
-          entry = std::min<MoveCount>(
-              1, (use.childEntry->isOutput
-                      ? summary.output
-                      : summary.input)[use.childEntry->index]);
-        }
-        moves += entry;
-      }
-      entries.push_back(moves);
-    }
-  };
-  fill(uses.input, candidate.input);
-  fill(uses.output, candidate.output);
+// Adds `amount` over `mask` to `items`, merging it into the item with the same
+// mask. Empty masks and zero amounts are dropped.
+void addItem(SmallVector<BlameItem> &items, SubDigitMask mask, Cost amount) {
+  if (mask.none() || amount == 0)
+    return;
+  BlameItem *same = llvm::find_if(
+      items, [&](const BlameItem &item) { return item.mask == mask; });
+  if (same != items.end())
+    same->amount += amount;
+  else
+    items.push_back({std::move(mask), amount});
 }
 
-// What the base step charges for holding `subDigit`, by the signature kind of
-// its axis: a Local axis cannot be held, a Parallel one is held for free, and
-// a CustomTerminal one costs a move.
-MoveCount baseEntry(const PropagationKey &key, SubDigit subDigit) {
-  switch (key.getSpec().description.signature.axes[subDigit.axis].getKind()) {
-  case AxisSignature::Kind::Local:
-    return kUnshardable;
-  case AxisSignature::Kind::Parallel:
-    return 0;
-  case AxisSignature::Kind::CustomTerminal:
-    return 1;
-  case AxisSignature::Kind::Reduce:
-  case AxisSignature::Kind::Custom:
-    llvm::report_fatal_error(
-        "not yet implemented: charges of a key with a reduce or custom axis");
+// The candidate that applies `step` and chooses `chosen[i]` for the i-th end
+// occurrence. `notBase` is every sub-digit the key's base step cannot hold.
+BlameSummary compose(const ApplicationFacts &facts,
+                     ArrayRef<const BlameSummary *> chosen, StepRef step,
+                     const SubDigitMask &notBase) {
+  size_t numBits = facts.held.size();
+  BlameSummary candidate{facts.held, {}, {}, step};
+  candidate.support.reset(facts.blocked);
+  for (auto [end, seat] : llvm::zip_equal(facts.ends, chosen))
+    for (auto [childBit, keyBit] : end.uses)
+      if (!seat->support[childBit])
+        candidate.support.reset(keyBit);
+  const SubDigitMask &support = candidate.support;
+
+  auto restricted = [&](SubDigitMask mask) {
+    mask &= support;
+    return mask;
+  };
+  addItem(candidate.compute, restricted(notBase), facts.ruleAmount);
+  for (const RelayoutExchange &exchange : facts.exchanges)
+    addItem(candidate.communication, restricted(exchange.mask),
+            exchange.amount);
+  for (auto [end, seat] : llvm::zip_equal(facts.ends, chosen)) {
+    for (const BlameItem &item : seat->compute)
+      addItem(candidate.compute,
+              restricted(remap(item.mask, end.keyBit, numBits)),
+              item.amount * end.batch);
+    for (const BlameItem &item : seat->communication)
+      addItem(candidate.communication,
+              restricted(remap(item.mask, end.keyBit, numBits)),
+              item.amount * end.batch);
   }
-  llvm_unreachable("covered switch");
+  return candidate;
+}
+
+SubDigitMask heldMaskOf(const ChargeFrontier &frontier,
+                        ArrayRef<SubDigit> heldInputs,
+                        ArrayRef<SubDigit> heldOutputs, unsigned &outside) {
+  SubDigitMask held(frontier.inputs.size() + frontier.outputs.size());
+  auto add = [&](ArrayRef<SubDigit> list, ArrayRef<SubDigit> subDigits,
+                 unsigned offset) {
+    for (SubDigit subDigit : subDigits) {
+      const SubDigit *found = llvm::find(list, subDigit);
+      if (found == list.end())
+        ++outside;
+      else
+        held.set(offset + (found - list.begin()));
+    }
+  };
+  add(frontier.inputs, heldInputs, 0);
+  add(frontier.outputs, heldOutputs, frontier.inputs.size());
+  return held;
+}
+
+// The estimate of `summary` for the held sub-digits `held`, of which `outside`
+// more have no bit in the frontier.
+ChargeEstimate estimateOf(const ChargeFrontier &frontier,
+                          const BlameSummary &summary, const SubDigitMask &held,
+                          unsigned outside) {
+  SubDigitMask unsupported = held;
+  unsupported.reset(summary.support);
+  // Items lie inside the support, so the unsupported sub-digits add nothing.
+  return {outside + static_cast<unsigned>(unsupported.count()),
+          blameOf(summary, held, frontier.linkPrice)};
 }
 
 } // namespace
@@ -304,141 +427,143 @@ SmallVector<StringRef> frontierPolicyNames() {
                              [](const auto &policy) { return policy->name(); });
 }
 
-Pricer countPricer(BottomUpExpander &expander) {
+uint64_t volumeOf(const PropagationKey &key) {
+  OperatorAxesAttr roles = key.getRoles();
+  uint64_t volume = 1;
+  for (size_t axis : keySidesOf(roles).inputs)
+    volume *= roles.getAxisExtents()[axis];
+  return volume;
+}
+
+Pricer elementPricer(BottomUpExpander &expander) {
   return [&expander](KeyId key) -> Cost {
-    return expander.key(key).getKind() == kRelayoutKind ? 0 : 1;
+    return static_cast<Cost>(volumeOf(expander.key(key)));
   };
 }
 
-Cost estimate(const ChargeFrontier &frontier, const ChargeSummary &summary,
-              ArrayRef<SubDigit> heldInputs, ArrayRef<SubDigit> heldOutputs,
-              Cost movePrice) {
-  MoveCount moves = 0;
-  auto add = [&](ArrayRef<SubDigit> list, ArrayRef<SubDigit> held,
-                 ArrayRef<MoveCount> entries) {
-    for (SubDigit subDigit : held) {
-      const SubDigit *found = llvm::find(list, subDigit);
-      moves +=
-          found == list.end() ? kUnshardable : entries[found - list.begin()];
-    }
-  };
-  add(frontier.inputs, heldInputs, summary.input);
-  add(frontier.outputs, heldOutputs, summary.output);
-  if (std::isinf(moves))
-    return kUnshardable;
-  return summary.local + movePrice * moves;
+Cost blameOf(const BlameSummary &summary, const SubDigitMask &held,
+             Cost linkPrice) {
+  Cost total = 0;
+  for (const BlameItem &item : summary.compute)
+    if (item.mask.anyCommon(held))
+      total += item.amount;
+  for (const BlameItem &item : summary.communication)
+    if (item.mask.anyCommon(held))
+      total += linkPrice * item.amount;
+  return total;
 }
 
-Cost estimate(const ChargeFrontier &frontier, ArrayRef<SubDigit> heldInputs,
-              ArrayRef<SubDigit> heldOutputs, Cost movePrice) {
-  Cost best = kUnshardable;
-  for (const ChargeSummary &summary : frontier.summaries)
-    best = std::min(
-        best, estimate(frontier, summary, heldInputs, heldOutputs, movePrice));
-  return best;
+ChargeEstimate estimate(const ChargeFrontier &frontier,
+                        const BlameSummary &summary,
+                        ArrayRef<SubDigit> heldInputs,
+                        ArrayRef<SubDigit> heldOutputs) {
+  unsigned outside = 0;
+  SubDigitMask held = heldMaskOf(frontier, heldInputs, heldOutputs, outside);
+  return estimateOf(frontier, summary, held, outside);
 }
 
-ChargeCache::Entry ChargeCache::build(DerivationCache::Access &derivation,
-                                      KeyId key, ChargeDepth depth,
-                                      const FrontierPolicy &policy,
-                                      unsigned size, const Pricer &pricer) {
-  BottomUpExpander &expander = derivation.expander;
-  const PropagationKey &propagationKey = expander.key(key);
-  const Table &table = structures.table(derivation, key);
-  Entry result;
-  result.frontier.inputs = table.inputs;
-  result.frontier.outputs = table.outputs;
-
-  // The base step: the key's term with every mesh digit local.
-  SmallVector<unsigned> ruleIndexes = ruleStepIndexesOf(expander, key);
-  for (auto [index, step] : llvm::enumerate(expander.steps(key))) {
-    if (!step.isBase())
-      continue;
-    ChargeSummary base;
-    base.local = pricer(key);
-    for (SubDigit subDigit : table.inputs)
-      base.input.push_back(baseEntry(propagationKey, subDigit));
-    for (SubDigit subDigit : table.outputs)
-      base.output.push_back(baseEntry(propagationKey, subDigit));
-    base.origin.emplace_back(StepRef{key, static_cast<unsigned>(index)}, 1.0);
-    result.candidates.push_back(std::move(base));
+ChargeEstimate estimate(const ChargeFrontier &frontier,
+                        ArrayRef<SubDigit> heldInputs,
+                        ArrayRef<SubDigit> heldOutputs) {
+  std::optional<ChargeEstimate> best;
+  for (unsigned seat : frontier.seats) {
+    ChargeEstimate candidate =
+        estimate(frontier, frontier.candidates[seat], heldInputs, heldOutputs);
+    if (!best || candidate < *best)
+      best = candidate;
   }
+  assert(best && "a frontier has a seat");
+  return *best;
+}
 
+ChargeFrontier ChargeCache::build(DerivationCache::Access &derivation,
+                                  KeyId key, ChargeDepth depth,
+                                  const FrontierPolicy &policy, unsigned size,
+                                  Cost linkPrice, const Pricer &pricer) {
+  BottomUpExpander &expander = derivation.expander;
+  const Table &table = structures.table(derivation, key);
+  ChargeFrontier result;
+  result.inputs = table.inputs;
+  result.outputs = table.outputs;
+  result.local = pricer(key);
+  result.linkPrice = linkPrice;
+
+  result.candidates = baseCandidatesOf(expander, key, table);
+  SubDigitMask notBase = baseSupportOf(expander.key(key), table);
+  notBase.flip();
+
+  // Storage for the base candidates of the root depth, which stay valid while
+  // pointers to them are held.
+  std::deque<BlameSummary> rootBases;
+  SmallVector<unsigned> ruleIndexes = ruleStepIndexesOf(expander, key);
   SmallVector<const StepGraph *> graphs = expander.graphs(key, ruleIndexes);
   for (auto [stepIndex, graph] : llvm::zip_equal(ruleIndexes, graphs)) {
-    SmallVector<unsigned> children;
-    SmallVector<const ChargeFrontier *> childFrontiers;
-    for (auto [index, occurrence] : llvm::enumerate(graph->occurrences)) {
-      if (expander.key(occurrence.key).getKind() == kRelayoutKind)
-        continue;
-      children.push_back(index);
-      childFrontiers.push_back(
-          &entry(derivation, occurrence.key, depth, policy, size, pricer)
-               .frontier);
-    }
-    ApplicationUses uses =
-        applicationUses(derivation, structures, key, *graph, table, children);
+    ApplicationFacts facts =
+        applicationFacts(derivation, structures, key, *graph, table, pricer);
 
-    // Every choice of one summary per child. At the root depth each child has a
-    // single choice: its bestLocal is the local cost, and its entries are not
-    // read.
-    auto choices = [&](size_t child) -> size_t {
-      return depth == ChargeDepth::Root
-                 ? 1
-                 : childFrontiers[child]->summaries.size();
-    };
-    SmallVector<size_t> chosen(children.size(), 0);
+    // The candidates each end occurrence chooses among: at the root depth only
+    // its key's base candidate, which needs no frontier.
+    SmallVector<SmallVector<const BlameSummary *>> choices;
+    for (const EndOccurrence &end : facts.ends) {
+      KeyId child = graph->occurrences[end.occurrence].key;
+      if (depth == ChargeDepth::Root) {
+        rootBases.push_back(
+            baseCandidatesOf(expander, child,
+                             structures.table(derivation, child))
+                .front());
+        choices.push_back({&rootBases.back()});
+        continue;
+      }
+      const ChargeFrontier &frontier =
+          entry(derivation, child, depth, policy, size, linkPrice, pricer);
+      choices.emplace_back();
+      for (unsigned seat : frontier.seats)
+        choices.back().push_back(&frontier.candidates[seat]);
+    }
+
+    // Every choice of one candidate per end occurrence.
+    SmallVector<size_t> chosen(facts.ends.size(), 0);
+    StepRef step{key, static_cast<unsigned>(stepIndex)};
     while (true) {
-      ChargeSummary candidate;
-      candidate.local = 0;
-      for (auto [child, frontier] : llvm::enumerate(childFrontiers))
-        candidate.local += depth == ChargeDepth::Root
-                               ? frontier->bestLocal
-                               : frontier->summaries[chosen[child]].local;
-      SmallVector<const ChargeSummary *> summaries;
-      for (auto [child, frontier] : llvm::enumerate(childFrontiers))
-        summaries.push_back(&frontier->summaries[chosen[child]]);
-      candidateEntries(uses, depth, summaries, candidate);
-      candidate.origin.emplace_back(
-          StepRef{key, static_cast<unsigned>(stepIndex)}, 1.0);
-      result.candidates.push_back(std::move(candidate));
+      SmallVector<const BlameSummary *> seats;
+      for (auto [end, options] : llvm::zip_equal(chosen, choices))
+        seats.push_back(options[end]);
+      result.candidates.push_back(compose(facts, seats, step, notBase));
 
       size_t position = 0;
       while (position < chosen.size() &&
-             ++chosen[position] == choices(position))
+             ++chosen[position] == choices[position].size())
         chosen[position++] = 0;
       if (position == chosen.size())
         break;
     }
   }
 
-  result.frontier.bestLocal = result.candidates.front().local;
-  for (const ChargeSummary &candidate : result.candidates)
-    result.frontier.bestLocal =
-        std::min(result.frontier.bestLocal, candidate.local);
-  result.frontier.summaries = policy.reduce(result.candidates, size);
+  result.seats = policy.seats(result.candidates, size);
   return result;
 }
 
-const ChargeCache::Entry &
-ChargeCache::entry(DerivationCache::Access &derivation, KeyId key,
-                   ChargeDepth depth, const FrontierPolicy &policy,
-                   unsigned size, const Pricer &pricer) {
-  assert(size >= 1 && "a frontier holds at least one summary");
+const ChargeFrontier &ChargeCache::entry(DerivationCache::Access &derivation,
+                                         KeyId key, ChargeDepth depth,
+                                         const FrontierPolicy &policy,
+                                         unsigned size, Cost linkPrice,
+                                         const Pricer &pricer) {
+  assert(size >= 1 && "a frontier holds at least one seat");
   if (!pricerType)
     pricerType = &pricer.target_type();
   else if (*pricerType != pricer.target_type())
     llvm::report_fatal_error(
         "a ChargeCache memoises frontiers for one pricer; got a different "
         "pricer than the one it was first used with");
-  MemoKey memoKey{key, depth, policy.name().str(), size};
+  MemoKey memoKey{key, depth, policy.name().str(), size, linkPrice};
   auto found = memo.find(memoKey);
   if (found != memo.end())
     return found->second;
   if (llvm::is_contained(charging, key))
     llvm::report_fatal_error("the charges of a key reach the key itself");
   charging.push_back(key);
-  Entry built = build(derivation, key, depth, policy, size, pricer);
+  ChargeFrontier built =
+      build(derivation, key, depth, policy, size, linkPrice, pricer);
   charging.pop_back();
   return memo.emplace(std::move(memoKey), std::move(built)).first->second;
 }
@@ -446,39 +571,32 @@ ChargeCache::entry(DerivationCache::Access &derivation, KeyId key,
 const ChargeFrontier &ChargeCache::frontier(DerivationCache::Access &derivation,
                                             KeyId key, ChargeDepth depth,
                                             const FrontierPolicy &policy,
-                                            unsigned size,
+                                            unsigned size, Cost linkPrice,
                                             const Pricer &pricer) {
-  return entry(derivation, key, depth, policy, size, pricer).frontier;
+  return entry(derivation, key, depth, policy, size, linkPrice, pricer);
 }
 
-ArrayRef<ChargeSummary>
-ChargeCache::candidates(DerivationCache::Access &derivation, KeyId key,
-                        ChargeDepth depth, const FrontierPolicy &policy,
-                        unsigned size, const Pricer &pricer) {
-  return entry(derivation, key, depth, policy, size, pricer).candidates;
-}
-
-SmallVector<std::pair<StepRef, Cost>>
-ChargeCache::orderApplications(DerivationCache::Access &derivation, KeyId key,
-                               ChargeDepth depth, const FrontierPolicy &policy,
-                               unsigned size, const Pricer &pricer,
-                               ArrayRef<SubDigit> heldInputs,
-                               ArrayRef<SubDigit> heldOutputs, Cost movePrice) {
-  const Entry &built = entry(derivation, key, depth, policy, size, pricer);
-  SmallVector<std::pair<StepRef, Cost>> ordered;
-  for (const ChargeSummary &candidate : built.candidates) {
-    StepRef step = candidate.origin.front().first;
-    if (derivation.expander.step(step).isBase())
+SmallVector<std::pair<StepRef, ChargeEstimate>> ChargeCache::orderApplications(
+    DerivationCache::Access &derivation, KeyId key, ChargeDepth depth,
+    const FrontierPolicy &policy, unsigned size, Cost linkPrice,
+    const Pricer &pricer, ArrayRef<SubDigit> heldInputs,
+    ArrayRef<SubDigit> heldOutputs) {
+  const ChargeFrontier &built =
+      entry(derivation, key, depth, policy, size, linkPrice, pricer);
+  unsigned outside = 0;
+  SubDigitMask held = heldMaskOf(built, heldInputs, heldOutputs, outside);
+  SmallVector<std::pair<StepRef, ChargeEstimate>> ordered;
+  for (const BlameSummary &candidate : built.candidates) {
+    if (derivation.expander.step(candidate.origin).isBase())
       continue;
-    Cost cost =
-        estimate(built.frontier, candidate, heldInputs, heldOutputs, movePrice);
+    ChargeEstimate cost = estimateOf(built, candidate, held, outside);
     auto found = llvm::find_if(ordered, [&](const auto &known) {
-      return known.first.index == step.index;
+      return known.first.index == candidate.origin.index;
     });
     if (found == ordered.end())
-      ordered.emplace_back(step, cost);
-    else
-      found->second = std::min(found->second, cost);
+      ordered.emplace_back(candidate.origin, cost);
+    else if (cost < found->second)
+      found->second = cost;
   }
   llvm::stable_sort(ordered, [](const auto &lhs, const auto &rhs) {
     return lhs.second < rhs.second;

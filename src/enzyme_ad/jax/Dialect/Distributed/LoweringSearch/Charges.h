@@ -3,6 +3,8 @@
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Structure.h"
 
+#include "llvm/ADT/SmallBitVector.h"
+
 #include <cmath>
 #include <functional>
 #include <map>
@@ -12,60 +14,70 @@
 
 namespace mlir::enzyme::distributed {
 
-// Charge frontiers estimate what holding a mesh digit at the ends of a key
-// costs the key's operator, with no mesh and no mask: a few summaries per key,
-// each a way to derive the operator with every mesh digit local (its local
-// cost) and, per end sub-digit, the moves holding that sub-digit would force
-// on that derivation. A consumer prices a move and takes the cheapest summary
-// for the digits it holds (estimate()).
+// Charge frontiers estimate what holding mesh digits at the ends of a key
+// costs the key's operator, with no mask and no mesh. Each candidate is one
+// derivation of the key, and its overhead is itemized by the end sub-digits
+// that force it ("blame"), so that holding a set of sub-digits is priced
+// without counting overhead several of them force more than once.
 //
-// Frontiers are built exhaustively over the key's applications and, in the
-// default recursive depth, over every choice of a frontier summary for each of
-// an application's occurrences. A population policy then reduces the
-// candidates to at most `size` summaries, at every key, so what a policy loses
-// compounds up the recursion.
-
-// A count of moves: an integer from a derivation, fractional once summaries
-// are merged, or kUnshardable (infinite) when the derivation cannot hold the
-// sub-digit at all.
-using MoveCount = double;
-inline constexpr MoveCount kUnshardable = INFINITY;
+// - A sub-digit no derivation can hold is outside every candidate's support.
+//   A consumer counts the held sub-digits a candidate does not support apart
+//   from its cost.
+// - Candidates are built exhaustively over the key's applications and, at the
+//   recursive depth, over every choice of a seat of the frontier of each
+//   occurrence that touches an end. A policy decides which candidates are
+//   seats, at every key.
 
 using Cost = double;
 
-// The cost of the key's base term with every mesh digit local.
+// Prices a key at its all-local cost.
 using Pricer = std::function<Cost(KeyId)>;
 
-// One way to derive a key, and what it charges.
-struct ChargeSummary {
-  Cost local;
-  // Aligned with ChargeFrontier::inputs and ::outputs.
-  SmallVector<MoveCount> input, output;
-  // The steps this summary stands for and their weights: one step unless the
-  // summary merges several, and the base step may be one of them.
-  SmallVector<std::pair<StepRef, double>> origin;
+// A set of the sub-digits of a key's table, one bit per sub-digit: the inputs
+// in table order, then the outputs.
+using SubDigitMask = llvm::SmallBitVector;
+
+// An overhead that is paid once if any held sub-digit is in `mask`.
+struct BlameItem {
+  SubDigitMask mask;
+  Cost amount;
+};
+
+// One derivation of a key and the overhead it carries over the key's all-local
+// cost, itemized. Holding a set S of sub-digits costs
+//   compute items meeting S + link price * communication items meeting S.
+struct BlameSummary {
+  // The sub-digits this derivation can hold. Every item's mask lies inside it.
+  SubDigitMask support;
+  SmallVector<BlameItem> compute, communication;
+  // The base step, or the rule step this candidate applies.
+  StepRef origin;
 };
 
 struct ChargeFrontier {
-  // The end sub-digits the summaries' entries are aligned with: the rows
-  // and columns of the key's event table, except the none row and column.
+  // The end sub-digits the masks index: the rows and columns of the key's event
+  // table, except the none row and column.
   SmallVector<SubDigit> inputs, outputs;
-  // The least local cost over all candidates, exact whatever the policy
-  // dropped.
-  Cost bestLocal = 0;
-  // At most the requested size.
-  SmallVector<ChargeSummary> summaries;
+  // The key's all-local price under the pricer.
+  Cost local = 0;
+  // The price of one unit of communication, which the items are summed at.
+  Cost linkPrice = 1;
+  // The base step first, then for each rule step in step order, one per choice
+  // of a seat for each of the occurrences that touch an end. A candidate is
+  // named by its index here.
+  SmallVector<BlameSummary> candidates;
+  // The indices of the candidates that later builds may choose, ascending.
+  SmallVector<unsigned> seats;
 };
 
-// How candidates become a frontier: evict, merge, or both. Policies are
-// registered by name.
+// How candidates are seated. Policies are registered by name.
 class FrontierPolicy {
 public:
   virtual ~FrontierPolicy() = default;
   virtual StringRef name() const = 0;
-  // At most `size` summaries standing for `candidates`, which are not empty.
-  virtual SmallVector<ChargeSummary>
-  reduce(SmallVector<ChargeSummary> candidates, unsigned size) const = 0;
+  // The seats among `candidates`, which are not empty, at frontier size `size`.
+  virtual SmallVector<unsigned> seats(ArrayRef<BlameSummary> candidates,
+                                      unsigned size) const = 0;
 };
 
 // The policy registered under `name`, or null.
@@ -73,33 +85,54 @@ const FrontierPolicy *lookupFrontierPolicy(StringRef name);
 // The registered names, in registration order.
 SmallVector<StringRef> frontierPolicyNames();
 
-// How far below a key's applications the entries recurse.
+// How far below a key's applications the candidates recurse.
 enum class ChargeDepth {
-  // Every application's occurrence chooses among its key's frontier summaries.
+  // Every occurrence that touches an end chooses among the seats of its key's
+  // frontier.
   Recursive,
-  // An occurrence that uses a sub-digit charges one move for it, and the key's
-  // candidates are one per application.
+  // Such an occurrence offers only its key's base candidate.
   Root,
 };
 
-// The count pricer: every key that is not a relayout costs 1. It reads
+// The number of elements of the tensor on the input side of `key`. The element
+// pricer prices every key at this.
+uint64_t volumeOf(const PropagationKey &key);
+
+// Prices every key, a relayout included, at its element count. It reads
 // `expander`, so it is usable while the caller's access to the derivation
 // cache is held.
-Pricer countPricer(BottomUpExpander &expander);
+Pricer elementPricer(BottomUpExpander &expander);
 
-// The summary's local cost plus `movePrice` for every move its entries count
-// at the held sub-digits. A held sub-digit the frontier has no entry for is
-// unshardable, which makes the estimate infinite.
-Cost estimate(const ChargeFrontier &frontier, const ChargeSummary &summary,
-              ArrayRef<SubDigit> heldInputs, ArrayRef<SubDigit> heldOutputs,
-              Cost movePrice);
+// The overhead of `summary` when the sub-digits in `held` are held.
+Cost blameOf(const BlameSummary &summary, const SubDigitMask &held,
+             Cost linkPrice);
 
-// The least estimate over the frontier's summaries.
-Cost estimate(const ChargeFrontier &frontier, ArrayRef<SubDigit> heldInputs,
-              ArrayRef<SubDigit> heldOutputs, Cost movePrice);
+// What holding a set of sub-digits costs, compared lexicographically: how many
+// of them the derivation cannot hold, then the overhead of the rest.
+struct ChargeEstimate {
+  unsigned unsupported = 0;
+  Cost cost = 0;
+
+  bool operator<(const ChargeEstimate &other) const {
+    return std::tie(unsupported, cost) <
+           std::tie(other.unsupported, other.cost);
+  }
+};
+
+// The estimate of one candidate. A held sub-digit the frontier has no bit for
+// is unsupported.
+ChargeEstimate estimate(const ChargeFrontier &frontier,
+                        const BlameSummary &summary,
+                        ArrayRef<SubDigit> heldInputs,
+                        ArrayRef<SubDigit> heldOutputs);
+
+// The least estimate over the frontier's seats.
+ChargeEstimate estimate(const ChargeFrontier &frontier,
+                        ArrayRef<SubDigit> heldInputs,
+                        ArrayRef<SubDigit> heldOutputs);
 
 // The charge frontiers of the keys of one expander, built on first use and
-// memoised on (key, depth, policy, size).
+// memoised on (key, depth, policy, size, link price).
 //
 // Callers pass their access to the derivation cache. The memo does not key on
 // the Pricer, so every call for the life of the cache must pass the same one.
@@ -109,50 +142,40 @@ class ChargeCache {
 public:
   explicit ChargeCache(StructureCache &structures) : structures(structures) {}
 
-  // The frontier of `key` at most `size` summaries long. References stay valid
-  // for the life of the cache. The key's kind must be a registered grammar
-  // kind; a key that reaches itself is a fatal error.
+  // The frontier of `key`, with `size` seats per level for the policies that
+  // bound them. References stay valid for the life of the cache.
+  //
+  // The key's kind must be a registered grammar kind, and a key that reaches
+  // itself is a fatal error.
   const ChargeFrontier &frontier(DerivationCache::Access &derivation, KeyId key,
                                  ChargeDepth depth,
                                  const FrontierPolicy &policy, unsigned size,
-                                 const Pricer &pricer);
+                                 Cost linkPrice, const Pricer &pricer);
 
-  // The candidates the frontier of `key` was reduced from: the base step's
-  // first, then for each application in step order, one per choice of a
-  // summary for each of its non-relayout occurrences (one choice each at the
-  // root depth). Each has a single origin step.
-  ArrayRef<ChargeSummary> candidates(DerivationCache::Access &derivation,
-                                     KeyId key, ChargeDepth depth,
-                                     const FrontierPolicy &policy,
-                                     unsigned size, const Pricer &pricer);
-
-  // The key's applications (rule steps) with the least estimate over their
-  // own candidates at the held sub-digits, ascending; ties in step order.
-  SmallVector<std::pair<StepRef, Cost>>
+  // The key's applications (rule steps) with the least estimate over their own
+  // candidates at the held sub-digits, ascending; ties in step order.
+  SmallVector<std::pair<StepRef, ChargeEstimate>>
   orderApplications(DerivationCache::Access &derivation, KeyId key,
                     ChargeDepth depth, const FrontierPolicy &policy,
-                    unsigned size, const Pricer &pricer,
+                    unsigned size, Cost linkPrice, const Pricer &pricer,
                     ArrayRef<SubDigit> heldInputs,
-                    ArrayRef<SubDigit> heldOutputs, Cost movePrice);
+                    ArrayRef<SubDigit> heldOutputs);
 
 private:
-  struct Entry {
-    ChargeFrontier frontier;
-    SmallVector<ChargeSummary> candidates;
-  };
-  using MemoKey = std::tuple<KeyId, ChargeDepth, std::string, unsigned>;
+  using MemoKey = std::tuple<KeyId, ChargeDepth, std::string, unsigned, Cost>;
 
-  const Entry &entry(DerivationCache::Access &derivation, KeyId key,
-                     ChargeDepth depth, const FrontierPolicy &policy,
-                     unsigned size, const Pricer &pricer);
-  Entry build(DerivationCache::Access &derivation, KeyId key, ChargeDepth depth,
-              const FrontierPolicy &policy, unsigned size,
-              const Pricer &pricer);
+  const ChargeFrontier &entry(DerivationCache::Access &derivation, KeyId key,
+                              ChargeDepth depth, const FrontierPolicy &policy,
+                              unsigned size, Cost linkPrice,
+                              const Pricer &pricer);
+  ChargeFrontier build(DerivationCache::Access &derivation, KeyId key,
+                       ChargeDepth depth, const FrontierPolicy &policy,
+                       unsigned size, Cost linkPrice, const Pricer &pricer);
 
   StructureCache &structures;
   // The callable type of the pricer of the first call, null before it.
   const std::type_info *pricerType = nullptr;
-  std::map<MemoKey, Entry> memo;
+  std::map<MemoKey, ChargeFrontier> memo;
   // The keys whose frontiers are being built, innermost last.
   SmallVector<KeyId> charging;
 };

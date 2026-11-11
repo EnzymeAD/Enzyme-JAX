@@ -143,8 +143,9 @@ struct ProposalOptions {
   unsigned applications = 3;
   // How many of the ranked survivors are chosen.
   unsigned layouts = 2;
-  // The price of one move for ordering applications.
-  Cost movePrice = 2.0;
+  // The price of one unit of communication in the charge frontiers that order
+  // the applications.
+  Cost linkPrice = 2.0;
   // The charge frontiers that order the applications: their depth, policy and
   // size.
   ChargeDepth depth = ChargeDepth::Recursive;
@@ -194,7 +195,7 @@ double priceCollective(const SurrogateTarget &target, const Mask &mask,
 struct Proposals {
   // The key's applications, charge order, with their estimates; the first
   // `applications` of them are expanded.
-  SmallVector<std::pair<StepRef, Cost>> applications;
+  SmallVector<std::pair<StepRef, ChargeEstimate>> applications;
   // The slots of each expanded application, by step index.
   std::map<unsigned, ApplicationSlots> slots;
   // Candidates of the expanded applications, once each.

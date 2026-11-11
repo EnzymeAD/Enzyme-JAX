@@ -85,6 +85,10 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
       getOperation()->emitError("frontier-size must be at least 1");
       return signalPassFailure();
     }
+    if (!(linkPrice >= 0)) {
+      getOperation()->emitError("link-price must not be negative");
+      return signalPassFailure();
+    }
     // The op to describe and its assignment: a derivation unit's body op at
     // its kernel's contract, or an op carrying the assignment itself.
     std::vector<std::pair<Operation *, TermAssignment>> subjects;
@@ -175,7 +179,7 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
     SurrogateTarget collectives{memo, params, axes};
     // Exploring prices kernels with the term pricer, so the proposals of the
     // same run use the term pricer's all-local prices too.
-    Pricer pricer = countPricer(derivation.expander);
+    Pricer pricer = elementPricer(derivation.expander);
     if (exploring) {
       if (!termPricer) {
         FailureOr<CostSetup> setup = resolveCostSetup(getOperation());
@@ -195,14 +199,19 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
   }
 
   // Prices a key's base term with every mesh digit local. A term that cannot
-  // be priced is reported by the term pricer and counts as infinite. Relayout
-  // keys cost 0: their collectives are priced apart, by the explore cache.
+  // be priced, or prices at infinity or NaN, is fatal: the charges add prices
+  // into item amounts, which must stay finite. Relayout keys cost 0: their
+  // collectives are priced apart, by the explore cache.
   Pricer allLocalPricer(DerivationCache::Access &derivation) {
     return [this, &derivation](KeyId key) -> Cost {
       if (derivation.expander.key(key).getKind() == kRelayoutKind)
         return 0;
       FailureOr<double> price = termPricer->priceAllLocal(derivation, key);
-      return succeeded(price) ? *price : INFINITY;
+      if (failed(price) || !std::isfinite(*price))
+        llvm::report_fatal_error(
+            "the all-local price of a key is not finite, so it cannot enter "
+            "a charge");
+      return *price;
     };
   }
 
@@ -325,8 +334,8 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
     ProposalOptions options;
     options.applications = exploreApplications;
     options.layouts = exploreLayouts;
-    options.movePrice = movePrice;
-    options.frontierPolicy = lookupFrontierPolicy("pointwise-min");
+    options.linkPrice = linkPrice;
+    options.frontierPolicy = lookupFrontierPolicy("all");
     options.masks = maskProposal;
     options.placement = placement;
     return options;

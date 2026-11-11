@@ -1385,8 +1385,9 @@ def PrintExplorePass
                               (surrogate, ns), ranked by it
       chosen <n>              the first `explore-layouts` survivors
 
-    Applications are ordered by the count pricer's charge frontiers
-    (pointwise-min, size 4, recursive) at `move-price`.
+    Applications are ordered by the element pricer's charge frontiers (the `all`
+    policy, recursive) at `link-price`: fewest held sub-digits the application
+    cannot hold first, then least overhead.
 
     With `frontier`, a key whose ends are admitted and whose kind is a grammar
     kind is also explored (kernels are priced by the term pricer, so the
@@ -1404,7 +1405,7 @@ def PrintExplorePass
           U at binding [...]: the same at the `binding` option's axes
 
     In the same run the proposals use the term pricer's all-local prices
-    instead of the count pricer. `check-u` also explores the key, and fails
+    instead of the element pricer. `check-u` also explores the key, and fails
     unless every explored plan's summary prices, at each sample of its key,
     as its parts do (its kernel, its relayout and each child plan at the
     binding renamed to the child's mesh digits); it reports `check-u: checked`,
@@ -1422,8 +1423,9 @@ def PrintExplorePass
            "The policy that proposes which slots a relayout's output holds">,
     Option<"placementName", "placement", "std::string", "\"greedy\"",
            "The policy that places mesh digits on a mask's slots">,
-    Option<"movePrice", "move-price", "double", "2.0",
-           "The price of one move for ordering applications">,
+    Option<"linkPrice", "link-price", "double", "2.0",
+           "The price of one unit of communication in the charges that order "
+           "applications">,
     Option<"frontier", "frontier", "bool", "false",
            "Also explore the key and report its frontier of plans">,
     Option<"frontierSize", "frontier-size", "unsigned", "4",
@@ -1478,34 +1480,50 @@ def PrintChargesPass
                 "op's key as remarks.";
   let description = [{
     Attaches a remark to each op, or grammar term, whose key has derivation
-    rules. The remark gives the key and its charge frontier, built at `depth`,
-    reduced to `frontier-size` summaries by `policy`, and priced by the count
-    pricer (1 per key that is not a relayout).
+    rules. The remark gives the key and its charge frontier, built at `depth`
+    with the frontier policy `policy` and priced by the element pricer (a key's
+    element count, a relayout included). Sub-digits are written
+    `in/<axis>:<extent>@<stride>` or `out/...` by the side of the key they are
+    on.
 
-    - Each summary gives its local cost, its move count per input and output
-      sub-digit (`<axis>:<extent>@<stride>`, `inf` if unshardable), and the
-      steps it stands for with their weights.
-    - `candidates` also lists the candidates the frontier was reduced from,
-      after the summaries.
-    - `estimates` also lists, for each held sub-digit, its estimate at
-      `move-price` and the key's applications in ascending estimate order.
+    - `supported` and `unsupported` list the sub-digits some candidate can
+      hold, and the ones none can.
+    - `seats` lists the candidates the frontier keeps, by index.
+    - `candidates` also lists each candidate: the step it applies, its support,
+      and its items (`compute` and `communication`, each an amount over a set of
+      sub-digits, paid once if any of them is held).
+    - `blame` also lists, for each candidate, the overhead of holding each
+      sub-digit alone (`unsupported` if it cannot be held) and of holding each
+      pair of supported sub-digits.
+    - `estimates` also lists, for each held sub-digit, its estimate (how many
+      held sub-digits the best candidate cannot hold, then its overhead) and
+      the key's applications in ascending estimate order.
+    - `check-legality` fails unless a sub-digit of extent 2 is supported by
+      some candidate exactly when `Legality::admits` the key held at that
+      sub-digit alone, at the input or at the output.
 
     The program is left unchanged.
   }];
   let options = [
     Option<"depth", "depth", "std::string", "\"recursive\"",
-           "How far below a key's applications entries recurse: "
+           "How far below a key's applications candidates recurse: "
            "recursive or root">,
-    Option<"policy", "policy", "std::string", "\"pointwise-min\"",
-           "The frontier population policy: pointwise-min or evict-by-local">,
+    Option<"policy", "policy", "std::string", "\"all\"",
+           "The frontier policy that seats candidates: all">,
     Option<"frontierSize", "frontier-size", "unsigned", "4",
-           "The most summaries kept per key">,
+           "The seats per level for the policies that bound them">,
+    Option<"linkPrice", "link-price", "double", "1.0",
+           "The price of one unit of communication">,
     Option<"candidates", "candidates", "bool", "false",
-           "List the candidates the frontier is reduced from">,
+           "List each candidate with its support and items">,
+    Option<"blame", "blame", "bool", "false",
+           "List the overhead of holding each sub-digit and each pair of "
+           "supported sub-digits, per candidate">,
     Option<"estimates", "estimates", "bool", "false",
            "List the estimate and application order at each held sub-digit">,
-    Option<"movePrice", "move-price", "double", "2.0",
-           "The price of one move for the estimates">,
+    Option<"checkLegality", "check-legality", "bool", "false",
+           "Fail unless the supported sub-digits are those the key's "
+           "legality admits held alone">,
   ];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",

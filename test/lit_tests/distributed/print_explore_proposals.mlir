@@ -48,9 +48,8 @@
 // INVARIANTS: checked {{[1-9]}} of 6
 
 // A 16-point dft with two mesh digits, each holding an input and an output
-// digit. Every application charges the same here, so they are only checked as
-// a set (the CHECK-DAG lines), and the first explore-applications of them are
-// expanded.
+// digit. The applications are checked only as a set (the CHECK-DAG lines), and
+// the first explore-applications of them, in charge order, are expanded.
 !p0 = !distributed.physical_comm_axis<2, 2>
 !p1 = !distributed.physical_comm_axis<2, 1>
 // CHECK: remark: explore key of dft roles {{.*}}{i=16, j=16}
@@ -65,8 +64,8 @@
 // CHECK-NEXT: slot 1: in 0:2@4 out 1:2@1 class 0
 // CHECK-NEXT: slot 2: in 0:2@2 out 1:2@8 class 1
 // CHECK-NEXT: slot 3: in 0:2@1 out 1:2@4 class 1
-// The candidates' input side is derived from the key's input: mesh digit 0
-// holds slot 2 and mesh digit 1 holds slot 1.
+// On block(4)'s input side, mesh digit 0 holds slot 2 and mesh digit 1 holds
+// slot 1.
 // CHECK: pool {{[0-9]+}}
 // CHECK: block(array<i64: 4>) relayout 2 in [2 1] out [{{.*}}] excess {{[0-9]+}}
 // CHECK: survivors {{[0-9]+}} at excess {{[0-9]+}}
@@ -88,10 +87,10 @@ func.func @fft16_two_digits(%a: tensor<16xcomplex<f32>>) -> tensor<16xcomplex<f3
 
 // An 8-point dft whose input holds the digit 0:2@1 (slot 2 of both blocks) and
 // whose output holds 1:2@2 (slot 0 of block(4)), on different mesh digits.
-// Breaks are placed and scored on the stages of the application itself, so a
-// break whose stage after the relayout cannot bring the output digit to a mesh
-// digit that holds nothing there is never proposed, while the break holding
-// that digit's slot at the relayout output is.
+// Breaks are placed and scored on the application's own stages:
+//   - a break whose stage after the relayout cannot bring the output digit to a
+//     mesh digit that holds nothing there is never proposed;
+//   - the break holding that digit's slot at the relayout output is proposed.
 // CHECK: remark: explore key of dft roles {{.*}}{i=8, j=8}
 // CHECK: mesh digit 0: extent 2 in none out 1:2@2
 // CHECK-NEXT: mesh digit 1: extent 2 in 0:2@1 out none
@@ -142,9 +141,9 @@ func.func @negative_no_rule_steps(%a: tensor<2xcomplex<f32>>) -> tensor<2xcomple
 
 // A 12-point dft with a mesh digit of extent 3 holding the input's 3-digit.
 // Block 3 and block 6 cut the axis so that the held sub-digit is not one of
-// theirs, so the charges have no entry for it (infinite) and rank block 4 and
-// block 2 (finite) before them. With one application expanded, it is one of
-// those two.
+// theirs, so the charges count it unsupported there and rank block 4 and
+// block 2, which hold it, before them. With one application expanded, it is
+// one of those two.
 // CHECK: remark: explore key of dft roles {{.*}}{i=12, j=12}
 // CHECK: applications
 // CHECK-DAG: expand block(array<i64: {{[24]}}>)
@@ -176,16 +175,16 @@ func.func @fft12_three_digit(%a: tensor<12xcomplex<f32>>) -> tensor<12xcomplex<f
 // -----
 
 // The mesh digit holding the input digit 0:2@4 and the output digit 1:2@1 is
-// the 4x4 split's slot 1, which the stages after the relayout carry only as
-// batch. Holding the slot through the relayout is then the only layout those
-// stages admit (they cannot bring it back from none), so the end copy is
-// proposed and moves nothing: its relayout surrogate is 0.
-// ONE: mesh digit 1: extent 2 in 0:2@4 out 1:2@1
-// ONE: slot 1: in 0:2@4 out 1:2@1 class 0
-// ONE: pool 1
-// ONE-NEXT: block(array<i64: 4>) relayout 2 in [none 1] out [none 1] excess {{[0-9]+}}
-// ONE: survivors 1
-// ONE-NEXT: block(array<i64: 4>) relayout 2 in [none 1] out [none 1] excess {{[0-9]+}} surrogate 0
+// block(4)'s slot 1, which the stages after the relayout carry only as batch.
+// Holding the slot through the relayout is then a layout those stages admit, so
+// the end copy is proposed. It is in the pool of the run that expands all three
+// applications, though other applications move the digit with less excess and
+// are the survivors.
+// CHECK: mesh digit 1: extent 2 in 0:2@4 out 1:2@1
+// CHECK: slot 1: in 0:2@4 out 1:2@1 class 0
+// CHECK: pool
+// CHECK: block(array<i64: 4>) relayout 2 in [none 1] out [none 1] excess {{[0-9]+}}
+// CHECK: survivors
 !p0 = !distributed.physical_comm_axis<2, 2>
 !p1 = !distributed.physical_comm_axis<2, 1>
 distributed.PhysicalMesh @mesh4 device_target "cpu" axes [!p0, !p1]
