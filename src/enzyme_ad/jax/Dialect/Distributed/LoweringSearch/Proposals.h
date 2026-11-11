@@ -150,7 +150,7 @@ struct ProposalOptions {
   // size.
   ChargeDepth depth = ChargeDepth::Recursive;
   const FrontierPolicy *frontierPolicy = nullptr;
-  unsigned frontierSize = 4;
+  unsigned frontierSize = 8;
   const MaskProposal *masks = nullptr;
   const PlacementPolicy *placement = nullptr;
 };

@@ -1488,10 +1488,15 @@ def PrintChargesPass
 
     - `supported` and `unsupported` list the sub-digits some candidate can
       hold, and the ones none can.
-    - `seats` lists the candidates the frontier keeps, by index.
+    - Each `level J,K` line is a count of held sub-digits at the inputs and at
+      the outputs. It gives the least score over every candidate (the least
+      overhead of holding that many supported sub-digits) and the seats at the
+      level, the candidates the frontier keeps there, by index.
     - `candidates` also lists each candidate: the step it applies, its support,
       and its items (`compute` and `communication`, each an amount over a set of
-      sub-digits, paid once if any of them is held).
+      sub-digits, paid once if any of them is held), and its `coefficient`s: per
+      sub-digit, the volume and number of the relayouts it takes part in, which
+      the items do not use.
     - `blame` also lists, for each candidate, the overhead of holding each
       sub-digit alone (`unsupported` if it cannot be held) and of holding each
       pair of supported sub-digits.
@@ -1508,12 +1513,23 @@ def PrintChargesPass
     Option<"depth", "depth", "std::string", "\"recursive\"",
            "How far below a key's applications candidates recurse: "
            "recursive or root">,
-    Option<"policy", "policy", "std::string", "\"all\"",
-           "The frontier policy that seats candidates: all">,
-    Option<"frontierSize", "frontier-size", "unsigned", "4",
+    Option<"policy", "policy", "std::string", "\"soft-cover\"",
+           "The frontier policy that seats candidates: soft-cover, strict or "
+           "all">,
+    Option<"frontierSize", "frontier-size", "unsigned", "8",
            "The seats per level for the policies that bound them">,
     Option<"linkPrice", "link-price", "double", "1.0",
            "The price of one unit of communication">,
+    Option<"maxItems", "max-items", "unsigned", "16",
+           "The most compute items, and communication items, a candidate keeps "
+           "before merging them">,
+    Option<"tolerance", "tolerance", "double", "0.25",
+           "The pool tolerance and seating softness, as a fraction of a key's "
+           "all-local price">,
+    Option<"checkGreedy", "check-greedy", "bool", "false",
+           "Fail unless every candidate's greedy scores and pools equal "
+           "exhaustive enumeration, on every key the cache builds (children "
+           "included) with at most 10 held-able sub-digits per side">,
     Option<"candidates", "candidates", "bool", "false",
            "List each candidate with its support and items">,
     Option<"blame", "blame", "bool", "false",

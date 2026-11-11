@@ -335,7 +335,7 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
     options.applications = exploreApplications;
     options.layouts = exploreLayouts;
     options.linkPrice = linkPrice;
-    options.frontierPolicy = lookupFrontierPolicy("all");
+    options.frontierPolicy = lookupFrontierPolicy("soft-cover");
     options.masks = maskProposal;
     options.placement = placement;
     return options;

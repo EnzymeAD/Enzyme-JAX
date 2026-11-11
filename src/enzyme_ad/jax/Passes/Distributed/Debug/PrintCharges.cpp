@@ -1,5 +1,6 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/DerivationCache.h"
@@ -58,7 +59,7 @@ void printBlame(raw_ostream &os, const ChargeFrontier &frontier,
     SubDigitMask held(numBits);
     for (unsigned bit : bits)
       held.set(bit);
-    return blameOf(candidate, held, frontier.linkPrice);
+    return blameOf(candidate, held, frontier.space.linkPrice);
   };
   for (unsigned bit = 0; bit < numBits; ++bit) {
     os << "\n    blame ";
@@ -91,6 +92,16 @@ void printCandidate(raw_ostream &os, BottomUpExpander &expander,
   printMask(os, frontier, candidate.support);
   printItems(os, frontier, "compute", candidate.compute);
   printItems(os, frontier, "communication", candidate.communication);
+  for (auto [bit, coefficient] : llvm::enumerate(candidate.coefficients)) {
+    if (coefficient.latency == 0)
+      continue;
+    os << "\n    coefficient ";
+    printBit(os, frontier, bit);
+    os << " volume ";
+    printNumber(os, coefficient.volume);
+    os << " latency ";
+    printNumber(os, coefficient.latency);
+  }
   if (blame)
     printBlame(os, frontier, candidate);
 }
@@ -130,12 +141,27 @@ struct PrintChargesPass : public impl::PrintChargesPassBase<PrintChargesPass> {
       getOperation()->emitError("link-price must not be negative");
       return signalPassFailure();
     }
+    if (maxItems == 0) {
+      getOperation()->emitError("max-items must be at least 1");
+      return signalPassFailure();
+    }
+    if (!(tolerance >= 0)) {
+      getOperation()->emitError("tolerance must not be negative");
+      return signalPassFailure();
+    }
+    ChargeTuning tuning;
+    tuning.maxItems = maxItems;
+    tuning.toleranceFraction = tolerance;
 
     DerivationCache::Access derivation =
         getDerivationCache(&getContext()).use();
     BottomUpExpander &expander = derivation.expander;
     ChargeCache &cache = getChargeCache(&getContext());
     Pricer pricer = elementPricer(expander);
+    // The frontiers `check-greedy` has compared, and how many standings that
+    // took over how many keys.
+    llvm::DenseSet<const ChargeFrontier *> compared;
+    unsigned standingsCompared = 0, keysCompared = 0;
     WalkResult walked = getOperation()->walk([&](Operation *op) {
       KeyId key;
       if (auto term = dyn_cast<GrammarTermOp>(op)) {
@@ -156,7 +182,7 @@ struct PrintChargesPass : public impl::PrintChargesPassBase<PrintChargesPass> {
 
       const ChargeFrontier &frontier =
           cache.frontier(derivation, key, chargeDepth, *frontierPolicy,
-                         frontierSize, linkPrice, pricer);
+                         frontierSize, linkPrice, pricer, tuning);
       std::string text;
       llvm::raw_string_ostream os(text);
       os << "charges of ";
@@ -164,9 +190,13 @@ struct PrintChargesPass : public impl::PrintChargesPassBase<PrintChargesPass> {
       os << ": local ";
       printNumber(os, frontier.local);
       os << " candidates " << frontier.candidates.size();
-      os << "\n  seats:";
-      for (unsigned seat : frontier.seats)
-        os << " " << seat;
+      for (const auto &[level, seats] : frontier.seats) {
+        os << "\n  level " << level.inputs << "," << level.outputs << ": best ";
+        printNumber(os, frontier.best.at(level));
+        os << " seats:";
+        for (unsigned seat : seats)
+          os << " " << seat;
+      }
 
       // The sub-digits some candidate supports, and the ones none does.
       SubDigitMask supported(frontier.inputs.size() + frontier.outputs.size());
@@ -197,7 +227,7 @@ struct PrintChargesPass : public impl::PrintChargesPassBase<PrintChargesPass> {
           printEstimate(os, estimate(frontier, inputs, outputs));
           for (auto [step, cost] : cache.orderApplications(
                    derivation, key, chargeDepth, *frontierPolicy, frontierSize,
-                   linkPrice, pricer, inputs, outputs)) {
+                   linkPrice, pricer, inputs, outputs, tuning)) {
             os << "\n  order " << held << " step ";
             printStep(os, expander, step);
             os << " ";
@@ -208,6 +238,16 @@ struct PrintChargesPass : public impl::PrintChargesPassBase<PrintChargesPass> {
           printAt("in", subDigit, subDigit, {});
         for (SubDigit subDigit : frontier.outputs)
           printAt("out", subDigit, {}, subDigit);
+      }
+
+      if (checkGreedy) {
+        FailureOr<unsigned> checked = checkAgainstExact(os, op, frontier);
+        if (failed(checked))
+          return WalkResult::interrupt();
+        os << "\n  check-greedy: checked " << *checked;
+        compared.insert(&frontier);
+        standingsCompared += *checked;
+        keysCompared += *checked != 0;
       }
 
       if (checkLegality) {
@@ -221,7 +261,70 @@ struct PrintChargesPass : public impl::PrintChargesPassBase<PrintChargesPass> {
       return WalkResult::advance();
     });
     if (walked.wasInterrupted())
+      return signalPassFailure();
+    if (checkGreedy) {
+      // The printed keys were compared above; the keys they recurse through
+      // are compared here.
+      std::string text;
+      llvm::raw_string_ostream os(text);
+      cache.forEachFrontier([&](const ChargeFrontier &frontier) {
+        if (!compared.insert(&frontier).second)
+          return;
+        FailureOr<unsigned> checked =
+            checkAgainstExact(os, getOperation(), frontier);
+        if (failed(checked))
+          return;
+        standingsCompared += *checked;
+        keysCompared += *checked != 0;
+      });
+      getOperation()->emitRemark()
+          << "check-greedy over every built key: compared " << standingsCompared
+          << " standings on " << keysCompared << " keys" << text;
+    }
+  }
+
+  // Compares every candidate's greedy score and pool at every level with
+  // exhaustive enumeration, on keys with at most `exactLimit` supported
+  // sub-digits of extent 2 on each side; larger keys are skipped. Returns how
+  // many (candidate, level) standings were compared. A difference is an error
+  // that fails the pass; the key's remark is still emitted.
+  FailureOr<unsigned> checkAgainstExact(raw_ostream &os, Operation *op,
+                                        const ChargeFrontier &frontier) {
+    constexpr unsigned exactLimit = 10;
+    unsigned checked = 0;
+    SubDigitMask reachable(frontier.space.eligible.size());
+    for (const BlameSummary &candidate : frontier.candidates)
+      reachable |= candidate.support;
+    reachable &= frontier.space.eligible;
+    unsigned maxInputs = 0, maxOutputs = 0;
+    for (unsigned bit : reachable.set_bits())
+      ++(bit < frontier.space.numInputs ? maxInputs : maxOutputs);
+    if (maxInputs > exactLimit || maxOutputs > exactLimit)
+      return 0u;
+    bool failed = false;
+    for (auto [index, candidate] : llvm::enumerate(frontier.candidates)) {
+      auto greedy = greedyStandings(candidate, frontier.space,
+                                    frontier.tolerance, maxInputs, maxOutputs);
+      auto exact = exactStandings(candidate, frontier.space, frontier.tolerance,
+                                  maxInputs, maxOutputs);
+      bool same = greedy.size() == exact.size();
+      for (const auto &[level, standing] : greedy) {
+        ++checked;
+        auto found = exact.find(level);
+        if (found == exact.end() || *found->second.score != *standing.score ||
+            found->second.pool != standing.pool)
+          same = false;
+      }
+      if (!same) {
+        os << "\n  greedy differs from exact for candidate " << index;
+        failed = true;
+      }
+    }
+    if (failed) {
+      op->emitError("greedy standings differ from exhaustive enumeration");
       signalPassFailure();
+    }
+    return checked;
   }
 
   // Compares, for each sub-digit of extent 2, whether some candidate supports

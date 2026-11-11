@@ -331,7 +331,7 @@ double priceSummary(const Summary &summary, const SurrogateTarget &target,
 
 ExploreOptions defaultExploreOptions() {
   ExploreOptions options;
-  options.proposals.frontierPolicy = lookupFrontierPolicy("all");
+  options.proposals.frontierPolicy = lookupFrontierPolicy("soft-cover");
   options.proposals.masks = lookupMaskProposal("class-patterns");
   options.proposals.placement = lookupPlacementPolicy("greedy");
   return options;
