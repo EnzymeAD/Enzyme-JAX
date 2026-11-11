@@ -1295,6 +1295,26 @@ def PrintDerivationsPass
   ];
 }
 
+def PrintStructurePass
+    : Pass<"distributed-print-structure", "::mlir::ModuleOp"> {
+  let summary = "Debug pass: reports the lowering-search structure of each "
+                "derivable op's key as remarks.";
+  let description = [{
+    One remark per op that describe() describes and whose kind has derivation
+    rules: its propagation key, its number of rule steps (applications), and for
+    each application the structure selects (at most three per rule, all of a
+    rule's when it has three or fewer), its step, its relayout occurrences
+    (breaks) and its classes. A class lists its role tuple, one entry per
+    occurrence of the step (`idle`, `batch`, or `<uses>:<signature kinds>`),
+    and per key axis the runs of sub-digits it holds, each written
+    `<extent>@<stride>` major-first. The program is left unchanged.
+  }];
+  let dependentDialects = [
+    "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
+    "mlir::func::FuncDialect"
+  ];
+}
+
 def PrintPrimitiveFootprintsPass
     : Pass<"distributed-print-primitive-footprints", "::mlir::ModuleOp"> {
   let summary = "Test pass: prints the closed-form footprint of one primitive "

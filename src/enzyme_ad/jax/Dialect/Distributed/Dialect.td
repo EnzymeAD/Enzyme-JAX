@@ -25,11 +25,15 @@ def DistributedDialect : Dialect {
     // The memo of backend kernel costs and collective costs shared by the
     // whole context.
     CostCache &getCostCache();
+    // The per-key structure memo of the lowering search, used under the
+    // derivation cache's access.
+    StructureCache &getStructureCache();
 
   private:
     std::unique_ptr<GrammarRegistry> grammarRegistry;
     std::unique_ptr<DerivationCache> derivationCache;
     std::unique_ptr<CostCache> costCache;
+    std::unique_ptr<StructureCache> structureCache;
 
   public:
   }];

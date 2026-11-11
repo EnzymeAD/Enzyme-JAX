@@ -6,6 +6,7 @@
 #include "Dialect.h"
 #include "GrammarKinds/GrammarKinds.h"
 #include "GrammarRegistry.h"
+#include "LoweringSearch/Structure.h"
 
 #include "mlir/Interfaces/FoldInterfaces.h"
 #include "shardy/dialect/sdy/ir/parsers.h"
@@ -169,6 +170,7 @@ void mlir::enzyme::distributed::DistributedDialect::initialize() {
   registerBuiltinGrammarEntries(*grammarRegistry);
   derivationCache = std::make_unique<DerivationCache>(getContext());
   costCache = std::make_unique<CostCache>();
+  structureCache = std::make_unique<StructureCache>();
 }
 
 mlir::enzyme::distributed::GrammarRegistry &
@@ -184,6 +186,11 @@ mlir::enzyme::distributed::DistributedDialect::getDerivationCache() {
 mlir::enzyme::distributed::CostCache &
 mlir::enzyme::distributed::DistributedDialect::getCostCache() {
   return *costCache;
+}
+
+mlir::enzyme::distributed::StructureCache &
+mlir::enzyme::distributed::DistributedDialect::getStructureCache() {
+  return *structureCache;
 }
 
 // Discardable attributes in this dialect's namespace are unchecked except

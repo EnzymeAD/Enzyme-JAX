@@ -1454,6 +1454,7 @@ cc_library(
             "Dialect/Axis/*.cpp",
             "Dialect/Distributed/*.cpp",
             "Dialect/Distributed/GrammarKinds/*.cpp",
+            "Dialect/Distributed/LoweringSearch/*.cpp",
             "Dialect/Tessera/*.cpp",
             "Dialect/Perfify/*.cpp",
         ],
@@ -1475,6 +1476,7 @@ cc_library(
         "Dialect/Axis/*.h",
         "Dialect/Distributed/*.h",
         "Dialect/Distributed/GrammarKinds/*.h",
+        "Dialect/Distributed/LoweringSearch/*.h",
         "Dialect/Tessera/*.h",
         "Dialect/Perfify/*.h",
     ]) + [

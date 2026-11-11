@@ -41,6 +41,8 @@ class GrammarRegistry;
 class DerivationCache;
 // Defined in CostCache.h.
 class CostCache;
+// Defined in LoweringSearch/Structure.h.
+class StructureCache;
 } // namespace mlir::enzyme::distributed
 
 // Include the dialect
