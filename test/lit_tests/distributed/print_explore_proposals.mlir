@@ -86,26 +86,27 @@ func.func @fft16_two_digits(%a: tensor<16xcomplex<f32>>) -> tensor<16xcomplex<f3
 
 // -----
 
-// One mesh digit holds the input digit 0:2@4 and the output digit 1:2@1, which
-// the 4x4 split's first class pairs as one star (slot 1). Holding that slot
-// through the relayout is the end copy of both ends: it costs no more than
-// emptying the mesh digit, so it survives the filter, and it moves nothing, so
-// its relayout costs 0.
-// CHECK: remark: explore key of dft roles {{.*}}{i=16, j=16}
-// CHECK: mesh digit 1: extent 2 in 0:2@4 out 1:2@1
+// An 8-point dft whose input holds the digit 0:2@1 and whose output holds
+// 1:2@2 (the slot 2 of both blocks), on different mesh digits. Breaks are
+// placed and scored on the stages of the application itself, so a break whose
+// stage after the relayout cannot bring the output digit to a mesh digit that
+// holds nothing there is never proposed.
+// CHECK: remark: explore key of dft roles {{.*}}{i=8, j=8}
+// CHECK: mesh digit 0: extent 2 in none out 1:2@2
+// CHECK-NEXT: mesh digit 1: extent 2 in 0:2@1 out none
 // CHECK: slots of block(array<i64: 4>)
-// CHECK: slot 1: in 0:2@4 out 1:2@1 class 0
-// CHECK: survivors {{[0-9]+}} at excess [[EXCESS:[0-9]+]]
-// CHECK: block(array<i64: 4>) relayout 2 in [none 1] out [none 1] excess [[EXCESS]] surrogate 0
-// CHECK: block(array<i64: 4>) relayout 2 in [none 1] out [none none] excess [[EXCESS]] surrogate {{[1-9]}}
+// CHECK: slot 2: in 0:2@1 out 1:2@4 class 1
+// CHECK: pool {{[0-9]+}}
+// CHECK-NOT: block(array<i64: 4>) relayout 2 in [none 2] out [none none]
+// CHECK: survivors
 !p0 = !distributed.physical_comm_axis<2, 2>
 !p1 = !distributed.physical_comm_axis<2, 1>
 distributed.PhysicalMesh @mesh4 device_target "cpu" axes [!p0, !p1]
-func.func @fft16_end_copy(%a: tensor<16xcomplex<f32>>) -> tensor<16xcomplex<f32>> {
-  %0 = stablehlo.fft %a, type = FFT, length = [16] {distributed.term_assignment = {mesh = @mesh4, digits = [array<i64: 0, 1, 2>, array<i64: 1, 1, 2>],
-    inputs = [{dims = [array<i64: 2, 2, 2, 2>], layout = [array<i64>, array<i64: 0, 1>]}],
-    outputs = [{dims = [array<i64: 2, 2, 2, 2>], layout = [array<i64>, array<i64: 0, 3>]}]}} : (tensor<16xcomplex<f32>>) -> tensor<16xcomplex<f32>>
-  return %0 : tensor<16xcomplex<f32>>
+func.func @fft8_break_the_stage_cannot_carry(%a: tensor<8xcomplex<f32>>) -> tensor<8xcomplex<f32>> {
+  %0 = stablehlo.fft %a, type = FFT, length = [8] {distributed.term_assignment = {mesh = @mesh4, digits = [array<i64: 0, 1, 2>, array<i64: 1, 1, 2>],
+    inputs = [{dims = [array<i64: 2, 2, 2>], layout = [array<i64>, array<i64: 0, 2>]}],
+    outputs = [{dims = [array<i64: 2, 2, 2>], layout = [array<i64: 0, 1>, array<i64>]}]}} : (tensor<8xcomplex<f32>>) -> tensor<8xcomplex<f32>>
+  return %0 : tensor<8xcomplex<f32>>
 }
 
 // -----

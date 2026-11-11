@@ -6,6 +6,8 @@
 #include "llvm/ADT/IntEqClasses.h"
 
 #include <limits>
+#include <map>
+#include <optional>
 #include <tuple>
 #include <unordered_map>
 
@@ -184,6 +186,45 @@ struct Table {
 
 // The sum of two event counts, kImpossible when either is.
 unsigned addEvents(unsigned lhs, unsigned rhs);
+
+class StructureCache;
+
+// A star piece of a step (see pairedDigitStars): the star's leader and the
+// index of the piece within the digits that carry it. It names the same piece
+// on every tensor of the step.
+using StarPiece = std::pair<unsigned, size_t>;
+
+// The events a mesh digit needs in the stages of one application on either
+// side of one of its relayouts: the products of the stage's occurrence
+// matrices over the step's states (as minInApplication composes them), unlike
+// a key's table, which is the fewest over all of the key's derivations. A
+// digit that a stage cannot carry, or that it can only carry as batch, cannot
+// be introduced by it.
+class StageEvents {
+public:
+  StageEvents(DerivationCache::Access &derivation, StructureCache &structures,
+              const Application &application, unsigned relayout);
+
+  // The fewest events through the stages before the relayout, from the key's
+  // input sub-digit `input` (nullopt for none) to `piece` on the relayout's
+  // input tensor (nullopt for none). kImpossible when no events can.
+  unsigned toBreak(std::optional<SubDigit> input,
+                   std::optional<StarPiece> piece) const;
+  // The fewest events through the stages after the relayout, from `piece` on
+  // the relayout's output tensor to the key's output sub-digit `output`.
+  unsigned fromBreak(std::optional<StarPiece> piece,
+                     std::optional<SubDigit> output) const;
+
+private:
+  // The state of none in `before` and `after`, which are over the states of the
+  // application's step.
+  unsigned none;
+  EventMatrix before, after;
+  // The states of the key's sub-digits that the step's atoms are made of.
+  std::map<SubDigit, unsigned> subDigitStates;
+  // The states of the star pieces on the relayout's input and output tensors.
+  std::map<StarPiece, unsigned> beforeStates, afterStates;
+};
 
 // A summary of the rule steps of a key.
 struct Structure {

@@ -690,7 +690,110 @@ void minInApplication(Table &table, const KeySides &sides,
     }
 }
 
+// The tables of the keys of `graph`'s occurrences, in occurrence order.
+SmallVector<OccurrenceTable>
+occurrenceTablesOf(StructureCache &structures,
+                   DerivationCache::Access &derivation,
+                   const StepGraph &graph) {
+  return llvm::map_to_vector(
+      graph.occurrences, [&](const StepGraph::Occurrence &occurrence) {
+        return OccurrenceTable{
+            structures.table(derivation, occurrence.key),
+            !ruleStepIndexesOf(derivation.expander, occurrence.key).empty()};
+      });
+}
+
+// The product of the occurrence matrices of `occurrences`, in order, over the
+// states of the step: the identity when there are none.
+EventMatrix stageMatrix(const StepStates &states, const StepGraph &graph,
+                        ArrayRef<StepGraph::Occurrence> occurrences,
+                        ArrayRef<OccurrenceTable> occurrenceTables) {
+  EventMatrix product(states.size(), states.size());
+  for (unsigned state = 0; state < states.size(); ++state)
+    product.at(state, state) = 0;
+  for (auto [occurrence, occurrenceTable] :
+       llvm::zip_equal(occurrences, occurrenceTables))
+    product = product.compose(
+        occurrenceMatrix(states, graph, occurrence, occurrenceTable));
+  return product;
+}
+
 } // namespace
+
+StageEvents::StageEvents(DerivationCache::Access &derivation,
+                         StructureCache &structures,
+                         const Application &application, unsigned relayout) {
+  BottomUpExpander &expander = derivation.expander;
+  const StepGraph &graph = expander.graph(application.step);
+  ArrayRef<int64_t> axisExtents =
+      expander.key(application.step.key).getRoles().getAxisExtents();
+  StepStates states(graph);
+  none = states.none();
+
+  // The states of the key's sub-digits that the step's atoms are made of.
+  for (size_t axis = 0; axis < axisExtents.size(); ++axis)
+    for (auto [digit, pieces] : llvm::zip_equal(
+             graph.external[axis], atomSubDigits(graph, axisExtents, axis)))
+      for (auto [piece, subDigit] : llvm::enumerate(pieces))
+        subDigitStates.try_emplace(subDigit, states.state(digit, piece));
+
+  // The states of the star pieces on the relayout's two tensors.
+  llvm::IntEqClasses stars = pairedDigitStars(expander, graph);
+  auto addStarPieces = [&](unsigned tensor,
+                           std::map<StarPiece, unsigned> &pieces) {
+    for (DigitId digit : graph.tensors[tensor])
+      for (size_t piece = 0; piece < states.numPieces(digit); ++piece)
+        pieces.try_emplace({stars.findLeader(digit), piece},
+                           states.state(digit, piece));
+  };
+  const StepGraph::Occurrence &occurrence = graph.occurrences[relayout];
+  addStarPieces(occurrence.tensorIndices.front(), beforeStates);
+  addStarPieces(occurrence.tensorIndices.back(), afterStates);
+
+  SmallVector<OccurrenceTable> occurrenceTables =
+      occurrenceTablesOf(structures, derivation, graph);
+  ArrayRef<StepGraph::Occurrence> occurrences = graph.occurrences;
+  before = stageMatrix(states, graph, occurrences.take_front(relayout),
+                       ArrayRef(occurrenceTables).take_front(relayout));
+  after = stageMatrix(states, graph, occurrences.drop_front(relayout + 1),
+                      ArrayRef(occurrenceTables).drop_front(relayout + 1));
+}
+
+unsigned StageEvents::toBreak(std::optional<SubDigit> input,
+                              std::optional<StarPiece> piece) const {
+  unsigned row = none, column = none;
+  if (input) {
+    auto found = subDigitStates.find(*input);
+    if (found == subDigitStates.end())
+      return EventMatrix::kImpossible;
+    row = found->second;
+  }
+  if (piece) {
+    auto found = beforeStates.find(*piece);
+    if (found == beforeStates.end())
+      return EventMatrix::kImpossible;
+    column = found->second;
+  }
+  return before.at(row, column);
+}
+
+unsigned StageEvents::fromBreak(std::optional<StarPiece> piece,
+                                std::optional<SubDigit> output) const {
+  unsigned row = none, column = none;
+  if (piece) {
+    auto found = afterStates.find(*piece);
+    if (found == afterStates.end())
+      return EventMatrix::kImpossible;
+    row = found->second;
+  }
+  if (output) {
+    auto found = subDigitStates.find(*output);
+    if (found == subDigitStates.end())
+      return EventMatrix::kImpossible;
+    column = found->second;
+  }
+  return after.at(row, column);
+}
 
 unsigned addEvents(unsigned lhs, unsigned rhs) {
   return lhs == Table::kImpossible || rhs == Table::kImpossible
@@ -766,14 +869,9 @@ Table StructureCache::buildTable(DerivationCache::Access &derivation,
 
   Table table = makeTable(sides, axisSubDigits);
   fillBaseStep(table, propagationKey);
-  for (auto [graph, external] : llvm::zip_equal(graphs, externals)) {
-    SmallVector<OccurrenceTable> occurrenceTables;
-    for (const StepGraph::Occurrence &occurrence : graph->occurrences)
-      occurrenceTables.push_back(
-          {this->table(derivation, occurrence.key),
-           !ruleStepIndexesOf(expander, occurrence.key).empty()});
-    minInApplication(table, sides, *graph, external, occurrenceTables);
-  }
+  for (auto [graph, external] : llvm::zip_equal(graphs, externals))
+    minInApplication(table, sides, *graph, external,
+                     occurrenceTablesOf(*this, derivation, *graph));
   return table;
 }
 

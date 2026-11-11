@@ -12,14 +12,6 @@ namespace {
 
 constexpr unsigned kImpossible = Table::kImpossible;
 
-// The index of `subDigit` in `list`, or nullopt when it is not listed.
-std::optional<size_t> indexIn(ArrayRef<SubDigit> list, SubDigit subDigit) {
-  auto found = llvm::find(list, subDigit);
-  if (found == list.end())
-    return std::nullopt;
-  return found - list.begin();
-}
-
 // Whether the class's stars are on the relayout's tensors, as batch or as
 // digits of the occurrence's key axes.
 bool classIsOnRelayout(const Application &application, size_t classIndex,
@@ -79,9 +71,10 @@ public:
 };
 
 // Each mesh digit, in canonical order, takes the free slot of the mask and of
-// its extent that costs it the fewest events (to the slot from its sub-digit at
-// the key's input, and from it to its sub-digit at the key's output), or holds
-// nothing when that is cheaper. Ties go to the slot its input sub-digit has,
+// its extent that costs it the fewest events in the stages after the relayout
+// (from the slot to its sub-digit at the key's output), or holds nothing when
+// that is cheaper. The stages before the relayout do not depend on the choice
+// (BreakSite::toBreak). Ties go to the slot its input sub-digit has,
 // then the one its output sub-digit has, then any other slot, then nothing.
 class GreedyPlacement : public PlacementPolicy {
 public:
@@ -95,8 +88,7 @@ public:
       std::optional<unsigned> bestSlot;
       std::optional<Score> best;
       auto consider = [&](std::optional<unsigned> slot, unsigned preference) {
-        unsigned events =
-            addEvents(site.toBreak(digit, slot), site.fromBreak(digit, slot));
+        unsigned events = site.fromBreak(digit, slot);
         if (events == kImpossible)
           return;
         Score score{events, preference};
@@ -240,8 +232,7 @@ public:
                const BreakPair &pair) const {
     // The relayout's own input tensor sets the payload.
     const StepGraph &graph = expander.graph(application.step);
-    const StepGraph::Occurrence &occurrence =
-        graph.occurrences[pair.relayout];
+    const StepGraph::Occurrence &occurrence = graph.occurrences[pair.relayout];
     int64_t elements = 1;
     for (size_t digit : graph.tensors[occurrence.tensorIndices.front()])
       elements *= graph.digitExtents[digit];
@@ -319,7 +310,8 @@ ApplicationSlots slotsOf(BottomUpExpander &expander,
               result.slots.size());
           if (fresh)
             result.slots.push_back({subDigit.extent, std::nullopt, std::nullopt,
-                                    classOf(subDigit)});
+                                    classOf(subDigit), stars.findLeader(digit),
+                                    piece});
           Slot &slot = result.slots[found->second];
           std::optional<SubDigit> &member = isInput ? slot.input : slot.output;
           assert(!member && "a star piece has one digit per side");
@@ -336,36 +328,25 @@ ApplicationSlots slotsOf(BottomUpExpander &expander,
 // Break sites
 //===----------------------------------------------------------------------===//
 
-unsigned BreakSite::toBreak(size_t meshDigit,
-                            std::optional<unsigned> slot) const {
-  std::optional<size_t> row = table.noneInput();
-  if (key.in[meshDigit])
-    row = indexIn(table.inputs, *key.in[meshDigit]);
-  std::optional<size_t> column = table.noneOutput();
-  if (slot && slots.slots[*slot].output)
-    column = indexIn(table.outputs, *slots.slots[*slot].output);
-  if (!row || !column)
-    return kImpossible;
-  return table.at(*row, *column);
+unsigned BreakSite::toBreak(size_t meshDigit) const {
+  std::optional<StarPiece> piece;
+  if (input[meshDigit])
+    piece = slots.slots[*input[meshDigit]].star();
+  return events.toBreak(key.in[meshDigit], piece);
 }
 
 unsigned BreakSite::fromBreak(size_t meshDigit,
                               std::optional<unsigned> slot) const {
-  std::optional<size_t> row = table.noneInput();
-  if (slot && slots.slots[*slot].input)
-    row = indexIn(table.inputs, *slots.slots[*slot].input);
-  std::optional<size_t> column = table.noneOutput();
-  if (key.out[meshDigit])
-    column = indexIn(table.outputs, *key.out[meshDigit]);
-  if (!row || !column)
-    return kImpossible;
-  return table.at(*row, *column);
+  std::optional<StarPiece> piece;
+  if (slot)
+    piece = slots.slots[*slot].star();
+  return events.fromBreak(piece, key.out[meshDigit]);
 }
 
 std::optional<unsigned> excessOf(const BreakSite &site, const SlotLayout &out) {
   unsigned total = 0;
   for (size_t digit = 0; digit < out.size(); ++digit)
-    total = addEvents(total, addEvents(site.toBreak(digit, out[digit]),
+    total = addEvents(total, addEvents(site.toBreak(digit),
                                        site.fromBreak(digit, out[digit])));
   if (total == kImpossible)
     return std::nullopt;
@@ -399,9 +380,8 @@ endSlotsOf(const ExploreKey &key, const Application &application,
     }
     if (key.out[digit]) {
       std::optional<unsigned> slot = find(key.out[digit], false);
-      if (slot &&
-          classIsOnRelayout(application, slots.slots[*slot].classIndex,
-                            relayout))
+      if (slot && classIsOnRelayout(application, slots.slots[*slot].classIndex,
+                                    relayout))
         outputEnd[digit] = slot;
     }
   }
@@ -450,7 +430,6 @@ Proposals proposeBreaks(DerivationCache::Access &derivation,
   BottomUpExpander &expander = derivation.expander;
   StructureCache &structures = getStructureCache(context);
   ChargeCache &charges = getChargeCache(context);
-  const Table &table = structures.table(derivation, key.key);
   const ChargeFrontier &frontier =
       charges.frontier(derivation, key.key, options.depth,
                        *options.frontierPolicy, options.frontierSize, pricer);
@@ -482,8 +461,9 @@ Proposals proposeBreaks(DerivationCache::Access &derivation,
       auto ends = endSlotsOf(key, application, slots, relayout);
       if (!ends)
         continue;
+      StageEvents events(derivation, structures, application, relayout);
       BreakSite site{key,
-                     table,
+                     events,
                      application,
                      slots,
                      relayout,

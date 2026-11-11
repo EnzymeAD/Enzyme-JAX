@@ -34,6 +34,13 @@ struct Slot {
   std::optional<SubDigit> input, output;
   // The index of the application's class the slot is in.
   size_t classIndex;
+  // The star's leader among the step's digits (pairedDigitStars) and the
+  // piece's index within the digits that carry it: what finds the slot's digit
+  // on any tensor of the step.
+  unsigned leader;
+  size_t piece;
+
+  StarPiece star() const { return {leader, piece}; }
 };
 
 struct ApplicationSlots {
@@ -66,20 +73,21 @@ struct BreakPair {
 // `outputEnd` is the slot of each mesh digit's sub-digit at the key's output.
 struct BreakSite {
   const ExploreKey &key;
-  const Table &table;
+  const StageEvents &events;
   const Application &application;
   const ApplicationSlots &slots;
   unsigned relayout;
   SlotLayout input, outputEnd;
 
-  // The fewest events a mesh digit needs around a slot held at the relayout, or
-  // around no slot when `slot` is nullopt. kImpossible when the key's table has
-  // no event for the pair.
-  //   - `toBreak`: from the digit's sub-digit at the key's input to the slot's
-  //     output member.
-  //   - `fromBreak`: from the slot's input member to the digit's sub-digit at
-  //     the key's output.
-  unsigned toBreak(size_t meshDigit, std::optional<unsigned> slot) const;
+  // The fewest events a mesh digit needs through the application's own stages
+  // (StageEvents), or kImpossible when a stage cannot carry it.
+  //   - `toBreak`: the stages before the relayout, from the digit's sub-digit
+  //     at the key's input to the slot it holds at the relayout's input
+  //     (`input` is derived, so this does not depend on the layout proposed).
+  //   - `fromBreak`: the stages after it, from the slot the digit holds at the
+  //     relayout's output (nullopt for none) to its sub-digit at the key's
+  //     output.
+  unsigned toBreak(size_t meshDigit) const;
   unsigned fromBreak(size_t meshDigit, std::optional<unsigned> slot) const;
 };
 
@@ -111,9 +119,10 @@ const PlacementPolicy *lookupPlacementPolicy(StringRef name);
 SmallVector<StringRef> placementPolicyNames();
 
 // The total, over the mesh digits, of the fewest events each one needs through
-// the relayout: from its sub-digit at the key's input to the output member of
-// its slot, and from the input member of its slot to its sub-digit at the key's
-// output. Nullopt when some digit has no such event.
+// the application's stages around the relayout: from its sub-digit at the
+// key's input to its slot at the relayout's input, and from its slot at the
+// relayout's output to its sub-digit at the key's output. Nullopt when some
+// digit has no such event.
 //
 // This is the whole count, not the part beyond the key's own ends, and a digit
 // may hold no slot at a cost of one event on each side. So under the current
