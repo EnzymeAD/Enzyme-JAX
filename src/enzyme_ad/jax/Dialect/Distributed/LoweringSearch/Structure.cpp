@@ -367,7 +367,7 @@ SmallVector<size_t> selectApplications(ArrayRef<Application> applications) {
 
 // A selected application with more than kMaxClasses classes is a fatal error,
 // as there is no fallback for merging classes. Unselected applications are not
-// checked: nothing reads their classes.
+// checked here; a consumer that expands one checks the classes it reads.
 void checkClassCount(const Application &application) {
   if (application.classes.size() > kMaxClasses)
     llvm::report_fatal_error(
@@ -386,30 +386,6 @@ void checkClassCount(const Application &application) {
 // digit; the product along the chain is the application's table, and a key's
 // table is the elementwise least over its base step and all applications.
 //===----------------------------------------------------------------------===//
-
-constexpr unsigned kImpossible = Table::kImpossible;
-
-unsigned addEvents(unsigned lhs, unsigned rhs) {
-  return lhs == kImpossible || rhs == kImpossible ? kImpossible : lhs + rhs;
-}
-
-// The key axes that tensors carry on each side, in order of first appearance.
-struct KeySides {
-  SmallVector<size_t> inputs, outputs;
-};
-
-KeySides keySidesOf(OperatorAxesAttr roles) {
-  auto axesOf = [&](bool isResult) {
-    SmallVector<size_t> axes;
-    for (sdy::TensorMappingAttr mapping : roles.getMappings(isResult))
-      for (sdy::DimMappingAttr dimension : mapping.getDimMappings())
-        for (int64_t axis : dimension.getFactorIndices())
-          if (!llvm::is_contained(axes, axis))
-            axes.push_back(axis);
-    return axes;
-  };
-  return {axesOf(false), axesOf(true)};
-}
 
 // The canonical sub-digits of key axis `axis`, major-first.
 SmallVector<SubDigit> canonicalSubDigits(size_t axis, uint64_t extent) {
@@ -715,6 +691,25 @@ void minInApplication(Table &table, const KeySides &sides,
 }
 
 } // namespace
+
+unsigned addEvents(unsigned lhs, unsigned rhs) {
+  return lhs == Table::kImpossible || rhs == Table::kImpossible
+             ? Table::kImpossible
+             : lhs + rhs;
+}
+
+KeySides keySidesOf(OperatorAxesAttr roles) {
+  auto axesOf = [&](bool isResult) {
+    SmallVector<size_t> axes;
+    for (sdy::TensorMappingAttr mapping : roles.getMappings(isResult))
+      for (sdy::DimMappingAttr dimension : mapping.getDimMappings())
+        for (int64_t axis : dimension.getFactorIndices())
+          if (!llvm::is_contained(axes, axis))
+            axes.push_back(axis);
+    return axes;
+  };
+  return {axesOf(false), axesOf(true)};
+}
 
 SmallVector<unsigned> ruleStepIndexesOf(BottomUpExpander &expander, KeyId key) {
   SmallVector<unsigned> indexes;

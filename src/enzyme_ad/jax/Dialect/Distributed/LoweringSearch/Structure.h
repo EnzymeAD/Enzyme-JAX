@@ -108,6 +108,13 @@ SmallVector<SmallVector<SubDigit>> atomSubDigits(const StepGraph &graph,
                                                  ArrayRef<int64_t> axisExtents,
                                                  size_t axis);
 
+// The key axes that tensors carry on each side, in order of first appearance.
+struct KeySides {
+  SmallVector<size_t> inputs, outputs;
+};
+
+KeySides keySidesOf(OperatorAxesAttr roles);
+
 // The indexes of the rule steps of `key` among its steps.
 SmallVector<unsigned> ruleStepIndexesOf(BottomUpExpander &expander, KeyId key);
 
@@ -174,6 +181,9 @@ struct Table {
     return events.at(input, output);
   }
 };
+
+// The sum of two event counts, kImpossible when either is.
+unsigned addEvents(unsigned lhs, unsigned rhs);
 
 // A summary of the rule steps of a key.
 struct Structure {

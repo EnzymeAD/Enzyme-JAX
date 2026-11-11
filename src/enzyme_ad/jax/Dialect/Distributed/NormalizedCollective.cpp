@@ -29,6 +29,14 @@ AtomLabel atomOf(const CollectiveAtoms &atoms, const ResolvedFactor &factor) {
 
 } // namespace
 
+int64_t elementBytesOf(Type type) {
+  // A complex element is two components, each as wide as its element type;
+  // getIntOrFloatBitWidth asserts on a complex type.
+  if (auto complex = dyn_cast<ComplexType>(type))
+    return 2 * elementBytesOf(complex.getElementType());
+  return (type.getIntOrFloatBitWidth() + 7) / 8;
+}
+
 // A pair (L -> R) sends input digit L to output digit R, so `in` is read from
 // pairs with the atom as L and `out` from pairs with it as R. in Tile means
 // (atom -> OutTile atom), a gather into the tile; out Tile means (InTile atom
@@ -394,15 +402,7 @@ normalizeCollective(DistributedCollectiveOp collective,
             return std::nullopt;
           }
 
-  Type elementType = inputType.getElementType();
-  // A complex element is two components, each as wide as its element type;
-  // getIntOrFloatBitWidth asserts on a complex type.
-  unsigned bits = isa<ComplexType>(elementType)
-                      ? 2 * cast<ComplexType>(elementType)
-                                .getElementType()
-                                .getIntOrFloatBitWidth()
-                      : elementType.getIntOrFloatBitWidth();
-  int64_t elementBytes = (bits + 7) / 8;
+  int64_t elementBytes = elementBytesOf(inputType.getElementType());
 
   ReductionKind kind = ReductionKind::None;
   for (Region &body : collective.getReductionBodies()) {

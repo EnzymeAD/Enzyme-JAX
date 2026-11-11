@@ -1366,7 +1366,43 @@ def PrintExplorePass
     mesh that the search prices the key at. A mesh digit that holds a batch
     digit at one end and anything different at the other is an error. The
     program is left unchanged.
+
+    With `proposals`, a key whose ends are admitted and which has rule steps
+    also gets the break candidates its charges propose, appended to the remark:
+
+      applications            the key's applications in the charges' order,
+                              `expand` for the first `explore-applications`
+      slots of <application>  the application's slots: the input and output
+                              sub-digit each is, and its class
+      pool <n>                every candidate: application, relayout occurrence,
+                              the slot each mesh digit holds at the relayout's
+                              input (derived) and output (placed), and the
+                              excess, the total events the mesh digits need
+                              through the relayout
+      survivors <n> at excess <e>
+                              the candidates at the least excess with the mean
+                              price of their relayout over the samples
+                              (surrogate, ns), ranked by it
+      chosen <n>              the first `explore-layouts` survivors
+
+    Applications are ordered by the count pricer's charge frontiers
+    (pointwise-min, size 4, recursive) at `move-price`.
   }];
+  let options = [
+    Option<"proposals", "proposals", "bool", "false",
+           "Also report the break candidates of keys with rule steps">,
+    Option<"exploreApplications", "explore-applications", "unsigned", "3",
+           "How many applications, in charge order, are expanded">,
+    Option<"exploreLayouts", "explore-layouts", "unsigned", "2",
+           "How many candidates are chosen after the filter and ranking">,
+    Option<"maskProposalName", "mask-proposal", "std::string",
+           "\"class-patterns\"",
+           "The policy that proposes which slots a relayout's output holds">,
+    Option<"placementName", "placement", "std::string", "\"greedy\"",
+           "The policy that places mesh digits on a mask's slots">,
+    Option<"movePrice", "move-price", "double", "2.0",
+           "The price of one move for ordering applications">,
+  ];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
     "mlir::func::FuncDialect"

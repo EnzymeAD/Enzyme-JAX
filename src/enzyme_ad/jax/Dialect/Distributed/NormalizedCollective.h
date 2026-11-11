@@ -3,6 +3,8 @@
 
 #include "CollectiveAtoms.h"
 
+#include "mlir/IR/Types.h"
+
 #include <cassert>
 #include <cstdint>
 #include <optional>
@@ -185,6 +187,10 @@ const char *toString(ReductionKind kind);
 // descriptions and element bytes have equal normal forms.
 std::string
 describeNormalizedCollective(const NormalizedCollective &normalized);
+
+// The bytes of one element of `type`: an integer or float rounded up to whole
+// bytes, or a complex of them.
+int64_t elementBytesOf(Type type);
 
 // Builds the normal form of an atomic collective.
 //
