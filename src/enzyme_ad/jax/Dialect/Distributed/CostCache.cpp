@@ -70,6 +70,13 @@ void CostCache::insertUnit(llvm::StringRef key, UnitEntry entry) {
   units.insert(key, std::move(entry));
 }
 
+std::optional<CostCache::TermEntry> CostCache::lookupTerm(llvm::StringRef key) {
+  return terms.lookup(key);
+}
+void CostCache::insertTerm(llvm::StringRef key, TermEntry entry) {
+  terms.insert(key, std::move(entry));
+}
+
 CostCache &getCostCache(MLIRContext *context) {
   auto *dialect = context->getLoadedDialect<DistributedDialect>();
   assert(dialect && "the distributed dialect must be loaded");

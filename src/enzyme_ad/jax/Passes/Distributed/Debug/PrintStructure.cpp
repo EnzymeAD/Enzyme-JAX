@@ -1,11 +1,13 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 
+#include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/DerivationCache.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/DerivationPareto.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Structure.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/TermPricer.h"
 
 namespace mlir::enzyme::distributed {
 
@@ -121,6 +123,14 @@ struct PrintStructurePass
         getDerivationCache(&getContext()).use();
     BottomUpExpander &expander = derivation.expander;
     StructureCache &cache = getStructureCache(&getContext());
+    std::optional<TermPricer> pricer;
+    if (priceTerms) {
+      FailureOr<CostSetup> setup = resolveCostSetup(getOperation());
+      if (failed(setup))
+        return signalPassFailure();
+      pricer.emplace(*setup);
+    }
+    bool priced = true;
     getOperation()->walk([&](Operation *op) {
       KeyId key;
       if (auto term = dyn_cast<GrammarTermOp>(op)) {
@@ -162,7 +172,51 @@ struct PrintStructurePass
         printTable(os, cache.table(derivation, key));
         op->emitRemark() << text;
       }
+      if (pricer && !printTermPrices(*pricer, derivation, key, op))
+        priced = false;
     });
+    if (!priced)
+      signalPassFailure();
+  }
+
+  // The price of `key`'s base term with nothing held, with the first mesh
+  // digit holding a batch digit, and, for a twiddle, holding a role digit, as a
+  // remark on `op`. Only registered kinds other than relayout have a base term
+  // priced here. Returns false when a price fails.
+  static bool printTermPrices(TermPricer &pricer,
+                              DerivationCache::Access &derivation, KeyId key,
+                              Operation *op) {
+    const PropagationKey &propagationKey = derivation.expander.key(key);
+    StringAttr kind = propagationKey.getKind();
+    if (kind == "relayout" ||
+        !getGrammarRegistry(kind.getContext()).lookup(kind.getValue()))
+      return true;
+    std::string text;
+    llvm::raw_string_ostream os(text);
+    os << "term price of ";
+    propagationKey.print(os);
+    bool ok = true;
+    auto print = [&](StringRef label, FailureOr<double> price) {
+      if (failed(price)) {
+        ok = false;
+        return;
+      }
+      os << "\n  " << label << " " << llvm::formatv("{0:f3}", *price).str();
+    };
+    print("all-local", pricer.priceAllLocal(derivation, key, op->getLoc()));
+    if (!getPhysicalAxes(pricer.getSetup().mesh).empty()) {
+      print("one held batch digit",
+            pricer.price(derivation, key,
+                         pricer.holdingBatchDigit(propagationKey, 0),
+                         op->getLoc()));
+      if (kind == "twiddle")
+        if (std::optional<TermAssignment> held =
+                pricer.holdingRoleDigit(propagationKey, 0))
+          print("one held role digit",
+                pricer.price(derivation, key, *held, op->getLoc()));
+    }
+    op->emitRemark() << text;
+    return ok;
   }
 };
 

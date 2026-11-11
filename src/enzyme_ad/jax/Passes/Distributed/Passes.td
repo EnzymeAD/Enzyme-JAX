@@ -1317,13 +1317,23 @@ def PrintStructurePass
     is a registered grammar kind also gets a remark with its event table: a
     row per input sub-digit (`<axis>:<extent>@<stride>`) and one for none, and
     a column per output sub-digit and one for none, each entry the fewest
-    events or `x` when impossible. The program is left unchanged.
+    events or `x` when impossible. With `price-terms`, each reported op's key
+    whose kind is a registered grammar kind other than relayout also gets a
+    remark with the latency of its base term at the all-local assignment and
+    with the first mesh digit holding a batch digit, and, for a twiddle, a role
+    digit, priced from the key alone.
+    The program is left unchanged.
   }];
   let options = [
     Option<"allApplications", "all-applications", "bool", "false",
            "List every application with its classes, not only the selected">,
     Option<"tables", "tables", "bool", "false",
            "Also report each key's event table">,
+    Option<"priceTerms", "price-terms", "bool", "false",
+           "Also report the price of each registered key's base term (not "
+           "relayout), with nothing held and with the first mesh digit "
+           "holding a batch digit or, for a twiddle, a role digit (needs a "
+           "unique physical mesh)">,
   ];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",

@@ -101,6 +101,21 @@ struct MaterializedPlan {
 OperatorAxesAttr getBatchedRoles(OperatorAxesAttr roles,
                                  ArrayRef<int64_t> batchExtents);
 
+// A copy of the dft `term` with the batched roles of `batchExtents`
+// (getBatchedRoles), built at `builder`: a dft's base case reads its batch
+// from its roles.
+GrammarTermOp buildBatchedDft(OpBuilder &builder, GrammarTermOp term,
+                              ArrayRef<int64_t> batchExtents);
+
+// The operation to lower `term`'s base case on at `assignment`: the term, or
+// for a dft its batched copy (buildBatchedDft at `builder`). Fails, with an
+// error at `errorLocation`, when the kind's base case doesn't admit the
+// assignment. `term` must be of a registered kind.
+FailureOr<Operation *> prepareLoweringOp(OpBuilder &builder, GrammarTermOp term,
+                                         ArrayRef<int64_t> batchExtents,
+                                         const TermAssignment &assignment,
+                                         Location errorLocation);
+
 // The string of `contract` on the axes of the key that `refined`'s axes went
 // to through `axisMap` (as internKey returns it); `keyExtents` are the key
 // axes' extents. `refined` must have one axis per digit of extent above 1 of

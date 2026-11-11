@@ -143,6 +143,10 @@ FailureOr<std::string> unitCacheKey(DistributedKernelOp unit,
                                     const CostSetup &setup,
                                     const MeshCostParams &meshParams);
 
+// The part of a cache key that tells meshes of the same shape apart by device
+// numbering: the id strides of `setup`'s physical axes.
+std::string meshStridesKey(const CostSetup &setup);
+
 // Prices a kernel's lowered single-device program through the shared
 // CostCache, without lowering the module the kernel sits in.
 //
@@ -177,8 +181,17 @@ public:
   explicit KernelCostQuery(CostSetup setup,
                            llvm::StringRef dumpKernelModulesTo = "");
 
+  const CostSetup &getSetup() const { return setup; }
+
   // The cost of `kernel`, whose slots `reading` gives (meshFromKernel).
   KernelCost price(DistributedKernelOp kernel, const KernelReading &reading);
+
+  // The latency of the base case of `entry`, which must have one, lowered on
+  // `op` at `assignment`. A non-empty `dumpKernelModulesTo` writes the
+  // simplified module as `<dumpStem>-<unique>.mlir`. Fails with errors emitted.
+  FailureOr<double> lowerTerm(const GrammarKindEntry &entry, Operation *op,
+                              const TermAssignment &assignment,
+                              llvm::StringRef dumpStem);
 
 private:
   // Lowers `kernel` at `reading` in a scratch module and annotates it through
@@ -202,13 +215,6 @@ private:
   FailureOr<CostCache::UnitEntry> planUnit(Operation *op,
                                            const TermAssignment &contract,
                                            llvm::StringRef unitKey);
-  // The latency of the base case of `entry` lowered on `op` at `assignment`,
-  // through the text level of the cache. A non-empty `dumpKernelModulesTo`
-  // writes the simplified module as `<dumpStem>-<unique>.mlir`. Fails with
-  // errors emitted.
-  FailureOr<double> lowerTerm(const GrammarKindEntry &entry, Operation *op,
-                              const TermAssignment &assignment,
-                              llvm::StringRef dumpStem);
 
   CostSetup setup;
   MeshCostParams meshParams;

@@ -538,34 +538,6 @@ TensorAssignment layOutTensor(const PlanDigits &digits,
   return tensor;
 }
 
-// A copy of the dft `term` with the batched roles of `batchExtents`
-// (getBatchedRoles), built at `builder`.
-GrammarTermOp buildBatchedDft(OpBuilder &builder, GrammarTermOp term,
-                              ArrayRef<int64_t> batchExtents) {
-  OperatorAxesAttr batchedRoles =
-      getBatchedRoles(term.getRoles(), batchExtents);
-  DerivationBuilder derivation(builder, term.getLoc());
-  SmallVector<AxisFactor> factors;
-  SmallVector<OperatorAxis> operatorAxes;
-  for (int64_t extent : batchedRoles.getAxisExtents()) {
-    factors.push_back(derivation.newAxis(extent));
-    operatorAxes.push_back(derivation.product({factors.back()}));
-  }
-  SmallVector<AxisFactor> inputFactors;
-  for (sdy::DimMappingAttr dimension :
-       batchedRoles.getMappings(/*isResult=*/false)[0].getDimMappings())
-    for (int64_t axis : dimension.getFactorIndices())
-      inputFactors.push_back(factors[axis]);
-  Type elementType = getElementTypes(term).first.front();
-  DerivationTensor input = derivation.input(elementType, inputFactors);
-  DerivationTensor output =
-      derivation.term("dft", {input}, operatorAxes, batchedRoles,
-                      term.getParams().value_or(nullptr), {elementType})[0];
-  return cast<GrammarTermOp>(cast<DerivationTensorOp>(output.getDefiningOp())
-                                 .getDefinition()
-                                 .getDefiningOp());
-}
-
 // Places the contract's mesh digits on every tensor of the materialized plan
 // by the rule above, and gives each term its assignment: its role dimensions,
 // then one dimension per batch atom, then the unit's batch dimensions.
@@ -611,7 +583,6 @@ LogicalResult placeTermsOnce(Operation *op, MaterializedPlan &materialized,
   batchedBuilder.setInsertionPointToStart(
       materialized.batchedTerms->addEntryBlock());
 
-  const GrammarRegistry &registry = getGrammarRegistry(op->getContext());
   for (size_t index = 0; index < chain.terms.size(); ++index) {
     GrammarTermOp term = chain.terms[index];
     DerivationTensorOp input = term.getTensor(/*isOutput=*/false, 0);
@@ -678,21 +649,14 @@ LogicalResult placeTermsOnce(Operation *op, MaterializedPlan &materialized,
         extent *= digits.extents[digit];
       batchExtents.push_back(extent);
     }
-    Operation *loweringOp = term;
-    if (term.getKind() == "dft")
-      loweringOp = buildBatchedDft(batchedBuilder, term, batchExtents);
-    const GrammarKindEntry *entry = registry.lookup(term.getKind());
-    assert(entry && "a derivation's terms are of registered kinds");
-    if (entry->admits && !entry->admits(loweringOp, assignment))
-      return op->emitError()
-             << "the plan's " << term.getKind() << " term " << index
-             << " doesn't admit its assignment: "
-             << describeTensorPlacement(assignment.inputs.front()) << " -> "
-             << describeTensorPlacement(assignment.outputs.front());
+    FailureOr<Operation *> loweringOp = prepareLoweringOp(
+        batchedBuilder, term, batchExtents, assignment, op->getLoc());
+    if (failed(loweringOp))
+      return failure();
 
     materialized.plan.kinds.push_back(term.getKind().str());
     materialized.plan.assignments.push_back(std::move(assignment));
-    materialized.loweringOps.push_back(loweringOp);
+    materialized.loweringOps.push_back(*loweringOp);
     materialized.terms.push_back(term);
     materialized.termViews.push_back(std::move(views));
     materialized.batchExtents.push_back(std::move(batchExtents));
@@ -1053,6 +1017,50 @@ OperatorAxesAttr getBatchedRoles(OperatorAxesAttr roles,
   llvm::append_range(extents, batchExtents);
   return OperatorAxesAttr::get(roles.getContext(), extents, {inputDims},
                                {outputDims});
+}
+
+GrammarTermOp buildBatchedDft(OpBuilder &builder, GrammarTermOp term,
+                              ArrayRef<int64_t> batchExtents) {
+  OperatorAxesAttr batchedRoles =
+      getBatchedRoles(term.getRoles(), batchExtents);
+  DerivationBuilder derivation(builder, term.getLoc());
+  SmallVector<AxisFactor> factors;
+  SmallVector<OperatorAxis> operatorAxes;
+  for (int64_t extent : batchedRoles.getAxisExtents()) {
+    factors.push_back(derivation.newAxis(extent));
+    operatorAxes.push_back(derivation.product({factors.back()}));
+  }
+  SmallVector<AxisFactor> inputFactors;
+  for (sdy::DimMappingAttr dimension :
+       batchedRoles.getMappings(/*isResult=*/false)[0].getDimMappings())
+    for (int64_t axis : dimension.getFactorIndices())
+      inputFactors.push_back(factors[axis]);
+  Type elementType = getElementTypes(term).first.front();
+  DerivationTensor input = derivation.input(elementType, inputFactors);
+  DerivationTensor output =
+      derivation.term("dft", {input}, operatorAxes, batchedRoles,
+                      term.getParams().value_or(nullptr), {elementType})[0];
+  return cast<GrammarTermOp>(cast<DerivationTensorOp>(output.getDefiningOp())
+                                 .getDefinition()
+                                 .getDefiningOp());
+}
+
+FailureOr<Operation *> prepareLoweringOp(OpBuilder &builder, GrammarTermOp term,
+                                         ArrayRef<int64_t> batchExtents,
+                                         const TermAssignment &assignment,
+                                         Location errorLocation) {
+  Operation *loweringOp = term;
+  if (term.getKind() == "dft")
+    loweringOp = buildBatchedDft(builder, term, batchExtents);
+  const GrammarKindEntry *entry =
+      getGrammarRegistry(term.getContext()).lookup(term.getKind());
+  assert(entry && "a derivation's terms are of registered kinds");
+  if (entry->admits && !entry->admits(loweringOp, assignment))
+    return emitError(errorLocation)
+           << "the " << term.getKind() << " term doesn't admit its assignment: "
+           << describeTensorPlacement(assignment.inputs.front()) << " -> "
+           << describeTensorPlacement(assignment.outputs.front());
+  return loweringOp;
 }
 
 std::string describeTensorPlacement(const TensorAssignment &tensor) {

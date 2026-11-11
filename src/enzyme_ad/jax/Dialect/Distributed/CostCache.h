@@ -81,6 +81,14 @@ public:
     std::string rejection;
   };
 
+  // A key's base term priced at one assignment (TermPricer.h), or why it
+  // couldn't be. Exactly one is set.
+  struct TermEntry {
+    // Nanoseconds.
+    std::optional<double> latency;
+    std::string rejection;
+  };
+
   // Structural kernel level: a key over a kernel's fingerprint, canonical
   // slots, backend and target, to its text key or rejection.
   std::optional<StructuralEntry> lookupStructural(llvm::StringRef key);
@@ -118,6 +126,11 @@ public:
   std::optional<UnitEntry> lookupUnit(llvm::StringRef key);
   void insertUnit(llvm::StringRef key, UnitEntry entry);
 
+  // Term level: a key over a propagation key and a base-case assignment of it,
+  // the backend and the target, to the base case's price (TermPricer).
+  std::optional<TermEntry> lookupTerm(llvm::StringRef key);
+  void insertTerm(llvm::StringRef key, TermEntry entry);
+
 private:
   template <typename Entry> struct Level {
     std::mutex mutex;
@@ -141,6 +154,7 @@ private:
   Level<CollectiveEntry> collectives;
   Level<std::shared_ptr<const Frontier>> collectiveFrontiers;
   Level<UnitEntry> units;
+  Level<TermEntry> terms;
 };
 
 // The cache of the DistributedDialect, which must be loaded in `context`.

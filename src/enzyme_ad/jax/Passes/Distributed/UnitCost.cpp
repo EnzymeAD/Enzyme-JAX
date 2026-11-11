@@ -13,6 +13,13 @@
 
 namespace mlir::enzyme::distributed {
 
+std::string meshStridesKey(const CostSetup &setup) {
+  std::string strides = "id strides ";
+  for (PhysicalCommAxisType axis : getPhysicalAxes(setup.mesh))
+    strides += std::to_string(axis.getIdStride()) + ",";
+  return strides;
+}
+
 FailureOr<std::string> unitCacheKey(DistributedKernelOp unit,
                                     const TermAssignment &contract,
                                     const CostSetup &setup,
@@ -20,17 +27,11 @@ FailureOr<std::string> unitCacheKey(DistributedKernelOp unit,
   FailureOr<std::string> fingerprint = kernelFingerprint(unit);
   if (failed(fingerprint))
     return failure();
-  // The mesh enters the key through its device numbering as well as its
-  // parameters: two meshes of the same shape and different axis strides place
-  // the contract's digits on different devices.
-  std::string meshStrides;
-  for (PhysicalCommAxisType axis : getPhysicalAxes(setup.mesh))
-    meshStrides += std::to_string(axis.getIdStride()) + ",";
   return sha256Hex(
       *fingerprint + "\n" +
       mlir::debugString(printTermAssignment(unit.getContext(), contract)) +
       "\n" + setup.backend->name().str() + "\n" + setup.target.cacheKey() +
-      "\n" + meshParamsKey(meshParams) + "\nid strides " + meshStrides);
+      "\n" + meshParamsKey(meshParams) + "\n" + meshStridesKey(setup));
 }
 
 KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
