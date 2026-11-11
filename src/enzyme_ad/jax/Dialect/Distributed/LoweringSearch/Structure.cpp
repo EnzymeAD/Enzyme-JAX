@@ -25,7 +25,6 @@ using DigitStars = llvm::IntEqClasses;
 
 // Kind names the structure treats specially.
 constexpr StringLiteral kDftKind = "dft";
-constexpr StringLiteral kRelayoutKind = "relayout";
 
 // Whether the kind's roles pair input dimension i with output dimension i,
 // digit for digit: a dft's transformed dimensions, and a relayout's, which
@@ -138,6 +137,8 @@ SmallVector<axis::AxisAtom> canonicalAtoms(uint64_t extent) {
   return *atoms;
 }
 
+} // namespace
+
 // The sub-digits of each atom of key axis `axis`, whose extent is `extent`
 // and whose atoms have the given extents (major-first): see SubDigit.
 SmallVector<SmallVector<SubDigit>>
@@ -165,6 +166,14 @@ subDigitsOfAtoms(size_t axis, uint64_t extent, ArrayRef<uint64_t> atomExtents) {
   return subDigits;
 }
 
+llvm::IntEqClasses pairedDigitStars(BottomUpExpander &expander,
+                                    const StepGraph &graph) {
+  DigitStars stars(graph.digitExtents.size());
+  for (const StepGraph::Occurrence &occurrence : graph.occurrences)
+    joinPairedDigits(stars, graph, occurrence, expander.key(occurrence.key));
+  return stars;
+}
+
 // The sub-digits of each atom of key axis `axis` of the step whose graph is
 // `graph`.
 SmallVector<SmallVector<SubDigit>> atomSubDigits(const StepGraph &graph,
@@ -176,6 +185,8 @@ SmallVector<SmallVector<SubDigit>> atomSubDigits(const StepGraph &graph,
       });
   return subDigitsOfAtoms(axis, axisExtents[axis], atomExtents);
 }
+
+namespace {
 
 // The step's classes: the sub-digits of the key's axes grouped by the role
 // tuple of their atom's root star.
@@ -224,9 +235,7 @@ SmallVector<Class> classesOf(BottomUpExpander &expander, StepRef step,
 // breaks.
 Application buildApplication(BottomUpExpander &expander, StepRef step,
                              const StepGraph &graph) {
-  DigitStars stars(graph.digitExtents.size());
-  for (const StepGraph::Occurrence &occurrence : graph.occurrences)
-    joinPairedDigits(stars, graph, occurrence, expander.key(occurrence.key));
+  DigitStars stars = pairedDigitStars(expander, graph);
 
   Application application;
   application.step = step;
@@ -365,15 +374,6 @@ void checkClassCount(const Application &application) {
         "not yet implemented: coarsening a structure with more than " +
         Twine(kMaxClasses) + " classes (found " +
         Twine(application.classes.size()) + ")");
-}
-
-// The indexes of the rule steps of `key` among its steps.
-SmallVector<unsigned> ruleStepIndexesOf(BottomUpExpander &expander, KeyId key) {
-  SmallVector<unsigned> indexes;
-  for (auto [index, step] : llvm::enumerate(expander.steps(key)))
-    if (!step.isBase())
-      indexes.push_back(index);
-  return indexes;
 }
 
 //===----------------------------------------------------------------------===//
@@ -715,6 +715,14 @@ void minInApplication(Table &table, const KeySides &sides,
 }
 
 } // namespace
+
+SmallVector<unsigned> ruleStepIndexesOf(BottomUpExpander &expander, KeyId key) {
+  SmallVector<unsigned> indexes;
+  for (auto [index, step] : llvm::enumerate(expander.steps(key)))
+    if (!step.isBase())
+      indexes.push_back(index);
+  return indexes;
+}
 
 EventMatrix EventMatrix::compose(const EventMatrix &next) const {
   assert(columns == next.numRows() && "matrices compose over the same states");

@@ -1404,4 +1404,45 @@ def PrintPrimitiveFootprintsPass
   }];
 }
 
+def PrintChargesPass
+    : Pass<"distributed-print-charges", "::mlir::ModuleOp"> {
+  let summary = "Debug pass: reports the charge frontier of each derivable "
+                "op's key as remarks.";
+  let description = [{
+    Attaches a remark to each op, or grammar term, whose key has derivation
+    rules. The remark gives the key and its charge frontier, built at `depth`,
+    reduced to `frontier-size` summaries by `policy`, and priced by the count
+    pricer (1 per key that is not a relayout).
+
+    - Each summary gives its local cost, its move count per input and output
+      sub-digit (`<axis>:<extent>@<stride>`, `inf` if unshardable), and the
+      steps it stands for with their weights.
+    - `candidates` also lists the candidates the frontier was reduced from,
+      after the summaries.
+    - `estimates` also lists, for each held sub-digit, its estimate at
+      `move-price` and the key's applications in ascending estimate order.
+
+    The program is left unchanged.
+  }];
+  let options = [
+    Option<"depth", "depth", "std::string", "\"recursive\"",
+           "How far below a key's applications entries recurse: "
+           "recursive or root">,
+    Option<"policy", "policy", "std::string", "\"pointwise-min\"",
+           "The frontier population policy: pointwise-min or evict-by-local">,
+    Option<"frontierSize", "frontier-size", "unsigned", "4",
+           "The most summaries kept per key">,
+    Option<"candidates", "candidates", "bool", "false",
+           "List the candidates the frontier is reduced from">,
+    Option<"estimates", "estimates", "bool", "false",
+           "List the estimate and application order at each held sub-digit">,
+    Option<"movePrice", "move-price", "double", "2.0",
+           "The price of one move for the estimates">,
+  ];
+  let dependentDialects = [
+    "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
+    "mlir::func::FuncDialect"
+  ];
+}
+
 #endif // ENZYME_AD_JAX_DISTRIBUTED_PASSES

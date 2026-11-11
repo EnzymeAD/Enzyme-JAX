@@ -31,6 +31,9 @@ def DistributedDialect : Dialect {
     // The legality table of the lowering search's explore keys, used under the
     // derivation cache's access.
     Legality &getLegality();
+    // The per-key charge frontiers of the lowering search, used under the
+    // derivation cache's access.
+    ChargeCache &getChargeCache();
 
   private:
     std::unique_ptr<GrammarRegistry> grammarRegistry;
@@ -38,6 +41,7 @@ def DistributedDialect : Dialect {
     std::unique_ptr<CostCache> costCache;
     std::unique_ptr<StructureCache> structureCache;
     std::unique_ptr<Legality> legality;
+    std::unique_ptr<ChargeCache> chargeCache;
 
   public:
   }];

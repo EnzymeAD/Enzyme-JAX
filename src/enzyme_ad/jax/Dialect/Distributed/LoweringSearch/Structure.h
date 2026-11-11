@@ -3,6 +3,8 @@
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/DerivationCache.h"
 
+#include "llvm/ADT/IntEqClasses.h"
+
 #include <limits>
 #include <tuple>
 #include <unordered_map>
@@ -89,6 +91,32 @@ struct Application {
   // layout can change, so the stages of the application lie between them.
   SmallVector<unsigned> breaks;
 };
+
+// The kind name of a relayout, which moves digits between layouts without
+// computing.
+inline constexpr StringLiteral kRelayoutKind = "relayout";
+
+// The sub-digits of each atom of key axis `axis`, whose extent is `extent`
+// and whose atoms have the given extents (major-first): see SubDigit. An atom
+// of extent 1 has none.
+SmallVector<SmallVector<SubDigit>>
+subDigitsOfAtoms(size_t axis, uint64_t extent, ArrayRef<uint64_t> atomExtents);
+
+// The sub-digits of each atom of key axis `axis` of the step whose graph is
+// `graph`.
+SmallVector<SmallVector<SubDigit>> atomSubDigits(const StepGraph &graph,
+                                                 ArrayRef<int64_t> axisExtents,
+                                                 size_t axis);
+
+// The indexes of the rule steps of `key` among its steps.
+SmallVector<unsigned> ruleStepIndexesOf(BottomUpExpander &expander, KeyId key);
+
+// The digits of a step's graph joined into stars: the digits that one piece of
+// the operator's index space takes through the step. Paired dimensions (a dft's
+// or a relayout's input and output dimensions) join their digits. A digit that
+// several occurrences share is already one digit. Query with findLeader().
+llvm::IntEqClasses pairedDigitStars(BottomUpExpander &expander,
+                                    const StepGraph &graph);
 
 // A dense matrix of event counts, row-major, with kImpossible where no
 // events can achieve the transition.

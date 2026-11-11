@@ -45,6 +45,8 @@ class CostCache;
 class StructureCache;
 // Defined in LoweringSearch/Legality.h.
 class Legality;
+// Defined in LoweringSearch/Charges.h.
+class ChargeCache;
 } // namespace mlir::enzyme::distributed
 
 // Include the dialect
