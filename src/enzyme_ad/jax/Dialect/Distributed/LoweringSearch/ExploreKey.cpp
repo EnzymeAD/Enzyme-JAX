@@ -150,10 +150,11 @@ exploreKeyOfContract(Operation *op, const GrammarDescription &description,
                                 "not hold at the other";
     if (batch)
       continue;
+    auto meshExtent = digit.extent;
     auto held = [&](const SideHold &hold) -> std::optional<SubDigit> {
       if (hold.kind == SideHold::Kind::None)
         return std::nullopt;
-      assert(hold.subDigit.extent == static_cast<uint64_t>(digit.extent) &&
+      assert(hold.subDigit.extent == static_cast<uint64_t>(meshExtent) &&
              "a held digit has its mesh digit's extent");
       return hold.subDigit;
     };
