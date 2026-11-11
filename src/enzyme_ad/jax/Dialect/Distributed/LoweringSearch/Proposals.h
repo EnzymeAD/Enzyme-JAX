@@ -124,10 +124,10 @@ SmallVector<StringRef> placementPolicyNames();
 // relayout's output to its sub-digit at the key's output. Nullopt when some
 // digit has no such event.
 //
-// This is the whole count, not the part beyond the key's own ends, and a digit
-// may hold no slot at a cost of one event on each side. So under the current
-// excess and the greedy placement the candidates of a pool typically tie, and
-// the filter on the least excess keeps the whole pool.
+// This is the whole count, not the part beyond the key's own ends. Each
+// stage's events come from the application's own stage matrices, so a digit
+// that holds no slot costs what the stages charge for dropping it, and is
+// impossible where they cannot.
 std::optional<unsigned> excessOf(const BreakSite &site, const SlotLayout &out);
 
 // One candidate of a key.

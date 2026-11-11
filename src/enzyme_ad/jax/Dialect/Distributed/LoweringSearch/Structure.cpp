@@ -742,9 +742,11 @@ StageEvents::StageEvents(DerivationCache::Access &derivation,
   auto addStarPieces = [&](unsigned tensor,
                            std::map<StarPiece, unsigned> &pieces) {
     for (DigitId digit : graph.tensors[tensor])
-      for (size_t piece = 0; piece < states.numPieces(digit); ++piece)
-        pieces.try_emplace({stars.findLeader(digit), piece},
-                           states.state(digit, piece));
+      for (size_t piece = 0; piece < states.numPieces(digit); ++piece) {
+        [[maybe_unused]] auto [found, fresh] = pieces.try_emplace(
+            {stars.findLeader(digit), piece}, states.state(digit, piece));
+        assert(fresh && "a star piece has one digit per tensor");
+      }
   };
   const StepGraph::Occurrence &occurrence = graph.occurrences[relayout];
   addStarPieces(occurrence.tensorIndices.front(), beforeStates);

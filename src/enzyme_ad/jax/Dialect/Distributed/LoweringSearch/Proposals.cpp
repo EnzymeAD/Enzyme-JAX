@@ -363,8 +363,9 @@ std::optional<unsigned> excessOf(const BreakSite &site, const SlotLayout &out) {
 namespace {
 
 // The input and output-end layouts of `key`'s mesh digits over `slots`, as
-// BreakSite describes them. Nullopt when the key's input holds a sub-digit
-// that the application has no slot for: the application cannot hold it.
+// BreakSite describes them. Nullopt when the key's input or output holds a
+// sub-digit that the application has no slot for: the application cannot hold
+// it.
 std::optional<std::pair<SlotLayout, SlotLayout>>
 endSlotsOf(const ExploreKey &key, const Application &application,
            const ApplicationSlots &slots, unsigned relayout) {
@@ -387,8 +388,10 @@ endSlotsOf(const ExploreKey &key, const Application &application,
     }
     if (key.out[digit]) {
       std::optional<unsigned> slot = find(key.out[digit], false);
-      if (slot && classIsOnRelayout(application, slots.slots[*slot].classIndex,
-                                    relayout))
+      if (!slot)
+        return std::nullopt;
+      if (classIsOnRelayout(application, slots.slots[*slot].classIndex,
+                            relayout))
         outputEnd[digit] = slot;
     }
   }
