@@ -1,0 +1,177 @@
+#ifndef ENZYME_AD_JAX_DIALECT_DISTRIBUTED_LOWERINGSEARCH_EXPLORE_H
+#define ENZYME_AD_JAX_DIALECT_DISTRIBUTED_LOWERINGSEARCH_EXPLORE_H
+
+#include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Legality.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Proposals.h"
+
+#include <functional>
+#include <unordered_map>
+#include <vector>
+
+namespace mlir::enzyme::distributed {
+
+// Explore: for a key (a non-batched sub-problem with its end layouts), a few
+// complete plans, each priced exactly at the key's sampled bindings and
+// summarised so that it can be priced at any binding.
+//
+// A plan is one way to derive the key: its base step, or a rule step with the
+// layouts around its relayout, whose other occurrences are child keys, each
+// with its own frontier. The key's frontier holds the plans that win at some
+// sample, filled with plans that are close to the best.
+
+// A collective of a plan, as the collective memo prices it: an identity-free
+// mask, the mesh digit of the summary's key that each of its digits is, and
+// the per-device payload.
+struct SummaryCollective {
+  Mask mask;
+  SmallVector<size_t> meshDigits;
+  int64_t payloadBytes;
+};
+
+// What a plan costs at any binding of its key's mesh digits: kernels (which do
+// not depend on the binding) and the collectives its relayouts need.
+struct Summary {
+  Cost kernels = 0;
+  SmallVector<SummaryCollective> collectives;
+};
+
+// The frontier plan a plan uses for one occurrence of its step.
+struct ChildPlan {
+  // The occurrence's index in the step.
+  unsigned occurrence;
+  ExploreKey key;
+  // Into the frontier of `key`.
+  unsigned index;
+  // The plan's mesh digit that each mesh digit of `key` is.
+  SmallVector<size_t> parentDigit;
+};
+
+// One way to derive a key.
+struct FramePlan {
+  // The key's base step or one of its rule steps.
+  StepRef step;
+  // A rule step's break: the layouts around its one relayout.
+  SmallVector<BreakPair> breaks;
+  // A rule step's other occurrences, in occurrence order.
+  SmallVector<ChildPlan> children;
+  // The base step's kernel latency, in ns.
+  Cost kernel = 0;
+  // The break's collective, unless it moves nothing.
+  std::optional<SummaryCollective> relayout;
+};
+
+struct FrontierEntry {
+  FramePlan plan;
+  Summary summary;
+};
+
+// At most `ExploreOptions::frontierSize` entries, ordered by their mean price
+// over the key's samples.
+using ExploreFrontier = std::vector<FrontierEntry>;
+
+// U: the price in ns of `summary` with its key's mesh digits on the physical
+// axes `binding` gives, summed over the kernels and every collective. Infinite
+// when a collective cannot be planned.
+double priceSummary(const Summary &summary, const SurrogateTarget &target,
+                    const MeshBinding &binding);
+
+struct ExploreOptions {
+  // Applications, break layouts and the policies that propose them.
+  ProposalOptions proposals;
+  // K: the most plans a frontier keeps.
+  unsigned frontierSize = 4;
+  // A plan within this multiple of the cheapest mean may fill the frontier.
+  double band = 1.5;
+};
+
+// The registered pointwise-min charges, class-patterns masks and greedy
+// placement. The other options keep their declared defaults.
+ExploreOptions defaultExploreOptions();
+
+// The price of a key's base term at an assignment, in ns; fails with its own
+// diagnostic.
+using TermPrice =
+    std::function<FailureOr<double>(KeyId, const TermAssignment &)>;
+
+// What explore prices against.
+struct ExploreTarget {
+  SurrogateTarget collectives;
+  // The physical mesh that kernel assignments name.
+  FlatSymbolRefAttr mesh;
+  TermPrice priceTerm;
+  // Prices a key's base term with every mesh digit local, for the charge
+  // frontiers that order applications.
+  Pricer chargePricer;
+};
+
+// The explored frontiers of the keys of one target, memoised on the canonical
+// explore key. It works under the derivation cache's access, whose expander
+// the keys belong to. A key that reaches itself is a fatal error.
+//
+// Frontiers hold only the plans they keep: the alternatives a key tried are
+// not stored.
+class ExploreCache {
+public:
+  ExploreCache(ExploreTarget target, ExploreOptions options);
+
+  // The frontier of `key`, whose ends must be admitted by some derivation
+  // (Legality) and which is in canonical form (canonicalExploreKey), so the
+  // frontier's mesh digits are the key's. Fails, with a diagnostic at `loc`,
+  // when a base term of this key or of a child cannot be priced, or legality
+  // fails for a child key. References stay valid for the life of the cache.
+  FailureOr<const ExploreFrontier *>
+  explore(DerivationCache::Access &derivation, const ExploreKey &key,
+          Location loc);
+
+  // Checks U at every sample of every explored key's plans against the plan
+  // priced part by part: the base kernel, the relayout and each child plan at
+  // the binding translated into the child's mesh digits. Emits an error at
+  // `loc` for the first plan that differs, and returns how many (plan, sample)
+  // pairs were checked.
+  FailureOr<size_t> checkU(Location loc);
+
+private:
+  struct KeyHash {
+    size_t operator()(const ExploreKey &key) const { return hash_value(key); }
+  };
+
+  // A plan with its price at each of its key's samples.
+  struct PricedPlan {
+    FramePlan plan;
+    SmallVector<double> prices;
+  };
+
+  // The plan's price at `binding`, which gives the mesh digits of the plan's
+  // key, summed part by part: its kernel, its relayout, and each child plan at
+  // the binding translated into the child's mesh digits.
+  double partsPrice(const FramePlan &plan, const MeshBinding &binding) const;
+
+  // The plan's summary: its own parts and those of its child plans, with the
+  // children's mesh digits renamed to the plan's.
+  Summary summaryOf(const FramePlan &plan) const;
+
+  FailureOr<const ExploreFrontier *> build(DerivationCache::Access &derivation,
+                                           const ExploreKey &key, Location loc);
+
+  // Appends the plans that `candidate`, a break of one of `key`'s
+  // applications, gives: one for every combination of the frontier plans of
+  // its occurrences' keys. Appends nothing, and succeeds, when the candidate
+  // cannot be carried out: a layout one of the child keys cannot describe or
+  // that no derivation of it admits, or a child with no plan.
+  LogicalResult expandCandidate(DerivationCache::Access &derivation,
+                                const ExploreKey &key,
+                                ArrayRef<MeshBinding> samples,
+                                const ApplicationSlots &slots,
+                                const Candidate &candidate,
+                                std::vector<PricedPlan> &plans, Location loc);
+
+  ExploreTarget target;
+  ExploreOptions options;
+  std::unordered_map<ExploreKey, ExploreFrontier, KeyHash> memo;
+  // The keys being explored, innermost last.
+  SmallVector<ExploreKey> exploring;
+};
+
+} // namespace mlir::enzyme::distributed
+
+#endif // ENZYME_AD_JAX_DIALECT_DISTRIBUTED_LOWERINGSEARCH_EXPLORE_H

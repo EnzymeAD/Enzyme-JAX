@@ -795,6 +795,15 @@ unsigned StageEvents::fromBreak(std::optional<StarPiece> piece,
   return after.at(row, column);
 }
 
+Table baseStepTable(const Table &shape, const PropagationKey &key) {
+  Table base;
+  base.inputs = shape.inputs;
+  base.outputs = shape.outputs;
+  base.events = EventMatrix(shape.inputs.size() + 1, shape.outputs.size() + 1);
+  fillBaseStep(base, key);
+  return base;
+}
+
 unsigned addEvents(unsigned lhs, unsigned rhs) {
   return lhs == Table::kImpossible || rhs == Table::kImpossible
              ? Table::kImpossible

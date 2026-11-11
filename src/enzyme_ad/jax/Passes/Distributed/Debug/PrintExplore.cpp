@@ -7,11 +7,14 @@
 #include <set>
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/CostCache.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Explore.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Legality.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Proposals.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/UnitPlan.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/TermPricer.h"
 
 namespace mlir::enzyme::distributed {
 
@@ -78,6 +81,10 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
           "explore-applications and explore-layouts must be at least 1");
       return signalPassFailure();
     }
+    if (frontierSize == 0) {
+      getOperation()->emitError("frontier-size must be at least 1");
+      return signalPassFailure();
+    }
     // The op to describe and its assignment: a derivation unit's body op at
     // its kernel's contract, or an op carrying the assignment itself.
     std::vector<std::pair<Operation *, TermAssignment>> subjects;
@@ -117,6 +124,7 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
 
   const MaskProposal *maskProposal = nullptr;
   const PlacementPolicy *placement = nullptr;
+  std::shared_ptr<TermPricer> termPricer;
 
   LogicalResult printKey(Operation *op, const TermAssignment &contract) {
     FailureOr<TypedDescription> described = describe(op);
@@ -152,7 +160,10 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
           binding, os, [&](size_t axis) { os << axis; }, " ");
       os << "]";
     }
-    if (!proposals || !*admitted || !hasBreaks(derivation, key)) {
+    bool proposing = proposals && *admitted && hasBreaks(derivation, key);
+    bool exploring =
+        (frontier || checkU) && *admitted && isGrammarKind(derivation, key);
+    if (!proposing && !exploring) {
       op->emitRemark() << text;
       return success();
     }
@@ -161,9 +172,164 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
     SmallVector<PhysicalCommAxisType> axes = getPhysicalAxes(mesh);
     CollectiveMemo memo(getCostCache(&getContext()),
                         mesh.getDeviceTarget().str());
-    printProposals(os, derivation, *explore, params, axes, memo);
+    SurrogateTarget collectives{memo, params, axes};
+    // Exploring prices kernels with the term pricer, so the proposals of the
+    // same run use the term pricer's all-local prices too.
+    Pricer pricer = countPricer(derivation.expander);
+    if (exploring) {
+      if (!termPricer) {
+        FailureOr<CostSetup> setup = resolveCostSetup(getOperation());
+        if (failed(setup))
+          return failure();
+        termPricer = std::make_shared<TermPricer>(*setup);
+      }
+      pricer = allLocalPricer(derivation);
+    }
+    if (proposing)
+      printProposals(os, derivation, *explore, collectives, pricer);
+    if (exploring && failed(printFrontier(os, derivation, *explore, op, mesh,
+                                          collectives, pricer)))
+      return failure();
     op->emitRemark() << text;
     return success();
+  }
+
+  // Prices a key's base term with every mesh digit local. A term that cannot
+  // be priced is reported by the term pricer and counts as infinite. Relayout
+  // keys cost 0: their collectives are priced apart, by the explore cache.
+  Pricer allLocalPricer(DerivationCache::Access &derivation) {
+    return [this, &derivation](KeyId key) -> Cost {
+      if (derivation.expander.key(key).getKind() == kRelayoutKind)
+        return 0;
+      FailureOr<double> price = termPricer->priceAllLocal(derivation, key);
+      return succeeded(price) ? *price : INFINITY;
+    };
+  }
+
+  static bool isGrammarKind(DerivationCache::Access &derivation, KeyId key) {
+    StringAttr kind = derivation.expander.key(key).getKind();
+    return getGrammarRegistry(kind.getContext()).lookup(kind.getValue());
+  }
+
+  LogicalResult
+  printFrontier(raw_ostream &os, DerivationCache::Access &derivation,
+                const ExploreKey &explore, Operation *op, PhysicalMeshOp mesh,
+                const SurrogateTarget &collectives, const Pricer &pricer) {
+    BottomUpExpander &expander = derivation.expander;
+    std::optional<MeshBinding> named;
+    if (!bindingAxes.empty()) {
+      named = parseBinding(op, explore, collectives);
+      if (!named)
+        return failure();
+    }
+    ExploreTarget target{
+        collectives, FlatSymbolRefAttr::get(mesh.getSymNameAttr()),
+        [&](KeyId key, const TermAssignment &assignment) {
+          return termPricer->price(derivation, key, assignment, op->getLoc());
+        },
+        pricer};
+    ExploreOptions options = defaultExploreOptions();
+    options.proposals = proposalOptions();
+    options.frontierSize = frontierSize;
+    ExploreCache cache(std::move(target), std::move(options));
+    FailureOr<const ExploreFrontier *> explored =
+        cache.explore(derivation, explore, op->getLoc());
+    if (failed(explored))
+      return failure();
+    if (checkU) {
+      FailureOr<size_t> checked = cache.checkU(op->getLoc());
+      if (failed(checked))
+        return failure();
+      os << "\ncheck-u: " << (*checked != 0 ? "checked" : "nothing to check");
+    }
+    if (!frontier)
+      return success();
+
+    SmallVector<MeshBinding> bindings = samples(explore, collectives.axes);
+    os << "\nfrontier " << (*explored)->size();
+    for (auto [index, entry] : llvm::enumerate(**explored)) {
+      const FramePlan &plan = entry.plan;
+      os << "\n  plan " << index << ": ";
+      printStep(os, expander, plan.step);
+      for (const BreakPair &pair : plan.breaks) {
+        os << "\n    relayout " << pair.relayout << " in ";
+        printSlotLayout(os, pair.in);
+        os << " out ";
+        printSlotLayout(os, pair.out);
+      }
+      for (const ChildPlan &child : plan.children) {
+        os << "\n    child " << child.occurrence << " "
+           << expander.key(child.key.key).getKind().getValue() << " plan "
+           << child.index;
+      }
+      os << "\n    summary: kernels ";
+      printNumber(os, entry.summary.kernels);
+      os << " collectives " << entry.summary.collectives.size();
+      for (const SummaryCollective &collective : entry.summary.collectives) {
+        os << "\n      collective: mesh digits [";
+        llvm::interleave(
+            collective.meshDigits, os, [&](size_t digit) { os << digit; }, " ");
+        os << "] payload " << collective.payloadBytes << " bytes";
+      }
+      os << "\n    U per sample:";
+      for (const MeshBinding &binding : bindings) {
+        os << " ";
+        printNumber(os, priceSummary(entry.summary, collectives, binding));
+      }
+      if (named) {
+        os << "\n    U at binding [";
+        llvm::interleave(
+            *named, os, [&](size_t axis) { os << axis; }, " ");
+        os << "]: ";
+        printNumber(os, priceSummary(entry.summary, collectives, *named));
+      }
+    }
+    return success();
+  }
+
+  // The named binding as a binding of `explore`'s mesh digits, or nullopt
+  // after an error on `op`.
+  std::optional<MeshBinding> parseBinding(Operation *op,
+                                          const ExploreKey &explore,
+                                          const SurrogateTarget &collectives) {
+    if (bindingAxes.size() != explore.numMeshDigits()) {
+      op->emitError() << "binding names " << bindingAxes.size()
+                      << " mesh digits but the key has "
+                      << explore.numMeshDigits();
+      return std::nullopt;
+    }
+    MeshBinding binding;
+    std::vector<uint64_t> remaining(collectives.axes.size());
+    for (auto [axis, type] : llvm::enumerate(collectives.axes))
+      remaining[axis] = type.getExtent();
+    for (auto [digit, axis] : llvm::enumerate(bindingAxes)) {
+      if (axis < 0 || static_cast<size_t>(axis) >= remaining.size()) {
+        op->emitError() << "binding names physical axis " << axis
+                        << " but the mesh has " << remaining.size();
+        return std::nullopt;
+      }
+      uint64_t extent = explore.meshExtents[digit];
+      if (remaining[axis] % extent != 0) {
+        op->emitError() << "binding puts mesh digit " << digit
+                        << " on physical axis " << axis
+                        << ", which has no room left for its extent " << extent;
+        return std::nullopt;
+      }
+      remaining[axis] /= extent;
+      binding.push_back(axis);
+    }
+    return binding;
+  }
+
+  ProposalOptions proposalOptions() const {
+    ProposalOptions options;
+    options.applications = exploreApplications;
+    options.layouts = exploreLayouts;
+    options.movePrice = movePrice;
+    options.frontierPolicy = lookupFrontierPolicy("pointwise-min");
+    options.masks = maskProposal;
+    options.placement = placement;
+    return options;
   }
 
   // Whether `key` has a rule step: a key that is only a base case has no
@@ -173,23 +339,12 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
   }
 
   void printProposals(raw_ostream &os, DerivationCache::Access &derivation,
-                      const ExploreKey &explore, const MeshCostParams &params,
-                      ArrayRef<PhysicalCommAxisType> axes,
-                      CollectiveMemo &memo) {
+                      const ExploreKey &explore,
+                      const SurrogateTarget &collectives,
+                      const Pricer &pricer) {
     BottomUpExpander &expander = derivation.expander;
-    const FrontierPolicy *frontierPolicy =
-        lookupFrontierPolicy("pointwise-min");
-    ProposalOptions options;
-    options.applications = exploreApplications;
-    options.layouts = exploreLayouts;
-    options.movePrice = movePrice;
-    options.frontierPolicy = frontierPolicy;
-    options.masks = maskProposal;
-    options.placement = placement;
-    Pricer pricer = countPricer(expander);
-    Proposals proposals =
-        proposeBreaks(derivation, &getContext(), explore, options, pricer,
-                      SurrogateTarget{memo, params, axes});
+    Proposals proposals = proposeBreaks(derivation, &getContext(), explore,
+                                        proposalOptions(), pricer, collectives);
 
     os << "\napplications";
     for (auto [index, expanded] : llvm::enumerate(proposals.applications)) {

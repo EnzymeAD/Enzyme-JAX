@@ -1387,6 +1387,28 @@ def PrintExplorePass
 
     Applications are ordered by the count pricer's charge frontiers
     (pointwise-min, size 4, recursive) at `move-price`.
+
+    With `frontier`, a key whose ends are admitted and whose kind is a grammar
+    kind is also explored (kernels are priced by the term pricer, so the
+    module needs a physical mesh with a cost backend), and its frontier is
+    appended:
+
+      frontier <n>            the plans kept, ascending by mean price
+        plan <i>: <step>      `base`, or a rule step with its break
+          relayout <r> in <slots> out <slots>
+          child <occurrence> <kind> plan <j>
+                              the plan of the child key's frontier that this occurrence uses
+          summary: kernels <ns> collectives <m>
+            collective: mesh digits [...] payload <bytes>
+          U per sample: ...   the summary priced at each sample, in ns
+          U at binding [...]: the same at the `binding` option's axes
+
+    In the same run the proposals use the term pricer's all-local prices
+    instead of the count pricer. `check-u` also explores the key, and fails
+    unless every explored plan's summary prices, at each sample of its key,
+    as its parts do (its kernel, its relayout and each child plan at the
+    binding renamed to the child's mesh digits); it reports `check-u: checked`,
+    or `check-u: nothing to check` when there is no plan to check.
   }];
   let options = [
     Option<"proposals", "proposals", "bool", "false",
@@ -1402,6 +1424,16 @@ def PrintExplorePass
            "The policy that places mesh digits on a mask's slots">,
     Option<"movePrice", "move-price", "double", "2.0",
            "The price of one move for ordering applications">,
+    Option<"frontier", "frontier", "bool", "false",
+           "Also explore the key and report its frontier of plans">,
+    Option<"frontierSize", "frontier-size", "unsigned", "4",
+           "The most plans a frontier keeps">,
+    Option<"checkU", "check-u", "bool", "false",
+           "Explore the key and fail unless U equals the parts' prices at "
+           "every sample of every explored plan">,
+    ListOption<"bindingAxes", "binding", "int64_t",
+               "With `frontier`, also report U of each plan with the mesh "
+               "digits on these physical axes (one per mesh digit)">,
   ];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",

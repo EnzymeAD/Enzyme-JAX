@@ -51,6 +51,28 @@ llvm::hash_code hash_value(const ExploreKey &key);
 // differ in nothing but the names of their mesh digits are equal afterwards.
 ExploreKey canonicalExploreKey(ExploreKey key);
 
+// A sub-problem entered from a parent key, in canonical form, and where its
+// mesh digits came from.
+struct ChildExploreKey {
+  ExploreKey key;
+  // The parent's mesh digit that each of `key`'s mesh digits is.
+  SmallVector<size_t> parentDigit;
+};
+
+// What a parent mesh digit holds at the two ends of a child sub-problem. A
+// digit that the child only carries as batch at both ends is not in the child's
+// mesh and is described by nullopt instead.
+struct ChildEnds {
+  std::optional<SubDigit> in, out;
+};
+
+// The canonical explore key of the sub-problem `key` entered from a parent
+// whose mesh digits have extents `parentExtents`, with `ends[digit]` what
+// parent mesh digit `digit` holds at the child's ends (nullopt: not in the
+// child's mesh). Digits tied in the canonical order keep the parent's order.
+ChildExploreKey childExploreKey(KeyId key, ArrayRef<uint64_t> parentExtents,
+                                ArrayRef<std::optional<ChildEnds>> ends);
+
 // A unit's contract read as an explore key, in canonical form. `description`
 // is the operator the unit lowers, interned as `key` with `axisMap` (see
 // BottomUpExpander::intern); `contract` is its assignment on a prime mesh

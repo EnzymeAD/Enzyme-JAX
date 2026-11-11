@@ -179,10 +179,36 @@ struct Table {
 
   size_t noneInput() const { return inputs.size(); }
   size_t noneOutput() const { return outputs.size(); }
+  // The row of the input sub-digit `held` (the none row for nullopt); nullopt
+  // when the key's input has no such sub-digit.
+  std::optional<size_t> rowOf(const std::optional<SubDigit> &held) const {
+    return indexOf(inputs, held, noneInput());
+  }
+  // The column of the output sub-digit `held`, likewise.
+  std::optional<size_t> columnOf(const std::optional<SubDigit> &held) const {
+    return indexOf(outputs, held, noneOutput());
+  }
   unsigned at(size_t input, size_t output) const {
     return events.at(input, output);
   }
+
+private:
+  static std::optional<size_t> indexOf(ArrayRef<SubDigit> list,
+                                       const std::optional<SubDigit> &held,
+                                       size_t none) {
+    if (!held)
+      return none;
+    const SubDigit *found = llvm::find(list, *held);
+    if (found == list.end())
+      return std::nullopt;
+    return found - list.begin();
+  }
 };
+
+// The event table of `key`'s base step alone, over the rows and columns of
+// `shape` (the key's table). A pair of ends costs 0 events exactly when the
+// base step holds them as they are.
+Table baseStepTable(const Table &shape, const PropagationKey &key);
 
 // The sum of two event counts, kImpossible when either is.
 unsigned addEvents(unsigned lhs, unsigned rhs);

@@ -34,10 +34,10 @@ struct Slot {
   std::optional<SubDigit> input, output;
   // The index of the application's class the slot is in.
   size_t classIndex;
-  // The star's leader among the step's digits (pairedDigitStars) and the
-  // piece's index within the digits that carry it: what finds the slot's digit
-  // on any tensor of the step.
+  // The star's leader among the step's digits (see pairedDigitStars).
   unsigned leader;
+  // The piece's index within the digits of the star that carry it. With the
+  // leader, this finds the slot's digit on any tensor of the step.
   size_t piece;
 
   StarPiece star() const { return {leader, piece}; }
@@ -154,6 +154,27 @@ struct ProposalOptions {
   const PlacementPolicy *placement = nullptr;
 };
 
+// The collective that takes a relayout's input layout to its output layout, in
+// the form the collective memo prices.
+struct RelayoutCollective {
+  Mask mask;
+  // The explore key's mesh digit of each digit of `mask`.
+  SmallVector<size_t> meshDigits;
+  // The per-device bytes of the input tile.
+  int64_t payloadBytes;
+};
+
+// The collective of the relayout that `pair` describes in the step `step`,
+// over the mesh digits of extents `meshExtents`. A slot is one piece of the
+// data that moves: the mesh digit holding it at the input (or the input tile,
+// when none does) sends it to the mesh digit holding it at the output (or the
+// output tile).
+RelayoutCollective relayoutCollectiveOf(BottomUpExpander &expander,
+                                        StepRef step,
+                                        const ApplicationSlots &slots,
+                                        ArrayRef<uint64_t> meshExtents,
+                                        const BreakPair &pair);
+
 // The target a relayout's price is taken at.
 struct SurrogateTarget {
   CollectiveMemo &memo;
@@ -162,6 +183,13 @@ struct SurrogateTarget {
   // to.
   ArrayRef<PhysicalCommAxisType> axes;
 };
+
+// The price in ns of `mask` with its digit `i` on the physical axis
+// `binding[meshDigits[i]]`, where `binding` is indexed by the explore key's
+// mesh digits; infinite when it cannot be planned.
+double priceCollective(const SurrogateTarget &target, const Mask &mask,
+                       ArrayRef<size_t> meshDigits, int64_t payloadBytes,
+                       ArrayRef<size_t> binding);
 
 struct Proposals {
   // The key's applications, charge order, with their estimates; the first

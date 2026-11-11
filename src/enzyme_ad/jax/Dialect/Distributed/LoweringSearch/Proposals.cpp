@@ -135,22 +135,14 @@ const SmallVector<std::unique_ptr<PlacementPolicy>> &placementPolicies() {
 // The relayout's price
 //===----------------------------------------------------------------------===//
 
-struct RelayoutCollective {
-  Mask mask;
-  // The mesh digit of each digit of `mask`.
-  SmallVector<size_t> meshDigits;
-  int64_t payloadBytes;
-};
-
-// The collective that takes `pair.in` to `pair.out` on `meshExtents`, and the
-// per-device bytes of its input tile. A slot is one piece of the data that
-// moves: the mesh digit holding it at the input (or the input tile, when none
-// does) sends it to the mesh digit holding it at the output (or the output
-// tile). `elements` are those of the whole input tensor.
-RelayoutCollective relayoutCollective(const ApplicationSlots &slots,
-                                      ArrayRef<uint64_t> meshExtents,
-                                      const BreakPair &pair,
-                                      int64_t elementBytes, int64_t elements) {
+// The collective of a relayout whose elements are `elementBytes` bytes and
+// whose whole input tensor has `elements` of them. relayoutCollectiveOf
+// supplies both from the step.
+RelayoutCollective collectiveOfElements(const ApplicationSlots &slots,
+                                        ArrayRef<uint64_t> meshExtents,
+                                        const BreakPair &pair,
+                                        int64_t elementBytes,
+                                        int64_t elements) {
   size_t numDigits = meshExtents.size();
   SmallVector<std::optional<size_t>> holderIn(slots.slots.size()),
       holderOut(slots.slots.size());
@@ -228,39 +220,18 @@ public:
   }
 
   // Infinite when a binding cannot plan the relayout.
-  double price(const Application &application, const ApplicationSlots &slots,
+  double price(StepRef step, const ApplicationSlots &slots,
                const BreakPair &pair) const {
-    // The relayout's own input tensor sets the payload.
-    const StepGraph &graph = expander.graph(application.step);
-    const StepGraph::Occurrence &occurrence = graph.occurrences[pair.relayout];
-    int64_t elements = 1;
-    for (size_t digit : graph.tensors[occurrence.tensorIndices.front()])
-      elements *= graph.digitExtents[digit];
-    int64_t elementBytes = elementBytesOf(
-        expander.key(occurrence.key).getInputElementTypes().front());
-    RelayoutCollective collective = relayoutCollective(
-        slots, key.meshExtents, pair, elementBytes, elements);
+    RelayoutCollective collective =
+        relayoutCollectiveOf(expander, step, slots, key.meshExtents, pair);
     if (collective.mask.digits.empty())
       return 0;
     double total = 0;
     for (const MeshBinding &binding : bindings) {
-      CostBinding costBinding;
-      costBinding.launch = target.params.launchLatency;
-      std::map<size_t, size_t> denseAxis;
-      for (size_t digit : collective.meshDigits) {
-        size_t axis = binding[digit];
-        auto [found, fresh] = denseAxis.try_emplace(axis, denseAxis.size());
-        if (fresh) {
-          costBinding.lambda.push_back(target.params.roundLatency[axis]);
-          costBinding.beta.push_back(target.params.bandwidth[axis]);
-        }
-        costBinding.axisOf.push_back(found->second);
-      }
-      std::optional<int64_t> price = target.memo.price(
-          collective.mask, costBinding, collective.payloadBytes);
-      if (!price)
+      total += priceCollective(target, collective.mask, collective.meshDigits,
+                               collective.payloadBytes, binding);
+      if (std::isinf(total))
         return INFINITY;
-      total += *price;
     }
     return total / bindings.size();
   }
@@ -273,6 +244,42 @@ private:
 };
 
 } // namespace
+
+RelayoutCollective relayoutCollectiveOf(BottomUpExpander &expander,
+                                        StepRef step,
+                                        const ApplicationSlots &slots,
+                                        ArrayRef<uint64_t> meshExtents,
+                                        const BreakPair &pair) {
+  // The relayout's own input tensor sets the payload.
+  const StepGraph &graph = expander.graph(step);
+  const StepGraph::Occurrence &occurrence = graph.occurrences[pair.relayout];
+  int64_t elements = 1;
+  for (size_t digit : graph.tensors[occurrence.tensorIndices.front()])
+    elements *= graph.digitExtents[digit];
+  int64_t elementBytes = elementBytesOf(
+      expander.key(occurrence.key).getInputElementTypes().front());
+  return collectiveOfElements(slots, meshExtents, pair, elementBytes, elements);
+}
+
+double priceCollective(const SurrogateTarget &target, const Mask &mask,
+                       ArrayRef<size_t> meshDigits, int64_t payloadBytes,
+                       ArrayRef<size_t> binding) {
+  CostBinding costBinding;
+  costBinding.launch = target.params.launchLatency;
+  std::map<size_t, size_t> denseAxis;
+  for (size_t digit : meshDigits) {
+    size_t axis = binding[digit];
+    auto [found, fresh] = denseAxis.try_emplace(axis, denseAxis.size());
+    if (fresh) {
+      costBinding.lambda.push_back(target.params.roundLatency[axis]);
+      costBinding.beta.push_back(target.params.bandwidth[axis]);
+    }
+    costBinding.axisOf.push_back(found->second);
+  }
+  std::optional<int64_t> price =
+      target.memo.price(mask, costBinding, payloadBytes);
+  return price ? static_cast<double>(*price) : INFINITY;
+}
 
 //===----------------------------------------------------------------------===//
 // Slots
@@ -499,9 +506,8 @@ Proposals proposeBreaks(DerivationCache::Access &derivation,
     if (candidate.excess != *result.minimumExcess)
       continue;
     StepRef step = candidate.step;
-    const Application &application = applicationOf(applications, step);
     result.survivors.push_back(
-        {candidate, surrogate.price(application, result.slots.at(step.index),
+        {candidate, surrogate.price(step, result.slots.at(step.index),
                                     candidate.breakPair)});
   }
   llvm::stable_sort(result.survivors, [](const auto &lhs, const auto &rhs) {

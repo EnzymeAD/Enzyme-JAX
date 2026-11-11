@@ -50,20 +50,41 @@ llvm::hash_code hash_value(const ExploreKey &key) {
   return hash;
 }
 
-ExploreKey canonicalExploreKey(ExploreKey key) {
-  SmallVector<size_t> order =
-      llvm::to_vector(llvm::seq<size_t>(0, key.numMeshDigits()));
-  llvm::stable_sort(order, [&](size_t lhs, size_t rhs) {
-    return std::tie(key.meshExtents[lhs], key.in[lhs], key.out[lhs]) <
-           std::tie(key.meshExtents[rhs], key.in[rhs], key.out[rhs]);
-  });
-  ExploreKey canonical{key.key, {}, {}, {}};
-  for (size_t digit : order) {
-    canonical.meshExtents.push_back(key.meshExtents[digit]);
-    canonical.in.push_back(key.in[digit]);
-    canonical.out.push_back(key.out[digit]);
+ChildExploreKey childExploreKey(KeyId key, ArrayRef<uint64_t> parentExtents,
+                                ArrayRef<std::optional<ChildEnds>> ends) {
+  ExploreKey explore{key, {}, {}, {}};
+  SmallVector<size_t> parentDigit;
+  for (auto [digit, held] : llvm::enumerate(ends)) {
+    if (!held)
+      continue;
+    parentDigit.push_back(digit);
+    explore.meshExtents.push_back(parentExtents[digit]);
+    explore.in.push_back(held->in);
+    explore.out.push_back(held->out);
   }
-  return canonical;
+  SmallVector<size_t> order =
+      llvm::to_vector(llvm::seq<size_t>(0, explore.numMeshDigits()));
+  llvm::stable_sort(order, [&](size_t lhs, size_t rhs) {
+    return std::tie(explore.meshExtents[lhs], explore.in[lhs],
+                    explore.out[lhs]) < std::tie(explore.meshExtents[rhs],
+                                                 explore.in[rhs],
+                                                 explore.out[rhs]);
+  });
+  ChildExploreKey child{{key, {}, {}, {}}, {}};
+  for (size_t index : order) {
+    child.key.meshExtents.push_back(explore.meshExtents[index]);
+    child.key.in.push_back(explore.in[index]);
+    child.key.out.push_back(explore.out[index]);
+    child.parentDigit.push_back(parentDigit[index]);
+  }
+  return child;
+}
+
+ExploreKey canonicalExploreKey(ExploreKey key) {
+  SmallVector<std::optional<ChildEnds>> ends;
+  for (size_t digit = 0; digit < key.numMeshDigits(); ++digit)
+    ends.push_back(ChildEnds{key.in[digit], key.out[digit]});
+  return childExploreKey(key.key, key.meshExtents, ends).key;
 }
 
 namespace {
