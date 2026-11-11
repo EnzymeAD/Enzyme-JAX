@@ -769,12 +769,14 @@ struct ContractOnKey {
   const InternedKey &key;
 };
 
-// The plan of the frontier string `frontierIndex` (whose value is `chosen`):
-// its witness derivation materialized and the contract placed on it. Fails,
-// with an error at `op`, when the derivation can't carry the contract.
+// The plan of the string `chosen`, the frontier string `frontierIndex` or,
+// with none, the key's base string: its witness derivation materialized and
+// the contract placed on it. The base string's witness is the base step, so
+// its plan is the single base-case term. Fails, with an error at `op`, when
+// the derivation can't carry the contract.
 FailureOr<MaterializedPlan> planOnString(Operation *op,
                                          const ContractOnKey &onKey,
-                                         unsigned frontierIndex,
+                                         std::optional<unsigned> frontierIndex,
                                          const CanonicalString &chosen) {
   MaterializedPlan materialized;
   SmallVector<Value> rootAxes;
@@ -785,7 +787,9 @@ FailureOr<MaterializedPlan> planOnString(Operation *op,
     plan.key = onKey.key.id;
     plan.frontierIndex = frontierIndex;
     plan.derivation =
-        derivation.engine.derivation(onKey.key.id, plan.frontierIndex);
+        frontierIndex
+            ? derivation.engine.derivation(onKey.key.id, *frontierIndex)
+            : getBaseDerivation(onKey.key.id);
     materialized.chosen = chosen;
     llvm::raw_string_ostream os(materialized.derivationText);
     printDerivation(os, derivation.expander, plan.derivation);
@@ -962,11 +966,12 @@ FailureOr<MaterializedPlan> choosePlan(Operation *op,
   if (failed(aligned))
     return failure();
 
-  // The frontier strings dominating the contract's, in frontier order, each
-  // with its index.
+  // The strings dominating the contract's, in the order they are tried: the
+  // base string, then the frontier's in frontier order, each with its frontier
+  // index (none for the base string).
   InternedKey key;
   std::optional<CanonicalString> string;
-  SmallVector<std::pair<unsigned, CanonicalString>> dominating;
+  SmallVector<std::pair<std::optional<unsigned>, CanonicalString>> dominating;
   {
     DerivationCache::Access derivation =
         getDerivationCache(op->getContext()).use();
@@ -980,8 +985,17 @@ FailureOr<MaterializedPlan> choosePlan(Operation *op,
         lookupFrontier(derivation, op, key.id);
     if (failed(frontier))
       return failure();
+    // The frontier holds the strings no other string dominates, so a key
+    // with derived strings usually has dropped its base string from it; the
+    // base string is tried directly so that a contract it admits is lowered as
+    // the operator itself. A base string that is on the frontier is tried once.
+    CanonicalString base = getBaseString(derivation, key.id);
+    bool baseDominates = StringDomain::dominates(base, *string);
+    if (baseDominates)
+      dominating.emplace_back(std::nullopt, base);
     for (auto [index, entry] : llvm::enumerate(*frontier))
-      if (StringDomain::dominates(entry.value, *string))
+      if (StringDomain::dominates(entry.value, *string) &&
+          !(baseDominates && entry.value == base))
         dominating.emplace_back(index, entry.value);
   }
   if (dominating.empty())
@@ -992,7 +1006,7 @@ FailureOr<MaterializedPlan> choosePlan(Operation *op,
   // Dominance is on the key's strings alone: it ignores the unit's peeled
   // batch axes and where placement puts the contract's mesh digits, so a
   // dominating string's derivation can still fail to place. Each is tried in
-  // frontier order and the first that places is the plan.
+  // order and the first that places is the plan.
   ContractOnKey onKey{contract, refined->description, *aligned, key};
   std::string failures;
   for (auto &[frontierIndex, chosen] : dominating) {
@@ -1012,7 +1026,9 @@ FailureOr<MaterializedPlan> choosePlan(Operation *op,
       placed->contract = readString;
       return placed;
     }
-    failures += "\n  string " + std::to_string(frontierIndex) + ": " + message;
+    failures += (frontierIndex ? "\n  string " + std::to_string(*frontierIndex)
+                               : std::string("\n  base string")) +
+                ": " + message;
   }
   return op->emitError() << "no derivation of " << kind
                          << " places this contract: "

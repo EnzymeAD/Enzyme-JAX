@@ -66,9 +66,10 @@ public:
     };
     // The plan's refined key in the context's DerivationCache and the index
     // of its string in the key's frontier, which give its derivation
-    // (ParetoDerivationEngine::derivation).
+    // (ParetoDerivationEngine::derivation); no index for the base string,
+    // whose derivation is the base step.
     unsigned key = 0;
-    unsigned frontierIndex = 0;
+    std::optional<unsigned> frontierIndex;
     std::vector<Term> terms;
     // The sum of the terms' latencies; empty when the unit was rejected.
     std::optional<double> latency;

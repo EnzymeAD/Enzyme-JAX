@@ -36,6 +36,10 @@ CanonicalString getBaseString(DerivationCache::Access &derivation, KeyId key) {
   return StringDomain::terminal(derivation.expander.key(key));
 }
 
+Derivation getBaseDerivation(KeyId key) {
+  return Derivation{StepRef{key, 0}, {}};
+}
+
 FailureOr<ArrayRef<ParetoEntry>>
 lookupFrontier(DerivationCache::Access &derivation, Operation *op, KeyId key) {
   return derivation.engine.set(key, op->getLoc());

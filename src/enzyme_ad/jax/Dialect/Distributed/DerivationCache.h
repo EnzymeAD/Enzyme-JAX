@@ -100,6 +100,10 @@ InternedKey internKey(DerivationCache::Access &derivation, Operation *op,
 // The key's base string.
 CanonicalString getBaseString(DerivationCache::Access &derivation, KeyId key);
 
+// The key's base derivation: its base step alone, which witnesses the base
+// string. A key's first step is its base step.
+Derivation getBaseDerivation(KeyId key);
+
 // The key's frontier, valid once the access is released (see
 // ParetoDerivationEngine::set). Fails, after the engine's diagnostic at `op`.
 FailureOr<ArrayRef<ParetoEntry>>

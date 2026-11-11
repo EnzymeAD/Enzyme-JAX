@@ -73,9 +73,12 @@ struct PrintUnitPlansPass
     Type elementType = Float32Type::get(unit.getContext());
     InFlightDiagnostic remark = unit.emitRemark();
     remark << "unit plan: contract " << mlir::debugString(plan->contract)
-           << " chose " << plan->plan.frontierIndex << ": "
-           << mlir::debugString(plan->chosen) << " by " << plan->derivationText
-           << " cost " << formatLatency(*cost.latency);
+           << " chose "
+           << (plan->plan.frontierIndex
+                   ? std::to_string(*plan->plan.frontierIndex)
+                   : "base")
+           << ": " << mlir::debugString(plan->chosen) << " by "
+           << plan->derivationText << " cost " << formatLatency(*cost.latency);
     for (auto [index, term, assignment] :
          llvm::enumerate(cost.unit->terms, plan->plan.assignments))
       remark << "\n  term " << index << " " << term.kind << ": "

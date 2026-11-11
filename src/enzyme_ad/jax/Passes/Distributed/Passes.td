@@ -1178,10 +1178,12 @@ def PrintUnitPlansPass
           cost <nanoseconds>
         term <i> <kind>: <input placement> -> <output placement> cost <ns>
 
-    where a placement lists each dimension's digit extents, a held digit
+    where `chose base:` replaces `chose <index>:` when the base string
+    dominates the contract and places (the plan is then the single base-case
+    term), a placement lists each dimension's digit extents, a held digit
     suffixed `@<mesh digit>`, and the unit's cost is the sum of its terms'. A
     unit with no plan or no price is an error carrying the reason (e.g. no
-    frontier string dominates its contract), and fails the pass.
+    string, base or frontier, dominates its contract), and fails the pass.
 
     The IR must be bound (every factor physical or device-local). It is left
     unchanged.

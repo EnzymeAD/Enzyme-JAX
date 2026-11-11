@@ -19,8 +19,9 @@ namespace mlir::enzyme::distributed {
 // choosePlan:
 // - refines the operator's description to the contract's digits and interns
 //   it, so the key's axes are the contract's digits;
-// - takes the key's frontier strings that dominate the contract's string
-//   (contractString), in frontier order;
+// - takes the key's base string, if it dominates the contract's string
+//   (contractString), then the key's frontier strings that do, in frontier
+//   order;
 // - for each in turn, materializes the derivation witnessing it into
 //   derivation IR and places the contract's mesh digits on each of its tensors
 //   (see placeTerms in UnitPlan.cpp), and stops at the first whose terms all
@@ -29,14 +30,18 @@ namespace mlir::enzyme::distributed {
 // Dominance looks at the key's strings only, so a dominating string can still
 // fail to place (it ignores the unit's peeled batch axes and the placement
 // rule); a later dominating string may place. The plan is cost-blind: it is
-// the first dominating string that places, not the cheapest.
+// the first dominating string that places, not the cheapest. The base string
+// goes first because it is the operator itself: a contract it admits needs no
+// derivation, and its plan is one term.
 
 // What a plan records, value-only: everything in it stays valid as long as the
 // context's DerivationCache, which lives on the dialect.
 struct Plan {
-  // The refined key, and the index of the chosen string in its frontier.
+  // The refined key, and the index of the chosen string in its frontier; none
+  // when the chosen string is the key's base string, whose derivation is the
+  // base step alone.
   KeyId key;
-  unsigned frontierIndex;
+  std::optional<unsigned> frontierIndex;
   // The chosen string's witness.
   Derivation derivation;
   // Per term of the materialized derivation, in IR order, its kind and its
@@ -122,11 +127,11 @@ FailureOr<CanonicalString> contractString(Operation *op,
 TermAssignment refineToPrimeMesh(const TermAssignment &contract);
 
 // The plan of the unit whose one body op is `op`, at `contract`
-// (assignmentFromIR of `op`). Fails, with an error at `op`, when no frontier
-// string dominates the contract ("no derivation of <kind> admits this
-// contract"), when the operator has no derivation rules, or when no dominating
-// string's derivation places ("no derivation of <kind> places this contract",
-// listing why each failed).
+// (assignmentFromIR of `op`). Fails, with an error at `op`, when neither the
+// base string nor any frontier string dominates the contract ("no derivation of
+// <kind> admits this contract"), when the operator has no derivation rules, or
+// when no dominating string's derivation places ("no derivation of <kind>
+// places this contract", listing why each failed).
 //
 // The plan is placed on the prime mesh (refineToPrimeMesh), so its
 // assignments' mesh digits are the primes of `contract`'s; the contract as
