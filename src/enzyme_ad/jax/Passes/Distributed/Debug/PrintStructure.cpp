@@ -139,7 +139,11 @@ struct PrintStructurePass
           return;
         key = expander.intern(*description).first;
       }
-      const Structure &structure = cache.structure(derivation, key);
+      // The structure is read canonically: there is no unit to read an opinion
+      // from.
+      Opinion opinion =
+          canonicalOpinion(expander.key(key).getRoles().getAxisExtents());
+      const Structure &structure = cache.structure(derivation, key, opinion);
       if (structure.applicationCount != 0) {
         std::string text;
         llvm::raw_string_ostream os(text);
@@ -148,7 +152,8 @@ struct PrintStructurePass
         os << ": " << structure.applicationCount << " applications";
         if (allApplications) {
           for (const Application &application :
-               ::mlir::enzyme::distributed::allApplications(expander, key))
+               ::mlir::enzyme::distributed::allApplications(expander, key,
+                                                            opinion))
             printApplication(os, expander, application, "application");
         } else {
           for (const Application &application : structure.selected)
@@ -164,7 +169,7 @@ struct PrintStructurePass
         llvm::raw_string_ostream os(text);
         os << "table of ";
         expander.key(key).print(os);
-        printTable(os, cache.table(derivation, key));
+        printTable(os, cache.table(derivation, key, opinion));
         op->emitRemark() << text;
       }
       if (pricer && !printTermPrices(*pricer, derivation, key, op))

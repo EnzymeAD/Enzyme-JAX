@@ -1383,6 +1383,12 @@ def PrintExplorePass
     digit at one end and anything different at the other is an error. The
     program is left unchanged.
 
+    The key is read under the prime opinion of its unit (see Opinion.h): the
+    sub-digits its axes are cut into follow the unit kernel's slots, and are
+    the canonical ones for an op outside a kernel. With `opinion` the remark
+    also lists it, one line per key axis as its runs of primes major-first
+    (`opinion axis 0: [17][2^6]`), after the mesh digits.
+
     With `proposals`, a key whose ends are admitted and which has rule steps
     also gets the break candidates its charges propose, appended to the remark:
 
@@ -1501,6 +1507,9 @@ def PrintExplorePass
     ListOption<"bindingAxes", "binding", "int64_t",
                "With `frontier`, also report U of each plan with the mesh "
                "digits on these physical axes (one per mesh digit)">,
+    Option<"showOpinion", "opinion", "bool", "false",
+           "Also report the key's prime opinion, one `opinion axis <n>: ...` "
+           "line per key axis">,
   ];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
@@ -1605,6 +1614,10 @@ def PrintChargesPass
     Option<"checkLegality", "check-legality", "bool", "false",
            "Fail unless the supported sub-digits are those the key's "
            "legality admits held alone">,
+    Option<"unitOpinion", "opinion", "bool", "false",
+           "Read each derivation unit's body op under the prime opinion its "
+           "kernel's slots give its axes (other ops keep the canonical one), "
+           "and report it as `opinion axis <n>: ...` lines">,
   ];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",

@@ -411,6 +411,8 @@ constexpr int kNoBit = -1;
 // tensor, and how its key's sub-digits correspond to the step's key's.
 struct EndOccurrence {
   unsigned occurrence;
+  // How the step's digits make the occurrence's key read its axes.
+  Opinion opinion;
   bool readsInput, writesOutput;
   // How many times the occurrence runs over the key's operand: the extent of
   // the digits its tensors carry as batch.
@@ -488,14 +490,13 @@ struct ChildPieces {
 
 ChildPieces childPiecesOf(DerivationCache::Access &derivation,
                           StructureCache &structures, const StepGraph &graph,
-                          const StepGraph::Occurrence &occurrence) {
-  ArrayRef<int64_t> axisExtents =
-      derivation.expander.key(occurrence.key).getRoles().getAxisExtents();
-  ChildPieces child{structures.table(derivation, occurrence.key), {}};
+                          const StepGraph::Occurrence &occurrence,
+                          const Opinion &opinion) {
+  ChildPieces child{structures.table(derivation, occurrence.key, opinion), {}};
   for (auto [axis, digits] : llvm::enumerate(occurrence.axes)) {
     SmallVector<uint64_t> extents = llvm::map_to_vector(
         digits, [&](DigitId digit) { return graph.digitExtents[digit]; });
-    child.axes.push_back(subDigitsOfAtoms(axis, axisExtents[axis], extents));
+    child.axes.push_back(subDigitsOfAtoms(axis, opinion[axis], extents));
   }
   return child;
 }
@@ -587,6 +588,7 @@ SmallVector<BlameSummary> baseCandidatesOf(BottomUpExpander &expander,
 
 ApplicationFacts applicationFacts(DerivationCache::Access &derivation,
                                   StructureCache &structures, KeyId key,
+                                  const Opinion &opinion,
                                   const StepGraph &graph, const Table &table,
                                   const Pricer &pricer) {
   BottomUpExpander &expander = derivation.expander;
@@ -600,10 +602,11 @@ ApplicationFacts applicationFacts(DerivationCache::Access &derivation,
   facts.held = SubDigitMask(numBits);
   facts.blocked = SubDigitMask(numBits);
   SmallVector<RootPiece> pieces;
-  ArrayRef<int64_t> axisExtents = expander.key(key).getRoles().getAxisExtents();
+  SmallVector<SmallVector<uint64_t>> digitPrimes =
+      digitPrimesOf(graph, stars, opinion);
   for (auto [axis, digits] : llvm::enumerate(graph.external)) {
     SmallVector<SmallVector<SubDigit>> atoms =
-        atomSubDigits(graph, axisExtents, axis);
+        atomSubDigits(graph, opinion, axis);
     for (auto [digit, atom] : llvm::zip_equal(digits, atoms))
       for (auto [index, subDigit] : llvm::enumerate(atom))
         for (bool isOutput : {false, true}) {
@@ -650,10 +653,12 @@ ApplicationFacts applicationFacts(DerivationCache::Access &derivation,
       continue;
     }
 
+    Opinion childOpinion = childOpinionOf(occurrence, digitPrimes);
     ChildPieces child =
-        childPiecesOf(derivation, structures, graph, occurrence);
+        childPiecesOf(derivation, structures, graph, occurrence, childOpinion);
     EndOccurrence end;
     end.occurrence = index;
+    end.opinion = std::move(childOpinion);
     end.readsInput = readsInput;
     end.writesOutput = writesOutput;
     end.batch = batch;
@@ -1023,12 +1028,13 @@ ChargeEstimate estimate(const ChargeFrontier &frontier,
 }
 
 ChargeFrontier ChargeCache::build(DerivationCache::Access &derivation,
-                                  KeyId key, ChargeDepth depth,
+                                  KeyId key, const Opinion &opinion,
+                                  ChargeDepth depth,
                                   const FrontierPolicy &policy, unsigned size,
                                   Cost linkPrice, const Pricer &pricer,
                                   const ChargeTuning &tuning) {
   BottomUpExpander &expander = derivation.expander;
-  const Table &table = structures.table(derivation, key);
+  const Table &table = structures.table(derivation, key, opinion);
   ChargeFrontier result;
   result.inputs = table.inputs;
   result.outputs = table.outputs;
@@ -1038,9 +1044,14 @@ ChargeFrontier ChargeCache::build(DerivationCache::Access &derivation,
   result.space.linkPrice = linkPrice;
   result.space.eligible =
       SubDigitMask(table.inputs.size() + table.outputs.size());
+  // Only the opinion's own sub-digits of extent 2 are held, not the pieces an
+  // application's cuts add to the table.
+  SmallVector<SubDigit> opinionDigits;
+  for (size_t axis = 0; axis < opinion.size(); ++axis)
+    llvm::append_range(opinionDigits, opinionSubDigits(axis, opinion[axis]));
   for (auto [bit, subDigit] : llvm::enumerate(
            llvm::concat<const SubDigit>(table.inputs, table.outputs)))
-    if (subDigit.extent == 2)
+    if (subDigit.extent == 2 && llvm::is_contained(opinionDigits, subDigit))
       result.space.eligible.set(bit);
 
   result.candidates = baseCandidatesOf(expander, key, table);
@@ -1053,8 +1064,8 @@ ChargeFrontier ChargeCache::build(DerivationCache::Access &derivation,
   SmallVector<unsigned> ruleIndexes = ruleStepIndexesOf(expander, key);
   SmallVector<const StepGraph *> graphs = expander.graphs(key, ruleIndexes);
   for (auto [stepIndex, graph] : llvm::zip_equal(ruleIndexes, graphs)) {
-    ApplicationFacts facts =
-        applicationFacts(derivation, structures, key, *graph, table, pricer);
+    ApplicationFacts facts = applicationFacts(derivation, structures, key,
+                                              opinion, *graph, table, pricer);
 
     // The candidates each end occurrence chooses among: at the root depth only
     // its key's base candidate, which needs no frontier. Otherwise the seats of
@@ -1065,13 +1076,14 @@ ChargeFrontier ChargeCache::build(DerivationCache::Access &derivation,
       if (depth == ChargeDepth::Root) {
         rootBases.push_back(
             baseCandidatesOf(expander, child,
-                             structures.table(derivation, child))
+                             structures.table(derivation, child, end.opinion))
                 .front());
         choices.push_back({&rootBases.back()});
         continue;
       }
-      const ChargeFrontier &frontier = entry(derivation, child, depth, policy,
-                                             size, linkPrice, pricer, tuning);
+      const ChargeFrontier &frontier =
+          entry(derivation, child, end.opinion, depth, policy, size, linkPrice,
+                pricer, tuning);
       std::set<unsigned> seated;
       for (const auto &[level, seats] : frontier.seats) {
         bool wanted = (end.readsInput && end.writesOutput) ||
@@ -1143,24 +1155,23 @@ ChargeFrontier ChargeCache::build(DerivationCache::Access &derivation,
   return result;
 }
 
-const ChargeFrontier &ChargeCache::entry(DerivationCache::Access &derivation,
-                                         KeyId key, ChargeDepth depth,
-                                         const FrontierPolicy &policy,
-                                         unsigned size, Cost linkPrice,
-                                         const Pricer &pricer,
-                                         const ChargeTuning &tuning) {
+const ChargeFrontier &
+ChargeCache::entry(DerivationCache::Access &derivation, KeyId key,
+                   const Opinion &opinion, ChargeDepth depth,
+                   const FrontierPolicy &policy, unsigned size, Cost linkPrice,
+                   const Pricer &pricer, const ChargeTuning &tuning) {
   assert(size >= 1 && "a frontier holds at least one seat");
   assert(tuning.maxItems >= 1 && "a list keeps at least one item");
-  MemoKey memoKey{pricer.identity, key,   depth, policy.name().str(), size,
-                  linkPrice,       tuning};
+  MemoKey memoKey{pricer.identity,     key,  opinion,   depth,
+                  policy.name().str(), size, linkPrice, tuning};
   auto found = memo.find(memoKey);
   if (found != memo.end())
     return found->second;
   if (llvm::is_contained(charging, key))
     llvm::report_fatal_error("the charges of a key reach the key itself");
   charging.push_back(key);
-  ChargeFrontier built =
-      build(derivation, key, depth, policy, size, linkPrice, pricer, tuning);
+  ChargeFrontier built = build(derivation, key, opinion, depth, policy, size,
+                               linkPrice, pricer, tuning);
   charging.pop_back();
   if (pricer.failed()) {
     discarded.push_back(std::move(built));
@@ -1169,22 +1180,21 @@ const ChargeFrontier &ChargeCache::entry(DerivationCache::Access &derivation,
   return memo.emplace(std::move(memoKey), std::move(built)).first->second;
 }
 
-const ChargeFrontier &ChargeCache::frontier(DerivationCache::Access &derivation,
-                                            KeyId key, ChargeDepth depth,
-                                            const FrontierPolicy &policy,
-                                            unsigned size, Cost linkPrice,
-                                            const Pricer &pricer,
-                                            const ChargeTuning &tuning) {
-  return entry(derivation, key, depth, policy, size, linkPrice, pricer, tuning);
+const ChargeFrontier &ChargeCache::frontier(
+    DerivationCache::Access &derivation, KeyId key, const Opinion &opinion,
+    ChargeDepth depth, const FrontierPolicy &policy, unsigned size,
+    Cost linkPrice, const Pricer &pricer, const ChargeTuning &tuning) {
+  return entry(derivation, key, opinion, depth, policy, size, linkPrice, pricer,
+               tuning);
 }
 
 SmallVector<std::pair<StepRef, ChargeEstimate>> ChargeCache::orderApplications(
-    DerivationCache::Access &derivation, KeyId key, ChargeDepth depth,
-    const FrontierPolicy &policy, unsigned size, Cost linkPrice,
-    const Pricer &pricer, ArrayRef<SubDigit> heldInputs,
+    DerivationCache::Access &derivation, KeyId key, const Opinion &opinion,
+    ChargeDepth depth, const FrontierPolicy &policy, unsigned size,
+    Cost linkPrice, const Pricer &pricer, ArrayRef<SubDigit> heldInputs,
     ArrayRef<SubDigit> heldOutputs, const ChargeTuning &tuning) {
-  const ChargeFrontier &built =
-      entry(derivation, key, depth, policy, size, linkPrice, pricer, tuning);
+  const ChargeFrontier &built = entry(derivation, key, opinion, depth, policy,
+                                      size, linkPrice, pricer, tuning);
   unsigned outside = 0;
   SubDigitMask held = heldMaskOf(built, heldInputs, heldOutputs, outside);
   SmallVector<std::pair<StepRef, ChargeEstimate>> ordered;

@@ -47,10 +47,11 @@ struct ApplicationSlots {
   SmallVector<Slot> slots;
 };
 
-// The slots of `application`, input members first. A slot belongs to the class
-// that holds its members.
+// The slots of `application` of a key read as `opinion`, input members first. A
+// slot belongs to the class that holds its members.
 ApplicationSlots slotsOf(BottomUpExpander &expander,
-                         const Application &application);
+                         const Application &application,
+                         const Opinion &opinion);
 
 // Per mesh digit of an explore key, the slot it holds or none.
 using SlotLayout = SmallVector<std::optional<unsigned>>;

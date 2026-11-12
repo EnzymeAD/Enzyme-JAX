@@ -128,7 +128,8 @@ struct Level {
 struct HoldSpace {
   // The table bits below this are inputs.
   unsigned numInputs = 0;
-  // The sub-digits of extent 2, which are the ones ever held.
+  // The sub-digits of extent 2 that the key's opinion gives its axes, which are
+  // the ones ever held.
   SubDigitMask eligible;
   Cost linkPrice = 1;
 };
@@ -265,7 +266,7 @@ struct ChargeTuning {
 };
 
 // The charge frontiers of the keys of one expander, built on first use and
-// memoised on (key, depth, policy, size, link price, tuning).
+// memoised on (key, opinion, depth, policy, size, link price, tuning).
 //
 // Callers pass their access to the derivation cache. The memo keys on the
 // pricer's identity.
@@ -273,23 +274,25 @@ class ChargeCache {
 public:
   explicit ChargeCache(StructureCache &structures) : structures(structures) {}
 
-  // The frontier of `key`, with `size` seats per level for the policies that
-  // bound them. References stay valid for the life of the cache.
+  // The frontier of `key` read as `opinion` (see Opinion), with `size` seats
+  // per level for the policies that bound them. References stay valid for the
+  // life of the cache.
   //
   // The key's kind must be a registered grammar kind, and a key that reaches
   // itself is a fatal error.
   const ChargeFrontier &frontier(DerivationCache::Access &derivation, KeyId key,
-                                 ChargeDepth depth,
+                                 const Opinion &opinion, ChargeDepth depth,
                                  const FrontierPolicy &policy, unsigned size,
                                  Cost linkPrice, const Pricer &pricer,
                                  const ChargeTuning &tuning = {});
 
-  // The key's applications (rule steps) with the least estimate over their own
-  // candidates at the held sub-digits, ascending; ties in step order.
+  // The applications (rule steps) of `key` read as `opinion` with the least
+  // estimate over their own candidates at the held sub-digits, ascending; ties
+  // in step order.
   SmallVector<std::pair<StepRef, ChargeEstimate>> orderApplications(
-      DerivationCache::Access &derivation, KeyId key, ChargeDepth depth,
-      const FrontierPolicy &policy, unsigned size, Cost linkPrice,
-      const Pricer &pricer, ArrayRef<SubDigit> heldInputs,
+      DerivationCache::Access &derivation, KeyId key, const Opinion &opinion,
+      ChargeDepth depth, const FrontierPolicy &policy, unsigned size,
+      Cost linkPrice, const Pricer &pricer, ArrayRef<SubDigit> heldInputs,
       ArrayRef<SubDigit> heldOutputs, const ChargeTuning &tuning = {});
 
   // Calls `visit` on every frontier built so far, including those of the child
@@ -301,16 +304,18 @@ public:
   }
 
 private:
-  using MemoKey = std::tuple<std::string, KeyId, ChargeDepth, std::string,
-                             unsigned, Cost, ChargeTuning>;
+  using MemoKey = std::tuple<std::string, KeyId, Opinion, ChargeDepth,
+                             std::string, unsigned, Cost, ChargeTuning>;
 
   const ChargeFrontier &entry(DerivationCache::Access &derivation, KeyId key,
-                              ChargeDepth depth, const FrontierPolicy &policy,
-                              unsigned size, Cost linkPrice,
-                              const Pricer &pricer, const ChargeTuning &tuning);
+                              const Opinion &opinion, ChargeDepth depth,
+                              const FrontierPolicy &policy, unsigned size,
+                              Cost linkPrice, const Pricer &pricer,
+                              const ChargeTuning &tuning);
   ChargeFrontier build(DerivationCache::Access &derivation, KeyId key,
-                       ChargeDepth depth, const FrontierPolicy &policy,
-                       unsigned size, Cost linkPrice, const Pricer &pricer,
+                       const Opinion &opinion, ChargeDepth depth,
+                       const FrontierPolicy &policy, unsigned size,
+                       Cost linkPrice, const Pricer &pricer,
                        const ChargeTuning &tuning);
 
   StructureCache &structures;

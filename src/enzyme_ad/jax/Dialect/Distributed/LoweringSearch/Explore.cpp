@@ -42,10 +42,10 @@ using Hold = std::optional<HeldPiece>;
 
 // The piece of a step's external digit that `subDigit`, a sub-digit of one of
 // the key's axes, is, if it is one.
-Hold pieceOfSubDigit(const StepGraph &graph, ArrayRef<int64_t> axisExtents,
+Hold pieceOfSubDigit(const StepGraph &graph, const Opinion &opinion,
                      const SubDigit &subDigit) {
   SmallVector<SmallVector<SubDigit>> atoms =
-      atomSubDigits(graph, axisExtents, subDigit.axis);
+      atomSubDigits(graph, opinion, subDigit.axis);
   for (auto [digit, pieces] :
        llvm::zip_equal(graph.external[subDigit.axis], atoms))
     for (auto [piece, candidate] : llvm::enumerate(pieces))
@@ -54,16 +54,18 @@ Hold pieceOfSubDigit(const StepGraph &graph, ArrayRef<int64_t> axisExtents,
   return std::nullopt;
 }
 
-// The piece that `slot` is on `tensor`, a tensor index of the step's graph.
-// `uncarryable` is set, and nullopt returned, when the slot's star has no such
-// piece on the tensor or has several.
+// The piece that `slot` is on `tensor`, a tensor index of the step's graph,
+// whose digits have primes `digitPrimes`. `uncarryable` is set, and nullopt
+// returned, when the slot's star has no such piece on the tensor or has
+// several.
 Hold pieceOfSlot(const StepGraph &graph, const llvm::IntEqClasses &stars,
-                 const Slot &slot, unsigned tensor, bool &uncarryable) {
+                 ArrayRef<SmallVector<uint64_t>> digitPrimes, const Slot &slot,
+                 unsigned tensor, bool &uncarryable) {
   Hold found;
   for (DigitId digit : graph.tensors[tensor]) {
     if (stars.findLeader(digit) != slot.leader)
       continue;
-    SmallVector<uint64_t> primes = getPrimeFactors(graph.digitExtents[digit]);
+    const SmallVector<uint64_t> &primes = digitPrimes[digit];
     if (slot.piece >= primes.size() || primes[slot.piece] != slot.extent)
       continue;
     if (found) {
@@ -408,7 +410,8 @@ ExploreCache::build(DerivationCache::Access &derivation, const ExploreKey &key,
 
   if (!bindings.empty()) {
     const PropagationKey &propagation = expander.key(key.key);
-    const Table &table = getStructureCache(context).table(derivation, key.key);
+    const Table &table =
+        getStructureCache(context).table(derivation, key.key, key.opinion);
     if (baseStepHolds(table, baseStepTable(table, propagation), key))
       if (std::optional<TermAssignment> assignment =
               baseAssignment(propagation, key, bindings.front(), target.mesh)) {
@@ -478,8 +481,8 @@ LogicalResult ExploreCache::expandCandidate(
           "not yet implemented: exploring a step with more than one relayout");
 
   llvm::IntEqClasses stars = pairedDigitStars(expander, graph);
-  ArrayRef<int64_t> axisExtents =
-      expander.key(key.key).getRoles().getAxisExtents();
+  SmallVector<SmallVector<uint64_t>> digitPrimes =
+      digitPrimesOf(graph, stars, key.opinion);
   SmallVector<unsigned> chain{graph.occurrences.front().tensorIndices.front()};
   for (const StepGraph::Occurrence &occurrence : graph.occurrences)
     chain.push_back(occurrence.tensorIndices.back());
@@ -494,8 +497,8 @@ LogicalResult ExploreCache::expandCandidate(
                       size_t digit) -> Hold {
     if (!layout[digit])
       return std::nullopt;
-    return pieceOfSlot(graph, stars, slots.slots[*layout[digit]], chain[tensor],
-                       uncarryable);
+    return pieceOfSlot(graph, stars, digitPrimes, slots.slots[*layout[digit]],
+                       chain[tensor], uncarryable);
   };
   for (size_t digit = 0; digit < numDigits; ++digit) {
     for (size_t tensor = 0; tensor <= count; ++tensor) {
@@ -504,7 +507,7 @@ LogicalResult ExploreCache::expandCandidate(
         const std::optional<SubDigit> &end =
             tensor == 0 ? key.in[digit] : key.out[digit];
         if (end) {
-          hold = pieceOfSubDigit(graph, axisExtents, *end);
+          hold = pieceOfSubDigit(graph, key.opinion, *end);
           if (!hold)
             return success();
         }
@@ -539,13 +542,13 @@ LogicalResult ExploreCache::expandCandidate(
     if (index == relayout)
       continue;
     const StepGraph::Occurrence &occurrence = graph.occurrences[index];
-    ArrayRef<int64_t> childExtents =
-        expander.key(occurrence.key).getRoles().getAxisExtents();
+    // The opinion the step's digits give the child's axes.
+    Opinion childOpinion = childOpinionOf(occurrence, digitPrimes);
     SmallVector<SmallVector<SmallVector<SubDigit>>> pieces;
     for (auto [axis, digits] : llvm::enumerate(occurrence.axes)) {
       SmallVector<uint64_t> extents = llvm::map_to_vector(
           digits, [&](DigitId digit) { return graph.digitExtents[digit]; });
-      pieces.push_back(subDigitsOfAtoms(axis, childExtents[axis], extents));
+      pieces.push_back(subDigitsOfAtoms(axis, childOpinion[axis], extents));
     }
     SmallVector<std::optional<ChildEnds>> ends(numDigits);
     // The batch elements a device holds for the occurrence: its batch digits'
@@ -587,7 +590,7 @@ LogicalResult ExploreCache::expandCandidate(
       ends[digit] = held;
     }
     ChildExploreKey childKey =
-        childExploreKey(occurrence.key, key.meshExtents, ends);
+        childExploreKey(occurrence.key, childOpinion, key.meshExtents, ends);
     FailureOr<bool> admitted = legality.admits(
         derivation, childKey.key.key, childKey.key.in, childKey.key.out, loc);
     if (failed(admitted))

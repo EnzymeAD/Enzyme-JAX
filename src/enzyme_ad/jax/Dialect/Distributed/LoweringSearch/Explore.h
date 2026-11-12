@@ -63,7 +63,7 @@ struct FramePlan {
   // A rule step's break: the layouts around its one relayout.
   SmallVector<BreakPair> breaks;
   // A rule step's other occurrences, in occurrence order.
-  SmallVector<ChildPlan> children;
+  SmallVector<ChildPlan, 2> children;
   // The base step's kernel latency, in ns.
   Cost kernel = 0;
   // The break's collective, unless it moves nothing.

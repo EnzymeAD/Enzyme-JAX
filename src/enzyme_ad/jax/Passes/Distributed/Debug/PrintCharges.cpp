@@ -8,6 +8,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Charges.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Legality.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
 
 namespace mlir::enzyme::distributed {
 
@@ -69,6 +70,12 @@ void printBlame(raw_ostream &os, const ChargeFrontier &frontier,
       printNumber(os, holdOf({bit}));
     else
       os << "unsupported";
+    // An extent-2 sub-digit outside the opinion is never held.
+    SubDigit subDigit = bit >= frontier.inputs.size()
+                            ? frontier.outputs[bit - frontier.inputs.size()]
+                            : frontier.inputs[bit];
+    if (subDigit.extent == 2 && !frontier.space.eligible[bit])
+      os << " not-held";
   }
   for (unsigned first : candidate.support.set_bits())
     for (unsigned second : candidate.support.set_bits()) {
@@ -164,6 +171,7 @@ struct PrintChargesPass : public impl::PrintChargesPassBase<PrintChargesPass> {
     unsigned standingsCompared = 0, keysCompared = 0;
     WalkResult walked = getOperation()->walk([&](Operation *op) {
       KeyId key;
+      std::optional<Opinion> opinion;
       if (auto term = dyn_cast<GrammarTermOp>(op)) {
         FailureOr<KeyId> termKey = expander.intern(term);
         if (failed(termKey))
@@ -173,16 +181,33 @@ struct PrintChargesPass : public impl::PrintChargesPassBase<PrintChargesPass> {
         FailureOr<TypedDescription> description = describe(op);
         if (failed(description))
           return WalkResult::advance();
-        key = expander.intern(*description).first;
+        auto [interned, axisMap] = expander.intern(*description);
+        key = interned;
+        if (unitOpinion) {
+          std::optional<KernelReading> reading;
+          auto kernel = op->getParentOfType<DistributedKernelOp>();
+          if (kernel && kernel->hasAttr(kDerivationUnitAttrName)) {
+            FailureOr<KernelReading> read = meshFromKernel(kernel);
+            if (failed(read))
+              return WalkResult::interrupt();
+            reading = std::move(*read);
+          }
+          opinion = opinionOfUnit(
+              op, reading ? &*reading : nullptr, description->description,
+              axisMap, expander.key(key).getRoles().getAxisExtents());
+        }
       }
       StringAttr kind = expander.key(key).getKind();
       if (!getGrammarRegistry(kind.getContext()).lookup(kind.getValue()) ||
           expander.steps(key).size() == 1)
         return WalkResult::advance();
+      if (!opinion)
+        opinion =
+            canonicalOpinion(expander.key(key).getRoles().getAxisExtents());
 
-      const ChargeFrontier &frontier =
-          cache.frontier(derivation, key, chargeDepth, *frontierPolicy,
-                         frontierSize, linkPrice, pricer, tuning);
+      const ChargeFrontier &frontier = cache.frontier(
+          derivation, key, *opinion, chargeDepth, *frontierPolicy, frontierSize,
+          linkPrice, pricer, tuning);
       std::string text;
       llvm::raw_string_ostream os(text);
       os << "charges of ";
@@ -190,6 +215,10 @@ struct PrintChargesPass : public impl::PrintChargesPassBase<PrintChargesPass> {
       os << ": local ";
       printNumber(os, frontier.local);
       os << " candidates " << frontier.candidates.size();
+      if (unitOpinion) {
+        os << "\n";
+        printOpinion(os, *opinion, "  ");
+      }
       for (const auto &[level, seats] : frontier.seats) {
         os << "\n  level " << level.inputs << "," << level.outputs << ": best ";
         printNumber(os, frontier.best.at(level));
@@ -226,8 +255,8 @@ struct PrintChargesPass : public impl::PrintChargesPassBase<PrintChargesPass> {
           os << "\n  estimate " << held << ": ";
           printEstimate(os, estimate(frontier, inputs, outputs));
           for (auto [step, cost] : cache.orderApplications(
-                   derivation, key, chargeDepth, *frontierPolicy, frontierSize,
-                   linkPrice, pricer, inputs, outputs, tuning)) {
+                   derivation, key, *opinion, chargeDepth, *frontierPolicy,
+                   frontierSize, linkPrice, pricer, inputs, outputs, tuning)) {
             os << "\n  order " << held << " step ";
             printStep(os, expander, step);
             os << " ";

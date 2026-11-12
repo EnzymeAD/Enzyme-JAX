@@ -2,6 +2,7 @@
 #define ENZYME_AD_JAX_DIALECT_DISTRIBUTED_LOWERINGSEARCH_STRUCTURE_H
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/DerivationCache.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Opinion.h"
 
 #include "llvm/ADT/IntEqClasses.h"
 
@@ -18,9 +19,10 @@ namespace mlir::enzyme::distributed {
 // how the rest of the axis is factored, so applications that cut the axis in
 // different places still name the same piece the same way.
 //
-// An axis of extent e has the canonical pieces of getPrimeFactors(e),
-// nondecreasing major-first. A step's atom (one of the pieces its cuts leave)
-// is a run of canonical pieces when its borders fall on theirs. Otherwise
+// An axis has the prime pieces its opinion gives it (see Opinion): the
+// canonical ones, getPrimeFactors(e) nondecreasing major-first, unless the
+// unit's symbols say otherwise. A step's atom (one of the pieces its cuts
+// leave) is a run of those pieces when its borders fall on theirs. Otherwise
 // (mixed radix, such as the atoms 3*4 of an axis of 12, whose canonical pieces
 // are 2*2*3) the atom's own primes, nondecreasing major-first, are its pieces;
 // they are only guaranteed to be pieces of this atom, though one may coincide
@@ -98,17 +100,37 @@ struct Application {
 // computing.
 inline constexpr StringLiteral kRelayoutKind = "relayout";
 
-// The sub-digits of each atom of key axis `axis`, whose extent is `extent`
-// and whose atoms have the given extents (major-first): see SubDigit. An atom
-// of extent 1 has none.
+// The sub-digits of each atom of key axis `axis`, read as `opinion`, whose
+// atoms have the given extents (major-first): see SubDigit. An atom of extent 1
+// has none.
 SmallVector<SmallVector<SubDigit>>
-subDigitsOfAtoms(size_t axis, uint64_t extent, ArrayRef<uint64_t> atomExtents);
+subDigitsOfAtoms(size_t axis, const AxisOpinion &opinion,
+                 ArrayRef<uint64_t> atomExtents);
 
 // The sub-digits of each atom of key axis `axis` of the step whose graph is
-// `graph`.
-SmallVector<SmallVector<SubDigit>> atomSubDigits(const StepGraph &graph,
-                                                 ArrayRef<int64_t> axisExtents,
-                                                 size_t axis);
+// `graph`, for a key read as `opinion`.
+SmallVector<SmallVector<SubDigit>>
+atomSubDigits(const StepGraph &graph, const Opinion &opinion, size_t axis);
+
+// The sub-digits of key axis `axis` read as `opinion`, major-first.
+SmallVector<SubDigit> opinionSubDigits(size_t axis, const AxisOpinion &opinion);
+
+// The primes of each digit of `graph`, major-first, for a key read as
+// `opinion`: an atom of the key's axes has the primes of its sub-digits. A
+// digit that is not an atom takes those of the first atom in its star (see
+// pairedDigitStars, `stars`) of its own extent, so that the pieces of a star,
+// matched by index across its digits, agree in prime; one with no such atom
+// has its own, nondecreasing. A digit's primes are the pieces its states
+// stand for.
+SmallVector<SmallVector<uint64_t>>
+digitPrimesOf(const StepGraph &graph, const llvm::IntEqClasses &stars,
+              const Opinion &opinion);
+
+// The opinion that `occurrence` of a step induces on its key: per axis, the
+// primes of its digits in turn. `primes` are the step's digit primes
+// (digitPrimesOf).
+Opinion childOpinionOf(const StepGraph::Occurrence &occurrence,
+                       ArrayRef<SmallVector<uint64_t>> primes);
 
 // The key axes that tensors carry on each side, in order of first appearance.
 struct KeySides {
@@ -168,8 +190,8 @@ private:
 // are major-first within an axis, axes in order of first appearance on the
 // side, and a final row and column stand for none: the mesh digit holds no
 // sub-digit there (it is replicated, or holds a digit of the batch the key
-// peeled). The sub-digits of an axis are its canonical ones together with
-// those the key's applications give it (see SubDigit).
+// peeled). The sub-digits of an axis are those its opinion gives it together
+// with those the key's applications give it (see SubDigit).
 struct Table {
   static constexpr unsigned kImpossible = EventMatrix::kImpossible;
 
@@ -228,8 +250,10 @@ using StarPiece = std::pair<unsigned, size_t>;
 // be introduced by it.
 class StageEvents {
 public:
+  // `opinion` is the one the application's key is read as.
   StageEvents(DerivationCache::Access &derivation, StructureCache &structures,
-              const Application &application, unsigned relayout);
+              const Application &application, const Opinion &opinion,
+              unsigned relayout);
 
   // The fewest events through the stages before the relayout, from the key's
   // input sub-digit `input` (nullopt for none) to `piece` on the relayout's
@@ -265,35 +289,41 @@ inline constexpr unsigned kSelectedPerRule = 3;
 // The most classes a selected application may have; more is a fatal error.
 inline constexpr unsigned kMaxClasses = 6;
 
-// The structures of the keys of one expander, memoised on KeyId. It lives on
-// the DistributedDialect beside the DerivationCache, whose expander it reads;
-// callers pass their access to that cache, which holds its lock for them.
+// The structures of the keys of one expander, memoised on a KeyId and the
+// opinion it is read as. It lives on the DistributedDialect beside the
+// DerivationCache, whose expander it reads; callers pass their access to that
+// cache, which holds its lock for them.
 class StructureCache {
 public:
-  // The structure of `key`, built on first use. References stay valid for the
-  // life of the cache.
-  const Structure &structure(DerivationCache::Access &derivation, KeyId key);
+  // The structure of `key` read as `opinion`, built on first use. References
+  // stay valid for the life of the cache.
+  const Structure &structure(DerivationCache::Access &derivation, KeyId key,
+                             const Opinion &opinion);
 
-  // The event table of `key`, over all of its derivations including the
-  // applications structure() does not select. Built on first use together
-  // with those of the keys its applications use, and without their
-  // structures. The key's kind must be a registered grammar kind: only those
-  // have a signature to build a base step from. A key that reaches itself is a
-  // fatal error.
-  const Table &table(DerivationCache::Access &derivation, KeyId key);
+  // The event table of `key` read as `opinion`, over all of its derivations
+  // including the applications structure() does not select. Built on first use
+  // together with those of the keys its applications use (each read as the
+  // opinion the application's digits give it), and without their structures.
+  // The key's kind must be a registered grammar kind: only those have a
+  // signature to build a base step from. A key that reaches itself is a fatal
+  // error.
+  const Table &table(DerivationCache::Access &derivation, KeyId key,
+                     const Opinion &opinion);
 
 private:
-  Table buildTable(DerivationCache::Access &derivation, KeyId key);
+  Table buildTable(DerivationCache::Access &derivation, KeyId key,
+                   const Opinion &opinion);
 
-  std::unordered_map<KeyId, Structure> memo;
-  std::unordered_map<KeyId, Table> tables;
+  std::map<std::pair<KeyId, Opinion>, Structure> memo;
+  std::map<std::pair<KeyId, Opinion>, Table> tables;
   // The keys whose tables are being built, innermost last.
   SmallVector<KeyId> tabling;
 };
 
-// Every application of `key`, in step order, built the way structure() builds
-// the ones it selects.
-SmallVector<Application> allApplications(BottomUpExpander &expander, KeyId key);
+// Every application of `key` read as `opinion`, in step order, built the way
+// structure() builds the ones it selects.
+SmallVector<Application> allApplications(BottomUpExpander &expander, KeyId key,
+                                         const Opinion &opinion);
 
 // The cache of the DistributedDialect, which must be loaded in `context`.
 StructureCache &getStructureCache(MLIRContext *context);

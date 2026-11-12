@@ -26,7 +26,9 @@ struct UnitQuery {
 };
 
 // Reads the unit whose operator is `op` at `contract` as an explore query.
-// `contract` is an assignment on a prime mesh (refineToPrimeMesh).
+// `contract` is an assignment on a prime mesh (refineToPrimeMesh). `reading`
+// is the slots of the kernel `op` is in, which the key's prime opinion is read
+// from (opinionOfUnit); null reads the canonical opinion.
 //
 // Fails, with an error at `op` naming the key and the contract, when:
 //
@@ -34,7 +36,8 @@ struct UnitQuery {
 // - no derivation of the key admits the contract's ends. The search only
 //   builds legal contracts, so this indicates a bug in the caller.
 FailureOr<UnitQuery> unitQuery(DerivationCache::Access &derivation,
-                               Operation *op, const TermAssignment &contract);
+                               Operation *op, const TermAssignment &contract,
+                               const KernelReading *reading);
 
 // Debug check of a unit query's digit map against `contract`, the prime-mesh
 // contract the query was read from. The lookup's price does not depend on the

@@ -249,15 +249,18 @@ private:
   KernelCost priceUnit(DistributedKernelOp kernel,
                        const KernelReading &reading);
   // The unit whose body op is `op` priced by explore: its key at `contract`
-  // looked up (unitQuery, lookup). Fails with errors emitted when the lookup
-  // does, so the unit is cached as rejected and a repeat reports the same
-  // error without exploring again.
+  // looked up (unitQuery, lookup), with the key's opinion read from `reading`,
+  // the unit kernel's slots. Fails with errors emitted when the lookup does, so
+  // the unit is cached as rejected and a repeat reports the same error without
+  // exploring again.
   FailureOr<CostCache::UnitEntry> exploreUnit(Operation *op,
-                                              const TermAssignment &contract);
+                                              const TermAssignment &contract,
+                                              const KernelReading &reading);
   // The debug check of an explored unit's price (`checkUnitPrices`): the
   // query's digit map against the contract, and the price against the chosen
   // plan priced part by part at the unit's binding. Emits errors on failure.
   LogicalResult checkExploredUnit(Operation *op, const TermAssignment &contract,
+                                  const KernelReading &reading,
                                   const CostCache::UnitEntry &entry);
   // The plan of the unit whose body op is `op` and the prices of its terms.
   // Fails with errors emitted.

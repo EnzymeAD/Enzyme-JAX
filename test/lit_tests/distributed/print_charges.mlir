@@ -72,13 +72,13 @@
 // AWK:   checked++
 // AWK: }
 // AWK: / inf( |$)/ { fail("infinite amount") }
-// AWK: /remark: charges of/ { flush(); keys++; nc = nseatAny = 0; b10 = b01 = b11 = ""; delete seatAny; delete bestOf; delete single; delete estU; delete estC; delete firstU; delete firstC; delete lastU; delete lastC; delete sup; next }
+// AWK: /remark: charges of/ { flush(); keys++; nc = nseatAny = 0; b10 = b01 = b11 = ""; delete seatAny; delete notHeld; delete bestOf; delete single; delete estU; delete estC; delete firstU; delete firstC; delete lastU; delete lastC; delete sup; next }
 // AWK: /^  level / { lv = $2; sub(/:$/, "", lv); bestOf[lv] = $4; n = 0; for (i = 6; i <= NF; i++) { n++; if (!($i in seatAny)) { seatAny[$i] = 1; nseatAny++ } } if (policy != "all" && n > size) fail("level " lv " has " n " seats, more than " size); if (n == 0) fail("level " lv " has no seat"); next }
 // AWK: /^  candidate / { c = nc++; delete sup; next }
 // AWK: /^    support:/ { for (i = 2; i <= NF; i++) sup[$i] = 1; next }
 // AWK: /^    (compute|communication) / { for (i = 4; i <= NF; i++) if (!($i in sup)) fail("candidate " c " item over " $i " is outside its support"); if ($2 + 0 == 0) fail("zero item"); next }
-// AWK: /^    blame / { single[c, $2] = ($3 == "unsupported" ? -1 : $3 + 0); if ($3 != "unsupported" && $2 ~ /:2@/) { if ($2 ~ /^in\// && (b10 == "" || $3 + 0 < b10 + 0)) b10 = $3; if ($2 ~ /^out\// && (b01 == "" || $3 + 0 < b01 + 0)) b01 = $3 } next }
-// AWK: /^    held / { a = single[c, $2]; b = single[c, $3]; h = $4 + 0; hi = a + b; lo = (a > b ? a : b); if (a < 0 || b < 0) fail("pair of an unsupported sub-digit"); if (h < lo - 1e-9 || h > hi + 1e-9) fail("pair " $2 " " $3 " costs " h " outside [" lo ", " hi "]"); if ($2 ~ /^in\// && $3 ~ /^out\// && $2 ~ /:2@/ && $3 ~ /:2@/ && (b11 == "" || h < b11 + 0)) b11 = h; next }
+// AWK: /^    blame / { single[c, $2] = ($3 == "unsupported" ? -1 : $3 + 0); if ($4 == "not-held") notHeld[$2] = 1; if ($3 != "unsupported" && $2 ~ /:2@/ && $4 != "not-held") { if ($2 ~ /^in\// && (b10 == "" || $3 + 0 < b10 + 0)) b10 = $3; if ($2 ~ /^out\// && (b01 == "" || $3 + 0 < b01 + 0)) b01 = $3 } next }
+// AWK: /^    held / { a = single[c, $2]; b = single[c, $3]; h = $4 + 0; hi = a + b; lo = (a > b ? a : b); if (a < 0 || b < 0) fail("pair of an unsupported sub-digit"); if (h < lo - 1e-9 || h > hi + 1e-9) fail("pair " $2 " " $3 " costs " h " outside [" lo ", " hi "]"); if ($2 ~ /^in\// && $3 ~ /^out\// && $2 ~ /:2@/ && $3 ~ /:2@/ && !($2 in notHeld) && !($3 in notHeld) && (b11 == "" || h < b11 + 0)) b11 = h; next }
 // AWK: /^  estimate / { id = $2; sub(/:$/, "", id); estU[id] = $4 + 0; estC[id] = $6 + 0; next }
 // AWK: /^  order / { id = $2; u = $(NF - 2) + 0; v = $NF + 0; if (!(id in firstU)) { firstU[id] = u; firstC[id] = v } else if (less(u, v, lastU[id], lastC[id])) fail("order at " id " is not ascending"); lastU[id] = u; lastC[id] = v; next }
 // AWK: END { flush(); print "checked " checked " keys" }

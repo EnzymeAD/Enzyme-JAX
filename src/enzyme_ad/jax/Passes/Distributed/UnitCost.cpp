@@ -66,7 +66,7 @@ KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
   bool cached = entry.has_value();
   if (!entry) {
     FailureOr<CostCache::UnitEntry> planned =
-        unitPlans == UnitPlans::Explored ? exploreUnit(op, *contract)
+        unitPlans == UnitPlans::Explored ? exploreUnit(op, *contract, reading)
                                          : planUnit(op, *contract, *key);
     entry = succeeded(planned) ? std::move(*planned) : rejected();
     cache.insertUnit(*key, *entry);
@@ -76,7 +76,7 @@ KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
   // The check runs on every explored unit, cache hits included, and a failure
   // is reported without being cached: it says the code is wrong, not the unit.
   if (checkUnitPrices && entry->exploreKey &&
-      failed(checkExploredUnit(op, *contract, *entry))) {
+      failed(checkExploredUnit(op, *contract, reading, *entry))) {
     CostCache::UnitEntry failedCheck;
     failedCheck.rejection = errors.str();
     KernelCost cost{std::nullopt, failedCheck.rejection, cached};
@@ -89,7 +89,8 @@ KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
 }
 
 FailureOr<CostCache::UnitEntry>
-KernelCostQuery::exploreUnit(Operation *op, const TermAssignment &contract) {
+KernelCostQuery::exploreUnit(Operation *op, const TermAssignment &contract,
+                             const KernelReading &reading) {
   MLIRContext *context = op->getContext();
   // Explore's mesh digits are prime, as the fixed plan's are.
   TermAssignment primeContract = refineToPrimeMesh(contract);
@@ -101,7 +102,8 @@ KernelCostQuery::exploreUnit(Operation *op, const TermAssignment &contract) {
   // The access is held across the query and the lookup, which explore under it.
   // Nothing called from here may take another access.
   DerivationCache::Access derivation = getDerivationCache(context).use();
-  FailureOr<UnitQuery> query = unitQuery(derivation, op, primeContract);
+  FailureOr<UnitQuery> query =
+      unitQuery(derivation, op, primeContract, &reading);
   if (failed(query))
     return failure();
   ExploreCache &cache = explorer->getCache();
@@ -123,10 +125,9 @@ KernelCostQuery::exploreUnit(Operation *op, const TermAssignment &contract) {
   return entry;
 }
 
-LogicalResult
-KernelCostQuery::checkExploredUnit(Operation *op,
-                                   const TermAssignment &contract,
-                                   const CostCache::UnitEntry &entry) {
+LogicalResult KernelCostQuery::checkExploredUnit(
+    Operation *op, const TermAssignment &contract, const KernelReading &reading,
+    const CostCache::UnitEntry &entry) {
   TermAssignment primeContract = refineToPrimeMesh(contract);
   if (!explorer) {
     explorer = &UnitExplorer::get(setup, dumpKernelModulesTo);
@@ -134,7 +135,8 @@ KernelCostQuery::checkExploredUnit(Operation *op,
   }
   DerivationCache::Access derivation =
       getDerivationCache(op->getContext()).use();
-  FailureOr<UnitQuery> query = unitQuery(derivation, op, primeContract);
+  FailureOr<UnitQuery> query =
+      unitQuery(derivation, op, primeContract, &reading);
   if (failed(query))
     return failure();
   ExploreCache &cache = explorer->getCache();

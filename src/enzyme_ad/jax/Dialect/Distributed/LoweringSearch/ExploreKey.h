@@ -25,21 +25,29 @@ using EndLayout = SmallVector<std::optional<SubDigit>>;
 //   that hold nothing at either end: a derivation may still use them between
 //   the ends.
 //
+// - `opinion` is how the key's axes are read as primes (see Opinion): the
+//   sub-digits the key's ends address, and what Structure and the charges
+//   build over, are those of the opinion. Keys of one KeyId under different
+//   opinions are different sub-problems.
+//
 // The key identifies the sub-problem only through canonicalExploreKey: the
 // digits' order is arbitrary until then.
 struct ExploreKey {
   KeyId key;
+  Opinion opinion;
   SmallVector<uint64_t> meshExtents;
   EndLayout in, out;
 
   bool operator==(const ExploreKey &other) const {
-    return key == other.key && meshExtents == other.meshExtents &&
-           in == other.in && out == other.out;
+    return key == other.key && opinion == other.opinion &&
+           meshExtents == other.meshExtents && in == other.in &&
+           out == other.out;
   }
 
   size_t numMeshDigits() const { return meshExtents.size(); }
 
-  // One line per mesh digit: its extent and the sub-digits it holds.
+  // One line per mesh digit: its extent and the sub-digits it holds. The
+  // opinion is printed by printOpinion.
   void print(raw_ostream &os) const;
 };
 
@@ -66,17 +74,20 @@ struct ChildEnds {
   std::optional<SubDigit> in, out;
 };
 
-// The canonical explore key of the sub-problem `key` entered from a parent
-// whose mesh digits have extents `parentExtents`, with `ends[digit]` what
-// parent mesh digit `digit` holds at the child's ends (nullopt: not in the
-// child's mesh). Digits tied in the canonical order keep the parent's order.
-ChildExploreKey childExploreKey(KeyId key, ArrayRef<uint64_t> parentExtents,
+// The canonical explore key of the sub-problem `key` read as `opinion`, entered
+// from a parent whose mesh digits have extents `parentExtents`, with
+// `ends[digit]` what parent mesh digit `digit` holds at the child's ends
+// (nullopt: not in the child's mesh). Digits tied in the canonical order keep
+// the parent's order.
+ChildExploreKey childExploreKey(KeyId key, Opinion opinion,
+                                ArrayRef<uint64_t> parentExtents,
                                 ArrayRef<std::optional<ChildEnds>> ends);
 
 // A unit's contract read as an explore key, in canonical form. `description`
 // is the operator the unit lowers, interned as `key` with `axisMap` (see
 // BottomUpExpander::intern); `contract` is its assignment on a prime mesh
-// (refineToPrimeMesh). The result's `parentDigit` maps each of the key's mesh
+// (refineToPrimeMesh); `opinion` is how the unit reads the key's axes
+// (opinionOfUnit). The result's `parentDigit` maps each of the key's mesh
 // digits to the contract's mesh digit it came from.
 //
 // Mesh digits of extent 1 are dropped, and so is a mesh digit that holds the
@@ -91,7 +102,7 @@ ChildExploreKey childExploreKey(KeyId key, ArrayRef<uint64_t> parentExtents,
 FailureOr<ChildExploreKey>
 exploreKeyOfContract(Operation *op, const GrammarDescription &description,
                      KeyId key, ArrayRef<KeyAxisRef> axisMap,
-                     const TermAssignment &contract);
+                     const TermAssignment &contract, const Opinion &opinion);
 
 // A binding of an explore key's mesh digits to a target's physical axes: the
 // physical axis, by index, each mesh digit is on. Digits may share an axis

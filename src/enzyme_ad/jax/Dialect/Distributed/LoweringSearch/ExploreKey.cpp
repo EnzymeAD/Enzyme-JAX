@@ -42,7 +42,7 @@ void ExploreKey::print(raw_ostream &os) const {
 
 llvm::hash_code hash_value(const ExploreKey &key) {
   llvm::hash_code hash = llvm::hash_combine(
-      key.key,
+      key.key, hash_value(key.opinion),
       llvm::hash_combine_range(key.meshExtents.begin(), key.meshExtents.end()));
   for (size_t digit = 0; digit < key.numMeshDigits(); ++digit)
     hash =
@@ -50,9 +50,10 @@ llvm::hash_code hash_value(const ExploreKey &key) {
   return hash;
 }
 
-ChildExploreKey childExploreKey(KeyId key, ArrayRef<uint64_t> parentExtents,
+ChildExploreKey childExploreKey(KeyId key, Opinion opinion,
+                                ArrayRef<uint64_t> parentExtents,
                                 ArrayRef<std::optional<ChildEnds>> ends) {
-  ExploreKey explore{key, {}, {}, {}};
+  ExploreKey explore{key, {}, {}, {}, {}};
   SmallVector<size_t> parentDigit;
   for (auto [digit, held] : llvm::enumerate(ends)) {
     if (!held)
@@ -70,7 +71,7 @@ ChildExploreKey childExploreKey(KeyId key, ArrayRef<uint64_t> parentExtents,
                                                  explore.in[rhs],
                                                  explore.out[rhs]);
   });
-  ChildExploreKey child{{key, {}, {}, {}}, {}};
+  ChildExploreKey child{{key, std::move(opinion), {}, {}, {}}, {}};
   for (size_t index : order) {
     child.key.meshExtents.push_back(explore.meshExtents[index]);
     child.key.in.push_back(explore.in[index]);
@@ -84,7 +85,8 @@ ExploreKey canonicalExploreKey(ExploreKey key) {
   SmallVector<std::optional<ChildEnds>> ends;
   for (size_t digit = 0; digit < key.numMeshDigits(); ++digit)
     ends.push_back(ChildEnds{key.in[digit], key.out[digit]});
-  return childExploreKey(key.key, key.meshExtents, ends).key;
+  return childExploreKey(key.key, std::move(key.opinion), key.meshExtents, ends)
+      .key;
 }
 
 namespace {
@@ -145,7 +147,7 @@ FailureOr<SideHold> readHold(Operation *op,
 FailureOr<ChildExploreKey>
 exploreKeyOfContract(Operation *op, const GrammarDescription &description,
                      KeyId key, ArrayRef<KeyAxisRef> axisMap,
-                     const TermAssignment &contract) {
+                     const TermAssignment &contract, const Opinion &opinion) {
   if (contract.inputs.size() != 1 || contract.outputs.size() != 1)
     return op->emitError() << "explore keys cover operators with one input and "
                               "one output, found "
@@ -186,7 +188,7 @@ exploreKeyOfContract(Operation *op, const GrammarDescription &description,
     };
     ends[index] = ChildEnds{held(*in), held(*out)};
   }
-  return childExploreKey(key, extents, ends);
+  return childExploreKey(key, opinion, extents, ends);
 }
 
 namespace {

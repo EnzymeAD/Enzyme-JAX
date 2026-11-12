@@ -404,10 +404,10 @@ double priceCollective(const SurrogateTarget &target, const Mask &mask,
 //===----------------------------------------------------------------------===//
 
 ApplicationSlots slotsOf(BottomUpExpander &expander,
-                         const Application &application) {
+                         const Application &application,
+                         const Opinion &opinion) {
   const StepGraph &graph = expander.graph(application.step);
   OperatorAxesAttr roles = expander.key(application.step.key).getRoles();
-  ArrayRef<int64_t> axisExtents = roles.getAxisExtents();
   llvm::IntEqClasses stars = pairedDigitStars(expander, graph);
   KeySides sides = keySidesOf(roles);
 
@@ -426,7 +426,7 @@ ApplicationSlots slotsOf(BottomUpExpander &expander,
   auto addSide = [&](ArrayRef<size_t> axes, bool isInput) {
     for (size_t axis : axes) {
       SmallVector<SmallVector<SubDigit>> pieces =
-          atomSubDigits(graph, axisExtents, axis);
+          atomSubDigits(graph, opinion, axis);
       for (auto [digit, digitPieces] :
            llvm::zip_equal(graph.external[axis], pieces))
         for (auto [piece, subDigit] : llvm::enumerate(digitPieces)) {
@@ -559,7 +559,7 @@ Proposals proposeBreaks(DerivationCache::Access &derivation,
   StructureCache &structures = getStructureCache(context);
   ChargeCache &charges = getChargeCache(context);
   const ChargeFrontier &frontier = charges.frontier(
-      derivation, key.key, options.depth, *options.frontierPolicy,
+      derivation, key.key, key.opinion, options.depth, *options.frontierPolicy,
       options.frontierSize, options.linkPrice, pricer);
 
   // The charge frontiers name only sub-digits of the key's table, so a held
@@ -574,22 +574,26 @@ Proposals proposeBreaks(DerivationCache::Access &derivation,
 
   Proposals result;
   result.applications = charges.orderApplications(
-      derivation, key.key, options.depth, *options.frontierPolicy,
+      derivation, key.key, key.opinion, options.depth, *options.frontierPolicy,
       options.frontierSize, options.linkPrice, pricer, heldInputs, heldOutputs);
 
-  SmallVector<Application> applications = allApplications(expander, key.key);
+  SmallVector<Application> applications =
+      allApplications(expander, key.key, key.opinion);
   for (const auto &expanded :
        ArrayRef(result.applications).take_front(options.applications)) {
     StepRef step = expanded.first;
     const Application &application = applicationOf(applications, step);
     const ApplicationSlots &slots =
-        result.slots.try_emplace(step.index, slotsOf(expander, application))
+        result.slots
+            .try_emplace(step.index,
+                         slotsOf(expander, application, key.opinion))
             .first->second;
     for (unsigned relayout : application.breaks) {
       auto ends = endSlotsOf(key, application, slots, relayout);
       if (!ends)
         continue;
-      StageEvents events(derivation, structures, application, relayout);
+      StageEvents events(derivation, structures, application, key.opinion,
+                         relayout);
       BreakSite site{key,
                      events,
                      application,

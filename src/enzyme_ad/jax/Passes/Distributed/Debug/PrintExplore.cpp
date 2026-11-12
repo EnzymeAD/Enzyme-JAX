@@ -99,7 +99,14 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
     }
     // The op to describe and its assignment: a derivation unit's body op at
     // its kernel's contract, or an op carrying the assignment itself.
-    std::vector<std::pair<Operation *, TermAssignment>> subjects;
+    // A unit's kernel reading, which its key's opinion is read from; none for
+    // an op carrying its assignment itself.
+    struct Subject {
+      Operation *op;
+      TermAssignment assignment;
+      std::optional<KernelReading> reading;
+    };
+    std::vector<Subject> subjects;
     bool ok = true;
     getOperation()->walk([&](Operation *op) {
       if (auto kernel = dyn_cast<DistributedKernelOp>(op)) {
@@ -114,7 +121,7 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
           ok = false;
           return;
         }
-        subjects.emplace_back(body, std::move(*contract));
+        subjects.push_back({body, std::move(*contract), std::move(*reading)});
         return;
       }
       auto attribute =
@@ -126,10 +133,12 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
         ok = false;
         return;
       }
-      subjects.emplace_back(op, std::move(*assignment));
+      subjects.push_back({op, std::move(*assignment), std::nullopt});
     });
-    for (auto &[op, assignment] : subjects)
-      ok &= succeeded(printKey(op, refineToPrimeMesh(assignment)));
+    for (Subject &subject : subjects)
+      ok &=
+          succeeded(printKey(subject.op, refineToPrimeMesh(subject.assignment),
+                             subject.reading ? &*subject.reading : nullptr));
     if (!ok)
       signalPassFailure();
   }
@@ -138,7 +147,8 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
   const PlacementPolicy *placement = nullptr;
   std::shared_ptr<TermPricer> termPricer;
 
-  LogicalResult printKey(Operation *op, const TermAssignment &contract) {
+  LogicalResult printKey(Operation *op, const TermAssignment &contract,
+                         const KernelReading *reading) {
     FailureOr<TypedDescription> described = describe(op);
     if (failed(described))
       return failure();
@@ -149,14 +159,17 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
       KeyId unitKey = internKey(derivation, op, described->description).id;
       if (!isGrammarKind(derivation, unitKey))
         return op->emitError("unit-query needs an op of a grammar kind");
-      FailureOr<UnitQuery> asked = unitQuery(derivation, op, contract);
+      FailureOr<UnitQuery> asked = unitQuery(derivation, op, contract, reading);
       if (failed(asked))
         return failure();
       query = std::move(*asked);
     }
     auto [key, axisMap] = derivation.expander.intern(*described);
+    Opinion opinion =
+        opinionOfUnit(op, reading, described->description, axisMap,
+                      derivation.expander.key(key).getRoles().getAxisExtents());
     FailureOr<ChildExploreKey> read = exploreKeyOfContract(
-        op, described->description, key, axisMap, contract);
+        op, described->description, key, axisMap, contract, opinion);
     if (failed(read))
       return failure();
     const ExploreKey &explore = read->key;
@@ -175,6 +188,10 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
     if (explore.numMeshDigits() != 0)
       os << "\n";
     explore.print(os);
+    if (showOpinion) {
+      os << "\n";
+      printOpinion(os, explore.opinion);
+    }
     os << "\nlegality: " << (*admitted ? "admitted" : "not admitted");
     os << "\nsamples " << bindings.size();
     for (auto [index, binding] : llvm::enumerate(bindings)) {

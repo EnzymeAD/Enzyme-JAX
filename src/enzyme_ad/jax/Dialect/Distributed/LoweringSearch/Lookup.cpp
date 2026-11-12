@@ -42,7 +42,8 @@ std::string describeKey(DerivationCache::Access &derivation,
 } // namespace
 
 FailureOr<UnitQuery> unitQuery(DerivationCache::Access &derivation,
-                               Operation *op, const TermAssignment &contract) {
+                               Operation *op, const TermAssignment &contract,
+                               const KernelReading *reading) {
   FailureOr<TypedDescription> described = describe(op);
   if (failed(described))
     return failure();
@@ -50,8 +51,12 @@ FailureOr<UnitQuery> unitQuery(DerivationCache::Access &derivation,
   StringAttr kind = derivation.expander.key(interned.id).getKind();
   assert(getGrammarRegistry(kind.getContext()).lookup(kind.getValue()) &&
          "a unit's operator is of a grammar kind");
-  FailureOr<ChildExploreKey> read = exploreKeyOfContract(
-      op, described->description, interned.id, interned.axisMap, contract);
+  Opinion opinion = opinionOfUnit(
+      op, reading, described->description, interned.axisMap,
+      derivation.expander.key(interned.id).getRoles().getAxisExtents());
+  FailureOr<ChildExploreKey> read =
+      exploreKeyOfContract(op, described->description, interned.id,
+                           interned.axisMap, contract, opinion);
   if (failed(read))
     return failure();
   ExploreKey &key = read->key;
