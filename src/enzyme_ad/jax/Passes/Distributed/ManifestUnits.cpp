@@ -341,8 +341,8 @@ LogicalResult manifestUnit(DistributedKernelOp unit, int64_t ordinal,
   if (failed(key))
     return failure();
   // A rejected entry may record no plan to compare with; one reaches here
-  // when the search keeps a candidate it couldn't price (dump-finalized
-  // without fail-on-bad-candidate).
+  // when the search scores a candidate it couldn't price (fail-on-bad-candidate
+  // off).
   std::optional<CostCache::UnitEntry> entry =
       getCostCache(context).lookupUnit(*key);
   if (entry && entry->latency) {

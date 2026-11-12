@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --verify-each --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --distributed-search-strategies="search-strategy=mcts search-seed=1 search-samples=1 positions=all log-progress=true" %s -o /dev/null 2>&1 | FileCheck %s
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --verify-each --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --distributed-search-strategies="search-seed=1 search-samples=1 positions=all log-progress=true" %s -o /dev/null 2>&1 | FileCheck %s
 
 // A symbol whose extent is not a prime power (12) is decided as under
 // positions=top, so its first decision offers one chunk per free physical

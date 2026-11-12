@@ -47,9 +47,8 @@ using namespace mlir::enzyme::axis;
  * To discover efficient distribution plans, search over mappings from logical
  * axes to either physical device axes, temporal pipelines (TODO), or
  * within-device axes (i.e. serialization, though we don't care if the device
- * chooses to internally parallelize.) The search strategy is selectable (MCTS
- * by default; beam, random and two-stage surrogate otherwise), over a shared
- * decision tree:
+ * chooses to internally parallelize.) The search is Monte Carlo tree search
+ * over a decision tree:
  *  - Ahead of search, freeze an order of axes to decide. This deduplicates
  *    search effort, since different decision orders lead to the same result.
  *    This should attempt to place "expensive" / impactful axes earlier in the
@@ -1563,7 +1562,6 @@ class StrategyScorer : public BeamSearchScorerBase<StrategySearchNode> {
   std::string unitPlans;
   bool failOnBadCandidate;
   bool &sawBadCandidate;
-  BeamSearchQueueBase<StrategySearchNode> &queue;
   StrategyCompleterBase &completer;
   LeafPartsContext &partsContext;
   size_t numScored = 0;
@@ -1586,13 +1584,12 @@ public:
   StrategyScorer(ModuleOp originalModule, bool dumpCandidates,
                  bool disableVerifier, llvm::StringRef unitPlans,
                  bool failOnBadCandidate, bool &sawBadCandidate,
-                 BeamSearchQueueBase<StrategySearchNode> &queue,
                  StrategyCompleterBase &completer,
                  LeafPartsContext &partsContext)
       : originalModule(originalModule), dumpCandidates(dumpCandidates),
         disableVerifier(disableVerifier), unitPlans(unitPlans.str()),
         failOnBadCandidate(failOnBadCandidate),
-        sawBadCandidate(sawBadCandidate), queue(queue), completer(completer),
+        sawBadCandidate(sawBadCandidate), completer(completer),
         partsContext(partsContext) {}
 
   // Search statistics: candidates scored, and how many failed.
@@ -1724,15 +1721,12 @@ public:
     // would attach the whole module as a note.
     mlir::emitError(originalModule.getLoc())
         << "distributed-search-strategies: " << message;
-    // Discard the rest of the beam so the search stops now rather than
-    // exploring and scoring every remaining candidate first.
-    queue.abort();
     return true;
   }
 
   // The score is the negated sum of the candidate's part prices, in
   // nanoseconds, each multiplied by how many times its call paths run it
-  // (higher is better, as the beam maximizes). The candidate's decisions are
+  // (higher is better, as the search maximizes). The candidate's decisions are
   // completed on a copy of the node, its kernels and edge collectives are read
   // at the completed slot assignment (leafParts) and priced through the shared
   // cost cache; nothing is lowered. The sum doesn't credit independent work
@@ -1743,9 +1737,9 @@ public:
   // with a pass failure under fail-on-bad-candidate, the default. With it off,
   // the candidate scores -infinity.
   double score(const std::shared_ptr<StrategySearchNode> &node) override {
-    // After an abort nothing uses a score (the queue ignores pushes and the
-    // runners stop), so skip the pricing a sibling in the same batch would
-    // cost. Skipped candidates are neither counted nor logged.
+    // Once a bad candidate has been seen the search stops and no score is used,
+    // so skip the pricing a later candidate would cost. Skipped candidates are
+    // neither counted nor logged.
     if (sawBadCandidate)
       return -std::numeric_limits<double>::infinity();
 
@@ -1789,7 +1783,6 @@ public:
         // the whole search, as fail-on-bad-candidate does for a failed
         // candidate, since continuing would silently drop logged data.
         sawBadCandidate = true;
-        queue.abort();
       }
     }
 
@@ -1829,11 +1822,10 @@ private:
 
 // Writes <loggingRoot>/Main/info.json once the search has finished:
 // per-compilation counts, and which candidate (if any) won.
-static LogicalResult writeMainInfoJson(
-    ModuleOp moduleOp, llvm::StringRef loggingRoot, size_t numLogicalAxes,
-    const StrategyScorer &scorer,
-    const std::shared_ptr<StrategySearchNode> &best,
-    llvm::ArrayRef<std::shared_ptr<StrategySearchNode>> finalized) {
+static LogicalResult
+writeMainInfoJson(ModuleOp moduleOp, llvm::StringRef loggingRoot,
+                  size_t numLogicalAxes, const StrategyScorer &scorer,
+                  const std::shared_ptr<StrategySearchNode> &best) {
   llvm::json::Object info;
   info["num_logical_axes"] = static_cast<int64_t>(numLogicalAxes);
   if (auto moduleName = moduleOp->getAttrOfType<StringAttr>(
@@ -1849,12 +1841,6 @@ static LogicalResult writeMainInfoJson(
   info["best_candidate_uid"] =
       best ? llvm::json::Value(static_cast<int64_t>(best->getUid()))
            : llvm::json::Value(nullptr);
-  // The candidates the search finished with (every axis decided and kept in
-  // the final beam), in the driver's order.
-  llvm::json::Array finalizedUids;
-  for (const auto &node : finalized)
-    finalizedUids.push_back(static_cast<int64_t>(node->getUid()));
-  info["finalized_candidate_uids"] = std::move(finalizedUids);
   info["num_candidates_scored"] = static_cast<int64_t>(scorer.getNumScored());
   info["num_candidates_failed"] = static_cast<int64_t>(scorer.getNumFailed());
 
@@ -2062,9 +2048,9 @@ static LogicalResult writeOpAxisTagsJson(ModuleOp moduleOp,
 }
 
 // Coarse, per-axis proxy for how much a logical axis's binding decision
-// matters, used only to order `LogicalAxisOrder` (the fixed sequence beam
-// search decides axes in) so that beam search's aggressive per-generation
-// pruning is spent on the axes most worth deciding well first.
+// matters, used only to order `LogicalAxisOrder` (the fixed sequence the
+// search decides axes in) so that the search's budget goes first to the axes
+// most worth deciding well.
 //
 // Simplifications, since this is a relative ordering signal rather than a
 // real cost model:
@@ -2192,9 +2178,8 @@ struct DistributedSearchStrategiesPass
     llvm::SmallVector<SharedOpRef<AxisFactorOp>> physicalAxes =
         std::move(*foundPhysicalAxes);
 
-    // Orders axes by estimateAxisImportance so the fixed per-generation
-    // decision sequence spends beam search's pruning budget on the axes most
-    // worth deciding well first.
+    // Orders axes by estimateAxisImportance so the fixed decision sequence
+    // decides the axes most worth deciding well first.
     PhysicalMeshOp physicalMesh = *findUniquePhysicalMesh(moduleOp);
     DeviceCostParams device = deviceCostParamsFromPhysicalMesh(physicalMesh);
     MeshCostParams mesh = meshCostParamsFromPhysicalMesh(physicalMesh);
@@ -2215,33 +2200,6 @@ struct DistributedSearchStrategiesPass
     auto initialNode = std::make_shared<StrategySearchNode>(axes, decisions);
     initialNode->setupNextAxis(overlap, physicalAxes, builder);
 
-    // A beam-specific stderr debug aid: it describes progress in terms of
-    // synchronized generations, which only beam search has. For a durable,
-    // cross-strategy progress signal (also covering random/mcts/twostage),
-    // see each candidate's scored_sequence/scored_at_ms in its info.json
-    // (see StrategyScorer::score / writeCandidateLog).
-    std::function<void(llvm::ArrayRef<std::shared_ptr<StrategySearchNode>>)>
-        progressLogger;
-    if (logProgress) {
-      std::size_t totalAxes = axes->size();
-      progressLogger =
-          [totalAxes](
-              llvm::ArrayRef<std::shared_ptr<StrategySearchNode>> generation) {
-            std::size_t shallowest = generation.front()->getAxisIndex();
-            std::size_t deepest = shallowest;
-            for (const auto &node : generation) {
-              shallowest = std::min(shallowest, node->getAxisIndex());
-              deepest = std::max(deepest, node->getAxisIndex());
-            }
-            llvm::errs() << "distributed-search-strategies: beam turnover ("
-                         << generation.size() << " candidate(s)), axis depth "
-                         << shallowest << "-" << deepest << " of " << totalAxes
-                         << "\n";
-          };
-    }
-    BeamSearchBreadthFirstQueue<StrategySearchNode> queue(beamSize,
-                                                          progressLogger);
-    queue.push(initialNode);
     if (maxDecisionExtent < 2) {
       moduleOp.emitError() << "distributed-search-strategies: "
                               "max-decision-extent must be >= 2, got "
@@ -2303,7 +2261,7 @@ struct DistributedSearchStrategiesPass
                                   checkUnitPrices);
 
     StrategyScorer scorer(moduleOp, dumpCandidates, disableVerifier, unitPlans,
-                          failOnBadCandidate, sawBadCandidate, queue, completer,
+                          failOnBadCandidate, sawBadCandidate, completer,
                           partsContext);
 
     if (uctBackup != "mean" && uctBackup != "max") {
@@ -2320,47 +2278,11 @@ struct DistributedSearchStrategiesPass
           << static_cast<int>(mctsGreedyCompleteAfter);
       return signalPassFailure();
     }
-    if (mctsGreedyCompleteAfter != kGreedyCompleteAfterDisabled &&
-        searchStrategy != "mcts") {
-      moduleOp.emitWarning()
-          << "distributed-search-strategies: mcts-greedy-complete-after only "
-             "applies to search-strategy=mcts and is ignored for '"
-          << searchStrategy << "'";
-    }
-    if (beamSize.hasValue() && searchStrategy != "beam") {
-      moduleOp.emitWarning()
-          << "distributed-search-strategies: beam-size only applies to "
-             "search-strategy=beam and is ignored for '"
-          << searchStrategy << "'";
-    }
     if (positionPrior.hasValue() && positionMode == PositionMode::Top) {
       moduleOp.emitWarning()
           << "distributed-search-strategies: position-prior only applies to "
              "positions=all and is ignored for 'top'";
     }
-    if (positionMode == PositionMode::All &&
-        (searchStrategy == "twostage" || surrogatePrior > 0)) {
-      moduleOp.emitWarning()
-          << "distributed-search-strategies: the surrogate keys decisions by "
-             "axis and option index, which positions=all does not keep "
-             "stable, so its fit is unreliable";
-    }
-    if (surrogateTarget != "log" && surrogateTarget != "linear") {
-      moduleOp.emitError() << "distributed-search-strategies: unknown "
-                              "surrogate-target '"
-                           << surrogateTarget << "' (known: log, linear)";
-      return signalPassFailure();
-    }
-
-    // `queue` is built here regardless of which strategy runs:
-    //  - StrategyScorer::score() sets `sawBadCandidate` and calls
-    //    queue.abort() together on a failed candidate under
-    //    fail-on-bad-candidate (see StrategyScorer::score).
-    //  - Only the beam strategy actually pushes/pops `queue`, but every
-    //    strategy still needs a queue to construct the shared `scorer` below,
-    //    and passing it through unused keeps StrategyScorer's abort handling
-    //    one code path instead of one per strategy.
-    BeamSearchDriver<StrategySearchNode> driver(queue, scorer, explorer);
 
     // A real search-tree branch (makeChild) rather than scoring's discarded
     // clone(): the completed plan is itself scored and logged, with the node
@@ -2373,61 +2295,10 @@ struct DistributedSearchStrategiesPass
           completer.complete(*completed);
           return completed;
         };
-    // One row per strategy. A new strategy is a runner and a row here.
-    using Runner = std::function<std::shared_ptr<StrategySearchNode>()>;
-    const bool &stop = sawBadCandidate;
-    const std::pair<llvm::StringRef, Runner> strategies[] = {
-        {"beam",
-         [&] {
-           // A root that is already finalized is never expanded, so it is
-           // scored here.
-           if (initialNode->finalized())
-             initialNode->score = scorer.score(initialNode);
-           driver.run();
-           return driver.getBest();
-         }},
-        {"random",
-         [&] {
-           return runRandom(initialNode, explorer, scorer, searchSamples,
-                            searchSeed, stop);
-         }},
-        {"mcts",
-         [&] {
-           return runMcts(initialNode, explorer, scorer, searchSamples,
-                          searchSeed, uctC, uctBackup == "max", surrogatePrior,
-                          surrogateTrain, surrogateTarget != "linear",
-                          mctsGreedyCompleteAfter, greedyCompleter, stop);
-         }},
-        {"twostage",
-         [&] {
-           unsigned train = std::min<unsigned>(surrogateTrain, searchSamples);
-           unsigned k = searchSamples - train;
-           unsigned pool = surrogatePool ? surrogatePool : k * 10;
-           // Ranking fewer candidates than are evaluated would leave part of
-           // the budget unspent, which makes a matched-budget comparison a
-           // lie.
-           if (pool < k) {
-             moduleOp.emitWarning()
-                 << "distributed-search-strategies: surrogate-pool " << pool
-                 << " is below the " << k
-                 << " candidates to evaluate; raising it to " << k;
-             pool = k;
-           }
-           return runTwoStage(initialNode, explorer, scorer, searchSamples,
-                              searchSeed, train, pool,
-                              surrogateTarget != "linear", surrogateDump, stop);
-         }},
-    };
-    const auto *strategy = llvm::find_if(
-        strategies, [&](const auto &s) { return s.first == searchStrategy; });
-    if (strategy == std::end(strategies)) {
-      moduleOp.emitError() << "distributed-search-strategies: unknown "
-                              "search-strategy '"
-                           << searchStrategy
-                           << "' (known: beam, random, mcts, twostage)";
-      return signalPassFailure();
-    }
-    std::shared_ptr<StrategySearchNode> best = strategy->second();
+    std::shared_ptr<StrategySearchNode> best =
+        runMcts(initialNode, explorer, scorer, searchSamples, searchSeed, uctC,
+                uctBackup == "max", mctsGreedyCompleteAfter, greedyCompleter,
+                sawBadCandidate);
 
     if (sawBadCandidate) {
       signalPassFailure();
@@ -2456,34 +2327,15 @@ struct DistributedSearchStrategiesPass
           << " of " << scorer.getNumScored()
           << " scored candidates failed (a part that can't be priced)";
 
-    // `driver.getFinalized()` is populated only by the beam strategy, via
-    // BeamSearchDriver::run(); other strategies leave it empty and track
-    // their winner through `best` instead. The finalized-candidate reporting
-    // below (Main/info.json, dump-finalized) is therefore beam-specific.
     if (auto loggingRoot =
             moduleOp->getAttrOfType<StringAttr>("distributed.logging_root"))
       if (failed(writeMainInfoJson(moduleOp, loggingRoot.getValue(),
-                                   axes->size(), scorer, best,
-                                   driver.getFinalized())))
+                                   axes->size(), scorer, best)))
         return signalPassFailure();
 
-    // Only dumped once the search is complete, so finalized candidates aren't
+    // Dumped once the search is complete, so the lowered best candidate isn't
     // interleaved with the in-progress ones dumpCandidates prints during the
-    // search itself. They are lowered here, as the scorer doesn't lower them.
-    if (dumpFinalized) {
-      for (const auto &node : driver.getFinalized()) {
-        bool pipelineOk;
-        OwningOpRef<ModuleOp> clonedModule = cloneAndApplyDecisions(
-            moduleOp, node, disableVerifier, unitPlans, pipelineOk);
-        LeafPricing pricing = scorer.priceNode(node);
-        dumpSearchModule("Finalized search candidate", *clonedModule,
-                         pipelineOk && std::isfinite(node->score),
-                         node->getUid(), node->getParentUid(), node->score,
-                         describePricing(pricing));
-      }
-    }
-
-    // As with dumpFinalized above, `best` is lowered here for the dump.
+    // search itself. It is lowered here, as the scorer doesn't lower it.
     if (dumpBest) {
       if (best) {
         bool pipelineOk;

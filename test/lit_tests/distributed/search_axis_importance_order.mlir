@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh8 device_target \"cpu\" axes [!distributed.physical_comm_axis<8, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --distributed-search-strategies="search-strategy=mcts search-samples=20 search-seed=1 log-progress=true" %s -o /dev/null 2>&1 | FileCheck %s
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh8 device_target \"cpu\" axes [!distributed.physical_comm_axis<8, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --distributed-search-strategies="search-samples=20 search-seed=1 log-progress=true" %s -o /dev/null 2>&1 | FileCheck %s
 
 // Checks that DistributedSearchStrategiesPass orders the fixed axis-decision
 // sequence (LogicalAxisOrder) by a rough compute+communication importance

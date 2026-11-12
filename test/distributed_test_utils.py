@@ -124,8 +124,8 @@ def search_pipeline_prefix(
         conversion,
         "--cse",
         "--canonicalize",
-        "--distributed-search-strategies=search-strategy=mcts"
-        + ("" if search_samples is None else f" search-samples={search_samples}"),
+        "--distributed-search-strategies"
+        + ("" if search_samples is None else f"=search-samples={search_samples}"),
         "--cse",
         "--canonicalize",
         "--stabilize-axis-order",

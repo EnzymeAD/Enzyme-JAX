@@ -1,5 +1,5 @@
 // RUN: rm -rf %t.dir && mkdir -p %t.dir
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=testmod commit=deadbeef" --distributed-search-strategies="search-strategy=mcts search-samples=20 search-seed=1 dump-candidates" %s -o /dev/null 2> %t.stderr
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=testmod commit=deadbeef" --distributed-search-strategies="search-samples=20 search-seed=1 dump-candidates" %s -o /dev/null 2> %t.stderr
 // RUN: cat %t.dir/testmod-*/Main/info.json | FileCheck %s --check-prefix=INFOJSON
 // RUN: FileCheck %s --check-prefix=CANDIDATEUID < %t.stderr
 // RUN: test $(grep -c "^// uid=" %t.stderr) -eq $(sed -n 's/.*"num_candidates_scored":\([0-9]*\).*/\1/p' %t.dir/testmod-*/Main/info.json)
@@ -14,8 +14,8 @@
 
 // llvm::json sorts Main/info.json's keys alphabetically, so this pins the
 // complete key set and the logging fields, with the search-dependent numbers
-// (winner, finalized uids) matched loosely and at least one candidate scored.
-// INFOJSON: {"best_candidate_uid":{{[0-9]+}},"commit_or_version":"deadbeef","finalized_candidate_uids":[{{[0-9,]*}}],"input_module_name":"testmod","num_candidates_failed":0,"num_candidates_scored":{{[1-9][0-9]*}},"num_logical_axes":2}
+// (winner) matched loosely and at least one candidate scored.
+// INFOJSON: {"best_candidate_uid":{{[0-9]+}},"commit_or_version":"deadbeef","input_module_name":"testmod","num_candidates_failed":0,"num_candidates_scored":{{[1-9][0-9]*}},"num_logical_axes":2}
 
 // A candidate is dumped with its decisions applied and not lowered, so its
 // module carries the logging attributes the pass set and no per-candidate
