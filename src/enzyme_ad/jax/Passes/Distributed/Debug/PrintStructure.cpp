@@ -167,7 +167,7 @@ struct PrintStructurePass
         llvm::raw_string_ostream os(text);
         os << "chains of ";
         expander.key(key).print(os);
-        printChains(os, expander, key, opinion);
+        printChains(os, expander, key, opinion, showConstraints);
         op->emitRemark() << text;
       }
       // Only registered kinds have a table.

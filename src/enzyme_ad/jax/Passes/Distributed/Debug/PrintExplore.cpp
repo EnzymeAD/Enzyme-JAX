@@ -194,7 +194,8 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
       printOpinion(os, explore.opinion);
     }
     if (showChains)
-      printChains(os, derivation.expander, key, explore.opinion);
+      printChains(os, derivation.expander, key, explore.opinion,
+                  showConstraints);
     os << "\nlegality: " << (*admitted ? "admitted" : "not admitted");
     os << "\nsamples " << bindings.size();
     for (auto [index, binding] : llvm::enumerate(bindings)) {

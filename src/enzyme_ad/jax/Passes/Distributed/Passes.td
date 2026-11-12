@@ -1331,7 +1331,8 @@ def PrintStructurePass
     with the first mesh digit holding a batch digit, and, for a twiddle, a role
     digit, priced from the key alone. With `chains`, each reported op's key
     with rule steps also gets a remark with its links and chains at the
-    canonical opinion (see `chains` in distributed-print-explore).
+    canonical opinion (see `chains` and `constrain` in
+    distributed-print-explore).
     The program is left unchanged.
   }];
   let options = [
@@ -1341,6 +1342,9 @@ def PrintStructurePass
            "Also report each key's event table">,
     Option<"showChains", "chains", "bool", "false",
            "Also report the links and chains of each key's rule steps">,
+    Option<"showConstraints", "constrain", "bool", "false",
+           "With chains, also report each chain member's assignment from its "
+           "anchors">,
     Option<"priceTerms", "price-terms", "bool", "false",
            "Also report the price of each registered key's base term (not "
            "relayout), with nothing held and with the first mesh digit "
@@ -1403,6 +1407,10 @@ def PrintExplorePass
                               a factor that is a run of the key axis's atoms,
                               and the sub-digits the opinion reads it as
           free [<slices>]     the chain's factors that no anchor holds
+          assign <factor> unset|L|[<sub-digits>]
+                              with `constrain`, one line per member: `unset`,
+                              `L`, or the sub-digits of the key's axis it is
+                              held as
 
     With `proposals`, a key whose ends are admitted and which has rule steps
     also gets the break candidates its charges propose, appended to the remark:
@@ -1527,6 +1535,9 @@ def PrintExplorePass
            "line per key axis">,
     Option<"showChains", "chains", "bool", "false",
            "Also report each rule step's links and chains">,
+    Option<"showConstraints", "constrain", "bool", "false",
+           "With chains, also report each chain member's assignment from its "
+           "anchors">,
   ];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",

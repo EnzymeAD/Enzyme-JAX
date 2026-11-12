@@ -14,6 +14,45 @@ SmallVector<DigitSlice> Chain::freeFactors() const {
       }));
 }
 
+Assignment meetAssignments(const Assignment &lhs, const Assignment &rhs,
+                           bool anchored) {
+  using Kind = Assignment::Kind;
+  if (lhs.kind == Kind::Unset)
+    return rhs;
+  if (rhs.kind == Kind::Unset)
+    return lhs;
+  assert(!(anchored && (lhs.kind == Kind::Local || rhs.kind == Kind::Local)) &&
+         "a factor held by the key meets Local: a rule was misapplied");
+  if (lhs.kind == Kind::Local || rhs.kind == Kind::Local)
+    return Assignment::local();
+  if (lhs == rhs)
+    return lhs;
+  assert(!anchored && "two positions meet on an anchored factor: a rule was "
+                      "misapplied");
+  return Assignment::local();
+}
+
+std::map<DigitSlice, Assignment>
+constrain(ArrayRef<Chain> chains,
+          const std::map<DigitSlice, Assignment> &priors) {
+  std::map<DigitSlice, Assignment> assignments;
+  for (const Chain &chain : chains)
+    for (const DigitSlice &member : chain.members) {
+      auto anchor = chain.anchors.find(member);
+      bool anchored = anchor != chain.anchors.end();
+      Assignment assignment;
+      // The input and output ends of the key address the same axis, so an
+      // anchor holds one position however many ends carry it.
+      if (anchored)
+        assignment = Assignment::held(anchor->second.pieces);
+      auto prior = priors.find(member);
+      if (prior != priors.end())
+        assignment = meetAssignments(assignment, prior->second, anchored);
+      assignments[member] = std::move(assignment);
+    }
+  return assignments;
+}
+
 namespace {
 
 // Each digit of `graph` cut into factors, major-first, at every border a link
@@ -32,7 +71,8 @@ SmallVector<SmallVector<axis::AxisAtom>> refineDigits(const StepGraph &graph) {
   for (auto [extent, digitCuts] : llvm::zip_equal(graph.digitExtents, cuts)) {
     FailureOr<SmallVector<axis::AxisAtom>> atoms =
         axis::applyCutsSorted(extent, digitCuts);
-    assert(succeeded(atoms) && "the cuts the links put on a digit form a divisibility chain");
+    assert(succeeded(atoms) &&
+           "the cuts the links put on a digit form a divisibility chain");
     factors.push_back(std::move(*atoms));
   }
   return factors;
@@ -131,6 +171,25 @@ void printLink(raw_ostream &os, const StepGraph &graph, const DigitLink &link,
   printSlices(os, graph, link.outputs);
 }
 
+// `unset`, `L`, or `[<sub-digits>]` of the assignment.
+void printAssignment(raw_ostream &os, const Assignment &assignment) {
+  switch (assignment.kind) {
+  case Assignment::Kind::Unset:
+    os << "unset";
+    return;
+  case Assignment::Kind::Local:
+    os << "L";
+    return;
+  case Assignment::Kind::Position:
+    os << "[";
+    llvm::interleave(
+        assignment.position, os,
+        [&](const SubDigit &piece) { piece.print(os); }, " ");
+    os << "]";
+    return;
+  }
+}
+
 } // namespace
 
 std::vector<Chain> chainsOf(const StepGraph &graph, const KeySides &sides,
@@ -176,7 +235,7 @@ std::vector<Chain> chainsOf(const StepGraph &graph, const KeySides &sides,
 
 // The links and chains of each rule step of `key`, read as `opinion`.
 void printChains(raw_ostream &os, BottomUpExpander &expander, KeyId key,
-                 const Opinion &opinion) {
+                 const Opinion &opinion, bool showAssignments) {
   KeySides sides = keySidesOf(expander.key(key).getRoles());
   for (unsigned index : ruleStepIndexesOf(expander, key)) {
     StepRef ref{key, index};
@@ -185,7 +244,11 @@ void printChains(raw_ostream &os, BottomUpExpander &expander, KeyId key,
     printStep(os, expander, ref);
     for (const DigitLink &link : graph.links)
       printLink(os, graph, link);
-    for (const Chain &chain : chainsOf(graph, sides, opinion)) {
+    std::vector<Chain> chains = chainsOf(graph, sides, opinion);
+    std::map<DigitSlice, Assignment> assignments;
+    if (showAssignments)
+      assignments = constrain(chains);
+    for (const Chain &chain : chains) {
       os << "\n  chain ";
       printSlices(os, graph, chain.members);
       for (const DigitLink &link : chain.links)
@@ -205,6 +268,13 @@ void printChains(raw_ostream &os, BottomUpExpander &expander, KeyId key,
       }
       os << "\n    free ";
       printSlices(os, graph, chain.freeFactors());
+      if (showAssignments)
+        for (const DigitSlice &member : chain.members) {
+          os << "\n    assign ";
+          printSlice(os, graph, member, /*withExtent=*/false);
+          os << " ";
+          printAssignment(os, assignments.at(member));
+        }
     }
   }
 }

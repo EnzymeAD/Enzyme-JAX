@@ -1,4 +1,5 @@
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-structure="chains=true" %s 2>&1 >/dev/null | FileCheck %s
+// RUN: enzymexlamlir-opt --verify-each --distributed-print-structure="chains=true constrain=true" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=CONSTRAIN
 
 // A dft whose input dimension is two axes of 2 against an output axis of 4:
 // the step's relayout pairs each 2 with half of the 4, so the 4 is cut into
@@ -16,6 +17,13 @@
 // CHECK-NEXT: link {{[0-9]+}}: [[[RIGHT]]:2] <-> [[[WIDE]][2@1]]
 // CHECK-NEXT: anchor [[RIGHT]] in axis 1
 // CHECK-NEXT: free [[[WIDE]][2@1]]
+//
+// With constrain, the anchored factor holds the key axis it covers and the
+// free factor it is linked to stays unset.
+// CONSTRAIN-LABEL: remark: chains of dft
+// CONSTRAIN: anchor [[LEFT:d[0-9]+]] in axis 0 [[[LEFT_PIECES:.*]]]
+// CONSTRAIN: assign [[LEFT]] [[[LEFT_PIECES]]]
+// CONSTRAIN-NEXT: assign {{d[0-9]+\[2@2\]}} unset
 func.func @term(%arg: !distributed.tensor<complex<f32>>) -> !distributed.tensor<complex<f32>> {
   %ai = distributed.LogicalMeshAxes 2 : !distributed.logical_mesh_axis<2>
   %fi = axis.factor %ai : !distributed.logical_mesh_axis<2><2, 1>
