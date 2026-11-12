@@ -101,11 +101,14 @@ def export_shardy_module(fn, *avals, in_shardings=None, out_shardings=None):
     return module.operation.get_asm(enable_debug_info=False)
 
 
-def search_pipeline_prefix(physical_mesh_config_path, beam_size, whole_program=False):
-    """Conversion to the distributed dialect and the sharding/scheduling
+def search_pipeline_prefix(
+    physical_mesh_config_path, whole_program=False, search_samples=None
+):
+    """Conversion to the distributed dialect and the MCTS sharding/scheduling
     search, up to the winner's lowering. Unless `whole_program`, main's
-    declared argument and result shardings are kept as a contract. A
-    `beam_size` of None runs the pass's default search (MCTS)."""
+    declared argument and result shardings are kept as a contract.
+    `search_samples` is the search's evaluation budget; None keeps the pass's
+    default."""
     conversion = "--shardy-to-distributed-pipeline"
     if whole_program:
         conversion += "=whole-program=true"
@@ -121,8 +124,8 @@ def search_pipeline_prefix(physical_mesh_config_path, beam_size, whole_program=F
         conversion,
         "--cse",
         "--canonicalize",
-        "--distributed-search-strategies"
-        + ("" if beam_size is None else f"=search-strategy=beam beam-size={beam_size}"),
+        "--distributed-search-strategies=search-strategy=mcts"
+        + ("" if search_samples is None else f" search-samples={search_samples}"),
         "--cse",
         "--canonicalize",
         "--stabilize-axis-order",
@@ -130,12 +133,12 @@ def search_pipeline_prefix(physical_mesh_config_path, beam_size, whole_program=F
 
 
 def build_export_pipeline_argv(
-    physical_mesh_config_path, beam_size, whole_program=False
+    physical_mesh_config_path, whole_program=False, search_samples=None
 ):
     """The search, then the winner's finalized lowering and its export as a
     global-shaped StableHLO entry that XLA compiles with SPMD partitioning."""
     return search_pipeline_prefix(
-        physical_mesh_config_path, beam_size, whole_program
+        physical_mesh_config_path, whole_program, search_samples
     ) + [
         "--distributed-search-lowering-pipeline",
         "--distributed-to-stablehlo",

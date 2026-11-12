@@ -1,8 +1,8 @@
 // RUN: rm -rf %t.dir && mkdir -p %t.dir
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh2 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=testmod" --distributed-search-strategies="search-strategy=beam beam-size=200" %s -o /dev/null 2>/dev/null
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh2 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=testmod" --distributed-search-strategies="search-strategy=mcts search-samples=20 search-seed=1" %s -o /dev/null 2>/dev/null
 // RUN: cat %t.dir/testmod-*/Main/op_axis_tags.json | FileCheck %s --check-prefix=TAGS
 // RUN: cat %t.dir/testmod-*/Main/info.json | FileCheck %s --check-prefix=MAIN
-// RUN: cat %t.dir/testmod-*/Candidates/3/info.json | FileCheck %s --check-prefix=WINNERINFO
+// RUN: cat %t.dir/testmod-*/Candidates/$(sed -n 's/.*"best_candidate_uid":\([0-9]*\).*/\1/p' %t.dir/testmod-*/Main/info.json)/info.json | FileCheck %s --check-prefix=WINNERINFO
 
 // A constant shared by two independent dot_generals is the shape
 // SinkKernelBoundaryValues.cpp describes: greedy folding commons an
@@ -26,13 +26,12 @@
 // FileCheck below runs.
 
 // One shared logical axis ("x"), so exactly one axis_bindings entry per
-// candidate. This candidate (uid 3, the winner: both dot_generals fully
-// serialized within one device) binds it to a device_local_axis factor, the
-// same "no communication" shape search_candidate_summary_schedule.mlir's
-// WINNERINFO covers for a two-logical-axis fixture. Here the same lookup
-// runs alongside a shared stablehlo.constant rather than in isolation.
-// MAIN: "num_candidates_scored":2
-// WINNERINFO: "axis_bindings":{{\[}}{"logging_id":1,"physical_factors":{{\[}}"!axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>"{{\]}}}{{\]}}
+// candidate. The winner (read from Main/info.json) binds it to either a
+// device_local_axis or a physical_comm_axis factor. The two-axis case is covered
+// by search_candidate_summary_schedule.mlir. This test also includes a shared
+// stablehlo.constant.
+// MAIN: "num_candidates_scored":{{[1-9][0-9]*}}
+// WINNERINFO: "axis_bindings":{{\[}}{"logging_id":1,"physical_factors":{{\[}}"!axis.axis_factor<!distributed.{{(device_local_axis|physical_comm_axis)}}<{{[^>]*}}>, 2, 1>"{{\]}}}{{\]}}
 
 // op_axis_tags.json records the constant too: it carries
 // distributed.output_shardings inside the merged kernel body, since

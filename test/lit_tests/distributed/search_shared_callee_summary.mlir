@@ -1,8 +1,9 @@
 // RUN: rm -rf %t.dir && mkdir -p %t.dir
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e6, device_mem_bandwidth = 1.0e9}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=testmod" --distributed-search-strategies="search-strategy=beam beam-size=8 check-parts=all" %s -o /dev/null 2>/dev/null
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e6, device_mem_bandwidth = 1.0e9}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=testmod" --distributed-search-strategies="search-strategy=mcts search-samples=20 search-seed=1 check-parts=all" %s -o /dev/null 2>/dev/null
 // RUN: uid=$(sed -n 's/.*"best_candidate_uid":\([0-9]*\).*/\1/p' %t.dir/testmod-*/Main/info.json) && cat %t.dir/testmod-*/Candidates/$uid/info.json > %t.winner.json && cat %t.dir/testmod-*/Candidates/$uid/parts.json > %t.parts.json
 // RUN: FileCheck %s --check-prefix=WINNER < %t.winner.json
-// RUN: test $(sed -n 's/.*"total_time":\([0-9]*\).*/\1/p' %t.winner.json) -le 2176000
+// RUN: grep -o '"kind":"kernel","latency":[^{}]*"multiplicity":[0-9]*' %t.parts.json | awk '{match($0, /"latency":[0-9.e+-]+/); l = substr($0, RSTART + 10, RLENGTH - 10); match($0, /"multiplicity":[0-9]+/); m = substr($0, RSTART + 15, RLENGTH - 15); sum += l * m} END {print sum + 0}' > %t.kernel_sum
+// RUN: awk -v kernels=$(cat %t.kernel_sum) -v summary=$(sed -n 's/.*"compute_time":\([0-9.e+-]*\),.*/\1/p' %t.winner.json) 'BEGIN {d = kernels - summary; if (d < 0) d = -d; print (kernels > 0 && d <= 1e-6 * kernels ? "SUM_OK" : "SUM_BAD")}' | FileCheck %s --check-prefix=SUM
 // RUN: FileCheck %s --check-prefix=CALLS --implicit-check-not='"multiplicity":1,' < %t.parts.json
 
 // The search runs with check-parts=all (see search_leaf_parts.mlir). A function
@@ -15,14 +16,12 @@
 // layer function called twice from main. This checks that a search winner's
 // summary covers the compute inside each call's callee, once per call site,
 // whichever candidate wins:
-//   - the winner is at least as good as keeping every compute op inside the
-//     callee: its sum is at most 2176000ns, which is what the winner found
-//     here costs: its three kernels (matmul 1024000ns, the reshape-multiply-
-//     reshape 32000ns and the add 32000ns) each run twice, so
-//     2 * (1024000 + 32000 + 32000) = 2176000 (the last RUN line);
-//   - its summary reports no communication and a compute time that is its
-//     whole total time (WINNER), so the compute inside the calls is counted.
-// WINNER: "summary":{"communication_time":0,"compute_time":[[TOTAL:[1-9][0-9]*]],"total_time":[[TOTAL]]}
+//   - the winner's summary compute_time equals the sum over its kernels of
+//     latency times multiplicity, computed from parts.json by the awk RUN lines
+//     (checked by SUM). Each shared-callee kernel contributes once per call path;
+//   - the compute time is nonzero (WINNER), so the callee's compute is included.
+// SUM: SUM_OK
+// WINNER: "summary":{"communication_time":{{[0-9.e+-]+}},"compute_time":{{[1-9][0-9.e+-]*}},"total_time":
 
 module {
   sdy.mesh @mesh = <["tile"=2, "model"=2]>

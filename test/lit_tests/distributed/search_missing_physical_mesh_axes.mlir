@@ -1,5 +1,5 @@
 // RUN: enzymexlamlir-opt --shardy-to-distributed-pipeline --cse --canonicalize %s | FileCheck %s --check-prefix=INPUT
-// RUN: enzymexlamlir-opt --shardy-to-distributed-pipeline --cse --canonicalize --distributed-search-strategies="search-strategy=beam beam-size=2" %s | FileCheck %s --check-prefix=SEARCH
+// RUN: enzymexlamlir-opt --shardy-to-distributed-pipeline --cse --canonicalize --distributed-search-strategies="search-strategy=mcts search-samples=20 search-seed=1" %s | FileCheck %s --check-prefix=SEARCH
 
 // The pipeline's CSE deletes the unused GetPhysicalMeshAxes, so the search
 // input has only the PhysicalMesh.

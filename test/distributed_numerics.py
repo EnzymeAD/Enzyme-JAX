@@ -292,8 +292,7 @@ class DistributedNumericsTest(parameterized.TestCase):
 
         export = run_through_cli_pipeline(
             text,
-            # beam_size=None runs the default search (MCTS), not a beam.
-            lambda path: build_export_pipeline_argv(path, beam_size=None),
+            lambda path: build_export_pipeline_argv(path),
             MESHES[mesh_name],
             dump_dir=dump_dir,
             dump_name=f"{workload_name}_{mesh_name}.export.mlir",

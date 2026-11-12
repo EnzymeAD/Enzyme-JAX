@@ -1,9 +1,9 @@
 // RUN: rm -rf %t.dir && mkdir -p %t.dir
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e6, device_mem_bandwidth = 1.0e9}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=testmod" --distributed-search-strategies="search-strategy=beam beam-size=200" %s -o /dev/null
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e6, device_mem_bandwidth = 1.0e9}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=testmod" --distributed-search-strategies="search-strategy=mcts search-samples=20 search-seed=1" %s -o /dev/null
 // RUN: cat %t.dir/testmod-*/Main/logical_axes.json %t.dir/testmod-*/Main/op_axis_tags.json | FileCheck %s
 
-// This module is the same tiny 2-axis fixture search_candidate_uid_lineage.mlir
-// uses (reused for its shape only). The property under test is the def-chain
+// This module is the tiny 2-axis fixture of search_candidate_summary_schedule.mlir.
+// The property under test is the def-chain
 // resolution in op_axis_tags.json: a tagged op's dim_partitioning_axes index
 // must resolve to the logging_id of the LogicalMeshAxesOp that produces it.
 //
