@@ -934,6 +934,9 @@ const Table &StructureCache::table(DerivationCache::Access &derivation,
   auto found = tables.find({key, opinion});
   if (found != tables.end())
     return found->second;
+  // The keys a table uses come from the key's derivation steps, which don't
+  // depend on the opinion, so a key that reaches itself does so under every
+  // opinion and the guard can key on `KeyId` alone.
   if (llvm::is_contained(tabling, key))
     llvm::report_fatal_error("the table of a key reaches the key itself");
   tabling.push_back(key);

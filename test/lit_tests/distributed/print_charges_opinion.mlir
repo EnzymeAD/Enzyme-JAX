@@ -29,3 +29,53 @@ func.func @symbols_17_64_in_1088_out(%x: tensor<1xcomplex<f32>>) -> tensor<1xcom
   } {distributed.derivation_unit}
   return %y : tensor<1xcomplex<f32>>
 }
+
+// Two units whose axes are cut at different symbol borders, [4][8] and [32],
+// get the same opinion, so they report the same key and the same blame frontier.
+// CHECK: remark: charges of dft roles [[KEY:.*]]{i=32, j=32}
+// CHECK-NEXT: opinion axis 0: [[IN:.*]]
+// CHECK-NEXT: opinion axis 1: [[OUT:.*]]
+// CHECK: supported:[[SUPPORTED:.*]]
+// CHECK: remark: charges of dft roles [[KEY]]{i=32, j=32}
+// CHECK-NEXT: opinion axis 0: [[IN]]
+// CHECK-NEXT: opinion axis 1: [[OUT]]
+// CHECK: supported:[[SUPPORTED]]
+func.func @symbols_4_8(%x: tensor<1xcomplex<f32>>) -> tensor<1xcomplex<f32>> {
+  %l0 = distributed.DeviceLocalAxis 4 : <4>
+  %f0 = axis.factor %l0 : !distributed.device_local_axis<4><4, 1>
+  %s0 = axis.product (%f0 : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>)
+  %l1 = distributed.DeviceLocalAxis 8 : <8>
+  %f1 = axis.factor %l1 : !distributed.device_local_axis<8><8, 1>
+  %s1 = axis.product (%f1 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %l2 = distributed.DeviceLocalAxis 4 : <4>
+  %f2 = axis.factor %l2 : !distributed.device_local_axis<4><4, 1>
+  %s2 = axis.product (%f2 : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>)
+  %l3 = distributed.DeviceLocalAxis 8 : <8>
+  %f3 = axis.factor %l3 : !distributed.device_local_axis<8><8, 1>
+  %s3 = axis.product (%f3 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %y = distributed.DistributedKernel (%x : tensor<1xcomplex<f32>>) <[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
+    -> (tensor<1xcomplex<f32>>) <[<dim_partitioning_axes = [[2, 3]] : unreduced_axes = []>]>
+    axes (%s0 : !axis.factor_group<4>, %s1 : !axis.factor_group<8>, %s2 : !axis.factor_group<4>, %s3 : !axis.factor_group<8>) {
+  ^bb0(%arg: tensor<32xcomplex<f32>>):
+    %f = stablehlo.fft %arg, type = FFT, length = [32] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[2, 3]] : unreduced_axes = []>]>} : (tensor<32xcomplex<f32>>) -> tensor<32xcomplex<f32>>
+    distributed.DistributedYield (%f : tensor<32xcomplex<f32>>)
+  } {distributed.derivation_unit}
+  return %y : tensor<1xcomplex<f32>>
+}
+
+func.func @symbols_32(%x: tensor<1xcomplex<f32>>) -> tensor<1xcomplex<f32>> {
+  %l0 = distributed.DeviceLocalAxis 32 : <32>
+  %f0 = axis.factor %l0 : !distributed.device_local_axis<32><32, 1>
+  %s0 = axis.product (%f0 : !axis.axis_factor<!distributed.device_local_axis<32>, 32, 1>)
+  %l1 = distributed.DeviceLocalAxis 32 : <32>
+  %f1 = axis.factor %l1 : !distributed.device_local_axis<32><32, 1>
+  %s1 = axis.product (%f1 : !axis.axis_factor<!distributed.device_local_axis<32>, 32, 1>)
+  %y = distributed.DistributedKernel (%x : tensor<1xcomplex<f32>>) <[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
+    -> (tensor<1xcomplex<f32>>) <[<dim_partitioning_axes = [[1]] : unreduced_axes = []>]>
+    axes (%s0 : !axis.factor_group<32>, %s1 : !axis.factor_group<32>) {
+  ^bb0(%arg: tensor<32xcomplex<f32>>):
+    %f = stablehlo.fft %arg, type = FFT, length = [32] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1]] : unreduced_axes = []>]>} : (tensor<32xcomplex<f32>>) -> tensor<32xcomplex<f32>>
+    distributed.DistributedYield (%f : tensor<32xcomplex<f32>>)
+  } {distributed.derivation_unit}
+  return %y : tensor<1xcomplex<f32>>
+}

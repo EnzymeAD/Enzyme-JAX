@@ -153,12 +153,18 @@ Opinion opinionOfUnit(Operation *op, const KernelReading *reading,
         auto [primes, remainder] = symbolPrimes(slots, slotIndices, size);
         std::optional<SmallVector<AxisReading>> readings =
             readAxes(primes, remainder, extents);
+        // Propagation's factor merge cuts symbols at every operator axis
+        // border, so no symbol straddles two axes.
         assert(readings && "an operator axis border falls inside a symbol");
         for (auto [axis, reading] : llvm::zip_equal(axes, *readings)) {
           KeyAxisRef ref = axisMap[axis];
           if (ref.peeled || !reading.hasSymbols)
             continue;
           AxisOpinion read = opinionOfPrimes(reading.primes);
+          // Propagation couples an operator axis across a unit's tensors, so
+          // every tensor carrying it reads the same symbols. IR where they
+          // differ (e.g. a reshape whose shardings imply different per-device
+          // element counts) broke propagation upstream.
           assert((!hasSymbols[ref.index] || opinion[ref.index] == read) &&
                  "an operator axis has different symbols at two of its "
                  "tensors");
