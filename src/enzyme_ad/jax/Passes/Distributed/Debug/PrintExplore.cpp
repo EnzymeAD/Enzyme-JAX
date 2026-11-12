@@ -8,6 +8,7 @@
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/CostCache.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Chains.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Explore.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Legality.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Lookup.h"
@@ -192,6 +193,8 @@ struct PrintExplorePass : public impl::PrintExplorePassBase<PrintExplorePass> {
       os << "\n";
       printOpinion(os, explore.opinion);
     }
+    if (showChains)
+      printChains(os, derivation.expander, key, explore.opinion);
     os << "\nlegality: " << (*admitted ? "admitted" : "not admitted");
     os << "\nsamples " << bindings.size();
     for (auto [index, binding] : llvm::enumerate(bindings)) {

@@ -1329,7 +1329,9 @@ def PrintStructurePass
     whose kind is a registered grammar kind other than relayout also gets a
     remark with the latency of its base term at the all-local assignment and
     with the first mesh digit holding a batch digit, and, for a twiddle, a role
-    digit, priced from the key alone.
+    digit, priced from the key alone. With `chains`, each reported op's key
+    with rule steps also gets a remark with its links and chains at the
+    canonical opinion (see `chains` in distributed-print-explore).
     The program is left unchanged.
   }];
   let options = [
@@ -1337,6 +1339,8 @@ def PrintStructurePass
            "List every application with its classes, not only the selected">,
     Option<"tables", "tables", "bool", "false",
            "Also report each key's event table">,
+    Option<"showChains", "chains", "bool", "false",
+           "Also report the links and chains of each key's rule steps">,
     Option<"priceTerms", "price-terms", "bool", "false",
            "Also report the price of each registered key's base term (not "
            "relayout), with nothing held and with the first mesh digit "
@@ -1380,6 +1384,25 @@ def PrintExplorePass
     the canonical ones for an op outside a kernel. With `opinion` the remark
     also lists it, one line per key axis as its runs of primes major-first
     (`opinion axis 0: [17][2^6]`), after the mesh digits.
+
+    With `chains`, the remark also lists, for each rule step of the key, its
+    links and chains. A slice is `d<id>:<extent>` for a whole digit of the step
+    and `d<id>[<extent>@<stride>]` for a factor of one:
+
+      chains of <step>
+        link <occurrence>: [<slices>] <-> [<slices>]
+                              a piece of a dimension an occurrence pairs: the
+                              input side's slices and the output side's
+        chain [<slices>]      a connected component of factors over the links,
+                              each digit refined by the cuts the links put on
+                              it; a factor no link touches is a chain of its own
+          link <occurrence>: [<factor>] <-> [<factor>]
+                              the chain's links over factors, as the graph's
+                              links split at the chain's cuts
+          anchor <factor> in|out|in+out axis <n> [<sub-digits>]
+                              a factor that is a run of the key axis's atoms,
+                              and the sub-digits the opinion reads it as
+          free [<slices>]     the chain's factors that no anchor holds
 
     With `proposals`, a key whose ends are admitted and which has rule steps
     also gets the break candidates its charges propose, appended to the remark:
@@ -1502,6 +1525,8 @@ def PrintExplorePass
     Option<"showOpinion", "opinion", "bool", "false",
            "Also report the key's prime opinion, one `opinion axis <n>: ...` "
            "line per key axis">,
+    Option<"showChains", "chains", "bool", "false",
+           "Also report each rule step's links and chains">,
   ];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",

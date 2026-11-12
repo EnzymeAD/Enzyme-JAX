@@ -300,6 +300,9 @@ StepGraph BottomUpExpander::internOccurrences(StepIndex index) {
   graph.tensors = std::move(index.tensors);
   graph.inputs = std::move(index.inputs);
   graph.outputs = std::move(index.outputs);
+  // Links name digits and occurrences by index, which interning does not
+  // change, so they carry over as they are.
+  graph.links = std::move(index.links);
   for (StepIndex::Occurrence &occurrence : index.occurrences) {
     KeyMap keyMap = PropagationKey::from(occurrence.spec);
     StepGraph::Occurrence &keyed = graph.occurrences.emplace_back();

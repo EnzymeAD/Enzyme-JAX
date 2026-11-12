@@ -490,6 +490,13 @@ struct GrammarKindEntry {
   std::function<SmallVector<SmallVector<int64_t>>(OperatorAxesAttr roles,
                                                   DictionaryAttr params)>
       dependence;
+  // Pairs (input dimension, output dimension) of the kind's one input and one
+  // output tensor whose elements coincide. Each dimension is in at most one
+  // pair, and paired dimensions have equal extent. The step graph links their
+  // digits (DigitLink). Null for a kind that pairs nothing.
+  std::function<SmallVector<std::pair<int64_t, int64_t>>(
+      OperatorAxesAttr roles)>
+      pairedDimensions;
   // Sharding types per operator axis, from the roles and params. Null means
   // deriveShardingTypes of the kind's base signature (see shardingTypesOf).
   std::function<SmallVector<AxisShardingType>(OperatorAxesAttr roles,

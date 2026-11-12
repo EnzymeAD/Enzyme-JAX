@@ -141,11 +141,14 @@ struct StepGraph {
   // step returns there.
   SmallVector<unsigned> inputs;
   SmallVector<unsigned> outputs;
+  // The paired digits of the occurrences (indexStep), by occurrence index.
+  SmallVector<DigitLink> links;
 
   bool operator==(const StepGraph &other) const {
     return digitExtents == other.digitExtents && external == other.external &&
            occurrences == other.occurrences && tensors == other.tensors &&
-           inputs == other.inputs && outputs == other.outputs;
+           inputs == other.inputs && outputs == other.outputs &&
+           links == other.links;
   }
 };
 

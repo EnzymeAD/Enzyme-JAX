@@ -4,6 +4,7 @@
 #include "mlir/IR/Verifier.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallBitVector.h"
+#include "llvm/ADT/SmallSet.h"
 
 namespace mlir::enzyme::distributed {
 
@@ -119,6 +120,74 @@ SmallVector<AxisFactor> bindFactor(AxisFactor factor,
                                                   slice.stride, builder, loc));
   }
   return factors;
+}
+
+// The links of occurrence `occurrenceIndex`: see indexStep.
+SmallVector<DigitLink> linksOf(size_t occurrenceIndex,
+                               const StepIndex::Occurrence &occurrence,
+                               ArrayRef<uint64_t> digitExtents) {
+  const GrammarKindEntry &entry = getRegisteredEntry(occurrence.spec.getKind());
+  if (!entry.pairedDimensions)
+    return {};
+  OperatorAxesAttr roles = occurrence.spec.getRoles();
+  assert(roles.getMappings(false).size() == 1 &&
+         roles.getMappings(true).size() == 1 &&
+         "a kind that pairs dimensions has one input and one output");
+  ArrayRef<sdy::DimMappingAttr> inputDims =
+      roles.getMappings(false).front().getDimMappings();
+  ArrayRef<sdy::DimMappingAttr> outputDims =
+      roles.getMappings(true).front().getDimMappings();
+  auto digitsOf = [&](sdy::DimMappingAttr dimension) {
+    SmallVector<DigitId> digits;
+    for (int64_t axis : dimension.getFactorIndices())
+      llvm::append_range(digits, occurrence.axes[axis]);
+    return digits;
+  };
+  auto extentsOf = [&](ArrayRef<DigitId> digits) {
+    return llvm::map_to_vector(
+        digits, [&](DigitId digit) { return digitExtents[digit]; });
+  };
+  SmallVector<DigitLink> links;
+  SmallVector<std::pair<int64_t, int64_t>> pairs =
+      entry.pairedDimensions(roles);
+  assert(llvm::all_of(pairs,
+                      [&](std::pair<int64_t, int64_t> pair) {
+                        return 0 <= pair.first &&
+                               pair.first <
+                                   static_cast<int64_t>(inputDims.size()) &&
+                               0 <= pair.second &&
+                               pair.second <
+                                   static_cast<int64_t>(outputDims.size());
+                      }) &&
+         "paired dimensions exist on their tensors");
+  assert(([&] {
+           llvm::SmallSet<int64_t, 4> pairedInputs, pairedOutputs;
+           for (auto [inputDim, outputDim] : pairs)
+             if (!pairedInputs.insert(inputDim).second ||
+                 !pairedOutputs.insert(outputDim).second)
+               return false;
+           return true;
+         }()) &&
+         "a dimension is in at most one pair");
+  for (auto [inputDim, outputDim] : pairs) {
+    SmallVector<DigitId> inputs = digitsOf(inputDims[inputDim]);
+    SmallVector<DigitId> outputs = digitsOf(outputDims[outputDim]);
+    assert(roles.getDimExtent(/*isResult=*/false, 0, inputDim) ==
+               roles.getDimExtent(/*isResult=*/true, 0, outputDim) &&
+           "paired dimensions have equal extent");
+    for (const axis::ExtentPiece &piece :
+         axis::alignExtents(extentsOf(inputs), extentsOf(outputs))) {
+      DigitLink &link = links.emplace_back();
+      link.occurrence = occurrenceIndex;
+      for (const axis::SplitExtentSlice &slice : piece.lhs)
+        link.inputs.push_back(
+            {inputs[slice.extentIdx], slice.stride, slice.subExtent});
+      for (const axis::SplitExtentSlice &slice : piece.rhs)
+        link.outputs.push_back(
+            {outputs[slice.extentIdx], slice.stride, slice.subExtent});
+    }
+  }
+  return links;
 }
 
 } // namespace
@@ -295,6 +364,8 @@ StepIndex indexStep(func::FuncOp func, ArrayRef<AxisFactor> roots) {
         occurrence.tensorIndices.push_back(
             tensorIndex.lookup(term.getTensor(isOutput, position)));
     }
+    llvm::append_range(index.links, linksOf(index.occurrences.size(),
+                                            occurrence, index.digitExtents));
     index.occurrences.push_back(std::move(occurrence));
   }
 

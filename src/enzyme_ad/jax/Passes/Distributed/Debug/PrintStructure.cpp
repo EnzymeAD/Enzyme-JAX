@@ -6,6 +6,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/DerivationCache.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/DerivationPareto.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Chains.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Structure.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/TermPricer.h"
 
@@ -159,6 +160,14 @@ struct PrintStructurePass
           for (const Application &application : structure.selected)
             printApplication(os, expander, application, "selected");
         }
+        op->emitRemark() << text;
+      }
+      if (showChains && !ruleStepIndexesOf(expander, key).empty()) {
+        std::string text;
+        llvm::raw_string_ostream os(text);
+        os << "chains of ";
+        expander.key(key).print(os);
+        printChains(os, expander, key, opinion);
         op->emitRemark() << text;
       }
       // Only registered kinds have a table.

@@ -7,6 +7,7 @@
 #include "mlir/IR/OwningOpRef.h"
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 
+#include <tuple>
 #include <vector>
 
 namespace mlir::enzyme::distributed {
@@ -77,13 +78,53 @@ SmallVector<std::pair<RuleId, Attribute>> choices(const Instance &instance);
 // A digit of a step's IR: one atom of the factors in it (see collectAtoms).
 using DigitId = size_t;
 
+// The part of a digit that a link covers: `extent` of its states, at `stride`
+// within the digit (the stride of its least significant state is 1).
+struct DigitSlice {
+  DigitId digit;
+  uint64_t stride;
+  uint64_t extent;
+
+  bool operator==(const DigitSlice &other) const {
+    return digit == other.digit && stride == other.stride &&
+           extent == other.extent;
+  }
+  // By digit, then major-first within it (larger stride first), the order a
+  // digit's factors are listed in.
+  bool operator<(const DigitSlice &other) const {
+    return std::tie(digit, other.stride, extent) <
+           std::tie(other.digit, stride, other.extent);
+  }
+};
+
+// A stretch of a paired dimension's digits, on the input and on the output
+// side, that holds the same elements in two factorings. The pairing is what the
+// occurrence's kind declares (GrammarKindEntry::pairedDimensions; see
+// indexStep). Both lists are major-first.
+//
+// - A whole digit on each side is the plain case.
+// - An indivisible stretch (3*2 against 2*3) has several digits on a side.
+// - A digit that the other side factors differently (output 4 against input
+//   2*2) appears in each link covering part of it, as the slice that link
+//   covers.
+struct DigitLink {
+  // The index in the step's occurrences of the term that pairs the dimensions.
+  size_t occurrence;
+  SmallVector<DigitSlice> inputs, outputs;
+
+  bool operator==(const DigitLink &other) const {
+    return occurrence == other.occurrence && inputs == other.inputs &&
+           outputs == other.outputs;
+  }
+};
+
 // The index of one step's IR: what a traversal needs from it, so that the IR
 // itself can be dropped.
 //
 // Digits identify: two tensors or occurrences mentioning the same digit
 // share it, which is how a rule's intermediate tensors connect its
-// occurrences. Nothing else links them; a relayout's sides are distinct
-// tensors with distinct digits.
+// occurrences. A term whose kind pairs dimensions (a relayout's sides are
+// distinct tensors with distinct digits) also links their digits, in `links`.
 struct StepIndex {
   // One term of the step.
   struct Occurrence {
@@ -113,11 +154,14 @@ struct StepIndex {
   // the step returns there.
   SmallVector<unsigned> inputs;
   SmallVector<unsigned> outputs;
+  // The paired digits of the occurrences, in occurrence order.
+  SmallVector<DigitLink> links;
 
   bool operator==(const StepIndex &other) const {
     return digitExtents == other.digitExtents && external == other.external &&
            occurrences == other.occurrences && tensors == other.tensors &&
-           inputs == other.inputs && outputs == other.outputs;
+           inputs == other.inputs && outputs == other.outputs &&
+           links == other.links;
   }
 };
 
@@ -131,6 +175,11 @@ bool rootCutsNest(func::FuncOp func);
 // cuts on each root must nest across the whole func, which the op verifiers
 // check only per op. Its boundary input tensors, in IR order, are the inputs,
 // and it returns the outputs.
+//
+// Links come from the terms' kinds: for each pair of input and output
+// dimensions the kind declares (GrammarKindEntry::pairedDimensions), the two
+// dimensions' digits are aligned by extent (axis::alignExtents) and each piece
+// is one link. A kind that declares no pairs links nothing.
 StepIndex indexStep(func::FuncOp func, ArrayRef<AxisFactor> roots);
 
 // A step's IR: a rule applied to a copy of an instance, its outputs in place

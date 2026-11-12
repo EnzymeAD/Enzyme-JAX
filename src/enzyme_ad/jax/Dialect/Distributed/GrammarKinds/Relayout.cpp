@@ -17,6 +17,15 @@ BaseSignature relayoutSignature(OperatorAxesAttr axes, DictionaryAttr) {
       axes.getNumAxes(), AxisSignature::customTerminal())};
 }
 
+// A relayout's dimension i holds the same elements as its output's.
+SmallVector<std::pair<int64_t, int64_t>>
+relayoutPairedDimensions(OperatorAxesAttr roles) {
+  int64_t rank = roles.getMappings(false).front().getDimMappings().size();
+  return llvm::map_to_vector(llvm::seq<int64_t>(0, rank), [](int64_t dim) {
+    return std::pair<int64_t, int64_t>(dim, dim);
+  });
+}
+
 // One input and one output of one element type, the same number of logical
 // dimensions, paired dimensions of equal extent, and no axis on both sides.
 LogicalResult relayoutVerify(const GrammarVerifyInput &input) {
@@ -365,6 +374,7 @@ collectiveFromLayouts(PhysicalMeshOp mesh, const TermMesh &termMesh,
 void registerRelayoutKind(GrammarRegistry &registry) {
   GrammarKindEntry entry{relayoutSignature, /*peelBatch=*/nullptr,
                          relayoutVerify};
+  entry.pairedDimensions = relayoutPairedDimensions;
   entry.lower = relayoutLower;
   entry.parts = relayoutParts;
   registry.registerEntry("relayout", std::move(entry));
