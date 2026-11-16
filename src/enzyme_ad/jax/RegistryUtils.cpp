@@ -214,6 +214,14 @@ namespace mlir {
 namespace enzyme {
 
 void prepareRegistry(mlir::DialectRegistry &registry) {
+#if ENZYME_JAX_ENABLE_TRITON
+  // Combined reverse mode temporarily stores whole tiles and addresses in
+  // memrefs. Allow the intermediate TTIR to round-trip before tape lowering.
+  registry.addExtension(+[](MLIRContext *ctx, triton::TritonDialect *) {
+    RankedTensorType::attachInterface<MemRefInsider>(*ctx);
+    triton::PointerType::attachInterface<MemRefInsider>(*ctx);
+  });
+#endif
   registry.addExtension(+[](MLIRContext *ctx, LLVM::LLVMDialect *dialect) {
     LLVM::LLVMFunctionType::attachInterface<MemRefInsider>(*ctx);
     LLVM::LLVMArrayType::attachInterface<MemRefInsider>(*ctx);
