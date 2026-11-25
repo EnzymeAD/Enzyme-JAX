@@ -104,14 +104,31 @@ def export_shardy_module(fn, *avals, in_shardings=None, out_shardings=None):
 def search_pipeline_prefix(
     physical_mesh_config_path, whole_program=False, search_samples=None
 ):
-    """Conversion to the distributed dialect and the MCTS sharding/scheduling
-    search, up to the winner's lowering. Unless `whole_program`, main's
+    """Conversion to the distributed dialect and the sharding/scheduling search
+    (MCTS by default), up to the winner's lowering. Unless `whole_program`, main's
     declared argument and result shardings are kept as a contract.
     `search_samples` is the search's evaluation budget; None keeps the pass's
-    default."""
+    default.
+
+    Two optional environment variables let a run select the search without
+    editing a test; unset, they leave the pipeline as above:
+    - DISTRIBUTED_SEARCH_OPTIONS: space-separated `key=value` options appended
+      to --distributed-search-strategies' own (e.g. "strategy=lns").
+    - DISTRIBUTED_SEARCH_LOGGING_ROOT: a directory under which
+      --set-distributed-logging, run just before the search, writes the
+      search's logs (one run directory per pipeline invocation)."""
     conversion = "--shardy-to-distributed-pipeline"
     if whole_program:
         conversion += "=whole-program=true"
+    search_options = (
+        [] if search_samples is None else [f"search-samples={search_samples}"]
+    )
+    search_options += os.environ.get("DISTRIBUTED_SEARCH_OPTIONS", "").split()
+    search = "--distributed-search-strategies"
+    if search_options:
+        search += "=" + " ".join(search_options)
+    logging_root = os.environ.get("DISTRIBUTED_SEARCH_LOGGING_ROOT")
+    logging = [f"--set-distributed-logging=root={logging_root}"] if logging_root else []
     return [
         # The search runs its lowering pipeline once per scored candidate and
         # rejects a candidate whose lowering pipeline or schedule fails. MLIR's
@@ -124,8 +141,8 @@ def search_pipeline_prefix(
         conversion,
         "--cse",
         "--canonicalize",
-        "--distributed-search-strategies"
-        + ("" if search_samples is None else f"=search-samples={search_samples}"),
+        *logging,
+        search,
         "--cse",
         "--canonicalize",
         "--stabilize-axis-order",
