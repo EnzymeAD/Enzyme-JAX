@@ -7,6 +7,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include <deque>
 
@@ -148,6 +149,22 @@ PlanId planId(const Plan &plan) {
   PlanId id{plan.groups};
   llvm::sort(id.groups);
   return id;
+}
+
+std::string formatGroups(llvm::ArrayRef<Group> groups) {
+  std::string text;
+  llvm::raw_string_ostream os(text);
+  os << "[";
+  llvm::interleave(
+      groups, os,
+      [&](const Group &group) {
+        os << group.prime << ":{";
+        llvm::interleave(group.axes, os, ",");
+        os << "}";
+      },
+      " ");
+  os << "]";
+  return text;
 }
 
 std::map<std::pair<unsigned, uint64_t>, unsigned> counts(const Plan &plan) {

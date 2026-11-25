@@ -1,0 +1,46 @@
+// The large neighbourhood search on two independent matmuls (search_leaf_parts'
+// input). Its counts depend on the random walk, so only properties of them are
+// checked.
+
+// The winner applies: the output verifies and main reads no logical axis. (The
+// unused module-level definitions are left for canonicalization, as under
+// MCTS.)
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="strategy=lns search-rollouts=30" %s | FileCheck %s --check-prefix=WINNER
+// WINNER: "distributed.DistributedFunction"
+// WINNER-NOT: logical_mesh_axis
+
+// With a budget of one rollout the start plan is the answer and no move is made.
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="strategy=lns search-rollouts=1 log-progress=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BUDGET_ONE
+// BUDGET_ONE: distributed-search-strategies: lns: 1 rollouts, 0 moves, 0 met-plan hits, 0 restarts,
+
+// The rollouts stay within the budget, and rollouts plus met-plan hits count
+// the start plan, one child per move and one plan per restart.
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="strategy=lns search-rollouts=40 log-progress=true" %s -o /dev/null 2> %t.evaluations
+// RUN: FileCheck %s --check-prefix=EVALUATIONS < %t.evaluations
+// RUN: test $(sed -n 's/.* lns: \([0-9]*\) rollouts.*/\1/p' %t.evaluations) -le 40
+// RUN: test "$(sed -n 's/.* lns: \([0-9]*\) rollouts, \([0-9]*\) moves, \([0-9]*\) met-plan hits, \([0-9]*\) restarts.*/\1 \2 \3 \4/p' %t.evaluations | awk '{ print $1 + $3 - 1 - $2 - $4 }')" = 0
+// EVALUATIONS: distributed-search-strategies: lns: {{[0-9]+}} rollouts,
+
+// The same seed gives the same output, IR and counters both.
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="strategy=lns search-rollouts=30 search-seed=7 log-progress=true" %s > %t.first 2>&1
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="strategy=lns search-rollouts=30 search-seed=7 log-progress=true" %s > %t.second 2>&1
+// RUN: FileCheck %s --check-prefix=SAME_SEED < %t.first
+// RUN: diff %t.first %t.second
+// SAME_SEED: distributed-search-strategies: lns: {{[0-9]+}} rollouts,
+
+module {
+  sdy.mesh @mesh = <["x"=2, "y"=2]>
+  func.func @main(
+      %arg0: tensor<1x2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"x"}]>},
+      %arg1: tensor<2x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>},
+      %arg2: tensor<1x2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"y"}]>},
+      %arg3: tensor<2x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>})
+      -> (tensor<1x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>},
+          tensor<1x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>}) {
+    %0 = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0] :
+      (tensor<1x2xf32>, tensor<2x1xf32>) -> tensor<1x1xf32>
+    %1 = stablehlo.dot_general %arg2, %arg3, contracting_dims = [1] x [0] :
+      (tensor<1x2xf32>, tensor<2x1xf32>) -> tensor<1x1xf32>
+    return %0, %1 : tensor<1x1xf32>, tensor<1x1xf32>
+  }
+}

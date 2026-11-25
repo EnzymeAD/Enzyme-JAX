@@ -2,6 +2,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/BeamSearchDriver.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsSearch.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LogicalAxisOverlap.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ReplayTree.h"
@@ -1766,7 +1767,121 @@ struct DistributedSearchStrategiesPass
   using DistributedSearchStrategiesPassBase::
       DistributedSearchStrategiesPassBase;
 
+  // Checks the strategy option and the LNS options, and warns about options
+  // given explicitly that the chosen strategy ignores. Runs before anything is
+  // built from the module.
+  LogicalResult checkStrategyOptions() {
+    ModuleOp moduleOp = getOperation();
+    if (strategy != "mcts" && strategy != "lns")
+      return moduleOp.emitError()
+             << "distributed-search-strategies: unknown strategy '" << strategy
+             << "' (known: mcts, lns)";
+    bool lns = strategy == "lns";
+    auto general = [](double value) {
+      std::string text;
+      llvm::raw_string_ostream(text) << llvm::format("%g", value);
+      return text;
+    };
+    if (lns) {
+      std::optional<UnitPlans> unitPlansSource = parseUnitPlans(unitPlans);
+      if (!unitPlansSource)
+        return moduleOp.emitError()
+               << "distributed-search-strategies: unknown "
+                  "unit-plans '"
+               << unitPlans << "' (known: fixed, explored)";
+      if (*unitPlansSource == UnitPlans::Explored)
+        return moduleOp.emitError()
+               << "distributed-search-strategies: strategy=lns prices units "
+                  "under their fixed plans only, so unit-plans=explored is "
+                  "not supported";
+      if (searchRollouts == 0)
+        return moduleOp.emitError() << "distributed-search-strategies: "
+                                       "search-rollouts must be positive";
+      if (!(destroyFraction > 0 && destroyFraction <= 1))
+        return moduleOp.emitError()
+               << "distributed-search-strategies: destroy-fraction must be in "
+                  "(0, 1], got "
+               << general(destroyFraction);
+      if (!(finishFraction >= 0 && finishFraction < 1))
+        return moduleOp.emitError()
+               << "distributed-search-strategies: finish-fraction must be in "
+                  "[0, 1), got "
+               << general(finishFraction);
+    }
+
+    llvm::SmallVector<llvm::StringRef> ignored;
+    auto noteIgnored = [&](const auto &option) {
+      if (option.hasValue())
+        ignored.push_back(option.ArgStr);
+    };
+    if (lns) {
+      noteIgnored(searchSamples);
+      noteIgnored(uctC);
+      noteIgnored(uctBackup);
+      noteIgnored(mctsGreedyCompleteAfter);
+      noteIgnored(positions);
+      noteIgnored(positionPrior);
+      noteIgnored(maxDecisionExtent);
+      noteIgnored(checkParts);
+      noteIgnored(dumpCandidates);
+      noteIgnored(checkUnitPrices);
+      noteIgnored(dumpBest);
+      if (moduleOp->hasAttr("distributed.logging_root"))
+        ignored.push_back("--set-distributed-logging");
+    } else {
+      noteIgnored(searchRollouts);
+      noteIgnored(searchMoves);
+      noteIgnored(destroyFraction);
+      noteIgnored(patience);
+      noteIgnored(finishFraction);
+    }
+    if (!ignored.empty())
+      moduleOp.emitWarning()
+          << "distributed-search-strategies: strategy=" << strategy
+          << " ignores " << llvm::join(ignored, ", ");
+    return success();
+  }
+
+  // Searches by large neighbourhood search and applies the winner in place.
+  void runLnsSearch() {
+    ModuleOp moduleOp = getOperation();
+    lns::LnsOptions options;
+    options.settings.rollouts = searchRollouts;
+    options.settings.moves = searchMoves;
+    options.settings.seed = searchSeed;
+    options.settings.destroyFraction = destroyFraction;
+    options.settings.patience = patience;
+    options.settings.finishFraction = finishFraction;
+    options.dumpKernelModulesTo = dumpKernelModulesTo;
+    options.failOnBadCandidate = failOnBadCandidate;
+    FailureOr<lns::LnsWinner> winner = lns::runLnsStrategy(moduleOp, options);
+    if (failed(winner))
+      return signalPassFailure();
+
+    OpPassManager applyPm(ModuleOp::getOperationName());
+    applyPm.addPass(createApplyDecisionsInPlacePass(
+        std::move(winner->decisions), std::move(winner->keepAlive)));
+    if (failed(runPipeline(applyPm, moduleOp)))
+      return signalPassFailure();
+
+    if (logProgress) {
+      const lns::Counters &counters = winner->counters;
+      llvm::errs() << "distributed-search-strategies: lns: "
+                   << counters.rollouts << " rollouts, " << counters.moves
+                   << " moves, " << counters.metPlanHits << " met-plan hits, "
+                   << counters.restarts << " restarts, " << counters.newBests
+                   << " new bests, " << counters.accepted << " accepted, "
+                   << counters.infeasible << " infeasible, " << counters.failed
+                   << " failed\n";
+    }
+  }
+
   void runOnOperation() override {
+    if (failed(checkStrategyOptions()))
+      return signalPassFailure();
+    if (strategy == "lns")
+      return runLnsSearch();
+
     ModuleOp moduleOp = getOperation();
     mlir::OpBuilder builder(moduleOp.getContext());
     builder.clearInsertionPoint();

@@ -33,19 +33,6 @@ std::string formatList(Range &&values, StringRef separator = " ") {
       separator);
 }
 
-// `[<prime>:{<axes>} ...]`.
-std::string formatGroups(llvm::ArrayRef<lns::Group> groups) {
-  return "[" +
-         llvm::join(llvm::map_range(groups,
-                                    [](const lns::Group &group) {
-                                      return std::to_string(group.prime) +
-                                             ":{" +
-                                             formatList(group.axes, ",") + "}";
-                                    }),
-                    " ") +
-         "]";
-}
-
 struct PrintPlanDigitsPass
     : public impl::PrintPlanDigitsPassBase<PrintPlanDigitsPass> {
   using PrintPlanDigitsPassBase::PrintPlanDigitsPassBase;
@@ -423,13 +410,13 @@ struct PrintPlanDigitsPass
   void printPlan(const lns::DigitProgram &program, const lns::Plan &given,
                  const std::optional<lns::Binding> &givenBinding) {
     InFlightDiagnostic remark = getOperation().emitRemark();
-    remark << "plan " << formatGroups(given.groups);
+    remark << "plan " << lns::formatGroups(given.groups);
     std::optional<std::string> reason = lns::legality(program, given);
     if (reason) {
       remark << ": illegal: " << *reason;
       return;
     }
-    remark << ": legal\n  id " << formatGroups(lns::planId(given).groups);
+    remark << ": legal\n  id " << lns::formatGroups(lns::planId(given).groups);
     if (givenBinding)
       remark << "\n  canonical binding ["
              << formatList(lns::canonicalBinding(program, given, *givenBinding))
@@ -446,7 +433,7 @@ struct PrintPlanDigitsPass
                                           : std::to_string(group);
     };
     auto formatId = [](const lns::Plan &edited) {
-      return formatGroups(lns::planId(edited).groups);
+      return lns::formatGroups(lns::planId(edited).groups);
     };
     auto formatSharded = [](lns::ShardedDigit digit) {
       return std::to_string(digit.axis) + "@" + std::to_string(digit.group);

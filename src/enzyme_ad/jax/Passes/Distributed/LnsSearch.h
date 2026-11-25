@@ -1,0 +1,248 @@
+#ifndef ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSSEARCH_H
+#define ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSSEARCH_H
+
+#include "src/enzyme_ad/jax/Passes/Distributed/AxisDecisions.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
+
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/Support/LLVM.h"
+
+#include "llvm/ADT/StringRef.h"
+
+#include <map>
+#include <memory>
+#include <optional>
+#include <random>
+#include <string>
+#include <utility>
+
+// Plan search by large neighbourhood search (LNS).
+//
+// - Current plan: the search holds one plan and improves it move by move.
+// - Move: a destroy unshards some digits of the current plan and a repair
+//   shards some digits again, giving a child plan.
+// - Memo: a child is priced by a rollout of its events (LnsRollout.h) under a
+//   binding. A plan met before is answered from the memo and never rolled out
+//   again.
+// - Acceptance: the child replaces the current plan when it is not worse.
+// - Restarts: after `patience` moves without a new best, the search restarts
+//   from a random plan.
+// - Budget: the search stops after `rollouts` rollouts or `moves` moves.
+namespace mlir::enzyme::distributed::lns {
+
+// The search's budget and move parameters. The numeric defaults (rollouts,
+// moves, destroyFraction, patience, finishFraction) are untuned.
+struct Settings {
+  // Plans rolled out; a plan met before costs none.
+  unsigned rollouts = 2000;
+  // The cap on moves, since a search circling among met plans spends no
+  // rollouts.
+  unsigned moves = 5000;
+  unsigned seed = 0;
+  // A destroy unshards between 1 and this share of the current plan's sharded
+  // digits. In (0, 1].
+  double destroyFraction = 0.3;
+  // Moves without a new best before a restart.
+  unsigned patience = 30;
+  // The share of the rollouts held back for the finishing phase. In [0, 1).
+  double finishFraction = 0.15;
+};
+
+// A plan as evaluated.
+struct Scored {
+  // As first met: its group order indexes `binding`.
+  Plan plan;
+  Binding binding;
+  CostRecord record;
+  // The sum of the parts' prices, for comparison with the rollout's time.
+  LeafCost sumOfParts;
+  // The rollout's sequence number, from 1.
+  unsigned uid;
+  // The uid of the plan whose move first met this one; none for the start and
+  // restart plans.
+  std::optional<unsigned> parentUid;
+
+  bool feasible() const { return !record.infeasible; }
+};
+
+// What a search did. CPU times are process seconds.
+struct Counters {
+  // Plans evaluated for the first time, infeasible and failed ones included.
+  unsigned rollouts = 0;
+  unsigned moves = 0;
+  // Evaluations answered from the memo.
+  unsigned metPlanHits = 0;
+  unsigned restarts = 0;
+  // Moves whose child replaced the current plan.
+  unsigned accepted = 0;
+  // Moves whose child was a new best; restarts are not counted.
+  unsigned newBests = 0;
+  // Rolled-out plans whose record is infeasible, failed ones included.
+  unsigned infeasible = 0;
+  // Bad candidates recorded as infeasible because fail-on-bad-candidate is
+  // off.
+  unsigned failed = 0;
+  struct {
+    double moves = 0;
+    double binding = 0;
+    double parts = 0;
+    double events = 0;
+    double simulation = 0;
+  } cpu;
+};
+
+// Whether `a` is a better answer than `b`: a feasible plan beats an
+// infeasible one and an infeasible one beats nothing (a null `b`); otherwise
+// `better` decides. Two infeasible plans tie.
+bool searchBetter(const Scored &a, const Scored *b);
+
+// What pricing a plan needs, built once per search, and the memo of the plans
+// met so far.
+class Evaluator {
+public:
+  // Builds the digit program, the factors bound plans are written with, the
+  // prepared program and its cost query (units under their fixed plans), the
+  // device order and the machine (default MachineOptions). Fails with the
+  // builders' errors.
+  static FailureOr<std::unique_ptr<Evaluator>>
+  build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
+        bool failOnBadCandidate);
+
+  // The plan's record: from the memo if the plan was met before (by planId),
+  // else bound by `bind`, priced part by part and rolled out. `plan` must be
+  // legal.
+  //
+  // A plan is infeasible when a unit its fixed plan refuses is part of it.
+  // Any other part that can't be priced makes a bad candidate: with
+  // fail-on-bad-candidate it fails the evaluation with an error, otherwise
+  // the plan is infeasible and counted as failed. A rollout whose simulation
+  // stops fails the evaluation with the rollout's error.
+  FailureOr<const Scored *> evaluate(const Plan &plan,
+                                     std::optional<unsigned> parentUid,
+                                     function_ref<Binding(const Plan &)> bind,
+                                     Counters &counters);
+
+  // The factors `scored` decides for each logical axis, to apply the winner.
+  AxisDecisions decisions(const Scored &scored);
+
+  const DigitProgram &getProgram() const { return program; }
+  // The factors the decisions read, which must outlive them.
+  std::shared_ptr<LeafFactors> getFactors() const { return factors; }
+  // The infeasibility of the first infeasible plan rolled out, if any.
+  const std::optional<std::string> &getFirstInfeasible() const {
+    return firstInfeasible;
+  }
+
+private:
+  Evaluator(ModuleOp module, DigitProgram program,
+            std::shared_ptr<LeafFactors> factors, PreparedProgram prepared,
+            ProgramOrder order, Machine machine,
+            llvm::StringRef dumpKernelModulesTo, bool failOnBadCandidate);
+
+  ModuleOp module;
+  DigitProgram program;
+  std::shared_ptr<LeafFactors> factors;
+  // `query` is built from `prepared`'s setup, so it is declared after it.
+  PreparedProgram prepared;
+  KernelCostQuery query;
+  ProgramOrder order;
+  Machine machine;
+  bool failOnBadCandidate;
+  // A std::map, so that nothing reads the memo in pointer order.
+  std::map<PlanId, Scored> memo;
+  std::optional<std::string> firstInfeasible;
+};
+
+// One search run: a single current plan and uniform random operators.
+//
+// The hooks are the points where search components can be swapped; each has
+// a contract that any replacement must keep. The current bodies are the
+// simplest choices.
+class SearchCore {
+public:
+  SearchCore(const Settings &settings, Evaluator &evaluator);
+
+  // The best plan met, infeasible if every plan was. Fails on an engine fault
+  // or a bad candidate under fail-on-bad-candidate, with the error emitted.
+  FailureOr<const Scored *> run();
+
+  const Counters &getCounters() const { return counters; }
+
+private:
+  // A destroyed plan and how many digits the destroy unsharded.
+  struct Draft {
+    Plan plan;
+    unsigned removed;
+  };
+
+  // Hooks.
+  // Chooses the binding a plan is priced under. Must be a function of the
+  // plan's PlanId, independent of its group order, since the memo is keyed by
+  // PlanId. Currently first-fit.
+  Binding bind(const Plan &plan);
+  // Decides whether a move's child gets evaluated, returning its record.
+  // Must return a record for every child, since acceptance reads it.
+  // Currently evaluates every child.
+  FailureOr<const Scored *> screen(const Plan &child, const Scored &parent);
+  // The legal plan the search starts from. Currently nothing sharded.
+  Plan startPlan();
+  // The legal plan a restart moves to. Currently a random repair from nothing
+  // sharded.
+  Plan restartPlan();
+  // Destroys part of `current`, drawing how much. The result must be legal.
+  // Currently the random destroy.
+  Draft drawDestroy(const Scored &current);
+  // Completes a destroyed plan into a legal plan. Currently the random repair.
+  Plan repair(const Draft &draft);
+  // Picks the search's answer once the search phase ends; it must be a plan
+  // already evaluated. Currently the best plan.
+  const Scored *finish();
+
+  // Operators.
+  // `size` distinct sharded digits of `current`, drawn uniformly (fewer when
+  // fewer exist), unsharded.
+  Draft randomDestroy(const Scored &current, unsigned size);
+  // Up to a uniform draw in [0, removed + 1] digits added one at a time, each
+  // a uniformly drawn addable digit at a uniformly drawn legal group.
+  Plan randomRepair(const Plan &draft, unsigned removed);
+
+  FailureOr<const Scored *> evaluate(const Plan &plan,
+                                     std::optional<unsigned> parentUid);
+  // A uniform draw in [low, high].
+  unsigned uniform(unsigned low, unsigned high);
+
+  Settings settings;
+  Evaluator &evaluator;
+  std::mt19937 rng;
+  Counters counters;
+  const Scored *current = nullptr;
+  const Scored *best = nullptr;
+};
+
+// The winner of a search, ready for createApplyDecisionsInPlacePass.
+struct LnsWinner {
+  AxisDecisions decisions;
+  // Owns the detached factors `decisions` read.
+  std::shared_ptr<const void> keepAlive;
+  Counters counters;
+};
+
+struct LnsOptions {
+  Settings settings;
+  std::string dumpKernelModulesTo;
+  bool failOnBadCandidate = true;
+};
+
+// Searches `module`'s plans and returns the best one's decisions. Fails, with
+// an error emitted, where Evaluator::build or SearchCore::run do, or when
+// every plan the search met was infeasible.
+FailureOr<LnsWinner> runLnsStrategy(ModuleOp module, const LnsOptions &options);
+
+} // namespace mlir::enzyme::distributed::lns
+
+#endif // ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSSEARCH_H

@@ -123,6 +123,9 @@ using Binding = llvm::SmallVector<unsigned>;
 
 PlanId planId(const Plan &plan);
 
+// `[<prime>:{<axes>} ...]`, the groups in the order given.
+std::string formatGroups(llvm::ArrayRef<Group> groups);
+
 // (axis, prime) -> how many of the axis's digits of that prime are sharded.
 std::map<std::pair<unsigned, uint64_t>, unsigned> counts(const Plan &plan);
 
