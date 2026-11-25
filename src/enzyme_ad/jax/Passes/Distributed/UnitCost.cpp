@@ -215,7 +215,8 @@ FailureOr<double> KernelCostQuery::priceRelayout(
     std::shared_ptr<const std::vector<PrimitiveStep>> *steps) {
   FailureOr<std::optional<NormalizedCollective>> normalized =
       collectiveFromLayouts(setup.mesh, termMesh, from, to, elementType,
-                            op->getLoc());
+                            op->getLoc(), /*reduction=*/std::nullopt,
+                            verifyScratch);
   if (failed(normalized))
     return failure();
   if (!*normalized)

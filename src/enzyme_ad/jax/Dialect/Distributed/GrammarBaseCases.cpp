@@ -330,7 +330,8 @@ FailureOr<SmallVector<Part, 4>> partsOfScratchEmission(
     PhysicalMeshOp mesh, ArrayRef<MeshDigit> digits, TypeRange localInputTypes,
     Location loc,
     function_ref<FailureOr<SmallVector<Value>>(LoweringContext &, ValueRange)>
-        emit) {
+        emit,
+    bool verifyScratch) {
   MLIRContext *context = mesh.getContext();
   context->getOrLoadDialect<stablehlo::StablehloDialect>();
   context->getOrLoadDialect<func::FuncDialect>();
@@ -359,7 +360,8 @@ FailureOr<SmallVector<Part, 4>> partsOfScratchEmission(
   if (failed(emit(lowering, localInputs)))
     return failure();
   builder.create<func::ReturnOp>(loc);
-  assert(succeeded(verify(*scratch)) && "scratch IR must verify");
+  assert((!verifyScratch || succeeded(verify(*scratch))) &&
+         "scratch IR must verify");
 
   SmallVector<Part, 4> parts;
   for (Operation &emittedOp : llvm::drop_begin(*body, setupOps)) {

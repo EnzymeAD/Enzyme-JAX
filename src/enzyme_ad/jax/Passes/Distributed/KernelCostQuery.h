@@ -227,6 +227,11 @@ public:
   const CostSetup &getSetup() const { return setup; }
   UnitPlans getUnitPlans() const { return unitPlans; }
 
+  // Whether priceRelayout verifies the scratch IR it builds each collective
+  // in (collectiveFromLayouts), in builds with assertions; on by default.
+  bool getScratchVerification() const { return verifyScratch; }
+  void setScratchVerification(bool verify) { verifyScratch = verify; }
+
   // What pricing units by explore has done; all zero under UnitPlans::Fixed.
   UnitExploreStats getUnitExploreStats() const;
 
@@ -303,6 +308,7 @@ private:
   std::string dumpKernelModulesTo;
   UnitPlans unitPlans;
   bool checkUnitPrices;
+  bool verifyScratch = true;
   KernelModuleSimplifier simplifier;
   // Built on the first explored unit.
   UnitExplorer *explorer = nullptr;
