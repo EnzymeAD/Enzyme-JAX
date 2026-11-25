@@ -125,6 +125,18 @@ void printDerivation(raw_ostream &os, BottomUpExpander &expander,
   os << "]";
 }
 
+MaterializedDerivation materializeDerivation(BottomUpExpander &expander,
+                                             KeyId key,
+                                             const Derivation &derivation) {
+  Instance instance = buildInstance(expander.key(key).getSpec());
+  MaterializedDerivation result;
+  for (AxisFactor root : instance.roots)
+    result.rootAxes.push_back(*axis::getFactorProvenanceAxis(root));
+  materialize(expander, derivation, instance.term);
+  result.func = std::move(instance.func);
+  return result;
+}
+
 //===----------------------------------------------------------------------===//
 // Placement
 //===----------------------------------------------------------------------===//
@@ -730,11 +742,9 @@ FailureOr<MaterializedPlan> planOnString(Operation *op,
     llvm::raw_string_ostream os(materialized.derivationText);
     printDerivation(os, derivation.expander, plan.derivation);
 
-    Instance instance =
-        buildInstance(derivation.expander.key(onKey.key.id).getSpec());
-    for (AxisFactor root : instance.roots)
-      rootAxes.push_back(*axis::getFactorProvenanceAxis(root));
-    materialize(derivation.expander, plan.derivation, instance.term);
+    MaterializedDerivation instance = materializeDerivation(
+        derivation.expander, onKey.key.id, plan.derivation);
+    rootAxes = std::move(instance.rootAxes);
     materialized.derivationIR = std::move(instance.func);
   }
 
@@ -751,6 +761,40 @@ FailureOr<MaterializedPlan> planOnString(Operation *op,
 }
 
 } // namespace
+
+TensorAssignment splitTensorDigits(const TensorAssignment &tensor,
+                                   size_t numMeshDigits,
+                                   DigitSplitter piecesOf) {
+  // Per digit, the indices of its pieces within its dimension.
+  SmallVector<SmallVector<SmallVector<int64_t>>> newIndices;
+  TensorAssignment result;
+  result.layout.assign(numMeshDigits, std::nullopt);
+  for (auto [dimension, extents] : llvm::enumerate(tensor.dims)) {
+    auto &dimensionIndices = newIndices.emplace_back();
+    SmallVector<int64_t> &dimensionExtents = result.dims.emplace_back();
+    for (auto [digit, extent] : llvm::enumerate(extents)) {
+      std::optional<size_t> held = getHoldingMeshDigit(
+          tensor, DigitPlace{static_cast<int64_t>(dimension),
+                             static_cast<int64_t>(digit)});
+      auto &indices = dimensionIndices.emplace_back();
+      for (DigitPiece piece : piecesOf(extent, held)) {
+        int64_t index = dimensionExtents.size();
+        indices.push_back(index);
+        dimensionExtents.push_back(piece.extent);
+        if (piece.meshDigit)
+          result.layout[*piece.meshDigit] =
+              DigitPlace{static_cast<int64_t>(dimension), index};
+      }
+    }
+  }
+  for (ArrayRef<DigitPlace> dimension : tensor.localOrder) {
+    auto &places = result.localOrder.emplace_back();
+    for (DigitPlace place : dimension)
+      for (int64_t index : newIndices[place.dimension][place.digit])
+        places.push_back(DigitPlace{place.dimension, index});
+  }
+  return result;
+}
 
 TermAssignment refineToPrimeMesh(const TermAssignment &contract) {
   TermAssignment refined;
@@ -778,50 +822,25 @@ TermAssignment refineToPrimeMesh(const TermAssignment &contract) {
   }
 
   auto refineTensor = [&](const TensorAssignment &tensor) {
-    // Per old digit, the new digit indices within its dimension.
-    SmallVector<SmallVector<SmallVector<int64_t>>> newIndices;
-    TensorAssignment result;
-    for (auto [dimension, extents] : llvm::enumerate(tensor.dims)) {
-      auto &dimensionIndices = newIndices.emplace_back();
-      SmallVector<int64_t> &dimensionExtents = result.dims.emplace_back();
-      for (auto [digit, extent] : llvm::enumerate(extents)) {
-        std::optional<size_t> held = getHoldingMeshDigit(
-            tensor, DigitPlace{static_cast<int64_t>(dimension),
-                               static_cast<int64_t>(digit)});
-        assert((!held || contract.mesh.digits[*held].extent >= 2) &&
-               "a held mesh digit has extent at least 2");
-        auto &indices = dimensionIndices.emplace_back();
-        ArrayRef<size_t> pieces =
-            held ? ArrayRef<size_t>(primeDigits[*held]) : ArrayRef<size_t>();
-        if (pieces.size() <= 1) {
-          indices.push_back(dimensionExtents.size());
-          dimensionExtents.push_back(extent);
-          continue;
-        }
-        assert(extent == contract.mesh.digits[*held].extent &&
-               "a held digit has its mesh digit's extent");
-        for (size_t piece : pieces) {
-          indices.push_back(dimensionExtents.size());
-          dimensionExtents.push_back(refined.mesh.digits[piece].extent);
-        }
-      }
-    }
-    result.layout.assign(refined.mesh.digits.size(), std::nullopt);
-    for (auto [meshDigit, place] : llvm::enumerate(tensor.layout)) {
-      if (!place)
-        continue;
-      ArrayRef<int64_t> indices = newIndices[place->dimension][place->digit];
-      for (auto [piece, index] :
-           llvm::zip_equal(primeDigits[meshDigit], indices))
-        result.layout[piece] = DigitPlace{place->dimension, index};
-    }
-    for (ArrayRef<DigitPlace> dimension : tensor.localOrder) {
-      auto &places = result.localOrder.emplace_back();
-      for (DigitPlace place : dimension)
-        for (int64_t index : newIndices[place.dimension][place.digit])
-          places.push_back(DigitPlace{place.dimension, index});
-    }
-    return result;
+    return splitTensorDigits(
+        tensor, refined.mesh.digits.size(),
+        [&](int64_t extent,
+            std::optional<size_t> held) -> SmallVector<DigitPiece> {
+          assert((!held || contract.mesh.digits[*held].extent >= 2) &&
+                 "a held mesh digit has extent at least 2");
+          if (!held)
+            return SmallVector<DigitPiece>{{extent, std::nullopt}};
+          ArrayRef<size_t> pieces = primeDigits[*held];
+          assert((pieces.size() == 1 ||
+                  extent == contract.mesh.digits[*held].extent) &&
+                 "a held digit has its mesh digit's extent");
+          if (pieces.size() == 1)
+            return SmallVector<DigitPiece>{{extent, pieces.front()}};
+          SmallVector<DigitPiece> split;
+          for (size_t piece : pieces)
+            split.push_back({refined.mesh.digits[piece].extent, piece});
+          return split;
+        });
   };
   for (const TensorAssignment &tensor : contract.inputs)
     refined.inputs.push_back(refineTensor(tensor));

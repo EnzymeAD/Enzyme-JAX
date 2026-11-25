@@ -1271,6 +1271,49 @@ def PrintUnitPlansPass
   ];
 }
 
+def PrintFlatPlansPass
+    : Pass<"distributed-print-flat-plans", "::mlir::ModuleOp"> {
+  let summary = "Debug pass: materializes, places and prices a given flat "
+                "plan on each derivation unit, reported as remarks.";
+  let description = [{
+    For each distributed.DistributedKernel marked distributed.derivation_unit,
+    reads the contract of its dft body op (FlatPlanUnit in FlatPlan.h),
+    materializes the flat plan `plan` as a right-nested block derivation
+    placed from the plan's layouts, with relayouts from the contract to the
+    first layout and from the last layout to the contract, and prices it term
+    by term (lns::priceFlatPlan). One remark per unit:
+
+      flat plan: runs <k> cost <ns>
+        mask digits [<m> ...] in [<lin>] out [<lout>]
+        enter [<lin>] -> [<L1>] cost <ns>
+        run <r> to <point> at [<Lr>] cost <ns>
+        change [<Lr>] -> [<Lr+1>] cost <ns>
+        leave [<Lk>] -> [<lout>] cost <ns>
+        derivation <derivation>
+
+    with runs numbered from 0 and a change after every run but the last. A
+    layout lists, per mask digit, the position it holds, `-` for none; a point
+    lists each transformed dimension's consumed positions, joined by `.`. The
+    unit's cost is the sum of its terms' and its two ends'.
+
+    `plan` is required: runs separated by `;`, each `<point>:<layout>`, the
+    point's counts joined by `.` and the layout's positions by `,` (for
+    example `3:4,5;6:1,0`). It applies to every unit. A malformed option, an
+    illegal plan or a unit flat plans don't cover is an error and fails the
+    pass. The IR must be bound and is left unchanged.
+  }];
+  let dependentDialects = [
+    "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
+    "mlir::func::FuncDialect", "mlir::stablehlo::StablehloDialect",
+    "mlir::sdy::SdyDialect"
+  ];
+  let options = [
+    Option<"plan", "plan", "std::string", "\"\"",
+           "The flat plan to place on every unit: `<point>:<layout>` runs "
+           "separated by `;`">
+  ];
+}
+
 def PrintPlanDigitsPass
     : Pass<"distributed-print-plan-digits", "::mlir::ModuleOp"> {
   let summary = "Debug pass: reports the plan search's view of the program "

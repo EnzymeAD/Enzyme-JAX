@@ -34,6 +34,40 @@ refineToContractDigits(const GrammarDescription &description,
 void printDerivation(raw_ostream &os, BottomUpExpander &expander,
                      const Derivation &derivation);
 
+// A derivation of a key materialized into derivation IR: the func holding its
+// terms, and the axes of the instance's roots, one per key axis, as
+// readPlanDigits takes them.
+struct MaterializedDerivation {
+  OwningOpRef<func::FuncOp> func;
+  SmallVector<Value> rootAxes;
+};
+
+// `derivation`, a derivation of `key`, materialized into a fresh instance of
+// the key (buildInstance).
+MaterializedDerivation materializeDerivation(BottomUpExpander &expander,
+                                             KeyId key,
+                                             const Derivation &derivation);
+
+// One piece of a tensor digit that splitTensorDigits cuts: its extent, and the
+// mesh digit holding it.
+struct DigitPiece {
+  int64_t extent;
+  std::optional<size_t> meshDigit;
+};
+
+// The pieces, major-first, of a digit of `extent` held by `held` (nullopt when
+// local). A digit kept whole is one piece.
+using DigitSplitter = function_ref<SmallVector<DigitPiece>(
+    int64_t extent, std::optional<size_t> held)>;
+
+// `tensor` with each digit replaced by its pieces (`piecesOf`), on a mesh of
+// `numMeshDigits` digits. Each piece's mesh digit holds it, and a local
+// digit's pieces take its place in the local order. A mesh digit that no piece
+// names holds nothing in the result.
+TensorAssignment splitTensorDigits(const TensorAssignment &tensor,
+                                   size_t numMeshDigits,
+                                   DigitSplitter piecesOf);
+
 // A digit of a plan: an atom of its derivation IR (ids 0 to numAtoms - 1), or a
 // digit of the unit's own batch, which its key peels and the derivation IR
 // doesn't see (numAtoms + its peeled number).
