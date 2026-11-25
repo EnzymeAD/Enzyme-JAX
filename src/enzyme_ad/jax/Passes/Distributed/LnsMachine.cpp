@@ -77,4 +77,12 @@ Link medianLink(const MeshCostParams &params) {
   return {median(std::move(bandwidths)), median(std::move(latencies))};
 }
 
+MeshCostParams atMedianLink(const MeshCostParams &params) {
+  Link median = medianLink(params);
+  MeshCostParams atMedian = params;
+  llvm::fill(atMedian.bandwidth, median.bandwidth);
+  llvm::fill(atMedian.roundLatency, std::llround(median.roundLatency));
+  return atMedian;
+}
+
 } // namespace mlir::enzyme::distributed::lns

@@ -1,4 +1,5 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/FlatPlan.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/GuideStore.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
@@ -44,9 +45,9 @@ struct PrintGuideStorePass
   void runOnOperation() override {
     ModuleOp moduleOp = getOperation();
     shapes.clear();
-    if (stage != "family" && stage != "pool") {
+    if (stage != "family" && stage != "pool" && stage != "degrees") {
       moduleOp.emitError() << "unknown `stage` '" << stage
-                           << "': expected `family` or `pool`";
+                           << "': expected `family`, `pool` or `degrees`";
       return signalPassFailure();
     }
 
@@ -64,9 +65,11 @@ struct PrintGuideStorePass
     bool ok = true;
     for (DistributedKernelOp unit : units) {
       FailureOr<FlatPlanUnit> flatUnit = readUnit(unit);
-      ok &= succeeded(flatUnit) &&
-            succeeded(stage == "family" ? printFamily(unit, *flatUnit, *setup)
-                                        : printPool(unit, *flatUnit, *setup));
+      ok &=
+          succeeded(flatUnit) &&
+          succeeded(stage == "family" ? printFamily(unit, *flatUnit, *setup)
+                    : stage == "pool" ? printPool(unit, *flatUnit, *setup)
+                                      : printDegrees(unit, *flatUnit, *setup));
     }
     if (!ok)
       signalPassFailure();
@@ -124,16 +127,8 @@ struct PrintGuideStorePass
        << " positions " << formatPoint(released.numPositions) << " settings "
        << settings.size();
     if (links)
-      for (auto [index, params] : llvm::enumerate(settings)) {
-        os << "\n  setting " << index << ": bandwidth [";
-        llvm::interleave(
-            params.bandwidth, os,
-            [&](double bandwidth) { os << llvm::formatv("{0:f3}", bandwidth); },
-            " ");
-        os << "] latency [";
-        llvm::interleave(params.roundLatency, os, " ");
-        os << "]";
-      }
+      for (auto [index, params] : llvm::enumerate(settings))
+        printSetting(os, "  ", index, params);
     for (const FamilyMask &mask : masks) {
       std::string ends = std::to_string(mask.degree) + " in " +
                          formatLayout(mask.lin) + " out " +
@@ -175,56 +170,123 @@ struct PrintGuideStorePass
     return success();
   }
 
-  // The top-degree pool of the unit's shape, then every member ranked on the
-  // first top-degree family mask at the median link, each re-priced through
-  // its materialized plan at its ranked placement and at every other, with
-  // the scratch IR verified.
-  LogicalResult printPool(DistributedKernelOp kernel, const FlatPlanUnit &unit,
-                          const CostSetup &setup) {
-    FlatPlanUnit released = lns::releasedUnit(unit);
-    lns::ShapeKey shape = lns::shapeKeyOf(released);
-    size_t top = released.maskDigits.size();
+  // `setting <index>: bandwidth [...] latency [...]` on a new line after
+  // `indent`.
+  static void printSetting(llvm::raw_ostream &os, StringRef indent,
+                           size_t index, const MeshCostParams &params) {
+    os << "\n" << indent << "setting " << index << ": bandwidth [";
+    llvm::interleave(
+        params.bandwidth, os,
+        [&](double bandwidth) { os << llvm::formatv("{0:f3}", bandwidth); },
+        " ");
+    os << "] latency [";
+    llvm::interleave(params.roundLatency, os, " ");
+    os << "]";
+  }
+
+  lns::StoreOptions storeOptions() const {
     lns::StoreOptions options;
     options.rounds = rounds;
     options.samples = samples;
     options.widenRounds = widenRounds;
     options.verifyScratch = verifyScratch;
+    return options;
+  }
+
+  // The top-degree pool of the unit's shape: its member count after each
+  // round, then printMembers.
+  LogicalResult printPool(DistributedKernelOp kernel, const FlatPlanUnit &unit,
+                          const CostSetup &setup) {
+    FlatPlanUnit released = lns::releasedUnit(unit);
+    lns::ShapeKey shape = lns::shapeKeyOf(released);
+    size_t top = released.maskDigits.size();
     FailureOr<lns::PoolBuild> build =
-        lns::buildTopPool(released, setup, options);
+        lns::buildTopPool(released, setup, storeOptions());
     if (failed(build))
       return failure();
-    const lns::Pool &pool = build->pool;
 
     std::string text;
     llvm::raw_string_ostream os(text);
     os << "guide store: shape " << shapeIndex(shape) << " degree " << top
        << " positions " << formatPoint(released.numPositions) << " settings "
-       << build->settings << " solves " << build->solves;
+       << build->settings.size() << " solves " << build->solves;
     for (size_t round = 1; round <= rounds; ++round)
       os << "\n  round " << round << ": members "
          << llvm::count_if(build->roundOf,
                            [&](size_t joined) { return joined <= round; });
+    if (failed(printMembers(os, "  ", released, shape, setup, *build)))
+      return failure();
+    kernel.emitRemark() << text;
+    return success();
+  }
+
+  // Every degree's pool of the unit's shape, from the top down, each under a
+  // header with its build's counts and, with `links`, the settings its
+  // refinement ran at (printMembers).
+  LogicalResult printDegrees(DistributedKernelOp kernel,
+                             const FlatPlanUnit &unit, const CostSetup &setup) {
+    FlatPlanUnit released = lns::releasedUnit(unit);
+    lns::ShapeKey shape = lns::shapeKeyOf(released);
+    size_t top = released.maskDigits.size();
+    FailureOr<lns::PoolsBuild> build =
+        lns::buildPools(released, setup, storeOptions());
+    if (failed(build))
+      return failure();
+
+    std::string text;
+    llvm::raw_string_ostream os(text);
+    os << "guide store: shape " << shapeIndex(shape) << " degree " << top
+       << " positions " << formatPoint(released.numPositions);
+    for (size_t degree = top; degree >= 1; --degree) {
+      const lns::PoolBuild &pool = build->degrees[degree - 1];
+      os << "\n  degree " << degree << " projected " << pool.projected
+         << " members " << pool.pool.getMembers().size() << " settings "
+         << pool.settings.size() << " solves " << pool.solves;
+      if (links)
+        for (auto [index, params] : llvm::enumerate(pool.settings))
+          printSetting(os, "    ", index, params);
+      if (failed(printMembers(os, "    ", released, shape, setup, pool)))
+        return failure();
+    }
+    kernel.emitRemark() << text;
+    return success();
+  }
+
+  // Prints `build`'s pool, every line after `indent`:
+  // - each member with the round that admitted it;
+  // - how many of the members, offered again at every slot permutation to a
+  //   copy of the pool, join it (none should);
+  // - every member ranked on the degree's first family mask at the median
+  //   link, re-priced through its materialized plan at its ranked placement
+  //   and at every other, with the scratch IR verified.
+  LogicalResult printMembers(llvm::raw_ostream &os, StringRef indent,
+                             const FlatPlanUnit &released,
+                             const lns::ShapeKey &shape, const CostSetup &setup,
+                             const lns::PoolBuild &build) {
+    const lns::Pool &pool = build.pool;
+    size_t degree = pool.getDegree();
     for (auto [index, member] : llvm::enumerate(pool.getMembers()))
-      os << "\n  member " << index << " round " << build->roundOf[index] << ": "
-         << lns::formatPlan(member);
+      os << "\n"
+         << indent << "member " << index << " round " << build.roundOf[index]
+         << ": " << lns::formatPlan(member);
 
     // Every member at every slot permutation offered again, to a copy of the
     // pool: none may join, since each equals a member up to a permutation.
     lns::Pool offered = pool;
     size_t tried = 0, readmitted = 0;
     for (size_t member = 0; member < pool.getMembers().size(); ++member) {
-      SmallVector<size_t> slots = llvm::to_vector(llvm::seq<size_t>(0, top));
+      SmallVector<size_t> slots = llvm::to_vector(llvm::seq<size_t>(0, degree));
       do {
         ++tried;
         readmitted += offered.admit(pool.placed(member, slots));
       } while (std::next_permutation(slots.begin(), slots.end()));
     }
-    os << "\n  readmitted " << readmitted << " of " << tried;
+    os << "\n" << indent << "readmitted " << readmitted << " of " << tried;
 
-    auto [lin, lout] = lns::familyMasks(released, top).front();
-    FlatPlanUnit stand = lns::standIn(released, top, lin, lout);
+    auto [lin, lout] = lns::familyMasks(released, degree).front();
+    FlatPlanUnit stand = lns::standIn(released, degree, lin, lout);
     lns::PathPricing &pricing = lns::pricingAt(
-        setup, lns::linkSettings(setup, shape, top, lin, lout, 0).front());
+        setup, lns::linkSettings(setup, shape, degree, lin, lout, 0).front());
     assert(pricing.query.getScratchVerification() &&
            "the build restores the scratch verification");
     FailureOr<SmallVector<lns::RankedMember>> ranking =
@@ -255,23 +317,24 @@ struct PrintGuideStorePass
                << " costs " << llvm::formatv("{0:f6}", ranked.price)
                << " ranked but " << llvm::formatv("{0:f6}", *price)
                << " term by term";
-      os << "\n  ranked " << rank << " member " << ranked.member << " slots [";
+      os << "\n"
+         << indent << "ranked " << rank << " member " << ranked.member
+         << " slots [";
       llvm::interleave(ranked.slots, os, " ");
       os << "] cost " << formatLatency(ranked.price) << " reprice "
          << formatLatency(*price);
       // Every placement of the member, re-priced the same way, so a test can
       // check that the ranking kept the cheapest.
-      SmallVector<size_t> slots = llvm::to_vector(llvm::seq<size_t>(0, top));
+      SmallVector<size_t> slots = llvm::to_vector(llvm::seq<size_t>(0, degree));
       do {
         FailureOr<double> placementPrice = reprice(ranked.member, slots);
         if (failed(placementPrice))
           return failure();
-        os << "\n    placement [";
+        os << "\n" << indent << "  placement [";
         llvm::interleave(slots, os, " ");
         os << "] reprice " << formatLatency(*placementPrice);
       } while (std::next_permutation(slots.begin(), slots.end()));
     }
-    kernel.emitRemark() << text;
     return success();
   }
 

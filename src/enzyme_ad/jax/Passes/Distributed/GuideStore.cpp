@@ -13,7 +13,7 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cmath>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <random>
@@ -47,6 +47,16 @@ FlatPlanUnit refineAgain(Operation *op, const TermAssignment &contract) {
              printTermAssignment(op->getContext(), contract) &&
          "refining an all-prime contract again keeps it");
   return std::move(*unit);
+}
+
+// Adds `params`'s meshParamsKey to `keys` unless it is there already. Returns
+// whether it was added.
+bool addDistinct(SmallVector<std::string> &keys, const MeshCostParams &params) {
+  std::string key = meshParamsKey(params);
+  if (llvm::is_contained(keys, key))
+    return false;
+  keys.push_back(std::move(key));
+  return true;
 }
 
 } // namespace
@@ -178,18 +188,11 @@ SmallVector<MeshCostParams> linkSettings(const CostSetup &setup,
   SmallVector<MeshCostParams> settings;
   SmallVector<std::string> keys;
   auto add = [&](MeshCostParams params) {
-    std::string key = meshParamsKey(params);
-    if (llvm::is_contained(keys, key))
-      return;
-    keys.push_back(std::move(key));
-    settings.push_back(std::move(params));
+    if (addDistinct(keys, params))
+      settings.push_back(std::move(params));
   };
 
-  Link median = medianLink(machine);
-  MeshCostParams atMedian = machine;
-  llvm::fill(atMedian.bandwidth, median.bandwidth);
-  llvm::fill(atMedian.roundLatency, std::llround(median.roundLatency));
-  add(std::move(atMedian));
+  add(atMedianLink(machine));
 
   // The machine's prime mesh digits, each by its physical axis, so an axis
   // with more digits is drawn more often.
@@ -222,6 +225,26 @@ SmallVector<MeshCostParams> linkSettings(const CostSetup &setup,
     add(std::move(drawn));
   }
   return settings;
+}
+
+SmallVector<MeshCostParams> onStandInAxes(ArrayRef<MeshCostParams> settings,
+                                          const FlatPlanUnit &standIn,
+                                          const MeshCostParams &median) {
+  SmallVector<bool> carries(median.numAxes(), false);
+  for (size_t meshDigit : standIn.maskDigits)
+    carries[standIn.contract.mesh.digits[meshDigit].axis] = true;
+  SmallVector<MeshCostParams> merged;
+  SmallVector<std::string> keys;
+  for (MeshCostParams params : settings) {
+    for (size_t axis = 0; axis < params.numAxes(); ++axis)
+      if (!carries[axis]) {
+        params.bandwidth[axis] = median.bandwidth[axis];
+        params.roundLatency[axis] = median.roundLatency[axis];
+      }
+    if (addDistinct(keys, params))
+      merged.push_back(std::move(params));
+  }
+  return merged;
 }
 
 namespace {
@@ -411,6 +434,142 @@ FailureOr<SmallVector<Layout>> ownAlphabet(const Pool &pool,
   return endHybrids(layouts, unit.lin, unit.lout);
 }
 
+FlatPlan projectPlan(const FlatPlan &plan, ArrayRef<size_t> keep) {
+  assert(std::adjacent_find(keep.begin(), keep.end(),
+                            std::greater_equal<size_t>()) == keep.end() &&
+         "kept slots ascend");
+  FlatPlan projected;
+  for (const FlatPlan::Run &run : plan.runs) {
+    Layout layout;
+    for (size_t slot : keep)
+      layout.push_back(run.layout[slot]);
+    if (!projected.runs.empty() && projected.runs.back().layout == layout)
+      projected.runs.back().end = run.end;
+    else
+      projected.runs.push_back({run.end, std::move(layout)});
+  }
+  return projected;
+}
+
+Pool projectedPool(const Pool &top, size_t degree) {
+  size_t slots = top.getDegree();
+  assert(degree >= 1 && degree <= slots &&
+         "a projection keeps some of the pool's slots");
+  Pool pool(degree);
+  for (const FlatPlan &member : top.getMembers()) {
+    // Every ascending choice of `degree` of the slots, in lexicographic order.
+    SmallVector<size_t> keep = llvm::to_vector(llvm::seq<size_t>(0, degree));
+    while (true) {
+      pool.admit(projectPlan(member, keep));
+      // The last entry that can still grow grows, and those after it follow.
+      size_t entry = degree;
+      while (entry > 0 && keep[entry - 1] == slots - degree + entry - 1)
+        --entry;
+      if (entry == 0)
+        break;
+      ++keep[entry - 1];
+      for (size_t next = entry; next < degree; ++next)
+        keep[next] = keep[next - 1] + 1;
+    }
+  }
+  return pool;
+}
+
+namespace {
+
+// What one family mask of a degree is solved on: its stand-in and its link
+// settings on the stand-in's axes.
+struct MaskSolves {
+  Layout lin, lout;
+  FlatPlanUnit standIn;
+  SmallVector<MeshCostParams> settings;
+};
+
+// The family masks of one degree, and the distinct settings over all of
+// them, in first-seen order.
+struct DegreeSolves {
+  std::vector<MaskSolves> masks;
+  std::vector<MeshCostParams> settings;
+};
+
+DegreeSolves degreeSolves(const FlatPlanUnit &released, const CostSetup &setup,
+                          const ShapeKey &shape, size_t degree,
+                          size_t samples) {
+  MeshCostParams median =
+      atMedianLink(meshCostParamsFromPhysicalMesh(setup.mesh));
+  DegreeSolves solves;
+  SmallVector<std::string> settingKeys;
+  for (auto &[lin, lout] : familyMasks(released, degree)) {
+    FlatPlanUnit stand = standIn(released, degree, lin, lout);
+    SmallVector<MeshCostParams> drawn =
+        linkSettings(setup, shape, degree, lin, lout, samples);
+    SmallVector<MeshCostParams> settings = onStandInAxes(drawn, stand, median);
+    LLVM_DEBUG(llvm::dbgs()
+               << "guide store: degree " << degree << " in "
+               << formatLayout(lin) << " out " << formatLayout(lout)
+               << ": settings " << drawn.size() << ", on the stand-in's axes "
+               << settings.size() << "\n");
+    for (const MeshCostParams &params : settings)
+      if (addDistinct(settingKeys, params))
+        solves.settings.push_back(params);
+    solves.masks.push_back({lin, lout, std::move(stand), std::move(settings)});
+  }
+  return solves;
+}
+
+// One refinement round of `build`'s pool: per mask, per setting, the mask's
+// stand-in is solved with no mask digit replicated, over its seed alphabet
+// (`fromSeed`) or its own alphabet from the pool as it stands, and widened
+// (widenPath). The plan found is offered to the pool; an admitted one is
+// recorded as round `round` in `build.roundOf`. Fails when ranking or a solve
+// fails.
+LogicalResult refinementRound(PoolBuild &build, ArrayRef<MaskSolves> masks,
+                              const CostSetup &setup,
+                              const StoreOptions &options, size_t round,
+                              bool fromSeed) {
+  size_t degree = build.pool.getDegree();
+  for (const MaskSolves &mask : masks)
+    for (auto [index, params] : llvm::enumerate(mask.settings)) {
+      auto start = std::chrono::steady_clock::now();
+      PathPricing &pricing = pricingAt(setup, params);
+      ScratchVerificationGuard guard(pricing, options.verifyScratch);
+      SmallVector<Layout> alphabet;
+      if (fromSeed) {
+        alphabet =
+            seedAlphabet(mask.lin, mask.lout, mask.standIn.getNumPositions());
+      } else {
+        FailureOr<SmallVector<Layout>> own =
+            ownAlphabet(build.pool, mask.standIn, pricing, options.topMembers);
+        if (failed(own))
+          return failure();
+        alphabet = std::move(*own);
+      }
+      double rankSeconds = secondsSince(start);
+      // Members replicate no mask digit.
+      FailureOr<Widened> widened = widenPath(
+          mask.standIn, alphabet, pricing,
+          PathBudget{std::nullopt, /*maxReplicated=*/0}, options.widenRounds);
+      if (failed(widened))
+        return failure();
+      ++build.solves;
+      bool admitted = !widened->solution.plan.runs.empty() &&
+                      build.pool.admit(widened->solution.plan);
+      if (admitted)
+        build.roundOf.push_back(round);
+      LLVM_DEBUG(llvm::dbgs()
+                 << "guide store: degree " << degree << " round " << round
+                 << " in " << formatLayout(mask.lin) << " out "
+                 << formatLayout(mask.lout) << " setting " << index
+                 << ": layouts " << widened->layouts << " rounds "
+                 << widened->rounds << (admitted ? " admitted" : "")
+                 << ", rank " << rankSeconds << " s, total "
+                 << secondsSince(start) << " s\n");
+    }
+  return success();
+}
+
+} // namespace
+
 FailureOr<PoolBuild> buildTopPool(const FlatPlanUnit &released,
                                   const CostSetup &setup,
                                   const StoreOptions &options) {
@@ -422,73 +581,60 @@ FailureOr<PoolBuild> buildTopPool(const FlatPlanUnit &released,
   if (failed(checkRankedDegree(released, top)))
     return failure();
 
-  // Per family mask, what every round solves on.
-  struct MaskSolves {
-    Layout lin, lout;
-    FlatPlanUnit standIn;
-    SmallVector<MeshCostParams> settings;
-    SmallVector<Layout> seed;
-  };
-  std::vector<MaskSolves> masks;
-  SmallVector<std::string> settingKeys;
-  for (auto &[lin, lout] : familyMasks(released, top)) {
-    FlatPlanUnit stand = standIn(released, top, lin, lout);
-    SmallVector<Layout> seed = seedAlphabet(lin, lout, stand.getNumPositions());
-    SmallVector<MeshCostParams> settings =
-        linkSettings(setup, shape, top, lin, lout, options.samples);
-    for (const MeshCostParams &params : settings) {
-      std::string key = meshParamsKey(params);
-      if (!llvm::is_contained(settingKeys, key))
-        settingKeys.push_back(std::move(key));
-    }
-    masks.push_back(
-        {lin, lout, std::move(stand), std::move(settings), std::move(seed)});
-  }
-
-  PoolBuild build{Pool(top), {}, 0, settingKeys.size()};
+  DegreeSolves solves =
+      degreeSolves(released, setup, shape, top, options.samples);
+  PoolBuild build{Pool(top)};
+  build.settings = std::move(solves.settings);
   for (size_t round = 1; round <= options.rounds; ++round)
-    for (MaskSolves &mask : masks)
-      for (auto [index, params] : llvm::enumerate(mask.settings)) {
-        auto start = std::chrono::steady_clock::now();
-        PathPricing &pricing = pricingAt(setup, params);
-        ScratchVerificationGuard guard(pricing, options.verifyScratch);
-        SmallVector<Layout> alphabet;
-        if (round == 1) {
-          alphabet = mask.seed;
-        } else {
-          FailureOr<SmallVector<Layout>> own = ownAlphabet(
-              build.pool, mask.standIn, pricing, options.topMembers);
-          if (failed(own))
-            return failure();
-          alphabet = std::move(*own);
-        }
-        double rankSeconds = secondsSince(start);
-        // Members replicate no mask digit.
-        FailureOr<Widened> widened = widenPath(
-            mask.standIn, alphabet, pricing,
-            PathBudget{std::nullopt, /*maxReplicated=*/0}, options.widenRounds);
-        if (failed(widened))
-          return failure();
-        ++build.solves;
-        bool admitted = !widened->solution.plan.runs.empty() &&
-                        build.pool.admit(widened->solution.plan);
-        if (admitted)
-          build.roundOf.push_back(round);
-        LLVM_DEBUG(llvm::dbgs()
-                   << "guide store: round " << round << " in "
-                   << formatLayout(mask.lin) << " out "
-                   << formatLayout(mask.lout) << " setting " << index
-                   << ": layouts " << widened->layouts << " rounds "
-                   << widened->rounds << (admitted ? " admitted" : "")
-                   << ", rank " << rankSeconds << " s, total "
-                   << secondsSince(start) << " s\n");
-      }
+    if (failed(refinementRound(build, solves.masks, setup, options, round,
+                               /*fromSeed=*/round == 1)))
+      return failure();
   LLVM_DEBUG(llvm::dbgs() << "guide store: top pool of "
                           << build.pool.getMembers().size() << " members, "
-                          << build.solves << " solves at " << build.settings
-                          << " settings in " << secondsSince(buildStart)
-                          << " s\n");
+                          << build.solves << " solves at "
+                          << build.settings.size() << " settings in "
+                          << secondsSince(buildStart) << " s\n");
   return build;
+}
+
+FailureOr<PoolsBuild> buildPools(const FlatPlanUnit &released,
+                                 const CostSetup &setup,
+                                 const StoreOptions &options) {
+  FailureOr<PoolBuild> topBuild = buildTopPool(released, setup, options);
+  if (failed(topBuild))
+    return failure();
+  ShapeKey shape = shapeKeyOf(released);
+  size_t top = released.maskDigits.size();
+
+  // From the degree below the top down to 1.
+  std::vector<PoolBuild> lower;
+  for (size_t degree : llvm::reverse(llvm::seq<size_t>(1, top))) {
+    auto start = std::chrono::steady_clock::now();
+    PoolBuild &build =
+        lower.emplace_back(PoolBuild{projectedPool(topBuild->pool, degree)});
+    build.projected = build.pool.getMembers().size();
+    build.roundOf.assign(build.projected, 0);
+    if (degree >= 2) {
+      DegreeSolves solves =
+          degreeSolves(released, setup, shape, degree, options.samples);
+      build.settings = std::move(solves.settings);
+      if (failed(refinementRound(build, solves.masks, setup, options,
+                                 /*round=*/1, /*fromSeed=*/false)))
+        return failure();
+    }
+    LLVM_DEBUG(llvm::dbgs()
+               << "guide store: degree " << degree << " pool of "
+               << build.pool.getMembers().size() << " members, "
+               << build.projected << " projected, " << build.solves
+               << " solves at " << build.settings.size() << " settings in "
+               << secondsSince(start) << " s\n");
+  }
+
+  PoolsBuild pools;
+  for (PoolBuild &build : llvm::reverse(lower))
+    pools.degrees.push_back(std::move(build));
+  pools.degrees.push_back(std::move(*topBuild));
+  return pools;
 }
 
 } // namespace mlir::enzyme::distributed::lns

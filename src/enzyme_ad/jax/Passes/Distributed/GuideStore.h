@@ -7,6 +7,7 @@
 
 #include <string>
 #include <utility>
+#include <vector>
 
 // The units and link settings a guide store of flat plans solves on.
 //
@@ -28,7 +29,8 @@
 // mask: a member's layouts are over slots, and placing it on a unit of that
 // degree puts each slot on one of the unit's mask digits. The top degree's
 // pool is grown from the family masks' seeds by refinement rounds of the path
-// solver (buildTopPool).
+// solver (buildTopPool); each lower degree's is projected from it and, from
+// degree 2 up, refined by one round (buildPools).
 namespace mlir::enzyme::distributed::lns {
 
 // What a store is keyed by besides the machine, read off a released unit. The
@@ -195,14 +197,42 @@ FailureOr<SmallVector<Layout>> ownAlphabet(const Pool &pool,
                                            const FlatPlanUnit &unit,
                                            PathPricing &pricing, size_t top);
 
-// A top-degree pool and how it was built.
+// `plan`, a flat plan over slots, on slots `keep` only (ascending): each run
+// keeps its end, and slot w of its layout is slot keep[w] of the plan's. A
+// run whose projected layout equals the previous run's extends that run
+// instead, so no two consecutive runs share a layout. A legal plan stays
+// legal, since a run's layout then holds fewer positions.
+FlatPlan projectPlan(const FlatPlan &plan, ArrayRef<size_t> keep);
+
+// The pool of degree `degree` made from `top`, a pool of `degree` or more:
+// every member projected (projectPlan) onto every ascending choice of `degree`
+// of its slots, admitted in (member, choice) order.
+Pool projectedPool(const Pool &top, size_t degree);
+
+// `settings` as `standIn` sees them: every idle axis (a physical axis on which
+// none of its mask digits lies) takes `median`'s link, and settings then equal
+// by meshParamsKey are listed once, in first-seen order.
+//
+// An idle axis carries nothing for a plan over the stand-in, whose cut mesh
+// digits hold nothing at every boundary and in every run (an axis of extent 1
+// has no digits at all), so its link changes no price.
+SmallVector<MeshCostParams> onStandInAxes(ArrayRef<MeshCostParams> settings,
+                                          const FlatPlanUnit &standIn,
+                                          const MeshCostParams &median);
+
+// A pool of one degree and how it was built.
 struct PoolBuild {
   Pool pool;
-  // Per member, the round (from 1) that admitted it.
+  // Per member, the round (from 1) that admitted it, or 0 for a member
+  // projected from the top pool.
   SmallVector<size_t> roundOf;
-  // The refinement solves run, and the distinct link settings they ran at.
+  // How many members the projection from the top pool gave; 0 at the top
+  // degree.
+  size_t projected = 0;
+  // The refinement solves run.
   size_t solves = 0;
-  size_t settings = 0;
+  // The distinct link settings the refinement ran at, in first-seen order.
+  std::vector<MeshCostParams> settings;
 };
 
 // The top-degree pool of `released`'s shape on `setup`'s machine. Per round,
@@ -217,6 +247,26 @@ struct PoolBuild {
 FailureOr<PoolBuild> buildTopPool(const FlatPlanUnit &released,
                                   const CostSetup &setup,
                                   const StoreOptions &options);
+
+// Every degree's pool of a shape.
+struct PoolsBuild {
+  // Indexed by degree - 1, for degrees 1 to the top.
+  std::vector<PoolBuild> degrees;
+};
+
+// Every degree's pool of `released`'s shape:
+// - the top degree's as buildTopPool builds it;
+// - each lower degree k projected from the top pool (projectedPool), then,
+//   for k of 2 or more, refined by one round as the top's later rounds are,
+//   over the degree's family masks at their link settings on the stand-in's
+//   axes (onStandInAxes). Degree 1 is projected only: a single widening
+//   round over it already reaches every layout.
+// Fails as buildTopPool.
+//
+// Takes the context's DerivationCache, so the caller must not hold it.
+FailureOr<PoolsBuild> buildPools(const FlatPlanUnit &released,
+                                 const CostSetup &setup,
+                                 const StoreOptions &options);
 
 } // namespace mlir::enzyme::distributed::lns
 

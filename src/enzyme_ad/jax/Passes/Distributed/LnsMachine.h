@@ -96,6 +96,10 @@ struct Machine {
 // the same mesh. The mesh must have an axis of extent 2 or more.
 Link medianLink(const MeshCostParams &params);
 
+// `params` with every physical axis at medianLink(params), its round latency
+// rounded to whole nanoseconds. Launch latency and extents are kept.
+MeshCostParams atMedianLink(const MeshCostParams &params);
+
 } // namespace mlir::enzyme::distributed::lns
 
 #endif // ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSMACHINE_H

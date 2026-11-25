@@ -1428,6 +1428,24 @@ def PrintGuideStorePass
     `verify-scratch` is set; each ranked member's re-price always verifies.
     The defaults of `rounds`, `samples` and `widen-rounds` are untuned.
 
+    `stage=degrees` builds the shape's pool at every degree (lns::buildPools):
+    the top degree's as `stage=pool` does, then each lower degree projected
+    from the top pool and, from degree 2 up, refined by one round over its
+    family masks, each at its settings with every axis that carries none of
+    the stand-in's mask digits at the median link (lns::onStandInAxes). Per
+    degree from the top down, it prints the members projected, the pool's
+    size, the distinct settings refined at and the solves, then, with
+    `links`, those settings, and the pool's members as `stage=pool` prints
+    them, ranked on the degree's first family mask:
+
+      guide store: shape <i> degree <top> positions <point>
+        degree <k> projected <p> members <m> settings <s> solves <c>
+          setting <j>: bandwidth [<b> ...] latency [<l> ...]
+          member <i> round <r, 0 if projected>: <plan>
+          readmitted <count> of <offered>
+          ranked <rank> member <i> slots [<mask digit per slot>] cost <ns> reprice <ns>
+            placement [<mask digit per slot>] reprice <ns>
+
     An unknown stage or a unit flat plans don't cover is an error and fails
     the pass. The IR must be bound and is left unchanged.
   }];
@@ -1438,7 +1456,7 @@ def PrintGuideStorePass
   ];
   let options = [
     Option<"stage", "stage", "std::string", "\"family\"",
-           "What to print: `family` or `pool`">,
+           "What to print: `family`, `pool` or `degrees`">,
     Option<"solve", "solve", "bool", "false",
            "Refine every family mask at each of its distinct link settings">,
     Option<"samples", "samples", "unsigned", "4",
@@ -1448,9 +1466,10 @@ def PrintGuideStorePass
     Option<"links", "links", "bool", "false",
            "Print each distinct link setting">,
     Option<"rounds", "rounds", "unsigned", "2",
-           "Refinement rounds of the top-degree pool (`stage=pool`)">,
+           "Refinement rounds of the top-degree pool (`stage=pool` and "
+           "`degrees`)">,
     Option<"verifyScratch", "verify-scratch", "bool", "false",
-           "Verify the scratch IR of the pool build's relayouts">
+           "Verify the scratch IR of the pool builds' relayouts">
   ];
 }
 
