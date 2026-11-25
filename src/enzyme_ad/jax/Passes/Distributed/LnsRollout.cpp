@@ -3,6 +3,7 @@
 #include "llvm/ADT/STLExtras.h"
 
 #include <algorithm>
+#include <cassert>
 #include <limits>
 #include <tuple>
 #include <variant>
@@ -194,6 +195,109 @@ ModelRecord criticalPathModel(const EventList &events, const Machine &machine) {
     if (onPath[index])
       model.critical.push_back(index);
   return model;
+}
+
+namespace {
+
+// The member of `group` that owns its mesh digit on an edge reading `axes`:
+// one reduced over, or one on the input side and absent from the output side.
+// On an edge from a frozen argument, whose input side has no logical axes, it
+// is the member on the output side instead: its placement forces the
+// communication.
+// At most one member is on each side: an edge side's axes pairwise conflict
+// (LogicalAxisOverlap relates them, and the verifier puts reduced axes on the
+// input mesh), and a legal group holds no two conflicting axes.
+std::optional<unsigned> owningMember(const Group &group, const StepAxes &axes) {
+  auto on = [](llvm::ArrayRef<unsigned> side, unsigned axis) {
+    return std::binary_search(side.begin(), side.end(), axis);
+  };
+  bool frozenInput = axes.input.empty();
+  std::optional<unsigned> owner;
+  [[maybe_unused]] unsigned inputMembers = 0, outputMembers = 0;
+  for (unsigned axis : group.axes) {
+    bool reduced = on(axes.reduced, axis);
+    bool input = reduced || on(axes.input, axis);
+    bool output = on(axes.output, axis);
+    inputMembers += input;
+    outputMembers += output;
+    if (reduced || (input && !output) || (frozenInput && output))
+      owner = axis;
+  }
+  assert(inputMembers <= 1 && outputMembers <= 1 &&
+         "a group has at most one member on each side of an edge");
+  return owner;
+}
+
+} // namespace
+
+std::vector<SmallVector<Owner>>
+eventOwners(const EventList &events, const ProgramOrder &order,
+            ArrayRef<StepAxes> axes, const Plan &plan,
+            ArrayRef<unsigned> binding, const Machine &machine) {
+  std::vector<SmallVector<Owner>> owners(events.events.size());
+  for (auto [index, event] : llvm::enumerate(events.events)) {
+    const auto *comm = std::get_if<CommEvent>(&event.body);
+    if (!comm)
+      continue;
+    const StepAxes &stepAxes = axes[event.step];
+    bool edge = order.steps[event.step].kind == ProgramOrder::Step::Kind::Edge;
+    assert((edge || event.term) &&
+           "communication belongs to an edge or a unit's relayout term");
+
+    // Per owned mesh digit, its group, the group's share time on its link and
+    // its owning axes.
+    struct Owned {
+      unsigned group;
+      double seconds;
+      SmallVector<unsigned> members;
+    };
+    SmallVector<Owned> owned;
+    double totalSeconds = 0;
+    for (const GroupShare &share :
+         groupShares(machine, *comm, binding, [&](unsigned axis) {
+           return double(machine.roundLatency[axis]);
+         })) {
+      const Group &group = plan.groups[share.group];
+      SmallVector<unsigned> members;
+      if (edge) {
+        if (std::optional<unsigned> member = owningMember(group, stepAxes))
+          members.push_back(*member);
+      } else {
+        for (unsigned axis : group.axes)
+          if (llvm::is_contained(stepAxes.slots, axis))
+            members.push_back(axis);
+      }
+      if (members.empty())
+        continue;
+      double seconds = shareSeconds(machine.link(binding[share.group]), share);
+      totalSeconds += seconds;
+      owned.push_back({share.group, seconds, std::move(members)});
+    }
+    for (const Owned &digit : owned) {
+      double weight =
+          totalSeconds > 0 ? digit.seconds / totalSeconds : 1.0 / owned.size();
+      if (weight == 0)
+        continue;
+      for (unsigned axis : digit.members)
+        owners[index].push_back(
+            {axis, digit.group, weight / digit.members.size()});
+    }
+  }
+  return owners;
+}
+
+std::vector<DelaysByOwner> delaysByOwner(const CostRecord &record,
+                                         ArrayRef<SmallVector<Owner>> owners) {
+  std::vector<DelaysByOwner> delays;
+  delays.reserve(record.ops.size());
+  for (const OpRecord &op : record.ops) {
+    DelaysByOwner &byOwner = delays.emplace_back();
+    for (const Slice &slice : op.slices)
+      for (const Owner &owner : owners[slice.activity])
+        byOwner[ShardedDigit{owner.axis, owner.group}] +=
+            slice.seconds * owner.fraction;
+  }
+  return delays;
 }
 
 } // namespace mlir::enzyme::distributed::lns

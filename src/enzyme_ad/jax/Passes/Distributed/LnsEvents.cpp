@@ -474,39 +474,47 @@ UnboundEvents unboundEvents(const ProgramOrder &order,
       static_cast<double>(std::llround(machine.medianLink().roundLatency));
   unbound.shares.resize(unbound.events.events.size());
   for (auto [event, shares] :
-       llvm::zip_equal(unbound.events.events, unbound.shares)) {
-    const auto *comm = std::get_if<CommEvent>(&event.body);
-    if (!comm)
-      continue;
-    SmallVector<unsigned> groups;
-    SmallVector<unsigned> groupsOnAxis(comm->volume.size(), 0);
-    for (auto [group, meshDigit] : llvm::enumerate(firstFit)) {
-      if (!llvm::is_contained(comm->meshDigits, meshDigit))
-        continue;
-      groups.push_back(group);
-      ++groupsOnAxis[machine.digitLevel[meshDigit]];
-    }
-    if (groups.empty())
-      continue;
-
-    if (movesOnSeveralAxes(*comm)) {
-      for (unsigned group : groups) {
-        unsigned axis = machine.digitLevel[firstFit[group]];
-        double count = groupsOnAxis[axis];
-        shares.push_back(
-            {group, roundsOnAxis(machine, *comm, axis, roundLatency) / count,
-             comm->volume[axis] / count});
-      }
-      continue;
-    }
-    unsigned movedAxis = llvm::max_element(comm->volume) - comm->volume.begin();
-    double rounds = roundsOnAxis(machine, *comm, movedAxis, roundLatency);
-    double bytes = comm->volume[movedAxis];
-    double count = groups.size();
-    for (unsigned group : groups)
-      shares.push_back({group, rounds / count, bytes / count});
-  }
+       llvm::zip_equal(unbound.events.events, unbound.shares))
+    if (const auto *comm = std::get_if<CommEvent>(&event.body))
+      shares = groupShares(machine, *comm, firstFit,
+                           [&](unsigned) { return roundLatency; });
   return unbound;
+}
+
+SmallVector<GroupShare>
+groupShares(const Machine &machine, const CommEvent &comm,
+            ArrayRef<unsigned> binding,
+            function_ref<double(unsigned axis)> roundLatency) {
+  SmallVector<unsigned> groups;
+  SmallVector<unsigned> groupsOnAxis(comm.volume.size(), 0);
+  for (auto [group, meshDigit] : llvm::enumerate(binding)) {
+    if (!llvm::is_contained(comm.meshDigits, meshDigit))
+      continue;
+    groups.push_back(group);
+    ++groupsOnAxis[machine.digitLevel[meshDigit]];
+  }
+  SmallVector<GroupShare> shares;
+  if (groups.empty())
+    return shares;
+
+  if (movesOnSeveralAxes(comm)) {
+    for (unsigned group : groups) {
+      unsigned axis = machine.digitLevel[binding[group]];
+      double count = groupsOnAxis[axis];
+      shares.push_back(
+          {group, roundsOnAxis(machine, comm, axis, roundLatency(axis)) / count,
+           comm.volume[axis] / count});
+    }
+    return shares;
+  }
+  unsigned movedAxis = llvm::max_element(comm.volume) - comm.volume.begin();
+  double rounds =
+      roundsOnAxis(machine, comm, movedAxis, roundLatency(movedAxis));
+  double bytes = comm.volume[movedAxis];
+  double count = groups.size();
+  for (unsigned group : groups)
+    shares.push_back({group, rounds / count, bytes / count});
+  return shares;
 }
 
 double shareSeconds(const Link &link, const GroupShare &share) {

@@ -3,6 +3,7 @@
 
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsSimulation.h"
 
 #include "mlir/IR/Diagnostics.h"
@@ -11,8 +12,10 @@
 #include "llvm/ADT/SmallVector.h"
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
+#include <vector>
 
 // What a bound plan costs when one device runs its events: the plan search's
 // rollout, which times the events of lns::boundEvents with the fluid
@@ -110,6 +113,52 @@ struct ModelRecord {
 //    finished at its start, unless it started at 0;
 //  - from a communication event to its supplier.
 ModelRecord criticalPathModel(const EventList &events, const Machine &machine);
+
+// A sharded digit's share of a communication event: the digit of `axis` in
+// `plan.groups[group]`, owning `fraction` of the event.
+struct Owner {
+  unsigned axis;
+  unsigned group;
+  double fraction;
+};
+
+// Per event of `events`, the sharded digits that own it: those the event moves
+// off its mesh digits or sums over there, or places there from a frozen
+// argument. `events` is boundEvents' of `order` for `plan` under `binding` on
+// `machine`, and `axes` is stepAxes(order, program).
+//
+// At each mesh digit of a communication event, the group bound there owns
+// through:
+//  - on an edge, its member that is reduced over (a reduce), or on the input
+//    side and absent from the output side (a gather or a move). A member on
+//    both sides stays, and a group with no member on the input side arrives
+//    there; neither owns anything;
+//  - on an edge from a frozen argument, whose input side has no logical axes,
+//    its member on the output side: the placement forcing the communication;
+//  - on a unit's relayout term, every member among the unit's slots. The term
+//    moves between the unit's own layouts, so no side is leaving.
+// A mesh digit no group is bound to owns nothing. The event splits over its
+// mesh digits that have an owner in proportion to their groups' shares of it
+// (groupShares at the mesh digits' own links, timed by shareSeconds), then
+// evenly among a mesh digit's owners, so its fractions sum to 1. A step on one
+// physical axis shares evenly, so it splits evenly. A mesh digit whose share
+// takes no time owns nothing, unless none takes any, when the split is even.
+// An event with no owned mesh digit, and every kernel event, has no owners.
+// Owners are listed in shardedDigits' order.
+std::vector<llvm::SmallVector<Owner>>
+eventOwners(const EventList &events, const ProgramOrder &order,
+            llvm::ArrayRef<StepAxes> axes, const Plan &plan,
+            llvm::ArrayRef<unsigned> binding, const Machine &machine);
+
+// A sharded digit to nanoseconds, in shardedDigits' order.
+using DelaysByOwner = std::map<ShardedDigit, double>;
+
+// Per OpRecord of `record`, its delay by owner: each slice shared out over its
+// event's owners (`owners`, eventOwners' of the events `record` ran). The sum
+// is at most the operator's delay; the rest is its unowned events' share.
+std::vector<DelaysByOwner>
+delaysByOwner(const CostRecord &record,
+              llvm::ArrayRef<llvm::SmallVector<Owner>> owners);
 
 } // namespace mlir::enzyme::distributed::lns
 

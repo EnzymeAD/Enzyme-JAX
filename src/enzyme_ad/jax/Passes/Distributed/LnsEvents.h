@@ -9,6 +9,7 @@
 #include "mlir/IR/Operation.h"
 #include "mlir/Support/LLVM.h"
 
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallVector.h"
 
 #include <cstdint>
@@ -209,10 +210,18 @@ PreparedProgram preparedAtMedianLink(PreparedProgram prepared);
 // mesh digits and gives the launch and median round latencies. The mesh must
 // have a mesh digit.
 //
-// A communication event's shares go to the groups bound to its mesh digits.
-// The launch, which no binding changes, stays on the event. Rounds are read
-// at the median round latency rounded to whole nanoseconds, the one its parts
-// were priced at.
+// A communication event's shares are its groupShares under `firstFit`, with
+// rounds read at the median round latency rounded to whole nanoseconds, the
+// one its parts were priced at. The launch, which no binding changes, stays on
+// the event.
+UnboundEvents unboundEvents(const ProgramOrder &order,
+                            const LeafParts &partsAtMedian,
+                            const Machine &machine, const Plan &plan,
+                            const Binding &firstFit);
+
+// The shares of `comm` over the groups `binding` puts on its mesh digits,
+// groups rising; none when no group is on them. `roundLatency` gives a
+// physical axis's nanoseconds per round, which its rounds are read at.
 //  - A step moving data on one physical axis (or none): its rounds
 //    (roundsOnAxis) and its largest per-axis volume, the step's transfer on a
 //    uniform link, are split evenly over all k of its groups.
@@ -221,10 +230,10 @@ PreparedProgram preparedAtMedianLink(PreparedProgram prepared);
 //    reads them) and its volume on `a`, each split evenly over the step's
 //    groups on `a`. So each group is charged on its own link, and no group
 //    gets rounds for an axis no group holds.
-UnboundEvents unboundEvents(const ProgramOrder &order,
-                            const LeafParts &partsAtMedian,
-                            const Machine &machine, const Plan &plan,
-                            const Binding &firstFit);
+llvm::SmallVector<GroupShare>
+groupShares(const Machine &machine, const CommEvent &comm,
+            llvm::ArrayRef<unsigned> binding,
+            llvm::function_ref<double(unsigned axis)> roundLatency);
 
 // Nanoseconds `share` takes on `link`: its rounds at the link's round latency
 // plus its bytes over the link's bandwidth.

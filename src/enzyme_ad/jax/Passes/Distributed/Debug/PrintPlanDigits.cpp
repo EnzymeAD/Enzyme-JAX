@@ -148,7 +148,9 @@ struct PrintPlanDigitsPass
     lns::EventList list = lns::boundEvents(*order, priced->parts, built);
     if (events)
       printEvents(built, list, priced->parts);
-    if (rollout && failed(printRollout(built, list, priced->parts)))
+    if (rollout &&
+        failed(printRollout(*program, *order, *parsedPlan, *parsedBinding,
+                            built, list, priced->parts)))
       return signalPassFailure();
   }
 
@@ -352,13 +354,15 @@ struct PrintPlanDigitsPass
 
   // Remarks the time of the bound plan's rollout beside its sum of parts and
   // its critical-path model, when each kernel event ran and how its delay
-  // splits by communication event, each exposed event, and the rollout's
-  // critical path. Times print as
-  // whole nanoseconds: a step's sub-nanosecond transfer time is below what the
-  // cost model claims.
-  LogicalResult printRollout(const lns::Machine &built,
-                             const lns::EventList &list,
-                             const LeafParts &pricedParts) {
+  // splits by communication event and by owning digit, each exposed event with
+  // its owners, and the rollout's critical path. Times print as whole
+  // nanoseconds: a step's sub-nanosecond transfer time is below what the cost
+  // model claims.
+  LogicalResult
+  printRollout(const lns::DigitProgram &program, const lns::ProgramOrder &order,
+               const lns::Plan &given, llvm::ArrayRef<unsigned> givenBinding,
+               const lns::Machine &built, const lns::EventList &list,
+               const LeafParts &pricedParts) {
     ModuleOp moduleOp = getOperation();
     FailureOr<lns::CostRecord> record =
         lns::rollout(list, built, [&] { return moduleOp.emitError(); });
@@ -376,7 +380,11 @@ struct PrintPlanDigitsPass
     lns::ModelRecord model = lns::criticalPathModel(list, built);
     remark << "\n  model time " << nanoseconds(model.time) << " ns critical ["
            << formatList(model.critical) << "]";
-    for (const lns::OpRecord &op : record->ops) {
+    std::vector<llvm::SmallVector<lns::Owner>> owners = lns::eventOwners(
+        list, order, lns::stepAxes(order, program), given, givenBinding, built);
+    std::vector<lns::DelaysByOwner> delays =
+        lns::delaysByOwner(*record, owners);
+    for (auto [op, byOwner] : llvm::zip_equal(record->ops, delays)) {
       const lns::Event &event = list.events[op.event];
       remark << "\n  op " << op.event << ": step " << event.step;
       if (event.term)
@@ -391,13 +399,34 @@ struct PrintPlanDigitsPass
           },
           " ");
       remark << "]";
+      if (byOwner.empty())
+        continue;
+      remark << " delays [";
+      llvm::interleave(
+          byOwner, remark,
+          [&](const auto &entry) {
+            remark << entry.first.axis << "@" << entry.first.group << ":"
+                   << nanoseconds(entry.second);
+          },
+          " ");
+      remark << "]";
     }
-    for (const lns::EventRecord &event : record->events)
-      if (nanoseconds(event.exposed) != 0)
-        remark << "\n  event " << event.event << ": start "
-               << nanoseconds(event.start) << " finish "
-               << nanoseconds(event.finish) << " exposed "
-               << nanoseconds(event.exposed);
+    for (const lns::EventRecord &event : record->events) {
+      if (nanoseconds(event.exposed) == 0)
+        continue;
+      remark << "\n  event " << event.event << ": start "
+             << nanoseconds(event.start) << " finish "
+             << nanoseconds(event.finish) << " exposed "
+             << nanoseconds(event.exposed) << " owners [";
+      llvm::interleave(
+          owners[event.event], remark,
+          [&](const lns::Owner &owner) {
+            remark << owner.axis << "@" << owner.group << ":"
+                   << formatDouble("%.2f", owner.fraction);
+          },
+          " ");
+      remark << "]";
+    }
     remark << "\n  rollout critical [" << formatList(record->criticalPath)
            << "]";
     return success();

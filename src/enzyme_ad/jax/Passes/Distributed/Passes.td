@@ -1661,15 +1661,21 @@ def PrintPlanDigitsPass
 
       rollout time <ns> ns, sum of parts <ns> ns
         model time <ns> ns critical [<i> ...]
-        op <i>: step <s>[ term <t>] start <ns> finish <ns> delay <ns> slices [<j>: <ns> ...]
-        event <j>: start <ns> finish <ns> exposed <ns>
+        op <i>: step <s>[ term <t>] start <ns> finish <ns> delay <ns> slices [<j>: <ns> ...][ delays [<a>@<g>:<ns> ...]]
+        event <j>: start <ns> finish <ns> exposed <ns> owners [<a>@<g>:<fraction> ...]
         rollout critical [<i> ...]
 
     where <i> is the kernel's event (the `events` lines' index), <s> and <t>
     as there, and the delay is what waiting and sharing cost the kernel
     beyond its time alone. The slices split the delay by the communication
     event <j> responsible, and an `event` line is given per communication
-    event with some exposed time (its share of the kernels' delays). The
+    event with some exposed time (its share of the kernels' delays). An
+    event's owners are the sharded digits it moves off its mesh digits,
+    reduces over, or places there from a frozen argument (lns::eventOwners):
+    logical axis <a> in group <g>, groups indexed as `plan` gives them, with
+    the fraction of the event each owns to two decimals. A kernel's `delays`
+    share its slices out over their events' owners (lns::delaysByOwner),
+    given when some slice is owned; both list digits by group, then axis. The
     model line gives the critical-path model (lns::criticalPathModel), the
     same events timed with nothing shared, and the events on its critical
     path, by event index; the `rollout critical` line gives the rollout's own

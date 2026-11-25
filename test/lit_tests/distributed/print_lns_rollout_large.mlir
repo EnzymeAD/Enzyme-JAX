@@ -28,21 +28,28 @@
 // plus the delay.
 // `end` last waited on event 3 alone, so the rollout's critical path runs
 // through it and its supplier, kernel 1, and leaves event 2 off.
+// Each all-reduce sums over its contracting axis, so event 2 is owned by axis
+// 1 and event 3 by axis 4, both in group 0, whole. `end`'s delay by owner is
+// then its slices by event: [1@0:86884 4@0:86886], summing to its delay.
 // ONE-LINK: remark: rollout time 173774 ns, sum of parts 179776 ns
 // ONE-LINK-NEXT: model time 89890 ns critical [0 1 3 4]
 // ONE-LINK: op 4: step 4 start 173774 finish 173774 delay 173770
-// ONE-LINK-SAME: slices [2: 86884 3: 86886]
+// ONE-LINK-SAME: slices [2: 86884 3: 86886] delays [1@0:86884 4@0:86886]{{$}}
 // ONE-LINK-NEXT: event 2: start 2 finish 173772 exposed 86884
+// ONE-LINK-SAME: owners [1@0:1.00]{{$}}
 // ONE-LINK-NEXT: event 3: start 4 finish 173774 exposed 86886
+// ONE-LINK-SAME: owners [4@0:1.00]{{$}}
 // ONE-LINK-NEXT: rollout critical [0 1 3 4]
 
 // rollout_overlap_large_two_links: each axis on a mesh digit of its own
 // physical axis. The two all-reduces overlap fully on separate links, and the
 // second ends at 4.194 + 6000 + 83886.08 = 89890.27 ns. Nothing shares a link,
-// so the critical-path model equals the rollout.
+// so the critical-path model equals the rollout. Axis 4 is in group 1 here,
+// so its share of `end`'s delay is named 4@1.
 // TWO-LINKS: remark: rollout time 89890 ns, sum of parts 179776 ns
 // TWO-LINKS-NEXT: model time 89890 ns
 // TWO-LINKS: op 4: step 4 start 89890 finish 89890 delay 89886
+// TWO-LINKS-SAME: delays [1@0:44942 4@1:44944]{{$}}
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>
   func.func @main(

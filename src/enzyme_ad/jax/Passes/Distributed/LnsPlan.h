@@ -159,6 +159,11 @@ struct Digit {
 struct ShardedDigit {
   unsigned axis;
   unsigned group;
+
+  // shardedDigits' order: groups in order, axes rising within one.
+  bool operator<(const ShardedDigit &other) const {
+    return std::tie(group, axis) < std::tie(other.group, other.axis);
+  }
 };
 
 // The groups a digit of `digit.axis` and `digit.prime` may join in the legal
