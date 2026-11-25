@@ -1,4 +1,4 @@
-#include "UnitPlan.h"
+#include "UnitPlanPlacement.h"
 
 #include "DerivationIR.h"
 #include "Utilities.h"
@@ -12,12 +12,6 @@ namespace mlir::enzyme::distributed {
 
 namespace {
 
-// Per tensor position (inputs, then outputs), per dimension, per digit of the
-// contract: the axis of the refined description it is, or nullopt for a digit
-// of extent 1, which no axis stands for.
-using ContractAxes =
-    SmallVector<SmallVector<SmallVector<std::optional<int64_t>>>>;
-
 const TensorAssignment &getContractTensor(const TermAssignment &contract,
                                           size_t position) {
   return position < contract.inputs.size()
@@ -25,9 +19,8 @@ const TensorAssignment &getContractTensor(const TermAssignment &contract,
              : contract.outputs[position - contract.inputs.size()];
 }
 
-// Lines each contract digit up with the axis of `refined` it is: refined to
-// the contract's digits, each dimension's axes of extent above 1 are its
-// digits of extent above 1, in order.
+} // namespace
+
 FailureOr<ContractAxes> alignContractAxes(Operation *op,
                                           const GrammarDescription &refined,
                                           const TermAssignment &contract) {
@@ -66,6 +59,8 @@ FailureOr<ContractAxes> alignContractAxes(Operation *op,
   }
   return aligned;
 }
+
+namespace {
 
 FailureOr<CanonicalString> contractStringOfAligned(
     Operation *op, const GrammarDescription &refined,
@@ -115,6 +110,8 @@ FailureOr<CanonicalString> contractStringOfAligned(
       overlaps.push_back({std::min(lhs, rhs), std::max(lhs, rhs)});
   return CanonicalString::get(std::move(labels), std::move(pieces), overlaps);
 }
+
+} // namespace
 
 void printDerivation(raw_ostream &os, BottomUpExpander &expander,
                      const Derivation &derivation) {
@@ -167,76 +164,43 @@ void printDerivation(raw_ostream &os, BottomUpExpander &expander,
 // may view it through different groupings of its digits; free reshape and
 // transpose glue reconciles them at lowering.
 
-// A digit of a plan: an atom of its derivation IR (ids 0 to numAtoms - 1), or a
-// digit of the unit's own batch, which its key peels and the derivation IR
-// doesn't see (numAtoms + its peeled number).
-using PlanDigit = size_t;
+void PlanDigits::splitAtom(PlanDigit atom, uint64_t topExtent) {
+  PlanDigit minor = numAtoms;
+  extents.insert(extents.begin() + minor, extents[atom] / topExtent);
+  extents[atom] = topExtent;
+  ++numAtoms;
+  auto split = [&](SmallVectorImpl<PlanDigit> &list) {
+    auto *found = llvm::find(list, atom);
+    if (found != list.end())
+      list.insert(found + 1, minor);
+  };
+  for (auto &list : rootAtoms)
+    split(list);
+  for (auto &entry : tensorAtoms)
+    split(entry.second);
+  for (auto &entry : roleDims)
+    for (auto &position : entry.second)
+      for (auto &dimension : position)
+        split(dimension);
+  for (auto &dimension : unitBatchDims)
+    for (PlanDigit &digit : dimension)
+      if (digit >= minor)
+        ++digit;
+}
 
-// Which mesh digit holds each plan digit on one tensor; nullopt for local.
-using Holding = SmallVector<std::optional<size_t>>;
+SmallVector<PlanDigit> PlanDigits::unitBatchDigits() const {
+  SmallVector<PlanDigit> digits;
+  for (ArrayRef<PlanDigit> dimension : unitBatchDims)
+    llvm::append_range(digits, dimension);
+  return digits;
+}
 
-// The plan's derivation IR read as digits.
-struct PlanDigits {
-  SmallVector<uint64_t> extents;
-  size_t numAtoms = 0;
-  // Per key axis, the atoms of its instance root, major-first.
-  SmallVector<SmallVector<PlanDigit>> rootAtoms;
-  // The unit's batch dimensions as the contract's input lays them out, each
-  // its peeled digits major-first. Every tensor of the plan carries them.
-  SmallVector<SmallVector<PlanDigit>> unitBatchDims;
-  // Per tensor node, its atoms in its natural order: its factors' atoms in
-  // factor order, major-first.
-  DenseMap<Operation *, SmallVector<PlanDigit>> tensorAtoms;
-  // Per term and tensor position (inputs, then outputs), the atoms of each of
-  // its role dimensions, major-first.
-  DenseMap<Operation *, SmallVector<SmallVector<SmallVector<PlanDigit>>>>
-      roleDims;
+SmallVector<PlanDigit> PlanDigits::naturalOrder(Operation *tensor) const {
+  SmallVector<PlanDigit> digits = unitBatchDigits();
+  llvm::append_range(digits, tensorAtoms.lookup(tensor));
+  return digits;
+}
 
-  // Cuts atom `atom` into a major part of extent `topExtent` (which keeps the
-  // id) and a minor part of the rest (a new atom, numbered after the others),
-  // in every tensor, root and role dimension that lists it. Batch digits are
-  // renumbered to stay after the atoms.
-  void splitAtom(PlanDigit atom, uint64_t topExtent) {
-    PlanDigit minor = numAtoms;
-    extents.insert(extents.begin() + minor, extents[atom] / topExtent);
-    extents[atom] = topExtent;
-    ++numAtoms;
-    auto split = [&](SmallVectorImpl<PlanDigit> &list) {
-      auto *found = llvm::find(list, atom);
-      if (found != list.end())
-        list.insert(found + 1, minor);
-    };
-    for (auto &list : rootAtoms)
-      split(list);
-    for (auto &entry : tensorAtoms)
-      split(entry.second);
-    for (auto &entry : roleDims)
-      for (auto &position : entry.second)
-        for (auto &dimension : position)
-          split(dimension);
-    for (auto &dimension : unitBatchDims)
-      for (PlanDigit &digit : dimension)
-        if (digit >= minor)
-          ++digit;
-  }
-
-  SmallVector<PlanDigit> unitBatchDigits() const {
-    SmallVector<PlanDigit> digits;
-    for (ArrayRef<PlanDigit> dimension : unitBatchDims)
-      llvm::append_range(digits, dimension);
-    return digits;
-  }
-  // Every digit `tensor` holds: the unit's batch, then its atoms.
-  SmallVector<PlanDigit> naturalOrder(Operation *tensor) const {
-    SmallVector<PlanDigit> digits = unitBatchDigits();
-    llvm::append_range(digits, tensorAtoms.lookup(tensor));
-    return digits;
-  }
-};
-
-// Reads `func`, the derivation IR the plan was materialized into, whose
-// instance roots are the axes `rootAxes` (one per key axis). Atoms of extent 1
-// are left out.
 PlanDigits readPlanDigits(func::FuncOp func, ArrayRef<Value> rootAxes,
                           const GrammarDescription &refined,
                           ArrayRef<KeyAxisRef> axisMap,
@@ -333,8 +297,6 @@ PlanDigits readPlanDigits(func::FuncOp func, ArrayRef<Value> rootAxes,
   return digits;
 }
 
-// The plan digits of the contract's digit at `place` of tensor position
-// `position`: the atoms of its key axis's root, or its peeled batch digit.
 SmallVector<PlanDigit> digitsOfContractPlace(const PlanDigits &digits,
                                              const ContractAxes &aligned,
                                              ArrayRef<KeyAxisRef> axisMap,
@@ -349,7 +311,6 @@ SmallVector<PlanDigit> digitsOfContractPlace(const PlanDigits &digits,
   return digits.rootAtoms[ref.index];
 }
 
-// The holding of a boundary tensor, from the contract.
 FailureOr<Holding> placeBoundary(Operation *op, const PlanDigits &digits,
                                  const ContractAxes &aligned,
                                  ArrayRef<KeyAxisRef> axisMap, size_t position,
@@ -367,14 +328,6 @@ FailureOr<Holding> placeBoundary(Operation *op, const PlanDigits &digits,
   }
   return holding;
 }
-
-// The derivation as a chain of single-input, single-output terms, with each
-// tensor node's consumer.
-struct TermChain {
-  SmallVector<GrammarTermOp> terms;
-  DenseMap<Operation *, GrammarTermOp> consumer;
-  DerivationTensorOp input, output;
-};
 
 FailureOr<TermChain> readChain(Operation *op, func::FuncOp func) {
   Block &body = func.getBody().front();
@@ -400,6 +353,8 @@ FailureOr<TermChain> readChain(Operation *op, func::FuncOp func) {
 }
 
 bool isRelayout(GrammarTermOp term) { return term.getKind() == "relayout"; }
+
+namespace {
 
 // Whether the terms consuming `tensor`, followed to the unit's output, are all
 // dft or twiddle terms: nothing relays the tensor out again.
@@ -503,9 +458,8 @@ placeRelayoutOutput(const TermChain &chain, PlanDigits &digits, bool &didSplit,
   return holding;
 }
 
-// The dimensions of one tensor position of a term, as plan digits: its role
-// dimensions, one dimension per batch atom in `batchAtoms` order, the unit's
-// batch dimensions.
+} // namespace
+
 PlanView termDimensions(const PlanDigits &digits,
                         ArrayRef<SmallVector<PlanDigit>> roleDims,
                         ArrayRef<PlanDigit> batchAtoms) {
@@ -516,7 +470,6 @@ PlanView termDimensions(const PlanDigits &digits,
   return dimensions;
 }
 
-// The assignment of a tensor with `dimensions`, holding `holding`.
 TensorAssignment layOutTensor(const PlanDigits &digits,
                               const PlanView &dimensions,
                               const Holding &holding, const TermMesh &mesh) {
@@ -537,6 +490,78 @@ TensorAssignment layOutTensor(const PlanDigits &digits,
   tensor.localOrder = getNaturalLocalOrder(tensor.dims, tensor.layout);
   return tensor;
 }
+
+LogicalResult assignTerm(Operation *op, MaterializedPlan &materialized,
+                         const PlanDigits &digits, GrammarTermOp term,
+                         const Holding &inputHolding,
+                         const Holding &outputHolding, const TermMesh &mesh,
+                         OpBuilder &batchedBuilder) {
+  DerivationTensorOp input = term.getTensor(/*isOutput=*/false, 0);
+  // Batch atoms in the input's order, so that paired dimensions line up.
+  const auto &roleDims = digits.roleDims.find(term)->second;
+  SmallVector<PlanDigit> roleAtoms;
+  for (ArrayRef<PlanDigit> dimension : roleDims.front())
+    llvm::append_range(roleAtoms, dimension);
+  SmallVector<PlanDigit> batchAtoms = llvm::to_vector(llvm::make_filter_range(
+      digits.tensorAtoms.lookup(input),
+      [&](PlanDigit digit) { return !llvm::is_contained(roleAtoms, digit); }));
+
+  std::array<PlanView, 2> views = {
+      termDimensions(digits, roleDims[0], batchAtoms),
+      termDimensions(digits, roleDims[1], batchAtoms)};
+  TermAssignment assignment;
+  assignment.mesh = mesh;
+  assignment.inputs.push_back(
+      layOutTensor(digits, views[0], inputHolding, mesh));
+  assignment.outputs.push_back(
+      layOutTensor(digits, views[1], outputHolding, mesh));
+
+  SmallVector<int64_t> batchExtents;
+  for (PlanDigit atom : batchAtoms)
+    batchExtents.push_back(digits.extents[atom]);
+  for (ArrayRef<PlanDigit> dimension : digits.unitBatchDims) {
+    int64_t extent = 1;
+    for (PlanDigit digit : dimension)
+      extent *= digits.extents[digit];
+    batchExtents.push_back(extent);
+  }
+  FailureOr<Operation *> loweringOp = prepareLoweringOp(
+      batchedBuilder, term, batchExtents, assignment, op->getLoc());
+  if (failed(loweringOp))
+    return failure();
+
+  materialized.plan.kinds.push_back(term.getKind().str());
+  materialized.plan.assignments.push_back(std::move(assignment));
+  materialized.loweringOps.push_back(*loweringOp);
+  materialized.terms.push_back(term);
+  materialized.termViews.push_back(std::move(views));
+  materialized.batchExtents.push_back(std::move(batchExtents));
+  return success();
+}
+
+void finishPlacement(MaterializedPlan &materialized, const PlanDigits &digits,
+                     const ContractAxes &aligned, ArrayRef<KeyAxisRef> axisMap,
+                     const TermAssignment &contract) {
+  materialized.digitExtents.assign(digits.extents.begin(),
+                                   digits.extents.end());
+  for (bool isOutput : {false, true}) {
+    size_t position = isOutput ? contract.inputs.size() : 0;
+    const TensorAssignment &tensor =
+        isOutput ? contract.outputs.front() : contract.inputs.front();
+    PlanView &view = materialized.boundaryViews[isOutput];
+    for (auto [dimension, extents] : llvm::enumerate(tensor.dims)) {
+      SmallVector<PlanDigit> &dimensionDigits = view.emplace_back();
+      for (size_t digit = 0; digit < extents.size(); ++digit)
+        llvm::append_range(
+            dimensionDigits,
+            digitsOfContractPlace(digits, aligned, axisMap, position,
+                                  DigitPlace{static_cast<int64_t>(dimension),
+                                             static_cast<int64_t>(digit)}));
+    }
+  }
+}
+
+namespace {
 
 // Places the contract's mesh digits on every tensor of the materialized plan
 // by the rule above, and gives each term its assignment: its role dimensions,
@@ -620,65 +645,12 @@ LogicalResult placeTermsOnce(Operation *op, MaterializedPlan &materialized,
                   "layout";
     }
 
-    // Batch atoms in the input's order, so that paired dimensions line up.
-    const auto &roleDims = digits.roleDims.find(term)->second;
-    SmallVector<PlanDigit> roleAtoms;
-    for (ArrayRef<PlanDigit> dimension : roleDims.front())
-      llvm::append_range(roleAtoms, dimension);
-    SmallVector<PlanDigit> batchAtoms = llvm::to_vector(llvm::make_filter_range(
-        digits.tensorAtoms.lookup(input), [&](PlanDigit digit) {
-          return !llvm::is_contained(roleAtoms, digit);
-        }));
-
-    std::array<PlanView, 2> views = {
-        termDimensions(digits, roleDims[0], batchAtoms),
-        termDimensions(digits, roleDims[1], batchAtoms)};
-    TermAssignment assignment;
-    assignment.mesh = mesh;
-    assignment.inputs.push_back(
-        layOutTensor(digits, views[0], inputSide, mesh));
-    assignment.outputs.push_back(
-        layOutTensor(digits, views[1], outputSide, mesh));
-
-    SmallVector<int64_t> batchExtents;
-    for (PlanDigit atom : batchAtoms)
-      batchExtents.push_back(digits.extents[atom]);
-    for (ArrayRef<PlanDigit> dimension : digits.unitBatchDims) {
-      int64_t extent = 1;
-      for (PlanDigit digit : dimension)
-        extent *= digits.extents[digit];
-      batchExtents.push_back(extent);
-    }
-    FailureOr<Operation *> loweringOp = prepareLoweringOp(
-        batchedBuilder, term, batchExtents, assignment, op->getLoc());
-    if (failed(loweringOp))
+    if (failed(assignTerm(op, materialized, digits, term, inputSide, outputSide,
+                          mesh, batchedBuilder)))
       return failure();
-
-    materialized.plan.kinds.push_back(term.getKind().str());
-    materialized.plan.assignments.push_back(std::move(assignment));
-    materialized.loweringOps.push_back(*loweringOp);
-    materialized.terms.push_back(term);
-    materialized.termViews.push_back(std::move(views));
-    materialized.batchExtents.push_back(std::move(batchExtents));
     holdings[output] = std::move(outputSide);
   }
-  materialized.digitExtents.assign(digits.extents.begin(),
-                                   digits.extents.end());
-  for (bool isOutput : {false, true}) {
-    size_t position = isOutput ? outputPosition : 0;
-    const TensorAssignment &tensor =
-        isOutput ? contract.outputs.front() : contract.inputs.front();
-    PlanView &view = materialized.boundaryViews[isOutput];
-    for (auto [dimension, extents] : llvm::enumerate(tensor.dims)) {
-      SmallVector<PlanDigit> &dimensionDigits = view.emplace_back();
-      for (size_t digit = 0; digit < extents.size(); ++digit)
-        llvm::append_range(
-            dimensionDigits,
-            digitsOfContractPlace(digits, aligned, axisMap, position,
-                                  DigitPlace{static_cast<int64_t>(dimension),
-                                             static_cast<int64_t>(digit)}));
-    }
-  }
+  finishPlacement(materialized, digits, aligned, axisMap, contract);
   return success();
 }
 
@@ -858,8 +830,6 @@ TermAssignment refineToPrimeMesh(const TermAssignment &contract) {
   return refined;
 }
 
-namespace {
-
 FailureOr<RefinedAxes>
 refineToContractDigits(const GrammarDescription &description,
                        const TermAssignment &contract) {
@@ -870,6 +840,8 @@ refineToContractDigits(const GrammarDescription &description,
   return refineAxes(description, dimsOf(contract.inputs),
                     dimsOf(contract.outputs));
 }
+
+namespace {
 
 // The string of `contract` on the key its own digits refine `description` to.
 // choosePlan uses it for the contract as read, which the unit's boundary keeps,

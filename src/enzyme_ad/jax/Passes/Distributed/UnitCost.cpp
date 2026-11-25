@@ -159,10 +159,26 @@ KernelCostQuery::planUnit(Operation *op, const TermAssignment &contract,
   CostCache::UnitEntry entry;
   entry.key = plan->plan.key;
   entry.frontierIndex = plan->plan.frontierIndex;
-  const GrammarRegistry &registry = getGrammarRegistry(op->getContext());
+  FailureOr<std::vector<CostCache::UnitEntry::Term>> terms =
+      priceTerms(op, *plan, unitKey);
+  if (failed(terms))
+    return failure();
+  entry.terms = std::move(*terms);
   double total = 0;
-  for (auto [index, kind, assignment, loweringOp] : llvm::enumerate(
-           plan->plan.kinds, plan->plan.assignments, plan->loweringOps)) {
+  for (const CostCache::UnitEntry::Term &term : entry.terms)
+    total += term.latency;
+  entry.latency = total;
+  return entry;
+}
+
+FailureOr<std::vector<CostCache::UnitEntry::Term>>
+KernelCostQuery::priceTerms(Operation *op, const MaterializedPlan &materialized,
+                            llvm::StringRef unitKey) {
+  const GrammarRegistry &registry = getGrammarRegistry(op->getContext());
+  std::vector<CostCache::UnitEntry::Term> terms;
+  for (auto [index, kind, assignment, loweringOp] :
+       llvm::enumerate(materialized.plan.kinds, materialized.plan.assignments,
+                       materialized.loweringOps)) {
     CostCache::UnitEntry::Term term{
         kind,
         mlir::debugString(printTermAssignment(op->getContext(), assignment)),
@@ -171,23 +187,12 @@ KernelCostQuery::planUnit(Operation *op, const TermAssignment &contract,
         0};
     if (kind == "relayout") {
       Type elementType = getElementTypes(loweringOp).first.front();
-      FailureOr<std::optional<NormalizedCollective>> normalized =
-          collectiveFromLayouts(
-              setup.mesh, assignment.mesh, assignment.inputs.front(),
-              assignment.outputs.front(), elementType, op->getLoc());
-      if (failed(normalized))
+      FailureOr<double> latency =
+          priceRelayout(assignment.inputs.front(), assignment.outputs.front(),
+                        assignment.mesh, elementType, op, &term.steps);
+      if (failed(latency))
         return failure();
-      if (*normalized) {
-        bool collectiveCached;
-        CostCache::CollectiveEntry priced = priceNormalized(
-            **normalized, meshParams, op->getContext(), collectiveCached);
-        if (!priced.cost)
-          return op->emitError()
-                 << "a relayout of the unit's plan can't be planned: "
-                 << priced.unplannable;
-        term.latency = *priced.cost;
-        term.steps = std::move(priced.steps);
-      }
+      term.latency = *latency;
     } else {
       const GrammarKindEntry *kindEntry = registry.lookup(kind);
       assert(kindEntry && "a plan's terms are of registered kinds");
@@ -199,11 +204,31 @@ KernelCostQuery::planUnit(Operation *op, const TermAssignment &contract,
         return failure();
       term.latency = *latency;
     }
-    total += term.latency;
-    entry.terms.push_back(std::move(term));
+    terms.push_back(std::move(term));
   }
-  entry.latency = total;
-  return entry;
+  return terms;
+}
+
+FailureOr<double> KernelCostQuery::priceRelayout(
+    const TensorAssignment &from, const TensorAssignment &to,
+    const TermMesh &termMesh, Type elementType, Operation *op,
+    std::shared_ptr<const std::vector<PrimitiveStep>> *steps) {
+  FailureOr<std::optional<NormalizedCollective>> normalized =
+      collectiveFromLayouts(setup.mesh, termMesh, from, to, elementType,
+                            op->getLoc());
+  if (failed(normalized))
+    return failure();
+  if (!*normalized)
+    return 0.0;
+  bool collectiveCached;
+  CostCache::CollectiveEntry priced = priceNormalized(
+      **normalized, meshParams, op->getContext(), collectiveCached);
+  if (!priced.cost)
+    return op->emitError() << "a relayout of the unit's plan can't be planned: "
+                           << priced.unplannable;
+  if (steps)
+    *steps = std::move(priced.steps);
+  return *priced.cost;
 }
 
 FailureOr<double> KernelCostQuery::lowerTerm(const GrammarKindEntry &entry,

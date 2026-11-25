@@ -17,6 +17,7 @@
 namespace mlir::enzyme::distributed {
 
 class UnitExplorer;
+struct MaterializedPlan;
 
 // The mesh a module's kernels are costed on, and the backend and target that
 // cost them.
@@ -230,6 +231,25 @@ public:
                               const TermAssignment &assignment,
                               llvm::StringRef dumpStem);
 
+  // The prices of `materialized`'s terms, the plan of the unit whose body op is
+  // `op`, in IR order: a relayout through priceRelayout, any other term
+  // through lowerTerm, its module dumped as `unit-<unitKey prefix>-term<i>`.
+  // Fails with errors emitted.
+  FailureOr<std::vector<CostCache::UnitEntry::Term>>
+  priceTerms(Operation *op, const MaterializedPlan &materialized,
+             llvm::StringRef unitKey);
+
+  // The latency of relaying a tensor of `elementType` out from `from` to `to`
+  // on `termMesh`: the collective between the two layouts
+  // (collectiveFromLayouts), priced by priceNormalized; 0 when nothing moves.
+  // A non-null `steps` receives the collective's plan steps, left null when
+  // nothing moves. Fails with errors emitted at `op` when the collective can't
+  // be built or planned.
+  FailureOr<double> priceRelayout(
+      const TensorAssignment &from, const TensorAssignment &to,
+      const TermMesh &termMesh, Type elementType, Operation *op,
+      std::shared_ptr<const std::vector<PrimitiveStep>> *steps = nullptr);
+
 private:
   // Lowers `kernel` at `reading` in a scratch module and annotates it through
   // the text level, returning the text key of its simplified module. Fails with
@@ -262,8 +282,8 @@ private:
   LogicalResult checkExploredUnit(Operation *op, const TermAssignment &contract,
                                   const KernelReading &reading,
                                   const CostCache::UnitEntry &entry);
-  // The plan of the unit whose body op is `op` and the prices of its terms.
-  // Fails with errors emitted.
+  // The plan of the unit whose body op is `op` (choosePlan) and the prices of
+  // its terms (priceTerms). Fails with errors emitted.
   // `unitKey` names the unit in dumped term modules.
   FailureOr<CostCache::UnitEntry> planUnit(Operation *op,
                                            const TermAssignment &contract,
