@@ -3,6 +3,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ApplyDecisions.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 
@@ -10,6 +11,7 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/Format.h"
 
+#include <cmath>
 #include <set>
 
 namespace mlir::enzyme::distributed {
@@ -45,10 +47,22 @@ struct PrintPlanDigitsPass
 
   void runOnOperation() override {
     ModuleOp moduleOp = getOperation();
+    if (vectorWidth == 0) {
+      moduleOp.emitError() << "vector-width must be positive";
+      return signalPassFailure();
+    }
+    if (!std::isfinite(eventMemoryFactor) || eventMemoryFactor < 0) {
+      moduleOp.emitError()
+          << "event-memory-factor must be finite and non-negative, got "
+          << general(eventMemoryFactor);
+      return signalPassFailure();
+    }
     FailureOr<lns::DigitProgram> program = lns::DigitProgram::build(moduleOp);
     if (failed(program))
       return signalPassFailure();
     printProgram(*program);
+    if (machine)
+      printMachine(*program);
 
     if (leaf && (plan.empty() || binding.empty())) {
       moduleOp.emitError() << "leaf needs a plan and a binding";
@@ -146,11 +160,15 @@ struct PrintPlanDigitsPass
     return success();
   }
 
-  static std::string scientific(double value) {
+  static std::string formatDouble(const char *format, double value) {
     std::string text;
-    llvm::raw_string_ostream(text) << llvm::format("%.6e", value);
+    llvm::raw_string_ostream(text) << llvm::format(format, value);
     return text;
   }
+  static std::string scientific(double value) {
+    return formatDouble("%.6e", value);
+  }
+  static std::string general(double value) { return formatDouble("%g", value); }
 
   // `<extent>@<mesh digit>` or `<extent> local`.
   static std::string formatFactor(const lns::LeafFactors &factors,
@@ -177,6 +195,35 @@ struct PrintPlanDigitsPass
              << digit.physicalAxis << " stride " << digit.stride << " prime "
              << digit.prime << " link class " << digit.linkClass
              << " term mesh index " << digit.termMeshIndex;
+  }
+
+  void printMachine(const lns::DigitProgram &program) {
+    PhysicalMeshOp physicalMesh = *findUniquePhysicalMesh(getOperation());
+    lns::Machine built = lns::Machine::build(
+        physicalMesh, program,
+        lns::MachineOptions{eventMemoryFactor, vectorWidth});
+    InFlightDiagnostic remark = physicalMesh.emitRemark();
+    remark << "machine";
+    for (auto [axis, link] : llvm::enumerate(built.axisLink))
+      remark << "\n  link " << axis << ": bandwidth "
+             << general(built.channels[link].capacity) << " B/ns round latency "
+             << built.roundLatency[axis] << " ns";
+    remark << "\n  memory: bandwidth "
+           << general(built.channels[built.memory].capacity)
+           << " B/ns event factor " << general(built.eventMemoryFactor);
+    remark << "\n  device: flops " << general(built.flops)
+           << " per ns launch latency " << built.launchLatency
+           << " ns vector width " << built.vectorWidth << " capacity "
+           << (built.capacity ? std::to_string(*built.capacity) : "none");
+    for (auto [meshDigit, level] : llvm::enumerate(built.digitLevel))
+      remark << "\n  mesh digit " << meshDigit << ": link "
+             << built.digitLink(meshDigit) << " level " << level << " shared ["
+             << formatList(built.digitShared[meshDigit]) << "]";
+    if (built.digitLevel.empty())
+      return;
+    lns::Link median = built.medianLink();
+    remark << "\n  median link: bandwidth " << general(median.bandwidth)
+           << " B/ns round latency " << general(median.roundLatency) << " ns";
   }
 
   void printPlan(const lns::DigitProgram &program, const lns::Plan &given,

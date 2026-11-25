@@ -1,0 +1,66 @@
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
+
+#include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
+
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
+
+#include <cassert>
+#include <cmath>
+
+namespace mlir::enzyme::distributed::lns {
+
+namespace {
+
+// The median of `values`, the mean of the middle two for an even count.
+double median(llvm::SmallVector<double> values) {
+  assert(!values.empty() && "median of no values");
+  llvm::sort(values);
+  size_t middle = values.size() / 2;
+  if (values.size() % 2 == 1)
+    return values[middle];
+  return (values[middle - 1] + values[middle]) / 2;
+}
+
+} // namespace
+
+Machine Machine::build(PhysicalMeshOp mesh, const DigitProgram &program,
+                       const MachineOptions &options) {
+  assert(options.vectorWidth > 0 && "vector width must be positive");
+  assert(std::isfinite(options.eventMemoryFactor) &&
+         options.eventMemoryFactor >= 0 &&
+         "event memory factor must be finite and non-negative");
+  MeshCostParams params = meshCostParamsFromPhysicalMesh(mesh);
+  DeviceCostParams device = deviceCostParamsFromPhysicalMesh(mesh);
+
+  Machine machine;
+  for (double bandwidth : params.bandwidth) {
+    machine.axisLink.push_back(machine.channels.size());
+    machine.channels.push_back({Channel::Kind::Link, bandwidth});
+  }
+  machine.memory = machine.channels.size();
+  machine.channels.push_back({Channel::Kind::Memory, device.memBandwidth});
+
+  for (const MeshDigit &digit : program.meshDigits) {
+    machine.digitLevel.push_back(digit.physicalAxis);
+    machine.digitShared.emplace_back();
+  }
+  machine.roundLatency.assign(params.roundLatency.begin(),
+                              params.roundLatency.end());
+  machine.launchLatency = params.launchLatency;
+  machine.flops = device.flops;
+  machine.eventMemoryFactor = options.eventMemoryFactor;
+  machine.vectorWidth = options.vectorWidth;
+  return machine;
+}
+
+Link Machine::medianLink() const {
+  llvm::SmallVector<double> bandwidths, latencies;
+  for (unsigned meshDigit : llvm::seq<unsigned>(digitLevel.size())) {
+    bandwidths.push_back(channels[digitLink(meshDigit)].capacity);
+    latencies.push_back(roundLatency[digitLevel[meshDigit]]);
+  }
+  return {median(std::move(bandwidths)), median(std::move(latencies))};
+}
+
+} // namespace mlir::enzyme::distributed::lns

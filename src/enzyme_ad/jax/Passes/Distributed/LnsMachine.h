@@ -1,0 +1,90 @@
+#ifndef ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSMACHINE_H
+#define ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSMACHINE_H
+
+#include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
+
+#include "llvm/ADT/SmallVector.h"
+
+#include <cstdint>
+#include <optional>
+
+// The machine the plan search's rollout shares out and its binding compares
+// links on, read from the physical mesh. Units are nanoseconds and bytes per
+// nanosecond.
+//
+// The mesh declares no channel hierarchy, so the machine has:
+//  - one link channel per physical axis, shared by all the axis's mesh
+//    digits, since the collective decomposer gives each device one port per
+//    physical axis (CollectiveCost.h, N1 and N3);
+//  - one level per physical axis and no shared channels;
+//  - no per-device capacity.
+namespace mlir::enzyme::distributed::lns {
+
+struct Channel {
+  enum class Kind { Link, Shared, Memory };
+  Kind kind;
+  // Bytes per nanosecond.
+  double capacity;
+};
+
+// The machine's parameters. All defaults are untuned.
+struct MachineOptions {
+  // A communication event's memory traffic per byte of its largest volume.
+  double eventMemoryFactor = 2.0;
+  // Elements per block of a pipelined transfer.
+  uint64_t vectorWidth = 1024;
+};
+
+struct Link {
+  // Bytes per nanosecond.
+  double bandwidth;
+  // Nanoseconds.
+  double roundLatency;
+};
+
+struct Machine {
+  // The link of each physical axis in axis order, then memory. Shared
+  // channels are not modelled, as the mesh declares none.
+  llvm::SmallVector<Channel> channels;
+  // Per physical axis, the index of its link channel. The decomposer's steps
+  // name physical axes, so their volumes are charged through this.
+  llvm::SmallVector<unsigned> axisLink;
+  // Per mesh digit (DigitProgram::meshDigits), its level: its physical axis.
+  llvm::SmallVector<unsigned> digitLevel;
+  // Per mesh digit, the shared channels its traffic also crosses; empty, as
+  // the mesh declares no shared channels.
+  llvm::SmallVector<llvm::SmallVector<unsigned>> digitShared;
+  // Per physical axis, nanoseconds of one communication round.
+  llvm::SmallVector<int64_t> roundLatency;
+  // Nanoseconds to launch a collective that moves data.
+  int64_t launchLatency;
+  // Peak FLOP per nanosecond of one device.
+  double flops;
+  // The index of the memory channel.
+  unsigned memory;
+  double eventMemoryFactor;
+  uint64_t vectorWidth;
+  // Bytes one device holds; unset, as the mesh declares no capacity.
+  std::optional<uint64_t> capacity;
+
+  // `program` is DigitProgram::build's for the module holding `mesh`.
+  static Machine build(PhysicalMeshOp mesh, const DigitProgram &program,
+                       const MachineOptions &options);
+
+  // The link channel of a mesh digit: its level's, as each level is one
+  // physical axis.
+  unsigned digitLink(unsigned meshDigit) const {
+    return axisLink[digitLevel[meshDigit]];
+  }
+
+  // The link an estimate assumes for a group not yet bound to a mesh digit:
+  // the medians, over mesh digits, of their links' bandwidths and round
+  // latencies, so an axis with more digits weighs more. An even count takes
+  // the mean of the middle two. The mesh must have a mesh digit.
+  Link medianLink() const;
+};
+
+} // namespace mlir::enzyme::distributed::lns
+
+#endif // ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSMACHINE_H

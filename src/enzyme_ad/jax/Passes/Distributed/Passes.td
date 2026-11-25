@@ -1315,6 +1315,22 @@ def PrintPlanDigitsPass
     plans, giving the remark `leaf parts match the applied IR` or an error
     listing the differences. Writing the leaf adds a GetPhysicalMeshAxes to
     the module when none is left.
+
+    With `machine`, one more remark on the physical mesh gives the machine
+    the search shares out (lns::Machine), built with `vector-width` and
+    `event-memory-factor`:
+
+      machine
+        link <a>: bandwidth <B/ns> B/ns round latency <ns> ns
+        memory: bandwidth <B/ns> B/ns event factor <f>
+        device: flops <per ns> per ns launch latency <ns> ns vector width <n> capacity none
+        mesh digit <m>: link <a> level <a> shared []
+        median link: bandwidth <B/ns> B/ns round latency <ns> ns
+
+    with a link line per physical axis and a mesh digit line per mesh digit.
+    The median link line is left out on a mesh without mesh digits. A zero
+    `vector-width` or a negative or non-finite `event-memory-factor` is an
+    error that fails the pass.
   }];
   let dependentDialects = [
     "enzyme::distributed::DistributedDialect", "enzyme::axis::AxisDialect",
@@ -1328,7 +1344,16 @@ def PrintPlanDigitsPass
            "Comma-separated mesh digit indices, one per group of `plan`.">,
     Option<"leaf", "leaf", "bool", "false",
            "Write the bound plan of `plan` and `binding` as a leaf, price it, "
-           "and check its parts against the IR with the plan applied.">
+           "and check its parts against the IR with the plan applied.">,
+    Option<"machine", "machine", "bool", "false",
+           "Report the machine the plan search reads from the physical mesh.">,
+    Option<"vectorWidth", "vector-width", "uint64_t", "1024",
+           "The machine's elements per pipelined block; untuned "
+           "default. Must be positive.">,
+    Option<"eventMemoryFactor", "event-memory-factor", "double", "2.0",
+           "The machine's memory bytes per byte of a communication event's "
+           "largest volume; untuned default. Must be "
+           "finite and non-negative.">
   ];
 }
 
