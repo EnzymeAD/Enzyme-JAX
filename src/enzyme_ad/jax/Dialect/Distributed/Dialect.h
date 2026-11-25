@@ -98,9 +98,11 @@ inline constexpr llvm::StringLiteral kSlotConflictsAttrName =
 // Discardable attribute marking a kernel, or the Await of an edge collective,
 // that distributed-manifest-units built from a derivation unit's plan, as
 // array<i64: unit, term>: the unit's position among the module's units and the
-// index of the term (an edge's first relayout) in its plan. The Await carries
-// it because a Collective prints its attributes after its reduction bodies,
-// where a collective without reductions doesn't parse them back.
+// index in its plan of the term the part stands for (a change edge's first
+// relayout). The end edges stand for no term: the enter edge carries the
+// plan's number of terms and the leave edge one more. The Await carries it
+// because a Collective prints its attributes after its reduction bodies, where
+// a collective without reductions doesn't parse them back.
 inline constexpr llvm::StringLiteral kDerivationTermAttrName =
     "distributed.derivation_term";
 } // namespace mlir::enzyme::distributed

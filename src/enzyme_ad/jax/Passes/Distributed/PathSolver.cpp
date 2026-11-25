@@ -77,6 +77,64 @@ std::string formatPlan(const FlatPlan &plan) {
   return text;
 }
 
+namespace {
+
+// The unsigned integers of `text` separated by `separator`; no numbers for an
+// empty `text`.
+FailureOr<SmallVector<size_t>> parseNumbers(StringRef text, char separator) {
+  SmallVector<size_t> numbers;
+  if (text.empty())
+    return numbers;
+  SmallVector<StringRef> pieces;
+  text.split(pieces, separator);
+  for (StringRef piece : pieces) {
+    size_t number;
+    if (piece.trim().getAsInteger(10, number))
+      return failure();
+    numbers.push_back(number);
+  }
+  return numbers;
+}
+
+} // namespace
+
+FailureOr<FlatPlan> parsePlan(StringRef text) {
+  FlatPlan parsed;
+  SmallVector<StringRef> runs;
+  text.split(runs, ';');
+  for (StringRef run : runs) {
+    auto [pointText, layoutText] = run.split(':');
+    if (!run.contains(':') || layoutText.contains(':'))
+      return failure();
+    FailureOr<SmallVector<size_t>> point = parseNumbers(pointText, '.');
+    FailureOr<Layout> layout = parseLayout(layoutText);
+    if (failed(point) || point->empty() || failed(layout))
+      return failure();
+    parsed.runs.push_back({std::move(*point), std::move(*layout)});
+  }
+  return parsed;
+}
+
+FailureOr<Layout> parseLayout(StringRef text) {
+  Layout layout;
+  if (text.empty())
+    return layout;
+  SmallVector<StringRef> pieces;
+  text.split(pieces, ',');
+  for (StringRef piece : pieces) {
+    piece = piece.trim();
+    if (piece == "-") {
+      layout.push_back(std::nullopt);
+      continue;
+    }
+    size_t position;
+    if (piece.getAsInteger(10, position))
+      return failure();
+    layout.push_back(position);
+  }
+  return layout;
+}
+
 bool pricesAgree(double first, double second) {
   if (first == second)
     return true;

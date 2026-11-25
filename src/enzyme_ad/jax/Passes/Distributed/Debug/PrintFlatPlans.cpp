@@ -29,45 +29,6 @@ std::string formatLatency(double latency) {
   return llvm::formatv("{0:f3}", latency).str();
 }
 
-// The unsigned integers of `text` separated by `separator`; none for an empty
-// `text`.
-FailureOr<SmallVector<size_t>> parseNumbers(StringRef text, char separator) {
-  SmallVector<size_t> numbers;
-  if (text.empty())
-    return numbers;
-  SmallVector<StringRef> pieces;
-  text.split(pieces, separator);
-  for (StringRef piece : pieces) {
-    size_t number;
-    if (piece.trim().getAsInteger(10, number))
-      return failure();
-    numbers.push_back(number);
-  }
-  return numbers;
-}
-
-// The layout of `text`, its entries separated by `,`: an unsigned integer for
-// a held position, `-` for a replicated mask digit. None for an empty `text`.
-FailureOr<Layout> parseLayout(StringRef text) {
-  Layout layout;
-  if (text.empty())
-    return layout;
-  SmallVector<StringRef> pieces;
-  text.split(pieces, ',');
-  for (StringRef piece : pieces) {
-    piece = piece.trim();
-    if (piece == "-") {
-      layout.push_back(std::nullopt);
-      continue;
-    }
-    size_t position;
-    if (piece.getAsInteger(10, position))
-      return failure();
-    layout.push_back(position);
-  }
-  return layout;
-}
-
 // Appends `plan`'s lines to `remark`, from `flat plan: runs` to its peak.
 void printPlan(InFlightDiagnostic &remark, const FlatPlanUnit &unit,
                const FlatPlan &plan, const PlacedFlatPlan &placed,
@@ -122,13 +83,10 @@ struct PrintFlatPlansPass
                                 "with `plan`";
         return signalPassFailure();
       }
-      FailureOr<FlatPlan> parsed = parsePlan();
+      FailureOr<FlatPlan> parsed = lns::parsePlan(StringRef(plan));
       if (failed(parsed)) {
-        moduleOp.emitError() << "malformed plan '" << plan
-                             << "': expected runs `<point>:<layout>` separated "
-                                "by `;`, a point's counts joined by `.` and a "
-                                "layout's entries by `,`, each a position or "
-                                "`-`";
+        moduleOp.emitError() << "malformed plan '" << plan << "': expected "
+                             << lns::kPlanFormHint;
         return signalPassFailure();
       }
       parsedPlan = std::move(*parsed);
@@ -196,25 +154,8 @@ struct PrintFlatPlansPass
       signalPassFailure();
   }
 
-  FailureOr<FlatPlan> parsePlan() const {
-    FlatPlan parsed;
-    SmallVector<StringRef> runs;
-    StringRef(plan).split(runs, ';');
-    for (StringRef run : runs) {
-      auto [pointText, layoutText] = run.split(':');
-      if (!run.contains(':') || layoutText.contains(':'))
-        return failure();
-      FailureOr<SmallVector<size_t>> point = parseNumbers(pointText, '.');
-      FailureOr<Layout> layout = parseLayout(layoutText);
-      if (failed(point) || point->empty() || failed(layout))
-        return failure();
-      parsed.runs.push_back({std::move(*point), std::move(*layout)});
-    }
-    return parsed;
-  }
-
-  // The layouts of `layouts`, separated by `;`, each as parseLayout reads it.
-  // Errors at `moduleOp` for an empty alphabet, a malformed one or a layout
+  // The layouts of `layouts`, separated by `;`, each as lns::parseLayout reads
+  // it. Errors at `moduleOp` for an empty alphabet, a malformed one or a layout
   // repeating a position; each layout's length and range are checked against
   // each unit.
   FailureOr<SmallVector<Layout>> parseAlphabet(ModuleOp moduleOp) const {
@@ -225,7 +166,7 @@ struct PrintFlatPlansPass
     SmallVector<StringRef> pieces;
     StringRef(layouts).split(pieces, ';');
     for (StringRef piece : pieces) {
-      FailureOr<Layout> layout = parseLayout(piece);
+      FailureOr<Layout> layout = lns::parseLayout(piece);
       if (failed(layout))
         return moduleOp.emitError()
                << "malformed layouts '" << layouts

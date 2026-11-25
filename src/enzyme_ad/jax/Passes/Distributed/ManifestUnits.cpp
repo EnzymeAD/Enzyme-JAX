@@ -1,5 +1,6 @@
-// Replaces each derivation unit by its fixed plan in program form: one kernel
-// per dft or twiddle term and one edge collective per run of relayouts.
+// Replaces each derivation unit by its plan in program form: one kernel per
+// dft or twiddle term, one edge collective per run of relayouts and one per end
+// relayout that moves something.
 
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 
@@ -10,11 +11,13 @@
 #include <algorithm>
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/FlatPlan.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/UnitPlan.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/PathSolver.h"
 
 namespace mlir::enzyme::distributed {
 
@@ -233,22 +236,20 @@ SmallVector<Value> getDimensionFactors(IndexedTensorShardingAttr sharding,
   return factors;
 }
 
-// The edge collective moving `input`, the result of `producer`, to the layout
-// that `outputSharding` declares over `outputSlots` at the same global shape,
-// in the form collectiveLayouts reads: the producer kernel declares the input
-// layout and the consumer kernel the output layout. Its meshes are the
-// factors each side's declaration lists, and each dimension maps to itself
-// together with its local axis.
-DistributedCollectiveOp buildEdge(OpBuilder &builder, Location loc,
-                                  DistributedKernelOp producer,
-                                  IndexedTensorShardingAttr outputSharding,
-                                  ValueRange outputSlots) {
-  Value input = producer.getResult(0);
+// The edge collective moving `input`, declared by `inputSharding` over
+// `inputSlots`, to the layout that `outputSharding` declares over
+// `outputSlots` at the same global shape; returns its Await. Its meshes are
+// the factors each side's declaration lists, and each dimension maps to itself
+// together with its local axis. The two declarations must be those of the
+// edge's neighbours, the op producing `input` and the consumers of the Await:
+// collectiveLayouts, and with it the per-device lowering, reads the layouts
+// from them, not from the edge's meshes.
+DistributedAwait buildEdge(OpBuilder &builder, Location loc, Value input,
+                           IndexedTensorShardingAttr inputSharding,
+                           ValueRange inputSlots,
+                           IndexedTensorShardingAttr outputSharding,
+                           ValueRange outputSlots) {
   auto type = cast<RankedTensorType>(input.getType());
-  IndexedTensorShardingAttr inputSharding =
-      producer.getOutputShardings().getShardings().front();
-  ValueRange inputSlots = producer.getPartitioningAxes();
-
   std::array<SmallVector<Value>, 2> meshFactors, pairs;
   for (int64_t dimension = 0; dimension < type.getRank(); ++dimension) {
     for (bool isOutput : {false, true}) {
@@ -272,7 +273,17 @@ DistributedCollectiveOp buildEdge(OpBuilder &builder, Location loc,
                       .getMap();
   return createCollectiveAndAwait(builder, loc, input, inputMesh, outputMesh,
                                   ValueRange(), mapping, type)
-      .collective;
+      .await;
+}
+
+// The sharding a kernel declares on its one argument.
+IndexedTensorShardingAttr getArgumentSharding(DistributedKernelOp kernel) {
+  return kernel.getArgumentShardings().getShardings().front();
+}
+
+// The sharding a kernel declares on its one result.
+IndexedTensorShardingAttr getResultSharding(DistributedKernelOp kernel) {
+  return kernel.getOutputShardings().getShardings().front();
 }
 
 //===----------------------------------------------------------------------===//
@@ -299,7 +310,18 @@ bool matchesCachedEntry(MLIRContext *context, const MaterializedPlan &plan,
 
 bool isRelayout(StringRef kind) { return kind == "relayout"; }
 
-// Replaces `unit`, the `ordinal`-th unit of the module, by its plan.
+// Which of a plan's end relayouts move something: from the unit's operand to
+// its first term's argument layout, and from its last term's result layout to
+// the unit's result. A free slice moves something. A flat plan's first and last
+// layouts may differ from the contract's; a fixed plan's derivation starts and
+// ends at the contract, so it has neither.
+struct EndEdges {
+  bool enter = false;
+  bool leave = false;
+};
+
+// Replaces `unit`, the `ordinal`-th unit of the module, by `plan`, whose
+// slots are built on `mesh`.
 //
 // - Each dft or twiddle term becomes a kernel over slots built from its
 //   assignment (assignmentToIR), holding the term as a distributed.Term.
@@ -316,42 +338,20 @@ bool isRelayout(StringRef kind) { return kind == "relayout"; }
 //   relayout keeps each dimension's extent, so its output view has the shape
 //   of its input view, and regrouping the output is the next kernel's
 //   prologue.
+// - Each end relayout that `ends` marks becomes an edge at the unit's
+//   boundary view, between the unit's own declaration (its sharding over its
+//   slots) and the first kernel's argument or the last kernel's result.
 //
 // Each kernel and each edge's Await is tagged with the unit's ordinal and its
 // term's index (the first relayout's for an edge), so check-parts can line
-// them up with the unit's priced terms.
-LogicalResult manifestUnit(DistributedKernelOp unit, int64_t ordinal,
-                           const CostSetup &setup,
-                           const MeshCostParams &meshParams) {
+// them up with the unit's priced terms. The enter edge is tagged with the
+// number of terms and the leave edge with one more: they stand for no term.
+LogicalResult lowerPlan(DistributedKernelOp unit, int64_t ordinal,
+                        PhysicalMeshOp mesh, const MaterializedPlan &plan,
+                        EndEdges ends) {
   MLIRContext *context = unit.getContext();
   Location loc = unit.getLoc();
-  FailureOr<KernelReading> reading = meshFromKernel(unit);
-  if (failed(reading))
-    return failure();
-  Operation *op = &unit.getBody().front().front();
-  FailureOr<TermAssignment> contract = assignmentFromIR(op, *reading);
-  if (failed(contract))
-    return failure();
-  FailureOr<MaterializedPlan> plan = choosePlan(op, *contract);
-  if (failed(plan))
-    return failure();
-
-  FailureOr<std::string> key =
-      unitCacheKey(unit, *contract, setup, meshParams, UnitPlans::Fixed);
-  if (failed(key))
-    return failure();
-  // A rejected entry may record no plan to compare with; one reaches here
-  // when the search scores a candidate it couldn't price (fail-on-bad-candidate
-  // off).
-  std::optional<CostCache::UnitEntry> entry =
-      getCostCache(context).lookupUnit(*key);
-  if (entry && entry->latency) {
-    bool matches = matchesCachedEntry(context, *plan, *entry);
-    (void)matches;
-    assert(matches && "the manifested plan is the one the search priced");
-  }
-
-  ArrayRef<std::string> kinds = plan->plan.kinds;
+  ArrayRef<std::string> kinds = plan.plan.kinds;
   size_t numTerms = kinds.size();
   // The dft rules only split a dft into dft, [twiddle], relayout, dft, and
   // only dfts are expanded further, so every relayout sits between two dfts or
@@ -360,7 +360,7 @@ LogicalResult manifestUnit(DistributedKernelOp unit, int64_t ordinal,
          "a plan starts and ends with a dft or twiddle");
   assert(unit.getArguments().size() == 1 && unit.getNumResults() == 1 &&
          "a unit's plan is a chain from one input to one output");
-  const std::array<PlanView, 2> &boundary = plan->boundaryViews;
+  const std::array<PlanView, 2> &boundary = plan.boundaryViews;
   // Named so the zipped range outlives the range-for's init statement.
   const std::array<Value, 2> boundaryValues = {unit.getArguments().front(),
                                                unit.getResult(0)};
@@ -374,11 +374,7 @@ LogicalResult manifestUnit(DistributedKernelOp unit, int64_t ordinal,
   }
 
   OpBuilder builder(unit);
-  auto mesh =
-      resolveSymbolOpFromAttr<PhysicalMeshOp>(unit, contract->mesh.symbol);
-  assert(succeeded(mesh) && "the contract's mesh symbol names a PhysicalMesh");
-  GetPhysicalMeshAxesOp meshAxes =
-      buildGetPhysicalMeshAxes(builder, loc, *mesh);
+  GetPhysicalMeshAxesOp meshAxes = buildGetPhysicalMeshAxes(builder, loc, mesh);
   auto tag = [&](Operation *built, size_t term) {
     built->setAttr(
         kDerivationTermAttrName,
@@ -388,22 +384,34 @@ LogicalResult manifestUnit(DistributedKernelOp unit, int64_t ordinal,
   Value current = unit.getArguments().front();
   PlanView currentView = boundary[0];
   DistributedKernelOp producer;
+  // The slots of the next kernel, when an edge into it needed them first.
   std::optional<TermSlots> nextSlots;
+  if (ends.enter) {
+    nextSlots = buildTermSlots(builder, loc, meshAxes.getResults(),
+                               plan.plan.assignments[0], plan.termViews[0]);
+    DistributedAwait await = buildEdge(
+        builder, loc, current, getArgumentSharding(unit),
+        unit.getPartitioningAxes(),
+        getViewSharding(context, boundary[0], nextSlots->slotOfDigit[0]),
+        nextSlots->slots.slots);
+    tag(await, numTerms);
+    current = await.getValue();
+  }
   for (size_t index = 0; index < numTerms;) {
     if (!isRelayout(kinds[index])) {
-      const std::array<PlanView, 2> &views = plan->termViews[index];
+      const std::array<PlanView, 2> &views = plan.termViews[index];
       TermSlots slots =
           nextSlots ? std::move(*nextSlots)
                     : buildTermSlots(builder, loc, meshAxes.getResults(),
-                                     plan->plan.assignments[index], views);
+                                     plan.plan.assignments[index], views);
       nextSlots.reset();
       // A kernel before a relayout run yields the run's input view, at which
       // the run's edge runs.
       const PlanView &resultView = index + 1 == numTerms ? boundary[1]
                                    : isRelayout(kinds[index + 1])
-                                       ? plan->termViews[index + 1][0]
+                                       ? plan.termViews[index + 1][0]
                                        : views[1];
-      producer = buildTermKernel(builder, loc, *plan, index, slots, current,
+      producer = buildTermKernel(builder, loc, plan, index, slots, current,
                                  currentView, resultView);
       tag(producer, index);
       current = producer.getResult(0);
@@ -417,33 +425,116 @@ LogicalResult manifestUnit(DistributedKernelOp unit, int64_t ordinal,
     size_t first = index;
     size_t end = index;
     for (; end < numTerms && isRelayout(kinds[end]); ++end)
-      assert(plan->termViews[end][0] ==
-                 (end == first ? currentView : plan->termViews[end - 1][1]) &&
+      assert(plan.termViews[end][0] ==
+                 (end == first ? currentView : plan.termViews[end - 1][1]) &&
              "a relayout's input is in its producer's view");
     assert(end < numTerms && "a relayout run ends before the plan does");
-    const TensorAssignment &from = plan->plan.assignments[first].inputs.front();
-    const TensorAssignment &to =
-        plan->plan.assignments[end - 1].outputs.front();
-    const PlanView &edgeView = plan->termViews[end - 1][1];
-    nextSlots =
-        buildTermSlots(builder, loc, meshAxes.getResults(),
-                       plan->plan.assignments[end], plan->termViews[end]);
+    const TensorAssignment &from = plan.plan.assignments[first].inputs.front();
+    const TensorAssignment &to = plan.plan.assignments[end - 1].outputs.front();
+    const PlanView &edgeView = plan.termViews[end - 1][1];
+    nextSlots = buildTermSlots(builder, loc, meshAxes.getResults(),
+                               plan.plan.assignments[end], plan.termViews[end]);
     if (!sameTensorAssignment(from, to)) {
-      DistributedCollectiveOp edge = buildEdge(
-          builder, loc, producer,
+      DistributedAwait await = buildEdge(
+          builder, loc, current, getResultSharding(producer),
+          producer.getPartitioningAxes(),
           getViewSharding(context, edgeView, nextSlots->slotOfDigit[0]),
           nextSlots->slots.slots);
-      auto await = cast<DistributedAwait>(*edge.getAsyncHandle().user_begin());
       tag(await, first);
       current = await.getValue();
     }
     currentView = edgeView;
     index = end;
   }
+  if (ends.leave) {
+    DistributedAwait await =
+        buildEdge(builder, loc, current, getResultSharding(producer),
+                  producer.getPartitioningAxes(), getResultSharding(unit),
+                  unit.getPartitioningAxes());
+    tag(await, numTerms + 1);
+    current = await.getValue();
+  }
 
   unit.getResult(0).replaceAllUsesWith(current);
   unit.erase();
   return success();
+}
+
+// The fixed source: choosePlan's plan at `contract`, the contract of `unit`'s
+// body op `op`. When the search priced the unit, the plan must be the one it
+// cached (asserted).
+FailureOr<MaterializedPlan> getFixedPlan(DistributedKernelOp unit,
+                                         Operation *op,
+                                         const TermAssignment &contract,
+                                         const CostSetup &setup,
+                                         const MeshCostParams &meshParams) {
+  FailureOr<MaterializedPlan> plan = choosePlan(op, contract);
+  if (failed(plan))
+    return failure();
+  FailureOr<std::string> key =
+      unitCacheKey(unit, contract, setup, meshParams, UnitPlans::Fixed);
+  if (failed(key))
+    return failure();
+  // A rejected entry may record no plan to compare with; one reaches here
+  // when the search scores a candidate it couldn't price (fail-on-bad-candidate
+  // off).
+  std::optional<CostCache::UnitEntry> entry =
+      getCostCache(unit.getContext()).lookupUnit(*key);
+  if (entry && entry->latency) {
+    bool matches = matchesCachedEntry(unit.getContext(), *plan, *entry);
+    (void)matches;
+    assert(matches && "the manifested plan is the one the search priced");
+  }
+  return plan;
+}
+
+// The flat source: `given` materialized at `contract`, the contract of a
+// unit's body op `op`, with the end relayouts that move something. Fails, with
+// an error at `op`, when `given` doesn't fit the unit.
+FailureOr<std::pair<MaterializedPlan, EndEdges>>
+getFlatPlan(Operation *op, const TermAssignment &contract,
+            const FlatPlan &given) {
+  FailureOr<FlatPlanUnit> flatUnit = getFlatPlanUnit(op, contract);
+  if (failed(flatUnit))
+    return failure();
+  FailureOr<PlacedFlatPlan> placed = materializeFlatPlan(*flatUnit, given);
+  if (failed(placed))
+    return failure();
+  EndEdges ends{
+      !sameTensorAssignment(placed->enter.first, placed->enter.second),
+      !sameTensorAssignment(placed->leave.first, placed->leave.second)};
+  return std::make_pair(std::move(placed->materialized), ends);
+}
+
+// Replaces `unit`, the `ordinal`-th unit of the module, by its plan in program
+// form: `given` when set (the flat source), otherwise the fixed plan.
+LogicalResult manifestUnit(DistributedKernelOp unit, int64_t ordinal,
+                           const CostSetup &setup,
+                           const MeshCostParams &meshParams,
+                           const std::optional<FlatPlan> &given) {
+  FailureOr<KernelReading> reading = meshFromKernel(unit);
+  if (failed(reading))
+    return failure();
+  Operation *op = &unit.getBody().front().front();
+  FailureOr<TermAssignment> contract = assignmentFromIR(op, *reading);
+  if (failed(contract))
+    return failure();
+  auto mesh =
+      resolveSymbolOpFromAttr<PhysicalMeshOp>(unit, contract->mesh.symbol);
+  assert(succeeded(mesh) && "the contract's mesh symbol names a PhysicalMesh");
+
+  if (given) {
+    FailureOr<std::pair<MaterializedPlan, EndEdges>> flat =
+        getFlatPlan(op, *contract, *given);
+    if (failed(flat))
+      return failure();
+    return lowerPlan(unit, ordinal, *mesh, flat->first, flat->second);
+  }
+  FailureOr<MaterializedPlan> plan =
+      getFixedPlan(unit, op, *contract, setup, meshParams);
+  if (failed(plan))
+    return failure();
+  return lowerPlan(unit, ordinal, *mesh, *plan, EndEdges{});
 }
 
 struct ManifestUnitsPass
@@ -462,6 +553,24 @@ struct ManifestUnitsPass
           << "distributed-manifest-units: unknown unit-plans '" << unitPlans
           << "' (known: fixed, explored, guide)";
       return signalPassFailure();
+    }
+    std::optional<FlatPlan> given;
+    if (!flatPlan.empty()) {
+      FailureOr<FlatPlan> parsed = lns::parsePlan(StringRef(flatPlan));
+      if (failed(parsed)) {
+        emitError(getOperation().getLoc())
+            << "distributed-manifest-units: malformed flat-plan '" << flatPlan
+            << "': expected " << lns::kPlanFormHint;
+        return signalPassFailure();
+      }
+      if (*source != UnitPlans::Fixed) {
+        emitError(getOperation().getLoc())
+            << "distributed-manifest-units: flat-plan replaces the units' "
+               "plan source, so it doesn't go with unit-plans="
+            << unitPlans;
+        return signalPassFailure();
+      }
+      given = std::move(*parsed);
     }
     // Even without units, so that a pipeline asking for it fails on any input.
     if (*source == UnitPlans::Guide) {
@@ -484,7 +593,7 @@ struct ManifestUnitsPass
       return signalPassFailure();
     MeshCostParams meshParams = meshCostParamsFromPhysicalMesh(setup->mesh);
     for (auto [ordinal, unit] : llvm::enumerate(units))
-      if (failed(manifestUnit(unit, ordinal, *setup, meshParams)))
+      if (failed(manifestUnit(unit, ordinal, *setup, meshParams, given)))
         return signalPassFailure();
   }
 };

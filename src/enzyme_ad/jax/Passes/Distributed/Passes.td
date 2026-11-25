@@ -382,14 +382,15 @@ def RefinePartitioningSlotsPass
 
 def ManifestUnitsPass
     : Pass<"distributed-manifest-units", "::mlir::ModuleOp"> {
-  let summary = "Replaces each derivation unit by its fixed plan: one kernel "
-                "per dft or twiddle term and one edge collective per run of "
-                "relayouts.";
+  let summary = "Replaces each derivation unit by its plan: one kernel per dft "
+                "or twiddle term, one edge collective per run of relayouts "
+                "and one per end relayout that moves something.";
   let description = [{
     For each distributed.DistributedKernel marked distributed.derivation_unit,
-    reads the contract of its body op from the kernel's slots, chooses its plan
-    (choosePlan in UnitPlan.h) and replaces the unit by the plan in program
-    form, so the per-device lowering lowers the program the search priced:
+    reads the contract of its body op from the kernel's slots, takes its plan
+    from the plan source below and replaces the unit by the plan in program
+    form, so the per-device lowering lowers the plan the unit was priced at (or
+    the given one):
 
     - each dft or twiddle term becomes a kernel whose slots bind every digit
       of the term's assignment (assignmentToIR) and whose body holds the term
@@ -397,12 +398,24 @@ def ManifestUnitsPass
       converts the kernel's operand from its producer's view and, in the last
       kernel, its result to the unit's output view;
     - each run of consecutive relayouts becomes one edge collective between
-      the kernels around it, or nothing when its two layouts agree.
+      the kernels around it, or nothing when its two layouts agree;
+    - each end relayout that moves something (a free slice included) becomes
+      an edge between the unit's own declaration and the first kernel's
+      argument (enter) or the last kernel's result (leave).
 
-    When the search priced the unit, the plan must be the one it cached
-    (asserted). Manifested kernels and edges carry
-    distributed.derivation_term = array<i64: unit, term>. Runs on bound IR
-    (every factor physical or device-local), before
+    Plan sources:
+    - fixed (the default): choosePlan in UnitPlan.h. Its derivation starts
+      and ends at the contract, so it has no end edges. When the search
+      priced the unit, the plan must be the one it cached (asserted).
+    - flat-plan (debug): every unit is lowered from the given flat plan
+      (materializeFlatPlan in FlatPlan.h), and no cache entry is read. A
+      plan that doesn't fit a unit is an error at the unit's body op, and the
+      option is an error with any unit-plans other than fixed.
+
+    Manifested kernels and edges carry distributed.derivation_term =
+    array<i64: unit, term>: a change edge's term is its first relayout's, the
+    enter edge's the number of terms and the leave edge's one more. Runs on
+    bound IR (every factor physical or device-local), before
     refine-partitioning-slots.
 
     With unit-plans=explored, the units were priced from explore frontiers,
@@ -414,7 +427,8 @@ def ManifestUnitsPass
     "mlir::sdy::SdyDialect"
   ];
   let options = [
-    Option<"unitPlans", "unit-plans", "std::string", "\"fixed\"", "Where the units' plans come from: 'fixed' (choosePlan) or 'explored' (explore frontiers, which this pass cannot lower). Default: fixed">
+    Option<"unitPlans", "unit-plans", "std::string", "\"fixed\"", "Where the units' plans come from: 'fixed' (choosePlan) or 'explored' (explore frontiers, which this pass cannot lower). Default: fixed">,
+    Option<"flatPlan", "flat-plan", "std::string", "\"\"", "Debug: lower every unit from this flat plan, in formatPlan's form (e.g. '3:4,5;6:1,0'), instead of its plan source. Needs unit-plans=fixed. Default: empty (off)">
   ];
 }
 

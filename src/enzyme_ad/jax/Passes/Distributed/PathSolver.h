@@ -42,8 +42,24 @@ FailureOr<FlatPlanPrice> priceFlatPlan(KernelCostQuery &query,
 bool pricesAgree(double first, double second);
 
 // `3:4,5;6:1,0`: each run's end point, then its layout, `-` for a mask digit
-// holding none. The print passes' `plan` option takes this form.
+// holding none. The print passes' `plan` option and ManifestUnits'
+// `flat-plan` take this form.
 std::string formatPlan(const FlatPlan &plan);
+
+// The plan `text` in formatPlan's form, so parsePlan(formatPlan(p)) is p.
+// Fails, without a diagnostic, on text not of that form; whether the plan
+// fits a unit is materializeFlatPlan's check.
+FailureOr<FlatPlan> parsePlan(StringRef text);
+
+// formatPlan's form in words, for errors about text parsePlan refuses.
+inline constexpr llvm::StringLiteral kPlanFormHint =
+    "runs `<point>:<layout>` separated by `;`, a point's counts joined by `.` "
+    "and a layout's entries by `,`, each a position or `-`";
+
+// The layout of `text`, its entries separated by `,`: an unsigned integer for
+// a held position, `-` for a replicated mask digit. An empty layout for an
+// empty `text`.
+FailureOr<Layout> parseLayout(StringRef text);
 
 // The link-free normal forms of relayouts on one cost setup, each built once
 // (KernelCostQuery::relayoutForm) and shared by every PathPricing of the setup,
