@@ -21,6 +21,8 @@
 // RUN: not enzymexlamlir-opt --distributed-print-flat-plans="plan=6:--,0" %s 2>&1 | FileCheck --check-prefix=DOUBLE-DASH %s
 // RUN: not enzymexlamlir-opt --distributed-print-flat-plans="layouts=-1,0" %s 2>&1 | FileCheck --check-prefix=NEGATIVE %s
 // RUN: not enzymexlamlir-opt --distributed-print-flat-plans="max-bytes=-1" %s 2>&1 | FileCheck --check-prefix=NEGATIVE-BYTES %s
+// RUN: not enzymexlamlir-opt --distributed-print-flat-plans="plan=6:-,- widen=1" %s 2>&1 | FileCheck --check-prefix=WITH-PLAN %s
+// RUN: not enzymexlamlir-opt --distributed-print-flat-plans="layouts=4,5 brute-force=true widen=1" %s 2>&1 | FileCheck --check-prefix=WIDEN-WITH-BRUTE-FORCE %s
 
 // Plans and alphabets the pass refuses on a 64-point fft on a 2x2 mesh (6
 // positions, 2 mask digits), one case per RUN line.
@@ -45,7 +47,7 @@
 // SHORT: error: the flat plan ends at 5, not at the full point 6
 // An alphabet, or an option shaping or limiting one, beside a plan, which
 // isn't solved.
-// WITH-PLAN: error: `layouts`, `brute-force`, `replicated`, `max-bytes` and `max-replicated` are for solving, so they don't go with `plan`
+// WITH-PLAN: error: `layouts`, `brute-force`, `replicated`, `max-bytes`, `max-replicated` and `widen` are for solving, so they don't go with `plan`
 // An alphabet of no layouts.
 // EMPTY-LAYOUTS: error: `layouts` is empty: give at least one layout
 // A layout that isn't positions joined by `,`.
@@ -66,6 +68,8 @@
 // NEGATIVE: error: malformed layouts '-1,0'
 // A byte budget below zero.
 // NEGATIVE-BYTES: error: `max-bytes` is -1: give a byte count of at least 0
+// Widening beside brute force, whose cap the widened alphabet would exceed.
+// WIDEN-WITH-BRUTE-FORCE: error: `widen` grows the alphabet past what `brute-force` covers, so they don't go together
 
 !p0 = !distributed.physical_comm_axis<2, 2>
 !p1 = !distributed.physical_comm_axis<2, 1>

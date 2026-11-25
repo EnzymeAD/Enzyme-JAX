@@ -3,6 +3,7 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/FormatVariadic.h"
 
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -564,6 +565,68 @@ FailureOr<BruteForce> bruteForcePaths(const FlatPlanUnit &unit,
   if (failed(extend(0)))
     return failure();
   return result;
+}
+
+SmallVector<Layout> oneDigitChanges(ArrayRef<Layout> layouts,
+                                    size_t numPositions) {
+  SmallVector<std::optional<Position>> targets{std::nullopt};
+  for (Position position = 0; position < numPositions; ++position)
+    targets.push_back(position);
+  SmallVector<Layout> changes;
+  for (const Layout &layout : layouts)
+    for (size_t digit = 0; digit < layout.size(); ++digit)
+      for (std::optional<Position> target : targets) {
+        if (target == layout[digit])
+          continue;
+        Layout &changed = changes.emplace_back(layout);
+        if (target)
+          std::replace(changed.begin(), changed.end(), target, layout[digit]);
+        changed[digit] = target;
+      }
+  return changes;
+}
+
+FailureOr<Widened> widenPath(const FlatPlanUnit &unit,
+                             ArrayRef<Layout> givenAlphabet,
+                             PathPricing &pricing, const PathBudget &budget,
+                             size_t rounds, std::optional<Solution> first) {
+  SmallVector<Layout> alphabet = canonicalAlphabet(unit, givenAlphabet, budget);
+  if (!first) {
+    FailureOr<Solution> solved = solvePath(unit, alphabet, pricing, budget);
+    if (failed(solved))
+      return failure();
+    first = std::move(*solved);
+  }
+  Widened widened;
+  widened.firstCost = first->cost;
+  widened.layouts = alphabet.size();
+  widened.solution = std::move(*first);
+  Solution &best = widened.solution;
+  while (widened.rounds < rounds && !best.plan.runs.empty()) {
+    SmallVector<Layout> incumbent = llvm::to_vector(llvm::map_range(
+        best.plan.runs, [](const FlatPlan::Run &run) { return run.layout; }));
+    llvm::append_range(alphabet,
+                       oneDigitChanges(incumbent, unit.getNumPositions()));
+    alphabet = canonicalAlphabet(unit, alphabet, budget);
+    FailureOr<Solution> trial = solvePath(unit, alphabet, pricing, budget);
+    if (failed(trial))
+      return failure();
+    ++widened.rounds;
+    widened.layouts = alphabet.size();
+    bool agrees = pricesAgree(trial->cost, best.cost);
+    if (trial->cost > best.cost && !agrees)
+      return unit.op->emitError()
+             << "widening round " << widened.rounds << " over "
+             << alphabet.size() << " layouts costs "
+             << llvm::formatv("{0:f6}", trial->cost)
+             << ", dearer than the incumbent's "
+             << llvm::formatv("{0:f6}", best.cost)
+             << " though the earlier alphabet is a subset of this round's";
+    if (agrees)
+      break;
+    best = std::move(*trial);
+  }
+  return widened;
 }
 
 } // namespace mlir::enzyme::distributed::lns

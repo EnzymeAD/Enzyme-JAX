@@ -1317,6 +1317,16 @@ def PrintFlatPlansPass
     and the cost is inf. `brute-force` also prices every legal flat plan over
     the alphabet term by term (refused above 2000), adds `brute force: plans
     <n> minimum <ns>`, and fails unless the solve's cost is that minimum.
+    `widen` (not with `brute-force`) widens the solve for up to that many
+    rounds (lns::widenPath): each adds every one-mask-digit change of the
+    winner's layouts within the budget to the alphabet and solves again,
+    until a round is no cheaper. The solve line and the plan are then the
+    widened winner's, and the remark adds
+
+        widen: rounds <r> layouts <a> cost <ns> -> <ns>
+
+    the rounds solved, the last alphabet's size, and the first and final
+    costs.
 
     A malformed option, an illegal plan, a layout that doesn't fit a unit, a
     failed check or a unit flat plans don't cover is an error and fails the
@@ -1345,7 +1355,10 @@ def PrintFlatPlansPass
            "no limit)">,
     Option<"maxReplicated", "max-replicated", "unsigned", "0",
            "Drop the alphabet's layouts replicating more mask digits (unset: "
-           "no limit)">
+           "no limit)">,
+    Option<"widen", "widen", "unsigned", "0",
+           "Widening rounds after the solve, each adding the one-mask-digit "
+           "changes of the winner's layouts (0: none; not with `brute-force`)">
   ];
 }
 

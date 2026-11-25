@@ -137,6 +137,47 @@ FailureOr<Solution> solvePath(const FlatPlanUnit &unit,
                               ArrayRef<Layout> alphabet, PathPricing &pricing,
                               const PathBudget &budget = {});
 
+// Every layout one mask digit away from one of `layouts`: mask digit d set to
+// each target other than what it holds, nothing or a position below
+// `numPositions`. When another mask digit held that position, it takes what d
+// held, so every result holds distinct positions. Repeats are kept; solvePath
+// reads its alphabet as a set.
+SmallVector<Layout> oneDigitChanges(ArrayRef<Layout> layouts,
+                                    size_t numPositions);
+
+// A solve widened round by round.
+struct Widened {
+  // The cheapest solve found, and the first solve's cost.
+  Solution solution;
+  double firstCost = 0;
+  // The widening rounds solved, the one that stopped the loop included, and
+  // the size of the last alphabet solved over, within the budget.
+  size_t rounds = 0;
+  size_t layouts = 0;
+};
+
+// solvePath over `alphabet`, then up to `rounds` widening rounds while the
+// incumbent has a plan: each adds the one-digit changes of the incumbent's
+// layouts to the alphabet and solves again. The budget filters the changes as
+// it filters `alphabet`, so `maxReplicated = 0` widens injectively. A round
+// replaces the incumbent only when cheaper beyond pricesAgree, since prices
+// carry the re-price tolerance; the first round that isn't stops the loop.
+//
+// Each round's alphabet holds the previous one, so its solve can't be dearer:
+// a round dearer beyond pricesAgree means a price depended on the alphabet,
+// and fails with an error at the unit's op.
+//
+// Rounds share `pricing`, whose per-unit change memo already holds the earlier
+// rounds' layout pairs, so a round prices only the pairs its new layouts add.
+//
+// `alphabet` is as solvePath's. A caller already holding solvePath's solution
+// over `alphabet` and `budget` passes it as `first`, and round 0 isn't solved
+// again. Takes the context's DerivationCache, so the caller must not hold it.
+FailureOr<Widened> widenPath(const FlatPlanUnit &unit,
+                             ArrayRef<Layout> alphabet, PathPricing &pricing,
+                             const PathBudget &budget, size_t rounds,
+                             std::optional<Solution> first = std::nullopt);
+
 // Every legal flat plan over `unit` and `alphabet` within a budget (each run
 // at a layout the budget keeps that holds none of its positions), priced term
 // by term.

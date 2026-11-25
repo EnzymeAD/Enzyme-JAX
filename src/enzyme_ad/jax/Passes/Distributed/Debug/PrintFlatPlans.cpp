@@ -103,11 +103,11 @@ struct PrintFlatPlansPass
     std::optional<SmallVector<Layout>> alphabet;
     if (!plan.empty()) {
       if (layouts.hasValue() || bruteForce || replicated ||
-          maxBytes.hasValue() || maxReplicated.hasValue()) {
+          maxBytes.hasValue() || maxReplicated.hasValue() || widen != 0) {
         moduleOp.emitError()
-            << "`layouts`, `brute-force`, `replicated`, `max-bytes` and "
-               "`max-replicated` are for solving, so they don't go with "
-               "`plan`";
+            << "`layouts`, `brute-force`, `replicated`, `max-bytes`, "
+               "`max-replicated` and `widen` are for solving, so they don't "
+               "go with `plan`";
         return signalPassFailure();
       }
       FailureOr<FlatPlan> parsed = parsePlan();
@@ -130,6 +130,13 @@ struct PrintFlatPlansPass
       if (failed(parsed))
         return signalPassFailure();
       alphabet = std::move(*parsed);
+    }
+    if (bruteForce && widen != 0) {
+      // Brute force over a widened alphabet would exceed its cap on any mask
+      // that widening helps.
+      moduleOp.emitError() << "`widen` grows the alphabet past what "
+                              "`brute-force` covers, so they don't go together";
+      return signalPassFailure();
     }
     if (maxBytes.hasValue() && maxBytes.getValue() < 0) {
       moduleOp.emitError() << "`max-bytes` is " << maxBytes.getValue()
@@ -237,9 +244,10 @@ struct PrintFlatPlansPass
     return success();
   }
 
-  // Solves `unit` over `alphabet` within the options' budget and prints the
-  // solution, with the brute-force check under `brute-force`. An unset
-  // `alphabet` is every injective layout, or with `replicated` every layout.
+  // Solves `unit` over `alphabet` within the options' budget, widened for
+  // `widen` rounds, and prints the solution, with the brute-force check under
+  // `brute-force`. An unset `alphabet` is every injective layout, or with
+  // `replicated` every layout.
   LogicalResult
   printSolution(DistributedKernelOp kernel, const FlatPlanUnit &unit,
                 const std::optional<SmallVector<Layout>> &alphabet,
@@ -285,10 +293,11 @@ struct PrintFlatPlansPass
         return failure();
       bruteForced = *result;
     }
-    FailureOr<lns::Solution> solution =
-        lns::solvePath(unit, layouts, pricing, budget);
-    if (failed(solution))
+    FailureOr<lns::Widened> widened =
+        lns::widenPath(unit, layouts, pricing, budget, widen);
+    if (failed(widened))
       return failure();
+    const lns::Solution *solution = &widened->solution;
 
     {
       InFlightDiagnostic remark = kernel.emitRemark();
@@ -302,6 +311,11 @@ struct PrintFlatPlansPass
              << formatLatency(solution->cost);
       if (solution->price)
         remark << " re-price " << formatLatency(solution->price->total);
+      if (widen != 0)
+        remark << "\n  widen: rounds " << widened->rounds << " layouts "
+               << widened->layouts << " cost "
+               << formatLatency(widened->firstCost) << " -> "
+               << formatLatency(solution->cost);
       if (bruteForced)
         remark << "\n  brute force: plans " << bruteForced->plans << " minimum "
                << formatLatency(bruteForced->minimum);
