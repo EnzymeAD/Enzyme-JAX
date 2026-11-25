@@ -9,6 +9,7 @@
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/bit.h"
 #include "llvm/Support/Debug.h"
 
 #include <algorithm>
@@ -288,7 +289,8 @@ PathPricing &pricingAt(const CostSetup &setup, const MeshCostParams &params) {
 
 namespace {
 
-// The most mask digits a pool ranks members over: 6! = 720 placements each.
+// The most mask digits a pool ranks members over: at most 6! = 720
+// placements each.
 constexpr size_t kMaxRankedDegree = 6;
 
 // Fails, with an error at `unit`'s op, when `degree` is above
@@ -301,24 +303,43 @@ LogicalResult checkRankedDegree(const FlatPlanUnit &unit, size_t degree) {
          << " mask digits; the unit has " << degree;
 }
 
-// Every permutation of 0 .. count - 1, in lexicographic order from the
-// identity.
-SmallVector<SmallVector<size_t>> slotPermutations(size_t count) {
-  SmallVector<size_t> permutation =
-      llvm::to_vector(llvm::seq<size_t>(0, count));
-  SmallVector<SmallVector<size_t>> permutations;
-  do
-    permutations.push_back(permutation);
-  while (std::next_permutation(permutation.begin(), permutation.end()));
-  return permutations;
+// Every injective map of `slots` slots into `digits` digits, each listing
+// the digit of every slot, in lexicographic order (with equal counts, every
+// permutation from the identity).
+SmallVector<SmallVector<size_t>> injectiveMaps(size_t slots, size_t digits) {
+  SmallVector<SmallVector<size_t>> maps;
+  SmallVector<size_t> map;
+  SmallVector<bool> used(digits, false);
+  std::function<void()> extend = [&]() {
+    if (map.size() == slots) {
+      maps.push_back(map);
+      return;
+    }
+    for (size_t digit = 0; digit < digits; ++digit) {
+      if (used[digit])
+        continue;
+      used[digit] = true;
+      map.push_back(digit);
+      extend();
+      map.pop_back();
+      used[digit] = false;
+    }
+  };
+  extend();
+  return maps;
 }
 
-// `plan` with slot w of every layout on slot `slots[w]`.
-FlatPlan permuted(const FlatPlan &plan, ArrayRef<size_t> slots) {
-  FlatPlan moved = plan;
-  for (auto [run, original] : llvm::zip_equal(moved.runs, plan.runs))
-    for (auto [slot, position] : llvm::enumerate(original.layout))
-      run.layout[slots[slot]] = position;
+// `plan` on `numDigits` digits: slot w of every layout on digit `slots[w]`,
+// every other digit holding nothing.
+FlatPlan placedOn(const FlatPlan &plan, ArrayRef<size_t> slots,
+                  size_t numDigits) {
+  FlatPlan moved;
+  for (const FlatPlan::Run &run : plan.runs) {
+    FlatPlan::Run &placed =
+        moved.runs.emplace_back(FlatPlan::Run{run.end, Layout(numDigits)});
+    for (auto [slot, position] : llvm::enumerate(run.layout))
+      placed.layout[slots[slot]] = position;
+  }
   return moved;
 }
 
@@ -359,8 +380,8 @@ double secondsSince(std::chrono::steady_clock::time_point start) {
 FlatPlan canonicalPlan(const FlatPlan &plan) {
   size_t degree = plan.runs.front().layout.size();
   FlatPlan least = plan;
-  for (ArrayRef<size_t> slots : slotPermutations(degree)) {
-    FlatPlan candidate = permuted(plan, slots);
+  for (ArrayRef<size_t> slots : injectiveMaps(degree, degree)) {
+    FlatPlan candidate = placedOn(plan, slots, degree);
     if (std::lexicographical_compare(candidate.runs.begin(),
                                      candidate.runs.end(), least.runs.begin(),
                                      least.runs.end(), runLess))
@@ -384,24 +405,29 @@ bool Pool::admit(const FlatPlan &plan) {
   return true;
 }
 
-FlatPlan Pool::placed(size_t member, ArrayRef<size_t> slots) const {
-  return permuted(members[member], slots);
+FlatPlan Pool::placed(size_t member, ArrayRef<size_t> slots,
+                      size_t numDigits) const {
+  assert(slots.size() == degree && numDigits >= degree &&
+         "each slot is placed on its own mask digit");
+  return placedOn(members[member], slots, numDigits);
 }
 
 FailureOr<SmallVector<RankedMember>>
 Pool::ranked(const FlatPlanUnit &unit, PathPricing &pricing, size_t top) const {
-  assert(unit.maskDigits.size() == degree &&
-         "members are placed on a unit of their degree");
-  if (failed(checkRankedDegree(unit, degree)))
+  size_t numDigits = unit.maskDigits.size();
+  assert(numDigits >= degree &&
+         "members are placed on a unit of their degree or more");
+  if (failed(checkRankedDegree(unit, numDigits)))
     return failure();
-  SmallVector<SmallVector<size_t>> placements = slotPermutations(degree);
+  SmallVector<SmallVector<size_t>> placements =
+      injectiveMaps(degree, numDigits);
   FlatPlanPricer pricer(unit, pricing);
   SmallVector<RankedMember> ranking;
   for (size_t member = 0; member < members.size(); ++member) {
     RankedMember &best = ranking.emplace_back(RankedMember{
         std::numeric_limits<double>::infinity(), member, placements.front()});
     for (ArrayRef<size_t> slots : placements) {
-      FailureOr<double> price = pricer.price(placed(member, slots));
+      FailureOr<double> price = pricer.price(placed(member, slots, numDigits));
       if (failed(price))
         return failure();
       if (*price < best.price) {
@@ -421,6 +447,8 @@ Pool::ranked(const FlatPlanUnit &unit, PathPricing &pricing, size_t top) const {
 FailureOr<SmallVector<Layout>> ownAlphabet(const Pool &pool,
                                            const FlatPlanUnit &unit,
                                            PathPricing &pricing, size_t top) {
+  assert(pool.getDegree() == unit.maskDigits.size() &&
+         "the own alphabet comes from the unit's degree's pool");
   FailureOr<SmallVector<RankedMember>> ranking =
       pool.ranked(unit, pricing, top);
   if (failed(ranking))
@@ -635,6 +663,89 @@ FailureOr<PoolsBuild> buildPools(const FlatPlanUnit &released,
     pools.degrees.push_back(std::move(build));
   pools.degrees.push_back(std::move(*topBuild));
   return pools;
+}
+
+FailureOr<SmallVector<EmbeddedMember>> embedded(const Pool &lower,
+                                                const FlatPlanUnit &unit,
+                                                PathPricing &pricing,
+                                                size_t top) {
+  assert(lower.getDegree() < unit.maskDigits.size() &&
+         "a lower degree's members are embedded on a unit of a higher one");
+  return lower.ranked(unit, pricing, top);
+}
+
+SmallVector<Layout> embeddedLayouts(const Pool &lower,
+                                    ArrayRef<EmbeddedMember> members,
+                                    size_t numDigits) {
+  SmallVector<Layout> layouts;
+  for (const EmbeddedMember &member : members)
+    for (FlatPlan::Run &run :
+         lower.placed(member.member, member.slots, numDigits).runs)
+      layouts.push_back(std::move(run.layout));
+  sortUnique(layouts);
+  return layouts;
+}
+
+SmallVector<Layout> gatheredEnds(const Layout &lin, const Layout &lout,
+                                 size_t cap) {
+  SmallVector<Layout> gathered;
+  for (const Layout *end : {&lin, &lout}) {
+    size_t numDigits = end->size();
+    assert(numDigits < 64 && "a mask's subsets fit a 64-bit set");
+    // Every nonempty subset of the mask digits as a bit set.
+    for (uint64_t subset = 1; subset < (uint64_t{1} << numDigits); ++subset) {
+      if (static_cast<size_t>(llvm::popcount(subset)) > cap)
+        continue;
+      Layout replicated = *end;
+      for (size_t digit = 0; digit < numDigits; ++digit)
+        if (subset & (uint64_t{1} << digit))
+          replicated[digit] = std::nullopt;
+      gathered.push_back(std::move(replicated));
+    }
+  }
+  sortUnique(gathered);
+  return gathered;
+}
+
+FailureOr<GuideAlphabet> guideAlphabet(const PoolsBuild &pools,
+                                       const FlatPlanUnit &unit,
+                                       PathPricing &pricing, size_t cap,
+                                       const StoreOptions &options) {
+  size_t degree = unit.maskDigits.size();
+  assert(degree <= pools.degrees.size() &&
+         "a unit's mask digits are some of its released unit's");
+  GuideAlphabet alphabet;
+  if (degree == 0) {
+    // everyLayout's one layout of an empty mask.
+    alphabet.layouts.push_back(Layout());
+    alphabet.own = 1;
+    return alphabet;
+  }
+
+  FailureOr<SmallVector<Layout>> own = ownAlphabet(
+      pools.degrees[degree - 1].pool, unit, pricing, options.topMembers);
+  if (failed(own))
+    return failure();
+  alphabet.own = own->size();
+  alphabet.layouts = std::move(*own);
+  if (cap >= 1) {
+    for (size_t lower = degree > cap ? degree - cap : 1; lower < degree;
+         ++lower) {
+      const Pool &pool = pools.degrees[lower - 1].pool;
+      FailureOr<SmallVector<EmbeddedMember>> members =
+          embedded(pool, unit, pricing, options.embedded);
+      if (failed(members))
+        return failure();
+      SmallVector<Layout> layouts = embeddedLayouts(pool, *members, degree);
+      alphabet.embeddedPerDegree.push_back({lower, layouts.size()});
+      llvm::append_range(alphabet.layouts, layouts);
+    }
+    SmallVector<Layout> gathered = gatheredEnds(unit.lin, unit.lout, cap);
+    alphabet.gathered = gathered.size();
+    llvm::append_range(alphabet.layouts, gathered);
+  }
+  sortUnique(alphabet.layouts);
+  return alphabet;
 }
 
 } // namespace mlir::enzyme::distributed::lns

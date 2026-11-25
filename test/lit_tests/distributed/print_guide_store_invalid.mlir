@@ -3,6 +3,6 @@
 // A stage the pass doesn't print is an option error, reported before any unit
 // is read.
 
-// expected-error @+1 {{unknown `stage` 'lower': expected `family`, `pool` or `degrees`}}
+// expected-error @+1 {{unknown `stage` 'lower': expected `family`, `pool`, `degrees` or `alphabet`}}
 module {
 }

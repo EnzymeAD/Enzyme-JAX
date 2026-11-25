@@ -1447,6 +1447,27 @@ def PrintGuideStorePass
           ranked <rank> member <i> slots [<mask digit per slot>] cost <ns> reprice <ns>
             placement [<mask digit per slot>] reprice <ns>
 
+    `stage=alphabet` prints each unit's guide alphabet (lns::guideAlphabet)
+    at the median link within `cap` replicated mask digits (by default the
+    unit's degree), from its shape's pools as `stage=degrees` builds them,
+    once per shape: its size, its parts' sizes and the unit's ends, then per
+    embedded lower degree its layouts and its `embedded` cheapest members,
+    each with the unit's mask digit per slot, its ranked cost and its
+    materialized plan priced again term by term (a disagreement is an error),
+    and under it every injective map of its slots into the unit's mask digits
+    priced the same way, then every layout with the first part that gave it.
+    The parts are computed again to label the layouts, and a part whose size
+    differs from the alphabet's count is an error:
+
+      guide store: shape <i> degree <p> cap <c> layouts <t> own <a> gathered <g> in [<lin>] out [<lout>]
+        embedded <q>: layouts <e>
+        embedded <q> member <i> digits [<mask digit per slot>] cost <ns> reprice <ns>
+          placement [<mask digit per slot>] reprice <ns>
+        layout [<layout>] <own|embedded <q>|gathered>
+
+    A unit whose batch holds every mesh digit has an empty mask and builds no
+    pool: its alphabet is the one empty layout.
+
     An unknown stage or a unit flat plans don't cover is an error and fails
     the pass. The IR must be bound and is left unchanged.
   }];
@@ -1457,7 +1478,7 @@ def PrintGuideStorePass
   ];
   let options = [
     Option<"stage", "stage", "std::string", "\"family\"",
-           "What to print: `family`, `pool` or `degrees`">,
+           "What to print: `family`, `pool`, `degrees` or `alphabet`">,
     Option<"solve", "solve", "bool", "false",
            "Refine every family mask at each of its distinct link settings">,
     Option<"samples", "samples", "unsigned", "4",
@@ -1470,7 +1491,12 @@ def PrintGuideStorePass
            "Refinement rounds of the top-degree pool (`stage=pool` and "
            "`degrees`)">,
     Option<"verifyScratch", "verify-scratch", "bool", "false",
-           "Verify the scratch IR of the pool builds' relayouts">
+           "Verify the scratch IR of the pool builds' relayouts">,
+    Option<"cap", "cap", "int", "-1",
+           "Most mask digits `stage=alphabet` replicates beyond the own "
+           "alphabet; negative for the unit's degree">,
+    Option<"embedded", "embedded", "unsigned", "4",
+           "Members of each lower degree embedded in `stage=alphabet`">
   ];
 }
 

@@ -4,6 +4,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/GuideStore.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/PathSolver.h"
 
@@ -14,6 +15,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <map>
+#include <optional>
+#include <vector>
 
 #define DEBUG_TYPE "print-guide-store"
 
@@ -45,9 +49,12 @@ struct PrintGuideStorePass
   void runOnOperation() override {
     ModuleOp moduleOp = getOperation();
     shapes.clear();
-    if (stage != "family" && stage != "pool" && stage != "degrees") {
-      moduleOp.emitError() << "unknown `stage` '" << stage
-                           << "': expected `family`, `pool` or `degrees`";
+    shapePools.clear();
+    if (stage != "family" && stage != "pool" && stage != "degrees" &&
+        stage != "alphabet") {
+      moduleOp.emitError()
+          << "unknown `stage` '" << stage
+          << "': expected `family`, `pool`, `degrees` or `alphabet`";
       return signalPassFailure();
     }
 
@@ -65,11 +72,12 @@ struct PrintGuideStorePass
     bool ok = true;
     for (DistributedKernelOp unit : units) {
       FailureOr<FlatPlanUnit> flatUnit = readUnit(unit);
-      ok &=
-          succeeded(flatUnit) &&
-          succeeded(stage == "family" ? printFamily(unit, *flatUnit, *setup)
-                    : stage == "pool" ? printPool(unit, *flatUnit, *setup)
-                                      : printDegrees(unit, *flatUnit, *setup));
+      ok &= succeeded(flatUnit) &&
+            succeeded(stage == "family" ? printFamily(unit, *flatUnit, *setup)
+                      : stage == "pool" ? printPool(unit, *flatUnit, *setup)
+                      : stage == "degrees"
+                          ? printDegrees(unit, *flatUnit, *setup)
+                          : printAlphabet(unit, *flatUnit, *setup));
     }
     if (!ok)
       signalPassFailure();
@@ -186,6 +194,7 @@ struct PrintGuideStorePass
 
   lns::StoreOptions storeOptions() const {
     lns::StoreOptions options;
+    options.embedded = embedded;
     options.rounds = rounds;
     options.samples = samples;
     options.widenRounds = widenRounds;
@@ -338,7 +347,160 @@ struct PrintGuideStorePass
     return success();
   }
 
+  // Prints the unit's guide alphabet at the median link within `cap` (the
+  // unit's degree when negative), from its shape's pools, built once per
+  // shape:
+  // - its size, its parts' sizes and its ends;
+  // - every embedded member with its map, its ranked cost and its materialized
+  //   plan priced again (a disagreement is an error);
+  // - under each embedded member, every injective map of its slots into the
+  //   unit's mask digits, enumerated here and priced the same way;
+  // - every layout with the first part that gave it, in the order own,
+  //   embedded (lower degree first), gathered.
+  // The parts are computed again here to label the layouts; it is an error if
+  // their sizes disagree with the alphabet's.
+  LogicalResult printAlphabet(DistributedKernelOp kernel,
+                              const FlatPlanUnit &unit,
+                              const CostSetup &setup) {
+    FlatPlanUnit released = lns::releasedUnit(unit);
+    lns::ShapeKey shape = lns::shapeKeyOf(released);
+    size_t index = shapeIndex(shape);
+    size_t degree = unit.maskDigits.size();
+    size_t unitCap = cap < 0 ? degree : static_cast<size_t>(cap);
+    lns::StoreOptions options = storeOptions();
+    lns::PathPricing &pricing = lns::pricingAt(
+        setup, lns::atMedianLink(meshCostParamsFromPhysicalMesh(setup.mesh)));
+
+    // A unit with an empty mask reads no pool, so none is built for it.
+    lns::PoolsBuild emptyPools;
+    const lns::PoolsBuild *pools = &emptyPools;
+    if (degree > 0) {
+      if (shapePools.size() <= index)
+        shapePools.resize(index + 1);
+      if (!shapePools[index]) {
+        FailureOr<lns::PoolsBuild> build =
+            lns::buildPools(released, setup, options);
+        if (failed(build))
+          return failure();
+        shapePools[index] = std::move(*build);
+      }
+      pools = &*shapePools[index];
+    }
+    FailureOr<lns::GuideAlphabet> alphabet =
+        lns::guideAlphabet(*pools, unit, pricing, unitCap, options);
+    if (failed(alphabet))
+      return failure();
+
+    std::string text;
+    llvm::raw_string_ostream os(text);
+    os << "guide store: shape " << index << " degree " << degree << " cap "
+       << unitCap << " layouts " << alphabet->layouts.size() << " own "
+       << alphabet->own << " gathered " << alphabet->gathered << " in "
+       << formatLayout(unit.lin) << " out " << formatLayout(unit.lout);
+
+    // Each layout's part, the first to give it in the order printed.
+    std::map<Layout, std::string> partOf;
+    auto record = [&](ArrayRef<Layout> layouts, StringRef part) {
+      for (const Layout &layout : layouts)
+        partOf.insert({layout, part.str()});
+    };
+    // A part computed again here whose size disagrees with the alphabet's.
+    auto mismatch = [&](StringRef part, size_t counted, size_t again) {
+      return unit.op->emitError()
+             << "the guide alphabet counts " << counted << " " << part
+             << " layouts but they are " << again << " computed again";
+    };
+    if (degree == 0) {
+      record(alphabet->layouts, "own");
+    } else {
+      FailureOr<SmallVector<Layout>> own = lns::ownAlphabet(
+          pools->degrees[degree - 1].pool, unit, pricing, options.topMembers);
+      if (failed(own))
+        return failure();
+      if (own->size() != alphabet->own)
+        return mismatch("own", alphabet->own, own->size());
+      record(*own, "own");
+    }
+    // A materialized plan's price term by term.
+    auto reprice = [&](const FlatPlan &plan) -> FailureOr<double> {
+      FailureOr<PlacedFlatPlan> materialized = materializeFlatPlan(unit, plan);
+      if (failed(materialized))
+        return failure();
+      FailureOr<lns::FlatPlanPrice> price =
+          lns::priceFlatPlan(pricing.query, *materialized);
+      if (failed(price))
+        return failure();
+      return price->total;
+    };
+    for (auto [lower, count] : alphabet->embeddedPerDegree) {
+      os << "\n  embedded " << lower << ": layouts " << count;
+      const lns::Pool &pool = pools->degrees[lower - 1].pool;
+      FailureOr<SmallVector<lns::EmbeddedMember>> members =
+          lns::embedded(pool, unit, pricing, options.embedded);
+      if (failed(members))
+        return failure();
+      for (const lns::EmbeddedMember &member : *members) {
+        FailureOr<double> price =
+            reprice(pool.placed(member.member, member.slots, degree));
+        if (failed(price))
+          return failure();
+        if (!lns::pricesAgree(member.price, *price))
+          return unit.op->emitError()
+                 << "member " << member.member << " of degree " << lower
+                 << " embedded costs " << llvm::formatv("{0:f6}", member.price)
+                 << " ranked but " << llvm::formatv("{0:f6}", *price)
+                 << " term by term";
+        os << "\n  embedded " << lower << " member " << member.member
+           << " digits [";
+        llvm::interleave(member.slots, os, " ");
+        os << "] cost " << formatLatency(member.price) << " reprice "
+           << formatLatency(*price);
+        // Every injective map of the member's slots, as the distinct
+        // `lower`-digit prefixes of the permutations of the unit's mask
+        // digits, so a test can check that the ranking kept the cheapest.
+        SmallVector<size_t> digits =
+            llvm::to_vector(llvm::seq<size_t>(0, degree));
+        SmallVector<size_t> previous;
+        do {
+          ArrayRef<size_t> slots = ArrayRef(digits).take_front(lower);
+          if (slots == ArrayRef(previous))
+            continue;
+          previous.assign(slots.begin(), slots.end());
+          FailureOr<double> placementPrice =
+              reprice(pool.placed(member.member, slots, degree));
+          if (failed(placementPrice))
+            return failure();
+          os << "\n    placement [";
+          llvm::interleave(slots, os, " ");
+          os << "] reprice " << formatLatency(*placementPrice);
+        } while (std::next_permutation(digits.begin(), digits.end()));
+      }
+      SmallVector<Layout> layouts =
+          lns::embeddedLayouts(pool, *members, degree);
+      if (layouts.size() != count)
+        return mismatch("embedded " + std::to_string(lower), count,
+                        layouts.size());
+      record(layouts, "embedded " + std::to_string(lower));
+    }
+    if (alphabet->gathered) {
+      SmallVector<Layout> gathered =
+          lns::gatheredEnds(unit.lin, unit.lout, unitCap);
+      if (gathered.size() != alphabet->gathered)
+        return mismatch("gathered", alphabet->gathered, gathered.size());
+      record(gathered, "gathered");
+    }
+    for (const Layout &layout : alphabet->layouts) {
+      auto found = partOf.find(layout);
+      assert(found != partOf.end() && "every layout comes from a part");
+      os << "\n  layout " << formatLayout(layout) << " " << found->second;
+    }
+    kernel.emitRemark() << text;
+    return success();
+  }
+
   SmallVector<lns::ShapeKey> shapes;
+  // Per shape index, its pools once a unit of that shape has built them.
+  std::vector<std::optional<lns::PoolsBuild>> shapePools;
 };
 
 } // namespace

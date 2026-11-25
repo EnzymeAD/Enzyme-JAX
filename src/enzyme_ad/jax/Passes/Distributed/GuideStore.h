@@ -30,7 +30,10 @@
 // degree puts each slot on one of the unit's mask digits. The top degree's
 // pool is grown from the family masks' seeds by refinement rounds of the path
 // solver (buildTopPool); each lower degree's is projected from it and, from
-// degree 2 up, refined by one round (buildPools).
+// degree 2 up, refined by one round (buildPools). A unit's guide alphabet
+// gathers layouts from its own degree's pool, from members of lower degrees
+// embedded on it, and from its ends with mask digits replicated
+// (guideAlphabet).
 namespace mlir::enzyme::distributed::lns {
 
 // What a store is keyed by besides the machine, read off a released unit. The
@@ -135,6 +138,9 @@ struct StoreOptions {
   size_t widenRounds = 10;
   // The cheapest placed members whose layouts enter a mask's own alphabet.
   size_t topMembers = 8;
+  // The cheapest members of each lower degree embedded in a unit's guide
+  // alphabet.
+  size_t embedded = 4;
   // Whether the build's relayout prices verify their scratch IR
   // (KernelCostQuery::setScratchVerification). Off by default: in a dbg build
   // the check is most of a refinement solve's time, and every other caller of
@@ -153,7 +159,8 @@ struct RankedMember {
   double price;
   size_t member;
   // Per slot w, the unit's mask digit (an index into its maskDigits) it is
-  // placed on.
+  // placed on. On a unit with more mask digits than slots, the others hold
+  // nothing in every run.
   SmallVector<size_t> slots;
 };
 
@@ -171,15 +178,22 @@ public:
   // it up to a slot permutation. Returns whether it was added.
   bool admit(const FlatPlan &plan);
 
-  // Member `member` with slot w on mask digit `slots[w]`.
-  FlatPlan placed(size_t member, ArrayRef<size_t> slots) const;
+  // Member `member` on `numDigits` mask digits (`degree` by default): slot w
+  // on mask digit `slots[w]`, every other mask digit holding nothing in every
+  // run.
+  FlatPlan placed(size_t member, ArrayRef<size_t> slots) const {
+    return placed(member, slots, degree);
+  }
+  FlatPlan placed(size_t member, ArrayRef<size_t> slots,
+                  size_t numDigits) const;
 
-  // The `top` cheapest members on `unit` (a unit of `degree` mask digits) at
-  // `pricing`, each at its cheapest placement, cheapest first. Every
-  // placement is tried and priced exactly (FlatPlanPricer). Ties go to the
-  // lower member, then to the placement first in lexicographic order. Fails,
-  // with an error at the unit's op, above 6 mask digits (720 placements per
-  // member) or when a price can't be computed.
+  // The `top` cheapest members on `unit`, a unit of `degree` or more mask
+  // digits, at `pricing`, each at its cheapest placement, cheapest first. A
+  // placement is an injective map of the slots into the unit's mask digits;
+  // every one is tried and priced exactly (FlatPlanPricer). Ties go
+  // to the lower member, then to the placement first in lexicographic order.
+  // Fails, with an error at the unit's op, above 6 mask digits (720
+  // placements per member) or when a price can't be computed.
   //
   // Takes the context's DerivationCache, so the caller must not hold it.
   FailureOr<SmallVector<RankedMember>>
@@ -267,6 +281,62 @@ struct PoolsBuild {
 FailureOr<PoolsBuild> buildPools(const FlatPlanUnit &released,
                                  const CostSetup &setup,
                                  const StoreOptions &options);
+
+// A member of a lower degree embedded on a unit: `slots` maps its slots into
+// the unit's mask digits, and the others are replicated.
+using EmbeddedMember = RankedMember;
+
+// The `top` cheapest members of `lower` embedded on `unit`, which has more
+// mask digits than `lower`'s degree, each at its cheapest injective map of its
+// slots into the unit's mask digits (Pool::ranked). An embedded plan holds the
+// member's positions and nothing else, so it is legal on the unit. Fails, and
+// takes the DerivationCache, as Pool::ranked.
+FailureOr<SmallVector<EmbeddedMember>> embedded(const Pool &lower,
+                                                const FlatPlanUnit &unit,
+                                                PathPricing &pricing,
+                                                size_t top);
+
+// The layouts of every run of `members`, members of `lower` embedded on
+// `numDigits` mask digits. Sorted, without repeats.
+SmallVector<Layout> embeddedLayouts(const Pool &lower,
+                                    ArrayRef<EmbeddedMember> members,
+                                    size_t numDigits);
+
+// The ends `lin` and `lout`, each with every nonempty set of at most `cap`
+// of its mask digits replicated. Sorted, without repeats; replicating only
+// mask digits that hold nothing gives the end itself. As a mask digit holds a
+// position or nothing, this equals the rule that replicates any one digit or
+// two or more position-holding digits.
+SmallVector<Layout> gatheredEnds(const Layout &lin, const Layout &lout,
+                                 size_t cap);
+
+// The layouts a unit's path is solved over, and how many each part gave
+// before their union.
+struct GuideAlphabet {
+  // Sorted, without repeats.
+  SmallVector<Layout> layouts;
+  // The own alphabet's layouts.
+  size_t own = 0;
+  // Per embedded lower degree q, ascending: (q, its embedded layouts).
+  SmallVector<std::pair<size_t, size_t>> embeddedPerDegree;
+  // The gathered ends.
+  size_t gathered = 0;
+};
+
+// The guide alphabet of `unit`, of degree p (its mask digits), from its
+// shape's pools at `pricing`, replicating at most `cap` mask digits beyond
+// the own alphabet:
+// - the own alphabet of degree p's pool (ownAlphabet, `topMembers`);
+// - with `cap` 1 or more, for every lower degree q from max(1, p - cap) to
+//   p - 1, the layouts of its `embedded` cheapest members embedded on the
+//   unit (embedded), and the gathered ends (gatheredEnds).
+// A unit with an empty mask (its batch holds every mesh digit) has the one
+// empty layout, counted as its own part, and no pool is read. Fails, and
+// takes the DerivationCache, as Pool::ranked.
+FailureOr<GuideAlphabet> guideAlphabet(const PoolsBuild &pools,
+                                       const FlatPlanUnit &unit,
+                                       PathPricing &pricing, size_t cap,
+                                       const StoreOptions &options);
 
 } // namespace mlir::enzyme::distributed::lns
 
