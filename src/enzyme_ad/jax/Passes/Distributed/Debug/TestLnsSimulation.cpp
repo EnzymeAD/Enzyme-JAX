@@ -226,6 +226,28 @@ struct TestLnsSimulationPass
       if (parser.timeline.activities[index].isOperator)
         remark << " delay " << formatNumber(result.delay[index]);
     }
+    for (auto [name, exposed] : llvm::zip_equal(parser.names, result.exposed))
+      if (exposed != 0)
+        module.emitRemark() << name << ": exposed " << formatNumber(exposed);
+    for (auto [name, slices] : llvm::zip_equal(parser.names, result.slices)) {
+      if (slices.empty())
+        continue;
+      InFlightDiagnostic remark = module.emitRemark();
+      remark << name << ": slices [";
+      llvm::interleave(
+          slices, remark,
+          [&](const lns::Slice &slice) {
+            remark << parser.names[slice.activity] << ": "
+                   << formatNumber(slice.seconds);
+          },
+          " ");
+      remark << "]";
+    }
+    SmallVector<StringRef> critical;
+    for (auto [name, onPath] : llvm::zip_equal(parser.names, result.critical))
+      if (onPath)
+        critical.push_back(name);
+    module.emitRemark() << "critical [" << llvm::join(critical, " ") << "]";
   }
 };
 

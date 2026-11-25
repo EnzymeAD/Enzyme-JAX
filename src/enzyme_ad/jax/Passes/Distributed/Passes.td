@@ -1582,13 +1582,19 @@ def PrintPlanDigitsPass
 
       rollout time <ns> ns, sum of parts <ns> ns
         model time <ns> ns critical [<i> ...]
-        op <i>: step <s>[ term <t>] start <ns> finish <ns> delay <ns>
+        op <i>: step <s>[ term <t>] start <ns> finish <ns> delay <ns> slices [<j>: <ns> ...]
+        event <j>: start <ns> finish <ns> exposed <ns>
+        rollout critical [<i> ...]
 
     where <i> is the kernel's event (the `events` lines' index), <s> and <t>
     as there, and the delay is what waiting and sharing cost the kernel
-    beyond its time alone. The model line gives the critical-path model
-    (lns::criticalPathModel), the same events timed with nothing shared, and
-    the events on its critical path, by event index. Times are whole
+    beyond its time alone. The slices split the delay by the communication
+    event <j> responsible, and an `event` line is given per communication
+    event with some exposed time (its share of the kernels' delays). The
+    model line gives the critical-path model (lns::criticalPathModel), the
+    same events timed with nothing shared, and the events on its critical
+    path, by event index; the `rollout critical` line gives the rollout's own
+    critical path (lns::CostRecord::criticalPath). Times are whole
     nanoseconds. An infeasible plan gives the remark
     `rollout infeasible: <reason>` instead.
 
@@ -1967,11 +1973,21 @@ def TestLnsSimulationPass
                 "fluid simulation and reports the times as remarks.";
   let description = [{
     Reads a timeline from the module's `distributed.test_timeline` string
-    attribute, runs lns::simulate on it, and reports `time <t>`, then per
-    activity in statement order `<name>: start <s> finish <f>` (operators add
-    ` delay <d>`), each as a remark on the module. The optional
-    `distributed.test_moments_per_activity` integer attribute sets the guard
-    (default 2000).
+    attribute, runs lns::simulate on it, and reports, each as a remark on
+    the module:
+
+      time <t>
+      <name>: start <s> finish <f>[ delay <d>]
+      <name>: exposed <x>
+      <name>: slices [<event>: <x> ...]
+      critical [<name> ...]
+
+    with a start line per activity in statement order (operators add their
+    delay), an `exposed` line per event given some of an operator's delay, a
+    `slices` line per operator whose delay went to events, splitting it by
+    event, and the activities on the critical path in statement order. The
+    optional `distributed.test_moments_per_activity` integer attribute sets
+    the guard (default 2000).
 
     The timeline is statements separated by `;`:
 

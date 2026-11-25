@@ -279,7 +279,9 @@ struct PrintPlanDigitsPass
   }
 
   // Remarks the time of the bound plan's rollout beside its sum of parts and
-  // its critical-path model, and when each kernel event ran. Times print as
+  // its critical-path model, when each kernel event ran and how its delay
+  // splits by communication event, each exposed event, and the rollout's
+  // critical path. Times print as
   // whole nanoseconds: a step's sub-nanosecond transfer time is below what the
   // cost model claims.
   LogicalResult printRollout(const lns::Machine &built,
@@ -308,8 +310,24 @@ struct PrintPlanDigitsPass
       if (event.term)
         remark << " term " << *event.term;
       remark << " start " << nanoseconds(op.start) << " finish "
-             << nanoseconds(op.finish) << " delay " << nanoseconds(op.delay);
+             << nanoseconds(op.finish) << " delay " << nanoseconds(op.delay)
+             << " slices [";
+      llvm::interleave(
+          op.slices, remark,
+          [&](const lns::Slice &slice) {
+            remark << slice.activity << ": " << nanoseconds(slice.seconds);
+          },
+          " ");
+      remark << "]";
     }
+    for (const lns::EventRecord &event : record->events)
+      if (nanoseconds(event.exposed) != 0)
+        remark << "\n  event " << event.event << ": start "
+               << nanoseconds(event.start) << " finish "
+               << nanoseconds(event.finish) << " exposed "
+               << nanoseconds(event.exposed);
+    remark << "\n  rollout critical [" << formatList(record->criticalPath)
+           << "]";
     return success();
   }
 

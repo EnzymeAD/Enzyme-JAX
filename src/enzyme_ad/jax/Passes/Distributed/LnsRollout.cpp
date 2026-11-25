@@ -108,14 +108,20 @@ FailureOr<CostRecord> rollout(const EventList &events, const Machine &machine,
     return failure();
   }
 
+  // Activity indices are event indices, so slices and the critical path carry
+  // over as they are.
   record.time = result.time;
-  for (auto [index, activity] : llvm::enumerate(timeline.activities)) {
-    if (activity.isOperator)
+  for (auto [index, event] : llvm::enumerate(events.events)) {
+    if (const auto *kernel = std::get_if<KernelEvent>(&event.body))
       record.ops.push_back({unsigned(index), result.start[index],
-                            result.finish[index], result.delay[index]});
+                            result.finish[index], kernel->seconds,
+                            result.delay[index],
+                            std::move(result.slices[index])});
     else
-      record.events.push_back(
-          {unsigned(index), result.start[index], result.finish[index]});
+      record.events.push_back({unsigned(index), result.start[index],
+                               result.finish[index], result.exposed[index]});
+    if (result.critical[index])
+      record.criticalPath.push_back(index);
   }
   return record;
 }

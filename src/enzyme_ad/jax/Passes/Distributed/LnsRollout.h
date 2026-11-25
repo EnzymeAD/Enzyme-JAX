@@ -26,9 +26,14 @@ struct OpRecord {
   unsigned event;
   double start;
   double finish;
+  // Its time alone: the kernel event's seconds.
+  double alone;
   // Its finish, less the previous kernel event's finish, less its time alone:
   // what waiting on communication and sharing memory cost it.
   double delay;
+  // The delay by the communication event responsible (an EventList index),
+  // rising by event; the seconds sum to `delay` (see SimResult::slices).
+  llvm::SmallVector<Slice> slices;
 };
 
 // A communication event as it ran. Times are nanoseconds.
@@ -37,6 +42,8 @@ struct EventRecord {
   unsigned event;
   double start;
   double finish;
+  // The kernel events' delay given to it (see SimResult::exposed).
+  double exposed;
 };
 
 // The outcome of a rollout: total time plus a record per event.
@@ -48,9 +55,12 @@ struct CostRecord {
   // `better` (overflow, then time) ranks it after every feasible one. Always 0
   // for a feasible plan, as the machine models no memory capacity.
   uint64_t overflow = 0;
-  // In event order.
-  llvm::SmallVector<OpRecord> ops;
-  llvm::SmallVector<EventRecord> events;
+  // In event order. No inline elements, so that WalkTrial and the search's
+  // entries stay within SmallVector's default inline size.
+  llvm::SmallVector<OpRecord, 0> ops;
+  llvm::SmallVector<EventRecord, 0> events;
+  // The events on the rollout's critical path (SimResult::critical), rising.
+  llvm::SmallVector<unsigned, 0> criticalPath;
   // Set, with no records, when the plan can't run: the events' reason.
   std::optional<std::string> infeasible;
 };

@@ -16,6 +16,12 @@
 //   ns of its main channel, until its own cap or a full channel stops it; the
 //   rest go on. With nothing else limiting them this splits a channel equally,
 //   and what one user cannot take goes to the others.
+// - Attribution: the operator holding the device loses time while it waits on
+//   an input or runs below its alone rate. Each slice of that lost time goes
+//   to the events responsible at that moment (see SimResult), so an
+//   operator's delay is the sum of its slices. Events running on after the
+//   last operator has finished lose no operator's time, so that tail of the
+//   total time is not attributed.
 //
 // Plain C++ over LLVM ADT, with no MLIR, so it is tested on synthetic
 // timelines through `distributed-test-lns-simulation`.
@@ -71,6 +77,12 @@ struct Timeline {
   llvm::SmallVector<Activity> activities;
 };
 
+/// Part of an operator's lost time given to one event.
+struct Slice {
+  unsigned activity;
+  double seconds;
+};
+
 struct SimResult {
   /// When the last activity finished.
   double time = 0.0;
@@ -80,6 +92,22 @@ struct SimResult {
   /// less the previous operator's finish (0 for the first), less its time
   /// alone, i.e. what sharing and waiting cost it.
   llvm::SmallVector<double> delay;
+  /// Per activity, the operators' lost time given to it (0 for operators).
+  /// Lost time goes, at each moment:
+  /// - while the operator waits on inputs, equally to each input not done,
+  ///   each followed back through suppliers that have not started to the
+  ///   event it really waits on;
+  /// - while a full channel holds it below its alone rate, to the running
+  ///   events on that channel, in proportion to their bytes per ns on it.
+  llvm::SmallVector<double> exposed;
+  /// Per activity, its lost time by event, one slice per event in rising
+  /// activity order (empty for events).
+  llvm::SmallVector<llvm::SmallVector<Slice>> slices;
+  /// Per activity, whether it is on the critical path: from the last
+  /// operator back through the events each operator last waited on (or the
+  /// operator before it, if it never waited) and from each event to its
+  /// supplier.
+  llvm::SmallVector<bool> critical;
   /// Set when the guard stops the simulation; the times are then meaningless.
   std::optional<std::string> failure;
   /// With `failure`, the position among the operators of the one holding the

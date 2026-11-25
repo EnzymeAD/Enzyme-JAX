@@ -21,9 +21,20 @@
 // 89890.27 ns, below the rollout. The model's critical path is the two
 // kernels, the second all-reduce (event 3) and `end`, not the first
 // all-reduce (event 2).
+// The rollout gives `end`'s delay to the all-reduces it waits on: equally
+// while both are in flight, (173772.16 - 4.194) / 2 = 86883.98 ns each, and
+// the 2.097 ns that event 3 runs on alone to event 3 (86886.08 ns in all).
+// These are the exposed times, and the time is the kernels' 4.194 ns alone
+// plus the delay.
+// `end` last waited on event 3 alone, so the rollout's critical path runs
+// through it and its supplier, kernel 1, and leaves event 2 off.
 // ONE-LINK: remark: rollout time 173774 ns, sum of parts 179776 ns
 // ONE-LINK-NEXT: model time 89890 ns critical [0 1 3 4]
 // ONE-LINK: op 4: step 4 start 173774 finish 173774 delay 173770
+// ONE-LINK-SAME: slices [2: 86884 3: 86886]
+// ONE-LINK-NEXT: event 2: start 2 finish 173772 exposed 86884
+// ONE-LINK-NEXT: event 3: start 4 finish 173774 exposed 86886
+// ONE-LINK-NEXT: rollout critical [0 1 3 4]
 
 // rollout_overlap_large_two_links: each axis on a mesh digit of its own
 // physical axis. The two all-reduces overlap fully on separate links, and the
