@@ -1,9 +1,14 @@
+#include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/ApplyDecisions.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/Format.h"
 
 #include <set>
 
@@ -45,6 +50,10 @@ struct PrintPlanDigitsPass
       return signalPassFailure();
     printProgram(*program);
 
+    if (leaf && (plan.empty() || binding.empty())) {
+      moduleOp.emitError() << "leaf needs a plan and a binding";
+      return signalPassFailure();
+    }
     if (plan.empty()) {
       if (!binding.empty()) {
         moduleOp.emitError() << "binding needs a plan";
@@ -63,6 +72,94 @@ struct PrintPlanDigitsPass
       parsedBinding = std::move(*found);
     }
     printPlan(*program, *parsedPlan, parsedBinding);
+    if (!leaf)
+      return;
+    if (lns::legality(*program, *parsedPlan)) {
+      moduleOp.emitError() << "leaf needs a legal plan";
+      return signalPassFailure();
+    }
+    if (failed(printLeaf(*program, *parsedPlan, *parsedBinding)))
+      return signalPassFailure();
+  }
+
+  // Remarks the bound plan's factors and cost, then checks its parts against
+  // those read from a clone with the plan applied and its units manifested, as
+  // distributed-search-strategies' check-parts does for a search leaf.
+  LogicalResult printLeaf(const lns::DigitProgram &program,
+                          const lns::Plan &given,
+                          llvm::ArrayRef<unsigned> givenBinding) {
+    ModuleOp moduleOp = getOperation();
+    auto factors = std::make_shared<lns::LeafFactors>(moduleOp, program);
+    AxisDecisions decisions =
+        lns::leafBindingsOf(program, given, givenBinding, *factors);
+
+    FailureOr<PreparedProgram> prepared = PreparedProgram::build(moduleOp);
+    if (failed(prepared))
+      return failure();
+    KernelCostQuery query(prepared->setup);
+    LeafBindings view = lns::leafBindingsView(decisions);
+    FailureOr<LeafParts> parts =
+        leafParts(*prepared, query, leafResolver(view));
+    if (failed(parts))
+      return failure();
+
+    InFlightDiagnostic remark = moduleOp.emitRemark();
+    remark << "leaf";
+    for (auto [index, entry] : llvm::enumerate(decisions)) {
+      remark << "\n  logical axis " << index << ": ["
+             << llvm::join(llvm::map_range(entry.second,
+                                           [&](Value factor) {
+                                             return formatFactor(*factors,
+                                                                 factor);
+                                           }),
+                           ", ")
+             << "]";
+    }
+    LeafCost cost = sumLeafCost(*parts);
+    if (cost.unpriceable.empty())
+      remark << "\n  cost: kernels " << scientific(cost.kernels)
+             << " collectives " << scientific(cost.collectives);
+    else
+      remark << "\n  unpriceable: " << cost.unpriceable;
+    remark.report();
+
+    OwningOpRef<ModuleOp> bound =
+        cloneAndBindDecisions(moduleOp, decisions, factors,
+                              /*disableVerifier=*/false, /*unitPlans=*/"fixed",
+                              /*manifestUnits=*/true);
+    if (!bound)
+      return moduleOp.emitError()
+             << "applying the plan to a clone or manifesting its units failed";
+    FailureOr<PreparedProgram> boundProgram = PreparedProgram::build(*bound);
+    if (failed(boundProgram))
+      return failure();
+    FailureOr<LeafParts> boundParts =
+        leafParts(*boundProgram, query, readSlotFactors);
+    if (failed(boundParts))
+      return failure();
+    SmallVector<std::string> mismatches =
+        describePartsMismatch(*parts, *boundParts);
+    if (!mismatches.empty())
+      return moduleOp.emitError() << "leaf parts differ from the applied IR: "
+                                  << llvm::join(mismatches, "; ");
+    moduleOp.emitRemark() << "leaf parts match the applied IR";
+    return success();
+  }
+
+  static std::string scientific(double value) {
+    std::string text;
+    llvm::raw_string_ostream(text) << llvm::format("%.6e", value);
+    return text;
+  }
+
+  // `<extent>@<mesh digit>` or `<extent> local`.
+  static std::string formatFactor(const lns::LeafFactors &factors,
+                                  Value factor) {
+    std::string extent = std::to_string(
+        axis::getFactorExtent(cast<TypedValue<axis::AxisFactorType>>(factor)));
+    if (std::optional<unsigned> meshDigit = factors.meshDigitOf(factor))
+      return extent + "@" + std::to_string(*meshDigit);
+    return extent + " local";
   }
 
   void printProgram(const lns::DigitProgram &program) {

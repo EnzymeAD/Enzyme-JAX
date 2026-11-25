@@ -196,9 +196,28 @@ std::optional<std::string> legality(const DigitProgram &program,
   return std::nullopt;
 }
 
+// Whether `binding` gives each group of `plan` a distinct mesh digit of its
+// prime.
+[[maybe_unused]] static bool isValidBinding(const DigitProgram &program,
+                                            const Plan &plan,
+                                            llvm::ArrayRef<unsigned> binding) {
+  if (binding.size() != plan.groups.size())
+    return false;
+  llvm::SmallVector<unsigned> used(binding);
+  llvm::sort(used);
+  if (llvm::adjacent_find(used) != used.end())
+    return false;
+  return llvm::all_of(llvm::zip_equal(plan.groups, binding), [&](auto entry) {
+    auto [group, meshDigit] = entry;
+    return meshDigit < program.meshDigits.size() &&
+           program.meshDigits[meshDigit].prime == group.prime;
+  });
+}
+
 Binding canonicalBinding(const DigitProgram &program, const Plan &plan,
                          llvm::ArrayRef<unsigned> binding) {
-  assert(binding.size() == plan.groups.size() && "one mesh digit per group");
+  assert(isValidBinding(program, plan, binding) &&
+         "each group is bound to a distinct mesh digit of its prime");
   using LinkClass = std::pair<unsigned, uint64_t>;
   auto classOf = [&](unsigned meshDigit) {
     const MeshDigit &digit = program.meshDigits[meshDigit];
@@ -216,22 +235,89 @@ Binding canonicalBinding(const DigitProgram &program, const Plan &plan,
            std::tie(plan.groups[rhs].axes, rhs);
   });
 
-#ifndef NDEBUG
-  llvm::SmallVector<unsigned> used(binding);
-  llvm::sort(used);
-  assert(llvm::adjacent_find(used) == used.end() &&
-         "groups are bound to distinct mesh digits");
-#endif
   Binding canonical(plan.groups.size());
   for (unsigned group : order) {
-    assert(program.meshDigits[binding[group]].prime ==
-               plan.groups[group].prime &&
-           "a group is bound to a mesh digit of its prime");
     std::deque<unsigned> &candidates = free[classOf(binding[group])];
     canonical[group] = candidates.front();
     candidates.pop_front();
   }
   return canonical;
+}
+
+LeafFactors::LeafFactors(ModuleOp moduleOp, const DigitProgram &program)
+    : builder(moduleOp.getContext()), loc(moduleOp.getLoc()) {
+  // DigitProgram::build found the unique physical mesh, so this succeeds.
+  llvm::SmallVector<SharedOpRef<axis::AxisFactorOp>> physicalFactors =
+      *findAllPhysicalAxes(moduleOp, builder, loc);
+  for (const MeshDigit &digit : program.meshDigits) {
+    TypedValue<axis::AxisFactorType> physicalFactor =
+        sharedOpRefToUniqueValue<TypedValue<axis::AxisFactorType>>(
+            physicalFactors[digit.physicalAxis]);
+    meshDigitFactors.push_back(
+        sharedOpRefFromValue<TypedValue<axis::AxisFactorType>,
+                             axis::AxisFactorOp>(axis::createSubfactor(
+            physicalFactor, digit.prime, digit.stride, builder, loc)));
+  }
+}
+
+TypedValue<axis::AxisFactorType>
+LeafFactors::meshDigitFactor(unsigned meshDigit) const {
+  return sharedOpRefToUniqueValue<TypedValue<axis::AxisFactorType>>(
+      meshDigitFactors[meshDigit]);
+}
+
+std::optional<unsigned> LeafFactors::meshDigitOf(Value factor) const {
+  for (unsigned meshDigit = 0; meshDigit < meshDigitFactors.size(); ++meshDigit)
+    if (meshDigitFactor(meshDigit) == factor)
+      return meshDigit;
+  return std::nullopt;
+}
+
+TypedValue<axis::AxisFactorType>
+LeafFactors::deviceLocalFactor(unsigned axis, uint64_t extent) {
+  SharedOpRef<axis::AxisFactorOp> &factor = deviceLocalFactors[{axis, extent}];
+  if (!factor) {
+    DeviceLocalFactor local = makeDeviceLocalFactor(builder, loc, extent);
+    deviceLocalAxes.push_back(local.axis);
+    factor = local.factor;
+  }
+  return sharedOpRefToUniqueValue<TypedValue<axis::AxisFactorType>>(factor);
+}
+
+AxisDecisions leafBindingsOf(const DigitProgram &program, const Plan &plan,
+                             llvm::ArrayRef<unsigned> binding,
+                             LeafFactors &factors) {
+  assert(!legality(program, plan) && "the plan is legal");
+  assert(isValidBinding(program, plan, binding) &&
+         "each group is bound to a distinct mesh digit of its prime");
+  llvm::SmallVector<llvm::SmallVector<unsigned>> boundDigits(
+      program.axes.size());
+  for (auto [group, meshDigit] : llvm::zip_equal(plan.groups, binding))
+    for (unsigned axis : group.axes)
+      boundDigits[axis].push_back(meshDigit);
+
+  AxisDecisions decisions;
+  for (auto [index, logicalAxis] : llvm::enumerate(program.axes)) {
+    auto &[value, decided] = decisions.emplace_back();
+    value = logicalAxis.value;
+    llvm::sort(boundDigits[index]);
+    uint64_t remaining = axis::getAxisExtent(
+        cast<TypedValue<axis::AxisTypeInterface>>(logicalAxis.value));
+    for (unsigned meshDigit : boundDigits[index]) {
+      decided.push_back(factors.meshDigitFactor(meshDigit));
+      remaining /= program.meshDigits[meshDigit].prime;
+    }
+    if (remaining > 1 || decided.empty())
+      decided.push_back(factors.deviceLocalFactor(index, remaining));
+  }
+  return decisions;
+}
+
+LeafBindings leafBindingsView(const AxisDecisions &decisions) {
+  LeafBindings view;
+  for (const auto &[axis, factors] : decisions)
+    view[axis] = factors;
+  return view;
 }
 
 } // namespace mlir::enzyme::distributed::lns

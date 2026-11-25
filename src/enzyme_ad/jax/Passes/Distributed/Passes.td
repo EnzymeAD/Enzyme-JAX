@@ -1268,7 +1268,8 @@ def PrintUnitPlansPass
 def PrintPlanDigitsPass
     : Pass<"distributed-print-plan-digits", "::mlir::ModuleOp"> {
   let summary = "Debug pass: reports the plan search's view of the program "
-                "and, given a plan, its legality, id and canonical binding.";
+                "and, given a plan, its legality, id and canonical binding, "
+                "and the plan's leaf.";
   let description = [{
     Reads the program as the plan search does (lns::DigitProgram) and reports
     it as remarks. On each logical axis the search sees, in its order:
@@ -1298,17 +1299,36 @@ def PrintPlanDigitsPass
     parse, a group prime that is not prime, an axis or mesh digit out of
     range, an axis repeated within a group, `binding` without `plan`, a
     binding not of one mesh digit per group, a mesh digit bound twice, or a
-    mesh digit whose prime is not its group's. The IR is left unchanged.
+    mesh digit whose prime is not its group's. Without `leaf`, the IR is left
+    unchanged.
+
+    With `leaf` (which needs a legal `plan` and a `binding`, else it is an
+    error), the bound plan is written as the factors of each logical axis
+    (lns::leafBindingsOf) and priced as a search leaf, in one more remark:
+
+      leaf
+        logical axis <i>: [<extent>@<mesh digit>, ..., <extent> local]
+        cost: kernels <ns> collectives <ns> | unpriceable: <reason>
+
+    Its parts are then compared with those read from a clone of the module
+    with the plan applied and its derivation units manifested by their fixed
+    plans, giving the remark `leaf parts match the applied IR` or an error
+    listing the differences. Writing the leaf adds a GetPhysicalMeshAxes to
+    the module when none is left.
   }];
   let dependentDialects = [
-    "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect"
+    "enzyme::distributed::DistributedDialect", "enzyme::axis::AxisDialect",
+    "sdy::SdyDialect", "stablehlo::StablehloDialect", "mlir::func::FuncDialect"
   ];
   let options = [
     Option<"plan", "plan", "std::string", "\"\"",
            "Groups separated by `;`, each `[<prime>:]<axis>,...` with prime 2 "
            "when omitted; an empty entry is an empty group.">,
     Option<"binding", "binding", "std::string", "\"\"",
-           "Comma-separated mesh digit indices, one per group of `plan`.">
+           "Comma-separated mesh digit indices, one per group of `plan`.">,
+    Option<"leaf", "leaf", "bool", "false",
+           "Write the bound plan of `plan` and `binding` as a leaf, price it, "
+           "and check its parts against the IR with the plan applied.">
   ];
 }
 

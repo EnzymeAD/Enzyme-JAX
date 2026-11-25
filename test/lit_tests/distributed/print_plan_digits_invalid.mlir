@@ -9,6 +9,9 @@
 // RUN: not enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 3>, !distributed.physical_comm_axis<3, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0 binding=2" %s -o /dev/null 2>&1 | FileCheck %s --implicit-check-not=error: --check-prefix=DIGIT-RANGE
 // RUN: not enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 3>, !distributed.physical_comm_axis<3, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0;1 binding=0,0" %s -o /dev/null 2>&1 | FileCheck %s --implicit-check-not=error: --check-prefix=REPEATED-DIGIT
 // RUN: not enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 3>, !distributed.physical_comm_axis<3, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0 binding=1" %s -o /dev/null 2>&1 | FileCheck %s --implicit-check-not=error: --check-prefix=DIGIT-PRIME
+// RUN: not enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 3>, !distributed.physical_comm_axis<3, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="leaf=true" %s -o /dev/null 2>&1 | FileCheck %s --implicit-check-not=error: --check-prefix=LEAF-NO-PLAN
+// RUN: not enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 3>, !distributed.physical_comm_axis<3, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0 leaf=true" %s -o /dev/null 2>&1 | FileCheck %s --implicit-check-not=error: --check-prefix=LEAF-NO-BINDING
+// RUN: not enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 3>, !distributed.physical_comm_axis<3, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0,1 binding=0 leaf=true" %s -o /dev/null 2>&1 | FileCheck %s --implicit-check-not=error: --check-prefix=LEAF-ILLEGAL
 // RUN: not enzymexlamlir-opt --distributed-print-plan-digits %s -o /dev/null 2>&1 | FileCheck %s --implicit-check-not=error: --check-prefix=NO-MESH
 
 // Malformed distributed-print-plan-digits options are errors that fail the
@@ -27,6 +30,9 @@
 // DIGIT-RANGE: error: mesh digit 2 is out of range (2)
 // REPEATED-DIGIT: error: mesh digit 0 is bound twice
 // DIGIT-PRIME: error: mesh digit 1 has prime 3 but group 0 has prime 2
+// LEAF-NO-PLAN: error: leaf needs a plan and a binding
+// LEAF-NO-BINDING: error: leaf needs a plan and a binding
+// LEAF-ILLEGAL: error: leaf needs a legal plan
 
 // Without the distributed pipeline the module has no physical mesh.
 // NO-MESH: error: expected exactly one distributed physical mesh in module, found 0

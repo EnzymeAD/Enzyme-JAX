@@ -1,4 +1,5 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<6, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=3:0;1 binding=1,0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=LEGAL
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<6, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=3:0;1 binding=1,0 leaf=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=LEAF
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<6, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=3:1" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=NO-THREE
 
 // digits_mixed_radix: on a 6-way mesh axis, a 12-extent logical axis (0) has
@@ -18,6 +19,14 @@
 
 // A prime-3 group of the 4-extent axis, which has no digit of 3, is illegal.
 // NO-THREE: plan [3:{1}]: illegal: axis 1 shards 1 digits of prime 3 but has 0
+
+// leaf_mixed_radix: the prime-3 group's mesh digit reads as a 3-extent factor
+// at the top of the 12-extent axis, with the remaining 4 local.
+// LEAF: remark: leaf{{$}}
+// LEAF-NEXT: logical axis 0: [3@1, 4 local]
+// LEAF-NEXT: logical axis 1: [2@0, 2 local]
+// LEAF-NEXT: cost: kernels {{.*}} collectives
+// LEAF: remark: leaf parts match the applied IR
 func.func @main(%a: tensor<12x4xf32>, %b: tensor<12x4xf32>) -> tensor<12x4xf32> {
   %0 = stablehlo.add %a, %b : tensor<12x4xf32>
   return %0 : tensor<12x4xf32>

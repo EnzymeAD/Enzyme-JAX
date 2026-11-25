@@ -2,6 +2,8 @@
 #define ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSPLAN_H
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/AxisDecisions.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/SharedOpRef.h"
 
 #include "mlir/IR/BuiltinOps.h"
@@ -139,6 +141,51 @@ std::optional<std::string> legality(const DigitProgram &program,
 // `binding` must give each group a distinct mesh digit of its prime.
 Binding canonicalBinding(const DigitProgram &program, const Plan &plan,
                          llvm::ArrayRef<unsigned> binding);
+
+// The detached factors bound plans are written with, built once per search
+// and alive for as long as the decisions that read them:
+//  - per mesh digit, its subfactor of its physical axis;
+//  - per logical axis and extent, a device-local factor on an axis of its own,
+//    built on first use. Two logical axes never share a device-local axis,
+//    since the readers of a binding compare axes by identity.
+class LeafFactors {
+public:
+  // `program` is DigitProgram::build's of `moduleOp`. Adds a
+  // GetPhysicalMeshAxes to `moduleOp` when CSE has removed it
+  // (findAllPhysicalAxes).
+  LeafFactors(ModuleOp moduleOp, const DigitProgram &program);
+
+  TypedValue<axis::AxisFactorType> meshDigitFactor(unsigned meshDigit) const;
+  // The mesh digit `factor` is the factor of, if any.
+  std::optional<unsigned> meshDigitOf(Value factor) const;
+  TypedValue<axis::AxisFactorType> deviceLocalFactor(unsigned axis,
+                                                     uint64_t extent);
+
+private:
+  OpBuilder builder;
+  Location loc;
+  // Declared before the factors that view them, so that the factors are
+  // destroyed first.
+  std::vector<SharedOpRef<Operation *>> deviceLocalAxes;
+  llvm::SmallVector<SharedOpRef<axis::AxisFactorOp>> meshDigitFactors;
+  std::map<std::pair<unsigned, uint64_t>, SharedOpRef<axis::AxisFactorOp>>
+      deviceLocalFactors;
+};
+
+// The factors a bound plan decides for each logical axis, axes in
+// `program.axes` order. Each axis reads major-first as the factors of the mesh
+// digits its groups are bound to, in rising mesh-digit order, then one
+// device-local factor of the remaining extent if that is above 1 or no mesh
+// digit was bound. An axis with no bound mesh digit thus always reads as one
+// device-local factor, even of extent 1, as MCTS's serialize-remaining
+// decision writes it. `plan` must be legal and `binding` give each group a
+// distinct mesh digit of its prime.
+AxisDecisions leafBindingsOf(const DigitProgram &program, const Plan &plan,
+                             llvm::ArrayRef<unsigned> binding,
+                             LeafFactors &factors);
+
+// `decisions` as the map leafResolver reads.
+LeafBindings leafBindingsView(const AxisDecisions &decisions);
 
 } // namespace mlir::enzyme::distributed::lns
 

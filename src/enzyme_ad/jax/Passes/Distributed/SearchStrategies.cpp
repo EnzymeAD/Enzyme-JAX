@@ -1225,9 +1225,8 @@ public:
   // Reads the parts of the completed candidate from the search leaf and sums
   // their prices.
   LeafPricing priceLeaf(const StrategySearchNode &completedNode) {
-    LeafBindings bindings;
-    for (auto &[axis, factors] : completedNode.getPartialDecisions())
-      bindings[axis] = factors;
+    LeafBindings bindings =
+        lns::leafBindingsView(completedNode.getPartialDecisions());
     ErrorCollector errors(originalModule.getContext(),
                           "the leaf's parts can't be read");
     FailureOr<LeafParts> parts = leafParts(
