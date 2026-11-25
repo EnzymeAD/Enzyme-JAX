@@ -1,0 +1,60 @@
+// The plan search prices derivation units from their mask frontiers under
+// unit-plans=guide. The input is a batched 8-point fft on a 2x2 mesh whose
+// two axes have different links (print_guide_store_pool_links.mlir's).
+
+// guide: the search runs with every frontier price checked term by term on
+// its asking unit (frontier-check) and every cached part against a fresh
+// read. The part cache reads the one unit op under one contract per placement
+// of its key axes, so the unit's frontier key is derived per price; keyed by
+// the op alone, the check fails on the op's second contract.
+// RUN: rm -rf %t.guide && mkdir -p %t.guide
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e10, 3.0e10], axis_latencies = [1.0e-6, 2.0e-6]}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --set-distributed-logging="root=%t.guide module-name=guide" --verify-each --distributed-search-strategies="strategy=lns unit-plans=guide frontier-check=true part-cache=check search-rollouts=20" %s -o /dev/null
+// RUN: sed -n 's/.*"assignment":{[^}]*"solved":\([0-9]*\)}.*"infeasible":\([0-9]*\),.*"units":{"checks":\([0-9]*\),"frontier_solves":\([0-9]*\),"frontiers":\([0-9]*\),"memo_hits":[0-9]*,"prices":\([0-9]*\),"widened":[0-9]*}.*/\1 \2 \3 \4 \5 \6/p' %t.guide/guide-*/Main/info.json | awk '{ print "solved", ($1 > 0 ? "some" : "none"), "infeasible", $2, "checked", ($3 == $6 ? "all" : "some"), "solves", ($4 <= 3 * $5 ? "within" : "beyond"), "prices", ($6 > $4 ? "above" : "not above") }' | FileCheck %s --check-prefix=GUIDE
+
+// Every price was checked; frontier builds did every solve, at most the
+// median link and frontier-samples' two draws each, so the assignment's median
+// reads built nothing extra; prices outnumber solves, so most came from
+// summaries; every unit has a plan within its budget, floored at what it is
+// handed and widened where its frontier is empty, so no plan is infeasible;
+// and the assignment solved start bindings from median reads.
+// GUIDE: solved some infeasible 0 checked all solves within prices above
+
+// The guide's counters and build times are in Main/info.json.
+// RUN: cat %t.guide/guide-*/Main/info.json | FileCheck %s --check-prefix=GUIDE_INFO
+// GUIDE_INFO: "cpu_seconds":{{.*}}"units":{"frontiers":{{[0-9.e-]+}},"stores":{{[0-9.e-]+}}}
+// GUIDE_INFO-SAME: "units":{"checks":{{[0-9]+}},"frontier_solves":{{[0-9]+}},"frontiers":{{[1-9][0-9]*}},"memo_hits":{{[0-9]+}},"prices":{{[1-9][0-9]*}},"widened":{{[0-9]+}}}
+
+// A guide unit's part names its source, its plan and its frontier member.
+// RUN: cat %t.guide/guide-*/Candidates/1/parts.json | FileCheck %s --check-prefix=GUIDE_PARTS
+// GUIDE_PARTS: "kind":"unit"
+// GUIDE_PARTS-SAME: "member":{{[0-9]+}}
+// GUIDE_PARTS-SAME: "plan":"{{[^"]+}}"
+// GUIDE_PARTS-SAME: "source":"guide"
+
+// fixed: under the fixed plans the same search has no frontier counters.
+// RUN: rm -rf %t.fixed && mkdir -p %t.fixed
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e10, 3.0e10], axis_latencies = [1.0e-6, 2.0e-6]}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --set-distributed-logging="root=%t.fixed module-name=fixed" --verify-each --distributed-search-strategies="strategy=lns unit-plans=fixed part-cache=check search-rollouts=20" %s -o /dev/null
+// RUN: cat %t.fixed/fixed-*/Main/info.json | FileCheck %s --check-prefix=FIXED
+// RUN: cat %t.fixed/fixed-*/Candidates/1/parts.json | FileCheck %s --check-prefix=FIXED_PARTS
+// FIXED: "lns":{
+// FIXED-NOT: "units"
+// FIXED_PARTS: "kind":"unit"
+// FIXED_PARTS-SAME: "source":"fixed"
+// FIXED_PARTS-NOT: "plan"
+
+// odd_prime: on a mesh with an axis of 3 every unit price fails, since flat
+// plans take only digits of 2. That is a bad candidate, not a refusal, so the
+// search fails on its first plan rather than calling every plan infeasible.
+// RUN: not enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<3, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --verify-each --distributed-search-strategies="strategy=lns unit-plans=guide search-rollouts=10" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=ODD_PRIME
+// ODD_PRIME: error: distributed-search-strategies: lns candidate 1 (plan []) can't be priced: {{.*}}not yet implemented: flat plans over odd primes
+// ODD_PRIME-NOT: no viable candidate
+
+// below_tile: a budget below every unit's tile fits no layout, which refuses
+// the unit, the one refusal under the guide: every plan is infeasible.
+// RUN: not enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e10, 3.0e10], axis_latencies = [1.0e-6, 2.0e-6]}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --verify-each --distributed-search-strategies="strategy=lns unit-plans=guide unit-budget-doublings=-1 search-rollouts=10" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BELOW_TILE
+// BELOW_TILE: error: distributed-search-strategies: no viable candidate found {{.*}}the unit's budget of {{[0-9]+}} bytes per device is below its unreplicated tile
+
+func.func @main(%a: tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>> {
+  %0 = stablehlo.fft %a, type = FFT, length = [8] : (tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
+  return %0 : tensor<4x8xcomplex<f32>>
+}

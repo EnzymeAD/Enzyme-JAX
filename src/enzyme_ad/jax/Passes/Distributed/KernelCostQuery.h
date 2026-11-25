@@ -19,6 +19,9 @@ namespace mlir::enzyme::distributed {
 
 class UnitExplorer;
 struct MaterializedPlan;
+namespace lns {
+class MaskFrontiers;
+} // namespace lns
 
 // The mesh a module's kernels are costed on, and the backend and target that
 // cost them.
@@ -129,11 +132,25 @@ enum class UnitPlans {
   // The cheapest plan of the unit's explore key at the contract's binding
   // (lookup). distributed-manifest-units cannot lower such a plan.
   Explored,
+  // The unit's mask priced from its guide (GuideUnitOptions).
+  // distributed-manifest-units cannot lower such a plan.
+  Guide,
 };
 
-// `unit-plans` option values: "fixed" and "explored". Returns nullopt for any
-// other text.
+// `unit-plans` option values: "fixed", "explored" and "guide". Returns nullopt
+// for any other text.
 std::optional<UnitPlans> parseUnitPlans(llvm::StringRef text);
+
+// How UnitPlans::Guide prices a unit. The defaults are untuned.
+struct GuideUnitOptions {
+  // The byte budget is the unit's unreplicated tile times 2^budgetDoublings
+  // (tileBudget), a stand-in for a device's capacity (see guideUnit).
+  int budgetDoublings = 1;
+  // Frontier mode: each unit is priced from its mask's frontier at the
+  // query's links (MaskFrontiers::price), never solved there. Must outlive
+  // the query. A guide query must have frontiers.
+  lns::MaskFrontiers *frontiers = nullptr;
+};
 
 // Counters of the units priced by explore.
 struct UnitExploreStats {
@@ -224,7 +241,8 @@ priceForm(const NormalizedCollective &form, const MeshCostParams &params,
 //
 // A kernel marked as a derivation unit is priced from its plan instead
 // (priceUnit), through the unit level of the cache: the fixed plan, or under
-// UnitPlans::Explored the cheapest explored plan at the unit's binding.
+// UnitPlans::Explored the cheapest explored plan at the unit's binding, or
+// under UnitPlans::Guide its mask frontier's price at the query's links.
 //
 // Needs the func, axis, distributed, stablehlo and Shardy dialects loaded.
 class KernelCostQuery {
@@ -234,18 +252,23 @@ public:
   // unit's price checked against its plan priced part by part, which fails the
   // unit's pricing on a difference. Collectives are priced at the mesh's own
   // cost parameters (meshCostParamsFromPhysicalMesh).
+  // `guide` is read under UnitPlans::Guide.
   explicit KernelCostQuery(CostSetup setup,
                            llvm::StringRef dumpKernelModulesTo = "",
                            UnitPlans unitPlans = UnitPlans::Fixed,
-                           bool checkUnitPrices = false);
-  // As above under UnitPlans::Fixed, with collectives priced at `meshParams`
-  // instead, which has one entry per physical axis of the setup's mesh. Fixed
-  // unit cache keys carry the parameters, so units priced at different ones
-  // never share an entry. Explored plans aren't offered: exploring a unit
-  // prices it at the mesh's own parameters whatever the query's, so its entry
-  // would be keyed by parameters it wasn't priced at.
+                           bool checkUnitPrices = false,
+                           GuideUnitOptions guide = {});
+  // As above, with collectives priced at `meshParams` instead, which has one
+  // entry per physical axis of the setup's mesh. Fixed unit cache keys carry
+  // the parameters, so units priced at different ones never share an entry;
+  // guide units are priced from their frontiers at them. Explored plans
+  // aren't offered: exploring a unit prices it at the mesh's own parameters
+  // whatever the query's, so its entry would be keyed by parameters it wasn't
+  // priced at.
   KernelCostQuery(CostSetup setup, MeshCostParams meshParams,
-                  llvm::StringRef dumpKernelModulesTo = "");
+                  llvm::StringRef dumpKernelModulesTo = "",
+                  UnitPlans unitPlans = UnitPlans::Fixed,
+                  GuideUnitOptions guide = {});
 
   const CostSetup &getSetup() const { return setup; }
   UnitPlans getUnitPlans() const { return unitPlans; }
@@ -309,7 +332,9 @@ private:
 
   // The cost of the derivation unit `kernel`: its plan at the contract its
   // body op reads at `reading` (choosePlan), each term priced like a kernel,
-  // summed. Under UnitPlans::Explored, exploreUnit prices the unit instead.
+  // summed. Under UnitPlans::Explored, exploreUnit prices the unit instead,
+  // and under UnitPlans::Guide guideUnit does, outside the unit level of the
+  // cache.
   //
   // A dft or twiddle term is lowered alone through its kind's base case in a
   // scratch kernel module that the backend annotates; a relayout is the
@@ -332,6 +357,21 @@ private:
   LogicalResult checkExploredUnit(Operation *op, const TermAssignment &contract,
                                   const KernelReading &reading,
                                   const CostCache::UnitEntry &entry);
+  // The unit whose body op is `op` priced from its guide at `contract`: its
+  // flat-plan view (getFlatPlanUnit) priced by the frontiers at the query's
+  // links, with the frontier's terms.
+  // - Budget: its tileBudget, floored at the bytes of its contract's ends,
+  //   since a unit may always hold what it is handed. With no capacity model,
+  //   the budget steers quality and never makes a plan infeasible.
+  // - Widening: a frontier with no member at that budget is asked again at
+  //   doubled budgets (MaskFrontiers::priceWidened).
+  // - Refusal: only with negative budget doublings, a budget below the unit's
+  //   tile, which no layout fits; the entry is rejected and refused.
+  // Fails, with errors emitted, when the unit has no flat-plan view (an odd
+  // prime), a frontier can't be built or checked, or widening finds nothing.
+  // The query must have frontiers.
+  FailureOr<CostCache::UnitEntry> guideUnit(Operation *op,
+                                            const TermAssignment &contract);
   // The plan of the unit whose body op is `op` (choosePlan) and the prices of
   // its terms (priceTerms). Fails with errors emitted.
   // `unitKey` names the unit in dumped term modules.
@@ -344,6 +384,7 @@ private:
   std::string dumpKernelModulesTo;
   UnitPlans unitPlans;
   bool checkUnitPrices;
+  GuideUnitOptions guide;
   bool verifyScratch = true;
   KernelModuleSimplifier simplifier;
   // Built on the first explored unit.

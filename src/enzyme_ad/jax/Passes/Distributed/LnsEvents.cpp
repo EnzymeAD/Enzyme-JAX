@@ -326,8 +326,8 @@ private:
     }
 
     const CostCache::UnitEntry &unit = *part.cost.unit;
-    assert(unit.source == CostCache::UnitEntry::Source::Fixed &&
-           "events read a unit's terms, which only a fixed plan has");
+    assert(!unit.terms.empty() &&
+           "events read a unit's terms, which fixed and guide plans have");
     for (auto [term, entry] : llvm::enumerate(unit.terms)) {
       if (entry.kind == "relayout") {
         inputs = addChain(index, term, entry.steps, std::move(inputs));

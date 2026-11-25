@@ -177,6 +177,8 @@ bool samePlan(const FlatPlan &first, const FlatPlan &second);
 
 // The wall-clock seconds since `start`.
 double secondsSince(std::chrono::steady_clock::time_point start);
+// The process's CPU seconds so far (llvm::TimeRecord).
+double processSeconds();
 
 // `plan`, a flat plan over slots, at its least form over every permutation of
 // its slots (each run's layout permuted alike), compared run by run as (end,
@@ -377,6 +379,11 @@ std::optional<int64_t> leastBytes(const FlatPlanUnit &unit, size_t replicated);
 // `unit`'s unreplicated tile: its leastBytes at the fewest mask digits
 // replicated. Replicating every mask digit needs no positions, so it exists.
 int64_t unreplicatedTile(const FlatPlanUnit &unit);
+
+// The byte budget of `unit`'s unreplicated tile times 2^`doublings`, a tile
+// doubled past int64's range saturating at its maximum. `doublings` is within
+// ±62.
+PathBudget tileBudget(const FlatPlanUnit &unit, int doublings);
 
 // The most mask digits a layout of `unit` may replicate within `maxBytes` per
 // device: the largest r whose leastBytes is at most `maxBytes`, or the unit's

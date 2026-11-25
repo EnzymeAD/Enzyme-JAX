@@ -89,7 +89,8 @@ struct KernelEvent {
   // one term's for a unit. The machine's time unit is nanoseconds throughout.
   double seconds;
   // The kernel's per-device operand and result bytes. A unit's dft and
-  // twiddle terms are each charged the whole unit kernel's.
+  // twiddle terms, or a guide plan's runs, are each charged the whole unit
+  // kernel's.
   double touchedBytes;
   // The events whose outputs it reads, in its step's input order; none for
   // program inputs.
@@ -117,7 +118,8 @@ struct CommEvent {
 struct Event {
   // The step of ProgramOrder it is part of.
   unsigned step;
-  // For a unit, the index of the fixed plan's term it is part of.
+  // For a unit, the index of its plan's term it is part of
+  // (CostCache::UnitEntry::terms).
   std::optional<unsigned> term;
   std::variant<KernelEvent, CommEvent> body;
 };
@@ -152,13 +154,13 @@ double roundsOnAxis(const Machine &machine, const CommEvent &comm,
                     unsigned axis, double roundLatency);
 
 // The events `parts` force when run in `order`. `parts` is leafParts' of the
-// program `order` was built from, with units priced under the fixed plan, and
-// `machine` is built from the same module. Each kernel and edge step expands
-// as follows:
+// program `order` was built from, with units priced under a fixed or guide
+// plan, and `machine` is built from the same module. Each kernel and edge step
+// expands as follows:
 //  - a kernel: one kernel event;
-//  - a unit: its fixed plan's terms in order, dft and twiddle terms as kernel
-//    events and relayout terms as their plans' steps, each term reading the
-//    one before;
+//  - a unit: its plan's terms in order, dft and twiddle terms (a guide plan's
+//    runs) as kernel events and relayout terms as their plans' steps, each
+//    term reading the one before;
 //  - an edge with a collective part: its plan's steps in chain order;
 //  - an edge without one, an identity: nothing; its readers read its input;
 //  - `end`: a kernel event of no time and no bytes reading main's results.

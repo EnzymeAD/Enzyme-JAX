@@ -26,10 +26,6 @@ namespace mlir::enzyme::distributed::lns {
 
 namespace {
 
-double processSeconds() {
-  return llvm::TimeRecord::getCurrentTime(/*Start=*/false).getProcessTime();
-}
-
 // Adds the process time from its construction to its destruction to `total`.
 class CpuTimer {
 public:
@@ -204,13 +200,11 @@ llvm::json::Object repairUsesToJson(const Counters &counters) {
 }
 
 // Writes <root>/Main/info.json once the search has ended.
-LogicalResult writeLnsMainInfo(ModuleOp module, llvm::StringRef root,
-                               unsigned numLogicalAxes, const Scored &answer,
-                               const Settings &settings,
-                               const Counters &counters,
-                               const PartCache &partCache,
-                               const PartCache &medianPartCache,
-                               double cpuTotal, double wallSeconds) {
+LogicalResult writeLnsMainInfo(
+    ModuleOp module, llvm::StringRef root, unsigned numLogicalAxes,
+    const Scored &answer, const Settings &settings, const Counters &counters,
+    const PartCache &partCache, const PartCache &medianPartCache,
+    const FrontierStats *frontierStats, double cpuTotal, double wallSeconds) {
   auto stringOrNull = [&](llvm::StringRef name) {
     auto value = module->getAttrOfType<StringAttr>(name);
     return value ? llvm::json::Value(value.getValue())
@@ -258,6 +252,19 @@ LogicalResult writeLnsMainInfo(ModuleOp module, llvm::StringRef root,
                           {"walk", counters.cpu.walk},
                           {"total", cpuTotal},
                       }}};
+  if (frontierStats) {
+    llvm::json::Object &lns = *info.getObject("lns");
+    lns["units"] = llvm::json::Object{
+        {"frontiers", static_cast<int64_t>(frontierStats->frontiers)},
+        {"frontier_solves", static_cast<int64_t>(frontierStats->solves)},
+        {"prices", static_cast<int64_t>(frontierStats->prices)},
+        {"memo_hits", static_cast<int64_t>(frontierStats->memoHits)},
+        {"checks", static_cast<int64_t>(frontierStats->checks)},
+        {"widened", static_cast<int64_t>(frontierStats->widened)}};
+    (*lns.getObject("cpu_seconds"))["units"] =
+        llvm::json::Object{{"stores", frontierStats->storeSeconds},
+                           {"frontiers", frontierStats->buildSeconds}};
+  }
 
   llvm::SmallString<128> path(root);
   llvm::sys::path::append(path, "Main", "info.json");
@@ -286,17 +293,38 @@ bool searchBetter(const Scored &a, const Scored *b) {
 // Evaluator
 //===----------------------------------------------------------------------===//
 
+namespace {
+
+// The search's one MaskFrontiers under UnitPlans::Guide, null otherwise. It
+// derives each unit's key on every price: the part cache reads one unit op
+// under one contract per placement of its key axes.
+std::unique_ptr<MaskFrontiers> searchFrontiers(const CostSetup &setup,
+                                               const UnitPricing &units) {
+  if (units.plans != UnitPlans::Guide)
+    return nullptr;
+  FrontierOptions options = units.frontier;
+  options.keepUnitKeys = false;
+  return std::make_unique<MaskFrontiers>(setup, StoreOptions{}, options);
+}
+
+} // namespace
+
 Evaluator::Evaluator(ModuleOp module, DigitProgram program,
                      std::shared_ptr<LeafFactors> factors,
                      PreparedProgram prepared, ProgramOrder order,
                      Machine machine, llvm::StringRef dumpKernelModulesTo,
-                     bool failOnBadCandidate, PartCacheMode partCacheMode)
+                     bool failOnBadCandidate, PartCacheMode partCacheMode,
+                     const UnitPricing &units)
     : module(module), program(std::move(program)), factors(std::move(factors)),
       prepared(std::move(prepared)),
-      query(this->prepared.setup, dumpKernelModulesTo, UnitPlans::Fixed),
+      frontiers(searchFrontiers(this->prepared.setup, units)),
+      query(this->prepared.setup, dumpKernelModulesTo, units.plans,
+            /*checkUnitPrices=*/false,
+            GuideUnitOptions{units.budgetDoublings, frontiers.get()}),
       medianPrepared(preparedAtMedianLink(this->prepared)),
       medianQuery(medianPrepared.setup, medianPrepared.meshParams,
-                  dumpKernelModulesTo),
+                  dumpKernelModulesTo, units.plans,
+                  GuideUnitOptions{units.budgetDoublings, frontiers.get()}),
       order(std::move(order)),
       axesOfSteps(stepAxes(this->order, this->program)),
       machine(std::move(machine)),
@@ -312,7 +340,8 @@ Evaluator::Evaluator(ModuleOp module, DigitProgram program,
 
 FailureOr<std::unique_ptr<Evaluator>>
 Evaluator::build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
-                 bool failOnBadCandidate, PartCacheMode partCacheMode) {
+                 bool failOnBadCandidate, PartCacheMode partCacheMode,
+                 const UnitPricing &units) {
   FailureOr<DigitProgram> program = DigitProgram::build(module);
   if (failed(program))
     return failure();
@@ -328,10 +357,10 @@ Evaluator::build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
   // DigitProgram::build has checked that the mesh is unique.
   Machine machine = Machine::build(*findUniquePhysicalMesh(module), *program,
                                    MachineOptions{});
-  return std::unique_ptr<Evaluator>(
-      new Evaluator(module, std::move(*program), std::move(factors),
-                    std::move(*prepared), std::move(*order), std::move(machine),
-                    dumpKernelModulesTo, failOnBadCandidate, partCacheMode));
+  return std::unique_ptr<Evaluator>(new Evaluator(
+      module, std::move(*program), std::move(factors), std::move(*prepared),
+      std::move(*order), std::move(machine), dumpKernelModulesTo,
+      failOnBadCandidate, partCacheMode, units));
 }
 
 FailureOr<Evaluator::Priced> Evaluator::price(const Plan &plan,
@@ -354,21 +383,29 @@ FailureOr<Evaluator::Priced> Evaluator::price(const Plan &plan,
       priced.parts = std::move(*read);
     }
   }
-  // Emitted outside the collector above: a cache that disagrees with a fresh
-  // read is a fault of the search, not of the plan.
+  // Emitted outside the collector above: a cache, or a frontier price, that
+  // disagrees with a fresh read is a fault of the search itself rather than of
+  // the plan.
   if (const std::optional<std::string> &mismatch = partCache.checkFailure())
     return mlir::emitError(module.getLoc())
            << "distributed-search-strategies: " << *mismatch;
-  // The parts tell a unit the fixed plan refuses, which makes the plan
-  // infeasible, from a part that can't be priced for another reason, which is
-  // a bad candidate and takes precedence.
+  if (frontiers && frontiers->checkFailure())
+    return mlir::emitError(module.getLoc())
+           << "distributed-search-strategies: frontier-check: "
+           << *frontiers->checkFailure();
+  // The parts tell a refused unit, which makes the plan infeasible, from a
+  // part that can't be priced for another reason, which is a bad candidate
+  // and takes precedence. Under the fixed plan every unit rejection is a
+  // refusal; under the guide only a budget below the unit's tile is
+  // (UnitEntry::refused): a frontier empty at its budget widens it.
+  bool guideUnits = query.getUnitPlans() == UnitPlans::Guide;
   if (priced.parts) {
     for (const KernelPart &part : priced.parts->kernels) {
       if (part.cost.latency)
         continue;
       std::string reason = "kernel at " + debugString(part.kernel->getLoc()) +
                            " can't be priced: " + part.cost.rejection;
-      if (part.cost.unit) {
+      if (part.cost.unit && (!guideUnits || part.cost.unit->refused)) {
         if (!refusal)
           refusal = std::move(reason);
       } else if (!priced.badReason) {
@@ -799,9 +836,9 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
                                     const LnsOptions &options) {
   double cpuStart = processSeconds();
   auto wallStart = std::chrono::steady_clock::now();
-  FailureOr<std::unique_ptr<Evaluator>> evaluator =
-      Evaluator::build(module, options.dumpKernelModulesTo,
-                       options.failOnBadCandidate, options.partCache);
+  FailureOr<std::unique_ptr<Evaluator>> evaluator = Evaluator::build(
+      module, options.dumpKernelModulesTo, options.failOnBadCandidate,
+      options.partCache, options.units);
   if (failed(evaluator))
     return failure();
   SearchCore core(options.settings, **evaluator);
@@ -814,7 +851,8 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
     if (failed(writeLnsMainInfo(
             module, *root, (*evaluator)->getProgram().axes.size(), **answer,
             options.settings, core.getCounters(), (*evaluator)->getPartCache(),
-            (*evaluator)->getMedianPartCache(), processSeconds() - cpuStart,
+            (*evaluator)->getMedianPartCache(),
+            (*evaluator)->getFrontierStats(), processSeconds() - cpuStart,
             wall.count())))
       return failure();
   }

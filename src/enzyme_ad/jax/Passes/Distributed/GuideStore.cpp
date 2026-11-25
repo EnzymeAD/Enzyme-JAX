@@ -11,6 +11,7 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/bit.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/Timer.h"
 
 #include <algorithm>
 #include <chrono>
@@ -391,6 +392,10 @@ bool samePlan(const FlatPlan &first, const FlatPlan &second) {
 double secondsSince(std::chrono::steady_clock::time_point start) {
   return std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
       .count();
+}
+
+double processSeconds() {
+  return llvm::TimeRecord::getCurrentTime(/*Start=*/false).getProcessTime();
 }
 
 FlatPlan canonicalPlan(const FlatPlan &plan) {
@@ -787,6 +792,21 @@ int64_t unreplicatedTile(const FlatPlanUnit &unit) {
   for (size_t replicated = 0;; ++replicated)
     if (std::optional<int64_t> bytes = leastBytes(unit, replicated))
       return *bytes;
+}
+
+PathBudget tileBudget(const FlatPlanUnit &unit, int doublings) {
+  assert(doublings >= -62 && doublings <= 62 &&
+         "a tile's doublings keep every shift of an int64 defined");
+  int64_t tile = unreplicatedTile(unit);
+  constexpr int64_t most = std::numeric_limits<int64_t>::max();
+  PathBudget budget;
+  if (doublings < 0)
+    budget.maxBytes = tile >> -doublings;
+  else if (tile > (most >> doublings))
+    budget.maxBytes = most;
+  else
+    budget.maxBytes = tile << doublings;
+  return budget;
 }
 
 std::optional<size_t> replicationCap(const FlatPlanUnit &unit,

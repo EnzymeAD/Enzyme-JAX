@@ -548,20 +548,9 @@ struct PrintGuideStorePass
   // unset.
   static lns::PathBudget budgetOf(const FlatPlanUnit &unit,
                                   std::optional<int> doublings) {
-    lns::PathBudget budget;
     if (!doublings)
-      return budget;
-    int64_t tile = lns::unreplicatedTile(unit);
-    // A tile doubled past int64's range saturates at its maximum, a budget no
-    // layout exceeds.
-    constexpr int64_t most = std::numeric_limits<int64_t>::max();
-    if (*doublings < 0)
-      budget.maxBytes = tile >> -*doublings;
-    else if (tile > (most >> *doublings))
-      budget.maxBytes = most;
-    else
-      budget.maxBytes = tile << *doublings;
-    return budget;
+      return lns::PathBudget{};
+    return lns::tileBudget(unit, *doublings);
   }
 
   // Builds each unit's mask frontier (lns::MaskFrontiers::get) within its

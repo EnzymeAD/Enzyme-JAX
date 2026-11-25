@@ -282,24 +282,31 @@ std::optional<UnitPlans> parseUnitPlans(llvm::StringRef text) {
     return UnitPlans::Fixed;
   if (text == "explored")
     return UnitPlans::Explored;
+  if (text == "guide")
+    return UnitPlans::Guide;
   return std::nullopt;
 }
 
 KernelCostQuery::KernelCostQuery(CostSetup setup,
                                  llvm::StringRef dumpKernelModulesTo,
-                                 UnitPlans unitPlans, bool checkUnitPrices)
+                                 UnitPlans unitPlans, bool checkUnitPrices,
+                                 GuideUnitOptions guide)
     : setup(std::move(setup)),
       meshParams(meshCostParamsFromPhysicalMesh(this->setup.mesh)),
       dumpKernelModulesTo(dumpKernelModulesTo.str()), unitPlans(unitPlans),
-      checkUnitPrices(checkUnitPrices),
+      checkUnitPrices(checkUnitPrices), guide(guide),
       simplifier(this->setup.mesh.getContext()) {}
 
 KernelCostQuery::KernelCostQuery(CostSetup setup, MeshCostParams meshParams,
-                                 llvm::StringRef dumpKernelModulesTo)
+                                 llvm::StringRef dumpKernelModulesTo,
+                                 UnitPlans unitPlans, GuideUnitOptions guide)
     : setup(std::move(setup)), meshParams(std::move(meshParams)),
-      dumpKernelModulesTo(dumpKernelModulesTo.str()),
-      unitPlans(UnitPlans::Fixed), checkUnitPrices(false),
-      simplifier(this->setup.mesh.getContext()) {}
+      dumpKernelModulesTo(dumpKernelModulesTo.str()), unitPlans(unitPlans),
+      checkUnitPrices(false), guide(guide),
+      simplifier(this->setup.mesh.getContext()) {
+  assert(unitPlans != UnitPlans::Explored &&
+         "explored plans are priced at the mesh's own parameters");
+}
 
 UnitExploreStats KernelCostQuery::getUnitExploreStats() const {
   UnitExploreStats result = stats;

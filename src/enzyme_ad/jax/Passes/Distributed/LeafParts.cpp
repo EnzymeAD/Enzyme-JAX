@@ -10,6 +10,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/PathSolver.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/PerDeviceLowering.h"
 
 #include "llvm/ADT/StringExtras.h"
@@ -445,6 +446,34 @@ SmallVector<std::string> describeKernelMismatch(const KernelPart &leaf,
               bound.cost.latency.value_or(-1));
   expectEqual(mismatches, "rejection", leaf.cost.rejection,
               bound.cost.rejection);
+  if (leaf.cost.unit && bound.cost.unit) {
+    const CostCache::UnitEntry &leafUnit = *leaf.cost.unit;
+    const CostCache::UnitEntry &boundUnit = *bound.cost.unit;
+    auto planText = [](const CostCache::UnitEntry &unit) {
+      return unit.flatPlan ? lns::formatPlan(*unit.flatPlan) : "none";
+    };
+    expectEqual(mismatches, "unit plan", planText(leafUnit),
+                planText(boundUnit));
+    expectEqual(mismatches, "unit member",
+                leafUnit.member ? int64_t(*leafUnit.member) : int64_t(-1),
+                boundUnit.member ? int64_t(*boundUnit.member) : int64_t(-1));
+    // Per term, its kind, latency and the physical axes of its steps' atoms.
+    auto termsText = [](const CostCache::UnitEntry &unit) {
+      std::string text;
+      llvm::raw_string_ostream os(text);
+      for (const CostCache::UnitEntry::Term &term : unit.terms) {
+        os << term.kind << " " << term.latency << " [";
+        if (term.steps)
+          for (const PrimitiveStep &step : *term.steps)
+            for (const StepAtom &atom : step.atoms)
+              os << atom.axis << " ";
+        os << "]; ";
+      }
+      return text;
+    };
+    expectEqual(mismatches, "unit terms", termsText(leafUnit),
+                termsText(boundUnit));
+  }
   return mismatches;
 }
 
@@ -723,12 +752,23 @@ llvm::json::Value partsToJson(const LeafParts &parts) {
     // A unit's `latency` above is its total, relayout terms included; they are
     // reported here, not under `collectives`.
     if (part.cost.unit) {
+      const CostCache::UnitEntry &unit = *part.cost.unit;
       llvm::json::Array terms;
-      for (const CostCache::UnitEntry::Term &term : part.cost.unit->terms)
+      for (const CostCache::UnitEntry::Term &term : unit.terms)
         terms.push_back(llvm::json::Object{{"kind", term.kind},
                                            {"assignment", term.assignment},
                                            {"latency", term.latency}});
       entry["terms"] = std::move(terms);
+      using Source = CostCache::UnitEntry::Source;
+      entry["source"] = unit.source == Source::Fixed      ? "fixed"
+                        : unit.source == Source::Explored ? "explored"
+                                                          : "guide";
+      if (unit.flatPlan) {
+        entry["plan"] = lns::formatPlan(*unit.flatPlan);
+        entry["member"] = static_cast<int64_t>(*unit.member);
+        entry["peak_replication"] = static_cast<int64_t>(unit.peakReplication);
+        entry["peak_bytes"] = unit.peakBytes;
+      }
     }
     kernels.push_back(std::move(entry));
   }

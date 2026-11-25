@@ -77,11 +77,16 @@ struct FrontierMember {
   FlatPlan plan;
   // The setting it was solved at, an index into the frontier's settings.
   size_t setting = 0;
-  // Its runs' dft and twiddles, which don't depend on links.
+  // Its runs' dft and twiddles, which don't depend on links: per run, and
+  // their sum.
+  SmallVector<double> runKernels;
   double kernels = 0;
   // The normal forms of its enter, changes and leave, in that order, on the
   // solving unit's physical axes; relayouts that move nothing are left out.
   std::vector<NormalizedCollective> relayouts;
+  // Per kept relayout, where it sits among the runs: 0 for the enter, i for
+  // the change before run i, the number of runs for the leave.
+  SmallVector<size_t> relayoutBoundary;
   PlanPeak peak;
   // The (lattice point, layout) states of its solve.
   size_t states = 0;
@@ -114,6 +119,9 @@ struct FrontierOptions {
   // Re-price every answer of `price` term by term on the asking unit, and
   // fail when the two disagree.
   bool check = false;
+  // Keep each unit's replication cap and frontier key by its op (see
+  // MaskFrontiers), for callers whose ops each carry one contract.
+  bool keepUnitKeys = true;
 };
 
 // A unit's price from its key's frontier at one binding.
@@ -122,12 +130,18 @@ struct FrontierPrice {
   // frontier has no member or the budget is below the unit's tile.
   std::optional<FlatPlan> plan;
   double cost = std::numeric_limits<double>::infinity();
-  // The member taken, an index into the frontier's members.
+  // The frontier, an index into the MaskFrontiers' built frontiers, and the
+  // member taken, an index into its members.
+  std::optional<size_t> frontier;
   std::optional<size_t> member;
+  // The asking unit's key's axisOf: per anonymous axis, its physical axis.
+  SmallVector<size_t> axisOf;
   PlanPeak peak;
   // With FrontierOptions::check, the plan's term-by-term price on the asking
   // unit, which agrees with `cost`.
   std::optional<double> reprice;
+  // The budget doublings priceWidened took before the frontier had a member.
+  size_t widenings = 0;
 };
 
 // The work frontiers have done.
@@ -136,16 +150,35 @@ struct FrontierStats {
   size_t solves = 0;
   // The (lattice point, layout) states over every solve.
   size_t statesSolved = 0;
-  // The frontiers' own build time, the guide stores' builds excluded.
+  // Process seconds of the frontiers' own builds, the guide stores' builds
+  // excluded, and of their requests for guide stores (GuideStore::get).
   double buildSeconds = 0;
+  double storeSeconds = 0;
   // Calls of `price`, those answered from its memo, and its re-prices.
   size_t prices = 0;
   size_t memoHits = 0;
   size_t checks = 0;
+  // Budget doublings priceWidened took.
+  size_t widened = 0;
 };
 
 // The frontiers of one cost setup, built on first request per key. One per
 // search or print; not thread-safe.
+//
+// Finding a unit's frontier takes its replication cap at the budget and its
+// frontier key at that cap. How the two are found depends on
+// FrontierOptions::keepUnitKeys:
+// - kept (the default): both are kept by the unit's op, the cap per (op, byte
+//   budget) and the key per (op, cap), so a repeated request derives neither
+//   again. A unit is taken to be a function of its op while the frontiers
+//   live, and its op not to be erased meanwhile; with `check`, every `price`
+//   derives both again and fails when they differ from those kept. Suits a
+//   print, whose ops each carry one contract.
+// - not kept: both are derived on every request. The plan search reads one
+//   unit op under one contract per placement of its key axes, so the op
+//   doesn't determine the unit there.
+// Either way the price memo is keyed by the binding, which holds the
+// frontier's index, so it is unaffected.
 class MaskFrontiers {
 public:
   MaskFrontiers(const CostSetup &setup, const StoreOptions &storeOptions,
@@ -194,8 +227,8 @@ public:
   //
   // Fails, with an error at the unit's op, when `get` or a member's price
   // does, or with `check` when the term-by-term re-price on `unit` at `links`
-  // disagrees. Takes the context's DerivationCache, so the caller must not
-  // hold it.
+  // disagrees; a check failure is also kept (checkFailure). Takes the
+  // context's DerivationCache, so the caller must not hold it.
   FailureOr<FrontierPrice> price(const FlatPlanUnit &unit,
                                  const PathBudget &budget,
                                  const MeshCostParams &links);
@@ -203,7 +236,34 @@ public:
   FailureOr<FrontierPrice> price(const FlatPlanUnit &unit,
                                  const PathBudget &budget);
 
+  // `price`, with the byte budget doubled while the frontier at it has no
+  // member. A guide alphabet within a cap below the unit's degree may hold no
+  // path, but at the degree's cap declining fits (every mask digit
+  // replicated), so the widening ends with a plan. Fails as `price` does, or
+  // with an error at the unit's op when even the degree's cap has no member,
+  // which is a fault. `budget` has a byte limit and no replication limit.
+  FailureOr<FrontierPrice> priceWidened(const FlatPlanUnit &unit,
+                                        PathBudget budget,
+                                        const MeshCostParams &links);
+
+  // The terms of `price`'s plan for `asking`, the unit it priced, at the
+  // `links` it priced at, in plan order: per run, a `run` term at its kernel
+  // time; per kept relayout, at its boundary (FrontierMember), a `relayout`
+  // term with its form priced at the moved links (priceForm) and its steps
+  // moved from the solving unit's physical axes onto the asking unit's
+  // through the two keys' axisOf. The terms' latencies sum to the price
+  // (asserted). `price` has a plan. Fails, with an error at the unit's op,
+  // when a relayout can't be planned, which `price` already ruled out.
+  FailureOr<std::vector<CostCache::UnitEntry::Term>>
+  terms(const FlatPlanUnit &asking, const FrontierPrice &price,
+        const MeshCostParams &links);
+
   const FrontierStats &stats() const { return statistics; }
+  // The first `check` failure of `price`, if any; such a failure is a fault of
+  // the frontiers themselves rather than of the unit.
+  const std::optional<std::string> &checkFailure() const {
+    return firstCheckFailure;
+  }
 
 private:
   // A unit's key with the frontier built for it: an index into `frontierList`,
@@ -232,7 +292,7 @@ private:
   };
 
   // As `get`, with `unit`'s own key in `unitKey` when the frontier isn't
-  // null.
+  // null. Without keepUnitKeys the key is valid until the next call.
   FailureOr<const MaskFrontier *> find(const FlatPlanUnit &unit,
                                        const PathBudget &budget,
                                        const UnitKey *&unitKey);
@@ -242,20 +302,19 @@ private:
   CostSetup setup;
   StoreOptions storeOptions;
   FrontierOptions options;
-  // Each unit's key by (op, cap), and its replication cap by (op, byte
-  // budget), so a repeated request derives neither again. A unit is taken to
-  // be a function of its op while the frontiers live, and its op not to be
-  // erased meanwhile; with `check`, every `price` derives both again and
-  // fails when they differ from those kept.
+  // With keepUnitKeys, each unit's key by (op, cap) and its replication cap
+  // by (op, byte budget); without it, the last request's key.
   DenseMap<std::pair<Operation *, size_t>, size_t> unitKeyIndices;
   DenseMap<std::pair<Operation *, int64_t>, std::optional<size_t>>
       replicationCaps;
   std::deque<UnitKey> unitKeys;
+  UnitKey derivedKey;
   // The built frontiers, and their indices by key text.
   std::vector<std::unique_ptr<MaskFrontier>> frontierList;
   llvm::StringMap<size_t> frontierIndices;
   std::map<Binding, KeptPrice> priceMemo;
   FrontierStats statistics;
+  std::optional<std::string> firstCheckFailure;
 };
 
 } // namespace mlir::enzyme::distributed::lns

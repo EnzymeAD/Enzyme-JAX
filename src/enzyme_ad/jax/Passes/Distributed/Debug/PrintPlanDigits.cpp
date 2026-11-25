@@ -11,6 +11,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsWalk.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/MaskFrontier.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 
 #include "llvm/ADT/STLExtras.h"
@@ -51,6 +52,18 @@ struct PrintPlanDigitsPass
       moduleOp.emitError()
           << "event-memory-factor must be finite and non-negative, got "
           << general(eventMemoryFactor);
+      return signalPassFailure();
+    }
+    std::optional<UnitPlans> source = parseUnitPlans(unitPlans);
+    if (source != UnitPlans::Fixed && source != UnitPlans::Guide) {
+      moduleOp.emitError() << "unknown unit-plans '" << unitPlans
+                           << "' (known: fixed, guide)";
+      return signalPassFailure();
+    }
+    if (source == UnitPlans::Guide &&
+        (leaf || walk || unboundEvents || assignment)) {
+      moduleOp.emitError() << "unit-plans=guide prices only events, rollout "
+                              "and heuristics";
       return signalPassFailure();
     }
     FailureOr<lns::DigitProgram> program = lns::DigitProgram::build(moduleOp);
@@ -158,6 +171,11 @@ struct PrintPlanDigitsPass
         priceLeaf(*program, *parsedPlan, *parsedBinding);
     if (failed(priced))
       return signalPassFailure();
+    if (priced->frontiers) {
+      const lns::FrontierStats &stats = priced->frontiers->stats();
+      moduleOp.emitRemark() << "guide units: prices " << stats.prices
+                            << " widened " << stats.widened;
+    }
     if (leaf && failed(printLeaf(*priced)))
       return signalPassFailure();
     if (!events && !rollout && !heuristics)
@@ -192,6 +210,8 @@ struct PrintPlanDigitsPass
     // Alive for as long as the decisions that read them.
     std::shared_ptr<lns::LeafFactors> factors;
     AxisDecisions decisions;
+    // Under unit-plans=guide; `query` reads it, so it is declared first.
+    std::unique_ptr<lns::MaskFrontiers> frontiers;
     std::unique_ptr<KernelCostQuery> query;
     LeafParts parts;
   };
@@ -214,6 +234,16 @@ struct PrintPlanDigitsPass
       *prepared = lns::preparedAtMedianLink(std::move(*prepared));
       priced.query = std::make_unique<KernelCostQuery>(prepared->setup,
                                                        prepared->meshParams);
+    } else if (unitPlans == "guide") {
+      lns::FrontierOptions options;
+      options.check = true;
+      priced.frontiers = std::make_unique<lns::MaskFrontiers>(
+          prepared->setup, lns::StoreOptions{}, options);
+      GuideUnitOptions guide;
+      guide.frontiers = priced.frontiers.get();
+      priced.query = std::make_unique<KernelCostQuery>(
+          prepared->setup, "", UnitPlans::Guide, /*checkUnitPrices=*/false,
+          guide);
     } else {
       priced.query = std::make_unique<KernelCostQuery>(prepared->setup);
     }
@@ -879,6 +909,8 @@ struct PrintPlanDigitsPass
   // `plan` is `;`-separated groups, each `[<prime>:]<axis>,...`.
   FailureOr<lns::Plan> parsePlan(const lns::DigitProgram &program) {
     lns::Plan parsed;
+    if (plan == "none")
+      return parsed;
     SmallVector<StringRef> entries;
     StringRef(plan).split(entries, ';');
     for (StringRef entry : entries) {
@@ -918,7 +950,8 @@ struct PrintPlanDigitsPass
   FailureOr<lns::Binding> parseBinding(const lns::DigitProgram &program,
                                        const lns::Plan &parsedPlan) {
     SmallVector<StringRef> entries;
-    StringRef(binding).split(entries, ',');
+    if (binding != "none")
+      StringRef(binding).split(entries, ',');
     if (entries.size() != parsedPlan.groups.size())
       return getOperation().emitError()
              << "binding has " << entries.size() << " mesh digits for "

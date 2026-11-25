@@ -16,8 +16,10 @@
 
 namespace mlir::enzyme::distributed {
 
-// Defined in LoweringSearch/ExploreKey.h, which this header cannot include.
+// Defined in LoweringSearch/ExploreKey.h and FlatPlan.h, which this header
+// doesn't include (FlatPlan.h reaches Dialect.h, which includes this header).
 struct ExploreKey;
+struct FlatPlan;
 
 // Exact, context-wide memo of what a cost backend and the collective cost model
 // returned, so the search and the annotate pass price an identical kernel or
@@ -62,19 +64,23 @@ public:
     std::string unplannable;
   };
 
-  // A derivation unit's fixed plan and its price, or why it has none
-  // (choosePlan in UnitPlan.h).
+  // A derivation unit's plan and its price, or why it has none (a fixed plan
+  // from choosePlan in UnitPlan.h, a guide plan from its mask frontier).
   struct UnitEntry {
     // One term of the plan, in IR order.
     struct Term {
+      // A fixed plan's term kind, or for a guide plan `run` (one run's dft
+      // and twiddles) or `relayout`.
       std::string kind;
-      // Its TermAssignment, printed (printTermAssignment).
+      // Its TermAssignment, printed (printTermAssignment); empty for a guide
+      // plan's term.
       std::string assignment;
       // Its input and output tensors in the short form of
-      // describeTensorPlacement, `<input> -> <output>`.
+      // describeTensorPlacement, `<input> -> <output>`; for a guide plan's
+      // term, its two layouts (formatLayout).
       std::string placement;
-      // Nanoseconds: a dft's or twiddle's annotated latency, or a relayout's
-      // collective cost.
+      // Nanoseconds: a dft's or twiddle's annotated latency, a guide run's
+      // kernel time, or a relayout's collective cost.
       double latency = 0;
       // A relayout's collective plan (CollectiveEntry::steps); null for
       // other terms and for a relayout that moves nothing.
@@ -82,8 +88,10 @@ public:
     };
     // Where the plan came from. An explored unit has no terms and no refined
     // key: its plan is entry `exploreEntry` of the frontier of `exploreKey`,
-    // and `latency` is that entry's price at the unit's binding.
-    enum class Source { Fixed, Explored };
+    // and `latency` is that entry's price at the unit's binding. A guide unit
+    // has no refined key either: its plan is `flatPlan`, and its terms are
+    // the plan's runs and relayouts.
+    enum class Source { Fixed, Explored, Guide };
     Source source = Source::Fixed;
     // The canonical explore key of an explored unit, in the context's
     // DerivationCache.
@@ -97,13 +105,24 @@ public:
     unsigned key = 0;
     std::optional<unsigned> frontierIndex;
     std::vector<Term> terms;
-    // The plan's price: the sum of the terms' latencies for a fixed plan, the
-    // frontier entry's price for an explored one. Empty when the unit was
-    // rejected.
+    // A guide unit's flat plan over its mask digits, the index of the mask
+    // frontier member it is, and the most mask digits it replicates and bytes
+    // it holds (PlanPeak).
+    std::shared_ptr<const FlatPlan> flatPlan;
+    std::optional<size_t> member;
+    size_t peakReplication = 0;
+    int64_t peakBytes = 0;
+    // The plan's price: the sum of the terms' latencies for a fixed or guide
+    // plan, the frontier entry's price for an explored one. Empty when the
+    // unit was rejected.
     std::optional<double> latency;
     // Why the unit has no plan or no price; set exactly when `latency` is
     // empty.
     std::string rejection;
+    // Set on a rejected guide unit whose budget is below its unreplicated
+    // tile, so no layout fits. This is a refusal, distinct from a price that
+    // failed.
+    bool refused = false;
   };
 
   // A key's base term priced at one assignment (TermPricer.h), or why it

@@ -45,15 +45,16 @@ namespace {
 
 // `links`, the asking unit's, moved onto the solving unit's axes: the solving
 // unit's axis for anonymous axis i gets the bandwidth and round latency of the
-// asking unit's axis for i. The launch latency is `links`'; axes outside the
-// key have extent 1 and keep the median setting.
+// asking unit's axis for i (`askingAxes`, its key's axisOf). The launch
+// latency is `links`'; axes outside the key have extent 1 and keep the median
+// setting.
 MeshCostParams movedLinks(const MaskFrontier &frontier,
-                          const FrontierKey &asking,
+                          ArrayRef<size_t> askingAxes,
                           const MeshCostParams &links) {
   MeshCostParams moved = frontier.settings.front();
   moved.launchLatency = links.launchLatency;
   for (auto [solvingAxis, askingAxis] :
-       llvm::zip_equal(frontier.key.axisOf, asking.axisOf)) {
+       llvm::zip_equal(frontier.key.axisOf, askingAxes)) {
     moved.bandwidth[solvingAxis] = links.bandwidth[askingAxis];
     moved.roundLatency[solvingAxis] = links.roundLatency[askingAxis];
   }
@@ -155,25 +156,34 @@ FailureOr<const MaskFrontier *> MaskFrontiers::get(const FlatPlanUnit &unit,
 FailureOr<const MaskFrontier *> MaskFrontiers::find(const FlatPlanUnit &unit,
                                                     const PathBudget &budget,
                                                     const UnitKey *&unitKey) {
-  // replicationCap sizes a layout per replication count, so it is kept per
-  // (op, bytes) as the key is.
+  // replicationCap sizes a layout per replication count. With keepUnitKeys
+  // the cap is kept per (op, byte budget), as the key is per (op, cap);
+  // otherwise both are derived on every call.
   std::optional<size_t> cap = unit.maskDigits.size();
-  if (budget.maxBytes) {
+  if (budget.maxBytes && options.keepUnitKeys) {
     auto [capIndex, capDerived] =
         replicationCaps.try_emplace({unit.op, *budget.maxBytes});
     if (capDerived)
       capIndex->second = replicationCap(unit, budget.maxBytes);
     cap = capIndex->second;
+  } else if (budget.maxBytes) {
+    cap = replicationCap(unit, budget.maxBytes);
   }
   if (!cap)
     return static_cast<const MaskFrontier *>(nullptr);
   if (budget.maxReplicated)
     cap = std::min(*cap, *budget.maxReplicated);
-  auto [index, derived] =
-      unitKeyIndices.try_emplace({unit.op, *cap}, unitKeys.size());
-  if (derived)
-    unitKeys.push_back({frontierKeyOf(unit, *cap), std::nullopt});
-  UnitKey &kept = unitKeys[index->second];
+  UnitKey *keyOfUnit = &derivedKey;
+  if (options.keepUnitKeys) {
+    auto [index, derived] =
+        unitKeyIndices.try_emplace({unit.op, *cap}, unitKeys.size());
+    if (derived)
+      unitKeys.push_back({frontierKeyOf(unit, *cap), std::nullopt});
+    keyOfUnit = &unitKeys[index->second];
+  } else {
+    derivedKey = {frontierKeyOf(unit, *cap), std::nullopt};
+  }
+  UnitKey &kept = *keyOfUnit;
   unitKey = &kept;
   if (!kept.frontier) {
     auto [frontierIndex, inserted] =
@@ -200,10 +210,12 @@ FailureOr<const MaskFrontier *> MaskFrontiers::find(const FlatPlanUnit &unit,
 
 FailureOr<std::unique_ptr<MaskFrontier>>
 MaskFrontiers::build(const FlatPlanUnit &unit, FrontierKey key) {
+  double storeStart = processSeconds();
   FailureOr<GuideStore *> store = GuideStore::get(unit, setup, storeOptions);
+  statistics.storeSeconds += processSeconds() - storeStart;
   if (failed(store))
     return failure();
-  auto start = std::chrono::steady_clock::now();
+  double start = processSeconds();
   auto frontier = std::make_unique<MaskFrontier>();
   frontier->key = std::move(key);
   const FrontierKey &frontierKey = frontier->key;
@@ -283,24 +295,32 @@ MaskFrontiers::build(const FlatPlanUnit &unit, FrontierKey key) {
       const Layout *layout = llvm::find(tables->alphabet, run.layout);
       assert(move != tables->moves.end() && layout != tables->alphabet.end() &&
              "a solved plan's runs are moves at layouts of its tables");
-      member.kernels += tables->runs[move - tables->moves.begin()]
-                                    [layout - tables->alphabet.begin()];
+      double runKernel = tables->runs[move - tables->moves.begin()]
+                                     [layout - tables->alphabet.begin()];
+      member.runKernels.push_back(runKernel);
+      member.kernels += runKernel;
       from = run.end;
     }
-    auto addForm = [&](FailureOr<PathPricing::Form> form) {
+    auto addForm = [&](FailureOr<PathPricing::Form> form, size_t boundary) {
       if (failed(form))
         return false;
-      if (**form)
+      if (**form) {
         member.relayouts.push_back(***form);
+        member.relayoutBoundary.push_back(boundary);
+      }
       return true;
     };
-    if (!addForm(pricing.enterForm(solving, plan.runs.front().layout)))
+    if (!addForm(pricing.enterForm(solving, plan.runs.front().layout), 0))
       return failure();
-    for (auto [previous, next] :
-         llvm::zip(plan.runs, llvm::drop_begin(plan.runs)))
-      if (!addForm(pricing.changeForm(solving, previous.layout, next.layout)))
+    for (auto [index, runs] :
+         llvm::enumerate(llvm::zip(plan.runs, llvm::drop_begin(plan.runs)))) {
+      auto [previous, next] = runs;
+      if (!addForm(pricing.changeForm(solving, previous.layout, next.layout),
+                   index + 1))
         return failure();
-    if (!addForm(pricing.leaveForm(solving, plan.runs.back().layout)))
+    }
+    if (!addForm(pricing.leaveForm(solving, plan.runs.back().layout),
+                 plan.runs.size()))
       return failure();
 
     FailureOr<double> summaryPrice = priceMember(member, params, unit.op);
@@ -314,7 +334,7 @@ MaskFrontiers::build(const FlatPlanUnit &unit, FrontierKey key) {
     frontier->members.push_back(std::move(member));
   }
   ++statistics.frontiers;
-  double seconds = secondsSince(start);
+  double seconds = processSeconds() - start;
   statistics.buildSeconds += seconds;
   LLVM_DEBUG(llvm::dbgs() << "mask frontier: built with "
                           << frontier->settings.size() << " settings and "
@@ -350,12 +370,21 @@ FailureOr<FrontierPrice> MaskFrontiers::price(const FlatPlanUnit &unit,
       cap = std::min(*cap, *budget.maxReplicated);
     return frontierKeyOf(unit, *cap).text;
   };
-  auto staleKey = [&] {
-    return unit.op->emitError()
-           << "the unit's frontier key differs from the one kept for its op";
+  // A failed check is kept as well as emitted.
+  auto failCheck = [&](std::string message) {
+    if (!firstCheckFailure)
+      firstCheckFailure = message;
+    return unit.op->emitError() << message;
   };
+  auto staleKey = [&] {
+    return failCheck(
+        "the unit's frontier key differs from the one kept for its op");
+  };
+  // Without keepUnitKeys the key was just derived, so there is nothing to
+  // compare.
+  bool checkKey = options.check && options.keepUnitKeys;
   if (!*found) {
-    if (options.check && freshKey())
+    if (checkKey && freshKey())
       return staleKey();
     return answer;
   }
@@ -370,7 +399,7 @@ FailureOr<FrontierPrice> MaskFrontiers::price(const FlatPlanUnit &unit,
     binding.axes.push_back({links.bandwidth[axis], links.roundLatency[axis]});
   auto [kept, inserted] = priceMemo.try_emplace(std::move(binding));
   if (inserted) {
-    MeshCostParams moved = movedLinks(frontier, key, links);
+    MeshCostParams moved = movedLinks(frontier, key.axisOf, links);
     for (auto [index, member] : llvm::enumerate(frontier.members)) {
       assert((!budget.maxBytes || member.peak.bytes <= *budget.maxBytes) &&
              (!budget.maxReplicated ||
@@ -392,14 +421,16 @@ FailureOr<FrontierPrice> MaskFrontiers::price(const FlatPlanUnit &unit,
                    << (inserted ? "cold" : "memoized")
                    << (statistics.frontiers != built ? " with its build" : "")
                    << " in " << secondsSince(start) * 1e3 << " ms\n");
-  if (options.check && freshKey() != key.text)
+  if (checkKey && freshKey() != key.text)
     return staleKey();
   if (!kept->second.member)
     return answer;
   const FrontierMember &member = frontier.members[*kept->second.member];
   answer.plan = fromCanonicalSlots(member.plan, key);
   answer.cost = kept->second.cost;
+  answer.frontier = unitKey->frontier;
   answer.member = kept->second.member;
+  answer.axisOf = key.axisOf;
   answer.peak = member.peak;
   if (!options.check)
     return answer;
@@ -416,15 +447,137 @@ FailureOr<FrontierPrice> MaskFrontiers::price(const FlatPlanUnit &unit,
   if (!pricesAgree(answer.cost, reprice->total)) {
     std::string keyText = key.text;
     std::replace(keyText.begin(), keyText.end(), '\n', ';');
-    return unit.op->emitError()
-           << "the frontier of key '" << keyText << "' prices member "
-           << *answer.member << " " << formatPlan(member.plan) << " at "
-           << llvm::formatv("{0:f6}", answer.cost) << " but its plan costs "
-           << llvm::formatv("{0:f6}", reprice->total)
-           << " term by term on this unit";
+    return failCheck(llvm::formatv("the frontier of key '{0}' prices member "
+                                   "{1} {2} at {3:f6} but its plan costs "
+                                   "{4:f6} term by term on this unit",
+                                   keyText, *answer.member,
+                                   formatPlan(member.plan), answer.cost,
+                                   reprice->total)
+                         .str());
   }
   answer.reprice = reprice->total;
   return answer;
+}
+
+FailureOr<FrontierPrice>
+MaskFrontiers::priceWidened(const FlatPlanUnit &unit, PathBudget budget,
+                            const MeshCostParams &links) {
+  assert(budget.maxBytes && !budget.maxReplicated &&
+         "a widened budget limits bytes alone");
+  constexpr int64_t most = std::numeric_limits<int64_t>::max();
+  size_t widenings = 0;
+  while (true) {
+    FailureOr<FrontierPrice> priced = price(unit, budget, links);
+    if (failed(priced) || priced->plan) {
+      if (succeeded(priced))
+        priced->widenings = widenings;
+      return priced;
+    }
+    std::optional<size_t> cap = replicationCap(unit, budget.maxBytes);
+    if (cap && *cap == unit.maskDigits.size())
+      return unit.op->emitError()
+             << "the unit's mask frontier has no plan even within a budget of "
+             << *budget.maxBytes << " bytes per device, where declining fits";
+    budget.maxBytes = *budget.maxBytes > most / 2 ? most : *budget.maxBytes * 2;
+    ++widenings;
+    ++statistics.widened;
+  }
+}
+
+FailureOr<std::vector<CostCache::UnitEntry::Term>>
+MaskFrontiers::terms(const FlatPlanUnit &asking, const FrontierPrice &price,
+                     const MeshCostParams &links) {
+  assert(price.plan && price.frontier && price.member &&
+         "only a price with a plan has terms");
+  const MaskFrontier &frontier = *frontierList[*price.frontier];
+  const FrontierMember &member = frontier.members[*price.member];
+  const FlatPlan &plan = *price.plan;
+  MeshCostParams moved = movedLinks(frontier, price.axisOf, links);
+
+  // A step on the solving unit's axes moved onto the asking unit's. Axes
+  // outside the key have extent 1, so no step touches them.
+  DenseMap<size_t, size_t> askingAxisOf;
+  for (auto [solvingAxis, askingAxis] :
+       llvm::zip_equal(frontier.key.axisOf, price.axisOf))
+    askingAxisOf[solvingAxis] = askingAxis;
+  auto moveBack = [&](const PrimitiveStep &step) {
+    PrimitiveStep onAsking = step;
+    for (StepAtom &atom : onAsking.atoms) {
+      assert(askingAxisOf.contains(atom.axis) &&
+             "a relayout's atoms lie on the key's axes");
+      atom.axis = askingAxisOf.at(atom.axis);
+    }
+    // Per physical axis, as `volume` and `rho` are indexed.
+    auto moveEntries = [&](const std::vector<double> &entries,
+                           std::vector<double> &into) {
+      std::fill(into.begin(), into.end(), 0.0);
+      for (auto [axis, entry] : llvm::enumerate(entries)) {
+        if (entry == 0)
+          continue;
+        assert(askingAxisOf.contains(axis) &&
+               "a relayout moves data only on the key's axes");
+        into[askingAxisOf.at(axis)] = entry;
+      }
+    };
+    moveEntries(step.volume, onAsking.volume);
+    moveEntries(step.rho, onAsking.rho);
+    return onAsking;
+  };
+
+  std::vector<CostCache::UnitEntry::Term> terms;
+  [[maybe_unused]] double total = 0;
+  size_t runs = plan.runs.size();
+  size_t relayout = 0;
+  for (size_t boundary = 0; boundary <= runs; ++boundary) {
+    const Layout &before =
+        boundary == 0 ? asking.lin : plan.runs[boundary - 1].layout;
+    const Layout &after =
+        boundary == runs ? asking.lout : plan.runs[boundary].layout;
+    for (; relayout < member.relayouts.size() &&
+           member.relayoutBoundary[relayout] == boundary;
+         ++relayout) {
+      CostCache::UnitEntry::Term term{
+          "relayout", "", formatLayout(before) + " -> " + formatLayout(after),
+          0};
+      std::shared_ptr<const std::vector<PrimitiveStep>> steps;
+      FailureOr<double> latency =
+          priceForm(member.relayouts[relayout], moved, asking.op, &steps);
+      if (failed(latency))
+        return failure();
+      term.latency = *latency;
+      if (steps) {
+        auto onAsking = std::make_shared<std::vector<PrimitiveStep>>();
+        for (const PrimitiveStep &step : *steps)
+          onAsking->push_back(moveBack(step));
+        [[maybe_unused]] auto onAskingMesh = [&](const StepAtom &atom) {
+          return llvm::any_of(asking.contract.mesh.digits,
+                              [&](const distributed::MeshDigit &digit) {
+                                return digit.axis == atom.axis &&
+                                       uint64_t(digit.stride) == atom.stride;
+                              });
+        };
+        assert(llvm::all_of(*onAsking,
+                            [&](const PrimitiveStep &step) {
+                              return llvm::all_of(step.atoms, onAskingMesh);
+                            }) &&
+               "a moved step's atoms are mesh digits of the asking unit");
+        term.steps = std::move(onAsking);
+      }
+      total += term.latency;
+      terms.push_back(std::move(term));
+    }
+    if (boundary == runs)
+      break;
+    const Layout &layout = plan.runs[boundary].layout;
+    terms.push_back({"run", "",
+                     formatLayout(layout) + " -> " + formatLayout(layout),
+                     member.runKernels[boundary]});
+    total += member.runKernels[boundary];
+  }
+  assert(relayout == member.relayouts.size() &&
+         "every kept relayout sits at a boundary of the plan");
+  assert(pricesAgree(total, price.cost) && "a price's terms sum to it");
+  return terms;
 }
 
 } // namespace mlir::enzyme::distributed::lns

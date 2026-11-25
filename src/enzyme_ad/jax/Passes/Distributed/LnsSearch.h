@@ -10,6 +10,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPartCache.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/MaskFrontier.h"
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Support/LLVM.h"
@@ -181,35 +182,50 @@ struct SearchProgress {
   const Scored *best = nullptr;
 };
 
+// How the search prices derivation units: under their fixed plans, or under
+// UnitPlans::Guide from their mask frontiers within budgetDoublings
+// (GuideUnitOptions). The defaults are untuned.
+struct UnitPricing {
+  UnitPlans plans = UnitPlans::Fixed;
+  int budgetDoublings = 1;
+  // keepUnitKeys is ignored: the search reads one unit op under many
+  // contracts.
+  FrontierOptions frontier;
+};
+
 // What pricing a plan needs, built once per search, and the memo of the plans
 // met so far.
 class Evaluator {
 public:
   // Builds the digit program, the factors bound plans are written with, the
-  // prepared program and its cost query (units under their fixed plans), the
+  // prepared program and its cost query (units priced by `units`), the
   // device order, the machine (default MachineOptions), an empty part cache
   // in `partCacheMode`, and the same at the median link for the assignment.
-  // Fails with the builders' errors. Under the module's
+  // Under UnitPlans::Guide both queries share one MaskFrontiers (default
+  // StoreOptions). Fails with the builders' errors. Under the module's
   // distributed.logging_root, every plan evaluated for the first time is
   // logged there, which needs the module's logical axes to carry the
   // distributed.logging_id the logical-axes log stamps.
   static FailureOr<std::unique_ptr<Evaluator>>
   build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
-        bool failOnBadCandidate, PartCacheMode partCacheMode);
+        bool failOnBadCandidate, PartCacheMode partCacheMode,
+        const UnitPricing &units = {});
 
   // The plan's record: from the memo if the plan was met before (by planId),
   // else bound by `bind` (the start binding), priced part by part and rolled
   // out, then, with `walk`, walked from there by mcpWalk. `plan` must be
   // legal.
   //
-  // A plan is infeasible when a unit its fixed plan refuses is part of it.
-  // Any other part that can't be priced makes a bad candidate: with
-  // fail-on-bad-candidate it fails the evaluation with an error, otherwise
+  // A plan is infeasible when a unit its fixed plan refuses is part of it, or
+  // under UnitPlans::Guide a unit whose budget is below its tile. Any other
+  // part that can't be priced, a guide unit's included, makes a bad candidate:
+  // with fail-on-bad-candidate it fails the evaluation with an error, otherwise
   // the plan is infeasible and counted as failed. A binding the walk rates is
   // classified the same way, except that a bad one with fail-on-bad-candidate
   // off only rates infinite and is counted as a bad trial. A rollout whose
-  // simulation stops, or a part-cache=check read whose cached part differs
-  // from a fresh one, fails the evaluation with an error.
+  // simulation stops, a part-cache=check read whose cached part differs from
+  // a fresh one, or a frontier-check price that differs from its unit's
+  // term-by-term price, fails the evaluation with an error.
   //
   // Under a logging root, a plan evaluated for the first time gets
   // Candidates/<uid>/info.json and parts.json once, at its record binding, a
@@ -257,6 +273,10 @@ public:
   }
   const PartCache &getPartCache() const { return partCache; }
   const PartCache &getMedianPartCache() const { return medianPartCache; }
+  // The mask frontiers' work under UnitPlans::Guide; null otherwise.
+  const FrontierStats *getFrontierStats() const {
+    return frontiers ? &frontiers->stats() : nullptr;
+  }
 
 private:
   // A binding priced part by part.
@@ -282,14 +302,16 @@ private:
             std::shared_ptr<LeafFactors> factors, PreparedProgram prepared,
             ProgramOrder order, Machine machine,
             llvm::StringRef dumpKernelModulesTo, bool failOnBadCandidate,
-            PartCacheMode partCacheMode);
+            PartCacheMode partCacheMode, const UnitPricing &units);
 
   ModuleOp module;
   std::optional<std::string> loggingRoot;
   DigitProgram program;
   std::shared_ptr<LeafFactors> factors;
-  // `query` is built from `prepared`'s setup, so it is declared after it.
+  // `query` is built from `prepared`'s setup, and reads `frontiers`, so it is
+  // declared after them.
   PreparedProgram prepared;
+  std::unique_ptr<MaskFrontiers> frontiers;
   KernelCostQuery query;
   // The assignment's program and query, at the median link. The median cache
   // needs a program of its own because PartCache hands its program to
@@ -413,6 +435,7 @@ struct LnsOptions {
   std::string dumpKernelModulesTo;
   bool failOnBadCandidate = true;
   PartCacheMode partCache = PartCacheMode::On;
+  UnitPricing units;
 };
 
 // Searches `module`'s plans and returns the best one's decisions. Fails, with
@@ -429,7 +452,12 @@ struct LnsOptions {
 // bindings and of the nothing-sharded plan), what the start bindings'
 // assignments did (`assignment`: `solved`, `skipped`, `fallbacks` and `moved`),
 // and the uses of every built destroy and repair kind, enabled or not
-// (`destroys`: `used` and `unavailable`; `repairs`: `used`).
+// (`destroys`: `used` and `unavailable`; `repairs`: `used`). Under
+// UnitPlans::Guide it adds the mask frontiers' work (`units`: `frontiers`,
+// `frontier_solves`, `prices`, `memo_hits`, `checks` and `widened`, the
+// budget doublings of empty frontiers) and their build times
+// (`cpu_seconds.units`: `stores`, the guide-store requests, and `frontiers`,
+// the frontier builds less those).
 FailureOr<LnsWinner> runLnsStrategy(ModuleOp module, const LnsOptions &options);
 
 } // namespace mlir::enzyme::distributed::lns

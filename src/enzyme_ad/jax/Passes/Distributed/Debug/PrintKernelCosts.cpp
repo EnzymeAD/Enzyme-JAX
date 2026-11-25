@@ -21,7 +21,12 @@ struct PrintKernelCostsPass
     std::optional<UnitPlans> source = parseUnitPlans(unitPlans);
     if (!source) {
       getOperation().emitError() << "unknown unit-plans '" << unitPlans
-                                 << "' (known: fixed, explored)";
+                                 << "' (known: fixed, explored, guide)";
+      return signalPassFailure();
+    }
+    if (*source == UnitPlans::Guide) {
+      getOperation().emitError()
+          << "not yet implemented: unit-plans=guide outside the plan search";
       return signalPassFailure();
     }
     SmallVector<DistributedKernelOp> kernels;

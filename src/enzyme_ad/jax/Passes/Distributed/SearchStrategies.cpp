@@ -1716,18 +1716,29 @@ struct DistributedSearchStrategiesPass
       llvm::raw_string_ostream(text) << llvm::format("%g", value);
       return text;
     };
+    std::optional<UnitPlans> unitPlansSource = parseUnitPlans(unitPlans);
+    if (!lns && unitPlansSource == UnitPlans::Guide)
+      return moduleOp.emitError()
+             << "distributed-search-strategies: unit-plans=guide prices "
+                "units from their mask frontiers, which only strategy=lns "
+                "reads";
     if (lns) {
-      std::optional<UnitPlans> unitPlansSource = parseUnitPlans(unitPlans);
       if (!unitPlansSource)
         return moduleOp.emitError()
                << "distributed-search-strategies: unknown "
                   "unit-plans '"
-               << unitPlans << "' (known: fixed, explored)";
+               << unitPlans << "' (known: fixed, explored, guide)";
       if (*unitPlansSource == UnitPlans::Explored)
         return moduleOp.emitError()
                << "distributed-search-strategies: strategy=lns prices units "
-                  "under their fixed plans only, so unit-plans=explored is "
-                  "not supported";
+                  "under their fixed plans or their guide only, so "
+                  "unit-plans=explored is not supported";
+      // As tile-doublings: every shift of an int64 tile stays defined.
+      if (*unitPlansSource == UnitPlans::Guide &&
+          (unitBudgetDoublings < -62 || unitBudgetDoublings > 62))
+        return moduleOp.emitError()
+               << "distributed-search-strategies: unit-budget-doublings "
+               << unitBudgetDoublings.getValue() << " is outside -62 to 62";
       if (!lns::parsePartCacheMode(partCache))
         return moduleOp.emitError()
                << "distributed-search-strategies: unknown part-cache '"
@@ -1776,6 +1787,11 @@ struct DistributedSearchStrategiesPass
       noteIgnored(checkParts);
       noteIgnored(dumpCandidates);
       noteIgnored(checkUnitPrices);
+      if (unitPlansSource != UnitPlans::Guide) {
+        noteIgnored(unitBudgetDoublings);
+        noteIgnored(frontierSamples);
+        noteIgnored(frontierCheck);
+      }
     } else {
       noteIgnored(searchRollouts);
       noteIgnored(searchMoves);
@@ -1787,6 +1803,9 @@ struct DistributedSearchStrategiesPass
       noteIgnored(bindingStart);
       noteIgnored(lnsDestroys);
       noteIgnored(lnsRepairs);
+      noteIgnored(unitBudgetDoublings);
+      noteIgnored(frontierSamples);
+      noteIgnored(frontierCheck);
     }
     if (!ignored.empty())
       moduleOp.emitWarning()
@@ -1814,6 +1833,10 @@ struct DistributedSearchStrategiesPass
     std::string error;
     options.settings.destroys = *lns::parseDestroyKinds(lnsDestroys, error);
     options.settings.repairs = *lns::parseRepairKinds(lnsRepairs, error);
+    options.units.plans = *parseUnitPlans(unitPlans);
+    options.units.budgetDoublings = unitBudgetDoublings;
+    options.units.frontier.samples = frontierSamples;
+    options.units.frontier.check = frontierCheck;
 
     // The same search-wide logs as MCTS writes, before the search: the
     // candidate logs read the logging ids the logical-axes log stamps.

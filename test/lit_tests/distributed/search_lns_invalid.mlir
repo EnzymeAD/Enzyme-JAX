@@ -5,13 +5,23 @@
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=beam" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_STRATEGY
 // UNKNOWN_STRATEGY: error: distributed-search-strategies: unknown strategy 'beam' (known: mcts, lns)
 
-// The LNS prices units under their fixed plans only.
+// The LNS prices units under their fixed plans or their guide only.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns unit-plans=explored" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EXPLORED_UNITS
-// EXPLORED_UNITS: error: distributed-search-strategies: strategy=lns prices units under their fixed plans only, so unit-plans=explored is not supported
+// EXPLORED_UNITS: error: distributed-search-strategies: strategy=lns prices units under their fixed plans or their guide only, so unit-plans=explored is not supported
 
 // An unknown unit-plans source is an error under the LNS too.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns unit-plans=cheapest" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_UNIT_PLANS
-// UNKNOWN_UNIT_PLANS: error: distributed-search-strategies: unknown unit-plans 'cheapest' (known: fixed, explored)
+// UNKNOWN_UNIT_PLANS: error: distributed-search-strategies: unknown unit-plans 'cheapest' (known: fixed, explored, guide)
+
+// Only the LNS reads mask frontiers.
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=mcts unit-plans=guide" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=GUIDE_MCTS
+// GUIDE_MCTS: error: distributed-search-strategies: unit-plans=guide prices units from their mask frontiers, which only strategy=lns reads
+
+// A unit budget whose tile shift would leave int64.
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns unit-plans=guide unit-budget-doublings=63" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BUDGET_ABOVE
+// BUDGET_ABOVE: error: distributed-search-strategies: unit-budget-doublings 63 is outside -62 to 62
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns unit-plans=guide unit-budget-doublings=-63" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BUDGET_BELOW
+// BUDGET_BELOW: error: distributed-search-strategies: unit-budget-doublings -63 is outside -62 to 62
 
 // An unknown part-cache mode.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns part-cache=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_PART_CACHE
@@ -56,9 +66,13 @@
 // RUN: enzymexlamlir-opt --distributed-search-strategies="strategy=lns search-rollouts=2 search-samples=5 uct-c=1.0 check-parts=all" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=IGNORED_UNDER_LNS
 // IGNORED_UNDER_LNS: warning: distributed-search-strategies: strategy=lns ignores search-samples, uct-c, check-parts
 
+// The guide's options are ignored under the fixed plans, with a warning.
+// RUN: enzymexlamlir-opt --distributed-search-strategies="strategy=lns search-rollouts=2 unit-budget-doublings=2 frontier-samples=1 frontier-check=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=GUIDE_IGNORED
+// GUIDE_IGNORED: warning: distributed-search-strategies: strategy=lns ignores unit-budget-doublings, frontier-samples, frontier-check
+
 // LNS options given to MCTS are ignored, with a warning; the search runs.
-// RUN: enzymexlamlir-opt --distributed-search-strategies="search-samples=2 search-rollouts=5 patience=3 binding-start=first-fit lns-destroys=blamed lns-repairs=random" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=IGNORED_UNDER_MCTS
-// IGNORED_UNDER_MCTS: warning: distributed-search-strategies: strategy=mcts ignores search-rollouts, patience, binding-start, lns-destroys, lns-repairs
+// RUN: enzymexlamlir-opt --distributed-search-strategies="search-samples=2 search-rollouts=5 patience=3 binding-start=first-fit lns-destroys=blamed lns-repairs=random unit-budget-doublings=99 frontier-check=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=IGNORED_UNDER_MCTS
+// IGNORED_UNDER_MCTS: warning: distributed-search-strategies: strategy=mcts ignores search-rollouts, patience, binding-start, lns-destroys, lns-repairs, unit-budget-doublings, frontier-check
 
 module {
   %a_axis = distributed.LogicalMeshAxes 2 : <2>

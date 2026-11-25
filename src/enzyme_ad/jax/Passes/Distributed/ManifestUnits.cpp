@@ -460,7 +460,15 @@ struct ManifestUnitsPass
     if (!source) {
       emitError(getOperation().getLoc())
           << "distributed-manifest-units: unknown unit-plans '" << unitPlans
-          << "' (known: fixed, explored)";
+          << "' (known: fixed, explored, guide)";
+      return signalPassFailure();
+    }
+    // Even without units, so that a pipeline asking for it fails on any input.
+    if (*source == UnitPlans::Guide) {
+      emitError(getOperation().getLoc())
+          << "distributed-manifest-units: the units were priced from their "
+             "guide, whose plans this pass cannot lower until their "
+             "promotion";
       return signalPassFailure();
     }
     if (units.empty())

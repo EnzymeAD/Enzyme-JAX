@@ -11,7 +11,10 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Lookup.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/UnitPlan.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/MaskFrontier.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/UnitExplorer.h"
+
+#include <algorithm>
 
 namespace mlir::enzyme::distributed {
 
@@ -63,6 +66,14 @@ KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
     KernelCost cost{std::nullopt, fingerprint->error, /*cached=*/false};
     cost.unit = CostCache::UnitEntry();
     cost.unit->rejection = fingerprint->error;
+    return cost;
+  }
+  if (succeeded(contract) && unitPlans == UnitPlans::Guide) {
+    FailureOr<CostCache::UnitEntry> priced = guideUnit(op, *contract);
+    CostCache::UnitEntry entry =
+        succeeded(priced) ? std::move(*priced) : rejected();
+    KernelCost cost{entry.latency, entry.rejection, /*cached=*/false};
+    cost.unit = std::move(entry);
     return cost;
   }
   FailureOr<std::string> key = failure();
@@ -160,6 +171,44 @@ LogicalResult KernelCostQuery::checkExploredUnit(
     return failure();
   return cache.checkEntryPrice(query->key, *entry.exploreEntry, query->binding,
                                query->volume, *entry.latency, op->getLoc());
+}
+
+FailureOr<CostCache::UnitEntry>
+KernelCostQuery::guideUnit(Operation *op, const TermAssignment &contract) {
+  assert(guide.frontiers &&
+         "a guide query has frontiers until solve mode arrives with finishing");
+  FailureOr<FlatPlanUnit> unit = getFlatPlanUnit(op, contract);
+  if (failed(unit))
+    return failure();
+  CostCache::UnitEntry entry;
+  entry.source = CostCache::UnitEntry::Source::Guide;
+  lns::PathBudget budget = lns::tileBudget(*unit, guide.budgetDoublings);
+  // Below the unit's unreplicated tile no layout fits.
+  if (guide.budgetDoublings < 0) {
+    entry.refused = true;
+    entry.rejection = "the unit's budget of " +
+                      std::to_string(*budget.maxBytes) +
+                      " bytes per device is below its unreplicated tile";
+    return entry;
+  }
+  // The unit may always hold what it is handed and hands on.
+  budget.maxBytes = std::max({*budget.maxBytes, layoutBytes(*unit, unit->lin),
+                              layoutBytes(*unit, unit->lout)});
+  FailureOr<lns::FrontierPrice> priced =
+      guide.frontiers->priceWidened(*unit, budget, meshParams);
+  if (failed(priced))
+    return failure();
+  FailureOr<std::vector<CostCache::UnitEntry::Term>> terms =
+      guide.frontiers->terms(*unit, *priced, meshParams);
+  if (failed(terms))
+    return failure();
+  entry.terms = std::move(*terms);
+  entry.flatPlan = std::make_shared<const FlatPlan>(std::move(*priced->plan));
+  entry.member = priced->member;
+  entry.peakReplication = priced->peak.replication;
+  entry.peakBytes = priced->peak.bytes;
+  entry.latency = priced->cost;
+  return entry;
 }
 
 FailureOr<CostCache::UnitEntry>

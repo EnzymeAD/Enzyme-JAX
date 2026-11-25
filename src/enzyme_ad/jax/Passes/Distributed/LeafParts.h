@@ -175,6 +175,9 @@ LeafCost sumLeafCost(const LeafParts &parts);
 // (describeUnitMismatch), and the other parts one to one.
 SmallVector<std::string> describePartsMismatch(const LeafParts &leaf,
                                                const LeafParts &bound);
+// Two reads of one kernel; when both are unit parts, also their plans (a guide
+// plan and its frontier member) and their terms' kinds, latencies and step
+// atoms' axes.
 SmallVector<std::string> describeKernelMismatch(const KernelPart &leaf,
                                                 const KernelPart &bound);
 SmallVector<std::string>
