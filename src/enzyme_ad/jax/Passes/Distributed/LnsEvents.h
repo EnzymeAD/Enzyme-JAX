@@ -236,8 +236,12 @@ groupShares(const Machine &machine, const CommEvent &comm,
             llvm::function_ref<double(unsigned axis)> roundLatency);
 
 // Nanoseconds `share` takes on `link`: its rounds at the link's round latency
-// plus its bytes over the link's bandwidth.
-double shareSeconds(const Link &link, const GroupShare &share);
+// plus the slower of its bytes over the link's bandwidth and its memory traffic
+// (eventMemoryFactor times its bytes) over `machine`'s memory channel. This is
+// aloneSeconds' rule on one link, so an event's shares on one link sum to its
+// aloneSeconds less its launch.
+double shareSeconds(const Machine &machine, const Link &link,
+                    const GroupShare &share);
 
 } // namespace mlir::enzyme::distributed::lns
 

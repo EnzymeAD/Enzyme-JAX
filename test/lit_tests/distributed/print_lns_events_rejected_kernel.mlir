@@ -1,5 +1,6 @@
 // RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --verify-each --distributed-print-plan-digits="plan=0;2 binding=0,1 events=true" %s -o /dev/null 2>&1 | FileCheck %s
 // RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --verify-each --distributed-print-plan-digits="plan=0;2 unbound-events=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNBOUND
+// RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --verify-each --distributed-print-plan-digits="plan=0;2 assignment=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FALLBACK
 
 // negative_events_rejected_kernel: a kernel the per-device lowering rejects
 // (see search_kernel_rejection.mlir) makes the plan infeasible. Its first and
@@ -15,6 +16,11 @@
 // list is the same rejection.
 // UNBOUND: remark: unbound events infeasible: kernel at {{.*}} can't be priced:
 // UNBOUND-NOT: shares [
+
+// negative_assignment_rejected_kernel: the same rejection at the median link,
+// so the assignment falls back to first-fit, with no charges.
+// FALLBACK: remark: assignment fallback: kernel at {{.*}} can't be priced: {{.*}}, links alike, first-fit [0 1] binding [0 1]{{$}}
+// FALLBACK-NOT: group 0
 module {
   %a_axis = distributed.LogicalMeshAxes 2 : <2>
   %a = axis.factor %a_axis : !distributed.logical_mesh_axis<2><2, 1>

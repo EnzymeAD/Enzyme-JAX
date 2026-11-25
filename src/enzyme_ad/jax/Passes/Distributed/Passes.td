@@ -1717,6 +1717,31 @@ def PrintPlanDigitsPass
     communication event (empty for a step on no group's mesh digit). Event
     latencies and volumes are the median link's. An infeasible plan gives
     the remark `unbound events infeasible: <reason>` instead.
+
+    With `assignment` (which needs a legal `plan` and no `binding`, else it
+    is an error), the plan's starting binding (lns::assign) is reported in
+    one more remark: its parts read under its first-fit binding at the median
+    link, each group charged on each mesh digit of its prime the time of its
+    unbound shares there (lns::assignmentCharges), and each prime's groups
+    assigned to mesh digits by lns::hungarian:
+
+      assignment solved|fallback: <reason>, links differ|alike, first-fit [<m> ...] binding [<m> ...]
+        group <g> <prime>:{<axes>}: [<m>: <ns> ...]
+
+    with a `group` line per group when solved, its prime's mesh digits
+    rising. Bindings are canonical and list each group's mesh digit in the
+    order `plan` lists its groups. A plan whose parts can't be read or whose
+    unbound events are infeasible falls back to first-fit, with the reason.
+    Alike links are solved too: the print never skips them.
+
+    With `hungarian`, whether or not a `plan` is given, the solver's answer
+    on the given matrix is reported as
+
+      hungarian [<column per row> ...] total <cost>
+
+    An empty `hungarian` value leaves the option unset. A ragged or empty
+    matrix (such as `;`), more rows than columns, or an entry that is not a
+    finite number is an error.
   }];
   let dependentDialects = [
     "enzyme::distributed::DistributedDialect", "enzyme::axis::AxisDialect",
@@ -1752,6 +1777,13 @@ def PrintPlanDigitsPass
     Option<"unboundEvents", "unbound-events", "bool", "false",
            "Report the events of `plan` before it has a binding, with each "
            "communication step's shares by group.">,
+    Option<"assignment", "assignment", "bool", "false",
+           "Report the starting assignment of `plan` with its charges by "
+           "group and mesh digit.">,
+    Option<"hungarian", "hungarian", "std::string", "\"\"",
+           "Solve the matrix `<r0c0>,<r0c1>,...;<r1c0>,...` (no more rows "
+           "than columns, finite entries) by lns::hungarian and report its "
+           "columns and total.">,
     Option<"vectorWidth", "vector-width", "uint64_t", "1024",
            "The machine's elements per pipelined block; untuned "
            "default. Must be positive.">,

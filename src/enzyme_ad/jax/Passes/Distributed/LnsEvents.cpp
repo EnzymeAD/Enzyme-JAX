@@ -517,8 +517,12 @@ groupShares(const Machine &machine, const CommEvent &comm,
   return shares;
 }
 
-double shareSeconds(const Link &link, const GroupShare &share) {
-  return share.rounds * link.roundLatency + share.bytes / link.bandwidth;
+double shareSeconds(const Machine &machine, const Link &link,
+                    const GroupShare &share) {
+  double memory = machine.eventMemoryFactor * share.bytes /
+                  machine.channels[machine.memory].capacity;
+  return share.rounds * link.roundLatency +
+         std::max(share.bytes / link.bandwidth, memory);
 }
 
 } // namespace mlir::enzyme::distributed::lns

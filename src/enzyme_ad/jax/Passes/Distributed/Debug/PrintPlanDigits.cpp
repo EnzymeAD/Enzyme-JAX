@@ -3,8 +3,10 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ApplyDecisions.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsAssignment.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsPartCache.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsWalk.h"
@@ -59,6 +61,9 @@ struct PrintPlanDigitsPass
     if (order && failed(printOrder()))
       return signalPassFailure();
 
+    if (!hungarian.empty() && failed(printHungarian()))
+      return signalPassFailure();
+
     if (leaf && (plan.empty() || binding.empty())) {
       moduleOp.emitError() << "leaf needs a plan and a binding";
       return signalPassFailure();
@@ -81,6 +86,10 @@ struct PrintPlanDigitsPass
     }
     if (unboundEvents && (plan.empty() || !binding.empty())) {
       moduleOp.emitError() << "unbound-events needs a plan and no binding";
+      return signalPassFailure();
+    }
+    if (assignment && (plan.empty() || !binding.empty())) {
+      moduleOp.emitError() << "assignment needs a plan and no binding";
       return signalPassFailure();
     }
     if (plan.empty()) {
@@ -120,6 +129,14 @@ struct PrintPlanDigitsPass
         return signalPassFailure();
       }
       if (failed(printUnboundEvents(*program, *parsedPlan)))
+        return signalPassFailure();
+    }
+    if (assignment) {
+      if (lns::legality(*program, *parsedPlan)) {
+        moduleOp.emitError() << "assignment needs a legal plan";
+        return signalPassFailure();
+      }
+      if (failed(printAssignment(*program, *parsedPlan)))
         return signalPassFailure();
     }
     if (!leaf && !events && !rollout)
@@ -347,6 +364,108 @@ struct PrintPlanDigitsPass
                    << general(share.bytes) << " B";
           },
           " ");
+      remark << "]";
+    }
+    return success();
+  }
+
+  // Remarks the column lns::hungarian gives each row of the `hungarian`
+  // option's matrix and the total cost, after checking the matrix is one the
+  // solver takes.
+  LogicalResult printHungarian() {
+    ModuleOp moduleOp = getOperation();
+    SmallVector<StringRef> rowTexts;
+    StringRef(hungarian).split(rowTexts, ';');
+    if (llvm::all_of(rowTexts,
+                     [](StringRef text) { return text.trim().empty(); }))
+      return moduleOp.emitError() << "hungarian's matrix is empty";
+    SmallVector<double> cost;
+    size_t columns = 0;
+    for (auto [row, rowText] : llvm::enumerate(rowTexts)) {
+      SmallVector<StringRef> entries;
+      rowText.split(entries, ',');
+      if (row == 0)
+        columns = entries.size();
+      else if (entries.size() != columns)
+        return moduleOp.emitError()
+               << "hungarian's row " << row << " has " << entries.size()
+               << " entries, row 0 has " << columns;
+      for (StringRef entry : entries) {
+        double value;
+        if (entry.trim().getAsDouble(value) || !std::isfinite(value))
+          return moduleOp.emitError() << "hungarian's entry '" << entry.trim()
+                                      << "' is not a finite number";
+        cost.push_back(value);
+      }
+    }
+    size_t rows = rowTexts.size();
+    if (rows > columns)
+      return moduleOp.emitError()
+             << "hungarian's matrix has " << rows << " rows, more than its "
+             << columns << " columns";
+
+    SmallVector<unsigned> assigned = lns::hungarian(cost, rows, columns);
+    double total = 0;
+    for (auto [row, column] : llvm::enumerate(assigned))
+      total += cost[row * columns + column];
+    moduleOp.emitRemark() << "hungarian [" << formatList(assigned) << "] total "
+                          << general(total);
+    return success();
+  }
+
+  // Remarks `given`'s assignment (lns::assign, never skipping alike links):
+  // its parts read at the median link through a part cache in off mode, and,
+  // when solved, each group's charges on its prime's mesh digits.
+  LogicalResult printAssignment(const lns::DigitProgram &program,
+                                const lns::Plan &given) {
+    ModuleOp moduleOp = getOperation();
+    lns::LeafFactors factors(moduleOp, program);
+    FailureOr<PreparedProgram> prepared = PreparedProgram::build(moduleOp);
+    if (failed(prepared))
+      return failure();
+    PreparedProgram median = lns::preparedAtMedianLink(std::move(*prepared));
+    KernelCostQuery query(median.setup, median.meshParams);
+    FailureOr<lns::ProgramOrder> order = lns::ProgramOrder::build(moduleOp);
+    if (failed(order))
+      return failure();
+    lns::Machine built = lns::Machine::build(
+        *findUniquePhysicalMesh(moduleOp), program,
+        lns::MachineOptions{eventMemoryFactor, vectorWidth});
+    lns::OpAxes axes = lns::OpAxes::build(median, *order, program);
+    lns::PartCache cache(median, query, program, axes, lns::PartCacheMode::Off);
+    FailureOr<lns::Assignment> result =
+        lns::assign(program, factors, *order, built, cache, given,
+                    /*skipAlikeLinks=*/false);
+    assert(succeeded(result) && "an off-mode part cache has no check failure");
+
+    InFlightDiagnostic remark = moduleOp.emitRemark();
+    remark << "assignment ";
+    switch (result->kind) {
+    case lns::Assignment::Kind::Solved:
+      remark << "solved";
+      break;
+    case lns::Assignment::Kind::Skipped:
+      remark << "skipped";
+      break;
+    case lns::Assignment::Kind::Fallback:
+      remark << "fallback: " << *result->fallbackReason;
+      break;
+    }
+    remark << ", links "
+           << (lns::linksDiffer(program, built, given) ? "differ" : "alike")
+           << ", first-fit [" << formatList(result->firstFit) << "] binding ["
+           << formatList(result->binding) << "]";
+    for (auto [index, charges] : llvm::enumerate(result->charges)) {
+      const lns::Group &group = given.groups[index];
+      remark << "\n  group " << index << " " << group.prime << ":{"
+             << formatList(group.axes, ",") << "}: [";
+      bool first = true;
+      for (auto [meshDigit, charge] : llvm::enumerate(charges)) {
+        if (!std::isfinite(charge))
+          continue;
+        remark << (first ? "" : " ") << meshDigit << ": " << general(charge);
+        first = false;
+      }
       remark << "]";
     }
     return success();
