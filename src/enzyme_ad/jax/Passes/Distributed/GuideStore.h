@@ -23,6 +23,12 @@
 // The shape is solved at several link settings: the median link on every
 // physical axis, then key-seeded draws of the machine's own links. Each
 // distinct setting has one PathPricing for the context's life.
+//
+// A store keeps pools of flat plans, one per degree, its members free of any
+// mask: a member's layouts are over slots, and placing it on a unit of that
+// degree puts each slot on one of the unit's mask digits. The top degree's
+// pool is grown from the family masks' seeds by refinement rounds of the path
+// solver (buildTopPool).
 namespace mlir::enzyme::distributed::lns {
 
 // What a store is keyed by besides the machine, read off a released unit. The
@@ -116,6 +122,101 @@ SmallVector<MeshCostParams> linkSettings(const CostSetup &setup,
 // Not thread-safe: every caller at `params` gets the same PathPricing, whose
 // query and relayout memo aren't safe to use concurrently.
 PathPricing &pricingAt(const CostSetup &setup, const MeshCostParams &params);
+
+// How a store is built. The defaults are untuned.
+struct StoreOptions {
+  // Refinement rounds over every family mask of a degree.
+  size_t rounds = 2;
+  // Key-seeded link draws per family mask besides the median link.
+  size_t samples = 4;
+  // Widening rounds of each refinement solve.
+  size_t widenRounds = 10;
+  // The cheapest placed members whose layouts enter a mask's own alphabet.
+  size_t topMembers = 8;
+  // Whether the build's relayout prices verify their scratch IR
+  // (KernelCostQuery::setScratchVerification). Off by default: in a dbg build
+  // the check is most of a refinement solve's time, and every other caller of
+  // relayout pricing still runs it.
+  bool verifyScratch = false;
+};
+
+// `plan`, a flat plan over slots, at its least form over every permutation of
+// its slots (each run's layout permuted alike), compared run by run as (end,
+// layout). Two plans are equal up to a slot permutation exactly when their
+// canonical forms are equal.
+FlatPlan canonicalPlan(const FlatPlan &plan);
+
+// A pool member at its cheapest placement on a unit.
+struct RankedMember {
+  double price;
+  size_t member;
+  // Per slot w, the unit's mask digit (an index into its maskDigits) it is
+  // placed on.
+  SmallVector<size_t> slots;
+};
+
+// The members of one degree: flat plans over `degree` slots, kept once up to
+// a permutation of slots, in admission order.
+class Pool {
+public:
+  explicit Pool(size_t degree) : degree(degree) {}
+
+  size_t getDegree() const { return degree; }
+  // In canonical form (canonicalPlan).
+  ArrayRef<FlatPlan> getMembers() const { return members; }
+
+  // Adds `plan`, a legal flat plan over `degree` slots, unless a member equals
+  // it up to a slot permutation. Returns whether it was added.
+  bool admit(const FlatPlan &plan);
+
+  // Member `member` with slot w on mask digit `slots[w]`.
+  FlatPlan placed(size_t member, ArrayRef<size_t> slots) const;
+
+  // The `top` cheapest members on `unit` (a unit of `degree` mask digits) at
+  // `pricing`, each at its cheapest placement, cheapest first. Every
+  // placement is tried and priced exactly (FlatPlanPricer). Ties go to the
+  // lower member, then to the placement first in lexicographic order. Fails,
+  // with an error at the unit's op, above 6 mask digits (720 placements per
+  // member) or when a price can't be computed.
+  //
+  // Takes the context's DerivationCache, so the caller must not hold it.
+  FailureOr<SmallVector<RankedMember>>
+  ranked(const FlatPlanUnit &unit, PathPricing &pricing, size_t top) const;
+
+private:
+  size_t degree;
+  SmallVector<FlatPlan> members;
+};
+
+// A mask's own alphabet: the layouts of the `top` cheapest members of `pool`
+// placed on `unit`, with the unit's two ends, and their end hybrids
+// (endHybrids). Fails, and takes the DerivationCache, as Pool::ranked.
+FailureOr<SmallVector<Layout>> ownAlphabet(const Pool &pool,
+                                           const FlatPlanUnit &unit,
+                                           PathPricing &pricing, size_t top);
+
+// A top-degree pool and how it was built.
+struct PoolBuild {
+  Pool pool;
+  // Per member, the round (from 1) that admitted it.
+  SmallVector<size_t> roundOf;
+  // The refinement solves run, and the distinct link settings they ran at.
+  size_t solves = 0;
+  size_t settings = 0;
+};
+
+// The top-degree pool of `released`'s shape on `setup`'s machine. Per round,
+// per family mask of the top degree, per link setting of the mask, the mask's
+// stand-in is solved without replication and widened (widenPath), and the
+// plan found joins the pool. The first round solves over each mask's seed
+// alphabet; later rounds over its own alphabet from the pool as it stands.
+// Fails, with an error at the unit's op, up front above 6 mask digits (as
+// Pool::ranked), or when a solve does.
+//
+// Takes the context's DerivationCache, so the caller must not hold it.
+FailureOr<PoolBuild> buildTopPool(const FlatPlanUnit &released,
+                                  const CostSetup &setup,
+                                  const StoreOptions &options);
 
 } // namespace mlir::enzyme::distributed::lns
 

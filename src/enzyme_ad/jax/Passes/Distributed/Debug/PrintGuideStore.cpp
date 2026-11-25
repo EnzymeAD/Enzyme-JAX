@@ -10,6 +10,7 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/FormatVariadic.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 
@@ -43,9 +44,9 @@ struct PrintGuideStorePass
   void runOnOperation() override {
     ModuleOp moduleOp = getOperation();
     shapes.clear();
-    if (stage != "family") {
+    if (stage != "family" && stage != "pool") {
       moduleOp.emitError() << "unknown `stage` '" << stage
-                           << "': expected `family`";
+                           << "': expected `family` or `pool`";
       return signalPassFailure();
     }
 
@@ -64,7 +65,8 @@ struct PrintGuideStorePass
     for (DistributedKernelOp unit : units) {
       FailureOr<FlatPlanUnit> flatUnit = readUnit(unit);
       ok &= succeeded(flatUnit) &&
-            succeeded(printFamily(unit, *flatUnit, *setup));
+            succeeded(stage == "family" ? printFamily(unit, *flatUnit, *setup)
+                                        : printPool(unit, *flatUnit, *setup));
     }
     if (!ok)
       signalPassFailure();
@@ -168,6 +170,106 @@ struct PrintGuideStorePass
            << " cost " << formatLatency(widened->firstCost) << " -> "
            << formatLatency(widened->solution.cost);
       }
+    }
+    kernel.emitRemark() << text;
+    return success();
+  }
+
+  // The top-degree pool of the unit's shape, then every member ranked on the
+  // first top-degree family mask at the median link, each re-priced through
+  // its materialized plan at its ranked placement and at every other, with
+  // the scratch IR verified.
+  LogicalResult printPool(DistributedKernelOp kernel, const FlatPlanUnit &unit,
+                          const CostSetup &setup) {
+    FlatPlanUnit released = lns::releasedUnit(unit);
+    lns::ShapeKey shape = lns::shapeKeyOf(released);
+    size_t top = released.maskDigits.size();
+    lns::StoreOptions options;
+    options.rounds = rounds;
+    options.samples = samples;
+    options.widenRounds = widenRounds;
+    options.verifyScratch = verifyScratch;
+    FailureOr<lns::PoolBuild> build =
+        lns::buildTopPool(released, setup, options);
+    if (failed(build))
+      return failure();
+    const lns::Pool &pool = build->pool;
+
+    std::string text;
+    llvm::raw_string_ostream os(text);
+    os << "guide store: shape " << shapeIndex(shape) << " degree " << top
+       << " positions " << formatPoint(released.numPositions) << " settings "
+       << build->settings << " solves " << build->solves;
+    for (size_t round = 1; round <= rounds; ++round)
+      os << "\n  round " << round << ": members "
+         << llvm::count_if(build->roundOf,
+                           [&](size_t joined) { return joined <= round; });
+    for (auto [index, member] : llvm::enumerate(pool.getMembers()))
+      os << "\n  member " << index << " round " << build->roundOf[index] << ": "
+         << lns::formatPlan(member);
+
+    // Every member at every slot permutation offered again, to a copy of the
+    // pool: none may join, since each equals a member up to a permutation.
+    lns::Pool offered = pool;
+    size_t tried = 0, readmitted = 0;
+    for (size_t member = 0; member < pool.getMembers().size(); ++member) {
+      SmallVector<size_t> slots = llvm::to_vector(llvm::seq<size_t>(0, top));
+      do {
+        ++tried;
+        readmitted += offered.admit(pool.placed(member, slots));
+      } while (std::next_permutation(slots.begin(), slots.end()));
+    }
+    os << "\n  readmitted " << readmitted << " of " << tried;
+
+    auto [lin, lout] = lns::familyMasks(released, top).front();
+    FlatPlanUnit stand = lns::standIn(released, top, lin, lout);
+    lns::PathPricing &pricing = lns::pricingAt(
+        setup, lns::linkSettings(setup, shape, top, lin, lout, 0).front());
+    assert(pricing.query.getScratchVerification() &&
+           "the build restores the scratch verification");
+    FailureOr<SmallVector<lns::RankedMember>> ranking =
+        pool.ranked(stand, pricing, pool.getMembers().size());
+    if (failed(ranking))
+      return failure();
+    // A placement's price term by term.
+    auto reprice = [&](size_t member,
+                       ArrayRef<size_t> slots) -> FailureOr<double> {
+      FailureOr<PlacedFlatPlan> materialized =
+          materializeFlatPlan(stand, pool.placed(member, slots));
+      if (failed(materialized))
+        return failure();
+      FailureOr<lns::FlatPlanPrice> price =
+          lns::priceFlatPlan(pricing.query, *materialized);
+      if (failed(price))
+        return failure();
+      return price->total;
+    };
+    for (auto [rank, ranked] : llvm::enumerate(*ranking)) {
+      FailureOr<double> price = reprice(ranked.member, ranked.slots);
+      if (failed(price))
+        return failure();
+      if (!lns::pricesAgree(ranked.price, *price))
+        return stand.op->emitError()
+               << "member " << ranked.member << " placed on in "
+               << formatLayout(lin) << " out " << formatLayout(lout)
+               << " costs " << llvm::formatv("{0:f6}", ranked.price)
+               << " ranked but " << llvm::formatv("{0:f6}", *price)
+               << " term by term";
+      os << "\n  ranked " << rank << " member " << ranked.member << " slots [";
+      llvm::interleave(ranked.slots, os, " ");
+      os << "] cost " << formatLatency(ranked.price) << " reprice "
+         << formatLatency(*price);
+      // Every placement of the member, re-priced the same way, so a test can
+      // check that the ranking kept the cheapest.
+      SmallVector<size_t> slots = llvm::to_vector(llvm::seq<size_t>(0, top));
+      do {
+        FailureOr<double> placementPrice = reprice(ranked.member, slots);
+        if (failed(placementPrice))
+          return failure();
+        os << "\n    placement [";
+        llvm::interleave(slots, os, " ");
+        os << "] reprice " << formatLatency(*placementPrice);
+      } while (std::next_permutation(slots.begin(), slots.end()));
     }
     kernel.emitRemark() << text;
     return success();

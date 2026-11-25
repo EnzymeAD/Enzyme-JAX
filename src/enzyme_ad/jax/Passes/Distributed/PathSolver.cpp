@@ -52,6 +52,27 @@ FailureOr<FlatPlanPrice> priceFlatPlan(KernelCostQuery &query,
   return price;
 }
 
+std::string formatPlan(const FlatPlan &plan) {
+  std::string text;
+  llvm::raw_string_ostream os(text);
+  llvm::interleave(
+      plan.runs, os,
+      [&](const FlatPlan::Run &run) {
+        os << formatPoint(run.end) << ":";
+        llvm::interleave(
+            run.layout, os,
+            [&](std::optional<Position> position) {
+              if (position)
+                os << *position;
+              else
+                os << "-";
+            },
+            ",");
+      },
+      ";");
+  return text;
+}
+
 bool pricesAgree(double first, double second) {
   if (first == second)
     return true;
@@ -229,26 +250,64 @@ SmallVector<Layout> canonicalAlphabet(const FlatPlanUnit &unit,
   return sorted;
 }
 
-// `3:4,5;6:1,0`, as the print pass's `plan` option takes it.
-std::string formatPlan(const FlatPlan &plan) {
-  std::string text;
-  llvm::raw_string_ostream os(text);
-  llvm::interleave(
-      plan.runs, os,
-      [&](const FlatPlan::Run &run) {
-        os << formatPoint(run.end) << ":";
-        llvm::interleave(
-            run.layout, os,
-            [&](std::optional<Position> position) {
-              if (position)
-                os << *position;
-              else
-                os << "-";
-            },
-            ",");
-      },
-      ";");
-  return text;
+bool isZeroPoint(const Point &point) {
+  return llvm::all_of(point, [](size_t consumed) { return consumed == 0; });
+}
+
+} // namespace
+
+// The probe derivation a run from `from` to `to` is priced on (see
+// buildTables): its runs end at [from, to, full], an empty first or last run
+// dropped. `run` is the run's index in it and `keys` its terms' interned keys.
+struct RunProbe {
+  FlatPlanShape shape;
+  size_t run;
+  SmallVector<KeyId> keys;
+};
+
+namespace {
+
+// Takes the context's DerivationCache, so the caller must not hold it.
+RunProbe buildRunProbe(const FlatPlanUnit &unit, const Point &from,
+                       const Point &to) {
+  bool fromZero = isZeroPoint(from);
+  Point full(unit.numPositions.begin(), unit.numPositions.end());
+  SmallVector<Point> ends;
+  if (!fromZero)
+    ends.push_back(from);
+  ends.push_back(to);
+  if (to != full)
+    ends.push_back(full);
+  RunProbe probe{buildFlatPlanShape(unit, ends), fromZero ? 0u : 1u, {}};
+  DerivationCache::Access derivation =
+      getDerivationCache(unit.op->getContext()).use();
+  for (size_t term : probe.shape.runTerms[probe.run]) {
+    FailureOr<KeyId> key =
+        derivation.expander.intern(probe.shape.chain.terms[term]);
+    assert(succeeded(key) && "a probe's terms are of registered kinds");
+    probe.keys.push_back(*key);
+  }
+  return probe;
+}
+
+// The probe's run held at `layout`, which holds none of its positions: its
+// dft and twiddles through the pricing's TermPricer.
+FailureOr<double> priceRun(const FlatPlanUnit &unit, const RunProbe &probe,
+                           const Layout &layout, PathPricing &pricing,
+                           DerivationCache::Access &derivation) {
+  FailureOr<std::vector<TermAssignment>> assignments =
+      layOutRun(unit, probe.shape, probe.run, layout);
+  if (failed(assignments))
+    return failure();
+  double price = 0;
+  for (auto [key, assignment] : llvm::zip_equal(probe.keys, *assignments)) {
+    FailureOr<double> term = pricing.termPricer->price(
+        derivation, key, assignment, unit.op->getLoc());
+    if (failed(term))
+      return failure();
+    price += *term;
+  }
+  return price;
 }
 
 // The run and end prices a solve reads, per layout of the canonical
@@ -273,46 +332,21 @@ FailureOr<PathTables> buildTables(const FlatPlanUnit &unit,
                                   ArrayRef<Layout> alphabet,
                                   PathPricing &pricing) {
   MLIRContext *context = unit.op->getContext();
-  Location loc = unit.op->getLoc();
-  size_t full = points.size() - 1;
   PathTables tables;
   for (const Move &move : moves) {
-    SmallVector<Point> ends;
-    if (move.from != 0)
-      ends.push_back(points[move.from]);
-    ends.push_back(points[move.to]);
-    if (move.to != full)
-      ends.push_back(points[full]);
-    size_t run = move.from == 0 ? 0 : 1;
-    FlatPlanShape probe = buildFlatPlanShape(unit, ends);
-
+    RunProbe probe = buildRunProbe(unit, points[move.from], points[move.to]);
     SmallVector<double> &prices = tables.runs.emplace_back(alphabet.size());
     DerivationCache::Access derivation = getDerivationCache(context).use();
-    SmallVector<KeyId> keys;
-    for (size_t term : probe.runTerms[run]) {
-      FailureOr<KeyId> key =
-          derivation.expander.intern(probe.chain.terms[term]);
-      assert(succeeded(key) && "a probe's terms are of registered kinds");
-      keys.push_back(*key);
-    }
     for (auto [index, layout] : llvm::enumerate(alphabet)) {
       if (holdsAny(layout, move.positions)) {
         prices[index] = kInfinity;
         continue;
       }
-      FailureOr<std::vector<TermAssignment>> assignments =
-          layOutRun(unit, probe, run, layout);
-      if (failed(assignments))
+      FailureOr<double> price =
+          priceRun(unit, probe, layout, pricing, derivation);
+      if (failed(price))
         return failure();
-      double price = 0;
-      for (auto [key, assignment] : llvm::zip_equal(keys, *assignments)) {
-        FailureOr<double> term =
-            pricing.termPricer->price(derivation, key, assignment, loc);
-        if (failed(term))
-          return failure();
-        price += *term;
-      }
-      prices[index] = price;
+      prices[index] = *price;
     }
   }
 
@@ -328,6 +362,55 @@ FailureOr<PathTables> buildTables(const FlatPlanUnit &unit,
 }
 
 } // namespace
+
+FlatPlanPricer::FlatPlanPricer(const FlatPlanUnit &unit, PathPricing &pricing)
+    : unit(unit), pricing(pricing) {}
+
+FlatPlanPricer::~FlatPlanPricer() = default;
+
+FailureOr<double> FlatPlanPricer::price(const FlatPlan &plan) {
+  assert(!plan.runs.empty() && "a flat plan has runs");
+  // Every probe first: building one takes the DerivationCache, which the run
+  // prices are read under.
+  SmallVector<const RunProbe *> runProbes;
+  Point from(unit.numPositions.size(), 0);
+  for (const FlatPlan::Run &run : plan.runs) {
+    assert(!holdsAny(run.layout, unit.getRunPositions(from, run.end)) &&
+           "a run's layout holds none of the positions it consumes");
+    std::unique_ptr<RunProbe> &probe = probes[{from, run.end}];
+    if (!probe)
+      probe = std::make_unique<RunProbe>(buildRunProbe(unit, from, run.end));
+    runProbes.push_back(probe.get());
+    from = run.end;
+  }
+
+  double total = 0;
+  {
+    DerivationCache::Access derivation =
+        getDerivationCache(unit.op->getContext()).use();
+    for (auto [run, probe] : llvm::zip_equal(plan.runs, runProbes)) {
+      FailureOr<double> price =
+          priceRun(unit, *probe, run.layout, pricing, derivation);
+      if (failed(price))
+        return failure();
+      total += *price;
+    }
+  }
+  FailureOr<double> enter = pricing.enter(unit, plan.runs.front().layout);
+  FailureOr<double> leave = pricing.leave(unit, plan.runs.back().layout);
+  if (failed(enter) || failed(leave))
+    return failure();
+  total += *enter + *leave;
+  for (auto [previous, next] :
+       llvm::zip(plan.runs, llvm::drop_begin(plan.runs))) {
+    FailureOr<double> change =
+        pricing.change(unit, previous.layout, next.layout);
+    if (failed(change))
+      return failure();
+    total += *change;
+  }
+  return total;
+}
 
 FailureOr<SmallVector<Layout>> everyLayout(const FlatPlanUnit &unit,
                                            size_t maxReplicated) {

@@ -9,11 +9,18 @@
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/Debug.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <random>
+#include <tuple>
+#include <vector>
+
+#define DEBUG_TYPE "guide-store"
 
 namespace mlir::enzyme::distributed::lns {
 
@@ -254,6 +261,234 @@ PathPricing &pricingAt(const CostSetup &setup, const MeshCostParams &params) {
                                                       termPricer);
           });
   return static_cast<OwnedPathPricing *>(state.get())->pricing;
+}
+
+namespace {
+
+// The most mask digits a pool ranks members over: 6! = 720 placements each.
+constexpr size_t kMaxRankedDegree = 6;
+
+// Fails, with an error at `unit`'s op, when `degree` is above
+// kMaxRankedDegree.
+LogicalResult checkRankedDegree(const FlatPlanUnit &unit, size_t degree) {
+  if (degree <= kMaxRankedDegree)
+    return success();
+  return unit.op->emitError()
+         << "a guide store ranks its members over at most " << kMaxRankedDegree
+         << " mask digits; the unit has " << degree;
+}
+
+// Every permutation of 0 .. count - 1, in lexicographic order from the
+// identity.
+SmallVector<SmallVector<size_t>> slotPermutations(size_t count) {
+  SmallVector<size_t> permutation =
+      llvm::to_vector(llvm::seq<size_t>(0, count));
+  SmallVector<SmallVector<size_t>> permutations;
+  do
+    permutations.push_back(permutation);
+  while (std::next_permutation(permutation.begin(), permutation.end()));
+  return permutations;
+}
+
+// `plan` with slot w of every layout on slot `slots[w]`.
+FlatPlan permuted(const FlatPlan &plan, ArrayRef<size_t> slots) {
+  FlatPlan moved = plan;
+  for (auto [run, original] : llvm::zip_equal(moved.runs, plan.runs))
+    for (auto [slot, position] : llvm::enumerate(original.layout))
+      run.layout[slots[slot]] = position;
+  return moved;
+}
+
+bool runLess(const FlatPlan::Run &first, const FlatPlan::Run &second) {
+  return std::tie(first.end, first.layout) <
+         std::tie(second.end, second.layout);
+}
+
+bool samePlan(const FlatPlan &first, const FlatPlan &second) {
+  return llvm::equal(first.runs, second.runs,
+                     [](const FlatPlan::Run &a, const FlatPlan::Run &b) {
+                       return a.end == b.end && a.layout == b.layout;
+                     });
+}
+
+// Sets a pricing's scratch verification for the guard's life, then restores
+// it, so other users of the shared pricing keep their own.
+class ScratchVerificationGuard {
+public:
+  ScratchVerificationGuard(PathPricing &pricing, bool verify)
+      : query(pricing.query), previous(query.getScratchVerification()) {
+    query.setScratchVerification(verify);
+  }
+  ~ScratchVerificationGuard() { query.setScratchVerification(previous); }
+
+private:
+  KernelCostQuery &query;
+  bool previous;
+};
+
+double secondsSince(std::chrono::steady_clock::time_point start) {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+      .count();
+}
+
+} // namespace
+
+FlatPlan canonicalPlan(const FlatPlan &plan) {
+  size_t degree = plan.runs.front().layout.size();
+  FlatPlan least = plan;
+  for (ArrayRef<size_t> slots : slotPermutations(degree)) {
+    FlatPlan candidate = permuted(plan, slots);
+    if (std::lexicographical_compare(candidate.runs.begin(),
+                                     candidate.runs.end(), least.runs.begin(),
+                                     least.runs.end(), runLess))
+      least = std::move(candidate);
+  }
+  return least;
+}
+
+bool Pool::admit(const FlatPlan &plan) {
+  assert(llvm::all_of(plan.runs,
+                      [&](const FlatPlan::Run &run) {
+                        return run.layout.size() == degree;
+                      }) &&
+         "a member's layouts have one entry per slot");
+  FlatPlan canonical = canonicalPlan(plan);
+  if (llvm::any_of(members, [&](const FlatPlan &member) {
+        return samePlan(member, canonical);
+      }))
+    return false;
+  members.push_back(std::move(canonical));
+  return true;
+}
+
+FlatPlan Pool::placed(size_t member, ArrayRef<size_t> slots) const {
+  return permuted(members[member], slots);
+}
+
+FailureOr<SmallVector<RankedMember>>
+Pool::ranked(const FlatPlanUnit &unit, PathPricing &pricing, size_t top) const {
+  assert(unit.maskDigits.size() == degree &&
+         "members are placed on a unit of their degree");
+  if (failed(checkRankedDegree(unit, degree)))
+    return failure();
+  SmallVector<SmallVector<size_t>> placements = slotPermutations(degree);
+  FlatPlanPricer pricer(unit, pricing);
+  SmallVector<RankedMember> ranking;
+  for (size_t member = 0; member < members.size(); ++member) {
+    RankedMember &best = ranking.emplace_back(RankedMember{
+        std::numeric_limits<double>::infinity(), member, placements.front()});
+    for (ArrayRef<size_t> slots : placements) {
+      FailureOr<double> price = pricer.price(placed(member, slots));
+      if (failed(price))
+        return failure();
+      if (*price < best.price) {
+        best.price = *price;
+        best.slots = llvm::to_vector(slots);
+      }
+    }
+  }
+  llvm::stable_sort(ranking, [](const RankedMember &a, const RankedMember &b) {
+    return a.price < b.price;
+  });
+  if (ranking.size() > top)
+    ranking.resize(top);
+  return ranking;
+}
+
+FailureOr<SmallVector<Layout>> ownAlphabet(const Pool &pool,
+                                           const FlatPlanUnit &unit,
+                                           PathPricing &pricing, size_t top) {
+  FailureOr<SmallVector<RankedMember>> ranking =
+      pool.ranked(unit, pricing, top);
+  if (failed(ranking))
+    return failure();
+  SmallVector<Layout> layouts{unit.lin, unit.lout};
+  for (const RankedMember &ranked : *ranking) {
+    FlatPlan placed = pool.placed(ranked.member, ranked.slots);
+    for (FlatPlan::Run &run : placed.runs)
+      layouts.push_back(std::move(run.layout));
+  }
+  return endHybrids(layouts, unit.lin, unit.lout);
+}
+
+FailureOr<PoolBuild> buildTopPool(const FlatPlanUnit &released,
+                                  const CostSetup &setup,
+                                  const StoreOptions &options) {
+  auto buildStart = std::chrono::steady_clock::now();
+  ShapeKey shape = shapeKeyOf(released);
+  size_t top = released.maskDigits.size();
+  // Later rounds rank the pool, so a degree they can't rank is refused before
+  // the first solve.
+  if (failed(checkRankedDegree(released, top)))
+    return failure();
+
+  // Per family mask, what every round solves on.
+  struct MaskSolves {
+    Layout lin, lout;
+    FlatPlanUnit standIn;
+    SmallVector<MeshCostParams> settings;
+    SmallVector<Layout> seed;
+  };
+  std::vector<MaskSolves> masks;
+  SmallVector<std::string> settingKeys;
+  for (auto &[lin, lout] : familyMasks(released, top)) {
+    FlatPlanUnit stand = standIn(released, top, lin, lout);
+    SmallVector<Layout> seed = seedAlphabet(lin, lout, stand.getNumPositions());
+    SmallVector<MeshCostParams> settings =
+        linkSettings(setup, shape, top, lin, lout, options.samples);
+    for (const MeshCostParams &params : settings) {
+      std::string key = meshParamsKey(params);
+      if (!llvm::is_contained(settingKeys, key))
+        settingKeys.push_back(std::move(key));
+    }
+    masks.push_back(
+        {lin, lout, std::move(stand), std::move(settings), std::move(seed)});
+  }
+
+  PoolBuild build{Pool(top), {}, 0, settingKeys.size()};
+  for (size_t round = 1; round <= options.rounds; ++round)
+    for (MaskSolves &mask : masks)
+      for (auto [index, params] : llvm::enumerate(mask.settings)) {
+        auto start = std::chrono::steady_clock::now();
+        PathPricing &pricing = pricingAt(setup, params);
+        ScratchVerificationGuard guard(pricing, options.verifyScratch);
+        SmallVector<Layout> alphabet;
+        if (round == 1) {
+          alphabet = mask.seed;
+        } else {
+          FailureOr<SmallVector<Layout>> own = ownAlphabet(
+              build.pool, mask.standIn, pricing, options.topMembers);
+          if (failed(own))
+            return failure();
+          alphabet = std::move(*own);
+        }
+        double rankSeconds = secondsSince(start);
+        // Members replicate no mask digit.
+        FailureOr<Widened> widened = widenPath(
+            mask.standIn, alphabet, pricing,
+            PathBudget{std::nullopt, /*maxReplicated=*/0}, options.widenRounds);
+        if (failed(widened))
+          return failure();
+        ++build.solves;
+        bool admitted = !widened->solution.plan.runs.empty() &&
+                        build.pool.admit(widened->solution.plan);
+        if (admitted)
+          build.roundOf.push_back(round);
+        LLVM_DEBUG(llvm::dbgs()
+                   << "guide store: round " << round << " in "
+                   << formatLayout(mask.lin) << " out "
+                   << formatLayout(mask.lout) << " setting " << index
+                   << ": layouts " << widened->layouts << " rounds "
+                   << widened->rounds << (admitted ? " admitted" : "")
+                   << ", rank " << rankSeconds << " s, total "
+                   << secondsSince(start) << " s\n");
+      }
+  LLVM_DEBUG(llvm::dbgs() << "guide store: top pool of "
+                          << build.pool.getMembers().size() << " members, "
+                          << build.solves << " solves at " << build.settings
+                          << " settings in " << secondsSince(buildStart)
+                          << " s\n");
+  return build;
 }
 
 } // namespace mlir::enzyme::distributed::lns

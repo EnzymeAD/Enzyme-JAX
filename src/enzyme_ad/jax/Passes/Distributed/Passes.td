@@ -1400,6 +1400,33 @@ def PrintGuideStorePass
     costs, or `no plan` when no plan over the seed is legal. The defaults of
     `samples` and `widen-rounds` are untuned.
 
+    `stage=pool` builds the unit's shape's top-degree pool (lns::buildTopPool):
+    `rounds` refinement rounds over every top-degree family mask at each of
+    its link settings, the first from the mask's seed alphabet, later ones
+    from its own alphabet over the pool so far, each widened for up to
+    `widen-rounds` rounds. It prints the pool's size after each round, each
+    member over its slots (`<end>:<layout>;...`) with the round that admitted
+    it, how many of the members offered again at every slot permutation join
+    (none should: the pool keeps one member per plan up to a permutation of
+    slots), and every member ranked on the first top-degree family mask at
+    the median link, at its cheapest placement, with that placement priced
+    again term by term, then every placement of the member priced the same
+    way:
+
+      guide store: shape <i> degree <top> positions <point> settings <s> solves <c>
+        round <r>: members <m>
+        member <i> round <r>: <plan>
+        readmitted <count> of <offered>
+        ranked <rank> member <i> slots [<mask digit per slot>] cost <ns> reprice <ns>
+          placement [<mask digit per slot>] reprice <ns>
+
+    A ranked price that disagrees with its re-price is an error, as is a top
+    degree above 6, refused before any solve. The readmission check, the
+    placements and the pool's canonical forms all take time factorial in the
+    degree. The build skips verifying the scratch IR of its relayouts unless
+    `verify-scratch` is set; each ranked member's re-price always verifies.
+    The defaults of `rounds`, `samples` and `widen-rounds` are untuned.
+
     An unknown stage or a unit flat plans don't cover is an error and fails
     the pass. The IR must be bound and is left unchanged.
   }];
@@ -1410,7 +1437,7 @@ def PrintGuideStorePass
   ];
   let options = [
     Option<"stage", "stage", "std::string", "\"family\"",
-           "What to print: `family`">,
+           "What to print: `family` or `pool`">,
     Option<"solve", "solve", "bool", "false",
            "Refine every family mask at each of its distinct link settings">,
     Option<"samples", "samples", "unsigned", "4",
@@ -1418,7 +1445,11 @@ def PrintGuideStorePass
     Option<"widenRounds", "widen-rounds", "unsigned", "10",
            "Widening rounds of each refinement">,
     Option<"links", "links", "bool", "false",
-           "Print each distinct link setting">
+           "Print each distinct link setting">,
+    Option<"rounds", "rounds", "unsigned", "2",
+           "Refinement rounds of the top-degree pool (`stage=pool`)">,
+    Option<"verifyScratch", "verify-scratch", "bool", "false",
+           "Verify the scratch IR of the pool build's relayouts">
   ];
 }
 

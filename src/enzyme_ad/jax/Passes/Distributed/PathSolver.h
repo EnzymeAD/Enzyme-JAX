@@ -8,7 +8,9 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace mlir::enzyme::distributed::lns {
@@ -38,6 +40,10 @@ FailureOr<FlatPlanPrice> priceFlatPlan(KernelCostQuery &query,
 // Whether two prices of one plan agree: within 1e-6 relative, absolute below
 // 1 ns. Two infinite prices agree.
 bool pricesAgree(double first, double second);
+
+// `3:4,5;6:1,0`: each run's end point, then its layout, `-` for a mask digit
+// holding none. The print passes' `plan` option takes this form.
+std::string formatPlan(const FlatPlan &plan);
 
 // What a solve prices with, on one cost setup at one set of mesh cost
 // parameters (its link setting):
@@ -87,6 +93,33 @@ private:
   using RelayoutKey =
       std::tuple<const void *, const void *, std::vector<int64_t>>;
   std::map<RelayoutKey, double> relayouts;
+};
+
+struct RunProbe;
+
+// Prices flat plans over one unit as solvePath's tables do: each run on a
+// probe derivation of its from and to points (built on first use and kept),
+// its terms through the pricing's TermPricer; the changes and both ends
+// through the pricing's relayout memo. A plan's price agrees with
+// priceFlatPlan's of the materialized plan wherever solvePath's re-price
+// holds, without materializing it, so many placements of one plan are cheap
+// to compare.
+class FlatPlanPricer {
+public:
+  FlatPlanPricer(const FlatPlanUnit &unit, PathPricing &pricing);
+  ~FlatPlanPricer();
+
+  // `plan`'s runs, the changes between them and its two end relayouts.
+  // `plan` is legal over the unit (as materializeFlatPlan takes it). Fails,
+  // with an error at the unit's op, when a price can't be computed.
+  //
+  // Takes the context's DerivationCache, so the caller must not hold it.
+  FailureOr<double> price(const FlatPlan &plan);
+
+private:
+  const FlatPlanUnit &unit;
+  PathPricing &pricing;
+  std::map<std::pair<Point, Point>, std::unique_ptr<RunProbe>> probes;
 };
 
 // Every layout of `unit` replicating at most `maxReplicated` mask digits:
