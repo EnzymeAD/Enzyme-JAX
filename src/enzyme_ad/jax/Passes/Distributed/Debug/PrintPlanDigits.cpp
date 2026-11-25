@@ -79,6 +79,10 @@ struct PrintPlanDigitsPass
       moduleOp.emitError() << "binding needs a plan";
       return signalPassFailure();
     }
+    if (unboundEvents && (plan.empty() || !binding.empty())) {
+      moduleOp.emitError() << "unbound-events needs a plan and no binding";
+      return signalPassFailure();
+    }
     if (plan.empty()) {
       if (walk && failed(printWalk(*program, lns::Plan{}, std::nullopt)))
         return signalPassFailure();
@@ -108,6 +112,14 @@ struct PrintPlanDigitsPass
         return signalPassFailure();
       }
       if (failed(printWalk(*program, *parsedPlan, parsedBinding)))
+        return signalPassFailure();
+    }
+    if (unboundEvents) {
+      if (lns::legality(*program, *parsedPlan)) {
+        moduleOp.emitError() << "unbound-events needs a legal plan";
+        return signalPassFailure();
+      }
+      if (failed(printUnboundEvents(*program, *parsedPlan)))
         return signalPassFailure();
     }
     if (!leaf && !events && !rollout)
@@ -150,9 +162,12 @@ struct PrintPlanDigitsPass
     LeafParts parts;
   };
 
+  // With `atMedianLink`, edges and units' relayout terms are priced with every
+  // physical axis at the median link, as an unbound list's parts are.
   FailureOr<PricedLeaf> priceLeaf(const lns::DigitProgram &program,
                                   const lns::Plan &given,
-                                  llvm::ArrayRef<unsigned> givenBinding) {
+                                  llvm::ArrayRef<unsigned> givenBinding,
+                                  bool atMedianLink = false) {
     ModuleOp moduleOp = getOperation();
     PricedLeaf priced;
     priced.factors = std::make_shared<lns::LeafFactors>(moduleOp, program);
@@ -161,7 +176,13 @@ struct PrintPlanDigitsPass
     FailureOr<PreparedProgram> prepared = PreparedProgram::build(moduleOp);
     if (failed(prepared))
       return failure();
-    priced.query = std::make_unique<KernelCostQuery>(prepared->setup);
+    if (atMedianLink) {
+      *prepared = lns::preparedAtMedianLink(std::move(*prepared));
+      priced.query = std::make_unique<KernelCostQuery>(prepared->setup,
+                                                       prepared->meshParams);
+    } else {
+      priced.query = std::make_unique<KernelCostQuery>(prepared->setup);
+    }
     LeafBindings view = lns::leafBindingsView(priced.decisions);
     FailureOr<LeafParts> parts =
         leafParts(*prepared, *priced.query, leafResolver(view));
@@ -229,36 +250,15 @@ struct PrintPlanDigitsPass
       return;
     }
 
-    auto formatEvent = [](std::optional<unsigned> event) {
-      return event ? std::to_string(*event) : std::string("input");
-    };
     InFlightDiagnostic remark = moduleOp.emitRemark();
     remark << "events";
     double alone = 0;
     unsigned commEvents = 0;
     for (auto [index, event] : llvm::enumerate(list.events)) {
       alone += lns::aloneSeconds(built, event);
-      std::string term =
-          event.term ? " term " + std::to_string(*event.term) : "";
-      remark << "\n  event " << index << ": ";
-      if (const auto *kernel = std::get_if<lns::KernelEvent>(&event.body)) {
-        remark << "kernel step " << event.step << term << " seconds "
-               << formatDouble("%.6g", kernel->seconds) << " bytes "
-               << general(kernel->touchedBytes) << " inputs ["
-               << formatList(kernel->inputs) << "]";
-        continue;
-      }
-      const auto &comm = std::get<lns::CommEvent>(event.body);
-      ++commEvents;
-      SmallVector<std::string> volumes;
-      for (auto [axis, volume] : llvm::enumerate(comm.volume))
-        if (volume != 0)
-          volumes.push_back(std::to_string(axis) + ":" + general(volume));
-      remark << toString(comm.kind) << " step " << event.step << term
-             << " chain " << comm.chainIndex << " latency " << comm.latency
-             << " ns volume [" << llvm::join(volumes, " ") << "] digits ["
-             << formatList(comm.meshDigits) << "] after "
-             << formatEvent(comm.supplier);
+      if (std::holds_alternative<lns::CommEvent>(event.body))
+        ++commEvents;
+      remark << "\n  event " << index << ": " << formatEvent(event);
     }
     double parts = sumLeafCost(pricedParts).total();
     remark << "\n  events alone " << formatDouble("%.6g", alone)
@@ -276,6 +276,78 @@ struct PrintPlanDigitsPass
           << "events alone take " << formatDouble("%.17g", alone)
           << " ns but the parts sum to " << formatDouble("%.17g", parts)
           << " ns";
+  }
+
+  // An `events` line after its `event <i>: ` prefix.
+  static std::string formatEvent(const lns::Event &event) {
+    std::string text;
+    llvm::raw_string_ostream os(text);
+    std::string term = event.term ? " term " + std::to_string(*event.term) : "";
+    if (const auto *kernel = std::get_if<lns::KernelEvent>(&event.body)) {
+      os << "kernel step " << event.step << term << " seconds "
+         << formatDouble("%.6g", kernel->seconds) << " bytes "
+         << general(kernel->touchedBytes) << " inputs ["
+         << formatList(kernel->inputs) << "]";
+      return text;
+    }
+    const auto &comm = std::get<lns::CommEvent>(event.body);
+    SmallVector<std::string> volumes;
+    for (auto [axis, volume] : llvm::enumerate(comm.volume))
+      if (volume != 0)
+        volumes.push_back(std::to_string(axis) + ":" + general(volume));
+    os << toString(comm.kind) << " step " << event.step << term << " chain "
+       << comm.chainIndex << " latency " << comm.latency << " ns volume ["
+       << llvm::join(volumes, " ") << "] digits ["
+       << formatList(comm.meshDigits) << "] after "
+       << (comm.supplier ? std::to_string(*comm.supplier) : "input");
+    return text;
+  }
+
+  // Remarks `given`'s unbound events: its parts read under its first-fit
+  // binding at the median link, and each communication event's shares.
+  LogicalResult printUnboundEvents(const lns::DigitProgram &program,
+                                   const lns::Plan &given) {
+    ModuleOp moduleOp = getOperation();
+    lns::Binding firstFit = lns::firstFitBinding(program, given);
+    FailureOr<PricedLeaf> priced =
+        priceLeaf(program, given, firstFit, /*atMedianLink=*/true);
+    if (failed(priced))
+      return failure();
+    FailureOr<lns::ProgramOrder> order = lns::ProgramOrder::build(moduleOp);
+    if (failed(order))
+      return failure();
+    lns::Machine built = lns::Machine::build(
+        *findUniquePhysicalMesh(moduleOp), program,
+        lns::MachineOptions{eventMemoryFactor, vectorWidth});
+    lns::UnboundEvents unbound =
+        lns::unboundEvents(*order, priced->parts, built, given, firstFit);
+    if (unbound.events.infeasible) {
+      moduleOp.emitRemark()
+          << "unbound events infeasible: " << *unbound.events.infeasible;
+      return success();
+    }
+
+    lns::Link median = built.medianLink();
+    InFlightDiagnostic remark = moduleOp.emitRemark();
+    remark << "unbound events binding [" << formatList(unbound.binding)
+           << "] median link: bandwidth " << general(median.bandwidth)
+           << " B/ns round latency "
+           << general(std::llround(median.roundLatency)) << " ns";
+    for (auto [index, event] : llvm::enumerate(unbound.events.events)) {
+      remark << "\n  event " << index << ": " << formatEvent(event);
+      if (!std::holds_alternative<lns::CommEvent>(event.body))
+        continue;
+      remark << "\n    shares [";
+      llvm::interleave(
+          unbound.shares[index], remark,
+          [&](const lns::GroupShare &share) {
+            remark << share.group << ": " << general(share.rounds) << " rounds "
+                   << general(share.bytes) << " B";
+          },
+          " ");
+      remark << "]";
+    }
+    return success();
   }
 
   // Remarks the time of the bound plan's rollout beside its sum of parts and

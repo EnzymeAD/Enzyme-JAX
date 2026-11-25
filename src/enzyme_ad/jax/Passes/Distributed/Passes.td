@@ -1537,7 +1537,8 @@ def PrintPlanDigitsPass
   let summary = "Debug pass: reports the plan search's view of the program "
                 "and, given a plan, its legality, id and canonical binding, "
                 "the plan's leaf, its events, their rollout, its "
-                "single-digit edits and its binding walk.";
+                "single-digit edits, its binding walk and its unbound "
+                "events.";
   let description = [{
     Reads the program as the plan search does (lns::DigitProgram) and reports
     it as remarks. On each logical axis the search sees, in its order:
@@ -1692,6 +1693,24 @@ def PrintPlanDigitsPass
     the model's as lns::criticalPathModel gives them, and <r> counts the
     walk's price calls. Parts are read and rolled out as `rollout`
     does; a part that can't be read makes its binding infeasible.
+
+    With `unbound-events` (which needs a legal `plan` and no `binding`, else
+    it is an error), the plan's events before it has a binding
+    (lns::unboundEvents) are reported in one more remark on the module: the
+    plan bound first-fit, its parts priced with every physical axis at the
+    median link, and each communication step's rounds and bytes shared out
+    over the groups on the mesh digits it covers (split evenly, or for a
+    step on several physical axes, each axis's over the groups on it):
+
+      unbound events binding [<m> ...] median link: bandwidth <B/ns> B/ns round latency <ns> ns
+        event <i>: <as the `events` lines>
+          shares [<g>: <rounds> rounds <bytes> B ...]
+
+    where the binding gives each group's mesh digit in the order `plan` lists
+    its groups, <g> indexes those groups, and a `shares` line follows each
+    communication event (empty for a step on no group's mesh digit). Event
+    latencies and volumes are the median link's. An infeasible plan gives
+    the remark `unbound events infeasible: <reason>` instead.
   }];
   let dependentDialects = [
     "enzyme::distributed::DistributedDialect", "enzyme::axis::AxisDialect",
@@ -1724,6 +1743,9 @@ def PrintPlanDigitsPass
     Option<"walk", "walk", "bool", "false",
            "Run the binding walk on `plan` from `binding` (first-fit "
            "without one) and report its path, trials and end.">,
+    Option<"unboundEvents", "unbound-events", "bool", "false",
+           "Report the events of `plan` before it has a binding, with each "
+           "communication step's shares by group.">,
     Option<"vectorWidth", "vector-width", "uint64_t", "1024",
            "The machine's elements per pipelined block; untuned "
            "default. Must be positive.">,

@@ -70,18 +70,8 @@ bool speedsCritical(const Machine &machine, const EventList &events,
         continue;
       before += aloneSeconds(machine, event);
 
-      // The step's rounds on the old axis: none when it moves nothing there
-      // (a local slice, a permute's idle atom), one for a permute crossing
-      // several axes (one round per axis crossed), else all of them.
-      double rounds = 0;
-      if (comm->volume[oldAxis] != 0) {
-        if (llvm::count_if(comm->volume,
-                           [](double volume) { return volume != 0; }) > 1)
-          rounds = 1;
-        else if (machine.roundLatency[oldAxis] != 0)
-          rounds = double(comm->latency - machine.launchLatency) /
-                   machine.roundLatency[oldAxis];
-      }
+      double rounds =
+          roundsOnAxis(machine, *comm, oldAxis, machine.roundLatency[oldAxis]);
       Event moved = event;
       CommEvent &retimed = std::get<CommEvent>(moved.body);
       retimed.volume[newAxis] += retimed.volume[oldAxis];

@@ -60,8 +60,9 @@ Machine Machine::build(PhysicalMeshOp mesh, const DigitProgram &program,
 Link Machine::medianLink() const {
   llvm::SmallVector<double> bandwidths, latencies;
   for (unsigned meshDigit : llvm::seq<unsigned>(digitLevel.size())) {
-    bandwidths.push_back(channels[digitLink(meshDigit)].capacity);
-    latencies.push_back(roundLatency[digitLevel[meshDigit]]);
+    Link digit = link(meshDigit);
+    bandwidths.push_back(digit.bandwidth);
+    latencies.push_back(digit.roundLatency);
   }
   return {median(std::move(bandwidths)), median(std::move(latencies))};
 }

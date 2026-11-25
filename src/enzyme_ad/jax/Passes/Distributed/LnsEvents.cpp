@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <memory>
 #include <utility>
 
@@ -428,9 +429,88 @@ double aloneSeconds(const Machine &machine, const Event &event) {
   return comm.latency + std::max(transfer, memory);
 }
 
+// Whether `comm` moves data on more than one physical axis.
+static bool movesOnSeveralAxes(const CommEvent &comm) {
+  return llvm::count_if(comm.volume,
+                        [](double volume) { return volume != 0; }) > 1;
+}
+
+double roundsOnAxis(const Machine &machine, const CommEvent &comm,
+                    unsigned axis, double roundLatency) {
+  if (comm.volume[axis] == 0)
+    return 0;
+  if (movesOnSeveralAxes(comm))
+    return 1;
+  if (roundLatency == 0)
+    return 0;
+  return double(comm.latency - machine.launchLatency) / roundLatency;
+}
+
 EventList boundEvents(const ProgramOrder &order, const LeafParts &parts,
                       const Machine &machine) {
   return EventBuilder(order, parts, machine).build();
+}
+
+PreparedProgram preparedAtMedianLink(PreparedProgram prepared) {
+  prepared.meshParams = atMedianLink(prepared.meshParams);
+  return prepared;
+}
+
+UnboundEvents unboundEvents(const ProgramOrder &order,
+                            const LeafParts &partsAtMedian,
+                            const Machine &machine, const Plan &plan,
+                            const Binding &firstFit) {
+  assert(firstFit.size() == plan.groups.size() &&
+         "the binding has a mesh digit per group");
+  UnboundEvents unbound;
+  unbound.binding = firstFit;
+  unbound.events = boundEvents(order, partsAtMedian, machine);
+  if (unbound.events.infeasible)
+    return unbound;
+
+  // The parts were priced at atMedianLink, which rounds the median round
+  // latency.
+  double roundLatency =
+      static_cast<double>(std::llround(machine.medianLink().roundLatency));
+  unbound.shares.resize(unbound.events.events.size());
+  for (auto [event, shares] :
+       llvm::zip_equal(unbound.events.events, unbound.shares)) {
+    const auto *comm = std::get_if<CommEvent>(&event.body);
+    if (!comm)
+      continue;
+    SmallVector<unsigned> groups;
+    SmallVector<unsigned> groupsOnAxis(comm->volume.size(), 0);
+    for (auto [group, meshDigit] : llvm::enumerate(firstFit)) {
+      if (!llvm::is_contained(comm->meshDigits, meshDigit))
+        continue;
+      groups.push_back(group);
+      ++groupsOnAxis[machine.digitLevel[meshDigit]];
+    }
+    if (groups.empty())
+      continue;
+
+    if (movesOnSeveralAxes(*comm)) {
+      for (unsigned group : groups) {
+        unsigned axis = machine.digitLevel[firstFit[group]];
+        double count = groupsOnAxis[axis];
+        shares.push_back(
+            {group, roundsOnAxis(machine, *comm, axis, roundLatency) / count,
+             comm->volume[axis] / count});
+      }
+      continue;
+    }
+    unsigned movedAxis = llvm::max_element(comm->volume) - comm->volume.begin();
+    double rounds = roundsOnAxis(machine, *comm, movedAxis, roundLatency);
+    double bytes = comm->volume[movedAxis];
+    double count = groups.size();
+    for (unsigned group : groups)
+      shares.push_back({group, rounds / count, bytes / count});
+  }
+  return unbound;
+}
+
+double shareSeconds(const Link &link, const GroupShare &share) {
+  return share.rounds * link.roundLatency + share.bytes / link.bandwidth;
 }
 
 } // namespace mlir::enzyme::distributed::lns

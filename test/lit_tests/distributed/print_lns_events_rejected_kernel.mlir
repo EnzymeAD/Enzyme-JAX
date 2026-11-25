@@ -1,4 +1,5 @@
 // RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --verify-each --distributed-print-plan-digits="plan=0;2 binding=0,1 events=true" %s -o /dev/null 2>&1 | FileCheck %s
+// RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --verify-each --distributed-print-plan-digits="plan=0;2 unbound-events=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNBOUND
 
 // negative_events_rejected_kernel: a kernel the per-device lowering rejects
 // (see search_kernel_rejection.mlir) makes the plan infeasible. Its first and
@@ -8,6 +9,12 @@
 // CHECK: remark: events infeasible: kernel at {{.*}} can't be priced: {{.*}}this operator's dimension 0 is position-dependent and holds a mesh digit
 // CHECK-NOT: remark: events{{$}}
 // CHECK-NOT: events match the sum of parts
+
+// negative_unbound_events_rejected_kernel: first-fit puts the two groups on
+// the 4-way axis's two mesh digits, as the bound case does, so the unbound
+// list is the same rejection.
+// UNBOUND: remark: unbound events infeasible: kernel at {{.*}} can't be priced:
+// UNBOUND-NOT: shares [
 module {
   %a_axis = distributed.LogicalMeshAxes 2 : <2>
   %a = axis.factor %a_axis : !distributed.logical_mesh_axis<2><2, 1>

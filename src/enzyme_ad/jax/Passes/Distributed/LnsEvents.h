@@ -18,7 +18,7 @@
 #include <vector>
 
 // The program as the plan search's rollout runs it on one device, and the
-// events a bound plan forces on the machine as it does.
+// events a plan forces on the machine as it does, bound or before its binding.
 namespace mlir::enzyme::distributed::lns {
 
 // A step's input comes from an earlier step, or is a program input: a value
@@ -139,6 +139,17 @@ struct EventList {
 // memory binds, that is the step's isolatedDuration before rounding.
 double aloneSeconds(const Machine &machine, const Event &event);
 
+// The rounds `comm` spends on physical axis `axis` at `roundLatency`
+// nanoseconds per round:
+//  - none when it moves nothing on `axis` (a local slice, a permute's idle
+//    atom);
+//  - one when it moves data on several axes, as a permute takes one round per
+//    axis it crosses;
+//  - else its latency past the launch over `roundLatency`. A round latency of
+//    0 hides the rounds, so they count as none.
+double roundsOnAxis(const Machine &machine, const CommEvent &comm,
+                    unsigned axis, double roundLatency);
+
 // The events `parts` force when run in `order`. `parts` is leafParts' of the
 // program `order` was built from, with units priced under the fixed plan, and
 // `machine` is built from the same module. Each kernel and edge step expands
@@ -155,6 +166,69 @@ double aloneSeconds(const Machine &machine, const Event &event);
 // transfer time and to memory binding a communication event.
 EventList boundEvents(const ProgramOrder &order, const LeafParts &parts,
                       const Machine &machine);
+
+// The part of a communication event one plan group carries before the plan has
+// a binding: rounds and bytes to time on whatever link the group is assumed to
+// travel on (shareSeconds).
+struct GroupShare {
+  // Index into Plan::groups.
+  unsigned group;
+  double rounds;
+  double bytes;
+};
+
+// A plan's events before it has a binding. The decomposer plans collectives
+// only over physical axes, so the list is a bound list made binding-neutral:
+// the plan is bound first-fit and its parts priced with every physical axis at
+// the median link, where which axis a group lands on changes no step's price.
+// Each communication step's rounds and bytes are then shared out over the
+// groups bound to the mesh digits it covers (unboundEvents).
+struct UnboundEvents {
+  // The first-fit binding the parts were read at.
+  Binding binding;
+  // boundEvents of those parts. Kernel events and suppliers are the bound
+  // list's; communication events are priced at the median link, so their
+  // aloneSeconds is not their time: the launch plus their shares' times is.
+  EventList events;
+  // Per event, its shares, groups rising. Empty for a kernel event and for a
+  // step on no group's mesh digit; empty as a whole when `events` is
+  // infeasible.
+  std::vector<llvm::SmallVector<GroupShare>> shares;
+};
+
+// `prepared` with its mesh parameters at the median link (atMedianLink).
+// leafParts reads edges at the program's parameters, so the parts of an
+// unbound list are read through this program, with a KernelCostQuery built at
+// the same parameters for kernels and units.
+PreparedProgram preparedAtMedianLink(PreparedProgram prepared);
+
+// The unbound events of the legal `plan`. `firstFit` is
+// firstFitBinding(program, plan), and `partsAtMedian` the plan's parts under
+// it, read through preparedAtMedianLink and a query at its parameters.
+// `machine` is the search's own, built from the mesh's links: it maps steps to
+// mesh digits and gives the launch and median round latencies. The mesh must
+// have a mesh digit.
+//
+// A communication event's shares go to the groups bound to its mesh digits.
+// The launch, which no binding changes, stays on the event. Rounds are read
+// at the median round latency rounded to whole nanoseconds, the one its parts
+// were priced at.
+//  - A step moving data on one physical axis (or none): its rounds
+//    (roundsOnAxis) and its largest per-axis volume, the step's transfer on a
+//    uniform link, are split evenly over all k of its groups.
+//  - A step moving data on several axes (a permute): a group on axis `a` gets
+//    the step's rounds on `a` (roundsOnAxis, as the walk's speedsCritical
+//    reads them) and its volume on `a`, each split evenly over the step's
+//    groups on `a`. So each group is charged on its own link, and no group
+//    gets rounds for an axis no group holds.
+UnboundEvents unboundEvents(const ProgramOrder &order,
+                            const LeafParts &partsAtMedian,
+                            const Machine &machine, const Plan &plan,
+                            const Binding &firstFit);
+
+// Nanoseconds `share` takes on `link`: its rounds at the link's round latency
+// plus its bytes over the link's bandwidth.
+double shareSeconds(const Link &link, const GroupShare &share);
 
 } // namespace mlir::enzyme::distributed::lns
 

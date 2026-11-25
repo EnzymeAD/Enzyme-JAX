@@ -83,6 +83,12 @@ struct Machine {
     return axisLink[digitLevel[meshDigit]];
   }
 
+  // The bandwidth and round latency of a mesh digit's link.
+  Link link(unsigned meshDigit) const {
+    return {channels[digitLink(meshDigit)].capacity,
+            static_cast<double>(roundLatency[digitLevel[meshDigit]])};
+  }
+
   // The link an estimate assumes for a group not yet bound to a mesh digit:
   // the medians, over mesh digits, of their links' bandwidths and round
   // latencies, so an axis with more digits weighs more. An even count takes
