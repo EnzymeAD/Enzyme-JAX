@@ -235,6 +235,8 @@ priceNormalized(const NormalizedCollective &normalized,
     entry.cost = 0;
     for (const PrimitiveStep &step : *chain)
       *entry.cost += step.isolatedDuration();
+    entry.steps =
+        std::make_shared<const std::vector<PrimitiveStep>>(std::move(*chain));
   } else {
     entry.unplannable = reason;
   }
@@ -301,6 +303,7 @@ readCollectivePart(const PreparedProgram::Edge &edge, SlotResolver resolve,
   CostCache::CollectiveEntry priced = priceNormalized(
       part.normalized, meshParams, collective.getContext(), part.cached);
   part.cost = priced.cost;
+  part.steps = std::move(priced.steps);
   part.unplannable = std::move(priced.unplannable);
   return std::optional<CollectivePart>(std::move(part));
 }

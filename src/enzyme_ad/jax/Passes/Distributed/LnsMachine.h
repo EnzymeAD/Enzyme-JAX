@@ -52,6 +52,10 @@ struct Machine {
   llvm::SmallVector<unsigned> axisLink;
   // Per mesh digit (DigitProgram::meshDigits), its level: its physical axis.
   llvm::SmallVector<unsigned> digitLevel;
+  // Per mesh digit, its stride within its physical axis and its prime, which
+  // name the mesh digits a decomposer step's atoms cover.
+  llvm::SmallVector<uint64_t> digitStride;
+  llvm::SmallVector<uint64_t> digitPrime;
   // Per mesh digit, the shared channels its traffic also crosses; empty, as
   // the mesh declares no shared channels.
   llvm::SmallVector<llvm::SmallVector<unsigned>> digitShared;

@@ -186,6 +186,7 @@ KernelCostQuery::planUnit(Operation *op, const TermAssignment &contract,
                  << "a relayout of the unit's plan can't be planned: "
                  << priced.unplannable;
         term.latency = *priced.cost;
+        term.steps = std::move(priced.steps);
       }
     } else {
       const GrammarKindEntry *kindEntry = registry.lookup(kind);

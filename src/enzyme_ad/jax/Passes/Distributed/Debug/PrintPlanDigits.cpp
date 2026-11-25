@@ -12,8 +12,11 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/Format.h"
 
+#include <algorithm>
 #include <cmath>
+#include <memory>
 #include <set>
+#include <variant>
 
 namespace mlir::enzyme::distributed {
 
@@ -71,6 +74,10 @@ struct PrintPlanDigitsPass
       moduleOp.emitError() << "leaf needs a plan and a binding";
       return signalPassFailure();
     }
+    if (events && (plan.empty() || binding.empty())) {
+      moduleOp.emitError() << "events needs a plan and a binding";
+      return signalPassFailure();
+    }
     if (moves && plan.empty()) {
       moduleOp.emitError() << "moves needs a plan";
       return signalPassFailure();
@@ -100,50 +107,72 @@ struct PrintPlanDigitsPass
       }
       printMoves(*program, *parsedPlan);
     }
-    if (!leaf)
+    if (!leaf && !events)
       return;
     if (lns::legality(*program, *parsedPlan)) {
-      moduleOp.emitError() << "leaf needs a legal plan";
+      moduleOp.emitError() << (leaf ? "leaf" : "events")
+                           << " needs a legal plan";
       return signalPassFailure();
     }
-    if (failed(printLeaf(*program, *parsedPlan, *parsedBinding)))
+    FailureOr<PricedLeaf> priced =
+        priceLeaf(*program, *parsedPlan, *parsedBinding);
+    if (failed(priced))
       return signalPassFailure();
+    if (leaf && failed(printLeaf(*priced)))
+      return signalPassFailure();
+    if (events && failed(printEvents(*program, *priced)))
+      return signalPassFailure();
+  }
+
+  // A bound plan written as the factors of each logical axis and priced as a
+  // search leaf.
+  struct PricedLeaf {
+    // Alive for as long as the decisions that read them.
+    std::shared_ptr<lns::LeafFactors> factors;
+    AxisDecisions decisions;
+    std::unique_ptr<KernelCostQuery> query;
+    LeafParts parts;
+  };
+
+  FailureOr<PricedLeaf> priceLeaf(const lns::DigitProgram &program,
+                                  const lns::Plan &given,
+                                  llvm::ArrayRef<unsigned> givenBinding) {
+    ModuleOp moduleOp = getOperation();
+    PricedLeaf priced;
+    priced.factors = std::make_shared<lns::LeafFactors>(moduleOp, program);
+    priced.decisions =
+        lns::leafBindingsOf(program, given, givenBinding, *priced.factors);
+    FailureOr<PreparedProgram> prepared = PreparedProgram::build(moduleOp);
+    if (failed(prepared))
+      return failure();
+    priced.query = std::make_unique<KernelCostQuery>(prepared->setup);
+    LeafBindings view = lns::leafBindingsView(priced.decisions);
+    FailureOr<LeafParts> parts =
+        leafParts(*prepared, *priced.query, leafResolver(view));
+    if (failed(parts))
+      return failure();
+    priced.parts = std::move(*parts);
+    return std::move(priced);
   }
 
   // Remarks the bound plan's factors and cost, then checks its parts against
   // those read from a clone with the plan applied and its units manifested, as
   // distributed-search-strategies' check-parts does for a search leaf.
-  LogicalResult printLeaf(const lns::DigitProgram &program,
-                          const lns::Plan &given,
-                          llvm::ArrayRef<unsigned> givenBinding) {
+  LogicalResult printLeaf(const PricedLeaf &priced) {
     ModuleOp moduleOp = getOperation();
-    auto factors = std::make_shared<lns::LeafFactors>(moduleOp, program);
-    AxisDecisions decisions =
-        lns::leafBindingsOf(program, given, givenBinding, *factors);
-
-    FailureOr<PreparedProgram> prepared = PreparedProgram::build(moduleOp);
-    if (failed(prepared))
-      return failure();
-    KernelCostQuery query(prepared->setup);
-    LeafBindings view = lns::leafBindingsView(decisions);
-    FailureOr<LeafParts> parts =
-        leafParts(*prepared, query, leafResolver(view));
-    if (failed(parts))
-      return failure();
-
     InFlightDiagnostic remark = moduleOp.emitRemark();
     remark << "leaf";
-    for (auto [index, entry] : llvm::enumerate(decisions)) {
+    for (auto [index, entry] : llvm::enumerate(priced.decisions)) {
       remark << "\n  logical axis " << index << ": ["
              << llvm::join(llvm::map_range(entry.second,
                                            [&](Value factor) {
-                                             return formatFactor(*factors,
-                                                                 factor);
+                                             return formatFactor(
+                                                 *priced.factors, factor);
                                            }),
                            ", ")
              << "]";
     }
-    LeafCost cost = sumLeafCost(*parts);
+    LeafCost cost = sumLeafCost(priced.parts);
     if (cost.unpriceable.empty())
       remark << "\n  cost: kernels " << scientific(cost.kernels)
              << " collectives " << scientific(cost.collectives);
@@ -152,7 +181,7 @@ struct PrintPlanDigitsPass
     remark.report();
 
     OwningOpRef<ModuleOp> bound =
-        cloneAndBindDecisions(moduleOp, decisions, factors,
+        cloneAndBindDecisions(moduleOp, priced.decisions, priced.factors,
                               /*disableVerifier=*/false, /*unitPlans=*/"fixed",
                               /*manifestUnits=*/true);
     if (!bound)
@@ -162,15 +191,82 @@ struct PrintPlanDigitsPass
     if (failed(boundProgram))
       return failure();
     FailureOr<LeafParts> boundParts =
-        leafParts(*boundProgram, query, readSlotFactors);
+        leafParts(*boundProgram, *priced.query, readSlotFactors);
     if (failed(boundParts))
       return failure();
     SmallVector<std::string> mismatches =
-        describePartsMismatch(*parts, *boundParts);
+        describePartsMismatch(priced.parts, *boundParts);
     if (!mismatches.empty())
       return moduleOp.emitError() << "leaf parts differ from the applied IR: "
                                   << llvm::join(mismatches, "; ");
     moduleOp.emitRemark() << "leaf parts match the applied IR";
+    return success();
+  }
+
+  // Remarks the events the bound plan forces, then checks that their times
+  // alone add up to the leaf's sum of parts.
+  LogicalResult printEvents(const lns::DigitProgram &program,
+                            const PricedLeaf &priced) {
+    ModuleOp moduleOp = getOperation();
+    FailureOr<lns::ProgramOrder> order = lns::ProgramOrder::build(moduleOp);
+    if (failed(order))
+      return failure();
+    lns::Machine built = lns::Machine::build(
+        *findUniquePhysicalMesh(moduleOp), program,
+        lns::MachineOptions{eventMemoryFactor, vectorWidth});
+    lns::EventList list = lns::boundEvents(*order, priced.parts, built);
+    if (list.infeasible) {
+      moduleOp.emitRemark() << "events infeasible: " << *list.infeasible;
+      return success();
+    }
+
+    auto formatEvent = [](std::optional<unsigned> event) {
+      return event ? std::to_string(*event) : std::string("input");
+    };
+    InFlightDiagnostic remark = moduleOp.emitRemark();
+    remark << "events";
+    double alone = 0;
+    unsigned commEvents = 0;
+    for (auto [index, event] : llvm::enumerate(list.events)) {
+      alone += lns::aloneSeconds(built, event);
+      std::string term =
+          event.term ? " term " + std::to_string(*event.term) : "";
+      remark << "\n  event " << index << ": ";
+      if (const auto *kernel = std::get_if<lns::KernelEvent>(&event.body)) {
+        remark << "kernel step " << event.step << term << " seconds "
+               << formatDouble("%.6g", kernel->seconds) << " bytes "
+               << general(kernel->touchedBytes) << " inputs ["
+               << formatList(kernel->inputs) << "]";
+        continue;
+      }
+      const auto &comm = std::get<lns::CommEvent>(event.body);
+      ++commEvents;
+      SmallVector<std::string> volumes;
+      for (auto [axis, volume] : llvm::enumerate(comm.volume))
+        if (volume != 0)
+          volumes.push_back(std::to_string(axis) + ":" + general(volume));
+      remark << toString(comm.kind) << " step " << event.step << term
+             << " chain " << comm.chainIndex << " latency " << comm.latency
+             << " ns volume [" << llvm::join(volumes, " ") << "] digits ["
+             << formatList(comm.meshDigits) << "] after "
+             << formatEvent(comm.supplier);
+    }
+    double parts = sumLeafCost(priced.parts).total();
+    remark << "\n  events alone " << formatDouble("%.6g", alone)
+           << " ns, sum of parts " << formatDouble("%.6g", parts) << " ns";
+    remark.report();
+
+    // Each step's isolatedDuration rounds its transfer time to a nanosecond,
+    // where aloneSeconds does not; kernel latencies are not rounded.
+    double tolerance =
+        0.5 * commEvents + 1e-9 * std::max(std::abs(alone), std::abs(parts));
+    if (std::abs(alone - parts) <= tolerance)
+      moduleOp.emitRemark() << "events match the sum of parts";
+    else
+      moduleOp.emitWarning()
+          << "events alone take " << formatDouble("%.17g", alone)
+          << " ns but the parts sum to " << formatDouble("%.17g", parts)
+          << " ns";
     return success();
   }
 

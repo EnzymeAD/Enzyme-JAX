@@ -43,6 +43,8 @@ Machine Machine::build(PhysicalMeshOp mesh, const DigitProgram &program,
 
   for (const MeshDigit &digit : program.meshDigits) {
     machine.digitLevel.push_back(digit.physicalAxis);
+    machine.digitStride.push_back(digit.stride);
+    machine.digitPrime.push_back(digit.prime);
     machine.digitShared.emplace_back();
   }
   machine.roundLatency.assign(params.roundLatency.begin(),

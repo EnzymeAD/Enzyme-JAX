@@ -1,6 +1,7 @@
 #ifndef ENZYME_AD_JAX_DIALECT_DISTRIBUTED_COST_CACHE_H
 #define ENZYME_AD_JAX_DIALECT_DISTRIBUTED_COST_CACHE_H
 
+#include "CollectiveCost.h"
 #include "CollectiveFrontier.h"
 
 #include "mlir/IR/MLIRContext.h"
@@ -20,10 +21,10 @@ struct ExploreKey;
 
 // Exact, context-wide memo of what a cost backend and the collective cost model
 // returned, so the search and the annotate pass price an identical kernel or
-// collective once. It holds values only: plain strings and numbers, never IR
-// owned by a context, so a hit can't refer to IR that was destroyed. The code
-// that computes the keys and fills the maps lives with its users
-// (Passes/Distributed/KernelCostQuery.h, AnnotateKernelLatency.cpp).
+// collective once. It holds values only: plain strings, numbers and collective
+// steps, never IR owned by a context, so a hit can't refer to IR that was
+// destroyed. The code that computes the keys and fills the maps lives with its
+// users (Passes/Distributed/KernelCostQuery.h, AnnotateKernelLatency.cpp).
 //
 // Keys are opaque strings; callers hash what determines a result into them.
 // Each map has its own mutex around lookups and inserts. A caller computes a
@@ -49,9 +50,15 @@ public:
     double latency;
   };
 
-  // A collective's cost in nanoseconds, or why it can't be planned.
+  // A collective's cost in nanoseconds and the plan it is the cost of, or why
+  // it can't be planned. The key determines the plan, so the steps are kept
+  // beside the cost rather than keyed on their own.
   struct CollectiveEntry {
     std::optional<int64_t> cost;
+    // The decomposer's steps in chain order; `cost` is the sum of their
+    // isolated durations. Null when the collective can't be planned. Shared
+    // so that a cache hit doesn't copy them.
+    std::shared_ptr<const std::vector<PrimitiveStep>> steps;
     std::string unplannable;
   };
 
@@ -69,6 +76,9 @@ public:
       // Nanoseconds: a dft's or twiddle's annotated latency, or a relayout's
       // collective cost.
       double latency = 0;
+      // A relayout's collective plan (CollectiveEntry::steps); null for
+      // other terms and for a relayout that moves nothing.
+      std::shared_ptr<const std::vector<PrimitiveStep>> steps;
     };
     // Where the plan came from. An explored unit has no terms and no refined
     // key: its plan is entry `exploreEntry` of the frontier of `exploreKey`,

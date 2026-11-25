@@ -9,6 +9,7 @@
 #include "llvm/Support/JSON.h"
 
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -87,6 +88,9 @@ struct CollectivePart {
   // The sum of the plan's step durations in nanoseconds, or why the collective
   // can't be planned.
   std::optional<int64_t> cost;
+  // The plan's steps in chain order (CostCache::CollectiveEntry::steps); null
+  // when the collective can't be planned.
+  std::shared_ptr<const std::vector<PrimitiveStep>> steps;
   std::string unplannable;
   // Whether the cost cache already held the plan's price.
   bool cached = false;

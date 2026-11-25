@@ -1,13 +1,22 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
 
+#include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/ComputeCost.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 
-#include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/STLExtras.h"
+#include "mlir/Support/DebugStringHelper.h"
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
+
+#include <algorithm>
 #include <cassert>
+#include <memory>
 #include <utility>
 
 namespace mlir::enzyme::distributed::lns {
@@ -154,6 +163,231 @@ FailureOr<ProgramOrder> ProgramOrder::build(ModuleOp module) {
   assert(countsMatch(builder.order, *prepared) &&
          "each kernel and edge occurs its multiplicity times");
   return std::move(builder.order);
+}
+
+namespace {
+
+// Builds the events step by step, keeping each step's output events: the
+// events a reader of the step waits on. A kernel's or unit's output is its
+// last event, an edge's its last step, and an identity edge's the output of
+// what it reads.
+class EventBuilder {
+public:
+  EventBuilder(const ProgramOrder &order, const LeafParts &parts,
+               const Machine &machine)
+      : order(order), machine(machine) {
+    for (const KernelPart &part : parts.kernels)
+      kernels[part.kernel] = &part;
+    for (const CollectivePart &part : parts.collectives)
+      collectives[part.collective] = &part;
+#ifndef NDEBUG
+    llvm::DenseSet<Operation *> edges;
+    for (const ProgramOrder::Step &step : order.steps)
+      if (step.kind == ProgramOrder::Step::Kind::Edge)
+        edges.insert(step.op);
+    assert(edges.size() ==
+               parts.collectives.size() + parts.identityEdges.size() &&
+           "every edge of the order has a part or is an identity");
+#endif
+  }
+
+  EventList build() {
+    for (auto [index, step] : llvm::enumerate(order.steps)) {
+      SmallVector<unsigned> inputs = inputEvents(step);
+      std::optional<std::string> infeasible;
+      switch (step.kind) {
+      case ProgramOrder::Step::Kind::Kernel:
+        infeasible = addKernel(index, step, std::move(inputs));
+        break;
+      case ProgramOrder::Step::Kind::Edge:
+        infeasible = addEdge(index, step, std::move(inputs));
+        break;
+      case ProgramOrder::Step::Kind::End:
+        outputs.push_back({addEvent(index, std::nullopt,
+                                    KernelEvent{0, 0, std::move(inputs)})});
+        break;
+      }
+      if (infeasible) {
+        list.events.clear();
+        list.infeasible = std::move(infeasible);
+        return std::move(list);
+      }
+    }
+    return std::move(list);
+  }
+
+private:
+  // The output events of the step's producers, in input order without
+  // repeats; none for a program input.
+  SmallVector<unsigned> inputEvents(const ProgramOrder::Step &step) const {
+    SmallVector<unsigned> inputs;
+    for (const Producer &producer : step.inputs) {
+      if (producer.isProgramInput())
+        continue;
+      for (unsigned event : outputs[*producer.step])
+        if (!llvm::is_contained(inputs, event))
+          inputs.push_back(event);
+    }
+    return inputs;
+  }
+
+  unsigned addEvent(unsigned step, std::optional<unsigned> term,
+                    std::variant<KernelEvent, CommEvent> body) {
+    list.events.push_back({step, term, std::move(body)});
+    return list.events.size() - 1;
+  }
+
+  // The communication events of `chain` after `inputs`. Returns the events a
+  // reader of the chain's result waits on, `inputs` for a null or empty chain.
+  //
+  // The chain moves one tensor, so it has at most one input event. An edge
+  // reads one producer. A unit's relayout reads the event before it, or the
+  // kernel's inputs when it is the first term; that holds because every unit
+  // today has one operand. A unit with several operands would have to chain
+  // each relayout from its own tensor's producer rather than from all of the
+  // kernel's inputs.
+  SmallVector<unsigned>
+  addChain(unsigned step, std::optional<unsigned> term,
+           const std::shared_ptr<const std::vector<PrimitiveStep>> &chain,
+           SmallVector<unsigned> inputs) {
+    if (!chain)
+      return inputs;
+    assert(inputs.size() <= 1 && "a collective reads one tensor");
+    for (auto [chainIndex, primitive] : llvm::enumerate(*chain)) {
+      std::optional<unsigned> supplier;
+      if (!inputs.empty())
+        supplier = inputs.front();
+      inputs = {
+          addEvent(step, term,
+                   CommEvent{static_cast<unsigned>(chainIndex), primitive.kind,
+                             primitive.latency, primitive.volume,
+                             meshDigitsOf(primitive), supplier})};
+    }
+    return inputs;
+  }
+
+  std::optional<std::string> addKernel(unsigned index,
+                                       const ProgramOrder::Step &step,
+                                       SmallVector<unsigned> inputs) {
+    const KernelPart &part = *kernels.at(step.op);
+    if (!part.cost.latency)
+      return "kernel at " + mlir::debugString(part.kernel->getLoc()) +
+             " can't be priced: " + part.cost.rejection;
+    double bytes = touchedBytes(part);
+    if (!part.cost.unit) {
+      outputs.push_back({addEvent(
+          index, std::nullopt,
+          KernelEvent{*part.cost.latency, bytes, std::move(inputs)})});
+      return std::nullopt;
+    }
+
+    const CostCache::UnitEntry &unit = *part.cost.unit;
+    assert(unit.source == CostCache::UnitEntry::Source::Fixed &&
+           "events read a unit's terms, which only a fixed plan has");
+    for (auto [term, entry] : llvm::enumerate(unit.terms)) {
+      if (entry.kind == "relayout") {
+        inputs = addChain(index, term, entry.steps, std::move(inputs));
+        continue;
+      }
+      inputs = {addEvent(index, term,
+                         KernelEvent{entry.latency, bytes, std::move(inputs)})};
+    }
+    outputs.push_back(std::move(inputs));
+    return std::nullopt;
+  }
+
+  std::optional<std::string> addEdge(unsigned index,
+                                     const ProgramOrder::Step &step,
+                                     SmallVector<unsigned> inputs) {
+    // leafParts gives every edge that is not an identity a part, an
+    // unplannable one included, so an edge without one moves nothing.
+    auto found = collectives.find(step.op);
+    if (found == collectives.end()) {
+      outputs.push_back(std::move(inputs));
+      return std::nullopt;
+    }
+    const CollectivePart &part = *found->second;
+    if (!part.cost)
+      return "collective at " + mlir::debugString(part.collective->getLoc()) +
+             " can't be planned: " + part.unplannable;
+    outputs.push_back(
+        addChain(index, std::nullopt, part.steps, std::move(inputs)));
+    return std::nullopt;
+  }
+
+  // The per-device bytes of the kernel's operands and results: their local
+  // types under the kernel's tensor assignments, with the element types of its
+  // body's arguments and yielded values, as partsToJson reads them.
+  static double touchedBytes(const KernelPart &part) {
+    DistributedKernelOp kernel = part.kernel;
+    Block &body = kernel.getBody().front();
+    double bytes = 0;
+    auto add = [&](ArrayRef<TensorAssignment> assignments, ValueRange values) {
+      for (auto [assignment, value] : llvm::zip_equal(assignments, values)) {
+        std::optional<double> tensorBytes = staticTensorBytes(getLocalType(
+            assignment,
+            cast<RankedTensorType>(value.getType()).getElementType()));
+        assert(tensorBytes && "a kernel's local types are static and sized");
+        bytes += *tensorBytes;
+      }
+    };
+    add(part.assignment.inputs, body.getArguments());
+    add(part.assignment.outputs, body.getTerminator()->getOperands());
+    return bytes;
+  }
+
+  // The mesh digits of each atom's physical axis whose strides lie within the
+  // atom's [stride, stride * extent).
+  SmallVector<unsigned> meshDigitsOf(const PrimitiveStep &primitive) const {
+    SmallVector<unsigned> meshDigits;
+    for (const StepAtom &atom : primitive.atoms) {
+      axis::FactorCuts cuts = axis::getFactorCuts(atom.extent, atom.stride);
+      [[maybe_unused]] uint64_t covered = 1;
+      for (unsigned meshDigit : llvm::seq<unsigned>(machine.digitLevel.size()))
+        if (machine.digitLevel[meshDigit] == atom.axis &&
+            machine.digitStride[meshDigit] >= cuts.low &&
+            machine.digitStride[meshDigit] < cuts.high) {
+          covered *= machine.digitPrime[meshDigit];
+          meshDigits.push_back(meshDigit);
+        }
+      assert(covered == atom.extent && "a step's atoms align with mesh digits");
+    }
+    llvm::sort(meshDigits);
+    meshDigits.erase(std::unique(meshDigits.begin(), meshDigits.end()),
+                     meshDigits.end());
+    return meshDigits;
+  }
+
+  const ProgramOrder &order;
+  const Machine &machine;
+  llvm::DenseMap<Operation *, const KernelPart *> kernels;
+  llvm::DenseMap<Operation *, const CollectivePart *> collectives;
+  // Per step built so far, its output events.
+  SmallVector<SmallVector<unsigned>> outputs;
+  EventList list;
+};
+
+} // namespace
+
+double aloneSeconds(const Machine &machine, const Event &event) {
+  if (const auto *kernel = std::get_if<KernelEvent>(&event.body))
+    return kernel->seconds;
+  const CommEvent &comm = std::get<CommEvent>(event.body);
+  double transfer = 0;
+  double largestVolume = 0;
+  for (auto [axis, volume] : llvm::enumerate(comm.volume)) {
+    transfer = std::max(
+        transfer, volume / machine.channels[machine.axisLink[axis]].capacity);
+    largestVolume = std::max(largestVolume, volume);
+  }
+  double memory = machine.eventMemoryFactor * largestVolume /
+                  machine.channels[machine.memory].capacity;
+  return comm.latency + std::max(transfer, memory);
+}
+
+EventList boundEvents(const ProgramOrder &order, const LeafParts &parts,
+                      const Machine &machine) {
+  return EventBuilder(order, parts, machine).build();
 }
 
 } // namespace mlir::enzyme::distributed::lns

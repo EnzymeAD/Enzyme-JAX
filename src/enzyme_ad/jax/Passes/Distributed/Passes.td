@@ -1269,7 +1269,7 @@ def PrintPlanDigitsPass
     : Pass<"distributed-print-plan-digits", "::mlir::ModuleOp"> {
   let summary = "Debug pass: reports the plan search's view of the program "
                 "and, given a plan, its legality, id and canonical binding, "
-                "the plan's leaf and its single-digit edits.";
+                "the plan's leaf, its events and its single-digit edits.";
   let description = [{
     Reads the program as the plan search does (lns::DigitProgram) and reports
     it as remarks. On each logical axis the search sees, in its order:
@@ -1362,6 +1362,27 @@ def PrintPlanDigitsPass
     where <k> and <e> index PreparedProgram's kernels and edges, <c> is the
     call instance (0 for main, then one per call in walk order), and each
     input is the step producing an operand or `input` for a program input.
+
+    With `events` (which needs a legal `plan` and a `binding`, else it is an
+    error), the bound plan is priced as `leaf` prices it and the events it
+    forces in that order (lns::boundEvents) are reported in one more remark on
+    the module, with the sum of their times alone (lns::aloneSeconds):
+
+      events
+        event <i>: kernel step <s>[ term <t>] seconds <ns> bytes <b> inputs [<j> ...]
+        event <i>: <kind> step <s>[ term <t>] chain <c> latency <ns> ns volume [<axis>:<bytes> ...] digits [<m> ...] after <j>|input
+        events alone <ns> ns, sum of parts <ns> ns
+
+    where <s> is the step of the `order` lines, <t> a unit's term, <c> the
+    position in the collective's chain, the volume lists the physical axes
+    the step moves bytes on, and `after` names the event that supplies the
+    data. Times are nanoseconds. A remark `events match the sum of parts`
+    follows when the two sums differ by at most half a nanosecond per
+    communication event (the rounding of each step's price) plus 1e-9 of the
+    larger sum's magnitude (floating-point summation), else a warning gives
+    both. A
+    plan with a rejected kernel or unit or an unplannable collective gives
+    the remark `events infeasible: <reason>` instead.
   }];
   let dependentDialects = [
     "enzyme::distributed::DistributedDialect", "enzyme::axis::AxisDialect",
@@ -1384,6 +1405,9 @@ def PrintPlanDigitsPass
     Option<"order", "order", "bool", "false",
            "Report the order of steps one device runs the program in, with "
            "each step's producers.">,
+    Option<"events", "events", "bool", "false",
+           "Report the events the bound plan of `plan` and `binding` forces, "
+           "and check their times alone against its sum of parts.">,
     Option<"vectorWidth", "vector-width", "uint64_t", "1024",
            "The machine's elements per pipelined block; untuned "
            "default. Must be positive.">,
