@@ -5,6 +5,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/PathSolver.h"
 
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -141,6 +142,8 @@ struct StoreOptions {
   // The cheapest members of each lower degree embedded in a unit's guide
   // alphabet.
   size_t embedded = 4;
+  // Widening rounds of a level-2 price (GuideStore::price).
+  size_t levelTwoRounds = 3;
   // Whether the build's relayout prices verify their scratch IR
   // (KernelCostQuery::setScratchVerification). Off by default: in a dbg build
   // the check is most of a refinement solve's time, and every other caller of
@@ -337,6 +340,91 @@ FailureOr<GuideAlphabet> guideAlphabet(const PoolsBuild &pools,
                                        const FlatPlanUnit &unit,
                                        PathPricing &pricing, size_t cap,
                                        const StoreOptions &options);
+
+// The fewest bytes one device holds of a tensor of `unit` at a layout that
+// replicates `replicated` mask digits: the layout replicating the mask digits
+// of smallest extent and holding distinct positions on the others
+// (layoutBytes). None when the unit has too few positions for the others.
+std::optional<int64_t> leastBytes(const FlatPlanUnit &unit, size_t replicated);
+
+// `unit`'s unreplicated tile: its leastBytes at the fewest mask digits
+// replicated. Replicating every mask digit needs no positions, so it exists.
+int64_t unreplicatedTile(const FlatPlanUnit &unit);
+
+// The most mask digits a layout of `unit` may replicate within `maxBytes` per
+// device: the largest r whose leastBytes is at most `maxBytes`, or the unit's
+// degree when `maxBytes` is unset. Replicating a mask digit only adds bytes,
+// so a budget below the unit's unreplicated tile (leastBytes at the fewest
+// replicated digits) fits no layout, and the answer is none.
+std::optional<size_t> replicationCap(const FlatPlanUnit &unit,
+                                     std::optional<int64_t> maxBytes);
+
+// A mask's price from a guide store.
+struct Priced {
+  // None, with an infinite cost, when no plan fits the budget.
+  std::optional<FlatPlan> plan;
+  double cost = 0;
+  unsigned level = 0;
+  // The plan's planPeak; 0 with no plan.
+  size_t peakReplication = 0;
+  int64_t peakBytes = 0;
+  // The (lattice point, layout) states of the solve kept: level 1's, or at
+  // level 2 widenPath's incumbent, which is level 1's when no round was
+  // cheaper. 0 when nothing was solved (level 0 of a nonempty mask).
+  size_t states = 0;
+};
+
+// One shape's pools on one machine, and the prices of that shape's units.
+//
+// A store is built once per compilation by `get` and kept in the context's
+// SetupStates. It holds no IR: a search clones and destroys modules, and the
+// store outlives them. Its answers are full solves at one link setting; it
+// caches no mask, so callers memoize what they reuse. A price is a function of
+// (shape, machine, mask, link setting, budget, level): nothing asked earlier
+// changes it.
+class GuideStore {
+public:
+  GuideStore(ShapeKey shape, StoreOptions options, PoolsBuild pools)
+      : shape(std::move(shape)), options(options), pools(std::move(pools)) {}
+
+  // The store of `unit`'s shape (shapeKeyOf of its releasedUnit) on `setup`'s
+  // machine under `options`, built by buildPools on the first request for it.
+  // A later request for the same shape waits for that build and never builds
+  // again. Builds of different shapes share pricingAt's pricings, so
+  // concurrent requests are safe only for one shape. Fails, with the build's
+  // error at the unit's op, when the build does; a later request then builds
+  // again.
+  //
+  // Takes the context's DerivationCache, so the caller must not hold it.
+  static FailureOr<GuideStore *> get(const FlatPlanUnit &unit,
+                                     const CostSetup &setup,
+                                     const StoreOptions &options);
+
+  // `unit`'s guide alphabet within `cap` (guideAlphabet). `unit` is of the
+  // store's shape.
+  FailureOr<GuideAlphabet> alphabet(const FlatPlanUnit &unit,
+                                    PathPricing &pricing, size_t cap) const;
+
+  // `unit`'s mask at `pricing` within `budget`, at effort `level`:
+  // - 0: the cheapest member of the unit's degree placed (Pool::ranked);
+  // - 1: solvePath over the unit's guide alphabet;
+  // - 2: widenPath from level 1's solution, for `levelTwoRounds` rounds.
+  // The replication cap of both the alphabet and the solves is
+  // replicationCap's, lowered to `budget.maxReplicated` when set. Each level
+  // keeps the lower level's plan unless its own is strictly cheaper, so no
+  // level prices above a lower one. A budget with no cap gives no plan at every
+  // level. A unit with an empty mask is solved over the one empty layout at
+  // every level. Fails, with an error at the unit's op, as Pool::ranked and the
+  // solves do.
+  //
+  // Takes the context's DerivationCache, so the caller must not hold it.
+  FailureOr<Priced> price(const FlatPlanUnit &unit, PathPricing &pricing,
+                          const PathBudget &budget, unsigned level) const;
+
+  ShapeKey shape;
+  StoreOptions options;
+  PoolsBuild pools;
+};
 
 } // namespace mlir::enzyme::distributed::lns
 

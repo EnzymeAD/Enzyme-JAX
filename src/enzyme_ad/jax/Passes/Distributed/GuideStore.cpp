@@ -17,6 +17,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <tuple>
 #include <vector>
@@ -746,6 +747,183 @@ FailureOr<GuideAlphabet> guideAlphabet(const PoolsBuild &pools,
   }
   sortUnique(alphabet.layouts);
   return alphabet;
+}
+
+std::optional<int64_t> leastBytes(const FlatPlanUnit &unit, size_t replicated) {
+  size_t degree = unit.maskDigits.size();
+  assert(replicated <= degree && "a layout replicates some of its mask digits");
+  if (degree - replicated > unit.getNumPositions())
+    return std::nullopt;
+  // Mask digits by extent, smallest first: holding nothing on the smallest
+  // divides the tile least.
+  SmallVector<size_t> byExtent = llvm::to_vector(llvm::seq<size_t>(0, degree));
+  llvm::stable_sort(byExtent, [&](size_t first, size_t second) {
+    return unit.contract.mesh.digits[unit.maskDigits[first]].extent <
+           unit.contract.mesh.digits[unit.maskDigits[second]].extent;
+  });
+  Layout layout(degree, std::nullopt);
+  Position next = 0;
+  for (size_t digit : ArrayRef(byExtent).drop_front(replicated))
+    layout[digit] = next++;
+  return layoutBytes(unit, layout);
+}
+
+int64_t unreplicatedTile(const FlatPlanUnit &unit) {
+  for (size_t replicated = 0;; ++replicated)
+    if (std::optional<int64_t> bytes = leastBytes(unit, replicated))
+      return *bytes;
+}
+
+std::optional<size_t> replicationCap(const FlatPlanUnit &unit,
+                                     std::optional<int64_t> maxBytes) {
+  size_t degree = unit.maskDigits.size();
+  if (!maxBytes)
+    return degree;
+  std::optional<size_t> cap;
+  for (size_t replicated = 0; replicated <= degree; ++replicated) {
+    std::optional<int64_t> bytes = leastBytes(unit, replicated);
+    if (bytes && *bytes <= *maxBytes)
+      cap = replicated;
+  }
+  return cap;
+}
+
+namespace {
+
+// A store's place in SetupStates. It is made empty under the SetupStates
+// lock and the store is built under its own mutex, since a build's pricingAt
+// and getTermPricer calls take the SetupStates lock, which isn't recursive.
+struct StoreSlot {
+  std::mutex mutex;
+  std::unique_ptr<GuideStore> store;
+};
+
+} // namespace
+
+FailureOr<GuideStore *> GuideStore::get(const FlatPlanUnit &unit,
+                                        const CostSetup &setup,
+                                        const StoreOptions &options) {
+  FlatPlanUnit released = releasedUnit(unit);
+  ShapeKey shape = shapeKeyOf(released);
+  // The options that change a store's pools or prices; verifyScratch changes
+  // only the build's time.
+  std::string key = "guide store\n" + termPricerKey(setup) + "\n" + shape.text +
+                    "\noptions rounds " + std::to_string(options.rounds) +
+                    " samples " + std::to_string(options.samples) + " widen " +
+                    std::to_string(options.widenRounds) + " top " +
+                    std::to_string(options.topMembers) + " embedded " +
+                    std::to_string(options.embedded) + " level two " +
+                    std::to_string(options.levelTwoRounds);
+  std::shared_ptr<void> state =
+      getSetupStates(unit.op->getContext())
+          .getOrCreate(key, []() -> std::shared_ptr<void> {
+            return std::make_shared<StoreSlot>();
+          });
+  StoreSlot &slot = *static_cast<StoreSlot *>(state.get());
+  std::lock_guard<std::mutex> lock(slot.mutex);
+  if (!slot.store) {
+    FailureOr<PoolsBuild> pools = buildPools(released, setup, options);
+    if (failed(pools))
+      return failure();
+    slot.store = std::make_unique<GuideStore>(std::move(shape), options,
+                                              std::move(*pools));
+  }
+  return slot.store.get();
+}
+
+FailureOr<GuideAlphabet> GuideStore::alphabet(const FlatPlanUnit &unit,
+                                              PathPricing &pricing,
+                                              size_t cap) const {
+  return guideAlphabet(pools, unit, pricing, cap, options);
+}
+
+FailureOr<Priced> GuideStore::price(const FlatPlanUnit &unit,
+                                    PathPricing &pricing,
+                                    const PathBudget &budget,
+                                    unsigned level) const {
+  assert(level <= 2 && "a price's effort level is 0, 1 or 2");
+  size_t degree = unit.maskDigits.size();
+  assert(degree <= pools.degrees.size() &&
+         "a unit's mask digits are some of its released unit's");
+  Priced priced;
+  priced.level = level;
+  priced.cost = std::numeric_limits<double>::infinity();
+  std::optional<size_t> cap = replicationCap(unit, budget.maxBytes);
+  if (!cap)
+    return priced;
+  if (budget.maxReplicated)
+    cap = std::min(*cap, *budget.maxReplicated);
+  PathBudget capped{budget.maxBytes, *cap};
+
+  // Keeps `plan` when it is strictly cheaper than the plan kept so far.
+  auto offer = [&](const FlatPlan &plan, double cost) {
+    if (!plan.runs.empty() && cost < priced.cost) {
+      priced.plan = plan;
+      priced.cost = cost;
+    }
+  };
+  auto start = std::chrono::steady_clock::now();
+  // The last solve's solution, if any.
+  std::optional<Solution> solution;
+  if (degree == 0) {
+    // everyLayout's one layout of an empty mask; there is no member to place.
+    FailureOr<Solution> solved = solvePath(unit, {Layout()}, pricing, capped);
+    if (failed(solved))
+      return failure();
+    solution = std::move(*solved);
+  } else {
+    const Pool &pool = pools.degrees[degree - 1].pool;
+    FailureOr<SmallVector<RankedMember>> cheapest =
+        pool.ranked(unit, pricing, /*top=*/1);
+    if (failed(cheapest))
+      return failure();
+    // Members replicate nothing, so the cheapest fits any budget with a cap.
+    if (!cheapest->empty())
+      offer(pool.placed(cheapest->front().member, cheapest->front().slots),
+            cheapest->front().price);
+    if (level >= 1) {
+      FailureOr<GuideAlphabet> guide = alphabet(unit, pricing, *cap);
+      if (failed(guide))
+        return failure();
+      double alphabetSeconds = secondsSince(start);
+      auto solveStart = std::chrono::steady_clock::now();
+      FailureOr<Solution> solved =
+          solvePath(unit, guide->layouts, pricing, capped);
+      if (failed(solved))
+        return failure();
+      LLVM_DEBUG(llvm::dbgs()
+                 << "guide store: price degree " << degree << " cap " << *cap
+                 << " level " << level << ": alphabet of "
+                 << guide->layouts.size() << " layouts in " << alphabetSeconds
+                 << " s, solve in " << secondsSince(solveStart) << " s\n");
+      if (level == 2) {
+        auto widenStart = std::chrono::steady_clock::now();
+        FailureOr<Widened> widened =
+            widenPath(unit, guide->layouts, pricing, capped,
+                      options.levelTwoRounds, std::move(*solved));
+        if (failed(widened))
+          return failure();
+        LLVM_DEBUG(llvm::dbgs()
+                   << "guide store: price degree " << degree << " widened "
+                   << widened->rounds << " rounds to " << widened->layouts
+                   << " layouts in " << secondsSince(widenStart) << " s\n");
+        solved = std::move(widened->solution);
+      }
+      solution = std::move(*solved);
+    }
+  }
+  if (solution) {
+    priced.states = solution->states;
+    offer(solution->plan, solution->cost);
+  }
+  if (priced.plan) {
+    PlanPeak peak = planPeak(unit, *priced.plan);
+    priced.peakReplication = peak.replication;
+    priced.peakBytes = peak.bytes;
+  }
+  LLVM_DEBUG(llvm::dbgs() << "guide store: price degree " << degree << " level "
+                          << level << " in " << secondsSince(start) << " s\n");
+  return priced;
 }
 
 } // namespace mlir::enzyme::distributed::lns

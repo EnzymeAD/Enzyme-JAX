@@ -1468,6 +1468,28 @@ def PrintGuideStorePass
     A unit whose batch holds every mesh digit has an empty mask and builds no
     pool: its alphabet is the one empty layout.
 
+    `stage=price` prices each unit's mask from its shape's guide store
+    (lns::GuideStore::get, built on the shape's first request) at every effort
+    level up to `level`, each by its own lns::GuideStore::price call, at the
+    median link (with `own-links`, the mesh's own parameters). With
+    `tile-doublings=r` the byte budget is the unit's unreplicated tile times
+    2^r (r may be negative); without it there is no budget. Each plan is
+    materialized and priced again term by term, and a disagreement with its
+    price is an error:
+
+      guide store: shape <i> degree <p> tile <bytes> budget <bytes|none> cap <c|none>
+        level <l> cost <ns> reprice <ns> replication <r> bytes <b> states <s> plan <plan>
+        level <l> no plan
+
+    `<c>` is the most mask digits a layout may replicate within the budget
+    (lns::replicationCap). `order=reverse` prices the units from the last,
+    so that unit builds its shape's store; remarks are emitted in module
+    order either way, so the two orders print the same when the store
+    doesn't depend on which unit built it. A `level` above 2, an unknown
+    `order` or a `tile-doublings` that isn't an integer within ±62 is an
+    error. Per-price wall times are `-debug-only=guide-store` lines, and each
+    widening round's are `-debug-only=path-solver` lines.
+
     An unknown stage or a unit flat plans don't cover is an error and fails
     the pass. The IR must be bound and is left unchanged.
   }];
@@ -1478,7 +1500,8 @@ def PrintGuideStorePass
   ];
   let options = [
     Option<"stage", "stage", "std::string", "\"family\"",
-           "What to print: `family`, `pool`, `degrees` or `alphabet`">,
+           "What to print: `family`, `pool`, `degrees`, `alphabet` or "
+           "`price`">,
     Option<"solve", "solve", "bool", "false",
            "Refine every family mask at each of its distinct link settings">,
     Option<"samples", "samples", "unsigned", "4",
@@ -1496,7 +1519,16 @@ def PrintGuideStorePass
            "Most mask digits `stage=alphabet` replicates beyond the own "
            "alphabet; negative for the unit's degree">,
     Option<"embedded", "embedded", "unsigned", "4",
-           "Members of each lower degree embedded in `stage=alphabet`">
+           "Members of each lower degree embedded in `stage=alphabet`">,
+    Option<"level", "level", "unsigned", "2",
+           "The highest effort level `stage=price` prices at: 0, 1 or 2">,
+    Option<"tileDoublings", "tile-doublings", "std::string", "\"\"",
+           "`stage=price`'s byte budget as a signed r: each unit's "
+           "unreplicated tile times 2^r; empty for no budget">,
+    Option<"order", "order", "std::string", "\"forward\"",
+           "The order `stage=price` prices units in: `forward` or `reverse`">,
+    Option<"ownLinks", "own-links", "bool", "false",
+           "Price `stage=price` at the mesh's own link parameters">
   ];
 }
 

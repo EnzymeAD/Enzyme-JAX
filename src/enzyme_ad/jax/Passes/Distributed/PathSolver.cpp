@@ -3,13 +3,17 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
 
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/Debug.h"
 #include "llvm/Support/FormatVariadic.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <functional>
 #include <limits>
 #include <numeric>
+
+#define DEBUG_TYPE "path-solver"
 
 namespace mlir::enzyme::distributed::lns {
 
@@ -717,11 +721,18 @@ FailureOr<Widened> widenPath(const FlatPlanUnit &unit,
     llvm::append_range(alphabet,
                        oneDigitChanges(incumbent, unit.getNumPositions()));
     alphabet = canonicalAlphabet(unit, alphabet, budget);
+    auto start = std::chrono::steady_clock::now();
     FailureOr<Solution> trial = solvePath(unit, alphabet, pricing, budget);
     if (failed(trial))
       return failure();
     ++widened.rounds;
     widened.layouts = alphabet.size();
+    LLVM_DEBUG(llvm::dbgs() << "path solver: widening round " << widened.rounds
+                            << " over " << alphabet.size() << " layouts in "
+                            << std::chrono::duration<double>(
+                                   std::chrono::steady_clock::now() - start)
+                                   .count()
+                            << " s\n");
     bool agrees = pricesAgree(trial->cost, best.cost);
     if (trial->cost > best.cost && !agrees)
       return unit.op->emitError()

@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <optional>
 #include <vector>
@@ -51,11 +52,39 @@ struct PrintGuideStorePass
     shapes.clear();
     shapePools.clear();
     if (stage != "family" && stage != "pool" && stage != "degrees" &&
-        stage != "alphabet") {
+        stage != "alphabet" && stage != "price") {
       moduleOp.emitError()
           << "unknown `stage` '" << stage
-          << "': expected `family`, `pool`, `degrees` or `alphabet`";
+          << "': expected `family`, `pool`, `degrees`, `alphabet` or `price`";
       return signalPassFailure();
+    }
+    std::optional<int> doublings;
+    if (stage == "price") {
+      if (level > 2) {
+        moduleOp.emitError()
+            << "unknown `level` " << level.getValue() << ": expected 0, 1 or 2";
+        return signalPassFailure();
+      }
+      if (order != "forward" && order != "reverse") {
+        moduleOp.emitError() << "unknown `order` '" << order
+                             << "': expected `forward` or `reverse`";
+        return signalPassFailure();
+      }
+      if (!tileDoublings.empty()) {
+        int parsed;
+        if (StringRef(tileDoublings).getAsInteger(10, parsed)) {
+          moduleOp.emitError()
+              << "`tile-doublings` '" << tileDoublings << "' is not an integer";
+          return signalPassFailure();
+        }
+        // A bound that keeps every shift of an int64 tile defined.
+        if (parsed < -62 || parsed > 62) {
+          moduleOp.emitError()
+              << "`tile-doublings` " << parsed << " is outside -62 to 62";
+          return signalPassFailure();
+        }
+        doublings = parsed;
+      }
     }
 
     SmallVector<DistributedKernelOp> units;
@@ -68,6 +97,12 @@ struct PrintGuideStorePass
     FailureOr<CostSetup> setup = resolveCostSetup(moduleOp);
     if (failed(setup))
       return signalPassFailure();
+
+    if (stage == "price") {
+      if (failed(printPrices(units, *setup, doublings)))
+        signalPassFailure();
+      return;
+    }
 
     bool ok = true;
     for (DistributedKernelOp unit : units) {
@@ -495,6 +530,98 @@ struct PrintGuideStorePass
       os << "\n  layout " << formatLayout(layout) << " " << found->second;
     }
     kernel.emitRemark() << text;
+    return success();
+  }
+
+  // Prices every unit's mask from its shape's guide store, at every level up
+  // to `level`, each from its own price call, within each unit's unreplicated
+  // tile times 2^`doublings` (no budget when unset). Units are priced in
+  // `order` but their remarks are emitted in module order, and shapes are
+  // numbered in module order, so the two orders print the same unless a price
+  // depends on which unit built its store. Every plan is materialized and
+  // priced again term by term; a disagreement is an error.
+  LogicalResult printPrices(ArrayRef<DistributedKernelOp> kernels,
+                            const CostSetup &setup,
+                            std::optional<int> doublings) {
+    std::vector<FlatPlanUnit> units;
+    SmallVector<size_t> shapeIndices;
+    for (DistributedKernelOp kernel : kernels) {
+      FailureOr<FlatPlanUnit> unit = readUnit(kernel);
+      if (failed(unit))
+        return failure();
+      shapeIndices.push_back(
+          shapeIndex(lns::shapeKeyOf(lns::releasedUnit(*unit))));
+      units.push_back(std::move(*unit));
+    }
+    MeshCostParams machine = meshCostParamsFromPhysicalMesh(setup.mesh);
+    lns::PathPricing &pricing =
+        lns::pricingAt(setup, ownLinks ? machine : lns::atMedianLink(machine));
+    lns::StoreOptions options = storeOptions();
+
+    SmallVector<std::string> texts(units.size());
+    SmallVector<size_t> indices =
+        llvm::to_vector(llvm::seq<size_t>(0, units.size()));
+    if (order == "reverse")
+      std::reverse(indices.begin(), indices.end());
+    for (size_t index : indices) {
+      const FlatPlanUnit &unit = units[index];
+      FailureOr<lns::GuideStore *> store =
+          lns::GuideStore::get(unit, setup, options);
+      if (failed(store))
+        return failure();
+      int64_t tile = lns::unreplicatedTile(unit);
+      lns::PathBudget budget;
+      if (doublings) {
+        // A tile doubled past int64's range saturates at its maximum, a
+        // budget no layout exceeds.
+        constexpr int64_t most = std::numeric_limits<int64_t>::max();
+        if (*doublings < 0)
+          budget.maxBytes = tile >> -*doublings;
+        else if (tile > (most >> *doublings))
+          budget.maxBytes = most;
+        else
+          budget.maxBytes = tile << *doublings;
+      }
+      std::optional<size_t> cap = lns::replicationCap(unit, budget.maxBytes);
+
+      llvm::raw_string_ostream os(texts[index]);
+      os << "guide store: shape " << shapeIndices[index] << " degree "
+         << unit.maskDigits.size() << " tile " << tile << " budget "
+         << (budget.maxBytes ? std::to_string(*budget.maxBytes) : "none")
+         << " cap " << (cap ? std::to_string(*cap) : "none");
+      for (unsigned priceLevel = 0; priceLevel <= level; ++priceLevel) {
+        FailureOr<lns::Priced> priced =
+            (*store)->price(unit, pricing, budget, priceLevel);
+        if (failed(priced))
+          return failure();
+        os << "\n  level " << priceLevel;
+        if (!priced->plan) {
+          os << " no plan";
+          continue;
+        }
+        FailureOr<PlacedFlatPlan> materialized =
+            materializeFlatPlan(unit, *priced->plan);
+        if (failed(materialized))
+          return failure();
+        FailureOr<lns::FlatPlanPrice> reprice =
+            lns::priceFlatPlan(pricing.query, *materialized);
+        if (failed(reprice))
+          return failure();
+        if (!lns::pricesAgree(priced->cost, reprice->total))
+          return unit.op->emitError()
+                 << "the level " << priceLevel << " plan "
+                 << lns::formatPlan(*priced->plan) << " costs "
+                 << llvm::formatv("{0:f6}", priced->cost) << " priced but "
+                 << llvm::formatv("{0:f6}", reprice->total) << " term by term";
+        os << " cost " << formatLatency(priced->cost) << " reprice "
+           << formatLatency(reprice->total) << " replication "
+           << priced->peakReplication << " bytes " << priced->peakBytes
+           << " states " << priced->states << " plan "
+           << lns::formatPlan(*priced->plan);
+      }
+    }
+    for (auto [kernel, text] : llvm::zip_equal(kernels, texts))
+      DistributedKernelOp(kernel).emitRemark() << text;
     return success();
   }
 
