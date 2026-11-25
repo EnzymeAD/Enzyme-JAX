@@ -19,6 +19,16 @@
 // NONE-NEXT: solve: states 5 cost inf
 // NONE-NEXT: brute force: plans 0 minimum inf
 
+// RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="layouts=2,3;1,0;-,-;-,0;3,- brute-force=true" %s 2>&1 >/dev/null | FileCheck --check-prefix=REPLICATED %s
+
+// Two injective layouts, the decline and two replicating one mask digit: the
+// solve equals the brute force over replicated layouts too. [- -] avoids
+// every run's positions, [- 0] those without position 0 and [3 -] those
+// without position 3, which gives 265 legal plans.
+// REPLICATED: remark: flat plan: runs {{[0-9]+}} cost {{[0-9.]+}}
+// REPLICATED: solve: states 25 cost {{[0-9.]+}} re-price {{[0-9.]+}}
+// REPLICATED-NEXT: brute force: plans 265 minimum {{[0-9.]+}}
+
 !p0 = !distributed.physical_comm_axis<2, 2>
 !p1 = !distributed.physical_comm_axis<2, 1>
 module {

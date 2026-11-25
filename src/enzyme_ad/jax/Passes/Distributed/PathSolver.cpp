@@ -87,10 +87,13 @@ FailureOr<double> relayout(KernelCostQuery &query, const FlatPlanUnit &unit,
 
 } // namespace
 
-// Under the alpha-beta model a relayout between injective layouts depends only
-// on the mesh digits it changes and the payload, so a change is priced on the
-// contract's input tensor whichever boundary it sits at. The solve's re-price
-// checks that claim.
+// Under the alpha-beta model a relayout depends only on the mesh digits it
+// changes and its payload. Between injective layouts the payload is one local
+// tile; a gather's (a mask digit going to nothing) is the local tile before
+// it, and a slice back is free. Every tensor of a dft unit has the contract's
+// element count and type, so its local tile at a layout is the same at every
+// boundary, and a change is priced on the contract's input tensor wherever it
+// sits. The solve's re-price checks that claim.
 FailureOr<double> PathPricing::change(const FlatPlanUnit &unit,
                                       const Layout &from, const Layout &to) {
   if (from == to)
@@ -166,25 +169,34 @@ SmallVector<Move> latticeMoves(const FlatPlanUnit &unit,
 
 bool holdsAny(const Layout &layout, ArrayRef<Position> positions) {
   return llvm::any_of(layout, [&](std::optional<Position> position) {
-    return llvm::is_contained(positions, *position);
+    return position && llvm::is_contained(positions, *position);
   });
 }
 
-// `alphabet` sorted and deduplicated, so a solve depends on it as a set.
+// The layouts of `alphabet` within `budget`, sorted and deduplicated, so a
+// solve never visits an over-budget layout and depends on the alphabet as a
+// set.
 SmallVector<Layout> canonicalAlphabet(const FlatPlanUnit &unit,
-                                      ArrayRef<Layout> alphabet) {
+                                      ArrayRef<Layout> alphabet,
+                                      const PathBudget &budget) {
   assert(
       llvm::all_of(
           alphabet,
           [&](const Layout &layout) {
             return layout.size() == unit.maskDigits.size() &&
                    llvm::all_of(layout, [&](std::optional<Position> position) {
-                     return position && *position < unit.getNumPositions() &&
-                            llvm::count(layout, position) == 1;
+                     return !position || (*position < unit.getNumPositions() &&
+                                          llvm::count(layout, position) == 1);
                    });
           }) &&
-      "an alphabet layout holds one distinct position per mask digit");
-  SmallVector<Layout> sorted(alphabet);
+      "an alphabet layout holds distinct positions, one entry per mask digit");
+  SmallVector<Layout> sorted = llvm::to_vector(
+      llvm::make_filter_range(alphabet, [&](const Layout &layout) {
+        return (!budget.maxReplicated ||
+                replicatedCount(layout) <= *budget.maxReplicated) &&
+               (!budget.maxBytes ||
+                layoutBytes(unit, layout) <= *budget.maxBytes);
+      }));
   llvm::sort(sorted);
   sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
   return sorted;
@@ -200,7 +212,13 @@ std::string formatPlan(const FlatPlan &plan) {
         os << formatPoint(run.end) << ":";
         llvm::interleave(
             run.layout, os,
-            [&](std::optional<Position> position) { os << *position; }, ",");
+            [&](std::optional<Position> position) {
+              if (position)
+                os << *position;
+              else
+                os << "-";
+            },
+            ",");
       },
       ";");
   return text;
@@ -284,15 +302,29 @@ FailureOr<PathTables> buildTables(const FlatPlanUnit &unit,
 
 } // namespace
 
-FailureOr<SmallVector<Layout>> everyInjectiveLayout(const FlatPlanUnit &unit) {
+FailureOr<SmallVector<Layout>> everyLayout(const FlatPlanUnit &unit,
+                                           size_t maxReplicated) {
   size_t numPositions = unit.getNumPositions();
   size_t numMaskDigits = unit.maskDigits.size();
-  size_t count = 1;
-  for (size_t digit = 0; digit < numMaskDigits && count <= kMaxLayouts; ++digit)
-    count *= numPositions > digit ? numPositions - digit : 0;
+  // Per number of replicated mask digits r: C(m, r) choices of them, times
+  // the injective layouts of the other m - r on the n positions.
+  size_t count = 0;
+  for (size_t replicated = 0;
+       replicated <= std::min(maxReplicated, numMaskDigits) &&
+       count <= kMaxLayouts;
+       ++replicated) {
+    size_t layouts = 1;
+    for (size_t chosen = 0; chosen < replicated; ++chosen)
+      layouts = layouts * (numMaskDigits - chosen) / (chosen + 1);
+    for (size_t digit = 0;
+         digit < numMaskDigits - replicated && layouts <= kMaxLayouts; ++digit)
+      layouts *= numPositions > digit ? numPositions - digit : 0;
+    count += layouts;
+  }
   if (count > kMaxLayouts)
     return unit.op->emitError() << "the unit has more than " << kMaxLayouts
-                                << " injective layouts: give `layouts`";
+                                << (maxReplicated == 0 ? " injective" : "")
+                                << " layouts: give `layouts`";
 
   SmallVector<Layout> layouts;
   Layout layout;
@@ -300,6 +332,11 @@ FailureOr<SmallVector<Layout>> everyInjectiveLayout(const FlatPlanUnit &unit) {
     if (layout.size() == numMaskDigits) {
       layouts.push_back(layout);
       return;
+    }
+    if (replicatedCount(layout) < maxReplicated) {
+      layout.push_back(std::nullopt);
+      extend();
+      layout.pop_back();
     }
     for (Position position = 0; position < numPositions; ++position) {
       if (llvm::is_contained(layout, position))
@@ -313,10 +350,28 @@ FailureOr<SmallVector<Layout>> everyInjectiveLayout(const FlatPlanUnit &unit) {
   return layouts;
 }
 
+FailureOr<SmallVector<Layout>> everyInjectiveLayout(const FlatPlanUnit &unit) {
+  return everyLayout(unit, /*maxReplicated=*/0);
+}
+
+PlanPeak planPeak(const FlatPlanUnit &unit, const FlatPlan &plan) {
+  PlanPeak peak;
+  for (const FlatPlan::Run &run : plan.runs) {
+    peak.replication = std::max(peak.replication, replicatedCount(run.layout));
+    peak.bytes = std::max(peak.bytes, layoutBytes(unit, run.layout));
+  }
+  return peak;
+}
+
 FailureOr<Solution> solvePath(const FlatPlanUnit &unit,
                               ArrayRef<Layout> givenAlphabet,
-                              PathPricing &pricing) {
-  SmallVector<Layout> alphabet = canonicalAlphabet(unit, givenAlphabet);
+                              PathPricing &pricing, const PathBudget &budget) {
+  SmallVector<Layout> alphabet = canonicalAlphabet(unit, givenAlphabet, budget);
+  if (alphabet.empty()) {
+    Solution none;
+    none.cost = kInfinity;
+    return none;
+  }
   SmallVector<Point> points = latticePoints(unit);
   SmallVector<Move> moves = latticeMoves(unit, points);
   FailureOr<PathTables> tables =
@@ -426,6 +481,9 @@ FailureOr<Solution> solvePath(const FlatPlanUnit &unit,
     point = from;
   }
   std::reverse(solution.plan.runs.begin(), solution.plan.runs.end());
+  PlanPeak peak = planPeak(unit, solution.plan);
+  solution.peakReplication = peak.replication;
+  solution.peakBytes = peak.bytes;
 
   // The re-price: the winner placed as a plan and priced term by term, by
   // routes independent of the tables (lowerTerm on the placed terms, and the
@@ -449,8 +507,9 @@ FailureOr<Solution> solvePath(const FlatPlanUnit &unit,
 
 FailureOr<BruteForce> bruteForcePaths(const FlatPlanUnit &unit,
                                       ArrayRef<Layout> givenAlphabet,
-                                      PathPricing &pricing) {
-  SmallVector<Layout> alphabet = canonicalAlphabet(unit, givenAlphabet);
+                                      PathPricing &pricing,
+                                      const PathBudget &budget) {
+  SmallVector<Layout> alphabet = canonicalAlphabet(unit, givenAlphabet, budget);
   SmallVector<Point> points = latticePoints(unit);
   SmallVector<Move> moves = latticeMoves(unit, points);
   size_t full = points.size() - 1;

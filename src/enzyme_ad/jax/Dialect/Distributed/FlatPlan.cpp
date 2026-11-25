@@ -1,6 +1,7 @@
 #include "FlatPlan.h"
 
 #include "DerivationIR.h"
+#include "NormalizedCollective.h"
 #include "Utilities.h"
 
 #include "llvm/ADT/DenseSet.h"
@@ -424,6 +425,18 @@ TensorAssignment boundaryAt(const FlatPlanUnit &unit, bool isOutput,
   return tensor;
 }
 
+size_t replicatedCount(const Layout &layout) {
+  return llvm::count(layout, std::nullopt);
+}
+
+int64_t layoutBytes(const FlatPlanUnit &unit, const Layout &layout) {
+  Type elementType =
+      cast<ShapedType>(unit.op->getOperand(0).getType()).getElementType();
+  RankedTensorType local =
+      getLocalType(boundaryAt(unit, /*isOutput=*/false, layout), elementType);
+  return local.getNumElements() * elementBytesOf(elementType);
+}
+
 std::string formatPoint(const Point &point) {
   return llvm::join(
       llvm::map_range(point,
@@ -479,11 +492,13 @@ LogicalResult verifyFlatPlan(const FlatPlanUnit &unit, const FlatPlan &plan) {
              << " mask digits";
     SmallVector<Position> consumed = unit.getRunPositions(from, run.end);
     for (auto [maskIndex, position] : llvm::enumerate(run.layout)) {
-      if (!position || *position >= unit.getNumPositions())
+      if (!position)
+        continue;
+      if (*position >= unit.getNumPositions())
         return op->emitError()
                << "the flat plan's run " << index << " places mask digit "
-               << maskIndex << " on no position: the unit has "
-               << unit.getNumPositions();
+               << maskIndex << " on position " << *position
+               << ", past the unit's " << unit.getNumPositions();
       if (llvm::is_contained(ArrayRef(run.layout).take_front(maskIndex),
                              position))
         return op->emitError() << "the flat plan's run " << index

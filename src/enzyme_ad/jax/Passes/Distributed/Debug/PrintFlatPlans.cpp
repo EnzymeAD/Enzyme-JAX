@@ -39,11 +39,32 @@ FailureOr<SmallVector<size_t>> parseNumbers(StringRef text, char separator) {
   return numbers;
 }
 
-// Appends `plan`'s lines to `remark`, from `flat plan: runs` to its
-// derivation.
+// The layout of `text`, its entries separated by `,`: an unsigned integer for
+// a held position, `-` for a replicated mask digit. None for an empty `text`.
+FailureOr<Layout> parseLayout(StringRef text) {
+  Layout layout;
+  if (text.empty())
+    return layout;
+  SmallVector<StringRef> pieces;
+  text.split(pieces, ',');
+  for (StringRef piece : pieces) {
+    piece = piece.trim();
+    if (piece == "-") {
+      layout.push_back(std::nullopt);
+      continue;
+    }
+    size_t position;
+    if (piece.getAsInteger(10, position))
+      return failure();
+    layout.push_back(position);
+  }
+  return layout;
+}
+
+// Appends `plan`'s lines to `remark`, from `flat plan: runs` to its peak.
 void printPlan(InFlightDiagnostic &remark, const FlatPlanUnit &unit,
                const FlatPlan &plan, const PlacedFlatPlan &placed,
-               const lns::FlatPlanPrice &price) {
+               const lns::FlatPlanPrice &price, const lns::PlanPeak &peak) {
   remark << "flat plan: runs " << plan.runs.size() << " cost "
          << formatLatency(price.total);
   remark << "\n  mask digits ["
@@ -68,6 +89,8 @@ void printPlan(InFlightDiagnostic &remark, const FlatPlanUnit &unit,
   remark << "\n  leave " << formatLayout(plan.runs.back().layout) << " -> "
          << formatLayout(unit.lout) << " cost " << formatLatency(price.leave);
   remark << "\n  derivation " << placed.materialized.derivationText;
+  remark << "\n  peak: replication " << peak.replication << " bytes "
+         << peak.bytes;
 }
 
 struct PrintFlatPlansPass
@@ -79,9 +102,12 @@ struct PrintFlatPlansPass
     std::optional<FlatPlan> parsedPlan;
     std::optional<SmallVector<Layout>> alphabet;
     if (!plan.empty()) {
-      if (layouts.hasValue() || bruteForce) {
-        moduleOp.emitError() << "`layouts` and `brute-force` are for solving, "
-                                "so they don't go with `plan`";
+      if (layouts.hasValue() || bruteForce || replicated ||
+          maxBytes.hasValue() || maxReplicated.hasValue()) {
+        moduleOp.emitError()
+            << "`layouts`, `brute-force`, `replicated`, `max-bytes` and "
+               "`max-replicated` are for solving, so they don't go with "
+               "`plan`";
         return signalPassFailure();
       }
       FailureOr<FlatPlan> parsed = parsePlan();
@@ -89,15 +115,26 @@ struct PrintFlatPlansPass
         moduleOp.emitError() << "malformed plan '" << plan
                              << "': expected runs `<point>:<layout>` separated "
                                 "by `;`, a point's counts joined by `.` and a "
-                                "layout's positions by `,`";
+                                "layout's entries by `,`, each a position or "
+                                "`-`";
         return signalPassFailure();
       }
       parsedPlan = std::move(*parsed);
     } else if (layouts.hasValue()) {
+      if (replicated) {
+        moduleOp.emitError() << "`replicated` widens the default alphabet, so "
+                                "it doesn't go with `layouts`";
+        return signalPassFailure();
+      }
       FailureOr<SmallVector<Layout>> parsed = parseAlphabet(moduleOp);
       if (failed(parsed))
         return signalPassFailure();
       alphabet = std::move(*parsed);
+    }
+    if (maxBytes.hasValue() && maxBytes.getValue() < 0) {
+      moduleOp.emitError() << "`max-bytes` is " << maxBytes.getValue()
+                           << ": give a byte count of at least 0";
+      return signalPassFailure();
     }
 
     SmallVector<DistributedKernelOp> units;
@@ -137,21 +174,18 @@ struct PrintFlatPlansPass
       if (!run.contains(':') || layoutText.contains(':'))
         return failure();
       FailureOr<SmallVector<size_t>> point = parseNumbers(pointText, '.');
-      FailureOr<SmallVector<size_t>> positions = parseNumbers(layoutText, ',');
-      if (failed(point) || point->empty() || failed(positions))
+      FailureOr<Layout> layout = parseLayout(layoutText);
+      if (failed(point) || point->empty() || failed(layout))
         return failure();
-      FlatPlan::Run &parsedRun = parsed.runs.emplace_back();
-      parsedRun.end = std::move(*point);
-      for (size_t position : *positions)
-        parsedRun.layout.push_back(position);
+      parsed.runs.push_back({std::move(*point), std::move(*layout)});
     }
     return parsed;
   }
 
-  // The layouts of `layouts`, separated by `;`, each its positions joined by
-  // `,`. Errors at `moduleOp` for an empty alphabet, a malformed one or a
-  // layout repeating a position; each layout's length and range are checked
-  // against each unit.
+  // The layouts of `layouts`, separated by `;`, each as parseLayout reads it.
+  // Errors at `moduleOp` for an empty alphabet, a malformed one or a layout
+  // repeating a position; each layout's length and range are checked against
+  // each unit.
   FailureOr<SmallVector<Layout>> parseAlphabet(ModuleOp moduleOp) const {
     SmallVector<Layout> parsedAlphabet;
     if (layouts.empty())
@@ -160,20 +194,19 @@ struct PrintFlatPlansPass
     SmallVector<StringRef> pieces;
     StringRef(layouts).split(pieces, ';');
     for (StringRef piece : pieces) {
-      FailureOr<SmallVector<size_t>> positions = parseNumbers(piece, ',');
-      if (failed(positions))
+      FailureOr<Layout> layout = parseLayout(piece);
+      if (failed(layout))
         return moduleOp.emitError()
                << "malformed layouts '" << layouts
-               << "': expected layouts separated by `;`, each its positions "
-                  "joined by `,`";
-      Layout &layout = parsedAlphabet.emplace_back();
-      for (size_t position : *positions) {
-        if (llvm::is_contained(layout, position))
+               << "': expected layouts separated by `;`, each its entries "
+                  "joined by `,`, each a position or `-`";
+      for (auto [index, position] : llvm::enumerate(*layout))
+        if (position &&
+            llvm::is_contained(ArrayRef(*layout).take_front(index), position))
           return moduleOp.emitError()
                  << "layout '" << piece << "' of `layouts` holds position "
-                 << position << " twice";
-        layout.push_back(position);
-      }
+                 << *position << " twice";
+      parsedAlphabet.push_back(std::move(*layout));
     }
     return parsedAlphabet;
   }
@@ -199,12 +232,14 @@ struct PrintFlatPlansPass
     if (failed(price))
       return failure();
     InFlightDiagnostic remark = kernel.emitRemark();
-    printPlan(remark, unit, parsed, *placed, *price);
+    printPlan(remark, unit, parsed, *placed, *price,
+              lns::planPeak(unit, parsed));
     return success();
   }
 
-  // Solves `unit` over `alphabet` (every injective layout when unset) and
-  // prints the solution, with the brute-force check under `brute-force`.
+  // Solves `unit` over `alphabet` within the options' budget and prints the
+  // solution, with the brute-force check under `brute-force`. An unset
+  // `alphabet` is every injective layout, or with `replicated` every layout.
   LogicalResult
   printSolution(DistributedKernelOp kernel, const FlatPlanUnit &unit,
                 const std::optional<SmallVector<Layout>> &alphabet,
@@ -214,7 +249,7 @@ struct PrintFlatPlansPass
       for (const Layout &layout : *alphabet)
         if (layout.size() != unit.maskDigits.size() ||
             llvm::any_of(layout, [&](std::optional<Position> position) {
-              return *position >= unit.getNumPositions();
+              return position && *position >= unit.getNumPositions();
             }))
           return unit.op->emitError()
                  << "layout " << formatLayout(layout)
@@ -222,8 +257,19 @@ struct PrintFlatPlansPass
                  << unit.maskDigits.size() << " mask digits and "
                  << unit.getNumPositions() << " positions";
       layouts = *alphabet;
-    } else {
-      FailureOr<SmallVector<Layout>> every = lns::everyInjectiveLayout(unit);
+    }
+    lns::PathBudget budget;
+    if (maxBytes.hasValue())
+      budget.maxBytes = maxBytes.getValue();
+    if (maxReplicated.hasValue())
+      budget.maxReplicated = maxReplicated.getValue();
+    if (!alphabet) {
+      // Enumerating only up to the replication budget keeps a budget that
+      // fits under the layout cap from being refused for the layouts it drops.
+      size_t widest = replicated ? unit.maskDigits.size() : 0;
+      if (budget.maxReplicated)
+        widest = std::min(widest, *budget.maxReplicated);
+      FailureOr<SmallVector<Layout>> every = lns::everyLayout(unit, widest);
       if (failed(every))
         return failure();
       layouts = std::move(*every);
@@ -234,12 +280,13 @@ struct PrintFlatPlansPass
     std::optional<lns::BruteForce> bruteForced;
     if (bruteForce) {
       FailureOr<lns::BruteForce> result =
-          lns::bruteForcePaths(unit, layouts, pricing);
+          lns::bruteForcePaths(unit, layouts, pricing, budget);
       if (failed(result))
         return failure();
       bruteForced = *result;
     }
-    FailureOr<lns::Solution> solution = lns::solvePath(unit, layouts, pricing);
+    FailureOr<lns::Solution> solution =
+        lns::solvePath(unit, layouts, pricing, budget);
     if (failed(solution))
       return failure();
 
@@ -247,7 +294,8 @@ struct PrintFlatPlansPass
       InFlightDiagnostic remark = kernel.emitRemark();
       if (solution->placed)
         printPlan(remark, unit, solution->plan, *solution->placed,
-                  *solution->price);
+                  *solution->price,
+                  {solution->peakReplication, solution->peakBytes});
       else
         remark << "flat plan: none legal over the alphabet";
       remark << "\n  solve: states " << solution->states << " cost "

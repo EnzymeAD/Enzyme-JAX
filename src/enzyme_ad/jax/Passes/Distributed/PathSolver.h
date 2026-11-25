@@ -71,10 +71,31 @@ private:
   DenseMap<Operation *, UnitRelayouts> relayouts;
 };
 
-// Every injective layout of `unit`: each mask digit on a distinct position, in
-// lexicographic order. An empty mask has one layout, the empty one. Fails,
+// Every layout of `unit` replicating at most `maxReplicated` mask digits:
+// each other mask digit on a distinct position, in lexicographic order
+// (replicated first). An empty mask has one layout, the empty one. Fails,
 // with an error at the unit's op, above 4096 layouts.
+FailureOr<SmallVector<Layout>> everyLayout(const FlatPlanUnit &unit,
+                                           size_t maxReplicated);
+// everyLayout without replication.
 FailureOr<SmallVector<Layout>> everyInjectiveLayout(const FlatPlanUnit &unit);
+
+// The memory a solve may use, as limits on the layouts of its alphabet; unset
+// is no limit. The ends are the contract's and never limited.
+struct PathBudget {
+  // Bytes one device holds at a layout (layoutBytes).
+  std::optional<int64_t> maxBytes;
+  // Mask digits a layout replicates (replicatedCount).
+  std::optional<size_t> maxReplicated;
+};
+
+// The most mask digits replicated and bytes held by `plan`'s runs, its ends
+// excluded: they belong to the contract.
+struct PlanPeak {
+  size_t replication = 0;
+  int64_t bytes = 0;
+};
+PlanPeak planPeak(const FlatPlanUnit &unit, const FlatPlan &plan);
 
 // The cheapest flat plan over an alphabet.
 struct Solution {
@@ -82,15 +103,20 @@ struct Solution {
   // alphabet is legal.
   FlatPlan plan;
   double cost = 0;
-  // The DP's (lattice point, layout) states.
+  // The DP's (lattice point, layout) states, over the layouts the budget
+  // keeps.
   size_t states = 0;
+  // The plan's planPeak; 0 with no plan.
+  size_t peakReplication = 0;
+  int64_t peakBytes = 0;
   // The plan materialized, and priced term by term, which agrees with `cost`.
   std::optional<PlacedFlatPlan> placed;
   std::optional<FlatPlanPrice> price;
 };
 
 // The cheapest flat plan over `unit` whose every run is at a layout of
-// `alphabet`, with the relayouts from the contract's input and to its output.
+// `alphabet` within `budget`, with the relayouts from the contract's input and
+// to its output. A budget that keeps no layout gives no plan.
 //
 // Exact dynamic programming. A state is (lattice point, layout): the positions
 // consumed so far and the layout the next run starts at. A transition is one
@@ -101,16 +127,19 @@ struct Solution {
 // the path that reached it (see buildTables in PathSolver.cpp). The result
 // depends on the alphabet as a set, with ties going to the lower layout.
 //
-// Each layout of `alphabet` must have one distinct position per mask digit.
-// Fails, with an error at the unit's op, when a price can't be computed, or
-// when the winner priced term by term disagrees with the DP's cost.
+// Each layout of `alphabet` has one entry per mask digit, its held positions
+// distinct and in range. Fails, with an error at the unit's op, when a price
+// can't be computed, or when the winner priced term by term disagrees with
+// the DP's cost.
 //
 // Takes the context's DerivationCache, so the caller must not hold it.
 FailureOr<Solution> solvePath(const FlatPlanUnit &unit,
-                              ArrayRef<Layout> alphabet, PathPricing &pricing);
+                              ArrayRef<Layout> alphabet, PathPricing &pricing,
+                              const PathBudget &budget = {});
 
-// Every legal flat plan over `unit` and `alphabet` (each run at a layout of
-// the alphabet that holds none of its positions), priced term by term.
+// Every legal flat plan over `unit` and `alphabet` within a budget (each run
+// at a layout the budget keeps that holds none of its positions), priced term
+// by term.
 struct BruteForce {
   size_t plans = 0;
   // Infinite when no plan is legal.
@@ -120,12 +149,13 @@ struct BruteForce {
 // The minimum over every legal flat plan over `alphabet`, each materialized
 // and priced by priceFlatPlan: an independent check of solvePath. Fails, with
 // an error at the unit's op, above 2000 plans or when a plan can't be priced.
-// `alphabet` is as solvePath's.
+// `alphabet` and `budget` are as solvePath's.
 //
 // Takes the context's DerivationCache, so the caller must not hold it.
 FailureOr<BruteForce> bruteForcePaths(const FlatPlanUnit &unit,
                                       ArrayRef<Layout> alphabet,
-                                      PathPricing &pricing);
+                                      PathPricing &pricing,
+                                      const PathBudget &budget = {});
 
 } // namespace mlir::enzyme::distributed::lns
 

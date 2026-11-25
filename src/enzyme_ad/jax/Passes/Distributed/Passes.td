@@ -1290,27 +1290,33 @@ def PrintFlatPlansPass
         change [<Lr>] -> [<Lr+1>] cost <ns>
         leave [<Lk>] -> [<lout>] cost <ns>
         derivation <derivation>
+        peak: replication <r> bytes <b>
 
     with runs numbered from 0 and a change after every run but the last. A
-    layout lists, per mask digit, the position it holds, `-` for none; a point
-    lists each transformed dimension's consumed positions, joined by `.`. The
-    unit's cost is the sum of its terms' and its two ends'.
+    layout lists, per mask digit, the position it holds, `-` for none (the
+    mask digit is replicated); a point lists each transformed dimension's
+    consumed positions, joined by `.`. The unit's cost is the sum of its
+    terms' and its two ends'. The peak is the most mask digits a run's layout
+    replicates and the most bytes one device holds at one, the ends excluded.
 
     With `plan` (runs separated by `;`, each `<point>:<layout>`, the point's
-    counts joined by `.` and the layout's positions by `,`, for example
-    `3:4,5;6:1,0`), that plan is placed on every unit. Without it, each unit
-    is solved (lns::solvePath) over the alphabet `layouts` (layouts separated
-    by `;`, each its positions joined by `,`; default every injective layout)
-    and the remark adds
+    counts joined by `.` and the layout's entries by `,`, each a position or
+    `-`, for example `3:4,5;6:-,0`), that plan is placed on every unit.
+    Without it, each unit is solved (lns::solvePath) over the alphabet
+    `layouts` (layouts separated by `;`, each its entries joined by `,`;
+    default every injective layout, or with `replicated` every layout) and the
+    remark adds
 
         solve: states <n> cost <ns> re-price <ns>
 
     the DP's (point, layout) states, its cost, and the winner's price term by
-    term, which the solve checks equal. When no plan over the alphabet is
-    legal, the remark is `flat plan: none legal over the alphabet` and the
-    cost is inf. `brute-force` also prices every legal flat plan over the
-    alphabet term by term (refused above 2000), adds `brute force: plans <n>
-    minimum <ns>`, and fails unless the solve's cost is that minimum.
+    term, which the solve checks equal. `max-bytes` and `max-replicated` drop
+    the alphabet's layouts above that many bytes per device or replicated
+    mask digits before the solve (lns::PathBudget). When no plan over the
+    alphabet is legal, the remark is `flat plan: none legal over the alphabet`
+    and the cost is inf. `brute-force` also prices every legal flat plan over
+    the alphabet term by term (refused above 2000), adds `brute force: plans
+    <n> minimum <ns>`, and fails unless the solve's cost is that minimum.
 
     A malformed option, an illegal plan, a layout that doesn't fit a unit, a
     failed check or a unit flat plans don't cover is an error and fails the
@@ -1327,9 +1333,19 @@ def PrintFlatPlansPass
            "separated by `;`; without it, each unit is solved">,
     Option<"layouts", "layouts", "std::string", "\"\"",
            "The alphabet to solve over: layouts separated by `;`, each its "
-           "positions joined by `,` (default every injective layout)">,
+           "entries joined by `,`, a position or `-` (default every injective "
+           "layout)">,
     Option<"bruteForce", "brute-force", "bool", "false",
-           "Check the solve against every legal flat plan over the alphabet">
+           "Check the solve against every legal flat plan over the alphabet">,
+    Option<"replicated", "replicated", "bool", "false",
+           "Widen the default alphabet to every layout, replicated mask digits "
+           "included (not with `layouts`)">,
+    Option<"maxBytes", "max-bytes", "int64_t", "0",
+           "Drop the alphabet's layouts holding more bytes per device (unset: "
+           "no limit)">,
+    Option<"maxReplicated", "max-replicated", "unsigned", "0",
+           "Drop the alphabet's layouts replicating more mask digits (unset: "
+           "no limit)">
   ];
 }
 

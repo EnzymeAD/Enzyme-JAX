@@ -8,6 +8,7 @@
 // SOLVE: remark: flat plan: runs {{[0-9]+}} cost {{[0-9.]+}}
 // SOLVE-NEXT: mask digits [0 1] in [4 5] out [1 0]
 // SOLVE: derivation block(
+// SOLVE-NEXT: peak: replication 0 bytes 128
 // SOLVE-NEXT: solve: states 210 cost {{[0-9.]+}} re-price {{[0-9.]+}}
 
 !p0 = !distributed.physical_comm_axis<2, 2>

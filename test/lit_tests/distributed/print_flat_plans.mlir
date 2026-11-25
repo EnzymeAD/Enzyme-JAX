@@ -16,6 +16,7 @@
 // TWO-RUNS-NEXT: run 1 to 6 at [1 0] cost {{[0-9.]+}}
 // TWO-RUNS-NEXT: leave [1 0] -> [1 0] cost 0.000
 // TWO-RUNS-NEXT: derivation block(array<i64: 8>)[base, base, base, base]
+// TWO-RUNS-NEXT: peak: replication 0 bytes 128
 
 !p0 = !distributed.physical_comm_axis<2, 2>
 !p1 = !distributed.physical_comm_axis<2, 1>

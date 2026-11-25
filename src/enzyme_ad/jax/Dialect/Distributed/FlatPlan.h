@@ -19,7 +19,8 @@ namespace mlir::enzyme::distributed {
 //   dimension's output digit n-1-i (the mirror).
 // - The mask digits are the mesh digits of extent at least 2 that hold no
 //   digit of the unit's batch. A layout says, per mask digit, which position
-//   it holds (or none).
+//   it holds, or none: the mask digit is then replicated. A dft unit's terms
+//   carry no partial sums, so holding nothing never means reduced.
 // - A flat plan is a list of runs. Each run consumes, in each dimension, the
 //   next major positions up to its end point, held at its own layout. Ends
 //   strictly grow and the last is the full point. A run's layout may not hold
@@ -32,7 +33,7 @@ namespace mlir::enzyme::distributed {
 // two end relayouts lie outside the derivation.
 
 using Position = size_t;
-// Per mask digit, the position it holds; nullopt for none.
+// Per mask digit, the position it holds; nullopt for none (replicated).
 using Layout = SmallVector<std::optional<Position>>;
 // Per transformed dimension, how many of its positions are consumed.
 using Point = SmallVector<size_t>;
@@ -164,9 +165,10 @@ struct PlacedFlatPlan {
 
 // `plan` over `unit`, materialized and placed. Fails, with an error at the
 // unit's op, when the plan is malformed (points that don't strictly grow or
-// don't end full, a layout of the wrong length or with a missing, repeated or
+// don't end full, a layout of the wrong length or with a repeated or
 // out-of-range position), illegal (a run's layout holds a position the run
-// consumes), or a term doesn't admit its assignment.
+// consumes), or a term doesn't admit its assignment. A layout may replicate
+// any of its mask digits.
 //
 // Takes the context's DerivationCache, so the caller must not hold it.
 FailureOr<PlacedFlatPlan> materializeFlatPlan(const FlatPlanUnit &unit,
@@ -177,6 +179,14 @@ FailureOr<PlacedFlatPlan> materializeFlatPlan(const FlatPlanUnit &unit,
 // output, and every other mesh digit as the contract holds it.
 TensorAssignment boundaryAt(const FlatPlanUnit &unit, bool isOutput,
                             const Layout &layout);
+
+// The mask digits `layout` replicates.
+size_t replicatedCount(const Layout &layout);
+
+// The bytes one device holds of a tensor of `unit` at `layout`: the contract
+// input's local tile there. Every tensor of a dft unit has the contract's
+// element count and type, so one count serves each boundary of a plan.
+int64_t layoutBytes(const FlatPlanUnit &unit, const Layout &layout);
 
 } // namespace mlir::enzyme::distributed
 
