@@ -7,6 +7,8 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/FormatVariadic.h"
 
+#include <cmath>
+
 namespace mlir::enzyme::distributed {
 
 #define GEN_PASS_DEF_PRINTFLATPLANSPASS
@@ -15,20 +17,9 @@ namespace mlir::enzyme::distributed {
 namespace {
 
 std::string formatLatency(double latency) {
+  if (std::isinf(latency))
+    return "inf";
   return llvm::formatv("{0:f3}", latency).str();
-}
-
-// `[4 5]`, `-` for a mask digit holding no position.
-std::string formatLayout(const Layout &layout) {
-  return "[" +
-         llvm::join(llvm::map_range(layout,
-                                    [](std::optional<Position> position) {
-                                      return position
-                                                 ? std::to_string(*position)
-                                                 : std::string("-");
-                                    }),
-                    " ") +
-         "]";
 }
 
 // The unsigned integers of `text` separated by `separator`; none for an empty
@@ -48,23 +39,65 @@ FailureOr<SmallVector<size_t>> parseNumbers(StringRef text, char separator) {
   return numbers;
 }
 
+// Appends `plan`'s lines to `remark`, from `flat plan: runs` to its
+// derivation.
+void printPlan(InFlightDiagnostic &remark, const FlatPlanUnit &unit,
+               const FlatPlan &plan, const PlacedFlatPlan &placed,
+               const lns::FlatPlanPrice &price) {
+  remark << "flat plan: runs " << plan.runs.size() << " cost "
+         << formatLatency(price.total);
+  remark << "\n  mask digits ["
+         << llvm::join(llvm::map_range(
+                           unit.maskDigits,
+                           [](size_t digit) { return std::to_string(digit); }),
+                       " ")
+         << "] in " << formatLayout(unit.lin) << " out "
+         << formatLayout(unit.lout);
+  remark << "\n  enter " << formatLayout(unit.lin) << " -> "
+         << formatLayout(plan.runs.front().layout) << " cost "
+         << formatLatency(price.enter);
+  for (auto [index, run] : llvm::enumerate(plan.runs)) {
+    remark << "\n  run " << index << " to " << formatPoint(run.end) << " at "
+           << formatLayout(run.layout) << " cost "
+           << formatLatency(price.runs[index]);
+    if (index + 1 < plan.runs.size())
+      remark << "\n  change " << formatLayout(run.layout) << " -> "
+             << formatLayout(plan.runs[index + 1].layout) << " cost "
+             << formatLatency(price.changes[index]);
+  }
+  remark << "\n  leave " << formatLayout(plan.runs.back().layout) << " -> "
+         << formatLayout(unit.lout) << " cost " << formatLatency(price.leave);
+  remark << "\n  derivation " << placed.materialized.derivationText;
+}
+
 struct PrintFlatPlansPass
     : public impl::PrintFlatPlansPassBase<PrintFlatPlansPass> {
   using PrintFlatPlansPassBase::PrintFlatPlansPassBase;
 
   void runOnOperation() override {
     ModuleOp moduleOp = getOperation();
-    if (plan.empty()) {
-      moduleOp.emitError() << "distributed-print-flat-plans needs a plan";
-      return signalPassFailure();
-    }
-    FailureOr<FlatPlan> parsed = parsePlan();
-    if (failed(parsed)) {
-      moduleOp.emitError() << "malformed plan '" << plan
-                           << "': expected runs `<point>:<layout>` separated "
-                              "by `;`, a point's counts joined by `.` and a "
-                              "layout's positions by `,`";
-      return signalPassFailure();
+    std::optional<FlatPlan> parsedPlan;
+    std::optional<SmallVector<Layout>> alphabet;
+    if (!plan.empty()) {
+      if (layouts.hasValue() || bruteForce) {
+        moduleOp.emitError() << "`layouts` and `brute-force` are for solving, "
+                                "so they don't go with `plan`";
+        return signalPassFailure();
+      }
+      FailureOr<FlatPlan> parsed = parsePlan();
+      if (failed(parsed)) {
+        moduleOp.emitError() << "malformed plan '" << plan
+                             << "': expected runs `<point>:<layout>` separated "
+                                "by `;`, a point's counts joined by `.` and a "
+                                "layout's positions by `,`";
+        return signalPassFailure();
+      }
+      parsedPlan = std::move(*parsed);
+    } else if (layouts.hasValue()) {
+      FailureOr<SmallVector<Layout>> parsed = parseAlphabet(moduleOp);
+      if (failed(parsed))
+        return signalPassFailure();
+      alphabet = std::move(*parsed);
     }
 
     SmallVector<DistributedKernelOp> units;
@@ -77,11 +110,20 @@ struct PrintFlatPlansPass
     FailureOr<CostSetup> setup = resolveCostSetup(moduleOp);
     if (failed(setup))
       return signalPassFailure();
-    KernelCostQuery query(*setup);
+    lns::PathPricing pricing(*setup);
 
     bool ok = true;
-    for (DistributedKernelOp unit : units)
-      ok &= succeeded(printPlan(unit, *parsed, query));
+    for (DistributedKernelOp unit : units) {
+      FailureOr<FlatPlanUnit> flatUnit = readUnit(unit);
+      if (failed(flatUnit)) {
+        ok = false;
+        continue;
+      }
+      ok &= succeeded(
+          parsedPlan
+              ? printGivenPlan(unit, *flatUnit, *parsedPlan, pricing.query)
+              : printSolution(unit, *flatUnit, alphabet, pricing));
+    }
     if (!ok)
       signalPassFailure();
   }
@@ -106,8 +148,37 @@ struct PrintFlatPlansPass
     return parsed;
   }
 
-  LogicalResult printPlan(DistributedKernelOp kernel, const FlatPlan &parsed,
-                          KernelCostQuery &query) {
+  // The layouts of `layouts`, separated by `;`, each its positions joined by
+  // `,`. Errors at `moduleOp` for an empty alphabet, a malformed one or a
+  // layout repeating a position; each layout's length and range are checked
+  // against each unit.
+  FailureOr<SmallVector<Layout>> parseAlphabet(ModuleOp moduleOp) const {
+    SmallVector<Layout> parsedAlphabet;
+    if (layouts.empty())
+      return moduleOp.emitError()
+             << "`layouts` is empty: give at least one layout";
+    SmallVector<StringRef> pieces;
+    StringRef(layouts).split(pieces, ';');
+    for (StringRef piece : pieces) {
+      FailureOr<SmallVector<size_t>> positions = parseNumbers(piece, ',');
+      if (failed(positions))
+        return moduleOp.emitError()
+               << "malformed layouts '" << layouts
+               << "': expected layouts separated by `;`, each its positions "
+                  "joined by `,`";
+      Layout &layout = parsedAlphabet.emplace_back();
+      for (size_t position : *positions) {
+        if (llvm::is_contained(layout, position))
+          return moduleOp.emitError()
+                 << "layout '" << piece << "' of `layouts` holds position "
+                 << position << " twice";
+        layout.push_back(position);
+      }
+    }
+    return parsedAlphabet;
+  }
+
+  FailureOr<FlatPlanUnit> readUnit(DistributedKernelOp kernel) {
     FailureOr<KernelReading> reading = meshFromKernel(kernel);
     if (failed(reading))
       return failure();
@@ -115,43 +186,83 @@ struct PrintFlatPlansPass
     FailureOr<TermAssignment> contract = assignmentFromIR(op, *reading);
     if (failed(contract))
       return failure();
-    FailureOr<FlatPlanUnit> unit = getFlatPlanUnit(op, *contract);
-    if (failed(unit))
-      return failure();
-    FailureOr<PlacedFlatPlan> placed = materializeFlatPlan(*unit, parsed);
+    return getFlatPlanUnit(op, *contract);
+  }
+
+  LogicalResult printGivenPlan(DistributedKernelOp kernel,
+                               const FlatPlanUnit &unit, const FlatPlan &parsed,
+                               KernelCostQuery &query) {
+    FailureOr<PlacedFlatPlan> placed = materializeFlatPlan(unit, parsed);
     if (failed(placed))
       return failure();
     FailureOr<lns::FlatPlanPrice> price = lns::priceFlatPlan(query, *placed);
     if (failed(price))
       return failure();
-
     InFlightDiagnostic remark = kernel.emitRemark();
-    remark << "flat plan: runs " << parsed.runs.size() << " cost "
-           << formatLatency(price->total);
-    remark << "\n  mask digits ["
-           << llvm::join(llvm::map_range(unit->maskDigits,
-                                         [](size_t digit) {
-                                           return std::to_string(digit);
-                                         }),
-                         " ")
-           << "] in " << formatLayout(unit->lin) << " out "
-           << formatLayout(unit->lout);
-    remark << "\n  enter " << formatLayout(unit->lin) << " -> "
-           << formatLayout(parsed.runs.front().layout) << " cost "
-           << formatLatency(price->enter);
-    for (auto [index, run] : llvm::enumerate(parsed.runs)) {
-      remark << "\n  run " << index << " to " << formatPoint(run.end) << " at "
-             << formatLayout(run.layout) << " cost "
-             << formatLatency(price->runs[index]);
-      if (index + 1 < parsed.runs.size())
-        remark << "\n  change " << formatLayout(run.layout) << " -> "
-               << formatLayout(parsed.runs[index + 1].layout) << " cost "
-               << formatLatency(price->changes[index]);
+    printPlan(remark, unit, parsed, *placed, *price);
+    return success();
+  }
+
+  // Solves `unit` over `alphabet` (every injective layout when unset) and
+  // prints the solution, with the brute-force check under `brute-force`.
+  LogicalResult
+  printSolution(DistributedKernelOp kernel, const FlatPlanUnit &unit,
+                const std::optional<SmallVector<Layout>> &alphabet,
+                lns::PathPricing &pricing) {
+    SmallVector<Layout> layouts;
+    if (alphabet) {
+      for (const Layout &layout : *alphabet)
+        if (layout.size() != unit.maskDigits.size() ||
+            llvm::any_of(layout, [&](std::optional<Position> position) {
+              return *position >= unit.getNumPositions();
+            }))
+          return unit.op->emitError()
+                 << "layout " << formatLayout(layout)
+                 << " of `layouts` doesn't fit the unit: it has "
+                 << unit.maskDigits.size() << " mask digits and "
+                 << unit.getNumPositions() << " positions";
+      layouts = *alphabet;
+    } else {
+      FailureOr<SmallVector<Layout>> every = lns::everyInjectiveLayout(unit);
+      if (failed(every))
+        return failure();
+      layouts = std::move(*every);
     }
-    remark << "\n  leave " << formatLayout(parsed.runs.back().layout) << " -> "
-           << formatLayout(unit->lout) << " cost "
-           << formatLatency(price->leave);
-    remark << "\n  derivation " << placed->materialized.derivationText;
+
+    // The brute force goes first so that an alphabet over its cap fails
+    // without paying for a solve.
+    std::optional<lns::BruteForce> bruteForced;
+    if (bruteForce) {
+      FailureOr<lns::BruteForce> result =
+          lns::bruteForcePaths(unit, layouts, pricing);
+      if (failed(result))
+        return failure();
+      bruteForced = *result;
+    }
+    FailureOr<lns::Solution> solution = lns::solvePath(unit, layouts, pricing);
+    if (failed(solution))
+      return failure();
+
+    {
+      InFlightDiagnostic remark = kernel.emitRemark();
+      if (solution->placed)
+        printPlan(remark, unit, solution->plan, *solution->placed,
+                  *solution->price);
+      else
+        remark << "flat plan: none legal over the alphabet";
+      remark << "\n  solve: states " << solution->states << " cost "
+             << formatLatency(solution->cost);
+      if (solution->price)
+        remark << " re-price " << formatLatency(solution->price->total);
+      if (bruteForced)
+        remark << "\n  brute force: plans " << bruteForced->plans << " minimum "
+               << formatLatency(bruteForced->minimum);
+    }
+    if (bruteForced && !lns::pricesAgree(solution->cost, bruteForced->minimum))
+      return unit.op->emitError()
+             << "the solve's cost " << formatLatency(solution->cost)
+             << " is not the minimum over every flat plan, "
+             << formatLatency(bruteForced->minimum);
     return success();
   }
 };

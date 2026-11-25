@@ -1273,15 +1273,15 @@ def PrintUnitPlansPass
 
 def PrintFlatPlansPass
     : Pass<"distributed-print-flat-plans", "::mlir::ModuleOp"> {
-  let summary = "Debug pass: materializes, places and prices a given flat "
-                "plan on each derivation unit, reported as remarks.";
+  let summary = "Debug pass: prices a given flat plan, or solves for the "
+                "cheapest one, on each derivation unit, reported as remarks.";
   let description = [{
     For each distributed.DistributedKernel marked distributed.derivation_unit,
-    reads the contract of its dft body op (FlatPlanUnit in FlatPlan.h),
-    materializes the flat plan `plan` as a right-nested block derivation
-    placed from the plan's layouts, with relayouts from the contract to the
-    first layout and from the last layout to the contract, and prices it term
-    by term (lns::priceFlatPlan). One remark per unit:
+    reads the contract of its dft body op (FlatPlanUnit in FlatPlan.h). A flat
+    plan is materialized as a right-nested block derivation placed from the
+    plan's layouts, with relayouts from the contract to the first layout and
+    from the last layout to the contract, and priced term by term
+    (lns::priceFlatPlan). One remark per unit:
 
       flat plan: runs <k> cost <ns>
         mask digits [<m> ...] in [<lin>] out [<lout>]
@@ -1296,10 +1296,24 @@ def PrintFlatPlansPass
     lists each transformed dimension's consumed positions, joined by `.`. The
     unit's cost is the sum of its terms' and its two ends'.
 
-    `plan` is required: runs separated by `;`, each `<point>:<layout>`, the
-    point's counts joined by `.` and the layout's positions by `,` (for
-    example `3:4,5;6:1,0`). It applies to every unit. A malformed option, an
-    illegal plan or a unit flat plans don't cover is an error and fails the
+    With `plan` (runs separated by `;`, each `<point>:<layout>`, the point's
+    counts joined by `.` and the layout's positions by `,`, for example
+    `3:4,5;6:1,0`), that plan is placed on every unit. Without it, each unit
+    is solved (lns::solvePath) over the alphabet `layouts` (layouts separated
+    by `;`, each its positions joined by `,`; default every injective layout)
+    and the remark adds
+
+        solve: states <n> cost <ns> re-price <ns>
+
+    the DP's (point, layout) states, its cost, and the winner's price term by
+    term, which the solve checks equal. When no plan over the alphabet is
+    legal, the remark is `flat plan: none legal over the alphabet` and the
+    cost is inf. `brute-force` also prices every legal flat plan over the
+    alphabet term by term (refused above 2000), adds `brute force: plans <n>
+    minimum <ns>`, and fails unless the solve's cost is that minimum.
+
+    A malformed option, an illegal plan, a layout that doesn't fit a unit, a
+    failed check or a unit flat plans don't cover is an error and fails the
     pass. The IR must be bound and is left unchanged.
   }];
   let dependentDialects = [
@@ -1310,7 +1324,12 @@ def PrintFlatPlansPass
   let options = [
     Option<"plan", "plan", "std::string", "\"\"",
            "The flat plan to place on every unit: `<point>:<layout>` runs "
-           "separated by `;`">
+           "separated by `;`; without it, each unit is solved">,
+    Option<"layouts", "layouts", "std::string", "\"\"",
+           "The alphabet to solve over: layouts separated by `;`, each its "
+           "positions joined by `,` (default every injective layout)">,
+    Option<"bruteForce", "brute-force", "bool", "false",
+           "Check the solve against every legal flat plan over the alphabet">
   ];
 }
 

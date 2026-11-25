@@ -1,4 +1,3 @@
-// RUN: not enzymexlamlir-opt --distributed-print-flat-plans %s 2>&1 | FileCheck --check-prefix=MISSING %s
 // RUN: not enzymexlamlir-opt --distributed-print-flat-plans="plan=3:4,5;x" %s 2>&1 | FileCheck --check-prefix=MALFORMED %s
 // RUN: not enzymexlamlir-opt --distributed-print-flat-plans="plan=3:4;6:1,0" %s 2>&1 | FileCheck --check-prefix=LENGTH %s
 // RUN: not enzymexlamlir-opt --distributed-print-flat-plans="plan=3:4,9;6:1,0" %s 2>&1 | FileCheck --check-prefix=RANGE %s
@@ -8,12 +7,17 @@
 // RUN: not enzymexlamlir-opt --distributed-print-flat-plans="plan=3:4,5;7:1,0" %s 2>&1 | FileCheck --check-prefix=PAST %s
 // RUN: not enzymexlamlir-opt --distributed-print-flat-plans="plan=3.1:4,5;6:1,0" %s 2>&1 | FileCheck --check-prefix=DIMENSIONS %s
 // RUN: not enzymexlamlir-opt --distributed-print-flat-plans="plan=3:4,5;5:1,0" %s 2>&1 | FileCheck --check-prefix=SHORT %s
+// RUN: not enzymexlamlir-opt --distributed-print-flat-plans="plan=3:4,5;6:1,0 layouts=4,5" %s 2>&1 | FileCheck --check-prefix=WITH-PLAN %s
+// RUN: not enzymexlamlir-opt --distributed-print-flat-plans="layouts=" %s 2>&1 | FileCheck --check-prefix=EMPTY-LAYOUTS %s
+// RUN: not enzymexlamlir-opt --distributed-print-flat-plans="layouts=4,5;x" %s 2>&1 | FileCheck --check-prefix=MALFORMED-LAYOUTS %s
+// RUN: not enzymexlamlir-opt --distributed-print-flat-plans="layouts=4,5;1,1" %s 2>&1 | FileCheck --check-prefix=REPEATED-LAYOUT %s
+// RUN: not enzymexlamlir-opt --distributed-print-flat-plans="layouts=4,5;1" %s 2>&1 | FileCheck --check-prefix=LAYOUT-LENGTH %s
+// RUN: not enzymexlamlir-opt --distributed-print-flat-plans="layouts=4,5;1,6" %s 2>&1 | FileCheck --check-prefix=LAYOUT-RANGE %s
+// RUN: not enzymexlamlir-opt --distributed-print-flat-plans="brute-force=true" %s 2>&1 | FileCheck --check-prefix=TOO-MANY-PLANS %s
 
-// Plans the pass refuses on a 64-point fft on a 2x2 mesh (6 positions, 2 mask
-// digits), one case per RUN line.
+// Plans and alphabets the pass refuses on a 64-point fft on a 2x2 mesh (6
+// positions, 2 mask digits), one case per RUN line.
 
-// No plan.
-// MISSING: error: distributed-print-flat-plans needs a plan
 // A run that isn't <point>:<layout>.
 // MALFORMED: error: malformed plan '3:4,5;x'
 // A layout of one position for two mask digits.
@@ -32,6 +36,20 @@
 // DIMENSIONS: error: the flat plan's run 0 ends at a point of 2 dimensions; the unit's dft has 1
 // A last run short of the full point.
 // SHORT: error: the flat plan ends at 5, not at the full point 6
+// An alphabet beside a plan, which isn't solved.
+// WITH-PLAN: error: `layouts` and `brute-force` are for solving, so they don't go with `plan`
+// An alphabet of no layouts.
+// EMPTY-LAYOUTS: error: `layouts` is empty: give at least one layout
+// A layout that isn't positions joined by `,`.
+// MALFORMED-LAYOUTS: error: malformed layouts '4,5;x'
+// Two mask digits on one position.
+// REPEATED-LAYOUT: error: layout '1,1' of `layouts` holds position 1 twice
+// A layout of one position for two mask digits.
+// LAYOUT-LENGTH: error: layout [1] of `layouts` doesn't fit the unit: it has 2 mask digits and 6 positions
+// A position past the unit's six.
+// LAYOUT-RANGE: error: layout [1 6] of `layouts` doesn't fit the unit: it has 2 mask digits and 6 positions
+// Brute force over the 30 injective layouts, far above 2000 plans.
+// TOO-MANY-PLANS: error: brute force over more than 2000 flat plans: give a smaller `layouts`
 
 !p0 = !distributed.physical_comm_axis<2, 2>
 !p1 = !distributed.physical_comm_axis<2, 1>

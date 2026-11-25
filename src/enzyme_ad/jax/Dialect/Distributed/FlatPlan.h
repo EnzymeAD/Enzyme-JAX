@@ -39,6 +39,8 @@ using Point = SmallVector<size_t>;
 
 // `3.1`: the counts joined by `.`.
 std::string formatPoint(const Point &point);
+// `[4 5]`: the positions, `-` for a mask digit holding none.
+std::string formatLayout(const Layout &layout);
 
 struct FlatPlan {
   struct Run {
@@ -134,6 +136,15 @@ LogicalResult placeTerm(const FlatPlanUnit &unit, const FlatPlanShape &shape,
                         const Layout &outputLayout,
                         MaterializedPlan &materialized,
                         OpBuilder &batchedBuilder);
+
+// The assignments of run `run`'s terms of `shape` (its dft, then its
+// twiddles), each held at `layout` as placeTerm holds it. `layout` must hold
+// none of the run's positions. Fails, with an error at the unit's op, when a
+// term doesn't admit its assignment.
+FailureOr<std::vector<TermAssignment>> layOutRun(const FlatPlanUnit &unit,
+                                                 const FlatPlanShape &shape,
+                                                 size_t run,
+                                                 const Layout &layout);
 
 // A flat plan materialized and placed: its terms' assignments, and the end
 // relayouts as (from, to) pairs of contract tensors.

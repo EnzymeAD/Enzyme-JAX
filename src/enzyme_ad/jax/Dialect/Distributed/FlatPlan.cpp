@@ -431,6 +431,18 @@ std::string formatPoint(const Point &point) {
       ".");
 }
 
+std::string formatLayout(const Layout &layout) {
+  return "[" +
+         llvm::join(llvm::map_range(layout,
+                                    [](std::optional<Position> position) {
+                                      return position
+                                                 ? std::to_string(*position)
+                                                 : std::string("-");
+                                    }),
+                    " ") +
+         "]";
+}
+
 namespace {
 
 // Checks `plan` against `unit` (see materializeFlatPlan), with an error at the
@@ -492,6 +504,22 @@ LogicalResult verifyFlatPlan(const FlatPlanUnit &unit, const FlatPlan &plan) {
 
 } // namespace
 
+namespace {
+
+// A builder inserting into a fresh `materialized.batchedTerms`, as placeTerm
+// requires.
+OpBuilder startBatchedTerms(const FlatPlanUnit &unit,
+                            MaterializedPlan &materialized) {
+  OpBuilder builder(unit.op->getContext());
+  // Detached: the builder has no insertion point yet.
+  materialized.batchedTerms = builder.create<func::FuncOp>(
+      unit.op->getLoc(), "batched_terms", builder.getFunctionType({}, {}));
+  builder.setInsertionPointToStart(materialized.batchedTerms->addEntryBlock());
+  return builder;
+}
+
+} // namespace
+
 LogicalResult placeTerm(const FlatPlanUnit &unit, const FlatPlanShape &shape,
                         size_t index, const Layout &inputLayout,
                         const Layout &outputLayout,
@@ -506,6 +534,20 @@ LogicalResult placeTerm(const FlatPlanUnit &unit, const FlatPlanShape &shape,
          "a dft or twiddle carries its run's holding");
   return assignTerm(unit.op, materialized, shape.digits, term, inputHolding,
                     outputHolding, unit.contract.mesh, batchedBuilder);
+}
+
+FailureOr<std::vector<TermAssignment>> layOutRun(const FlatPlanUnit &unit,
+                                                 const FlatPlanShape &shape,
+                                                 size_t run,
+                                                 const Layout &layout) {
+  // A scratch plan: placeTerm appends each term's assignment to it.
+  MaterializedPlan scratch;
+  OpBuilder batchedBuilder = startBatchedTerms(unit, scratch);
+  for (size_t term : shape.runTerms[run])
+    if (failed(placeTerm(unit, shape, term, layout, layout, scratch,
+                         batchedBuilder)))
+      return failure();
+  return std::move(scratch.plan.assignments);
 }
 
 FailureOr<PlacedFlatPlan> materializeFlatPlan(const FlatPlanUnit &unit,
@@ -532,13 +574,7 @@ FailureOr<PlacedFlatPlan> materializeFlatPlan(const FlatPlanUnit &unit,
   for (auto [run, term] : llvm::enumerate(shape.changeTerms))
     runOfTerm[term] = run;
 
-  OpBuilder batchedBuilder(unit.op->getContext());
-  // Detached: the builder has no insertion point yet.
-  materialized.batchedTerms = batchedBuilder.create<func::FuncOp>(
-      unit.op->getLoc(), "batched_terms",
-      batchedBuilder.getFunctionType({}, {}));
-  batchedBuilder.setInsertionPointToStart(
-      materialized.batchedTerms->addEntryBlock());
+  OpBuilder batchedBuilder = startBatchedTerms(unit, materialized);
   for (auto [index, term] : llvm::enumerate(shape.chain.terms)) {
     size_t run = runOfTerm[index];
     const Layout &inputLayout = plan.runs[run].layout;
