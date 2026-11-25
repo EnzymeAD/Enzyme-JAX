@@ -1729,6 +1729,32 @@ def PrintPrimitiveFootprintsPass
   }];
 }
 
+def TestLnsSimulationPass
+    : Pass<"distributed-test-lns-simulation", "::mlir::ModuleOp"> {
+  let summary = "Test pass: times a synthetic timeline with the plan search's "
+                "fluid simulation and reports the times as remarks.";
+  let description = [{
+    Reads a timeline from the module's `distributed.test_timeline` string
+    attribute, runs lns::simulate on it, and reports `time <t>`, then per
+    activity in statement order `<name>: start <s> finish <f>` (operators add
+    ` delay <d>`), each as a remark on the module. The optional
+    `distributed.test_moments_per_activity` integer attribute sets the guard
+    (default 2000).
+
+    The timeline is statements separated by `;`:
+
+      channel <name> <capacity>
+      op <name> seconds <s> [uses <channel>:<bytes>,...] [after <name>,...]
+      event <name> [latency <l>] uses <channel>:<bytes>,... [after <name>]
+
+    Capacities are in bytes per ns, seconds and latencies in ns. Operators run
+    in statement order; `after` names earlier activities: what an operator
+    waits on, or an event's one supplier. A malformed timeline, or a
+    simulation the guard stops, is an error on the module. The program is left
+    unchanged.
+  }];
+}
+
 def PrintChargesPass
     : Pass<"distributed-print-charges", "::mlir::ModuleOp"> {
   let summary = "Debug pass: reports the charge frontier of each derivable "
