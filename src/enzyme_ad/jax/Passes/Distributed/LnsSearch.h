@@ -27,9 +27,10 @@
 // - Current plan: the search holds one plan and improves it move by move.
 // - Move: a destroy unshards some digits of the current plan and a repair
 //   shards some digits again, giving a child plan.
-// - Memo: a child is priced by a rollout of its events (LnsRollout.h) under a
-//   binding. A plan met before is answered from the memo and never rolled out
-//   again.
+// - Memo: a child is priced by rollouts of its events (LnsRollout.h): under
+//   its start binding, then along the binding walk from there (LnsWalk.h),
+//   its record being the best binding rolled out. A plan met before is
+//   answered from the memo and never rolled out again.
 // - Acceptance: the child replaces the current plan when it is not worse.
 // - Restarts: after `patience` moves without a new best, the search restarts
 //   from a random plan.
@@ -39,7 +40,7 @@ namespace mlir::enzyme::distributed::lns {
 // The search's budget and move parameters. The numeric defaults (rollouts,
 // moves, destroyFraction, patience, finishFraction) are untuned.
 struct Settings {
-  // Plans rolled out; a plan met before costs none.
+  // Rollouts, a plan's walk taking several; a plan met before costs none.
   unsigned rollouts = 2000;
   // The cap on moves, since a search circling among met plans spends no
   // rollouts.
@@ -52,29 +53,41 @@ struct Settings {
   unsigned patience = 30;
   // The share of the rollouts held back for the finishing phase. In [0, 1).
   double finishFraction = 0.15;
+  // Whether a new plan's binding is walked from its start binding; off, a
+  // plan is rolled out once, under its start binding.
+  bool walk = true;
 };
 
 // A plan as evaluated.
 struct Scored {
   // As first met: its group order indexes `binding`.
   Plan plan;
+  // The record binding: the best one rolled out, the start binding unless the
+  // walk found a better one.
   Binding binding;
   CostRecord record;
-  // The sum of the parts' prices, for comparison with the rollout's time.
+  // The sum of the parts' prices at `binding`, for comparison with the
+  // rollout's time.
   LeafCost sumOfParts;
-  // The rollout's sequence number, from 1.
+  // The plan's number among the plans evaluated for the first time, from 1.
   unsigned uid;
   // The uid of the plan whose move first met this one; none for the start and
   // restart plans.
   std::optional<unsigned> parentUid;
+  // The plan's rollouts: its start binding's and its walk's trials.
+  unsigned rollouts = 1;
+  // The start binding's rollout time.
+  double startTime = 0;
 
   bool feasible() const { return !record.infeasible; }
 };
 
 // What a search did. CPU times are process seconds.
 struct Counters {
-  // Plans evaluated for the first time, infeasible and failed ones included.
+  // Every rollout, of start bindings and walk trials: what the budget counts.
   unsigned rollouts = 0;
+  // Plans evaluated for the first time, infeasible and failed ones included.
+  unsigned plans = 0;
   unsigned moves = 0;
   // Evaluations answered from the memo.
   unsigned metPlanHits = 0;
@@ -83,17 +96,29 @@ struct Counters {
   unsigned accepted = 0;
   // Moves whose child was a new best; restarts are not counted.
   unsigned newBests = 0;
-  // Rolled-out plans whose record is infeasible, failed ones included.
+  // Plans whose record is infeasible, failed ones included.
   unsigned infeasible = 0;
   // Bad candidates recorded as infeasible because fail-on-bad-candidate is
   // off.
   unsigned failed = 0;
+  // Bindings the walks priced for the model, and walk trials that beat their
+  // walk's record so far.
+  unsigned walkRatings = 0;
+  unsigned walkKept = 0;
+  // Walk ratings whose parts couldn't be priced, rated infinite because
+  // fail-on-bad-candidate is off.
+  unsigned badTrials = 0;
   struct {
     double moves = 0;
     double binding = 0;
+    // Parts and events of start bindings and record bindings.
     double parts = 0;
     double events = 0;
+    // Every rollout's simulation, walk trials included.
     double simulation = 0;
+    // The walks less their rollouts' simulation: rating reads (parts and
+    // events), model passes, and listing and filtering single moves.
+    double walk = 0;
   } cpu;
 };
 
@@ -117,29 +142,35 @@ public:
   // prepared program and its cost query (units under their fixed plans), the
   // device order and the machine (default MachineOptions). Fails with the
   // builders' errors. Under the module's distributed.logging_root, every plan
-  // rolled out is logged there, which needs the module's logical axes to
-  // carry the distributed.logging_id the logical-axes log stamps.
+  // evaluated for the first time is logged there, which needs the module's
+  // logical axes to carry the distributed.logging_id the logical-axes log
+  // stamps.
   static FailureOr<std::unique_ptr<Evaluator>>
   build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
         bool failOnBadCandidate);
 
   // The plan's record: from the memo if the plan was met before (by planId),
-  // else bound by `bind`, priced part by part and rolled out. `plan` must be
+  // else bound by `bind` (the start binding), priced part by part and rolled
+  // out, then, with `walk`, walked from there by mcpWalk. `plan` must be
   // legal.
   //
   // A plan is infeasible when a unit its fixed plan refuses is part of it.
   // Any other part that can't be priced makes a bad candidate: with
   // fail-on-bad-candidate it fails the evaluation with an error, otherwise
-  // the plan is infeasible and counted as failed. A rollout whose simulation
-  // stops fails the evaluation with the rollout's error.
+  // the plan is infeasible and counted as failed. A binding the walk rates is
+  // classified the same way, except that a bad one with fail-on-bad-candidate
+  // off only rates infinite and is counted as a bad trial. A rollout whose
+  // simulation stops fails the evaluation with the rollout's error.
   //
-  // Under a logging root, a plan rolled out gets Candidates/<uid>/info.json
-  // and parts.json, a bad candidate included before it fails the evaluation;
-  // a met plan gets none. A write failure fails the evaluation.
+  // Under a logging root, a plan evaluated for the first time gets
+  // Candidates/<uid>/info.json and parts.json once, at its record binding, a
+  // bad candidate included before it fails the evaluation; a met plan, and a
+  // walk binding that fails the evaluation, get none. A write failure fails
+  // the evaluation.
   FailureOr<const Scored *> evaluate(const Plan &plan,
                                      std::optional<unsigned> parentUid,
                                      function_ref<Binding(const Plan &)> bind,
-                                     Counters &counters,
+                                     bool walk, Counters &counters,
                                      const SearchProgress &progress);
 
   // The factors `scored` decides for each logical axis, to apply the winner.
@@ -157,6 +188,24 @@ public:
   }
 
 private:
+  // A binding priced part by part.
+  struct Priced {
+    AxisDecisions decisions;
+    // None when the parts can't be read; `readError` then says why.
+    std::optional<LeafParts> parts;
+    std::string readError;
+    // A part that can't be priced for a reason other than a refusal.
+    std::optional<std::string> badReason;
+    // The bound events; infeasible when the plan is refused or bad.
+    EventList events;
+  };
+
+  // Reads `plan`'s parts at `binding` and binds their events, charging the
+  // read to `partsCpu` and the events to `eventsCpu`. A bad reason takes
+  // precedence over a refusal in `events.infeasible`.
+  Priced price(const Plan &plan, llvm::ArrayRef<unsigned> binding,
+               double &partsCpu, double &eventsCpu);
+
   Evaluator(ModuleOp module, DigitProgram program,
             std::shared_ptr<LeafFactors> factors, PreparedProgram prepared,
             ProgramOrder order, Machine machine,
@@ -200,9 +249,9 @@ private:
   };
 
   // Hooks.
-  // Chooses the binding a plan is priced under. Must be a function of the
-  // plan's PlanId, independent of its group order, since the memo is keyed by
-  // PlanId. Currently first-fit.
+  // Chooses the start binding a new plan is rolled out under and its binding
+  // walk starts from. Must be a function of the plan's PlanId, independent of
+  // its group order, since the memo is keyed by PlanId. Currently first-fit.
   Binding bind(const Plan &plan);
   // Decides whether a move's child gets evaluated, returning its record.
   // Must return a record for every child, since acceptance reads it.
@@ -267,9 +316,9 @@ struct LnsOptions {
 //
 // Under the module's distributed.logging_root, writes Main/info.json once the
 // search ends, also when every plan was infeasible: MCTS's fields, with each
-// rollout counted as a scored candidate, and an `lns` object of the counters,
-// the budget, CPU seconds per component and for the whole search, and the
-// whole search's wall-clock seconds.
+// plan evaluated for the first time counted as a scored candidate, and an
+// `lns` object of the counters, the budget, CPU seconds per component and for
+// the whole search, and the whole search's wall-clock seconds.
 FailureOr<LnsWinner> runLnsStrategy(ModuleOp module, const LnsOptions &options);
 
 } // namespace mlir::enzyme::distributed::lns

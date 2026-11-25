@@ -13,12 +13,13 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="strategy=lns search-rollouts=1 log-progress=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BUDGET_ONE
 // BUDGET_ONE: distributed-search-strategies: lns: 1 rollouts, 0 moves, 0 met-plan hits, 0 restarts,
 
-// The rollouts stay within the budget, and rollouts plus met-plan hits count
-// the start plan, one child per move and one plan per restart.
+// The rollouts stay within the budget, which holds because this fixture's
+// links are equal, so its walks roll out no trials; and plans plus met-plan
+// hits count the start plan, one child per move and one plan per restart.
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="strategy=lns search-rollouts=40 log-progress=true" %s -o /dev/null 2> %t.evaluations
 // RUN: FileCheck %s --check-prefix=EVALUATIONS < %t.evaluations
 // RUN: test $(sed -n 's/.* lns: \([0-9]*\) rollouts.*/\1/p' %t.evaluations) -le 40
-// RUN: test "$(sed -n 's/.* lns: \([0-9]*\) rollouts, \([0-9]*\) moves, \([0-9]*\) met-plan hits, \([0-9]*\) restarts.*/\1 \2 \3 \4/p' %t.evaluations | awk '{ print $1 + $3 - 1 - $2 - $4 }')" = 0
+// RUN: test "$(sed -n 's/.* lns: [0-9]* rollouts, \([0-9]*\) moves, \([0-9]*\) met-plan hits, \([0-9]*\) restarts, .*, \([0-9]*\) plans,.*/\4 \1 \2 \3/p' %t.evaluations | awk '{ print $1 + $3 - 1 - $2 - $4 }')" = 0
 // EVALUATIONS: distributed-search-strategies: lns: {{[0-9]+}} rollouts,
 
 // The same seed gives the same output, IR and counters both.

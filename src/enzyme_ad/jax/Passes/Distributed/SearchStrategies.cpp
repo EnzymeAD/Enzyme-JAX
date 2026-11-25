@@ -1765,6 +1765,7 @@ struct DistributedSearchStrategiesPass
       noteIgnored(destroyFraction);
       noteIgnored(patience);
       noteIgnored(finishFraction);
+      noteIgnored(bindingWalk);
     }
     if (!ignored.empty())
       moduleOp.emitWarning()
@@ -1783,6 +1784,7 @@ struct DistributedSearchStrategiesPass
     options.settings.destroyFraction = destroyFraction;
     options.settings.patience = patience;
     options.settings.finishFraction = finishFraction;
+    options.settings.walk = bindingWalk;
     options.dumpKernelModulesTo = dumpKernelModulesTo;
     options.failOnBadCandidate = failOnBadCandidate;
 
@@ -1837,7 +1839,9 @@ struct DistributedSearchStrategiesPass
                    << counters.restarts << " restarts, " << counters.newBests
                    << " new bests, " << counters.accepted << " accepted, "
                    << counters.infeasible << " infeasible, " << counters.failed
-                   << " failed\n";
+                   << " failed, " << counters.plans << " plans, "
+                   << counters.walkKept << " walk trials kept, "
+                   << counters.badTrials << " bad trials\n";
     }
   }
 

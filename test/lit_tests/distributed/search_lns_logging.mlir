@@ -1,7 +1,8 @@
 // RUN: rm -rf %t.dir && mkdir -p %t.dir
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=testmod commit=deadbeef" --verify-each --distributed-search-strategies="strategy=lns search-rollouts=20 log-progress=true dump-best=true" %s -o %t.out 2> %t.stderr
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=testmod commit=deadbeef" --verify-each --distributed-search-strategies="strategy=lns search-rollouts=20 log-progress=true dump-best=true" %s -o %t.out 2> %t.stderr
 // RUN: cat %t.dir/testmod-*/Main/info.json | FileCheck %s --check-prefix=MAIN_INFO
-// RUN: test $(ls -d %t.dir/testmod-*/Candidates/*/ | wc -l) -eq $(sed -n 's/.*"rollouts":\([0-9]*\).*/\1/p' %t.dir/testmod-*/Main/info.json)
+// RUN: test $(ls -d %t.dir/testmod-*/Candidates/*/ | wc -l) -eq $(sed -n 's/.*"plans":\([0-9]*\).*/\1/p' %t.dir/testmod-*/Main/info.json)
+// RUN: test $(sed -n 's/.*"rollouts":\([0-9]*\).*/\1/p' %t.dir/testmod-*/Main/info.json) -gt $(sed -n 's/.*"plans":\([0-9]*\).*/\1/p' %t.dir/testmod-*/Main/info.json)
 // RUN: test $(cat %t.dir/testmod-*/Candidates/*/info.json | grep -o '"plan_id":"[^"]*"' | sort -u | wc -l) -eq $(ls -d %t.dir/testmod-*/Candidates/*/ | wc -l)
 // RUN: cat %t.dir/testmod-*/Candidates/$(sed -n 's/.*"best_candidate_uid":\([0-9]*\).*/\1/p' %t.dir/testmod-*/Main/info.json)/info.json | FileCheck %s --check-prefix=WINNER
 // RUN: test "$(sed -n 's/.* lns: \([0-9]*\) rollouts, [0-9]* moves, \([0-9]*\) met-plan hits.*/\1 \2/p' %t.stderr)" = "$(sed -n 's/.*"met_plan_hits":\([0-9]*\).*"rollouts":\([0-9]*\).*/\2 \1/p' %t.dir/testmod-*/Main/info.json)"
@@ -9,16 +10,19 @@
 // RUN: FileCheck %s --check-prefix=DUMP_BEST < %t.stderr
 
 // The 2-axis fixture of search_logging_main_info.mlir, searched by the LNS with
-// a logging root. The checks cover the logs' structure and match every
-// search-dependent number loosely.
+// a logging root. Its mesh's physical axis 0 is the slower link, so a plan's
+// binding walk has moves to rate and trials to roll out. The checks cover the
+// logs' structure and match every search-dependent number loosely.
 
 // llvm::json sorts keys alphabetically, so this pins Main/info.json's complete
 // key set: MCTS's fields and the `lns` counters, budget, CPU and wall seconds.
-// MAIN_INFO: {"best_candidate_uid":{{[0-9]+}},"commit_or_version":"deadbeef","input_module_name":"testmod","lns":{"accepted":{{[0-9]+}},"budget":20,"cpu_seconds":{"binding":{{[-+.e0-9]+}},"events":{{[-+.e0-9]+}},"moves":{{[-+.e0-9]+}},"parts":{{[-+.e0-9]+}},"simulation":{{[-+.e0-9]+}},"total":{{[-+.e0-9]+}}},"failed":{{[0-9]+}},"infeasible":{{[0-9]+}},"met_plan_hits":{{[0-9]+}},"moves":{{[0-9]+}},"new_bests":{{[0-9]+}},"restarts":{{[0-9]+}},"rollouts":{{[1-9][0-9]*}},"wall_seconds":{{[-+.e0-9]+}}},"num_candidates_failed":{{[0-9]+}},"num_candidates_scored":{{[1-9][0-9]*}},"num_logical_axes":2}
+// MAIN_INFO: {"best_candidate_uid":{{[0-9]+}},"commit_or_version":"deadbeef","input_module_name":"testmod","lns":{"accepted":{{[0-9]+}},"bad_trials":{{[0-9]+}},"budget":20,"cpu_seconds":{"binding":{{[-+.e0-9]+}},"events":{{[-+.e0-9]+}},"moves":{{[-+.e0-9]+}},"parts":{{[-+.e0-9]+}},"simulation":{{[-+.e0-9]+}},"total":{{[-+.e0-9]+}},"walk":{{[-+.e0-9]+}}},"failed":{{[0-9]+}},"infeasible":{{[0-9]+}},"met_plan_hits":{{[0-9]+}},"moves":{{[0-9]+}},"new_bests":{{[0-9]+}},"plans":[[PLANS:[1-9][0-9]*]],"restarts":{{[0-9]+}},"rollouts":{{[1-9][0-9]*}},"walk_kept":{{[0-9]+}},"walk_ratings":{{[0-9]+}},"wall_seconds":{{[-+.e0-9]+}}},"num_candidates_failed":{{[0-9]+}},"num_candidates_scored":[[PLANS]],"num_logical_axes":2}
 
 // The shell tests above check that:
-//  - there is one candidate directory per rollout, so a met plan, which costs
-//    no rollout, writes no log;
+//  - there is one candidate directory per plan evaluated for the first time,
+//    so a met plan writes no log, and a plan's walk trials write none of
+//    their own;
+//  - the walks roll out trials: rollouts exceed plans;
 //  - the candidate logs' plan ids are distinct: no plan is rolled out twice;
 //  - the counters line on stderr and Main/info.json agree on the rollouts and
 //    the met-plan hits;
@@ -26,7 +30,7 @@
 //    Main/info.json's best_candidate_uid.
 
 // The winner's candidate log has every field, feasible and with its summary.
-// WINNER: {"axis_bindings":[{"logging_id":{{[0-9]+}},"physical_factors":[{{.*}}]},{"logging_id":{{[0-9]+}},"physical_factors":[{{.*}}]}],"binding":[{{[0-9,]*}}],"infeasible":null,"parent_uid":{{[0-9]+|null}},"plan":[{{.*}}],"plan_id":"[{{.*}}]","priced_ok":true,"running_best_rollout_time":{{[-+.e0-9]+}},"scored_at_ms":{{[0-9]+}},"scored_sequence":{{[0-9]+}},"strategy":"lns","summary":{"communication_time":{{[-+.e0-9]+}},"compute_time":{{[-+.e0-9]+}},"rollout_time":{{[-+.e0-9]+}},"total_time":{{[-+.e0-9]+}}},"uid":{{[0-9]+}}}
+// WINNER: {"axis_bindings":[{"logging_id":{{[0-9]+}},"physical_factors":[{{.*}}]},{"logging_id":{{[0-9]+}},"physical_factors":[{{.*}}]}],"binding":[{{[0-9,]*}}],"infeasible":null,"parent_uid":{{[0-9]+|null}},"plan":[{{.*}}],"plan_id":"[{{.*}}]","priced_ok":true,"rollouts":{{[1-9][0-9]*}},"running_best_rollout_time":{{[-+.e0-9]+}},"scored_at_ms":{{[0-9]+}},"scored_sequence":{{[0-9]+}},"start_rollout_time":{{[-+.e0-9]+}},"strategy":"lns","summary":{"communication_time":{{[-+.e0-9]+}},"compute_time":{{[-+.e0-9]+}},"rollout_time":{{[-+.e0-9]+}},"total_time":{{[-+.e0-9]+}}},"uid":{{[0-9]+}}}
 
 // dump-best and the logging root are read under strategy=lns, so no option is
 // reported ignored, and the best candidate is dumped with its rollout time.

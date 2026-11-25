@@ -26,7 +26,7 @@
 // axis once it is applied.
 // RUN: enzymexlamlir-opt --verify-each --mlir-print-op-on-diagnostic=false --distributed-search-strategies="strategy=lns search-moves=100 fail-on-bad-candidate=false log-progress=true" %s -o %t.optout 2> %t.optout.stderr
 // RUN: FileCheck %s --check-prefix=BAD_CANDIDATE_OPTOUT < %t.optout.stderr
-// RUN: test $(sed -n 's/.* lns: .*, \([0-9]*\) failed$/\1/p' %t.optout.stderr) -gt 0
+// RUN: test $(sed -n 's/.* lns: .*, \([0-9]*\) failed,.*/\1/p' %t.optout.stderr) -gt 0
 // RUN: FileCheck %s --check-prefix=BAD_CANDIDATE_OPTOUT_IR < %t.optout
 // BAD_CANDIDATE_OPTOUT: distributed-search-strategies: lns: {{[0-9]+}} rollouts,
 // BAD_CANDIDATE_OPTOUT-NOT: error

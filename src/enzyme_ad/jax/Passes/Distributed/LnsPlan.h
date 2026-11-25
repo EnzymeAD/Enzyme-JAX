@@ -190,7 +190,7 @@ Plan drop(const Plan &plan, llvm::ArrayRef<ShardedDigit> digits);
 // in planId order, each take the lowest-numbered free mesh digit of their
 // prime, and the result is put in canonical form. A plan met again in another
 // group order thus gets the same binding and so the same price. The search
-// currently uses this binding for every plan; bindings are not yet priced.
+// starts every new plan's binding walk from it.
 Binding firstFitBinding(const DigitProgram &program, const Plan &plan);
 
 // The detached factors bound plans are written with, built once per search

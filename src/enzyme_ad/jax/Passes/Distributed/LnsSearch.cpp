@@ -1,6 +1,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsSearch.h"
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsWalk.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/SearchLogging.h"
 
 #include "mlir/IR/Diagnostics.h"
@@ -85,16 +86,16 @@ llvm::json::Array axisBindingsToJson(const AxisDecisions &decisions) {
   return result;
 }
 
-// <root>/Candidates/<uid>, the directory a rolled-out plan's log is written to.
+// <root>/Candidates/<uid>, the directory a plan's log is written to.
 llvm::SmallString<128> candidateLogDir(llvm::StringRef root, unsigned uid) {
   llvm::SmallString<128> dir(root);
   llvm::sys::path::append(dir, "Candidates", llvm::Twine(uid));
   return dir;
 }
 
-// Writes Candidates/<uid>/info.json and parts.json for a plan rolled out.
-// parts.json is `{"error": readError}` when `parts` is null (the parts could
-// not be read).
+// Writes Candidates/<uid>/info.json and parts.json for a plan evaluated for
+// the first time, at its record binding. parts.json is `{"error": readError}`
+// when `parts` is null (the parts could not be read).
 //
 // info.json's fields follow MCTS's candidate log where they mean the same:
 //  - `uid`, `parent_uid` and `axis_bindings`;
@@ -102,8 +103,10 @@ llvm::SmallString<128> candidateLogDir(llvm::StringRef root, unsigned uid) {
 //  - `summary`, only for a feasible plan, with the rollout's time beside the
 //    sum of the parts;
 //  - the scoring order: `scored_sequence` (the uid) and `scored_at_ms`.
-// The plan's own fields are `strategy`, `plan`, `plan_id`, `binding` and
-// `infeasible`; `running_best_rollout_time` is the best time among the plans
+// The plan's own fields are `strategy`, `plan`, `plan_id`, `binding` (the
+// record binding) and `infeasible`, with `rollouts` (its start binding's and
+// its walk's) and `start_rollout_time` (the start binding's, null when
+// infeasible); `running_best_rollout_time` is the best time among the plans
 // met so far, this one included, null while none is feasible.
 LogicalResult writeLnsCandidateLog(ModuleOp module, llvm::StringRef root,
                                    const Scored &scored,
@@ -143,6 +146,8 @@ LogicalResult writeLnsCandidateLog(ModuleOp module, llvm::StringRef root,
   info["axis_bindings"] = axisBindingsToJson(decisions);
   info["scored_sequence"] = static_cast<int64_t>(scored.uid);
   info["scored_at_ms"] = elapsedMs;
+  info["rollouts"] = static_cast<int64_t>(scored.rollouts);
+  info["start_rollout_time"] = jsonDoubleOrNull(scored.startTime);
   info["running_best_rollout_time"] =
       jsonDoubleOrNull(runningBest->record.time);
   if (scored.feasible())
@@ -182,11 +187,15 @@ LogicalResult writeLnsMainInfo(ModuleOp module, llvm::StringRef root,
   info["input_module_name"] = stringOrNull("distributed.logging_module_name");
   info["commit_or_version"] = stringOrNull("distributed.logging_commit");
   info["best_candidate_uid"] = static_cast<int64_t>(answer.uid);
-  info["num_candidates_scored"] = static_cast<int64_t>(counters.rollouts);
+  info["num_candidates_scored"] = static_cast<int64_t>(counters.plans);
   info["num_candidates_failed"] = static_cast<int64_t>(counters.failed);
   info["lns"] = llvm::json::Object{
       {"budget", static_cast<int64_t>(settings.rollouts)},
       {"rollouts", static_cast<int64_t>(counters.rollouts)},
+      {"plans", static_cast<int64_t>(counters.plans)},
+      {"walk_ratings", static_cast<int64_t>(counters.walkRatings)},
+      {"walk_kept", static_cast<int64_t>(counters.walkKept)},
+      {"bad_trials", static_cast<int64_t>(counters.badTrials)},
       {"moves", static_cast<int64_t>(counters.moves)},
       {"met_plan_hits", static_cast<int64_t>(counters.metPlanHits)},
       {"restarts", static_cast<int64_t>(counters.restarts)},
@@ -201,6 +210,7 @@ LogicalResult writeLnsMainInfo(ModuleOp module, llvm::StringRef root,
                           {"parts", counters.cpu.parts},
                           {"events", counters.cpu.events},
                           {"simulation", counters.cpu.simulation},
+                          {"walk", counters.cpu.walk},
                           {"total", cpuTotal},
                       }}};
 
@@ -261,9 +271,64 @@ Evaluator::build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
                     dumpKernelModulesTo, failOnBadCandidate));
 }
 
+Evaluator::Priced Evaluator::price(const Plan &plan,
+                                   llvm::ArrayRef<unsigned> binding,
+                                   double &partsCpu, double &eventsCpu) {
+  Priced priced;
+  std::optional<std::string> refusal;
+  {
+    CpuTimer timer(partsCpu);
+    priced.decisions = leafBindingsOf(program, plan, binding, *factors);
+    LeafBindings view = leafBindingsView(priced.decisions);
+    ErrorCollector errors(module.getContext(),
+                          "the plan's parts can't be read");
+    FailureOr<LeafParts> read = leafParts(prepared, query, leafResolver(view));
+    if (failed(read)) {
+      priced.readError = errors.str();
+      priced.badReason = priced.readError;
+    } else {
+      priced.parts = std::move(*read);
+    }
+  }
+  // The parts tell a unit the fixed plan refuses, which makes the plan
+  // infeasible, from a part that can't be priced for another reason, which is
+  // a bad candidate and takes precedence.
+  if (priced.parts) {
+    for (const KernelPart &part : priced.parts->kernels) {
+      if (part.cost.latency)
+        continue;
+      std::string reason = "kernel at " + debugString(part.kernel->getLoc()) +
+                           " can't be priced: " + part.cost.rejection;
+      if (part.cost.unit) {
+        if (!refusal)
+          refusal = std::move(reason);
+      } else if (!priced.badReason) {
+        priced.badReason = std::move(reason);
+      }
+    }
+    for (const CollectivePart &part : priced.parts->collectives)
+      if (!part.cost && !priced.badReason)
+        priced.badReason = "collective at " +
+                           debugString(part.collective->getLoc()) +
+                           " can't be planned: " + part.unplannable;
+  }
+
+  // A binding that can't run gets an empty, infeasible event list, whose
+  // rollout has the infeasible form.
+  if (priced.badReason) {
+    priced.events.infeasible = priced.badReason;
+  } else if (refusal) {
+    priced.events.infeasible = std::move(refusal);
+  } else {
+    CpuTimer timer(eventsCpu);
+    priced.events = boundEvents(order, *priced.parts, machine);
+  }
+  return priced;
+}
+
 FailureOr<const Scored *>
 Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
-                    function_ref<Binding(const Plan &)> bind,
+                    function_ref<Binding(const Plan &)> bind, bool walk,
                     Counters &counters, const SearchProgress &progress) {
   assert(!legality(program, plan) && "only legal plans are evaluated");
   PlanId id = planId(plan);
@@ -272,92 +337,108 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
     return &found->second;
   }
 
-  ++counters.rollouts;
-  Scored scored{plan, {}, {}, {}, counters.rollouts, parentUid};
+  ++counters.plans;
+  Scored scored{plan, {}, {}, {}, counters.plans, parentUid};
   {
     CpuTimer timer(counters.cpu.binding);
     scored.binding = bind(plan);
   }
 
-  // A plan that can't run is rolled out as an empty, infeasible event list,
-  // so its record has the rollout's infeasible form.
-  std::optional<std::string> refusal;
-  std::optional<std::string> badReason;
-  std::optional<LeafParts> parts;
-  std::string readError;
-  AxisDecisions decisions;
-  {
-    CpuTimer timer(counters.cpu.parts);
-    decisions = this->decisions(scored);
-    LeafBindings view = leafBindingsView(decisions);
-    ErrorCollector errors(module.getContext(),
-                          "the plan's parts can't be read");
-    FailureOr<LeafParts> read = leafParts(prepared, query, leafResolver(view));
-    if (failed(read)) {
-      readError = errors.str();
-      badReason = readError;
-    } else {
-      parts = std::move(*read);
-      scored.sumOfParts = sumLeafCost(*parts);
-    }
-  }
-  // The parts tell a unit the fixed plan refuses, which makes the plan
-  // infeasible, from a part that can't be priced for another reason, which is
-  // a bad candidate and takes precedence.
-  if (parts) {
-    for (const KernelPart &part : parts->kernels) {
-      if (part.cost.latency)
-        continue;
-      std::string reason = "kernel at " + debugString(part.kernel->getLoc()) +
-                           " can't be priced: " + part.cost.rejection;
-      if (part.cost.unit) {
-        if (!refusal)
-          refusal = std::move(reason);
-      } else if (!badReason) {
-        badReason = std::move(reason);
-      }
-    }
-    for (const CollectivePart &part : parts->collectives)
-      if (!part.cost && !badReason)
-        badReason = "collective at " + debugString(part.collective->getLoc()) +
-                    " can't be planned: " + part.unplannable;
-  }
+  // Every rollout, the start's and the walk's trials, counts toward the
+  // budget.
+  auto rollOut = [&](const EventList &events) -> FailureOr<CostRecord> {
+    ++counters.rollouts;
+    CpuTimer timer(counters.cpu.simulation);
+    return rollout(events, machine,
+                   [&] { return mlir::emitError(module.getLoc()); });
+  };
 
+  Priced start =
+      price(plan, scored.binding, counters.cpu.parts, counters.cpu.events);
   // A bad candidate is rolled out as infeasible too, so that under
   // fail-on-bad-candidate its log is written before the search fails.
-  EventList events;
-  if (badReason) {
-    events.infeasible = badReason;
-  } else if (refusal) {
-    events.infeasible = std::move(refusal);
-  } else {
-    CpuTimer timer(counters.cpu.events);
-    events = boundEvents(order, *parts, machine);
-  }
-
-  FailureOr<CostRecord> record;
-  {
-    CpuTimer timer(counters.cpu.simulation);
-    record = rollout(events, machine,
-                     [&] { return mlir::emitError(module.getLoc()); });
-  }
-  if (failed(record))
+  FailureOr<CostRecord> startRecord = rollOut(start.events);
+  if (failed(startRecord))
     return failure();
-  scored.record = std::move(*record);
+  scored.record = *startRecord;
+  scored.startTime = startRecord->time;
+
+  // The walk reads its ratings' parts with the same classification as the
+  // start: a refused or, with fail-on-bad-candidate off, bad binding rates
+  // infinite; a bad one under fail-on-bad-candidate fails the search. An
+  // infeasible start, or a plan without groups, is not walked.
+  const Priced *record = &start;
+  std::optional<Priced> walked;
+  if (walk && !plan.groups.empty() && !startRecord->infeasible) {
+    // cpu.walk is the walk's time less its rollouts' simulation.
+    double walkCpu = 0;
+    double simulationBefore = counters.cpu.simulation;
+    FailureOr<WalkResult> result;
+    {
+      CpuTimer timer(walkCpu);
+      // The ratings' reads are part of walkCpu; this only absorbs price's
+      // charges.
+      double ratingCpu = 0;
+      auto priceTrial =
+          [&](llvm::ArrayRef<unsigned> binding) -> FailureOr<EventList> {
+        Priced trial = price(plan, binding, ratingCpu, ratingCpu);
+        if (!trial.badReason)
+          return std::move(trial.events);
+        if (failOnBadCandidate) {
+          std::string bound;
+          llvm::raw_string_ostream stream(bound);
+          stream << "[";
+          llvm::interleaveComma(binding, stream);
+          stream << "]";
+          mlir::emitError(module.getLoc())
+              << "distributed-search-strategies: lns candidate " << scored.uid
+              << " (plan " << formatGroups(plan.groups) << ") can't be priced "
+              << "at walk binding " << bound << ": " << *trial.badReason
+              << "; failing outright because fail-on-bad-candidate is set";
+          return failure();
+        }
+        ++counters.badTrials;
+        return std::move(trial.events);
+      };
+      auto rollOutTrial = [&](llvm::ArrayRef<unsigned>, const EventList &events)
+          -> FailureOr<CostRecord> { return rollOut(events); };
+      result = mcpWalk(program, machine, plan, scored.binding, start.events,
+                       *startRecord, WalkHooks{priceTrial, rollOutTrial});
+    }
+    counters.cpu.walk += walkCpu - (counters.cpu.simulation - simulationBefore);
+    if (failed(result))
+      return failure();
+    counters.walkRatings += result->ratings;
+    scored.rollouts += result->trials.size();
+    for (const WalkTrial &trial : result->trials)
+      counters.walkKept += trial.kept;
+    if (result->binding != scored.binding) {
+      scored.binding = result->binding;
+      scored.record = result->record;
+      // The record binding's parts, read once more for the log and the sum
+      // of the parts; the walk kept only its events.
+      walked =
+          price(plan, scored.binding, counters.cpu.parts, counters.cpu.events);
+      record = &*walked;
+    }
+  }
+  if (record->parts)
+    scored.sumOfParts = sumLeafCost(*record->parts);
 
   if (loggingRoot && failed(writeLnsCandidateLog(
-                         module, *loggingRoot, scored, decisions,
-                         parts ? &*parts : nullptr, readError, progress)))
+                         module, *loggingRoot, scored, record->decisions,
+                         record->parts ? &*record->parts : nullptr,
+                         record->readError, progress)))
     return failure();
 
-  if (badReason) {
+  if (start.badReason) {
     if (failOnBadCandidate) {
       // On a bare location, since an op-based error would attach the whole
       // module as a note.
       mlir::emitError(module.getLoc())
           << "distributed-search-strategies: lns candidate " << scored.uid
           << " (plan " << formatGroups(id.groups)
-          << ") can't be priced: " << *badReason;
+          << ") can't be priced: " << *start.badReason;
       InFlightDiagnostic diagnostic = mlir::emitError(module.getLoc());
       diagnostic << "distributed-search-strategies: failing outright because "
                     "fail-on-bad-candidate is set and lns candidate "
@@ -400,7 +481,7 @@ FailureOr<const Scored *>
 SearchCore::evaluate(const Plan &plan, std::optional<unsigned> parentUid) {
   return evaluator.evaluate(
       plan, parentUid, [&](const Plan &toBind) { return bind(toBind); },
-      counters, SearchProgress{startTime, best});
+      settings.walk, counters, SearchProgress{startTime, best});
 }
 
 Binding SearchCore::bind(const Plan &plan) {

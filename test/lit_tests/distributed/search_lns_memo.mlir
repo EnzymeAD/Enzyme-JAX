@@ -1,12 +1,13 @@
 // A plan met before costs no rollout. The program has one logical axis of
 // extent 2 on a 2-device mesh, so exactly two plans are legal: nothing sharded,
-// and the axis on the mesh digit. However many moves the search makes, it rolls
-// out at most those two, and every other evaluation is a met-plan hit: rollouts
-// plus hits count the start plan, one child per move and one plan per restart.
+// and the axis on the mesh digit. However many moves the search makes, it
+// evaluates at most those two, and every other evaluation is a met-plan hit:
+// plans plus hits count the start plan, one child per move and one plan per
+// restart.
 // RUN: enzymexlamlir-opt --verify-each --distributed-search-strategies="strategy=lns search-rollouts=50 search-moves=200 log-progress=true" %s -o /dev/null 2> %t.memo
 // RUN: FileCheck %s --check-prefix=MEMO_TINY < %t.memo
-// RUN: test $(sed -n 's/.* lns: \([0-9]*\) rollouts.*/\1/p' %t.memo) -le 2
-// RUN: test "$(sed -n 's/.* lns: \([0-9]*\) rollouts, \([0-9]*\) moves, \([0-9]*\) met-plan hits, \([0-9]*\) restarts.*/\1 \2 \3 \4/p' %t.memo | awk '{ print $1 + $3 - 1 - $2 - $4 }')" = 0
+// RUN: test $(sed -n 's/.* lns: .*, \([0-9]*\) plans,.*/\1/p' %t.memo) -le 2
+// RUN: test "$(sed -n 's/.* lns: [0-9]* rollouts, \([0-9]*\) moves, \([0-9]*\) met-plan hits, \([0-9]*\) restarts, .*, \([0-9]*\) plans,.*/\4 \1 \2 \3/p' %t.memo | awk '{ print $1 + $3 - 1 - $2 - $4 }')" = 0
 // MEMO_TINY: distributed-search-strategies: lns: {{[0-9]+}} rollouts, 200 moves,
 
 // With patience 0 every move without a new best is followed by a restart, so
