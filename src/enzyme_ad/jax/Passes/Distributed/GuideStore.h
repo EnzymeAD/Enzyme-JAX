@@ -5,6 +5,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/PathSolver.h"
 
+#include <chrono>
 #include <optional>
 #include <string>
 #include <utility>
@@ -127,6 +128,12 @@ SmallVector<MeshCostParams> linkSettings(const CostSetup &setup,
 // its samples this way.
 MeshCostParams drawLinks(const MeshCostParams &machine, StringRef seedText);
 
+// `base` with each of `axes`, in the order listed, given the link of a prime
+// mesh digit of `machine` drawn as drawLinks draws it. drawLinks is this with
+// `base` the machine and `axes` its axes of extent 2 or more in order.
+MeshCostParams drawLinks(const MeshCostParams &machine, StringRef seedText,
+                         ArrayRef<size_t> axes, const MeshCostParams &base);
+
 // The one PathPricing of `setup` at `params`, made on first use and kept in
 // the context's SetupStates, on a private clone of the mesh so it never
 // refers to the caller's IR. Every setting shares the setup's TermPricer and
@@ -158,6 +165,18 @@ struct StoreOptions {
   // relayout pricing still runs it.
   bool verifyScratch = false;
 };
+
+// `plan` on `numDigits` digits: slot w of every layout on digit `slots[w]`,
+// every other digit holding nothing.
+FlatPlan placedOn(const FlatPlan &plan, ArrayRef<size_t> slots,
+                  size_t numDigits);
+
+// Whether `first` and `second` have the same runs, each compared as
+// (end, layout).
+bool samePlan(const FlatPlan &first, const FlatPlan &second);
+
+// The wall-clock seconds since `start`.
+double secondsSince(std::chrono::steady_clock::time_point start);
 
 // `plan`, a flat plan over slots, at its least form over every permutation of
 // its slots (each run's layout permuted alike), compared run by run as (end,

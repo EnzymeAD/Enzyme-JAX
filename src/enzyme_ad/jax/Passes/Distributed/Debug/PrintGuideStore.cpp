@@ -5,6 +5,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/MaskFrontier.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/PathSolver.h"
 
@@ -52,15 +53,20 @@ struct PrintGuideStorePass
     shapes.clear();
     shapePools.clear();
     if (stage != "family" && stage != "pool" && stage != "degrees" &&
-        stage != "alphabet" && stage != "price") {
-      moduleOp.emitError()
-          << "unknown `stage` '" << stage
-          << "': expected `family`, `pool`, `degrees`, `alphabet` or `price`";
+        stage != "alphabet" && stage != "price" && stage != "frontier") {
+      moduleOp.emitError() << "unknown `stage` '" << stage
+                           << "': expected `family`, `pool`, `degrees`, "
+                              "`alphabet`, `price` or `frontier`";
+      return signalPassFailure();
+    }
+    if (stage == "frontier" && frontierSamples > 3) {
+      moduleOp.emitError() << "`frontier-samples` "
+                           << frontierSamples.getValue() << " is above 3";
       return signalPassFailure();
     }
     std::optional<int> doublings;
-    if (stage == "price") {
-      if (level > 2) {
+    if (stage == "price" || stage == "frontier") {
+      if (stage == "price" && level > 2) {
         moduleOp.emitError()
             << "unknown `level` " << level.getValue() << ": expected 0, 1 or 2";
         return signalPassFailure();
@@ -100,6 +106,11 @@ struct PrintGuideStorePass
 
     if (stage == "price") {
       if (failed(printPrices(units, *setup, doublings)))
+        signalPassFailure();
+      return;
+    }
+    if (stage == "frontier") {
+      if (failed(printFrontiers(units, *setup, doublings)))
         signalPassFailure();
       return;
     }
@@ -533,6 +544,145 @@ struct PrintGuideStorePass
     return success();
   }
 
+  // The unit's unreplicated tile times 2^`doublings` in bytes; no budget when
+  // unset.
+  static lns::PathBudget budgetOf(const FlatPlanUnit &unit,
+                                  std::optional<int> doublings) {
+    lns::PathBudget budget;
+    if (!doublings)
+      return budget;
+    int64_t tile = lns::unreplicatedTile(unit);
+    // A tile doubled past int64's range saturates at its maximum, a budget no
+    // layout exceeds.
+    constexpr int64_t most = std::numeric_limits<int64_t>::max();
+    if (*doublings < 0)
+      budget.maxBytes = tile >> -*doublings;
+    else if (tile > (most >> *doublings))
+      budget.maxBytes = most;
+    else
+      budget.maxBytes = tile << *doublings;
+    return budget;
+  }
+
+  // Builds each unit's mask frontier (lns::MaskFrontiers::get) within its
+  // tile times 2^`doublings`, in `order`, and prints per unit, in module
+  // order, its frontier's index (keys numbered in module order), whether
+  // this unit built it and the solves the request ran. On a build it adds
+  // the key's text, with `links` the settings, and each member with its
+  // summary priced at its own setting and its plan materialized on this unit
+  // and priced again term by term there; a disagreement is an error.
+  LogicalResult printFrontiers(ArrayRef<DistributedKernelOp> kernels,
+                               const CostSetup &setup,
+                               std::optional<int> doublings) {
+    std::vector<FlatPlanUnit> units;
+    SmallVector<lns::PathBudget> budgets;
+    SmallVector<std::optional<size_t>> keyIndices;
+    SmallVector<std::string> keyTexts;
+    for (DistributedKernelOp kernel : kernels) {
+      FailureOr<FlatPlanUnit> unit = readUnit(kernel);
+      if (failed(unit))
+        return failure();
+      lns::PathBudget budget = budgetOf(*unit, doublings);
+      std::optional<size_t> cap = lns::replicationCap(*unit, budget.maxBytes);
+      std::optional<size_t> keyIndex;
+      if (cap) {
+        std::string text = lns::frontierKeyOf(*unit, *cap).text;
+        const auto *found = llvm::find(keyTexts, text);
+        keyIndex = found - keyTexts.begin();
+        if (found == keyTexts.end())
+          keyTexts.push_back(std::move(text));
+      }
+      budgets.push_back(budget);
+      keyIndices.push_back(keyIndex);
+      units.push_back(std::move(*unit));
+    }
+
+    lns::FrontierOptions frontierOptions;
+    frontierOptions.samples = frontierSamples;
+    lns::MaskFrontiers frontiers(setup, storeOptions(), frontierOptions);
+    SmallVector<std::string> texts(units.size());
+    SmallVector<size_t> indices =
+        llvm::to_vector(llvm::seq<size_t>(0, units.size()));
+    if (order == "reverse")
+      std::reverse(indices.begin(), indices.end());
+    for (size_t index : indices) {
+      const FlatPlanUnit &unit = units[index];
+      const lns::PathBudget &budget = budgets[index];
+      size_t built = frontiers.stats().frontiers;
+      size_t solves = frontiers.stats().solves;
+      FailureOr<const lns::MaskFrontier *> frontier =
+          frontiers.get(unit, budget);
+      if (failed(frontier))
+        return failure();
+      llvm::raw_string_ostream os(texts[index]);
+      os << "guide store: frontier ";
+      if (!*frontier) {
+        os << "none budget " << *budget.maxBytes << " cap none solves 0";
+        continue;
+      }
+      const lns::MaskFrontier &found = **frontier;
+      bool builds = frontiers.stats().frontiers > built;
+      os << *keyIndices[index] << " built " << builds << " budget "
+         << (budget.maxBytes ? std::to_string(*budget.maxBytes) : "none")
+         << " cap " << found.key.cap << " solves "
+         << frontiers.stats().solves - solves;
+      if (!builds)
+        continue;
+      os << " settings " << found.settings.size() << " layouts "
+         << found.alphabetSize << " members " << found.members.size();
+      for (StringRef line : llvm::split(found.key.text, '\n'))
+        os << "\n  key " << line;
+      // Each setting on the key's anonymous axes, so that frontiers solved
+      // on units with other axes print alike.
+      if (links)
+        for (auto [setting, params] : llvm::enumerate(found.settings)) {
+          std::vector<uint64_t> extents;
+          std::vector<double> bandwidth;
+          std::vector<int64_t> latency;
+          for (size_t axis : found.key.axisOf) {
+            extents.push_back(params.axisExtents[axis]);
+            bandwidth.push_back(params.bandwidth[axis]);
+            latency.push_back(params.roundLatency[axis]);
+          }
+          MeshCostParams anonymous(std::move(extents), std::move(bandwidth),
+                                   std::move(latency), params.launchLatency);
+          printSetting(os, "  ", setting, anonymous);
+        }
+      for (auto [memberIndex, member] : llvm::enumerate(found.members)) {
+        const MeshCostParams &params = found.settings[member.setting];
+        FailureOr<double> cost = lns::priceMember(member, params, unit.op);
+        if (failed(cost))
+          return failure();
+        FlatPlan plan = lns::fromCanonicalSlots(member.plan, found.key);
+        FailureOr<PlacedFlatPlan> materialized =
+            materializeFlatPlan(unit, plan);
+        if (failed(materialized))
+          return failure();
+        FailureOr<lns::FlatPlanPrice> reprice = lns::priceFlatPlan(
+            lns::pricingAt(setup, params).query, *materialized);
+        if (failed(reprice))
+          return failure();
+        if (!lns::pricesAgree(*cost, reprice->total))
+          return unit.op->emitError()
+                 << "the frontier member " << lns::formatPlan(member.plan)
+                 << " costs " << llvm::formatv("{0:f6}", *cost)
+                 << " from its summary but "
+                 << llvm::formatv("{0:f6}", reprice->total) << " term by term";
+        os << "\n  member " << memberIndex << " setting " << member.setting
+           << " cost " << formatLatency(*cost) << " reprice "
+           << formatLatency(reprice->total) << " kernels "
+           << formatLatency(member.kernels) << " relayouts "
+           << member.relayouts.size() << " replication "
+           << member.peak.replication << " bytes " << member.peak.bytes
+           << " states " << member.states << " plan "
+           << lns::formatPlan(member.plan);
+      }
+    }
+    for (auto [kernel, text] : llvm::zip_equal(kernels, texts))
+      DistributedKernelOp(kernel).emitRemark() << text;
+    return success();
+  }
+
   // Prices every unit's mask from its shape's guide store, at every level up
   // to `level`, each from its own price call, within each unit's unreplicated
   // tile times 2^`doublings` (no budget when unset). Units are priced in
@@ -570,18 +720,7 @@ struct PrintGuideStorePass
       if (failed(store))
         return failure();
       int64_t tile = lns::unreplicatedTile(unit);
-      lns::PathBudget budget;
-      if (doublings) {
-        // A tile doubled past int64's range saturates at its maximum, a
-        // budget no layout exceeds.
-        constexpr int64_t most = std::numeric_limits<int64_t>::max();
-        if (*doublings < 0)
-          budget.maxBytes = tile >> -*doublings;
-        else if (tile > (most >> *doublings))
-          budget.maxBytes = most;
-        else
-          budget.maxBytes = tile << *doublings;
-      }
+      lns::PathBudget budget = budgetOf(unit, doublings);
       std::optional<size_t> cap = lns::replicationCap(unit, budget.maxBytes);
 
       llvm::raw_string_ostream os(texts[index]);

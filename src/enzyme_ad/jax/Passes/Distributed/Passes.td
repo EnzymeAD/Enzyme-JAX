@@ -1511,6 +1511,30 @@ def PrintGuideStorePass
     error. Per-price wall times are `-debug-only=guide-store` lines, and each
     widening round's are `-debug-only=path-solver` lines.
 
+    `stage=frontier` builds each unit's mask frontier (lns::MaskFrontiers)
+    within the budget `tile-doublings` gives, from guide stores built with
+    the store options above: units whose contracts differ only in which
+    physical axes carry their digits share a frontier key, and the key's
+    first unit in `order` solves its mask over its guide alphabet at the
+    median link and at `frontier-samples` key-seeded link draws. Per unit,
+    in module order:
+
+      guide store: frontier <k> built <0|1> budget <bytes|none> cap <c> solves <n>
+      guide store: frontier none budget <bytes> cap none solves 0
+
+    with keys numbered in module order and `<n>` the solves the unit's
+    request ran. On a build the first line goes on with
+    `settings <s> layouts <a> members <m>`, followed by the key's text, one
+    `key <line>` per line, with `links` each setting on the key's anonymous
+    axes (in the key's order), and each member:
+
+        member <i> setting <j> cost <ns> reprice <ns> kernels <ns> relayouts <r> replication <r> bytes <b> states <s> plan <plan>
+
+    over the key's canonical slots, its cost from its summary at its own
+    setting and its plan materialized on the unit and priced again term by
+    term at that setting; a disagreement is an error. A `frontier-samples`
+    above 3 is an error. Build times are `-debug-only=mask-frontier` lines.
+
     An unknown stage or a unit flat plans don't cover is an error and fails
     the pass. The IR must be bound and is left unchanged.
   }];
@@ -1521,8 +1545,8 @@ def PrintGuideStorePass
   ];
   let options = [
     Option<"stage", "stage", "std::string", "\"family\"",
-           "What to print: `family`, `pool`, `degrees`, `alphabet` or "
-           "`price`">,
+           "What to print: `family`, `pool`, `degrees`, `alphabet`, `price` "
+           "or `frontier`">,
     Option<"solve", "solve", "bool", "false",
            "Refine every family mask at each of its distinct link settings">,
     Option<"samples", "samples", "unsigned", "4",
@@ -1544,12 +1568,16 @@ def PrintGuideStorePass
     Option<"level", "level", "unsigned", "2",
            "The highest effort level `stage=price` prices at: 0, 1 or 2">,
     Option<"tileDoublings", "tile-doublings", "std::string", "\"\"",
-           "`stage=price`'s byte budget as a signed r: each unit's "
-           "unreplicated tile times 2^r; empty for no budget">,
+           "The byte budget of `stage=price` and `frontier` as a signed r: "
+           "each unit's unreplicated tile times 2^r; empty for no budget">,
     Option<"order", "order", "std::string", "\"forward\"",
-           "The order `stage=price` prices units in: `forward` or `reverse`">,
+           "The order `stage=price` and `frontier` take units in: `forward` "
+           "or `reverse`">,
     Option<"ownLinks", "own-links", "bool", "false",
-           "Price `stage=price` at the mesh's own link parameters">
+           "Price `stage=price` at the mesh's own link parameters">,
+    Option<"frontierSamples", "frontier-samples", "unsigned", "2",
+           "Key-seeded link draws of each mask frontier besides the median "
+           "link, at most 3">
   ];
 }
 

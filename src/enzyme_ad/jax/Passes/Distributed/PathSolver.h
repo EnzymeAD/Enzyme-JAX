@@ -111,6 +111,15 @@ struct PathPricing {
   FailureOr<double> enter(const FlatPlanUnit &unit, const Layout &layout);
   FailureOr<double> leave(const FlatPlanUnit &unit, const Layout &layout);
 
+  // The normal forms of the relayouts change, enter and leave price, from
+  // `forms`: none when nothing moves, as between equal layouts. The pointer
+  // stays valid for the forms' life.
+  using Form = const std::optional<NormalizedCollective> *;
+  FailureOr<Form> changeForm(const FlatPlanUnit &unit, const Layout &from,
+                             const Layout &to);
+  FailureOr<Form> enterForm(const FlatPlanUnit &unit, const Layout &layout);
+  FailureOr<Form> leaveForm(const FlatPlanUnit &unit, const Layout &layout);
+
   // The relayouts priced at this pricing's setting so far.
   size_t priced() const { return relayouts.size(); }
 
@@ -119,10 +128,13 @@ struct PathPricing {
   KernelCostQuery query;
 
 private:
-  // The relayout of a tensor of `unit` from `from` to `to`, memoized.
+  // The price of relaying a tensor of `unit` from `from` to `to` at this
+  // pricing's setting, memoized, and the relayout's normal form from `forms`.
   FailureOr<double> relayout(const FlatPlanUnit &unit,
                              const TensorAssignment &from,
                              const TensorAssignment &to);
+  FailureOr<Form> form(const FlatPlanUnit &unit, const TensorAssignment &from,
+                       const TensorAssignment &to);
 
   std::map<RelayoutForms::Key, double> relayouts;
 };

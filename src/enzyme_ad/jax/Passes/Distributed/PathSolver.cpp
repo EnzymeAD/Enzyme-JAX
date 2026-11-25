@@ -153,27 +153,38 @@ RelayoutForms::form(KernelCostQuery &query, const TensorAssignment &from,
   return &forms.emplace(std::move(key), std::move(*built)).first->second;
 }
 
+FailureOr<PathPricing::Form> PathPricing::form(const FlatPlanUnit &unit,
+                                               const TensorAssignment &from,
+                                               const TensorAssignment &to) {
+  Type elementType =
+      cast<ShapedType>(unit.op->getOperand(0).getType()).getElementType();
+  return forms->form(query, from, to, unit.contract.mesh, elementType, unit.op);
+}
+
 FailureOr<double> PathPricing::relayout(const FlatPlanUnit &unit,
                                         const TensorAssignment &from,
                                         const TensorAssignment &to) {
   Type elementType =
       cast<ShapedType>(unit.op->getOperand(0).getType()).getElementType();
-  const TermMesh &mesh = unit.contract.mesh;
-  RelayoutForms::Key key = RelayoutForms::keyOf(from, to, mesh, elementType);
+  RelayoutForms::Key key =
+      RelayoutForms::keyOf(from, to, unit.contract.mesh, elementType);
   auto found = relayouts.find(key);
   if (found != relayouts.end())
     return found->second;
-  FailureOr<const std::optional<NormalizedCollective> *> form =
-      forms->form(query, from, to, mesh, elementType, unit.op);
-  if (failed(form))
+  FailureOr<Form> built = form(unit, from, to);
+  if (failed(built))
     return failure();
   FailureOr<double> price =
-      **form ? priceForm(***form, query.getMeshParams(), unit.op) : 0.0;
+      **built ? priceForm(***built, query.getMeshParams(), unit.op) : 0.0;
   if (succeeded(price))
     relayouts.emplace(std::move(key), *price);
   return price;
 }
 
+namespace {
+
+// The tensors a change, an enter and a leave relay, as (from, to).
+//
 // Under the alpha-beta model a relayout depends only on the mesh digits it
 // changes and its payload. Between injective layouts the payload is one local
 // tile; a gather's (a mask digit going to nothing) is the local tile before
@@ -181,24 +192,66 @@ FailureOr<double> PathPricing::relayout(const FlatPlanUnit &unit,
 // element count and type, so its local tile at a layout is the same at every
 // boundary, and a change is priced on the contract's input tensor wherever it
 // sits. The solve's re-price checks that claim.
+std::pair<TensorAssignment, TensorAssignment>
+changeTensors(const FlatPlanUnit &unit, const Layout &from, const Layout &to) {
+  return {boundaryAt(unit, /*isOutput=*/false, from),
+          boundaryAt(unit, /*isOutput=*/false, to)};
+}
+
+std::pair<TensorAssignment, TensorAssignment>
+enterTensors(const FlatPlanUnit &unit, const Layout &layout) {
+  return {unit.contract.inputs.front(),
+          boundaryAt(unit, /*isOutput=*/false, layout)};
+}
+
+std::pair<TensorAssignment, TensorAssignment>
+leaveTensors(const FlatPlanUnit &unit, const Layout &layout) {
+  return {boundaryAt(unit, /*isOutput=*/true, layout),
+          unit.contract.outputs.front()};
+}
+
+} // namespace
+
 FailureOr<double> PathPricing::change(const FlatPlanUnit &unit,
                                       const Layout &from, const Layout &to) {
   if (from == to)
     return 0.0;
-  return relayout(unit, boundaryAt(unit, /*isOutput=*/false, from),
-                  boundaryAt(unit, /*isOutput=*/false, to));
+  auto [fromTensor, toTensor] = changeTensors(unit, from, to);
+  return relayout(unit, fromTensor, toTensor);
 }
 
 FailureOr<double> PathPricing::enter(const FlatPlanUnit &unit,
                                      const Layout &layout) {
-  return relayout(unit, unit.contract.inputs.front(),
-                  boundaryAt(unit, /*isOutput=*/false, layout));
+  auto [fromTensor, toTensor] = enterTensors(unit, layout);
+  return relayout(unit, fromTensor, toTensor);
 }
 
 FailureOr<double> PathPricing::leave(const FlatPlanUnit &unit,
                                      const Layout &layout) {
-  return relayout(unit, boundaryAt(unit, /*isOutput=*/true, layout),
-                  unit.contract.outputs.front());
+  auto [fromTensor, toTensor] = leaveTensors(unit, layout);
+  return relayout(unit, fromTensor, toTensor);
+}
+
+FailureOr<PathPricing::Form> PathPricing::changeForm(const FlatPlanUnit &unit,
+                                                     const Layout &from,
+                                                     const Layout &to) {
+  static const std::optional<NormalizedCollective> nothingMoves;
+  if (from == to)
+    return &nothingMoves;
+  auto [fromTensor, toTensor] = changeTensors(unit, from, to);
+  return form(unit, fromTensor, toTensor);
+}
+
+FailureOr<PathPricing::Form> PathPricing::enterForm(const FlatPlanUnit &unit,
+                                                    const Layout &layout) {
+  auto [fromTensor, toTensor] = enterTensors(unit, layout);
+  return form(unit, fromTensor, toTensor);
+}
+
+FailureOr<PathPricing::Form> PathPricing::leaveForm(const FlatPlanUnit &unit,
+                                                    const Layout &layout) {
+  auto [fromTensor, toTensor] = leaveTensors(unit, layout);
+  return form(unit, fromTensor, toTensor);
 }
 
 namespace {

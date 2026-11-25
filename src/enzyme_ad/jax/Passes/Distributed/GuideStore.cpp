@@ -204,6 +204,14 @@ SmallVector<MeshCostParams> linkSettings(const CostSetup &setup,
 }
 
 MeshCostParams drawLinks(const MeshCostParams &machine, StringRef seedText) {
+  SmallVector<size_t> axes = llvm::to_vector(llvm::make_filter_range(
+      llvm::seq<size_t>(0, machine.numAxes()),
+      [&](size_t axis) { return machine.axisExtents[axis] >= 2; }));
+  return drawLinks(machine, seedText, axes, machine);
+}
+
+MeshCostParams drawLinks(const MeshCostParams &machine, StringRef seedText,
+                         ArrayRef<size_t> axes, const MeshCostParams &base) {
   // The machine's prime mesh digits, each by its physical axis, so an axis
   // with more digits is drawn more often.
   SmallVector<size_t> digitAxes;
@@ -217,10 +225,8 @@ MeshCostParams drawLinks(const MeshCostParams &machine, StringRef seedText) {
       StringRef(sha256Hex(seedText)).take_front(16).getAsInteger(16, seed);
   assert(!malformed && "a SHA-256 digest is hex");
   std::mt19937_64 random(seed);
-  MeshCostParams drawn = machine;
-  for (size_t axis = 0; axis < machine.numAxes(); ++axis) {
-    if (machine.axisExtents[axis] < 2)
-      continue;
+  MeshCostParams drawn = base;
+  for (size_t axis : axes) {
     // A plain modulus rather than std::uniform_int_distribution, whose
     // output differs between standard libraries.
     size_t from = digitAxes[random() % digitAxes.size()];
@@ -341,30 +347,9 @@ SmallVector<SmallVector<size_t>> injectiveMaps(size_t slots, size_t digits) {
   return maps;
 }
 
-// `plan` on `numDigits` digits: slot w of every layout on digit `slots[w]`,
-// every other digit holding nothing.
-FlatPlan placedOn(const FlatPlan &plan, ArrayRef<size_t> slots,
-                  size_t numDigits) {
-  FlatPlan moved;
-  for (const FlatPlan::Run &run : plan.runs) {
-    FlatPlan::Run &placed =
-        moved.runs.emplace_back(FlatPlan::Run{run.end, Layout(numDigits)});
-    for (auto [slot, position] : llvm::enumerate(run.layout))
-      placed.layout[slots[slot]] = position;
-  }
-  return moved;
-}
-
 bool runLess(const FlatPlan::Run &first, const FlatPlan::Run &second) {
   return std::tie(first.end, first.layout) <
          std::tie(second.end, second.layout);
-}
-
-bool samePlan(const FlatPlan &first, const FlatPlan &second) {
-  return llvm::equal(first.runs, second.runs,
-                     [](const FlatPlan::Run &a, const FlatPlan::Run &b) {
-                       return a.end == b.end && a.layout == b.layout;
-                     });
 }
 
 // Sets a pricing's scratch verification for the guard's life, then restores
@@ -382,12 +367,31 @@ private:
   bool previous;
 };
 
+} // namespace
+
+FlatPlan placedOn(const FlatPlan &plan, ArrayRef<size_t> slots,
+                  size_t numDigits) {
+  FlatPlan moved;
+  for (const FlatPlan::Run &run : plan.runs) {
+    FlatPlan::Run &placed =
+        moved.runs.emplace_back(FlatPlan::Run{run.end, Layout(numDigits)});
+    for (auto [slot, position] : llvm::enumerate(run.layout))
+      placed.layout[slots[slot]] = position;
+  }
+  return moved;
+}
+
+bool samePlan(const FlatPlan &first, const FlatPlan &second) {
+  return llvm::equal(first.runs, second.runs,
+                     [](const FlatPlan::Run &a, const FlatPlan::Run &b) {
+                       return a.end == b.end && a.layout == b.layout;
+                     });
+}
+
 double secondsSince(std::chrono::steady_clock::time_point start) {
   return std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
       .count();
 }
-
-} // namespace
 
 FlatPlan canonicalPlan(const FlatPlan &plan) {
   size_t degree = plan.runs.front().layout.size();
