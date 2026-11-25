@@ -1534,8 +1534,27 @@ def PrintGuideStorePass
 
     over the key's canonical slots, its cost from its summary at its own
     setting and its plan materialized on the unit and priced again term by
-    term at that setting; a disagreement is an error. A `frontier-samples`
-    above 3 is an error. Build times are `-debug-only=mask-frontier` lines.
+    term at that setting; a disagreement is an error. Each unit is then
+    priced from its frontier (lns::MaskFrontiers::price) at the median link,
+    or with `own-links` at the mesh's own links:
+
+        price member <m> cost <ns> reprice <ns> replication <r> bytes <b> plan <plan>
+        price no plan
+        solve <ns|no plan>
+        level1 <ns|no plan>
+        totals solves <n> prices <n> memo-hits <n> checks <n>
+
+    with the plan over the unit's mask digits and its re-price on the unit
+    term by term (a disagreement is an error). The `solve` and `level1`
+    lines are printed only with `frontier-references`: `solve` is a
+    solvePath over the frontier's alphabet on the unit within the budget at
+    the same links, which no price may lie below and which places a plan
+    exactly when the price has one (an error otherwise), and `level1` the
+    guide store's level 1 there. Neither is counted in `totals`, the
+    frontiers' counters so far. Units with no frontier print the price and
+    totals only.
+    A `frontier-samples` above 3 is an error. Build times and per-price times
+    are `-debug-only=mask-frontier` lines.
 
     An unknown stage or a unit flat plans don't cover is an error and fails
     the pass. The IR must be bound and is left unchanged.
@@ -1576,10 +1595,14 @@ def PrintGuideStorePass
            "The order `stage=price` and `frontier` take units in: `forward` "
            "or `reverse`">,
     Option<"ownLinks", "own-links", "bool", "false",
-           "Price `stage=price` at the mesh's own link parameters">,
+           "Price `stage=price` and `frontier` at the mesh's own link "
+           "parameters">,
     Option<"frontierSamples", "frontier-samples", "unsigned", "2",
            "Key-seeded link draws of each mask frontier besides the median "
-           "link, at most 3">
+           "link, at most 3">,
+    Option<"frontierReferences", "frontier-references", "bool", "false",
+           "Print `stage=frontier`'s `solve` and `level1` references, and "
+           "fail when a price lies below the full solve">
   ];
 }
 

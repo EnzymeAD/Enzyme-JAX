@@ -8,6 +8,7 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/FormatVariadic.h"
 
+#include <algorithm>
 #include <chrono>
 
 #define DEBUG_TYPE "mask-frontier"
@@ -20,10 +21,8 @@ std::string formatHeld(std::optional<Position> position) {
   return position ? std::to_string(*position) : "-";
 }
 
-// `unit` with its mask digits, and its ends with them, in the order of `key`'s
-// canonical slots: mask digit w of the view is the unit's mask digit
-// `key.slotOf[w]`.
-//
+} // namespace
+
 // A solve breaks ties by mask digit index: Pool::ranked keeps the first
 // cheapest placement, the alphabet is sorted, and the DP keeps the lower
 // layout. On the view those ties break over slots, alike on every unit of the
@@ -40,6 +39,25 @@ FlatPlanUnit onCanonicalSlots(const FlatPlanUnit &unit,
     view.lout[slot] = unit.lout[digit];
   }
   return view;
+}
+
+namespace {
+
+// `links`, the asking unit's, moved onto the solving unit's axes: the solving
+// unit's axis for anonymous axis i gets the bandwidth and round latency of the
+// asking unit's axis for i. The launch latency is `links`'; axes outside the
+// key have extent 1 and keep the median setting.
+MeshCostParams movedLinks(const MaskFrontier &frontier,
+                          const FrontierKey &asking,
+                          const MeshCostParams &links) {
+  MeshCostParams moved = frontier.settings.front();
+  moved.launchLatency = links.launchLatency;
+  for (auto [solvingAxis, askingAxis] :
+       llvm::zip_equal(frontier.key.axisOf, asking.axisOf)) {
+    moved.bandwidth[solvingAxis] = links.bandwidth[askingAxis];
+    moved.roundLatency[solvingAxis] = links.roundLatency[askingAxis];
+  }
+  return moved;
 }
 
 } // namespace
@@ -130,27 +148,54 @@ FailureOr<double> priceMember(const FrontierMember &member,
 
 FailureOr<const MaskFrontier *> MaskFrontiers::get(const FlatPlanUnit &unit,
                                                    const PathBudget &budget) {
-  std::optional<size_t> cap = replicationCap(unit, budget.maxBytes);
+  const UnitKey *unitKey = nullptr;
+  return find(unit, budget, unitKey);
+}
+
+FailureOr<const MaskFrontier *> MaskFrontiers::find(const FlatPlanUnit &unit,
+                                                    const PathBudget &budget,
+                                                    const UnitKey *&unitKey) {
+  // replicationCap sizes a layout per replication count, so it is kept per
+  // (op, bytes) as the key is.
+  std::optional<size_t> cap = unit.maskDigits.size();
+  if (budget.maxBytes) {
+    auto [capIndex, capDerived] =
+        replicationCaps.try_emplace({unit.op, *budget.maxBytes});
+    if (capDerived)
+      capIndex->second = replicationCap(unit, budget.maxBytes);
+    cap = capIndex->second;
+  }
   if (!cap)
     return static_cast<const MaskFrontier *>(nullptr);
   if (budget.maxReplicated)
     cap = std::min(*cap, *budget.maxReplicated);
-  FrontierKey key = frontierKeyOf(unit, *cap);
-  std::unique_ptr<MaskFrontier> &frontier = frontiers[key.text];
-  if (!frontier) {
-    FailureOr<std::unique_ptr<MaskFrontier>> built =
-        build(unit, std::move(key));
-    if (failed(built))
-      return failure();
-    frontier = std::move(*built);
+  auto [index, derived] =
+      unitKeyIndices.try_emplace({unit.op, *cap}, unitKeys.size());
+  if (derived)
+    unitKeys.push_back({frontierKeyOf(unit, *cap), std::nullopt});
+  UnitKey &kept = unitKeys[index->second];
+  unitKey = &kept;
+  if (!kept.frontier) {
+    auto [frontierIndex, inserted] =
+        frontierIndices.try_emplace(kept.key.text, frontierList.size());
+    if (inserted) {
+      FailureOr<std::unique_ptr<MaskFrontier>> built = build(unit, kept.key);
+      if (failed(built)) {
+        frontierIndices.erase(frontierIndex);
+        return failure();
+      }
+      frontierList.push_back(std::move(*built));
+    }
+    kept.frontier = frontierIndex->second;
   }
-  assert((!budget.maxBytes || llvm::all_of(frontier->members,
+  const MaskFrontier &frontier = *frontierList[*kept.frontier];
+  assert((!budget.maxBytes || llvm::all_of(frontier.members,
                                            [&](const FrontierMember &member) {
                                              return member.peak.bytes <=
                                                     *budget.maxBytes;
                                            })) &&
          "a frontier's members fit every budget of its cap");
-  return static_cast<const MaskFrontier *>(frontier.get());
+  return &frontier;
 }
 
 FailureOr<std::unique_ptr<MaskFrontier>>
@@ -194,7 +239,7 @@ MaskFrontiers::build(const FlatPlanUnit &unit, FrontierKey key) {
       medianPricing);
   if (failed(tables))
     return failure();
-  frontier->alphabetSize = tables->alphabet.size();
+  frontier->alphabet = tables->alphabet;
   LLVM_DEBUG(
       llvm::dbgs() << "mask frontier: alphabet of " << alphabet->layouts.size()
                    << " layouts (" << tables->alphabet.size() << " within cap "
@@ -276,6 +321,110 @@ MaskFrontiers::build(const FlatPlanUnit &unit, FrontierKey key) {
                           << frontier->members.size() << " members in "
                           << seconds << " s\n");
   return frontier;
+}
+
+FailureOr<FrontierPrice> MaskFrontiers::price(const FlatPlanUnit &unit,
+                                              const PathBudget &budget) {
+  return price(unit, budget, meshCostParamsFromPhysicalMesh(setup.mesh));
+}
+
+FailureOr<FrontierPrice> MaskFrontiers::price(const FlatPlanUnit &unit,
+                                              const PathBudget &budget,
+                                              const MeshCostParams &links) {
+  // The timing covers finding the unit's key, which a memo hit pays too.
+  auto start = std::chrono::steady_clock::now();
+  [[maybe_unused]] size_t built = statistics.frontiers;
+  const UnitKey *unitKey = nullptr;
+  FailureOr<const MaskFrontier *> found = find(unit, budget, unitKey);
+  if (failed(found))
+    return failure();
+  ++statistics.prices;
+  FrontierPrice answer;
+  // With `check`, the cap and key `find` kept for the unit's op are derived
+  // again, outside the timing.
+  auto freshKey = [&]() -> std::optional<std::string> {
+    std::optional<size_t> cap = replicationCap(unit, budget.maxBytes);
+    if (!cap)
+      return std::nullopt;
+    if (budget.maxReplicated)
+      cap = std::min(*cap, *budget.maxReplicated);
+    return frontierKeyOf(unit, *cap).text;
+  };
+  auto staleKey = [&] {
+    return unit.op->emitError()
+           << "the unit's frontier key differs from the one kept for its op";
+  };
+  if (!*found) {
+    if (options.check && freshKey())
+      return staleKey();
+    return answer;
+  }
+  const MaskFrontier &frontier = **found;
+  const FrontierKey &key = unitKey->key;
+
+  // The frontier's key holds its cap, and every member fits every budget of
+  // that cap (`find` asserts it), so the budget needn't be part of the
+  // binding.
+  Binding binding{*unitKey->frontier, links.launchLatency, {}};
+  for (size_t axis : key.axisOf)
+    binding.axes.push_back({links.bandwidth[axis], links.roundLatency[axis]});
+  auto [kept, inserted] = priceMemo.try_emplace(std::move(binding));
+  if (inserted) {
+    MeshCostParams moved = movedLinks(frontier, key, links);
+    for (auto [index, member] : llvm::enumerate(frontier.members)) {
+      assert((!budget.maxBytes || member.peak.bytes <= *budget.maxBytes) &&
+             (!budget.maxReplicated ||
+              member.peak.replication <= *budget.maxReplicated) &&
+             "a frontier's members fit every budget of its cap");
+      FailureOr<double> cost = priceMember(member, moved, unit.op);
+      if (failed(cost)) {
+        priceMemo.erase(kept);
+        return failure();
+      }
+      if (*cost < kept->second.cost)
+        kept->second = {index, *cost};
+    }
+  } else {
+    ++statistics.memoHits;
+  }
+  LLVM_DEBUG(
+      llvm::dbgs() << "mask frontier: price "
+                   << (inserted ? "cold" : "memoized")
+                   << (statistics.frontiers != built ? " with its build" : "")
+                   << " in " << secondsSince(start) * 1e3 << " ms\n");
+  if (options.check && freshKey() != key.text)
+    return staleKey();
+  if (!kept->second.member)
+    return answer;
+  const FrontierMember &member = frontier.members[*kept->second.member];
+  answer.plan = fromCanonicalSlots(member.plan, key);
+  answer.cost = kept->second.cost;
+  answer.member = kept->second.member;
+  answer.peak = member.peak;
+  if (!options.check)
+    return answer;
+
+  ++statistics.checks;
+  FailureOr<PlacedFlatPlan> materialized =
+      materializeFlatPlan(unit, *answer.plan);
+  if (failed(materialized))
+    return failure();
+  FailureOr<FlatPlanPrice> reprice =
+      priceFlatPlan(pricingAt(setup, links).query, *materialized);
+  if (failed(reprice))
+    return failure();
+  if (!pricesAgree(answer.cost, reprice->total)) {
+    std::string keyText = key.text;
+    std::replace(keyText.begin(), keyText.end(), '\n', ';');
+    return unit.op->emitError()
+           << "the frontier of key '" << keyText << "' prices member "
+           << *answer.member << " " << formatPlan(member.plan) << " at "
+           << llvm::formatv("{0:f6}", answer.cost) << " but its plan costs "
+           << llvm::formatv("{0:f6}", reprice->total)
+           << " term by term on this unit";
+  }
+  answer.reprice = reprice->total;
+  return answer;
 }
 
 } // namespace mlir::enzyme::distributed::lns

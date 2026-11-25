@@ -571,12 +571,21 @@ struct PrintGuideStorePass
   // the key's text, with `links` the settings, and each member with its
   // summary priced at its own setting and its plan materialized on this unit
   // and priced again term by term there; a disagreement is an error.
+  //
+  // Then every unit is priced from its frontier (MaskFrontiers::price, with
+  // its check) at the median link, or with `own-links` at the mesh's own
+  // links. With `frontier-references`, two references follow at the same
+  // links, outside the frontiers so their counters don't see them: solvePath
+  // over the frontier's alphabet on the unit within the budget, which no
+  // member's price can lie below (an error otherwise), and the guide store's
+  // level 1.
   LogicalResult printFrontiers(ArrayRef<DistributedKernelOp> kernels,
                                const CostSetup &setup,
                                std::optional<int> doublings) {
     std::vector<FlatPlanUnit> units;
     SmallVector<lns::PathBudget> budgets;
     SmallVector<std::optional<size_t>> keyIndices;
+    SmallVector<std::optional<lns::FrontierKey>> keys;
     SmallVector<std::string> keyTexts;
     for (DistributedKernelOp kernel : kernels) {
       FailureOr<FlatPlanUnit> unit = readUnit(kernel);
@@ -585,20 +594,25 @@ struct PrintGuideStorePass
       lns::PathBudget budget = budgetOf(*unit, doublings);
       std::optional<size_t> cap = lns::replicationCap(*unit, budget.maxBytes);
       std::optional<size_t> keyIndex;
+      std::optional<lns::FrontierKey> key;
       if (cap) {
-        std::string text = lns::frontierKeyOf(*unit, *cap).text;
-        const auto *found = llvm::find(keyTexts, text);
+        key = lns::frontierKeyOf(*unit, *cap);
+        const auto *found = llvm::find(keyTexts, key->text);
         keyIndex = found - keyTexts.begin();
         if (found == keyTexts.end())
-          keyTexts.push_back(std::move(text));
+          keyTexts.push_back(key->text);
       }
+      keys.push_back(std::move(key));
       budgets.push_back(budget);
       keyIndices.push_back(keyIndex);
       units.push_back(std::move(*unit));
     }
 
+    MeshCostParams machine = meshCostParamsFromPhysicalMesh(setup.mesh);
+    MeshCostParams askedLinks = ownLinks ? machine : lns::atMedianLink(machine);
     lns::FrontierOptions frontierOptions;
     frontierOptions.samples = frontierSamples;
+    frontierOptions.check = true;
     lns::MaskFrontiers frontiers(setup, storeOptions(), frontierOptions);
     SmallVector<std::string> texts(units.size());
     SmallVector<size_t> indices =
@@ -618,6 +632,9 @@ struct PrintGuideStorePass
       os << "guide store: frontier ";
       if (!*frontier) {
         os << "none budget " << *budget.maxBytes << " cap none solves 0";
+        if (failed(printPrice(os, frontiers, setup, unit, budget, askedLinks,
+                              nullptr, std::nullopt)))
+          return failure();
         continue;
       }
       const lns::MaskFrontier &found = **frontier;
@@ -626,10 +643,17 @@ struct PrintGuideStorePass
          << (budget.maxBytes ? std::to_string(*budget.maxBytes) : "none")
          << " cap " << found.key.cap << " solves "
          << frontiers.stats().solves - solves;
-      if (!builds)
+      auto priceUnit = [&] {
+        return printPrice(os, frontiers, setup, unit, budget, askedLinks,
+                          &found, keys[index]);
+      };
+      if (!builds) {
+        if (failed(priceUnit()))
+          return failure();
         continue;
+      }
       os << " settings " << found.settings.size() << " layouts "
-         << found.alphabetSize << " members " << found.members.size();
+         << found.alphabet.size() << " members " << found.members.size();
       for (StringRef line : llvm::split(found.key.text, '\n'))
         os << "\n  key " << line;
       // Each setting on the key's anonymous axes, so that frontiers solved
@@ -677,9 +701,75 @@ struct PrintGuideStorePass
            << " states " << member.states << " plan "
            << lns::formatPlan(member.plan);
       }
+      if (failed(priceUnit()))
+        return failure();
     }
     for (auto [kernel, text] : llvm::zip_equal(kernels, texts))
       DistributedKernelOp(kernel).emitRemark() << text;
+    return success();
+  }
+
+  // Prints `unit`'s price from `frontiers` within `budget` at `links`, and
+  // with a frontier (`key` the unit's own) and `frontier-references` the two
+  // references at `links`; then the frontiers' counters.
+  LogicalResult printPrice(llvm::raw_ostream &os, lns::MaskFrontiers &frontiers,
+                           const CostSetup &setup, const FlatPlanUnit &unit,
+                           const lns::PathBudget &budget,
+                           const MeshCostParams &links,
+                           const lns::MaskFrontier *frontier,
+                           const std::optional<lns::FrontierKey> &key) {
+    FailureOr<lns::FrontierPrice> price = frontiers.price(unit, budget, links);
+    if (failed(price))
+      return failure();
+    os << "\n  price ";
+    if (price->plan)
+      os << "member " << *price->member << " cost "
+         << formatLatency(price->cost) << " reprice "
+         << formatLatency(*price->reprice) << " replication "
+         << price->peak.replication << " bytes " << price->peak.bytes
+         << " plan " << lns::formatPlan(*price->plan);
+    else
+      os << "no plan";
+    if (frontier && frontierReferences) {
+      lns::PathPricing &pricing = lns::pricingAt(setup, links);
+      FailureOr<lns::Solution> solution =
+          lns::solvePath(lns::onCanonicalSlots(unit, *key), frontier->alphabet,
+                         pricing, budget);
+      if (failed(solution))
+        return failure();
+      os << "\n  solve "
+         << (solution->placed ? formatLatency(solution->cost) : "no plan");
+      if (price->plan && !solution->placed)
+        return unit.op->emitError()
+               << "the frontier prices the unit at "
+               << llvm::formatv("{0:f6}", price->cost)
+               << " but a full solve over its alphabet finds no plan";
+      if (!price->plan && solution->placed)
+        return unit.op->emitError()
+               << "the frontier prices no plan for the unit but a full solve "
+                  "over its alphabet finds one at "
+               << llvm::formatv("{0:f6}", solution->cost);
+      if (price->plan && price->cost < solution->cost &&
+          !lns::pricesAgree(price->cost, solution->cost))
+        return unit.op->emitError()
+               << "the frontier prices the unit at "
+               << llvm::formatv("{0:f6}", price->cost)
+               << ", below a full solve over its alphabet at "
+               << llvm::formatv("{0:f6}", solution->cost);
+      FailureOr<lns::GuideStore *> store =
+          lns::GuideStore::get(unit, setup, storeOptions());
+      if (failed(store))
+        return failure();
+      FailureOr<lns::Priced> levelOne =
+          (*store)->price(unit, pricing, budget, /*level=*/1);
+      if (failed(levelOne))
+        return failure();
+      os << "\n  level1 "
+         << (levelOne->plan ? formatLatency(levelOne->cost) : "no plan");
+    }
+    const lns::FrontierStats &stats = frontiers.stats();
+    os << "\n  totals solves " << stats.solves << " prices " << stats.prices
+       << " memo-hits " << stats.memoHits << " checks " << stats.checks;
     return success();
   }
 
