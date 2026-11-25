@@ -1,5 +1,6 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/BeamSearchDriver.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LogicalAxisOverlap.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ReplayTree.h"
@@ -160,28 +161,6 @@ liftUniqueOwnership(llvm::ArrayRef<ValT> transformedSpace,
     }
   }
   return result;
-}
-
-// Collects all logical axes with users in the given module.
-static std::vector<TypedValue<LogicalMeshAxisType>>
-findAllLogicalAxes(ModuleOp moduleOp) {
-  std::vector<TypedValue<LogicalMeshAxisType>> logicalAxes;
-  moduleOp.walk([&](LogicalMeshAxesOp axesOp) {
-    // Check dead axes have been cleaned up so we don't have to search over them
-    Value axis = axesOp.getAxis();
-    bool hasUsers = !axis.use_empty();
-#ifndef NDEBUG
-    static bool remarked = false;
-    if (!remarked && !hasUsers) {
-      axesOp.emitWarning("Skipping dead logical axis: will unnecessarily "
-                         "increase search space. Skipping future remarks.");
-      remarked = true;
-    }
-#endif
-    if (hasUsers)
-      logicalAxes.push_back(cast<TypedValue<LogicalMeshAxisType>>(axis));
-  });
-  return logicalAxes;
 }
 
 // The pipeline's CSE deletes an unused module-level GetPhysicalMeshAxes, so
@@ -2170,7 +2149,7 @@ struct DistributedSearchStrategiesPass
 
     auto overlap = LogicalAxisOverlap(moduleOp);
 
-    auto logicalAxes = findAllLogicalAxes(moduleOp);
+    auto logicalAxes = lns::findAllLogicalAxes(moduleOp);
     FailureOr<llvm::SmallVector<SharedOpRef<AxisFactorOp>>> foundPhysicalAxes =
         findAllPhysicalAxes(moduleOp, builder, moduleOp.getLoc());
     if (failed(foundPhysicalAxes))

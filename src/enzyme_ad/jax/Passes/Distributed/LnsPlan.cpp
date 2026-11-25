@@ -1,0 +1,205 @@
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
+
+#include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LogicalAxisOverlap.h"
+
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/FormatVariadic.h"
+
+#include <deque>
+
+namespace mlir::enzyme::distributed::lns {
+
+std::vector<TypedValue<LogicalMeshAxisType>>
+findAllLogicalAxes(ModuleOp moduleOp) {
+  std::vector<TypedValue<LogicalMeshAxisType>> logicalAxes;
+  moduleOp.walk([&](LogicalMeshAxesOp axesOp) {
+    // Check dead axes have been cleaned up so we don't have to search over them
+    Value axis = axesOp.getAxis();
+    bool hasUsers = !axis.use_empty();
+#ifndef NDEBUG
+    static bool remarked = false;
+    if (!remarked && !hasUsers) {
+      axesOp.emitWarning("Skipping dead logical axis: will unnecessarily "
+                         "increase search space. Skipping future remarks.");
+      remarked = true;
+    }
+#endif
+    if (hasUsers)
+      logicalAxes.push_back(cast<TypedValue<LogicalMeshAxisType>>(axis));
+  });
+  return logicalAxes;
+}
+
+FailureOr<DigitProgram> DigitProgram::build(ModuleOp moduleOp) {
+  FailureOr<PhysicalMeshOp> physicalMesh = findUniquePhysicalMesh(moduleOp);
+  if (failed(physicalMesh))
+    return failure();
+
+  DigitProgram program;
+  llvm::DenseMap<Value, unsigned> axisIndex;
+  for (TypedValue<LogicalMeshAxisType> axis : findAllLogicalAxes(moduleOp)) {
+    axisIndex[axis] = program.axes.size();
+    program.axes.push_back(
+        {axis, getPrimeFactors(axis::getAxisExtent(
+                   cast<TypedValue<axis::AxisTypeInterface>>(axis)))});
+  }
+
+  LogicalAxisOverlap overlap(moduleOp);
+  for (auto [index, axis] : llvm::enumerate(program.axes)) {
+    llvm::SmallVector<unsigned> &conflicts = program.conflicts.emplace_back();
+    conflicts.push_back(index);
+    if (auto overlaps = overlap.getOverlaps(axis.value)) {
+      for (TypedValue<LogicalMeshAxisType> other : *overlaps) {
+        // An axis without users is in no kernel or collective, so every
+        // overlapping axis is one of `axes`.
+        auto found = axisIndex.find(other);
+        assert(found != axisIndex.end() && "overlapping axis has users");
+        conflicts.push_back(found->second);
+      }
+    }
+    llvm::sort(conflicts);
+    conflicts.erase(llvm::unique(conflicts), conflicts.end());
+  }
+
+  unsigned termMeshIndex = 0;
+  for (auto [physicalAxis, axisAttr] :
+       llvm::enumerate(physicalMesh->getAxesAttr())) {
+    uint64_t extent =
+        cast<PhysicalCommAxisType>(cast<TypeAttr>(axisAttr).getValue())
+            .getExtent();
+    llvm::SmallVector<uint64_t> primes = getPrimeFactors(extent);
+    // refineToPrimeMesh keeps one extent-1 digit for an extent-1 axis.
+    if (primes.empty())
+      ++termMeshIndex;
+    llvm::SmallVector<uint64_t> strides = axis::digitStrides(primes);
+    for (auto [prime, stride] : llvm::zip_equal(primes, strides))
+      program.meshDigits.push_back(
+          {static_cast<unsigned>(physicalAxis), stride, prime,
+           /*linkClass=*/static_cast<unsigned>(physicalAxis), termMeshIndex++});
+  }
+  return program;
+}
+
+unsigned DigitProgram::digitCount(unsigned axis, uint64_t prime) const {
+  return llvm::count(axes[axis].primes, prime);
+}
+
+unsigned DigitProgram::meshDigitCount(uint64_t prime) const {
+  return llvm::count_if(
+      meshDigits, [&](const MeshDigit &digit) { return digit.prime == prime; });
+}
+
+bool DigitProgram::conflict(unsigned axis, unsigned other) const {
+  return llvm::binary_search(conflicts[axis], other);
+}
+
+Group::Group(uint64_t prime, llvm::ArrayRef<unsigned> axes)
+    : prime(prime), axes(axes) {
+  llvm::sort(this->axes);
+  assert(llvm::adjacent_find(this->axes) == this->axes.end() &&
+         "a group holds at most one digit of an axis");
+}
+
+llvm::hash_code hash_value(const PlanId &id) {
+  llvm::hash_code hash = llvm::hash_value(id.groups.size());
+  for (const Group &group : id.groups)
+    hash = llvm::hash_combine(
+        hash, group.prime,
+        llvm::hash_combine_range(group.axes.begin(), group.axes.end()));
+  return hash;
+}
+
+PlanId planId(const Plan &plan) {
+  PlanId id{plan.groups};
+  llvm::sort(id.groups);
+  return id;
+}
+
+std::map<std::pair<unsigned, uint64_t>, unsigned> counts(const Plan &plan) {
+  std::map<std::pair<unsigned, uint64_t>, unsigned> sharded;
+  for (const Group &group : plan.groups)
+    for (unsigned axis : group.axes)
+      ++sharded[{axis, group.prime}];
+  return sharded;
+}
+
+std::optional<std::string> legality(const DigitProgram &program,
+                                    const Plan &plan) {
+  for (auto [index, group] : llvm::enumerate(plan.groups))
+    if (group.axes.empty())
+      return llvm::formatv("group {0} is empty", index).str();
+
+  std::map<uint64_t, unsigned> groupsPerPrime;
+  for (const Group &group : plan.groups)
+    ++groupsPerPrime[group.prime];
+  for (auto [prime, groups] : groupsPerPrime) {
+    unsigned available = program.meshDigitCount(prime);
+    if (groups > available)
+      return llvm::formatv(
+                 "more groups of prime {0} ({1}) than mesh digits of it ({2})",
+                 prime, groups, available)
+          .str();
+  }
+
+  for (auto [key, sharded] : counts(plan)) {
+    auto [axis, prime] = key;
+    unsigned available = program.digitCount(axis, prime);
+    if (sharded > available)
+      return llvm::formatv(
+                 "axis {0} shards {1} digits of prime {2} but has {3}", axis,
+                 sharded, prime, available)
+          .str();
+  }
+
+  for (auto [index, group] : llvm::enumerate(plan.groups))
+    for (auto [position, axis] : llvm::enumerate(group.axes))
+      for (unsigned other : llvm::drop_begin(group.axes, position + 1))
+        if (program.conflict(axis, other))
+          return llvm::formatv("axes {0} and {1} in group {2} conflict", axis,
+                               other, index)
+              .str();
+  return std::nullopt;
+}
+
+Binding canonicalBinding(const DigitProgram &program, const Plan &plan,
+                         llvm::ArrayRef<unsigned> binding) {
+  assert(binding.size() == plan.groups.size() && "one mesh digit per group");
+  using LinkClass = std::pair<unsigned, uint64_t>;
+  auto classOf = [&](unsigned meshDigit) {
+    const MeshDigit &digit = program.meshDigits[meshDigit];
+    return LinkClass{digit.linkClass, digit.prime};
+  };
+  std::map<LinkClass, std::deque<unsigned>> free;
+  for (unsigned meshDigit = 0; meshDigit < program.meshDigits.size();
+       ++meshDigit)
+    free[classOf(meshDigit)].push_back(meshDigit);
+
+  llvm::SmallVector<unsigned> order =
+      llvm::to_vector(llvm::seq<unsigned>(0, plan.groups.size()));
+  llvm::sort(order, [&](unsigned lhs, unsigned rhs) {
+    return std::tie(plan.groups[lhs].axes, lhs) <
+           std::tie(plan.groups[rhs].axes, rhs);
+  });
+
+#ifndef NDEBUG
+  llvm::SmallVector<unsigned> used(binding);
+  llvm::sort(used);
+  assert(llvm::adjacent_find(used) == used.end() &&
+         "groups are bound to distinct mesh digits");
+#endif
+  Binding canonical(plan.groups.size());
+  for (unsigned group : order) {
+    assert(program.meshDigits[binding[group]].prime ==
+               plan.groups[group].prime &&
+           "a group is bound to a mesh digit of its prime");
+    std::deque<unsigned> &candidates = free[classOf(binding[group])];
+    canonical[group] = candidates.front();
+    candidates.pop_front();
+  }
+  return canonical;
+}
+
+} // namespace mlir::enzyme::distributed::lns

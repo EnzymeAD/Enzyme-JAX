@@ -1265,6 +1265,53 @@ def PrintUnitPlansPass
   ];
 }
 
+def PrintPlanDigitsPass
+    : Pass<"distributed-print-plan-digits", "::mlir::ModuleOp"> {
+  let summary = "Debug pass: reports the plan search's view of the program "
+                "and, given a plan, its legality, id and canonical binding.";
+  let description = [{
+    Reads the program as the plan search does (lns::DigitProgram) and reports
+    it as remarks. On each logical axis the search sees, in its order:
+
+      logical axis <i>: primes [<p> ...] conflicts [<j> ...]
+
+    where the conflicts are the axes whose digits may not share a mesh digit
+    with its own, itself included. On the physical mesh, one remark:
+
+      mesh digits
+        mesh digit <m>: physical axis <a> stride <s> prime <q> link class <c> term mesh index <t>
+
+    where the term mesh index is the digit's index in refineToPrimeMesh's
+    mesh, which also holds a digit for each extent-1 physical axis.
+
+    With `plan`, one remark on the module:
+
+      plan [<group> ...]: legal | illegal: <reason>
+        id [<group> ...]
+        canonical binding [<m> ...]
+
+    where a group prints as `<prime>:{<axes>}`, the plan in the order given,
+    its id in canonical order. `id` is printed only for a legal plan, and
+    `canonical binding` only with `binding` as well.
+
+    A malformed option is an error that fails the pass: a number that doesn't
+    parse, a group prime that is not prime, an axis or mesh digit out of
+    range, an axis repeated within a group, `binding` without `plan`, a
+    binding not of one mesh digit per group, a mesh digit bound twice, or a
+    mesh digit whose prime is not its group's. The IR is left unchanged.
+  }];
+  let dependentDialects = [
+    "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect"
+  ];
+  let options = [
+    Option<"plan", "plan", "std::string", "\"\"",
+           "Groups separated by `;`, each `[<prime>:]<axis>,...` with prime 2 "
+           "when omitted; an empty entry is an empty group.">,
+    Option<"binding", "binding", "std::string", "\"\"",
+           "Comma-separated mesh digit indices, one per group of `plan`.">
+  ];
+}
+
 def PrintDerivationsPass
     : Pass<"distributed-print-derivations", "::mlir::ModuleOp"> {
   let summary = "Debug pass: reports each op's derivation key and its "

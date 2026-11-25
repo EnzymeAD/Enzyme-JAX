@@ -1,0 +1,136 @@
+#ifndef ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSPLAN_H
+#define ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSPLAN_H
+
+#include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
+
+#include "mlir/IR/BuiltinOps.h"
+#include "llvm/ADT/Hashing.h"
+#include "llvm/ADT/SmallVector.h"
+
+#include <map>
+#include <optional>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+// The plan search's view of a program: its logical axes split into prime
+// digits, which digits may not share a mesh digit, and the mesh digits
+// themselves; and plans, which colour the sharded logical digits so that each
+// colour group is bound to one mesh digit.
+//
+// Digits of one logical axis are interchangeable, so a group records only
+// which axes it holds a digit of (at most one per axis) and their prime. A
+// logical axis is named by its index in DigitProgram::axes, a mesh digit by
+// its index in DigitProgram::meshDigits.
+namespace mlir::enzyme::distributed::lns {
+
+// The logical axes with users in `moduleOp`, in walk order. Every search over
+// the module reads its axes from here, so that all see the same order.
+std::vector<TypedValue<LogicalMeshAxisType>>
+findAllLogicalAxes(ModuleOp moduleOp);
+
+struct LogicalAxis {
+  TypedValue<LogicalMeshAxisType> value;
+  // getPrimeFactors of the axis's extent, major first.
+  llvm::SmallVector<uint64_t> primes;
+};
+
+struct MeshDigit {
+  unsigned physicalAxis;
+  // The digit's stride within its physical axis.
+  uint64_t stride;
+  uint64_t prime;
+  // Mesh digits of one link class and prime are interchangeable hardware.
+  // The class is the physical axis.
+  unsigned linkClass;
+  // The digit's index in refineToPrimeMesh's mesh for a contract of one digit
+  // per physical axis (TermPricer::allLocalAssignment's). That mesh keeps an
+  // extent-1 digit for each extent-1 physical axis, which has no MeshDigit
+  // here, so the two index spaces differ on meshes with such axes.
+  unsigned termMeshIndex;
+};
+
+struct DigitProgram {
+  llvm::SmallVector<LogicalAxis> axes;
+  // Per axis, the sorted indices of the axes whose digits may not share a
+  // mesh digit with its digits, itself included: LogicalAxisOverlap's
+  // relation. Each logical axis is read whole by every slot, so this
+  // axis-level relation is the digit-level one.
+  llvm::SmallVector<llvm::SmallVector<unsigned>> conflicts;
+  // The prime factors of each physical axis, physical axes in mesh order and
+  // major first within one.
+  llvm::SmallVector<MeshDigit> meshDigits;
+
+  // Fails, with an error emitted, when the module has no unique physical
+  // mesh.
+  static FailureOr<DigitProgram> build(ModuleOp moduleOp);
+
+  unsigned digitCount(unsigned axis, uint64_t prime) const;
+  unsigned meshDigitCount(uint64_t prime) const;
+  bool conflict(unsigned axis, unsigned other) const;
+};
+
+// A colour group: the axes it shards one digit of `prime` of, sorted and
+// distinct.
+struct Group {
+  uint64_t prime;
+  llvm::SmallVector<unsigned> axes;
+
+  Group(uint64_t prime, llvm::ArrayRef<unsigned> axes);
+
+  friend bool operator==(const Group &lhs, const Group &rhs) {
+    return lhs.prime == rhs.prime && lhs.axes == rhs.axes;
+  }
+  friend bool operator<(const Group &lhs, const Group &rhs) {
+    return std::tie(lhs.prime, lhs.axes) < std::tie(rhs.prime, rhs.axes);
+  }
+};
+
+// Group order carries no meaning beyond indexing a Binding.
+struct Plan {
+  llvm::SmallVector<Group> groups;
+};
+
+// A plan with its group order dropped: two plans are the same plan exactly
+// when their ids are equal.
+struct PlanId {
+  // Sorted by (prime, axes).
+  llvm::SmallVector<Group> groups;
+
+  friend bool operator==(const PlanId &lhs, const PlanId &rhs) {
+    return lhs.groups == rhs.groups;
+  }
+  friend bool operator<(const PlanId &lhs, const PlanId &rhs) {
+    return lhs.groups < rhs.groups;
+  }
+  friend llvm::hash_code hash_value(const PlanId &id);
+};
+
+// One mesh digit index per group of a plan, in group order.
+using Binding = llvm::SmallVector<unsigned>;
+
+PlanId planId(const Plan &plan);
+
+// (axis, prime) -> how many of the axis's digits of that prime are sharded.
+std::map<std::pair<unsigned, uint64_t>, unsigned> counts(const Plan &plan);
+
+// Empty when `plan` is legal, else the reason for the first failure among:
+// an empty group; more groups of a prime than mesh digits of it; an axis with
+// more sharded digits of a prime than it has; two conflicting axes in one
+// group.
+std::optional<std::string> legality(const DigitProgram &program,
+                                    const Plan &plan);
+
+// The binding that gives every group a mesh digit of the same link class and
+// prime as `binding` does, in a fixed form: groups, visited in order of their
+// axes, take the lowest-numbered free mesh digit of their class. Mesh digits
+// of one class cost the same up to the cost model's tie-breaking on their
+// numbers, so bindings of one class pattern are priced through this one.
+// `binding` must give each group a distinct mesh digit of its prime.
+Binding canonicalBinding(const DigitProgram &program, const Plan &plan,
+                         llvm::ArrayRef<unsigned> binding);
+
+} // namespace mlir::enzyme::distributed::lns
+
+#endif // ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSPLAN_H
