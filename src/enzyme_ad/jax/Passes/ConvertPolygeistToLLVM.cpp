@@ -4982,8 +4982,8 @@ struct ConvertPolygeistToLLVMPass
 
     if (m->walk([](enzymexla::AlternativesOp op) {
            emitError(op.getLoc())
-               << "Lowering of alternatives op not currently supported, set "
-                  "POLYGEIST_GPU_KERNEL_BLOCK_SIZE";
+               << "lowering of alternatives op not currently supported; run "
+                  "convert-parallel-to-gpu1 without emit-alternatives";
            return WalkResult::interrupt();
          }).wasInterrupted()) {
       signalPassFailure();

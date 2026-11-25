@@ -1,4 +1,4 @@
-// RUN: env POLYGEIST_GPU_KERNEL_BLOCK_SIZE=128 enzymexlamlir-opt %s --pass-pipeline="builtin.module(convert-parallel-to-gpu1)" | FileCheck %s
+// RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(convert-parallel-to-gpu1{block-size=128})" | FileCheck %s
 
 // A runtime-bound accumulation loop raised to a parallel-with-reduction sits
 // directly under the single parallel left when grid and block were fused. It

@@ -1145,7 +1145,9 @@ def ConvertParallelToGPU1 : Pass<"convert-parallel-to-gpu1"> {
   let options = [
     Option<"arch", "arch", "std::string", /*default=*/"\"sm_60\"", "Target GPU architecture">,
     Option<"emitAlternatives", "emit-alternatives", "bool", /*default=*/"false",
-           "Emit multiple block-size alternatives for autotuning">
+           "Emit multiple block-size alternatives for autotuning">,
+    Option<"blockSize", "block-size", "unsigned", /*default=*/"0",
+           "Block size to split kernels with; 0 picks one automatically">
   ];
 }
 
