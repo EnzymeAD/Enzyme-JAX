@@ -267,9 +267,10 @@ struct PrintPlanDigitsPass
           << " ns";
   }
 
-  // Remarks the time of the bound plan's rollout beside its sum of parts, and
-  // when each kernel event ran. Times print as whole nanoseconds: a step's
-  // sub-nanosecond transfer time is below what the cost model claims.
+  // Remarks the time of the bound plan's rollout beside its sum of parts and
+  // its critical-path model, and when each kernel event ran. Times print as
+  // whole nanoseconds: a step's sub-nanosecond transfer time is below what the
+  // cost model claims.
   LogicalResult printRollout(const lns::Machine &built,
                              const lns::EventList &list,
                              const LeafParts &pricedParts) {
@@ -287,6 +288,9 @@ struct PrintPlanDigitsPass
     remark << "rollout time " << nanoseconds(record->time)
            << " ns, sum of parts "
            << nanoseconds(sumLeafCost(pricedParts).total()) << " ns";
+    lns::ModelRecord model = lns::criticalPathModel(list, built);
+    remark << "\n  model time " << nanoseconds(model.time) << " ns critical ["
+           << formatList(model.critical) << "]";
     for (const lns::OpRecord &op : record->ops) {
       const lns::Event &event = list.events[op.event];
       remark << "\n  op " << op.event << ": step " << event.step;

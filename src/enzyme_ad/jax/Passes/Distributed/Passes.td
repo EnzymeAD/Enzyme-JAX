@@ -1549,12 +1549,16 @@ def PrintPlanDigitsPass
     kernel event ran:
 
       rollout time <ns> ns, sum of parts <ns> ns
+        model time <ns> ns critical [<i> ...]
         op <i>: step <s>[ term <t>] start <ns> finish <ns> delay <ns>
 
     where <i> is the kernel's event (the `events` lines' index), <s> and <t>
     as there, and the delay is what waiting and sharing cost the kernel
-    beyond its time alone. Times are whole nanoseconds. An infeasible plan
-    gives the remark `rollout infeasible: <reason>` instead.
+    beyond its time alone. The model line gives the critical-path model
+    (lns::criticalPathModel), the same events timed with nothing shared, and
+    the events on its critical path, by event index. Times are whole
+    nanoseconds. An infeasible plan gives the remark
+    `rollout infeasible: <reason>` instead.
   }];
   let dependentDialects = [
     "enzyme::distributed::DistributedDialect", "enzyme::axis::AxisDialect",
@@ -1582,7 +1586,8 @@ def PrintPlanDigitsPass
            "and check their times alone against its sum of parts.">,
     Option<"rollout", "rollout", "bool", "false",
            "Report the time of the bound plan of `plan` and `binding` when "
-           "one device runs its events, beside its sum of parts.">,
+           "one device runs its events, beside its sum of parts and its "
+           "critical-path model.">,
     Option<"vectorWidth", "vector-width", "uint64_t", "1024",
            "The machine's elements per pipelined block; untuned "
            "default. Must be positive.">,

@@ -120,4 +120,74 @@ FailureOr<CostRecord> rollout(const EventList &events, const Machine &machine,
   return record;
 }
 
+ModelRecord criticalPathModel(const EventList &events, const Machine &machine) {
+  ModelRecord model;
+  if (events.infeasible) {
+    model.time = std::numeric_limits<double>::infinity();
+    return model;
+  }
+
+  // Forward pass. Per event, its start and, for a kernel event, the kernel
+  // event before it.
+  unsigned count = events.events.size();
+  SmallVector<double> start(count, 0);
+  SmallVector<std::optional<unsigned>> previousKernel(count);
+  model.finish.assign(count, 0);
+  std::optional<unsigned> lastKernel;
+  for (auto [index, event] : llvm::enumerate(events.events)) {
+    if (const auto *kernel = std::get_if<KernelEvent>(&event.body)) {
+      double ready = lastKernel ? model.finish[*lastKernel] : 0;
+      for (unsigned input : kernel->inputs)
+        ready = std::max(ready, model.finish[input]);
+      start[index] = ready;
+      previousKernel[index] = lastKernel;
+      lastKernel = index;
+    } else if (std::optional<unsigned> supplier =
+                   std::get<CommEvent>(event.body).supplier) {
+      start[index] = model.finish[*supplier];
+    }
+    model.finish[index] = start[index] + aloneSeconds(machine, event);
+    model.time = std::max(model.time, model.finish[index]);
+  }
+
+  // Backtrack from the events that finish last through what each waited on.
+  double tolerance = 1e-9 * model.time;
+  SmallVector<bool> onPath(count, false);
+  SmallVector<unsigned> pending;
+  for (unsigned index = 0; index < count; ++index)
+    if (model.finish[index] >= model.time - tolerance)
+      pending.push_back(index);
+  auto reach = [&](unsigned index) {
+    if (!onPath[index])
+      pending.push_back(index);
+  };
+  while (!pending.empty()) {
+    unsigned index = pending.pop_back_val();
+    if (onPath[index])
+      continue;
+    onPath[index] = true;
+    const Event &event = events.events[index];
+    if (const auto *kernel = std::get_if<KernelEvent>(&event.body)) {
+      // A kernel starting within the tolerance of 0 waited on nothing.
+      if (start[index] <= tolerance)
+        continue;
+      auto waitedOn = [&](unsigned other) {
+        return model.finish[other] >= start[index] - tolerance;
+      };
+      if (previousKernel[index] && waitedOn(*previousKernel[index]))
+        reach(*previousKernel[index]);
+      for (unsigned input : kernel->inputs)
+        if (waitedOn(input))
+          reach(input);
+    } else if (std::optional<unsigned> supplier =
+                   std::get<CommEvent>(event.body).supplier) {
+      reach(*supplier);
+    }
+  }
+  for (unsigned index = 0; index < count; ++index)
+    if (onPath[index])
+      model.critical.push_back(index);
+  return model;
+}
+
 } // namespace mlir::enzyme::distributed::lns

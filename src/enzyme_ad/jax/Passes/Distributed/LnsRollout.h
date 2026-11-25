@@ -72,6 +72,35 @@ rollout(const EventList &events, const Machine &machine,
         function_ref<InFlightDiagnostic()> emitError,
         unsigned momentsPerActivity = kDefaultMomentsPerActivity);
 
+// The critical-path model of a bound plan: its events timed in one pass with
+// nothing shared, a cheap stand-in for the rollout when comparing bindings.
+// Times are nanoseconds.
+struct ModelRecord {
+  // The latest finish. Infinity for an infeasible list.
+  double time = 0;
+  // Per event, in event order; empty for an infeasible list.
+  llvm::SmallVector<double> finish;
+  // The events on the critical path, rising.
+  llvm::SmallVector<unsigned> critical;
+};
+
+// Times `events` with the rollout's ordering rules and every event alone on
+// its channels (aloneSeconds):
+//  - a kernel event starts once the kernel event before it and every event it
+//    reads have finished;
+//  - a communication event starts once its supplier has finished, or at 0 for
+//    a program input.
+// Hence the model equals the rollout wherever no channel fills while events
+// share it; contention only slows the rollout, so up to rounding the model is
+// never above it.
+//
+// The critical path steps back from every event finishing at the time, within
+// a tolerance of 1e-9 of the time:
+//  - from a kernel event to the kernel before it and to each input that
+//    finished at its start, unless it started at 0;
+//  - from a communication event to its supplier.
+ModelRecord criticalPathModel(const EventList &events, const Machine &machine);
+
 } // namespace mlir::enzyme::distributed::lns
 
 #endif // ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSROLLOUT_H

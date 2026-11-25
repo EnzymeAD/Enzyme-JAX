@@ -4,7 +4,9 @@
 // though it reads and writes 8192 bytes. Memory carries 1 B/ns here, so were
 // those bytes charged to memory the reshape would take 8192 ns; the rollout
 // keeps a kernel alone at its price, and the time is the sum of parts, 0 ns.
+// The critical-path model also takes the reshape at its price.
 // CHECK: remark: rollout time 0 ns, sum of parts 0 ns
+// CHECK-NEXT: model time 0 ns
 // CHECK-NEXT: op 0: step 0 start 0 finish 0 delay 0
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>

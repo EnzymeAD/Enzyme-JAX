@@ -6,7 +6,9 @@
 // boundary is 12288 bytes (its input and both results). The rollout clamps
 // the kernel's memory use to what memory carries in its price, so the kernel
 // alone takes 8192 ns rather than 12288 ns.
+// The critical-path model also takes the kernel at its price.
 // CHECK: remark: rollout time 8192 ns, sum of parts 8192 ns
+// CHECK-NEXT: model time 8192 ns
 // CHECK-NEXT: op 0: step 0 start 0 finish 8192 delay 0
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>

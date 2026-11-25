@@ -2,17 +2,24 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0;1 binding=0,1 rollout=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=TWO-LINKS
 
 // The rollout of a bound plan of two independent matmuls on a 2x2 mesh,
-// beside its sum of parts. Logical axis 0 is the first dot_general's
-// contracting axis, 1 the second's. Each RUN line is one case, named by its
-// check prefix. Memory carries 1e9 B/ns, so a 4-byte all-reduce's memory
-// traffic takes no visible time and the cases show only how communication
-// overlaps the kernels and other communication. Kernels take about 4e-6 ns.
+// beside its sum of parts and its critical-path model. Logical axis 0 is the
+// first dot_general's contracting axis, 1 the second's. Each RUN line is one
+// case, named by its check prefix. Memory carries 1e9 B/ns, so a 4-byte
+// all-reduce's memory traffic takes no visible time and the cases show only
+// how communication overlaps the kernels and other communication. Kernels take
+// about 4e-6 ns. No channel fills in either case, so the model, which times
+// every event alone, equals the rollout.
 
 // rollout_serial_equals_sum: the second dot's axis on mesh digit 1. Its one
 // all-reduce (event 2: 6000 ns of latency and 4 B over 50 B/ns) follows the
 // last kernel and overlaps nothing, so `end` (event 3) waits for it and the
-// time is the sum of parts: 6000.08 ns, printed as 6000.
+// time is the sum of parts: 6000.08 ns, printed as 6000. The model's critical
+// path holds the second kernel (event 1), its all-reduce and `end`. The first
+// kernel (event 0) ends at about 4e-6 ns, near the model's tolerance of 0, so
+// whether the path also reaches it depends on kernel pricing and is left
+// unchecked.
 // SERIAL: remark: rollout time 6000 ns, sum of parts 6000 ns
+// SERIAL-NEXT: model time 6000 ns critical [{{(0 )?}}1 2 3]
 // SERIAL-NEXT: op 0: step 0 start 0 finish 0 delay 0
 // SERIAL-NEXT: op 1: step 1 start 0 finish 0 delay 0
 // SERIAL-NEXT: op 3: step 4 start 6000 finish 6000 delay 6000
@@ -22,6 +29,7 @@
 // the second kernel and the second all-reduce (event 3, on axis 1's link), so
 // the time is one all-reduce's 6000 ns against a sum of 12000 ns.
 // TWO-LINKS: remark: rollout time 6000 ns, sum of parts 12000 ns
+// TWO-LINKS-NEXT: model time 6000 ns
 // TWO-LINKS: op 4: step 4 start 6000 finish 6000 delay 6000
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>

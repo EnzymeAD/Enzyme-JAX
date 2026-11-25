@@ -16,13 +16,21 @@
 // second at 4.194; from the first's latency ending at 6002.097 the link is
 // busy until both have moved 2 x 4194304 B, at
 // 2.097 + 6000 + 2 x 83886.08 = 173774.26 ns.
+// The critical-path model is blind to the sharing: it times each all-reduce
+// alone on the link, so the second ends at 4.194 + 6000 + 83886.08 =
+// 89890.27 ns, below the rollout. The model's critical path is the two
+// kernels, the second all-reduce (event 3) and `end`, not the first
+// all-reduce (event 2).
 // ONE-LINK: remark: rollout time 173774 ns, sum of parts 179776 ns
+// ONE-LINK-NEXT: model time 89890 ns critical [0 1 3 4]
 // ONE-LINK: op 4: step 4 start 173774 finish 173774 delay 173770
 
 // rollout_overlap_large_two_links: each axis on a mesh digit of its own
 // physical axis. The two all-reduces overlap fully on separate links, and the
-// second ends at 4.194 + 6000 + 83886.08 = 89890.27 ns.
+// second ends at 4.194 + 6000 + 83886.08 = 89890.27 ns. Nothing shares a link,
+// so the critical-path model equals the rollout.
 // TWO-LINKS: remark: rollout time 89890 ns, sum of parts 179776 ns
+// TWO-LINKS-NEXT: model time 89890 ns
 // TWO-LINKS: op 4: step 4 start 89890 finish 89890 delay 89886
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>
