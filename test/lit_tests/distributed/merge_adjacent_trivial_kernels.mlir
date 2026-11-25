@@ -362,3 +362,20 @@ module @cast_boundary_not_shape_identity {
     distributed.DistributedYield (%d : tensor<4xf32>)
   }
 }
+
+// -----
+
+// A CastGlobalToLocal fed by a block argument whose partitioning group is
+// defined in the same block hoists no further than that group's definition.
+// CHECK-LABEL: func.func @hoist_stops_at_group
+// CHECK: %[[GROUP:.*]] = axis.product
+// CHECK-NEXT: distributed.CastGlobalToLocal %{{.*}} axes (%[[GROUP]]
+!p0 = !distributed.physical_comm_axis<2, 1>
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!p0]
+func.func @hoist_stops_at_group(%g: tensor<4xf32>) -> tensor<2xf32> {
+  %mesh = distributed.GetPhysicalMeshAxes @mesh : !p0
+  %f = axis.factor %mesh : !distributed.physical_comm_axis<2, 1><2, 1>
+  %s = axis.product (%f : !axis.axis_factor<!p0, 2, 1>)
+  %x = distributed.CastGlobalToLocal %g axes (%s : !axis.factor_group<2>) : tensor<4xf32> -> tensor<2xf32>
+  return %x : tensor<2xf32>
+}

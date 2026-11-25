@@ -12,14 +12,13 @@ namespace mlir::enzyme::distributed {
 
 namespace {
 
-// A CastGlobalToLocal fed directly by a block argument has no dependency on
-// anything else in the block, so it's always safe (the op is Pure) to slide
-// it earlier past whatever currently precedes it. Doing so clears casts that
-// otherwise sit between two kernels for no real reason other than emission
-// order, exposing them to MergeAdjacentTrivialKernels. Moves one hop at a
-// time so the greedy driver naturally settles once every such cast has
-// bubbled past every non-cast predecessor -- stopping short of swapping two
-// bubbled casts against each other avoids oscillating forever.
+// A CastGlobalToLocal fed by a block argument depends only on its partitioning
+// groups, so it may move up to just after the last one's definition. Doing so
+// clears casts that otherwise sit between two kernels for no real reason other
+// than emission order, exposing them to MergeAdjacentTrivialKernels. Moves one
+// hop at a time so the greedy driver naturally settles once every such cast
+// has bubbled as far up as it may. A cast never swaps with another bubbled
+// cast, which avoids oscillating forever.
 struct HoistBlockArgCastUp
     : public OpRewritePattern<DistributedCastGlobalToLocalOp> {
   using OpRewritePattern::OpRewritePattern;
@@ -31,6 +30,11 @@ struct HoistBlockArgCastUp
     }
     Operation *prev = castOp->getPrevNode();
     if (!prev) {
+      return failure();
+    }
+    if (llvm::any_of(castOp->getOperands(), [&](Value operand) {
+          return operand.getDefiningOp() == prev;
+        })) {
       return failure();
     }
     if (auto prevCast = dyn_cast<DistributedCastGlobalToLocalOp>(prev)) {
