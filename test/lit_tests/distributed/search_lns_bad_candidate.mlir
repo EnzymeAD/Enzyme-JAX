@@ -10,7 +10,16 @@
 // By default the bad candidate fails the search, naming it.
 // RUN: not enzymexlamlir-opt --verify-each --mlir-print-op-on-diagnostic=false --distributed-search-strategies="strategy=lns search-moves=100" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BAD_CANDIDATE
 // BAD_CANDIDATE: error: distributed-search-strategies: lns candidate {{[0-9]+}} (plan [2:{1}]) can't be priced: kernel at {{.*}} can't be priced: {{.*}}position-dependent and holds a mesh digit
-// BAD_CANDIDATE: error: distributed-search-strategies: failing outright because fail-on-bad-candidate is set and lns candidate {{[0-9]+}} failed
+// BAD_CANDIDATE: error: distributed-search-strategies: failing outright because fail-on-bad-candidate is set and lns candidate {{[0-9]+}} failed; rerun with --set-distributed-logging=root=<dir> to get its parts
+
+// Under a logging root the error names the bad candidate's log directory,
+// written before the search fails, whose parts.json holds the rejection.
+// RUN: rm -rf %t.dir && mkdir -p %t.dir
+// RUN: not enzymexlamlir-opt --verify-each --mlir-print-op-on-diagnostic=false --set-distributed-logging="root=%t.dir module-name=badmod" --distributed-search-strategies="strategy=lns search-moves=100" %s -o /dev/null 2> %t.logged.stderr
+// RUN: FileCheck %s --check-prefix=BAD_CANDIDATE_LOGGED < %t.logged.stderr
+// RUN: cat $(sed -n 's/.*its log is in \(.*\)$/\1/p' %t.logged.stderr)/parts.json | FileCheck %s --check-prefix=BAD_CANDIDATE_PARTS
+// BAD_CANDIDATE_LOGGED: lns candidate {{[0-9]+}} failed; its log is in {{.*}}/badmod-{{[^/]*}}/Candidates/{{[0-9]+$}}
+// BAD_CANDIDATE_PARTS: "rejected":"{{.*}}position-dependent and holds a mesh digit
 
 // With fail-on-bad-candidate=false the bad candidate is infeasible, counted as
 // failed, and the search answers a plan that is priced: main reads no logical

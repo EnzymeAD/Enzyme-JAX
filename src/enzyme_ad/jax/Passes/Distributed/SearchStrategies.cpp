@@ -6,6 +6,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LogicalAxisOverlap.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ReplayTree.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/SearchLogging.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/SearchStrategyRunners.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ShardyLogicalAxisAnalysis.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/SharedOpRef.h"
@@ -893,73 +894,6 @@ public:
     }
   }
 };
-// Prints a debug dump of `module`, the cloned/partially-rewritten IR for one
-// search candidate, distinguishing what kind of dump this is (`header`) and,
-// when available, its search score and a one-line `note` on how the score
-// was computed. `uid`/`parentUid` identify the StrategySearchNode this
-// candidate came from, so a chain of dumps can be reassembled into the
-// search tree that produced them.
-static void dumpSearchModule(llvm::StringRef header, ModuleOp module,
-                             bool pipelineOk, uint64_t uid,
-                             std::optional<uint64_t> parentUid,
-                             std::optional<double> score = std::nullopt,
-                             llvm::StringRef note = "") {
-  llvm::errs() << "// " << header << " (" << (pipelineOk ? "ok" : "FAILED");
-  if (score)
-    llvm::errs() << ", score=" << *score;
-  llvm::errs() << "):\n";
-  llvm::errs() << "// uid=" << uid;
-  if (parentUid)
-    llvm::errs() << " parent_uid=" << *parentUid;
-  llvm::errs() << "\n";
-  if (!note.empty()) {
-    std::string commented = note.str();
-    for (size_t at = commented.find('\n'); at != std::string::npos;
-         at = commented.find('\n', at + 4))
-      commented.replace(at, 1, "\n// ");
-    llvm::errs() << "// " << commented << "\n";
-  }
-  module.print(llvm::errs());
-  llvm::errs() << "\n";
-}
-
-// Serializes `value` to `path` so a concurrent reader never observes a
-// partially-written file. Errors are reported on `diagnosticModule`.
-static LogicalResult writeJsonAtomically(ModuleOp diagnosticModule,
-                                         llvm::StringRef path,
-                                         const llvm::json::Value &value) {
-  std::string text;
-  llvm::raw_string_ostream(text) << value;
-
-  // Write to a sibling .tmp file, then rename over `path`.
-  llvm::SmallString<128> tmpPath(path);
-  tmpPath += ".tmp";
-  std::error_code ec;
-  {
-    llvm::raw_fd_ostream os(tmpPath, ec, llvm::sys::fs::OF_None);
-    if (ec)
-      return diagnosticModule.emitError()
-             << "distributed-search-strategies: failed to open '" << tmpPath
-             << "' for writing: " << ec.message();
-    os << text;
-  }
-  if (auto renameEc = llvm::sys::fs::rename(tmpPath, path))
-    return diagnosticModule.emitError()
-           << "distributed-search-strategies: failed to publish '" << path
-           << "': " << renameEc.message();
-  return success();
-}
-
-// JSON `null` for a non-finite double (this model only ever produces
-// -infinity, for an unscored/infeasible candidate's heuristic_score): JSON
-// has no infinity literal, and llvm::json's own serializer (OStream::value)
-// prints a non-finite double via a plain "%g", yielding literal "-inf" text
-// that is not valid JSON.
-static llvm::json::Value jsonDoubleOrNull(double value) {
-  return std::isfinite(value) ? llvm::json::Value(value)
-                              : llvm::json::Value(nullptr);
-}
-
 // This candidate's own logical-axis-to-physical-factor decisions: for every
 // logical axis in `node`'s fixed decision order (identified by the
 // distributed.logging_id that writeLogicalAxesJson stamps on its
@@ -1825,9 +1759,6 @@ struct DistributedSearchStrategiesPass
       noteIgnored(checkParts);
       noteIgnored(dumpCandidates);
       noteIgnored(checkUnitPrices);
-      noteIgnored(dumpBest);
-      if (moduleOp->hasAttr("distributed.logging_root"))
-        ignored.push_back("--set-distributed-logging");
     } else {
       noteIgnored(searchRollouts);
       noteIgnored(searchMoves);
@@ -1854,15 +1785,49 @@ struct DistributedSearchStrategiesPass
     options.settings.finishFraction = finishFraction;
     options.dumpKernelModulesTo = dumpKernelModulesTo;
     options.failOnBadCandidate = failOnBadCandidate;
+
+    // The same search-wide logs as MCTS writes, before the search: the
+    // candidate logs read the logging ids the logical-axes log stamps.
+    auto loggingRoot =
+        moduleOp->getAttrOfType<StringAttr>("distributed.logging_root");
+    if (loggingRoot) {
+      if (failed(writeLogicalAxesJson(moduleOp, loggingRoot.getValue())))
+        return signalPassFailure();
+      if (failed(writeOpAxisTagsJson(moduleOp, loggingRoot.getValue())))
+        return signalPassFailure();
+    }
+
     FailureOr<lns::LnsWinner> winner = lns::runLnsStrategy(moduleOp, options);
     if (failed(winner))
       return signalPassFailure();
+    const lns::Scored &scored = winner->scored;
+
+    if (dumpBest) {
+      bool pipelineOk;
+      OwningOpRef<ModuleOp> clonedModule =
+          cloneAndApplyDecisions(moduleOp, winner->decisions, winner->keepAlive,
+                                 disableVerifier, unitPlans, pipelineOk);
+      std::string note;
+      llvm::raw_string_ostream(note)
+          << "rollout " << scored.record.time << " ns, sum of parts "
+          << scored.sumOfParts.total() << " ns";
+      std::optional<uint64_t> parentUid;
+      if (scored.parentUid)
+        parentUid = *scored.parentUid;
+      dumpSearchModule("Best search candidate", *clonedModule, pipelineOk,
+                       scored.uid, parentUid, std::nullopt, note);
+    }
 
     OpPassManager applyPm(ModuleOp::getOperationName());
     applyPm.addPass(createApplyDecisionsInPlacePass(
         std::move(winner->decisions), std::move(winner->keepAlive)));
     if (failed(runPipeline(applyPm, moduleOp)))
       return signalPassFailure();
+    // The winner's own lowering writes its IR checkpoints under its uid.
+    if (loggingRoot)
+      moduleOp->setAttr(
+          "distributed.logging_candidate_uid",
+          Builder(moduleOp.getContext()).getI64IntegerAttr(scored.uid));
 
     if (logProgress) {
       const lns::Counters &counters = winner->counters;

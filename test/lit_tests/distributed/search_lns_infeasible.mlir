@@ -6,6 +6,15 @@
 // INFEASIBLE_ALL: error: distributed-search-strategies: no viable candidate found (every plan the search evaluated was infeasible; the first: kernel at {{.*}} can't be priced: {{.*}}a derivation unit's operator (sdy.stablehlo.negate) has no derivation rules
 // INFEASIBLE_ALL-NOT: failing outright
 
+// Under a logging root, Main/info.json is written although the search fails,
+// with every rollout counted infeasible.
+// RUN: rm -rf %t.dir && mkdir -p %t.dir
+// RUN: not enzymexlamlir-opt --verify-each --mlir-print-op-on-diagnostic=false --set-distributed-logging="root=%t.dir module-name=infmod" --distributed-search-strategies="strategy=lns search-rollouts=20" %s -o /dev/null
+// RUN: cat %t.dir/infmod-*/Main/info.json | FileCheck %s --check-prefix=INFEASIBLE_MAIN_INFO
+// INFEASIBLE_MAIN_INFO: "input_module_name":"infmod"
+// INFEASIBLE_MAIN_INFO-SAME: "infeasible":[[ROLLOUTS:[1-9][0-9]*]],
+// INFEASIBLE_MAIN_INFO-SAME: "rollouts":[[ROLLOUTS]],
+
 module {
   %a_axis = distributed.LogicalMeshAxes 2 : <2>
   %a = axis.factor %a_axis : !distributed.logical_mesh_axis<2><2, 1>

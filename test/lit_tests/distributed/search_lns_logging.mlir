@@ -1,0 +1,54 @@
+// RUN: rm -rf %t.dir && mkdir -p %t.dir
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=testmod commit=deadbeef" --verify-each --distributed-search-strategies="strategy=lns search-rollouts=20 log-progress=true dump-best=true" %s -o %t.out 2> %t.stderr
+// RUN: cat %t.dir/testmod-*/Main/info.json | FileCheck %s --check-prefix=MAIN_INFO
+// RUN: test $(ls -d %t.dir/testmod-*/Candidates/*/ | wc -l) -eq $(sed -n 's/.*"rollouts":\([0-9]*\).*/\1/p' %t.dir/testmod-*/Main/info.json)
+// RUN: test $(cat %t.dir/testmod-*/Candidates/*/info.json | grep -o '"plan_id":"[^"]*"' | sort -u | wc -l) -eq $(ls -d %t.dir/testmod-*/Candidates/*/ | wc -l)
+// RUN: cat %t.dir/testmod-*/Candidates/$(sed -n 's/.*"best_candidate_uid":\([0-9]*\).*/\1/p' %t.dir/testmod-*/Main/info.json)/info.json | FileCheck %s --check-prefix=WINNER
+// RUN: test "$(sed -n 's/.* lns: \([0-9]*\) rollouts, [0-9]* moves, \([0-9]*\) met-plan hits.*/\1 \2/p' %t.stderr)" = "$(sed -n 's/.*"met_plan_hits":\([0-9]*\).*"rollouts":\([0-9]*\).*/\2 \1/p' %t.dir/testmod-*/Main/info.json)"
+// RUN: test "$(sed -n 's/.*distributed.logging_candidate_uid = \([0-9]*\) : i64.*/\1/p' %t.out)" = "$(sed -n 's/.*"best_candidate_uid":\([0-9]*\).*/\1/p' %t.dir/testmod-*/Main/info.json)"
+// RUN: FileCheck %s --check-prefix=DUMP_BEST < %t.stderr
+
+// The 2-axis fixture of search_logging_main_info.mlir, searched by the LNS with
+// a logging root. The checks cover the logs' structure and match every
+// search-dependent number loosely.
+
+// llvm::json sorts keys alphabetically, so this pins Main/info.json's complete
+// key set: MCTS's fields and the `lns` counters, budget, CPU and wall seconds.
+// MAIN_INFO: {"best_candidate_uid":{{[0-9]+}},"commit_or_version":"deadbeef","input_module_name":"testmod","lns":{"accepted":{{[0-9]+}},"budget":20,"cpu_seconds":{"binding":{{[-+.e0-9]+}},"events":{{[-+.e0-9]+}},"moves":{{[-+.e0-9]+}},"parts":{{[-+.e0-9]+}},"simulation":{{[-+.e0-9]+}},"total":{{[-+.e0-9]+}}},"failed":{{[0-9]+}},"infeasible":{{[0-9]+}},"met_plan_hits":{{[0-9]+}},"moves":{{[0-9]+}},"new_bests":{{[0-9]+}},"restarts":{{[0-9]+}},"rollouts":{{[1-9][0-9]*}},"wall_seconds":{{[-+.e0-9]+}}},"num_candidates_failed":{{[0-9]+}},"num_candidates_scored":{{[1-9][0-9]*}},"num_logical_axes":2}
+
+// The shell tests above check that:
+//  - there is one candidate directory per rollout, so a met plan, which costs
+//    no rollout, writes no log;
+//  - the candidate logs' plan ids are distinct: no plan is rolled out twice;
+//  - the counters line on stderr and Main/info.json agree on the rollouts and
+//    the met-plan hits;
+//  - the winner's uid on the output module, which names its IR checkpoints, is
+//    Main/info.json's best_candidate_uid.
+
+// The winner's candidate log has every field, feasible and with its summary.
+// WINNER: {"axis_bindings":[{"logging_id":{{[0-9]+}},"physical_factors":[{{.*}}]},{"logging_id":{{[0-9]+}},"physical_factors":[{{.*}}]}],"binding":[{{[0-9,]*}}],"infeasible":null,"parent_uid":{{[0-9]+|null}},"plan":[{{.*}}],"plan_id":"[{{.*}}]","priced_ok":true,"running_best_rollout_time":{{[-+.e0-9]+}},"scored_at_ms":{{[0-9]+}},"scored_sequence":{{[0-9]+}},"strategy":"lns","summary":{"communication_time":{{[-+.e0-9]+}},"compute_time":{{[-+.e0-9]+}},"rollout_time":{{[-+.e0-9]+}},"total_time":{{[-+.e0-9]+}}},"uid":{{[0-9]+}}}
+
+// dump-best and the logging root are read under strategy=lns, so no option is
+// reported ignored, and the best candidate is dumped with its rollout time.
+// DUMP_BEST-NOT: ignores
+// DUMP_BEST: // Best search candidate (ok):
+// DUMP_BEST-NEXT: // uid={{[0-9]+}}
+// DUMP_BEST-NEXT: // rollout {{.*}} ns, sum of parts {{.*}} ns
+// DUMP_BEST: distributed-search-strategies: lns: {{[0-9]+}} rollouts
+
+module {
+  sdy.mesh @mesh = <["x"=2, "y"=2]>
+  func.func @main(
+      %arg0: tensor<1x2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"x"}]>},
+      %arg1: tensor<2x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>},
+      %arg2: tensor<1x2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"y"}]>},
+      %arg3: tensor<2x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>})
+      -> (tensor<1x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>},
+          tensor<1x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>}) {
+    %0 = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0] :
+      (tensor<1x2xf32>, tensor<2x1xf32>) -> tensor<1x1xf32>
+    %1 = stablehlo.dot_general %arg2, %arg3, contracting_dims = [1] x [0] :
+      (tensor<1x2xf32>, tensor<2x1xf32>) -> tensor<1x1xf32>
+    return %0, %1 : tensor<1x1xf32>, tensor<1x1xf32>
+  }
+}

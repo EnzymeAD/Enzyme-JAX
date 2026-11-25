@@ -14,6 +14,7 @@
 
 #include "llvm/ADT/StringRef.h"
 
+#include <chrono>
 #include <map>
 #include <memory>
 #include <optional>
@@ -101,6 +102,13 @@ struct Counters {
 // `better` decides. Two infeasible plans tie.
 bool searchBetter(const Scored &a, const Scored *b);
 
+// Where the search stands when a plan is evaluated, for its candidate log.
+struct SearchProgress {
+  std::chrono::steady_clock::time_point start;
+  // The best plan before this evaluation; none for the first.
+  const Scored *best = nullptr;
+};
+
 // What pricing a plan needs, built once per search, and the memo of the plans
 // met so far.
 class Evaluator {
@@ -108,7 +116,9 @@ public:
   // Builds the digit program, the factors bound plans are written with, the
   // prepared program and its cost query (units under their fixed plans), the
   // device order and the machine (default MachineOptions). Fails with the
-  // builders' errors.
+  // builders' errors. Under the module's distributed.logging_root, every plan
+  // rolled out is logged there, which needs the module's logical axes to
+  // carry the distributed.logging_id the logical-axes log stamps.
   static FailureOr<std::unique_ptr<Evaluator>>
   build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
         bool failOnBadCandidate);
@@ -122,15 +132,23 @@ public:
   // fail-on-bad-candidate it fails the evaluation with an error, otherwise
   // the plan is infeasible and counted as failed. A rollout whose simulation
   // stops fails the evaluation with the rollout's error.
+  //
+  // Under a logging root, a plan rolled out gets Candidates/<uid>/info.json
+  // and parts.json, a bad candidate included before it fails the evaluation;
+  // a met plan gets none. A write failure fails the evaluation.
   FailureOr<const Scored *> evaluate(const Plan &plan,
                                      std::optional<unsigned> parentUid,
                                      function_ref<Binding(const Plan &)> bind,
-                                     Counters &counters);
+                                     Counters &counters,
+                                     const SearchProgress &progress);
 
   // The factors `scored` decides for each logical axis, to apply the winner.
   AxisDecisions decisions(const Scored &scored);
 
   const DigitProgram &getProgram() const { return program; }
+  const std::optional<std::string> &getLoggingRoot() const {
+    return loggingRoot;
+  }
   // The factors the decisions read, which must outlive them.
   std::shared_ptr<LeafFactors> getFactors() const { return factors; }
   // The infeasibility of the first infeasible plan rolled out, if any.
@@ -145,6 +163,7 @@ private:
             llvm::StringRef dumpKernelModulesTo, bool failOnBadCandidate);
 
   ModuleOp module;
+  std::optional<std::string> loggingRoot;
   DigitProgram program;
   std::shared_ptr<LeafFactors> factors;
   // `query` is built from `prepared`'s setup, so it is declared after it.
@@ -219,6 +238,8 @@ private:
   Settings settings;
   Evaluator &evaluator;
   std::mt19937 rng;
+  // When run() began, for the candidate logs' scored_at_ms.
+  std::chrono::steady_clock::time_point startTime;
   Counters counters;
   const Scored *current = nullptr;
   const Scored *best = nullptr;
@@ -230,6 +251,8 @@ struct LnsWinner {
   // Owns the detached factors `decisions` read.
   std::shared_ptr<const void> keepAlive;
   Counters counters;
+  // The winning plan as evaluated: its uid names its candidate log.
+  Scored scored;
 };
 
 struct LnsOptions {
@@ -241,6 +264,12 @@ struct LnsOptions {
 // Searches `module`'s plans and returns the best one's decisions. Fails, with
 // an error emitted, where Evaluator::build or SearchCore::run do, or when
 // every plan the search met was infeasible.
+//
+// Under the module's distributed.logging_root, writes Main/info.json once the
+// search ends, also when every plan was infeasible: MCTS's fields, with each
+// rollout counted as a scored candidate, and an `lns` object of the counters,
+// the budget, CPU seconds per component and for the whole search, and the
+// whole search's wall-clock seconds.
 FailureOr<LnsWinner> runLnsStrategy(ModuleOp module, const LnsOptions &options);
 
 } // namespace mlir::enzyme::distributed::lns

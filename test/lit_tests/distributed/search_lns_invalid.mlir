@@ -31,11 +31,6 @@
 // RUN: enzymexlamlir-opt --distributed-search-strategies="strategy=lns search-rollouts=2 search-samples=5 uct-c=1.0 check-parts=all" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=IGNORED_UNDER_LNS
 // IGNORED_UNDER_LNS: warning: distributed-search-strategies: strategy=lns ignores search-samples, uct-c, check-parts
 
-// The LNS doesn't dump the best candidate or write the search logs yet, so
-// dump-best and a logging root are ignored too.
-// RUN: enzymexlamlir-opt --set-distributed-logging="root=%t.dir" --distributed-search-strategies="strategy=lns search-rollouts=2 dump-best=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=LOGGING_IGNORED_UNDER_LNS
-// LOGGING_IGNORED_UNDER_LNS: warning: distributed-search-strategies: strategy=lns ignores dump-best, --set-distributed-logging
-
 // LNS options given to MCTS are ignored, with a warning; the search runs.
 // RUN: enzymexlamlir-opt --distributed-search-strategies="search-samples=2 search-rollouts=5 patience=3" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=IGNORED_UNDER_MCTS
 // IGNORED_UNDER_MCTS: warning: distributed-search-strategies: strategy=mcts ignores search-rollouts, patience
