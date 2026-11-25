@@ -10,6 +10,7 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0;1;2 moves=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=MOVES-FULL
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=1;2;0 moves=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=MOVES-FIRST-FIT-ORDER
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0;2;1 moves=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=MOVES-FIRST-FIT-ORDER
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0;1 binding=0,1 fixes=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FIX-NONE
 
 // The plan search's view of a matmul on a 2x4 mesh, and the algebra of plans
 // over it. Each RUN line is one case, named by its check prefix. Logical axes
@@ -82,6 +83,12 @@
 // MOVES-FULL-NEXT: sharded [0@0 1@1 2@2]
 // MOVES-FULL-NOT: add
 // MOVES-FULL-NEXT: drop 0@0: [2:{1} 2:{2}]
+
+// fix_none: every Kempe exchange of conflicting axes swaps whole groups or
+// moves a group's one member to the spare mesh digit, so each gives back the
+// parent's plan and the fix destroy has nothing to rank.
+// FIX-NONE: remark: fixes model
+// FIX-NONE-NOT: chain
 
 // moves_first_fit_order: one plan given in two group orders gets one binding,
 // listed per group of its id: groups take mesh digits in id order, so group

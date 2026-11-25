@@ -27,6 +27,14 @@
 // INFEASIBLE_BLAMED: "destroys":{"blamed":{"unavailable":0,"used":[[MOVES:[1-9][0-9]*]]},
 // INFEASIBLE_BLAMED-SAME: "moves":[[MOVES]],
 
+// An infeasible current plan has no model time to gain on, so the fix
+// destroy is never available: every move is the random destroy's.
+// RUN: rm -rf %t.fix.dir && mkdir -p %t.fix.dir
+// RUN: not enzymexlamlir-opt --verify-each --mlir-print-op-on-diagnostic=false --set-distributed-logging="root=%t.fix.dir module-name=infmod" --distributed-search-strategies="strategy=lns search-rollouts=20 search-moves=100 lns-destroys=fix,random" %s -o /dev/null
+// RUN: cat %t.fix.dir/infmod-*/Main/info.json | FileCheck %s --check-prefix=INFEASIBLE_FIX
+// INFEASIBLE_FIX: "fix":{"unavailable":{{[1-9][0-9]*}},"used":0},{{.*}}"random":{"unavailable":0,"used":[[MOVES:[1-9][0-9]*]]}}
+// INFEASIBLE_FIX-SAME: "moves":[[MOVES]],
+
 module {
   %a_axis = distributed.LogicalMeshAxes 2 : <2>
   %a = axis.factor %a_axis : !distributed.logical_mesh_axis<2><2, 1>

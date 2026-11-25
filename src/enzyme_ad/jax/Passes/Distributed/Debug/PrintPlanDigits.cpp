@@ -94,6 +94,10 @@ struct PrintPlanDigitsPass
       moduleOp.emitError() << "heuristics needs a plan and a binding";
       return signalPassFailure();
     }
+    if (fixes && (plan.empty() || binding.empty())) {
+      moduleOp.emitError() << "fixes needs a plan and a binding";
+      return signalPassFailure();
+    }
     if (moves && plan.empty()) {
       moduleOp.emitError() << "moves needs a plan";
       return signalPassFailure();
@@ -155,6 +159,14 @@ struct PrintPlanDigitsPass
         return signalPassFailure();
       }
       if (failed(printAssignment(*program, *parsedPlan)))
+        return signalPassFailure();
+    }
+    if (fixes) {
+      if (lns::legality(*program, *parsedPlan)) {
+        moduleOp.emitError() << "fixes needs a legal plan";
+        return signalPassFailure();
+      }
+      if (failed(printFixes(*program, *parsedPlan, *parsedBinding)))
         return signalPassFailure();
     }
     if (!leaf && !events && !rollout && !heuristics)
@@ -640,40 +652,101 @@ struct PrintPlanDigitsPass
     return success();
   }
 
-  // Walks `given` from `start`, or from its first-fit binding, pricing each
-  // binding as `rollout` does, with one query shared by the whole walk, except
-  // that a part that can't be read makes the binding infeasible.
-  LogicalResult printWalk(const lns::DigitProgram &program,
-                          const lns::Plan &given,
-                          const std::optional<lns::Binding> &start) {
-    ModuleOp moduleOp = getOperation();
-    lns::LeafFactors factors(moduleOp, program);
-    FailureOr<PreparedProgram> prepared = PreparedProgram::build(moduleOp);
-    if (failed(prepared))
-      return failure();
-    KernelCostQuery query(prepared->setup);
-    FailureOr<lns::ProgramOrder> order = lns::ProgramOrder::build(moduleOp);
-    if (failed(order))
-      return failure();
-    lns::Machine built = lns::Machine::build(
-        *findUniquePhysicalMesh(moduleOp), program,
-        lns::MachineOptions{eventMemoryFactor, vectorWidth});
+  // Reads the events of bound plans with one query shared by every read, for
+  // the prints that price many bindings. Parts are read as `rollout` reads
+  // them, except that a part that can't be read makes the binding infeasible.
+  struct EventReader {
+    EventReader(ModuleOp moduleOp, const lns::DigitProgram &program,
+                PreparedProgram preparedProgram, lns::ProgramOrder order,
+                lns::Machine machine)
+        : moduleOp(moduleOp), program(program), factors(moduleOp, program),
+          prepared(std::move(preparedProgram)), query(prepared.setup),
+          order(std::move(order)), machine(std::move(machine)) {}
 
-    auto price =
-        [&](llvm::ArrayRef<unsigned> bound) -> FailureOr<lns::EventList> {
+    lns::EventList read(const lns::Plan &given,
+                        llvm::ArrayRef<unsigned> bound) {
       AxisDecisions decisions =
           lns::leafBindingsOf(program, given, bound, factors);
       LeafBindings view = lns::leafBindingsView(decisions);
       ErrorCollector errors(moduleOp.getContext(),
                             "the plan's parts can't be read");
       FailureOr<LeafParts> parts =
-          leafParts(*prepared, query, leafResolver(view));
+          leafParts(prepared, query, leafResolver(view));
       if (failed(parts)) {
         lns::EventList infeasible;
         infeasible.infeasible = errors.str();
         return infeasible;
       }
-      return lns::boundEvents(*order, *parts, built);
+      return lns::boundEvents(order, *parts, machine);
+    }
+
+    ModuleOp moduleOp;
+    const lns::DigitProgram &program;
+    lns::LeafFactors factors;
+    // `query` is built from `prepared`'s setup, so it is declared after it.
+    PreparedProgram prepared;
+    KernelCostQuery query;
+    lns::ProgramOrder order;
+    lns::Machine machine;
+  };
+
+  FailureOr<std::unique_ptr<EventReader>>
+  buildEventReader(const lns::DigitProgram &program) {
+    ModuleOp moduleOp = getOperation();
+    FailureOr<PreparedProgram> prepared = PreparedProgram::build(moduleOp);
+    if (failed(prepared))
+      return failure();
+    FailureOr<lns::ProgramOrder> order = lns::ProgramOrder::build(moduleOp);
+    if (failed(order))
+      return failure();
+    lns::Machine built = lns::Machine::build(
+        *findUniquePhysicalMesh(moduleOp), program,
+        lns::MachineOptions{eventMemoryFactor, vectorWidth});
+    return std::make_unique<EventReader>(moduleOp, program,
+                                         std::move(*prepared),
+                                         std::move(*order), std::move(built));
+  }
+
+  // Remarks the ranked Kempe exchanges of the bound plan (lns::rankFixes),
+  // each changed plan's parts read by an EventReader.
+  LogicalResult printFixes(const lns::DigitProgram &program,
+                           const lns::Plan &given,
+                           llvm::ArrayRef<unsigned> givenBinding) {
+    FailureOr<std::unique_ptr<EventReader>> reader = buildEventReader(program);
+    if (failed(reader))
+      return failure();
+    FailureOr<lns::FixRanking> ranking = lns::rankFixes(
+        program, (*reader)->machine, given, givenBinding,
+        [&](const lns::Plan &plan,
+            llvm::ArrayRef<unsigned> bound) -> FailureOr<lns::EventList> {
+          return (*reader)->read(plan, bound);
+        });
+    if (failed(ranking))
+      return failure();
+    auto value = [](double seconds) { return formatDouble("%.6g", seconds); };
+    InFlightDiagnostic remark = getOperation().emitRemark();
+    remark << "fixes model " << value(ranking->modelTime);
+    for (const lns::RankedFix &fix : ranking->fixes)
+      remark << "\n  " << value(fix.score) << " chain " << fix.move.chainSize()
+             << ": " << lns::formatGroups(fix.move.plan.groups) << " binding ["
+             << formatList(fix.binding) << "]";
+    return success();
+  }
+
+  // Walks `given` from `start`, or from its first-fit binding, each binding
+  // read by an EventReader.
+  LogicalResult printWalk(const lns::DigitProgram &program,
+                          const lns::Plan &given,
+                          const std::optional<lns::Binding> &start) {
+    ModuleOp moduleOp = getOperation();
+    FailureOr<std::unique_ptr<EventReader>> reader = buildEventReader(program);
+    if (failed(reader))
+      return failure();
+    const lns::Machine &built = (*reader)->machine;
+
+    auto price =
+        [&](llvm::ArrayRef<unsigned> bound) -> FailureOr<lns::EventList> {
+      return (*reader)->read(given, bound);
     };
     auto rollOut =
         [&](llvm::ArrayRef<unsigned>,

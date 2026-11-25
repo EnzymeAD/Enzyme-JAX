@@ -150,11 +150,17 @@ struct Counters {
   std::map<DestroyKind, DestroyUse> destroys;
   std::map<RepairKind, unsigned> repairs;
   struct {
-    // Drawing and applying destroys and repairs, less `heuristics`.
+    // Drawing and applying destroys and repairs, less `heuristics` and
+    // `fix`.
     double moves = 0;
-    // Credit and blame of the plans the blamed destroy ranks: re-reading
-    // their record bindings' events, and the nothing-sharded plan's once.
+    // Credit and blame of the plans the blamed destroy ranks and the fix
+    // destroy orders its extra digits by: re-reading their record bindings'
+    // events, and the nothing-sharded plan's once.
     double heuristics = 0;
+    // Ranking the fix destroy's exchanges (rankFixes): the parts and model
+    // of the plan at its record binding and of each changed plan at its
+    // inherited binding.
+    double fix = 0;
     // Choosing start bindings: under the assignment, the median parts reads
     // (which lower the kernels they meet first, for the bound reads to
     // share), the unbound events, the charges and the solves.
@@ -367,31 +373,40 @@ private:
   // sharded.
   Plan restartPlan();
   // Destroys part of `current`; the result must be legal. Fails, with an
-  // error emitted, only where heuristicsOf does. Currently:
+  // error emitted, only on a part-cache=check difference. Currently:
   //  - draws a kind uniformly among the enabled destroys; one not available
   //    for `current` is counted, set aside and another drawn, spending nothing;
   //  - draws a size of 1 to destroyFraction of the sharded digits, which the
   //    colour-group and neighbourhood destroys ignore;
-  //  - runs the destroy. An infeasible `current` (a restart can move to one)
-  //    has no credit or blame, so its blamed destroy takes the random
-  //    destroy's sample.
+  //  - runs the destroy.
   FailureOr<Draft> drawDestroy(const Scored &current);
-  // Completes a destroyed plan into a legal plan. Currently a uniformly drawn
-  // enabled repair.
+  // Completes a destroyed plan into a legal plan. Currently places the
+  // draft's wanted digits (placeWanted), then runs a uniformly drawn enabled
+  // repair.
   Plan repair(const Draft &draft);
   // Picks the search's answer once the search phase ends; it must be a plan
   // already evaluated. Currently the best plan.
   const Scored *finish();
 
-  // Whether `kind` can destroy part of `current`. Every built destroy always
-  // can.
-  bool available(DestroyKind kind, const Scored &current) const;
-  // Runs destroy `kind` on `current`. `net` is current's net scores for the
-  // blamed destroy and null for the others; it is null for an infeasible
-  // `current` too, whose blamed destroy then takes the random destroy's
-  // sample.
-  Draft destroy(DestroyKind kind, const Scored &current, unsigned size,
-                const DigitScores *net);
+  // Whether `kind` can destroy part of `current`. The fix destroy can when
+  // some exchange of `current` scores (fixesOf), which is ranked only once fix
+  // is drawn, and never for an infeasible `current`; every other destroy
+  // always can.
+  FailureOr<bool> available(DestroyKind kind, const Scored &current);
+  // Runs destroy `kind` on `current`, which `available` allows:
+  //  - blamed ranks by current's net scores. An infeasible `current` (a
+  //    restart can move to one) has none, so it takes the random destroy's
+  //    sample;
+  //  - fix takes apart a biasedPick of current's ranked exchanges
+  //    (fixDestroy), removing up to `size` less its chain more digits of its
+  //    two groups, lowest net score first.
+  FailureOr<Draft> destroy(DestroyKind kind, const Scored &current,
+                           unsigned size);
+  // The ranked exchanges of the feasible `scored` at its record binding,
+  // cached per plan id: a plan's Scored, and so its group order and record
+  // binding, is fixed once evaluated. Their CPU goes to cpu.fix. Fails, with an
+  // error emitted, only on a part-cache=check difference.
+  FailureOr<const FixRanking *> fixesOf(const Scored &scored);
   // `scored`'s credit and blame, cached per plan id: a plan's Scored, and so
   // its record binding, is fixed once evaluated. The nothing-sharded plan's
   // events are read on first use. `scored` must be feasible. Its CPU goes to
@@ -413,6 +428,7 @@ private:
   // heuristicsOf; empty when that plan is infeasible.
   std::optional<std::vector<double>> unshardedSeconds;
   std::map<PlanId, Heuristics> heuristicsMemo;
+  std::map<PlanId, FixRanking> fixMemo;
   // When run() began, for the candidate logs' scored_at_ms.
   std::chrono::steady_clock::time_point startTime;
   Counters counters;

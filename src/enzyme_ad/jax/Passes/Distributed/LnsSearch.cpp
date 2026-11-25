@@ -245,6 +245,7 @@ LogicalResult writeLnsMainInfo(
       {"cpu_seconds", llvm::json::Object{
                           {"moves", counters.cpu.moves},
                           {"heuristics", counters.cpu.heuristics},
+                          {"fix", counters.cpu.fix},
                           {"binding", counters.cpu.binding},
                           {"parts", counters.cpu.parts},
                           {"events", counters.cpu.events},
@@ -675,7 +676,10 @@ FailureOr<Draft> SearchCore::drawDestroy(const Scored &current) {
     assert(!choices.empty() && "some enabled destroy is always available");
     unsigned index = choices.size() == 1 ? 0 : uniform(0, choices.size() - 1);
     kind = choices[index];
-    if (available(kind, current))
+    FailureOr<bool> usable = available(kind, current);
+    if (failed(usable))
+      return failure();
+    if (*usable)
       break;
     ++counters.destroys[kind].unavailable;
     choices.erase(choices.begin() + index);
@@ -686,35 +690,81 @@ FailureOr<Draft> SearchCore::drawDestroy(const Scored &current) {
   unsigned largest = std::max(
       1u, unsigned(std::floor(settings.destroyFraction * double(sharded))));
   unsigned size = uniform(1, largest);
+  return destroy(kind, current, size);
+}
 
-  std::optional<DigitScores> net;
-  if (kind == DestroyKind::Blamed && !current.record.infeasible) {
+FailureOr<bool> SearchCore::available(DestroyKind kind, const Scored &current) {
+  if (destroyAlwaysAvailable(kind))
+    return true;
+  assert(kind == DestroyKind::Fix && "fix is the only conditional destroy");
+  // An infeasible plan has no model time to gain on.
+  if (!current.feasible())
+    return false;
+  FailureOr<const FixRanking *> ranking = fixesOf(current);
+  if (failed(ranking))
+    return failure();
+  return !(*ranking)->fixes.empty();
+}
+
+FailureOr<Draft> SearchCore::destroy(DestroyKind kind, const Scored &current,
+                                     unsigned size) {
+  auto netOf = [&]() -> FailureOr<DigitScores> {
     FailureOr<const Heuristics *> scores = heuristicsOf(current);
     if (failed(scores))
       return failure();
-    net = netScores(**scores);
-  }
-  return destroy(kind, current, size, net ? &*net : nullptr);
-}
-
-bool SearchCore::available(DestroyKind, const Scored &) const { return true; }
-
-Draft SearchCore::destroy(DestroyKind kind, const Scored &current,
-                          unsigned size, const DigitScores *net) {
+    return netScores(**scores);
+  };
   switch (kind) {
   case DestroyKind::Random:
     return randomDestroy(current.plan, size, rng);
-  case DestroyKind::Blamed:
-    if (!net)
+  case DestroyKind::Blamed: {
+    if (!current.feasible())
       return randomDestroy(current.plan, size, rng);
+    FailureOr<DigitScores> net = netOf();
+    if (failed(net))
+      return failure();
     return blamedDestroy(current.plan, *net, size, settings.biasedPickPower,
                          rng);
+  }
   case DestroyKind::ColorGroup:
     return colorGroupDestroy(current.plan, rng);
   case DestroyKind::OperatorNeighborhood:
     return operatorNeighborhoodDestroy(current.plan, neighborhoods, rng);
+  case DestroyKind::Fix: {
+    // `available` ranked current's exchanges, so this reads the cache.
+    FailureOr<const FixRanking *> ranking = fixesOf(current);
+    if (failed(ranking))
+      return failure();
+    const std::vector<RankedFix> &fixes = (*ranking)->fixes;
+    assert(!fixes.empty() && "fix is drawn only when an exchange scores");
+    const KempeMove &move =
+        fixes[biasedPick(rng, fixes.size(), settings.biasedPickPower)].move;
+    unsigned extra = size > move.chainSize() ? size - move.chainSize() : 0;
+    if (extra == 0)
+      return fixDestroy(current.plan, move, 0, nullptr);
+    FailureOr<DigitScores> net = netOf();
+    if (failed(net))
+      return failure();
+    return fixDestroy(current.plan, move, extra, &*net);
+  }
   }
   llvm_unreachable("unknown destroy kind");
+}
+
+FailureOr<const FixRanking *> SearchCore::fixesOf(const Scored &scored) {
+  assert(scored.feasible() && "only a feasible plan has a model time");
+  PlanId key = planId(scored.plan);
+  if (auto found = fixMemo.find(key); found != fixMemo.end())
+    return &found->second;
+  CpuTimer timer(counters.cpu.fix);
+  FailureOr<FixRanking> ranking = rankFixes(
+      evaluator.getProgram(), evaluator.getMachine(), scored.plan,
+      scored.binding, [&](const Plan &plan, llvm::ArrayRef<unsigned> binding) {
+        return evaluator.events(plan, binding);
+      });
+  if (failed(ranking))
+    return failure();
+  return &fixMemo.emplace(std::move(key), std::move(*ranking)).first->second;
 }
 
 FailureOr<const Heuristics *> SearchCore::heuristicsOf(const Scored &scored) {
@@ -744,9 +794,11 @@ Plan SearchCore::repair(const Draft &draft) {
           ? settings.repairs.front()
           : settings.repairs[uniform(0, settings.repairs.size() - 1)];
   ++counters.repairs[kind];
+  Draft placed = placeWanted(evaluator.getProgram(), draft);
   switch (kind) {
   case RepairKind::Random:
-    return randomRepair(evaluator.getProgram(), draft.plan, draft.removed, rng);
+    return randomRepair(evaluator.getProgram(), placed.plan, placed.removed,
+                        rng);
   }
   llvm_unreachable("unknown repair kind");
 }
@@ -769,9 +821,9 @@ FailureOr<const Scored *> SearchCore::run() {
     ++counters.moves;
     Plan childPlan;
     {
-      // cpu.moves is the move's time less its heuristics.
+      // cpu.moves is the move's time less its heuristics and fix ranking.
       double moveCpu = 0;
-      double heuristicsBefore = counters.cpu.heuristics;
+      double rankingBefore = counters.cpu.heuristics + counters.cpu.fix;
       FailureOr<Draft> draft;
       {
         CpuTimer timer(moveCpu);
@@ -779,8 +831,8 @@ FailureOr<const Scored *> SearchCore::run() {
         if (succeeded(draft))
           childPlan = repair(*draft);
       }
-      counters.cpu.moves +=
-          moveCpu - (counters.cpu.heuristics - heuristicsBefore);
+      counters.cpu.moves += moveCpu - (counters.cpu.heuristics +
+                                       counters.cpu.fix - rankingBefore);
       if (failed(draft))
         return failure();
     }

@@ -11,6 +11,12 @@
 // RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --verify-each --distributed-print-plan-digits="plan=0;2 binding=0,1 heuristics=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=HEURISTICS
 // HEURISTICS: remark: heuristics infeasible: kernel at {{.*}} can't be priced: {{.*}}this operator's dimension 0 is position-dependent and holds a mesh digit
 // HEURISTICS-NOT: remark: heuristics{{$}}
+
+// negative_fixes_rejected_kernel: the same infeasible plan has no model time
+// to gain on, so no exchange is ranked.
+// RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --verify-each --distributed-print-plan-digits="plan=0;2 binding=0,1 fixes=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FIXES
+// FIXES: remark: fixes model inf
+// FIXES-NOT: chain
 module {
   %a_axis = distributed.LogicalMeshAxes 2 : <2>
   %a = axis.factor %a_axis : !distributed.logical_mesh_axis<2><2, 1>

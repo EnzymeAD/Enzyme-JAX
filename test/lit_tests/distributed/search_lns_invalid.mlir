@@ -48,13 +48,18 @@
 // Operator lists naming an unknown kind, none, an empty name, or one kind
 // twice.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns lns-destroys=random,greedy" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_DESTROY
-// UNKNOWN_DESTROY: error: distributed-search-strategies: lns-destroys 'random,greedy': unknown 'greedy' (known: random, blamed, color-group, operator-neighborhood)
+// UNKNOWN_DESTROY: error: distributed-search-strategies: lns-destroys 'random,greedy': unknown 'greedy' (known: random, blamed, color-group, operator-neighborhood, fix)
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns lns-destroys=" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EMPTY_DESTROYS
 // EMPTY_DESTROYS: error: distributed-search-strategies: lns-destroys '': the list is empty
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns lns-destroys=random,,blamed" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EMPTY_NAME
 // EMPTY_NAME: error: distributed-search-strategies: lns-destroys 'random,,blamed': an empty name
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns lns-destroys=blamed,random,blamed" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=REPEATED_DESTROY
 // REPEATED_DESTROY: error: distributed-search-strategies: lns-destroys 'blamed,random,blamed': 'blamed' given twice
+
+// A destroy list of kinds that can be unavailable only (fix): the draw would
+// have nothing to fall back on.
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns lns-destroys=fix" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CONDITIONAL_ONLY
+// CONDITIONAL_ONLY: error: distributed-search-strategies: lns-destroys 'fix': every destroy listed can be unavailable; list one that always applies too (random, blamed, color-group, operator-neighborhood)
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns lns-repairs=greedy" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_REPAIR
 // UNKNOWN_REPAIR: error: distributed-search-strategies: lns-repairs 'greedy': unknown 'greedy' (known: random)
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns lns-repairs=" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EMPTY_REPAIRS

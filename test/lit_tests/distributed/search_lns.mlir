@@ -57,6 +57,24 @@
 // RUN: test "$(sed -n 's/.*"assignment":{"fallbacks":\([0-9]*\),"moved":\([0-9]*\),"skipped":\([0-9]*\),"solved":\([0-9]*\)}.*"plans":\([0-9]*\),.*/\1 \2 \3 \4 \5/p' %t.counts/on/countsmod-*/Main/info.json | awk '{ print ($1 == 0) && ($4 == 0) && ($3 == $5) }')" = 1
 // UNIFORM_MEDIAN: "median_part_cache":{"hits":0,"misses":0}
 
+// The fix destroy is available only where an exchange scores. On this
+// fixture's equal links no exchange changes the model's time, so every fix
+// draw is unavailable and the random destroy is drawn instead: fix is never
+// used, and random serves every move, so an unavailable draw spends no move.
+// RUN: rm -rf %t.fix && mkdir -p %t.fix/unavailable %t.fix/with
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.fix/unavailable module-name=fixmod" --verify-each --distributed-search-strategies="strategy=lns search-rollouts=30 search-moves=300 lns-destroys=fix,random" %s -o /dev/null
+// RUN: cat %t.fix/unavailable/fixmod-*/Main/info.json | FileCheck %s --check-prefix=UNAVAILABLE_FIX
+// UNAVAILABLE_FIX: "destroys":{{.*}}"fix":{"unavailable":{{[1-9][0-9]*}},"used":0},{{.*}}"random":{"unavailable":0,"used":[[MOVES:[1-9][0-9]*]]}}
+// UNAVAILABLE_FIX-SAME: "moves":[[MOVES]],
+
+// On two link classes a restart can make current a plan that splits the two
+// contracting axes over the slow and the fast link, where merging them onto
+// the fast one gains on the model: the fix is used, and the winner applies.
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.fix/with module-name=fixmod" --verify-each --distributed-search-strategies="strategy=lns search-rollouts=40 search-moves=2000 lns-destroys=fix,random" %s -o %t.fix/with.out
+// RUN: FileCheck %s --check-prefix=WINNER < %t.fix/with.out
+// RUN: cat %t.fix/with/fixmod-*/Main/info.json | FileCheck %s --check-prefix=WITH_FIX
+// WITH_FIX: "fix":{"unavailable":{{[0-9]+}},"used":{{[1-9][0-9]*}}}
+
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>
   func.func @main(

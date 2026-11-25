@@ -26,36 +26,63 @@
 //   (eventOwners) causes.
 // - Net score: credit less blame; a low one marks a digit whose communication
 //   costs more than its sharding saves.
+// - Colouring fix: a Kempe exchange between two groups of one prime that the
+//   critical-path model expects to gain from, taken apart so that the repair
+//   puts each moved digit where the exchange sends it.
 namespace mlir::enzyme::distributed::lns {
 
 class Evaluator;
 struct Scored;
 
-enum class DestroyKind { Random, Blamed, ColorGroup, OperatorNeighborhood };
+enum class DestroyKind {
+  Random,
+  Blamed,
+  ColorGroup,
+  OperatorNeighborhood,
+  Fix
+};
 enum class RepairKind { Random };
 
 // Every built kind, in the order the options and logs list them. The
 // `lns-destroys` default in Passes.td must list every destroy kind.
 inline constexpr DestroyKind kDestroyKinds[] = {
     DestroyKind::Random, DestroyKind::Blamed, DestroyKind::ColorGroup,
-    DestroyKind::OperatorNeighborhood};
+    DestroyKind::OperatorNeighborhood, DestroyKind::Fix};
 inline constexpr RepairKind kRepairKinds[] = {RepairKind::Random};
 
 // The kind's name in `lns-destroys`/`lns-repairs` and Main/info.json.
 llvm::StringRef destroyName(DestroyKind kind);
 llvm::StringRef repairName(RepairKind kind);
 
+// Whether a destroy can act on every plan. The draw passes over one that can't
+// (fix) when it is unavailable, so a destroy list needs at least one that
+// always can.
+bool destroyAlwaysAvailable(DestroyKind kind);
+
 // The kinds a comma list names, in its order. Nullopt with `error` set on an
-// unknown name, an empty list or a repeated name.
+// unknown name, an empty list or a repeated name; for destroys, also on a list
+// with no destroy that is always available.
 std::optional<llvm::SmallVector<DestroyKind>>
 parseDestroyKinds(llvm::StringRef text, std::string &error);
 std::optional<llvm::SmallVector<RepairKind>>
 parseRepairKinds(llvm::StringRef text, std::string &error);
 
-// A destroyed plan and how many digits the destroy unsharded.
+// A digit a destroy wants placed in a particular group of its draft.
+struct WantedDigit {
+  Digit digit;
+  // A group of the draft's plan or, with `newGroup`, a tag naming a group the
+  // draft does not hold: the first digit with the tag starts it as a new
+  // group, and later digits with the same tag join that group.
+  unsigned target;
+  bool newGroup;
+};
+
+// A destroyed plan, how many digits the destroy unsharded, and the digits it
+// wants placed (placeWanted) before the repair adds its own.
 struct Draft {
   Plan plan;
   unsigned removed;
+  llvm::SmallVector<WantedDigit> wanted = {};
 };
 
 // A sharded digit to nanoseconds, in shardedDigits' order.
@@ -154,6 +181,117 @@ Draft colorGroupDestroy(const Plan &plan, std::mt19937 &rng);
 Draft operatorNeighborhoodDestroy(
     const Plan &plan, llvm::ArrayRef<llvm::SmallVector<unsigned>> neighborhoods,
     std::mt19937 &rng);
+
+//===----------------------------------------------------------------------===//
+// Colouring fix
+//===----------------------------------------------------------------------===//
+
+// A Kempe exchange between group `g` and group `h` of the same prime (or a new
+// group): the members of each that a conflict chain links to the seeds change
+// places. Within one group no axes conflict, so the swapped plan is legal and
+// shards as many digits of each axis as before.
+struct KempeMove {
+  // The member (axis, g), then, for a two-seed exchange, a member of h.
+  llvm::SmallVector<ShardedDigit, 2> seeds;
+  unsigned g;
+  // Another group of g's prime, or the parent's group count for a new group.
+  unsigned h;
+  // The axes going from g to h and from h to g, sorted.
+  llvm::SmallVector<unsigned> left;
+  llvm::SmallVector<unsigned> right;
+  // The parent's groups after the exchange, in its order with a new group
+  // last; a group the exchange empties has no axes.
+  llvm::SmallVector<Group> groups;
+  // `groups` without the empty ones.
+  Plan plan;
+
+  unsigned chainSize() const { return left.size() + right.size(); }
+};
+
+// The Kempe exchange of the member `seed` of the legal `plan` with group `h`
+// (`plan.groups.size()` for a new group, which needs a spare mesh digit of the
+// prime and takes no second seed), seeded also by `other`, an axis of h, when
+// given. The chain grows by DigitProgram::conflict, which holds an axis with
+// itself, so an axis in both groups moves both ways or not at all.
+KempeMove kempe(const DigitProgram &program, const Plan &plan,
+                ShardedDigit seed, unsigned h, std::optional<unsigned> other);
+
+// The Kempe exchanges of the legal `plan` that give another plan:
+//  - one seed: each member with each other group of its prime, then a new
+//    group while the plan has fewer groups of that prime than mesh digits;
+//  - two seeds: each pair of members of two groups of one prime.
+// Sorted stably by chain size, and one per candidate key (the changed plan
+// with each kept group named by its parent index), since two moves of one key
+// get one inherited binding and so one score.
+std::vector<KempeMove> fixMoves(const DigitProgram &program, const Plan &plan);
+
+// The events of a plan at a binding, as the search reads them: an infeasible
+// list for a refused unit or a bad part. A failure fails the caller.
+using PlanEvents =
+    function_ref<FailureOr<EventList>(const Plan &, llvm::ArrayRef<unsigned>)>;
+
+// A changed plan's binding inherited from its parent's, with its model time.
+struct InheritedBinding {
+  // In canonicalBinding form.
+  Binding binding;
+  // criticalPathModel's time; infinite for an infeasible plan.
+  double modelTime;
+};
+
+// `move.plan`'s binding inherited from `binding`, its parent's: each kept group
+// keeps its mesh digit, and a new group tries the lowest free mesh digit of its
+// prime in each link class and takes the one of least model time (ties: the
+// lowest digit). The result is in canonicalBinding form, so a kept group may
+// end on another mesh digit of its class.
+FailureOr<InheritedBinding> inheritedBinding(const DigitProgram &program,
+                                             const Machine &machine,
+                                             llvm::ArrayRef<unsigned> binding,
+                                             const KempeMove &move,
+                                             PlanEvents events);
+
+// An exchange the model expects to gain from.
+struct RankedFix {
+  // The parent's model time less the changed plan's at `binding`.
+  double score;
+  KempeMove move;
+  Binding binding;
+};
+
+struct FixRanking {
+  // The parent's model time at its binding.
+  double modelTime;
+  // Best first.
+  std::vector<RankedFix> fixes;
+};
+
+// The exchanges of `plan` bound by `binding` (fixMoves') whose score is above
+// 1e-9 of the parent's model time, the best-scored one per changed plan,
+// sorted by score falling, then chain size, then fixMoves' order. A changed
+// plan that is infeasible scores nothing; so does every exchange of an
+// infeasible parent.
+FailureOr<FixRanking> rankFixes(const DigitProgram &program,
+                                const Machine &machine, const Plan &plan,
+                                llvm::ArrayRef<unsigned> binding,
+                                PlanEvents events);
+
+// `fix` taken apart from `plan`, its parent: every chain member leaves its
+// group and is wanted in the other one. Then up to `extra` more digits of g
+// and h that the exchange leaves in place are removed, lowest net score first
+// (ties: by axis, then group), keeping at least one in each group so that it
+// survives as a target. `net` holds every sharded digit; it may be null when
+// `extra` is 0. Wanted targets name the dropped plan's groups; a group the
+// draft no longer holds (emptied, or new) is a new-group tag.
+Draft fixDestroy(const Plan &plan, const KempeMove &fix, unsigned extra,
+                 const DigitScores *net);
+
+// `draft` with its wanted digits placed in order, each in its target where
+// legal, and skipped where not; its `wanted` is then empty. Every repair
+// starts from it.
+Draft placeWanted(const DigitProgram &program, const Draft &draft);
+
+//===----------------------------------------------------------------------===//
+// Repairs
+//===----------------------------------------------------------------------===//
 
 // Up to a uniform draw in [0, removed + 1] digits added to the legal `draft`
 // one at a time, each a uniformly drawn addable digit at a uniformly drawn
