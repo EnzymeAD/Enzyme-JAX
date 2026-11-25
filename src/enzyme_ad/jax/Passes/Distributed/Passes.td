@@ -1331,6 +1331,19 @@ def PrintPlanDigitsPass
     The median link line is left out on a mesh without mesh digits. A zero
     `vector-width` or a negative or non-finite `event-memory-factor` is an
     error that fails the pass.
+
+    With `order`, one more remark on the module gives the order one device
+    runs the program in (lns::ProgramOrder), call sites unrolled, a line per
+    step:
+
+      order
+        step <i>: kernel <k> call <c> inputs [<j> ...]
+        step <i>: edge <e> call <c> inputs [<j> ...]
+        step <i>: end call 0 inputs [<j> ...]
+
+    where <k> and <e> index PreparedProgram's kernels and edges, <c> is the
+    call instance (0 for main, then one per call in walk order), and each
+    input is the step producing an operand or `input` for a program input.
   }];
   let dependentDialects = [
     "enzyme::distributed::DistributedDialect", "enzyme::axis::AxisDialect",
@@ -1347,6 +1360,9 @@ def PrintPlanDigitsPass
            "and check its parts against the IR with the plan applied.">,
     Option<"machine", "machine", "bool", "false",
            "Report the machine the plan search reads from the physical mesh.">,
+    Option<"order", "order", "bool", "false",
+           "Report the order of steps one device runs the program in, with "
+           "each step's producers.">,
     Option<"vectorWidth", "vector-width", "uint64_t", "1024",
            "The machine's elements per pipelined block; untuned "
            "default. Must be positive.">,

@@ -15,6 +15,7 @@
 // RUN: not enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 3>, !distributed.physical_comm_axis<3, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="machine=true vector-width=0" %s -o /dev/null 2>&1 | FileCheck %s --implicit-check-not=error: --check-prefix=VECTOR-WIDTH
 // RUN: not enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 3>, !distributed.physical_comm_axis<3, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="machine=true event-memory-factor=-1" %s -o /dev/null 2>&1 | FileCheck %s --implicit-check-not=error: --check-prefix=EVENT-FACTOR
 // RUN: not enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 3>, !distributed.physical_comm_axis<3, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="machine=true event-memory-factor=inf" %s -o /dev/null 2>&1 | FileCheck %s --implicit-check-not=error: --check-prefix=EVENT-FACTOR-INF
+// RUN: not enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 3>, !distributed.physical_comm_axis<3, 1>]"' --mlir-print-op-on-diagnostic=false --verify-each --distributed-print-plan-digits="order=true" %s -o /dev/null 2>&1 | FileCheck %s --implicit-check-not=error: --check-prefix=ORDER-NO-MAIN
 // RUN: not enzymexlamlir-opt --distributed-print-plan-digits %s -o /dev/null 2>&1 | FileCheck %s --implicit-check-not=error: --check-prefix=NO-MESH
 
 // Malformed distributed-print-plan-digits options are errors that fail the
@@ -39,6 +40,10 @@
 // VECTOR-WIDTH: error: vector-width must be positive
 // EVENT-FACTOR: error: event-memory-factor must be finite and non-negative, got -1{{$}}
 // EVENT-FACTOR-INF: error: event-memory-factor must be finite and non-negative, got inf{{$}}
+
+// Without the distributed pipeline main is still a func.func, so there is no
+// program order to build.
+// ORDER-NO-MAIN: error: program order needs a distributed function @main
 
 // Without the distributed pipeline the module has no physical mesh.
 // NO-MESH: error: expected exactly one distributed physical mesh in module, found 0

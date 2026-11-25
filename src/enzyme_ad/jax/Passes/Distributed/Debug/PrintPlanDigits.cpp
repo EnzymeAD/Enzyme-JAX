@@ -3,6 +3,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ApplyDecisions.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
@@ -63,6 +64,8 @@ struct PrintPlanDigitsPass
     printProgram(*program);
     if (machine)
       printMachine(*program);
+    if (order && failed(printOrder()))
+      return signalPassFailure();
 
     if (leaf && (plan.empty() || binding.empty())) {
       moduleOp.emitError() << "leaf needs a plan and a binding";
@@ -224,6 +227,49 @@ struct PrintPlanDigitsPass
     lns::Link median = built.medianLink();
     remark << "\n  median link: bandwidth " << general(median.bandwidth)
            << " B/ns round latency " << general(median.roundLatency) << " ns";
+  }
+
+  LogicalResult printOrder() {
+    ModuleOp moduleOp = getOperation();
+    FailureOr<PreparedProgram> prepared = PreparedProgram::build(moduleOp);
+    if (failed(prepared))
+      return failure();
+    FailureOr<lns::ProgramOrder> built = lns::ProgramOrder::build(moduleOp);
+    if (failed(built))
+      return failure();
+    DenseMap<Operation *, size_t> indexOf;
+    for (auto [index, kernel] : llvm::enumerate(prepared->kernels))
+      indexOf[kernel.op] = index;
+    for (auto [index, edge] : llvm::enumerate(prepared->edges))
+      indexOf[edge.op] = index;
+
+    InFlightDiagnostic remark = moduleOp.emitRemark();
+    remark << "order";
+    for (auto [index, step] : llvm::enumerate(built->steps)) {
+      remark << "\n  step " << index << ": ";
+      switch (step.kind) {
+      case lns::ProgramOrder::Step::Kind::Kernel:
+        remark << "kernel " << indexOf.at(step.op);
+        break;
+      case lns::ProgramOrder::Step::Kind::Edge:
+        remark << "edge " << indexOf.at(step.op);
+        break;
+      case lns::ProgramOrder::Step::Kind::End:
+        remark << "end";
+        break;
+      }
+      remark << " call " << step.call << " inputs ["
+             << llvm::join(llvm::map_range(step.inputs,
+                                           [](const lns::Producer &producer) {
+                                             return producer.isProgramInput()
+                                                        ? std::string("input")
+                                                        : std::to_string(
+                                                              *producer.step);
+                                           }),
+                           " ")
+             << "]";
+    }
+    return success();
   }
 
   void printPlan(const lns::DigitProgram &program, const lns::Plan &given,
