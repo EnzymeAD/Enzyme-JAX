@@ -1,3 +1,4 @@
+#include "src/enzyme_ad/jax/Passes/Distributed/ApplyDecisions.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/BeamSearchDriver.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
@@ -6,6 +7,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/ReplayTree.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/SearchStrategyRunners.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ShardyLogicalAxisAnalysis.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/SharedOpRef.h"
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/CollectiveDecomposer.h"
@@ -70,13 +72,7 @@ using namespace mlir::enzyme::axis;
 namespace {
 
 /**
- * Organization and lifetime model:
- *
- * This pass searches over many possible ways to bind logical mesh axes to
- * physical/device-local execution resources. During that search we manipulate
- * temporary MLIR metadata ops, such as axis factors and device-local axes, so
- * that we can reuse the existing axis dialect utilities for factor arithmetic.
- * These temporary ops are not part of the input module.
+ * Organization (see SharedOpRef.h for the lifetime of the temporary ops):
  *
  * Search state is split into two pieces:
  *  - The replay tree stores committed distribution decisions. A decision says
@@ -88,113 +84,7 @@ namespace {
  *    decision that should be replayed. Available-space factors do not introduce
  *    extra axis declarations, so retaining the factor op itself is enough for
  *    their lifetime.
- *
- * For ordinary search logic, prefer non-owning typed SSA values such as
- * TypedValue<AxisFactorType>. SharedOpRef is only an ownership handle for
- * detached temporary ops that must outlive the helper that created them.
- * Detached ops are built with an OpBuilder that has no insertion point, so MLIR
- * will not own them through a parent block. Be careful about making multiple
- * copies of the owner handle: cloning a SharedOpRef is fine, but spinning up a
- * new one creates two independent owners that will result in double deletion /
- * read-after-free.
  */
-
-template <typename OpTy>
-using SharedOpRef = std::shared_ptr<mlir::OwningOpRef<OpTy>>;
-
-// Converts a typed value to a SharedOpRef by extracting its defining op
-template <typename ValT, typename OpT>
-inline SharedOpRef<OpT> sharedOpRefFromValue(ValT value) {
-  if (auto defOp = value.template getDefiningOp<OpT>()) {
-    auto owningRef = mlir::OwningOpRef<OpT>(defOp);
-    return std::make_shared<decltype(owningRef)>(std::move(owningRef));
-  }
-  return nullptr;
-}
-
-// Converts a SharedOpRef to its typed result value
-template <typename ValT, typename OpT>
-inline ValT sharedOpRefToValue(const SharedOpRef<OpT> &opRef,
-                               unsigned resultIndex) {
-  assert(opRef && *opRef && "Invalid shared op reference");
-  Value result = (*opRef)->getResult(resultIndex);
-  return cast<ValT>(result);
-}
-
-// Converts a SharedOpRef to its typed result value for ops with a single unique
-// result (e.g., AxisFactorOp which has a typed no-argument getResult())
-template <typename ValT, typename OpT>
-inline ValT sharedOpRefToUniqueValue(const SharedOpRef<OpT> &opRef) {
-  assert(opRef && *opRef && "Invalid shared op reference");
-  Value result = (*opRef)->getResult();
-  return cast<ValT>(result);
-}
-
-// Lifts unique ownership for transformed space values that came from owned
-// inputs. Pass-through values reuse their existing ownership; new values get
-// fresh ownership. This prevents duplicate ownership of the same underlying op.
-template <typename ValT, typename OpT>
-std::vector<SharedOpRef<OpT>>
-liftUniqueOwnership(llvm::ArrayRef<ValT> transformedSpace,
-                    llvm::ArrayRef<SharedOpRef<OpT>> ownedInputs) {
-  // Build a map from input values to their owning refs
-  llvm::DenseMap<Value, SharedOpRef<OpT>> inputValueToRef;
-  for (const auto &opRef : ownedInputs) {
-    if (opRef) {
-      Value val = sharedOpRefToUniqueValue<ValT, OpT>(opRef);
-      inputValueToRef[val] = opRef;
-    }
-  }
-
-  std::vector<SharedOpRef<OpT>> result;
-  for (ValT resultValue : transformedSpace) {
-    auto it = inputValueToRef.find(resultValue);
-    if (it != inputValueToRef.end()) {
-      // This value came from an input - reuse its ownership
-      result.push_back(it->second);
-    } else {
-      // This is a new/transformed value - create fresh ownership
-      auto opRef = sharedOpRefFromValue<ValT, OpT>(cast<ValT>(resultValue));
-      if (opRef) {
-        result.push_back(opRef);
-      }
-    }
-  }
-  return result;
-}
-
-// The pipeline's CSE deletes an unused module-level GetPhysicalMeshAxes, so
-// the search builds one from the module's PhysicalMesh when none is left.
-static FailureOr<llvm::SmallVector<SharedOpRef<AxisFactorOp>>>
-findAllPhysicalAxes(ModuleOp moduleOp, mlir::OpBuilder &builder, Location loc) {
-  llvm::SmallVector<SharedOpRef<AxisFactorOp>> physicalFactors;
-  GetPhysicalMeshAxesOp getAxesOp = nullptr;
-  int count = 0;
-  moduleOp.walk([&](GetPhysicalMeshAxesOp op) {
-    getAxesOp = op;
-    count++;
-  });
-  assert(count <= 1 && "Expected at most one GetPhysicalMeshAxesOp");
-  if (!getAxesOp) {
-    FailureOr<PhysicalMeshOp> physicalMesh = findUniquePhysicalMesh(moduleOp);
-    if (failed(physicalMesh)) {
-      return failure();
-    }
-    OpBuilder moduleBuilder = OpBuilder::atBlockBegin(moduleOp.getBody());
-    getAxesOp = buildGetPhysicalMeshAxes(moduleBuilder, physicalMesh->getLoc(),
-                                         *physicalMesh);
-  }
-
-  auto factorValues = viewAxesAsFactors(getAxesOp.getAxes(), builder, loc);
-  for (TypedValue<AxisFactorType> axisValue : factorValues) {
-    auto opRef = sharedOpRefFromValue<TypedValue<AxisFactorType>, AxisFactorOp>(
-        axisValue);
-    if (opRef) {
-      physicalFactors.push_back(opRef);
-    }
-  }
-  return physicalFactors;
-}
 
 using LogicalAxisOrder = std::vector<TypedValue<LogicalMeshAxisType>>;
 
@@ -315,23 +205,6 @@ static ChunkDecision peelChunk(SharedOpRef<AxisFactorOp> physicalFactor,
           createSubfactor(physicalFactor->get(), residualExtent, 1, builder,
                           physicalFactor->get().getLoc()));
   return ChunkDecision{takenFactor, residualFactor};
-}
-
-// A device-local factor of `extent`, with an owning ref to the axis op it
-// views. The factor is only valid while that ref is alive.
-struct DeviceLocalFactor {
-  SharedOpRef<AxisFactorOp> factor;
-  SharedOpRef<Operation *> axis;
-};
-
-static DeviceLocalFactor makeDeviceLocalFactor(OpBuilder &builder, Location loc,
-                                               int64_t extent) {
-  DeviceLocalAxisOp localizationAxis =
-      builder.create<DeviceLocalAxisOp>(loc, extent);
-  auto factor = viewAxisAsFactor(localizationAxis, builder, loc);
-  return {
-      sharedOpRefFromValue<TypedValue<AxisFactorType>, AxisFactorOp>(factor),
-      std::make_shared<OwningOpRef<Operation *>>(localizationAxis)};
 }
 
 // Position-aware chunk decisions (`positions=all`) let a chunk of a symbol's
@@ -702,183 +575,14 @@ public:
   // in-progress axis (axisIndex, if not finalized) may come back with an
   // empty factor list if it was just advanced to via setupNextAxis and no
   // addFactor call has happened yet.
-  llvm::SmallVector<std::pair<TypedValue<LogicalMeshAxisType>,
-                              llvm::SmallVector<TypedValue<AxisFactorType>>>>
-  getPartialDecisions() const {
+  AxisDecisions getPartialDecisions() const {
     std::size_t count = finalized() ? axes->size() : axisIndex + 1;
-    llvm::SmallVector<std::pair<TypedValue<LogicalMeshAxisType>,
-                                llvm::SmallVector<TypedValue<AxisFactorType>>>>
-        result;
+    AxisDecisions result;
     for (std::size_t i = 0; i < count; ++i) {
       TypedValue<LogicalMeshAxisType> axis = (*axes)[i];
       result.emplace_back(axis, decisions->getBindings(axis));
     }
     return result;
-  }
-};
-
-/**
- * Sub-pass for the evaluation pipeline. Applies the decisions
- * from a provided search node by rewriting the axis.
- *
- * The decisions reference axis Values from the module the search actually
- * ran over. This pass can either apply them to that same module directly
- * (`createInPlace`, `originalToCloned == nullptr`, decided axis Values are
- * used as-is) or replay them onto a clone of it (`create`, used for the
- * disposable scoring/dump clones in `cloneAndApplyDecisions`), in which case
- * an IR mapper is required to go from the original to the clone's axes. We
- * also expect each logical axis to currently not be factored: any factors
- * should have the whole extent of the axis. This pass effectively replaces
- * any products of the axis factors with ones using the decisions from the
- * search node.
- *
- * (Note: we will want this replacement logic elsewhere too, so ideally we
- * implement it as a rewrite in `dialect/axis/Utilities.h` with a general
- * signature)
- *
- * (Note: we should check for users that aren't products, and may have
- * to redesign if we find any that aren't products.)
- */
-class ApplyPartialDecisions
-    : public PassWrapper<ApplyPartialDecisions, OperationPass<ModuleOp>> {
-private:
-  std::shared_ptr<StrategySearchNode> node;
-  IRMapping *originalToCloned;
-  // Records, for in-place application only, splices of detached
-  // search-created ops (see resolve() below) keyed by their original Value,
-  // so a second decision referencing the same op reuses the splice instead
-  // of duplicating it. Serves the same role originalToCloned serves for the
-  // disposable-clone case.
-  IRMapping inPlaceSplices;
-
-  ApplyPartialDecisions(std::shared_ptr<StrategySearchNode> node,
-                        IRMapping *originalToCloned)
-      : node(node), originalToCloned(originalToCloned) {}
-
-  // Resolves a Value from the module the decisions were made against to its
-  // counterpart in the module this pass is actually rewriting.
-  //
-  // Most decided Values (logical mesh axes, physical mesh factors) are
-  // already real ops belonging to that source module. Applying in place,
-  // those resolve to themselves; replaying onto a disposable clone, they
-  // resolve through the IR mapper (populated by the clone that created the
-  // whole module).
-  //
-  // A factor's provenance axis (getFactorProvenanceAxis) can instead be a
-  // detached, search-created op with no counterpart in either target, such as
-  // a device-local serialization axis from applySerializeRemaining that only
-  // the search tree's shared_ptrs keep alive. It is cloned into the target
-  // module the first time it is needed. The clone recurses over the op's
-  // operands, although a provenance op is always a single hop: every
-  // AxisFactorOp's axis operand resolves directly to its root axis (see the
-  // TemporaryOpGuard comment in Dialect/Axis/Utilities.h).
-  Value resolve(Value original, OpBuilder &builder) {
-    Operation *defOp = original.getDefiningOp();
-    if (!defOp || defOp->getBlock())
-      return originalToCloned ? originalToCloned->lookupOrNull(original)
-                              : original;
-
-    IRMapping &spliceMap =
-        originalToCloned ? *originalToCloned : inPlaceSplices;
-    if (Value mapped = spliceMap.lookupOrNull(original))
-      return mapped;
-
-    for (Value operand : defOp->getOperands())
-      resolve(operand, builder);
-
-    builder.clone(*defOp, spliceMap);
-    return spliceMap.lookup(original);
-  }
-
-public:
-  // ApplyPartialDecisions is a hand-rolled PassWrapper (not generated via
-  // GEN_PASS_DEF) defined in an anonymous namespace, so it needs an explicit
-  // TypeID: PassWrapper's implicit fallback (TypeID::get<PassT>()) refuses
-  // anonymous-namespace types when it can detect them, which some LLVM
-  // builds only actually check under assertions/debug configurations.
-  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ApplyPartialDecisions)
-
-  static std::unique_ptr<ApplyPartialDecisions>
-  create(std::shared_ptr<StrategySearchNode> node,
-         IRMapping &originalToCloned) {
-    return std::unique_ptr<ApplyPartialDecisions>(
-        new ApplyPartialDecisions(node, &originalToCloned));
-  }
-
-  static std::unique_ptr<ApplyPartialDecisions>
-  createInPlace(std::shared_ptr<StrategySearchNode> node) {
-    return std::unique_ptr<ApplyPartialDecisions>(
-        new ApplyPartialDecisions(node, nullptr));
-  }
-
-  void runOnOperation() override {
-    ModuleOp targetModule = getOperation();
-    OpBuilder builder(&getContext());
-    builder.setInsertionPointToStart(targetModule.getBody());
-
-    for (auto &[origAxis, origFactors] : node->getPartialDecisions()) {
-      if (origFactors.empty()) {
-        // Nothing decided for this axis yet; leave its pristine
-        // representation untouched.
-        continue;
-      }
-
-      Value targetAxisVal = resolve(origAxis, builder);
-      if (!targetAxisVal) {
-        origAxis.getDefiningOp()->emitError(
-            "logical axis has no counterpart in the target module");
-        return signalPassFailure();
-      }
-      auto targetAxis = cast<TypedValue<AxisTypeInterface>>(targetAxisVal);
-
-      // Discover what to replace *before* building any new axis.factor
-      // referencing targetAxis -- otherwise a newly-built factor (e.g. the
-      // residual below) would itself show up as a use of targetAxis and be
-      // mistaken for part of its current state.
-      auto oldFactorOps = findAxisFactors(targetAxis);
-      if (failed(oldFactorOps))
-        return signalPassFailure();
-      llvm::SmallVector<TypedValue<AxisFactorType>> oldFactors;
-      for (AxisFactorOp oldFactorOp : *oldFactorOps)
-        oldFactors.push_back(castTypedValue<AxisFactorType>(
-            oldFactorOp.getResult(), "AxisFactorType"));
-
-      llvm::SmallVector<TypedValue<AxisFactorType>> targetFactors;
-      int64_t decidedExtent = 1;
-      for (TypedValue<AxisFactorType> origFactor : origFactors) {
-        auto origProvenance = getFactorProvenanceAxis(origFactor);
-        if (failed(origProvenance)) {
-          origFactor.getDefiningOp()->emitError(
-              "failed to resolve provenance axis for a decided factor");
-          return signalPassFailure();
-        }
-        Value targetProvenance = resolve(*origProvenance, builder);
-        if (!targetProvenance) {
-          origFactor.getDefiningOp()->emitError(
-              "decided factor's provenance axis has no counterpart in the "
-              "target module");
-          return signalPassFailure();
-        }
-        int64_t extent = getFactorExtent(origFactor);
-        decidedExtent *= extent;
-        auto targetFactor =
-            builder.create<AxisFactorOp>(origFactor.getLoc(), targetProvenance,
-                                         extent, getFactorStride(origFactor));
-        targetFactors.push_back(castTypedValue<AxisFactorType>(
-            targetFactor.getResult(), "AxisFactorType"));
-      }
-
-      int64_t remainder = getAxisExtent(targetAxis) / decidedExtent;
-      if (remainder > 1) {
-        auto residualFactor = builder.create<AxisFactorOp>(
-            targetAxisVal.getLoc(), targetAxisVal, remainder, 1);
-        targetFactors.push_back(castTypedValue<AxisFactorType>(
-            residualFactor.getResult(), "AxisFactorType"));
-      }
-
-      if (failed(replaceAxisFactors(oldFactors, targetFactors, builder)))
-        return signalPassFailure();
-    }
   }
 };
 
@@ -1188,71 +892,6 @@ public:
     }
   }
 };
-
-// Clones `originalModule`, applies `node`'s decisions to that clone, and
-// runs the search's lowering pipeline on the result, via a standalone
-// PassManager (not Pass::runPipeline, which requires its target to be
-// nested under the operation the calling pass is currently processing, and
-// our clone is a disconnected top-level module). Reports pipeline success
-// through `pipelineOk`.
-//
-// The candidates' scores don't come from this lowering (they are read off the
-// search leaf, see StrategyScorer::score); it serves the debug dumps and the
-// check-parts comparison with the lowered program, so it lowers as the winner's
-// final pipeline does (per device). With `lowerCollectives` false the pipeline
-// stops before collective lowering, leaving the collectives abstract for
-// check-parts to price.
-//
-// `unitPlans` is the unit-plans option of the pipeline's manifest pass.
-//
-// `node` must be non-null.
-static OwningOpRef<ModuleOp>
-cloneAndApplyDecisions(ModuleOp originalModule,
-                       const std::shared_ptr<StrategySearchNode> &node,
-                       bool disableVerifier, llvm::StringRef unitPlans,
-                       bool &pipelineOk, bool lowerCollectives = true) {
-  assert(node && "a clone is made for a search node");
-  IRMapping mapper;
-  OwningOpRef<ModuleOp> clonedModule(
-      cast<ModuleOp>(originalModule->clone(mapper)));
-
-  PassManager pm(originalModule.getContext(), ModuleOp::getOperationName());
-  pm.enableVerifier(!disableVerifier);
-  pm.addPass(ApplyPartialDecisions::create(node, mapper));
-  if (lowerCollectives)
-    buildDistributedSearchLoweringPipeline(pm, "", unitPlans);
-  else
-    buildDistributedSearchPipelineBeforeCollectiveLowering(pm, "", unitPlans);
-  pipelineOk = succeeded(pm.run(*clonedModule));
-  return clonedModule;
-}
-
-// Clones `originalModule` and applies `node`'s decisions to the clone, without
-// lowering it: the IR the leaf's parts are checked against. With
-// `manifestUnits` its derivation units are then replaced by their plans of the
-// `unitPlans` source, as the winner's lowering replaces them. Null when either
-// fails.
-static OwningOpRef<ModuleOp>
-cloneAndBindDecisions(ModuleOp originalModule,
-                      const std::shared_ptr<StrategySearchNode> &node,
-                      bool disableVerifier, llvm::StringRef unitPlans,
-                      bool manifestUnits = false) {
-  IRMapping mapper;
-  OwningOpRef<ModuleOp> clonedModule(
-      cast<ModuleOp>(originalModule->clone(mapper)));
-  PassManager pm(originalModule.getContext(), ModuleOp::getOperationName());
-  pm.enableVerifier(!disableVerifier);
-  pm.addPass(ApplyPartialDecisions::create(node, mapper));
-  if (manifestUnits) {
-    ManifestUnitsPassOptions manifestOptions;
-    manifestOptions.unitPlans = unitPlans.str();
-    pm.addPass(createManifestUnitsPass(manifestOptions));
-  }
-  if (failed(pm.run(*clonedModule)))
-    return nullptr;
-  return clonedModule;
-}
-
 // Prints a debug dump of `module`, the cloned/partially-rewritten IR for one
 // search candidate, distinguishing what kind of dump this is (`header`) and,
 // when available, its search score and a one-line `note` on how the score
@@ -1609,9 +1248,10 @@ public:
   std::string compareWithBoundParts(
       const std::shared_ptr<StrategySearchNode> &completedNode,
       const LeafParts &leaf) {
-    OwningOpRef<ModuleOp> bound =
-        cloneAndBindDecisions(originalModule, completedNode, disableVerifier,
-                              unitPlans, /*manifestUnits=*/true);
+    OwningOpRef<ModuleOp> bound = cloneAndBindDecisions(
+        originalModule, completedNode->getPartialDecisions(), completedNode,
+        disableVerifier, unitPlans,
+        /*manifestUnits=*/true);
     if (!bound)
       return "applying the decisions to a clone or manifesting its units "
              "failed";
@@ -1635,7 +1275,8 @@ public:
                   LoweredSums &sums) {
     bool pipelineOk;
     OwningOpRef<ModuleOp> lowered = cloneAndApplyDecisions(
-        originalModule, completedNode, disableVerifier, unitPlans, pipelineOk,
+        originalModule, completedNode->getPartialDecisions(), completedNode,
+        disableVerifier, unitPlans, pipelineOk,
         /*lowerCollectives=*/false);
     if (!pipelineOk)
       return "the winner's lowering of the candidate failed";
@@ -1791,7 +1432,8 @@ private:
   dumpPricedCandidate(const std::shared_ptr<StrategySearchNode> &completedNode,
                       const LeafPricing &pricing, double result) {
     OwningOpRef<ModuleOp> bound = cloneAndBindDecisions(
-        originalModule, completedNode, disableVerifier, unitPlans);
+        originalModule, completedNode->getPartialDecisions(), completedNode,
+        disableVerifier, unitPlans);
     assert(bound && "a completed leaf's decisions can be applied");
     dumpSearchModule("Search candidate", *bound, std::isfinite(result),
                      completedNode->getUid(), completedNode->getParentUid(),
@@ -2151,7 +1793,7 @@ struct DistributedSearchStrategiesPass
 
     auto logicalAxes = lns::findAllLogicalAxes(moduleOp);
     FailureOr<llvm::SmallVector<SharedOpRef<AxisFactorOp>>> foundPhysicalAxes =
-        findAllPhysicalAxes(moduleOp, builder, moduleOp.getLoc());
+        lns::findAllPhysicalAxes(moduleOp, builder, moduleOp.getLoc());
     if (failed(foundPhysicalAxes))
       return signalPassFailure();
     llvm::SmallVector<SharedOpRef<AxisFactorOp>> physicalAxes =
@@ -2318,8 +1960,9 @@ struct DistributedSearchStrategiesPass
     if (dumpBest) {
       if (best) {
         bool pipelineOk;
-        OwningOpRef<ModuleOp> clonedModule = cloneAndApplyDecisions(
-            moduleOp, best, disableVerifier, unitPlans, pipelineOk);
+        OwningOpRef<ModuleOp> clonedModule =
+            cloneAndApplyDecisions(moduleOp, best->getPartialDecisions(), best,
+                                   disableVerifier, unitPlans, pipelineOk);
         LeafPricing pricing = scorer.priceNode(best);
         dumpSearchModule("Best search candidate", *clonedModule,
                          pipelineOk && std::isfinite(best->score),
@@ -2346,7 +1989,8 @@ struct DistributedSearchStrategiesPass
     // bind the winning decisions onto the real module now, in place, so no
     // LogicalMeshAxisType this pass owns survives into later pipeline stages.
     OpPassManager applyPm(ModuleOp::getOperationName());
-    applyPm.addPass(ApplyPartialDecisions::createInPlace(best));
+    applyPm.addPass(
+        createApplyDecisionsInPlacePass(best->getPartialDecisions(), best));
     if (failed(runPipeline(applyPm, moduleOp)))
       return signalPassFailure();
     // The winner's own lowering writes its IR checkpoints under its uid; the

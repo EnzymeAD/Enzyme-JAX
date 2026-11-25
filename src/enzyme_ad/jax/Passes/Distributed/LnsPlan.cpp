@@ -33,6 +33,38 @@ findAllLogicalAxes(ModuleOp moduleOp) {
   return logicalAxes;
 }
 
+FailureOr<llvm::SmallVector<SharedOpRef<axis::AxisFactorOp>>>
+findAllPhysicalAxes(ModuleOp moduleOp, OpBuilder &builder, Location loc) {
+  llvm::SmallVector<SharedOpRef<axis::AxisFactorOp>> physicalFactors;
+  GetPhysicalMeshAxesOp getAxesOp = nullptr;
+  int count = 0;
+  moduleOp.walk([&](GetPhysicalMeshAxesOp op) {
+    getAxesOp = op;
+    count++;
+  });
+  assert(count <= 1 && "Expected at most one GetPhysicalMeshAxesOp");
+  if (!getAxesOp) {
+    FailureOr<PhysicalMeshOp> physicalMesh = findUniquePhysicalMesh(moduleOp);
+    if (failed(physicalMesh)) {
+      return failure();
+    }
+    OpBuilder moduleBuilder = OpBuilder::atBlockBegin(moduleOp.getBody());
+    getAxesOp = buildGetPhysicalMeshAxes(moduleBuilder, physicalMesh->getLoc(),
+                                         *physicalMesh);
+  }
+
+  auto factorValues =
+      axis::viewAxesAsFactors(getAxesOp.getAxes(), builder, loc);
+  for (TypedValue<axis::AxisFactorType> axisValue : factorValues) {
+    auto opRef = sharedOpRefFromValue<TypedValue<axis::AxisFactorType>,
+                                      axis::AxisFactorOp>(axisValue);
+    if (opRef) {
+      physicalFactors.push_back(opRef);
+    }
+  }
+  return physicalFactors;
+}
+
 FailureOr<DigitProgram> DigitProgram::build(ModuleOp moduleOp) {
   FailureOr<PhysicalMeshOp> physicalMesh = findUniquePhysicalMesh(moduleOp);
   if (failed(physicalMesh))

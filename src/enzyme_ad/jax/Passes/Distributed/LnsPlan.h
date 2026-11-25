@@ -2,6 +2,7 @@
 #define ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSPLAN_H
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/SharedOpRef.h"
 
 #include "mlir/IR/BuiltinOps.h"
 #include "llvm/ADT/Hashing.h"
@@ -29,6 +30,14 @@ namespace mlir::enzyme::distributed::lns {
 // the module reads its axes from here, so that all see the same order.
 std::vector<TypedValue<LogicalMeshAxisType>>
 findAllLogicalAxes(ModuleOp moduleOp);
+
+// One factor of full extent per axis of the module's GetPhysicalMeshAxes,
+// built detached with `builder` at `loc`. The pipeline's CSE deletes an unused
+// module-level GetPhysicalMeshAxes, so one is built from the module's
+// PhysicalMesh when none is left. Fails, with an error emitted, when there is
+// no unique physical mesh.
+FailureOr<llvm::SmallVector<SharedOpRef<axis::AxisFactorOp>>>
+findAllPhysicalAxes(ModuleOp moduleOp, OpBuilder &builder, Location loc);
 
 struct LogicalAxis {
   TypedValue<LogicalMeshAxisType> value;
