@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <tuple>
 #include <vector>
 
 namespace mlir::enzyme::distributed::lns {
@@ -38,18 +39,29 @@ FailureOr<FlatPlanPrice> priceFlatPlan(KernelCostQuery &query,
 // 1 ns. Two infinite prices agree.
 bool pricesAgree(double first, double second);
 
-// What a solve prices with, on one cost setup:
+// What a solve prices with, on one cost setup at one set of mesh cost
+// parameters (its link setting):
 // - run prices: each dft and twiddle term through the setup's TermPricer, by
 //   its key, at the assignment the run's layout gives it, memoized in the
-//   shared CostCache's term level (each solve builds its own probes);
-// - changes and ends: the query's priceRelayout, memoized here per unit, so
-//   repeated solves on one unit re-read them;
+//   shared CostCache's term level (each solve builds its own probes). Kernel
+//   prices don't depend on links, so every setting shares the pricer;
+// - changes and ends: the query's priceRelayout at the setting, memoized here,
+//   so repeated solves re-read them;
 // - the re-price of the winner: priceFlatPlan through the query.
 //
-// The relayout memo is keyed by the unit's body op, so a unit's op must
-// outlive the PathPricing and keep its contract.
+// The relayout memo is keyed by everything priceRelayout reads (the two
+// tensors, the term mesh, the element type), so units of one op with
+// different contracts, such as a guide store's stand-ins, share a price
+// exactly when the collective is the same.
 struct PathPricing {
+  // At the mesh's own cost parameters.
   explicit PathPricing(const CostSetup &setup);
+  // At `params`, one entry per physical axis of the setup's mesh, with
+  // `termPricer` the setup's, or getTermPricer's when null. A PathPricing
+  // made inside SetupStates::getOrCreate must be given it: getTermPricer
+  // takes the same lock.
+  PathPricing(const CostSetup &setup, const MeshCostParams &params,
+              std::shared_ptr<TermPricer> termPricer = nullptr);
 
   // The relayout of `unit`'s input held at `from` to it held at `to`, 0 when
   // they are equal.
@@ -64,11 +76,17 @@ struct PathPricing {
   KernelCostQuery query;
 
 private:
-  struct UnitRelayouts {
-    std::map<std::pair<Layout, Layout>, double> changes;
-    std::map<Layout, double> enters, leaves;
-  };
-  DenseMap<Operation *, UnitRelayouts> relayouts;
+  // The relayout of a tensor of `unit` from `from` to `to`, memoized.
+  FailureOr<double> relayout(const FlatPlanUnit &unit,
+                             const TensorAssignment &from,
+                             const TensorAssignment &to);
+
+  // A relayout as priceRelayout reads it: the element type and the term
+  // mesh's symbol, then the mesh digits and both tensors flattened to
+  // integers (see relayout and appendTensor in PathSolver.cpp).
+  using RelayoutKey =
+      std::tuple<const void *, const void *, std::vector<int64_t>>;
+  std::map<RelayoutKey, double> relayouts;
 };
 
 // Every layout of `unit` replicating at most `maxReplicated` mask digits:
@@ -167,7 +185,7 @@ struct Widened {
 // a round dearer beyond pricesAgree means a price depended on the alphabet,
 // and fails with an error at the unit's op.
 //
-// Rounds share `pricing`, whose per-unit change memo already holds the earlier
+// Rounds share `pricing`, whose relayout memo already holds the earlier
 // rounds' layout pairs, so a round prices only the pairs its new layouts add.
 //
 // `alphabet` is as solvePath's. A caller already holding solvePath's solution

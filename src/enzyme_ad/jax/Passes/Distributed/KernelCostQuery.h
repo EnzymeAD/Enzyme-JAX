@@ -209,11 +209,20 @@ public:
   // A non-empty `dumpKernelModulesTo` has each kernel lowered on a cache miss
   // written there (dumpKernelModule). `checkUnitPrices` has each explored
   // unit's price checked against its plan priced part by part, which fails the
-  // unit's pricing on a difference.
+  // unit's pricing on a difference. Collectives are priced at the mesh's own
+  // cost parameters (meshCostParamsFromPhysicalMesh).
   explicit KernelCostQuery(CostSetup setup,
                            llvm::StringRef dumpKernelModulesTo = "",
                            UnitPlans unitPlans = UnitPlans::Fixed,
                            bool checkUnitPrices = false);
+  // As above under UnitPlans::Fixed, with collectives priced at `meshParams`
+  // instead, which has one entry per physical axis of the setup's mesh. Fixed
+  // unit cache keys carry the parameters, so units priced at different ones
+  // never share an entry. Explored plans aren't offered: exploring a unit
+  // prices it at the mesh's own parameters whatever the query's, so its entry
+  // would be keyed by parameters it wasn't priced at.
+  KernelCostQuery(CostSetup setup, MeshCostParams meshParams,
+                  llvm::StringRef dumpKernelModulesTo = "");
 
   const CostSetup &getSetup() const { return setup; }
   UnitPlans getUnitPlans() const { return unitPlans; }

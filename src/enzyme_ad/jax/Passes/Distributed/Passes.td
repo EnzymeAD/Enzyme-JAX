@@ -1362,6 +1362,66 @@ def PrintFlatPlansPass
   ];
 }
 
+def PrintGuideStorePass
+    : Pass<"distributed-print-guide-store", "::mlir::ModuleOp"> {
+  let summary = "Debug pass: reports what a guide store of flat plans builds "
+                "on each derivation unit, one stage at a time, as remarks.";
+  let description = [{
+    For each distributed.DistributedKernel marked distributed.derivation_unit,
+    reads the flat-plan view of its dft body op (FlatPlanUnit in FlatPlan.h)
+    and reports what a guide store would solve on for it (GuideStore.h). One
+    remark per unit.
+
+    `stage=family` prints the unit's shape, its
+    released unit's top degree and positions, and the seed family's masks per
+    degree with their distinct link settings:
+
+      guide store: shape <i> degree <top> positions <point> settings <s>
+        family <k> in [<lin>] out [<lout>] settings <distinct>
+
+    Shapes are numbered in first-seen order across the module, so units of
+    one operator shape print the same index whatever their batch holding.
+    `<s>` counts the unit's distinct settings over every mask, numbered from 0
+    in first-seen order. `links` adds, after the first line, one line per
+    setting with its bandwidth (bytes per nanosecond) and round latency
+    (nanoseconds) per physical axis:
+
+        setting <j>: bandwidth [<b> ...] latency [<l> ...]
+
+    `samples` is the number of key-seeded link draws per mask besides the
+    median link. With `solve`, each family mask is also refined at each of
+    its distinct settings: its stand-in solved over its seed alphabet with no
+    replication and widened for up to `widen-rounds` rounds
+    (lns::widenPath), adding after its family line
+
+        refine <k> in [<lin>] out [<lout>] setting <j>: layouts <a> rounds <r> cost <ns> -> <ns>
+
+    the widened alphabet's size, the rounds solved and the first and final
+    costs, or `no plan` when no plan over the seed is legal. The defaults of
+    `samples` and `widen-rounds` are untuned.
+
+    An unknown stage or a unit flat plans don't cover is an error and fails
+    the pass. The IR must be bound and is left unchanged.
+  }];
+  let dependentDialects = [
+    "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
+    "mlir::func::FuncDialect", "mlir::stablehlo::StablehloDialect",
+    "mlir::sdy::SdyDialect"
+  ];
+  let options = [
+    Option<"stage", "stage", "std::string", "\"family\"",
+           "What to print: `family`">,
+    Option<"solve", "solve", "bool", "false",
+           "Refine every family mask at each of its distinct link settings">,
+    Option<"samples", "samples", "unsigned", "4",
+           "Key-seeded link draws per mask besides the median link">,
+    Option<"widenRounds", "widen-rounds", "unsigned", "10",
+           "Widening rounds of each refinement">,
+    Option<"links", "links", "bool", "false",
+           "Print each distinct link setting">
+  ];
+}
+
 def PrintPlanDigitsPass
     : Pass<"distributed-print-plan-digits", "::mlir::ModuleOp"> {
   let summary = "Debug pass: reports the plan search's view of the program "

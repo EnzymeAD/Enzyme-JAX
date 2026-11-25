@@ -285,6 +285,13 @@ KernelCostQuery::KernelCostQuery(CostSetup setup,
       checkUnitPrices(checkUnitPrices),
       simplifier(this->setup.mesh.getContext()) {}
 
+KernelCostQuery::KernelCostQuery(CostSetup setup, MeshCostParams meshParams,
+                                 llvm::StringRef dumpKernelModulesTo)
+    : setup(std::move(setup)), meshParams(std::move(meshParams)),
+      dumpKernelModulesTo(dumpKernelModulesTo.str()),
+      unitPlans(UnitPlans::Fixed), checkUnitPrices(false),
+      simplifier(this->setup.mesh.getContext()) {}
+
 UnitExploreStats KernelCostQuery::getUnitExploreStats() const {
   UnitExploreStats result = stats;
   if (explorer)

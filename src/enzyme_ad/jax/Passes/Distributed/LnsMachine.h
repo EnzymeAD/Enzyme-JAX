@@ -1,6 +1,7 @@
 #ifndef ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSMACHINE_H
 #define ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSMACHINE_H
 
+#include "src/enzyme_ad/jax/Dialect/Distributed/CollectiveCost.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
 
@@ -88,6 +89,12 @@ struct Machine {
   // the mean of the middle two. The mesh must have a mesh digit.
   Link medianLink() const;
 };
+
+// Machine::medianLink's rule on mesh cost parameters: the medians over the
+// mesh's prime digits, each physical axis contributing one digit per prime
+// factor of its extent. Equals Machine::medianLink of a machine built from
+// the same mesh. The mesh must have an axis of extent 2 or more.
+Link medianLink(const MeshCostParams &params);
 
 } // namespace mlir::enzyme::distributed::lns
 

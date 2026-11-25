@@ -1,5 +1,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/PathSolver.h"
 
+#include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
+
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/FormatVariadic.h"
 
@@ -59,34 +61,65 @@ bool pricesAgree(double first, double second) {
 }
 
 PathPricing::PathPricing(const CostSetup &setup)
-    : termPricer(getTermPricer(setup, /*dumpKernelModulesTo=*/"")),
-      query(setup) {}
+    : PathPricing(setup, meshCostParamsFromPhysicalMesh(setup.mesh)) {}
+
+PathPricing::PathPricing(const CostSetup &setup, const MeshCostParams &params,
+                         std::shared_ptr<TermPricer> termPricer)
+    : termPricer(termPricer ? std::move(termPricer)
+                            : getTermPricer(setup, /*dumpKernelModulesTo=*/"")),
+      query(setup, params) {}
 
 namespace {
 
-// The price under `key` in `memo`, computed by `compute` on a miss.
-template <typename Key>
-FailureOr<double> memoized(std::map<Key, double> &memo, const Key &key,
-                           function_ref<FailureOr<double>()> compute) {
-  auto found = memo.find(key);
-  if (found != memo.end())
-    return found->second;
-  FailureOr<double> price = compute();
-  if (succeeded(price))
-    memo.emplace(key, *price);
-  return price;
-}
-
-FailureOr<double> relayout(KernelCostQuery &query, const FlatPlanUnit &unit,
-                           const TensorAssignment &from,
-                           const TensorAssignment &to) {
-  Type elementType =
-      cast<ShapedType>(unit.op->getOperand(0).getType()).getElementType();
-  return query.priceRelayout(from, to, unit.contract.mesh, elementType,
-                             unit.op);
+// `tensor` flattened onto `key`: each list prefixed by its length, so two
+// different tensors never flatten alike.
+void appendTensor(std::vector<int64_t> &key, const TensorAssignment &tensor) {
+  key.push_back(tensor.dims.size());
+  for (ArrayRef<int64_t> extents : tensor.dims) {
+    key.push_back(extents.size());
+    llvm::append_range(key, extents);
+  }
+  key.push_back(tensor.layout.size());
+  for (std::optional<DigitPlace> place : tensor.layout) {
+    key.push_back(place ? place->dimension : -1);
+    key.push_back(place ? place->digit : -1);
+  }
+  key.push_back(tensor.localOrder.size());
+  for (ArrayRef<DigitPlace> places : tensor.localOrder) {
+    key.push_back(places.size());
+    for (DigitPlace place : places) {
+      key.push_back(place.dimension);
+      key.push_back(place.digit);
+    }
+  }
 }
 
 } // namespace
+
+FailureOr<double> PathPricing::relayout(const FlatPlanUnit &unit,
+                                        const TensorAssignment &from,
+                                        const TensorAssignment &to) {
+  Type elementType =
+      cast<ShapedType>(unit.op->getOperand(0).getType()).getElementType();
+  const TermMesh &mesh = unit.contract.mesh;
+  std::vector<int64_t> flattened{static_cast<int64_t>(mesh.digits.size())};
+  for (const distributed::MeshDigit &digit : mesh.digits)
+    llvm::append_range(flattened,
+                       ArrayRef<int64_t>{static_cast<int64_t>(digit.axis),
+                                         digit.stride, digit.extent});
+  appendTensor(flattened, from);
+  appendTensor(flattened, to);
+  RelayoutKey key{elementType.getAsOpaquePointer(),
+                  mesh.symbol.getAsOpaquePointer(), std::move(flattened)};
+  auto found = relayouts.find(key);
+  if (found != relayouts.end())
+    return found->second;
+  FailureOr<double> price =
+      query.priceRelayout(from, to, mesh, elementType, unit.op);
+  if (succeeded(price))
+    relayouts.emplace(std::move(key), *price);
+  return price;
+}
 
 // Under the alpha-beta model a relayout depends only on the mesh digits it
 // changes and its payload. Between injective layouts the payload is one local
@@ -99,27 +132,20 @@ FailureOr<double> PathPricing::change(const FlatPlanUnit &unit,
                                       const Layout &from, const Layout &to) {
   if (from == to)
     return 0.0;
-  return memoized<std::pair<Layout, Layout>>(
-      relayouts[unit.op].changes, {from, to}, [&] {
-        return relayout(query, unit, boundaryAt(unit, /*isOutput=*/false, from),
-                        boundaryAt(unit, /*isOutput=*/false, to));
-      });
+  return relayout(unit, boundaryAt(unit, /*isOutput=*/false, from),
+                  boundaryAt(unit, /*isOutput=*/false, to));
 }
 
 FailureOr<double> PathPricing::enter(const FlatPlanUnit &unit,
                                      const Layout &layout) {
-  return memoized<Layout>(relayouts[unit.op].enters, layout, [&] {
-    return relayout(query, unit, unit.contract.inputs.front(),
-                    boundaryAt(unit, /*isOutput=*/false, layout));
-  });
+  return relayout(unit, unit.contract.inputs.front(),
+                  boundaryAt(unit, /*isOutput=*/false, layout));
 }
 
 FailureOr<double> PathPricing::leave(const FlatPlanUnit &unit,
                                      const Layout &layout) {
-  return memoized<Layout>(relayouts[unit.op].leaves, layout, [&] {
-    return relayout(query, unit, boundaryAt(unit, /*isOutput=*/true, layout),
-                    unit.contract.outputs.front());
-  });
+  return relayout(unit, boundaryAt(unit, /*isOutput=*/true, layout),
+                  unit.contract.outputs.front());
 }
 
 namespace {

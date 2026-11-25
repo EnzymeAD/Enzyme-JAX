@@ -1,0 +1,122 @@
+#ifndef ENZYME_AD_JAX_PASSES_DISTRIBUTED_GUIDE_STORE_H
+#define ENZYME_AD_JAX_PASSES_DISTRIBUTED_GUIDE_STORE_H
+
+#include "src/enzyme_ad/jax/Dialect/Distributed/FlatPlan.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/PathSolver.h"
+
+#include <string>
+#include <utility>
+
+// The units and link settings a guide store of flat plans solves on.
+//
+// A store serves every DFT unit of one operator shape on one machine. A mask is
+// a unit's contract, so the store solves on units built from the first real
+// unit of its shape:
+// - the released unit: the real unit with every mesh digit that holds its
+//   batch holding nothing at both ends, so every mesh digit of extent 2 or
+//   more is a mask digit and their count is the top degree;
+// - a degree-k stand-in: the released unit with given ends on its first k
+//   mask digits; the others hold nothing at every boundary and are cut from
+//   the mask, so a plan over the stand-in keeps them replicated throughout.
+//
+// The shape is solved at several link settings: the median link on every
+// physical axis, then key-seeded draws of the machine's own links. Each
+// distinct setting has one PathPricing for the context's life.
+namespace mlir::enzyme::distributed::lns {
+
+// What a store is keyed by besides the machine, read off a released unit. The
+// all-prime refinement of a unit's contract cuts every digit to its primes
+// whatever holds it, so two units of one operator shape share a key whatever
+// their batch holding. An interned key peels the batch, so the boundary
+// extents are part of the key: units whose batches differ have different
+// payloads, and so different relayout prices.
+struct ShapeKey {
+  KeyId key;
+  Type elementType;
+  // The extents of the term mesh's digits, prime after refinement.
+  SmallVector<int64_t> meshExtents;
+  // Per boundary tensor (inputs, then outputs), its `dims`: the prime extents
+  // of every dimension's digits, batch included.
+  SmallVector<SmallVector<SmallVector<int64_t>>> boundaryExtents;
+  // All of the above printed, the key by its description rather than its id,
+  // so it is stable across runs and can seed link draws.
+  std::string text;
+
+  bool operator==(const ShapeKey &other) const {
+    return key == other.key && elementType == other.elementType &&
+           meshExtents == other.meshExtents &&
+           boundaryExtents == other.boundaryExtents;
+  }
+};
+
+// The shape key of `released` (releasedUnit).
+//
+// Takes the context's DerivationCache, so the caller must not hold it.
+ShapeKey shapeKeyOf(const FlatPlanUnit &released);
+
+// `unit` with its batch holding dropped at both ends, refined again by
+// getFlatPlanUnit.
+//
+// Takes the context's DerivationCache, so the caller must not hold it.
+FlatPlanUnit releasedUnit(const FlatPlanUnit &unit);
+
+// The stand-in of degree `degree` of `released` with ends `lin` and `lout`,
+// each of `degree` entries (see the file comment). At the top degree it is
+// the released unit with other ends.
+//
+// Takes the context's DerivationCache, so the caller must not hold it.
+FlatPlanUnit standIn(const FlatPlanUnit &released, size_t degree,
+                     const Layout &lin, const Layout &lout);
+
+// The seed family's masks of degree `degree` on `released`, as (lin, lout).
+// Positions run over every transformed dimension in the unit's order, n in
+// all: the low fill is 0, 1, ... and the high fill n-1, n-2, .... With
+// m = min(degree, n / 2), the first m entries of the in-end's fill pair with
+// those of the out-end's; the first m mask digits take these pairs in order
+// of their in-end position, and the others hold nothing. Four masks, in-end
+// fill then out-end fill, low first; a repeat is kept once.
+SmallVector<std::pair<Layout, Layout>> familyMasks(const FlatPlanUnit &released,
+                                                   size_t degree);
+
+// `alphabet` with, per layout and mask digit d, the layout with d set to
+// lin[d] and the one with d set to lout[d]; a mask digit that held that
+// position takes the one d held, so positions stay distinct. Sorted, without
+// repeats.
+SmallVector<Layout> endHybrids(ArrayRef<Layout> alphabet, const Layout &lin,
+                               const Layout &lout);
+
+// What a refinement of the mask (lin, lout) starts from: the end hybrids of
+// the two ends and their one-digit changes, keeping the layouts that hold a
+// position on every mask digit. Sorted, without repeats.
+//
+// A flat plan's run holds positions it doesn't consume, so it can't hold an
+// end throughout; the ends' neighbours stand in for them.
+SmallVector<Layout> seedAlphabet(const Layout &lin, const Layout &lout,
+                                 size_t numPositions);
+
+// The link settings of the mask (lin, lout) of degree `degree` of `shape`,
+// on `setup`'s mesh, `samples` + 1 before removing repeats:
+// - the median link (medianLink) on every physical axis, its round latency
+//   rounded to whole nanoseconds;
+// - per sample, every physical axis of extent 2 or more given the link of a
+//   prime mesh digit drawn uniformly, seeded by the SHA-256 of the shape's
+//   text, the degree, the ends and the sample index.
+// Launch latency and extents are the mesh's. Settings equal by meshParamsKey
+// are listed once, in first-seen order.
+SmallVector<MeshCostParams> linkSettings(const CostSetup &setup,
+                                         const ShapeKey &shape, size_t degree,
+                                         const Layout &lin, const Layout &lout,
+                                         size_t samples);
+
+// The one PathPricing of `setup` at `params`, made on first use and kept in
+// the context's SetupStates, on a private clone of the mesh so it never
+// refers to the caller's IR. Every setting shares the setup's TermPricer.
+//
+// Not thread-safe: every caller at `params` gets the same PathPricing, whose
+// query and relayout memo aren't safe to use concurrently.
+PathPricing &pricingAt(const CostSetup &setup, const MeshCostParams &params);
+
+} // namespace mlir::enzyme::distributed::lns
+
+#endif // ENZYME_AD_JAX_PASSES_DISTRIBUTED_GUIDE_STORE_H

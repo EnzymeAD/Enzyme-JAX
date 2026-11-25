@@ -1,6 +1,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
@@ -62,6 +63,17 @@ Link Machine::medianLink() const {
     bandwidths.push_back(channels[digitLink(meshDigit)].capacity);
     latencies.push_back(roundLatency[digitLevel[meshDigit]]);
   }
+  return {median(std::move(bandwidths)), median(std::move(latencies))};
+}
+
+Link medianLink(const MeshCostParams &params) {
+  llvm::SmallVector<double> bandwidths, latencies;
+  for (size_t axis : llvm::seq<size_t>(params.numAxes()))
+    for ([[maybe_unused]] uint64_t prime :
+         getPrimeFactors(params.axisExtents[axis])) {
+      bandwidths.push_back(params.bandwidth[axis]);
+      latencies.push_back(params.roundLatency[axis]);
+    }
   return {median(std::move(bandwidths)), median(std::move(latencies))};
 }
 
