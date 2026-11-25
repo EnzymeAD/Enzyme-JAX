@@ -6,6 +6,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 
 #include "llvm/ADT/STLExtras.h"
@@ -78,6 +79,10 @@ struct PrintPlanDigitsPass
       moduleOp.emitError() << "events needs a plan and a binding";
       return signalPassFailure();
     }
+    if (rollout && (plan.empty() || binding.empty())) {
+      moduleOp.emitError() << "rollout needs a plan and a binding";
+      return signalPassFailure();
+    }
     if (moves && plan.empty()) {
       moduleOp.emitError() << "moves needs a plan";
       return signalPassFailure();
@@ -107,10 +112,12 @@ struct PrintPlanDigitsPass
       }
       printMoves(*program, *parsedPlan);
     }
-    if (!leaf && !events)
+    if (!leaf && !events && !rollout)
       return;
     if (lns::legality(*program, *parsedPlan)) {
-      moduleOp.emitError() << (leaf ? "leaf" : "events")
+      moduleOp.emitError() << (leaf     ? "leaf"
+                               : events ? "events"
+                                        : "rollout")
                            << " needs a legal plan";
       return signalPassFailure();
     }
@@ -120,7 +127,18 @@ struct PrintPlanDigitsPass
       return signalPassFailure();
     if (leaf && failed(printLeaf(*priced)))
       return signalPassFailure();
-    if (events && failed(printEvents(*program, *priced)))
+    if (!events && !rollout)
+      return;
+    FailureOr<lns::ProgramOrder> order = lns::ProgramOrder::build(moduleOp);
+    if (failed(order))
+      return signalPassFailure();
+    lns::Machine built = lns::Machine::build(
+        *findUniquePhysicalMesh(moduleOp), *program,
+        lns::MachineOptions{eventMemoryFactor, vectorWidth});
+    lns::EventList list = lns::boundEvents(*order, priced->parts, built);
+    if (events)
+      printEvents(built, list, priced->parts);
+    if (rollout && failed(printRollout(built, list, priced->parts)))
       return signalPassFailure();
   }
 
@@ -205,19 +223,12 @@ struct PrintPlanDigitsPass
 
   // Remarks the events the bound plan forces, then checks that their times
   // alone add up to the leaf's sum of parts.
-  LogicalResult printEvents(const lns::DigitProgram &program,
-                            const PricedLeaf &priced) {
+  void printEvents(const lns::Machine &built, const lns::EventList &list,
+                   const LeafParts &pricedParts) {
     ModuleOp moduleOp = getOperation();
-    FailureOr<lns::ProgramOrder> order = lns::ProgramOrder::build(moduleOp);
-    if (failed(order))
-      return failure();
-    lns::Machine built = lns::Machine::build(
-        *findUniquePhysicalMesh(moduleOp), program,
-        lns::MachineOptions{eventMemoryFactor, vectorWidth});
-    lns::EventList list = lns::boundEvents(*order, priced.parts, built);
     if (list.infeasible) {
       moduleOp.emitRemark() << "events infeasible: " << *list.infeasible;
-      return success();
+      return;
     }
 
     auto formatEvent = [](std::optional<unsigned> event) {
@@ -251,7 +262,7 @@ struct PrintPlanDigitsPass
              << formatList(comm.meshDigits) << "] after "
              << formatEvent(comm.supplier);
     }
-    double parts = sumLeafCost(priced.parts).total();
+    double parts = sumLeafCost(pricedParts).total();
     remark << "\n  events alone " << formatDouble("%.6g", alone)
            << " ns, sum of parts " << formatDouble("%.6g", parts) << " ns";
     remark.report();
@@ -267,6 +278,36 @@ struct PrintPlanDigitsPass
           << "events alone take " << formatDouble("%.17g", alone)
           << " ns but the parts sum to " << formatDouble("%.17g", parts)
           << " ns";
+  }
+
+  // Remarks the time of the bound plan's rollout beside its sum of parts, and
+  // when each kernel event ran. Times print as whole nanoseconds: a step's
+  // sub-nanosecond transfer time is below what the cost model claims.
+  LogicalResult printRollout(const lns::Machine &built,
+                             const lns::EventList &list,
+                             const LeafParts &pricedParts) {
+    ModuleOp moduleOp = getOperation();
+    FailureOr<lns::CostRecord> record =
+        lns::rollout(list, built, [&] { return moduleOp.emitError(); });
+    if (failed(record))
+      return failure();
+    if (record->infeasible) {
+      moduleOp.emitRemark() << "rollout infeasible: " << *record->infeasible;
+      return success();
+    }
+    auto nanoseconds = [](double value) { return std::llround(value); };
+    InFlightDiagnostic remark = moduleOp.emitRemark();
+    remark << "rollout time " << nanoseconds(record->time)
+           << " ns, sum of parts "
+           << nanoseconds(sumLeafCost(pricedParts).total()) << " ns";
+    for (const lns::OpRecord &op : record->ops) {
+      const lns::Event &event = list.events[op.event];
+      remark << "\n  op " << op.event << ": step " << event.step;
+      if (event.term)
+        remark << " term " << *event.term;
+      remark << " start " << nanoseconds(op.start) << " finish "
+             << nanoseconds(op.finish) << " delay " << nanoseconds(op.delay);
+    }
     return success();
   }
 

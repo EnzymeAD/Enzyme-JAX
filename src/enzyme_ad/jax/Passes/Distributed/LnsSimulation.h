@@ -27,6 +27,7 @@
 
 #include "llvm/ADT/SmallVector.h"
 
+#include <cstddef>
 #include <limits>
 #include <optional>
 #include <string>
@@ -81,6 +82,9 @@ struct SimResult {
   llvm::SmallVector<double> delay;
   /// Set when the guard stops the simulation; the times are then meaningless.
   std::optional<std::string> failure;
+  /// With `failure`, the position among the operators of the one holding the
+  /// device, or the operator count once all have finished.
+  size_t failedTurn = 0;
 };
 
 /// Times every activity of `timeline`. Fails once `momentsPerActivity` times

@@ -1,0 +1,123 @@
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
+
+#include "llvm/ADT/STLExtras.h"
+
+#include <algorithm>
+#include <limits>
+#include <tuple>
+#include <variant>
+
+namespace mlir::enzyme::distributed::lns {
+
+namespace {
+
+// A kernel event as an operator: it waits on its inputs, runs at most at
+// 1 / seconds and moves its touched bytes through memory.
+//
+// The memory use is clamped to what the memory channel carries in `seconds`,
+// so a kernel alone takes exactly its latency. A backend may price a kernel
+// below its boundary bytes over the memory bandwidth (a free reshape, a
+// skipped op); without the clamp, memory would slow it alone and the rollout
+// would charge it more than its price. A kernel of no time uses nothing and
+// finishes the moment it starts.
+Activity kernelActivity(const KernelEvent &kernel, const Machine &machine) {
+  Activity activity;
+  activity.isOperator = true;
+  activity.waitsOn.assign(kernel.inputs.begin(), kernel.inputs.end());
+  if (kernel.seconds <= 0)
+    return activity;
+  activity.cap = 1.0 / kernel.seconds;
+  double memoryBytes =
+      std::min(kernel.touchedBytes,
+               kernel.seconds * machine.channels[machine.memory].capacity);
+  if (memoryBytes > 0)
+    activity.uses.push_back({machine.memory, memoryBytes});
+  return activity;
+}
+
+// A communication event: its latency, then its volume on each axis's link
+// and eventMemoryFactor times its largest volume on memory.
+//
+// Link uses are sorted longest transfer (volume / link capacity) first, with
+// stable ties in axis order, and the memory use is appended after them. Hence
+// uses[0] is the main channel: the link that takes longest alone.
+Activity commActivity(const CommEvent &comm, const Machine &machine) {
+  Activity activity;
+  activity.latency = comm.latency;
+  activity.supplier = comm.supplier;
+  double largestVolume = 0;
+  for (auto [axis, volume] : llvm::enumerate(comm.volume)) {
+    if (volume == 0)
+      continue;
+    activity.uses.push_back({machine.axisLink[axis], volume});
+    largestVolume = std::max(largestVolume, volume);
+  }
+  auto transferTime = [&](const Use &use) {
+    return use.weight / machine.channels[use.channel].capacity;
+  };
+  llvm::stable_sort(activity.uses, [&](const Use &lhs, const Use &rhs) {
+    return transferTime(lhs) > transferTime(rhs);
+  });
+  if (machine.eventMemoryFactor > 0 && largestVolume > 0)
+    activity.uses.push_back(
+        {machine.memory, machine.eventMemoryFactor * largestVolume});
+  return activity;
+}
+
+} // namespace
+
+bool better(const CostRecord &a, const CostRecord &b) {
+  return std::tie(a.overflow, a.time) < std::tie(b.overflow, b.time);
+}
+
+FailureOr<CostRecord> rollout(const EventList &events, const Machine &machine,
+                              function_ref<InFlightDiagnostic()> emitError,
+                              unsigned momentsPerActivity) {
+  CostRecord record;
+  if (events.infeasible) {
+    record.time = std::numeric_limits<double>::infinity();
+    record.overflow = std::numeric_limits<uint64_t>::max();
+    record.infeasible = events.infeasible;
+    return record;
+  }
+
+  // Activity i is event i: the events' device order is the operators' order,
+  // and every event reads only earlier ones, as the timeline requires.
+  Timeline timeline;
+  for (const Channel &channel : machine.channels)
+    timeline.capacity.push_back(channel.capacity);
+  SmallVector<unsigned> operatorEvents;
+  for (auto [index, event] : llvm::enumerate(events.events)) {
+    if (const auto *kernel = std::get_if<KernelEvent>(&event.body)) {
+      timeline.activities.push_back(kernelActivity(*kernel, machine));
+      operatorEvents.push_back(index);
+    } else {
+      timeline.activities.push_back(
+          commActivity(std::get<CommEvent>(event.body), machine));
+    }
+  }
+
+  SimResult result = simulate(timeline, momentsPerActivity);
+  if (result.failure) {
+    InFlightDiagnostic diagnostic = emitError();
+    diagnostic << "rollout failed: " << *result.failure;
+    if (result.failedTurn < operatorEvents.size())
+      diagnostic << " (step "
+                 << events.events[operatorEvents[result.failedTurn]].step
+                 << ")";
+    return failure();
+  }
+
+  record.time = result.time;
+  for (auto [index, activity] : llvm::enumerate(timeline.activities)) {
+    if (activity.isOperator)
+      record.ops.push_back({unsigned(index), result.start[index],
+                            result.finish[index], result.delay[index]});
+    else
+      record.events.push_back(
+          {unsigned(index), result.start[index], result.finish[index]});
+  }
+  return record;
+}
+
+} // namespace mlir::enzyme::distributed::lns

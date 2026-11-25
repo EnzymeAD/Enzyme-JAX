@@ -1269,7 +1269,8 @@ def PrintPlanDigitsPass
     : Pass<"distributed-print-plan-digits", "::mlir::ModuleOp"> {
   let summary = "Debug pass: reports the plan search's view of the program "
                 "and, given a plan, its legality, id and canonical binding, "
-                "the plan's leaf, its events and its single-digit edits.";
+                "the plan's leaf, its events, their rollout and its "
+                "single-digit edits.";
   let description = [{
     Reads the program as the plan search does (lns::DigitProgram) and reports
     it as remarks. On each logical axis the search sees, in its order:
@@ -1383,6 +1384,20 @@ def PrintPlanDigitsPass
     both. A
     plan with a rejected kernel or unit or an unplannable collective gives
     the remark `events infeasible: <reason>` instead.
+
+    With `rollout` (which needs a legal `plan` and a `binding`, else it is an
+    error), those events are timed on one device by the fluid simulation
+    (lns::rollout), communication overlapping compute, and one more remark on
+    the module gives the time beside the leaf's sum of parts and when each
+    kernel event ran:
+
+      rollout time <ns> ns, sum of parts <ns> ns
+        op <i>: step <s>[ term <t>] start <ns> finish <ns> delay <ns>
+
+    where <i> is the kernel's event (the `events` lines' index), <s> and <t>
+    as there, and the delay is what waiting and sharing cost the kernel
+    beyond its time alone. Times are whole nanoseconds. An infeasible plan
+    gives the remark `rollout infeasible: <reason>` instead.
   }];
   let dependentDialects = [
     "enzyme::distributed::DistributedDialect", "enzyme::axis::AxisDialect",
@@ -1408,6 +1423,9 @@ def PrintPlanDigitsPass
     Option<"events", "events", "bool", "false",
            "Report the events the bound plan of `plan` and `binding` forces, "
            "and check their times alone against its sum of parts.">,
+    Option<"rollout", "rollout", "bool", "false",
+           "Report the time of the bound plan of `plan` and `binding` when "
+           "one device runs its events, beside its sum of parts.">,
     Option<"vectorWidth", "vector-width", "uint64_t", "1024",
            "The machine's elements per pipelined block; untuned "
            "default. Must be positive.">,

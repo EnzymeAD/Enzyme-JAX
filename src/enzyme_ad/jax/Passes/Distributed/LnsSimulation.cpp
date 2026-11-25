@@ -137,6 +137,7 @@ public:
            << " moments per activity used up at t = " << llvm::format("%g", t)
            << ", operator " << turn;
         result.failure = text;
+        result.failedTurn = turn;
         return result;
       }
       --momentsLeft;
