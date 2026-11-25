@@ -38,6 +38,17 @@
 // - Budget: the search stops after `rollouts` rollouts or `moves` moves.
 namespace mlir::enzyme::distributed::lns {
 
+// Where a new plan's binding starts.
+enum class StartBinding {
+  // The plan's linear assignment (lns::assign), first-fit where its links are
+  // alike or its unbound events can't be read at the median link.
+  Assignment,
+  FirstFit,
+};
+
+// "assignment" or "first-fit"; nullopt for any other text.
+std::optional<StartBinding> parseStartBinding(llvm::StringRef text);
+
 // The search's budget and move parameters. The numeric defaults (rollouts,
 // moves, destroyFraction, patience, finishFraction) are untuned.
 struct Settings {
@@ -57,6 +68,7 @@ struct Settings {
   // Whether a new plan's binding is walked from its start binding; off, a
   // plan is rolled out once, under its start binding.
   bool walk = true;
+  StartBinding start = StartBinding::Assignment;
 };
 
 // A plan as evaluated.
@@ -109,8 +121,20 @@ struct Counters {
   // Walk ratings whose parts couldn't be priced, rated infinite because
   // fail-on-bad-candidate is off.
   unsigned badTrials = 0;
+  // What the start bindings' assignments did, under StartBinding::Assignment:
+  // each plan is solved, skipped or a fallback, and `moved` counts the solved
+  // ones whose binding differs from first-fit.
+  struct {
+    unsigned solved = 0;
+    unsigned skipped = 0;
+    unsigned fallbacks = 0;
+    unsigned moved = 0;
+  } assignment;
   struct {
     double moves = 0;
+    // Choosing start bindings: under the assignment, the median parts reads
+    // (which lower the kernels they meet first, for the bound reads to
+    // share), the unbound events, the charges and the solves.
     double binding = 0;
     // Parts and events of start bindings and record bindings.
     double parts = 0;
@@ -141,10 +165,11 @@ class Evaluator {
 public:
   // Builds the digit program, the factors bound plans are written with, the
   // prepared program and its cost query (units under their fixed plans), the
-  // device order, the machine (default MachineOptions) and an empty part
-  // cache in `partCacheMode`. Fails with the builders' errors. Under the
-  // module's distributed.logging_root, every plan evaluated for the first time
-  // is logged there, which needs the module's logical axes to carry the
+  // device order, the machine (default MachineOptions), an empty part cache
+  // in `partCacheMode`, and the same at the median link for the assignment.
+  // Fails with the builders' errors. Under the module's
+  // distributed.logging_root, every plan evaluated for the first time is
+  // logged there, which needs the module's logical axes to carry the
   // distributed.logging_id the logical-axes log stamps.
   static FailureOr<std::unique_ptr<Evaluator>>
   build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
@@ -167,13 +192,23 @@ public:
   // Under a logging root, a plan evaluated for the first time gets
   // Candidates/<uid>/info.json and parts.json once, at its record binding, a
   // bad candidate included before it fails the evaluation; a met plan, and a
-  // walk binding that fails the evaluation, get none. A write failure fails
-  // the evaluation.
-  FailureOr<const Scored *> evaluate(const Plan &plan,
-                                     std::optional<unsigned> parentUid,
-                                     function_ref<Binding(const Plan &)> bind,
-                                     bool walk, Counters &counters,
-                                     const SearchProgress &progress);
+  // walk binding that fails the evaluation, get none. A write failure, or a
+  // failing `bind` (its error already emitted), fails the evaluation.
+  FailureOr<const Scored *>
+  evaluate(const Plan &plan, std::optional<unsigned> parentUid,
+           function_ref<FailureOr<Binding>(const Plan &)> bind, bool walk,
+           Counters &counters, const SearchProgress &progress);
+
+  // The binding the legal `plan` starts from under `start`, counting what the
+  // assignment did in `counters.assignment`. The assignment is skipped,
+  // starting from first-fit, where the plan's links are alike; otherwise it
+  // reads the plan's parts through the median part cache. A fallback also
+  // starts from first-fit, and the bound pricing at the
+  // mesh's own links then classifies the plan as it would any other. Fails,
+  // with an error emitted, only on a part-cache=check difference in the
+  // median cache.
+  FailureOr<Binding> startBinding(const Plan &plan, StartBinding start,
+                                  Counters &counters);
 
   // The factors `scored` decides for each logical axis, to apply the winner.
   AxisDecisions decisions(const Scored &scored);
@@ -189,6 +224,7 @@ public:
     return firstInfeasible;
   }
   const PartCache &getPartCache() const { return partCache; }
+  const PartCache &getMedianPartCache() const { return medianPartCache; }
 
 private:
   // A binding priced part by part.
@@ -223,12 +259,19 @@ private:
   // `query` is built from `prepared`'s setup, so it is declared after it.
   PreparedProgram prepared;
   KernelCostQuery query;
+  // The assignment's program and query, at the median link. The median cache
+  // needs a program of its own because PartCache hands its program to
+  // readEdgePart, which prices edges at that program's mesh parameters.
+  PreparedProgram medianPrepared;
+  KernelCostQuery medianQuery;
   ProgramOrder order;
   Machine machine;
-  // Both hold references to the members above, so they are declared after
-  // them.
+  // These hold references to the members above, so they are declared after
+  // them. The two caches share `opAxes`, as both programs list the same ops,
+  // and their link-free parts (PartCache::shareLinkFreeParts).
   OpAxes opAxes;
   PartCache partCache;
+  PartCache medianPartCache;
   bool failOnBadCandidate;
   // A std::map, so that nothing reads the memo in pointer order.
   std::map<PlanId, Scored> memo;
@@ -260,8 +303,11 @@ private:
   // Hooks.
   // Chooses the start binding a new plan is rolled out under and its binding
   // walk starts from. Must be a function of the plan's PlanId, independent of
-  // its group order, since the memo is keyed by PlanId. Currently first-fit.
-  Binding bind(const Plan &plan);
+  // its group order, since the memo is keyed by PlanId. Currently
+  // Evaluator::startBinding under settings.start; the assignment keeps the
+  // contract by solving its rows in planId order. A failure, its error
+  // emitted, fails the search.
+  FailureOr<Binding> bind(const Plan &plan);
   // Decides whether a move's child gets evaluated, returning its record.
   // Must return a record for every child, since acceptance reads it.
   // Currently evaluates every child.
@@ -328,8 +374,10 @@ struct LnsOptions {
 // search ends, also when every plan was infeasible: MCTS's fields, with each
 // plan evaluated for the first time counted as a scored candidate, and an
 // `lns` object of the counters, the budget, CPU seconds per component and for
-// the whole search, the whole search's wall-clock seconds, and the part cache's
-// operator lookups (`part_cache`: `hits` and `misses`).
+// the whole search, the whole search's wall-clock seconds, the part caches'
+// operator lookups (`part_cache` and `median_part_cache`: `hits` and
+// `misses`), and what the start bindings' assignments did (`assignment`:
+// `solved`, `skipped`, `fallbacks` and `moved`).
 FailureOr<LnsWinner> runLnsStrategy(ModuleOp module, const LnsOptions &options);
 
 } // namespace mlir::enzyme::distributed::lns

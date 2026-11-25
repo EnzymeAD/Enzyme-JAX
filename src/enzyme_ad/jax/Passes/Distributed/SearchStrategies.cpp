@@ -1732,6 +1732,10 @@ struct DistributedSearchStrategiesPass
         return moduleOp.emitError()
                << "distributed-search-strategies: unknown part-cache '"
                << partCache << "' (known: on, off, check)";
+      if (!lns::parseStartBinding(bindingStart))
+        return moduleOp.emitError()
+               << "distributed-search-strategies: unknown binding-start '"
+               << bindingStart << "' (known: assignment, first-fit)";
       if (searchRollouts == 0)
         return moduleOp.emitError() << "distributed-search-strategies: "
                                        "search-rollouts must be positive";
@@ -1771,6 +1775,7 @@ struct DistributedSearchStrategiesPass
       noteIgnored(finishFraction);
       noteIgnored(bindingWalk);
       noteIgnored(partCache);
+      noteIgnored(bindingStart);
     }
     if (!ignored.empty())
       moduleOp.emitWarning()
@@ -1792,8 +1797,9 @@ struct DistributedSearchStrategiesPass
     options.settings.walk = bindingWalk;
     options.dumpKernelModulesTo = dumpKernelModulesTo;
     options.failOnBadCandidate = failOnBadCandidate;
-    // checkStrategyOptions has parsed it.
+    // checkStrategyOptions has parsed both.
     options.partCache = *lns::parsePartCacheMode(partCache);
+    options.settings.start = *lns::parseStartBinding(bindingStart);
 
     // The same search-wide logs as MCTS writes, before the search: the
     // candidate logs read the logging ids the logical-axes log stamps.

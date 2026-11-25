@@ -1,5 +1,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPartCache.h"
 
+#include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
+
 #include "mlir/Support/DebugStringHelper.h"
 
 #include "llvm/ADT/DenseMap.h"
@@ -109,6 +111,15 @@ describeEdgeMismatch(const std::optional<CollectivePart> &cached,
   return describeCollectiveMismatch(*cached, *fresh);
 }
 
+// Whether readEdgePart normalized `part`: it leaves the normal form empty only
+// for a reduction the per-device lowering can't carry, which is unplannable at
+// every link setting.
+bool hasNormalForm(const CollectivePart &part) {
+  const NormalizedCollective &form = part.normalized;
+  return !form.meshAtoms.empty() || !form.tileAtoms.empty() ||
+         !form.pieces.empty();
+}
+
 } // namespace
 
 PartCache::PartCache(const PreparedProgram &prepared, KernelCostQuery &query,
@@ -124,12 +135,20 @@ PartCache::PartCache(const PreparedProgram &prepared, KernelCostQuery &query,
       manifestedEdges.push_back(index);
 }
 
-template <typename Part, typename ReadPart, typename DescribeMismatch>
+void PartCache::shareLinkFreeParts(PartCache &other) {
+  assert(&other.program == &program && &other.axes == &axes &&
+         other.mode == mode && "partners share a program, axes and mode");
+  partner = &other;
+  other.partner = this;
+}
+
+template <typename Part, typename ReadPart, typename Reuse,
+          typename DescribeMismatch>
 FailureOr<PartCache::Lookup<Part>>
 PartCache::lookup(std::map<Key, Part> &entries, Part &scratch,
                   llvm::ArrayRef<unsigned> keyAxes, const Placement &placement,
                   const LeafBindings &view, Operation *op, ReadPart readPart,
-                  DescribeMismatch describeMismatch) {
+                  Reuse reuse, DescribeMismatch describeMismatch) {
   if (mode == PartCacheMode::Off) {
     FailureOr<Part> part = readPart(leafResolver(view));
     if (failed(part))
@@ -138,6 +157,24 @@ PartCache::lookup(std::map<Key, Part> &entries, Part &scratch,
     return Lookup<Part>{&scratch, false};
   }
 
+  // Check mode's comparison of a part not read here, `source` naming where
+  // it came from.
+  auto agreesWithFresh = [&](const Part &stored, llvm::StringRef source) {
+    FailureOr<Part> fresh = readPart(leafResolver(view));
+    SmallVector<std::string> mismatches =
+        failed(fresh) ? SmallVector<std::string>{"the fresh read failed"}
+                      : describeMismatch(stored, *fresh);
+    if (mismatches.empty())
+      return true;
+    lastCheckFailure =
+        (llvm::Twine("part-cache=check: the ") + source +
+         " part of the op at " + mlir::debugString(op->getLoc()) +
+         " differs from a fresh read (leaf: " + source +
+         ", bound: fresh): " + llvm::join(mismatches, "; "))
+            .str();
+    return false;
+  };
+
   Key key;
   for (unsigned axis : keyAxes) {
     key.push_back(placement[axis].size());
@@ -145,24 +182,21 @@ PartCache::lookup(std::map<Key, Part> &entries, Part &scratch,
   }
   if (auto found = entries.find(key); found != entries.end()) {
     ++hits;
-    if (mode == PartCacheMode::Check) {
-      FailureOr<Part> fresh = readPart(leafResolver(view));
-      SmallVector<std::string> mismatches =
-          failed(fresh) ? SmallVector<std::string>{"the fresh read failed"}
-                        : describeMismatch(found->second, *fresh);
-      if (!mismatches.empty()) {
-        lastCheckFailure =
-            "part-cache=check: the cached part of the op at " +
-            mlir::debugString(op->getLoc()) +
-            " differs from a fresh read (leaf: cached, bound: fresh): " +
-            llvm::join(mismatches, "; ");
-        return failure();
-      }
-    }
+    if (mode == PartCacheMode::Check &&
+        !agreesWithFresh(found->second, "cached"))
+      return failure();
     return Lookup<Part>{&found->second, true};
   }
 
   ++misses;
+  if (std::optional<Part> reused = reuse(key)) {
+    if (mode == PartCacheMode::Check && !agreesWithFresh(*reused, "reused"))
+      return failure();
+    return Lookup<Part>{
+        &entries.emplace(std::move(key), std::move(*reused)).first->second,
+        false};
+  }
+
   const LeafBindings *readView = &view;
 #ifndef NDEBUG
   // In on mode, only the key axes, so that a read of any other axis trips
@@ -188,6 +222,20 @@ FailureOr<PartCache::Lookup<KernelPart>>
 PartCache::lookupKernel(size_t index, const Placement &placement,
                         const LeafBindings &view) {
   const PreparedProgram::Kernel &kernel = prepared.kernels[index];
+  auto reuse = [&](const Key &key) -> std::optional<KernelPart> {
+    if (!partner || kernel.op->hasAttr(kDerivationUnitAttrName))
+      return std::nullopt;
+    const std::map<Key, KernelPart> &entries = partner->kernelEntries[index];
+    auto found = entries.find(key);
+    if (found == entries.end())
+      return std::nullopt;
+    KernelPart part = found->second;
+    // A fresh read here would hit the structural level the partner filled,
+    // which a kernel without a fingerprint never reaches.
+    if (kernel.fingerprint.digest)
+      part.cost.cached = true;
+    return part;
+  };
   return lookup(
       kernelEntries[index], kernelScratch[index], axes.kernels[index],
       placement, view, kernel.op,
@@ -195,19 +243,40 @@ PartCache::lookupKernel(size_t index, const Placement &placement,
         return readKernelPart(kernel.op, kernel.multiplicity, resolve, &query,
                               &kernel.fingerprint);
       },
-      describeKernelMismatch);
+      reuse, describeKernelMismatch);
 }
 
 FailureOr<PartCache::Lookup<std::optional<CollectivePart>>>
 PartCache::lookupEdge(size_t index, const Placement &placement,
                       const LeafBindings &view) {
+  Operation *op = prepared.edges[index].op;
+  auto reuse =
+      [&](const Key &key) -> std::optional<std::optional<CollectivePart>> {
+    if (!partner)
+      return std::nullopt;
+    const std::map<Key, std::optional<CollectivePart>> &entries =
+        partner->edgeEntries[index];
+    auto found = entries.find(key);
+    if (found == entries.end())
+      return std::nullopt;
+    std::optional<CollectivePart> part = found->second;
+    if (part && hasNormalForm(*part)) {
+      CostCache::CollectiveEntry priced =
+          priceNormalized(part->normalized, prepared.meshParams,
+                          op->getContext(), part->cached);
+      part->cost = priced.cost;
+      part->steps = std::move(priced.steps);
+      part->unplannable = std::move(priced.unplannable);
+    }
+    return part;
+  };
   return lookup(
       edgeEntries[index], edgeScratch[index], axes.edges[index], placement,
-      view, prepared.edges[index].op,
+      view, op,
       [&](SlotResolver resolve) {
         return readEdgePart(prepared, index, resolve);
       },
-      describeEdgeMismatch);
+      reuse, describeEdgeMismatch);
 }
 
 FailureOr<const KernelPart *> PartCache::kernel(size_t index,

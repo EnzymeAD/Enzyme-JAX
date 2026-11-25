@@ -1,6 +1,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsSearch.h"
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsAssignment.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsWalk.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/SearchLogging.h"
 
@@ -171,13 +172,20 @@ LogicalResult writeLnsCandidateLog(ModuleOp module, llvm::StringRef root,
             : llvm::json::Value(llvm::json::Object{{"error", readError}}));
 }
 
+llvm::json::Object cacheLookupsToJson(const PartCache &cache) {
+  return llvm::json::Object{
+      {"hits", static_cast<int64_t>(cache.getHits())},
+      {"misses", static_cast<int64_t>(cache.getMisses())}};
+}
+
 // Writes <root>/Main/info.json once the search has ended.
 LogicalResult writeLnsMainInfo(ModuleOp module, llvm::StringRef root,
                                unsigned numLogicalAxes, const Scored &answer,
                                const Settings &settings,
                                const Counters &counters,
-                               const PartCache &partCache, double cpuTotal,
-                               double wallSeconds) {
+                               const PartCache &partCache,
+                               const PartCache &medianPartCache,
+                               double cpuTotal, double wallSeconds) {
   auto stringOrNull = [&](llvm::StringRef name) {
     auto value = module->getAttrOfType<StringAttr>(name);
     return value ? llvm::json::Value(value.getValue())
@@ -204,10 +212,14 @@ LogicalResult writeLnsMainInfo(ModuleOp module, llvm::StringRef root,
       {"accepted", static_cast<int64_t>(counters.accepted)},
       {"infeasible", static_cast<int64_t>(counters.infeasible)},
       {"failed", static_cast<int64_t>(counters.failed)},
-      {"part_cache",
+      {"part_cache", cacheLookupsToJson(partCache)},
+      {"median_part_cache", cacheLookupsToJson(medianPartCache)},
+      {"assignment",
        llvm::json::Object{
-           {"hits", static_cast<int64_t>(partCache.getHits())},
-           {"misses", static_cast<int64_t>(partCache.getMisses())}}},
+           {"solved", static_cast<int64_t>(counters.assignment.solved)},
+           {"skipped", static_cast<int64_t>(counters.assignment.skipped)},
+           {"fallbacks", static_cast<int64_t>(counters.assignment.fallbacks)},
+           {"moved", static_cast<int64_t>(counters.assignment.moved)}}},
       {"wall_seconds", wallSeconds},
       {"cpu_seconds", llvm::json::Object{
                           {"moves", counters.cpu.moves},
@@ -225,6 +237,14 @@ LogicalResult writeLnsMainInfo(ModuleOp module, llvm::StringRef root,
 }
 
 } // namespace
+
+std::optional<StartBinding> parseStartBinding(llvm::StringRef text) {
+  if (text == "assignment")
+    return StartBinding::Assignment;
+  if (text == "first-fit")
+    return StartBinding::FirstFit;
+  return std::nullopt;
+}
 
 bool searchBetter(const Scored &a, const Scored *b) {
   if (!b)
@@ -246,10 +266,16 @@ Evaluator::Evaluator(ModuleOp module, DigitProgram program,
     : module(module), program(std::move(program)), factors(std::move(factors)),
       prepared(std::move(prepared)),
       query(this->prepared.setup, dumpKernelModulesTo, UnitPlans::Fixed),
+      medianPrepared(preparedAtMedianLink(this->prepared)),
+      medianQuery(medianPrepared.setup, medianPrepared.meshParams,
+                  dumpKernelModulesTo),
       order(std::move(order)), machine(std::move(machine)),
       opAxes(OpAxes::build(this->prepared, this->order, this->program)),
       partCache(this->prepared, query, this->program, opAxes, partCacheMode),
+      medianPartCache(medianPrepared, medianQuery, this->program, opAxes,
+                      partCacheMode),
       failOnBadCandidate(failOnBadCandidate) {
+  partCache.shareLinkFreeParts(medianPartCache);
   if (auto root = module->getAttrOfType<StringAttr>("distributed.logging_root"))
     loggingRoot = root.getValue().str();
 }
@@ -341,8 +367,9 @@ FailureOr<Evaluator::Priced> Evaluator::price(const Plan &plan,
 
 FailureOr<const Scored *>
 Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
-                    function_ref<Binding(const Plan &)> bind, bool walk,
-                    Counters &counters, const SearchProgress &progress) {
+                    function_ref<FailureOr<Binding>(const Plan &)> bind,
+                    bool walk, Counters &counters,
+                    const SearchProgress &progress) {
   assert(!legality(program, plan) && "only legal plans are evaluated");
   PlanId id = planId(plan);
   if (auto found = memo.find(id); found != memo.end()) {
@@ -354,7 +381,10 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
   Scored scored{plan, {}, {}, {}, counters.plans, parentUid};
   {
     CpuTimer timer(counters.cpu.binding);
-    scored.binding = bind(plan);
+    FailureOr<Binding> start = bind(plan);
+    if (failed(start))
+      return failure();
+    scored.binding = std::move(*start);
   }
 
   // Every rollout, the start's and the walk's trials, counts toward the
@@ -484,6 +514,36 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
   return &memo.emplace(std::move(id), std::move(scored)).first->second;
 }
 
+FailureOr<Binding> Evaluator::startBinding(const Plan &plan, StartBinding start,
+                                           Counters &counters) {
+  if (start == StartBinding::FirstFit)
+    return firstFitBinding(program, plan);
+  FailureOr<Assignment> assignment =
+      assign(program, *factors, order, machine, medianPartCache, plan,
+             /*skipAlikeLinks=*/true);
+  if (failed(assignment)) {
+    assert(medianPartCache.checkFailure() &&
+           "assign fails only on a check difference");
+    return mlir::emitError(module.getLoc())
+           << "distributed-search-strategies: at the median link, "
+           << *medianPartCache.checkFailure();
+  }
+  switch (assignment->kind) {
+  case Assignment::Kind::Solved:
+    ++counters.assignment.solved;
+    if (assignment->binding != assignment->firstFit)
+      ++counters.assignment.moved;
+    break;
+  case Assignment::Kind::Skipped:
+    ++counters.assignment.skipped;
+    break;
+  case Assignment::Kind::Fallback:
+    ++counters.assignment.fallbacks;
+    break;
+  }
+  return std::move(assignment->binding);
+}
+
 AxisDecisions Evaluator::decisions(const Scored &scored) {
   return leafBindingsOf(program, scored.plan, scored.binding, *factors);
 }
@@ -506,8 +566,8 @@ SearchCore::evaluate(const Plan &plan, std::optional<unsigned> parentUid) {
       settings.walk, counters, SearchProgress{startTime, best});
 }
 
-Binding SearchCore::bind(const Plan &plan) {
-  return firstFitBinding(evaluator.getProgram(), plan);
+FailureOr<Binding> SearchCore::bind(const Plan &plan) {
+  return evaluator.startBinding(plan, settings.start, counters);
 }
 
 FailureOr<const Scored *> SearchCore::screen(const Plan &child,
@@ -650,7 +710,8 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
     if (failed(writeLnsMainInfo(
             module, *root, (*evaluator)->getProgram().axes.size(), **answer,
             options.settings, core.getCounters(), (*evaluator)->getPartCache(),
-            processSeconds() - cpuStart, wall.count())))
+            (*evaluator)->getMedianPartCache(), processSeconds() - cpuStart,
+            wall.count())))
       return failure();
   }
   if (!(*answer)->feasible()) {

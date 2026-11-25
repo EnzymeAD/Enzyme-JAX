@@ -51,6 +51,12 @@
 // PART_CACHE_COUNTS: "part_cache":{"hits":{{[1-9][0-9]*}},"misses":{{[1-9][0-9]*}}}
 // PART_CACHE_COUNTS_OFF: "part_cache":{"hits":0,"misses":0}
 
+// This fixture's links are equal, so every plan's assignment is skipped: its
+// start stays first-fit and the median part cache reads nothing.
+// RUN: cat %t.counts/on/countsmod-*/Main/info.json | FileCheck %s --check-prefix=UNIFORM_MEDIAN
+// RUN: test "$(sed -n 's/.*"assignment":{"fallbacks":\([0-9]*\),"moved":\([0-9]*\),"skipped":\([0-9]*\),"solved":\([0-9]*\)}.*"plans":\([0-9]*\),.*/\1 \2 \3 \4 \5/p' %t.counts/on/countsmod-*/Main/info.json | awk '{ print ($1 == 0) && ($4 == 0) && ($3 == $5) }')" = 1
+// UNIFORM_MEDIAN: "median_part_cache":{"hits":0,"misses":0}
+
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>
   func.func @main(

@@ -90,12 +90,30 @@ std::optional<PartCacheMode> parsePartCacheMode(llvm::StringRef text);
 // bindings. In on mode, in builds with assertions, the view holds only the
 // op's key axes, so leafResolver's assertion fires on an axis the key omits.
 // A read that fails is not stored.
+//
+// Two caches of one program at different link parameters can share the work
+// of a miss that the links don't change (shareLinkFreeParts). A miss whose
+// entry the partner holds at the same key reuses it:
+// - an edge takes the partner's layouts and normal form, which read no link
+//   parameters, and only prices the form at this cache's parameters; an
+//   identity, or a reduction the per-device lowering can't carry, is copied;
+// - a kernel that isn't a derivation unit is copied, price included: its
+//   lowering reads no link parameters. A unit's price includes its relayouts'
+//   collectives, so units are always read here.
+// In check mode every reused entry is also read fresh and compared, as a hit
+// is.
 class PartCache {
 public:
   // The arguments must outlive the cache.
   PartCache(const PreparedProgram &prepared, KernelCostQuery &query,
             const DigitProgram &program, const OpAxes &axes,
             PartCacheMode mode);
+
+  // Has each of this cache and `other` reuse the other's link-free entries
+  // on a miss. `other` must be built from the same program, axes and mode,
+  // differing at most in the prepared program's mesh parameters and its
+  // query's, and must outlive this cache.
+  void shareLinkFreeParts(PartCache &other);
 
   // The parts of `plan` at `binding`, whose factors `view` holds
   // (leafBindingsView of leafBindingsOf). Equal to leafParts' read of the
@@ -117,8 +135,8 @@ public:
   FailureOr<const std::optional<CollectivePart> *>
   edge(size_t index, const Placement &placement, const LeafBindings &view);
 
-  // Operator lookups answered from the cache and read fresh; both 0 in off
-  // mode.
+  // Operator lookups answered from the cache, and those that missed it (read
+  // fresh, or reused from the partner); both 0 in off mode.
   uint64_t getHits() const { return hits; }
   uint64_t getMisses() const { return misses; }
   // Why the last failed read failed, when a check-mode hit differed from its
@@ -137,12 +155,15 @@ private:
     bool hit;
   };
 
-  template <typename Part, typename ReadPart, typename DescribeMismatch>
+  // `reuse` gives the partner's entry at a key, adapted to this cache, or
+  // nullopt where there is none to reuse.
+  template <typename Part, typename ReadPart, typename Reuse,
+            typename DescribeMismatch>
   FailureOr<Lookup<Part>>
   lookup(std::map<Key, Part> &entries, Part &scratch,
          llvm::ArrayRef<unsigned> keyAxes, const Placement &placement,
          const LeafBindings &view, Operation *op, ReadPart readPart,
-         DescribeMismatch describeMismatch);
+         Reuse reuse, DescribeMismatch describeMismatch);
 
   FailureOr<Lookup<KernelPart>> lookupKernel(size_t index,
                                              const Placement &placement,
@@ -156,6 +177,8 @@ private:
   const DigitProgram &program;
   const OpAxes &axes;
   PartCacheMode mode;
+  // The cache shareLinkFreeParts paired this one with, if any.
+  PartCache *partner = nullptr;
   // Indices of the edges distributed-manifest-units built, fixed by the IR.
   llvm::SmallVector<size_t> manifestedEdges;
   // Per PreparedProgram kernel and edge. A std::map, so stored parts never

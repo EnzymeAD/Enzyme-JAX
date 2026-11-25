@@ -2,7 +2,7 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=testmod commit=deadbeef" --verify-each --distributed-search-strategies="strategy=lns search-rollouts=20 log-progress=true dump-best=true" %s -o %t.out 2> %t.stderr
 // RUN: cat %t.dir/testmod-*/Main/info.json | FileCheck %s --check-prefix=MAIN_INFO
 // RUN: test $(ls -d %t.dir/testmod-*/Candidates/*/ | wc -l) -eq $(sed -n 's/.*"plans":\([0-9]*\).*/\1/p' %t.dir/testmod-*/Main/info.json)
-// RUN: test $(sed -n 's/.*"rollouts":\([0-9]*\).*/\1/p' %t.dir/testmod-*/Main/info.json) -gt $(sed -n 's/.*"plans":\([0-9]*\).*/\1/p' %t.dir/testmod-*/Main/info.json)
+// RUN: test $(sed -n 's/.*"rollouts":\([0-9]*\).*/\1/p' %t.dir/testmod-*/Main/info.json) -ge $(sed -n 's/.*"plans":\([0-9]*\).*/\1/p' %t.dir/testmod-*/Main/info.json)
 // RUN: test $(cat %t.dir/testmod-*/Candidates/*/info.json | grep -o '"plan_id":"[^"]*"' | sort -u | wc -l) -eq $(ls -d %t.dir/testmod-*/Candidates/*/ | wc -l)
 // RUN: cat %t.dir/testmod-*/Candidates/$(sed -n 's/.*"best_candidate_uid":\([0-9]*\).*/\1/p' %t.dir/testmod-*/Main/info.json)/info.json | FileCheck %s --check-prefix=WINNER
 // RUN: test "$(sed -n 's/.* lns: \([0-9]*\) rollouts, [0-9]* moves, \([0-9]*\) met-plan hits.*/\1 \2/p' %t.stderr)" = "$(sed -n 's/.*"met_plan_hits":\([0-9]*\).*"rollouts":\([0-9]*\).*/\2 \1/p' %t.dir/testmod-*/Main/info.json)"
@@ -11,18 +11,19 @@
 
 // The 2-axis fixture of search_logging_main_info.mlir, searched by the LNS with
 // a logging root. Its mesh's physical axis 0 is the slower link, so a plan's
-// binding walk has moves to rate and trials to roll out. The checks cover the
-// logs' structure and match every search-dependent number loosely.
+// assignment has links to choose between. The checks cover the logs' structure
+// and match every search-dependent number loosely.
 
 // llvm::json sorts keys alphabetically, so this pins Main/info.json's complete
 // key set: MCTS's fields and the `lns` counters, budget, CPU and wall seconds.
-// MAIN_INFO: {"best_candidate_uid":{{[0-9]+}},"commit_or_version":"deadbeef","input_module_name":"testmod","lns":{"accepted":{{[0-9]+}},"bad_trials":{{[0-9]+}},"budget":20,"cpu_seconds":{"binding":{{[-+.e0-9]+}},"events":{{[-+.e0-9]+}},"moves":{{[-+.e0-9]+}},"parts":{{[-+.e0-9]+}},"simulation":{{[-+.e0-9]+}},"total":{{[-+.e0-9]+}},"walk":{{[-+.e0-9]+}}},"failed":{{[0-9]+}},"infeasible":{{[0-9]+}},"met_plan_hits":{{[0-9]+}},"moves":{{[0-9]+}},"new_bests":{{[0-9]+}},"part_cache":{"hits":{{[0-9]+}},"misses":{{[0-9]+}}},"plans":[[PLANS:[1-9][0-9]*]],"restarts":{{[0-9]+}},"rollouts":{{[1-9][0-9]*}},"walk_kept":{{[0-9]+}},"walk_ratings":{{[0-9]+}},"wall_seconds":{{[-+.e0-9]+}}},"num_candidates_failed":{{[0-9]+}},"num_candidates_scored":[[PLANS]],"num_logical_axes":2}
+// MAIN_INFO: {"best_candidate_uid":{{[0-9]+}},"commit_or_version":"deadbeef","input_module_name":"testmod","lns":{"accepted":{{[0-9]+}},"assignment":{"fallbacks":{{[0-9]+}},"moved":{{[0-9]+}},"skipped":{{[0-9]+}},"solved":{{[0-9]+}}},"bad_trials":{{[0-9]+}},"budget":20,"cpu_seconds":{"binding":{{[-+.e0-9]+}},"events":{{[-+.e0-9]+}},"moves":{{[-+.e0-9]+}},"parts":{{[-+.e0-9]+}},"simulation":{{[-+.e0-9]+}},"total":{{[-+.e0-9]+}},"walk":{{[-+.e0-9]+}}},"failed":{{[0-9]+}},"infeasible":{{[0-9]+}},"median_part_cache":{"hits":{{[0-9]+}},"misses":{{[0-9]+}}},"met_plan_hits":{{[0-9]+}},"moves":{{[0-9]+}},"new_bests":{{[0-9]+}},"part_cache":{"hits":{{[0-9]+}},"misses":{{[0-9]+}}},"plans":[[PLANS:[1-9][0-9]*]],"restarts":{{[0-9]+}},"rollouts":{{[1-9][0-9]*}},"walk_kept":{{[0-9]+}},"walk_ratings":{{[0-9]+}},"wall_seconds":{{[-+.e0-9]+}}},"num_candidates_failed":{{[0-9]+}},"num_candidates_scored":[[PLANS]],"num_logical_axes":2}
 
 // The shell tests above check that:
 //  - there is one candidate directory per plan evaluated for the first time,
-//    so a met plan writes no log, and a plan's walk trials write none of
-//    their own;
-//  - the walks roll out trials: rollouts exceed plans;
+//    so a met plan writes no log (search_lns_walk.mlir checks that walk
+//    trials write none);
+//  - each plan takes at least one rollout (the assignment starts each plan on
+//    the fast link here, so its walk may roll out no trial);
 //  - the candidate logs' plan ids are distinct: no plan is rolled out twice;
 //  - the counters line on stderr and Main/info.json agree on the rollouts and
 //    the met-plan hits;
@@ -39,6 +40,13 @@
 // DUMP_BEST-NEXT: // uid={{[0-9]+}}
 // DUMP_BEST-NEXT: // rollout {{.*}} ns, sum of parts {{.*}} ns
 // DUMP_BEST: distributed-search-strategies: lns: {{[0-9]+}} rollouts
+
+// The assignments' median reads hit the median part cache, and every hit, and
+// every part one part cache reuses from the other, agrees with a fresh read.
+// RUN: rm -rf %t.check && mkdir -p %t.check
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.check module-name=checkmod" --verify-each --distributed-search-strategies="strategy=lns search-rollouts=20 part-cache=check" %s -o /dev/null
+// RUN: cat %t.check/checkmod-*/Main/info.json | FileCheck %s --check-prefix=MEDIAN_CACHE_CHECK
+// MEDIAN_CACHE_CHECK: "median_part_cache":{"hits":{{[1-9][0-9]*}},
 
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>
