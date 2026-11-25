@@ -64,6 +64,23 @@ struct ProgramOrder {
   static FailureOr<ProgramOrder> build(ModuleOp module);
 };
 
+// The logical axes a step reads, as sorted indices into DigitProgram::axes.
+// They are fixed by the IR, not by the plan.
+struct StepAxes {
+  // A kernel's (a unit's included): the logical axes of its partitioning axes.
+  llvm::SmallVector<unsigned> slots;
+  // An edge's: the logical axes of its collective's input and output meshes,
+  // and of its reduction groups.
+  llvm::SmallVector<unsigned> input;
+  llvm::SmallVector<unsigned> output;
+  llvm::SmallVector<unsigned> reduced;
+};
+
+// Per step of `order`, its logical axes; the `end` step has none. `program` is
+// DigitProgram::build's of the module `order` was built from.
+std::vector<StepAxes> stepAxes(const ProgramOrder &order,
+                               const DigitProgram &program);
+
 // A kernel's run: it holds the device for `seconds` nanoseconds alone and
 // moves `touchedBytes` through its memory.
 struct KernelEvent {

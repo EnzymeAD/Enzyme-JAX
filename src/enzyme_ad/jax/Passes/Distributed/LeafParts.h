@@ -92,7 +92,8 @@ struct CollectivePart {
   // when the collective can't be planned.
   std::shared_ptr<const std::vector<PrimitiveStep>> steps;
   std::string unplannable;
-  // Whether the cost cache already held the plan's price.
+  // Whether the price came from a cache: the CostCache, or the plan search's
+  // part cache.
   bool cached = false;
 };
 
@@ -113,6 +114,17 @@ struct LeafParts {
 FailureOr<KernelPart> readKernelPart(DistributedKernelOp kernel,
                                      int64_t multiplicity, SlotResolver resolve,
                                      KernelCostQuery *query = nullptr);
+
+// The part of `program.edges[index]` at the leaf `resolve` reads, or nullopt
+// when the edge is an identity, as leafParts reads it. Fails, with errors
+// emitted, when its layouts can't be read or it can't be normalized.
+FailureOr<std::optional<CollectivePart>>
+readEdgePart(const PreparedProgram &program, size_t index,
+             SlotResolver resolve);
+
+// The unit and term a manifested kernel or edge stands for, or nullopt for a
+// part of the program itself. An edge's tag is on its Await.
+std::optional<std::pair<int64_t, int64_t>> getManifestedTerm(Operation *op);
 
 // The parts of the program at the leaf `resolve` reads. Kernels are priced
 // through `query`, collectives through plan() memoized in the CostCache. A
@@ -162,6 +174,9 @@ SmallVector<std::string> describePartsMismatch(const LeafParts &leaf,
                                                const LeafParts &bound);
 SmallVector<std::string> describeKernelMismatch(const KernelPart &leaf,
                                                 const KernelPart &bound);
+SmallVector<std::string>
+describeCollectiveMismatch(const CollectivePart &leaf,
+                           const CollectivePart &bound);
 
 // The parts as the JSON of a candidate's parts.json.
 llvm::json::Value partsToJson(const LeafParts &parts);

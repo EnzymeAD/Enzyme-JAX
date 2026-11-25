@@ -310,10 +310,12 @@ readCollectivePart(const PreparedProgram::Edge &edge, SlotResolver resolve,
 
 } // namespace
 
-namespace {
+FailureOr<std::optional<CollectivePart>>
+readEdgePart(const PreparedProgram &program, size_t index,
+             SlotResolver resolve) {
+  return readCollectivePart(program.edges[index], resolve, program.meshParams);
+}
 
-// The unit and term a manifested kernel or edge stands for, or nullopt for a
-// part of the program itself. An edge's tag is on its Await.
 std::optional<std::pair<int64_t, int64_t>> getManifestedTerm(Operation *op) {
   if (auto collective = dyn_cast<DistributedCollectiveOp>(op))
     op = *collective.getAsyncHandle().user_begin();
@@ -323,8 +325,6 @@ std::optional<std::pair<int64_t, int64_t>> getManifestedTerm(Operation *op) {
   assert(tag.size() == 2 && "a manifested part names its unit and term");
   return std::make_pair(tag[0], tag[1]);
 }
-
-} // namespace
 
 FailureOr<LeafParts> leafParts(const PreparedProgram &program,
                                KernelCostQuery &query, SlotResolver resolve) {
@@ -338,7 +338,7 @@ FailureOr<LeafParts> leafParts(const PreparedProgram &program,
   }
   for (auto [index, edge] : llvm::enumerate(program.edges)) {
     FailureOr<std::optional<CollectivePart>> part =
-        readCollectivePart(edge, resolve, program.meshParams);
+        readEdgePart(program, index, resolve);
     if (failed(part))
       return failure();
     if (getManifestedTerm(edge.op))
@@ -445,8 +445,6 @@ SmallVector<std::string> describeKernelMismatch(const KernelPart &leaf,
   return mismatches;
 }
 
-namespace {
-
 SmallVector<std::string>
 describeCollectiveMismatch(const CollectivePart &leaf,
                            const CollectivePart &bound) {
@@ -469,6 +467,8 @@ describeCollectiveMismatch(const CollectivePart &leaf,
   expectEqual(mismatches, "unplannable", leaf.unplannable, bound.unplannable);
   return mismatches;
 }
+
+namespace {
 
 // The kernels and edges one unit's plan became, by the index of the term
 // each stands for (an edge's first relayout).

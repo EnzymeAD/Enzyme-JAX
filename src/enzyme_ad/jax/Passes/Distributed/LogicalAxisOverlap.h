@@ -10,6 +10,13 @@
 
 namespace mlir::enzyme::distributed {
 
+// Walks factor groups down to their factors and collects the distinct logical
+// mesh axes backing them, in first-seen order. Values that are not factor
+// groups, factors without resolvable provenance, and non-logical axes
+// (physical, replication, device local, shape) are skipped.
+llvm::SmallVector<TypedValue<LogicalMeshAxisType>>
+resolveLogicalAxes(ValueRange factorGroups);
+
 /**
  * For a module already in the Distributed dialect, builds a
  * map of logical axes that are "overlapping": they are assigned

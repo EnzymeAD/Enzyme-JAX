@@ -6,6 +6,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsPartCache.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
 
@@ -140,14 +141,14 @@ class Evaluator {
 public:
   // Builds the digit program, the factors bound plans are written with, the
   // prepared program and its cost query (units under their fixed plans), the
-  // device order and the machine (default MachineOptions). Fails with the
-  // builders' errors. Under the module's distributed.logging_root, every plan
-  // evaluated for the first time is logged there, which needs the module's
-  // logical axes to carry the distributed.logging_id the logical-axes log
-  // stamps.
+  // device order, the machine (default MachineOptions) and an empty part
+  // cache in `partCacheMode`. Fails with the builders' errors. Under the
+  // module's distributed.logging_root, every plan evaluated for the first time
+  // is logged there, which needs the module's logical axes to carry the
+  // distributed.logging_id the logical-axes log stamps.
   static FailureOr<std::unique_ptr<Evaluator>>
   build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
-        bool failOnBadCandidate);
+        bool failOnBadCandidate, PartCacheMode partCacheMode);
 
   // The plan's record: from the memo if the plan was met before (by planId),
   // else bound by `bind` (the start binding), priced part by part and rolled
@@ -160,7 +161,8 @@ public:
   // the plan is infeasible and counted as failed. A binding the walk rates is
   // classified the same way, except that a bad one with fail-on-bad-candidate
   // off only rates infinite and is counted as a bad trial. A rollout whose
-  // simulation stops fails the evaluation with the rollout's error.
+  // simulation stops, or a part-cache=check read whose cached part differs
+  // from a fresh one, fails the evaluation with an error.
   //
   // Under a logging root, a plan evaluated for the first time gets
   // Candidates/<uid>/info.json and parts.json once, at its record binding, a
@@ -186,6 +188,7 @@ public:
   const std::optional<std::string> &getFirstInfeasible() const {
     return firstInfeasible;
   }
+  const PartCache &getPartCache() const { return partCache; }
 
 private:
   // A binding priced part by part.
@@ -200,16 +203,18 @@ private:
     EventList events;
   };
 
-  // Reads `plan`'s parts at `binding` and binds their events, charging the
-  // read to `partsCpu` and the events to `eventsCpu`. A bad reason takes
-  // precedence over a refusal in `events.infeasible`.
-  Priced price(const Plan &plan, llvm::ArrayRef<unsigned> binding,
-               double &partsCpu, double &eventsCpu);
+  // Reads `plan`'s parts at `binding` through the part cache and binds their
+  // events, charging the read to `partsCpu` and the events to `eventsCpu`. A
+  // bad reason takes precedence over a refusal in `events.infeasible`. Fails,
+  // with an error emitted, only on a part-cache=check difference.
+  FailureOr<Priced> price(const Plan &plan, llvm::ArrayRef<unsigned> binding,
+                          double &partsCpu, double &eventsCpu);
 
   Evaluator(ModuleOp module, DigitProgram program,
             std::shared_ptr<LeafFactors> factors, PreparedProgram prepared,
             ProgramOrder order, Machine machine,
-            llvm::StringRef dumpKernelModulesTo, bool failOnBadCandidate);
+            llvm::StringRef dumpKernelModulesTo, bool failOnBadCandidate,
+            PartCacheMode partCacheMode);
 
   ModuleOp module;
   std::optional<std::string> loggingRoot;
@@ -220,6 +225,10 @@ private:
   KernelCostQuery query;
   ProgramOrder order;
   Machine machine;
+  // Both hold references to the members above, so they are declared after
+  // them.
+  OpAxes opAxes;
+  PartCache partCache;
   bool failOnBadCandidate;
   // A std::map, so that nothing reads the memo in pointer order.
   std::map<PlanId, Scored> memo;
@@ -308,6 +317,7 @@ struct LnsOptions {
   Settings settings;
   std::string dumpKernelModulesTo;
   bool failOnBadCandidate = true;
+  PartCacheMode partCache = PartCacheMode::On;
 };
 
 // Searches `module`'s plans and returns the best one's decisions. Fails, with
@@ -318,7 +328,8 @@ struct LnsOptions {
 // search ends, also when every plan was infeasible: MCTS's fields, with each
 // plan evaluated for the first time counted as a scored candidate, and an
 // `lns` object of the counters, the budget, CPU seconds per component and for
-// the whole search, and the whole search's wall-clock seconds.
+// the whole search, the whole search's wall-clock seconds, and the part cache's
+// operator lookups (`part_cache`: `hits` and `misses`).
 FailureOr<LnsWinner> runLnsStrategy(ModuleOp module, const LnsOptions &options);
 
 } // namespace mlir::enzyme::distributed::lns

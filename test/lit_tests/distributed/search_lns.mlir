@@ -29,6 +29,28 @@
 // RUN: diff %t.first %t.second
 // SAME_SEED: distributed-search-strategies: lns: {{[0-9]+}} rollouts,
 
+// Reading parts through the part cache changes no decision: the output and
+// the counters are the same with the cache off.
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="strategy=lns search-rollouts=40 log-progress=true part-cache=off" %s > %t.cache_off 2>&1
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="strategy=lns search-rollouts=40 log-progress=true part-cache=on" %s > %t.cache_on 2>&1
+// RUN: FileCheck %s --check-prefix=PART_CACHE_SAME < %t.cache_on
+// RUN: diff %t.cache_off %t.cache_on
+// PART_CACHE_SAME: distributed-search-strategies: lns: {{[0-9]+}} rollouts,
+
+// Every cache hit agrees with a fresh read of the same part.
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="strategy=lns search-rollouts=40 log-progress=true part-cache=check" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=PART_CACHE_CHECK
+// PART_CACHE_CHECK: distributed-search-strategies: lns: {{[0-9]+}} rollouts,
+
+// Main/info.json counts the cache's hits and misses; with the cache off it is
+// never consulted.
+// RUN: rm -rf %t.counts && mkdir -p %t.counts/on %t.counts/off
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.counts/on module-name=countsmod" --verify-each --distributed-search-strategies="strategy=lns search-rollouts=40" %s -o /dev/null
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.counts/off module-name=countsmod" --verify-each --distributed-search-strategies="strategy=lns search-rollouts=40 part-cache=off" %s -o /dev/null
+// RUN: cat %t.counts/on/countsmod-*/Main/info.json | FileCheck %s --check-prefix=PART_CACHE_COUNTS
+// RUN: cat %t.counts/off/countsmod-*/Main/info.json | FileCheck %s --check-prefix=PART_CACHE_COUNTS_OFF
+// PART_CACHE_COUNTS: "part_cache":{"hits":{{[1-9][0-9]*}},"misses":{{[1-9][0-9]*}}}
+// PART_CACHE_COUNTS_OFF: "part_cache":{"hits":0,"misses":0}
+
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>
   func.func @main(

@@ -6,6 +6,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LogicalAxisOverlap.h"
 
 #include "mlir/Support/DebugStringHelper.h"
 
@@ -163,6 +164,48 @@ FailureOr<ProgramOrder> ProgramOrder::build(ModuleOp module) {
   assert(countsMatch(builder.order, *prepared) &&
          "each kernel and edge occurs its multiplicity times");
   return std::move(builder.order);
+}
+
+std::vector<StepAxes> stepAxes(const ProgramOrder &order,
+                               const DigitProgram &program) {
+  llvm::DenseMap<Value, unsigned> indexOf;
+  for (auto [index, axis] : llvm::enumerate(program.axes))
+    indexOf[axis.value] = index;
+  auto indicesOf = [&](ValueRange factorGroups) {
+    SmallVector<unsigned> indices;
+    for (TypedValue<LogicalMeshAxisType> axis :
+         resolveLogicalAxes(factorGroups)) {
+      auto found = indexOf.find(axis);
+      assert(found != indexOf.end() &&
+             "the digit program holds every logical axis a step reads");
+      indices.push_back(found->second);
+    }
+    llvm::sort(indices);
+    return indices;
+  };
+
+  std::vector<StepAxes> result;
+  result.reserve(order.steps.size());
+  for (const Step &step : order.steps) {
+    StepAxes axes;
+    switch (step.kind) {
+    case Step::Kind::Kernel:
+      axes.slots =
+          indicesOf(cast<DistributedKernelOp>(step.op).getPartitioningAxes());
+      break;
+    case Step::Kind::Edge: {
+      auto collective = cast<DistributedCollectiveOp>(step.op);
+      axes.input = indicesOf(collective.getInputMesh());
+      axes.output = indicesOf(collective.getOutputMesh());
+      axes.reduced = indicesOf(collective.getReductionGroups());
+      break;
+    }
+    case Step::Kind::End:
+      break;
+    }
+    result.push_back(std::move(axes));
+  }
+  return result;
 }
 
 namespace {

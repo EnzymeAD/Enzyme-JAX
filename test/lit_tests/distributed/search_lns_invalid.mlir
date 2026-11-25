@@ -13,6 +13,10 @@
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns unit-plans=cheapest" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_UNIT_PLANS
 // UNKNOWN_UNIT_PLANS: error: distributed-search-strategies: unknown unit-plans 'cheapest' (known: fixed, explored)
 
+// An unknown part-cache mode.
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns part-cache=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_PART_CACHE
+// UNKNOWN_PART_CACHE: error: distributed-search-strategies: unknown part-cache 'sometimes' (known: on, off, check)
+
 // A budget of no rollouts.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns search-rollouts=0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=ZERO_ROLLOUTS
 // ZERO_ROLLOUTS: error: distributed-search-strategies: search-rollouts must be positive

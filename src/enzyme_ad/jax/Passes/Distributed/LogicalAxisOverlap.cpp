@@ -4,11 +4,6 @@
 
 namespace mlir::enzyme::distributed {
 
-namespace {
-// Walks factor groups down to their factors and collects the distinct logical
-// mesh axes backing them. Values that are not factor groups, factors without
-// resolvable provenance, and non-logical axes (physical, replication, device
-// local, shape) are skipped.
 llvm::SmallVector<TypedValue<LogicalMeshAxisType>>
 resolveLogicalAxes(ValueRange factorGroups) {
   llvm::SmallSetVector<TypedValue<LogicalMeshAxisType>, 4> logicalAxes;
@@ -30,7 +25,6 @@ resolveLogicalAxes(ValueRange factorGroups) {
   }
   return logicalAxes.takeVector();
 }
-} // namespace
 
 void LogicalAxisOverlap::addMutualOverlaps(
     llvm::ArrayRef<TypedValue<LogicalMeshAxisType>> axes) {

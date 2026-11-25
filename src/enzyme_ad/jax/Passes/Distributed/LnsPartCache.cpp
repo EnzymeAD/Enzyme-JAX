@@ -1,0 +1,280 @@
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsPartCache.h"
+
+#include "mlir/Support/DebugStringHelper.h"
+
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
+#include "llvm/ADT/StringExtras.h"
+
+#include <cassert>
+
+namespace mlir::enzyme::distributed::lns {
+
+//===----------------------------------------------------------------------===//
+// OpAxes
+//===----------------------------------------------------------------------===//
+
+OpAxes::Touching OpAxes::touching(unsigned axis) const {
+  return {kernelsTouching[axis], edgesTouching[axis]};
+}
+
+OpAxes OpAxes::build(const PreparedProgram &prepared, const ProgramOrder &order,
+                     const DigitProgram &program) {
+  llvm::DenseMap<Operation *, unsigned> kernelIndex, edgeIndex;
+  for (auto [index, kernel] : llvm::enumerate(prepared.kernels))
+    kernelIndex[kernel.op] = index;
+  for (auto [index, edge] : llvm::enumerate(prepared.edges))
+    edgeIndex[edge.op] = index;
+
+  OpAxes result;
+  result.kernels.resize(prepared.kernels.size());
+  result.edges.resize(prepared.edges.size());
+  // An op called from several sites has one step per site, each with the
+  // op's axes.
+  auto addTo = [](llvm::SmallVector<unsigned> &into,
+                  llvm::ArrayRef<unsigned> axes) {
+    llvm::append_range(into, axes);
+    llvm::sort(into);
+    into.erase(llvm::unique(into), into.end());
+  };
+  for (auto [step, axes] :
+       llvm::zip_equal(order.steps, stepAxes(order, program))) {
+    switch (step.kind) {
+    case ProgramOrder::Step::Kind::Kernel:
+      addTo(result.kernels[kernelIndex.at(step.op)], axes.slots);
+      break;
+    case ProgramOrder::Step::Kind::Edge: {
+      llvm::SmallVector<unsigned> &into = result.edges[edgeIndex.at(step.op)];
+      addTo(into, axes.input);
+      addTo(into, axes.output);
+      addTo(into, axes.reduced);
+      break;
+    }
+    case ProgramOrder::Step::Kind::End:
+      break;
+    }
+  }
+
+  result.kernelsTouching.resize(program.axes.size());
+  result.edgesTouching.resize(program.axes.size());
+  for (auto [index, axes] : llvm::enumerate(result.kernels))
+    for (unsigned axis : axes)
+      result.kernelsTouching[axis].push_back(index);
+  for (auto [index, axes] : llvm::enumerate(result.edges))
+    for (unsigned axis : axes)
+      result.edgesTouching[axis].push_back(index);
+  return result;
+}
+
+//===----------------------------------------------------------------------===//
+// Placement and mode
+//===----------------------------------------------------------------------===//
+
+Placement placementOf(const DigitProgram &program, const Plan &plan,
+                      llvm::ArrayRef<unsigned> binding) {
+  Placement placement(program.axes.size());
+  for (auto [group, meshDigit] : llvm::zip_equal(plan.groups, binding))
+    for (unsigned axis : group.axes)
+      placement[axis].push_back(meshDigit);
+  for (llvm::SmallVector<unsigned> &digits : placement)
+    llvm::sort(digits);
+  return placement;
+}
+
+std::optional<PartCacheMode> parsePartCacheMode(llvm::StringRef text) {
+  if (text == "on")
+    return PartCacheMode::On;
+  if (text == "off")
+    return PartCacheMode::Off;
+  if (text == "check")
+    return PartCacheMode::Check;
+  return std::nullopt;
+}
+
+//===----------------------------------------------------------------------===//
+// PartCache
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+SmallVector<std::string>
+describeEdgeMismatch(const std::optional<CollectivePart> &cached,
+                     const std::optional<CollectivePart> &fresh) {
+  if (cached.has_value() != fresh.has_value())
+    return {cached ? "cached as a collective, read fresh as an identity"
+                   : "cached as an identity, read fresh as a collective"};
+  if (!cached)
+    return {};
+  return describeCollectiveMismatch(*cached, *fresh);
+}
+
+} // namespace
+
+PartCache::PartCache(const PreparedProgram &prepared, KernelCostQuery &query,
+                     const DigitProgram &program, const OpAxes &axes,
+                     PartCacheMode mode)
+    : prepared(prepared), query(query), program(program), axes(axes),
+      mode(mode), kernelEntries(prepared.kernels.size()),
+      edgeEntries(prepared.edges.size()),
+      kernelScratch(prepared.kernels.size()),
+      edgeScratch(prepared.edges.size()) {
+  for (auto [index, edge] : llvm::enumerate(prepared.edges))
+    if (getManifestedTerm(edge.op))
+      manifestedEdges.push_back(index);
+}
+
+template <typename Part, typename ReadPart, typename DescribeMismatch>
+FailureOr<PartCache::Lookup<Part>>
+PartCache::lookup(std::map<Key, Part> &entries, Part &scratch,
+                  llvm::ArrayRef<unsigned> keyAxes, const Placement &placement,
+                  const LeafBindings &view, Operation *op, ReadPart readPart,
+                  DescribeMismatch describeMismatch) {
+  if (mode == PartCacheMode::Off) {
+    FailureOr<Part> part = readPart(leafResolver(view));
+    if (failed(part))
+      return failure();
+    scratch = std::move(*part);
+    return Lookup<Part>{&scratch, false};
+  }
+
+  Key key;
+  for (unsigned axis : keyAxes) {
+    key.push_back(placement[axis].size());
+    llvm::append_range(key, placement[axis]);
+  }
+  if (auto found = entries.find(key); found != entries.end()) {
+    ++hits;
+    if (mode == PartCacheMode::Check) {
+      FailureOr<Part> fresh = readPart(leafResolver(view));
+      SmallVector<std::string> mismatches =
+          failed(fresh) ? SmallVector<std::string>{"the fresh read failed"}
+                        : describeMismatch(found->second, *fresh);
+      if (!mismatches.empty()) {
+        lastCheckFailure =
+            "part-cache=check: the cached part of the op at " +
+            mlir::debugString(op->getLoc()) +
+            " differs from a fresh read (leaf: cached, bound: fresh): " +
+            llvm::join(mismatches, "; ");
+        return failure();
+      }
+    }
+    return Lookup<Part>{&found->second, true};
+  }
+
+  ++misses;
+  const LeafBindings *readView = &view;
+#ifndef NDEBUG
+  // In on mode, only the key axes, so that a read of any other axis trips
+  // leafResolver's assertion. Check mode reads the full view, so that a key
+  // missing an axis shows as a stale hit its fresh read catches.
+  LeafBindings restricted;
+  if (mode == PartCacheMode::On) {
+    for (unsigned axis : keyAxes) {
+      Value value = program.axes[axis].value;
+      restricted[value] = view.at(value);
+    }
+    readView = &restricted;
+  }
+#endif
+  FailureOr<Part> part = readPart(leafResolver(*readView));
+  if (failed(part))
+    return failure();
+  return Lookup<Part>{
+      &entries.emplace(std::move(key), std::move(*part)).first->second, false};
+}
+
+FailureOr<PartCache::Lookup<KernelPart>>
+PartCache::lookupKernel(size_t index, const Placement &placement,
+                        const LeafBindings &view) {
+  const PreparedProgram::Kernel &kernel = prepared.kernels[index];
+  return lookup(
+      kernelEntries[index], kernelScratch[index], axes.kernels[index],
+      placement, view, kernel.op,
+      [&](SlotResolver resolve) {
+        return readKernelPart(kernel.op, kernel.multiplicity, resolve, &query);
+      },
+      describeKernelMismatch);
+}
+
+FailureOr<PartCache::Lookup<std::optional<CollectivePart>>>
+PartCache::lookupEdge(size_t index, const Placement &placement,
+                      const LeafBindings &view) {
+  return lookup(
+      edgeEntries[index], edgeScratch[index], axes.edges[index], placement,
+      view, prepared.edges[index].op,
+      [&](SlotResolver resolve) {
+        return readEdgePart(prepared, index, resolve);
+      },
+      describeEdgeMismatch);
+}
+
+FailureOr<const KernelPart *> PartCache::kernel(size_t index,
+                                                const Placement &placement,
+                                                const LeafBindings &view) {
+  lastCheckFailure.reset();
+  FailureOr<Lookup<KernelPart>> found = lookupKernel(index, placement, view);
+  if (failed(found))
+    return failure();
+  return found->part;
+}
+
+FailureOr<const std::optional<CollectivePart> *>
+PartCache::edge(size_t index, const Placement &placement,
+                const LeafBindings &view) {
+  lastCheckFailure.reset();
+  FailureOr<Lookup<std::optional<CollectivePart>>> found =
+      lookupEdge(index, placement, view);
+  if (failed(found))
+    return failure();
+  return found->part;
+}
+
+FailureOr<LeafParts> PartCache::read(const Plan &plan,
+                                     llvm::ArrayRef<unsigned> binding,
+                                     const LeafBindings &view) {
+  lastCheckFailure.reset();
+  if (mode == PartCacheMode::Off)
+    return leafParts(prepared, query, leafResolver(view));
+
+  // Names the leaf in a check failure.
+  auto failRead = [&]() -> FailureOr<LeafParts> {
+    if (lastCheckFailure) {
+      std::string bound;
+      llvm::raw_string_ostream os(bound);
+      os << " (plan " << formatGroups(plan.groups) << ", binding [";
+      llvm::interleaveComma(binding, os);
+      os << "])";
+      *lastCheckFailure += bound;
+    }
+    return failure();
+  };
+
+  Placement placement = placementOf(program, plan, binding);
+  LeafParts parts;
+  for (size_t index : llvm::seq(prepared.kernels.size())) {
+    FailureOr<Lookup<KernelPart>> found = lookupKernel(index, placement, view);
+    if (failed(found))
+      return failRead();
+    parts.kernels.push_back(*found->part);
+    if (found->hit)
+      parts.kernels.back().cost.cached = true;
+  }
+  for (size_t index : llvm::seq(prepared.edges.size())) {
+    FailureOr<Lookup<std::optional<CollectivePart>>> found =
+        lookupEdge(index, placement, view);
+    if (failed(found))
+      return failRead();
+    if (!*found->part) {
+      parts.identityEdges.push_back(index);
+      continue;
+    }
+    parts.collectives.push_back(**found->part);
+    if (found->hit)
+      parts.collectives.back().cached = true;
+  }
+  parts.manifestedEdges = manifestedEdges;
+  return parts;
+}
+
+} // namespace mlir::enzyme::distributed::lns

@@ -175,7 +175,8 @@ LogicalResult writeLnsCandidateLog(ModuleOp module, llvm::StringRef root,
 LogicalResult writeLnsMainInfo(ModuleOp module, llvm::StringRef root,
                                unsigned numLogicalAxes, const Scored &answer,
                                const Settings &settings,
-                               const Counters &counters, double cpuTotal,
+                               const Counters &counters,
+                               const PartCache &partCache, double cpuTotal,
                                double wallSeconds) {
   auto stringOrNull = [&](llvm::StringRef name) {
     auto value = module->getAttrOfType<StringAttr>(name);
@@ -203,6 +204,10 @@ LogicalResult writeLnsMainInfo(ModuleOp module, llvm::StringRef root,
       {"accepted", static_cast<int64_t>(counters.accepted)},
       {"infeasible", static_cast<int64_t>(counters.infeasible)},
       {"failed", static_cast<int64_t>(counters.failed)},
+      {"part_cache",
+       llvm::json::Object{
+           {"hits", static_cast<int64_t>(partCache.getHits())},
+           {"misses", static_cast<int64_t>(partCache.getMisses())}}},
       {"wall_seconds", wallSeconds},
       {"cpu_seconds", llvm::json::Object{
                           {"moves", counters.cpu.moves},
@@ -237,11 +242,13 @@ Evaluator::Evaluator(ModuleOp module, DigitProgram program,
                      std::shared_ptr<LeafFactors> factors,
                      PreparedProgram prepared, ProgramOrder order,
                      Machine machine, llvm::StringRef dumpKernelModulesTo,
-                     bool failOnBadCandidate)
+                     bool failOnBadCandidate, PartCacheMode partCacheMode)
     : module(module), program(std::move(program)), factors(std::move(factors)),
       prepared(std::move(prepared)),
       query(this->prepared.setup, dumpKernelModulesTo, UnitPlans::Fixed),
       order(std::move(order)), machine(std::move(machine)),
+      opAxes(OpAxes::build(this->prepared, this->order, this->program)),
+      partCache(this->prepared, query, this->program, opAxes, partCacheMode),
       failOnBadCandidate(failOnBadCandidate) {
   if (auto root = module->getAttrOfType<StringAttr>("distributed.logging_root"))
     loggingRoot = root.getValue().str();
@@ -249,7 +256,7 @@ Evaluator::Evaluator(ModuleOp module, DigitProgram program,
 
 FailureOr<std::unique_ptr<Evaluator>>
 Evaluator::build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
-                 bool failOnBadCandidate) {
+                 bool failOnBadCandidate, PartCacheMode partCacheMode) {
   FailureOr<DigitProgram> program = DigitProgram::build(module);
   if (failed(program))
     return failure();
@@ -268,12 +275,13 @@ Evaluator::build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
   return std::unique_ptr<Evaluator>(
       new Evaluator(module, std::move(*program), std::move(factors),
                     std::move(*prepared), std::move(*order), std::move(machine),
-                    dumpKernelModulesTo, failOnBadCandidate));
+                    dumpKernelModulesTo, failOnBadCandidate, partCacheMode));
 }
 
-Evaluator::Priced Evaluator::price(const Plan &plan,
-                                   llvm::ArrayRef<unsigned> binding,
-                                   double &partsCpu, double &eventsCpu) {
+FailureOr<Evaluator::Priced> Evaluator::price(const Plan &plan,
+                                              llvm::ArrayRef<unsigned> binding,
+                                              double &partsCpu,
+                                              double &eventsCpu) {
   Priced priced;
   std::optional<std::string> refusal;
   {
@@ -282,7 +290,7 @@ Evaluator::Priced Evaluator::price(const Plan &plan,
     LeafBindings view = leafBindingsView(priced.decisions);
     ErrorCollector errors(module.getContext(),
                           "the plan's parts can't be read");
-    FailureOr<LeafParts> read = leafParts(prepared, query, leafResolver(view));
+    FailureOr<LeafParts> read = partCache.read(plan, binding, view);
     if (failed(read)) {
       priced.readError = errors.str();
       priced.badReason = priced.readError;
@@ -290,6 +298,11 @@ Evaluator::Priced Evaluator::price(const Plan &plan,
       priced.parts = std::move(*read);
     }
   }
+  // Emitted outside the collector above: a cache that disagrees with a fresh
+  // read is a fault of the search, not of the plan.
+  if (const std::optional<std::string> &mismatch = partCache.checkFailure())
+    return mlir::emitError(module.getLoc())
+           << "distributed-search-strategies: " << *mismatch;
   // The parts tell a unit the fixed plan refuses, which makes the plan
   // infeasible, from a part that can't be priced for another reason, which is
   // a bad candidate and takes precedence.
@@ -353,8 +366,11 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
                    [&] { return mlir::emitError(module.getLoc()); });
   };
 
-  Priced start =
+  FailureOr<Priced> pricedStart =
       price(plan, scored.binding, counters.cpu.parts, counters.cpu.events);
+  if (failed(pricedStart))
+    return failure();
+  Priced &start = *pricedStart;
   // A bad candidate is rolled out as infeasible too, so that under
   // fail-on-bad-candidate its log is written before the search fails.
   FailureOr<CostRecord> startRecord = rollOut(start.events);
@@ -381,7 +397,10 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
       double ratingCpu = 0;
       auto priceTrial =
           [&](llvm::ArrayRef<unsigned> binding) -> FailureOr<EventList> {
-        Priced trial = price(plan, binding, ratingCpu, ratingCpu);
+        FailureOr<Priced> priced = price(plan, binding, ratingCpu, ratingCpu);
+        if (failed(priced))
+          return failure();
+        Priced &trial = *priced;
         if (!trial.badReason)
           return std::move(trial.events);
         if (failOnBadCandidate) {
@@ -417,8 +436,11 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
       scored.record = result->record;
       // The record binding's parts, read once more for the log and the sum
       // of the parts; the walk kept only its events.
-      walked =
+      FailureOr<Priced> recordPriced =
           price(plan, scored.binding, counters.cpu.parts, counters.cpu.events);
+      if (failed(recordPriced))
+        return failure();
+      walked = std::move(*recordPriced);
       record = &*walked;
     }
   }
@@ -613,8 +635,9 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
                                     const LnsOptions &options) {
   double cpuStart = processSeconds();
   auto wallStart = std::chrono::steady_clock::now();
-  FailureOr<std::unique_ptr<Evaluator>> evaluator = Evaluator::build(
-      module, options.dumpKernelModulesTo, options.failOnBadCandidate);
+  FailureOr<std::unique_ptr<Evaluator>> evaluator =
+      Evaluator::build(module, options.dumpKernelModulesTo,
+                       options.failOnBadCandidate, options.partCache);
   if (failed(evaluator))
     return failure();
   SearchCore core(options.settings, **evaluator);
@@ -624,10 +647,10 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
   if (const std::optional<std::string> &root = (*evaluator)->getLoggingRoot()) {
     std::chrono::duration<double> wall =
         std::chrono::steady_clock::now() - wallStart;
-    if (failed(writeLnsMainInfo(module, *root,
-                                (*evaluator)->getProgram().axes.size(),
-                                **answer, options.settings, core.getCounters(),
-                                processSeconds() - cpuStart, wall.count())))
+    if (failed(writeLnsMainInfo(
+            module, *root, (*evaluator)->getProgram().axes.size(), **answer,
+            options.settings, core.getCounters(), (*evaluator)->getPartCache(),
+            processSeconds() - cpuStart, wall.count())))
       return failure();
   }
   if (!(*answer)->feasible()) {

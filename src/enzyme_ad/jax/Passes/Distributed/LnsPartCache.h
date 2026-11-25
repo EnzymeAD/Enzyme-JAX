@@ -1,0 +1,175 @@
+#ifndef ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSPARTCACHE_H
+#define ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSPARTCACHE_H
+
+#include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
+
+#include "mlir/Support/LLVM.h"
+
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
+
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+// The plan search's cache of each operator's parts.
+//
+// A kernel's or edge's part at a leaf is a function of the factors decided for
+// the logical axes it reads (its key axes), and leafBindingsOf writes an axis's
+// factors from the mesh digits bound to it alone. So a part is stored under
+// the op and the bound mesh digits of its key axes, its placement, which is
+// computed from the plan and binding without reading IR. A plan that moves one
+// group re-reads only the ops whose key axes the group holds.
+namespace mlir::enzyme::distributed::lns {
+
+// The key axes of a PreparedProgram's kernels and edges: per op, the union of
+// stepAxes over its steps (a kernel's slots; an edge's input, output and
+// reduced axes). They cover every logical axis the op's part reads:
+// leafResolver reads only slots; collectiveLayouts reads an edge's producer
+// and consumer bindings, assumed to use only its input and output meshes'
+// logical axes, and its reduction groups, which are all
+// getCarriedReductionBody reads. PartCache checks this on every miss in on
+// mode in builds with assertions.
+struct OpAxes {
+  // Per PreparedProgram kernel and edge, sorted DigitProgram axis indices.
+  std::vector<llvm::SmallVector<unsigned>> kernels;
+  std::vector<llvm::SmallVector<unsigned>> edges;
+
+  // The kernels and edges reading one axis, indices rising.
+  struct Touching {
+    llvm::ArrayRef<unsigned> kernels;
+    llvm::ArrayRef<unsigned> edges;
+  };
+  Touching touching(unsigned axis) const;
+
+  // `order` and `program` are built from the module `prepared` was.
+  static OpAxes build(const PreparedProgram &prepared,
+                      const ProgramOrder &order, const DigitProgram &program);
+
+private:
+  // Per DigitProgram axis.
+  std::vector<llvm::SmallVector<unsigned>> kernelsTouching;
+  std::vector<llvm::SmallVector<unsigned>> edgesTouching;
+};
+
+// Per DigitProgram axis, the mesh digits bound to it, rising.
+using Placement = llvm::SmallVector<llvm::SmallVector<unsigned>>;
+
+// The placement of the legal `plan` under `binding`, which gives each group a
+// distinct mesh digit of its prime.
+Placement placementOf(const DigitProgram &program, const Plan &plan,
+                      llvm::ArrayRef<unsigned> binding);
+
+// The `part-cache` option of distributed-search-strategies.
+enum class PartCacheMode {
+  // Parts are cached by placement.
+  On,
+  // Every read is leafParts.
+  Off,
+  // As On, and every hit is also read fresh and compared; a difference fails
+  // the search.
+  Check,
+};
+
+// "on", "off" or "check"; nullopt for any other text.
+std::optional<PartCacheMode> parsePartCacheMode(llvm::StringRef text);
+
+// Each op's part per placement of its key axes, priced through one
+// KernelCostQuery, for the life of one search. Nothing an entry depends on
+// changes within a search (the module, the prepared program, the query and the
+// factors bound plans are written with), so entries are never invalidated or
+// evicted.
+//
+// A miss reads the op as leafParts would, through a view of the leaf's
+// bindings. In on mode, in builds with assertions, the view holds only the
+// op's key axes, so leafResolver's assertion fires on an axis the key omits.
+// A read that fails is not stored.
+class PartCache {
+public:
+  // The arguments must outlive the cache.
+  PartCache(const PreparedProgram &prepared, KernelCostQuery &query,
+            const DigitProgram &program, const OpAxes &axes,
+            PartCacheMode mode);
+
+  // The parts of `plan` at `binding`, whose factors `view` holds
+  // (leafBindingsView of leafBindingsOf). Equal to leafParts' read of the
+  // same leaf field for field, order included, except that a hit has its
+  // `cached` flag set, since its price came from a cache. Fails where
+  // leafParts does, with errors emitted. In check mode it also fails when a
+  // hit differs from a fresh read, emitting nothing; checkFailure() then says
+  // how, naming the plan and binding.
+  FailureOr<LeafParts> read(const Plan &plan, llvm::ArrayRef<unsigned> binding,
+                            const LeafBindings &view);
+
+  // One op's part at `placement`, for per-step readers; `view` is as in
+  // read(). Failures are read()'s. The result lives as long as the cache, or,
+  // in off mode, until the next read of the same op. A hit's cached flag is
+  // its first read's.
+  FailureOr<const KernelPart *> kernel(size_t index, const Placement &placement,
+                                       const LeafBindings &view);
+  // None for an identity edge.
+  FailureOr<const std::optional<CollectivePart> *>
+  edge(size_t index, const Placement &placement, const LeafBindings &view);
+
+  // Operator lookups answered from the cache and read fresh; both 0 in off
+  // mode.
+  uint64_t getHits() const { return hits; }
+  uint64_t getMisses() const { return misses; }
+  // Why the last failed read failed, when a check-mode hit differed from its
+  // fresh read; such a failure is a fault of the cache, not of the plan.
+  const std::optional<std::string> &checkFailure() const {
+    return lastCheckFailure;
+  }
+
+private:
+  // The flattened placement of `keyAxes`: per axis, its digit count, then its
+  // digits.
+  using Key = std::vector<unsigned>;
+
+  template <typename Part> struct Lookup {
+    const Part *part;
+    bool hit;
+  };
+
+  template <typename Part, typename ReadPart, typename DescribeMismatch>
+  FailureOr<Lookup<Part>>
+  lookup(std::map<Key, Part> &entries, Part &scratch,
+         llvm::ArrayRef<unsigned> keyAxes, const Placement &placement,
+         const LeafBindings &view, Operation *op, ReadPart readPart,
+         DescribeMismatch describeMismatch);
+
+  FailureOr<Lookup<KernelPart>> lookupKernel(size_t index,
+                                             const Placement &placement,
+                                             const LeafBindings &view);
+  FailureOr<Lookup<std::optional<CollectivePart>>>
+  lookupEdge(size_t index, const Placement &placement,
+             const LeafBindings &view);
+
+  const PreparedProgram &prepared;
+  KernelCostQuery &query;
+  const DigitProgram &program;
+  const OpAxes &axes;
+  PartCacheMode mode;
+  // Indices of the edges distributed-manifest-units built, fixed by the IR.
+  llvm::SmallVector<size_t> manifestedEdges;
+  // Per PreparedProgram kernel and edge. A std::map, so stored parts never
+  // move.
+  std::vector<std::map<Key, KernelPart>> kernelEntries;
+  std::vector<std::map<Key, std::optional<CollectivePart>>> edgeEntries;
+  // Per op, its last off-mode read.
+  std::vector<KernelPart> kernelScratch;
+  std::vector<std::optional<CollectivePart>> edgeScratch;
+  uint64_t hits = 0;
+  uint64_t misses = 0;
+  std::optional<std::string> lastCheckFailure;
+};
+
+} // namespace mlir::enzyme::distributed::lns
+
+#endif // ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSPARTCACHE_H

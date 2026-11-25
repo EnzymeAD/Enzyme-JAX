@@ -36,6 +36,11 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="strategy=lns search-rollouts=3 log-progress=true" %s -o /dev/null 2> %t.budget
 // RUN: test "$(sed -n 's/.* lns: [0-9]* rollouts, \([0-9]*\) moves,.*/\1/p' %t.budget)" -lt 5000
 
+// The re-read of a walked plan's record binding hits the part cache and
+// agrees with a fresh read.
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="strategy=lns search-moves=20 log-progress=true part-cache=check" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=WALK_CACHE_CHECK
+// WALK_CACHE_CHECK: distributed-search-strategies: lns: {{[0-9]+}} rollouts,
+
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>
   func.func @main(

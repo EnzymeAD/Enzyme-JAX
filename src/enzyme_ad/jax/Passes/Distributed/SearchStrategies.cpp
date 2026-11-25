@@ -1728,6 +1728,10 @@ struct DistributedSearchStrategiesPass
                << "distributed-search-strategies: strategy=lns prices units "
                   "under their fixed plans only, so unit-plans=explored is "
                   "not supported";
+      if (!lns::parsePartCacheMode(partCache))
+        return moduleOp.emitError()
+               << "distributed-search-strategies: unknown part-cache '"
+               << partCache << "' (known: on, off, check)";
       if (searchRollouts == 0)
         return moduleOp.emitError() << "distributed-search-strategies: "
                                        "search-rollouts must be positive";
@@ -1766,6 +1770,7 @@ struct DistributedSearchStrategiesPass
       noteIgnored(patience);
       noteIgnored(finishFraction);
       noteIgnored(bindingWalk);
+      noteIgnored(partCache);
     }
     if (!ignored.empty())
       moduleOp.emitWarning()
@@ -1787,6 +1792,8 @@ struct DistributedSearchStrategiesPass
     options.settings.walk = bindingWalk;
     options.dumpKernelModulesTo = dumpKernelModulesTo;
     options.failOnBadCandidate = failOnBadCandidate;
+    // checkStrategyOptions has parsed it.
+    options.partCache = *lns::parsePartCacheMode(partCache);
 
     // The same search-wide logs as MCTS writes, before the search: the
     // candidate logs read the logging ids the logical-axes log stamps.

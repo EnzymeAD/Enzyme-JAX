@@ -112,8 +112,9 @@ struct KernelCost {
   std::optional<double> latency;
   // Why the kernel can't be priced; set exactly when `latency` is empty.
   std::string rejection;
-  // Whether the structural level of the cache already held the kernel (the
-  // unit level, for a derivation unit).
+  // Whether the price came from a cache: the structural level of the
+  // CostCache (the unit level, for a derivation unit), or the plan search's
+  // part cache.
   bool cached = false;
   // For a derivation unit, its plan and price as cached.
   std::optional<CostCache::UnitEntry> unit;
