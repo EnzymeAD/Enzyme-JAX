@@ -1426,8 +1426,8 @@ def PrintPlanDigitsPass
     : Pass<"distributed-print-plan-digits", "::mlir::ModuleOp"> {
   let summary = "Debug pass: reports the plan search's view of the program "
                 "and, given a plan, its legality, id and canonical binding, "
-                "the plan's leaf, its events, their rollout and its "
-                "single-digit edits.";
+                "the plan's leaf, its events, their rollout, its "
+                "single-digit edits and its binding walk.";
   let description = [{
     Reads the program as the plan search does (lns::DigitProgram) and reports
     it as remarks. On each logical axis the search sees, in its order:
@@ -1559,6 +1559,23 @@ def PrintPlanDigitsPass
     the events on its critical path, by event index. Times are whole
     nanoseconds. An infeasible plan gives the remark
     `rollout infeasible: <reason>` instead.
+
+    With `walk`, the binding walk (lns::mcpWalk) runs on `plan`, which must be
+    legal, or on the plan without groups when `plan` is unset; it starts from
+    `binding`, or from the first-fit binding without one, and one more remark
+    on the module gives it:
+
+      walk start [<binding>] rollout <ns> ns model <ns> ns
+        path <d>: [<binding>] model <ns> ns
+        trial [<binding>] rollout <ns> ns kept|lost
+      walk end [<binding>] rollout <ns> ns, <t> trials, <r> ratings
+
+    with a `path` line per point of descent <d>, in order, followed by the
+    trials rolled out on that path. Bindings print canonical, as `binding`
+    takes them; times are whole nanoseconds (`inf` for an infeasible plan),
+    the model's as lns::criticalPathModel gives them, and <r> counts the
+    walk's price calls. Parts are read and rolled out as `rollout`
+    does; a part that can't be read makes its binding infeasible.
   }];
   let dependentDialects = [
     "enzyme::distributed::DistributedDialect", "enzyme::axis::AxisDialect",
@@ -1588,6 +1605,9 @@ def PrintPlanDigitsPass
            "Report the time of the bound plan of `plan` and `binding` when "
            "one device runs its events, beside its sum of parts and its "
            "critical-path model.">,
+    Option<"walk", "walk", "bool", "false",
+           "Run the binding walk on `plan` from `binding` (first-fit "
+           "without one) and report its path, trials and end.">,
     Option<"vectorWidth", "vector-width", "uint64_t", "1024",
            "The machine's elements per pipelined block; untuned "
            "default. Must be positive.">,

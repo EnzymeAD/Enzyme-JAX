@@ -7,6 +7,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsWalk.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 
 #include "llvm/ADT/STLExtras.h"
@@ -74,11 +75,13 @@ struct PrintPlanDigitsPass
       moduleOp.emitError() << "moves needs a plan";
       return signalPassFailure();
     }
+    if (plan.empty() && !binding.empty()) {
+      moduleOp.emitError() << "binding needs a plan";
+      return signalPassFailure();
+    }
     if (plan.empty()) {
-      if (!binding.empty()) {
-        moduleOp.emitError() << "binding needs a plan";
+      if (walk && failed(printWalk(*program, lns::Plan{}, std::nullopt)))
         return signalPassFailure();
-      }
       return;
     }
     FailureOr<lns::Plan> parsedPlan = parsePlan(*program);
@@ -98,6 +101,14 @@ struct PrintPlanDigitsPass
         return signalPassFailure();
       }
       printMoves(*program, *parsedPlan);
+    }
+    if (walk) {
+      if (lns::legality(*program, *parsedPlan)) {
+        moduleOp.emitError() << "walk needs a legal plan";
+        return signalPassFailure();
+      }
+      if (failed(printWalk(*program, *parsedPlan, parsedBinding)))
+        return signalPassFailure();
     }
     if (!leaf && !events && !rollout)
       return;
@@ -299,6 +310,90 @@ struct PrintPlanDigitsPass
       remark << " start " << nanoseconds(op.start) << " finish "
              << nanoseconds(op.finish) << " delay " << nanoseconds(op.delay);
     }
+    return success();
+  }
+
+  // Walks `given` from `start`, or from its first-fit binding, pricing each
+  // binding as `rollout` does, with one query shared by the whole walk, except
+  // that a part that can't be read makes the binding infeasible.
+  LogicalResult printWalk(const lns::DigitProgram &program,
+                          const lns::Plan &given,
+                          const std::optional<lns::Binding> &start) {
+    ModuleOp moduleOp = getOperation();
+    lns::LeafFactors factors(moduleOp, program);
+    FailureOr<PreparedProgram> prepared = PreparedProgram::build(moduleOp);
+    if (failed(prepared))
+      return failure();
+    KernelCostQuery query(prepared->setup);
+    FailureOr<lns::ProgramOrder> order = lns::ProgramOrder::build(moduleOp);
+    if (failed(order))
+      return failure();
+    lns::Machine built = lns::Machine::build(
+        *findUniquePhysicalMesh(moduleOp), program,
+        lns::MachineOptions{eventMemoryFactor, vectorWidth});
+
+    auto price =
+        [&](llvm::ArrayRef<unsigned> bound) -> FailureOr<lns::EventList> {
+      AxisDecisions decisions =
+          lns::leafBindingsOf(program, given, bound, factors);
+      LeafBindings view = lns::leafBindingsView(decisions);
+      ErrorCollector errors(moduleOp.getContext(),
+                            "the plan's parts can't be read");
+      FailureOr<LeafParts> parts =
+          leafParts(*prepared, query, leafResolver(view));
+      if (failed(parts)) {
+        lns::EventList infeasible;
+        infeasible.infeasible = errors.str();
+        return infeasible;
+      }
+      return lns::boundEvents(*order, *parts, built);
+    };
+    auto rollOut =
+        [&](llvm::ArrayRef<unsigned>,
+            const lns::EventList &list) -> FailureOr<lns::CostRecord> {
+      return lns::rollout(list, built, [&] { return moduleOp.emitError(); });
+    };
+
+    lns::Binding first = start ? lns::canonicalBinding(program, given, *start)
+                               : lns::firstFitBinding(program, given);
+    FailureOr<lns::EventList> firstEvents = price(first);
+    if (failed(firstEvents))
+      return failure();
+    FailureOr<lns::CostRecord> firstRecord = rollOut(first, *firstEvents);
+    if (failed(firstRecord))
+      return failure();
+    FailureOr<lns::WalkResult> walked =
+        lns::mcpWalk(program, built, given, first, *firstEvents, *firstRecord,
+                     lns::WalkHooks{price, rollOut});
+    if (failed(walked))
+      return failure();
+
+    auto nanoseconds = [](double value) {
+      return std::isfinite(value) ? std::to_string(std::llround(value))
+                                  : std::string("inf");
+    };
+    auto formatBinding = [](llvm::ArrayRef<unsigned> bound) {
+      return "[" + formatList(bound, ",") + "]";
+    };
+    InFlightDiagnostic remark = moduleOp.emitRemark();
+    remark << "walk start " << formatBinding(first) << " rollout "
+           << nanoseconds(firstRecord->time) << " ns model "
+           << nanoseconds(lns::criticalPathModel(*firstEvents, built).time)
+           << " ns";
+    for (auto [descent, path] : llvm::enumerate(walked->paths)) {
+      for (const lns::PathPoint &point : path)
+        remark << "\n  path " << descent << ": " << formatBinding(point.binding)
+               << " model " << nanoseconds(point.modelTime) << " ns";
+      for (const lns::WalkTrial &trial : walked->trials)
+        if (trial.descent == descent)
+          remark << "\n  trial " << formatBinding(trial.binding) << " rollout "
+                 << nanoseconds(trial.record.time) << " ns "
+                 << (trial.kept ? "kept" : "lost");
+    }
+    remark << "\nwalk end " << formatBinding(walked->binding) << " rollout "
+           << nanoseconds(walked->record.time) << " ns, "
+           << walked->trials.size() << " trials, " << walked->ratings
+           << " ratings";
     return success();
   }
 

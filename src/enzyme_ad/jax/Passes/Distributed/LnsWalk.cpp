@@ -1,0 +1,252 @@
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsWalk.h"
+
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
+
+#include <cmath>
+#include <map>
+#include <optional>
+#include <set>
+#include <variant>
+#include <vector>
+
+namespace mlir::enzyme::distributed::lns {
+
+Canon canonOf(const DigitProgram &program, const Plan &plan,
+              llvm::ArrayRef<unsigned> binding) {
+  Canon canon;
+  for (auto [group, meshDigit] : llvm::zip_equal(plan.groups, binding))
+    canon.push_back(
+        {group.prime, group.axes, program.meshDigits[meshDigit].linkClass});
+  llvm::sort(canon);
+  return canon;
+}
+
+llvm::SmallVector<Move> singleMoves(const DigitProgram &program,
+                                    const Plan &plan,
+                                    llvm::ArrayRef<unsigned> binding) {
+  llvm::SmallVector<unsigned> order =
+      llvm::to_vector(llvm::seq<unsigned>(0, plan.groups.size()));
+  llvm::sort(order, [&](unsigned lhs, unsigned rhs) {
+    return std::tie(plan.groups[lhs], lhs) < std::tie(plan.groups[rhs], rhs);
+  });
+
+  std::set<Canon> seen{canonOf(program, plan, binding)};
+  llvm::SmallVector<Move> moves;
+  for (unsigned group : order) {
+    unsigned from = binding[group];
+    const MeshDigit &own = program.meshDigits[from];
+    for (auto [to, digit] : llvm::enumerate(program.meshDigits)) {
+      if (digit.prime != own.prime || digit.linkClass == own.linkClass)
+        continue;
+      Move move{{group}, Binding(binding)};
+      if (const unsigned *partner = llvm::find(binding, to);
+          partner != binding.end()) {
+        unsigned partnerGroup = partner - binding.begin();
+        move.groups.push_back(partnerGroup);
+        move.trial[partnerGroup] = from;
+      }
+      move.trial[group] = to;
+      if (seen.insert(canonOf(program, plan, move.trial)).second)
+        moves.push_back(std::move(move));
+    }
+  }
+  return moves;
+}
+
+bool speedsCritical(const Machine &machine, const EventList &events,
+                    const ModelRecord &model, llvm::ArrayRef<unsigned> binding,
+                    const Move &move) {
+  for (unsigned group : move.groups) {
+    unsigned oldDigit = binding[group];
+    unsigned oldAxis = machine.digitLevel[oldDigit];
+    unsigned newAxis = machine.digitLevel[move.trial[group]];
+    double before = 0;
+    double after = 0;
+    for (unsigned index : model.critical) {
+      const Event &event = events.events[index];
+      const auto *comm = std::get_if<CommEvent>(&event.body);
+      if (!comm || !llvm::is_contained(comm->meshDigits, oldDigit))
+        continue;
+      before += aloneSeconds(machine, event);
+
+      // The step's rounds on the old axis: none when it moves nothing there
+      // (a local slice, a permute's idle atom), one for a permute crossing
+      // several axes (one round per axis crossed), else all of them.
+      double rounds = 0;
+      if (comm->volume[oldAxis] != 0) {
+        if (llvm::count_if(comm->volume,
+                           [](double volume) { return volume != 0; }) > 1)
+          rounds = 1;
+        else if (machine.roundLatency[oldAxis] != 0)
+          rounds = double(comm->latency - machine.launchLatency) /
+                   machine.roundLatency[oldAxis];
+      }
+      Event moved = event;
+      CommEvent &retimed = std::get<CommEvent>(moved.body);
+      retimed.volume[newAxis] += retimed.volume[oldAxis];
+      retimed.volume[oldAxis] = 0;
+      retimed.latency += std::llround(rounds * (machine.roundLatency[newAxis] -
+                                                machine.roundLatency[oldAxis]));
+      after += aloneSeconds(machine, moved);
+    }
+    if (after < before)
+      return true;
+  }
+  return false;
+}
+
+namespace {
+
+// A binding the walk has priced, with what the next descent step's filter and
+// its rollout read.
+struct Point {
+  Binding binding;
+  EventList events;
+  ModelRecord model;
+};
+
+class McpWalk {
+public:
+  McpWalk(const DigitProgram &program, const Machine &machine, const Plan &plan,
+          const WalkHooks &hooks)
+      : program(program), machine(machine), plan(plan), hooks(hooks) {}
+
+  FailureOr<WalkResult> run(llvm::ArrayRef<unsigned> start,
+                            const EventList &startEvents,
+                            const CostRecord &startRecord) {
+    assert(Binding(start) == canonicalBinding(program, plan, start) &&
+           "the start binding is canonical");
+    result.binding = Binding(start);
+    result.record = startRecord;
+    if (plan.groups.empty() || startRecord.infeasible)
+      return std::move(result);
+
+    Point current{Binding(start), startEvents,
+                  criticalPathModel(startEvents, machine)};
+    modelTimes[current.binding] = current.model.time;
+    std::set<Canon> tried{canonOf(program, plan, start)};
+    while (true) {
+      double floor = 1e-9 * result.record.time;
+      FailureOr<std::vector<Point>> path = descend(current, floor);
+      if (failed(path))
+        return failure();
+      unsigned descent = result.paths.size();
+      result.paths.emplace_back();
+      for (const Point &point : *path)
+        result.paths.back().push_back({point.binding, point.model.time});
+
+      size_t whole = path->size();
+      size_t size = whole;
+      bool kept = false;
+      for (; size >= 1; size /= 2) {
+        Point &point = (*path)[size - 1];
+        if (!tried.insert(canonOf(program, plan, point.binding)).second)
+          continue;
+        FailureOr<CostRecord> record =
+            hooks.rollout(point.binding, point.events);
+        if (failed(record))
+          return failure();
+        kept = better(*record, result.record);
+        result.trials.push_back({point.binding, *record, kept, descent});
+        if (kept) {
+          result.binding = point.binding;
+          result.record = std::move(*record);
+          current = std::move(point);
+          break;
+        }
+      }
+      // A descent from the path's end would find nothing, as its last step
+      // did.
+      if (!kept || size == whole)
+        return std::move(result);
+    }
+  }
+
+private:
+  // The model time of a canonical binding, priced on a miss; a fresh price's
+  // events and model go to `fresh`.
+  FailureOr<double> modelTime(const Binding &binding,
+                              std::optional<Point> &fresh) {
+    if (auto found = modelTimes.find(binding); found != modelTimes.end())
+      return found->second;
+    FailureOr<Point> point = pricePoint(binding);
+    if (failed(point))
+      return failure();
+    double time = point->model.time;
+    modelTimes[binding] = time;
+    fresh = std::move(*point);
+    return time;
+  }
+
+  FailureOr<Point> pricePoint(const Binding &binding) {
+    FailureOr<EventList> events = hooks.price(binding);
+    if (failed(events))
+      return failure();
+    ++result.ratings;
+    ModelRecord model = criticalPathModel(*events, machine);
+    return Point{binding, std::move(*events), std::move(model)};
+  }
+
+  // The steepest descent on the model from `from`, gains measured against
+  // `from`'s model time; `from` itself is not on the path.
+  FailureOr<std::vector<Point>> descend(const Point &from, double floor) {
+    std::vector<Point> path;
+    double base = from.model.time;
+    double value = 0;
+    unsigned rated = 0;
+    while (rated < kPathRatings) {
+      const Point &at = path.empty() ? from : path.back();
+      std::optional<double> bestGain;
+      Binding bestBinding;
+      std::optional<Point> bestPoint;
+      for (const Move &move : singleMoves(program, plan, at.binding)) {
+        if (!speedsCritical(machine, at.events, at.model, at.binding, move))
+          continue;
+        ++rated;
+        Binding trial = canonicalBinding(program, plan, move.trial);
+        std::optional<Point> fresh;
+        FailureOr<double> time = modelTime(trial, fresh);
+        if (failed(time))
+          return failure();
+        double gain = base - *time;
+        if (gain > value + floor && (!bestGain || gain > *bestGain)) {
+          bestGain = gain;
+          bestBinding = std::move(trial);
+          bestPoint = std::move(fresh);
+        }
+      }
+      if (!bestGain)
+        break;
+      // A binding rated earlier in the walk has only its time cached.
+      if (!bestPoint) {
+        FailureOr<Point> point = pricePoint(bestBinding);
+        if (failed(point))
+          return failure();
+        bestPoint = std::move(*point);
+      }
+      value = *bestGain;
+      path.push_back(std::move(*bestPoint));
+    }
+    return std::move(path);
+  }
+
+  const DigitProgram &program;
+  const Machine &machine;
+  const Plan &plan;
+  const WalkHooks &hooks;
+  WalkResult result;
+  std::map<Binding, double> modelTimes;
+};
+
+} // namespace
+
+FailureOr<WalkResult>
+mcpWalk(const DigitProgram &program, const Machine &machine, const Plan &plan,
+        llvm::ArrayRef<unsigned> start, const EventList &startEvents,
+        const CostRecord &startRecord, const WalkHooks &hooks) {
+  return McpWalk(program, machine, plan, hooks)
+      .run(start, startEvents, startRecord);
+}
+
+} // namespace mlir::enzyme::distributed::lns
