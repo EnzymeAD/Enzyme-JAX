@@ -142,6 +142,54 @@ std::optional<std::string> legality(const DigitProgram &program,
 Binding canonicalBinding(const DigitProgram &program, const Plan &plan,
                          llvm::ArrayRef<unsigned> binding);
 
+// Plan moves: the single-digit edits every destroy and repair is built from.
+// A group index equal to `plan.groups.size()` stands for a new group.
+
+// An unsharded digit of an axis. Digits of one axis and prime are
+// interchangeable, so the pair names any of them.
+struct Digit {
+  unsigned axis;
+  uint64_t prime;
+};
+
+// A sharded digit: the digit of `axis` in `plan.groups[group]`.
+struct ShardedDigit {
+  unsigned axis;
+  unsigned group;
+};
+
+// The groups a digit of `digit.axis` and `digit.prime` may join in the legal
+// `plan`, in group order, then a new group while the plan has fewer groups of
+// that prime than mesh digits of it. Empty when every such digit of the axis
+// is sharded. A group holding the axis itself is excluded, since an axis
+// conflicts with itself.
+llvm::SmallVector<unsigned> legalGroups(const DigitProgram &program,
+                                        const Plan &plan, Digit digit);
+
+// The unsharded digits of the legal `plan` with at least one legal group, each
+// with those groups: axes in `program.axes` order, primes rising within one.
+llvm::SmallVector<std::pair<Digit, llvm::SmallVector<unsigned>>>
+addable(const DigitProgram &program, const Plan &plan);
+
+// The sharded digits of `plan`: groups in order, axes rising within one.
+llvm::SmallVector<ShardedDigit> shardedDigits(const Plan &plan);
+
+// `plan` with `digit` added to `group`, which must be one of
+// legalGroups(program, plan, digit).
+Plan add(const DigitProgram &program, const Plan &plan, Digit digit,
+         unsigned group);
+
+// `plan` without `digits`, which index `plan`'s groups as given; the groups
+// left empty are deleted and the others keep their order.
+Plan drop(const Plan &plan, llvm::ArrayRef<ShardedDigit> digits);
+
+// A binding for the legal `plan` that is a function of its id: groups, visited
+// in planId order, each take the lowest-numbered free mesh digit of their
+// prime, and the result is put in canonical form. A plan met again in another
+// group order thus gets the same binding and so the same price. The search
+// currently uses this binding for every plan; bindings are not yet priced.
+Binding firstFitBinding(const DigitProgram &program, const Plan &plan);
+
 // The detached factors bound plans are written with, built once per search
 // and alive for as long as the decisions that read them:
 //  - per mesh digit, its subfactor of its physical axis;

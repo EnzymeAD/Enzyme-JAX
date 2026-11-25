@@ -1269,7 +1269,7 @@ def PrintPlanDigitsPass
     : Pass<"distributed-print-plan-digits", "::mlir::ModuleOp"> {
   let summary = "Debug pass: reports the plan search's view of the program "
                 "and, given a plan, its legality, id and canonical binding, "
-                "and the plan's leaf.";
+                "the plan's leaf and its single-digit edits.";
   let description = [{
     Reads the program as the plan search does (lns::DigitProgram) and reports
     it as remarks. On each logical axis the search sees, in its order:
@@ -1316,6 +1316,24 @@ def PrintPlanDigitsPass
     listing the differences. Writing the leaf adds a GetPhysicalMeshAxes to
     the module when none is left.
 
+    With `moves` (which needs a legal `plan`, else it is an error), one more
+    remark on the module gives the plan's single-digit edits (lns::addable,
+    lns::add, lns::drop) and its first-fit binding (lns::firstFitBinding),
+    groups indexed as the plan was given and `new` standing for a new group:
+
+      moves
+        sharded [<axis>@<group> ...]
+        addable axis <i> prime <q>: groups [<g> ... new]
+        add axis <i> prime <q> at <g|new>: <plan id>
+        drop <axis>@<group>: <plan id>
+        first-fit binding [<m> ...]
+
+    with an `addable` line per unsharded digit that has a legal group, an
+    `add` line per such digit and group, and a `drop` line per sharded digit,
+    dropped alone. Plan ids print as the `id` line does. The first-fit
+    binding gives one mesh digit per group of the plan's id, in id order, so
+    two group orders of one plan print the same binding.
+
     With `machine`, one more remark on the physical mesh gives the machine
     the search shares out (lns::Machine), built with `vector-width` and
     `event-memory-factor`:
@@ -1358,6 +1376,9 @@ def PrintPlanDigitsPass
     Option<"leaf", "leaf", "bool", "false",
            "Write the bound plan of `plan` and `binding` as a leaf, price it, "
            "and check its parts against the IR with the plan applied.">,
+    Option<"moves", "moves", "bool", "false",
+           "Report the single-digit edits of `plan` and its first-fit "
+           "binding.">,
     Option<"machine", "machine", "bool", "false",
            "Report the machine the plan search reads from the physical mesh.">,
     Option<"order", "order", "bool", "false",

@@ -1,6 +1,8 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=1,3" %s -o /dev/null 2>&1 | FileCheck %s
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=1 binding=0 leaf=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=LEAF-UNIT
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=1,3 binding=0 leaf=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=LEAF-SHARED
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=1 moves=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=MOVES-SHARED
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=1,3;2 moves=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=MOVES-DROP
 
 // digits_unit_slot_conflicts: a derivation unit's logical axes conflict only
 // as its recorded slot conflicts say (see unit_slot_conflicts.mlir), which need
@@ -31,6 +33,22 @@
 // LEAF-SHARED: logical axis 3: [2@0, 16 local]
 // LEAF-SHARED-NEXT: cost: kernels {{.*}} collectives
 // LEAF-SHARED: remark: leaf parts match the applied IR
+
+// moves_shared: axis 3 conflicts with nothing else, so it may join axis 1's
+// group as well as start a new one; the other axes may only start one.
+// MOVES-SHARED: remark: moves{{$}}
+// MOVES-SHARED: addable axis 2 prime 2: groups [new]
+// MOVES-SHARED-NEXT: addable axis 3 prime 2: groups [0 new]
+// MOVES-SHARED: add axis 3 prime 2 at 0: [2:{1,3}]
+// MOVES-SHARED-NEXT: add axis 3 prime 2 at new: [2:{1} 2:{3}]
+
+// moves_drop: dropping one axis of a shared group keeps the group with the
+// other; dropping the only axis of a group deletes it.
+// MOVES-DROP: remark: moves{{$}}
+// MOVES-DROP-NEXT: sharded [1@0 3@0 2@1]
+// MOVES-DROP: drop 1@0: [2:{2} 2:{3}]
+// MOVES-DROP-NEXT: drop 3@0: [2:{1} 2:{2}]
+// MOVES-DROP-NEXT: drop 2@1: [2:{1,3}]
 func.func @main(%a: tensor<64xcomplex<f32>>) -> tensor<64xcomplex<f32>> {
   %0 = stablehlo.fft %a, type = FFT, length = [64] : (tensor<64xcomplex<f32>>) -> tensor<64xcomplex<f32>>
   return %0 : tensor<64xcomplex<f32>>

@@ -6,6 +6,10 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0;;1" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EMPTY
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=1 binding=0 leaf=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=LEAF-ONE-GROUP
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=2;2 binding=2,0 leaf=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=LEAF-TWO-DIGITS
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=1 moves=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=MOVES-CONFLICT
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0;1;2 moves=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=MOVES-FULL
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=1;2;0 moves=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=MOVES-FIRST-FIT-ORDER
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0;2;1 moves=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=MOVES-FIRST-FIT-ORDER
 
 // The plan search's view of a matmul on a 2x4 mesh, and the algebra of plans
 // over it. Each RUN line is one case, named by its check prefix. Logical axes
@@ -58,6 +62,32 @@
 // LEAF-TWO-DIGITS: logical axis 2: [2@0, 2@2, 8 local]
 // LEAF-TWO-DIGITS-NEXT: cost: kernels {{.*}} collectives
 // LEAF-TWO-DIGITS: remark: leaf parts match the applied IR
+
+// moves_conflict: the three axes all conflict, so beside the sharded digit of
+// axis 1 every unsharded digit, axis 1's next one included, may only start a
+// new group.
+// MOVES-CONFLICT: remark: moves{{$}}
+// MOVES-CONFLICT-NEXT: sharded [1@0]
+// MOVES-CONFLICT-NEXT: addable axis 0 prime 2: groups [new]
+// MOVES-CONFLICT-NEXT: addable axis 1 prime 2: groups [new]
+// MOVES-CONFLICT-NEXT: addable axis 2 prime 2: groups [new]
+// MOVES-CONFLICT-NEXT: add axis 0 prime 2 at new: [2:{0} 2:{1}]
+// MOVES-CONFLICT-NEXT: add axis 1 prime 2 at new: [2:{1} 2:{1}]
+// MOVES-CONFLICT-NEXT: add axis 2 prime 2 at new: [2:{1} 2:{2}]
+// MOVES-CONFLICT-NEXT: drop 1@0: []
+
+// moves_full: with all three mesh digits used and every group holding a
+// conflicting axis, the remaining digits of axes 1 and 2 have no legal group.
+// MOVES-FULL: remark: moves{{$}}
+// MOVES-FULL-NEXT: sharded [0@0 1@1 2@2]
+// MOVES-FULL-NOT: add
+// MOVES-FULL-NEXT: drop 0@0: [2:{1} 2:{2}]
+
+// moves_first_fit_order: one plan given in two group orders gets one binding,
+// listed per group of its id: groups take mesh digits in id order, so group
+// {0} takes mesh digit 0, then {1} and {2} the two of physical axis 1.
+// MOVES-FIRST-FIT-ORDER: id [2:{0} 2:{1} 2:{2}]
+// MOVES-FIRST-FIT-ORDER: first-fit binding [0 1 2]
 func.func @main(%a: tensor<2x16xf32>, %b: tensor<16x32xf32>) -> tensor<2x32xf32> {
   %0 = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0] : (tensor<2x16xf32>, tensor<16x32xf32>) -> tensor<2x32xf32>
   return %0 : tensor<2x32xf32>

@@ -244,6 +244,113 @@ Binding canonicalBinding(const DigitProgram &program, const Plan &plan,
   return canonical;
 }
 
+llvm::SmallVector<unsigned> legalGroups(const DigitProgram &program,
+                                        const Plan &plan, Digit digit) {
+  assert(!legality(program, plan) && "the plan is legal");
+  std::map<std::pair<unsigned, uint64_t>, unsigned> sharded = counts(plan);
+  auto found = sharded.find({digit.axis, digit.prime});
+  unsigned shardedCount = found == sharded.end() ? 0 : found->second;
+  if (shardedCount >= program.digitCount(digit.axis, digit.prime))
+    return {};
+
+  llvm::SmallVector<unsigned> legal;
+  unsigned groupsOfPrime = 0;
+  for (auto [index, group] : llvm::enumerate(plan.groups)) {
+    if (group.prime != digit.prime)
+      continue;
+    ++groupsOfPrime;
+    // The conflicts hold the axis itself, so this also excludes a group that
+    // already holds a digit of it.
+    if (llvm::none_of(group.axes, [&](unsigned other) {
+          return program.conflict(digit.axis, other);
+        }))
+      legal.push_back(index);
+  }
+  if (groupsOfPrime < program.meshDigitCount(digit.prime))
+    legal.push_back(plan.groups.size());
+  return legal;
+}
+
+llvm::SmallVector<std::pair<Digit, llvm::SmallVector<unsigned>>>
+addable(const DigitProgram &program, const Plan &plan) {
+  llvm::SmallVector<std::pair<Digit, llvm::SmallVector<unsigned>>> found;
+  for (auto [index, axis] : llvm::enumerate(program.axes)) {
+    llvm::SmallVector<uint64_t> primes(axis.primes);
+    llvm::sort(primes);
+    primes.erase(llvm::unique(primes), primes.end());
+    for (uint64_t prime : primes) {
+      Digit digit{static_cast<unsigned>(index), prime};
+      llvm::SmallVector<unsigned> groups = legalGroups(program, plan, digit);
+      if (!groups.empty())
+        found.emplace_back(digit, std::move(groups));
+    }
+  }
+  return found;
+}
+
+llvm::SmallVector<ShardedDigit> shardedDigits(const Plan &plan) {
+  llvm::SmallVector<ShardedDigit> sharded;
+  for (auto [index, group] : llvm::enumerate(plan.groups))
+    for (unsigned axis : group.axes)
+      sharded.push_back({axis, static_cast<unsigned>(index)});
+  return sharded;
+}
+
+Plan add(const DigitProgram &program, const Plan &plan, Digit digit,
+         unsigned group) {
+  assert(llvm::is_contained(legalGroups(program, plan, digit), group) &&
+         "the digit may join the group");
+  Plan added = plan;
+  if (group == added.groups.size()) {
+    added.groups.emplace_back(digit.prime,
+                              llvm::ArrayRef<unsigned>{digit.axis});
+    return added;
+  }
+  Group &target = added.groups[group];
+  llvm::SmallVector<unsigned> axes(target.axes);
+  axes.push_back(digit.axis);
+  target = Group(target.prime, axes);
+  return added;
+}
+
+Plan drop(const Plan &plan, llvm::ArrayRef<ShardedDigit> digits) {
+  Plan dropped = plan;
+  for (ShardedDigit digit : digits) {
+    assert(digit.group < dropped.groups.size() &&
+           llvm::is_contained(dropped.groups[digit.group].axes, digit.axis) &&
+           "each dropped digit is sharded, and dropped once");
+    llvm::erase(dropped.groups[digit.group].axes, digit.axis);
+  }
+  llvm::erase_if(dropped.groups,
+                 [](const Group &group) { return group.axes.empty(); });
+  return dropped;
+}
+
+Binding firstFitBinding(const DigitProgram &program, const Plan &plan) {
+  assert(!legality(program, plan) && "the plan is legal");
+  // Visiting the groups in id order makes the binding a function of the id,
+  // independent of the order the plan lists its groups in.
+  llvm::SmallVector<unsigned> order =
+      llvm::to_vector(llvm::seq<unsigned>(0, plan.groups.size()));
+  llvm::sort(order, [&](unsigned lhs, unsigned rhs) {
+    return std::tie(plan.groups[lhs], lhs) < std::tie(plan.groups[rhs], rhs);
+  });
+
+  llvm::SmallVector<bool> used(program.meshDigits.size(), false);
+  Binding binding(plan.groups.size());
+  for (unsigned group : order) {
+    // Legality allows no more groups of a prime than mesh digits of it, so a
+    // free one is always found.
+    unsigned meshDigit = 0;
+    while (used[meshDigit] ||
+           program.meshDigits[meshDigit].prime != plan.groups[group].prime)
+      ++meshDigit;
+    used[meshDigit] = true;
+    binding[group] = meshDigit;
+  }
+  return canonicalBinding(program, plan, binding);
+}
+
 LeafFactors::LeafFactors(ModuleOp moduleOp, const DigitProgram &program)
     : builder(moduleOp.getContext()), loc(moduleOp.getLoc()) {
   // DigitProgram::build found the unique physical mesh, so this succeeds.

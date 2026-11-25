@@ -71,6 +71,10 @@ struct PrintPlanDigitsPass
       moduleOp.emitError() << "leaf needs a plan and a binding";
       return signalPassFailure();
     }
+    if (moves && plan.empty()) {
+      moduleOp.emitError() << "moves needs a plan";
+      return signalPassFailure();
+    }
     if (plan.empty()) {
       if (!binding.empty()) {
         moduleOp.emitError() << "binding needs a plan";
@@ -89,6 +93,13 @@ struct PrintPlanDigitsPass
       parsedBinding = std::move(*found);
     }
     printPlan(*program, *parsedPlan, parsedBinding);
+    if (moves) {
+      if (lns::legality(*program, *parsedPlan)) {
+        moduleOp.emitError() << "moves needs a legal plan";
+        return signalPassFailure();
+      }
+      printMoves(*program, *parsedPlan);
+    }
     if (!leaf)
       return;
     if (lns::legality(*program, *parsedPlan)) {
@@ -286,6 +297,52 @@ struct PrintPlanDigitsPass
       remark << "\n  canonical binding ["
              << formatList(lns::canonicalBinding(program, given, *givenBinding))
              << "]";
+  }
+
+  // The single-digit edits of `given`, groups indexed as given, and its
+  // first-fit binding, one mesh digit per group of the plan's id. Listing the
+  // binding in id order shows that it is a function of the id: two group
+  // orders of one plan print the same line.
+  void printMoves(const lns::DigitProgram &program, const lns::Plan &given) {
+    auto formatGroup = [&](unsigned group) {
+      return group == given.groups.size() ? std::string("new")
+                                          : std::to_string(group);
+    };
+    auto formatId = [](const lns::Plan &edited) {
+      return formatGroups(lns::planId(edited).groups);
+    };
+    auto formatSharded = [](lns::ShardedDigit digit) {
+      return std::to_string(digit.axis) + "@" + std::to_string(digit.group);
+    };
+
+    InFlightDiagnostic remark = getOperation().emitRemark();
+    remark << "moves";
+    SmallVector<lns::ShardedDigit> sharded = lns::shardedDigits(given);
+    remark << "\n  sharded ["
+           << llvm::join(llvm::map_range(sharded, formatSharded), " ") << "]";
+    auto addableDigits = lns::addable(program, given);
+    for (const auto &[digit, groups] : addableDigits)
+      remark << "\n  addable axis " << digit.axis << " prime " << digit.prime
+             << ": groups ["
+             << llvm::join(llvm::map_range(groups, formatGroup), " ") << "]";
+    for (const auto &[digit, groups] : addableDigits)
+      for (unsigned group : groups)
+        remark << "\n  add axis " << digit.axis << " prime " << digit.prime
+               << " at " << formatGroup(group) << ": "
+               << formatId(lns::add(program, given, digit, group));
+    for (lns::ShardedDigit digit : sharded)
+      remark << "\n  drop " << formatSharded(digit) << ": "
+             << formatId(lns::drop(given, digit));
+    lns::Binding firstFit = lns::firstFitBinding(program, given);
+    SmallVector<unsigned> idOrder =
+        llvm::to_vector(llvm::seq<unsigned>(0, given.groups.size()));
+    llvm::stable_sort(idOrder, [&](unsigned lhs, unsigned rhs) {
+      return given.groups[lhs] < given.groups[rhs];
+    });
+    remark << "\n  first-fit binding ["
+           << formatList(llvm::map_range(
+                  idOrder, [&](unsigned group) { return firstFit[group]; }))
+           << "]";
   }
 
   FailureOr<unsigned> parseIndex(StringRef text, StringRef what, size_t limit) {
