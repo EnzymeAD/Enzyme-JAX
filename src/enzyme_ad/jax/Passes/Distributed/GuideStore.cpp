@@ -195,7 +195,15 @@ SmallVector<MeshCostParams> linkSettings(const CostSetup &setup,
   };
 
   add(atMedianLink(machine));
+  for (size_t sample = 0; sample < samples; ++sample)
+    add(drawLinks(machine, shape.text + "\ndegree " + std::to_string(degree) +
+                               "\nin " + formatLayout(lin) + " out " +
+                               formatLayout(lout) + "\nsample " +
+                               std::to_string(sample)));
+  return settings;
+}
 
+MeshCostParams drawLinks(const MeshCostParams &machine, StringRef seedText) {
   // The machine's prime mesh digits, each by its physical axis, so an axis
   // with more digits is drawn more often.
   SmallVector<size_t> digitAxes;
@@ -203,30 +211,23 @@ SmallVector<MeshCostParams> linkSettings(const CostSetup &setup,
     for ([[maybe_unused]] uint64_t prime :
          getPrimeFactors(machine.axisExtents[axis]))
       digitAxes.push_back(axis);
-  for (size_t sample = 0; sample < samples; ++sample) {
-    // llvm::hash_value isn't stable across runs; the digest is.
-    std::string seedText = shape.text + "\ndegree " + std::to_string(degree) +
-                           "\nin " + formatLayout(lin) + " out " +
-                           formatLayout(lout) + "\nsample " +
-                           std::to_string(sample);
-    uint64_t seed;
-    [[maybe_unused]] bool malformed =
-        StringRef(sha256Hex(seedText)).take_front(16).getAsInteger(16, seed);
-    assert(!malformed && "a SHA-256 digest is hex");
-    std::mt19937_64 random(seed);
-    MeshCostParams drawn = machine;
-    for (size_t axis = 0; axis < machine.numAxes(); ++axis) {
-      if (machine.axisExtents[axis] < 2)
-        continue;
-      // A plain modulus rather than std::uniform_int_distribution, whose
-      // output differs between standard libraries.
-      size_t from = digitAxes[random() % digitAxes.size()];
-      drawn.bandwidth[axis] = machine.bandwidth[from];
-      drawn.roundLatency[axis] = machine.roundLatency[from];
-    }
-    add(std::move(drawn));
+  // llvm::hash_value isn't stable across runs; the digest is.
+  uint64_t seed;
+  [[maybe_unused]] bool malformed =
+      StringRef(sha256Hex(seedText)).take_front(16).getAsInteger(16, seed);
+  assert(!malformed && "a SHA-256 digest is hex");
+  std::mt19937_64 random(seed);
+  MeshCostParams drawn = machine;
+  for (size_t axis = 0; axis < machine.numAxes(); ++axis) {
+    if (machine.axisExtents[axis] < 2)
+      continue;
+    // A plain modulus rather than std::uniform_int_distribution, whose
+    // output differs between standard libraries.
+    size_t from = digitAxes[random() % digitAxes.size()];
+    drawn.bandwidth[axis] = machine.bandwidth[from];
+    drawn.roundLatency[axis] = machine.roundLatency[from];
   }
-  return settings;
+  return drawn;
 }
 
 SmallVector<MeshCostParams> onStandInAxes(ArrayRef<MeshCostParams> settings,
@@ -255,10 +256,12 @@ namespace {
 // module is declared first so it outlives the pricing.
 struct OwnedPathPricing {
   OwnedPathPricing(const CostSetup &setup, const MeshCostParams &params,
-                   std::shared_ptr<TermPricer> termPricer)
+                   std::shared_ptr<TermPricer> termPricer,
+                   std::shared_ptr<RelayoutForms> forms)
       : module(ModuleOp::create(
             UnknownLoc::get(PhysicalMeshOp(setup.mesh).getContext()))),
-        pricing(cloneInto(*module, setup), params, std::move(termPricer)) {}
+        pricing(cloneInto(*module, setup), params, std::move(termPricer),
+                std::move(forms)) {}
 
   static CostSetup cloneInto(ModuleOp module, const CostSetup &setup) {
     OpBuilder builder = OpBuilder::atBlockBegin(module.getBody());
@@ -274,17 +277,25 @@ struct OwnedPathPricing {
 } // namespace
 
 PathPricing &pricingAt(const CostSetup &setup, const MeshCostParams &params) {
-  std::string key = "path pricing\n" + termPricerKey(setup) + "\nsetting " +
-                    meshParamsKey(params);
+  std::string setupKey = termPricerKey(setup);
+  std::string key =
+      "path pricing\n" + setupKey + "\nsetting " + meshParamsKey(params);
+  SetupStates &states = getSetupStates(PhysicalMeshOp(setup.mesh).getContext());
   // Taken before getOrCreate, which holds the lock getTermPricer takes.
   std::shared_ptr<TermPricer> termPricer =
       getTermPricer(setup, /*dumpKernelModulesTo=*/"");
+  // The forms hold no IR, so the settings' pricings share them although each
+  // prices on its own clone of the mesh.
+  std::shared_ptr<RelayoutForms> forms =
+      std::static_pointer_cast<RelayoutForms>(states.getOrCreate(
+          "relayout forms\n" + setupKey, []() -> std::shared_ptr<void> {
+            return std::make_shared<RelayoutForms>();
+          }));
   std::shared_ptr<void> state =
-      getSetupStates(PhysicalMeshOp(setup.mesh).getContext())
-          .getOrCreate(key, [&]() -> std::shared_ptr<void> {
-            return std::make_shared<OwnedPathPricing>(setup, params,
-                                                      termPricer);
-          });
+      states.getOrCreate(key, [&]() -> std::shared_ptr<void> {
+        return std::make_shared<OwnedPathPricing>(setup, params, termPricer,
+                                                  forms);
+      });
   return static_cast<OwnedPathPricing *>(state.get())->pricing;
 }
 

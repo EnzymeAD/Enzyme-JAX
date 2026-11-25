@@ -45,29 +45,62 @@ bool pricesAgree(double first, double second);
 // holding none. The print passes' `plan` option takes this form.
 std::string formatPlan(const FlatPlan &plan);
 
+// The link-free normal forms of relayouts on one cost setup, each built once
+// (KernelCostQuery::relayoutForm) and shared by every PathPricing of the setup,
+// whatever its link setting. Building a form emits and normalizes scratch IR,
+// most of a solve's cost; pricing it at a setting (priceForm) is not.
+//
+// A form is keyed by everything relayoutForm reads besides the setup's mesh:
+// the element type, the term mesh's symbol and digits (axis, stride and
+// extent), and both tensors. So units of one op with different contracts,
+// such as a guide store's stand-ins, share a form whenever they relay the same
+// tensors on the same term mesh. A form that fails to build isn't kept. Not
+// thread-safe.
+class RelayoutForms {
+public:
+  // The element type and the term mesh's symbol, then the mesh digits and both
+  // tensors flattened to integers (see keyOf in PathSolver.cpp).
+  using Key = std::tuple<const void *, const void *, std::vector<int64_t>>;
+  static Key keyOf(const TensorAssignment &from, const TensorAssignment &to,
+                   const TermMesh &termMesh, Type elementType);
+
+  // The normal form of relaying `from` to `to`, none when nothing moves, built
+  // by `query` (under its scratch verification) on first request. Fails with
+  // errors emitted at `op`. The pointer stays valid for the forms' life.
+  FailureOr<const std::optional<NormalizedCollective> *>
+  form(KernelCostQuery &query, const TensorAssignment &from,
+       const TensorAssignment &to, const TermMesh &termMesh, Type elementType,
+       Operation *op);
+
+  // The forms built so far.
+  size_t built() const { return forms.size(); }
+
+private:
+  std::map<Key, std::optional<NormalizedCollective>> forms;
+};
+
 // What a solve prices with, on one cost setup at one set of mesh cost
 // parameters (its link setting):
 // - run prices: each dft and twiddle term through the setup's TermPricer, by
 //   its key, at the assignment the run's layout gives it, memoized in the
 //   shared CostCache's term level (each solve builds its own probes). Kernel
 //   prices don't depend on links, so every setting shares the pricer;
-// - changes and ends: the query's priceRelayout at the setting, memoized here,
-//   so repeated solves re-read them;
+// - changes and ends: each relayout's normal form from `forms`, which settings
+//   of one setup may share, priced at the setting by priceForm and memoized
+//   here, so repeated solves re-read them. This is the price priceRelayout
+//   gives at the setting;
 // - the re-price of the winner: priceFlatPlan through the query.
-//
-// The relayout memo is keyed by everything priceRelayout reads (the two
-// tensors, the term mesh, the element type), so units of one op with
-// different contracts, such as a guide store's stand-ins, share a price
-// exactly when the collective is the same.
 struct PathPricing {
   // At the mesh's own cost parameters.
   explicit PathPricing(const CostSetup &setup);
   // At `params`, one entry per physical axis of the setup's mesh, with
   // `termPricer` the setup's, or getTermPricer's when null. A PathPricing
   // made inside SetupStates::getOrCreate must be given it: getTermPricer
-  // takes the same lock.
+  // takes the same lock. `forms` are shared with other pricings of the setup;
+  // null gives the pricing its own.
   PathPricing(const CostSetup &setup, const MeshCostParams &params,
-              std::shared_ptr<TermPricer> termPricer = nullptr);
+              std::shared_ptr<TermPricer> termPricer = nullptr,
+              std::shared_ptr<RelayoutForms> forms = nullptr);
 
   // The relayout of `unit`'s input held at `from` to it held at `to`, 0 when
   // they are equal.
@@ -78,7 +111,11 @@ struct PathPricing {
   FailureOr<double> enter(const FlatPlanUnit &unit, const Layout &layout);
   FailureOr<double> leave(const FlatPlanUnit &unit, const Layout &layout);
 
+  // The relayouts priced at this pricing's setting so far.
+  size_t priced() const { return relayouts.size(); }
+
   std::shared_ptr<TermPricer> termPricer;
+  std::shared_ptr<RelayoutForms> forms;
   KernelCostQuery query;
 
 private:
@@ -87,12 +124,7 @@ private:
                              const TensorAssignment &from,
                              const TensorAssignment &to);
 
-  // A relayout as priceRelayout reads it: the element type and the term
-  // mesh's symbol, then the mesh digits and both tensors flattened to
-  // integers (see relayout and appendTensor in PathSolver.cpp).
-  using RelayoutKey =
-      std::tuple<const void *, const void *, std::vector<int64_t>>;
-  std::map<RelayoutKey, double> relayouts;
+  std::map<RelayoutForms::Key, double> relayouts;
 };
 
 struct RunProbe;
@@ -165,6 +197,46 @@ struct Solution {
   std::optional<FlatPlanPrice> price;
 };
 
+// A run from lattice point `from` to point `to`, by index into the unit's
+// lattice, and the positions it consumes.
+struct LatticeMove {
+  size_t from, to;
+  SmallVector<Position> positions;
+};
+
+// What a solve of one unit over one alphabet within one budget reads that
+// doesn't depend on links, built once and solved from at any link setting.
+struct PathTables {
+  // The layouts of the given alphabet within the budget, sorted and
+  // deduplicated: a solve never visits an over-budget layout and depends on
+  // the alphabet as a set.
+  SmallVector<Layout> alphabet;
+  // The unit's lattice points in mixed radix, dimension 0 most significant
+  // (the zero point first, the full point last, and a point's index above
+  // that of every point it grows from), and every move between them.
+  SmallVector<Point> points;
+  SmallVector<LatticeMove> moves;
+  // Per move, its run's dft and twiddles at each layout of `alphabet`;
+  // infinite at a layout holding one of the run's positions. Empty with an
+  // empty alphabet.
+  SmallVector<SmallVector<double>> runs;
+
+  // Kernel prices come from `pricing`'s TermPricer, which every setting
+  // shares. Takes the context's DerivationCache, so the caller must not hold
+  // it. Fails, with an error at the unit's op, when a run can't be priced.
+  static FailureOr<PathTables> build(const FlatPlanUnit &unit,
+                                     ArrayRef<Layout> alphabet,
+                                     const PathBudget &budget,
+                                     PathPricing &pricing);
+};
+
+// The cheapest flat plan over `unit` whose every run is at a layout of
+// `tables`' alphabet, priced at `pricing`'s setting. `tables` were built for
+// `unit`, and `pricing` is of the setup they were built on. Otherwise as the
+// overload below, which builds the tables and calls this.
+FailureOr<Solution> solvePath(const FlatPlanUnit &unit,
+                              const PathTables &tables, PathPricing &pricing);
+
 // The cheapest flat plan over `unit` whose every run is at a layout of
 // `alphabet` within `budget`, with the relayouts from the contract's input and
 // to its output. A budget that keeps no layout gives no plan.
@@ -175,8 +247,8 @@ struct Solution {
 // a point. The DP is exact because a run's price depends only on the positions
 // it and the earlier runs consume and on its layout, and a relayout's price
 // only on the two layouts, so the cheapest way into a state never depends on
-// the path that reached it (see buildTables in PathSolver.cpp). The result
-// depends on the alphabet as a set, with ties going to the lower layout.
+// the path that reached it (see PathTables::build in PathSolver.cpp). The
+// result depends on the alphabet as a set, with ties going to the lower layout.
 //
 // Each layout of `alphabet` has one entry per mask digit, its held positions
 // distinct and in range. Fails, with an error at the unit's op, when a price

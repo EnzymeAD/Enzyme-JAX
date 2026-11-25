@@ -226,17 +226,30 @@ FailureOr<double> KernelCostQuery::priceRelayout(
     const TensorAssignment &from, const TensorAssignment &to,
     const TermMesh &termMesh, Type elementType, Operation *op,
     std::shared_ptr<const std::vector<PrimitiveStep>> *steps) {
-  FailureOr<std::optional<NormalizedCollective>> normalized =
-      collectiveFromLayouts(setup.mesh, termMesh, from, to, elementType,
-                            op->getLoc(), /*reduction=*/std::nullopt,
-                            verifyScratch);
-  if (failed(normalized))
+  FailureOr<std::optional<NormalizedCollective>> form =
+      relayoutForm(from, to, termMesh, elementType, op);
+  if (failed(form))
     return failure();
-  if (!*normalized)
+  if (!*form)
     return 0.0;
+  return priceForm(**form, meshParams, op, steps);
+}
+
+FailureOr<std::optional<NormalizedCollective>> KernelCostQuery::relayoutForm(
+    const TensorAssignment &from, const TensorAssignment &to,
+    const TermMesh &termMesh, Type elementType, Operation *op) {
+  return collectiveFromLayouts(setup.mesh, termMesh, from, to, elementType,
+                               op->getLoc(), /*reduction=*/std::nullopt,
+                               verifyScratch);
+}
+
+FailureOr<double>
+priceForm(const NormalizedCollective &form, const MeshCostParams &params,
+          Operation *op,
+          std::shared_ptr<const std::vector<PrimitiveStep>> *steps) {
   bool collectiveCached;
-  CostCache::CollectiveEntry priced = priceNormalized(
-      **normalized, meshParams, op->getContext(), collectiveCached);
+  CostCache::CollectiveEntry priced =
+      priceNormalized(form, params, op->getContext(), collectiveCached);
   if (!priced.cost)
     return op->emitError() << "a relayout of the unit's plan can't be planned: "
                            << priced.unplannable;

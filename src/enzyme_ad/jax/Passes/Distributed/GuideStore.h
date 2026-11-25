@@ -121,12 +121,20 @@ SmallVector<MeshCostParams> linkSettings(const CostSetup &setup,
                                          const Layout &lin, const Layout &lout,
                                          size_t samples);
 
+// `machine` with every physical axis of extent 2 or more given the link (round
+// latency and bandwidth) of a prime mesh digit drawn uniformly from all of
+// `machine`'s digits, seeded by the SHA-256 of `seedText`. linkSettings draws
+// its samples this way.
+MeshCostParams drawLinks(const MeshCostParams &machine, StringRef seedText);
+
 // The one PathPricing of `setup` at `params`, made on first use and kept in
 // the context's SetupStates, on a private clone of the mesh so it never
-// refers to the caller's IR. Every setting shares the setup's TermPricer.
+// refers to the caller's IR. Every setting shares the setup's TermPricer and
+// its RelayoutForms, so a relayout's normal form is built once per setup.
 //
 // Not thread-safe: every caller at `params` gets the same PathPricing, whose
-// query and relayout memo aren't safe to use concurrently.
+// query and relayout memo aren't safe to use concurrently, and the pricings
+// of every setting share the setup's RelayoutForms.
 PathPricing &pricingAt(const CostSetup &setup, const MeshCostParams &params);
 
 // How a store is built. The defaults are untuned.

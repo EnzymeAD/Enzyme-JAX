@@ -1330,6 +1330,23 @@ def PrintFlatPlansPass
     the rounds solved, the last alphabet's size, and the first and final
     costs.
 
+    `settings` (not with `widen` or `brute-force`) solves each unit at
+    several link settings: the mesh's own links, then `settings` - 1 draws of
+    the mesh's links (GuideStore.h drawLinks, seeded by the unit's index in
+    module order and the draw's), listed once each by their parameters. Each
+    setting is solved twice over the same alphabet and budget: from one
+    lns::PathTables built for the unit, with every setting's pricing sharing
+    one lns::RelayoutForms, and afresh, with tables and forms of its own. The
+    two must agree in plan and cost, or the pass fails. The remark is then
+
+        settings <k> forms <b> prices <p> reused <p - b>
+          setting <i> shared <plan> cost <ns> fresh <plan> cost <ns>
+
+    with <b> the normal forms the unit's shared solves built (every unit's
+    shared solves share one set of forms, so a unit may reuse an earlier
+    unit's), <p> the relayouts they priced over all settings, and plans
+    formatted as `plan` takes them (`none` when no plan is legal).
+
     A malformed option, an illegal plan, a layout that doesn't fit a unit, a
     failed check or a unit flat plans don't cover is an error and fails the
     pass. The IR must be bound and is left unchanged.
@@ -1360,7 +1377,10 @@ def PrintFlatPlansPass
            "no limit)">,
     Option<"widen", "widen", "unsigned", "0",
            "Widening rounds after the solve, each adding the one-mask-digit "
-           "changes of the winner's layouts (0: none; not with `brute-force`)">
+           "changes of the winner's layouts (0: none; not with `brute-force`)">,
+    Option<"settings", "settings", "unsigned", "0",
+           "Solve at the mesh's own links and this many minus one seeded "
+           "draws, from shared tables and afresh, and compare (0: off)">
   ];
 }
 

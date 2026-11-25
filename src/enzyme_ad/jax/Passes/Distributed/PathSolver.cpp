@@ -89,9 +89,11 @@ PathPricing::PathPricing(const CostSetup &setup)
     : PathPricing(setup, meshCostParamsFromPhysicalMesh(setup.mesh)) {}
 
 PathPricing::PathPricing(const CostSetup &setup, const MeshCostParams &params,
-                         std::shared_ptr<TermPricer> termPricer)
+                         std::shared_ptr<TermPricer> termPricer,
+                         std::shared_ptr<RelayoutForms> forms)
     : termPricer(termPricer ? std::move(termPricer)
                             : getTermPricer(setup, /*dumpKernelModulesTo=*/"")),
+      forms(forms ? std::move(forms) : std::make_shared<RelayoutForms>()),
       query(setup, params) {}
 
 namespace {
@@ -121,26 +123,52 @@ void appendTensor(std::vector<int64_t> &key, const TensorAssignment &tensor) {
 
 } // namespace
 
+RelayoutForms::Key RelayoutForms::keyOf(const TensorAssignment &from,
+                                        const TensorAssignment &to,
+                                        const TermMesh &termMesh,
+                                        Type elementType) {
+  std::vector<int64_t> flattened{static_cast<int64_t>(termMesh.digits.size())};
+  for (const distributed::MeshDigit &digit : termMesh.digits)
+    llvm::append_range(flattened,
+                       ArrayRef<int64_t>{static_cast<int64_t>(digit.axis),
+                                         digit.stride, digit.extent});
+  appendTensor(flattened, from);
+  appendTensor(flattened, to);
+  return {elementType.getAsOpaquePointer(),
+          termMesh.symbol.getAsOpaquePointer(), std::move(flattened)};
+}
+
+FailureOr<const std::optional<NormalizedCollective> *>
+RelayoutForms::form(KernelCostQuery &query, const TensorAssignment &from,
+                    const TensorAssignment &to, const TermMesh &termMesh,
+                    Type elementType, Operation *op) {
+  Key key = keyOf(from, to, termMesh, elementType);
+  auto found = forms.find(key);
+  if (found != forms.end())
+    return &found->second;
+  FailureOr<std::optional<NormalizedCollective>> built =
+      query.relayoutForm(from, to, termMesh, elementType, op);
+  if (failed(built))
+    return failure();
+  return &forms.emplace(std::move(key), std::move(*built)).first->second;
+}
+
 FailureOr<double> PathPricing::relayout(const FlatPlanUnit &unit,
                                         const TensorAssignment &from,
                                         const TensorAssignment &to) {
   Type elementType =
       cast<ShapedType>(unit.op->getOperand(0).getType()).getElementType();
   const TermMesh &mesh = unit.contract.mesh;
-  std::vector<int64_t> flattened{static_cast<int64_t>(mesh.digits.size())};
-  for (const distributed::MeshDigit &digit : mesh.digits)
-    llvm::append_range(flattened,
-                       ArrayRef<int64_t>{static_cast<int64_t>(digit.axis),
-                                         digit.stride, digit.extent});
-  appendTensor(flattened, from);
-  appendTensor(flattened, to);
-  RelayoutKey key{elementType.getAsOpaquePointer(),
-                  mesh.symbol.getAsOpaquePointer(), std::move(flattened)};
+  RelayoutForms::Key key = RelayoutForms::keyOf(from, to, mesh, elementType);
   auto found = relayouts.find(key);
   if (found != relayouts.end())
     return found->second;
+  FailureOr<const std::optional<NormalizedCollective> *> form =
+      forms->form(query, from, to, mesh, elementType, unit.op);
+  if (failed(form))
+    return failure();
   FailureOr<double> price =
-      query.priceRelayout(from, to, mesh, elementType, unit.op);
+      **form ? priceForm(***form, query.getMeshParams(), unit.op) : 0.0;
   if (succeeded(price))
     relayouts.emplace(std::move(key), *price);
   return price;
@@ -196,18 +224,12 @@ SmallVector<Point> latticePoints(const FlatPlanUnit &unit) {
   return points;
 }
 
-// A run from point `from` to point `to`, by index into the lattice.
-struct Move {
-  size_t from, to;
-  SmallVector<Position> positions;
-};
-
 // Every lattice move: `to` grows from `from` in at least one dimension and
 // shrinks in none. Each is a block choice or, ending full, the last level's
 // base step, so every move is a run some plan can take.
-SmallVector<Move> latticeMoves(const FlatPlanUnit &unit,
-                               ArrayRef<Point> points) {
-  SmallVector<Move> moves;
+SmallVector<LatticeMove> latticeMoves(const FlatPlanUnit &unit,
+                                      ArrayRef<Point> points) {
+  SmallVector<LatticeMove> moves;
   for (auto [from, start] : llvm::enumerate(points))
     for (size_t to = from + 1; to < points.size(); ++to) {
       const Point &end = points[to];
@@ -261,8 +283,9 @@ bool isZeroPoint(const Point &point) {
 } // namespace
 
 // The probe derivation a run from `from` to `to` is priced on (see
-// buildTables): its runs end at [from, to, full], an empty first or last run
-// dropped. `run` is the run's index in it and `keys` its terms' interned keys.
+// PathTables::build): its runs end at [from, to, full], an empty first or last
+// run dropped. `run` is the run's index in it and `keys` its terms' interned
+// keys.
 struct RunProbe {
   FlatPlanShape shape;
   size_t run;
@@ -314,16 +337,7 @@ FailureOr<double> priceRun(const FlatPlanUnit &unit, const RunProbe &probe,
   return price;
 }
 
-// The run and end prices a solve reads, per layout of the canonical
-// alphabet. Changes are read lazily through PathPricing::change.
-struct PathTables {
-  // Per lattice move, its run's dft and twiddles at each layout; infinite at
-  // a layout holding one of the run's positions.
-  SmallVector<SmallVector<double>> runs;
-  // From the contract's input to each layout; from each layout to the
-  // contract's output.
-  SmallVector<double> enter, leave;
-};
+} // namespace
 
 // A run's price is the same in every plan that takes it: its dft and twiddle
 // depend on the positions it and the earlier runs consume and on its layout,
@@ -331,17 +345,24 @@ struct PathTables {
 // derivation whose runs end at [from, to, full] (dropping an empty first or
 // last run), laid out by the placement's own holding map. The solve's re-price
 // checks that claim.
-FailureOr<PathTables> buildTables(const FlatPlanUnit &unit,
-                                  ArrayRef<Point> points, ArrayRef<Move> moves,
-                                  ArrayRef<Layout> alphabet,
-                                  PathPricing &pricing) {
+FailureOr<PathTables> PathTables::build(const FlatPlanUnit &unit,
+                                        ArrayRef<Layout> alphabet,
+                                        const PathBudget &budget,
+                                        PathPricing &pricing) {
   MLIRContext *context = unit.op->getContext();
   PathTables tables;
-  for (const Move &move : moves) {
-    RunProbe probe = buildRunProbe(unit, points[move.from], points[move.to]);
-    SmallVector<double> &prices = tables.runs.emplace_back(alphabet.size());
+  tables.alphabet = canonicalAlphabet(unit, alphabet, budget);
+  tables.points = latticePoints(unit);
+  tables.moves = latticeMoves(unit, tables.points);
+  if (tables.alphabet.empty())
+    return tables;
+  for (const LatticeMove &move : tables.moves) {
+    RunProbe probe =
+        buildRunProbe(unit, tables.points[move.from], tables.points[move.to]);
+    SmallVector<double> &prices =
+        tables.runs.emplace_back(tables.alphabet.size());
     DerivationCache::Access derivation = getDerivationCache(context).use();
-    for (auto [index, layout] : llvm::enumerate(alphabet)) {
+    for (auto [index, layout] : llvm::enumerate(tables.alphabet)) {
       if (holdsAny(layout, move.positions)) {
         prices[index] = kInfinity;
         continue;
@@ -353,19 +374,8 @@ FailureOr<PathTables> buildTables(const FlatPlanUnit &unit,
       prices[index] = *price;
     }
   }
-
-  for (const Layout &layout : alphabet) {
-    FailureOr<double> enter = pricing.enter(unit, layout);
-    FailureOr<double> leave = pricing.leave(unit, layout);
-    if (failed(enter) || failed(leave))
-      return failure();
-    tables.enter.push_back(*enter);
-    tables.leave.push_back(*leave);
-  }
   return tables;
 }
-
-} // namespace
 
 FlatPlanPricer::FlatPlanPricer(const FlatPlanUnit &unit, PathPricing &pricing)
     : unit(unit), pricing(pricing) {}
@@ -478,20 +488,38 @@ PlanPeak planPeak(const FlatPlanUnit &unit, const FlatPlan &plan) {
 }
 
 FailureOr<Solution> solvePath(const FlatPlanUnit &unit,
-                              ArrayRef<Layout> givenAlphabet,
-                              PathPricing &pricing, const PathBudget &budget) {
-  SmallVector<Layout> alphabet = canonicalAlphabet(unit, givenAlphabet, budget);
+                              ArrayRef<Layout> alphabet, PathPricing &pricing,
+                              const PathBudget &budget) {
+  FailureOr<PathTables> tables =
+      PathTables::build(unit, alphabet, budget, pricing);
+  if (failed(tables))
+    return failure();
+  return solvePath(unit, *tables, pricing);
+}
+
+FailureOr<Solution> solvePath(const FlatPlanUnit &unit,
+                              const PathTables &tables, PathPricing &pricing) {
+  ArrayRef<Layout> alphabet = tables.alphabet;
+  ArrayRef<Point> points = tables.points;
+  ArrayRef<LatticeMove> moves = tables.moves;
+  assert(points.back() ==
+             Point(unit.numPositions.begin(), unit.numPositions.end()) &&
+         "the tables were built for the unit");
   if (alphabet.empty()) {
     Solution none;
     none.cost = kInfinity;
     return none;
   }
-  SmallVector<Point> points = latticePoints(unit);
-  SmallVector<Move> moves = latticeMoves(unit, points);
-  FailureOr<PathTables> tables =
-      buildTables(unit, points, moves, alphabet, pricing);
-  if (failed(tables))
-    return failure();
+  // The ends depend on links, so they are priced here at the setting.
+  SmallVector<double> enter, leave;
+  for (const Layout &layout : alphabet) {
+    FailureOr<double> entered = pricing.enter(unit, layout);
+    FailureOr<double> left = pricing.leave(unit, layout);
+    if (failed(entered) || failed(left))
+      return failure();
+    enter.push_back(*entered);
+    leave.push_back(*left);
+  }
 
   // Per (point p, layout L):
   // - consumed: the cheapest way to consume up to p with the last run at L;
@@ -525,7 +553,7 @@ FailureOr<Solution> solvePath(const FlatPlanUnit &unit,
   for (size_t point : llvm::make_filter_range(
            order, [&](size_t point) { return point != full; })) {
     if (point == 0) {
-      relaid[point] = tables->enter;
+      relaid[point] = enter;
     } else {
       // Previous layouts sorted by their consumed price at this point, then
       // by index. A change costs at least 0, so once a previous layout's
@@ -563,7 +591,7 @@ FailureOr<Solution> solvePath(const FlatPlanUnit &unit,
     for (size_t index : movesFrom[point]) {
       size_t to = moves[index].to;
       for (size_t layout = 0; layout < numLayouts; ++layout) {
-        double cost = relaid[point][layout] + tables->runs[index][layout];
+        double cost = relaid[point][layout] + tables.runs[index][layout];
         if (cost < consumed[to][layout]) {
           consumed[to][layout] = cost;
           runFrom[to][layout] = point;
@@ -577,7 +605,7 @@ FailureOr<Solution> solvePath(const FlatPlanUnit &unit,
   solution.cost = kInfinity;
   size_t last = 0;
   for (size_t layout = 0; layout < numLayouts; ++layout) {
-    double cost = consumed[full][layout] + tables->leave[layout];
+    double cost = consumed[full][layout] + leave[layout];
     if (cost < solution.cost) {
       solution.cost = cost;
       last = layout;
@@ -625,11 +653,11 @@ FailureOr<BruteForce> bruteForcePaths(const FlatPlanUnit &unit,
                                       const PathBudget &budget) {
   SmallVector<Layout> alphabet = canonicalAlphabet(unit, givenAlphabet, budget);
   SmallVector<Point> points = latticePoints(unit);
-  SmallVector<Move> moves = latticeMoves(unit, points);
+  SmallVector<LatticeMove> moves = latticeMoves(unit, points);
   size_t full = points.size() - 1;
   SmallVector<SmallVector<std::pair<size_t, SmallVector<size_t>>>> legalFrom(
       points.size());
-  for (const Move &move : moves) {
+  for (const LatticeMove &move : moves) {
     SmallVector<size_t> legal;
     for (auto [index, layout] : llvm::enumerate(alphabet))
       if (!holdsAny(layout, move.positions))

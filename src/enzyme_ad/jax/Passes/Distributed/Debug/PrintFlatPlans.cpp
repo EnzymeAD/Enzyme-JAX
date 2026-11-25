@@ -1,13 +1,20 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/FlatPlan.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/GuideStore.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/PathSolver.h"
 
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/Debug.h"
 #include "llvm/Support/FormatVariadic.h"
 
+#include <chrono>
 #include <cmath>
+
+#define DEBUG_TYPE "print-flat-plans"
 
 namespace mlir::enzyme::distributed {
 
@@ -110,6 +117,11 @@ struct PrintFlatPlansPass
                "go with `plan`";
         return signalPassFailure();
       }
+      if (settings != 0) {
+        moduleOp.emitError() << "`settings` compares solves, so it doesn't go "
+                                "with `plan`";
+        return signalPassFailure();
+      }
       FailureOr<FlatPlan> parsed = parsePlan();
       if (failed(parsed)) {
         moduleOp.emitError() << "malformed plan '" << plan
@@ -138,6 +150,11 @@ struct PrintFlatPlansPass
                               "`brute-force` covers, so they don't go together";
       return signalPassFailure();
     }
+    if (settings != 0 && (bruteForce || widen != 0)) {
+      moduleOp.emitError() << "`settings` compares plain solves, so it doesn't "
+                              "go with `brute-force` or `widen`";
+      return signalPassFailure();
+    }
     if (maxBytes.hasValue() && maxBytes.getValue() < 0) {
       moduleOp.emitError() << "`max-bytes` is " << maxBytes.getValue()
                            << ": give a byte count of at least 0";
@@ -156,17 +173,24 @@ struct PrintFlatPlansPass
       return signalPassFailure();
     lns::PathPricing pricing(*setup);
 
+    // The settings' shared solves share one set of forms across every unit,
+    // as pricingAt's pricings do.
+    auto forms = std::make_shared<lns::RelayoutForms>();
     bool ok = true;
-    for (DistributedKernelOp unit : units) {
+    for (auto [index, unit] : llvm::enumerate(units)) {
       FailureOr<FlatPlanUnit> flatUnit = readUnit(unit);
       if (failed(flatUnit)) {
         ok = false;
         continue;
       }
-      ok &= succeeded(
-          parsedPlan
-              ? printGivenPlan(unit, *flatUnit, *parsedPlan, pricing.query)
-              : printSolution(unit, *flatUnit, alphabet, pricing));
+      if (parsedPlan)
+        ok &= succeeded(
+            printGivenPlan(unit, *flatUnit, *parsedPlan, pricing.query));
+      else if (settings != 0)
+        ok &= succeeded(printSettings(unit, *flatUnit, index, alphabet, *setup,
+                                      pricing, forms));
+      else
+        ok &= succeeded(printSolution(unit, *flatUnit, alphabet, pricing));
     }
     if (!ok)
       signalPassFailure();
@@ -244,14 +268,13 @@ struct PrintFlatPlansPass
     return success();
   }
 
-  // Solves `unit` over `alphabet` within the options' budget, widened for
-  // `widen` rounds, and prints the solution, with the brute-force check under
-  // `brute-force`. An unset `alphabet` is every injective layout, or with
-  // `replicated` every layout.
-  LogicalResult
-  printSolution(DistributedKernelOp kernel, const FlatPlanUnit &unit,
-                const std::optional<SmallVector<Layout>> &alphabet,
-                lns::PathPricing &pricing) {
+  // The layouts `unit` is solved over and the options' budget. An unset
+  // `alphabet` is every injective layout, or with `replicated` every layout.
+  // Fails, with an error at the unit's op, when a layout of `alphabet`
+  // doesn't fit the unit or there are too many layouts.
+  FailureOr<std::pair<SmallVector<Layout>, lns::PathBudget>>
+  solveInputs(const FlatPlanUnit &unit,
+              const std::optional<SmallVector<Layout>> &alphabet) {
     SmallVector<Layout> layouts;
     if (alphabet) {
       for (const Layout &layout : *alphabet)
@@ -282,6 +305,21 @@ struct PrintFlatPlansPass
         return failure();
       layouts = std::move(*every);
     }
+    return std::make_pair(std::move(layouts), budget);
+  }
+
+  // Solves `unit` over `alphabet` (as solveInputs reads it) within the
+  // options' budget, widened for `widen` rounds, and prints the solution, with
+  // the brute-force check under `brute-force`.
+  LogicalResult
+  printSolution(DistributedKernelOp kernel, const FlatPlanUnit &unit,
+                const std::optional<SmallVector<Layout>> &alphabet,
+                lns::PathPricing &pricing) {
+    FailureOr<std::pair<SmallVector<Layout>, lns::PathBudget>> inputs =
+        solveInputs(unit, alphabet);
+    if (failed(inputs))
+      return failure();
+    auto &[layouts, budget] = *inputs;
 
     // The brute force goes first so that an alphabet over its cap fails
     // without paying for a solve.
@@ -325,6 +363,109 @@ struct PrintFlatPlansPass
              << "the solve's cost " << formatLatency(solution->cost)
              << " is not the minimum over every flat plan, "
              << formatLatency(bruteForced->minimum);
+    return success();
+  }
+
+  // Solves `unit`, the `index`th in module order, at the mesh's own links and
+  // `settings` - 1 seeded draws, once from shared tables and `forms` and once
+  // afresh per setting, and prints both; fails when they disagree.
+  LogicalResult
+  printSettings(DistributedKernelOp kernel, const FlatPlanUnit &unit,
+                size_t index,
+                const std::optional<SmallVector<Layout>> &alphabet,
+                const CostSetup &setup, lns::PathPricing &ownPricing,
+                const std::shared_ptr<lns::RelayoutForms> &forms) {
+    FailureOr<std::pair<SmallVector<Layout>, lns::PathBudget>> inputs =
+        solveInputs(unit, alphabet);
+    if (failed(inputs))
+      return failure();
+    auto &[layouts, budget] = *inputs;
+
+    MeshCostParams machine = meshCostParamsFromPhysicalMesh(setup.mesh);
+    SmallVector<MeshCostParams> linkSettings;
+    SmallVector<std::string> keys;
+    for (size_t draw = 0; draw < settings; ++draw) {
+      MeshCostParams params =
+          draw == 0 ? machine
+                    : lns::drawLinks(machine,
+                                     "flat plan unit " + std::to_string(index) +
+                                         "\ndraw " + std::to_string(draw));
+      std::string key = meshParamsKey(params);
+      if (llvm::is_contained(keys, key))
+        continue;
+      keys.push_back(std::move(key));
+      linkSettings.push_back(std::move(params));
+    }
+
+    using Clock = std::chrono::steady_clock;
+    auto secondsSince = [](Clock::time_point start) {
+      return std::chrono::duration<double>(Clock::now() - start).count();
+    };
+    size_t formsBefore = forms->built();
+    SmallVector<std::unique_ptr<lns::PathPricing>> shared;
+    for (const MeshCostParams &params : linkSettings)
+      shared.push_back(std::make_unique<lns::PathPricing>(
+          setup, params, ownPricing.termPricer, forms));
+    auto start = Clock::now();
+    FailureOr<lns::PathTables> tables =
+        lns::PathTables::build(unit, layouts, budget, *shared.front());
+    if (failed(tables))
+      return failure();
+    LLVM_DEBUG(llvm::dbgs() << "print-flat-plans: unit " << index
+                            << " tables over " << tables->alphabet.size()
+                            << " layouts in " << secondsSince(start) << " s\n");
+    std::vector<lns::Solution> sharedSolutions;
+    for (auto [setting, pricing] : llvm::enumerate(shared)) {
+      start = Clock::now();
+      FailureOr<lns::Solution> solution =
+          lns::solvePath(unit, *tables, *pricing);
+      if (failed(solution))
+        return failure();
+      LLVM_DEBUG(llvm::dbgs() << "print-flat-plans: unit " << index
+                              << " shared solve at setting " << setting
+                              << " in " << secondsSince(start) << " s, "
+                              << forms->built() << " forms\n");
+      sharedSolutions.push_back(std::move(*solution));
+    }
+
+    size_t priced = 0;
+    for (const std::unique_ptr<lns::PathPricing> &pricing : shared)
+      priced += pricing->priced();
+    InFlightDiagnostic remark = kernel.emitRemark();
+    size_t built = forms->built() - formsBefore;
+    assert(built <= priced && "every form built was priced");
+    remark << "settings " << linkSettings.size() << " forms " << built
+           << " prices " << priced << " reused " << priced - built;
+    auto formatSolved = [](const lns::Solution &solution) {
+      return (solution.plan.runs.empty() ? std::string("none")
+                                         : lns::formatPlan(solution.plan)) +
+             " cost " + formatLatency(solution.cost);
+    };
+    for (auto [setting, params, sharedSolution] :
+         llvm::enumerate(linkSettings, sharedSolutions)) {
+      lns::PathPricing fresh(setup, params, ownPricing.termPricer);
+      start = Clock::now();
+      FailureOr<lns::Solution> freshSolution =
+          lns::solvePath(unit, layouts, fresh, budget);
+      if (failed(freshSolution))
+        return failure();
+      LLVM_DEBUG(llvm::dbgs() << "print-flat-plans: unit " << index
+                              << " fresh solve at setting " << setting << " in "
+                              << secondsSince(start) << " s\n");
+      remark << "\n  setting " << setting << " shared "
+             << formatSolved(sharedSolution) << " fresh "
+             << formatSolved(*freshSolution);
+      if (lns::formatPlan(sharedSolution.plan) !=
+              lns::formatPlan(freshSolution->plan) ||
+          !lns::pricesAgree(sharedSolution.cost, freshSolution->cost)) {
+        remark.report();
+        return unit.op->emitError()
+               << "at link setting " << setting
+               << ", the solve from shared tables and forms gives "
+               << formatSolved(sharedSolution) << " but a fresh solve gives "
+               << formatSolved(*freshSolution);
+      }
+    }
     return success();
   }
 };

@@ -8,6 +8,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/CostBackend.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/CostCache.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/NormalizedCollective.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
 
 #include <memory>
@@ -189,6 +190,15 @@ unitCacheKey(DistributedKernelOp unit, const TermAssignment &contract,
 // numbering: the id strides of `setup`'s physical axes.
 std::string meshStridesKey(const CostSetup &setup);
 
+// The latency of the relayout whose normal form is `form` (relayoutForm) on a
+// mesh with `params`, through priceNormalized. A non-null `steps` receives the
+// collective's plan steps. Fails with an error at `op` when the collective
+// can't be planned.
+FailureOr<double>
+priceForm(const NormalizedCollective &form, const MeshCostParams &params,
+          Operation *op,
+          std::shared_ptr<const std::vector<PrimitiveStep>> *steps = nullptr);
+
 // Prices a kernel's lowered single-device program through the shared
 // CostCache, without lowering the module the kernel sits in.
 //
@@ -278,6 +288,17 @@ public:
       const TensorAssignment &from, const TensorAssignment &to,
       const TermMesh &termMesh, Type elementType, Operation *op,
       std::shared_ptr<const std::vector<PrimitiveStep>> *steps = nullptr);
+
+  // The normal form of the collective relaying `from` to `to`, the one
+  // priceRelayout prices, built in scratch IR under the query's scratch
+  // verification; none when nothing moves. It reads no link parameters, so
+  // one form serves every link setting. Fails, with errors at `op`, when it
+  // can't be built.
+  FailureOr<std::optional<NormalizedCollective>>
+  relayoutForm(const TensorAssignment &from, const TensorAssignment &to,
+               const TermMesh &termMesh, Type elementType, Operation *op);
+
+  const MeshCostParams &getMeshParams() const { return meshParams; }
 
 private:
   // Lowers `kernel` at `reading` in a scratch module and annotates it through
