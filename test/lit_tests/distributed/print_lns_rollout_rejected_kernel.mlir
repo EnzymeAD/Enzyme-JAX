@@ -5,6 +5,12 @@
 // simulates nothing and reports the rejection.
 // CHECK: remark: rollout infeasible: kernel at {{.*}} can't be priced: {{.*}}this operator's dimension 0 is position-dependent and holds a mesh digit
 // CHECK-NOT: remark: rollout time
+
+// negative_heuristics_rejected_kernel: the same infeasible plan has no credit
+// or blame.
+// RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --verify-each --distributed-print-plan-digits="plan=0;2 binding=0,1 heuristics=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=HEURISTICS
+// HEURISTICS: remark: heuristics infeasible: kernel at {{.*}} can't be priced: {{.*}}this operator's dimension 0 is position-dependent and holds a mesh digit
+// HEURISTICS-NOT: remark: heuristics{{$}}
 module {
   %a_axis = distributed.LogicalMeshAxes 2 : <2>
   %a = axis.factor %a_axis : !distributed.logical_mesh_axis<2><2, 1>

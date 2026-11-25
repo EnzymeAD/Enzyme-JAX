@@ -6,6 +6,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsAssignment.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsMoves.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPartCache.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
@@ -76,6 +77,10 @@ struct PrintPlanDigitsPass
       moduleOp.emitError() << "rollout needs a plan and a binding";
       return signalPassFailure();
     }
+    if (heuristics && (plan.empty() || binding.empty())) {
+      moduleOp.emitError() << "heuristics needs a plan and a binding";
+      return signalPassFailure();
+    }
     if (moves && plan.empty()) {
       moduleOp.emitError() << "moves needs a plan";
       return signalPassFailure();
@@ -139,12 +144,13 @@ struct PrintPlanDigitsPass
       if (failed(printAssignment(*program, *parsedPlan)))
         return signalPassFailure();
     }
-    if (!leaf && !events && !rollout)
+    if (!leaf && !events && !rollout && !heuristics)
       return;
     if (lns::legality(*program, *parsedPlan)) {
-      moduleOp.emitError() << (leaf     ? "leaf"
-                               : events ? "events"
-                                        : "rollout")
+      moduleOp.emitError() << (leaf      ? "leaf"
+                               : events  ? "events"
+                               : rollout ? "rollout"
+                                         : "heuristics")
                            << " needs a legal plan";
       return signalPassFailure();
     }
@@ -154,7 +160,7 @@ struct PrintPlanDigitsPass
       return signalPassFailure();
     if (leaf && failed(printLeaf(*priced)))
       return signalPassFailure();
-    if (!events && !rollout)
+    if (!events && !rollout && !heuristics)
       return;
     FailureOr<lns::ProgramOrder> order = lns::ProgramOrder::build(moduleOp);
     if (failed(order))
@@ -165,9 +171,18 @@ struct PrintPlanDigitsPass
     lns::EventList list = lns::boundEvents(*order, priced->parts, built);
     if (events)
       printEvents(built, list, priced->parts);
-    if (rollout &&
-        failed(printRollout(*program, *order, *parsedPlan, *parsedBinding,
-                            built, list, priced->parts)))
+    if (!rollout && !heuristics)
+      return;
+    FailureOr<lns::CostRecord> record =
+        lns::rollout(list, built, [&] { return moduleOp.emitError(); });
+    if (failed(record))
+      return signalPassFailure();
+    if (rollout)
+      printRollout(*program, *order, *parsedPlan, *parsedBinding, built, list,
+                   *record, priced->parts);
+    if (heuristics &&
+        failed(printHeuristics(*program, *order, *parsedPlan, *parsedBinding,
+                               built, list, *record)))
       return signalPassFailure();
   }
 
@@ -477,23 +492,20 @@ struct PrintPlanDigitsPass
   // its owners, and the rollout's critical path. Times print as whole
   // nanoseconds: a step's sub-nanosecond transfer time is below what the cost
   // model claims.
-  LogicalResult
-  printRollout(const lns::DigitProgram &program, const lns::ProgramOrder &order,
-               const lns::Plan &given, llvm::ArrayRef<unsigned> givenBinding,
-               const lns::Machine &built, const lns::EventList &list,
-               const LeafParts &pricedParts) {
+  void printRollout(const lns::DigitProgram &program,
+                    const lns::ProgramOrder &order, const lns::Plan &given,
+                    llvm::ArrayRef<unsigned> givenBinding,
+                    const lns::Machine &built, const lns::EventList &list,
+                    const lns::CostRecord &record,
+                    const LeafParts &pricedParts) {
     ModuleOp moduleOp = getOperation();
-    FailureOr<lns::CostRecord> record =
-        lns::rollout(list, built, [&] { return moduleOp.emitError(); });
-    if (failed(record))
-      return failure();
-    if (record->infeasible) {
-      moduleOp.emitRemark() << "rollout infeasible: " << *record->infeasible;
-      return success();
+    if (record.infeasible) {
+      moduleOp.emitRemark() << "rollout infeasible: " << *record.infeasible;
+      return;
     }
     auto nanoseconds = [](double value) { return std::llround(value); };
     InFlightDiagnostic remark = moduleOp.emitRemark();
-    remark << "rollout time " << nanoseconds(record->time)
+    remark << "rollout time " << nanoseconds(record.time)
            << " ns, sum of parts "
            << nanoseconds(sumLeafCost(pricedParts).total()) << " ns";
     lns::ModelRecord model = lns::criticalPathModel(list, built);
@@ -501,9 +513,8 @@ struct PrintPlanDigitsPass
            << formatList(model.critical) << "]";
     std::vector<llvm::SmallVector<lns::Owner>> owners = lns::eventOwners(
         list, order, lns::stepAxes(order, program), given, givenBinding, built);
-    std::vector<lns::DelaysByOwner> delays =
-        lns::delaysByOwner(*record, owners);
-    for (auto [op, byOwner] : llvm::zip_equal(record->ops, delays)) {
+    std::vector<lns::DelaysByOwner> delays = lns::delaysByOwner(record, owners);
+    for (auto [op, byOwner] : llvm::zip_equal(record.ops, delays)) {
       const lns::Event &event = list.events[op.event];
       remark << "\n  op " << op.event << ": step " << event.step;
       if (event.term)
@@ -530,7 +541,7 @@ struct PrintPlanDigitsPass
           " ");
       remark << "]";
     }
-    for (const lns::EventRecord &event : record->events) {
+    for (const lns::EventRecord &event : record.events) {
       if (nanoseconds(event.exposed) == 0)
         continue;
       remark << "\n  event " << event.event << ": start "
@@ -546,8 +557,56 @@ struct PrintPlanDigitsPass
           " ");
       remark << "]";
     }
-    remark << "\n  rollout critical [" << formatList(record->criticalPath)
+    remark << "\n  rollout critical [" << formatList(record.criticalPath)
            << "]";
+  }
+
+  // Remarks the credit, blame and net score of each sharded digit of the
+  // bound plan (lns::creditAndBlame), with the unsharded seconds read from the
+  // nothing-sharded plan's events, and each kernel step's seconds. Values
+  // print to six significant digits.
+  LogicalResult printHeuristics(const lns::DigitProgram &program,
+                                const lns::ProgramOrder &order,
+                                const lns::Plan &given,
+                                llvm::ArrayRef<unsigned> givenBinding,
+                                const lns::Machine &built,
+                                const lns::EventList &list,
+                                const lns::CostRecord &record) {
+    ModuleOp moduleOp = getOperation();
+    if (record.infeasible) {
+      moduleOp.emitRemark() << "heuristics infeasible: " << *record.infeasible;
+      return success();
+    }
+    FailureOr<PricedLeaf> nothingSharded = priceLeaf(program, lns::Plan{}, {});
+    if (failed(nothingSharded))
+      return failure();
+    lns::EventList unshardedList =
+        lns::boundEvents(order, nothingSharded->parts, built);
+    std::vector<double> unsharded =
+        unshardedList.infeasible
+            ? std::vector<double>{}
+            : lns::kernelSecondsByStep(order, unshardedList);
+    lns::Heuristics result =
+        lns::creditAndBlame(order, lns::stepAxes(order, program), built, given,
+                            givenBinding, list, record, unsharded);
+    lns::DigitScores net = lns::netScores(result);
+    auto value = [](double seconds) { return formatDouble("%.6g", seconds); };
+    InFlightDiagnostic remark = moduleOp.emitRemark();
+    remark << "heuristics";
+    for (const auto &[digit, credit] : result.credit)
+      remark << "\n  digit " << digit.axis << "@" << digit.group << ": credit "
+             << value(credit) << " blame " << value(result.blame.at(digit))
+             << " net " << value(net.at(digit));
+    for (const lns::StepCredit &step :
+         lns::kernelStepCredits(order, list, record, unsharded)) {
+      remark << "\n  step " << step.step << ": ";
+      if (unsharded.empty())
+        remark << "no baseline";
+      else
+        remark << "unsharded " << value(step.unsharded);
+      remark << " sharded " << value(step.sharded) << " critical "
+             << (step.critical ? 1 : 0);
+    }
     return success();
   }
 

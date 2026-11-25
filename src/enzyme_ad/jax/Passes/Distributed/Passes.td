@@ -837,6 +837,8 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"searchMoves", "search-moves", "unsigned", "5000", "strategy=lns: the cap on moves (one destroy and one repair each), since a search circling among plans met before spends no rollouts. Untuned. Default: 5000">,
     Option<"destroyFraction", "destroy-fraction", "double", "0.3", "strategy=lns: a move unshards between 1 and this share of the current plan's sharded digits. In (0, 1]. Untuned. Default: 0.3">,
     Option<"patience", "patience", "unsigned", "30", "strategy=lns: moves without a new best before the search restarts from a random plan. Untuned. Default: 30">,
+    Option<"lnsDestroys", "lns-destroys", "std::string", "\"random,blamed,color-group,operator-neighborhood\"", "strategy=lns: the destroys a move draws among, uniformly, as a comma list. random: a uniform sample of the current plan's sharded digits. blamed: a sample biased toward digits of low net score: the compute a digit saves on the critical path less the delay its communication causes critical kernels; an infeasible current plan, which has no scores, gets random's sample. color-group: every digit of a uniformly drawn group. operator-neighborhood: every sharded digit a uniformly drawn kernel's slots read. An unknown, empty or repeated name is an error. Main/info.json's lns.destroys counts each kind's uses. Default: every destroy">,
+    Option<"lnsRepairs", "lns-repairs", "std::string", "\"random\"", "strategy=lns: the repairs a move draws among, uniformly, as a comma list. random: a uniform number of uniformly drawn digits added at uniformly drawn legal groups. An unknown, empty or repeated name is an error. Main/info.json's lns.repairs counts each kind's uses. Default: every repair">,
     Option<"finishFraction", "finish-fraction", "double", "0.15", "strategy=lns: the share of search-rollouts held back for the finishing phase, which returns the best plan. In [0, 1). Untuned. Default: 0.15">,
     Option<"searchSamples", "search-samples", "unsigned", "1000", "strategy=mcts: iteration budget of the MCTS search. An iteration that revisits an already-scored node reuses its score rather than evaluating again, so the number of real pricings (Main/info.json's num_candidates_scored) can come in under this value. Default: 1000">,
     Option<"searchSeed", "search-seed", "unsigned", "0", "Random seed of either search, so a run is reproducible from its command line. Default: 0">,
@@ -1732,6 +1734,27 @@ def PrintPlanDigitsPass
     nanoseconds. An infeasible plan gives the remark
     `rollout infeasible: <reason>` instead.
 
+    With `heuristics` (which needs a legal `plan` and a `binding`, else it is
+    an error), the rollout's record gives the credit and blame of each sharded
+    digit (lns::creditAndBlame), as the plan search's blamed destroy ranks
+    them, in one more remark on the module:
+
+      heuristics
+        digit <a>@<g>: credit <ns> blame <ns> net <ns>
+        step <s>: unsharded <ns> sharded <ns> critical <0|1>
+
+    with digits named as `rollout`'s `delays` name them, by group, then axis,
+    and a `step` line per kernel step (a kernel or a unit) in program order:
+    its kernel events' seconds under the nothing-sharded plan and under
+    `plan`, and whether one of them is on the rollout's critical path. A
+    critical step's saving (unsharded less sharded) is split evenly over the
+    sharded digits of its slots' axes as their credit; each critical kernel's
+    delays by owner are their blame; net is credit less blame. Values print
+    to six significant digits. When the nothing-sharded plan is infeasible,
+    each step line says `no baseline` in place of its unsharded seconds and
+    no digit earns credit. An infeasible plan gives the remark
+    `heuristics infeasible: <reason>` instead.
+
     With `walk`, the binding walk (lns::mcpWalk) runs on `plan`, which must be
     legal, or on the plan without groups when `plan` is unset; it starts from
     `binding`, or from the first-fit binding without one, and one more remark
@@ -1820,6 +1843,10 @@ def PrintPlanDigitsPass
            "Report the time of the bound plan of `plan` and `binding` when "
            "one device runs its events, beside its sum of parts and its "
            "critical-path model.">,
+    Option<"heuristics", "heuristics", "bool", "false",
+           "Report the credit, blame and net score of each sharded digit of "
+           "the bound plan of `plan` and `binding`, and each kernel step's "
+           "saving.">,
     Option<"walk", "walk", "bool", "false",
            "Run the binding walk on `plan` from `binding` (first-fit "
            "without one) and report its path, trials and end.">,

@@ -178,6 +178,31 @@ llvm::json::Object cacheLookupsToJson(const PartCache &cache) {
       {"misses", static_cast<int64_t>(cache.getMisses())}};
 }
 
+llvm::json::Object destroyUsesToJson(const Counters &counters) {
+  llvm::json::Object uses;
+  for (DestroyKind kind : kDestroyKinds) {
+    auto found = counters.destroys.find(kind);
+    Counters::DestroyUse use = found == counters.destroys.end()
+                                   ? Counters::DestroyUse{}
+                                   : found->second;
+    uses[destroyName(kind)] = llvm::json::Object{
+        {"used", static_cast<int64_t>(use.used)},
+        {"unavailable", static_cast<int64_t>(use.unavailable)}};
+  }
+  return uses;
+}
+
+llvm::json::Object repairUsesToJson(const Counters &counters) {
+  llvm::json::Object uses;
+  for (RepairKind kind : kRepairKinds) {
+    auto found = counters.repairs.find(kind);
+    unsigned used = found == counters.repairs.end() ? 0 : found->second;
+    uses[repairName(kind)] =
+        llvm::json::Object{{"used", static_cast<int64_t>(used)}};
+  }
+  return uses;
+}
+
 // Writes <root>/Main/info.json once the search has ended.
 LogicalResult writeLnsMainInfo(ModuleOp module, llvm::StringRef root,
                                unsigned numLogicalAxes, const Scored &answer,
@@ -214,6 +239,8 @@ LogicalResult writeLnsMainInfo(ModuleOp module, llvm::StringRef root,
       {"failed", static_cast<int64_t>(counters.failed)},
       {"part_cache", cacheLookupsToJson(partCache)},
       {"median_part_cache", cacheLookupsToJson(medianPartCache)},
+      {"destroys", destroyUsesToJson(counters)},
+      {"repairs", repairUsesToJson(counters)},
       {"assignment",
        llvm::json::Object{
            {"solved", static_cast<int64_t>(counters.assignment.solved)},
@@ -223,6 +250,7 @@ LogicalResult writeLnsMainInfo(ModuleOp module, llvm::StringRef root,
       {"wall_seconds", wallSeconds},
       {"cpu_seconds", llvm::json::Object{
                           {"moves", counters.cpu.moves},
+                          {"heuristics", counters.cpu.heuristics},
                           {"binding", counters.cpu.binding},
                           {"parts", counters.cpu.parts},
                           {"events", counters.cpu.events},
@@ -269,7 +297,9 @@ Evaluator::Evaluator(ModuleOp module, DigitProgram program,
       medianPrepared(preparedAtMedianLink(this->prepared)),
       medianQuery(medianPrepared.setup, medianPrepared.meshParams,
                   dumpKernelModulesTo),
-      order(std::move(order)), machine(std::move(machine)),
+      order(std::move(order)),
+      axesOfSteps(stepAxes(this->order, this->program)),
+      machine(std::move(machine)),
       opAxes(OpAxes::build(this->prepared, this->order, this->program)),
       partCache(this->prepared, query, this->program, opAxes, partCacheMode),
       medianPartCache(medianPrepared, medianQuery, this->program, opAxes,
@@ -544,6 +574,16 @@ FailureOr<Binding> Evaluator::startBinding(const Plan &plan, StartBinding start,
   return std::move(assignment->binding);
 }
 
+FailureOr<EventList> Evaluator::events(const Plan &plan,
+                                       llvm::ArrayRef<unsigned> binding) {
+  // The caller times the read; this only absorbs price's charges.
+  double cpu = 0;
+  FailureOr<Priced> priced = price(plan, binding, cpu, cpu);
+  if (failed(priced))
+    return failure();
+  return std::move(priced->events);
+}
+
 AxisDecisions Evaluator::decisions(const Scored &scored) {
   return leafBindingsOf(program, scored.plan, scored.binding, *factors);
 }
@@ -553,10 +593,15 @@ AxisDecisions Evaluator::decisions(const Scored &scored) {
 //===----------------------------------------------------------------------===//
 
 SearchCore::SearchCore(const Settings &settings, Evaluator &evaluator)
-    : settings(settings), evaluator(evaluator), rng(settings.seed) {}
+    : settings(settings), evaluator(evaluator), rng(settings.seed),
+      neighborhoods(
+          kernelNeighborhoods(evaluator.getOrder(), evaluator.getStepAxes())) {
+  assert(!settings.destroys.empty() && !settings.repairs.empty() &&
+         "the option check refuses empty operator lists");
+}
 
 unsigned SearchCore::uniform(unsigned low, unsigned high) {
-  return std::uniform_int_distribution<unsigned>(low, high)(rng);
+  return lns::uniform(rng, low, high);
 }
 
 FailureOr<const Scored *>
@@ -581,48 +626,95 @@ Plan SearchCore::restartPlan() {
   unsigned digits = 0;
   for (const LogicalAxis &axis : evaluator.getProgram().axes)
     digits += axis.primes.size();
-  return randomRepair(Plan{}, digits);
+  return randomRepair(evaluator.getProgram(), Plan{}, digits, rng);
 }
 
-SearchCore::Draft SearchCore::drawDestroy(const Scored &current) {
+FailureOr<Draft> SearchCore::drawDestroy(const Scored &current) {
+  // A single kind left is taken without a random draw, so a search with one
+  // destroy enabled spends its random numbers only on the size and the destroy.
+  llvm::SmallVector<DestroyKind> choices = settings.destroys;
+  DestroyKind kind;
+  while (true) {
+    assert(!choices.empty() && "some enabled destroy is always available");
+    unsigned index = choices.size() == 1 ? 0 : uniform(0, choices.size() - 1);
+    kind = choices[index];
+    if (available(kind, current))
+      break;
+    ++counters.destroys[kind].unavailable;
+    choices.erase(choices.begin() + index);
+  }
+  ++counters.destroys[kind].used;
+
   unsigned sharded = shardedDigits(current.plan).size();
   unsigned largest = std::max(
       1u, unsigned(std::floor(settings.destroyFraction * double(sharded))));
-  return randomDestroy(current, uniform(1, largest));
+  unsigned size = uniform(1, largest);
+
+  std::optional<DigitScores> net;
+  if (kind == DestroyKind::Blamed && !current.record.infeasible) {
+    FailureOr<const Heuristics *> scores = heuristicsOf(current);
+    if (failed(scores))
+      return failure();
+    net = netScores(**scores);
+  }
+  return destroy(kind, current, size, net ? &*net : nullptr);
+}
+
+bool SearchCore::available(DestroyKind, const Scored &) const { return true; }
+
+Draft SearchCore::destroy(DestroyKind kind, const Scored &current,
+                          unsigned size, const DigitScores *net) {
+  switch (kind) {
+  case DestroyKind::Random:
+    return randomDestroy(current.plan, size, rng);
+  case DestroyKind::Blamed:
+    if (!net)
+      return randomDestroy(current.plan, size, rng);
+    return blamedDestroy(current.plan, *net, size, settings.biasedPickPower,
+                         rng);
+  case DestroyKind::ColorGroup:
+    return colorGroupDestroy(current.plan, rng);
+  case DestroyKind::OperatorNeighborhood:
+    return operatorNeighborhoodDestroy(current.plan, neighborhoods, rng);
+  }
+  llvm_unreachable("unknown destroy kind");
+}
+
+FailureOr<const Heuristics *> SearchCore::heuristicsOf(const Scored &scored) {
+  PlanId id = planId(scored.plan);
+  if (auto found = heuristicsMemo.find(id); found != heuristicsMemo.end())
+    return &found->second;
+  CpuTimer timer(counters.cpu.heuristics);
+  if (!unshardedSeconds) {
+    FailureOr<EventList> events = evaluator.events(Plan{}, Binding{});
+    if (failed(events))
+      return failure();
+    unshardedSeconds = events->infeasible
+                           ? std::vector<double>{}
+                           : kernelSecondsByStep(evaluator.getOrder(), *events);
+  }
+  FailureOr<Heuristics> computed =
+      heuristics(evaluator, scored, *unshardedSeconds);
+  if (failed(computed))
+    return failure();
+  return &heuristicsMemo.emplace(std::move(id), std::move(*computed))
+              .first->second;
 }
 
 Plan SearchCore::repair(const Draft &draft) {
-  return randomRepair(draft.plan, draft.removed);
+  RepairKind kind =
+      settings.repairs.size() == 1
+          ? settings.repairs.front()
+          : settings.repairs[uniform(0, settings.repairs.size() - 1)];
+  ++counters.repairs[kind];
+  switch (kind) {
+  case RepairKind::Random:
+    return randomRepair(evaluator.getProgram(), draft.plan, draft.removed, rng);
+  }
+  llvm_unreachable("unknown repair kind");
 }
 
 const Scored *SearchCore::finish() { return best; }
-
-SearchCore::Draft SearchCore::randomDestroy(const Scored &current,
-                                            unsigned size) {
-  llvm::SmallVector<ShardedDigit> digits = shardedDigits(current.plan);
-  unsigned taken = std::min<unsigned>(size, digits.size());
-  // A partial Fisher-Yates shuffle: the first `taken` digits are a uniform
-  // sample without replacement.
-  for (unsigned index = 0; index < taken; ++index)
-    std::swap(digits[index], digits[uniform(index, digits.size() - 1)]);
-  digits.truncate(taken);
-  return {drop(current.plan, digits), taken};
-}
-
-Plan SearchCore::randomRepair(const Plan &draft, unsigned removed) {
-  const DigitProgram &program = evaluator.getProgram();
-  Plan plan = draft;
-  unsigned additions = uniform(0, removed + 1);
-  for (unsigned added = 0; added < additions; ++added) {
-    auto candidates = addable(program, plan);
-    if (candidates.empty())
-      break;
-    const auto &[digit, groups] = candidates[uniform(0, candidates.size() - 1)];
-    plan = add(program, plan, digit, groups[uniform(0, groups.size() - 1)]);
-  }
-  assert(!legality(program, plan) && "a repair keeps the plan legal");
-  return plan;
-}
 
 FailureOr<const Scored *> SearchCore::run() {
   startTime = std::chrono::steady_clock::now();
@@ -640,8 +732,20 @@ FailureOr<const Scored *> SearchCore::run() {
     ++counters.moves;
     Plan childPlan;
     {
-      CpuTimer timer(counters.cpu.moves);
-      childPlan = repair(drawDestroy(*current));
+      // cpu.moves is the move's time less its heuristics.
+      double moveCpu = 0;
+      double heuristicsBefore = counters.cpu.heuristics;
+      FailureOr<Draft> draft;
+      {
+        CpuTimer timer(moveCpu);
+        draft = drawDestroy(*current);
+        if (succeeded(draft))
+          childPlan = repair(*draft);
+      }
+      counters.cpu.moves +=
+          moveCpu - (counters.cpu.heuristics - heuristicsBefore);
+      if (failed(draft))
+        return failure();
     }
     FailureOr<const Scored *> child = screen(childPlan, *current);
     if (failed(child))

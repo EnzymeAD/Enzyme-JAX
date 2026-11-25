@@ -15,6 +15,18 @@
 // INFEASIBLE_MAIN_INFO-SAME: "infeasible":[[ROLLOUTS:[1-9][0-9]*]],
 // INFEASIBLE_MAIN_INFO-SAME: "rollouts":[[ROLLOUTS]],
 
+
+// Every current plan is infeasible, so it has no credit or blame and the
+// blamed destroy takes the random destroy's sample: a blamed-only search
+// counts every move as blamed and prints what a random-only one prints.
+// RUN: rm -rf %t.blamed.dir && mkdir -p %t.blamed.dir
+// RUN: not enzymexlamlir-opt --verify-each --mlir-print-op-on-diagnostic=false --set-distributed-logging="root=%t.blamed.dir module-name=infmod" --distributed-search-strategies="strategy=lns search-rollouts=20 search-moves=100 lns-destroys=blamed log-progress=true" %s -o /dev/null 2> %t.blamed
+// RUN: not enzymexlamlir-opt --verify-each --mlir-print-op-on-diagnostic=false --distributed-search-strategies="strategy=lns search-rollouts=20 search-moves=100 lns-destroys=random log-progress=true" %s -o /dev/null 2> %t.random
+// RUN: diff %t.blamed %t.random
+// RUN: cat %t.blamed.dir/infmod-*/Main/info.json | FileCheck %s --check-prefix=INFEASIBLE_BLAMED
+// INFEASIBLE_BLAMED: "destroys":{"blamed":{"unavailable":0,"used":[[MOVES:[1-9][0-9]*]]},
+// INFEASIBLE_BLAMED-SAME: "moves":[[MOVES]],
+
 module {
   %a_axis = distributed.LogicalMeshAxes 2 : <2>
   %a = axis.factor %a_axis : !distributed.logical_mesh_axis<2><2, 1>

@@ -6,6 +6,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsMoves.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPartCache.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
@@ -22,6 +23,7 @@
 #include <random>
 #include <string>
 #include <utility>
+#include <vector>
 
 // Plan search by large neighbourhood search (LNS).
 //
@@ -69,6 +71,14 @@ struct Settings {
   // plan is rolled out once, under its start binding.
   bool walk = true;
   StartBinding start = StartBinding::Assignment;
+  // The destroys and repairs a move draws among, uniformly; neither is empty
+  // or repeats a kind.
+  llvm::SmallVector<DestroyKind> destroys{std::begin(kDestroyKinds),
+                                          std::end(kDestroyKinds)};
+  llvm::SmallVector<RepairKind> repairs{std::begin(kRepairKinds),
+                                        std::end(kRepairKinds)};
+  // The blamed destroy's biasedPick power. Untuned.
+  double biasedPickPower = 3.0;
 };
 
 // A plan as evaluated.
@@ -130,8 +140,20 @@ struct Counters {
     unsigned fallbacks = 0;
     unsigned moved = 0;
   } assignment;
+  // Per kind, the moves that used it and, for a destroy, the draws that found
+  // it unavailable and drew again. Restarts use no counted repair.
+  struct DestroyUse {
+    unsigned used = 0;
+    unsigned unavailable = 0;
+  };
+  std::map<DestroyKind, DestroyUse> destroys;
+  std::map<RepairKind, unsigned> repairs;
   struct {
+    // Drawing and applying destroys and repairs, less `heuristics`.
     double moves = 0;
+    // Credit and blame of the plans the blamed destroy ranks: re-reading
+    // their record bindings' events, and the nothing-sharded plan's once.
+    double heuristics = 0;
     // Choosing start bindings: under the assignment, the median parts reads
     // (which lower the kernels they meet first, for the bound reads to
     // share), the unbound events, the charges and the solves.
@@ -213,7 +235,17 @@ public:
   // The factors `scored` decides for each logical axis, to apply the winner.
   AxisDecisions decisions(const Scored &scored);
 
+  // The events of the legal `plan` at `binding`, read as evaluate reads them
+  // (infeasible for a refused unit or a bad part). Fails, with an error
+  // emitted, only on a part-cache=check difference.
+  FailureOr<EventList> events(const Plan &plan,
+                              llvm::ArrayRef<unsigned> binding);
+
   const DigitProgram &getProgram() const { return program; }
+  const ProgramOrder &getOrder() const { return order; }
+  // stepAxes(order, program).
+  llvm::ArrayRef<StepAxes> getStepAxes() const { return axesOfSteps; }
+  const Machine &getMachine() const { return machine; }
   const std::optional<std::string> &getLoggingRoot() const {
     return loggingRoot;
   }
@@ -265,6 +297,7 @@ private:
   PreparedProgram medianPrepared;
   KernelCostQuery medianQuery;
   ProgramOrder order;
+  std::vector<StepAxes> axesOfSteps;
   Machine machine;
   // These hold references to the members above, so they are declared after
   // them. The two caches share `opAxes`, as both programs list the same ops,
@@ -278,11 +311,11 @@ private:
   std::optional<std::string> firstInfeasible;
 };
 
-// One search run: a single current plan and uniform random operators.
+// One search run: a single current plan, and moves drawn uniformly among the
+// enabled destroys and repairs (LnsMoves.h).
 //
 // The hooks are the points where search components can be swapped; each has
-// a contract that any replacement must keep. The current bodies are the
-// simplest choices.
+// a contract that any replacement must keep.
 class SearchCore {
 public:
   SearchCore(const Settings &settings, Evaluator &evaluator);
@@ -294,12 +327,6 @@ public:
   const Counters &getCounters() const { return counters; }
 
 private:
-  // A destroyed plan and how many digits the destroy unsharded.
-  struct Draft {
-    Plan plan;
-    unsigned removed;
-  };
-
   // Hooks.
   // Chooses the start binding a new plan is rolled out under and its binding
   // walk starts from. Must be a function of the plan's PlanId, independent of
@@ -317,22 +344,38 @@ private:
   // The legal plan a restart moves to. Currently a random repair from nothing
   // sharded.
   Plan restartPlan();
-  // Destroys part of `current`, drawing how much. The result must be legal.
-  // Currently the random destroy.
-  Draft drawDestroy(const Scored &current);
-  // Completes a destroyed plan into a legal plan. Currently the random repair.
+  // Destroys part of `current`; the result must be legal. Fails, with an
+  // error emitted, only where heuristicsOf does. Currently:
+  //  - draws a kind uniformly among the enabled destroys; one not available
+  //    for `current` is counted, set aside and another drawn, spending nothing;
+  //  - draws a size of 1 to destroyFraction of the sharded digits, which the
+  //    colour-group and neighbourhood destroys ignore;
+  //  - runs the destroy. An infeasible `current` (a restart can move to one)
+  //    has no credit or blame, so its blamed destroy takes the random
+  //    destroy's sample.
+  FailureOr<Draft> drawDestroy(const Scored &current);
+  // Completes a destroyed plan into a legal plan. Currently a uniformly drawn
+  // enabled repair.
   Plan repair(const Draft &draft);
   // Picks the search's answer once the search phase ends; it must be a plan
   // already evaluated. Currently the best plan.
   const Scored *finish();
 
-  // Operators.
-  // `size` distinct sharded digits of `current`, drawn uniformly (fewer when
-  // fewer exist), unsharded.
-  Draft randomDestroy(const Scored &current, unsigned size);
-  // Up to a uniform draw in [0, removed + 1] digits added one at a time, each
-  // a uniformly drawn addable digit at a uniformly drawn legal group.
-  Plan randomRepair(const Plan &draft, unsigned removed);
+  // Whether `kind` can destroy part of `current`. Every built destroy always
+  // can.
+  bool available(DestroyKind kind, const Scored &current) const;
+  // Runs destroy `kind` on `current`. `net` is current's net scores for the
+  // blamed destroy and null for the others; it is null for an infeasible
+  // `current` too, whose blamed destroy then takes the random destroy's
+  // sample.
+  Draft destroy(DestroyKind kind, const Scored &current, unsigned size,
+                const DigitScores *net);
+  // `scored`'s credit and blame, cached per plan id: a plan's Scored, and so
+  // its record binding, is fixed once evaluated. The nothing-sharded plan's
+  // events are read on first use. `scored` must be feasible. Its CPU goes to
+  // cpu.heuristics. Fails, with an error emitted, only on a part-cache=check
+  // difference.
+  FailureOr<const Heuristics *> heuristicsOf(const Scored &scored);
 
   FailureOr<const Scored *> evaluate(const Plan &plan,
                                      std::optional<unsigned> parentUid);
@@ -342,6 +385,12 @@ private:
   Settings settings;
   Evaluator &evaluator;
   std::mt19937 rng;
+  // kernelNeighborhoods of the evaluator's order.
+  std::vector<llvm::SmallVector<unsigned>> neighborhoods;
+  // kernelSecondsByStep of the nothing-sharded plan, read by the first
+  // heuristicsOf; empty when that plan is infeasible.
+  std::optional<std::vector<double>> unshardedSeconds;
+  std::map<PlanId, Heuristics> heuristicsMemo;
   // When run() began, for the candidate logs' scored_at_ms.
   std::chrono::steady_clock::time_point startTime;
   Counters counters;
@@ -376,8 +425,11 @@ struct LnsOptions {
 // `lns` object of the counters, the budget, CPU seconds per component and for
 // the whole search, the whole search's wall-clock seconds, the part caches'
 // operator lookups (`part_cache` and `median_part_cache`: `hits` and
-// `misses`), and what the start bindings' assignments did (`assignment`:
-// `solved`, `skipped`, `fallbacks` and `moved`).
+// `misses`; `part_cache.hits` includes the heuristics' re-reads of record
+// bindings and of the nothing-sharded plan), what the start bindings'
+// assignments did (`assignment`: `solved`, `skipped`, `fallbacks` and `moved`),
+// and the uses of every built destroy and repair kind, enabled or not
+// (`destroys`: `used` and `unavailable`; `repairs`: `used`).
 FailureOr<LnsWinner> runLnsStrategy(ModuleOp module, const LnsOptions &options);
 
 } // namespace mlir::enzyme::distributed::lns

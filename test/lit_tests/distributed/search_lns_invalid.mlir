@@ -35,13 +35,30 @@
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns finish-fraction=1" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FINISH_ONE
 // FINISH_ONE: error: distributed-search-strategies: finish-fraction must be in [0, 1), got 1
 
+// Operator lists naming an unknown kind, none, an empty name, or one kind
+// twice.
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns lns-destroys=random,greedy" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_DESTROY
+// UNKNOWN_DESTROY: error: distributed-search-strategies: lns-destroys 'random,greedy': unknown 'greedy' (known: random, blamed, color-group, operator-neighborhood)
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns lns-destroys=" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EMPTY_DESTROYS
+// EMPTY_DESTROYS: error: distributed-search-strategies: lns-destroys '': the list is empty
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns lns-destroys=random,,blamed" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EMPTY_NAME
+// EMPTY_NAME: error: distributed-search-strategies: lns-destroys 'random,,blamed': an empty name
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns lns-destroys=blamed,random,blamed" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=REPEATED_DESTROY
+// REPEATED_DESTROY: error: distributed-search-strategies: lns-destroys 'blamed,random,blamed': 'blamed' given twice
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns lns-repairs=greedy" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_REPAIR
+// UNKNOWN_REPAIR: error: distributed-search-strategies: lns-repairs 'greedy': unknown 'greedy' (known: random)
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns lns-repairs=" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EMPTY_REPAIRS
+// EMPTY_REPAIRS: error: distributed-search-strategies: lns-repairs '': the list is empty
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns lns-repairs=random,random" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=REPEATED_REPAIR
+// REPEATED_REPAIR: error: distributed-search-strategies: lns-repairs 'random,random': 'random' given twice
+
 // MCTS options given to the LNS are ignored, with a warning; the search runs.
 // RUN: enzymexlamlir-opt --distributed-search-strategies="strategy=lns search-rollouts=2 search-samples=5 uct-c=1.0 check-parts=all" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=IGNORED_UNDER_LNS
 // IGNORED_UNDER_LNS: warning: distributed-search-strategies: strategy=lns ignores search-samples, uct-c, check-parts
 
 // LNS options given to MCTS are ignored, with a warning; the search runs.
-// RUN: enzymexlamlir-opt --distributed-search-strategies="search-samples=2 search-rollouts=5 patience=3 binding-start=first-fit" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=IGNORED_UNDER_MCTS
-// IGNORED_UNDER_MCTS: warning: distributed-search-strategies: strategy=mcts ignores search-rollouts, patience, binding-start
+// RUN: enzymexlamlir-opt --distributed-search-strategies="search-samples=2 search-rollouts=5 patience=3 binding-start=first-fit lns-destroys=blamed lns-repairs=random" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=IGNORED_UNDER_MCTS
+// IGNORED_UNDER_MCTS: warning: distributed-search-strategies: strategy=mcts ignores search-rollouts, patience, binding-start, lns-destroys, lns-repairs
 
 module {
   %a_axis = distributed.LogicalMeshAxes 2 : <2>

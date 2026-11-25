@@ -1749,6 +1749,15 @@ struct DistributedSearchStrategiesPass
                << "distributed-search-strategies: finish-fraction must be in "
                   "[0, 1), got "
                << general(finishFraction);
+      std::string error;
+      if (!lns::parseDestroyKinds(lnsDestroys, error))
+        return moduleOp.emitError()
+               << "distributed-search-strategies: lns-destroys '" << lnsDestroys
+               << "': " << error;
+      if (!lns::parseRepairKinds(lnsRepairs, error))
+        return moduleOp.emitError()
+               << "distributed-search-strategies: lns-repairs '" << lnsRepairs
+               << "': " << error;
     }
 
     llvm::SmallVector<llvm::StringRef> ignored;
@@ -1776,6 +1785,8 @@ struct DistributedSearchStrategiesPass
       noteIgnored(bindingWalk);
       noteIgnored(partCache);
       noteIgnored(bindingStart);
+      noteIgnored(lnsDestroys);
+      noteIgnored(lnsRepairs);
     }
     if (!ignored.empty())
       moduleOp.emitWarning()
@@ -1797,9 +1808,12 @@ struct DistributedSearchStrategiesPass
     options.settings.walk = bindingWalk;
     options.dumpKernelModulesTo = dumpKernelModulesTo;
     options.failOnBadCandidate = failOnBadCandidate;
-    // checkStrategyOptions has parsed both.
+    // checkStrategyOptions has parsed these.
     options.partCache = *lns::parsePartCacheMode(partCache);
     options.settings.start = *lns::parseStartBinding(bindingStart);
+    std::string error;
+    options.settings.destroys = *lns::parseDestroyKinds(lnsDestroys, error);
+    options.settings.repairs = *lns::parseRepairKinds(lnsRepairs, error);
 
     // The same search-wide logs as MCTS writes, before the search: the
     // candidate logs read the logging ids the logical-axes log stamps.
