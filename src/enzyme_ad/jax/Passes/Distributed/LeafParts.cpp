@@ -152,7 +152,8 @@ FailureOr<PreparedProgram> PreparedProgram::build(ModuleOp module) {
     if (multiplicity == 0)
       return;
     if (auto kernel = dyn_cast<DistributedKernelOp>(op))
-      program.kernels.push_back({kernel, multiplicity});
+      program.kernels.push_back(
+          {kernel, multiplicity, KernelFingerprint::of(kernel)});
     else if (auto collective = dyn_cast<DistributedCollectiveOp>(op))
       program.edges.push_back({collective, multiplicity});
   });
@@ -184,13 +185,14 @@ FailureOr<KernelPart> partOfReading(const KernelReading &reading,
 
 FailureOr<KernelPart> readKernelPart(DistributedKernelOp kernel,
                                      int64_t multiplicity, SlotResolver resolve,
-                                     KernelCostQuery *query) {
+                                     KernelCostQuery *query,
+                                     const KernelFingerprint *fingerprint) {
   FailureOr<KernelReading> reading = meshFromKernel(kernel, resolve);
   if (failed(reading))
     return failure();
   FailureOr<KernelPart> part = partOfReading(*reading, multiplicity);
   if (succeeded(part) && query)
-    part->cost = query->price(kernel, *reading);
+    part->cost = query->price(kernel, *reading, fingerprint);
   return part;
 }
 
@@ -331,7 +333,8 @@ FailureOr<LeafParts> leafParts(const PreparedProgram &program,
   LeafParts parts;
   for (const PreparedProgram::Kernel &prepared : program.kernels) {
     FailureOr<KernelPart> part =
-        readKernelPart(prepared.op, prepared.multiplicity, resolve, &query);
+        readKernelPart(prepared.op, prepared.multiplicity, resolve, &query,
+                       &prepared.fingerprint);
     if (failed(part))
       return failure();
     parts.kernels.push_back(std::move(*part));

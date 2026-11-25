@@ -160,18 +160,30 @@ std::string canonicalSlots(const KernelReading &reading);
 // the kernel when its body module can't be built.
 FailureOr<std::string> kernelFingerprint(DistributedKernelOp kernel);
 
+// kernelFingerprint's result for one kernel, or why it can't be built. It is
+// a function of the op alone, so callers pricing a kernel often build it once.
+struct KernelFingerprint {
+  // kernelFingerprint's digest; empty when it failed.
+  std::optional<std::string> digest;
+  // The errors building it raised, set when `digest` is empty: the kernel's
+  // rejection.
+  std::string error;
+
+  static KernelFingerprint of(DistributedKernelOp kernel);
+};
+
 // The SHA-256 of `text`, in hex: how the cache levels' keys are digested.
 std::string sha256Hex(llvm::StringRef text);
 
 // The key of the derivation unit `unit` in the unit level of the CostCache,
 // at `contract` (assignmentFromIR of its body op), on the mesh, backend and
-// target of `setup` with `meshParams`, for plans from `unitPlans`. Fails with
-// an error on the unit when its fingerprint can't be built.
-FailureOr<std::string> unitCacheKey(DistributedKernelOp unit,
-                                    const TermAssignment &contract,
-                                    const CostSetup &setup,
-                                    const MeshCostParams &meshParams,
-                                    UnitPlans unitPlans);
+// target of `setup` with `meshParams`, for plans from `unitPlans`. A null
+// `fingerprint` (the unit's kernelFingerprint digest) is built here; fails
+// with an error on the unit when it can't be.
+FailureOr<std::string>
+unitCacheKey(DistributedKernelOp unit, const TermAssignment &contract,
+             const CostSetup &setup, const MeshCostParams &meshParams,
+             UnitPlans unitPlans, const std::string *fingerprint = nullptr);
 
 // The part of a cache key that tells meshes of the same shape apart by device
 // numbering: the id strides of `setup`'s physical axes.
@@ -236,8 +248,10 @@ public:
   // What pricing units by explore has done; all zero under UnitPlans::Fixed.
   UnitExploreStats getUnitExploreStats() const;
 
-  // The cost of `kernel`, whose slots `reading` gives (meshFromKernel).
-  KernelCost price(DistributedKernelOp kernel, const KernelReading &reading);
+  // The cost of `kernel`, whose slots `reading` gives (meshFromKernel). A
+  // null `fingerprint` is built here, on every call.
+  KernelCost price(DistributedKernelOp kernel, const KernelReading &reading,
+                   const KernelFingerprint *fingerprint = nullptr);
 
   // The latency of the base case of `entry`, which must have one, lowered on
   // `op` at `assignment`. A non-empty `dumpKernelModulesTo` writes the
@@ -281,8 +295,8 @@ private:
   // collective between its two layouts. A unit with no plan, or a term
   // that can't be lowered or planned, is cached as rejected with the errors
   // raised (UnitCost.cpp).
-  KernelCost priceUnit(DistributedKernelOp kernel,
-                       const KernelReading &reading);
+  KernelCost priceUnit(DistributedKernelOp kernel, const KernelReading &reading,
+                       const KernelFingerprint *fingerprint);
   // The unit whose body op is `op` priced by explore: its key at `contract`
   // looked up (unitQuery, lookup), with the key's opinion read from `reading`,
   // the unit kernel's slots. Fails with errors emitted when the lookup does, so

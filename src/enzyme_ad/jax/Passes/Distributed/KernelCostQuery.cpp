@@ -185,6 +185,15 @@ FailureOr<std::string> kernelFingerprint(DistributedKernelOp kernel) {
   return sha256Hex(text);
 }
 
+KernelFingerprint KernelFingerprint::of(DistributedKernelOp kernel) {
+  ErrorCollector errors(kernel.getContext(),
+                        "the kernel's body module can't be built");
+  FailureOr<std::string> digest = kernelFingerprint(kernel);
+  if (failed(digest))
+    return KernelFingerprint{std::nullopt, errors.str()};
+  return KernelFingerprint{std::move(*digest), ""};
+}
+
 namespace {
 
 // The product, built at `builder`, of the factors of `slot` that take a digit:
@@ -338,19 +347,26 @@ FailureOr<std::string> KernelCostQuery::lower(DistributedKernelOp kernel,
 }
 
 KernelCost KernelCostQuery::price(DistributedKernelOp kernel,
-                                  const KernelReading &reading) {
+                                  const KernelReading &reading,
+                                  const KernelFingerprint *fingerprint) {
   // Checked before the structural cache: a unit and an ordinary kernel with
   // the same text would otherwise share an entry.
   if (kernel->hasAttr(kDerivationUnitAttrName))
-    return priceUnit(kernel, reading);
+    return priceUnit(kernel, reading, fingerprint);
   CostCache &cache = getCostCache(kernel.getContext());
   ErrorCollector errors(kernel.getContext(), "the kernel can't be lowered");
 
-  FailureOr<std::string> fingerprint = kernelFingerprint(kernel);
-  if (failed(fingerprint))
-    return KernelCost{std::nullopt, errors.str(), /*cached=*/false};
+  KernelFingerprint built;
+  if (!fingerprint) {
+    built = KernelFingerprint::of(kernel);
+    fingerprint = &built;
+  }
+  assert((fingerprint->digest || !fingerprint->error.empty()) &&
+         "a fingerprint holds a digest or the errors building it raised");
+  if (!fingerprint->digest)
+    return KernelCost{std::nullopt, fingerprint->error, /*cached=*/false};
   std::string key =
-      sha256Hex(*fingerprint + "\n" + canonicalSlots(reading) + "\n" +
+      sha256Hex(*fingerprint->digest + "\n" + canonicalSlots(reading) + "\n" +
                 setup.backend->name().str() + "\n" + setup.target.cacheKey());
 
   std::optional<CostCache::StructuralEntry> entry = cache.lookupStructural(key);

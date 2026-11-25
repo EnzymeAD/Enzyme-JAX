@@ -42,6 +42,8 @@ struct PreparedProgram {
   struct Kernel {
     DistributedKernelOp op;
     int64_t multiplicity;
+    // KernelFingerprint::of the op, passed to every price of it.
+    KernelFingerprint fingerprint;
   };
   struct Edge {
     DistributedCollectiveOp op;
@@ -110,10 +112,11 @@ struct LeafParts {
 };
 
 // Reads `kernel`'s slots through `resolve`, and prices it through `query`
-// unless that is null.
-FailureOr<KernelPart> readKernelPart(DistributedKernelOp kernel,
-                                     int64_t multiplicity, SlotResolver resolve,
-                                     KernelCostQuery *query = nullptr);
+// unless that is null, with `fingerprint` if given (KernelCostQuery::price).
+FailureOr<KernelPart>
+readKernelPart(DistributedKernelOp kernel, int64_t multiplicity,
+               SlotResolver resolve, KernelCostQuery *query = nullptr,
+               const KernelFingerprint *fingerprint = nullptr);
 
 // The part of `program.edges[index]` at the leaf `resolve` reads, or nullopt
 // when the edge is an identity, as leafParts reads it. Fails, with errors

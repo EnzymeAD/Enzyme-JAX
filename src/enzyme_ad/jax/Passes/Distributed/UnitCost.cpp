@@ -22,14 +22,17 @@ std::string meshStridesKey(const CostSetup &setup) {
   return strides;
 }
 
-FailureOr<std::string> unitCacheKey(DistributedKernelOp unit,
-                                    const TermAssignment &contract,
-                                    const CostSetup &setup,
-                                    const MeshCostParams &meshParams,
-                                    UnitPlans unitPlans) {
-  FailureOr<std::string> fingerprint = kernelFingerprint(unit);
-  if (failed(fingerprint))
-    return failure();
+FailureOr<std::string>
+unitCacheKey(DistributedKernelOp unit, const TermAssignment &contract,
+             const CostSetup &setup, const MeshCostParams &meshParams,
+             UnitPlans unitPlans, const std::string *fingerprint) {
+  FailureOr<std::string> built = failure();
+  if (!fingerprint) {
+    built = kernelFingerprint(unit);
+    if (failed(built))
+      return failure();
+    fingerprint = &*built;
+  }
   return sha256Hex(
       *fingerprint + "\n" +
       mlir::debugString(printTermAssignment(unit.getContext(), contract)) +
@@ -40,7 +43,10 @@ FailureOr<std::string> unitCacheKey(DistributedKernelOp unit,
 }
 
 KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
-                                      const KernelReading &reading) {
+                                      const KernelReading &reading,
+                                      const KernelFingerprint *fingerprint) {
+  assert((!fingerprint || fingerprint->digest || !fingerprint->error.empty()) &&
+         "a fingerprint holds a digest or the errors building it raised");
   MLIRContext *context = kernel.getContext();
   CostCache &cache = getCostCache(context);
   ErrorCollector errors(context, "the derivation unit can't be priced");
@@ -53,9 +59,16 @@ KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
   // A unit is a singleton kernel: its body is the one op and the yield.
   Operation *op = &kernel.getBody().front().front();
   FailureOr<TermAssignment> contract = assignmentFromIR(op, reading);
+  if (succeeded(contract) && fingerprint && !fingerprint->digest) {
+    KernelCost cost{std::nullopt, fingerprint->error, /*cached=*/false};
+    cost.unit = CostCache::UnitEntry();
+    cost.unit->rejection = fingerprint->error;
+    return cost;
+  }
   FailureOr<std::string> key = failure();
   if (succeeded(contract))
-    key = unitCacheKey(kernel, *contract, setup, meshParams, unitPlans);
+    key = unitCacheKey(kernel, *contract, setup, meshParams, unitPlans,
+                       fingerprint ? &*fingerprint->digest : nullptr);
   if (failed(contract) || failed(key)) {
     KernelCost cost{std::nullopt, errors.str(), /*cached=*/false};
     cost.unit = rejected();
