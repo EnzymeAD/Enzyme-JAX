@@ -53,6 +53,10 @@ void ApplyCommonCompareExpressionRewrite::populatePatterns(
   addCommonCompareExpressionRewrite(patterns, getParameter(), *getContext(),
                                     PatternBenefit(getBenefit().value_or(1)));
 }
+void ApplySquareAbsSimplify::populatePatterns(RewritePatternSet &patterns) {
+  addSquareAbsSimplify(patterns, getParameter(), *getContext(),
+                       PatternBenefit(getBenefit().value_or(1)));
+}
 void ApplyNoNanSelfSubSimplify::populatePatterns(RewritePatternSet &patterns) {
   addNoNanSelfSubSimplify(patterns, getParameter(), *getContext(),
                           PatternBenefit(getBenefit().value_or(1)));
