@@ -57,6 +57,7 @@ config.environment["FILECHECK_OPTS"] = "-enable-var-scope"
 if getattr(config, "enable_triton", True):
     config.available_features.add("triton")
 
-if "PYTHONPATH" in os.environ:
-    config.environment["PYTHONPATH"] = os.environ["PYTHONPATH"]
+# Bazel adds Python dependencies to the lit runner's sys.path. The Python
+# subprocess for a RUN line needs those runfiles on its import path too.
+config.environment["PYTHONPATH"] = os.pathsep.join(sys.path)
 config.substitutions.append(("python", sys.executable))
