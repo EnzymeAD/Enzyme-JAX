@@ -1762,6 +1762,10 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     Before AD, optionally detach the common shift of finite row softmax.
     This may change derivative rounding. Run remove-unnecessary-enzyme-ops
     after AD to clean up the marker.
+
+    After combined reverse AD, optionally elide stores to a write-only
+    primal output. The caller guarantees this output is unobserved and
+    disjoint from all other live memory for the entire launch.
   }];
   let dependentDialects = ["mlir::enzyme::EnzymeDialect"];
   let options = [
@@ -1778,7 +1782,9 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     Option<"allowFp16Dot", "allow-fp16-dot", "bool", "false",
            "Allow rounding promoted dot operands to FP16">,
     Option<"detachSoftmaxShift", "detach-softmax-shift", "bool", "false",
-           "Detach the common maximum in a finite row softmax before AD">
+           "Detach the common maximum in a finite row softmax before AD">,
+    ListOption<"discardOutput", "discard-output", "int64_t",
+               "Zero-based write-only pointer arguments to discard">
   ];
 }
 
