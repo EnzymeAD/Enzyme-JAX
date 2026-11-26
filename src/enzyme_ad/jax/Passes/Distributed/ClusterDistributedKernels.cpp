@@ -840,12 +840,15 @@ struct ClusterDistributedKernelsPass
                                    std::move(outputShardings)};
       }
 
-      SmallVector<Value> kernelPartitioningAxes(
-          factorToPartitioningAxisIdx.size());
-      for (const auto &[factor, idx] : factorToPartitioningAxisIdx) {
-        kernelPartitioningAxes[idx] = axis::viewFactorsAsProduct(
-            cast<TV_AxisFactor>(factor), *axis_builder, *axis_loc);
-      }
+      // The map iterates in pointer-hash order, so the products are emitted
+      // from its inverse, in index order, to keep the output deterministic.
+      SmallVector<Value> factorsByIdx(factorToPartitioningAxisIdx.size());
+      for (const auto &[factor, idx] : factorToPartitioningAxisIdx)
+        factorsByIdx[idx] = factor;
+      SmallVector<Value> kernelPartitioningAxes;
+      for (Value factor : factorsByIdx)
+        kernelPartitioningAxes.push_back(axis::viewFactorsAsProduct(
+            cast<TV_AxisFactor>(factor), *axis_builder, *axis_loc));
 
       auto inputShardingsAttr =
           IndexedTensorShardingPerValueAttr::get(ctx, inputShardings);
