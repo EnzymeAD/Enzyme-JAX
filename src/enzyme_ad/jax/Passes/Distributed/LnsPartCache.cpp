@@ -339,6 +339,10 @@ FailureOr<LeafParts> PartCache::read(const Plan &plan,
   Placement placement = placementOf(program, plan, binding);
   auto getView = [&]() -> const LeafBindings & { return view; };
   LeafParts parts;
+  // Every kernel gives a part and every edge at most one, so neither vector
+  // grows past its reserve: a regrowth would copy every KernelPart so far.
+  parts.kernels.reserve(prepared.kernels.size());
+  parts.collectives.reserve(prepared.edges.size());
   for (size_t index : llvm::seq(prepared.kernels.size())) {
     FailureOr<Lookup<KernelPart>> found =
         lookupKernel(index, placement, getView);
