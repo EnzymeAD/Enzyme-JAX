@@ -1775,7 +1775,12 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     and the only result consumer truncates to FP16. Accumulation remains
     FP32. This approximation can overflow, underflow or lose accuracy.
     Apply only to a named function with an appropriate error budget.
+
+    Before AD, optionally detach the common shift of finite row softmax.
+    This may change derivative rounding. Run remove-unnecessary-enzyme-ops
+    after AD to clean up the marker.
   }];
+  let dependentDialects = ["mlir::enzyme::EnzymeDialect"];
   let options = [
     Option<"max_iterations", "max_iterations", "int64_t", "100",
            "Maximum number of greedy rewrite iterations (-1 for no limit)">,
@@ -1788,7 +1793,9 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     ListOption<"readonlyArgs", "readonly-args", "int64_t",
                "Zero-based pointer arguments with immutable pointees">,
     Option<"allowFp16Dot", "allow-fp16-dot", "bool", "false",
-           "Allow rounding promoted dot operands to FP16">
+           "Allow rounding promoted dot operands to FP16">,
+    Option<"detachSoftmaxShift", "detach-softmax-shift", "bool", "false",
+           "Detach the common maximum in a finite row softmax before AD">
   ];
 }
 
