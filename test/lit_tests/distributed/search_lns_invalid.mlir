@@ -43,6 +43,10 @@
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns path-tables=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_PATH_TABLES
 // UNKNOWN_PATH_TABLES: error: distributed-search-strategies: unknown path-tables 'sometimes' (known: on, off, check)
 
+// An unknown unit-estimates mode.
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns unit-estimates=bogus" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_UNIT_ESTIMATES
+// UNKNOWN_UNIT_ESTIMATES: error: distributed-search-strategies: unknown unit-estimates 'bogus' (known: charges, none)
+
 // An unknown start binding.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns binding-start=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_BINDING_START
 // UNKNOWN_BINDING_START: error: distributed-search-strategies: unknown binding-start 'sometimes' (known: assignment, first-fit)
@@ -92,8 +96,8 @@
 // IGNORED_UNDER_LNS: warning: distributed-search-strategies: strategy=lns ignores search-samples, uct-c, check-parts
 
 // The guide's options are ignored under the fixed plans, with a warning.
-// RUN: enzymexlamlir-opt --distributed-search-strategies="strategy=lns search-rollouts=2 unit-budget-doublings=2 finish-level=2 frontier-samples=1 frontier-check=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=GUIDE_IGNORED
-// GUIDE_IGNORED: warning: distributed-search-strategies: strategy=lns ignores unit-budget-doublings, finish-level, frontier-samples, frontier-check
+// RUN: enzymexlamlir-opt --distributed-search-strategies="strategy=lns search-rollouts=2 unit-budget-doublings=2 finish-level=2 frontier-samples=1 frontier-check=true unit-estimates=none" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=GUIDE_IGNORED
+// GUIDE_IGNORED: warning: distributed-search-strategies: strategy=lns ignores unit-budget-doublings, finish-level, frontier-samples, frontier-check, unit-estimates
 
 // LNS options given to MCTS are ignored, with a warning; the search runs.
 // RUN: enzymexlamlir-opt --distributed-search-strategies="search-samples=2 search-rollouts=5 patience=3 binding-start=first-fit lns-destroys=blamed lns-repairs=random unit-budget-doublings=99 frontier-check=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=IGNORED_UNDER_MCTS

@@ -937,7 +937,11 @@ struct PrintGuideStorePass
       return failure();
     lns::Machine machine = lns::Machine::build(
         *findUniquePhysicalMesh(moduleOp), *program, lns::MachineOptions{});
-    lns::ChargeStore store(setup, machine, storeOptions());
+    // Base cases widen as far as the search's default unit budget, or
+    // `tile-doublings` when given.
+    lns::ChargeStore store(
+        setup, machine, storeOptions(),
+        doublings.value_or(GuideUnitOptions{}.budgetDoublings));
     MeshCostParams params = meshCostParamsFromPhysicalMesh(setup.mesh);
     MeshCostParams links = ownLinks ? params : lns::atMedianLink(params);
     lns::FrontierOptions frontierOptions;
@@ -956,17 +960,21 @@ struct PrintGuideStorePass
       const FlatPlanUnit &unit = units[index];
       const std::string &shape = unitShapes[index].text;
       size_t degree = unit.maskDigits.size();
-      FailureOr<lns::UnitCharges> charges = store.read(unit);
+      FailureOr<std::optional<lns::UnitCharges>> charges = store.read(unit);
       if (failed(charges))
         return failure();
-      const lns::ChargeStore::DegreeReading &read =
-          *store.degreeReading(shape, degree);
-      const lns::Reading &reading = read.reading;
-
       llvm::raw_string_ostream os(texts[index]);
       os << "guide store: charges shape " << shapeIndex(unitShapes[index])
-         << " degree " << degree << " tile " << lns::unreplicatedTile(unit)
-         << " witnesses " << read.witnesses.size() << " factor "
+         << " degree " << degree << " tile " << lns::unreplicatedTile(unit);
+      const lns::ChargeStore::DegreeReading *degreeRead =
+          store.degreeReading(shape, degree);
+      if (!degreeRead) {
+        os << " unreadable";
+        continue;
+      }
+      const lns::ChargeStore::DegreeReading &read = *degreeRead;
+      const lns::Reading &reading = read.reading;
+      os << " witnesses " << read.witnesses.size() << " factor "
          << formatValue(reading.factor) << " kernel-per-tile-byte "
          << formatValue(reading.kernelPerTileByte);
 
@@ -986,29 +994,44 @@ struct PrintGuideStorePass
             usedBases.push_back(cell);
           }
         }
-      for (const lns::UnitCharges::Digit &digit : charges->digits)
-        if (digit.base)
-          usedBases.push_back(digit.cell);
+      if (*charges)
+        for (const lns::UnitCharges::Digit &digit : (*charges)->digits)
+          if (digit.base)
+            usedBases.push_back(digit.cell);
       for (const lns::Cell &cell : usedBases) {
         if (!printedBases.insert({shape, cell}).second)
           continue;
-        const lns::Witness &base = *store.baseCase(shape, cell);
-        os << "\n  base " << formatCell(cell) << " tile " << base.tile
-           << " relayouts " << formatLatency(base.relayoutSeconds);
-        printCharge(os, base.digits.front(), "bytes-per-tile-byte");
+        const lns::Witness *base = store.baseCase(shape, cell);
+        os << "\n  base " << formatCell(cell);
+        // A cell with no base case even widened.
+        if (!base) {
+          os << " no plan";
+          continue;
+        }
+        os << " tile " << base->tile;
+        if (base->doublings)
+          os << " doublings " << base->doublings;
+        os << " relayouts " << formatLatency(base->relayoutSeconds);
+        printCharge(os, base->digits.front(), "bytes-per-tile-byte");
       }
 
-      for (auto [digitIndex, digit] : llvm::enumerate(charges->digits)) {
+      // A cell with no base case even widened leaves the unit without an
+      // estimate.
+      if (!*charges) {
+        os << "\n  unreadable";
+        continue;
+      }
+      for (auto [digitIndex, digit] : llvm::enumerate((*charges)->digits)) {
         os << "\n  cell " << digitIndex << " " << formatCell(digit.cell) << " "
            << (digit.base ? "base" : "seen");
         printCharge(os, digit.charge, "bytes");
         os << " link class " << machine.digitLevel[digit.meshDigit];
       }
       double exposed =
-          store.exposed(*charges, [&](unsigned meshDigit) -> lns::Link {
+          store.exposed(**charges, [&](unsigned meshDigit) -> lns::Link {
             return ownLinks ? machine.link(meshDigit) : machine.medianLink();
           });
-      os << "\n  estimate kernel " << formatLatency(charges->kernel)
+      os << "\n  estimate kernel " << formatLatency((*charges)->kernel)
          << " exposed " << formatLatency(exposed);
       if (frontierReferences) {
         FailureOr<lns::FrontierPrice> price = frontiers.price(
@@ -1025,7 +1048,9 @@ struct PrintGuideStorePass
     moduleOp.emitRemark() << "guide store: charges totals readings "
                           << stats.readings << " witnesses " << stats.witnesses
                           << " base-cases " << stats.baseCases << " solves "
-                          << stats.solves << " reads " << stats.reads;
+                          << stats.solves << " reads " << stats.reads
+                          << " seeds-without-plan " << stats.seedsWithoutPlan
+                          << " unreadable " << stats.unreadable;
     DEBUG_WITH_TYPE("charge-store",
                     llvm::dbgs() << "charge store: built in "
                                  << stats.buildSeconds << " s, guide stores in "

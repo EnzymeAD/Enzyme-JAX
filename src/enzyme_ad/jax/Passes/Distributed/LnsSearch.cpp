@@ -37,6 +37,32 @@ private:
   double start;
 };
 
+// Times one block of gain estimates into cpu.estimates, less what `store`, if
+// any, spent meanwhile, which goes to cpu.charges; its guide-store requests
+// are also noted in cpu.chargeStores.
+class EstimateTimer {
+public:
+  EstimateTimer(Counters &counters, const ChargeStore *store)
+      : counters(counters), store(store), start(processSeconds()),
+        storeStart(store ? store->stats() : ChargeStats{}) {}
+  ~EstimateTimer() {
+    double builds = 0, stores = 0;
+    if (store) {
+      builds = store->stats().buildSeconds - storeStart.buildSeconds;
+      stores = store->stats().storeSeconds - storeStart.storeSeconds;
+    }
+    counters.cpu.estimates += processSeconds() - start - builds - stores;
+    counters.cpu.charges += builds + stores;
+    counters.cpu.chargeStores += stores;
+  }
+
+private:
+  Counters &counters;
+  const ChargeStore *store;
+  double start;
+  ChargeStats storeStart;
+};
+
 std::string describe(const Scored &scored) {
   std::string text = "uid " + std::to_string(scored.uid) + " plan " +
                      formatGroups(planId(scored.plan).groups) + " ";
@@ -209,9 +235,10 @@ LogicalResult writeLnsMainInfo(
     ModuleOp module, llvm::StringRef root, unsigned numLogicalAxes,
     const Scored &answer, const Settings &settings, const Counters &counters,
     const PartCache &partCache, const PartCache &medianPartCache,
-    const std::optional<FrontierStats> &frontierStats, bool finished,
-    const std::optional<llvm::json::Array> &winnerUnits, double cpuTotal,
-    double wallSeconds) {
+    const std::optional<FrontierStats> &frontierStats,
+    const ChargeStore *chargeStore, const UnitChargeCache *unitChargeCache,
+    bool finished, const std::optional<llvm::json::Array> &winnerUnits,
+    double cpuTotal, double wallSeconds) {
   auto stringOrNull = [&](llvm::StringRef name) {
     auto value = module->getAttrOfType<StringAttr>(name);
     return value ? llvm::json::Value(value.getValue())
@@ -280,9 +307,23 @@ LogicalResult writeLnsMainInfo(
          static_cast<int64_t>(frontierStats->runColumns.columnsPriced)},
         {"columns_reused",
          static_cast<int64_t>(frontierStats->runColumns.columnsReused)}};
-    (*lns.getObject("cpu_seconds"))["units"] =
-        llvm::json::Object{{"stores", frontierStats->storeSeconds},
-                           {"frontiers", frontierStats->buildSeconds}};
+    (*lns.getObject("cpu_seconds"))["units"] = llvm::json::Object{
+        {"stores", frontierStats->storeSeconds + counters.cpu.chargeStores},
+        {"frontiers", frontierStats->buildSeconds}};
+  }
+  if (chargeStore) {
+    llvm::json::Object &lns = *info.getObject("lns");
+    const ChargeStats &stats = chargeStore->stats();
+    lns["charges"] = llvm::json::Object{
+        {"readings", static_cast<int64_t>(stats.readings)},
+        {"witnesses", static_cast<int64_t>(stats.witnesses)},
+        {"base_cases", static_cast<int64_t>(stats.baseCases)},
+        {"solves", static_cast<int64_t>(stats.solves)},
+        {"reads", static_cast<int64_t>(stats.reads)},
+        {"unreadable", static_cast<int64_t>(stats.unreadable)},
+        {"memo_hits", static_cast<int64_t>(unitChargeCache->getHits())},
+        {"memo_entries", static_cast<int64_t>(unitChargeCache->getEntries())}};
+    (*lns.getObject("cpu_seconds"))["charges"] = counters.cpu.charges;
   }
   if (finished) {
     llvm::json::Object &lns = *info.getObject("lns");
@@ -335,6 +376,18 @@ bool searchBetter(const Scored &a, const Scored *b) {
 
 namespace {
 
+// The guide stores' options under UnitPlans::Guide. The frontiers and the
+// charge store ask with the same options, so whichever builds a guide store
+// first builds it with the search's `prune`, `relayoutKey` and `tables`
+// (GuideStore::get keeps a store's build options).
+StoreOptions searchStoreOptions(const UnitPricing &units) {
+  StoreOptions options;
+  options.prune = units.prune;
+  options.relayoutKey = units.relayoutKey;
+  options.tables = units.tables;
+  return options;
+}
+
 // The search's one MaskFrontiers under UnitPlans::Guide, null otherwise. It
 // derives each unit's key on every price: the part cache reads one unit op
 // under one contract per placement of its key axes.
@@ -344,11 +397,8 @@ std::unique_ptr<MaskFrontiers> searchFrontiers(const CostSetup &setup,
     return nullptr;
   FrontierOptions options = units.frontier;
   options.keepUnitKeys = false;
-  StoreOptions storeOptions;
-  storeOptions.prune = units.prune;
-  storeOptions.relayoutKey = units.relayoutKey;
-  storeOptions.tables = units.tables;
-  return std::make_unique<MaskFrontiers>(setup, storeOptions, options);
+  return std::make_unique<MaskFrontiers>(setup, searchStoreOptions(units),
+                                         options);
 }
 
 } // namespace
@@ -394,6 +444,13 @@ Evaluator::Evaluator(ModuleOp module, DigitProgram program,
     finishPartCache = std::make_unique<PartCache>(
         this->prepared, *finishQuery, this->program, opAxes, partCacheMode);
     finishPartCache->reuseLinkFreePartsOf(partCache);
+    if (units.estimates == UnitEstimates::Charges) {
+      chargeStore = std::make_unique<ChargeStore>(
+          this->prepared.setup, this->machine, searchStoreOptions(units),
+          units.budgetDoublings);
+      unitChargeCache = std::make_unique<UnitChargeCache>(
+          medianPrepared, this->program, opAxes, partCacheMode);
+    }
   }
   if (auto root = module->getAttrOfType<StringAttr>("distributed.logging_root"))
     loggingRoot = root.getValue().str();
@@ -650,7 +707,10 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
   return &memo.emplace(std::move(id), std::move(scored)).first->second;
 }
 
-LogicalResult Evaluator::emitMedianCheckFailure() {
+LogicalResult Evaluator::emitEstimateCheckFailure() {
+  if (unitChargeCache && unitChargeCache->checkFailure())
+    return mlir::emitError(module.getLoc()) << "distributed-search-strategies: "
+                                            << *unitChargeCache->checkFailure();
   assert(medianPartCache.checkFailure() &&
          "a median read fails only on a check difference");
   return mlir::emitError(module.getLoc())
@@ -666,7 +726,7 @@ FailureOr<Binding> Evaluator::startBinding(const Plan &plan, StartBinding start,
       assign(program, *factors, order, machine, medianPartCache, plan,
              /*skipAlikeLinks=*/true);
   if (failed(assignment))
-    return emitMedianCheckFailure();
+    return emitEstimateCheckFailure();
   switch (assignment->kind) {
   case Assignment::Kind::Solved:
     ++counters.assignment.solved;
@@ -887,7 +947,7 @@ FailureOr<Draft> SearchCore::opportunityDestroy(const Scored &current) {
   DigitScores net = netScores(**scores);
   std::vector<std::pair<Digit, Opportunity>> ranked;
   {
-    CpuTimer timer(counters.cpu.estimates);
+    EstimateTimer timer(counters, evaluator.getChargeStore());
     EstimateSources sources = estimateSources();
     for (const Digit &digit :
          opportunityDigits(evaluator.getProgram(), current.plan)) {
@@ -895,7 +955,7 @@ FailureOr<Draft> SearchCore::opportunityDestroy(const Scored &current) {
           opportunityCost(sources, current.plan, current.binding,
                           (*scores)->criticalSteps, net, digit);
       if (failed(opportunity))
-        return evaluator.emitMedianCheckFailure();
+        return evaluator.emitEstimateCheckFailure();
       ranked.emplace_back(digit, std::move(*opportunity));
     }
   }
@@ -982,14 +1042,14 @@ FailureOr<Plan> SearchCore::repair(const Draft &draft, const Scored &parent) {
   FailureOr<llvm::ArrayRef<bool>> criticalSteps = criticalStepsOf(parent);
   if (failed(criticalSteps))
     return failure();
-  CpuTimer timer(counters.cpu.estimates);
+  EstimateTimer timer(counters, evaluator.getChargeStore());
   EstimateSources sources = estimateSources();
   FailureOr<Plan> plan = kind == RepairKind::Greedy
                              ? greedyRepair(sources, placed, *criticalSteps,
                                             settings.skipBest, rng)
                              : regretRepair(sources, placed, *criticalSteps);
   if (failed(plan))
-    return evaluator.emitMedianCheckFailure();
+    return evaluator.emitEstimateCheckFailure();
   return plan;
 }
 
@@ -1063,10 +1123,10 @@ FailureOr<const Scored *> SearchCore::run() {
     Plan childPlan;
     {
       // cpu.moves is the move's time less its heuristics, fix ranking and
-      // estimates.
+      // estimates, the charge store's work during the estimates among them.
       auto rankingCpu = [&] {
         return counters.cpu.heuristics + counters.cpu.fix +
-               counters.cpu.estimates;
+               counters.cpu.estimates + counters.cpu.charges;
       };
       double moveCpu = 0;
       double rankingBefore = rankingCpu();
@@ -1172,7 +1232,8 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
             module, *root, (*evaluator)->getProgram().axes.size(), **answer,
             options.settings, core.getCounters(), (*evaluator)->getPartCache(),
             (*evaluator)->getMedianPartCache(),
-            (*evaluator)->getFrontierStats(), (*evaluator)->finishes(),
+            (*evaluator)->getFrontierStats(), (*evaluator)->getChargeStore(),
+            (*evaluator)->getUnitChargeCache(), (*evaluator)->finishes(),
             winnerUnits, processSeconds() - cpuStart, wall.count())))
       return failure();
   }

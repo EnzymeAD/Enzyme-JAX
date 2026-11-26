@@ -883,12 +883,13 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"positions", "positions", "std::string", "\"top\"", "Where a chunk decision may hold its symbol's digits. top: the chunk extends the held run from the top of the symbol (any order of free physical factors). all: any free run of the symbol's prime digits, so a symbol can read local, mesh, local; each free physical factor of the symbol decides once, in a canonical order, to place its next chunk at a position or be skipped. Symbols whose extent is not a prime power keep top-only positions under all. Default: top">,
     Option<"positionPrior", "position-prior", "std::string", "\"uniform\"", "Orders the children of a position-aware decision (positions=all) so more promising ones are opened first. uniform: all equal, top position first, skip last. Default: uniform">,
     Option<"maxDecisionExtent", "max-decision-extent", "int", "8", "Upper bound on the chunk one decision takes from a free physical factor. The chunk is built from the prime factors of gcd(remaining extent, factor extent): start at the smallest prime (always taken, even if larger than this bound) and keep multiplying in the next prime while the product stays <= this bound. With 8: 8 -> 8, 16 -> 8, 12 -> 4, 9 -> 3, 11 -> 11, 30 -> 6. One child per free factor, so no branching on chunk size. Must be >= 2; 2 takes one factor of 2 (or the smallest prime) at a time, which equals the old primes-only behavior for power-of-2 extents. The greedy completer uses the same rule. Default: 8">,
-    Option<"unitPlans", "unit-plans", "std::string", "\"fixed\"", "Where a derivation unit's plan, and so its price, comes from: 'fixed' (the first string of its operator that dominates its contract, priced term by term), 'explored' (the cheapest plan of its explore key at the contract's binding; strategy=mcts only) or 'guide' (strategy=lns only: the unit's mask priced from its mask frontier at the candidate's links within its byte budget, never solved per binding; the finishing phase solves the best plans' units at the mesh's own links (finish-level); a plan is infeasible only where a budget is below a unit's tile (unit-budget-doublings below 0), and a unit that can't be priced otherwise is a bad candidate). Lowering a candidate (dump-best, check-parts) cannot lower an explored plan, so explored suits scoring alone; under guide, dump-best lowers the winner's units as the finishing phase solved them (finish-level, unit-budget-doublings). A unit that explore cannot price fails its candidate, loudly under fail-on-bad-candidate. Main/info.json's lns.units counts the frontiers built, their solves, the prices, their memo hits and checks, and lns.cpu_seconds.units their guide stores' and own build times. Default: fixed">,
+    Option<"unitPlans", "unit-plans", "std::string", "\"fixed\"", "Where a derivation unit's plan, and so its price, comes from: 'fixed' (the first string of its operator that dominates its contract, priced term by term), 'explored' (the cheapest plan of its explore key at the contract's binding; strategy=mcts only) or 'guide' (strategy=lns only: the unit's mask priced from its mask frontier at the candidate's links within its byte budget, never solved per binding; the finishing phase solves the best plans' units at the mesh's own links (finish-level); a plan is infeasible only where a budget is below a unit's tile (unit-budget-doublings below 0), and a unit that can't be priced otherwise is a bad candidate; the repairs' gain estimates read units as unit-estimates says). Lowering a candidate (dump-best, check-parts) cannot lower an explored plan, so explored suits scoring alone; under guide, dump-best lowers the winner's units as the finishing phase solved them (finish-level, unit-budget-doublings). A unit that explore cannot price fails its candidate, loudly under fail-on-bad-candidate. Main/info.json's lns.units counts the frontiers built, their solves, the prices, their memo hits and checks, and lns.cpu_seconds.units their guide stores' and own build times. Default: fixed">,
     Option<"checkUnitPrices", "check-unit-prices", "bool", "false", "Debug check under unit-plans=explored: each unit's price is compared with its chosen plan priced part by part at the unit's binding, and a difference fails the unit's pricing, on cache hits too, without being cached. Default: false">,
     Option<"unitBudgetDoublings", "unit-budget-doublings", "int", "1", "strategy=lns, unit-plans=guide: a unit's byte budget per device is its unreplicated tile times 2^r, a stand-in for a device's capacity, floored at what the unit is handed and widened until its mask frontier has a plan (Main/info.json's lns.units.widened counts the doublings); below 0 every unit refuses and the plan is infeasible. Within -62 to 62. Untuned. Default: 1">,
     Option<"finishLevel", "finish-level", "unsigned", "1", "strategy=lns, unit-plans=guide: the guide store's effort for the units the finishing phase solves: 1 (a path solve over the unit's guide alphabet) or 2 (level 1 widened). Untuned. Default: 1">,
     Option<"frontierSamples", "frontier-samples", "unsigned", "2", "strategy=lns, unit-plans=guide: the key-seeded link draws a mask frontier is solved at besides the median link. Untuned. Default: 2">,
     Option<"frontierCheck", "frontier-check", "bool", "false", "strategy=lns, unit-plans=guide debug check: every unit price from a frontier is priced again term by term on the asking unit, and a difference fails the search; every unit the finishing phase solves is priced again term by term, and a difference fails the search. Default: false">,
+    Option<"unitEstimates", "unit-estimates", "std::string", "\"charges\"", "strategy=lns, unit-plans=guide: how the greedy and regret repairs' and the opportunity destroy's gain estimates price derivation units. 'charges' reads each unit from a charge store (per-digit charges read from the guide stores' plans of a few seed masks) at the plan's first-fit binding, each mask digit on the link assumed for the group bound to its mesh digit, or on that mesh digit's own link; its readings are memoized per unit and placement of its key axes, under part-cache=check every memo hit is read again and compared, and part-cache=off turns the memo off. A unit the store can't estimate (a cell whose base case has no plan even within unit-budget-doublings) has no part in a gain. 'none' gives every unit no part in a gain. Main/info.json's lns.charges counts the store's readings, witnesses, base cases, solves, reads and unreadable units and the memo's hits, and lns.cpu_seconds.charges its CPU, out of cpu_seconds.estimates. Default: charges">,
     Option<"pathPrune", "path-prune", "std::string", "\"on\"", "strategy=lns, unit-plans=guide: how the path solves of the guide stores, the mask frontiers and the finishing phase visit previous layouts (lns::solvePath): 'on' skips those a floor of one collective launch shows can't win, 'off' prices every one that could, and 'check' does both and fails the search on any difference. Changes the search's time, never its result. Default: on">,
     Option<"pathRelayoutKey", "path-relayout-key", "std::string", "\"on\"", "strategy=lns, unit-plans=guide: how the path solves of the guide stores, the mask frontiers and the finishing phase key the relayouts they price (lns::PathPricing): 'on' prices one relayout per pattern of mask-digit changes, whatever positions they hold, 'off' one per pair of tensors, and 'check' compares each pattern's price and steps with every relayout's own and fails the search on any difference. Changes the search's time, never its result. Default: on">,
     Option<"pathTables", "path-tables", "std::string", "\"on\"", "strategy=lns, unit-plans=guide: where the path solves' run tables and the alphabet rankings of the guide stores, the mask frontiers and the finishing phase take run prices from (lns::RunColumns): 'on' prices each run at each layout once for the life of the context (the cost setup's run columns, shared by every contract that differs only in its ends), 'off' once per table or ranking, and 'check' does both and fails the search on any difference in a price or a run's term layout. Main/info.json's lns.units counts the run keys (run_keys) and the requests for a column or one of its entries that priced an entry (columns_priced) or were answered from earlier prices alone (columns_reused), since the context was made, earlier searches in it included. Changes the search's time, never its result. Default: on">,
@@ -1626,13 +1627,17 @@ def PrintGuideStorePass
       mask digits;
     - a cell (what a mask digit holds at the input and output) reads as its
       witnesses' mean charge, and a cell no witness has as its degree-1 base
-      case times the factor F.
+      case times the factor F;
+    - a seed with no plan within its tile is not a witness; a base case with
+      none is solved within doubled budgets up to `tile-doublings`
+      (distributed-search-strategies' default unit budget when unset), and a
+      unit whose cell has no base case even then is `unreadable`.
     Per unit, in module order:
 
       guide store: charges shape <i> degree <p> tile <bytes> witnesses <w> factor <F> kernel-per-tile-byte <x>
         witness [<lin>] -> [<lout>] tile <bytes> kernel <ns> relayouts <ns> unshared-launches <n>
           digit <d> cell <a>-><b> launches <l> rounds <r> bytes-per-tile-byte <y>
-        base <a>-><b> tile <bytes> relayouts <ns> launches <l> rounds <r> bytes-per-tile-byte <y>
+        base <a>-><b> tile <bytes> [doublings <r>] relayouts <ns> launches <l> rounds <r> bytes-per-tile-byte <y>
         cell <d> <a>-><b> <seen|base> launches <l> rounds <r> bytes <b> link class <c>
         estimate kernel <ns> exposed <ns>
         frontier <ns|no plan>
@@ -1644,8 +1649,8 @@ def PrintGuideStorePass
     median link, or with `own-links` on its own mesh digit's link. `frontier`,
     with `frontier-references` only, is the unit's mask frontier price at the
     same links within its tile times 2^`tile-doublings` (0 when unset). A
-    `totals readings <n> witnesses <n> base-cases <n> solves <n> reads <n>`
-    remark on the module follows. The store's build times are
+    `totals readings <n> witnesses <n> base-cases <n> solves <n> reads <n>
+    seeds-without-plan <n> unreadable <n>` remark on the module follows. The store's build times are
     `-debug-only=charge-store` lines.
 
     `prune` (`on`, `off` or `check`, default `on`) is how every path solve of
@@ -1689,7 +1694,8 @@ def PrintGuideStorePass
            "The byte budget of `stage=price` and `frontier`, and of "
            "`charges`' frontier references, as a signed r: each unit's "
            "unreplicated tile times 2^r; empty for no budget (0 for "
-           "`charges`)">,
+           "`charges`). Under `charges` it is also how far base cases "
+           "widen (1 when empty)">,
     Option<"order", "order", "std::string", "\"forward\"",
            "The order `stage=price`, `frontier` and `charges` take units in: "
            "`forward` or `reverse`">,
@@ -2068,13 +2074,20 @@ def PrintPlanDigitsPass
            "The machine's memory bytes per byte of a communication event's "
            "largest volume; untuned default. Must be "
            "finite and non-negative.">,
+    Option<"unitEstimates", "unit-estimates", "std::string",
+           "\"charges\"",
+           "Under `unit-plans=guide`, how `gains` and `repair` estimate "
+           "derivation units: 'charges' (from a charge store of their own, "
+           "as distributed-search-strategies' unit-estimates) or 'none' "
+           "(a unit adds nothing). Ignored under 'fixed'.">,
     Option<"unitPlans", "unit-plans", "std::string", "\"fixed\"",
            "How `events`, `rollout` and `heuristics` price derivation "
            "units: 'fixed' (their fixed plans) or 'guide' (from their mask "
            "frontiers within distributed-search-strategies' default "
            "budget, each price checked term by term on its unit, and a "
            "remark `guide units: prices <n> widened <n>`); `gains` also "
-           "reads its model this way. 'guide' with "
+           "reads its model this way, and estimates units as "
+           "`unit-estimates` says. 'guide' with "
            "`leaf`, `walk`, `unbound-events` or `assignment` is an error.">
   ];
 }

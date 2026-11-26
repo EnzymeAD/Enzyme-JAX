@@ -202,9 +202,16 @@ struct Counters {
     // inherited binding.
     double fix = 0;
     // The greedy and regret repairs after placeWanted, and the opportunity
-    // destroy's opportunity costs: mostly their gain estimates' reads through
-    // the median part cache.
+    // destroy's opportunity costs, less `charges`: mostly their gain
+    // estimates' reads through the median part cache.
     double estimates = 0;
+    // Under UnitPlans::Guide with UnitEstimates::Charges, the charge store's
+    // work during the estimates: its witness builds and its guide-store
+    // requests (ChargeStats::buildSeconds and storeSeconds).
+    double charges = 0;
+    // Of `charges`, the guide-store requests, which Main/info.json also
+    // reports under cpu_seconds.units.stores.
+    double chargeStores = 0;
     // Choosing start bindings: under the assignment, the median parts reads
     // (which lower the kernels they meet first, for the bound reads to
     // share), the unbound events, the charges and the solves.
@@ -245,9 +252,8 @@ struct UnitPricing {
   // keepUnitKeys is ignored: the search reads one unit op under many
   // contracts.
   FrontierOptions frontier;
-  // How the path solves of the guide stores, the frontiers and the finishing
-  // phase visit previous layouts (StoreOptions::prune), the one store option
-  // the search sets.
+  // How the path solves of the guide stores, the frontiers, the charge store
+  // and the finishing phase visit previous layouts (StoreOptions::prune).
   PathPrune prune = PathPrune::On;
   // How those solves key the relayouts they price
   // (StoreOptions::relayoutKey).
@@ -255,6 +261,8 @@ struct UnitPricing {
   // Where those solves' tables and rankings take run prices from
   // (StoreOptions::tables).
   TableReuse tables = TableReuse::On;
+  // How the repairs' gain estimates price units.
+  UnitEstimates estimates = UnitEstimates::Charges;
 };
 
 // What pricing a plan needs, built once per search, and the memo of the plans
@@ -266,13 +274,16 @@ public:
   // device order, the machine (default MachineOptions), an empty part cache
   // in `partCacheMode`, and the same at the median link for the assignment.
   // Under UnitPlans::Guide both queries share one MaskFrontiers (default
-  // StoreOptions), and a third, finishing part cache prices units in solve
-  // mode at the mesh's own links (its query checks each solved plan term by
-  // term under frontier-check), reusing the main cache's link-free parts. Fails
-  // with the builders' errors. Under the module's distributed.logging_root,
-  // every plan evaluated for the first time is logged there, which needs the
-  // module's logical axes to carry the distributed.logging_id the logical-axes
-  // log stamps.
+  // StoreOptions but for `units.prune`, `relayoutKey` and `tables`), and a
+  // third, finishing part cache prices units in solve mode at the mesh's own
+  // links (its query checks each solved plan term by term under
+  // frontier-check), reusing the main cache's link-free parts. Under
+  // UnitPlans::Guide with UnitEstimates::Charges, the gain estimates read units
+  // through a UnitChargeCache in `partCacheMode` from a ChargeStore that asks
+  // for guide stores with the frontiers' options. Fails with the builders'
+  // errors. Under the module's distributed.logging_root, every plan evaluated
+  // for the first time is logged there, which needs the module's logical axes
+  // to carry the distributed.logging_id the logical-axes log stamps.
   static FailureOr<std::unique_ptr<Evaluator>>
   build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
         bool failOnBadCandidate, PartCacheMode partCacheMode,
@@ -369,15 +380,26 @@ public:
   const PartCache &getPartCache() const { return partCache; }
   // What a gain estimate reads: the median part cache and its program, so
   // that a plan the estimate read has its median parts read for its
-  // assignment.
+  // assignment, and under UnitPlans::Guide with UnitEstimates::Charges the
+  // charge store and its memo.
   EstimateSources estimateSources() {
-    return {program,        order,           machine,  opAxes,
-            medianPrepared, medianPartCache, *factors, unitPlans};
+    EstimateSources sources{program,  order,          machine,
+                            opAxes,   medianPrepared, medianPartCache,
+                            *factors, unitPlans};
+    sources.charges = chargeStore.get();
+    sources.unitCharges = unitChargeCache.get();
+    return sources;
   }
   const PartCache &getMedianPartCache() const { return medianPartCache; }
-  // Emits the median part cache's check difference, after an estimate or an
-  // assignment failed on it.
-  LogicalResult emitMedianCheckFailure();
+  // The charge store and its memo under UnitPlans::Guide with
+  // UnitEstimates::Charges; null otherwise.
+  const ChargeStore *getChargeStore() const { return chargeStore.get(); }
+  const UnitChargeCache *getUnitChargeCache() const {
+    return unitChargeCache.get();
+  }
+  // Emits the check difference an estimate or an assignment failed on: the
+  // unit charge cache's, or else the median part cache's.
+  LogicalResult emitEstimateCheckFailure();
   // The mask frontiers' work under UnitPlans::Guide; null otherwise.
   std::optional<FrontierStats> getFrontierStats() const {
     if (!frontiers)
@@ -441,6 +463,10 @@ private:
   // null unless units are priced under UnitPlans::Guide.
   std::unique_ptr<KernelCostQuery> finishQuery;
   std::unique_ptr<PartCache> finishPartCache;
+  // The gain estimates' unit readings; null unless units are priced under
+  // UnitPlans::Guide with UnitEstimates::Charges.
+  std::unique_ptr<ChargeStore> chargeStore;
+  std::unique_ptr<UnitChargeCache> unitChargeCache;
   bool programHasUnits = false;
   UnitPlans unitPlans;
   bool failOnBadCandidate;
@@ -622,8 +648,14 @@ struct LnsOptions {
 // plan its `uid`, `search_time` and `finish_time`) and CPU
 // (`cpu_seconds.finishing`); and per
 // derivation unit of the answer, as finishing priced it (`winner_units`:
-// `location`, `plan` in formatPlan's form, `level` and `cost`). The answer is
-// infeasible, and an error, when its final record is.
+// `location`, `plan` in formatPlan's form, `level` and `cost`). Under
+// UnitPlans::Guide with UnitEstimates::Charges it adds the charge store's
+// work during the estimates (`charges`: `readings`, `witnesses`,
+// `base_cases`, `solves`, `reads`, `unreadable`, and the unit charge cache's
+// `memo_hits` and `memo_entries`) and its CPU (`cpu_seconds.charges`, out of
+// `cpu_seconds.estimates`), of which its guide-store requests are also
+// counted in `cpu_seconds.units.stores`; neither is written otherwise. The
+// answer is infeasible, and an error, when its final record is.
 FailureOr<LnsWinner> runLnsStrategy(ModuleOp module, const LnsOptions &options);
 
 } // namespace mlir::enzyme::distributed::lns

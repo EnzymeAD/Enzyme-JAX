@@ -91,6 +91,16 @@ Placement placementOf(const DigitProgram &program, const Plan &plan,
   return placement;
 }
 
+PlacementKey placementKey(llvm::ArrayRef<unsigned> keyAxes,
+                          const Placement &placement) {
+  PlacementKey key;
+  for (unsigned axis : keyAxes) {
+    key.push_back(placement[axis].size());
+    llvm::append_range(key, placement[axis]);
+  }
+  return key;
+}
+
 std::optional<PartCacheMode> parsePartCacheMode(llvm::StringRef text) {
   if (text == "on")
     return PartCacheMode::On;
@@ -187,11 +197,7 @@ PartCache::lookup(std::map<Key, Part> &entries, Part &scratch,
     return false;
   };
 
-  Key key;
-  for (unsigned axis : keyAxes) {
-    key.push_back(placement[axis].size());
-    llvm::append_range(key, placement[axis]);
-  }
+  Key key = placementKey(keyAxes, placement);
   if (auto found = entries.find(key); found != entries.end()) {
     ++hits;
     if (mode == PartCacheMode::Check &&

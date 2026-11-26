@@ -70,6 +70,13 @@ using Placement = llvm::SmallVector<llvm::SmallVector<unsigned>>;
 Placement placementOf(const DigitProgram &program, const Plan &plan,
                       llvm::ArrayRef<unsigned> binding);
 
+// The placement of `keyAxes` flattened: per axis, its mesh digit count, then
+// its mesh digits. Two placements give equal keys exactly when they bind the
+// same mesh digits to each of `keyAxes`, which is what an op's part reads.
+using PlacementKey = std::vector<unsigned>;
+PlacementKey placementKey(llvm::ArrayRef<unsigned> keyAxes,
+                          const Placement &placement);
+
 // The `part-cache` option of distributed-search-strategies.
 enum class PartCacheMode {
   // Parts are cached by placement.
@@ -159,9 +166,8 @@ public:
   }
 
 private:
-  // The flattened placement of `keyAxes`: per axis, its digit count, then its
-  // digits.
-  using Key = std::vector<unsigned>;
+  // placementKey of an op's key axes.
+  using Key = PlacementKey;
 
   template <typename Part> struct Lookup {
     const Part *part;

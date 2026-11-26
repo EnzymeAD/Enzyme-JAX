@@ -8,7 +8,9 @@
 #include "llvm/ADT/Sequence.h"
 #include "llvm/Support/Debug.h"
 
+#include <algorithm>
 #include <cassert>
+#include <set>
 
 #define DEBUG_TYPE "charge-store"
 
@@ -29,8 +31,9 @@ Charge scaled(const Charge &charge, double factor) {
 } // namespace
 
 ChargeStore::ChargeStore(const CostSetup &setup, const Machine &machine,
-                         const StoreOptions &options)
+                         const StoreOptions &options, int baseDoublings)
     : setup(setup), machine(machine), options(options),
+      baseDoublings(baseDoublings),
       median(atMedianLink(meshCostParamsFromPhysicalMesh(setup.mesh))),
       roundLatency(medianRoundLatency(machine)) {}
 
@@ -51,26 +54,26 @@ double ChargeStore::medianSeconds(const Charge &charge, int64_t tile) const {
                       GroupShare{0, charge.rounds, charge.bytes * tile});
 }
 
-FailureOr<Witness> ChargeStore::buildWitness(const GuideStore &store,
-                                             const FlatPlanUnit &released,
-                                             size_t degree, const Layout &lin,
-                                             const Layout &lout) {
+FailureOr<std::optional<Witness>>
+ChargeStore::buildWitness(const GuideStore &store, const FlatPlanUnit &released,
+                          size_t degree, const Layout &lin, const Layout &lout,
+                          int doublings) {
   double start = processSeconds();
   FlatPlanUnit stand = standIn(released, degree, lin, lout);
   PathPricing &pricing = pricingAt(setup, median, options.relayoutKey);
-  // Within the unreplicated tile no mask digit replicates, so a cell's charge
-  // doesn't depend on the other cells.
+  // Within the unreplicated tile (no doublings) no mask digit replicates, so
+  // a cell's charge doesn't depend on the other cells.
   FailureOr<Priced> priced =
-      store.price(stand, pricing, tileBudget(stand, 0), /*level=*/1);
+      store.price(stand, pricing, tileBudget(stand, doublings), /*level=*/1);
   ++statistics.solves;
   if (failed(priced))
     return failure();
-  // The pool's members replicate nothing, and its cheapest ones, placed, are
-  // in every mask's own alphabet, so a plan within the unreplicated tile
-  // exists.
-  assert(priced->plan && "a stand-in has a plan within its tile");
+  if (!priced->plan) {
+    statistics.buildSeconds += processSeconds() - start;
+    return std::optional<Witness>();
+  }
   FailureOr<std::vector<CostCache::UnitEntry::Term>> terms =
-      solvedPlanTerms(stand, *priced->plan, pricing, median);
+      solvedPlanTerms(stand, *priced->plan, pricing, median, options.tables);
   if (failed(terms))
     return failure();
   [[maybe_unused]] double total = 0;
@@ -83,6 +86,7 @@ FailureOr<Witness> ChargeStore::buildWitness(const GuideStore &store,
   witness.lin = lin;
   witness.lout = lout;
   witness.tile = unreplicatedTile(stand);
+  witness.doublings = doublings;
   witness.digits.resize(degree);
   // Mask digit g of the stand-in is group g, on its own mesh digit.
   SmallVector<unsigned> binding;
@@ -120,7 +124,7 @@ FailureOr<Witness> ChargeStore::buildWitness(const GuideStore &store,
   witness.kernelPerTileByte = kernel / witness.tile;
   ++statistics.witnesses;
   statistics.buildSeconds += processSeconds() - start;
-  return witness;
+  return std::optional<Witness>(std::move(witness));
 }
 
 FailureOr<GuideStore *> ChargeStore::storeOf(const FlatPlanUnit &unit) {
@@ -134,18 +138,28 @@ FailureOr<const Witness *> ChargeStore::baseCaseOf(const GuideStore &store,
                                                    const FlatPlanUnit &released,
                                                    const std::string &shape,
                                                    const Cell &cell) {
-  auto found = baseCases.find({shape, cell});
+  std::pair<std::string, Cell> key{shape, cell};
+  auto found = baseCases.find(key);
   if (found != baseCases.end())
     return &found->second;
-  FailureOr<Witness> witness =
-      buildWitness(store, released, /*degree=*/1, {cell.first}, {cell.second});
-  if (failed(witness))
-    return failure();
-  const Witness &kept =
-      baseCases.emplace(std::make_pair(shape, cell), std::move(*witness))
-          .first->second;
-  statistics.baseCases = baseCases.size();
-  return &kept;
+  const Witness *withoutPlan = nullptr;
+  if (baseCasesWithoutPlan.count(key))
+    return withoutPlan;
+  for (int doublings = 0; doublings <= std::max(baseDoublings, 0);
+       ++doublings) {
+    FailureOr<std::optional<Witness>> witness = buildWitness(
+        store, released, /*degree=*/1, {cell.first}, {cell.second}, doublings);
+    if (failed(witness))
+      return failure();
+    if (!*witness)
+      continue;
+    const Witness &kept =
+        baseCases.emplace(std::move(key), std::move(**witness)).first->second;
+    statistics.baseCases = baseCases.size();
+    return &kept;
+  }
+  baseCasesWithoutPlan.insert(std::move(key));
+  return withoutPlan;
 }
 
 FailureOr<const ChargeStore::DegreeReading *>
@@ -155,6 +169,9 @@ ChargeStore::readingOf(const FlatPlanUnit &unit, const FlatPlanUnit &released,
   auto found = readings.find({shape, degree});
   if (found != readings.end())
     return &found->second;
+  const DegreeReading *unreadable = nullptr;
+  if (unreadableDegrees.count({shape, degree}))
+    return unreadable;
 
   [[maybe_unused]] double start = processSeconds();
   [[maybe_unused]] ChargeStats before = statistics;
@@ -162,29 +179,71 @@ ChargeStore::readingOf(const FlatPlanUnit &unit, const FlatPlanUnit &released,
   if (failed(store))
     return failure();
   DegreeReading built;
-  // Degree 1's seeds are the base cases of their own cells, solved once.
-  for (auto &[lin, lout] : familyMasks(released, degree)) {
+  SmallVector<std::pair<Layout, Layout>> seeds = familyMasks(released, degree);
+  // Degree 1's seeds are the base cases of their own cells, solved once. A
+  // seed without a plan within its tile is not a witness, even when its base
+  // case is widened.
+  for (auto &[lin, lout] : seeds) {
     if (degree == 1) {
       FailureOr<const Witness *> seed =
           baseCaseOf(**store, released, shape, {lin[0], lout[0]});
       if (failed(seed))
         return failure();
-      built.witnesses.push_back(**seed);
+      if (*seed && (*seed)->doublings == 0)
+        built.witnesses.push_back(**seed);
+      else
+        ++statistics.seedsWithoutPlan;
       continue;
     }
-    FailureOr<Witness> witness =
-        buildWitness(**store, released, degree, lin, lout);
+    FailureOr<std::optional<Witness>> witness =
+        buildWitness(**store, released, degree, lin, lout, /*doublings=*/0);
     if (failed(witness))
       return failure();
-    built.witnesses.push_back(std::move(*witness));
+    if (*witness)
+      built.witnesses.push_back(std::move(**witness));
+    else
+      ++statistics.seedsWithoutPlan;
   }
 
-  // The cells' means, field by field.
+  // The kernel and unshared launches are the witnesses' means. A degree with
+  // no witness takes them from its seeds' cells' base cases: those solved
+  // within their tile, or the widened ones when there are none. With no base
+  // case at all, the degree has no reading.
   Reading &reading = built.reading;
+  SmallVector<const Witness *> kernelSources;
+  for (const Witness &witness : built.witnesses)
+    kernelSources.push_back(&witness);
+  if (kernelSources.empty()) {
+    std::set<Cell> cells;
+    for (auto &[lin, lout] : seeds)
+      for (auto [input, output] : llvm::zip_equal(lin, lout))
+        cells.insert({input, output});
+    SmallVector<const Witness *> widened;
+    for (const Cell &cell : cells) {
+      FailureOr<const Witness *> base =
+          baseCaseOf(**store, released, shape, cell);
+      if (failed(base))
+        return failure();
+      if (*base)
+        ((*base)->doublings == 0 ? kernelSources : widened).push_back(*base);
+    }
+    if (kernelSources.empty())
+      kernelSources = std::move(widened);
+    if (kernelSources.empty()) {
+      unreadableDegrees.insert({shape, degree});
+      return unreadable;
+    }
+  }
+  for (const Witness *source : kernelSources) {
+    reading.kernelPerTileByte += source->kernelPerTileByte;
+    reading.unsharedLaunches += source->unsharedLaunches;
+  }
+  reading.kernelPerTileByte /= kernelSources.size();
+  reading.unsharedLaunches /= kernelSources.size();
+
+  // The cells' means, field by field.
   std::map<Cell, size_t> counts;
   for (const Witness &witness : built.witnesses) {
-    reading.kernelPerTileByte += witness.kernelPerTileByte;
-    reading.unsharedLaunches += witness.unsharedLaunches;
     for (auto [digit, charge] : llvm::enumerate(witness.digits)) {
       Cell cell{witness.lin[digit], witness.lout[digit]};
       Charge &sum = reading.cells[cell];
@@ -194,15 +253,13 @@ ChargeStore::readingOf(const FlatPlanUnit &unit, const FlatPlanUnit &released,
       ++counts[cell];
     }
   }
-  double witnesses = built.witnesses.size();
-  reading.kernelPerTileByte /= witnesses;
-  reading.unsharedLaunches /= witnesses;
   for (auto &[cell, sum] : reading.cells)
     sum = scaled(sum, 1.0 / counts[cell]);
 
   // F: the witnesses' communication time over their cells' base cases' time,
-  // each at the median link and the witness's tile; 1 when the base cases
-  // communicate nothing.
+  // each at the median link and the witness's tile. Only base cases solved
+  // within their tile enter, so F compares plans that replicate nothing; 1
+  // when those communicate nothing.
   double witnessed = 0, based = 0;
   for (const Witness &witness : built.witnesses)
     for (auto [digit, charge] : llvm::enumerate(witness.digits)) {
@@ -210,6 +267,8 @@ ChargeStore::readingOf(const FlatPlanUnit &unit, const FlatPlanUnit &released,
           **store, released, shape, {witness.lin[digit], witness.lout[digit]});
       if (failed(base))
         return failure();
+      if (!*base || (*base)->doublings != 0)
+        continue;
       witnessed += medianSeconds(charge, witness.tile);
       based += medianSeconds((*base)->digits.front(), witness.tile);
     }
@@ -226,12 +285,18 @@ ChargeStore::readingOf(const FlatPlanUnit &unit, const FlatPlanUnit &released,
               .first->second;
 }
 
-FailureOr<UnitCharges> ChargeStore::read(const FlatPlanUnit &unit) {
+FailureOr<std::optional<UnitCharges>>
+ChargeStore::read(const FlatPlanUnit &unit) {
   FlatPlanUnit released = releasedUnit(unit);
   std::string shape = shapeKeyOf(released).text;
   FailureOr<const DegreeReading *> degree = readingOf(unit, released, shape);
   if (failed(degree))
     return failure();
+  std::optional<UnitCharges> unreadable;
+  if (!*degree) {
+    ++statistics.unreadable;
+    return unreadable;
+  }
   const Reading &reading = (*degree)->reading;
 
   int64_t tile = unreplicatedTile(unit);
@@ -258,13 +323,17 @@ FailureOr<UnitCharges> ChargeStore::read(const FlatPlanUnit &unit) {
           baseCaseOf(*store, released, shape, entry.cell);
       if (failed(base))
         return failure();
+      if (!*base) {
+        ++statistics.unreadable;
+        return unreadable;
+      }
       entry.charge = scaled((*base)->digits.front(), reading.factor);
       entry.base = true;
     }
     entry.charge.bytes *= tile;
   }
   ++statistics.reads;
-  return charges;
+  return std::optional<UnitCharges>(std::move(charges));
 }
 
 double

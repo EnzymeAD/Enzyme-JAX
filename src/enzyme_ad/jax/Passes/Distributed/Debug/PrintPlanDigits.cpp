@@ -61,6 +61,11 @@ struct PrintPlanDigitsPass
                            << "' (known: fixed, guide)";
       return signalPassFailure();
     }
+    if (!lns::parseUnitEstimates(unitEstimates)) {
+      moduleOp.emitError() << "unknown unit-estimates '" << unitEstimates
+                           << "' (known: charges, none)";
+      return signalPassFailure();
+    }
     if (source == UnitPlans::Guide &&
         (leaf || walk || unboundEvents || assignment)) {
       moduleOp.emitError() << "unit-plans=guide prices only events, rollout, "
@@ -242,6 +247,13 @@ struct PrintPlanDigitsPass
       return signalPassFailure();
     if (!repair.empty() && failed(printRepair(**setup)))
       return signalPassFailure();
+    if ((*setup)->charges) {
+      const lns::ChargeStats &stats = (*setup)->charges->stats();
+      moduleOp.emitRemark()
+          << "unit charges: reads " << stats.reads << " unreadable "
+          << stats.unreadable << " memo hits "
+          << (*setup)->unitCharges->getHits();
+    }
   }
 
   // A bound plan written as the factors of each logical axis and priced as a
@@ -705,20 +717,34 @@ struct PrintPlanDigitsPass
   }
 
   // What `gains` and `repair` read: the draft of the bound plan less
-  // `remove`, the parent's critical steps and net scores, and a median part
-  // cache of their own, as `assignment` builds one. Its members refer to one
-  // another, so it stays where it is built.
+  // `remove`, the parent's critical steps and net scores, a median part
+  // cache of their own, as `assignment` builds one, and under
+  // UnitEstimates::Charges with UnitPlans::Guide a charge store (default
+  // StoreOptions) and its memo. Its members refer to one another, so it stays
+  // where it is built.
   struct EstimateSetup {
     EstimateSetup(ModuleOp moduleOp, const lns::DigitProgram &program,
                   const lns::ProgramOrder &order, const lns::Machine &built,
-                  PreparedProgram prepared, UnitPlans units, lns::Draft draft)
+                  PreparedProgram prepared, UnitPlans units,
+                  lns::UnitEstimates unitEstimates, lns::Draft draft)
         : draft(std::move(draft)),
           median(lns::preparedAtMedianLink(std::move(prepared))),
           query(median.setup, median.meshParams),
           axes(lns::OpAxes::build(median, order, program)),
           cache(median, query, program, axes, lns::PartCacheMode::On),
           factors(moduleOp, program),
-          sources{program, order, built, axes, median, cache, factors, units} {}
+          sources{program, order, built, axes, median, cache, factors, units} {
+      if (units != UnitPlans::Guide ||
+          unitEstimates != lns::UnitEstimates::Charges)
+        return;
+      charges = std::make_unique<lns::ChargeStore>(
+          median.setup, built, lns::StoreOptions{},
+          GuideUnitOptions{}.budgetDoublings);
+      unitCharges = std::make_unique<lns::UnitChargeCache>(
+          median, program, axes, lns::PartCacheMode::On);
+      sources.charges = charges.get();
+      sources.unitCharges = unitCharges.get();
+    }
 
     lns::Draft draft;
     // An infeasible parent has neither: every step counts as critical.
@@ -730,6 +756,8 @@ struct PrintPlanDigitsPass
     lns::PartCache cache;
     lns::LeafFactors factors;
     lns::EstimateSources sources;
+    std::unique_ptr<lns::ChargeStore> charges;
+    std::unique_ptr<lns::UnitChargeCache> unitCharges;
   };
 
   FailureOr<std::unique_ptr<EstimateSetup>>
@@ -748,7 +776,7 @@ struct PrintPlanDigitsPass
       return failure();
     auto setup = std::make_unique<EstimateSetup>(
         moduleOp, program, order, built, std::move(*prepared),
-        *parseUnitPlans(unitPlans),
+        *parseUnitPlans(unitPlans), *lns::parseUnitEstimates(unitEstimates),
         lns::takeOut(given, givenBinding, *removed));
     if (!record.infeasible) {
       FailureOr<std::vector<double>> unsharded =
@@ -764,12 +792,16 @@ struct PrintPlanDigitsPass
     return setup;
   }
 
-  // The error of an estimate that failed on a part-cache check difference.
+  // The error of an estimate that failed on a check difference, of the unit
+  // charge cache or the median part cache.
   InFlightDiagnostic emitEstimateFailure(llvm::StringRef option,
                                          const EstimateSetup &setup) {
+    const std::optional<std::string> &failure =
+        setup.unitCharges && setup.unitCharges->checkFailure()
+            ? setup.unitCharges->checkFailure()
+            : setup.cache.checkFailure();
     return getOperation().emitError()
-           << option << ": "
-           << setup.cache.checkFailure().value_or("estimate failed");
+           << option << ": " << failure.value_or("estimate failed");
   }
 
   // Remarks what the plan search's repairs estimate for the setup's draft

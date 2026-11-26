@@ -41,6 +41,14 @@
 // and the assignment solved start bindings from median reads.
 // GUIDE: solved some infeasible 0 checked all solves within prices above
 
+// charges: the guide run's repairs read the unit from the charge store
+// (unit-estimates=charges by default), and under part-cache=check every memo
+// hit was read again and agreed, or the search would have failed. The store
+// built witnesses and read units, and the memo answered some reads.
+// RUN: cat %t.guide/guide-*/Main/info.json | FileCheck %s --check-prefix=CHARGES
+// CHARGES: "charges":{"base_cases":{{[0-9]+}},"memo_entries":{{[1-9][0-9]*}},"memo_hits":{{[1-9][0-9]*}},"readings":{{[1-9][0-9]*}},"reads":{{[1-9][0-9]*}},"solves":{{[1-9][0-9]*}},"unreadable":{{[0-9]+}},"witnesses":{{[1-9][0-9]*}}}
+// CHARGES-SAME: "cpu_seconds":{{.*}}"charges":{{[0-9.e-]+}}
+
 // The guide's counters and build times are in Main/info.json.
 // RUN: cat %t.guide/guide-*/Main/info.json | FileCheck %s --check-prefix=GUIDE_INFO
 // GUIDE_INFO: "cpu_seconds":{{.*}}"units":{"frontiers":{{[0-9.e-]+}},"stores":{{[0-9.e-]+}}}
@@ -57,16 +65,23 @@
 
 // finish_zero: with no rollouts held back the finishing phase re-prices the
 // best plan alone, and finish-level=2 solves the winner's unit at level 2.
+// It runs without unit estimates (no_charges below).
 // handoff: the winner's applied IR finds the unit's solved plan in the unit
 // level of the cost cache under the search's level, and solves again under
 // another level.
 // RUN: rm -rf %t.zero && mkdir -p %t.zero
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e10, 3.0e10], axis_latencies = [1.0e-6, 2.0e-6]}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --set-distributed-logging="root=%t.zero module-name=zero" --verify-each --distributed-search-strategies="strategy=lns unit-plans=guide finish-fraction=0 finish-level=2 search-rollouts=10" --distributed-print-kernel-costs="unit-plans=guide finish-level=2" --distributed-print-kernel-costs="unit-plans=guide" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=HANDOFF
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e10, 3.0e10], axis_latencies = [1.0e-6, 2.0e-6]}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --set-distributed-logging="root=%t.zero module-name=zero" --verify-each --distributed-search-strategies="strategy=lns unit-plans=guide finish-fraction=0 finish-level=2 search-rollouts=10 unit-estimates=none" --distributed-print-kernel-costs="unit-plans=guide finish-level=2" --distributed-print-kernel-costs="unit-plans=guide" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=HANDOFF
 // RUN: cat %t.zero/zero-*/Main/info.json | FileCheck %s --check-prefix=FINISH_ZERO
+// RUN: cat %t.zero/zero-*/Main/info.json | FileCheck %s --check-prefix=NO_CHARGES
 // FINISH_ZERO: "finishing":{"finish_time":{{[^,]+}},"plans":1,
 // FINISH_ZERO-SAME: "winner_units":[{"cost":{{[0-9.e+-]+}},"level":2,
 // HANDOFF: plan guide level 2 {{[0-9:,;-]+}} cached
 // HANDOFF: plan guide level 1 {{[0-9:,;-]+}}{{$}}
+// no_charges: the same run reads no unit charges (unit-estimates=none), yet
+// its repairs estimated gains.
+// NO_CHARGES-NOT: "charges"
+// NO_CHARGES: "estimates":{"gains":{{[1-9][0-9]*}},
+// NO_CHARGES-NOT: "charges"
 
 // A guide unit's part names its source, its plan and its frontier member.
 // RUN: cat %t.guide/guide-*/Candidates/1/parts.json | FileCheck %s --check-prefix=GUIDE_PARTS
