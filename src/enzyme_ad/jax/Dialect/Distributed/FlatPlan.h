@@ -109,6 +109,11 @@ struct FlatPlanShape {
   // What every tensor holds of the unit's batch: the contract input's holding.
   Holding unitBatchHolding;
   SmallVector<size_t> maskDigits;
+  // The batched dfts layOutRun checks its assignments against. A term's batch
+  // extents come from `digits` alone, so each dft term has one copy per shape
+  // however many layouts its run is laid out at. Mutable since layOutRun
+  // changes nothing else of the shape.
+  mutable BatchedDftMemo batchedDfts;
 };
 
 // The shape of the runs ending at `ends`, which must strictly grow and end at
@@ -131,12 +136,14 @@ Holding holdingAt(const FlatPlanShape &shape, DerivationTensorOp tensor,
 // equal unless the term is a relayout. Fails, with an error at the unit's op,
 // when the term doesn't admit that assignment.
 //
-// Requires `batchedBuilder` to insert into `materialized.batchedTerms`.
+// Requires, without `batchedDfts` (see assignTerm), `batchedBuilder` to
+// insert into `materialized.batchedTerms`.
 LogicalResult placeTerm(const FlatPlanUnit &unit, const FlatPlanShape &shape,
                         size_t index, const Layout &inputLayout,
                         const Layout &outputLayout,
                         MaterializedPlan &materialized,
-                        OpBuilder &batchedBuilder);
+                        OpBuilder &batchedBuilder,
+                        BatchedDftMemo *batchedDfts = nullptr);
 
 // The assignments of run `run`'s terms of `shape` (its dft, then its
 // twiddles), each held at `layout` as placeTerm holds it. `layout` must hold

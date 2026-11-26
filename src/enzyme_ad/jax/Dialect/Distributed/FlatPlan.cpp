@@ -540,7 +540,8 @@ LogicalResult placeTerm(const FlatPlanUnit &unit, const FlatPlanShape &shape,
                         size_t index, const Layout &inputLayout,
                         const Layout &outputLayout,
                         MaterializedPlan &materialized,
-                        OpBuilder &batchedBuilder) {
+                        OpBuilder &batchedBuilder,
+                        BatchedDftMemo *batchedDfts) {
   GrammarTermOp term = shape.chain.terms[index];
   Holding inputHolding =
       holdingAt(shape, term.getTensor(/*isOutput=*/false, 0), inputLayout);
@@ -549,19 +550,22 @@ LogicalResult placeTerm(const FlatPlanUnit &unit, const FlatPlanShape &shape,
   assert((isRelayout(term) || inputHolding == outputHolding) &&
          "a dft or twiddle carries its run's holding");
   return assignTerm(unit.op, materialized, shape.digits, term, inputHolding,
-                    outputHolding, unit.contract.mesh, batchedBuilder);
+                    outputHolding, unit.contract.mesh, batchedBuilder,
+                    batchedDfts);
 }
 
 FailureOr<std::vector<TermAssignment>> layOutRun(const FlatPlanUnit &unit,
                                                  const FlatPlanShape &shape,
                                                  size_t run,
                                                  const Layout &layout) {
-  // A scratch plan: placeTerm appends each term's assignment to it.
+  // A scratch plan: placeTerm appends each term's assignment to it. Only the
+  // assignments are kept, so the dfts' lowering ops come from the shape's
+  // memo and the scratch plan builds none of its own.
   MaterializedPlan scratch;
-  OpBuilder batchedBuilder = startBatchedTerms(unit, scratch);
+  OpBuilder unusedBuilder(unit.op->getContext());
   for (size_t term : shape.runTerms[run])
     if (failed(placeTerm(unit, shape, term, layout, layout, scratch,
-                         batchedBuilder)))
+                         unusedBuilder, &shape.batchedDfts)))
       return failure();
   return std::move(scratch.plan.assignments);
 }

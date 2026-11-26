@@ -4,6 +4,7 @@
 #include "DerivationCache.h"
 
 #include <array>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -107,14 +108,31 @@ OperatorAxesAttr getBatchedRoles(OperatorAxesAttr roles,
 GrammarTermOp buildBatchedDft(OpBuilder &builder, GrammarTermOp term,
                               ArrayRef<int64_t> batchExtents);
 
+// Batched copies of dft terms (buildBatchedDft), one per term and batch
+// extents, built into a scratch function the memo owns. A copy depends on
+// nothing else, so callers that only ask whether a term admits an assignment
+// and drop the lowering op can share one copy across placements instead of
+// building one each time. The terms must outlive the memo, which is keyed by
+// their addresses.
+class BatchedDftMemo {
+public:
+  GrammarTermOp get(GrammarTermOp term, ArrayRef<int64_t> batchExtents);
+
+private:
+  OwningOpRef<func::FuncOp> scratch;
+  std::map<std::pair<Operation *, SmallVector<int64_t>>, GrammarTermOp> copies;
+};
+
 // The operation to lower `term`'s base case on at `assignment`: the term, or
-// for a dft its batched copy (buildBatchedDft at `builder`). Fails, with an
-// error at `errorLocation`, when the kind's base case doesn't admit the
-// assignment. `term` must be of a registered kind.
+// for a dft its batched copy, from `batchedDfts` when given and otherwise
+// built at `builder` (buildBatchedDft). Fails, with an error at
+// `errorLocation`, when the kind's base case doesn't admit the assignment.
+// `term` must be of a registered kind.
 FailureOr<Operation *> prepareLoweringOp(OpBuilder &builder, GrammarTermOp term,
                                          ArrayRef<int64_t> batchExtents,
                                          const TermAssignment &assignment,
-                                         Location errorLocation);
+                                         Location errorLocation,
+                                         BatchedDftMemo *batchedDfts = nullptr);
 
 // The string of `contract` on the axes of the key that `refined`'s axes went
 // to through `axisMap` (as internKey returns it); `keyExtents` are the key
