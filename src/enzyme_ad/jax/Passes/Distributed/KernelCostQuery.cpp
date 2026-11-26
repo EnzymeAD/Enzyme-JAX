@@ -4,6 +4,7 @@
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/SymbolTable.h"
+#include "mlir/IR/Verifier.h"
 #include "mlir/Transforms/Passes.h"
 #include "mlir/Transforms/RegionUtils.h"
 #include "shardy/dialect/sdy/ir/utils.h"
@@ -96,11 +97,15 @@ std::string sha256Hex(StringRef text) {
 
 std::string kernelTextKey(const CostBackend &backend, const CostTarget &target,
                           ModuleOp simplifiedKernelModule) {
+  // The simplifier's pass manager already verified the module, so printing
+  // skips the printer's redundant verification (assumeVerified below).
+  assert(succeeded(verify(simplifiedKernelModule)) &&
+         "the simplifier verified the kernel module");
   std::string text;
   llvm::raw_string_ostream os(text);
-  os << backend.name() << "\n"
-     << target.cacheKey() << "\n"
-     << printWithoutLocations(simplifiedKernelModule);
+  os << backend.name() << "\n" << target.cacheKey() << "\n";
+  simplifiedKernelModule.print(
+      os, OpPrintingFlags().enableDebugInfo(false).assumeVerified());
   return sha256Hex(text);
 }
 

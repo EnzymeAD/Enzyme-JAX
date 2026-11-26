@@ -61,7 +61,8 @@ LogicalResult dumpKernelModule(Operation *op, ModuleOp kernelModule,
 
 // The key of the text level of the CostCache: a digest of the backend, the
 // target and the simplified kernel module, which together determine the
-// backend's output.
+// backend's output. `simplifiedKernelModule` must be verified, as
+// KernelModuleSimplifier leaves it: the key is printed without re-verifying.
 std::string kernelTextKey(const CostBackend &backend, const CostTarget &target,
                           ModuleOp simplifiedKernelModule);
 
