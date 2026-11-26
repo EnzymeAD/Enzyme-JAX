@@ -153,12 +153,14 @@ Heuristics creditAndBlame(const ProgramOrder &order,
                           const EventList &events, const CostRecord &record,
                           llvm::ArrayRef<double> unsharded) {
   llvm::SmallVector<ShardedDigit> digits = shardedDigits(plan);
-  Heuristics result{zeroScores(digits), zeroScores(digits)};
+  Heuristics result{zeroScores(digits), zeroScores(digits),
+                    llvm::SmallVector<bool>(order.steps.size(), false)};
 
   for (const StepCredit &step :
        kernelStepCredits(order, events, record, unsharded)) {
     if (!step.critical)
       continue;
+    result.criticalSteps[step.step] = true;
     llvm::SmallVector<ShardedDigit> carried;
     for (const ShardedDigit &digit : digits)
       if (llvm::is_contained(axes[step.step].slots, digit.axis))
@@ -228,7 +230,23 @@ unsigned biasedPick(std::mt19937 &rng, unsigned count, double power) {
   return std::min(count - 1, unsigned(std::pow(u, power) * count));
 }
 
-Draft randomDestroy(const Plan &plan, unsigned size, std::mt19937 &rng) {
+Draft takeOut(const Plan &plan, llvm::ArrayRef<unsigned> binding,
+              llvm::ArrayRef<ShardedDigit> digits) {
+  assert(binding.size() == plan.groups.size() &&
+         "the binding has a mesh digit per group");
+  llvm::SmallVector<unsigned> removedPerGroup(plan.groups.size(), 0);
+  for (const ShardedDigit &digit : digits)
+    ++removedPerGroup[digit.group];
+  Draft draft{drop(plan, digits), unsigned(digits.size())};
+  // drop keeps the groups it doesn't empty, in order.
+  for (auto [group, meshDigit] : llvm::enumerate(binding))
+    if (removedPerGroup[group] < plan.groups[group].axes.size())
+      draft.hints.push_back(meshDigit);
+  return draft;
+}
+
+Draft randomDestroy(const Plan &plan, llvm::ArrayRef<unsigned> binding,
+                    unsigned size, std::mt19937 &rng) {
   llvm::SmallVector<ShardedDigit> digits = shardedDigits(plan);
   unsigned taken = std::min<unsigned>(size, digits.size());
   // A partial Fisher-Yates shuffle: the first `taken` digits are a uniform
@@ -236,11 +254,12 @@ Draft randomDestroy(const Plan &plan, unsigned size, std::mt19937 &rng) {
   for (unsigned index = 0; index < taken; ++index)
     std::swap(digits[index], digits[uniform(rng, index, digits.size() - 1)]);
   digits.truncate(taken);
-  return {drop(plan, digits), taken};
+  return takeOut(plan, binding, digits);
 }
 
-Draft blamedDestroy(const Plan &plan, const DigitScores &net, unsigned size,
-                    double power, std::mt19937 &rng) {
+Draft blamedDestroy(const Plan &plan, llvm::ArrayRef<unsigned> binding,
+                    const DigitScores &net, unsigned size, double power,
+                    std::mt19937 &rng) {
   llvm::SmallVector<ShardedDigit> remaining = shardedDigits(plan);
   llvm::sort(remaining, [&](const ShardedDigit &a, const ShardedDigit &b) {
     return std::make_tuple(net.at(a), a.axis, a.group) <
@@ -253,31 +272,33 @@ Draft blamedDestroy(const Plan &plan, const DigitScores &net, unsigned size,
     chosen.push_back(remaining[position]);
     remaining.erase(remaining.begin() + position);
   }
-  return {drop(plan, chosen), taken};
+  return takeOut(plan, binding, chosen);
 }
 
-Draft colorGroupDestroy(const Plan &plan, std::mt19937 &rng) {
+Draft colorGroupDestroy(const Plan &plan, llvm::ArrayRef<unsigned> binding,
+                        std::mt19937 &rng) {
   if (plan.groups.empty())
-    return {plan, 0};
+    return takeOut(plan, binding, {});
   unsigned group = uniform(rng, 0, plan.groups.size() - 1);
   llvm::SmallVector<ShardedDigit> digits;
   for (unsigned axis : plan.groups[group].axes)
     digits.push_back({axis, group});
-  return {drop(plan, digits), unsigned(digits.size())};
+  return takeOut(plan, binding, digits);
 }
 
 Draft operatorNeighborhoodDestroy(
-    const Plan &plan, llvm::ArrayRef<llvm::SmallVector<unsigned>> neighborhoods,
+    const Plan &plan, llvm::ArrayRef<unsigned> binding,
+    llvm::ArrayRef<llvm::SmallVector<unsigned>> neighborhoods,
     std::mt19937 &rng) {
   if (neighborhoods.empty())
-    return {plan, 0};
+    return takeOut(plan, binding, {});
   llvm::ArrayRef<unsigned> slots =
       neighborhoods[uniform(rng, 0, neighborhoods.size() - 1)];
   llvm::SmallVector<ShardedDigit> digits;
   for (const ShardedDigit &digit : shardedDigits(plan))
     if (llvm::is_contained(slots, digit.axis))
       digits.push_back(digit);
-  return {drop(plan, digits), unsigned(digits.size())};
+  return takeOut(plan, binding, digits);
 }
 
 //===----------------------------------------------------------------------===//
@@ -496,8 +517,8 @@ FailureOr<FixRanking> rankFixes(const DigitProgram &program,
     if (!(score > floor))
       continue;
     assert(
-        planId(placeWanted(program, fixDestroy(plan, move, 0, nullptr)).plan) ==
-            planId(move.plan) &&
+        planId(placeWanted(program, fixDestroy(plan, binding, move, 0, nullptr))
+                   .plan) == planId(move.plan) &&
         "taking an exchange apart and placing its wanted digits rebuilds "
         "it");
     PlanId id = planId(move.plan);
@@ -523,8 +544,8 @@ FailureOr<FixRanking> rankFixes(const DigitProgram &program,
   return ranking;
 }
 
-Draft fixDestroy(const Plan &plan, const KempeMove &fix, unsigned extra,
-                 const DigitScores *net) {
+Draft fixDestroy(const Plan &plan, llvm::ArrayRef<unsigned> binding,
+                 const KempeMove &fix, unsigned extra, const DigitScores *net) {
   bool newGroup = fix.h == plan.groups.size();
   uint64_t prime = plan.groups[fix.g].prime;
   llvm::SmallVector<ShardedDigit> removed;
@@ -576,7 +597,7 @@ Draft fixDestroy(const Plan &plan, const KempeMove &fix, unsigned extra,
   auto emptied = [&](unsigned group) {
     return removedPerGroup[group] == plan.groups[group].axes.size();
   };
-  Draft draft{drop(plan, removed), unsigned(removed.size())};
+  Draft draft = takeOut(plan, binding, removed);
   for (const auto &[group, axis] : wanted) {
     if (group == plan.groups.size() || emptied(group)) {
       draft.wanted.push_back({{axis, prime}, group, /*newGroup=*/true});
@@ -608,7 +629,7 @@ Draft placeWanted(const DigitProgram &program, const Draft &draft) {
       started[wanted.target] = target;
     plan = add(program, plan, wanted.digit, target);
   }
-  return {std::move(plan), draft.removed};
+  return {std::move(plan), draft.removed, {}, draft.hints};
 }
 
 Plan randomRepair(const DigitProgram &program, const Plan &draft,

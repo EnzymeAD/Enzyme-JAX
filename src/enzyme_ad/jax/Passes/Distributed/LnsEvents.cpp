@@ -209,6 +209,37 @@ std::vector<StepAxes> stepAxes(const ProgramOrder &order,
   return result;
 }
 
+SmallVector<unsigned> meshDigitsOf(const Machine &machine,
+                                   const PrimitiveStep &primitive) {
+  SmallVector<unsigned> meshDigits;
+  for (const StepAtom &atom : primitive.atoms) {
+    axis::FactorCuts cuts = axis::getFactorCuts(atom.extent, atom.stride);
+    [[maybe_unused]] uint64_t covered = 1;
+    for (unsigned meshDigit : llvm::seq<unsigned>(machine.digitLevel.size()))
+      if (machine.digitLevel[meshDigit] == atom.axis &&
+          machine.digitStride[meshDigit] >= cuts.low &&
+          machine.digitStride[meshDigit] < cuts.high) {
+        covered *= machine.digitPrime[meshDigit];
+        meshDigits.push_back(meshDigit);
+      }
+    assert(covered == atom.extent && "a step's atoms align with mesh digits");
+  }
+  llvm::sort(meshDigits);
+  meshDigits.erase(std::unique(meshDigits.begin(), meshDigits.end()),
+                   meshDigits.end());
+  return meshDigits;
+}
+
+CommEvent commEventOf(const Machine &machine, const PrimitiveStep &primitive,
+                      unsigned chainIndex) {
+  return CommEvent{chainIndex,
+                   primitive.kind,
+                   primitive.latency,
+                   primitive.volume,
+                   meshDigitsOf(machine, primitive),
+                   std::nullopt};
+}
+
 namespace {
 
 // Builds the events step by step, keeping each step's output events: the
@@ -301,11 +332,9 @@ private:
       std::optional<unsigned> supplier;
       if (!inputs.empty())
         supplier = inputs.front();
-      inputs = {
-          addEvent(step, term,
-                   CommEvent{static_cast<unsigned>(chainIndex), primitive.kind,
-                             primitive.latency, primitive.volume,
-                             meshDigitsOf(primitive), supplier})};
+      CommEvent comm = commEventOf(machine, primitive, chainIndex);
+      comm.supplier = supplier;
+      inputs = {addEvent(step, term, std::move(comm))};
     }
     return inputs;
   }
@@ -380,28 +409,6 @@ private:
     return bytes;
   }
 
-  // The mesh digits of each atom's physical axis whose strides lie within the
-  // atom's [stride, stride * extent).
-  SmallVector<unsigned> meshDigitsOf(const PrimitiveStep &primitive) const {
-    SmallVector<unsigned> meshDigits;
-    for (const StepAtom &atom : primitive.atoms) {
-      axis::FactorCuts cuts = axis::getFactorCuts(atom.extent, atom.stride);
-      [[maybe_unused]] uint64_t covered = 1;
-      for (unsigned meshDigit : llvm::seq<unsigned>(machine.digitLevel.size()))
-        if (machine.digitLevel[meshDigit] == atom.axis &&
-            machine.digitStride[meshDigit] >= cuts.low &&
-            machine.digitStride[meshDigit] < cuts.high) {
-          covered *= machine.digitPrime[meshDigit];
-          meshDigits.push_back(meshDigit);
-        }
-      assert(covered == atom.extent && "a step's atoms align with mesh digits");
-    }
-    llvm::sort(meshDigits);
-    meshDigits.erase(std::unique(meshDigits.begin(), meshDigits.end()),
-                     meshDigits.end());
-    return meshDigits;
-  }
-
   const ProgramOrder &order;
   const Machine &machine;
   llvm::DenseMap<Operation *, const KernelPart *> kernels;
@@ -456,6 +463,10 @@ PreparedProgram preparedAtMedianLink(PreparedProgram prepared) {
   return prepared;
 }
 
+double medianRoundLatency(const Machine &machine) {
+  return static_cast<double>(std::llround(machine.medianLink().roundLatency));
+}
+
 UnboundEvents unboundEvents(const ProgramOrder &order,
                             const LeafParts &partsAtMedian,
                             const Machine &machine, const Plan &plan,
@@ -468,10 +479,7 @@ UnboundEvents unboundEvents(const ProgramOrder &order,
   if (unbound.events.infeasible)
     return unbound;
 
-  // The parts were priced at atMedianLink, which rounds the median round
-  // latency.
-  double roundLatency =
-      static_cast<double>(std::llround(machine.medianLink().roundLatency));
+  double roundLatency = medianRoundLatency(machine);
   unbound.shares.resize(unbound.events.events.size());
   for (auto [event, shares] :
        llvm::zip_equal(unbound.events.events, unbound.shares))

@@ -4,6 +4,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/ApplyDecisions.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsAssignment.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsEstimates.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMoves.h"
@@ -62,8 +63,8 @@ struct PrintPlanDigitsPass
     }
     if (source == UnitPlans::Guide &&
         (leaf || walk || unboundEvents || assignment)) {
-      moduleOp.emitError() << "unit-plans=guide prices only events, rollout "
-                              "and heuristics";
+      moduleOp.emitError() << "unit-plans=guide prices only events, rollout, "
+                              "heuristics and gains";
       return signalPassFailure();
     }
     FailureOr<lns::DigitProgram> program = lns::DigitProgram::build(moduleOp);
@@ -96,6 +97,10 @@ struct PrintPlanDigitsPass
     }
     if (fixes && (plan.empty() || binding.empty())) {
       moduleOp.emitError() << "fixes needs a plan and a binding";
+      return signalPassFailure();
+    }
+    if (gains && (plan.empty() || binding.empty())) {
+      moduleOp.emitError() << "gains needs a plan and a binding";
       return signalPassFailure();
     }
     if (moves && plan.empty()) {
@@ -169,13 +174,14 @@ struct PrintPlanDigitsPass
       if (failed(printFixes(*program, *parsedPlan, *parsedBinding)))
         return signalPassFailure();
     }
-    if (!leaf && !events && !rollout && !heuristics)
+    if (!leaf && !events && !rollout && !heuristics && !gains)
       return;
     if (lns::legality(*program, *parsedPlan)) {
-      moduleOp.emitError() << (leaf      ? "leaf"
-                               : events  ? "events"
-                               : rollout ? "rollout"
-                                         : "heuristics")
+      moduleOp.emitError() << (leaf         ? "leaf"
+                               : events     ? "events"
+                               : rollout    ? "rollout"
+                               : heuristics ? "heuristics"
+                                            : "gains")
                            << " needs a legal plan";
       return signalPassFailure();
     }
@@ -190,7 +196,7 @@ struct PrintPlanDigitsPass
     }
     if (leaf && failed(printLeaf(*priced)))
       return signalPassFailure();
-    if (!events && !rollout && !heuristics)
+    if (!events && !rollout && !heuristics && !gains)
       return;
     FailureOr<lns::ProgramOrder> order = lns::ProgramOrder::build(moduleOp);
     if (failed(order))
@@ -201,7 +207,7 @@ struct PrintPlanDigitsPass
     lns::EventList list = lns::boundEvents(*order, priced->parts, built);
     if (events)
       printEvents(built, list, priced->parts);
-    if (!rollout && !heuristics)
+    if (!rollout && !heuristics && !gains)
       return;
     FailureOr<lns::CostRecord> record =
         lns::rollout(list, built, [&] { return moduleOp.emitError(); });
@@ -213,6 +219,9 @@ struct PrintPlanDigitsPass
     if (heuristics &&
         failed(printHeuristics(*program, *order, *parsedPlan, *parsedBinding,
                                built, list, *record)))
+      return signalPassFailure();
+    if (gains && failed(printGains(*program, *order, *parsedPlan,
+                                   *parsedBinding, built, list, *record)))
       return signalPassFailure();
   }
 
@@ -227,6 +236,29 @@ struct PrintPlanDigitsPass
     std::unique_ptr<KernelCostQuery> query;
     LeafParts parts;
   };
+
+  // The query at the mesh's own links that prices units by their fixed plans
+  // or, with `guide`, from mask frontiers it builds in `frontiers`, each price
+  // checked term by term on its unit. A query reading several plans keeps no
+  // unit keys, as the plan search's doesn't: one unit op then carries a
+  // contract per plan.
+  static std::unique_ptr<KernelCostQuery>
+  buildQuery(const PreparedProgram &prepared, bool guide,
+             std::unique_ptr<lns::MaskFrontiers> &frontiers,
+             bool severalPlans = false) {
+    if (!guide)
+      return std::make_unique<KernelCostQuery>(prepared.setup);
+    lns::FrontierOptions options;
+    options.check = true;
+    options.keepUnitKeys = !severalPlans;
+    frontiers = std::make_unique<lns::MaskFrontiers>(
+        prepared.setup, lns::StoreOptions{}, options);
+    GuideUnitOptions guideOptions;
+    guideOptions.frontiers = frontiers.get();
+    return std::make_unique<KernelCostQuery>(
+        prepared.setup, "", UnitPlans::Guide,
+        /*checkUnitPrices=*/false, guideOptions);
+  }
 
   // With `atMedianLink`, edges and units' relayout terms are priced with every
   // physical axis at the median link, as an unbound list's parts are.
@@ -246,18 +278,9 @@ struct PrintPlanDigitsPass
       *prepared = lns::preparedAtMedianLink(std::move(*prepared));
       priced.query = std::make_unique<KernelCostQuery>(prepared->setup,
                                                        prepared->meshParams);
-    } else if (unitPlans == "guide") {
-      lns::FrontierOptions options;
-      options.check = true;
-      priced.frontiers = std::make_unique<lns::MaskFrontiers>(
-          prepared->setup, lns::StoreOptions{}, options);
-      GuideUnitOptions guide;
-      guide.frontiers = priced.frontiers.get();
-      priced.query = std::make_unique<KernelCostQuery>(
-          prepared->setup, "", UnitPlans::Guide, /*checkUnitPrices=*/false,
-          guide);
     } else {
-      priced.query = std::make_unique<KernelCostQuery>(prepared->setup);
+      priced.query =
+          buildQuery(*prepared, unitPlans == "guide", priced.frontiers);
     }
     LeafBindings view = lns::leafBindingsView(priced.decisions);
     FailureOr<LeafParts> parts =
@@ -619,15 +642,11 @@ struct PrintPlanDigitsPass
       moduleOp.emitRemark() << "heuristics infeasible: " << *record.infeasible;
       return success();
     }
-    FailureOr<PricedLeaf> nothingSharded = priceLeaf(program, lns::Plan{}, {});
-    if (failed(nothingSharded))
+    FailureOr<std::vector<double>> baseline =
+        unshardedSeconds(program, order, built);
+    if (failed(baseline))
       return failure();
-    lns::EventList unshardedList =
-        lns::boundEvents(order, nothingSharded->parts, built);
-    std::vector<double> unsharded =
-        unshardedList.infeasible
-            ? std::vector<double>{}
-            : lns::kernelSecondsByStep(order, unshardedList);
+    const std::vector<double> &unsharded = *baseline;
     lns::Heuristics result =
         lns::creditAndBlame(order, lns::stepAxes(order, program), built, given,
                             givenBinding, list, record, unsharded);
@@ -652,15 +671,197 @@ struct PrintPlanDigitsPass
     return success();
   }
 
+  // kernelSecondsByStep of the nothing-sharded plan, priced as `heuristics`
+  // prices it; empty when that plan is infeasible.
+  FailureOr<std::vector<double>>
+  unshardedSeconds(const lns::DigitProgram &program,
+                   const lns::ProgramOrder &order, const lns::Machine &built) {
+    FailureOr<PricedLeaf> nothingSharded = priceLeaf(program, lns::Plan{}, {});
+    if (failed(nothingSharded))
+      return failure();
+    lns::EventList list = lns::boundEvents(order, nothingSharded->parts, built);
+    if (list.infeasible)
+      return std::vector<double>{};
+    return lns::kernelSecondsByStep(order, list);
+  }
+
+  // Remarks what the plan search's repairs estimate for the draft of the
+  // bound plan less `remove` (lns::GainEstimator): each addable digit's gain
+  // in each legal group beside the critical-path model's difference, its
+  // regret, and each blocked digit's opportunity cost. Estimates read their
+  // own median part cache, as `assignment` reads one; the model reads an
+  // EventReader at the mesh's own links.
+  LogicalResult
+  printGains(const lns::DigitProgram &program, const lns::ProgramOrder &order,
+             const lns::Plan &given, llvm::ArrayRef<unsigned> givenBinding,
+             const lns::Machine &built, const lns::EventList &list,
+             const lns::CostRecord &record) {
+    ModuleOp moduleOp = getOperation();
+    FailureOr<SmallVector<lns::ShardedDigit>> removed =
+        parseRemove(program, given);
+    if (failed(removed))
+      return failure();
+
+    // The parent's critical steps and net scores; an infeasible parent has
+    // neither, and every step counts as critical.
+    llvm::SmallVector<bool> criticalSteps;
+    lns::DigitScores net;
+    if (!record.infeasible) {
+      FailureOr<std::vector<double>> unsharded =
+          unshardedSeconds(program, order, built);
+      if (failed(unsharded))
+        return failure();
+      lns::Heuristics scores =
+          lns::creditAndBlame(order, lns::stepAxes(order, program), built,
+                              given, givenBinding, list, record, *unsharded);
+      criticalSteps = scores.criticalSteps;
+      net = lns::netScores(scores);
+    }
+
+    FailureOr<PreparedProgram> prepared = PreparedProgram::build(moduleOp);
+    if (failed(prepared))
+      return failure();
+    PreparedProgram median = lns::preparedAtMedianLink(std::move(*prepared));
+    KernelCostQuery query(median.setup, median.meshParams);
+    lns::OpAxes axes = lns::OpAxes::build(median, order, program);
+    lns::PartCache cache(median, query, program, axes, lns::PartCacheMode::On);
+    lns::LeafFactors factors(moduleOp, program);
+    std::optional<UnitPlans> units = parseUnitPlans(unitPlans);
+    lns::EstimateSources sources{program, order, built,   axes,
+                                 median,  cache, factors, *units};
+
+    FailureOr<std::unique_ptr<EventReader>> reader =
+        buildEventReader(program, *units == UnitPlans::Guide);
+    if (failed(reader))
+      return failure();
+    auto modelOf = [&](const lns::Plan &plan) {
+      lns::EventList events =
+          (*reader)->read(plan, lns::firstFitBinding(program, plan));
+      return lns::criticalPathModel(events, (*reader)->machine).time;
+    };
+    auto value = [](double seconds) { return formatDouble("%.6g", seconds); };
+    auto formatGroup = [](unsigned group, const lns::Plan &plan) {
+      return group == plan.groups.size() ? std::string("new")
+                                         : std::to_string(group);
+    };
+    auto failEstimate = [&]() {
+      return moduleOp.emitError()
+             << "gains: " << cache.checkFailure().value_or("estimate failed");
+    };
+
+    lns::Draft draft = lns::takeOut(given, givenBinding, *removed);
+    lns::GainEstimator estimator(sources, draft, criticalSteps);
+    double draftModel = modelOf(draft.plan);
+    InFlightDiagnostic remark = moduleOp.emitRemark();
+    remark << "gains draft " << lns::formatGroups(draft.plan.groups)
+           << " hints ["
+           << llvm::join(llvm::map_range(draft.hints,
+                                         [](std::optional<unsigned> hint) {
+                                           return hint ? std::to_string(*hint)
+                                                       : std::string("-");
+                                         }),
+                         " ")
+           << "] model "
+           << (std::isfinite(draftModel) ? value(draftModel) : "infeasible");
+    for (const auto &[digit, groups] : lns::addable(program, draft.plan)) {
+      std::string name =
+          std::to_string(digit.axis) + ":" + std::to_string(digit.prime);
+      for (unsigned group : groups) {
+        FailureOr<lns::GainTerms> terms = estimator.terms(digit, group);
+        if (failed(terms)) {
+          remark.abandon();
+          return failEstimate();
+        }
+        remark << "\n  " << name << " into " << formatGroup(group, draft.plan)
+               << ": gain ";
+        if (terms->priceable)
+          remark << value(terms->gain()) << " saved " << value(terms->saved)
+                 << " added " << value(terms->added);
+        else
+          remark << "unpriceable";
+        double afterModel =
+            modelOf(lns::add(program, draft.plan, digit, group));
+        remark << " model "
+               << (std::isfinite(draftModel) && std::isfinite(afterModel)
+                       ? value(draftModel - afterModel)
+                       : "infeasible");
+      }
+      FailureOr<lns::Regret> regret = lns::regret(estimator, digit, groups);
+      if (failed(regret)) {
+        remark.abandon();
+        return failEstimate();
+      }
+      remark << "\n  " << name << " regret " << value(regret->gap) << " best "
+             << value(regret->best) << " into "
+             << formatGroup(regret->group, draft.plan);
+    }
+    if (record.infeasible)
+      return success();
+    for (const lns::Digit &digit : lns::opportunityDigits(program, given)) {
+      FailureOr<lns::Opportunity> opportunity = lns::opportunityCost(
+          sources, given, givenBinding, criticalSteps, net, digit);
+      if (failed(opportunity)) {
+        remark.abandon();
+        return failEstimate();
+      }
+      remark << "\n  opportunity " << digit.axis << ":" << digit.prime
+             << ": value " << value(opportunity->value) << " clear "
+             << opportunity->group << " blockers ["
+             << llvm::join(llvm::map_range(
+                               opportunity->blockers,
+                               [](lns::ShardedDigit blocker) {
+                                 return std::to_string(blocker.axis) + "@" +
+                                        std::to_string(blocker.group);
+                               }),
+                           " ")
+             << "]";
+    }
+    return success();
+  }
+
+  // `remove`'s digits, `<axis>@<group>` separated by commas, each a sharded
+  // digit of `given` named once.
+  FailureOr<SmallVector<lns::ShardedDigit>>
+  parseRemove(const lns::DigitProgram &program, const lns::Plan &given) {
+    SmallVector<lns::ShardedDigit> digits;
+    if (StringRef(remove).trim().empty())
+      return digits;
+    SmallVector<StringRef> entries;
+    StringRef(remove).split(entries, ',');
+    for (StringRef entry : entries) {
+      auto [axisText, groupText] = entry.split('@');
+      unsigned axis, group;
+      if (!entry.contains('@') || axisText.trim().getAsInteger(10, axis) ||
+          groupText.trim().getAsInteger(10, group))
+        return getOperation().emitError()
+               << "can't parse remove's digit '" << entry
+               << "' (expected <axis>@<group>)";
+      if (group >= given.groups.size() ||
+          !llvm::is_contained(given.groups[group].axes, axis))
+        return getOperation().emitError()
+               << "remove's digit " << axis << "@" << group
+               << " is not sharded in the plan";
+      if (llvm::any_of(digits, [&](lns::ShardedDigit digit) {
+            return digit.axis == axis && digit.group == group;
+          }))
+        return getOperation().emitError()
+               << "remove names " << axis << "@" << group << " twice";
+      digits.push_back({axis, group});
+    }
+    return digits;
+  }
+
   // Reads the events of bound plans with one query shared by every read, for
   // the prints that price many bindings. Parts are read as `rollout` reads
   // them, except that a part that can't be read makes the binding infeasible.
   struct EventReader {
+    // With `guide`, units are priced from mask frontiers (buildQuery).
     EventReader(ModuleOp moduleOp, const lns::DigitProgram &program,
                 PreparedProgram preparedProgram, lns::ProgramOrder order,
-                lns::Machine machine)
+                lns::Machine machine, bool guide)
         : moduleOp(moduleOp), program(program), factors(moduleOp, program),
-          prepared(std::move(preparedProgram)), query(prepared.setup),
+          prepared(std::move(preparedProgram)),
+          query(buildQuery(prepared, guide, frontiers, /*severalPlans=*/true)),
           order(std::move(order)), machine(std::move(machine)) {}
 
     lns::EventList read(const lns::Plan &given,
@@ -671,7 +872,7 @@ struct PrintPlanDigitsPass
       ErrorCollector errors(moduleOp.getContext(),
                             "the plan's parts can't be read");
       FailureOr<LeafParts> parts =
-          leafParts(prepared, query, leafResolver(view));
+          leafParts(prepared, *query, leafResolver(view));
       if (failed(parts)) {
         lns::EventList infeasible;
         infeasible.infeasible = errors.str();
@@ -683,15 +884,17 @@ struct PrintPlanDigitsPass
     ModuleOp moduleOp;
     const lns::DigitProgram &program;
     lns::LeafFactors factors;
-    // `query` is built from `prepared`'s setup, so it is declared after it.
+    // `query` is built from `prepared`'s setup and reads `frontiers`, so it
+    // is declared after them.
     PreparedProgram prepared;
-    KernelCostQuery query;
+    std::unique_ptr<lns::MaskFrontiers> frontiers;
+    std::unique_ptr<KernelCostQuery> query;
     lns::ProgramOrder order;
     lns::Machine machine;
   };
 
   FailureOr<std::unique_ptr<EventReader>>
-  buildEventReader(const lns::DigitProgram &program) {
+  buildEventReader(const lns::DigitProgram &program, bool guide = false) {
     ModuleOp moduleOp = getOperation();
     FailureOr<PreparedProgram> prepared = PreparedProgram::build(moduleOp);
     if (failed(prepared))
@@ -702,9 +905,9 @@ struct PrintPlanDigitsPass
     lns::Machine built = lns::Machine::build(
         *findUniquePhysicalMesh(moduleOp), program,
         lns::MachineOptions{eventMemoryFactor, vectorWidth});
-    return std::make_unique<EventReader>(moduleOp, program,
-                                         std::move(*prepared),
-                                         std::move(*order), std::move(built));
+    return std::make_unique<EventReader>(
+        moduleOp, program, std::move(*prepared), std::move(*order),
+        std::move(built), guide);
   }
 
   // Remarks the ranked Kempe exchanges of the bound plan (lns::rankFixes),

@@ -40,6 +40,10 @@ struct OpAxes {
   // Per PreparedProgram kernel and edge, sorted DigitProgram axis indices.
   std::vector<llvm::SmallVector<unsigned>> kernels;
   std::vector<llvm::SmallVector<unsigned>> edges;
+  // Per PreparedProgram kernel and edge, its ProgramOrder steps, rising: one
+  // per occurrence, so a callee called twice has two.
+  std::vector<llvm::SmallVector<unsigned>> kernelSteps;
+  std::vector<llvm::SmallVector<unsigned>> edgeSteps;
 
   // The kernels and edges reading one axis, indices rising.
   struct Touching {
@@ -128,15 +132,21 @@ public:
   FailureOr<LeafParts> read(const Plan &plan, llvm::ArrayRef<unsigned> binding,
                             const LeafBindings &view);
 
-  // One op's part at `placement`, for per-step readers; `view` is as in
-  // read(). Failures are read()'s. The result lives as long as the cache, or,
-  // in off mode, until the next read of the same op. A hit's cached flag is
-  // its first read's.
+  // A getter of the leaf's bindings, called only when a lookup reads the op:
+  // in off mode, on a miss the partner can't answer, and for check mode's
+  // fresh read. So a caller can build the view only when some op it looks up
+  // needs it.
+  using ViewGetter = function_ref<const LeafBindings &()>;
+
+  // One op's part at `placement`, for per-op readers; `view` gives the
+  // bindings read() takes. Failures are read()'s. The result lives as long as
+  // the cache, or, in off mode, until the next read of the same op. A hit's
+  // cached flag is its first read's.
   FailureOr<const KernelPart *> kernel(size_t index, const Placement &placement,
-                                       const LeafBindings &view);
+                                       ViewGetter view);
   // None for an identity edge.
   FailureOr<const std::optional<CollectivePart> *>
-  edge(size_t index, const Placement &placement, const LeafBindings &view);
+  edge(size_t index, const Placement &placement, ViewGetter view);
 
   // Operator lookups answered from the cache, and those that missed it (read
   // fresh, or reused from the partner); both 0 in off mode.
@@ -162,18 +172,16 @@ private:
   // nullopt where there is none to reuse.
   template <typename Part, typename ReadPart, typename Reuse,
             typename DescribeMismatch>
-  FailureOr<Lookup<Part>>
-  lookup(std::map<Key, Part> &entries, Part &scratch,
-         llvm::ArrayRef<unsigned> keyAxes, const Placement &placement,
-         const LeafBindings &view, Operation *op, ReadPart readPart,
-         Reuse reuse, DescribeMismatch describeMismatch);
+  FailureOr<Lookup<Part>> lookup(std::map<Key, Part> &entries, Part &scratch,
+                                 llvm::ArrayRef<unsigned> keyAxes,
+                                 const Placement &placement, ViewGetter view,
+                                 Operation *op, ReadPart readPart, Reuse reuse,
+                                 DescribeMismatch describeMismatch);
 
-  FailureOr<Lookup<KernelPart>> lookupKernel(size_t index,
-                                             const Placement &placement,
-                                             const LeafBindings &view);
+  FailureOr<Lookup<KernelPart>>
+  lookupKernel(size_t index, const Placement &placement, ViewGetter view);
   FailureOr<Lookup<std::optional<CollectivePart>>>
-  lookupEdge(size_t index, const Placement &placement,
-             const LeafBindings &view);
+  lookupEdge(size_t index, const Placement &placement, ViewGetter view);
 
   const PreparedProgram &prepared;
   KernelCostQuery &query;

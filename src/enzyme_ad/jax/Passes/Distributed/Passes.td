@@ -1834,6 +1834,38 @@ def PrintPlanDigitsPass
     its binding inherited from `binding` in canonical form. Values print to
     six significant digits. Parts are read as `walk` reads them.
 
+    With `gains` (which needs a legal `plan` and a `binding`, else it is an
+    error), the plan is rolled out at `binding`, and the digits of `remove`
+    are taken out of it (lns::takeOut) to give a draft whose groups keep their
+    mesh digits of `binding` as hints. `remove` lists `<axis>@<group>`
+    digits, groups indexed as `plan` gives them; an unsharded or repeated
+    digit, or text that doesn't parse, is an error. One more remark on the
+    module gives what the plan search's repairs estimate (lns::GainEstimator):
+
+      gains draft [<group> ...] hints [<m>|- ...] model <ns>
+        <axis>:<prime> into <g>|new: gain <ns> saved <ns> added <ns> model <ns>
+        <axis>:<prime> regret <ns> best <ns> into <g>|new
+        opportunity <axis>:<prime>: value <ns> clear <g> blockers [<a>@<g> ...]
+
+    The header's model is the critical-path model (lns::criticalPathModel) of
+    the draft at its first-fit binding at the mesh's own links. Per digit the
+    draft can take (lns::addable), a line per legal group gives its gain, the
+    critical kernel time it saves and the communication it adds, and that
+    model time less the model time of the draft with the digit added; then
+    a `regret` line gives the best gain less the second best (less 0 with
+    one group), the best gain and its group (lns::regret). An `opportunity`
+    line follows per digit of `plan` with no legal group that some group of
+    its prime could take once cleared (lns::opportunityDigits): the cleared
+    group, of `plan`, whose blockers have the least summed net score, and
+    the digit's gain there less that net (lns::opportunityCost). Credit,
+    blame and net are `heuristics`' and the critical steps those its `step`
+    lines mark; for an infeasible plan every step counts as critical and no
+    `opportunity` line is given. Estimates read parts at the median link
+    through a part cache, a unit under `unit-plans=guide` adding nothing to a
+    gain. A gain is `unpriceable` when a part it reads can't be priced,
+    and a model `infeasible` when either plan is. Values print to six
+    significant digits.
+
     With `walk`, the binding walk (lns::mcpWalk) runs on `plan`, which must be
     legal, or on the plan without groups when `plan` is unset; it starts from
     `binding`, or from the first-fit binding without one, and one more remark
@@ -1932,6 +1964,13 @@ def PrintPlanDigitsPass
            "Report the Kempe exchanges of the bound plan of `plan` and "
            "`binding` that the critical-path model expects to gain from, "
            "best first.">,
+    Option<"gains", "gains", "bool", "false",
+           "Report the estimated gain of each digit the draft of `plan` "
+           "less `remove` can take, in each of its legal groups, with each "
+           "digit's regret and each blocked digit's opportunity cost.">,
+    Option<"remove", "remove", "std::string", "\"\"",
+           "Comma-separated sharded digits `<axis>@<group>` of `plan` that "
+           "`gains` takes out of it to make its draft; empty takes none.">,
     Option<"walk", "walk", "bool", "false",
            "Run the binding walk on `plan` from `binding` (first-fit "
            "without one) and report its path, trials and end.">,
@@ -1957,7 +1996,8 @@ def PrintPlanDigitsPass
            "units: 'fixed' (their fixed plans) or 'guide' (from their mask "
            "frontiers within distributed-search-strategies' default "
            "budget, each price checked term by term on its unit, and a "
-           "remark `guide units: prices <n> widened <n>`). 'guide' with "
+           "remark `guide units: prices <n> widened <n>`); `gains` also "
+           "reads its model this way. 'guide' with "
            "`leaf`, `walk`, `unbound-events` or `assignment` is an error.">
   ];
 }

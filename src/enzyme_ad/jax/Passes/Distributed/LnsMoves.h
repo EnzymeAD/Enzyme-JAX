@@ -83,7 +83,17 @@ struct Draft {
   Plan plan;
   unsigned removed;
   llvm::SmallVector<WantedDigit> wanted = {};
+  // Per group of `plan`, the mesh digit its parent bound it to, which the gain
+  // estimate assumes it keeps (GainEstimator::linkOf). A group at or beyond
+  // `hints.size()`, or with no hint, is priced on the median link.
+  llvm::SmallVector<std::optional<unsigned>> hints = {};
 };
+
+// `plan` without `digits` (drop), bound by `binding`: the draft every destroy
+// builds. Its hints are the binding's mesh digits of the groups that keep a
+// member, in order, and it counts `digits` as removed.
+Draft takeOut(const Plan &plan, llvm::ArrayRef<unsigned> binding,
+              llvm::ArrayRef<ShardedDigit> digits);
 
 // A sharded digit to nanoseconds, in shardedDigits' order.
 using DigitScores = DelaysByOwner;
@@ -106,6 +116,10 @@ struct Heuristics {
   // Both hold every sharded digit of the plan.
   DigitScores credit;
   DigitScores blame;
+  // Per ProgramOrder step, whether it is a kernel step with a kernel event on
+  // the rollout's critical path: the steps whose saving the gain estimate
+  // counts.
+  llvm::SmallVector<bool> criticalSteps;
 };
 
 // Per step of `order`, the seconds of its kernel events in `events`: a
@@ -165,21 +179,26 @@ unsigned uniform(std::mt19937 &rng, unsigned low, unsigned high);
 // for u uniform in [0, 1). `count` must be positive.
 unsigned biasedPick(std::mt19937 &rng, unsigned count, double power);
 
-// Destroys. Each unshards some sharded digits of `plan` (drop) and counts them.
+// Destroys. Each unshards some sharded digits of `plan`, bound by `binding`
+// (its record binding, which an infeasible plan also has), through takeOut.
 
 // `size` distinct digits drawn uniformly, fewer when fewer exist.
-Draft randomDestroy(const Plan &plan, unsigned size, std::mt19937 &rng);
+Draft randomDestroy(const Plan &plan, llvm::ArrayRef<unsigned> binding,
+                    unsigned size, std::mt19937 &rng);
 // `size` digits (fewer when fewer exist) taken one at a time by biasedPick
 // from the digits not yet taken, ordered by (net score, axis, group) rising,
 // so that low net scores usually go first. `net` holds every sharded digit.
-Draft blamedDestroy(const Plan &plan, const DigitScores &net, unsigned size,
-                    double power, std::mt19937 &rng);
+Draft blamedDestroy(const Plan &plan, llvm::ArrayRef<unsigned> binding,
+                    const DigitScores &net, unsigned size, double power,
+                    std::mt19937 &rng);
 // Every digit of a uniformly drawn group; nothing for a plan without groups.
-Draft colorGroupDestroy(const Plan &plan, std::mt19937 &rng);
+Draft colorGroupDestroy(const Plan &plan, llvm::ArrayRef<unsigned> binding,
+                        std::mt19937 &rng);
 // Every digit whose axis is among the slots of a uniformly drawn entry of
 // `neighborhoods` (kernelNeighborhoods'); nothing when it is empty.
 Draft operatorNeighborhoodDestroy(
-    const Plan &plan, llvm::ArrayRef<llvm::SmallVector<unsigned>> neighborhoods,
+    const Plan &plan, llvm::ArrayRef<unsigned> binding,
+    llvm::ArrayRef<llvm::SmallVector<unsigned>> neighborhoods,
     std::mt19937 &rng);
 
 //===----------------------------------------------------------------------===//
@@ -281,11 +300,12 @@ FailureOr<FixRanking> rankFixes(const DigitProgram &program,
 // survives as a target. `net` holds every sharded digit; it may be null when
 // `extra` is 0. Wanted targets name the dropped plan's groups; a group the
 // draft no longer holds (emptied, or new) is a new-group tag.
-Draft fixDestroy(const Plan &plan, const KempeMove &fix, unsigned extra,
-                 const DigitScores *net);
+Draft fixDestroy(const Plan &plan, llvm::ArrayRef<unsigned> binding,
+                 const KempeMove &fix, unsigned extra, const DigitScores *net);
 
 // `draft` with its wanted digits placed in order, each in its target where
-// legal, and skipped where not; its `wanted` is then empty. Every repair
+// legal, and skipped where not; its `wanted` is then empty and its hints are
+// kept, since placing only extends groups or appends new ones. Every repair
 // starts from it.
 Draft placeWanted(const DigitProgram &program, const Draft &draft);
 

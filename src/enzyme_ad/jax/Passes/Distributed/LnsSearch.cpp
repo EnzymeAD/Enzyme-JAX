@@ -359,7 +359,7 @@ Evaluator::Evaluator(ModuleOp module, DigitProgram program,
       partCache(this->prepared, query, this->program, opAxes, partCacheMode),
       medianPartCache(medianPrepared, medianQuery, this->program, opAxes,
                       partCacheMode),
-      failOnBadCandidate(failOnBadCandidate) {
+      unitPlans(units.plans), failOnBadCandidate(failOnBadCandidate) {
   partCache.shareLinkFreeParts(medianPartCache);
   programHasUnits = llvm::any_of(
       this->prepared.kernels, [](const PreparedProgram::Kernel &kernel) {
@@ -815,20 +815,21 @@ FailureOr<Draft> SearchCore::destroy(DestroyKind kind, const Scored &current,
   };
   switch (kind) {
   case DestroyKind::Random:
-    return randomDestroy(current.plan, size, rng);
+    return randomDestroy(current.plan, current.binding, size, rng);
   case DestroyKind::Blamed: {
     if (!current.feasible())
-      return randomDestroy(current.plan, size, rng);
+      return randomDestroy(current.plan, current.binding, size, rng);
     FailureOr<DigitScores> net = netOf();
     if (failed(net))
       return failure();
-    return blamedDestroy(current.plan, *net, size, settings.biasedPickPower,
-                         rng);
+    return blamedDestroy(current.plan, current.binding, *net, size,
+                         settings.biasedPickPower, rng);
   }
   case DestroyKind::ColorGroup:
-    return colorGroupDestroy(current.plan, rng);
+    return colorGroupDestroy(current.plan, current.binding, rng);
   case DestroyKind::OperatorNeighborhood:
-    return operatorNeighborhoodDestroy(current.plan, neighborhoods, rng);
+    return operatorNeighborhoodDestroy(current.plan, current.binding,
+                                       neighborhoods, rng);
   case DestroyKind::Fix: {
     // `available` ranked current's exchanges, so this reads the cache.
     FailureOr<const FixRanking *> ranking = fixesOf(current);
@@ -840,11 +841,11 @@ FailureOr<Draft> SearchCore::destroy(DestroyKind kind, const Scored &current,
         fixes[biasedPick(rng, fixes.size(), settings.biasedPickPower)].move;
     unsigned extra = size > move.chainSize() ? size - move.chainSize() : 0;
     if (extra == 0)
-      return fixDestroy(current.plan, move, 0, nullptr);
+      return fixDestroy(current.plan, current.binding, move, 0, nullptr);
     FailureOr<DigitScores> net = netOf();
     if (failed(net))
       return failure();
-    return fixDestroy(current.plan, move, extra, &*net);
+    return fixDestroy(current.plan, current.binding, move, extra, &*net);
   }
   }
   llvm_unreachable("unknown destroy kind");

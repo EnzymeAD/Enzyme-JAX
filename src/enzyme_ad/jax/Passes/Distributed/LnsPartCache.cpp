@@ -32,6 +32,8 @@ OpAxes OpAxes::build(const PreparedProgram &prepared, const ProgramOrder &order,
   OpAxes result;
   result.kernels.resize(prepared.kernels.size());
   result.edges.resize(prepared.edges.size());
+  result.kernelSteps.resize(prepared.kernels.size());
+  result.edgeSteps.resize(prepared.edges.size());
   // An op called from several sites has one step per site, each with the
   // op's axes.
   auto addTo = [](llvm::SmallVector<unsigned> &into,
@@ -40,14 +42,19 @@ OpAxes OpAxes::build(const PreparedProgram &prepared, const ProgramOrder &order,
     llvm::sort(into);
     into.erase(llvm::unique(into), into.end());
   };
-  for (auto [step, axes] :
-       llvm::zip_equal(order.steps, stepAxes(order, program))) {
+  for (auto [index, step, axes] :
+       llvm::enumerate(order.steps, stepAxes(order, program))) {
     switch (step.kind) {
-    case ProgramOrder::Step::Kind::Kernel:
-      addTo(result.kernels[kernelIndex.at(step.op)], axes.slots);
+    case ProgramOrder::Step::Kind::Kernel: {
+      unsigned kernel = kernelIndex.at(step.op);
+      addTo(result.kernels[kernel], axes.slots);
+      result.kernelSteps[kernel].push_back(index);
       break;
+    }
     case ProgramOrder::Step::Kind::Edge: {
-      llvm::SmallVector<unsigned> &into = result.edges[edgeIndex.at(step.op)];
+      unsigned edge = edgeIndex.at(step.op);
+      result.edgeSteps[edge].push_back(index);
+      llvm::SmallVector<unsigned> &into = result.edges[edge];
       addTo(into, axes.input);
       addTo(into, axes.output);
       addTo(into, axes.reduced);
@@ -152,10 +159,10 @@ template <typename Part, typename ReadPart, typename Reuse,
 FailureOr<PartCache::Lookup<Part>>
 PartCache::lookup(std::map<Key, Part> &entries, Part &scratch,
                   llvm::ArrayRef<unsigned> keyAxes, const Placement &placement,
-                  const LeafBindings &view, Operation *op, ReadPart readPart,
+                  ViewGetter view, Operation *op, ReadPart readPart,
                   Reuse reuse, DescribeMismatch describeMismatch) {
   if (mode == PartCacheMode::Off) {
-    FailureOr<Part> part = readPart(leafResolver(view));
+    FailureOr<Part> part = readPart(leafResolver(view()));
     if (failed(part))
       return failure();
     scratch = std::move(*part);
@@ -165,7 +172,7 @@ PartCache::lookup(std::map<Key, Part> &entries, Part &scratch,
   // Check mode's comparison of a part not read here, `source` naming where
   // it came from.
   auto agreesWithFresh = [&](const Part &stored, llvm::StringRef source) {
-    FailureOr<Part> fresh = readPart(leafResolver(view));
+    FailureOr<Part> fresh = readPart(leafResolver(view()));
     SmallVector<std::string> mismatches =
         failed(fresh) ? SmallVector<std::string>{"the fresh read failed"}
                       : describeMismatch(stored, *fresh);
@@ -202,7 +209,7 @@ PartCache::lookup(std::map<Key, Part> &entries, Part &scratch,
         false};
   }
 
-  const LeafBindings *readView = &view;
+  const LeafBindings *readView = &view();
 #ifndef NDEBUG
   // In on mode, only the key axes, so that a read of any other axis trips
   // leafResolver's assertion. Check mode reads the full view, so that a key
@@ -211,7 +218,7 @@ PartCache::lookup(std::map<Key, Part> &entries, Part &scratch,
   if (mode == PartCacheMode::On) {
     for (unsigned axis : keyAxes) {
       Value value = program.axes[axis].value;
-      restricted[value] = view.at(value);
+      restricted[value] = readView->at(value);
     }
     readView = &restricted;
   }
@@ -225,7 +232,7 @@ PartCache::lookup(std::map<Key, Part> &entries, Part &scratch,
 
 FailureOr<PartCache::Lookup<KernelPart>>
 PartCache::lookupKernel(size_t index, const Placement &placement,
-                        const LeafBindings &view) {
+                        ViewGetter view) {
   const PreparedProgram::Kernel &kernel = prepared.kernels[index];
   auto reuse = [&](const Key &key) -> std::optional<KernelPart> {
     if (!partner || kernel.op->hasAttr(kDerivationUnitAttrName))
@@ -253,7 +260,7 @@ PartCache::lookupKernel(size_t index, const Placement &placement,
 
 FailureOr<PartCache::Lookup<std::optional<CollectivePart>>>
 PartCache::lookupEdge(size_t index, const Placement &placement,
-                      const LeafBindings &view) {
+                      ViewGetter view) {
   Operation *op = prepared.edges[index].op;
   auto reuse =
       [&](const Key &key) -> std::optional<std::optional<CollectivePart>> {
@@ -284,9 +291,8 @@ PartCache::lookupEdge(size_t index, const Placement &placement,
       reuse, describeEdgeMismatch);
 }
 
-FailureOr<const KernelPart *> PartCache::kernel(size_t index,
-                                                const Placement &placement,
-                                                const LeafBindings &view) {
+FailureOr<const KernelPart *>
+PartCache::kernel(size_t index, const Placement &placement, ViewGetter view) {
   lastCheckFailure.reset();
   FailureOr<Lookup<KernelPart>> found = lookupKernel(index, placement, view);
   if (failed(found))
@@ -295,8 +301,7 @@ FailureOr<const KernelPart *> PartCache::kernel(size_t index,
 }
 
 FailureOr<const std::optional<CollectivePart> *>
-PartCache::edge(size_t index, const Placement &placement,
-                const LeafBindings &view) {
+PartCache::edge(size_t index, const Placement &placement, ViewGetter view) {
   lastCheckFailure.reset();
   FailureOr<Lookup<std::optional<CollectivePart>>> found =
       lookupEdge(index, placement, view);
@@ -326,9 +331,11 @@ FailureOr<LeafParts> PartCache::read(const Plan &plan,
   };
 
   Placement placement = placementOf(program, plan, binding);
+  auto getView = [&]() -> const LeafBindings & { return view; };
   LeafParts parts;
   for (size_t index : llvm::seq(prepared.kernels.size())) {
-    FailureOr<Lookup<KernelPart>> found = lookupKernel(index, placement, view);
+    FailureOr<Lookup<KernelPart>> found =
+        lookupKernel(index, placement, getView);
     if (failed(found))
       return failRead();
     parts.kernels.push_back(*found->part);
@@ -337,7 +344,7 @@ FailureOr<LeafParts> PartCache::read(const Plan &plan,
   }
   for (size_t index : llvm::seq(prepared.edges.size())) {
     FailureOr<Lookup<std::optional<CollectivePart>>> found =
-        lookupEdge(index, placement, view);
+        lookupEdge(index, placement, getView);
     if (failed(found))
       return failRead();
     if (!*found->part) {

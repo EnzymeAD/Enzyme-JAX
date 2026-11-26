@@ -115,6 +115,18 @@ struct CommEvent {
   std::optional<unsigned> supplier;
 };
 
+// The mesh digits of each atom's physical axis whose strides lie within the
+// atom's [stride, stride * extent), rising. `machine` is built from the mesh
+// the step was planned on.
+llvm::SmallVector<unsigned> meshDigitsOf(const Machine &machine,
+                                         const PrimitiveStep &primitive);
+
+// `primitive` at position `chainIndex` of its plan's chain as a communication
+// event, with no supplier. boundEvents reads each step this way, then sets the
+// supplier to chain them.
+CommEvent commEventOf(const Machine &machine, const PrimitiveStep &primitive,
+                      unsigned chainIndex);
+
 struct Event {
   // The step of ProgramOrder it is part of.
   unsigned step;
@@ -204,6 +216,11 @@ struct UnboundEvents {
 // unbound list are read through this program, with a KernelCostQuery built at
 // the same parameters for kernels and units.
 PreparedProgram preparedAtMedianLink(PreparedProgram prepared);
+
+// The median link's round latency rounded to whole nanoseconds, as
+// atMedianLink rounds it: the round latency parts read through
+// preparedAtMedianLink were priced at. The machine must have a mesh digit.
+double medianRoundLatency(const Machine &machine);
 
 // The unbound events of the legal `plan`. `firstFit` is
 // firstFitBinding(program, plan), and `partsAtMedian` the plan's parts under

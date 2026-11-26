@@ -1,0 +1,222 @@
+#ifndef ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSESTIMATES_H
+#define ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSESTIMATES_H
+
+#include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsMoves.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsPartCache.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
+
+#include "mlir/Support/LLVM.h"
+
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
+
+#include <limits>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+// The plan search's estimate of what sharding one more digit of a draft gains,
+// with no rollout, for the repairs to choose digits and groups by.
+//
+// - Reads. A plan's ops are read at its first-fit binding through the median
+//   part cache, the cache the plan's assignment reads at. With every physical
+//   axis at the median link the binding changes no step's price; it only names
+//   the groups each communication step's shares go to.
+// - Links. Each share is timed on the link its group is assumed to get: the
+//   parent's mesh digit for a group the draft kept (Draft::hints), else the
+//   median link.
+// - Gain. Adding a digit changes the ops that read its axis. Their kernel
+//   time saved counts only on the parent's critical steps, and the
+//   communication they add counts on every step, each event timed alone (no
+//   pipelining hides any of it).
+// - Unpriceable. An op whose part can't be priced (a rejected kernel, a unit
+//   its fixed plan refuses, an unplannable collective) makes the gain -inf, so
+//   a repair never picks it, without blocking the rest of the draft.
+//
+// The median part cache is the only memo: a part per op and placement is
+// already its entry, and turning one into nanoseconds costs about as much as
+// hashing a key would.
+namespace mlir::enzyme::distributed::lns {
+
+// What an estimate reads, all alive for as long as the estimators reading it.
+struct EstimateSources {
+  const DigitProgram &program;
+  const ProgramOrder &order;
+  const Machine &machine;
+  // The ops' key axes and steps; those of `prepared`.
+  const OpAxes &axes;
+  // The program `median` reads, at the median link (preparedAtMedianLink).
+  const PreparedProgram &prepared;
+  PartCache &median;
+  // The factors leaf bindings are written with.
+  LeafFactors &factors;
+  // How the search prices units; a unit is read only under UnitPlans::Fixed.
+  UnitPlans units;
+};
+
+// One op's estimated time per occurrence, in nanoseconds.
+struct OpEstimate {
+  // The kernel's time; a fixed-plan unit's dft and twiddle terms. 0 for an
+  // edge.
+  double kernel;
+  // The communication events the op's part expands to (an edge's steps, a
+  // fixed-plan unit's relayout terms' steps), each timed alone.
+  double exposed;
+};
+
+// The parts of one gain.
+struct GainTerms {
+  // Kernel time saved on the parent's critical steps.
+  double saved = 0;
+  // Communication time added on every step.
+  double added = 0;
+  // False when an op the digit touches can't be priced before or after.
+  bool priceable = true;
+
+  // saved - added, or -inf when unpriceable.
+  double gain() const {
+    return priceable ? saved - added : -std::numeric_limits<double>::infinity();
+  }
+};
+
+// The gain of adding one digit to one group of a draft.
+//
+// Failure means only a part-cache=check difference in the median part cache,
+// which checkFailure() then names; nothing is emitted. Read errors are
+// collected, and make an op unpriceable.
+class GainEstimator {
+public:
+  // `criticalSteps` holds one entry per ProgramOrder step
+  // (Heuristics::criticalSteps), or is empty when the parent has no feasible
+  // record, and then every step counts as critical. `draft.plan` must be
+  // legal.
+  GainEstimator(const EstimateSources &sources, Draft draft,
+                llvm::ArrayRef<bool> criticalSteps);
+  GainEstimator(GainEstimator &&) = default;
+  ~GainEstimator();
+
+  // The terms of adding `digit` to `group`, one of
+  // legalGroups(program, draft.plan, digit), `draft.plan.groups.size()` for a
+  // new group. Over the ops reading the digit's axis, with o's estimate
+  // before (the draft's, read once per estimator) and after the addition:
+  //  - saved: for each kernel o, (before.kernel - after.kernel) times o's
+  //    critical steps;
+  //  - added: for each kernel and edge o, (after.exposed - before.exposed)
+  //    times o's steps.
+  FailureOr<GainTerms> terms(Digit digit, unsigned group);
+  // terms(digit, group).gain().
+  FailureOr<double> gain(Digit digit, unsigned group);
+  // (gain, group) for each of `groups`, gain falling, then group rising.
+  FailureOr<llvm::SmallVector<std::pair<double, unsigned>>>
+  bestGroups(Digit digit, llvm::ArrayRef<unsigned> groups);
+
+  // The link the estimate assumes for the draft's group `group`: its hint's
+  // link, or the median link for a group without one.
+  Link linkOf(unsigned group) const;
+
+  const Draft &getDraft() const { return draft; }
+  // Why the last failed estimate failed.
+  const std::optional<std::string> &checkFailure() const {
+    return sources.median.checkFailure();
+  }
+
+private:
+  // A plan's reads: its first-fit binding, its placement, and its leaf view,
+  // built on the first read that needs it.
+  struct PlanRead;
+  // An op's estimate; none when it can't be priced.
+  using Estimate = std::optional<OpEstimate>;
+
+  FailureOr<Estimate> kernelEstimate(size_t index, PlanRead &read);
+  // A derivation unit's estimate. Under UnitPlans::Fixed it is read as any
+  // kernel is, its terms and relayouts summed. Under UnitPlans::Guide it is
+  // {0, 0}: reading it through the median part cache would build a mask
+  // frontier per hypothetical mask.
+  // TODO(charge-store): under guide, the unit's per-digit charges at the
+  // plan's first-fit binding, its groups on linkOf.
+  FailureOr<Estimate> unitEstimate(size_t index, PlanRead &read);
+  FailureOr<Estimate> edgeEstimate(size_t index, PlanRead &read);
+  // The draft's estimate of an op, read once.
+  FailureOr<Estimate> kernelBefore(size_t index);
+  FailureOr<Estimate> edgeBefore(size_t index);
+
+  // The events of a step chain under `binding`, each timed alone
+  // (commSeconds).
+  double chainSeconds(const std::vector<PrimitiveStep> &chain,
+                      llvm::ArrayRef<unsigned> binding) const;
+  // One communication event: its launch, plus any rounds on axes no group
+  // holds, plus each group's share on linkOf(group); aloneSeconds when no
+  // group is on its mesh digits. On one link class this is aloneSeconds for
+  // a step moving on one physical axis; a step moving on several sums its
+  // axes' transfers where aloneSeconds takes the longest.
+  double commSeconds(const CommEvent &comm,
+                     llvm::ArrayRef<unsigned> binding) const;
+  // How many of kernel `index`'s steps are critical.
+  unsigned criticalCount(size_t index) const;
+
+  EstimateSources sources;
+  Draft draft;
+  llvm::SmallVector<bool> criticalSteps;
+  // medianRoundLatency of the machine; 0 on a mesh without mesh digits, which
+  // has no communication.
+  double roundLatency;
+  std::unique_ptr<PlanRead> before;
+  // Per kernel and edge, its estimate under the draft once read.
+  std::vector<std::optional<Estimate>> kernelsBefore;
+  std::vector<std::optional<Estimate>> edgesBefore;
+};
+
+// How much one digit prefers its best group.
+struct Regret {
+  // The best gain less the second best, or less 0 when no other group is
+  // priceable; -inf when even the best is unpriceable.
+  double gap;
+  double best;
+  unsigned group;
+};
+
+// The regret of `digit` over `groups`, which is not empty.
+FailureOr<Regret> regret(GainEstimator &estimator, Digit digit,
+                         llvm::ArrayRef<unsigned> groups);
+
+// The unsharded digits of the legal `plan` with no legal group that some
+// group of their prime, holding no digit of their axis, could take once the
+// axes conflicting with them leave it. Axes in `program.axes` order, primes
+// rising.
+llvm::SmallVector<Digit> opportunityDigits(const DigitProgram &program,
+                                           const Plan &plan);
+
+// What clearing a group for a blocked digit is estimated to be worth.
+struct Opportunity {
+  // The gain of the digit in the cleared group, less its blockers' net scores.
+  double value;
+  // The cleared group, of `plan`.
+  unsigned group;
+  // Its members conflicting with the digit, axes rising.
+  llvm::SmallVector<ShardedDigit> blockers;
+  // `plan` without the blockers (takeOut), and the digit's group in it: the
+  // cleared group, or a new group when the blockers emptied it.
+  Draft draft;
+  unsigned target;
+};
+
+// The opportunity of `digit`, one of opportunityDigits(program, plan), in
+// `plan` bound by `binding`. Candidates are the groups of its prime holding no
+// digit of its axis; the one cleared has the least summed net score of its
+// blockers (`net` holds every sharded digit; ties: the lowest group).
+// `criticalSteps` is as GainEstimator's.
+FailureOr<Opportunity> opportunityCost(const EstimateSources &sources,
+                                       const Plan &plan,
+                                       llvm::ArrayRef<unsigned> binding,
+                                       llvm::ArrayRef<bool> criticalSteps,
+                                       const DigitScores &net, Digit digit);
+
+} // namespace mlir::enzyme::distributed::lns
+
+#endif // ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSESTIMATES_H

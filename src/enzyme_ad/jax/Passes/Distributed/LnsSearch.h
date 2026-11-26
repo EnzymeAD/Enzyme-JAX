@@ -4,6 +4,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/AxisDecisions.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsEstimates.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMoves.h"
@@ -346,6 +347,13 @@ public:
     return firstInfeasible;
   }
   const PartCache &getPartCache() const { return partCache; }
+  // What a gain estimate reads: the median part cache and its program, so
+  // that a plan the estimate read has its median parts read for its
+  // assignment.
+  EstimateSources estimateSources() {
+    return {program,        order,           machine,  opAxes,
+            medianPrepared, medianPartCache, *factors, unitPlans};
+  }
   const PartCache &getMedianPartCache() const { return medianPartCache; }
   // The mask frontiers' work under UnitPlans::Guide; null otherwise.
   const FrontierStats *getFrontierStats() const {
@@ -409,6 +417,7 @@ private:
   std::unique_ptr<KernelCostQuery> finishQuery;
   std::unique_ptr<PartCache> finishPartCache;
   bool programHasUnits = false;
+  UnitPlans unitPlans;
   bool failOnBadCandidate;
   // A std::map, so that nothing reads the memo in pointer order.
   std::map<PlanId, Scored> memo;
