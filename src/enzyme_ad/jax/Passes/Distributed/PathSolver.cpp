@@ -435,7 +435,7 @@ FlatPlanPricer::FlatPlanPricer(const FlatPlanUnit &unit, PathPricing &pricing)
 
 FlatPlanPricer::~FlatPlanPricer() = default;
 
-FailureOr<double> FlatPlanPricer::price(const FlatPlan &plan) {
+FailureOr<SmallVector<double>> FlatPlanPricer::runPrices(const FlatPlan &plan) {
   assert(!plan.runs.empty() && "a flat plan has runs");
   // Every probe first: building one takes the DerivationCache, which the run
   // prices are read under.
@@ -451,18 +451,26 @@ FailureOr<double> FlatPlanPricer::price(const FlatPlan &plan) {
     from = run.end;
   }
 
-  double total = 0;
-  {
-    DerivationCache::Access derivation =
-        getDerivationCache(unit.op->getContext()).use();
-    for (auto [run, probe] : llvm::zip_equal(plan.runs, runProbes)) {
-      FailureOr<double> price =
-          priceRun(unit, *probe, run.layout, pricing, derivation);
-      if (failed(price))
-        return failure();
-      total += *price;
-    }
+  SmallVector<double> prices;
+  DerivationCache::Access derivation =
+      getDerivationCache(unit.op->getContext()).use();
+  for (auto [run, probe] : llvm::zip_equal(plan.runs, runProbes)) {
+    FailureOr<double> price =
+        priceRun(unit, *probe, run.layout, pricing, derivation);
+    if (failed(price))
+      return failure();
+    prices.push_back(*price);
   }
+  return prices;
+}
+
+FailureOr<double> FlatPlanPricer::price(const FlatPlan &plan) {
+  FailureOr<SmallVector<double>> runs = runPrices(plan);
+  if (failed(runs))
+    return failure();
+  double total = 0;
+  for (double run : *runs)
+    total += run;
   FailureOr<double> enter = pricing.enter(unit, plan.runs.front().layout);
   FailureOr<double> leave = pricing.leave(unit, plan.runs.back().layout);
   if (failed(enter) || failed(leave))
@@ -477,6 +485,85 @@ FailureOr<double> FlatPlanPricer::price(const FlatPlan &plan) {
     total += *change;
   }
   return total;
+}
+
+FailureOr<PlanSummary> planSummary(const FlatPlanUnit &unit,
+                                   const FlatPlan &plan,
+                                   SmallVector<double> runKernels,
+                                   PathPricing &pricing) {
+  assert(runKernels.size() == plan.runs.size() && "one price per run");
+  PlanSummary summary;
+  summary.runKernels = std::move(runKernels);
+  for (double run : summary.runKernels)
+    summary.kernels += run;
+
+  auto addForm = [&](FailureOr<PathPricing::Form> form, size_t boundary) {
+    if (failed(form))
+      return false;
+    if (**form) {
+      summary.relayouts.push_back(***form);
+      summary.relayoutBoundary.push_back(boundary);
+    }
+    return true;
+  };
+  if (!addForm(pricing.enterForm(unit, plan.runs.front().layout), 0))
+    return failure();
+  for (auto [index, runs] :
+       llvm::enumerate(llvm::zip(plan.runs, llvm::drop_begin(plan.runs)))) {
+    auto [previous, next] = runs;
+    if (!addForm(pricing.changeForm(unit, previous.layout, next.layout),
+                 index + 1))
+      return failure();
+  }
+  if (!addForm(pricing.leaveForm(unit, plan.runs.back().layout),
+               plan.runs.size()))
+    return failure();
+  return summary;
+}
+
+FailureOr<std::vector<CostCache::UnitEntry::Term>> summaryTerms(
+    const FlatPlanUnit &unit, const FlatPlan &plan, const PlanSummary &summary,
+    const MeshCostParams &params,
+    llvm::function_ref<PrimitiveStep(const PrimitiveStep &)> placeStep) {
+  std::vector<CostCache::UnitEntry::Term> terms;
+  size_t runs = plan.runs.size();
+  size_t relayout = 0;
+  for (size_t boundary = 0; boundary <= runs; ++boundary) {
+    const Layout &before =
+        boundary == 0 ? unit.lin : plan.runs[boundary - 1].layout;
+    const Layout &after =
+        boundary == runs ? unit.lout : plan.runs[boundary].layout;
+    for (; relayout < summary.relayouts.size() &&
+           summary.relayoutBoundary[relayout] == boundary;
+         ++relayout) {
+      CostCache::UnitEntry::Term term{
+          "relayout", "", formatLayout(before) + " -> " + formatLayout(after),
+          0};
+      std::shared_ptr<const std::vector<PrimitiveStep>> steps;
+      FailureOr<double> latency =
+          priceForm(summary.relayouts[relayout], params, unit.op, &steps);
+      if (failed(latency))
+        return failure();
+      term.latency = *latency;
+      if (steps && placeStep) {
+        auto placed = std::make_shared<std::vector<PrimitiveStep>>();
+        for (const PrimitiveStep &step : *steps)
+          placed->push_back(placeStep(step));
+        steps = std::move(placed);
+      }
+      term.steps = std::move(steps);
+      terms.push_back(std::move(term));
+    }
+    if (boundary == runs)
+      break;
+    const Layout &layout = plan.runs[boundary].layout;
+    terms.push_back({"run", "",
+                     formatLayout(layout) + " -> " + formatLayout(layout),
+                     summary.runKernels[boundary]});
+  }
+  assert(relayout == summary.relayouts.size() &&
+         "every kept relayout sits at a boundary of the plan");
+  return terms;
 }
 
 FailureOr<SmallVector<Layout>> everyLayout(const FlatPlanUnit &unit,

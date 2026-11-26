@@ -132,8 +132,9 @@ enum class UnitPlans {
   // The cheapest plan of the unit's explore key at the contract's binding
   // (lookup). distributed-manifest-units cannot lower such a plan.
   Explored,
-  // The unit's mask priced from its guide (GuideUnitOptions).
-  // distributed-manifest-units cannot lower such a plan.
+  // The unit's mask priced from its guide (GuideUnitOptions): from its mask
+  // frontier, or by a path solve. distributed-manifest-units cannot lower
+  // such a plan.
   Guide,
 };
 
@@ -144,13 +145,24 @@ std::optional<UnitPlans> parseUnitPlans(llvm::StringRef text);
 // How UnitPlans::Guide prices a unit. The defaults are untuned.
 struct GuideUnitOptions {
   // The byte budget is the unit's unreplicated tile times 2^budgetDoublings
-  // (tileBudget), a stand-in for a device's capacity (see guideUnit).
+  // (tileBudget), a stand-in for a device's capacity, floored at the
+  // contract's ends and widened while no plan fits (guideBudget,
+  // widenUntilPlanned). Within -62 to 62.
   int budgetDoublings = 1;
-  // Frontier mode: each unit is priced from its mask's frontier at the
+  // Solve mode's effort (GuideStore::price): 1, or 2 to widen level 1's
+  // solve.
+  unsigned level = 1;
+  // Set: frontier mode, each unit priced from its mask's frontier at the
   // query's links (MaskFrontiers::price), never solved there. Must outlive
-  // the query. A guide query must have frontiers.
+  // the query. Null: solve mode, each unit priced by its guide store's path
+  // solve at the query's links, cached in the unit level of the CostCache.
   lns::MaskFrontiers *frontiers = nullptr;
 };
+
+// Why `options` are out of range for an option the user gave
+// (unit-budget-doublings, finish-level), or none when they are in range.
+std::optional<std::string>
+guideUnitOptionsError(const GuideUnitOptions &options);
 
 // Counters of the units priced by explore.
 struct UnitExploreStats {
@@ -195,13 +207,16 @@ std::string sha256Hex(llvm::StringRef text);
 
 // The key of the derivation unit `unit` in the unit level of the CostCache,
 // at `contract` (assignmentFromIR of its body op), on the mesh, backend and
-// target of `setup` with `meshParams`, for plans from `unitPlans`. A null
-// `fingerprint` (the unit's kernelFingerprint digest) is built here; fails
-// with an error on the unit when it can't be.
+// target of `setup` with `meshParams`, for plans from `unitPlans`; under
+// UnitPlans::Guide also by `guide`'s level and budget doublings, which
+// determine a solve-mode plan. A null `fingerprint` (the unit's
+// kernelFingerprint digest) is built here; fails with an error on the unit
+// when it can't be.
 FailureOr<std::string>
 unitCacheKey(DistributedKernelOp unit, const TermAssignment &contract,
              const CostSetup &setup, const MeshCostParams &meshParams,
-             UnitPlans unitPlans, const std::string *fingerprint = nullptr);
+             UnitPlans unitPlans, const GuideUnitOptions &guide = {},
+             const std::string *fingerprint = nullptr);
 
 // The part of a cache key that tells meshes of the same shape apart by device
 // numbering: the id strides of `setup`'s physical axes.
@@ -240,18 +255,22 @@ priceForm(const NormalizedCollective &form, const MeshCostParams &params,
 // single-threaded. Only the CostCache maps are safe to use concurrently.
 //
 // A kernel marked as a derivation unit is priced from its plan instead
-// (priceUnit), through the unit level of the cache: the fixed plan, or under
-// UnitPlans::Explored the cheapest explored plan at the unit's binding, or
-// under UnitPlans::Guide its mask frontier's price at the query's links.
+// (priceUnit):
+// - Fixed: its fixed plan;
+// - Explored: the cheapest explored plan at the unit's binding;
+// - Guide, solve mode: its guide store's solve at the query's links;
+// - Guide, frontier mode: its mask frontier's price at the query's links.
+// All but frontier mode go through the unit level of the cache.
 //
 // Needs the func, axis, distributed, stablehlo and Shardy dialects loaded.
 class KernelCostQuery {
 public:
   // A non-empty `dumpKernelModulesTo` has each kernel lowered on a cache miss
   // written there (dumpKernelModule). `checkUnitPrices` has each explored
-  // unit's price checked against its plan priced part by part, which fails the
-  // unit's pricing on a difference. Collectives are priced at the mesh's own
-  // cost parameters (meshCostParamsFromPhysicalMesh).
+  // unit's price, and each guide unit's in solve mode, checked against its
+  // plan priced part by part, which fails the unit's pricing on a difference.
+  // Collectives are priced at the mesh's own cost parameters
+  // (meshCostParamsFromPhysicalMesh).
   // `guide` is read under UnitPlans::Guide.
   explicit KernelCostQuery(CostSetup setup,
                            llvm::StringRef dumpKernelModulesTo = "",
@@ -280,6 +299,19 @@ public:
 
   // What pricing units by explore has done; all zero under UnitPlans::Fixed.
   UnitExploreStats getUnitExploreStats() const;
+  // What solve mode has done: units priced by a solve rather than from the
+  // unit level of the cache, and the budget doublings those solves took.
+  struct GuideSolveStats {
+    size_t solves = 0;
+    size_t widenings = 0;
+  };
+  const GuideSolveStats &getGuideSolveStats() const { return guideSolveStats; }
+  // The first failure of the check of a unit solved in solve mode
+  // (`checkUnitPrices`), if any; such a failure is a fault of the pricing
+  // itself rather than of the unit.
+  const std::optional<std::string> &checkFailure() const {
+    return firstCheckFailure;
+  }
 
   // The cost of `kernel`, whose slots `reading` gives (meshFromKernel). A
   // null `fingerprint` is built here, on every call.
@@ -332,9 +364,9 @@ private:
 
   // The cost of the derivation unit `kernel`: its plan at the contract its
   // body op reads at `reading` (choosePlan), each term priced like a kernel,
-  // summed. Under UnitPlans::Explored, exploreUnit prices the unit instead,
-  // and under UnitPlans::Guide guideUnit does, outside the unit level of the
-  // cache.
+  // summed. Under UnitPlans::Explored, exploreUnit prices the unit instead;
+  // under UnitPlans::Guide, solveGuideUnit does in solve mode, and guideUnit
+  // in frontier mode, which bypasses the unit level of the cache.
   //
   // A dft or twiddle term is lowered alone through its kind's base case in a
   // scratch kernel module that the backend annotates; a relayout is the
@@ -372,6 +404,19 @@ private:
   // The query must have frontiers.
   FailureOr<CostCache::UnitEntry> guideUnit(Operation *op,
                                             const TermAssignment &contract);
+  // The unit whose body op is `op` priced in solve mode at `contract`: its
+  // guide store's price (GuideStore::price) at the query's links at `level`,
+  // within the budget guideUnit uses, widened alike, with its terms from the
+  // plan's summary (planSummary, summaryTerms). Fails, with errors emitted, as
+  // guideUnit does, or when the store's build or solve does.
+  FailureOr<CostCache::UnitEntry>
+  solveGuideUnit(Operation *op, const TermAssignment &contract);
+  // The debug check of a guide unit priced in solve mode (`checkUnitPrices`):
+  // its plan materialized and priced term by term (priceFlatPlan) at the
+  // query's links agrees with its price. Emits an error on failure.
+  LogicalResult checkSolvedGuideUnit(Operation *op,
+                                     const TermAssignment &contract,
+                                     const CostCache::UnitEntry &entry);
   // The plan of the unit whose body op is `op` (choosePlan) and the prices of
   // its terms (priceTerms). Fails with errors emitted.
   // `unitKey` names the unit in dumped term modules.
@@ -393,6 +438,8 @@ private:
   // with every other query on the same mesh.
   size_t keysAtFirstUse = 0;
   UnitExploreStats stats;
+  GuideSolveStats guideSolveStats;
+  std::optional<std::string> firstCheckFailure;
 };
 
 } // namespace mlir::enzyme::distributed

@@ -39,6 +39,9 @@
 // - Restarts: after `patience` moves without a new best, the search restarts
 //   from a random plan.
 // - Budget: the search stops after `rollouts` rollouts or `moves` moves.
+// - Finishing: under UnitPlans::Guide, the rollouts held back re-price the
+//   best plans with every derivation unit solved at the plan's own links
+//   (SearchCore::finish), and the best re-priced plan is the answer.
 namespace mlir::enzyme::distributed::lns {
 
 // Where a new plan's binding starts.
@@ -68,6 +71,9 @@ struct Settings {
   unsigned patience = 30;
   // The share of the rollouts held back for the finishing phase. In [0, 1).
   double finishFraction = 0.15;
+  // Finishing stops before a plan whose search record, less this share,
+  // exceeds the best re-priced time: a plan that can't overtake. Untuned.
+  double finishOptimism = 0.05;
   // Whether a new plan's binding is walked from its start binding; off, a
   // plan is rolled out once, under its start binding.
   bool walk = true;
@@ -102,8 +108,16 @@ struct Scored {
   unsigned rollouts = 1;
   // The start binding's rollout time.
   double startTime = 0;
+  // Under UnitPlans::Guide, once the finishing phase has re-priced the plan:
+  // its record binding rolled out with every unit solved at the plan's own
+  // links.
+  std::optional<CostRecord> finishRecord;
 
   bool feasible() const { return !record.infeasible; }
+  // The finishing phase's record where there is one, else the search's.
+  const CostRecord &finalRecord() const {
+    return finishRecord ? *finishRecord : record;
+  }
 };
 
 // What a search did. CPU times are process seconds.
@@ -141,6 +155,25 @@ struct Counters {
     unsigned fallbacks = 0;
     unsigned moved = 0;
   } assignment;
+  // What the finishing phase did under UnitPlans::Guide: the plans it
+  // re-priced, their rollouts, the unit solves the re-prices ran (the rest
+  // came from the unit level of the CostCache) and the budget doublings
+  // those solves took, the plans kept at their search record because the
+  // program has no derivation unit, and per re-priced plan its uid and both
+  // records' times, in the order re-priced.
+  struct Repriced {
+    unsigned uid;
+    double searchTime;
+    double finishTime;
+  };
+  struct {
+    unsigned plans = 0;
+    unsigned rollouts = 0;
+    unsigned solves = 0;
+    unsigned widened = 0;
+    unsigned skipped = 0;
+    std::vector<Repriced> repriced;
+  } finishing;
   // Per kind, the moves that used it and, for a destroy, the draws that found
   // it unavailable and drew again. Restarts use no counted repair.
   struct DestroyUse {
@@ -173,6 +206,8 @@ struct Counters {
     // The walks less their rollouts' simulation: rating reads (parts and
     // events), model passes, and listing and filtering single moves.
     double walk = 0;
+    // The finishing phase, its rollouts' simulation included.
+    double finishing = 0;
   } cpu;
 };
 
@@ -190,10 +225,12 @@ struct SearchProgress {
 
 // How the search prices derivation units: under their fixed plans, or under
 // UnitPlans::Guide from their mask frontiers within budgetDoublings
-// (GuideUnitOptions). The defaults are untuned.
+// (GuideUnitOptions), and in the finishing phase by solves at finishLevel.
+// The defaults are untuned.
 struct UnitPricing {
   UnitPlans plans = UnitPlans::Fixed;
   int budgetDoublings = 1;
+  unsigned finishLevel = 1;
   // keepUnitKeys is ignored: the search reads one unit op under many
   // contracts.
   FrontierOptions frontier;
@@ -208,10 +245,13 @@ public:
   // device order, the machine (default MachineOptions), an empty part cache
   // in `partCacheMode`, and the same at the median link for the assignment.
   // Under UnitPlans::Guide both queries share one MaskFrontiers (default
-  // StoreOptions). Fails with the builders' errors. Under the module's
-  // distributed.logging_root, every plan evaluated for the first time is
-  // logged there, which needs the module's logical axes to carry the
-  // distributed.logging_id the logical-axes log stamps.
+  // StoreOptions), and a third, finishing part cache prices units in solve
+  // mode at the mesh's own links (its query checks each solved plan term by
+  // term under frontier-check), reusing the main cache's link-free parts. Fails
+  // with the builders' errors. Under the module's distributed.logging_root,
+  // every plan evaluated for the first time is logged there, which needs the
+  // module's logical axes to carry the distributed.logging_id the logical-axes
+  // log stamps.
   static FailureOr<std::unique_ptr<Evaluator>>
   build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
         bool failOnBadCandidate, PartCacheMode partCacheMode,
@@ -257,6 +297,34 @@ public:
   // The factors `scored` decides for each logical axis, to apply the winner.
   AxisDecisions decisions(const Scored &scored);
 
+  // Whether the search has a finishing phase: units priced under
+  // UnitPlans::Guide.
+  bool finishes() const { return finishPartCache != nullptr; }
+  // Whether the program has a derivation unit, which finishing re-prices.
+  bool hasUnits() const { return programHasUnits; }
+  // The feasible plans of the memo, in planId order.
+  std::vector<const Scored *> feasiblePlans() const;
+  // Re-prices the evaluated `scored` for the finishing phase: its parts at
+  // its record binding through the finishing part cache, classified as
+  // evaluate classifies them, and rolled out once, which counts toward
+  // `counters.rollouts`. Sets the memo entry's finishRecord and returns it. A
+  // bad re-price fails with an error under fail-on-bad-candidate, and is
+  // otherwise an infeasible finish record counted as failed. Fails, with an
+  // error emitted, as evaluate does on a check difference or a stopped
+  // simulation. Needs finishes().
+  FailureOr<const Scored *> finishPrice(const Scored &scored,
+                                        Counters &counters);
+  // The parts of `scored` at its record binding as finishing read them.
+  // Needs finishes(); fails, with an error emitted, only on a part-cache=check
+  // difference.
+  FailureOr<LeafParts> finishedParts(const Scored &scored);
+  // What the finishing query's solves have done; all zero without
+  // finishing.
+  KernelCostQuery::GuideSolveStats finishSolves() const {
+    return finishQuery ? finishQuery->getGuideSolveStats()
+                       : KernelCostQuery::GuideSolveStats{};
+  }
+
   // The events of the legal `plan` at `binding`, read as evaluate reads them
   // (infeasible for a refused unit or a bad part). Fails, with an error
   // emitted, only on a part-cache=check difference.
@@ -297,12 +365,15 @@ private:
     EventList events;
   };
 
-  // Reads `plan`'s parts at `binding` through the part cache and binds their
-  // events, charging the read to `partsCpu` and the events to `eventsCpu`. A
-  // bad reason takes precedence over a refusal in `events.infeasible`. Fails,
-  // with an error emitted, only on a part-cache=check difference.
-  FailureOr<Priced> price(const Plan &plan, llvm::ArrayRef<unsigned> binding,
-                          double &partsCpu, double &eventsCpu);
+  // Reads `plan`'s parts at `binding` through `cache` (the main or the
+  // finishing part cache) and binds their events, charging the read to
+  // `partsCpu` and the events to `eventsCpu`. A bad reason takes precedence
+  // over a refusal in `events.infeasible`. Fails, with an error emitted, only
+  // on a part-cache=check or frontier-check difference, the latter in a
+  // frontier price or a finishing solve.
+  FailureOr<Priced> price(PartCache &cache, const Plan &plan,
+                          llvm::ArrayRef<unsigned> binding, double &partsCpu,
+                          double &eventsCpu);
 
   Evaluator(ModuleOp module, DigitProgram program,
             std::shared_ptr<LeafFactors> factors, PreparedProgram prepared,
@@ -333,6 +404,11 @@ private:
   OpAxes opAxes;
   PartCache partCache;
   PartCache medianPartCache;
+  // The finishing phase's solve-mode query and part cache over `prepared`;
+  // null unless units are priced under UnitPlans::Guide.
+  std::unique_ptr<KernelCostQuery> finishQuery;
+  std::unique_ptr<PartCache> finishPartCache;
+  bool programHasUnits = false;
   bool failOnBadCandidate;
   // A std::map, so that nothing reads the memo in pointer order.
   std::map<PlanId, Scored> memo;
@@ -385,8 +461,18 @@ private:
   // repair.
   Plan repair(const Draft &draft);
   // Picks the search's answer once the search phase ends; it must be a plan
-  // already evaluated. Currently the best plan.
-  const Scored *finish();
+  // already evaluated. Under fixed unit plans, the best plan. Under the
+  // guide, the finishing phase:
+  //  - takes the feasible plans best first by search record (ties by uid);
+  //  - re-prices each at its record binding with every unit solved at the
+  //    plan's own links (Evaluator::finishPrice), one rollout each; a
+  //    program without units keeps each record, counted as skipped;
+  //  - once some re-price is feasible, stops when the rollouts reach the
+  //    budget or before a plan that can't overtake (Settings::finishOptimism);
+  //  - answers the best re-priced plan.
+  // A last re-price may run past the budget, as the last move may. Fails, its
+  // error emitted, where finishPrice does.
+  FailureOr<const Scored *> finish();
 
   // Whether `kind` can destroy part of `current`. The fix destroy can when
   // some exchange of `current` scores (fixesOf), which is ranked only once fix
@@ -437,6 +523,8 @@ private:
 };
 
 // The winner of a search, ready for createApplyDecisionsInPlacePass.
+// `scored` holds both its search record and, after finishing, its
+// re-priced record.
 struct LnsWinner {
   AxisDecisions decisions;
   // Owns the detached factors `decisions` read.
@@ -473,7 +561,14 @@ struct LnsOptions {
 // `frontier_solves`, `prices`, `memo_hits`, `checks` and `widened`, the
 // budget doublings of empty frontiers) and their build times
 // (`cpu_seconds.units`: `stores`, the guide-store requests, and `frontiers`,
-// the frontier builds less those).
+// the frontier builds less those); the finishing phase's counters
+// (`finishing`: `plans`, `rollouts`, `solves`, `widened`, `skipped`, the
+// answer's `search_time` and `finish_time`, and `repriced`, per re-priced
+// plan its `uid`, `search_time` and `finish_time`) and CPU
+// (`cpu_seconds.finishing`); and per
+// derivation unit of the answer, as finishing priced it (`winner_units`:
+// `location`, `plan` in formatPlan's form, `level` and `cost`). The answer is
+// infeasible, and an error, when its final record is.
 FailureOr<LnsWinner> runLnsStrategy(ModuleOp module, const LnsOptions &options);
 
 } // namespace mlir::enzyme::distributed::lns

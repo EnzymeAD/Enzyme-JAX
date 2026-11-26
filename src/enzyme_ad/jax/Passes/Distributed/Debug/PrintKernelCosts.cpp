@@ -5,6 +5,7 @@
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/PathSolver.h"
 
 namespace mlir::enzyme::distributed {
 
@@ -12,6 +13,20 @@ namespace mlir::enzyme::distributed {
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h.inc"
 
 namespace {
+
+// How the cost remark names a unit's plan.
+std::string planText(const CostCache::UnitEntry &unit) {
+  switch (unit.source) {
+  case CostCache::UnitEntry::Source::Fixed:
+    return " plan fixed";
+  case CostCache::UnitEntry::Source::Explored:
+    return " plan explored";
+  case CostCache::UnitEntry::Source::Guide:
+    return " plan guide level " + std::to_string(*unit.level) + " " +
+           lns::formatPlan(*unit.flatPlan);
+  }
+  llvm_unreachable("unknown unit plan source");
+}
 
 struct PrintKernelCostsPass
     : public impl::PrintKernelCostsPassBase<PrintKernelCostsPass> {
@@ -24,11 +39,13 @@ struct PrintKernelCostsPass
                                  << "' (known: fixed, explored, guide)";
       return signalPassFailure();
     }
-    if (*source == UnitPlans::Guide) {
-      getOperation().emitError()
-          << "not yet implemented: unit-plans=guide outside the plan search";
-      return signalPassFailure();
-    }
+    // Solve mode: no frontiers.
+    GuideUnitOptions guide{unitBudgetDoublings, finishLevel};
+    if (*source == UnitPlans::Guide)
+      if (std::optional<std::string> error = guideUnitOptionsError(guide)) {
+        getOperation().emitError() << *error;
+        return signalPassFailure();
+      }
     SmallVector<DistributedKernelOp> kernels;
     getOperation()->walk(
         [&](DistributedKernelOp kernel) { kernels.push_back(kernel); });
@@ -38,7 +55,7 @@ struct PrintKernelCostsPass
     if (failed(setup))
       return signalPassFailure();
 
-    KernelCostQuery query(*setup, "", *source, checkUnitPrices);
+    KernelCostQuery query(*setup, "", *source, checkUnitPrices, guide);
     bool ok = true;
     for (DistributedKernelOp kernel : kernels) {
       FailureOr<KernelReading> reading = meshFromKernel(kernel);
@@ -53,15 +70,11 @@ struct PrintKernelCostsPass
         ok = false;
         continue;
       }
-      kernel.emitRemark()
-          << "kernel cost " << llvm::formatv("{0:f3}", *cost.latency).str()
-          << " slots " << canonicalSlots(*reading)
-          << (cost.unit
-                  ? (cost.unit->source == CostCache::UnitEntry::Source::Explored
-                         ? " plan explored"
-                         : " plan fixed")
-                  : "")
-          << (cost.cached ? " cached" : "");
+      kernel.emitRemark() << "kernel cost "
+                          << llvm::formatv("{0:f3}", *cost.latency).str()
+                          << " slots " << canonicalSlots(*reading)
+                          << (cost.unit ? planText(*cost.unit) : "")
+                          << (cost.cached ? " cached" : "");
     }
     if (!ok)
       signalPassFailure();

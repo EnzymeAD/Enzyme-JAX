@@ -1733,12 +1733,11 @@ struct DistributedSearchStrategiesPass
                << "distributed-search-strategies: strategy=lns prices units "
                   "under their fixed plans or their guide only, so "
                   "unit-plans=explored is not supported";
-      // As tile-doublings: every shift of an int64 tile stays defined.
-      if (*unitPlansSource == UnitPlans::Guide &&
-          (unitBudgetDoublings < -62 || unitBudgetDoublings > 62))
-        return moduleOp.emitError()
-               << "distributed-search-strategies: unit-budget-doublings "
-               << unitBudgetDoublings.getValue() << " is outside -62 to 62";
+      if (*unitPlansSource == UnitPlans::Guide)
+        if (std::optional<std::string> error = guideUnitOptionsError(
+                GuideUnitOptions{unitBudgetDoublings, finishLevel}))
+          return moduleOp.emitError()
+                 << "distributed-search-strategies: " << *error;
       if (!lns::parsePartCacheMode(partCache))
         return moduleOp.emitError()
                << "distributed-search-strategies: unknown part-cache '"
@@ -1789,6 +1788,7 @@ struct DistributedSearchStrategiesPass
       noteIgnored(checkUnitPrices);
       if (unitPlansSource != UnitPlans::Guide) {
         noteIgnored(unitBudgetDoublings);
+        noteIgnored(finishLevel);
         noteIgnored(frontierSamples);
         noteIgnored(frontierCheck);
       }
@@ -1804,6 +1804,7 @@ struct DistributedSearchStrategiesPass
       noteIgnored(lnsDestroys);
       noteIgnored(lnsRepairs);
       noteIgnored(unitBudgetDoublings);
+      noteIgnored(finishLevel);
       noteIgnored(frontierSamples);
       noteIgnored(frontierCheck);
     }
@@ -1835,6 +1836,7 @@ struct DistributedSearchStrategiesPass
     options.settings.repairs = *lns::parseRepairKinds(lnsRepairs, error);
     options.units.plans = *parseUnitPlans(unitPlans);
     options.units.budgetDoublings = unitBudgetDoublings;
+    options.units.finishLevel = finishLevel;
     options.units.frontier.samples = frontierSamples;
     options.units.frontier.check = frontierCheck;
 
@@ -1863,6 +1865,9 @@ struct DistributedSearchStrategiesPass
       llvm::raw_string_ostream(note)
           << "rollout " << scored.record.time << " ns, sum of parts "
           << scored.sumOfParts.total() << " ns";
+      if (scored.finishRecord)
+        llvm::raw_string_ostream(note)
+            << ", finishing " << scored.finishRecord->time << " ns";
       std::optional<uint64_t> parentUid;
       if (scored.parentUid)
         parentUid = *scored.parentUid;

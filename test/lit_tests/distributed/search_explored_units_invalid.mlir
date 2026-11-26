@@ -9,11 +9,6 @@
 // MANIFEST: distributed-manifest-units: unknown unit-plans 'bogus' (known: fixed, explored, guide)
 // COSTS: unknown unit-plans 'bogus' (known: fixed, explored, guide)
 //
-// distributed-print-kernel-costs can't price guide units outside the plan
-// search.
-// RUN: not enzymexlamlir-opt --distributed-print-kernel-costs="unit-plans=guide" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=COSTS_GUIDE
-// COSTS_GUIDE: error: not yet implemented: unit-plans=guide outside the plan search
-//
 // The search can score under explored, but lowering cannot lower an explored
 // plan, so the pipeline stops at the unit with an error.
 // LOWER: distributed-manifest-units: the units were priced from explored plans, which this pass cannot lower yet

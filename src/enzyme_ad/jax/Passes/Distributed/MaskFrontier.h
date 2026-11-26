@@ -71,22 +71,13 @@ FlatPlan fromCanonicalSlots(const FlatPlan &plan, const FrontierKey &key);
 // `key.slotOf[w]`. `key` is the unit's own.
 FlatPlanUnit onCanonicalSlots(const FlatPlanUnit &unit, const FrontierKey &key);
 
-// A frontier's plan and its summary.
-struct FrontierMember {
+// A frontier's plan and its summary (planSummary on the solving unit, so its
+// relayouts' forms are on the solving unit's physical axes).
+struct FrontierMember : PlanSummary {
   // Over the key's canonical slots.
   FlatPlan plan;
   // The setting it was solved at, an index into the frontier's settings.
   size_t setting = 0;
-  // Its runs' dft and twiddles, which don't depend on links: per run, and
-  // their sum.
-  SmallVector<double> runKernels;
-  double kernels = 0;
-  // The normal forms of its enter, changes and leave, in that order, on the
-  // solving unit's physical axes; relayouts that move nothing are left out.
-  std::vector<NormalizedCollective> relayouts;
-  // Per kept relayout, where it sits among the runs: 0 for the enter, i for
-  // the change before run i, the number of runs for the leave.
-  SmallVector<size_t> relayoutBoundary;
   PlanPeak peak;
   // The (lattice point, layout) states of its solve.
   size_t states = 0;
@@ -237,11 +228,7 @@ public:
                                  const PathBudget &budget);
 
   // `price`, with the byte budget doubled while the frontier at it has no
-  // member. A guide alphabet within a cap below the unit's degree may hold no
-  // path, but at the degree's cap declining fits (every mask digit
-  // replicated), so the widening ends with a plan. Fails as `price` does, or
-  // with an error at the unit's op when even the degree's cap has no member,
-  // which is a fault. `budget` has a byte limit and no replication limit.
+  // member (widenUntilPlanned). Fails as `price` and the widening do.
   FailureOr<FrontierPrice> priceWidened(const FlatPlanUnit &unit,
                                         PathBudget budget,
                                         const MeshCostParams &links);

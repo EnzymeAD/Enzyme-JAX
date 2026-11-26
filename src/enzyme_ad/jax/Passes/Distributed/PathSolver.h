@@ -159,12 +159,52 @@ public:
   //
   // Takes the context's DerivationCache, so the caller must not hold it.
   FailureOr<double> price(const FlatPlan &plan);
+  // Per run of `plan`, its dft and twiddles. As `price`.
+  FailureOr<SmallVector<double>> runPrices(const FlatPlan &plan);
 
 private:
   const FlatPlanUnit &unit;
   PathPricing &pricing;
   std::map<std::pair<Point, Point>, std::unique_ptr<RunProbe>> probes;
 };
+
+// A flat plan's price split into what doesn't depend on links and what does:
+// per run its dft and twiddles, and the link-free normal forms of its enter,
+// changes and leave. Its price at any links is its kernels plus each relayout
+// priced there (priceForm), so a plan is priced at many link settings with
+// no solve.
+struct PlanSummary {
+  // Per run, and their sum.
+  SmallVector<double> runKernels;
+  double kernels = 0;
+  // The enter, changes and leave in that order, on the summarized unit's
+  // physical axes; relayouts that move nothing are left out.
+  std::vector<NormalizedCollective> relayouts;
+  // Per kept relayout, where it sits among the runs: 0 for the enter, i for
+  // the change before run i, the number of runs for the leave.
+  SmallVector<size_t> relayoutBoundary;
+};
+
+// The summary of `plan`, legal over `unit`, with `runKernels` its runs'
+// prices (from solvePath's tables or FlatPlanPricer::runPrices) and its
+// relayouts' forms from `pricing`'s forms. Fails, with an error at the unit's
+// op, when a form can't be built.
+FailureOr<PlanSummary> planSummary(const FlatPlanUnit &unit,
+                                   const FlatPlan &plan,
+                                   SmallVector<double> runKernels,
+                                   PathPricing &pricing);
+
+// The terms of `plan`, over `unit`, from its `summary`, in plan order: per
+// run a `run` term at its kernel time, and per kept relayout, at its
+// boundary, a `relayout` term with its form priced at `params` with steps
+// (priceForm). `placeStep`, when given, moves each step from the axes the
+// summary's forms are on onto `unit`'s; without it they are `unit`'s own.
+// Fails, with an error at the unit's op, when a relayout can't be planned.
+FailureOr<std::vector<CostCache::UnitEntry::Term>> summaryTerms(
+    const FlatPlanUnit &unit, const FlatPlan &plan, const PlanSummary &summary,
+    const MeshCostParams &params,
+    llvm::function_ref<PrimitiveStep(const PrimitiveStep &)> placeStep =
+        nullptr);
 
 // Every layout of `unit` replicating at most `maxReplicated` mask digits:
 // each other mask digit on a distinct position, in lexicographic order

@@ -200,11 +200,14 @@ llvm::json::Object repairUsesToJson(const Counters &counters) {
 }
 
 // Writes <root>/Main/info.json once the search has ended.
-LogicalResult writeLnsMainInfo(
-    ModuleOp module, llvm::StringRef root, unsigned numLogicalAxes,
-    const Scored &answer, const Settings &settings, const Counters &counters,
-    const PartCache &partCache, const PartCache &medianPartCache,
-    const FrontierStats *frontierStats, double cpuTotal, double wallSeconds) {
+LogicalResult
+writeLnsMainInfo(ModuleOp module, llvm::StringRef root, unsigned numLogicalAxes,
+                 const Scored &answer, const Settings &settings,
+                 const Counters &counters, const PartCache &partCache,
+                 const PartCache &medianPartCache,
+                 const FrontierStats *frontierStats, bool finished,
+                 const std::optional<llvm::json::Array> &winnerUnits,
+                 double cpuTotal, double wallSeconds) {
   auto stringOrNull = [&](llvm::StringRef name) {
     auto value = module->getAttrOfType<StringAttr>(name);
     return value ? llvm::json::Value(value.getValue())
@@ -266,6 +269,27 @@ LogicalResult writeLnsMainInfo(
         llvm::json::Object{{"stores", frontierStats->storeSeconds},
                            {"frontiers", frontierStats->buildSeconds}};
   }
+  if (finished) {
+    llvm::json::Object &lns = *info.getObject("lns");
+    llvm::json::Array repriced;
+    for (const Counters::Repriced &plan : counters.finishing.repriced)
+      repriced.push_back(llvm::json::Object{
+          {"uid", static_cast<int64_t>(plan.uid)},
+          {"search_time", jsonDoubleOrNull(plan.searchTime)},
+          {"finish_time", jsonDoubleOrNull(plan.finishTime)}});
+    lns["finishing"] = llvm::json::Object{
+        {"plans", static_cast<int64_t>(counters.finishing.plans)},
+        {"rollouts", static_cast<int64_t>(counters.finishing.rollouts)},
+        {"solves", static_cast<int64_t>(counters.finishing.solves)},
+        {"widened", static_cast<int64_t>(counters.finishing.widened)},
+        {"skipped", static_cast<int64_t>(counters.finishing.skipped)},
+        {"repriced", std::move(repriced)},
+        {"search_time", jsonDoubleOrNull(answer.record.time)},
+        {"finish_time", jsonDoubleOrNull(answer.finalRecord().time)}};
+    (*lns.getObject("cpu_seconds"))["finishing"] = counters.cpu.finishing;
+    if (winnerUnits)
+      lns["winner_units"] = llvm::json::Array(*winnerUnits);
+  }
 
   llvm::SmallString<128> path(root);
   llvm::sys::path::append(path, "Main", "info.json");
@@ -321,11 +345,13 @@ Evaluator::Evaluator(ModuleOp module, DigitProgram program,
       frontiers(searchFrontiers(this->prepared.setup, units)),
       query(this->prepared.setup, dumpKernelModulesTo, units.plans,
             /*checkUnitPrices=*/false,
-            GuideUnitOptions{units.budgetDoublings, frontiers.get()}),
+            GuideUnitOptions{units.budgetDoublings, units.finishLevel,
+                             frontiers.get()}),
       medianPrepared(preparedAtMedianLink(this->prepared)),
       medianQuery(medianPrepared.setup, medianPrepared.meshParams,
                   dumpKernelModulesTo, units.plans,
-                  GuideUnitOptions{units.budgetDoublings, frontiers.get()}),
+                  GuideUnitOptions{units.budgetDoublings, units.finishLevel,
+                                   frontiers.get()}),
       order(std::move(order)),
       axesOfSteps(stepAxes(this->order, this->program)),
       machine(std::move(machine)),
@@ -335,6 +361,20 @@ Evaluator::Evaluator(ModuleOp module, DigitProgram program,
                       partCacheMode),
       failOnBadCandidate(failOnBadCandidate) {
   partCache.shareLinkFreeParts(medianPartCache);
+  programHasUnits = llvm::any_of(
+      this->prepared.kernels, [](const PreparedProgram::Kernel &kernel) {
+        return kernel.op->hasAttr(kDerivationUnitAttrName);
+      });
+  if (units.plans == UnitPlans::Guide) {
+    // Solve mode, at the mesh's own links, as the lowering prices the plan.
+    finishQuery = std::make_unique<KernelCostQuery>(
+        this->prepared.setup, dumpKernelModulesTo, UnitPlans::Guide,
+        /*checkUnitPrices=*/units.frontier.check,
+        GuideUnitOptions{units.budgetDoublings, units.finishLevel, nullptr});
+    finishPartCache = std::make_unique<PartCache>(
+        this->prepared, *finishQuery, this->program, opAxes, partCacheMode);
+    finishPartCache->reuseLinkFreePartsOf(partCache);
+  }
   if (auto root = module->getAttrOfType<StringAttr>("distributed.logging_root"))
     loggingRoot = root.getValue().str();
 }
@@ -364,7 +404,8 @@ Evaluator::build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
       failOnBadCandidate, partCacheMode, units));
 }
 
-FailureOr<Evaluator::Priced> Evaluator::price(const Plan &plan,
+FailureOr<Evaluator::Priced> Evaluator::price(PartCache &cache,
+                                              const Plan &plan,
                                               llvm::ArrayRef<unsigned> binding,
                                               double &partsCpu,
                                               double &eventsCpu) {
@@ -376,7 +417,7 @@ FailureOr<Evaluator::Priced> Evaluator::price(const Plan &plan,
     LeafBindings view = leafBindingsView(priced.decisions);
     ErrorCollector errors(module.getContext(),
                           "the plan's parts can't be read");
-    FailureOr<LeafParts> read = partCache.read(plan, binding, view);
+    FailureOr<LeafParts> read = cache.read(plan, binding, view);
     if (failed(read)) {
       priced.readError = errors.str();
       priced.badReason = priced.readError;
@@ -387,13 +428,18 @@ FailureOr<Evaluator::Priced> Evaluator::price(const Plan &plan,
   // Emitted outside the collector above: a cache, or a frontier price, that
   // disagrees with a fresh read is a fault of the search itself rather than of
   // the plan.
-  if (const std::optional<std::string> &mismatch = partCache.checkFailure())
+  if (const std::optional<std::string> &mismatch = cache.checkFailure())
     return mlir::emitError(module.getLoc())
            << "distributed-search-strategies: " << *mismatch;
   if (frontiers && frontiers->checkFailure())
     return mlir::emitError(module.getLoc())
            << "distributed-search-strategies: frontier-check: "
            << *frontiers->checkFailure();
+  if (finishQuery && finishQuery->checkFailure())
+    return mlir::emitError(module.getLoc())
+           << "distributed-search-strategies: frontier-check: a unit solved "
+              "for the finishing phase: "
+           << *finishQuery->checkFailure();
   // The parts tell a refused unit, which makes the plan infeasible, from a
   // part that can't be priced for another reason, which is a bad candidate
   // and takes precedence. Under the fixed plan every unit rejection is a
@@ -464,8 +510,8 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
                    [&] { return mlir::emitError(module.getLoc()); });
   };
 
-  FailureOr<Priced> pricedStart =
-      price(plan, scored.binding, counters.cpu.parts, counters.cpu.events);
+  FailureOr<Priced> pricedStart = price(
+      partCache, plan, scored.binding, counters.cpu.parts, counters.cpu.events);
   if (failed(pricedStart))
     return failure();
   Priced &start = *pricedStart;
@@ -495,7 +541,8 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
       double ratingCpu = 0;
       auto priceTrial =
           [&](llvm::ArrayRef<unsigned> binding) -> FailureOr<EventList> {
-        FailureOr<Priced> priced = price(plan, binding, ratingCpu, ratingCpu);
+        FailureOr<Priced> priced =
+            price(partCache, plan, binding, ratingCpu, ratingCpu);
         if (failed(priced))
           return failure();
         Priced &trial = *priced;
@@ -535,7 +582,8 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
       // The record binding's parts, read once more for the log and the sum
       // of the parts; the walk kept only its events.
       FailureOr<Priced> recordPriced =
-          price(plan, scored.binding, counters.cpu.parts, counters.cpu.events);
+          price(partCache, plan, scored.binding, counters.cpu.parts,
+                counters.cpu.events);
       if (failed(recordPriced))
         return failure();
       walked = std::move(*recordPriced);
@@ -616,10 +664,61 @@ FailureOr<EventList> Evaluator::events(const Plan &plan,
                                        llvm::ArrayRef<unsigned> binding) {
   // The caller times the read; this only absorbs price's charges.
   double cpu = 0;
-  FailureOr<Priced> priced = price(plan, binding, cpu, cpu);
+  FailureOr<Priced> priced = price(partCache, plan, binding, cpu, cpu);
   if (failed(priced))
     return failure();
   return std::move(priced->events);
+}
+
+std::vector<const Scored *> Evaluator::feasiblePlans() const {
+  std::vector<const Scored *> plans;
+  for (const auto &[id, scored] : memo)
+    if (scored.feasible())
+      plans.push_back(&scored);
+  return plans;
+}
+
+FailureOr<const Scored *> Evaluator::finishPrice(const Scored &scored,
+                                                 Counters &counters) {
+  assert(finishes() && "only a guide search finishes");
+  Scored &entry = memo.at(planId(scored.plan));
+  // The caller times the phase; this only absorbs price's charges.
+  double cpu = 0;
+  FailureOr<Priced> priced =
+      price(*finishPartCache, entry.plan, entry.binding, cpu, cpu);
+  if (failed(priced))
+    return failure();
+  if (priced->badReason) {
+    if (failOnBadCandidate)
+      return mlir::emitError(module.getLoc())
+             << "distributed-search-strategies: lns candidate " << entry.uid
+             << " (plan " << formatGroups(entry.plan.groups)
+             << ") can't be priced in the finishing phase: "
+             << *priced->badReason
+             << "; failing outright because fail-on-bad-candidate is set";
+    ++counters.failed;
+  }
+  ++counters.rollouts;
+  ++counters.finishing.rollouts;
+  FailureOr<CostRecord> record = rollout(priced->events, machine, [&] {
+    return mlir::emitError(module.getLoc());
+  });
+  if (failed(record))
+    return failure();
+  entry.finishRecord = std::move(*record);
+  return &entry;
+}
+
+FailureOr<LeafParts> Evaluator::finishedParts(const Scored &scored) {
+  assert(finishes() && "only a guide search finishes");
+  AxisDecisions decisions =
+      leafBindingsOf(program, scored.plan, scored.binding, *factors);
+  FailureOr<LeafParts> parts = finishPartCache->read(
+      scored.plan, scored.binding, leafBindingsView(decisions));
+  if (failed(parts) && finishPartCache->checkFailure())
+    return mlir::emitError(module.getLoc()) << "distributed-search-strategies: "
+                                            << *finishPartCache->checkFailure();
+  return parts;
 }
 
 AxisDecisions Evaluator::decisions(const Scored &scored) {
@@ -803,7 +902,58 @@ Plan SearchCore::repair(const Draft &draft) {
   llvm_unreachable("unknown repair kind");
 }
 
-const Scored *SearchCore::finish() { return best; }
+FailureOr<const Scored *> SearchCore::finish() {
+  if (!evaluator.finishes())
+    return best;
+  CpuTimer timer(counters.cpu.finishing);
+  std::vector<const Scored *> plans = evaluator.feasiblePlans();
+  llvm::sort(plans, [](const Scored *a, const Scored *b) {
+    if (better(a->record, b->record))
+      return true;
+    if (better(b->record, a->record))
+      return false;
+    return a->uid < b->uid;
+  });
+  // A feasible final record beats an infeasible one; otherwise `better`.
+  auto finishBetter = [](const Scored &a, const Scored &b) {
+    const CostRecord &first = a.finalRecord();
+    const CostRecord &second = b.finalRecord();
+    if (bool(first.infeasible) != bool(second.infeasible))
+      return !first.infeasible;
+    return !first.infeasible && better(first, second);
+  };
+  const Scored *answer = nullptr;
+  for (const Scored *scored : plans) {
+    // Until some re-price is feasible, every plan is a candidate answer.
+    if (answer && !answer->finalRecord().infeasible &&
+        (counters.rollouts >= settings.rollouts ||
+         scored->record.time * (1 - settings.finishOptimism) >
+             answer->finalRecord().time))
+      break;
+    ++counters.finishing.plans;
+    const Scored *finished = scored;
+    if (evaluator.hasUnits()) {
+      FailureOr<const Scored *> repriced =
+          evaluator.finishPrice(*scored, counters);
+      if (failed(repriced))
+        return failure();
+      finished = *repriced;
+      counters.finishing.repriced.push_back(
+          {finished->uid, finished->record.time, finished->finalRecord().time});
+    } else {
+      ++counters.finishing.skipped;
+    }
+    LLVM_DEBUG(llvm::dbgs()
+               << "lns finish: " << describe(*finished) << " finished at "
+               << finished->finalRecord().time << " ns\n");
+    if (!answer || finishBetter(*finished, *answer))
+      answer = finished;
+  }
+  counters.finishing.solves = evaluator.finishSolves().solves;
+  counters.finishing.widened = evaluator.finishSolves().widenings;
+  // With no feasible plan, the best is infeasible and stands.
+  return answer ? answer : best;
+}
 
 FailureOr<const Scored *> SearchCore::run() {
   startTime = std::chrono::steady_clock::now();
@@ -897,6 +1047,27 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
   FailureOr<const Scored *> answer = core.run();
   if (failed(answer))
     return failure();
+  bool feasible = !(*answer)->finalRecord().infeasible;
+  // The answer's units as finishing priced them, which its re-price left in
+  // the finishing part cache.
+  std::optional<llvm::json::Array> winnerUnits;
+  if ((*evaluator)->finishes() && feasible) {
+    FailureOr<LeafParts> parts = (*evaluator)->finishedParts(**answer);
+    if (failed(parts))
+      return failure();
+    winnerUnits.emplace();
+    for (const KernelPart &part : parts->kernels) {
+      if (!part.cost.unit || !part.cost.unit->flatPlan)
+        continue;
+      const CostCache::UnitEntry &unit = *part.cost.unit;
+      winnerUnits->push_back(llvm::json::Object{
+          {"location", mlir::debugString(part.kernel->getLoc())},
+          {"plan", formatPlan(*unit.flatPlan)},
+          {"level", unit.level ? llvm::json::Value(int64_t(*unit.level))
+                               : llvm::json::Value(nullptr)},
+          {"cost", *unit.latency}});
+    }
+  }
   if (const std::optional<std::string> &root = (*evaluator)->getLoggingRoot()) {
     std::chrono::duration<double> wall =
         std::chrono::steady_clock::now() - wallStart;
@@ -904,8 +1075,8 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
             module, *root, (*evaluator)->getProgram().axes.size(), **answer,
             options.settings, core.getCounters(), (*evaluator)->getPartCache(),
             (*evaluator)->getMedianPartCache(),
-            (*evaluator)->getFrontierStats(), processSeconds() - cpuStart,
-            wall.count())))
+            (*evaluator)->getFrontierStats(), (*evaluator)->finishes(),
+            winnerUnits, processSeconds() - cpuStart, wall.count())))
       return failure();
   }
   if (!(*answer)->feasible()) {
@@ -913,6 +1084,13 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
         << "distributed-search-strategies: no viable candidate found (every "
            "plan the search evaluated was infeasible; the first: "
         << *(*evaluator)->getFirstInfeasible() << ")";
+    return failure();
+  }
+  if (!feasible) {
+    mlir::emitError(module.getLoc())
+        << "distributed-search-strategies: no viable candidate found (every "
+           "plan the finishing phase re-priced was infeasible; the best: "
+        << *(*answer)->finalRecord().infeasible << ")";
     return failure();
   }
   return LnsWinner{(*evaluator)->decisions(**answer),

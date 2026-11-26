@@ -65,7 +65,8 @@ public:
   };
 
   // A derivation unit's plan and its price, or why it has none (a fixed plan
-  // from choosePlan in UnitPlan.h, a guide plan from its mask frontier).
+  // from choosePlan in UnitPlan.h, a guide plan from its mask frontier or
+  // its guide store's solve).
   struct UnitEntry {
     // One term of the plan, in IR order.
     struct Term {
@@ -105,11 +106,14 @@ public:
     unsigned key = 0;
     std::optional<unsigned> frontierIndex;
     std::vector<Term> terms;
-    // A guide unit's flat plan over its mask digits, the index of the mask
-    // frontier member it is, and the most mask digits it replicates and bytes
-    // it holds (PlanPeak).
+    // A guide unit's flat plan over its mask digits; for a frontier answer,
+    // the index of the frontier member it is; and the most mask digits it
+    // replicates and the most bytes it holds (PlanPeak).
     std::shared_ptr<const FlatPlan> flatPlan;
     std::optional<size_t> member;
+    // The guide store's level a solve-mode guide unit was solved at; none
+    // for a frontier answer.
+    std::optional<unsigned> level;
     size_t peakReplication = 0;
     int64_t peakBytes = 0;
     // The plan's price: the sum of the terms' latencies for a fixed or guide

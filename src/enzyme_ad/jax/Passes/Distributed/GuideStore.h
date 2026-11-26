@@ -385,6 +385,18 @@ int64_t unreplicatedTile(const FlatPlanUnit &unit);
 // ±62.
 PathBudget tileBudget(const FlatPlanUnit &unit, int doublings);
 
+// Calls `price` within `budget`, then within doubled byte budgets while it
+// finds no plan, and returns the doublings taken, leaving `budget` at the one
+// that found a plan. A guide alphabet within a cap below the unit's degree
+// may hold no path, but at the degree's cap declining fits (every mask digit
+// replicated), so the widening ends with a plan. `budget` has a byte limit
+// and no replication limit. `price` says whether it found a plan; it fails
+// with its errors emitted. Fails too, with an error at the unit's op, when
+// even the degree's cap has no plan, which is a fault.
+FailureOr<size_t>
+widenUntilPlanned(const FlatPlanUnit &unit, PathBudget &budget,
+                  function_ref<FailureOr<bool>(const PathBudget &)> price);
+
 // The most mask digits a layout of `unit` may replicate within `maxBytes` per
 // device: the largest r whose leastBytes is at most `maxBytes`, or the unit's
 // degree when `maxBytes` is unset. Replicating a mask digit only adds bytes,

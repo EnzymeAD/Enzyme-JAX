@@ -24,6 +24,28 @@
 // GUIDE_INFO: "cpu_seconds":{{.*}}"units":{"frontiers":{{[0-9.e-]+}},"stores":{{[0-9.e-]+}}}
 // GUIDE_INFO-SAME: "units":{"checks":{{[0-9]+}},"frontier_solves":{{[0-9]+}},"frontiers":{{[1-9][0-9]*}},"memo_hits":{{[0-9]+}},"prices":{{[1-9][0-9]*}},"widened":{{[0-9]+}}}
 
+// finish: the finishing phase re-prices at least the winner with every unit
+// solved at the plan's own links, and lists the winner's one unit as solved
+// at level 1. Under frontier-check each solved plan was also priced term by
+// term, so the run's success says every solve agreed with its re-price.
+// RUN: cat %t.guide/guide-*/Main/info.json | FileCheck %s --check-prefix=FINISH
+// FINISH: "cpu_seconds":{{.*}}"finishing":{{[0-9.e-]+}}
+// FINISH-SAME: "finishing":{"finish_time":{{[0-9.e+-]+}},"plans":{{[1-9][0-9]*}},"repriced":[{"finish_time":{{[0-9.e+-]+}},"search_time":{{[0-9.e+-]+}},"uid":{{[0-9]+}}}{{.*}}],"rollouts":{{[1-9][0-9]*}},"search_time":{{[0-9.e+-]+}},"skipped":0,"solves":{{[1-9][0-9]*}},"widened":{{[0-9]+}}}
+// FINISH-SAME: "winner_units":[{"cost":{{[0-9.e+-]+}},"level":1,"location":"{{.*}}","plan":"{{[^"]+}}"}]
+
+// finish_zero: with no rollouts held back the finishing phase re-prices the
+// best plan alone, and finish-level=2 solves the winner's unit at level 2.
+// handoff: the winner's applied IR finds the unit's solved plan in the unit
+// level of the cost cache under the search's level, and solves again under
+// another level.
+// RUN: rm -rf %t.zero && mkdir -p %t.zero
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e10, 3.0e10], axis_latencies = [1.0e-6, 2.0e-6]}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --set-distributed-logging="root=%t.zero module-name=zero" --verify-each --distributed-search-strategies="strategy=lns unit-plans=guide finish-fraction=0 finish-level=2 search-rollouts=10" --distributed-print-kernel-costs="unit-plans=guide finish-level=2" --distributed-print-kernel-costs="unit-plans=guide" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=HANDOFF
+// RUN: cat %t.zero/zero-*/Main/info.json | FileCheck %s --check-prefix=FINISH_ZERO
+// FINISH_ZERO: "finishing":{"finish_time":{{[^,]+}},"plans":1,
+// FINISH_ZERO-SAME: "winner_units":[{"cost":{{[0-9.e+-]+}},"level":2,
+// HANDOFF: plan guide level 2 {{[0-9:,;-]+}} cached
+// HANDOFF: plan guide level 1 {{[0-9:,;-]+}}{{$}}
+
 // A guide unit's part names its source, its plan and its frontier member.
 // RUN: cat %t.guide/guide-*/Candidates/1/parts.json | FileCheck %s --check-prefix=GUIDE_PARTS
 // GUIDE_PARTS: "kind":"unit"
@@ -31,13 +53,16 @@
 // GUIDE_PARTS-SAME: "plan":"{{[^"]+}}"
 // GUIDE_PARTS-SAME: "source":"guide"
 
-// fixed: under the fixed plans the same search has no frontier counters.
+// fixed: under the fixed plans the same search has no frontier counters and
+// no finishing phase.
 // RUN: rm -rf %t.fixed && mkdir -p %t.fixed
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e10, 3.0e10], axis_latencies = [1.0e-6, 2.0e-6]}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --set-distributed-logging="root=%t.fixed module-name=fixed" --verify-each --distributed-search-strategies="strategy=lns unit-plans=fixed part-cache=check search-rollouts=20" %s -o /dev/null
 // RUN: cat %t.fixed/fixed-*/Main/info.json | FileCheck %s --check-prefix=FIXED
 // RUN: cat %t.fixed/fixed-*/Candidates/1/parts.json | FileCheck %s --check-prefix=FIXED_PARTS
 // FIXED: "lns":{
 // FIXED-NOT: "units"
+// FIXED-NOT: "finishing"
+// FIXED-NOT: "winner_units"
 // FIXED_PARTS: "kind":"unit"
 // FIXED_PARTS-SAME: "source":"fixed"
 // FIXED_PARTS-NOT: "plan"

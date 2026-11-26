@@ -23,6 +23,10 @@
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns unit-plans=guide unit-budget-doublings=-63" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BUDGET_BELOW
 // BUDGET_BELOW: error: distributed-search-strategies: unit-budget-doublings -63 is outside -62 to 62
 
+// The finishing phase solves units at the guide store's level 1 or 2 only.
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns unit-plans=guide finish-level=3" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FINISH_LEVEL
+// FINISH_LEVEL: error: distributed-search-strategies: finish-level 3 is neither 1 nor 2
+
 // An unknown part-cache mode.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns part-cache=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_PART_CACHE
 // UNKNOWN_PART_CACHE: error: distributed-search-strategies: unknown part-cache 'sometimes' (known: on, off, check)
@@ -72,8 +76,8 @@
 // IGNORED_UNDER_LNS: warning: distributed-search-strategies: strategy=lns ignores search-samples, uct-c, check-parts
 
 // The guide's options are ignored under the fixed plans, with a warning.
-// RUN: enzymexlamlir-opt --distributed-search-strategies="strategy=lns search-rollouts=2 unit-budget-doublings=2 frontier-samples=1 frontier-check=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=GUIDE_IGNORED
-// GUIDE_IGNORED: warning: distributed-search-strategies: strategy=lns ignores unit-budget-doublings, frontier-samples, frontier-check
+// RUN: enzymexlamlir-opt --distributed-search-strategies="strategy=lns search-rollouts=2 unit-budget-doublings=2 finish-level=2 frontier-samples=1 frontier-check=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=GUIDE_IGNORED
+// GUIDE_IGNORED: warning: distributed-search-strategies: strategy=lns ignores unit-budget-doublings, finish-level, frontier-samples, frontier-check
 
 // LNS options given to MCTS are ignored, with a warning; the search runs.
 // RUN: enzymexlamlir-opt --distributed-search-strategies="search-samples=2 search-rollouts=5 patience=3 binding-start=first-fit lns-destroys=blamed lns-repairs=random unit-budget-doublings=99 frontier-check=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=IGNORED_UNDER_MCTS

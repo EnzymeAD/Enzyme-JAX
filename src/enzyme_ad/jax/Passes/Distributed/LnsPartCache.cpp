@@ -136,10 +136,15 @@ PartCache::PartCache(const PreparedProgram &prepared, KernelCostQuery &query,
 }
 
 void PartCache::shareLinkFreeParts(PartCache &other) {
+  reuseLinkFreePartsOf(other);
+  other.reuseLinkFreePartsOf(*this);
+}
+
+void PartCache::reuseLinkFreePartsOf(PartCache &other) {
   assert(&other.program == &program && &other.axes == &axes &&
          other.mode == mode && "partners share a program, axes and mode");
+  assert(!partner && "a cache has at most one partner");
   partner = &other;
-  other.partner = this;
 }
 
 template <typename Part, typename ReadPart, typename Reuse,

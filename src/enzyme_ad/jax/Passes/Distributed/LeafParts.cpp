@@ -765,7 +765,11 @@ llvm::json::Value partsToJson(const LeafParts &parts) {
                                                           : "guide";
       if (unit.flatPlan) {
         entry["plan"] = lns::formatPlan(*unit.flatPlan);
-        entry["member"] = static_cast<int64_t>(*unit.member);
+        // A frontier answer names its member; a solve, its level.
+        if (unit.member)
+          entry["member"] = static_cast<int64_t>(*unit.member);
+        if (unit.level)
+          entry["level"] = static_cast<int64_t>(*unit.level);
         entry["peak_replication"] = static_cast<int64_t>(unit.peakReplication);
         entry["peak_bytes"] = unit.peakBytes;
       }

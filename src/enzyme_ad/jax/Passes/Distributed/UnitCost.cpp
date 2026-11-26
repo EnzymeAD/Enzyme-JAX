@@ -6,6 +6,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Support/DebugStringHelper.h"
 #include "stablehlo/dialect/StablehloOps.h"
+#include "llvm/Support/FormatVariadic.h"
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Lookup.h"
@@ -25,10 +26,62 @@ std::string meshStridesKey(const CostSetup &setup) {
   return strides;
 }
 
+std::optional<std::string>
+guideUnitOptionsError(const GuideUnitOptions &options) {
+  // As tile-doublings: every shift of an int64 tile stays defined.
+  if (options.budgetDoublings < -62 || options.budgetDoublings > 62)
+    return "unit-budget-doublings " + std::to_string(options.budgetDoublings) +
+           " is outside -62 to 62";
+  if (options.level != 1 && options.level != 2)
+    return "finish-level " + std::to_string(options.level) +
+           " is neither 1 nor 2";
+  return std::nullopt;
+}
+
+namespace {
+
+// `unitPlans` as unitCacheKey's text names it.
+std::string unitPlansKey(UnitPlans unitPlans, const GuideUnitOptions &guide) {
+  switch (unitPlans) {
+  case UnitPlans::Fixed:
+    return "fixed";
+  case UnitPlans::Explored:
+    return "explored";
+  case UnitPlans::Guide:
+    return "guide level " + std::to_string(guide.level) + " budget doublings " +
+           std::to_string(guide.budgetDoublings);
+  }
+  llvm_unreachable("unknown unit plans");
+}
+
+// The byte budget a guide unit is priced within (see guideUnit): its
+// tileBudget at `doublings`, floored at the bytes of its contract's ends.
+// None below the unit's tile (negative doublings), with `entry` refused.
+std::optional<lns::PathBudget> guideBudget(const FlatPlanUnit &unit,
+                                           int doublings,
+                                           CostCache::UnitEntry &entry) {
+  lns::PathBudget budget = lns::tileBudget(unit, doublings);
+  // Below the unit's unreplicated tile no layout fits.
+  if (doublings < 0) {
+    entry.refused = true;
+    entry.rejection = "the unit's budget of " +
+                      std::to_string(*budget.maxBytes) +
+                      " bytes per device is below its unreplicated tile";
+    return std::nullopt;
+  }
+  // The unit may always hold what it is handed and hands on.
+  budget.maxBytes = std::max({*budget.maxBytes, layoutBytes(unit, unit.lin),
+                              layoutBytes(unit, unit.lout)});
+  return budget;
+}
+
+} // namespace
+
 FailureOr<std::string>
 unitCacheKey(DistributedKernelOp unit, const TermAssignment &contract,
              const CostSetup &setup, const MeshCostParams &meshParams,
-             UnitPlans unitPlans, const std::string *fingerprint) {
+             UnitPlans unitPlans, const GuideUnitOptions &guide,
+             const std::string *fingerprint) {
   FailureOr<std::string> built = failure();
   if (!fingerprint) {
     built = kernelFingerprint(unit);
@@ -41,8 +94,7 @@ unitCacheKey(DistributedKernelOp unit, const TermAssignment &contract,
       mlir::debugString(printTermAssignment(unit.getContext(), contract)) +
       "\n" + setup.backend->name().str() + "\n" + setup.target.cacheKey() +
       "\n" + meshParamsKey(meshParams) + "\n" + meshStridesKey(setup) +
-      "\nunit plans " +
-      (unitPlans == UnitPlans::Explored ? "explored" : "fixed"));
+      "\nunit plans " + unitPlansKey(unitPlans, guide));
 }
 
 KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
@@ -68,7 +120,7 @@ KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
     cost.unit->rejection = fingerprint->error;
     return cost;
   }
-  if (succeeded(contract) && unitPlans == UnitPlans::Guide) {
+  if (succeeded(contract) && unitPlans == UnitPlans::Guide && guide.frontiers) {
     FailureOr<CostCache::UnitEntry> priced = guideUnit(op, *contract);
     CostCache::UnitEntry entry =
         succeeded(priced) ? std::move(*priced) : rejected();
@@ -78,7 +130,7 @@ KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
   }
   FailureOr<std::string> key = failure();
   if (succeeded(contract))
-    key = unitCacheKey(kernel, *contract, setup, meshParams, unitPlans,
+    key = unitCacheKey(kernel, *contract, setup, meshParams, unitPlans, guide,
                        fingerprint ? &*fingerprint->digest : nullptr);
   if (failed(contract) || failed(key)) {
     KernelCost cost{std::nullopt, errors.str(), /*cached=*/false};
@@ -91,16 +143,27 @@ KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
   if (!entry) {
     FailureOr<CostCache::UnitEntry> planned =
         unitPlans == UnitPlans::Explored ? exploreUnit(op, *contract, reading)
+        : unitPlans == UnitPlans::Guide  ? solveGuideUnit(op, *contract)
                                          : planUnit(op, *contract, *key);
     entry = succeeded(planned) ? std::move(*planned) : rejected();
     cache.insertUnit(*key, *entry);
   }
   if (cached && unitPlans == UnitPlans::Explored)
     ++stats.answeredFromUnitCache;
-  // The check runs on every explored unit, cache hits included, and a failure
-  // is reported without being cached: it says the code is wrong, not the unit.
-  if (checkUnitPrices && entry->exploreKey &&
-      failed(checkExploredUnit(op, *contract, reading, *entry))) {
+  // The check runs on every explored or solved guide unit, cache hits
+  // included. A failure is reported without being cached, since it indicates
+  // a bug in the pricing rather than a property of the unit. A solved unit's
+  // failure is also kept (checkFailure). Only solve mode sets a level.
+  bool checkFailed = false;
+  if (checkUnitPrices && entry->exploreKey)
+    checkFailed = failed(checkExploredUnit(op, *contract, reading, *entry));
+  if (checkUnitPrices && entry->level &&
+      failed(checkSolvedGuideUnit(op, *contract, *entry))) {
+    checkFailed = true;
+    if (!firstCheckFailure)
+      firstCheckFailure = errors.str();
+  }
+  if (checkFailed) {
     CostCache::UnitEntry failedCheck;
     failedCheck.rejection = errors.str();
     KernelCost cost{std::nullopt, failedCheck.rejection, cached};
@@ -175,27 +238,18 @@ LogicalResult KernelCostQuery::checkExploredUnit(
 
 FailureOr<CostCache::UnitEntry>
 KernelCostQuery::guideUnit(Operation *op, const TermAssignment &contract) {
-  assert(guide.frontiers &&
-         "a guide query has frontiers until solve mode arrives with finishing");
+  assert(guide.frontiers && "frontier mode has frontiers");
   FailureOr<FlatPlanUnit> unit = getFlatPlanUnit(op, contract);
   if (failed(unit))
     return failure();
   CostCache::UnitEntry entry;
   entry.source = CostCache::UnitEntry::Source::Guide;
-  lns::PathBudget budget = lns::tileBudget(*unit, guide.budgetDoublings);
-  // Below the unit's unreplicated tile no layout fits.
-  if (guide.budgetDoublings < 0) {
-    entry.refused = true;
-    entry.rejection = "the unit's budget of " +
-                      std::to_string(*budget.maxBytes) +
-                      " bytes per device is below its unreplicated tile";
+  std::optional<lns::PathBudget> budget =
+      guideBudget(*unit, guide.budgetDoublings, entry);
+  if (!budget)
     return entry;
-  }
-  // The unit may always hold what it is handed and hands on.
-  budget.maxBytes = std::max({*budget.maxBytes, layoutBytes(*unit, unit->lin),
-                              layoutBytes(*unit, unit->lout)});
   FailureOr<lns::FrontierPrice> priced =
-      guide.frontiers->priceWidened(*unit, budget, meshParams);
+      guide.frontiers->priceWidened(*unit, *budget, meshParams);
   if (failed(priced))
     return failure();
   FailureOr<std::vector<CostCache::UnitEntry::Term>> terms =
@@ -209,6 +263,93 @@ KernelCostQuery::guideUnit(Operation *op, const TermAssignment &contract) {
   entry.peakBytes = priced->peak.bytes;
   entry.latency = priced->cost;
   return entry;
+}
+
+FailureOr<CostCache::UnitEntry>
+KernelCostQuery::solveGuideUnit(Operation *op, const TermAssignment &contract) {
+  assert(!guide.frontiers && "solve mode has no frontiers");
+  FailureOr<FlatPlanUnit> unit = getFlatPlanUnit(op, contract);
+  if (failed(unit))
+    return failure();
+  CostCache::UnitEntry entry;
+  entry.source = CostCache::UnitEntry::Source::Guide;
+  std::optional<lns::PathBudget> budget =
+      guideBudget(*unit, guide.budgetDoublings, entry);
+  if (!budget)
+    return entry;
+  FailureOr<lns::GuideStore *> store =
+      lns::GuideStore::get(*unit, setup, lns::StoreOptions{});
+  if (failed(store))
+    return failure();
+  lns::PathPricing &pricing = lns::pricingAt(setup, meshParams);
+  lns::Priced priced;
+  FailureOr<size_t> widenings = lns::widenUntilPlanned(
+      *unit, *budget, [&](const lns::PathBudget &within) -> FailureOr<bool> {
+        FailureOr<lns::Priced> solved =
+            (*store)->price(*unit, pricing, within, guide.level);
+        if (failed(solved))
+          return failure();
+        priced = std::move(*solved);
+        return priced.plan.has_value();
+      });
+  if (failed(widenings))
+    return failure();
+  ++guideSolveStats.solves;
+  guideSolveStats.widenings += *widenings;
+
+  lns::FlatPlanPricer runPricer(*unit, pricing);
+  FailureOr<SmallVector<double>> runKernels = runPricer.runPrices(*priced.plan);
+  if (failed(runKernels))
+    return failure();
+  FailureOr<lns::PlanSummary> summary =
+      lns::planSummary(*unit, *priced.plan, std::move(*runKernels), pricing);
+  if (failed(summary))
+    return failure();
+  FailureOr<std::vector<CostCache::UnitEntry::Term>> terms =
+      lns::summaryTerms(*unit, *priced.plan, *summary, meshParams);
+  if (failed(terms))
+    return failure();
+  double total = 0;
+  for (const CostCache::UnitEntry::Term &term : *terms)
+    total += term.latency;
+  // The summary prices the plan as the solve's tables and relayout memo did.
+  if (!lns::pricesAgree(total, priced.cost))
+    return op->emitError() << "the unit's level " << guide.level << " plan "
+                           << lns::formatPlan(*priced.plan) << " costs "
+                           << llvm::formatv("{0:f6}", priced.cost)
+                           << " solved but " << llvm::formatv("{0:f6}", total)
+                           << " from its summary";
+  entry.terms = std::move(*terms);
+  entry.flatPlan = std::make_shared<const FlatPlan>(std::move(*priced.plan));
+  entry.level = guide.level;
+  entry.peakReplication = priced.peakReplication;
+  entry.peakBytes = priced.peakBytes;
+  entry.latency = total;
+  return entry;
+}
+
+LogicalResult
+KernelCostQuery::checkSolvedGuideUnit(Operation *op,
+                                      const TermAssignment &contract,
+                                      const CostCache::UnitEntry &entry) {
+  FailureOr<FlatPlanUnit> unit = getFlatPlanUnit(op, contract);
+  if (failed(unit))
+    return failure();
+  FailureOr<PlacedFlatPlan> materialized =
+      materializeFlatPlan(*unit, *entry.flatPlan);
+  if (failed(materialized))
+    return failure();
+  FailureOr<lns::FlatPlanPrice> reprice = lns::priceFlatPlan(
+      lns::pricingAt(setup, meshParams).query, *materialized);
+  if (failed(reprice))
+    return failure();
+  if (!lns::pricesAgree(*entry.latency, reprice->total))
+    return op->emitError() << "the unit's solved plan "
+                           << lns::formatPlan(*entry.flatPlan) << " costs "
+                           << llvm::formatv("{0:f6}", *entry.latency) << " but "
+                           << llvm::formatv("{0:f6}", reprice->total)
+                           << " term by term";
+  return success();
 }
 
 FailureOr<CostCache::UnitEntry>

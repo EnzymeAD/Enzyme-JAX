@@ -114,6 +114,9 @@ public:
   // differing at most in the prepared program's mesh parameters and its
   // query's, and must outlive this cache.
   void shareLinkFreeParts(PartCache &other);
+  // The same, one way only: this cache reuses `other`'s link-free entries,
+  // and `other` keeps the partner it had. A cache has at most one partner.
+  void reuseLinkFreePartsOf(PartCache &other);
 
   // The parts of `plan` at `binding`, whose factors `view` holds
   // (leafBindingsView of leafBindingsOf). Equal to leafParts' read of the
@@ -177,7 +180,7 @@ private:
   const DigitProgram &program;
   const OpAxes &axes;
   PartCacheMode mode;
-  // The cache shareLinkFreeParts paired this one with, if any.
+  // The cache whose link-free entries this one reuses, if any.
   PartCache *partner = nullptr;
   // Indices of the edges distributed-manifest-units built, fixed by the IR.
   llvm::SmallVector<size_t> manifestedEdges;

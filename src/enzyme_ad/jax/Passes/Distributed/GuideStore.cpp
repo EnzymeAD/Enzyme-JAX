@@ -809,6 +809,27 @@ PathBudget tileBudget(const FlatPlanUnit &unit, int doublings) {
   return budget;
 }
 
+FailureOr<size_t>
+widenUntilPlanned(const FlatPlanUnit &unit, PathBudget &budget,
+                  function_ref<FailureOr<bool>(const PathBudget &)> price) {
+  assert(budget.maxBytes && !budget.maxReplicated &&
+         "a widened budget limits bytes alone");
+  constexpr int64_t most = std::numeric_limits<int64_t>::max();
+  for (size_t widenings = 0;; ++widenings) {
+    FailureOr<bool> planned = price(budget);
+    if (failed(planned))
+      return failure();
+    if (*planned)
+      return widenings;
+    std::optional<size_t> cap = replicationCap(unit, budget.maxBytes);
+    if (cap && *cap == unit.maskDigits.size())
+      return unit.op->emitError()
+             << "the unit has no plan even within a budget of "
+             << *budget.maxBytes << " bytes per device, where declining fits";
+    budget.maxBytes = *budget.maxBytes > most / 2 ? most : *budget.maxBytes * 2;
+  }
+}
+
 std::optional<size_t> replicationCap(const FlatPlanUnit &unit,
                                      std::optional<int64_t> maxBytes) {
   size_t degree = unit.maskDigits.size();
