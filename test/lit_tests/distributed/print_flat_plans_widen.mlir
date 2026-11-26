@@ -1,4 +1,5 @@
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="layouts=2,3;0,1 widen=1" %s 2>&1 >/dev/null | FileCheck --check-prefix=WIDEN %s
+// RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="layouts=2,3;0,1 widen=1 prune=check" %s 2>&1 >/dev/null | FileCheck --check-prefix=WIDEN %s
 
 // A 16-point fft on a 2x2 mesh, both ends (2)(2)(2@0)(2@1): 4 positions, 2
 // mask digits. Over [2 3] and [0 1] every legal plan uses both layouts: the
@@ -8,7 +9,8 @@
 // 7 each with [2 1] and [0 3] in both, so 12 distinct changes, which with the
 // 2 originals make a widened alphabet of 14 layouts.
 // Every round's solve is re-priced, and the plan and solve line are those of
-// the cheaper of the two solves.
+// the cheaper of the two solves. Under prune=check every round's solve fails
+// unless the pruned and unpruned DPs agree at every state.
 // WIDEN: remark: flat plan: runs {{[0-9]+}} cost {{[0-9.]+}}
 // WIDEN: solve: states {{[0-9]+}} cost {{[0-9.]+}} re-price {{[0-9.]+}}
 // WIDEN-NEXT: widen: rounds 1 layouts 14 cost {{[0-9.]+}} -> {{[0-9.]+}}

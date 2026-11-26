@@ -277,8 +277,10 @@ KernelCostQuery::solveGuideUnit(Operation *op, const TermAssignment &contract) {
       guideBudget(*unit, guide.budgetDoublings, entry);
   if (!budget)
     return entry;
+  lns::StoreOptions storeOptions;
+  storeOptions.prune = guide.prune;
   FailureOr<lns::GuideStore *> store =
-      lns::GuideStore::get(*unit, setup, lns::StoreOptions{});
+      lns::GuideStore::get(*unit, setup, storeOptions);
   if (failed(store))
     return failure();
   lns::PathPricing &pricing = lns::pricingAt(setup, meshParams);
@@ -446,6 +448,10 @@ priceForm(const NormalizedCollective &form, const MeshCostParams &params,
   if (steps)
     *steps = std::move(priced.steps);
   return *priced.cost;
+}
+
+double minimumMovePrice(const MeshCostParams &params) {
+  return params.launchLatency;
 }
 
 FailureOr<double> KernelCostQuery::lowerTerm(const GrammarKindEntry &entry,

@@ -1,5 +1,7 @@
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-guide-store="stage=frontier rounds=1 samples=0 widen-rounds=1 tile-doublings=1 order=forward links=true" %s 2> %t.forward >/dev/null
 // RUN: FileCheck %s < %t.forward
+// RUN: enzymexlamlir-opt --verify-each --distributed-print-guide-store="stage=frontier rounds=1 samples=0 widen-rounds=1 tile-doublings=1 order=forward links=true prune=check" %s 2> %t.check >/dev/null
+// RUN: diff %t.forward %t.check
 // RUN: awk '/ guide store: frontier / { units++; for (i = 1; i <= NF; i++) { if ($i == "frontier") key = $(i + 1); if ($i == "built") built = $(i + 1); if ($i == "budget") budget = $(i + 1); if ($i == "cap") cap = $(i + 1); if ($i == "solves") solves = $(i + 1) } if (built == 1) { builds++; if (solves < 2 || solves > 4) outside++ } else if (solves != 0) again++ } $1 == "member" { members++; for (i = 1; i <= NF; i++) { if ($i == "replication") replication = $(i + 1); if ($i == "bytes") bytes = $(i + 1); if ($i == "plan") plan = $(i + 1) } if (bytes + 0 > budget + 0 || replication + 0 > cap + 0) over++; if ((key, plan) in seen) repeated++; seen[key, plan] = 1 } END { print "units", units, "builds", builds, "members", members + 0, "solves outside 2 to 4", outside + 0, "solved again", again + 0, "over budget", over + 0, "repeated", repeated + 0 }' %t.forward | FileCheck --check-prefix=PROPERTIES %s
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-guide-store="stage=frontier rounds=1 samples=0 widen-rounds=1 tile-doublings=1 order=reverse links=true" %s 2> %t.reverse >/dev/null
 // RUN: awk '/ guide store: frontier / { for (i = 1; i <= NF; i++) if ($i == "frontier") key = $(i + 1); if ($0 ~ / built 1 /) { sub(/.* cap /, "cap "); print key, $0 } } $1 == "key" || $1 == "setting" || $1 == "member" { print key, $0 }' %t.forward | sort > %t.forward.members
@@ -14,6 +16,9 @@
 // swapped, so the two share a key; @other_ends has other ends. The checks
 // are properties, independent of the plans: every member's summary price
 // equals its plan's price term by term (the pass fails otherwise).
+
+// Under prune=check every solve fails unless the pruned and unpruned DPs
+// agree at every state, and the print is the default's to the byte.
 
 // The first unit of a key builds its frontier; the second, on other axes,
 // finds it and solves nothing.

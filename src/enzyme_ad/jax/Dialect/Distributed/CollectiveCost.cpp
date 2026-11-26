@@ -94,6 +94,8 @@ PrimitiveStep singleAxisStep(PrimitiveKind kind,
   step.payloadOut = payloadOut;
   step.volume.assign(params.numAxes(), 0.0);
   step.volume[axis] = volume;
+  // minimumMovePrice (KernelCostQuery.h) assumes every data-moving step pays
+  // this launch.
   step.latency = rounds == 0
                      ? 0
                      : params.launchLatency + params.roundLatency[axis] *
@@ -185,6 +187,8 @@ PrimitiveStep permuteFootprint(const std::vector<StepAtom> &atoms,
       moves = true;
       roundLatencySum += params.roundLatency[a];
     }
+  // minimumMovePrice (KernelCostQuery.h) assumes every data-moving step pays
+  // this launch.
   step.latency = moves ? params.launchLatency + roundLatencySum : 0;
   finishStep(step, params);
   return step;

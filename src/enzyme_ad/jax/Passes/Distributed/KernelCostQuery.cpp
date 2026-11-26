@@ -287,6 +287,16 @@ std::optional<UnitPlans> parseUnitPlans(llvm::StringRef text) {
   return std::nullopt;
 }
 
+std::optional<PathPrune> parsePathPrune(llvm::StringRef text) {
+  if (text == "on")
+    return PathPrune::On;
+  if (text == "off")
+    return PathPrune::Off;
+  if (text == "check")
+    return PathPrune::Check;
+  return std::nullopt;
+}
+
 KernelCostQuery::KernelCostQuery(CostSetup setup,
                                  llvm::StringRef dumpKernelModulesTo,
                                  UnitPlans unitPlans, bool checkUnitPrices,

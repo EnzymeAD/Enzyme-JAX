@@ -164,6 +164,11 @@ struct StoreOptions {
   // the check is most of a refinement solve's time, and every other caller of
   // relayout pricing still runs it.
   bool verifyScratch = false;
+  // How every path solve of the store, and of the frontiers and solve-mode
+  // prices built on it, visits previous layouts (solvePath). It isn't part of
+  // the store's key: a store found under another mode keeps the mode it was
+  // built with, so `check` covers only the stores it builds.
+  PathPrune prune = PathPrune::On;
 };
 
 // `plan` on `numDigits` digits: slot w of every layout on digit `slots[w]`,

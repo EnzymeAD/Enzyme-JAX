@@ -3,6 +3,8 @@
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="plan=2:4,5;4:-,5;6:-,-" %s 2>&1 >/dev/null | FileCheck --check-prefix=GATHER %s
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="layouts=-,-" %s 2>&1 >/dev/null | FileCheck --check-prefix=DECLINE-ONLY %s
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="replicated=true" %s 2>&1 >/dev/null | FileCheck --check-prefix=EVERY %s
+// RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="replicated=true prune=check" %s 2>&1 >/dev/null | FileCheck --check-prefix=EVERY %s
+// RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="layouts=-,-;0,1 prune=check" %s 2>&1 >/dev/null | FileCheck --check-prefix=SLICE-FIRST %s
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="replicated=true max-bytes=128" %s 2>&1 >/dev/null | FileCheck --check-prefix=BYTES-128 %s
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="replicated=true max-bytes=64" %s 2>&1 >/dev/null | FileCheck --check-prefix=BYTES-64 %s
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="replicated=true max-replicated=1" %s 2>&1 >/dev/null | FileCheck --check-prefix=REPLICATE-ONE %s
@@ -38,9 +40,16 @@
 // DECLINE-ONLY-NEXT: solve: states 7 cost {{[0-9.]+}} re-price {{[0-9.]+}}
 
 // Every layout: 30 injective, 2 x 6 replicating one mask digit and 1
-// replicating both, 43 layouts over 7 lattice points.
+// replicating both, 43 layouts over 7 lattice points. Under prune=check the
+// pass fails unless the pruned and unpruned DPs agree at every state.
 // EVERY: remark: flat plan: runs {{[0-9]+}} cost {{[0-9.]+}}
 // EVERY: solve: states 301 cost {{[0-9.]+}} re-price {{[0-9.]+}}
+
+// The decline beside one held layout: at some points [- -] is consumed less
+// than a launch below [0 1], so the change into [0 1] is cheapest as a slice
+// from [- -], which a floor of one launch would skip. The pruned DP prices
+// slices first, so under prune=check it still agrees with the unpruned one.
+// SLICE-FIRST: solve: states 14 cost {{[0-9.]+}} re-price {{[0-9.]+}} changes {{[0-9]+}} pruned {{[0-9]+}}
 
 // At most 128 bytes per device keeps the 30 injective layouts.
 // BYTES-128: remark: flat plan: runs {{[0-9]+}} cost {{[0-9.]+}}

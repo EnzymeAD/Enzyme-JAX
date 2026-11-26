@@ -391,6 +391,28 @@ bool isZeroPoint(const Point &point) {
   return llvm::all_of(point, [](size_t consumed) { return consumed == 0; });
 }
 
+// PathTables::sliceSources of `alphabet`, which is sorted: each layout's held
+// mask digits set to nothing in every nonempty subset, and looked up.
+SmallVector<SmallVector<size_t>> sliceSourcesOf(ArrayRef<Layout> alphabet) {
+  SmallVector<SmallVector<size_t>> sources(alphabet.size());
+  for (auto [index, target] : llvm::enumerate(alphabet)) {
+    SmallVector<size_t> held;
+    for (auto [digit, position] : llvm::enumerate(target))
+      if (position)
+        held.push_back(digit);
+    for (uint64_t subset = 1; subset < (uint64_t(1) << held.size()); ++subset) {
+      Layout source = target;
+      for (auto [bit, digit] : llvm::enumerate(held))
+        if (subset & (uint64_t(1) << bit))
+          source[digit] = std::nullopt;
+      const Layout *found = llvm::lower_bound(alphabet, source);
+      if (found != alphabet.end() && *found == source)
+        sources[index].push_back(found - alphabet.begin());
+    }
+  }
+  return sources;
+}
+
 } // namespace
 
 // The probe derivation a run from `from` to `to` is priced on (see
@@ -463,6 +485,7 @@ FailureOr<PathTables> PathTables::build(const FlatPlanUnit &unit,
   MLIRContext *context = unit.op->getContext();
   PathTables tables;
   tables.alphabet = canonicalAlphabet(unit, alphabet, budget);
+  tables.sliceSources = sliceSourcesOf(tables.alphabet);
   tables.points = latticePoints(unit);
   tables.moves = latticeMoves(unit, tables.points);
   if (tables.alphabet.empty())
@@ -687,16 +710,155 @@ PlanPeak planPeak(const FlatPlanUnit &unit, const FlatPlan &plan) {
 
 FailureOr<Solution> solvePath(const FlatPlanUnit &unit,
                               ArrayRef<Layout> alphabet, PathPricing &pricing,
-                              const PathBudget &budget) {
+                              const PathBudget &budget, PathPrune prune) {
   FailureOr<PathTables> tables =
       PathTables::build(unit, alphabet, budget, pricing);
   if (failed(tables))
     return failure();
-  return solvePath(unit, *tables, pricing);
+  return solvePath(unit, *tables, pricing, prune);
 }
 
+namespace {
+
+// The cheapest change found into one relaid state: the least (consumed price
+// at the previous layout plus the change, previous layout), lexicographically.
+struct ChangeInto {
+  double cost = kInfinity;
+  size_t previous = 0;
+  // The entries of ChangeStep's previous order the search reached before it
+  // stopped.
+  size_t visited = 0;
+
+  void offer(size_t from, double reached) {
+    if (std::make_pair(reached, from) < std::make_pair(cost, previous)) {
+      cost = reached;
+      previous = from;
+    }
+  }
+};
+
+// solvePath's changes into the relaid states of one lattice point, from the
+// layouts consumed there. Both searches return the same ChangeInto, the least
+// (consumed price plus change, previous layout) over every previous layout.
+// They differ only in which changes they price, each counted in `priced`:
+// everyPrevious visits previous layouts by rising consumed price, then index;
+// bounded first offers staying and slicing, then visits the rest in that
+// order.
+class ChangeStep {
+public:
+  ChangeStep(const FlatPlanUnit &unit, const PathTables &tables,
+             ArrayRef<double> consumed, PathPricing &pricing)
+      : unit(unit), tables(tables), consumed(consumed), pricing(pricing),
+        floor(minimumMovePrice(pricing.query.getMeshParams())),
+        previousOrder(llvm::to_vector(llvm::seq<size_t>(0, consumed.size()))) {
+    llvm::sort(previousOrder, [&](size_t first, size_t second) {
+      return std::make_pair(consumed[first], first) <
+             std::make_pair(consumed[second], second);
+    });
+  }
+
+  // PathPrune::Off. A change costs at least 0, so once a previous layout's
+  // consumed price alone doesn't beat the best found so far, no later one
+  // does. Changes cost far more than consumed prices differ, so in practice
+  // this prices every layout consumed more cheaply than the target.
+  FailureOr<ChangeInto> everyPrevious(size_t target, size_t &priced) {
+    ChangeInto into;
+    for (; into.visited < previousOrder.size(); ++into.visited) {
+      size_t previous = previousOrder[into.visited];
+      double reached = consumed[previous];
+      if (std::isinf(reached) || std::make_pair(reached, previous) >=
+                                     std::make_pair(into.cost, into.previous))
+        break;
+      FailureOr<double> changed = change(previous, target, priced);
+      if (failed(changed))
+        return failure();
+      into.offer(previous, reached + *changed);
+    }
+    return into;
+  }
+
+  // PathPrune::On. Only staying and slicing may cost less than the floor
+  // (minimumMovePrice), so they are offered first, whatever their consumed
+  // prices. Every other change costs at least the floor, so the search stops
+  // at the first previous layout whose consumed price plus the floor exceeds
+  // the best found: it and every later one cost more. The stop is strict, so
+  // a previous layout that could tie is still priced and the lower index
+  // still wins.
+  FailureOr<ChangeInto> bounded(size_t target, size_t &priced) {
+    ChangeInto into;
+    if (!std::isinf(consumed[target]))
+      into.offer(target, consumed[target]);
+    for (size_t source : tables.sliceSources[target]) {
+      if (std::isinf(consumed[source]))
+        continue;
+      FailureOr<double> changed = change(source, target, priced);
+      if (failed(changed))
+        return failure();
+      into.offer(source, consumed[source] + *changed);
+    }
+    for (; into.visited < previousOrder.size(); ++into.visited) {
+      size_t previous = previousOrder[into.visited];
+      double reached = consumed[previous];
+      if (std::isinf(reached) || reached + floor > into.cost)
+        break;
+      if (previous == target || isSliceSource(previous, target))
+        continue;
+      FailureOr<double> changed = change(previous, target, priced);
+      if (failed(changed))
+        return failure();
+      into.offer(previous, reached + *changed);
+    }
+    return into;
+  }
+
+  // The changes into `target` that everyPrevious priced and bounded didn't:
+  // what everyPrevious visited past bounded's stop, staying and slicing aside
+  // (bounded prices those regardless). With a positive floor bounded never
+  // stops later than everyPrevious; with a zero floor it may, and the count is
+  // then 0.
+  size_t pruned(size_t target, const ChangeInto &every,
+                const ChangeInto &bound) const {
+    size_t count = 0;
+    for (size_t index = bound.visited; index < every.visited; ++index) {
+      size_t previous = previousOrder[index];
+      if (previous != target && !isSliceSource(previous, target))
+        ++count;
+    }
+    return count;
+  }
+
+private:
+  // The change from `previous` to `target`, counted in `priced` when the two
+  // differ (staying costs 0 and prices nothing).
+  FailureOr<double> change(size_t previous, size_t target, size_t &priced) {
+    if (previous == target)
+      return 0.0;
+    ++priced;
+    FailureOr<double> price = pricing.change(unit, tables.alphabet[previous],
+                                             tables.alphabet[target]);
+    assert(
+        (failed(price) || *price >= floor || isSliceSource(previous, target)) &&
+        "a change that moves data costs at least minimumMovePrice");
+    return price;
+  }
+
+  bool isSliceSource(size_t previous, size_t target) const {
+    return llvm::is_contained(tables.sliceSources[target], previous);
+  }
+
+  const FlatPlanUnit &unit;
+  const PathTables &tables;
+  ArrayRef<double> consumed;
+  PathPricing &pricing;
+  double floor;
+  SmallVector<size_t> previousOrder;
+};
+
+} // namespace
+
 FailureOr<Solution> solvePath(const FlatPlanUnit &unit,
-                              const PathTables &tables, PathPricing &pricing) {
+                              const PathTables &tables, PathPricing &pricing,
+                              PathPrune prune) {
   ArrayRef<Layout> alphabet = tables.alphabet;
   ArrayRef<Point> points = tables.points;
   ArrayRef<LatticeMove> moves = tables.moves;
@@ -706,6 +868,8 @@ FailureOr<Solution> solvePath(const FlatPlanUnit &unit,
   if (alphabet.empty()) {
     Solution none;
     none.cost = kInfinity;
+    if (prune == PathPrune::Check)
+      none.changesPruned = 0;
     return none;
   }
   // The ends depend on links, so they are priced here at the setting.
@@ -747,43 +911,43 @@ FailureOr<Solution> solvePath(const FlatPlanUnit &unit,
     };
     return total(first) < total(second);
   });
+  size_t changesPriced = 0, changesPruned = 0;
   // No run leaves the full point, so its relaid states are never read.
   for (size_t point : llvm::make_filter_range(
            order, [&](size_t point) { return point != full; })) {
     if (point == 0) {
       relaid[point] = enter;
     } else {
-      // Previous layouts sorted by their consumed price at this point, then
-      // by index. A change costs at least 0, so once a previous layout's
-      // consumed price alone doesn't beat the best price found so far for
-      // the target layout, no later one does, and their changes are never
-      // priced. Ties keep the lower previous layout, so the result equals
-      // the minimum over every previous layout.
-      SmallVector<size_t> previousOrder =
-          llvm::to_vector(llvm::seq<size_t>(0, numLayouts));
-      llvm::sort(previousOrder, [&](size_t first, size_t second) {
-        return std::make_pair(consumed[point][first], first) <
-               std::make_pair(consumed[point][second], second);
-      });
+      // Either search gives each relaid state's least (cost, previous layout)
+      // (ChangeStep).
+      ChangeStep step(unit, tables, consumed[point], pricing);
       for (size_t layout = 0; layout < numLayouts; ++layout) {
-        double &best = relaid[point][layout];
-        size_t &bestPrevious = changeFrom[point][layout];
-        for (size_t previous : previousOrder) {
-          double reached = consumed[point][previous];
-          if (std::isinf(reached) || std::make_pair(reached, previous) >=
-                                         std::make_pair(best, bestPrevious))
-            break;
-          FailureOr<double> change =
-              pricing.change(unit, alphabet[previous], alphabet[layout]);
-          if (failed(change))
+        FailureOr<ChangeInto> into =
+            prune == PathPrune::Off ? step.everyPrevious(layout, changesPriced)
+                                    : step.bounded(layout, changesPriced);
+        if (failed(into))
+          return failure();
+        if (prune == PathPrune::Check) {
+          size_t unprunedPriced = 0;
+          FailureOr<ChangeInto> every =
+              step.everyPrevious(layout, unprunedPriced);
+          if (failed(every))
             return failure();
-          double cost = reached + *change;
-          if (std::make_pair(cost, previous) <
-              std::make_pair(best, bestPrevious)) {
-            best = cost;
-            bestPrevious = previous;
-          }
+          // Reached only through a change dearer than its floor claims (opt;
+          // dbg asserts first) or a bug in bounded.
+          if (every->cost != into->cost || every->previous != into->previous)
+            return unit.op->emitError()
+                   << "prune check: the change into "
+                   << formatLayout(alphabet[layout]) << " at point "
+                   << formatPoint(points[point]) << " is from "
+                   << formatLayout(alphabet[into->previous]) << " at "
+                   << llvm::formatv("{0:f6}", into->cost) << " pruned but from "
+                   << formatLayout(alphabet[every->previous]) << " at "
+                   << llvm::formatv("{0:f6}", every->cost) << " unpruned";
+          changesPruned += step.pruned(layout, *every, *into);
         }
+        relaid[point][layout] = into->cost;
+        changeFrom[point][layout] = into->previous;
       }
     }
     for (size_t index : movesFrom[point]) {
@@ -800,6 +964,9 @@ FailureOr<Solution> solvePath(const FlatPlanUnit &unit,
 
   Solution solution;
   solution.states = points.size() * numLayouts;
+  solution.changesPriced = changesPriced;
+  if (prune == PathPrune::Check)
+    solution.changesPruned = changesPruned;
   solution.cost = kInfinity;
   size_t last = 0;
   for (size_t layout = 0; layout < numLayouts; ++layout) {
@@ -928,10 +1095,12 @@ SmallVector<Layout> oneDigitChanges(ArrayRef<Layout> layouts,
 FailureOr<Widened> widenPath(const FlatPlanUnit &unit,
                              ArrayRef<Layout> givenAlphabet,
                              PathPricing &pricing, const PathBudget &budget,
-                             size_t rounds, std::optional<Solution> first) {
+                             size_t rounds, std::optional<Solution> first,
+                             PathPrune prune) {
   SmallVector<Layout> alphabet = canonicalAlphabet(unit, givenAlphabet, budget);
   if (!first) {
-    FailureOr<Solution> solved = solvePath(unit, alphabet, pricing, budget);
+    FailureOr<Solution> solved =
+        solvePath(unit, alphabet, pricing, budget, prune);
     if (failed(solved))
       return failure();
     first = std::move(*solved);
@@ -948,7 +1117,8 @@ FailureOr<Widened> widenPath(const FlatPlanUnit &unit,
                        oneDigitChanges(incumbent, unit.getNumPositions()));
     alphabet = canonicalAlphabet(unit, alphabet, budget);
     [[maybe_unused]] auto start = std::chrono::steady_clock::now();
-    FailureOr<Solution> trial = solvePath(unit, alphabet, pricing, budget);
+    FailureOr<Solution> trial =
+        solvePath(unit, alphabet, pricing, budget, prune);
     if (failed(trial))
       return failure();
     ++widened.rounds;

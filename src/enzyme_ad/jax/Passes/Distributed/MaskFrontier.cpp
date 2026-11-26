@@ -286,7 +286,8 @@ MaskFrontiers::build(const FlatPlanUnit &unit, FrontierKey key) {
   for (auto [index, params] : llvm::enumerate(frontier->settings)) {
     [[maybe_unused]] auto solveStart = std::chrono::steady_clock::now();
     PathPricing &pricing = pricingAt(setup, params);
-    FailureOr<Solution> solution = solvePath(solving, *tables, pricing);
+    FailureOr<Solution> solution =
+        solvePath(solving, *tables, pricing, storeOptions.prune);
     if (failed(solution))
       return failure();
     ++statistics.solves;

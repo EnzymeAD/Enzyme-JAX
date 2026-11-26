@@ -245,6 +245,10 @@ struct UnitPricing {
   // keepUnitKeys is ignored: the search reads one unit op under many
   // contracts.
   FrontierOptions frontier;
+  // How the path solves of the guide stores, the frontiers and the finishing
+  // phase visit previous layouts (StoreOptions::prune), the one store option
+  // the search sets.
+  PathPrune prune = PathPrune::On;
 };
 
 // What pricing a plan needs, built once per search, and the memo of the plans

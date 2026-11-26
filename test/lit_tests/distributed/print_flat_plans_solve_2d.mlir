@@ -1,8 +1,10 @@
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="layouts=1,5;2,4;0,6;2,6;3,7;7,3" %s 2>&1 >/dev/null | FileCheck --check-prefix=LATTICE %s
+// RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="layouts=1,5;2,4;0,6;2,6;3,7;7,3 prune=check" %s 2>&1 >/dev/null | FileCheck --check-prefix=LATTICE %s
 
 // A 16x16 fft on a 2x2 mesh, each dimension (2)(2@k)(4): positions 0-3 and
 // 4-7 on 25 lattice points. Over six layouts (150 states) the solve finds a
-// path through the lattice, places it and re-prices it.
+// path through the lattice, places it and re-prices it. Under prune=check
+// the pass fails unless the pruned and unpruned DPs agree at every state.
 // LATTICE: remark: flat plan: runs {{[0-9]+}} cost {{[0-9.]+}}
 // LATTICE-NEXT: mask digits [0 1] in [1 5] out [2 6]
 // LATTICE: solve: states 150 cost {{[0-9.]+}} re-price {{[0-9.]+}}

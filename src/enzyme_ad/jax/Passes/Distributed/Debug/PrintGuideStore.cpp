@@ -59,6 +59,13 @@ struct PrintGuideStorePass
                               "`alphabet`, `price` or `frontier`";
       return signalPassFailure();
     }
+    std::optional<PathPrune> parsedPrune = parsePathPrune(prune);
+    if (!parsedPrune) {
+      moduleOp.emitError() << "unknown `prune` '" << prune
+                           << "': expected `on`, `off` or `check`";
+      return signalPassFailure();
+    }
+    pathPrune = *parsedPrune;
     if (stage == "frontier" && frontierSamples > 3) {
       moduleOp.emitError() << "`frontier-samples` "
                            << frontierSamples.getValue() << " is above 3";
@@ -201,7 +208,8 @@ struct PrintGuideStorePass
         // guide store's refinement rounds do.
         FailureOr<lns::Widened> widened = lns::widenPath(
             stand, seed, pricing,
-            lns::PathBudget{std::nullopt, /*maxReplicated=*/0}, widenRounds);
+            lns::PathBudget{std::nullopt, /*maxReplicated=*/0}, widenRounds,
+            /*first=*/std::nullopt, pathPrune);
         if (failed(widened))
           return failure();
         LLVM_DEBUG(llvm::dbgs()
@@ -245,6 +253,7 @@ struct PrintGuideStorePass
     options.samples = samples;
     options.widenRounds = widenRounds;
     options.verifyScratch = verifyScratch;
+    options.prune = pathPrune;
     return options;
   }
 
@@ -723,7 +732,7 @@ struct PrintGuideStorePass
       lns::PathPricing &pricing = lns::pricingAt(setup, links);
       FailureOr<lns::Solution> solution =
           lns::solvePath(lns::onCanonicalSlots(unit, *key), frontier->alphabet,
-                         pricing, budget);
+                         pricing, budget, pathPrune);
       if (failed(solution))
         return failure();
       os << "\n  solve "
@@ -846,6 +855,8 @@ struct PrintGuideStorePass
   SmallVector<lns::ShapeKey> shapes;
   // Per shape index, its pools once a unit of that shape has built them.
   std::vector<std::optional<lns::PoolsBuild>> shapePools;
+  // The `prune` option, parsed.
+  PathPrune pathPrune = PathPrune::On;
 };
 
 } // namespace

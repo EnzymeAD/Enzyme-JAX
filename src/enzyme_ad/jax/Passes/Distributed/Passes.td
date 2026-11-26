@@ -889,6 +889,7 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"finishLevel", "finish-level", "unsigned", "1", "strategy=lns, unit-plans=guide: the guide store's effort for the units the finishing phase solves: 1 (a path solve over the unit's guide alphabet) or 2 (level 1 widened). Untuned. Default: 1">,
     Option<"frontierSamples", "frontier-samples", "unsigned", "2", "strategy=lns, unit-plans=guide: the key-seeded link draws a mask frontier is solved at besides the median link. Untuned. Default: 2">,
     Option<"frontierCheck", "frontier-check", "bool", "false", "strategy=lns, unit-plans=guide debug check: every unit price from a frontier is priced again term by term on the asking unit, and a difference fails the search; every unit the finishing phase solves is priced again term by term, and a difference fails the search. Default: false">,
+    Option<"pathPrune", "path-prune", "std::string", "\"on\"", "strategy=lns, unit-plans=guide: how the path solves of the guide stores, the mask frontiers and the finishing phase visit previous layouts (lns::solvePath): 'on' skips those a floor of one collective launch shows can't win, 'off' prices every one that could, and 'check' does both and fails the search on any difference. Changes the search's time, never its result. Default: on">,
     Option<"checkParts", "check-parts", "std::string", "\"\"", "Debug check of the leaf pricing: for the first N priced candidates ('all' for every one; empty for none), compares the parts read from the search leaf (each kernel's slots and assignment, each edge collective's layouts and normal form) with the same parts read from the candidate's IR with its decisions applied. The two readings price through the same cache, so prices are not checked independently. A difference fails the search, or with fail-on-bad-candidate off is warned about, counted as a failed candidate and scores -inf. The readings are the hard check. The check also lowers the candidate up to and including kernel inlining, sums its kernels' distributed.latency and its collectives' planCollective durations, and remarks the leaf's sums against them with their deltas. The sum delta is a remark, not a check, since the lowering can legitimately change the program the leaf prices: FuseCollectives (which can merge chains), MergeAdjacentTrivialKernels and a boundary chain sunk into its consumer (which can duplicate it). Default: empty">
   ];
 }
@@ -1354,16 +1355,22 @@ def PrintFlatPlansPass
     default every injective layout, or with `replicated` every layout) and the
     remark adds
 
-        solve: states <n> cost <ns> re-price <ns>
+        solve: states <n> cost <ns> re-price <ns> changes <c>
 
-    the DP's (point, layout) states, its cost, and the winner's price term by
-    term, which the solve checks equal. `max-bytes` and `max-replicated` drop
-    the alphabet's layouts above that many bytes per device or replicated
-    mask digits before the solve (lns::PathBudget). When no plan over the
-    alphabet is legal, the remark is `flat plan: none legal over the alphabet`
-    and the cost is inf. `brute-force` also prices every legal flat plan over
-    the alphabet term by term (refused above 2000), adds `brute force: plans
-    <n> minimum <ns>`, and fails unless the solve's cost is that minimum.
+    the DP's (point, layout) states, its cost, the winner's price term by
+    term, which the solve checks equal, and the DP's change lookups between
+    distinct layouts. `prune` (`on`, `off` or `check`, default `on`) is how
+    the DP visits a change's previous layouts (PathPrune); under `check` the
+    pass fails where the pruned and unpruned DPs differ, and the line adds
+    `pruned <p>`, the changes the unpruned DP priced and the pruned one
+    didn't. Under `widen` the line is the widened winner's solve. `max-bytes`
+    and `max-replicated` drop the alphabet's layouts above that many bytes
+    per device or replicated mask digits before the solve (lns::PathBudget).
+    When no plan over the alphabet is legal, the remark is `flat plan: none
+    legal over the alphabet` and the cost is inf. `brute-force` also prices
+    every legal flat plan over the alphabet term by term (refused above 2000),
+    adds `brute force: plans <n> minimum <ns>`, and fails unless the solve's
+    cost is that minimum.
     `widen` (not with `brute-force`) widens the solve for up to that many
     rounds (lns::widenPath): each adds every one-mask-digit change of the
     winner's layouts within the budget to the alphabet and solves again,
@@ -1425,7 +1432,10 @@ def PrintFlatPlansPass
            "changes of the winner's layouts (0: none; not with `brute-force`)">,
     Option<"settings", "settings", "unsigned", "0",
            "Solve at the mesh's own links and this many minus one seeded "
-           "draws, from shared tables and afresh, and compare (0: off)">
+           "draws, from shared tables and afresh, and compare (0: off)">,
+    Option<"prune", "prune", "std::string", "\"on\"",
+           "How each solve visits a change's previous layouts: `on`, `off` "
+           "or `check` (both, failing on any difference)">
   ];
 }
 
@@ -1598,8 +1608,13 @@ def PrintGuideStorePass
     A `frontier-samples` above 3 is an error. Build times and per-price times
     are `-debug-only=mask-frontier` lines.
 
-    An unknown stage or a unit flat plans don't cover is an error and fails
-    the pass. The IR must be bound and is left unchanged.
+    `prune` (`on`, `off` or `check`, default `on`) is how every path solve of
+    every stage visits a change's previous layouts (PathPrune, through
+    lns::StoreOptions); under `check` a pruned and an unpruned DP that differ
+    are an error.
+
+    An unknown stage or `prune`, or a unit flat plans don't cover, is an
+    error and fails the pass. The IR must be bound and is left unchanged.
   }];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
@@ -1644,7 +1659,10 @@ def PrintGuideStorePass
            "link, at most 3">,
     Option<"frontierReferences", "frontier-references", "bool", "false",
            "Print `stage=frontier`'s `solve` and `level1` references, and "
-           "fail when a price lies below the full solve">
+           "fail when a price lies below the full solve">,
+    Option<"prune", "prune", "std::string", "\"on\"",
+           "How every path solve visits a change's previous layouts: `on`, "
+           "`off` or `check` (both, failing on any difference)">
   ];
 }
 

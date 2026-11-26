@@ -67,6 +67,13 @@ struct PrintFlatPlansPass
 
   void runOnOperation() override {
     ModuleOp moduleOp = getOperation();
+    std::optional<PathPrune> parsedPrune = parsePathPrune(prune);
+    if (!parsedPrune) {
+      moduleOp.emitError() << "unknown `prune` '" << prune
+                           << "': expected `on`, `off` or `check`";
+      return signalPassFailure();
+    }
+    pathPrune = *parsedPrune;
     std::optional<FlatPlan> parsedPlan;
     std::optional<SmallVector<Layout>> alphabet;
     if (!plan.empty()) {
@@ -273,7 +280,8 @@ struct PrintFlatPlansPass
       bruteForced = *result;
     }
     FailureOr<lns::Widened> widened =
-        lns::widenPath(unit, layouts, pricing, budget, widen);
+        lns::widenPath(unit, layouts, pricing, budget, widen,
+                       /*first=*/std::nullopt, pathPrune);
     if (failed(widened))
       return failure();
     const lns::Solution *solution = &widened->solution;
@@ -290,6 +298,9 @@ struct PrintFlatPlansPass
              << formatLatency(solution->cost);
       if (solution->price)
         remark << " re-price " << formatLatency(solution->price->total);
+      remark << " changes " << solution->changesPriced;
+      if (solution->changesPruned)
+        remark << " pruned " << *solution->changesPruned;
       if (widen != 0)
         remark << "\n  widen: rounds " << widened->rounds << " layouts "
                << widened->layouts << " cost "
@@ -359,7 +370,7 @@ struct PrintFlatPlansPass
     for (auto [setting, pricing] : llvm::enumerate(shared)) {
       start = Clock::now();
       FailureOr<lns::Solution> solution =
-          lns::solvePath(unit, *tables, *pricing);
+          lns::solvePath(unit, *tables, *pricing, pathPrune);
       if (failed(solution))
         return failure();
       LLVM_DEBUG(llvm::dbgs() << "print-flat-plans: unit " << index
@@ -387,7 +398,7 @@ struct PrintFlatPlansPass
       lns::PathPricing fresh(setup, params, ownPricing.termPricer);
       start = Clock::now();
       FailureOr<lns::Solution> freshSolution =
-          lns::solvePath(unit, layouts, fresh, budget);
+          lns::solvePath(unit, layouts, fresh, budget, pathPrune);
       if (failed(freshSolution))
         return failure();
       LLVM_DEBUG(llvm::dbgs() << "print-flat-plans: unit " << index
@@ -409,6 +420,9 @@ struct PrintFlatPlansPass
     }
     return success();
   }
+
+  // The `prune` option, parsed.
+  PathPrune pathPrune = PathPrune::On;
 };
 
 } // namespace

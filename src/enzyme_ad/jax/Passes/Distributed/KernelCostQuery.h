@@ -142,6 +142,25 @@ enum class UnitPlans {
 // for any other text.
 std::optional<UnitPlans> parseUnitPlans(llvm::StringRef text);
 
+// How a path solve's DP visits the previous layouts of a change
+// (lns::solvePath). Every mode gives the same plan and cost while
+// minimumMovePrice is a floor under every change that moves data, which
+// assertion builds check on each priced change. A change that can't be priced
+// fails a solve only where that solve visits it.
+enum class PathPrune {
+  // Skips the previous layouts that minimumMovePrice shows can't win.
+  On,
+  // Prices every previous layout whose consumed price alone could win.
+  Off,
+  // Both at every relaid state, failing at the unit where their cost or
+  // previous layout differ.
+  Check,
+};
+
+// `prune` and `path-prune` option values: "on", "off" and "check". Returns
+// nullopt for any other text.
+std::optional<PathPrune> parsePathPrune(llvm::StringRef text);
+
 // How UnitPlans::Guide prices a unit. The defaults are untuned.
 struct GuideUnitOptions {
   // The byte budget is the unit's unreplicated tile times 2^budgetDoublings
@@ -157,6 +176,8 @@ struct GuideUnitOptions {
   // the query. Null: solve mode, each unit priced by its guide store's path
   // solve at the query's links, cached in the unit level of the CostCache.
   lns::MaskFrontiers *frontiers = nullptr;
+  // Solve mode's path solves (lns::StoreOptions::prune).
+  PathPrune prune = PathPrune::On;
 };
 
 // Why `options` are out of range for an option the user gave
@@ -230,6 +251,12 @@ FailureOr<double>
 priceForm(const NormalizedCollective &form, const MeshCostParams &params,
           Operation *op,
           std::shared_ptr<const std::vector<PrimitiveStep>> *steps = nullptr);
+
+// A floor under priceForm's price, at `params`, of any relayout that moves
+// data: every step that moves data pays one launch (CollectiveCost.cpp). The
+// path solver's DP skips previous layouts by it (PathPrune::On), so a price
+// model that charges a data-moving collective less must lower it here.
+double minimumMovePrice(const MeshCostParams &params);
 
 // Prices a kernel's lowered single-device program through the shared
 // CostCache, without lowering the module the kernel sits in.

@@ -31,6 +31,10 @@
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns part-cache=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_PART_CACHE
 // UNKNOWN_PART_CACHE: error: distributed-search-strategies: unknown part-cache 'sometimes' (known: on, off, check)
 
+// An unknown path-prune mode.
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns path-prune=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_PATH_PRUNE
+// UNKNOWN_PATH_PRUNE: error: distributed-search-strategies: unknown path-prune 'sometimes' (known: on, off, check)
+
 // An unknown start binding.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns binding-start=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_BINDING_START
 // UNKNOWN_BINDING_START: error: distributed-search-strategies: unknown binding-start 'sometimes' (known: assignment, first-fit)

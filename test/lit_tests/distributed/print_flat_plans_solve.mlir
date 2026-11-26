@@ -1,4 +1,5 @@
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans %s 2>&1 >/dev/null | FileCheck --check-prefix=SOLVE %s
+// RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="prune=check" %s 2>&1 >/dev/null | FileCheck --check-prefixes=SOLVE,PRUNED %s
 
 // Without `plan`, the pass solves each unit over every injective layout. A
 // 64-point fft on a 2x2 mesh, both ends (2)(2)(2)(2)(2@0)(2@1): 7 lattice
@@ -10,6 +11,11 @@
 // SOLVE: derivation block(
 // SOLVE-NEXT: peak: replication 0 bytes 128
 // SOLVE-NEXT: solve: states 210 cost {{[0-9.]+}} re-price {{[0-9.]+}}
+
+// Under prune=check the pruned and unpruned DPs agree at every state (the
+// pass fails otherwise), and the floor bound skips some changes the unpruned
+// DP prices.
+// PRUNED-SAME: changes {{[0-9]+}} pruned {{[1-9][0-9]*}}
 
 !p0 = !distributed.physical_comm_axis<2, 2>
 !p1 = !distributed.physical_comm_axis<2, 1>

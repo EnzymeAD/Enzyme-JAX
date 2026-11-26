@@ -1738,6 +1738,10 @@ struct DistributedSearchStrategiesPass
                 GuideUnitOptions{unitBudgetDoublings, finishLevel}))
           return moduleOp.emitError()
                  << "distributed-search-strategies: " << *error;
+      if (!parsePathPrune(pathPrune))
+        return moduleOp.emitError()
+               << "distributed-search-strategies: unknown path-prune '"
+               << pathPrune << "' (known: on, off, check)";
       if (!lns::parsePartCacheMode(partCache))
         return moduleOp.emitError()
                << "distributed-search-strategies: unknown part-cache '"
@@ -1791,6 +1795,7 @@ struct DistributedSearchStrategiesPass
         noteIgnored(finishLevel);
         noteIgnored(frontierSamples);
         noteIgnored(frontierCheck);
+        noteIgnored(pathPrune);
       }
     } else {
       noteIgnored(searchRollouts);
@@ -1807,6 +1812,7 @@ struct DistributedSearchStrategiesPass
       noteIgnored(finishLevel);
       noteIgnored(frontierSamples);
       noteIgnored(frontierCheck);
+      noteIgnored(pathPrune);
     }
     if (!ignored.empty())
       moduleOp.emitWarning()
@@ -1839,6 +1845,7 @@ struct DistributedSearchStrategiesPass
     options.units.finishLevel = finishLevel;
     options.units.frontier.samples = frontierSamples;
     options.units.frontier.check = frontierCheck;
+    options.units.prune = *parsePathPrune(pathPrune);
 
     // The same search-wide logs as MCTS writes, before the search: the
     // candidate logs read the logging ids the logical-axes log stamps.

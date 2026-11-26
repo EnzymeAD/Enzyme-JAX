@@ -260,6 +260,11 @@ struct Solution {
   // The plan's planPeak; 0 with no plan.
   size_t peakReplication = 0;
   int64_t peakBytes = 0;
+  // The DP's change lookups between distinct layouts, relayout memo hits
+  // included, and under PathPrune::Check the lookups PathPrune::Off makes that
+  // PathPrune::On skips.
+  size_t changesPriced = 0;
+  std::optional<size_t> changesPruned;
   // The plan materialized, and priced term by term, which agrees with `cost`.
   std::optional<PlacedFlatPlan> placed;
   std::optional<FlatPlanPrice> price;
@@ -288,6 +293,10 @@ struct PathTables {
   // infinite at a layout holding one of the run's positions. Empty with an
   // empty alphabet.
   SmallVector<SmallVector<double>> runs;
+  // Per layout of `alphabet`, the other layouts of `alphabet` that are it with
+  // some of its held mask digits holding nothing: a change from one only
+  // slices, so it may cost less than minimumMovePrice.
+  SmallVector<SmallVector<size_t>> sliceSources;
 
   // Kernel prices come from `pricing`'s TermPricer, which every setting
   // shares. Takes the context's DerivationCache, so the caller must not hold
@@ -303,7 +312,8 @@ struct PathTables {
 // `unit`, and `pricing` is of the setup they were built on. Otherwise as the
 // overload below, which builds the tables and calls this.
 FailureOr<Solution> solvePath(const FlatPlanUnit &unit,
-                              const PathTables &tables, PathPricing &pricing);
+                              const PathTables &tables, PathPricing &pricing,
+                              PathPrune prune = PathPrune::On);
 
 // The cheapest flat plan over `unit` whose every run is at a layout of
 // `alphabet` within `budget`, with the relayouts from the contract's input and
@@ -317,16 +327,19 @@ FailureOr<Solution> solvePath(const FlatPlanUnit &unit,
 // only on the two layouts, so the cheapest way into a state never depends on
 // the path that reached it (see PathTables::build in PathSolver.cpp). The
 // result depends on the alphabet as a set, with ties going to the lower layout.
+// `prune` decides which changes the DP prices, never the plan or cost it
+// returns (PathPrune).
 //
 // Each layout of `alphabet` has one entry per mask digit, its held positions
 // distinct and in range. Fails, with an error at the unit's op, when a price
-// can't be computed, or when the winner priced term by term disagrees with
-// the DP's cost.
+// can't be computed, when the winner priced term by term disagrees with the
+// DP's cost, or under PathPrune::Check when the two change steps differ.
 //
 // Takes the context's DerivationCache, so the caller must not hold it.
 FailureOr<Solution> solvePath(const FlatPlanUnit &unit,
                               ArrayRef<Layout> alphabet, PathPricing &pricing,
-                              const PathBudget &budget = {});
+                              const PathBudget &budget = {},
+                              PathPrune prune = PathPrune::On);
 
 // Every layout one mask digit away from one of `layouts`: mask digit d set to
 // each target other than what it holds, nothing or a position below
@@ -361,13 +374,15 @@ struct Widened {
 // Rounds share `pricing`, whose relayout memo already holds the earlier
 // rounds' layout pairs, so a round prices only the pairs its new layouts add.
 //
-// `alphabet` is as solvePath's. A caller already holding solvePath's solution
-// over `alphabet` and `budget` passes it as `first`, and round 0 isn't solved
-// again. Takes the context's DerivationCache, so the caller must not hold it.
+// `alphabet` and `prune` are as solvePath's. A caller already holding
+// solvePath's solution over `alphabet` and `budget` passes it as `first`, and
+// round 0 isn't solved again. Takes the context's DerivationCache, so the
+// caller must not hold it.
 FailureOr<Widened> widenPath(const FlatPlanUnit &unit,
                              ArrayRef<Layout> alphabet, PathPricing &pricing,
                              const PathBudget &budget, size_t rounds,
-                             std::optional<Solution> first = std::nullopt);
+                             std::optional<Solution> first = std::nullopt,
+                             PathPrune prune = PathPrune::On);
 
 // Every legal flat plan over `unit` and `alphabet` within a budget (each run
 // at a layout the budget keeps that holds none of its positions), priced term

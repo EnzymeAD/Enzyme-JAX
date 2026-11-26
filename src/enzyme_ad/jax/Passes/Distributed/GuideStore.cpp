@@ -597,7 +597,8 @@ LogicalResult refinementRound(PoolBuild &build, ArrayRef<MaskSolves> masks,
       // Members replicate no mask digit.
       FailureOr<Widened> widened = widenPath(
           mask.standIn, alphabet, pricing,
-          PathBudget{std::nullopt, /*maxReplicated=*/0}, options.widenRounds);
+          PathBudget{std::nullopt, /*maxReplicated=*/0}, options.widenRounds,
+          /*first=*/std::nullopt, options.prune);
       if (failed(widened))
         return failure();
       ++build.solves;
@@ -861,8 +862,9 @@ FailureOr<GuideStore *> GuideStore::get(const FlatPlanUnit &unit,
                                         const StoreOptions &options) {
   FlatPlanUnit released = releasedUnit(unit);
   ShapeKey shape = shapeKeyOf(released);
-  // The options that change a store's pools or prices; verifyScratch changes
-  // only the build's time.
+  // The options that change a store's pools or prices; verifyScratch and
+  // prune change only the build's time, so a store keeps the ones it was
+  // built with.
   std::string key = "guide store\n" + termPricerKey(setup) + "\n" + shape.text +
                     "\noptions rounds " + std::to_string(options.rounds) +
                     " samples " + std::to_string(options.samples) + " widen " +
@@ -923,7 +925,8 @@ FailureOr<Priced> GuideStore::price(const FlatPlanUnit &unit,
   std::optional<Solution> solution;
   if (degree == 0) {
     // everyLayout's one layout of an empty mask; there is no member to place.
-    FailureOr<Solution> solved = solvePath(unit, {Layout()}, pricing, capped);
+    FailureOr<Solution> solved =
+        solvePath(unit, {Layout()}, pricing, capped, options.prune);
     if (failed(solved))
       return failure();
     solution = std::move(*solved);
@@ -944,7 +947,7 @@ FailureOr<Priced> GuideStore::price(const FlatPlanUnit &unit,
       [[maybe_unused]] double alphabetSeconds = secondsSince(start);
       [[maybe_unused]] auto solveStart = std::chrono::steady_clock::now();
       FailureOr<Solution> solved =
-          solvePath(unit, guide->layouts, pricing, capped);
+          solvePath(unit, guide->layouts, pricing, capped, options.prune);
       if (failed(solved))
         return failure();
       LLVM_DEBUG(llvm::dbgs()
@@ -954,9 +957,9 @@ FailureOr<Priced> GuideStore::price(const FlatPlanUnit &unit,
                  << " s, solve in " << secondsSince(solveStart) << " s\n");
       if (level == 2) {
         [[maybe_unused]] auto widenStart = std::chrono::steady_clock::now();
-        FailureOr<Widened> widened =
-            widenPath(unit, guide->layouts, pricing, capped,
-                      options.levelTwoRounds, std::move(*solved));
+        FailureOr<Widened> widened = widenPath(
+            unit, guide->layouts, pricing, capped, options.levelTwoRounds,
+            std::move(*solved), options.prune);
         if (failed(widened))
           return failure();
         LLVM_DEBUG(llvm::dbgs()
