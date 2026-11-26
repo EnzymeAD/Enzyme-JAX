@@ -134,15 +134,17 @@ MeshCostParams drawLinks(const MeshCostParams &machine, StringRef seedText);
 MeshCostParams drawLinks(const MeshCostParams &machine, StringRef seedText,
                          ArrayRef<size_t> axes, const MeshCostParams &base);
 
-// The one PathPricing of `setup` at `params`, made on first use and kept in
-// the context's SetupStates, on a private clone of the mesh so it never
-// refers to the caller's IR. Every setting shares the setup's TermPricer and
-// its RelayoutForms, so a relayout's normal form is built once per setup.
+// The one PathPricing of `setup` at `params`, made on first use under
+// `relayoutKey` and kept in the context's SetupStates, on a private clone of
+// the mesh so it never refers to the caller's IR. A pricing found keeps the
+// mode it was made with. Every setting shares the setup's TermPricer and its
+// RelayoutForms, so a relayout's normal form is built once per setup.
 //
 // Not thread-safe: every caller at `params` gets the same PathPricing, whose
 // query and relayout memo aren't safe to use concurrently, and the pricings
 // of every setting share the setup's RelayoutForms.
-PathPricing &pricingAt(const CostSetup &setup, const MeshCostParams &params);
+PathPricing &pricingAt(const CostSetup &setup, const MeshCostParams &params,
+                       RelayoutKey relayoutKey = RelayoutKey::On);
 
 // How a store is built. The defaults are untuned.
 struct StoreOptions {
@@ -169,6 +171,9 @@ struct StoreOptions {
   // the store's key: a store found under another mode keeps the mode it was
   // built with, so `check` covers only the stores it builds.
   PathPrune prune = PathPrune::On;
+  // How those solves key the relayouts they price (PathPricing), set on each
+  // pricing pricingAt makes for them. Not part of the store's key either.
+  RelayoutKey relayoutKey = RelayoutKey::On;
 };
 
 // `plan` on `numDigits` digits: slot w of every layout on digit `slots[w]`,

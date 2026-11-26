@@ -74,6 +74,14 @@ struct PrintFlatPlansPass
       return signalPassFailure();
     }
     pathPrune = *parsedPrune;
+    std::optional<RelayoutKey> parsedRelayoutKey =
+        parseRelayoutKey(relayoutKey);
+    if (!parsedRelayoutKey) {
+      moduleOp.emitError() << "unknown `relayout-key` '" << relayoutKey
+                           << "': expected `on`, `off` or `check`";
+      return signalPassFailure();
+    }
+    pathRelayoutKey = *parsedRelayoutKey;
     std::optional<FlatPlan> parsedPlan;
     std::optional<SmallVector<Layout>> alphabet;
     if (!plan.empty()) {
@@ -136,7 +144,7 @@ struct PrintFlatPlansPass
     FailureOr<CostSetup> setup = resolveCostSetup(moduleOp);
     if (failed(setup))
       return signalPassFailure();
-    lns::PathPricing pricing(*setup);
+    lns::PathPricing pricing(*setup, pathRelayoutKey);
 
     // The settings' shared solves share one set of forms across every unit,
     // as pricingAt's pricings do.
@@ -354,10 +362,11 @@ struct PrintFlatPlansPass
       return std::chrono::duration<double>(Clock::now() - start).count();
     };
     size_t formsBefore = forms->built();
+    size_t patternsBefore = forms->patterns();
     SmallVector<std::unique_ptr<lns::PathPricing>> shared;
     for (const MeshCostParams &params : linkSettings)
       shared.push_back(std::make_unique<lns::PathPricing>(
-          setup, params, ownPricing.termPricer, forms));
+          setup, params, ownPricing.termPricer, forms, pathRelayoutKey));
     auto start = Clock::now();
     FailureOr<lns::PathTables> tables =
         lns::PathTables::build(unit, layouts, budget, *shared.front());
@@ -380,14 +389,25 @@ struct PrintFlatPlansPass
       sharedSolutions.push_back(std::move(*solution));
     }
 
-    size_t priced = 0;
-    for (const std::unique_ptr<lns::PathPricing> &pricing : shared)
+    size_t priced = 0, checked = 0;
+    for (const std::unique_ptr<lns::PathPricing> &pricing : shared) {
       priced += pricing->priced();
+      checked += pricing->checked();
+    }
     InFlightDiagnostic remark = kernel.emitRemark();
     size_t built = forms->built() - formsBefore;
-    assert(built <= priced && "every form built was priced");
+    size_t patterns = forms->patterns() - patternsBefore;
+    // A price reuses a form unless its own key's form was built for it: a
+    // pattern's, or under `off` a full key's. `check` builds further full-key
+    // forms for its comparisons only.
+    size_t builtForPrices =
+        pathRelayoutKey == RelayoutKey::Off ? built : patterns;
+    assert(builtForPrices <= priced && "every form built was priced");
     remark << "settings " << linkSettings.size() << " forms " << built
-           << " prices " << priced << " reused " << priced - built;
+           << " prices " << priced << " reused " << priced - builtForPrices
+           << " patterns " << patterns;
+    if (pathRelayoutKey == RelayoutKey::Check)
+      remark << " checked " << checked;
     auto formatSolved = [](const lns::Solution &solution) {
       return (solution.plan.runs.empty() ? std::string("none")
                                          : lns::formatPlan(solution.plan)) +
@@ -395,7 +415,8 @@ struct PrintFlatPlansPass
     };
     for (auto [setting, params, sharedSolution] :
          llvm::enumerate(linkSettings, sharedSolutions)) {
-      lns::PathPricing fresh(setup, params, ownPricing.termPricer);
+      lns::PathPricing fresh(setup, params, ownPricing.termPricer,
+                             /*forms=*/nullptr, pathRelayoutKey);
       start = Clock::now();
       FailureOr<lns::Solution> freshSolution =
           lns::solvePath(unit, layouts, fresh, budget, pathPrune);
@@ -421,8 +442,9 @@ struct PrintFlatPlansPass
     return success();
   }
 
-  // The `prune` option, parsed.
+  // The `prune` and `relayout-key` options, parsed.
   PathPrune pathPrune = PathPrune::On;
+  RelayoutKey pathRelayoutKey = RelayoutKey::On;
 };
 
 } // namespace

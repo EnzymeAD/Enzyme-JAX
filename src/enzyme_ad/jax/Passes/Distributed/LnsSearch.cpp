@@ -337,6 +337,7 @@ std::unique_ptr<MaskFrontiers> searchFrontiers(const CostSetup &setup,
   options.keepUnitKeys = false;
   StoreOptions storeOptions;
   storeOptions.prune = units.prune;
+  storeOptions.relayoutKey = units.relayoutKey;
   return std::make_unique<MaskFrontiers>(setup, storeOptions, options);
 }
 
@@ -379,7 +380,7 @@ Evaluator::Evaluator(ModuleOp module, DigitProgram program,
         this->prepared.setup, dumpKernelModulesTo, UnitPlans::Guide,
         /*checkUnitPrices=*/units.frontier.check,
         GuideUnitOptions{units.budgetDoublings, units.finishLevel, nullptr,
-                         units.prune});
+                         units.prune, units.relayoutKey});
     finishPartCache = std::make_unique<PartCache>(
         this->prepared, *finishQuery, this->program, opAxes, partCacheMode);
     finishPartCache->reuseLinkFreePartsOf(partCache);

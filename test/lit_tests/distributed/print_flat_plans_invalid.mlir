@@ -24,6 +24,7 @@
 // RUN: not enzymexlamlir-opt --distributed-print-flat-plans="plan=6:-,- widen=1" %s 2>&1 | FileCheck --check-prefix=WITH-PLAN %s
 // RUN: not enzymexlamlir-opt --distributed-print-flat-plans="layouts=4,5 brute-force=true widen=1" %s 2>&1 | FileCheck --check-prefix=WIDEN-WITH-BRUTE-FORCE %s
 // RUN: not enzymexlamlir-opt --distributed-print-flat-plans="prune=sometimes" %s 2>&1 | FileCheck --check-prefix=UNKNOWN-PRUNE %s
+// RUN: not enzymexlamlir-opt --distributed-print-flat-plans="relayout-key=sometimes" %s 2>&1 | FileCheck --check-prefix=UNKNOWN-RELAYOUT-KEY %s
 
 // Plans and alphabets the pass refuses on a 64-point fft on a 2x2 mesh (6
 // positions, 2 mask digits), one case per RUN line.
@@ -73,6 +74,8 @@
 // WIDEN-WITH-BRUTE-FORCE: error: `widen` grows the alphabet past what `brute-force` covers, so they don't go together
 // A prune mode other than on, off and check.
 // UNKNOWN-PRUNE: error: unknown `prune` 'sometimes': expected `on`, `off` or `check`
+// A relayout-key mode other than on, off and check.
+// UNKNOWN-RELAYOUT-KEY: error: unknown `relayout-key` 'sometimes': expected `on`, `off` or `check`
 
 !p0 = !distributed.physical_comm_axis<2, 2>
 !p1 = !distributed.physical_comm_axis<2, 1>

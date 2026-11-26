@@ -1,5 +1,10 @@
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans %s 2>&1 >/dev/null | FileCheck --check-prefix=SOLVE %s
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="prune=check" %s 2>&1 >/dev/null | FileCheck --check-prefixes=SOLVE,PRUNED %s
+// RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="relayout-key=check" %s 2>&1 >/dev/null | FileCheck --check-prefix=SOLVE %s
+// RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="relayout-key=off" %s 2>&1 >/dev/null | FileCheck --check-prefix=SOLVE %s
+// RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="settings=1 relayout-key=off" %s 2> %t.off >/dev/null
+// RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="settings=1 relayout-key=check" %s 2> %t.check >/dev/null
+// RUN: cat %t.off %t.check | awk '/ remark: settings / { for (i = 1; i <= NF; i++) { if ($i == "forms") forms[++runs] = $(i + 1); if ($i == "patterns") patterns = $(i + 1); if ($i == "checked") checked = $(i + 1) } } END { print "patterns", (patterns < forms[1] ? "below" : "not below"), "full keys, checked", checked }' | FileCheck --check-prefix=PATTERNS %s
 
 // Without `plan`, the pass solves each unit over every injective layout. A
 // 64-point fft on a 2x2 mesh, both ends (2)(2)(2)(2)(2@0)(2@1): 7 lattice
@@ -16,6 +21,12 @@
 // pass fails otherwise), and the floor bound skips some changes the unpruned
 // DP prices.
 // PRUNED-SAME: changes {{[0-9]+}} pruned {{[1-9][0-9]*}}
+
+// Under relayout-key=check every relayout priced by a pattern another
+// relayout met first is priced by its own tensors too, and the pass fails on
+// any difference in price or steps. The solve prices fewer patterns than
+// relayout-key=off builds forms by full key, and compares some relayouts.
+// PATTERNS: patterns below full keys, checked {{[1-9][0-9]*}}
 
 !p0 = !distributed.physical_comm_axis<2, 2>
 !p1 = !distributed.physical_comm_axis<2, 1>

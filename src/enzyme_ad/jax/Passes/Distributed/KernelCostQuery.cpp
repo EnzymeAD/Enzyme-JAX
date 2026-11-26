@@ -297,6 +297,16 @@ std::optional<PathPrune> parsePathPrune(llvm::StringRef text) {
   return std::nullopt;
 }
 
+std::optional<RelayoutKey> parseRelayoutKey(llvm::StringRef text) {
+  if (text == "on")
+    return RelayoutKey::On;
+  if (text == "off")
+    return RelayoutKey::Off;
+  if (text == "check")
+    return RelayoutKey::Check;
+  return std::nullopt;
+}
+
 KernelCostQuery::KernelCostQuery(CostSetup setup,
                                  llvm::StringRef dumpKernelModulesTo,
                                  UnitPlans unitPlans, bool checkUnitPrices,

@@ -264,11 +264,12 @@ namespace {
 struct OwnedPathPricing {
   OwnedPathPricing(const CostSetup &setup, const MeshCostParams &params,
                    std::shared_ptr<TermPricer> termPricer,
-                   std::shared_ptr<RelayoutForms> forms)
+                   std::shared_ptr<RelayoutForms> forms,
+                   RelayoutKey relayoutKey)
       : module(ModuleOp::create(
             UnknownLoc::get(PhysicalMeshOp(setup.mesh).getContext()))),
         pricing(cloneInto(*module, setup), params, std::move(termPricer),
-                std::move(forms)) {}
+                std::move(forms), relayoutKey) {}
 
   static CostSetup cloneInto(ModuleOp module, const CostSetup &setup) {
     OpBuilder builder = OpBuilder::atBlockBegin(module.getBody());
@@ -283,7 +284,8 @@ struct OwnedPathPricing {
 
 } // namespace
 
-PathPricing &pricingAt(const CostSetup &setup, const MeshCostParams &params) {
+PathPricing &pricingAt(const CostSetup &setup, const MeshCostParams &params,
+                       RelayoutKey relayoutKey) {
   std::string setupKey = termPricerKey(setup);
   std::string key =
       "path pricing\n" + setupKey + "\nsetting " + meshParamsKey(params);
@@ -301,7 +303,7 @@ PathPricing &pricingAt(const CostSetup &setup, const MeshCostParams &params) {
   std::shared_ptr<void> state =
       states.getOrCreate(key, [&]() -> std::shared_ptr<void> {
         return std::make_shared<OwnedPathPricing>(setup, params, termPricer,
-                                                  forms);
+                                                  forms, relayoutKey);
       });
   return static_cast<OwnedPathPricing *>(state.get())->pricing;
 }
@@ -580,7 +582,7 @@ LogicalResult refinementRound(PoolBuild &build, ArrayRef<MaskSolves> masks,
   for (const MaskSolves &mask : masks)
     for (auto [index, params] : llvm::enumerate(mask.settings)) {
       auto start = std::chrono::steady_clock::now();
-      PathPricing &pricing = pricingAt(setup, params);
+      PathPricing &pricing = pricingAt(setup, params, options.relayoutKey);
       ScratchVerificationGuard guard(pricing, options.verifyScratch);
       SmallVector<Layout> alphabet;
       if (fromSeed) {

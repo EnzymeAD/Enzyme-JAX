@@ -890,6 +890,7 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"frontierSamples", "frontier-samples", "unsigned", "2", "strategy=lns, unit-plans=guide: the key-seeded link draws a mask frontier is solved at besides the median link. Untuned. Default: 2">,
     Option<"frontierCheck", "frontier-check", "bool", "false", "strategy=lns, unit-plans=guide debug check: every unit price from a frontier is priced again term by term on the asking unit, and a difference fails the search; every unit the finishing phase solves is priced again term by term, and a difference fails the search. Default: false">,
     Option<"pathPrune", "path-prune", "std::string", "\"on\"", "strategy=lns, unit-plans=guide: how the path solves of the guide stores, the mask frontiers and the finishing phase visit previous layouts (lns::solvePath): 'on' skips those a floor of one collective launch shows can't win, 'off' prices every one that could, and 'check' does both and fails the search on any difference. Changes the search's time, never its result. Default: on">,
+    Option<"pathRelayoutKey", "path-relayout-key", "std::string", "\"on\"", "strategy=lns, unit-plans=guide: how the path solves of the guide stores, the mask frontiers and the finishing phase key the relayouts they price (lns::PathPricing): 'on' prices one relayout per pattern of mask-digit changes, whatever positions they hold, 'off' one per pair of tensors, and 'check' compares each pattern's price and steps with every relayout's own and fails the search on any difference. Changes the search's time, never its result. Default: on">,
     Option<"checkParts", "check-parts", "std::string", "\"\"", "Debug check of the leaf pricing: for the first N priced candidates ('all' for every one; empty for none), compares the parts read from the search leaf (each kernel's slots and assignment, each edge collective's layouts and normal form) with the same parts read from the candidate's IR with its decisions applied. The two readings price through the same cache, so prices are not checked independently. A difference fails the search, or with fail-on-bad-candidate off is warned about, counted as a failed candidate and scores -inf. The readings are the hard check. The check also lowers the candidate up to and including kernel inlining, sums its kernels' distributed.latency and its collectives' planCollective durations, and remarks the leaf's sums against them with their deltas. The sum delta is a remark, not a check, since the lowering can legitimately change the program the leaf prices: FuseCollectives (which can merge chains), MergeAdjacentTrivialKernels and a boundary chain sunk into its consumer (which can duplicate it). Default: empty">
   ];
 }
@@ -1435,7 +1436,11 @@ def PrintFlatPlansPass
            "draws, from shared tables and afresh, and compare (0: off)">,
     Option<"prune", "prune", "std::string", "\"on\"",
            "How each solve visits a change's previous layouts: `on`, `off` "
-           "or `check` (both, failing on any difference)">
+           "or `check` (both, failing on any difference)">,
+    Option<"relayoutKey", "relayout-key", "std::string", "\"on\"",
+           "How each solve keys the relayouts it prices: `on` (by pattern), "
+           "`off` (by both tensors) or `check` (by pattern, compared with "
+           "the full key, failing on any difference in price or steps)">
   ];
 }
 
@@ -1695,7 +1700,12 @@ def PrintGuideStorePass
            "`stage=charges`' `frontier` reference">,
     Option<"prune", "prune", "std::string", "\"on\"",
            "How every path solve visits a change's previous layouts: `on`, "
-           "`off` or `check` (both, failing on any difference)">
+           "`off` or `check` (both, failing on any difference)">,
+    Option<"relayoutKey", "relayout-key", "std::string", "\"on\"",
+           "How every path solve keys the relayouts it prices: `on` (by "
+           "pattern), `off` (by both tensors) or `check` (by pattern, "
+           "compared with the full key, failing on any difference in price "
+           "or steps)">
   ];
 }
 

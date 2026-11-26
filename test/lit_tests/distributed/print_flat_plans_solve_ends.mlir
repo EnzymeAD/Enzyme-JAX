@@ -1,4 +1,5 @@
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans %s 2>&1 >/dev/null | FileCheck --check-prefix=ENTER %s
+// RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="relayout-key=check" %s 2>&1 >/dev/null | FileCheck --check-prefix=ENTER %s
 
 // A 64-point fft whose input (2@0)(2)(2)(2)(2)(2@1) holds position 0 on mesh
 // digit 0, and whose output is local. Every first run consumes position 0, so

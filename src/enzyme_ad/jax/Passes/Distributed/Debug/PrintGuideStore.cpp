@@ -71,6 +71,14 @@ struct PrintGuideStorePass
       return signalPassFailure();
     }
     pathPrune = *parsedPrune;
+    std::optional<RelayoutKey> parsedRelayoutKey =
+        parseRelayoutKey(relayoutKey);
+    if (!parsedRelayoutKey) {
+      moduleOp.emitError() << "unknown `relayout-key` '" << relayoutKey
+                           << "': expected `on`, `off` or `check`";
+      return signalPassFailure();
+    }
+    pathRelayoutKey = *parsedRelayoutKey;
     if ((stage == "frontier" || stage == "charges") && frontierSamples > 3) {
       moduleOp.emitError() << "`frontier-samples` "
                            << frontierSamples.getValue() << " is above 3";
@@ -212,7 +220,8 @@ struct PrintGuideStorePass
       SmallVector<Layout> seed =
           lns::seedAlphabet(mask.lin, mask.lout, stand.getNumPositions());
       for (size_t setting : mask.settings) {
-        lns::PathPricing &pricing = lns::pricingAt(setup, settings[setting]);
+        lns::PathPricing &pricing =
+            lns::pricingAt(setup, settings[setting], pathRelayoutKey);
         [[maybe_unused]] auto start = std::chrono::steady_clock::now();
         // A family solve refines over injective layouts only, as the
         // guide store's refinement rounds do.
@@ -264,6 +273,7 @@ struct PrintGuideStorePass
     options.widenRounds = widenRounds;
     options.verifyScratch = verifyScratch;
     options.prune = pathPrune;
+    options.relayoutKey = pathRelayoutKey;
     return options;
   }
 
@@ -360,7 +370,8 @@ struct PrintGuideStorePass
     auto [lin, lout] = lns::familyMasks(released, degree).front();
     FlatPlanUnit stand = lns::standIn(released, degree, lin, lout);
     lns::PathPricing &pricing = lns::pricingAt(
-        setup, lns::linkSettings(setup, shape, degree, lin, lout, 0).front());
+        setup, lns::linkSettings(setup, shape, degree, lin, lout, 0).front(),
+        pathRelayoutKey);
     assert(pricing.query.getScratchVerification() &&
            "the build restores the scratch verification");
     FailureOr<SmallVector<lns::RankedMember>> ranking =
@@ -434,7 +445,8 @@ struct PrintGuideStorePass
     size_t unitCap = cap < 0 ? degree : static_cast<size_t>(cap);
     lns::StoreOptions options = storeOptions();
     lns::PathPricing &pricing = lns::pricingAt(
-        setup, lns::atMedianLink(meshCostParamsFromPhysicalMesh(setup.mesh)));
+        setup, lns::atMedianLink(meshCostParamsFromPhysicalMesh(setup.mesh)),
+        pathRelayoutKey);
 
     // A unit with an empty mask reads no pool, so none is built for it.
     lns::PoolsBuild emptyPools;
@@ -691,7 +703,8 @@ struct PrintGuideStorePass
         if (failed(materialized))
           return failure();
         FailureOr<lns::FlatPlanPrice> reprice = lns::priceFlatPlan(
-            lns::pricingAt(setup, params).query, *materialized);
+            lns::pricingAt(setup, params, pathRelayoutKey).query,
+            *materialized);
         if (failed(reprice))
           return failure();
         if (!lns::pricesAgree(*cost, reprice->total))
@@ -739,7 +752,7 @@ struct PrintGuideStorePass
     else
       os << "no plan";
     if (frontier && frontierReferences) {
-      lns::PathPricing &pricing = lns::pricingAt(setup, links);
+      lns::PathPricing &pricing = lns::pricingAt(setup, links, pathRelayoutKey);
       FailureOr<lns::Solution> solution =
           lns::solvePath(lns::onCanonicalSlots(unit, *key), frontier->alphabet,
                          pricing, budget, pathPrune);
@@ -803,7 +816,8 @@ struct PrintGuideStorePass
     }
     MeshCostParams machine = meshCostParamsFromPhysicalMesh(setup.mesh);
     lns::PathPricing &pricing =
-        lns::pricingAt(setup, ownLinks ? machine : lns::atMedianLink(machine));
+        lns::pricingAt(setup, ownLinks ? machine : lns::atMedianLink(machine),
+                       pathRelayoutKey);
     lns::StoreOptions options = storeOptions();
 
     SmallVector<std::string> texts(units.size());
@@ -1010,8 +1024,9 @@ struct PrintGuideStorePass
   SmallVector<lns::ShapeKey> shapes;
   // Per shape index, its pools once a unit of that shape has built them.
   std::vector<std::optional<lns::PoolsBuild>> shapePools;
-  // The `prune` option, parsed.
+  // The `prune` and `relayout-key` options, parsed.
   PathPrune pathPrune = PathPrune::On;
+  RelayoutKey pathRelayoutKey = RelayoutKey::On;
 };
 
 } // namespace

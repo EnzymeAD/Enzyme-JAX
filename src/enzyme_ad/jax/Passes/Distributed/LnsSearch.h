@@ -249,6 +249,9 @@ struct UnitPricing {
   // phase visit previous layouts (StoreOptions::prune), the one store option
   // the search sets.
   PathPrune prune = PathPrune::On;
+  // How those solves key the relayouts they price
+  // (StoreOptions::relayoutKey).
+  RelayoutKey relayoutKey = RelayoutKey::On;
 };
 
 // What pricing a plan needs, built once per search, and the memo of the plans

@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -61,17 +62,58 @@ inline constexpr llvm::StringLiteral kPlanFormHint =
 // empty `text`.
 FailureOr<Layout> parseLayout(StringRef text);
 
+// A relayout's key without the positions it moves: the path solver's changes,
+// enters and leaves of one context share a form and a price per pattern.
+//
+// Within a FlatPlanUnit a relayout's price and steps depend only on which mask
+// digits change and how (a position moves to another mask digit's, goes to
+// nothing, comes from nothing, or stays), on the payload, element type and
+// term mesh, and on the holdings no change touches, never on which positions
+// the mask digits hold:
+// - getFlatPlanUnit refuses odd primes, so every position and mesh digit has
+//   extent 2 and a change's normal form has no indivisible pieces;
+// - the decomposer prices only mesh atoms and payload (CollectiveDecomposer.h,
+//   D2 and D3), and every footprint reads only a step's mesh atoms, payload
+//   and the mesh parameters;
+// - relabelling positions alike on both layouts keeps every mesh atom's roles
+//   and the payload, so two forms of one pattern differ only in the labels of
+//   their tile atoms, which no price reads.
+// The claim breaks if a unit admits digits of mixed extent in one transformed
+// dimension, or if a price model charges local layout (packing, transposes,
+// contiguity); the pattern would then have to keep the moved positions'
+// places. RelayoutKey::Check compares each relayout's own form with its
+// pattern's.
+struct ChangePattern {
+  // Everything else the relayout reads (element type, term mesh, side, that
+  // side's dims, whether its contract tensor has its natural local order, the
+  // holdings outside the mask and the mask's mesh digits), interned by
+  // RelayoutForms::context.
+  unsigned context = 0;
+  // Per mask digit in mesh-digit order, `from`'s holding, then `to`'s: -1 for
+  // nothing, else the position's index of first appearance across the two.
+  // Indexed by mesh digit, not by the unit's mask-digit order, which a
+  // frontier's solving unit sets by canonical slots.
+  SmallVector<int8_t, 16> labels;
+
+  bool operator<(const ChangePattern &other) const {
+    return std::tie(context, labels) < std::tie(other.context, other.labels);
+  }
+};
+
 // The link-free normal forms of relayouts on one cost setup, each built once
 // (KernelCostQuery::relayoutForm) and shared by every PathPricing of the setup,
 // whatever its link setting. Building a form emits and normalizes scratch IR,
 // most of a solve's cost; pricing it at a setting (priceForm) is not.
 //
-// A form is keyed by everything relayoutForm reads besides the setup's mesh:
-// the element type, the term mesh's symbol and digits (axis, stride and
-// extent), and both tensors. So units of one op with different contracts,
-// such as a guide store's stand-ins, share a form whenever they relay the same
-// tensors on the same term mesh. A form that fails to build isn't kept. Not
-// thread-safe.
+// Forms are kept two ways:
+// - by full key (RelayoutKey::Off, and Check's comparisons): everything
+//   relayoutForm reads besides the setup's mesh, so units of one op with
+//   different contracts, such as a guide store's stand-ins, share a form
+//   whenever they relay the same tensors on the same term mesh;
+// - by ChangePattern (RelayoutKey::On and Check): the first relayout met with
+//   a pattern supplies the form every later relayout with the pattern reads,
+//   built from its own tensors.
+// A form that fails to build isn't kept. Not thread-safe.
 class RelayoutForms {
 public:
   // The element type and the term mesh's symbol, then the mesh digits and both
@@ -80,6 +122,16 @@ public:
   static Key keyOf(const TensorAssignment &from, const TensorAssignment &to,
                    const TermMesh &termMesh, Type elementType);
 
+  // A pattern's form, and the full key of the relayout it was built from.
+  struct PatternForm {
+    std::optional<NormalizedCollective> form;
+    Key representative;
+  };
+  // Builds the relayout's tensors, (from, to): called only to build a form
+  // or, under RelayoutKey::Check, to compare one.
+  using TensorsFn =
+      llvm::function_ref<std::pair<TensorAssignment, TensorAssignment>()>;
+
   // The normal form of relaying `from` to `to`, none when nothing moves, built
   // by `query` (under its scratch verification) on first request. Fails with
   // errors emitted at `op`. The pointer stays valid for the forms' life.
@@ -87,13 +139,37 @@ public:
   form(KernelCostQuery &query, const TensorAssignment &from,
        const TensorAssignment &to, const TermMesh &termMesh, Type elementType,
        Operation *op);
+  // The form of `pattern`, built from `tensors` when the pattern is new. As
+  // above otherwise.
+  FailureOr<const PatternForm *>
+  form(KernelCostQuery &query, const ChangePattern &pattern, TensorsFn tensors,
+       const TermMesh &termMesh, Type elementType, Operation *op);
 
-  // The forms built so far.
-  size_t built() const { return forms.size(); }
+  // The interned context of `unit`'s relayouts on its input (or, with
+  // `isOutput`, its output): the side, the element type, the term mesh, that
+  // side's dims, whether the side's contract tensor has its natural local
+  // order, every non-mask mesh digit's holding there, and the mask digits as
+  // sorted mesh digits. The local order matters only to whether a relayout
+  // onto the contract's own layout moves nothing (no form) or only reorders
+  // local digits (a form with no steps).
+  unsigned context(const FlatPlanUnit &unit, bool isOutput);
+
+  // The forms built so far, by either key, and the patterns among them.
+  size_t built() const { return forms.size() + patternForms.size(); }
+  size_t patterns() const { return patternForms.size(); }
 
 private:
   std::map<Key, std::optional<NormalizedCollective>> forms;
+  std::map<ChangePattern, PatternForm> patternForms;
+  std::map<Key, unsigned> contexts;
 };
+
+// The pattern of relaying `unit`'s input (or, with `isOutput`, its output)
+// from `from` to `to`, layouts over its mask digits, its context interned in
+// `forms`.
+ChangePattern changePattern(RelayoutForms &forms, const FlatPlanUnit &unit,
+                            bool isOutput, const Layout &from,
+                            const Layout &to);
 
 // What a solve prices with, on one cost setup at one set of mesh cost
 // parameters (its link setting):
@@ -103,12 +179,18 @@ private:
 //   prices don't depend on links, so every setting shares the pricer;
 // - changes and ends: each relayout's normal form from `forms`, which settings
 //   of one setup may share, priced at the setting by priceForm and memoized
-//   here, so repeated solves re-read them. This is the price priceRelayout
-//   gives at the setting;
+//   here, both keyed as `relayoutKey` says, so repeated solves re-read them.
+//   This is the price priceRelayout gives at the setting;
 // - the re-price of the winner: priceFlatPlan through the query.
+//
+// A change from L1 to L2 is the input's relayout (L1, L2), an enter to L the
+// input's (lin, L) and a leave from L the output's (L, lout), so under
+// RelayoutKey::On an enter shares its pattern with a change between the same
+// layouts.
 struct PathPricing {
   // At the mesh's own cost parameters.
-  explicit PathPricing(const CostSetup &setup);
+  explicit PathPricing(const CostSetup &setup,
+                       RelayoutKey relayoutKey = RelayoutKey::On);
   // At `params`, one entry per physical axis of the setup's mesh, with
   // `termPricer` the setup's, or getTermPricer's when null. A PathPricing
   // made inside SetupStates::getOrCreate must be given it: getTermPricer
@@ -116,7 +198,8 @@ struct PathPricing {
   // null gives the pricing its own.
   PathPricing(const CostSetup &setup, const MeshCostParams &params,
               std::shared_ptr<TermPricer> termPricer = nullptr,
-              std::shared_ptr<RelayoutForms> forms = nullptr);
+              std::shared_ptr<RelayoutForms> forms = nullptr,
+              RelayoutKey relayoutKey = RelayoutKey::On);
 
   // The relayout of `unit`'s input held at `from` to it held at `to`, 0 when
   // they are equal.
@@ -128,31 +211,56 @@ struct PathPricing {
   FailureOr<double> leave(const FlatPlanUnit &unit, const Layout &layout);
 
   // The normal forms of the relayouts change, enter and leave price, from
-  // `forms`: none when nothing moves, as between equal layouts. The pointer
-  // stays valid for the forms' life.
+  // `forms`: none when nothing moves, as between equal layouts. Under
+  // RelayoutKey::On and Check a form is its pattern's, built from another
+  // relayout's tensors when that relayout met the pattern first; its mesh
+  // atoms and payload are this relayout's. The pointer stays valid for the
+  // forms' life.
   using Form = const std::optional<NormalizedCollective> *;
   FailureOr<Form> changeForm(const FlatPlanUnit &unit, const Layout &from,
                              const Layout &to);
   FailureOr<Form> enterForm(const FlatPlanUnit &unit, const Layout &layout);
   FailureOr<Form> leaveForm(const FlatPlanUnit &unit, const Layout &layout);
 
-  // The relayouts priced at this pricing's setting so far.
-  size_t priced() const { return relayouts.size(); }
+  // The relayouts priced at this pricing's setting so far, one per key, and
+  // under RelayoutKey::Check the (pattern, full key) pairs compared.
+  size_t priced() const { return relayouts.size() + patternPrices.size(); }
+  size_t checked() const { return checkedPairs.size(); }
 
   std::shared_ptr<TermPricer> termPricer;
   std::shared_ptr<RelayoutForms> forms;
   KernelCostQuery query;
+  RelayoutKey relayoutKey;
 
 private:
-  // The price of relaying a tensor of `unit` from `from` to `to` at this
-  // pricing's setting, memoized, and the relayout's normal form from `forms`.
-  FailureOr<double> relayout(const FlatPlanUnit &unit,
-                             const TensorAssignment &from,
-                             const TensorAssignment &to);
-  FailureOr<Form> form(const FlatPlanUnit &unit, const TensorAssignment &from,
-                       const TensorAssignment &to);
+  // The price at this pricing's setting, memoized, and the normal form from
+  // `forms`, of relaying `unit`'s input (or, with `isOutput`, its output) from
+  // `from` to `to`, layouts over its mask digits whose tensors are `tensors`.
+  FailureOr<double> relayout(const FlatPlanUnit &unit, bool isOutput,
+                             const Layout &from, const Layout &to,
+                             RelayoutForms::TensorsFn tensors);
+  FailureOr<Form> form(const FlatPlanUnit &unit, bool isOutput,
+                       const Layout &from, const Layout &to,
+                       RelayoutForms::TensorsFn tensors);
+  // RelayoutKey::Off's price, by the full key of `from` and `to`.
+  FailureOr<double> priceByFullKey(const FlatPlanUnit &unit,
+                                   const TensorAssignment &from,
+                                   const TensorAssignment &to);
+  // RelayoutKey::Check: fails, with an error at the unit's op, when the full
+  // key of `tensors` prices or plans differently from `patternForm`, the form
+  // of `pattern`, whose price at this setting is `price`, or only one of the
+  // two moves nothing. A full key compared with this pattern's form before,
+  // or the pattern's own representative, isn't compared again.
+  LogicalResult checkPattern(const FlatPlanUnit &unit, bool isOutput,
+                             const Layout &from, const Layout &to,
+                             RelayoutForms::TensorsFn tensors,
+                             const ChangePattern &pattern,
+                             const RelayoutForms::PatternForm &patternForm,
+                             double price);
 
   std::map<RelayoutForms::Key, double> relayouts;
+  std::map<ChangePattern, double> patternPrices;
+  std::set<std::pair<ChangePattern, RelayoutForms::Key>> checkedPairs;
 };
 
 struct RunProbe;

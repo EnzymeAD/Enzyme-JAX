@@ -4,6 +4,7 @@
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="layouts=-,-" %s 2>&1 >/dev/null | FileCheck --check-prefix=DECLINE-ONLY %s
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="replicated=true" %s 2>&1 >/dev/null | FileCheck --check-prefix=EVERY %s
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="replicated=true prune=check" %s 2>&1 >/dev/null | FileCheck --check-prefix=EVERY %s
+// RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="replicated=true relayout-key=check" %s 2>&1 >/dev/null | FileCheck --check-prefix=EVERY %s
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="layouts=-,-;0,1 prune=check" %s 2>&1 >/dev/null | FileCheck --check-prefix=SLICE-FIRST %s
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="replicated=true max-bytes=128" %s 2>&1 >/dev/null | FileCheck --check-prefix=BYTES-128 %s
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="replicated=true max-bytes=64" %s 2>&1 >/dev/null | FileCheck --check-prefix=BYTES-64 %s
@@ -41,7 +42,9 @@
 
 // Every layout: 30 injective, 2 x 6 replicating one mask digit and 1
 // replicating both, 43 layouts over 7 lattice points. Under prune=check the
-// pass fails unless the pruned and unpruned DPs agree at every state.
+// pass fails unless the pruned and unpruned DPs agree at every state. Under
+// relayout-key=check it fails unless gathers, slices and moves price and plan
+// alike by pattern and by their own tensors.
 // EVERY: remark: flat plan: runs {{[0-9]+}} cost {{[0-9.]+}}
 // EVERY: solve: states 301 cost {{[0-9.]+}} re-price {{[0-9.]+}}
 

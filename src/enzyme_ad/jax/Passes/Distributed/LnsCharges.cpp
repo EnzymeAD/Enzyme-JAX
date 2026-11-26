@@ -57,7 +57,7 @@ FailureOr<Witness> ChargeStore::buildWitness(const GuideStore &store,
                                              const Layout &lout) {
   double start = processSeconds();
   FlatPlanUnit stand = standIn(released, degree, lin, lout);
-  PathPricing &pricing = pricingAt(setup, median);
+  PathPricing &pricing = pricingAt(setup, median, options.relayoutKey);
   // Within the unreplicated tile no mask digit replicates, so a cell's charge
   // doesn't depend on the other cells.
   FailureOr<Priced> priced =

@@ -143,16 +143,18 @@ bool pricesAgree(double first, double second) {
   return std::abs(first - second) <= 1e-6 * std::max(1.0, std::abs(first));
 }
 
-PathPricing::PathPricing(const CostSetup &setup)
-    : PathPricing(setup, meshCostParamsFromPhysicalMesh(setup.mesh)) {}
+PathPricing::PathPricing(const CostSetup &setup, RelayoutKey relayoutKey)
+    : PathPricing(setup, meshCostParamsFromPhysicalMesh(setup.mesh),
+                  /*termPricer=*/nullptr, /*forms=*/nullptr, relayoutKey) {}
 
 PathPricing::PathPricing(const CostSetup &setup, const MeshCostParams &params,
                          std::shared_ptr<TermPricer> termPricer,
-                         std::shared_ptr<RelayoutForms> forms)
+                         std::shared_ptr<RelayoutForms> forms,
+                         RelayoutKey relayoutKey)
     : termPricer(termPricer ? std::move(termPricer)
                             : getTermPricer(setup, /*dumpKernelModulesTo=*/"")),
       forms(forms ? std::move(forms) : std::make_shared<RelayoutForms>()),
-      query(setup, params) {}
+      query(setup, params), relayoutKey(relayoutKey) {}
 
 RelayoutForms::Key RelayoutForms::keyOf(const TensorAssignment &from,
                                         const TensorAssignment &to,
@@ -181,31 +183,233 @@ RelayoutForms::form(KernelCostQuery &query, const TensorAssignment &from,
   return &forms.emplace(std::move(key), std::move(*built)).first->second;
 }
 
-FailureOr<PathPricing::Form> PathPricing::form(const FlatPlanUnit &unit,
-                                               const TensorAssignment &from,
-                                               const TensorAssignment &to) {
-  Type elementType =
-      cast<ShapedType>(unit.op->getOperand(0).getType()).getElementType();
-  return forms->form(query, from, to, unit.contract.mesh, elementType, unit.op);
+FailureOr<const RelayoutForms::PatternForm *>
+RelayoutForms::form(KernelCostQuery &query, const ChangePattern &pattern,
+                    TensorsFn tensors, const TermMesh &termMesh,
+                    Type elementType, Operation *op) {
+  auto found = patternForms.find(pattern);
+  if (found != patternForms.end())
+    return &found->second;
+  auto [from, to] = tensors();
+  FailureOr<std::optional<NormalizedCollective>> built =
+      query.relayoutForm(from, to, termMesh, elementType, op);
+  if (failed(built))
+    return failure();
+  // An indivisible piece is where a moved position's place could matter to
+  // the price (ChangePattern).
+  assert((!*built || (*built)->pieces.empty()) &&
+         "a relayout keyed by its pattern has no indivisible pieces");
+  PatternForm patternForm{std::move(*built),
+                          keyOf(from, to, termMesh, elementType)};
+  return &patternForms.emplace(pattern, std::move(patternForm)).first->second;
 }
 
-FailureOr<double> PathPricing::relayout(const FlatPlanUnit &unit,
-                                        const TensorAssignment &from,
-                                        const TensorAssignment &to) {
+unsigned RelayoutForms::context(const FlatPlanUnit &unit, bool isOutput) {
+  const TensorAssignment &tensor =
+      isOutput ? unit.contract.outputs.front() : unit.contract.inputs.front();
+  SmallVector<size_t> maskDigits(unit.maskDigits);
+  llvm::sort(maskDigits);
+  std::vector<int64_t> flattened;
+  flattened.push_back(maskDigits.size());
+  appendTermMeshDigits(flattened, unit.contract.mesh);
+  flattened.push_back(isOutput);
+  flattened.push_back(tensor.localOrder ==
+                      getNaturalLocalOrder(tensor.dims, tensor.layout));
+  flattened.push_back(tensor.dims.size());
+  for (ArrayRef<int64_t> dimension : tensor.dims) {
+    flattened.push_back(dimension.size());
+    llvm::append_range(flattened, dimension);
+  }
+  for (auto [meshDigit, place] : llvm::enumerate(tensor.layout)) {
+    if (llvm::is_contained(maskDigits, meshDigit))
+      continue;
+    flattened.push_back(place ? place->dimension : -1);
+    flattened.push_back(place ? place->digit : -1);
+  }
+  llvm::append_range(flattened, maskDigits);
   Type elementType =
       cast<ShapedType>(unit.op->getOperand(0).getType()).getElementType();
+  Key key{elementType.getAsOpaquePointer(),
+          unit.contract.mesh.symbol.getAsOpaquePointer(), std::move(flattened)};
+  return contexts.try_emplace(std::move(key), contexts.size()).first->second;
+}
+
+ChangePattern changePattern(RelayoutForms &forms, const FlatPlanUnit &unit,
+                            bool isOutput, const Layout &from,
+                            const Layout &to) {
+  // The unit's mask digits in mesh-digit order.
+  SmallVector<size_t, 8> order(unit.maskDigits.size());
+  std::iota(order.begin(), order.end(), 0);
+  llvm::sort(order, [&](size_t first, size_t second) {
+    return unit.maskDigits[first] < unit.maskDigits[second];
+  });
+  ChangePattern pattern;
+  pattern.context = forms.context(unit, isOutput);
+  SmallVector<Position, 16> seen;
+  auto label = [&](std::optional<Position> position) -> int8_t {
+    if (!position)
+      return -1;
+    auto found = llvm::find(seen, *position);
+    if (found == seen.end()) {
+      seen.push_back(*position);
+      found = std::prev(seen.end());
+    }
+    return static_cast<int8_t>(found - seen.begin());
+  };
+  for (const Layout *layout : {&from, &to})
+    for (size_t maskIndex : order)
+      pattern.labels.push_back(label((*layout)[maskIndex]));
+  return pattern;
+}
+
+namespace {
+
+// The contract's element type, which every tensor of a dft unit has.
+Type unitElementType(const FlatPlanUnit &unit) {
+  return cast<ShapedType>(unit.op->getOperand(0).getType()).getElementType();
+}
+
+// Whether two plan steps are the same collective with the same footprint.
+bool sameStep(const PrimitiveStep &first, const PrimitiveStep &second) {
+  auto sameAtom = [](const StepAtom &a, const StepAtom &b) {
+    return a.axis == b.axis && a.atom == b.atom && a.extent == b.extent &&
+           a.stride == b.stride;
+  };
+  return first.kind == second.kind &&
+         llvm::equal(first.atoms, second.atoms, sameAtom) &&
+         first.payloadIn == second.payloadIn &&
+         first.payloadOut == second.payloadOut &&
+         first.latency == second.latency && first.volume == second.volume;
+}
+
+} // namespace
+
+FailureOr<double> PathPricing::priceByFullKey(const FlatPlanUnit &unit,
+                                              const TensorAssignment &from,
+                                              const TensorAssignment &to) {
   RelayoutForms::Key key =
-      RelayoutForms::keyOf(from, to, unit.contract.mesh, elementType);
+      RelayoutForms::keyOf(from, to, unit.contract.mesh, unitElementType(unit));
   auto found = relayouts.find(key);
   if (found != relayouts.end())
     return found->second;
-  FailureOr<Form> built = form(unit, from, to);
+  FailureOr<Form> built = forms->form(query, from, to, unit.contract.mesh,
+                                      unitElementType(unit), unit.op);
   if (failed(built))
     return failure();
   FailureOr<double> price =
       **built ? priceForm(***built, query.getMeshParams(), unit.op) : 0.0;
   if (succeeded(price))
     relayouts.emplace(std::move(key), *price);
+  return price;
+}
+
+LogicalResult PathPricing::checkPattern(
+    const FlatPlanUnit &unit, bool isOutput, const Layout &from,
+    const Layout &to, RelayoutForms::TensorsFn tensors,
+    const ChangePattern &pattern, const RelayoutForms::PatternForm &patternForm,
+    double price) {
+  auto [fromTensor, toTensor] = tensors();
+  Type elementType = unitElementType(unit);
+  RelayoutForms::Key key = RelayoutForms::keyOf(
+      fromTensor, toTensor, unit.contract.mesh, elementType);
+  if (key == patternForm.representative ||
+      !checkedPairs.emplace(pattern, key).second)
+    return success();
+  FailureOr<Form> full = forms->form(query, fromTensor, toTensor,
+                                     unit.contract.mesh, elementType, unit.op);
+  if (failed(full))
+    return failure();
+
+  // Each form's price at this setting with its steps; none moves nothing.
+  using Steps = std::shared_ptr<const std::vector<PrimitiveStep>>;
+  auto withSteps = [&](const std::optional<NormalizedCollective> &form,
+                       Steps &steps) -> FailureOr<double> {
+    return form ? priceForm(*form, query.getMeshParams(), unit.op, &steps)
+                : 0.0;
+  };
+  Steps patternSteps, fullSteps;
+  FailureOr<double> patternPrice = withSteps(patternForm.form, patternSteps);
+  FailureOr<double> fullPrice = withSteps(**full, fullSteps);
+  if (failed(patternPrice) || failed(fullPrice))
+    return failure();
+  assert(*patternPrice == price &&
+         "the pattern's memoized price is its form's");
+  ArrayRef<PrimitiveStep> patternList =
+      patternSteps ? ArrayRef<PrimitiveStep>(*patternSteps)
+                   : ArrayRef<PrimitiveStep>();
+  ArrayRef<PrimitiveStep> fullList = fullSteps
+                                         ? ArrayRef<PrimitiveStep>(*fullSteps)
+                                         : ArrayRef<PrimitiveStep>();
+  bool sameSteps = llvm::equal(patternList, fullList, sameStep);
+  bool sameMoving = patternForm.form.has_value() == (*full)->has_value();
+  if (*patternPrice == *fullPrice && sameSteps && sameMoving)
+    return success();
+  return unit.op->emitError()
+         << "relayout-key=check: the " << (isOutput ? "output" : "input")
+         << " relayout " << formatLayout(from) << " -> " << formatLayout(to)
+         << " costs " << llvm::formatv("{0:f3}", *patternPrice).str() << " in "
+         << patternList.size() << " steps by its pattern but "
+         << llvm::formatv("{0:f3}", *fullPrice).str() << " in "
+         << fullList.size() << " steps by its full key"
+         << (!sameMoving                   ? ", one of the two moving nothing"
+             : *patternPrice == *fullPrice ? ", with different steps"
+                                           : "");
+}
+
+FailureOr<PathPricing::Form>
+PathPricing::form(const FlatPlanUnit &unit, bool isOutput, const Layout &from,
+                  const Layout &to, RelayoutForms::TensorsFn tensors) {
+  if (relayoutKey == RelayoutKey::Off) {
+    auto [fromTensor, toTensor] = tensors();
+    return forms->form(query, fromTensor, toTensor, unit.contract.mesh,
+                       unitElementType(unit), unit.op);
+  }
+  // Under Check, pricing the relayout compares its pattern's form with its
+  // own.
+  if (relayoutKey == RelayoutKey::Check &&
+      failed(relayout(unit, isOutput, from, to, tensors)))
+    return failure();
+  FailureOr<const RelayoutForms::PatternForm *> patternForm =
+      forms->form(query, changePattern(*forms, unit, isOutput, from, to),
+                  tensors, unit.contract.mesh, unitElementType(unit), unit.op);
+  if (failed(patternForm))
+    return failure();
+  return &(*patternForm)->form;
+}
+
+FailureOr<double> PathPricing::relayout(const FlatPlanUnit &unit, bool isOutput,
+                                        const Layout &from, const Layout &to,
+                                        RelayoutForms::TensorsFn tensors) {
+  if (relayoutKey == RelayoutKey::Off) {
+    auto [fromTensor, toTensor] = tensors();
+    return priceByFullKey(unit, fromTensor, toTensor);
+  }
+  ChangePattern pattern = changePattern(*forms, unit, isOutput, from, to);
+  auto found = patternPrices.find(pattern);
+  if (found != patternPrices.end() && relayoutKey == RelayoutKey::On)
+    return found->second;
+  FailureOr<const RelayoutForms::PatternForm *> patternForm =
+      forms->form(query, pattern, tensors, unit.contract.mesh,
+                  unitElementType(unit), unit.op);
+  if (failed(patternForm))
+    return failure();
+  double price;
+  if (found != patternPrices.end()) {
+    price = found->second;
+  } else {
+    FailureOr<double> priced =
+        (*patternForm)->form
+            ? priceForm(*(*patternForm)->form, query.getMeshParams(), unit.op)
+            : 0.0;
+    if (failed(priced))
+      return failure();
+    price = *priced;
+    patternPrices.emplace(pattern, price);
+  }
+  if (relayoutKey == RelayoutKey::Check &&
+      failed(checkPattern(unit, isOutput, from, to, tensors, pattern,
+                          **patternForm, price)))
+    return failure();
   return price;
 }
 
@@ -244,20 +448,20 @@ FailureOr<double> PathPricing::change(const FlatPlanUnit &unit,
                                       const Layout &from, const Layout &to) {
   if (from == to)
     return 0.0;
-  auto [fromTensor, toTensor] = changeTensors(unit, from, to);
-  return relayout(unit, fromTensor, toTensor);
+  return relayout(unit, /*isOutput=*/false, from, to,
+                  [&] { return changeTensors(unit, from, to); });
 }
 
 FailureOr<double> PathPricing::enter(const FlatPlanUnit &unit,
                                      const Layout &layout) {
-  auto [fromTensor, toTensor] = enterTensors(unit, layout);
-  return relayout(unit, fromTensor, toTensor);
+  return relayout(unit, /*isOutput=*/false, unit.lin, layout,
+                  [&] { return enterTensors(unit, layout); });
 }
 
 FailureOr<double> PathPricing::leave(const FlatPlanUnit &unit,
                                      const Layout &layout) {
-  auto [fromTensor, toTensor] = leaveTensors(unit, layout);
-  return relayout(unit, fromTensor, toTensor);
+  return relayout(unit, /*isOutput=*/true, layout, unit.lout,
+                  [&] { return leaveTensors(unit, layout); });
 }
 
 FailureOr<PathPricing::Form> PathPricing::changeForm(const FlatPlanUnit &unit,
@@ -266,20 +470,20 @@ FailureOr<PathPricing::Form> PathPricing::changeForm(const FlatPlanUnit &unit,
   static const std::optional<NormalizedCollective> nothingMoves;
   if (from == to)
     return &nothingMoves;
-  auto [fromTensor, toTensor] = changeTensors(unit, from, to);
-  return form(unit, fromTensor, toTensor);
+  return form(unit, /*isOutput=*/false, from, to,
+              [&] { return changeTensors(unit, from, to); });
 }
 
 FailureOr<PathPricing::Form> PathPricing::enterForm(const FlatPlanUnit &unit,
                                                     const Layout &layout) {
-  auto [fromTensor, toTensor] = enterTensors(unit, layout);
-  return form(unit, fromTensor, toTensor);
+  return form(unit, /*isOutput=*/false, unit.lin, layout,
+              [&] { return enterTensors(unit, layout); });
 }
 
 FailureOr<PathPricing::Form> PathPricing::leaveForm(const FlatPlanUnit &unit,
                                                     const Layout &layout) {
-  auto [fromTensor, toTensor] = leaveTensors(unit, layout);
-  return form(unit, fromTensor, toTensor);
+  return form(unit, /*isOutput=*/true, layout, unit.lout,
+              [&] { return leaveTensors(unit, layout); });
 }
 
 namespace {
@@ -287,6 +491,8 @@ namespace {
 constexpr double kInfinity = std::numeric_limits<double>::infinity();
 constexpr size_t kMaxLayouts = 4096;
 constexpr size_t kMaxBruteForcePlans = 2000;
+// The most layouts for which a solve keeps its change prices densely (32 MiB).
+constexpr size_t kMaxDenseChangeLayouts = 2048;
 
 // The unit's lattice points in mixed radix, dimension 0 most significant: the
 // first is the zero point, the last the full point, and a point's index is
@@ -716,9 +922,14 @@ struct ChangeInto {
 // order.
 class ChangeStep {
 public:
+  // `changePrices`, when not empty, holds the solve's change prices by
+  // (previous, target) layout index, NaN where not yet priced, and is filled
+  // as changes are priced.
   ChangeStep(const FlatPlanUnit &unit, const PathTables &tables,
-             ArrayRef<double> consumed, PathPricing &pricing)
+             ArrayRef<double> consumed, PathPricing &pricing,
+             MutableArrayRef<double> changePrices)
       : unit(unit), tables(tables), consumed(consumed), pricing(pricing),
+        changePrices(changePrices),
         floor(minimumMovePrice(pricing.query.getMeshParams())),
         previousOrder(llvm::to_vector(llvm::seq<size_t>(0, consumed.size()))) {
     llvm::sort(previousOrder, [&](size_t first, size_t second) {
@@ -804,11 +1015,19 @@ private:
     if (previous == target)
       return 0.0;
     ++priced;
+    double *known =
+        changePrices.empty()
+            ? nullptr
+            : &changePrices[previous * tables.alphabet.size() + target];
+    if (known && !std::isnan(*known))
+      return *known;
     FailureOr<double> price = pricing.change(unit, tables.alphabet[previous],
                                              tables.alphabet[target]);
     assert(
         (failed(price) || *price >= floor || isSliceSource(previous, target)) &&
         "a change that moves data costs at least minimumMovePrice");
+    if (known && succeeded(price))
+      *known = *price;
     return price;
   }
 
@@ -820,6 +1039,7 @@ private:
   const PathTables &tables;
   ArrayRef<double> consumed;
   PathPricing &pricing;
+  MutableArrayRef<double> changePrices;
   double floor;
   SmallVector<size_t> previousOrder;
 };
@@ -882,6 +1102,14 @@ FailureOr<Solution> solvePath(const FlatPlanUnit &unit,
     return total(first) < total(second);
   });
   size_t changesPriced = 0, changesPruned = 0;
+  // A change is looked up at every point where its target is relaid. Its
+  // price is kept per solve by layout index, for alphabets of up to
+  // kMaxDenseChangeLayouts layouts, since the pricing's memo key (a pattern
+  // or both tensors) costs more to build than an index.
+  SmallVector<double> changePrices;
+  if (numLayouts <= kMaxDenseChangeLayouts)
+    changePrices.assign(numLayouts * numLayouts,
+                        std::numeric_limits<double>::quiet_NaN());
   // No run leaves the full point, so its relaid states are never read.
   for (size_t point : llvm::make_filter_range(
            order, [&](size_t point) { return point != full; })) {
@@ -890,7 +1118,7 @@ FailureOr<Solution> solvePath(const FlatPlanUnit &unit,
     } else {
       // Either search gives each relaid state's least (cost, previous layout)
       // (ChangeStep).
-      ChangeStep step(unit, tables, consumed[point], pricing);
+      ChangeStep step(unit, tables, consumed[point], pricing, changePrices);
       for (size_t layout = 0; layout < numLayouts; ++layout) {
         FailureOr<ChangeInto> into =
             prune == PathPrune::Off ? step.everyPrevious(layout, changesPriced)

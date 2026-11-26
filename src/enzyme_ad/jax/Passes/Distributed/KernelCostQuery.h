@@ -161,6 +161,25 @@ enum class PathPrune {
 // nullopt for any other text.
 std::optional<PathPrune> parsePathPrune(llvm::StringRef text);
 
+// How a path solve's pricing keys the relayouts it prices (lns::PathPricing).
+// Every mode gives the same prices and steps while a relayout's price doesn't
+// depend on which positions its mask digits hold (see ChangePattern).
+enum class RelayoutKey {
+  // By the relayout's ChangePattern: one form and one price per pattern.
+  On,
+  // By both full tensors: one form and one price per pair of tensors.
+  Off,
+  // On, and also by its full key for every relayout whose tensors differ
+  // from those its pattern's form was built from, once per pattern, full key
+  // and setting, failing at the unit where the two forms' prices or steps
+  // differ, or only one of them moves nothing.
+  Check,
+};
+
+// `relayout-key` and `path-relayout-key` option values: "on", "off" and
+// "check". Returns nullopt for any other text.
+std::optional<RelayoutKey> parseRelayoutKey(llvm::StringRef text);
+
 // How UnitPlans::Guide prices a unit. The defaults are untuned.
 struct GuideUnitOptions {
   // The byte budget is the unit's unreplicated tile times 2^budgetDoublings
@@ -178,6 +197,8 @@ struct GuideUnitOptions {
   lns::MaskFrontiers *frontiers = nullptr;
   // Solve mode's path solves (lns::StoreOptions::prune).
   PathPrune prune = PathPrune::On;
+  // Solve mode's relayout pricing (lns::StoreOptions::relayoutKey).
+  RelayoutKey relayoutKey = RelayoutKey::On;
 };
 
 // Why `options` are out of range for an option the user gave
