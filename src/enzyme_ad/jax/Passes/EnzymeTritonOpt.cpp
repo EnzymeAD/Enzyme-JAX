@@ -10,7 +10,9 @@
 #include "src/enzyme_ad/jax/Passes/Passes.h"
 
 #if ENZYME_JAX_ENABLE_TRITON
+#include "Enzyme/MLIR/Dialect/Ops.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
@@ -264,6 +266,57 @@ struct NarrowDotInputs : OpRewritePattern<tt::DotOp> {
   }
 };
 
+template <class Combiner> bool reducesRow(tt::ReduceOp reduce, Value input) {
+  if (!reduce || reduce.getNumOperands() != 1 ||
+      reduce.getOperand(0) != input || reduce.getAxis() != 0 ||
+      cast<RankedTensorType>(input.getType()).getRank() != 1)
+    return false;
+  Block &block = reduce.getRegion().front();
+  auto combine = dyn_cast<Combiner>(block.front());
+  return block.getOperations().size() == 2 && combine &&
+         combine.getLhs() == block.getArgument(0) &&
+         combine.getRhs() == block.getArgument(1) &&
+         block.getTerminator()->getOperand(0) == combine.getResult();
+}
+
+struct DetachSoftmaxShift : OpRewritePattern<arith::SubFOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(arith::SubFOp centered,
+                                PatternRewriter &rewriter) const override {
+    if (!centered->hasOneUse())
+      return failure();
+    auto shift = centered.getRhs().getDefiningOp<tt::SplatOp>();
+    if (!shift ||
+        !reducesRow<arith::MaxNumFOp>(
+            shift.getSrc().getDefiningOp<tt::ReduceOp>(), centered.getLhs()))
+      return failure();
+
+    auto exp = dyn_cast<math::ExpOp>(*centered->getUsers().begin());
+    if (!exp || !llvm::hasNItems(exp->getUses(), 2))
+      return failure();
+    arith::DivFOp divide;
+    for (Operation *user : exp->getUsers())
+      if (auto div = dyn_cast<arith::DivFOp>(user))
+        divide = div;
+    if (!divide || divide.getLhs() != exp.getResult())
+      return failure();
+    auto denominator = divide.getRhs().getDefiningOp<tt::SplatOp>();
+    if (!denominator || !denominator->hasOneUse())
+      return failure();
+    auto sum = denominator.getSrc().getDefiningOp<tt::ReduceOp>();
+    if (!reducesRow<arith::AddFOp>(sum, exp.getResult()) || !sum->hasOneUse())
+      return failure();
+
+    // Detach only this use. A separately returned maximum still needs its AD.
+    Value detached = enzyme::IgnoreDerivativesOp::create(
+        rewriter, centered.getLoc(), shift.getType(), shift.getResult());
+    rewriter.modifyOpInPlace(
+        centered, [&] { centered.getRhsMutable().assign(detached); });
+    return success();
+  }
+};
+
 using Options = enzyme::EnzymeTritonOptPassOptions;
 
 // Register the selected patterns together so a rewrite can expose matches
@@ -289,6 +342,9 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
 
   if (options.allowFp16Dot)
     patterns.add<NarrowDotInputs>(ctx);
+
+  if (options.detachSoftmaxShift)
+    patterns.add<DetachSoftmaxShift>(ctx);
 
   return success();
 }
@@ -354,6 +410,7 @@ struct EnzymeTritonOptPass final
     options.function = function;
     options.readonlyArgs.assign(readonlyArgs.begin(), readonlyArgs.end());
     options.allowFp16Dot = allowFp16Dot;
+    options.detachSoftmaxShift = detachSoftmaxShift;
 
     if (failed(optimize(getOperation(), options)))
       signalPassFailure();
