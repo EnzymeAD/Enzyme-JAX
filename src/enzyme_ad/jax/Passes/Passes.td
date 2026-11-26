@@ -1762,6 +1762,10 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     Before AD, optionally detach the common shift of finite row softmax.
     This may change derivative rounding. Run remove-unnecessary-enzyme-ops
     after AD to clean up the marker.
+
+    After combined reverse AD, optionally elide stores to a write-only
+    primal output. The caller guarantees this output is unobserved and
+    disjoint from all other live memory for the entire launch.
   }];
   let dependentDialects = ["mlir::enzyme::EnzymeDialect"];
   let options = [
@@ -1778,7 +1782,9 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     Option<"allowFp16Dot", "allow-fp16-dot", "bool", "false",
            "Allow rounding promoted dot operands to FP16">,
     Option<"detachSoftmaxShift", "detach-softmax-shift", "bool", "false",
-           "Detach the common maximum in a finite row softmax before AD">
+           "Detach the common maximum in a finite row softmax before AD">,
+    ListOption<"discardOutput", "discard-output", "int64_t",
+               "Zero-based write-only pointer arguments to discard">
   ];
 }
 
@@ -1791,6 +1797,24 @@ def DetachTritonSoftmaxShiftPass : Pass<"detach-triton-softmax-shift", "mlir::Mo
     rounding in the derivative. Run remove-unnecessary-enzyme-ops after AD.
   }];
   let dependentDialects = ["mlir::enzyme::EnzymeDialect"];
+}
+
+def DiscardTritonOutputPass : Pass<"discard-triton-output", "mlir::ModuleOp"> {
+  let summary = "Elide stores to a caller-designated write-only scratch output";
+  let description = [{
+    Apply after combined reverse AD when the regenerated primal output is
+    unused. The caller guarantees that the selected argument refers to
+    exclusive, unobserved storage, disjoint from all other live memory. The
+    pass checks all uses of the argument and fails if it can be read, escape,
+    or participate in an atomic operation. The kernel ABI is preserved.
+    A subsequent canonicalize pass can remove unused address and value code.
+  }];
+  let options = [
+    Option<"function", "function", "std::string", "\"\"",
+           "Name of the TTIR function to specialize">,
+    Option<"argument", "argument", "int64_t", "-1",
+           "Zero-based pointer argument index in the generated kernel ABI">
+  ];
 }
 
 def SCFCPUify : Pass<"cpuify"> {
