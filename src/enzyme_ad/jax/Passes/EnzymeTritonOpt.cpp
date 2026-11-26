@@ -26,6 +26,7 @@
 namespace mlir::enzyme {
 #define GEN_PASS_DEF_ENZYMETRITONOPTPASS
 #define GEN_PASS_DEF_DETACHTRITONSOFTMAXSHIFTPASS
+#define GEN_PASS_DEF_DISCARDTRITONOUTPUTPASS
 #include "src/enzyme_ad/jax/Passes/Passes.h.inc"
 } // namespace mlir::enzyme
 
@@ -318,6 +319,22 @@ struct DetachSoftmaxShift : OpRewritePattern<arith::SubFOp> {
   }
 };
 
+struct DiscardOutputStore : OpRewritePattern<tt::StoreOp> {
+  DiscardOutputStore(MLIRContext *ctx, ArrayRef<Value> outputs)
+      : OpRewritePattern(ctx), outputs(outputs) {}
+
+  LogicalResult matchAndRewrite(tt::StoreOp op,
+                                PatternRewriter &rewriter) const override {
+    if (!llvm::is_contained(outputs, pointerRoot(op.getPtr())))
+      return failure();
+    rewriter.eraseOp(op);
+    return success();
+  }
+
+private:
+  SmallVector<Value> outputs;
+};
+
 using Options = enzyme::EnzymeTritonOptPassOptions;
 
 // Register the selected patterns together so a rewrite can expose matches
@@ -346,6 +363,21 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
 
   if (options.detachSoftmaxShift)
     patterns.add<DetachSoftmaxShift>(ctx);
+
+  SmallVector<Value> outputs;
+  for (int64_t index : options.discardOutput) {
+    if (index < 0 || index >= fn.getNumArguments() ||
+        !isa<tt::PointerType>(fn.getArgument(index).getType()))
+      return fn.emitError("expected a pointer argument at index ") << index;
+    Value arg = fn.getArgument(index);
+    if (Operation *op = findInvalidUse<tt::StoreOp>(arg))
+      return op->emitOpError("cannot discard output argument ")
+             << index << " of @" << fn.getName()
+             << ": expected only address construction and ordinary stores";
+    outputs.push_back(arg);
+  }
+  if (!outputs.empty())
+    patterns.add<DiscardOutputStore>(ctx, outputs);
 
   return success();
 }
@@ -388,6 +420,9 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
   if (options.allowFp16Dot)
     return module.emitError("allow-fp16-dot requires a function name");
 
+  if (!options.discardOutput.empty())
+    return module.emitError("discard-output requires a function name");
+
   WalkResult result = module.walk([&](tt::FuncOp fn) {
     if (!fn.isExternal() && failed(run(fn)))
       return WalkResult::interrupt();
@@ -412,6 +447,7 @@ struct EnzymeTritonOptPass final
     options.readonlyArgs.assign(readonlyArgs.begin(), readonlyArgs.end());
     options.allowFp16Dot = allowFp16Dot;
     options.detachSoftmaxShift = detachSoftmaxShift;
+    options.discardOutput.assign(discardOutput.begin(), discardOutput.end());
 
     if (failed(optimize(getOperation(), options)))
       signalPassFailure();
@@ -426,6 +462,19 @@ struct DetachTritonSoftmaxShiftPass final
     enzyme::EnzymeTritonOptPassOptions options;
     options.foldExpandedSum = false;
     options.detachSoftmaxShift = true;
+    if (failed(optimize(getOperation(), options)))
+      signalPassFailure();
+  }
+};
+
+struct DiscardTritonOutputPass final
+    : enzyme::impl::DiscardTritonOutputPassBase<DiscardTritonOutputPass> {
+  using Base::Base;
+  void runOnOperation() override {
+    enzyme::EnzymeTritonOptPassOptions options;
+    options.foldExpandedSum = false;
+    options.function = function;
+    options.discardOutput.push_back(argument);
     if (failed(optimize(getOperation(), options)))
       signalPassFailure();
   }
