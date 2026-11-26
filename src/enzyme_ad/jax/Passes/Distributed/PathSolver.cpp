@@ -947,7 +947,7 @@ FailureOr<Widened> widenPath(const FlatPlanUnit &unit,
     llvm::append_range(alphabet,
                        oneDigitChanges(incumbent, unit.getNumPositions()));
     alphabet = canonicalAlphabet(unit, alphabet, budget);
-    auto start = std::chrono::steady_clock::now();
+    [[maybe_unused]] auto start = std::chrono::steady_clock::now();
     FailureOr<Solution> trial = solvePath(unit, alphabet, pricing, budget);
     if (failed(trial))
       return failure();

@@ -269,8 +269,8 @@ MaskFrontiers::build(const FlatPlanUnit &unit, FrontierKey key) {
       (*store)->alphabet(solving, medianPricing, frontierKey.cap);
   if (failed(alphabet))
     return failure();
-  double alphabetSeconds = secondsSince(alphabetStart);
-  auto tablesStart = std::chrono::steady_clock::now();
+  [[maybe_unused]] double alphabetSeconds = secondsSince(alphabetStart);
+  [[maybe_unused]] auto tablesStart = std::chrono::steady_clock::now();
   FailureOr<PathTables> tables = PathTables::build(
       solving, alphabet->layouts, PathBudget{std::nullopt, frontierKey.cap},
       medianPricing);
@@ -284,7 +284,7 @@ MaskFrontiers::build(const FlatPlanUnit &unit, FrontierKey key) {
                    << " s, tables in " << secondsSince(tablesStart) << " s\n");
 
   for (auto [index, params] : llvm::enumerate(frontier->settings)) {
-    auto solveStart = std::chrono::steady_clock::now();
+    [[maybe_unused]] auto solveStart = std::chrono::steady_clock::now();
     PathPricing &pricing = pricingAt(setup, params);
     FailureOr<Solution> solution = solvePath(solving, *tables, pricing);
     if (failed(solution))
@@ -341,7 +341,7 @@ FailureOr<FrontierPrice> MaskFrontiers::price(const FlatPlanUnit &unit,
                                               const PathBudget &budget,
                                               const MeshCostParams &links) {
   // The timing covers finding the unit's key, which a memo hit pays too.
-  auto start = std::chrono::steady_clock::now();
+  [[maybe_unused]] auto start = std::chrono::steady_clock::now();
   [[maybe_unused]] size_t built = statistics.frontiers;
   const UnitKey *unitKey = nullptr;
   FailureOr<const MaskFrontier *> found = find(unit, budget, unitKey);

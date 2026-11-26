@@ -339,7 +339,7 @@ struct PrintFlatPlansPass
     }
 
     using Clock = std::chrono::steady_clock;
-    auto secondsSince = [](Clock::time_point start) {
+    [[maybe_unused]] auto secondsSince = [](Clock::time_point start) {
       return std::chrono::duration<double>(Clock::now() - start).count();
     };
     size_t formsBefore = forms->built();

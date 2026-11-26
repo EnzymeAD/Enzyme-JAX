@@ -196,7 +196,7 @@ struct PrintGuideStorePass
           lns::seedAlphabet(mask.lin, mask.lout, stand.getNumPositions());
       for (size_t setting : mask.settings) {
         lns::PathPricing &pricing = lns::pricingAt(setup, settings[setting]);
-        auto start = std::chrono::steady_clock::now();
+        [[maybe_unused]] auto start = std::chrono::steady_clock::now();
         // A family solve refines over injective layouts only, as the
         // guide store's refinement rounds do.
         FailureOr<lns::Widened> widened = lns::widenPath(

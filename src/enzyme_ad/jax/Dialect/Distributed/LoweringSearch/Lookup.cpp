@@ -48,7 +48,8 @@ FailureOr<UnitQuery> unitQuery(DerivationCache::Access &derivation,
   if (failed(described))
     return failure();
   InternedKey interned = internKey(derivation, op, described->description);
-  StringAttr kind = derivation.expander.key(interned.id).getKind();
+  [[maybe_unused]] StringAttr kind =
+      derivation.expander.key(interned.id).getKind();
   assert(getGrammarRegistry(kind.getContext()).lookup(kind.getValue()) &&
          "a unit's operator is of a grammar kind");
   Opinion opinion = opinionOfUnit(

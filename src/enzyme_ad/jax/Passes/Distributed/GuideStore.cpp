@@ -576,7 +576,7 @@ LogicalResult refinementRound(PoolBuild &build, ArrayRef<MaskSolves> masks,
                               const CostSetup &setup,
                               const StoreOptions &options, size_t round,
                               bool fromSeed) {
-  size_t degree = build.pool.getDegree();
+  [[maybe_unused]] size_t degree = build.pool.getDegree();
   for (const MaskSolves &mask : masks)
     for (auto [index, params] : llvm::enumerate(mask.settings)) {
       auto start = std::chrono::steady_clock::now();
@@ -593,7 +593,7 @@ LogicalResult refinementRound(PoolBuild &build, ArrayRef<MaskSolves> masks,
           return failure();
         alphabet = std::move(*own);
       }
-      double rankSeconds = secondsSince(start);
+      [[maybe_unused]] double rankSeconds = secondsSince(start);
       // Members replicate no mask digit.
       FailureOr<Widened> widened = widenPath(
           mask.standIn, alphabet, pricing,
@@ -622,7 +622,7 @@ LogicalResult refinementRound(PoolBuild &build, ArrayRef<MaskSolves> masks,
 FailureOr<PoolBuild> buildTopPool(const FlatPlanUnit &released,
                                   const CostSetup &setup,
                                   const StoreOptions &options) {
-  auto buildStart = std::chrono::steady_clock::now();
+  [[maybe_unused]] auto buildStart = std::chrono::steady_clock::now();
   ShapeKey shape = shapeKeyOf(released);
   size_t top = released.maskDigits.size();
   // Later rounds rank the pool, so a degree they can't rank is refused before
@@ -658,7 +658,7 @@ FailureOr<PoolsBuild> buildPools(const FlatPlanUnit &released,
   // From the degree below the top down to 1.
   std::vector<PoolBuild> lower;
   for (size_t degree : llvm::reverse(llvm::seq<size_t>(1, top))) {
-    auto start = std::chrono::steady_clock::now();
+    [[maybe_unused]] auto start = std::chrono::steady_clock::now();
     PoolBuild &build =
         lower.emplace_back(PoolBuild{projectedPool(topBuild->pool, degree)});
     build.projected = build.pool.getMembers().size();
@@ -941,8 +941,8 @@ FailureOr<Priced> GuideStore::price(const FlatPlanUnit &unit,
       FailureOr<GuideAlphabet> guide = alphabet(unit, pricing, *cap);
       if (failed(guide))
         return failure();
-      double alphabetSeconds = secondsSince(start);
-      auto solveStart = std::chrono::steady_clock::now();
+      [[maybe_unused]] double alphabetSeconds = secondsSince(start);
+      [[maybe_unused]] auto solveStart = std::chrono::steady_clock::now();
       FailureOr<Solution> solved =
           solvePath(unit, guide->layouts, pricing, capped);
       if (failed(solved))
@@ -953,7 +953,7 @@ FailureOr<Priced> GuideStore::price(const FlatPlanUnit &unit,
                  << guide->layouts.size() << " layouts in " << alphabetSeconds
                  << " s, solve in " << secondsSince(solveStart) << " s\n");
       if (level == 2) {
-        auto widenStart = std::chrono::steady_clock::now();
+        [[maybe_unused]] auto widenStart = std::chrono::steady_clock::now();
         FailureOr<Widened> widened =
             widenPath(unit, guide->layouts, pricing, capped,
                       options.levelTwoRounds, std::move(*solved));

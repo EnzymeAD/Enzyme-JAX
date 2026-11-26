@@ -234,7 +234,8 @@ void mapPositions(const FlatPlanUnit &unit, ArrayRef<Point> ends,
       shape.runTerms.back().push_back(index);
       for (Position position = 0; position < numPositions; ++position) {
         std::optional<PlanDigit> atom = atoms[position];
-        bool isConsumed = llvm::is_contained(consumed, position);
+        [[maybe_unused]] bool isConsumed =
+            llvm::is_contained(consumed, position);
         if (atom && llvm::is_contained(outputAtoms, *atom)) {
           assert(!(isDft && isConsumed) && "a dft transforms its run");
           next[position] = atom;
