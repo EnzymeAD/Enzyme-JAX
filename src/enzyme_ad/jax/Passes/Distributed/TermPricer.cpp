@@ -14,6 +14,58 @@
 
 namespace mlir::enzyme::distributed {
 
+void appendTermMeshDigits(std::vector<int64_t> &key, const TermMesh &mesh) {
+  key.push_back(mesh.digits.size());
+  for (const MeshDigit &digit : mesh.digits)
+    llvm::append_range(key, ArrayRef<int64_t>{static_cast<int64_t>(digit.axis),
+                                              digit.stride, digit.extent});
+}
+
+void appendTensorAssignment(std::vector<int64_t> &key,
+                            const TensorAssignment &tensor) {
+  key.push_back(tensor.dims.size());
+  for (ArrayRef<int64_t> extents : tensor.dims) {
+    key.push_back(extents.size());
+    llvm::append_range(key, extents);
+  }
+  key.push_back(tensor.layout.size());
+  for (std::optional<DigitPlace> place : tensor.layout) {
+    key.push_back(place ? place->dimension : -1);
+    key.push_back(place ? place->digit : -1);
+  }
+  key.push_back(tensor.localOrder.size());
+  for (ArrayRef<DigitPlace> places : tensor.localOrder) {
+    key.push_back(places.size());
+    for (DigitPlace place : places) {
+      key.push_back(place.dimension);
+      key.push_back(place.digit);
+    }
+  }
+}
+
+TermPricer::TermKey TermPricer::termKeyOf(KeyId key,
+                                          const TermAssignment &assignment) {
+  std::vector<int64_t> flattened;
+  appendTermMeshDigits(flattened, assignment.mesh);
+  for (ArrayRef<TensorAssignment> tensors :
+       {ArrayRef(assignment.inputs), ArrayRef(assignment.outputs)}) {
+    flattened.push_back(tensors.size());
+    for (const TensorAssignment &tensor : tensors)
+      appendTensorAssignment(flattened, tensor);
+  }
+  return {key, assignment.mesh.symbol.getAsOpaquePointer(),
+          std::move(flattened)};
+}
+
+std::string TermPricer::textKeyOf(MLIRContext *context, KeyId key,
+                                  const TermAssignment &assignment) const {
+  const CostSetup &setup = query.getSetup();
+  return sha256Hex("term " + std::to_string(key) + "\n" +
+                   mlir::debugString(printTermAssignment(context, assignment)) +
+                   "\n" + setup.backend->name().str() + "\n" +
+                   setup.target.cacheKey() + "\n" + meshStridesKey(setup));
+}
+
 TermPricer::TermPricer(CostSetup setup, llvm::StringRef dumpKernelModulesTo)
     : query(std::move(setup), dumpKernelModulesTo) {}
 
@@ -126,13 +178,21 @@ FailureOr<double> TermPricer::price(DerivationCache::Access &derivation,
   Location loc = maybeLoc.value_or(UnknownLoc::get(context));
   if (key.getKind() == "relayout")
     return emitError(loc) << "relayout terms are priced by the collective memo";
+  auto latencyOf = [&](const CostCache::TermEntry &entry) -> FailureOr<double> {
+    if (!entry.latency)
+      return emitError(loc) << "term can't be priced: " << entry.rejection;
+    return *entry.latency;
+  };
+  TermKey termKey = termKeyOf(id, assignment);
+  auto priced = pricedTerms.find(termKey);
+  if (priced != pricedTerms.end()) {
+    assert(priced->second.textKey == textKeyOf(context, id, assignment) &&
+           "a term's memo key covers everything its text key prints");
+    return latencyOf(priced->second.entry);
+  }
+
   CostCache &cache = getCostCache(context);
-  const CostSetup &setup = query.getSetup();
-  std::string cacheKey =
-      sha256Hex("term " + std::to_string(id) + "\n" +
-                mlir::debugString(printTermAssignment(context, assignment)) +
-                "\n" + setup.backend->name().str() + "\n" +
-                setup.target.cacheKey() + "\n" + meshStridesKey(setup));
+  std::string cacheKey = textKeyOf(context, id, assignment);
 
   std::optional<CostCache::TermEntry> entry = cache.lookupTerm(cacheKey);
   if (!entry) {
@@ -174,9 +234,13 @@ FailureOr<double> TermPricer::price(DerivationCache::Access &derivation,
     cache.insertTerm(cacheKey, computed);
     entry = std::move(computed);
   }
-  if (!entry->latency)
-    return emitError(loc) << "term can't be priced: " << entry->rejection;
-  return *entry->latency;
+  PricedTerm memoized;
+  memoized.entry = *entry;
+#ifndef NDEBUG
+  memoized.textKey = cacheKey;
+#endif
+  pricedTerms.emplace(std::move(termKey), std::move(memoized));
+  return latencyOf(*entry);
 }
 
 std::string termPricerKey(const CostSetup &setup) {

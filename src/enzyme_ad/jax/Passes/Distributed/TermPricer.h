@@ -5,7 +5,23 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Charges.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 
+#include <map>
+#include <tuple>
+#include <vector>
+
 namespace mlir::enzyme::distributed {
+
+// `mesh`'s digits appended to `key` as integers, (axis, stride, extent) each,
+// after their count. The mesh's symbol isn't integral, so callers key on it
+// apart.
+void appendTermMeshDigits(std::vector<int64_t> &key, const TermMesh &mesh);
+
+// `tensor` appended to `key` as integers: its dims, layout and local order,
+// each list after its length, so two different tensors never flatten alike.
+// With appendTermMeshDigits and the mesh's symbol it must cover every field
+// printTermAssignment prints: TermPricer's memo key relies on it.
+void appendTensorAssignment(std::vector<int64_t> &key,
+                            const TensorAssignment &tensor);
 
 // Prices the base case of a propagation key's term at an assignment, from the
 // key alone. The price is the one a plan containing the term at that assignment
@@ -17,9 +33,13 @@ namespace mlir::enzyme::distributed {
 // roles (keys peel their batch: a batch digit isn't a key axis, but a mesh
 // digit may hold one).
 //
-// Prices, rejections included, are memoized in the term level of the shared
-// CostCache. A KeyId only means something within the context's DerivationCache,
-// which lives as long as the CostCache.
+// Prices, rejections included, are memoized twice:
+// - in the pricer, by value (TermKey), so a repeated price neither prints nor
+//   hashes;
+// - in the term level of the shared CostCache, by the printed and hashed
+//   assignment, which other pricers of the setup also read.
+// A KeyId only means something within the context's DerivationCache, which
+// lives as long as the CostCache.
 //
 // Same threading as KernelCostQuery: single-threaded.
 class TermPricer {
@@ -73,7 +93,29 @@ public:
                                                  size_t meshDigit) const;
 
 private:
+  // A term by value: its key, its mesh's symbol, and its mesh digits, inputs
+  // and outputs flattened (appendTermMeshDigits, appendTensorAssignment),
+  // which together are everything printTermAssignment prints. The pricer's
+  // setup is fixed, so it needs no place in the key.
+  using TermKey = std::tuple<KeyId, const void *, std::vector<int64_t>>;
+  static TermKey termKeyOf(KeyId key, const TermAssignment &assignment);
+  // The CostCache's text key of `key`'s term at `assignment`.
+  std::string textKeyOf(MLIRContext *context, KeyId key,
+                        const TermAssignment &assignment) const;
+
+  // A memoized price, and in assertion builds the text key it was priced
+  // under, which every hit checks against its own: a TermKey that misses a
+  // printed field would map two assignments the text tells apart to one
+  // entry.
+  struct PricedTerm {
+    CostCache::TermEntry entry;
+#ifndef NDEBUG
+    std::string textKey;
+#endif
+  };
+
   KernelCostQuery query;
+  std::map<TermKey, PricedTerm> pricedTerms;
 };
 
 // The values a TermPricer's prices depend on, as the unit cache's key lists

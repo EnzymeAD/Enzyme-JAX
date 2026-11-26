@@ -154,44 +154,14 @@ PathPricing::PathPricing(const CostSetup &setup, const MeshCostParams &params,
       forms(forms ? std::move(forms) : std::make_shared<RelayoutForms>()),
       query(setup, params) {}
 
-namespace {
-
-// `tensor` flattened onto `key`: each list prefixed by its length, so two
-// different tensors never flatten alike.
-void appendTensor(std::vector<int64_t> &key, const TensorAssignment &tensor) {
-  key.push_back(tensor.dims.size());
-  for (ArrayRef<int64_t> extents : tensor.dims) {
-    key.push_back(extents.size());
-    llvm::append_range(key, extents);
-  }
-  key.push_back(tensor.layout.size());
-  for (std::optional<DigitPlace> place : tensor.layout) {
-    key.push_back(place ? place->dimension : -1);
-    key.push_back(place ? place->digit : -1);
-  }
-  key.push_back(tensor.localOrder.size());
-  for (ArrayRef<DigitPlace> places : tensor.localOrder) {
-    key.push_back(places.size());
-    for (DigitPlace place : places) {
-      key.push_back(place.dimension);
-      key.push_back(place.digit);
-    }
-  }
-}
-
-} // namespace
-
 RelayoutForms::Key RelayoutForms::keyOf(const TensorAssignment &from,
                                         const TensorAssignment &to,
                                         const TermMesh &termMesh,
                                         Type elementType) {
-  std::vector<int64_t> flattened{static_cast<int64_t>(termMesh.digits.size())};
-  for (const distributed::MeshDigit &digit : termMesh.digits)
-    llvm::append_range(flattened,
-                       ArrayRef<int64_t>{static_cast<int64_t>(digit.axis),
-                                         digit.stride, digit.extent});
-  appendTensor(flattened, from);
-  appendTensor(flattened, to);
+  std::vector<int64_t> flattened;
+  appendTermMeshDigits(flattened, termMesh);
+  appendTensorAssignment(flattened, from);
+  appendTensorAssignment(flattened, to);
   return {elementType.getAsOpaquePointer(),
           termMesh.symbol.getAsOpaquePointer(), std::move(flattened)};
 }
