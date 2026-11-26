@@ -1,9 +1,11 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/FlatPlan.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/GuideStore.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsCharges.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/MaskFrontier.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
@@ -11,6 +13,7 @@
 
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/FormatVariadic.h"
 
 #include <algorithm>
@@ -19,6 +22,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <vector>
 
 #define DEBUG_TYPE "print-guide-store"
@@ -53,10 +57,11 @@ struct PrintGuideStorePass
     shapes.clear();
     shapePools.clear();
     if (stage != "family" && stage != "pool" && stage != "degrees" &&
-        stage != "alphabet" && stage != "price" && stage != "frontier") {
+        stage != "alphabet" && stage != "price" && stage != "frontier" &&
+        stage != "charges") {
       moduleOp.emitError() << "unknown `stage` '" << stage
                            << "': expected `family`, `pool`, `degrees`, "
-                              "`alphabet`, `price` or `frontier`";
+                              "`alphabet`, `price`, `frontier` or `charges`";
       return signalPassFailure();
     }
     std::optional<PathPrune> parsedPrune = parsePathPrune(prune);
@@ -66,13 +71,13 @@ struct PrintGuideStorePass
       return signalPassFailure();
     }
     pathPrune = *parsedPrune;
-    if (stage == "frontier" && frontierSamples > 3) {
+    if ((stage == "frontier" || stage == "charges") && frontierSamples > 3) {
       moduleOp.emitError() << "`frontier-samples` "
                            << frontierSamples.getValue() << " is above 3";
       return signalPassFailure();
     }
     std::optional<int> doublings;
-    if (stage == "price" || stage == "frontier") {
+    if (stage == "price" || stage == "frontier" || stage == "charges") {
       if (stage == "price" && level > 2) {
         moduleOp.emitError()
             << "unknown `level` " << level.getValue() << ": expected 0, 1 or 2";
@@ -118,6 +123,11 @@ struct PrintGuideStorePass
     }
     if (stage == "frontier") {
       if (failed(printFrontiers(units, *setup, doublings)))
+        signalPassFailure();
+      return;
+    }
+    if (stage == "charges") {
+      if (failed(printCharges(moduleOp, units, *setup, doublings)))
         signalPassFailure();
       return;
     }
@@ -849,6 +859,151 @@ struct PrintGuideStorePass
     }
     for (auto [kernel, text] : llvm::zip_equal(kernels, texts))
       DistributedKernelOp(kernel).emitRemark() << text;
+    return success();
+  }
+
+  // A charge's value: six significant digits, so small per-byte rates keep
+  // their precision.
+  static auto formatValue(double value) { return llvm::format("%.6g", value); }
+
+  // A mask digit's cell, `<input>-><output>`, `-` for nothing held.
+  static std::string formatCell(const lns::Cell &cell) {
+    auto entry = [](std::optional<Position> position) {
+      return position ? std::to_string(*position) : std::string("-");
+    };
+    return entry(cell.first) + "->" + entry(cell.second);
+  }
+
+  static void printCharge(llvm::raw_ostream &os, const lns::Charge &charge,
+                          StringRef bytesName) {
+    os << " launches " << formatValue(charge.launches) << " rounds "
+       << formatValue(charge.rounds) << " " << bytesName << " "
+       << formatValue(charge.bytes);
+  }
+
+  // Reads each unit through one charge store (lns::ChargeStore) on the
+  // search's machine, in `order`, and prints per unit, in module order:
+  // - its (shape, degree)'s witnesses on the first unit read of it;
+  // - the base cases on the first unit whose reading or cells used them: the
+  //   witnessed cells' for F, then the unit's unwitnessed cells';
+  // - its cells and its estimate on the median link, or with `own-links` on
+  //   each mask digit's own;
+  // - with `frontier-references`, its mask frontier's price at the same links
+  //   within its tile times 2^`doublings` (0 when unset).
+  // A totals remark on the module gives the store's counters.
+  LogicalResult printCharges(ModuleOp moduleOp,
+                             ArrayRef<DistributedKernelOp> kernels,
+                             const CostSetup &setup,
+                             std::optional<int> doublings) {
+    std::vector<FlatPlanUnit> units;
+    SmallVector<lns::ShapeKey> unitShapes;
+    for (DistributedKernelOp kernel : kernels) {
+      FailureOr<FlatPlanUnit> unit = readUnit(kernel);
+      if (failed(unit))
+        return failure();
+      lns::ShapeKey shape = lns::shapeKeyOf(lns::releasedUnit(*unit));
+      shapeIndex(shape);
+      unitShapes.push_back(std::move(shape));
+      units.push_back(std::move(*unit));
+    }
+    FailureOr<lns::DigitProgram> program = lns::DigitProgram::build(moduleOp);
+    if (failed(program))
+      return failure();
+    lns::Machine machine = lns::Machine::build(
+        *findUniquePhysicalMesh(moduleOp), *program, lns::MachineOptions{});
+    lns::ChargeStore store(setup, machine, storeOptions());
+    MeshCostParams params = meshCostParamsFromPhysicalMesh(setup.mesh);
+    MeshCostParams links = ownLinks ? params : lns::atMedianLink(params);
+    lns::FrontierOptions frontierOptions;
+    frontierOptions.samples = frontierSamples;
+    frontierOptions.check = true;
+    lns::MaskFrontiers frontiers(setup, storeOptions(), frontierOptions);
+
+    std::set<std::pair<std::string, size_t>> printedDegrees;
+    std::set<std::pair<std::string, lns::Cell>> printedBases;
+    SmallVector<std::string> texts(units.size());
+    SmallVector<size_t> indices =
+        llvm::to_vector(llvm::seq<size_t>(0, units.size()));
+    if (order == "reverse")
+      std::reverse(indices.begin(), indices.end());
+    for (size_t index : indices) {
+      const FlatPlanUnit &unit = units[index];
+      const std::string &shape = unitShapes[index].text;
+      size_t degree = unit.maskDigits.size();
+      FailureOr<lns::UnitCharges> charges = store.read(unit);
+      if (failed(charges))
+        return failure();
+      const lns::ChargeStore::DegreeReading &read =
+          *store.degreeReading(shape, degree);
+      const lns::Reading &reading = read.reading;
+
+      llvm::raw_string_ostream os(texts[index]);
+      os << "guide store: charges shape " << shapeIndex(unitShapes[index])
+         << " degree " << degree << " tile " << lns::unreplicatedTile(unit)
+         << " witnesses " << read.witnesses.size() << " factor "
+         << formatValue(reading.factor) << " kernel-per-tile-byte "
+         << formatValue(reading.kernelPerTileByte);
+
+      SmallVector<lns::Cell> usedBases;
+      if (printedDegrees.insert({shape, degree}).second)
+        for (const lns::Witness &witness : read.witnesses) {
+          os << "\n  witness " << formatLayout(witness.lin) << " -> "
+             << formatLayout(witness.lout) << " tile " << witness.tile
+             << " kernel "
+             << formatLatency(witness.kernelPerTileByte * witness.tile)
+             << " relayouts " << formatLatency(witness.relayoutSeconds)
+             << " unshared-launches " << formatValue(witness.unsharedLaunches);
+          for (auto [digit, charge] : llvm::enumerate(witness.digits)) {
+            lns::Cell cell{witness.lin[digit], witness.lout[digit]};
+            os << "\n    digit " << digit << " cell " << formatCell(cell);
+            printCharge(os, charge, "bytes-per-tile-byte");
+            usedBases.push_back(cell);
+          }
+        }
+      for (const lns::UnitCharges::Digit &digit : charges->digits)
+        if (digit.base)
+          usedBases.push_back(digit.cell);
+      for (const lns::Cell &cell : usedBases) {
+        if (!printedBases.insert({shape, cell}).second)
+          continue;
+        const lns::Witness &base = *store.baseCase(shape, cell);
+        os << "\n  base " << formatCell(cell) << " tile " << base.tile
+           << " relayouts " << formatLatency(base.relayoutSeconds);
+        printCharge(os, base.digits.front(), "bytes-per-tile-byte");
+      }
+
+      for (auto [digitIndex, digit] : llvm::enumerate(charges->digits)) {
+        os << "\n  cell " << digitIndex << " " << formatCell(digit.cell) << " "
+           << (digit.base ? "base" : "seen");
+        printCharge(os, digit.charge, "bytes");
+        os << " link class " << machine.digitLevel[digit.meshDigit];
+      }
+      double exposed =
+          store.exposed(*charges, [&](unsigned meshDigit) -> lns::Link {
+            return ownLinks ? machine.link(meshDigit) : machine.medianLink();
+          });
+      os << "\n  estimate kernel " << formatLatency(charges->kernel)
+         << " exposed " << formatLatency(exposed);
+      if (frontierReferences) {
+        FailureOr<lns::FrontierPrice> price = frontiers.price(
+            unit, lns::tileBudget(unit, doublings.value_or(0)), links);
+        if (failed(price))
+          return failure();
+        os << "\n  frontier "
+           << (price->plan ? formatLatency(price->cost) : "no plan");
+      }
+    }
+    for (auto [kernel, text] : llvm::zip_equal(kernels, texts))
+      DistributedKernelOp(kernel).emitRemark() << text;
+    const lns::ChargeStats &stats = store.stats();
+    moduleOp.emitRemark() << "guide store: charges totals readings "
+                          << stats.readings << " witnesses " << stats.witnesses
+                          << " base-cases " << stats.baseCases << " solves "
+                          << stats.solves << " reads " << stats.reads;
+    DEBUG_WITH_TYPE("charge-store",
+                    llvm::dbgs() << "charge store: built in "
+                                 << stats.buildSeconds << " s, guide stores in "
+                                 << stats.storeSeconds << " s\n");
     return success();
   }
 

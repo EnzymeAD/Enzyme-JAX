@@ -1608,6 +1608,36 @@ def PrintGuideStorePass
     A `frontier-samples` above 3 is an error. Build times and per-price times
     are `-debug-only=mask-frontier` lines.
 
+    `stage=charges` reads each unit, in `order`, through one charge store
+    (lns::ChargeStore) on the search's machine:
+    - per (operator shape, degree), witnesses: the guide store's level-1
+      plans of the seed family's masks at the median link within each
+      stand-in's unreplicated tile, their relayout steps charged to their
+      mask digits;
+    - a cell (what a mask digit holds at the input and output) reads as its
+      witnesses' mean charge, and a cell no witness has as its degree-1 base
+      case times the factor F.
+    Per unit, in module order:
+
+      guide store: charges shape <i> degree <p> tile <bytes> witnesses <w> factor <F> kernel-per-tile-byte <x>
+        witness [<lin>] -> [<lout>] tile <bytes> kernel <ns> relayouts <ns> unshared-launches <n>
+          digit <d> cell <a>-><b> launches <l> rounds <r> bytes-per-tile-byte <y>
+        base <a>-><b> tile <bytes> relayouts <ns> launches <l> rounds <r> bytes-per-tile-byte <y>
+        cell <d> <a>-><b> <seen|base> launches <l> rounds <r> bytes <b> link class <c>
+        estimate kernel <ns> exposed <ns>
+        frontier <ns|no plan>
+
+    with `-` for a cell entry holding nothing. Witness lines print on the
+    first unit read of their (shape, degree); a base line prints on the first
+    unit that used it, for F (every witnessed cell's) or for one of its own
+    `base` cells. The estimate puts each mask digit on the
+    median link, or with `own-links` on its own mesh digit's link. `frontier`,
+    with `frontier-references` only, is the unit's mask frontier price at the
+    same links within its tile times 2^`tile-doublings` (0 when unset). A
+    `totals readings <n> witnesses <n> base-cases <n> solves <n> reads <n>`
+    remark on the module follows. The store's build times are
+    `-debug-only=charge-store` lines.
+
     `prune` (`on`, `off` or `check`, default `on`) is how every path solve of
     every stage visits a change's previous layouts (PathPrune, through
     lns::StoreOptions); under `check` a pruned and an unpruned DP that differ
@@ -1623,8 +1653,8 @@ def PrintGuideStorePass
   ];
   let options = [
     Option<"stage", "stage", "std::string", "\"family\"",
-           "What to print: `family`, `pool`, `degrees`, `alphabet`, `price` "
-           "or `frontier`">,
+           "What to print: `family`, `pool`, `degrees`, `alphabet`, `price`, "
+           "`frontier` or `charges`">,
     Option<"solve", "solve", "bool", "false",
            "Refine every family mask at each of its distinct link settings">,
     Option<"samples", "samples", "unsigned", "4",
@@ -1646,20 +1676,23 @@ def PrintGuideStorePass
     Option<"level", "level", "unsigned", "2",
            "The highest effort level `stage=price` prices at: 0, 1 or 2">,
     Option<"tileDoublings", "tile-doublings", "std::string", "\"\"",
-           "The byte budget of `stage=price` and `frontier` as a signed r: "
-           "each unit's unreplicated tile times 2^r; empty for no budget">,
+           "The byte budget of `stage=price` and `frontier`, and of "
+           "`charges`' frontier references, as a signed r: each unit's "
+           "unreplicated tile times 2^r; empty for no budget (0 for "
+           "`charges`)">,
     Option<"order", "order", "std::string", "\"forward\"",
-           "The order `stage=price` and `frontier` take units in: `forward` "
-           "or `reverse`">,
+           "The order `stage=price`, `frontier` and `charges` take units in: "
+           "`forward` or `reverse`">,
     Option<"ownLinks", "own-links", "bool", "false",
-           "Price `stage=price` and `frontier` at the mesh's own link "
-           "parameters">,
+           "Price `stage=price`, `frontier` and `charges` at the mesh's own "
+           "link parameters">,
     Option<"frontierSamples", "frontier-samples", "unsigned", "2",
            "Key-seeded link draws of each mask frontier besides the median "
            "link, at most 3">,
     Option<"frontierReferences", "frontier-references", "bool", "false",
            "Print `stage=frontier`'s `solve` and `level1` references, and "
-           "fail when a price lies below the full solve">,
+           "fail when a price lies below the full solve; print "
+           "`stage=charges`' `frontier` reference">,
     Option<"prune", "prune", "std::string", "\"on\"",
            "How every path solve visits a change's previous layouts: `on`, "
            "`off` or `check` (both, failing on any difference)">

@@ -477,6 +477,17 @@ public:
   PoolsBuild pools;
 };
 
+// The terms of `plan`, legal over `unit`, in plan order: a `run` term per run
+// at its kernel price (FlatPlanPricer::runPrices) and a `relayout` term per
+// kept relayout, priced at `params` with its steps (planSummary,
+// summaryTerms). `pricing` is pricingAt of `params`. Fails, with an error at
+// the unit's op, when either does.
+//
+// Takes the context's DerivationCache, so the caller must not hold it.
+FailureOr<std::vector<CostCache::UnitEntry::Term>>
+solvedPlanTerms(const FlatPlanUnit &unit, const FlatPlan &plan,
+                PathPricing &pricing, const MeshCostParams &params);
+
 } // namespace mlir::enzyme::distributed::lns
 
 #endif // ENZYME_AD_JAX_PASSES_DISTRIBUTED_GUIDE_STORE_H

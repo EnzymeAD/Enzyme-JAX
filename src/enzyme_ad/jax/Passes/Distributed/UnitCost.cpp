@@ -299,16 +299,8 @@ KernelCostQuery::solveGuideUnit(Operation *op, const TermAssignment &contract) {
   ++guideSolveStats.solves;
   guideSolveStats.widenings += *widenings;
 
-  lns::FlatPlanPricer runPricer(*unit, pricing);
-  FailureOr<SmallVector<double>> runKernels = runPricer.runPrices(*priced.plan);
-  if (failed(runKernels))
-    return failure();
-  FailureOr<lns::PlanSummary> summary =
-      lns::planSummary(*unit, *priced.plan, std::move(*runKernels), pricing);
-  if (failed(summary))
-    return failure();
   FailureOr<std::vector<CostCache::UnitEntry::Term>> terms =
-      lns::summaryTerms(*unit, *priced.plan, *summary, meshParams);
+      lns::solvedPlanTerms(*unit, *priced.plan, pricing, meshParams);
   if (failed(terms))
     return failure();
   double total = 0;

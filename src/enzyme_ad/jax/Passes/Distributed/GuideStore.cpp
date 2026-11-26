@@ -985,4 +985,18 @@ FailureOr<Priced> GuideStore::price(const FlatPlanUnit &unit,
   return priced;
 }
 
+FailureOr<std::vector<CostCache::UnitEntry::Term>>
+solvedPlanTerms(const FlatPlanUnit &unit, const FlatPlan &plan,
+                PathPricing &pricing, const MeshCostParams &params) {
+  FlatPlanPricer runPricer(unit, pricing);
+  FailureOr<SmallVector<double>> runKernels = runPricer.runPrices(plan);
+  if (failed(runKernels))
+    return failure();
+  FailureOr<PlanSummary> summary =
+      planSummary(unit, plan, std::move(*runKernels), pricing);
+  if (failed(summary))
+    return failure();
+  return summaryTerms(unit, plan, *summary, params);
+}
+
 } // namespace mlir::enzyme::distributed::lns
