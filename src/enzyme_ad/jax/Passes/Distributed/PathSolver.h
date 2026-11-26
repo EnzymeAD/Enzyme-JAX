@@ -5,6 +5,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/TermPricer.h"
 
+#include <array>
 #include <map>
 #include <memory>
 #include <optional>
@@ -164,12 +165,30 @@ private:
   std::map<Key, unsigned> contexts;
 };
 
-// The pattern of relaying `unit`'s input (or, with `isOutput`, its output)
-// from `from` to `to`, layouts over its mask digits, its context interned in
-// `forms`.
-ChangePattern changePattern(RelayoutForms &forms, const FlatPlanUnit &unit,
-                            bool isOutput, const Layout &from,
-                            const Layout &to);
+// The patterns of one unit's relayouts. A pattern reads of the unit, besides
+// the two layouts, only its mask digits' order by mesh digit and the side's
+// context, so those are computed once here: the order at construction, each
+// side's context (interned in `forms`) on first use. A solve or a ranking
+// prices many relayouts of one unit and keeps one of these for all of them.
+// Valid while the unit and `forms` live.
+class UnitChangePatterns {
+public:
+  UnitChangePatterns(const FlatPlanUnit &unit, RelayoutForms &forms);
+
+  // The pattern of relaying the unit's input (or, with `isOutput`, its output)
+  // from `from` to `to`, layouts over its mask digits.
+  ChangePattern of(bool isOutput, const Layout &from, const Layout &to);
+
+  const FlatPlanUnit &getUnit() const { return unit; }
+
+private:
+  const FlatPlanUnit &unit;
+  RelayoutForms &forms;
+  // The unit's mask digits (indices into its layouts) in mesh-digit order.
+  SmallVector<size_t, 8> meshDigitOrder;
+  // Per side, input then output.
+  std::array<std::optional<unsigned>, 2> contexts;
+};
 
 class RunColumnCache;
 
@@ -205,13 +224,17 @@ struct PathPricing {
               RelayoutKey relayoutKey = RelayoutKey::On);
 
   // The relayout of `unit`'s input held at `from` to it held at `to`, 0 when
-  // they are equal.
+  // they are equal. `patterns`, when given, is the unit's over this pricing's
+  // `forms`; without it each call computes the pattern afresh.
   FailureOr<double> change(const FlatPlanUnit &unit, const Layout &from,
-                           const Layout &to);
+                           const Layout &to,
+                           UnitChangePatterns *patterns = nullptr);
   // The relayouts from the contract's input to `layout`, and from `layout` to
-  // the contract's output.
-  FailureOr<double> enter(const FlatPlanUnit &unit, const Layout &layout);
-  FailureOr<double> leave(const FlatPlanUnit &unit, const Layout &layout);
+  // the contract's output. `patterns` as for `change`.
+  FailureOr<double> enter(const FlatPlanUnit &unit, const Layout &layout,
+                          UnitChangePatterns *patterns = nullptr);
+  FailureOr<double> leave(const FlatPlanUnit &unit, const Layout &layout,
+                          UnitChangePatterns *patterns = nullptr);
 
   // The normal forms of the relayouts change, enter and leave price, from
   // `forms`: none when nothing moves, as between equal layouts. Under
@@ -240,9 +263,11 @@ private:
   // The price at this pricing's setting, memoized, and the normal form from
   // `forms`, of relaying `unit`'s input (or, with `isOutput`, its output) from
   // `from` to `to`, layouts over its mask digits whose tensors are `tensors`.
+  // `patterns` as for `change`.
   FailureOr<double> relayout(const FlatPlanUnit &unit, bool isOutput,
                              const Layout &from, const Layout &to,
-                             RelayoutForms::TensorsFn tensors);
+                             RelayoutForms::TensorsFn tensors,
+                             UnitChangePatterns *patterns = nullptr);
   FailureOr<Form> form(const FlatPlanUnit &unit, bool isOutput,
                        const Layout &from, const Layout &to,
                        RelayoutForms::TensorsFn tensors);
@@ -404,6 +429,8 @@ private:
   TableReuse tables;
   // The unit's run key's columns; null under TableReuse::Off.
   RunColumns *columns = nullptr;
+  // The relayout patterns of every plan this pricer prices.
+  UnitChangePatterns patterns;
   std::map<std::pair<Point, Point>, std::unique_ptr<RunProbe>> probes;
 };
 

@@ -238,17 +238,24 @@ unsigned RelayoutForms::context(const FlatPlanUnit &unit, bool isOutput) {
   return contexts.try_emplace(std::move(key), contexts.size()).first->second;
 }
 
-ChangePattern changePattern(RelayoutForms &forms, const FlatPlanUnit &unit,
-                            bool isOutput, const Layout &from,
-                            const Layout &to) {
-  // The unit's mask digits in mesh-digit order.
-  SmallVector<size_t, 8> order(unit.maskDigits.size());
-  std::iota(order.begin(), order.end(), 0);
-  llvm::sort(order, [&](size_t first, size_t second) {
+UnitChangePatterns::UnitChangePatterns(const FlatPlanUnit &unit,
+                                       RelayoutForms &forms)
+    : unit(unit), forms(forms), meshDigitOrder(unit.maskDigits.size()) {
+  std::iota(meshDigitOrder.begin(), meshDigitOrder.end(), 0);
+  llvm::sort(meshDigitOrder, [&](size_t first, size_t second) {
     return unit.maskDigits[first] < unit.maskDigits[second];
   });
+}
+
+ChangePattern UnitChangePatterns::of(bool isOutput, const Layout &from,
+                                     const Layout &to) {
+  // Interned on first use, so contexts get their ids in the order relayouts
+  // first meet them.
+  std::optional<unsigned> &context = contexts[isOutput];
+  if (!context)
+    context = forms.context(unit, isOutput);
   ChangePattern pattern;
-  pattern.context = forms.context(unit, isOutput);
+  pattern.context = *context;
   SmallVector<Position, 16> seen;
   auto label = [&](std::optional<Position> position) -> int8_t {
     if (!position)
@@ -261,7 +268,7 @@ ChangePattern changePattern(RelayoutForms &forms, const FlatPlanUnit &unit,
     return static_cast<int8_t>(found - seen.begin());
   };
   for (const Layout *layout : {&from, &to})
-    for (size_t maskIndex : order)
+    for (size_t maskIndex : meshDigitOrder)
       pattern.labels.push_back(label((*layout)[maskIndex]));
   return pattern;
 }
@@ -373,9 +380,9 @@ PathPricing::form(const FlatPlanUnit &unit, bool isOutput, const Layout &from,
   if (relayoutKey == RelayoutKey::Check &&
       failed(relayout(unit, isOutput, from, to, tensors)))
     return failure();
-  FailureOr<const RelayoutForms::PatternForm *> patternForm =
-      forms->form(query, changePattern(*forms, unit, isOutput, from, to),
-                  tensors, unit.contract.mesh, unitElementType(unit), unit.op);
+  FailureOr<const RelayoutForms::PatternForm *> patternForm = forms->form(
+      query, UnitChangePatterns(unit, *forms).of(isOutput, from, to), tensors,
+      unit.contract.mesh, unitElementType(unit), unit.op);
   if (failed(patternForm))
     return failure();
   return &(*patternForm)->form;
@@ -383,12 +390,17 @@ PathPricing::form(const FlatPlanUnit &unit, bool isOutput, const Layout &from,
 
 FailureOr<double> PathPricing::relayout(const FlatPlanUnit &unit, bool isOutput,
                                         const Layout &from, const Layout &to,
-                                        RelayoutForms::TensorsFn tensors) {
+                                        RelayoutForms::TensorsFn tensors,
+                                        UnitChangePatterns *patterns) {
   if (relayoutKey == RelayoutKey::Off) {
     auto [fromTensor, toTensor] = tensors();
     return priceByFullKey(unit, fromTensor, toTensor);
   }
-  ChangePattern pattern = changePattern(*forms, unit, isOutput, from, to);
+  assert((!patterns || &patterns->getUnit() == &unit) &&
+         "the patterns are the priced unit's");
+  ChangePattern pattern =
+      patterns ? patterns->of(isOutput, from, to)
+               : UnitChangePatterns(unit, *forms).of(isOutput, from, to);
   auto found = patternPrices.find(pattern);
   if (found != patternPrices.end() && relayoutKey == RelayoutKey::On)
     return found->second;
@@ -449,23 +461,29 @@ leaveTensors(const FlatPlanUnit &unit, const Layout &layout) {
 } // namespace
 
 FailureOr<double> PathPricing::change(const FlatPlanUnit &unit,
-                                      const Layout &from, const Layout &to) {
+                                      const Layout &from, const Layout &to,
+                                      UnitChangePatterns *patterns) {
   if (from == to)
     return 0.0;
-  return relayout(unit, /*isOutput=*/false, from, to,
-                  [&] { return changeTensors(unit, from, to); });
+  return relayout(
+      unit, /*isOutput=*/false, from, to,
+      [&] { return changeTensors(unit, from, to); }, patterns);
 }
 
 FailureOr<double> PathPricing::enter(const FlatPlanUnit &unit,
-                                     const Layout &layout) {
-  return relayout(unit, /*isOutput=*/false, unit.lin, layout,
-                  [&] { return enterTensors(unit, layout); });
+                                     const Layout &layout,
+                                     UnitChangePatterns *patterns) {
+  return relayout(
+      unit, /*isOutput=*/false, unit.lin, layout,
+      [&] { return enterTensors(unit, layout); }, patterns);
 }
 
 FailureOr<double> PathPricing::leave(const FlatPlanUnit &unit,
-                                     const Layout &layout) {
-  return relayout(unit, /*isOutput=*/true, layout, unit.lout,
-                  [&] { return leaveTensors(unit, layout); });
+                                     const Layout &layout,
+                                     UnitChangePatterns *patterns) {
+  return relayout(
+      unit, /*isOutput=*/true, layout, unit.lout,
+      [&] { return leaveTensors(unit, layout); }, patterns);
 }
 
 FailureOr<PathPricing::Form> PathPricing::changeForm(const FlatPlanUnit &unit,
@@ -1016,7 +1034,8 @@ FlatPlanPricer::FlatPlanPricer(const FlatPlanUnit &unit, PathPricing &pricing,
                                TableReuse tables)
     : unit(unit), pricing(pricing), tables(tables),
       columns(tables == TableReuse::Off ? nullptr
-                                        : &pricing.runColumns->of(unit)) {}
+                                        : &pricing.runColumns->of(unit)),
+      patterns(unit, *pricing.forms) {}
 
 FlatPlanPricer::~FlatPlanPricer() = default;
 
@@ -1100,15 +1119,17 @@ FailureOr<double> FlatPlanPricer::price(const FlatPlan &plan) {
   double total = 0;
   for (double run : *runs)
     total += run;
-  FailureOr<double> enter = pricing.enter(unit, plan.runs.front().layout);
-  FailureOr<double> leave = pricing.leave(unit, plan.runs.back().layout);
+  FailureOr<double> enter =
+      pricing.enter(unit, plan.runs.front().layout, &patterns);
+  FailureOr<double> leave =
+      pricing.leave(unit, plan.runs.back().layout, &patterns);
   if (failed(enter) || failed(leave))
     return failure();
   total += *enter + *leave;
   for (auto [previous, next] :
        llvm::zip(plan.runs, llvm::drop_begin(plan.runs))) {
     FailureOr<double> change =
-        pricing.change(unit, previous.layout, next.layout);
+        pricing.change(unit, previous.layout, next.layout, &patterns);
     if (failed(change))
       return failure();
     total += *change;
@@ -1300,9 +1321,9 @@ public:
   // as changes are priced.
   ChangeStep(const FlatPlanUnit &unit, const PathTables &tables,
              ArrayRef<double> consumed, PathPricing &pricing,
-             MutableArrayRef<double> changePrices)
+             UnitChangePatterns &patterns, MutableArrayRef<double> changePrices)
       : unit(unit), tables(tables), consumed(consumed), pricing(pricing),
-        changePrices(changePrices),
+        patterns(patterns), changePrices(changePrices),
         floor(minimumMovePrice(pricing.query.getMeshParams())),
         previousOrder(llvm::to_vector(llvm::seq<size_t>(0, consumed.size()))) {
     llvm::sort(previousOrder, [&](size_t first, size_t second) {
@@ -1394,8 +1415,8 @@ private:
             : &changePrices[previous * tables.alphabet.size() + target];
     if (known && !std::isnan(*known))
       return *known;
-    FailureOr<double> price = pricing.change(unit, tables.alphabet[previous],
-                                             tables.alphabet[target]);
+    FailureOr<double> price = pricing.change(
+        unit, tables.alphabet[previous], tables.alphabet[target], &patterns);
     assert(
         (failed(price) || *price >= floor || isSliceSource(previous, target)) &&
         "a change that moves data costs at least minimumMovePrice");
@@ -1412,6 +1433,7 @@ private:
   const PathTables &tables;
   ArrayRef<double> consumed;
   PathPricing &pricing;
+  UnitChangePatterns &patterns;
   MutableArrayRef<double> changePrices;
   double floor;
   SmallVector<size_t> previousOrder;
@@ -1435,11 +1457,12 @@ FailureOr<Solution> solvePath(const FlatPlanUnit &unit,
       none.changesPruned = 0;
     return none;
   }
+  UnitChangePatterns patterns(unit, *pricing.forms);
   // The ends depend on links, so they are priced here at the setting.
   SmallVector<double> enter, leave;
   for (const Layout &layout : alphabet) {
-    FailureOr<double> entered = pricing.enter(unit, layout);
-    FailureOr<double> left = pricing.leave(unit, layout);
+    FailureOr<double> entered = pricing.enter(unit, layout, &patterns);
+    FailureOr<double> left = pricing.leave(unit, layout, &patterns);
     if (failed(entered) || failed(left))
       return failure();
     enter.push_back(*entered);
@@ -1491,7 +1514,8 @@ FailureOr<Solution> solvePath(const FlatPlanUnit &unit,
     } else {
       // Either search gives each relaid state's least (cost, previous layout)
       // (ChangeStep).
-      ChangeStep step(unit, tables, consumed[point], pricing, changePrices);
+      ChangeStep step(unit, tables, consumed[point], pricing, patterns,
+                      changePrices);
       for (size_t layout = 0; layout < numLayouts; ++layout) {
         FailureOr<ChangeInto> into =
             prune == PathPrune::Off ? step.everyPrevious(layout, changesPriced)
