@@ -180,6 +180,24 @@ enum class RelayoutKey {
 // "check". Returns nullopt for any other text.
 std::optional<RelayoutKey> parseRelayoutKey(llvm::StringRef text);
 
+// Where a path solve's tables and an alphabet ranking's FlatPlanPricer take
+// run prices from. Every mode gives the same prices while a run's price
+// doesn't depend on the contract's ends (see lns::RunColumns).
+enum class TableReuse {
+  // From the setup's RunColumns, shared by every unit of a run key.
+  On,
+  // Priced for each table and each pricer afresh.
+  Off,
+  // On, and also afresh, failing at the unit where a table's alphabet, slice
+  // sources or any run price, or a ranked run's price, differ, or where a run
+  // lays out its terms otherwise.
+  Check,
+};
+
+// `tables` and `path-tables` option values: "on", "off" and "check". Returns
+// nullopt for any other text.
+std::optional<TableReuse> parseTableReuse(llvm::StringRef text);
+
 // How UnitPlans::Guide prices a unit. The defaults are untuned.
 struct GuideUnitOptions {
   // The byte budget is the unit's unreplicated tile times 2^budgetDoublings
@@ -199,6 +217,8 @@ struct GuideUnitOptions {
   PathPrune prune = PathPrune::On;
   // Solve mode's relayout pricing (lns::StoreOptions::relayoutKey).
   RelayoutKey relayoutKey = RelayoutKey::On;
+  // Solve mode's run prices (lns::StoreOptions::tables).
+  TableReuse tables = TableReuse::On;
 };
 
 // Why `options` are out of range for an option the user gave

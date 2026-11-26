@@ -307,6 +307,16 @@ std::optional<RelayoutKey> parseRelayoutKey(llvm::StringRef text) {
   return std::nullopt;
 }
 
+std::optional<TableReuse> parseTableReuse(llvm::StringRef text) {
+  if (text == "on")
+    return TableReuse::On;
+  if (text == "off")
+    return TableReuse::Off;
+  if (text == "check")
+    return TableReuse::Check;
+  return std::nullopt;
+}
+
 KernelCostQuery::KernelCostQuery(CostSetup setup,
                                  llvm::StringRef dumpKernelModulesTo,
                                  UnitPlans unitPlans, bool checkUnitPrices,

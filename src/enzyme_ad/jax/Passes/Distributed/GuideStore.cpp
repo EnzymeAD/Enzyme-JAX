@@ -265,11 +265,12 @@ struct OwnedPathPricing {
   OwnedPathPricing(const CostSetup &setup, const MeshCostParams &params,
                    std::shared_ptr<TermPricer> termPricer,
                    std::shared_ptr<RelayoutForms> forms,
+                   std::shared_ptr<RunColumnCache> runColumns,
                    RelayoutKey relayoutKey)
       : module(ModuleOp::create(
             UnknownLoc::get(PhysicalMeshOp(setup.mesh).getContext()))),
         pricing(cloneInto(*module, setup), params, std::move(termPricer),
-                std::move(forms), relayoutKey) {}
+                std::move(forms), std::move(runColumns), relayoutKey) {}
 
   static CostSetup cloneInto(ModuleOp module, const CostSetup &setup) {
     OpBuilder builder = OpBuilder::atBlockBegin(module.getBody());
@@ -282,7 +283,22 @@ struct OwnedPathPricing {
   PathPricing pricing;
 };
 
+// `setup`'s RunColumnCache, which every pricingAt pricing of the setup
+// shares: run prices are link-free. The probes it keeps own their IR.
+std::shared_ptr<RunColumnCache> runColumnsOf(const CostSetup &setup) {
+  return std::static_pointer_cast<RunColumnCache>(
+      getSetupStates(PhysicalMeshOp(setup.mesh).getContext())
+          .getOrCreate("run columns\n" + termPricerKey(setup),
+                       []() -> std::shared_ptr<void> {
+                         return std::make_shared<RunColumnCache>();
+                       }));
+}
+
 } // namespace
+
+RunColumnCache::Counts runColumnCounts(const CostSetup &setup) {
+  return runColumnsOf(setup)->counts();
+}
 
 PathPricing &pricingAt(const CostSetup &setup, const MeshCostParams &params,
                        RelayoutKey relayoutKey) {
@@ -300,10 +316,11 @@ PathPricing &pricingAt(const CostSetup &setup, const MeshCostParams &params,
           "relayout forms\n" + setupKey, []() -> std::shared_ptr<void> {
             return std::make_shared<RelayoutForms>();
           }));
+  std::shared_ptr<RunColumnCache> runColumns = runColumnsOf(setup);
   std::shared_ptr<void> state =
       states.getOrCreate(key, [&]() -> std::shared_ptr<void> {
-        return std::make_shared<OwnedPathPricing>(setup, params, termPricer,
-                                                  forms, relayoutKey);
+        return std::make_shared<OwnedPathPricing>(
+            setup, params, termPricer, forms, runColumns, relayoutKey);
       });
   return static_cast<OwnedPathPricing *>(state.get())->pricing;
 }
@@ -435,8 +452,10 @@ FlatPlan Pool::placed(size_t member, ArrayRef<size_t> slots,
   return placedOn(members[member], slots, numDigits);
 }
 
-FailureOr<SmallVector<RankedMember>>
-Pool::ranked(const FlatPlanUnit &unit, PathPricing &pricing, size_t top) const {
+FailureOr<SmallVector<RankedMember>> Pool::ranked(const FlatPlanUnit &unit,
+                                                  PathPricing &pricing,
+                                                  size_t top,
+                                                  TableReuse tables) const {
   size_t numDigits = unit.maskDigits.size();
   assert(numDigits >= degree &&
          "members are placed on a unit of their degree or more");
@@ -444,7 +463,7 @@ Pool::ranked(const FlatPlanUnit &unit, PathPricing &pricing, size_t top) const {
     return failure();
   SmallVector<SmallVector<size_t>> placements =
       injectiveMaps(degree, numDigits);
-  FlatPlanPricer pricer(unit, pricing);
+  FlatPlanPricer pricer(unit, pricing, tables);
   SmallVector<RankedMember> ranking;
   for (size_t member = 0; member < members.size(); ++member) {
     RankedMember &best = ranking.emplace_back(RankedMember{
@@ -469,11 +488,12 @@ Pool::ranked(const FlatPlanUnit &unit, PathPricing &pricing, size_t top) const {
 
 FailureOr<SmallVector<Layout>> ownAlphabet(const Pool &pool,
                                            const FlatPlanUnit &unit,
-                                           PathPricing &pricing, size_t top) {
+                                           PathPricing &pricing, size_t top,
+                                           TableReuse tables) {
   assert(pool.getDegree() == unit.maskDigits.size() &&
          "the own alphabet comes from the unit's degree's pool");
   FailureOr<SmallVector<RankedMember>> ranking =
-      pool.ranked(unit, pricing, top);
+      pool.ranked(unit, pricing, top, tables);
   if (failed(ranking))
     return failure();
   SmallVector<Layout> layouts{unit.lin, unit.lout};
@@ -590,7 +610,8 @@ LogicalResult refinementRound(PoolBuild &build, ArrayRef<MaskSolves> masks,
             seedAlphabet(mask.lin, mask.lout, mask.standIn.getNumPositions());
       } else {
         FailureOr<SmallVector<Layout>> own =
-            ownAlphabet(build.pool, mask.standIn, pricing, options.topMembers);
+            ownAlphabet(build.pool, mask.standIn, pricing, options.topMembers,
+                        options.tables);
         if (failed(own))
           return failure();
         alphabet = std::move(*own);
@@ -600,7 +621,7 @@ LogicalResult refinementRound(PoolBuild &build, ArrayRef<MaskSolves> masks,
       FailureOr<Widened> widened = widenPath(
           mask.standIn, alphabet, pricing,
           PathBudget{std::nullopt, /*maxReplicated=*/0}, options.widenRounds,
-          /*first=*/std::nullopt, options.prune);
+          /*first=*/std::nullopt, options.prune, options.tables);
       if (failed(widened))
         return failure();
       ++build.solves;
@@ -692,10 +713,10 @@ FailureOr<PoolsBuild> buildPools(const FlatPlanUnit &released,
 FailureOr<SmallVector<EmbeddedMember>> embedded(const Pool &lower,
                                                 const FlatPlanUnit &unit,
                                                 PathPricing &pricing,
-                                                size_t top) {
+                                                size_t top, TableReuse tables) {
   assert(lower.getDegree() < unit.maskDigits.size() &&
          "a lower degree's members are embedded on a unit of a higher one");
-  return lower.ranked(unit, pricing, top);
+  return lower.ranked(unit, pricing, top, tables);
 }
 
 SmallVector<Layout> embeddedLayouts(const Pool &lower,
@@ -746,8 +767,9 @@ FailureOr<GuideAlphabet> guideAlphabet(const PoolsBuild &pools,
     return alphabet;
   }
 
-  FailureOr<SmallVector<Layout>> own = ownAlphabet(
-      pools.degrees[degree - 1].pool, unit, pricing, options.topMembers);
+  FailureOr<SmallVector<Layout>> own =
+      ownAlphabet(pools.degrees[degree - 1].pool, unit, pricing,
+                  options.topMembers, options.tables);
   if (failed(own))
     return failure();
   alphabet.own = own->size();
@@ -757,7 +779,7 @@ FailureOr<GuideAlphabet> guideAlphabet(const PoolsBuild &pools,
          ++lower) {
       const Pool &pool = pools.degrees[lower - 1].pool;
       FailureOr<SmallVector<EmbeddedMember>> members =
-          embedded(pool, unit, pricing, options.embedded);
+          embedded(pool, unit, pricing, options.embedded, options.tables);
       if (failed(members))
         return failure();
       SmallVector<Layout> layouts = embeddedLayouts(pool, *members, degree);
@@ -927,15 +949,15 @@ FailureOr<Priced> GuideStore::price(const FlatPlanUnit &unit,
   std::optional<Solution> solution;
   if (degree == 0) {
     // everyLayout's one layout of an empty mask; there is no member to place.
-    FailureOr<Solution> solved =
-        solvePath(unit, {Layout()}, pricing, capped, options.prune);
+    FailureOr<Solution> solved = solvePath(unit, {Layout()}, pricing, capped,
+                                           options.prune, options.tables);
     if (failed(solved))
       return failure();
     solution = std::move(*solved);
   } else {
     const Pool &pool = pools.degrees[degree - 1].pool;
     FailureOr<SmallVector<RankedMember>> cheapest =
-        pool.ranked(unit, pricing, /*top=*/1);
+        pool.ranked(unit, pricing, /*top=*/1, options.tables);
     if (failed(cheapest))
       return failure();
     // Members replicate nothing, so the cheapest fits any budget with a cap.
@@ -948,8 +970,8 @@ FailureOr<Priced> GuideStore::price(const FlatPlanUnit &unit,
         return failure();
       [[maybe_unused]] double alphabetSeconds = secondsSince(start);
       [[maybe_unused]] auto solveStart = std::chrono::steady_clock::now();
-      FailureOr<Solution> solved =
-          solvePath(unit, guide->layouts, pricing, capped, options.prune);
+      FailureOr<Solution> solved = solvePath(
+          unit, guide->layouts, pricing, capped, options.prune, options.tables);
       if (failed(solved))
         return failure();
       LLVM_DEBUG(llvm::dbgs()
@@ -961,7 +983,7 @@ FailureOr<Priced> GuideStore::price(const FlatPlanUnit &unit,
         [[maybe_unused]] auto widenStart = std::chrono::steady_clock::now();
         FailureOr<Widened> widened = widenPath(
             unit, guide->layouts, pricing, capped, options.levelTwoRounds,
-            std::move(*solved), options.prune);
+            std::move(*solved), options.prune, options.tables);
         if (failed(widened))
           return failure();
         LLVM_DEBUG(llvm::dbgs()
@@ -989,8 +1011,9 @@ FailureOr<Priced> GuideStore::price(const FlatPlanUnit &unit,
 
 FailureOr<std::vector<CostCache::UnitEntry::Term>>
 solvedPlanTerms(const FlatPlanUnit &unit, const FlatPlan &plan,
-                PathPricing &pricing, const MeshCostParams &params) {
-  FlatPlanPricer runPricer(unit, pricing);
+                PathPricing &pricing, const MeshCostParams &params,
+                TableReuse tables) {
+  FlatPlanPricer runPricer(unit, pricing, tables);
   FailureOr<SmallVector<double>> runKernels = runPricer.runPrices(plan);
   if (failed(runKernels))
     return failure();

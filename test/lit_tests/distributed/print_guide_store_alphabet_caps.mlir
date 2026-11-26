@@ -1,6 +1,8 @@
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-guide-store="stage=alphabet rounds=1 samples=0 widen-rounds=1 cap=0" %s 2>&1 >/dev/null | FileCheck --check-prefix=CAP0 %s
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-guide-store="stage=alphabet rounds=1 samples=0 widen-rounds=1 cap=1 embedded=2" %s 2> %t >/dev/null
 // RUN: FileCheck --check-prefix=CAP1 %s < %t
+// RUN: enzymexlamlir-opt --verify-each --distributed-print-guide-store="stage=alphabet rounds=1 samples=0 widen-rounds=1 cap=1 embedded=2 tables=check" %s 2> %t.check >/dev/null
+// RUN: diff %t %t.check
 // RUN: awk '/ guide store: shape / { for (i = 1; i <= NF; i++) { if ($i == "degree") p = $(i + 1); if ($i == "cap") cap = $(i + 1); if ($i == "layouts") total = $(i + 1); if ($i == "own") own = $(i + 1); if ($i == "gathered") gathered = $(i + 1) } match($0, / in \[[^]]*\]/); split(substr($0, RSTART + 5, RLENGTH - 6), lin, " "); match($0, / out \[[^]]*\]/); split(substr($0, RSTART + 6, RLENGTH - 7), lout, " ") } / embedded [0-9]+: layouts / { q = $2; sub(":", "", q); degrees = degrees " " q; parts += $NF } / embedded [0-9]+ member / { if (++members[$2] > most) most = members[$2]; key = NR; maps[key] = 1; for (i = p - $2 + 1; i <= p; i++) maps[key] *= i; reprice = $NF + 0 } / placement \[/ { placed[key]++; if ($NF + 0 < reprice) cheaper++ } / layout \[/ { listed++; match($0, /\[[^]]*\]/); split(substr($0, RSTART + 1, RLENGTH - 2), entry, " "); dashes = 0; for (d = 1; d <= p; d++) if (entry[d] == "-") dashes++; if ($(NF - 1) == "embedded") { if (dashes != p - $NF) badEmbedded++ } else if ($NF == "gathered") { onIn = 1; onOut = 1; for (d = 1; d <= p; d++) if (entry[d] != "-") { if (entry[d] != lin[d]) onIn = 0; if (entry[d] != lout[d]) onOut = 0 } if (dashes > cap || (!onIn && !onOut)) badGathered++ } else if (dashes) replicatedOwn++ } END { for (k in maps) if (placed[k] != maps[k]) badPlacements++; print "degree", p, "cap", cap, "layouts", total, "listed", listed, "embedded" degrees, "most", most + 0, "bad placements", badPlacements + 0, "cheaper", cheaper + 0, "covered", (own + parts + gathered >= total), "bad embedded", badEmbedded + 0, "bad gathered", badGathered + 0, "replicated own", replicatedOwn + 0 }' %t | FileCheck --check-prefix=CAP1-LAYOUTS %s
 
 // The 2x2x2 unit of print_guide_store_alphabet.mlir under a smaller cap,
@@ -18,6 +20,8 @@
 // CAP1-NOT: embedded 1
 // CAP1: embedded 2: layouts {{[1-9][0-9]*}}
 // CAP1-NOT: embedded 1
+// Under tables=check every ranking and table compares its shared run prices
+// with the unit's own, and the print is the default's to the byte.
 // CAP1-LAYOUTS: degree 3 cap 1 layouts [[LAYOUTS:[1-9][0-9]*]] listed [[LAYOUTS]] embedded 2 most 2 bad placements 0 cheaper 0 covered 1 bad embedded 0 bad gathered 0 replicated own 0
 
 !p0 = !distributed.physical_comm_axis<2, 4>

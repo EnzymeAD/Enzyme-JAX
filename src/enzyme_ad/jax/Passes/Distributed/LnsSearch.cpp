@@ -199,15 +199,19 @@ llvm::json::Object repairUsesToJson(const Counters &counters) {
   return uses;
 }
 
-// Writes <root>/Main/info.json once the search has ended.
-LogicalResult
-writeLnsMainInfo(ModuleOp module, llvm::StringRef root, unsigned numLogicalAxes,
-                 const Scored &answer, const Settings &settings,
-                 const Counters &counters, const PartCache &partCache,
-                 const PartCache &medianPartCache,
-                 const FrontierStats *frontierStats, bool finished,
-                 const std::optional<llvm::json::Array> &winnerUnits,
-                 double cpuTotal, double wallSeconds) {
+// Writes <root>/Main/info.json once the search has ended. Under guide unit
+// plans, `lns.units` holds the mask frontiers' counters and the run columns'
+// (RunColumnCache::Counts): `run_keys`, and the requests for a column or one
+// of its entries that priced an entry (`columns_priced`) or were answered
+// from earlier prices alone (`columns_reused`), over every table and ranking
+// of the setup since the context was made, earlier searches in it included.
+LogicalResult writeLnsMainInfo(
+    ModuleOp module, llvm::StringRef root, unsigned numLogicalAxes,
+    const Scored &answer, const Settings &settings, const Counters &counters,
+    const PartCache &partCache, const PartCache &medianPartCache,
+    const std::optional<FrontierStats> &frontierStats, bool finished,
+    const std::optional<llvm::json::Array> &winnerUnits, double cpuTotal,
+    double wallSeconds) {
   auto stringOrNull = [&](llvm::StringRef name) {
     auto value = module->getAttrOfType<StringAttr>(name);
     return value ? llvm::json::Value(value.getValue())
@@ -270,7 +274,12 @@ writeLnsMainInfo(ModuleOp module, llvm::StringRef root, unsigned numLogicalAxes,
         {"prices", static_cast<int64_t>(frontierStats->prices)},
         {"memo_hits", static_cast<int64_t>(frontierStats->memoHits)},
         {"checks", static_cast<int64_t>(frontierStats->checks)},
-        {"widened", static_cast<int64_t>(frontierStats->widened)}};
+        {"widened", static_cast<int64_t>(frontierStats->widened)},
+        {"run_keys", static_cast<int64_t>(frontierStats->runColumns.runKeys)},
+        {"columns_priced",
+         static_cast<int64_t>(frontierStats->runColumns.columnsPriced)},
+        {"columns_reused",
+         static_cast<int64_t>(frontierStats->runColumns.columnsReused)}};
     (*lns.getObject("cpu_seconds"))["units"] =
         llvm::json::Object{{"stores", frontierStats->storeSeconds},
                            {"frontiers", frontierStats->buildSeconds}};
@@ -338,6 +347,7 @@ std::unique_ptr<MaskFrontiers> searchFrontiers(const CostSetup &setup,
   StoreOptions storeOptions;
   storeOptions.prune = units.prune;
   storeOptions.relayoutKey = units.relayoutKey;
+  storeOptions.tables = units.tables;
   return std::make_unique<MaskFrontiers>(setup, storeOptions, options);
 }
 
@@ -380,7 +390,7 @@ Evaluator::Evaluator(ModuleOp module, DigitProgram program,
         this->prepared.setup, dumpKernelModulesTo, UnitPlans::Guide,
         /*checkUnitPrices=*/units.frontier.check,
         GuideUnitOptions{units.budgetDoublings, units.finishLevel, nullptr,
-                         units.prune, units.relayoutKey});
+                         units.prune, units.relayoutKey, units.tables});
     finishPartCache = std::make_unique<PartCache>(
         this->prepared, *finishQuery, this->program, opAxes, partCacheMode);
     finishPartCache->reuseLinkFreePartsOf(partCache);

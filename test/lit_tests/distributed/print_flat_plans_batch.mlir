@@ -1,5 +1,6 @@
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="plan=4:" %s 2>&1 >/dev/null | FileCheck --check-prefix=BATCH %s
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans %s 2>&1 >/dev/null | FileCheck --check-prefix=SOLVE-BATCH %s
+// RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="tables=check" %s 2>&1 >/dev/null | FileCheck --check-prefix=SOLVE-BATCH %s
 
 // A 16-point fft over the minor dimension of a 4x16 tensor whose batch
 // dimension both mesh digits hold, on both ends. No mesh digit is left to
@@ -13,7 +14,8 @@
 // BATCH-NEXT: derivation base{{$}}
 
 // Solved, the empty mask's alphabet is the one empty layout, on 5 lattice
-// points; every path is legal and none relays anything.
+// points; every path is legal and none relays anything. Under tables=check
+// the table's run prices are also those the unit builds on its own probes.
 // SOLVE-BATCH: remark: flat plan: runs {{[0-9]+}} cost {{[0-9.]+}}
 // SOLVE-BATCH-NEXT: mask digits [] in [] out []
 // SOLVE-BATCH-NEXT: enter [] -> [] cost 0.000

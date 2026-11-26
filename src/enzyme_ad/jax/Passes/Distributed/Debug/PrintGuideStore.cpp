@@ -79,6 +79,13 @@ struct PrintGuideStorePass
       return signalPassFailure();
     }
     pathRelayoutKey = *parsedRelayoutKey;
+    std::optional<TableReuse> parsedTables = parseTableReuse(tables);
+    if (!parsedTables) {
+      moduleOp.emitError() << "unknown `tables` '" << tables
+                           << "': expected `on`, `off` or `check`";
+      return signalPassFailure();
+    }
+    pathTables = *parsedTables;
     if ((stage == "frontier" || stage == "charges") && frontierSamples > 3) {
       moduleOp.emitError() << "`frontier-samples` "
                            << frontierSamples.getValue() << " is above 3";
@@ -228,7 +235,7 @@ struct PrintGuideStorePass
         FailureOr<lns::Widened> widened = lns::widenPath(
             stand, seed, pricing,
             lns::PathBudget{std::nullopt, /*maxReplicated=*/0}, widenRounds,
-            /*first=*/std::nullopt, pathPrune);
+            /*first=*/std::nullopt, pathPrune, pathTables);
         if (failed(widened))
           return failure();
         LLVM_DEBUG(llvm::dbgs()
@@ -274,6 +281,7 @@ struct PrintGuideStorePass
     options.verifyScratch = verifyScratch;
     options.prune = pathPrune;
     options.relayoutKey = pathRelayoutKey;
+    options.tables = pathTables;
     return options;
   }
 
@@ -375,7 +383,7 @@ struct PrintGuideStorePass
     assert(pricing.query.getScratchVerification() &&
            "the build restores the scratch verification");
     FailureOr<SmallVector<lns::RankedMember>> ranking =
-        pool.ranked(stand, pricing, pool.getMembers().size());
+        pool.ranked(stand, pricing, pool.getMembers().size(), pathTables);
     if (failed(ranking))
       return failure();
     // A placement's price term by term.
@@ -490,8 +498,9 @@ struct PrintGuideStorePass
     if (degree == 0) {
       record(alphabet->layouts, "own");
     } else {
-      FailureOr<SmallVector<Layout>> own = lns::ownAlphabet(
-          pools->degrees[degree - 1].pool, unit, pricing, options.topMembers);
+      FailureOr<SmallVector<Layout>> own =
+          lns::ownAlphabet(pools->degrees[degree - 1].pool, unit, pricing,
+                           options.topMembers, pathTables);
       if (failed(own))
         return failure();
       if (own->size() != alphabet->own)
@@ -513,7 +522,7 @@ struct PrintGuideStorePass
       os << "\n  embedded " << lower << ": layouts " << count;
       const lns::Pool &pool = pools->degrees[lower - 1].pool;
       FailureOr<SmallVector<lns::EmbeddedMember>> members =
-          lns::embedded(pool, unit, pricing, options.embedded);
+          lns::embedded(pool, unit, pricing, options.embedded, pathTables);
       if (failed(members))
         return failure();
       for (const lns::EmbeddedMember &member : *members) {
@@ -755,7 +764,7 @@ struct PrintGuideStorePass
       lns::PathPricing &pricing = lns::pricingAt(setup, links, pathRelayoutKey);
       FailureOr<lns::Solution> solution =
           lns::solvePath(lns::onCanonicalSlots(unit, *key), frontier->alphabet,
-                         pricing, budget, pathPrune);
+                         pricing, budget, pathPrune, pathTables);
       if (failed(solution))
         return failure();
       os << "\n  solve "
@@ -788,9 +797,12 @@ struct PrintGuideStorePass
       os << "\n  level1 "
          << (levelOne->plan ? formatLatency(levelOne->cost) : "no plan");
     }
-    const lns::FrontierStats &stats = frontiers.stats();
+    lns::FrontierStats stats = frontiers.stats();
     os << "\n  totals solves " << stats.solves << " prices " << stats.prices
-       << " memo-hits " << stats.memoHits << " checks " << stats.checks;
+       << " memo-hits " << stats.memoHits << " checks " << stats.checks
+       << " run-keys " << stats.runColumns.runKeys << " columns-priced "
+       << stats.runColumns.columnsPriced << " columns-reused "
+       << stats.runColumns.columnsReused;
     return success();
   }
 
@@ -1024,9 +1036,10 @@ struct PrintGuideStorePass
   SmallVector<lns::ShapeKey> shapes;
   // Per shape index, its pools once a unit of that shape has built them.
   std::vector<std::optional<lns::PoolsBuild>> shapePools;
-  // The `prune` and `relayout-key` options, parsed.
+  // The `prune`, `relayout-key` and `tables` options, parsed.
   PathPrune pathPrune = PathPrune::On;
   RelayoutKey pathRelayoutKey = RelayoutKey::On;
+  TableReuse pathTables = TableReuse::On;
 };
 
 } // namespace

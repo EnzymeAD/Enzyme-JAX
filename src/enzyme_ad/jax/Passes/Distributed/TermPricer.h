@@ -23,6 +23,11 @@ void appendTermMeshDigits(std::vector<int64_t> &key, const TermMesh &mesh);
 void appendTensorAssignment(std::vector<int64_t> &key,
                             const TensorAssignment &tensor);
 
+// `assignment` as integers: its mesh's digits, then its inputs and outputs,
+// each list after its length. With the mesh's symbol it tells any two
+// assignments apart.
+std::vector<int64_t> flattenTermAssignment(const TermAssignment &assignment);
+
 // Prices the base case of a propagation key's term at an assignment, from the
 // key alone. The price is the one a plan containing the term at that assignment
 // pays. Relayout terms are priced by the collective memo instead, so they are

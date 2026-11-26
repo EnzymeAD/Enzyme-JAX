@@ -145,15 +145,19 @@ bool pricesAgree(double first, double second) {
 
 PathPricing::PathPricing(const CostSetup &setup, RelayoutKey relayoutKey)
     : PathPricing(setup, meshCostParamsFromPhysicalMesh(setup.mesh),
-                  /*termPricer=*/nullptr, /*forms=*/nullptr, relayoutKey) {}
+                  /*termPricer=*/nullptr, /*forms=*/nullptr,
+                  /*runColumns=*/nullptr, relayoutKey) {}
 
 PathPricing::PathPricing(const CostSetup &setup, const MeshCostParams &params,
                          std::shared_ptr<TermPricer> termPricer,
                          std::shared_ptr<RelayoutForms> forms,
+                         std::shared_ptr<RunColumnCache> runColumns,
                          RelayoutKey relayoutKey)
     : termPricer(termPricer ? std::move(termPricer)
                             : getTermPricer(setup, /*dumpKernelModulesTo=*/"")),
       forms(forms ? std::move(forms) : std::make_shared<RelayoutForms>()),
+      runColumns(runColumns ? std::move(runColumns)
+                            : std::make_shared<RunColumnCache>()),
       query(setup, params), relayoutKey(relayoutKey) {}
 
 RelayoutForms::Key RelayoutForms::keyOf(const TensorAssignment &from,
@@ -626,17 +630,14 @@ RunProbe buildRunProbe(const FlatPlanUnit &unit, const Point &from,
   return probe;
 }
 
-// The probe's run held at `layout`, which holds none of its positions: its
-// dft and twiddles through the pricing's TermPricer.
-FailureOr<double> priceRun(const FlatPlanUnit &unit, const RunProbe &probe,
-                           const Layout &layout, PathPricing &pricing,
-                           DerivationCache::Access &derivation) {
-  FailureOr<std::vector<TermAssignment>> assignments =
-      layOutRun(unit, probe.shape, probe.run, layout);
-  if (failed(assignments))
-    return failure();
+// The probe's run's terms at `assignments` (layOutRun's): its dft and
+// twiddles through the pricing's TermPricer.
+FailureOr<double> priceRunTerms(const FlatPlanUnit &unit, const RunProbe &probe,
+                                ArrayRef<TermAssignment> assignments,
+                                PathPricing &pricing,
+                                DerivationCache::Access &derivation) {
   double price = 0;
-  for (auto [key, assignment] : llvm::zip_equal(probe.keys, *assignments)) {
+  for (auto [key, assignment] : llvm::zip_equal(probe.keys, assignments)) {
     FailureOr<double> term = pricing.termPricer->price(
         derivation, key, assignment, unit.op->getLoc());
     if (failed(term))
@@ -646,18 +647,322 @@ FailureOr<double> priceRun(const FlatPlanUnit &unit, const RunProbe &probe,
   return price;
 }
 
+// The probe's run held at `layout`, which holds none of its positions: its
+// dft and twiddles through the pricing's TermPricer.
+FailureOr<double> priceRun(const FlatPlanUnit &unit, const RunProbe &probe,
+                           const Layout &layout, PathPricing &pricing,
+                           DerivationCache::Access &derivation) {
+  FailureOr<std::vector<TermAssignment>> assignments =
+      layOutRun(unit, probe.shape, probe.run, layout);
+  if (failed(assignments))
+    return failure();
+  return priceRunTerms(unit, probe, *assignments, pricing, derivation);
+}
+
+// `layout`, over `unit`'s mask digits, with its entries in mesh-digit order.
+Layout inMeshDigitOrder(const FlatPlanUnit &unit, const Layout &layout) {
+  if (llvm::is_sorted(unit.maskDigits))
+    return layout;
+  SmallVector<size_t, 8> order(unit.maskDigits.size());
+  std::iota(order.begin(), order.end(), 0);
+  llvm::sort(order, [&](size_t first, size_t second) {
+    return unit.maskDigits[first] < unit.maskDigits[second];
+  });
+  Layout translated;
+  for (size_t maskIndex : order)
+    translated.push_back(layout[maskIndex]);
+  return translated;
+}
+
+// `unit` with its mask digits, and their ends, in mesh-digit order.
+FlatPlanUnit withSortedMaskDigits(const FlatPlanUnit &unit) {
+  FlatPlanUnit sorted = unit;
+  sorted.maskDigits = llvm::to_vector(unit.maskDigits);
+  llvm::sort(sorted.maskDigits);
+  sorted.lin = inMeshDigitOrder(unit, unit.lin);
+  sorted.lout = inMeshDigitOrder(unit, unit.lout);
+  return sorted;
+}
+
 } // namespace
 
+RunColumns::RunColumns(const FlatPlanUnit &unit)
+    : points(latticePoints(unit)), moves(latticeMoves(unit, points)),
+      pointStrides(unit.numPositions.size()), probes(moves.size()) {
+  size_t stride = 1;
+  for (size_t dimension = unit.numPositions.size(); dimension-- > 0;) {
+    pointStrides[dimension] = stride;
+    stride *= unit.numPositions[dimension] + 1;
+  }
+}
+
+RunColumns::~RunColumns() = default;
+
+size_t RunColumns::moveIndex(const Point &from, const Point &to) const {
+  auto pointIndex = [&](const Point &point) {
+    size_t index = 0;
+    for (auto [consumed, stride] : llvm::zip_equal(point, pointStrides))
+      index += consumed * stride;
+    return index;
+  };
+  // Moves are listed by `from`, then `to`, both ascending (latticeMoves).
+  size_t fromIndex = pointIndex(from), toIndex = pointIndex(to);
+  const LatticeMove *found = llvm::lower_bound(
+      moves, std::make_pair(fromIndex, toIndex),
+      [](const LatticeMove &move, std::pair<size_t, size_t> key) {
+        return std::make_pair(move.from, move.to) < key;
+      });
+  assert(found != moves.end() && found->from == fromIndex &&
+         found->to == toIndex && "a run's end grows from its start");
+  return found - moves.begin();
+}
+
+FailureOr<ArrayRef<double>> RunColumns::column(const FlatPlanUnit &unit,
+                                               const Layout &layout,
+                                               PathPricing &pricing,
+                                               std::optional<size_t> move) {
+  Layout ordered = inMeshDigitOrder(unit, layout);
+  auto [found, inserted] = columns.try_emplace(ordered);
+  SmallVector<double> &prices = found->second;
+  if (inserted) {
+    // NaN marks an entry not yet priced, never a price: a failed pricing
+    // leaves it NaN, and a NaN price would only be priced again.
+    prices.assign(moves.size(), std::numeric_limits<double>::quiet_NaN());
+    for (auto [index, lattice] : llvm::enumerate(moves))
+      if (holdsAny(ordered, lattice.positions))
+        prices[index] = kInfinity;
+  }
+  SmallVector<size_t> unpriced;
+  auto askFor = [&](size_t index) {
+    if (std::isnan(prices[index]))
+      unpriced.push_back(index);
+  };
+  if (move)
+    askFor(*move);
+  else
+    for (size_t index = 0; index < moves.size(); ++index)
+      askFor(index);
+  if (unpriced.empty()) {
+    ++columnsReused;
+    return ArrayRef<double>(prices);
+  }
+  ++columnsPriced;
+
+  // Every probe first: building one takes the DerivationCache, which the run
+  // prices are read under.
+  std::optional<FlatPlanUnit> sorted;
+  for (size_t index : unpriced) {
+    if (probes[index])
+      continue;
+    if (!sorted)
+      sorted = withSortedMaskDigits(unit);
+    const LatticeMove &lattice = moves[index];
+    probes[index] = std::make_unique<RunProbe>(
+        buildRunProbe(*sorted, points[lattice.from], points[lattice.to]));
+    ++probesBuilt;
+  }
+  // Laid out by layOut, which TableReuse::Check repeats to compare.
+  DerivationCache::Access derivation =
+      getDerivationCache(unit.op->getContext()).use();
+  for (size_t index : unpriced) {
+    FailureOr<std::vector<TermAssignment>> assignments =
+        layOut(unit, layout, index);
+    if (failed(assignments))
+      return failure();
+    FailureOr<double> price =
+        priceRunTerms(unit, *probes[index], *assignments, pricing, derivation);
+    if (failed(price))
+      return failure();
+    prices[index] = *price;
+  }
+  return ArrayRef<double>(prices);
+}
+
+FailureOr<std::vector<TermAssignment>>
+RunColumns::layOut(const FlatPlanUnit &unit, const Layout &layout,
+                   size_t move) const {
+  const RunProbe *probe = probes[move].get();
+  assert(probe && "a priced run has its probe");
+  // The probe's shape names the mask digits in mesh-digit order; `unit`
+  // gives only the op and the term mesh, which every unit of the key shares.
+  return layOutRun(unit, probe->shape, probe->run,
+                   inMeshDigitOrder(unit, layout));
+}
+
+// What a run's price reads of `unit` besides its layout (RunColumns): its key
+// and the key's axes as the contract's digits line up with them, the extents
+// of its peeled (batch) axes, its lattice, its term mesh, every non-mask mesh
+// digit's holding on the contract's input, and the mask digits as sorted mesh
+// digits.
+RunColumnCache::Key RunColumnCache::keyOf(const FlatPlanUnit &unit) {
+  SmallVector<size_t> maskDigits(unit.maskDigits);
+  llvm::sort(maskDigits);
+  std::vector<int64_t> flattened;
+  flattened.push_back(unit.key.id);
+  flattened.push_back(unit.key.axisMap.size());
+  for (auto [axis, ref] : llvm::enumerate(unit.key.axisMap)) {
+    flattened.push_back(ref.peeled);
+    flattened.push_back(ref.index);
+    // readPlanDigits gives a peeled atom its axis's extent, which the terms'
+    // tensors carry.
+    flattened.push_back(ref.peeled ? unit.refined.axes.getAxisExtent(axis) : 0);
+  }
+  flattened.push_back(unit.aligned.size());
+  for (const auto &tensor : unit.aligned) {
+    flattened.push_back(tensor.size());
+    for (const auto &dimension : tensor) {
+      flattened.push_back(dimension.size());
+      for (std::optional<int64_t> axis : dimension)
+        flattened.push_back(axis ? *axis : -1);
+    }
+  }
+  flattened.push_back(unit.numPositions.size());
+  llvm::append_range(flattened, unit.numPositions);
+  appendTermMeshDigits(flattened, unit.contract.mesh);
+  for (auto [meshDigit, place] :
+       llvm::enumerate(unit.contract.inputs.front().layout)) {
+    if (llvm::is_contained(maskDigits, meshDigit))
+      continue;
+    flattened.push_back(place ? place->dimension : -1);
+    flattened.push_back(place ? place->digit : -1);
+  }
+  llvm::append_range(flattened, maskDigits);
+  return {unit.contract.mesh.symbol.getAsOpaquePointer(), std::move(flattened)};
+}
+
+RunColumns &RunColumnCache::of(const FlatPlanUnit &unit) {
+  std::unique_ptr<RunColumns> &columns = byKey[keyOf(unit)];
+  if (!columns)
+    columns = std::make_unique<RunColumns>(unit);
+  return *columns;
+}
+
+RunColumnCache::Counts RunColumnCache::counts() const {
+  Counts counts;
+  counts.runKeys = byKey.size();
+  for (const auto &[key, columns] : byKey) {
+    counts.columnsPriced += columns->columnsPriced;
+    counts.columnsReused += columns->columnsReused;
+    counts.probesBuilt += columns->probesBuilt;
+  }
+  return counts;
+}
+
+namespace {
+
+// Whether two run prices are the same, exactly: shared prices are the very
+// values an own table computes, not approximations of them.
+bool samePrice(double first, double second) {
+  return first == second || (std::isnan(first) && std::isnan(second));
+}
+
+// TableReuse::Check: fails, with an error at the unit's op, when `columns`
+// lay out `unit`'s run of `move` at `layout` otherwise than `own`, the unit's
+// own probe of the move, does.
+LogicalResult compareLayOut(const FlatPlanUnit &unit, const RunColumns &columns,
+                            size_t move, const RunProbe &own,
+                            const Layout &layout) {
+  FailureOr<std::vector<TermAssignment>> shared =
+      columns.layOut(unit, layout, move);
+  FailureOr<std::vector<TermAssignment>> ownAssignments =
+      layOutRun(unit, own.shape, own.run, layout);
+  if (failed(shared) || failed(ownAssignments))
+    return failure();
+  auto flattened = [](ArrayRef<TermAssignment> assignments) {
+    return llvm::map_to_vector(assignments, [](const TermAssignment &term) {
+      return std::make_pair(term.mesh.symbol.getAsOpaquePointer(),
+                            flattenTermAssignment(term));
+    });
+  };
+  if (flattened(*shared) == flattened(*ownAssignments))
+    return success();
+  const LatticeMove &lattice = columns.getMoves()[move];
+  return unit.op->emitError()
+         << "table reuse check: the run from "
+         << formatPoint(columns.getPoints()[lattice.from]) << " to "
+         << formatPoint(columns.getPoints()[lattice.to]) << " at "
+         << formatLayout(layout)
+         << " lays out its terms otherwise from the run columns than on the "
+            "unit's own";
+}
+
+// PathTables::build's tables priced from `pricing`'s RunColumns.
+FailureOr<PathTables> buildSharedTables(const FlatPlanUnit &unit,
+                                        ArrayRef<Layout> alphabet,
+                                        const PathBudget &budget,
+                                        PathPricing &pricing) {
+  RunColumns &columns = pricing.runColumns->of(unit);
+  PathTables tables;
+  tables.alphabet = canonicalAlphabet(unit, alphabet, budget);
+  tables.sliceSources = sliceSourcesOf(tables.alphabet);
+  tables.points = llvm::to_vector(columns.getPoints());
+  tables.moves = llvm::to_vector(columns.getMoves());
+  if (tables.alphabet.empty())
+    return tables;
+  tables.runs.assign(tables.moves.size(),
+                     SmallVector<double>(tables.alphabet.size()));
+  for (auto [index, layout] : llvm::enumerate(tables.alphabet)) {
+    FailureOr<ArrayRef<double>> column = columns.column(unit, layout, pricing);
+    if (failed(column))
+      return failure();
+    for (auto [move, price] : llvm::enumerate(*column))
+      tables.runs[move][index] = price;
+  }
+  return tables;
+}
+
+// TableReuse::Check: fails, with an error at the unit's op, where the tables
+// built from the run columns differ from those the unit builds on its own.
+LogicalResult compareTables(const FlatPlanUnit &unit, const RunColumns &columns,
+                            const PathTables &shared, const PathTables &own) {
+  if (shared.alphabet != own.alphabet)
+    return unit.op->emitError()
+           << "table reuse check: the shared table's alphabet of "
+           << shared.alphabet.size() << " layouts differs from the unit's own "
+           << own.alphabet.size();
+  if (shared.sliceSources != own.sliceSources)
+    return unit.op->emitError() << "table reuse check: the shared table's "
+                                   "slice sources differ from the unit's own";
+  if (own.alphabet.empty())
+    return success();
+  assert(shared.points == own.points &&
+         shared.moves.size() == own.moves.size() &&
+         "every unit of a run key has the same lattice");
+  for (auto [index, move, sharedRuns, ownRuns] :
+       llvm::enumerate(own.moves, shared.runs, own.runs)) {
+    RunProbe probe =
+        buildRunProbe(unit, own.points[move.from], own.points[move.to]);
+    for (auto [layout, sharedPrice, ownPrice] :
+         llvm::zip_equal(own.alphabet, sharedRuns, ownRuns)) {
+      if (!samePrice(sharedPrice, ownPrice))
+        return unit.op->emitError()
+               << "table reuse check: the run from "
+               << formatPoint(own.points[move.from]) << " to "
+               << formatPoint(own.points[move.to]) << " at "
+               << formatLayout(layout) << " is "
+               << llvm::formatv("{0:f6}", sharedPrice)
+               << " from the run columns but "
+               << llvm::formatv("{0:f6}", ownPrice) << " on the unit's own";
+      if (!std::isinf(ownPrice) &&
+          failed(compareLayOut(unit, columns, index, probe, layout)))
+        return failure();
+    }
+  }
+  return success();
+}
+
+// PathTables::build's tables priced on the unit's own probes.
+//
 // A run's price is the same in every plan that takes it: its dft and twiddle
 // depend on the positions it and the earlier runs consume and on its layout,
 // not on how the earlier runs were cut. So each move is priced on one probe
 // derivation whose runs end at [from, to, full] (dropping an empty first or
 // last run), laid out by the placement's own holding map. The solve's re-price
 // checks that claim.
-FailureOr<PathTables> PathTables::build(const FlatPlanUnit &unit,
-                                        ArrayRef<Layout> alphabet,
-                                        const PathBudget &budget,
-                                        PathPricing &pricing) {
+FailureOr<PathTables> buildOwnTables(const FlatPlanUnit &unit,
+                                     ArrayRef<Layout> alphabet,
+                                     const PathBudget &budget,
+                                     PathPricing &pricing) {
   MLIRContext *context = unit.op->getContext();
   PathTables tables;
   tables.alphabet = canonicalAlphabet(unit, alphabet, budget);
@@ -687,20 +992,87 @@ FailureOr<PathTables> PathTables::build(const FlatPlanUnit &unit,
   return tables;
 }
 
-FlatPlanPricer::FlatPlanPricer(const FlatPlanUnit &unit, PathPricing &pricing)
-    : unit(unit), pricing(pricing) {}
+} // namespace
+
+FailureOr<PathTables> PathTables::build(const FlatPlanUnit &unit,
+                                        ArrayRef<Layout> alphabet,
+                                        const PathBudget &budget,
+                                        PathPricing &pricing,
+                                        TableReuse tables) {
+  if (tables == TableReuse::Off)
+    return buildOwnTables(unit, alphabet, budget, pricing);
+  FailureOr<PathTables> shared =
+      buildSharedTables(unit, alphabet, budget, pricing);
+  if (failed(shared) || tables == TableReuse::On)
+    return shared;
+  FailureOr<PathTables> own = buildOwnTables(unit, alphabet, budget, pricing);
+  if (failed(own) ||
+      failed(compareTables(unit, pricing.runColumns->of(unit), *shared, *own)))
+    return failure();
+  return shared;
+}
+
+FlatPlanPricer::FlatPlanPricer(const FlatPlanUnit &unit, PathPricing &pricing,
+                               TableReuse tables)
+    : unit(unit), pricing(pricing), tables(tables),
+      columns(tables == TableReuse::Off ? nullptr
+                                        : &pricing.runColumns->of(unit)) {}
 
 FlatPlanPricer::~FlatPlanPricer() = default;
 
 FailureOr<SmallVector<double>> FlatPlanPricer::runPrices(const FlatPlan &plan) {
   assert(!plan.runs.empty() && "a flat plan has runs");
+#ifndef NDEBUG
+  Point start(unit.numPositions.size(), 0);
+  for (const FlatPlan::Run &run : plan.runs) {
+    assert(!holdsAny(run.layout, unit.getRunPositions(start, run.end)) &&
+           "a run's layout holds none of the positions it consumes");
+    start = run.end;
+  }
+#endif
+  if (!columns)
+    return ownRunPrices(plan);
+  SmallVector<double> prices;
+  Point from(unit.numPositions.size(), 0);
+  for (const FlatPlan::Run &run : plan.runs) {
+    size_t move = columns->moveIndex(from, run.end);
+    FailureOr<ArrayRef<double>> column =
+        columns->column(unit, run.layout, pricing, move);
+    if (failed(column))
+      return failure();
+    prices.push_back((*column)[move]);
+    from = run.end;
+  }
+  if (tables != TableReuse::Check)
+    return prices;
+  FailureOr<SmallVector<double>> own = ownRunPrices(plan);
+  if (failed(own))
+    return failure();
+  from = Point(unit.numPositions.size(), 0);
+  for (auto [run, shared, ownPrice] :
+       llvm::zip_equal(plan.runs, prices, *own)) {
+    if (!samePrice(shared, ownPrice))
+      return unit.op->emitError()
+             << "table reuse check: the run to " << formatPoint(run.end)
+             << " at " << formatLayout(run.layout) << " of plan "
+             << formatPlan(plan) << " is " << llvm::formatv("{0:f6}", shared)
+             << " from the run columns but "
+             << llvm::formatv("{0:f6}", ownPrice) << " on the unit's own";
+    if (failed(compareLayOut(unit, *columns, columns->moveIndex(from, run.end),
+                             *probes[{from, run.end}], run.layout)))
+      return failure();
+    from = run.end;
+  }
+  return prices;
+}
+
+FailureOr<SmallVector<double>>
+FlatPlanPricer::ownRunPrices(const FlatPlan &plan) {
   // Every probe first: building one takes the DerivationCache, which the run
   // prices are read under.
   SmallVector<const RunProbe *> runProbes;
   Point from(unit.numPositions.size(), 0);
   for (const FlatPlan::Run &run : plan.runs) {
-    assert(!holdsAny(run.layout, unit.getRunPositions(from, run.end)) &&
-           "a run's layout holds none of the positions it consumes");
     std::unique_ptr<RunProbe> &probe = probes[{from, run.end}];
     if (!probe)
       probe = std::make_unique<RunProbe>(buildRunProbe(unit, from, run.end));
@@ -886,9 +1258,10 @@ PlanPeak planPeak(const FlatPlanUnit &unit, const FlatPlan &plan) {
 
 FailureOr<Solution> solvePath(const FlatPlanUnit &unit,
                               ArrayRef<Layout> alphabet, PathPricing &pricing,
-                              const PathBudget &budget, PathPrune prune) {
+                              const PathBudget &budget, PathPrune prune,
+                              TableReuse tableReuse) {
   FailureOr<PathTables> tables =
-      PathTables::build(unit, alphabet, budget, pricing);
+      PathTables::build(unit, alphabet, budget, pricing, tableReuse);
   if (failed(tables))
     return failure();
   return solvePath(unit, *tables, pricing, prune);
@@ -1294,11 +1667,11 @@ FailureOr<Widened> widenPath(const FlatPlanUnit &unit,
                              ArrayRef<Layout> givenAlphabet,
                              PathPricing &pricing, const PathBudget &budget,
                              size_t rounds, std::optional<Solution> first,
-                             PathPrune prune) {
+                             PathPrune prune, TableReuse tables) {
   SmallVector<Layout> alphabet = canonicalAlphabet(unit, givenAlphabet, budget);
   if (!first) {
     FailureOr<Solution> solved =
-        solvePath(unit, alphabet, pricing, budget, prune);
+        solvePath(unit, alphabet, pricing, budget, prune, tables);
     if (failed(solved))
       return failure();
     first = std::move(*solved);
@@ -1316,7 +1689,7 @@ FailureOr<Widened> widenPath(const FlatPlanUnit &unit,
     alphabet = canonicalAlphabet(unit, alphabet, budget);
     [[maybe_unused]] auto start = std::chrono::steady_clock::now();
     FailureOr<Solution> trial =
-        solvePath(unit, alphabet, pricing, budget, prune);
+        solvePath(unit, alphabet, pricing, budget, prune, tables);
     if (failed(trial))
       return failure();
     ++widened.rounds;

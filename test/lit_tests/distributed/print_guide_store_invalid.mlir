@@ -1,6 +1,7 @@
 // RUN: enzymexlamlir-opt --distributed-print-guide-store="stage=lower" --verify-diagnostics %s
 // RUN: not enzymexlamlir-opt --distributed-print-guide-store="prune=sometimes" %s 2>&1 | FileCheck --check-prefix=UNKNOWN-PRUNE %s
 // RUN: not enzymexlamlir-opt --distributed-print-guide-store="relayout-key=sometimes" %s 2>&1 | FileCheck --check-prefix=UNKNOWN-RELAYOUT-KEY %s
+// RUN: not enzymexlamlir-opt --distributed-print-guide-store="tables=sometimes" %s 2>&1 | FileCheck --check-prefix=UNKNOWN-TABLES %s
 // RUN: not enzymexlamlir-opt --distributed-print-guide-store="stage=charges" %s 2>&1 | FileCheck --check-prefix=CHARGES %s
 
 !p0 = !distributed.physical_comm_axis<2, 2>
@@ -62,3 +63,6 @@ func.func @e3(%x: tensor<1xcomplex<f32>>) -> tensor<1xcomplex<f32>> {
 
 // So is a relayout-key mode other than on, off and check.
 // UNKNOWN-RELAYOUT-KEY: error: unknown `relayout-key` 'sometimes': expected `on`, `off` or `check`
+
+// So is a tables mode other than on, off and check.
+// UNKNOWN-TABLES: error: unknown `tables` 'sometimes': expected `on`, `off` or `check`

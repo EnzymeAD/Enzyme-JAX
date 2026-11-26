@@ -252,6 +252,9 @@ struct UnitPricing {
   // How those solves key the relayouts they price
   // (StoreOptions::relayoutKey).
   RelayoutKey relayoutKey = RelayoutKey::On;
+  // Where those solves' tables and rankings take run prices from
+  // (StoreOptions::tables).
+  TableReuse tables = TableReuse::On;
 };
 
 // What pricing a plan needs, built once per search, and the memo of the plans
@@ -376,8 +379,10 @@ public:
   // assignment failed on it.
   LogicalResult emitMedianCheckFailure();
   // The mask frontiers' work under UnitPlans::Guide; null otherwise.
-  const FrontierStats *getFrontierStats() const {
-    return frontiers ? &frontiers->stats() : nullptr;
+  std::optional<FrontierStats> getFrontierStats() const {
+    if (!frontiers)
+      return std::nullopt;
+    return frontiers->stats();
   }
 
 private:

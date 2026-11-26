@@ -233,6 +233,12 @@ FailureOr<const MaskFrontier *> MaskFrontiers::find(const FlatPlanUnit &unit,
   return &frontier;
 }
 
+FrontierStats MaskFrontiers::stats() const {
+  FrontierStats stats = statistics;
+  stats.runColumns = runColumnCounts(setup);
+  return stats;
+}
+
 FailureOr<std::unique_ptr<MaskFrontier>>
 MaskFrontiers::build(const FlatPlanUnit &unit, FrontierKey key) {
   double storeStart = processSeconds();
@@ -274,7 +280,7 @@ MaskFrontiers::build(const FlatPlanUnit &unit, FrontierKey key) {
   [[maybe_unused]] auto tablesStart = std::chrono::steady_clock::now();
   FailureOr<PathTables> tables = PathTables::build(
       solving, alphabet->layouts, PathBudget{std::nullopt, frontierKey.cap},
-      medianPricing);
+      medianPricing, storeOptions.tables);
   if (failed(tables))
     return failure();
   frontier->alphabet = tables->alphabet;

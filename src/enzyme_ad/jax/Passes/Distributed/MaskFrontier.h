@@ -151,6 +151,9 @@ struct FrontierStats {
   size_t checks = 0;
   // Budget doublings priceWidened took.
   size_t widened = 0;
+  // The run columns of the frontiers' setup, which its guide stores and
+  // pricingAt's other users share (RunColumnCache::Counts).
+  RunColumnCache::Counts runColumns;
 };
 
 // The frontiers of one cost setup, built on first request per key. One per
@@ -245,7 +248,9 @@ public:
   terms(const FlatPlanUnit &asking, const FrontierPrice &price,
         const MeshCostParams &links);
 
-  const FrontierStats &stats() const { return statistics; }
+  // The frontiers' counters, with the setup's run column counters as they
+  // stand.
+  FrontierStats stats() const;
   // The first `check` failure of `price`, if any; such a failure is a fault of
   // the frontiers themselves rather than of the unit.
   const std::optional<std::string> &checkFailure() const {

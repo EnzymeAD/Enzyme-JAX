@@ -1,5 +1,7 @@
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-guide-store="stage=alphabet widen-rounds=2" %s 2> %t >/dev/null
 // RUN: FileCheck --check-prefix=GATHERED %s < %t
+// RUN: enzymexlamlir-opt --verify-each --distributed-print-guide-store="stage=alphabet widen-rounds=2 tables=check" %s 2> %t.check >/dev/null
+// RUN: diff %t %t.check
 // RUN: awk '/ guide store: shape / { for (i = 1; i <= NF; i++) { if ($i == "degree") p = $(i + 1); if ($i == "cap") cap = $(i + 1); if ($i == "layouts") total = $(i + 1); if ($i == "own") own = $(i + 1); if ($i == "gathered") gathered = $(i + 1) } match($0, / in \[[^]]*\]/); split(substr($0, RSTART + 5, RLENGTH - 6), lin, " "); match($0, / out \[[^]]*\]/); split(substr($0, RSTART + 6, RLENGTH - 7), lout, " ") } / embedded [0-9]+: layouts / { q = $2; sub(":", "", q); degrees = degrees " " q; parts += $NF } / embedded [0-9]+ member / { if (++members[$2] > most) most = members[$2]; key = NR; maps[key] = 1; for (i = p - $2 + 1; i <= p; i++) maps[key] *= i; reprice = $NF + 0 } / placement \[/ { placed[key]++; if ($NF + 0 < reprice) cheaper++ } / layout \[/ { listed++; match($0, /\[[^]]*\]/); split(substr($0, RSTART + 1, RLENGTH - 2), entry, " "); dashes = 0; for (d = 1; d <= p; d++) if (entry[d] == "-") dashes++; if ($(NF - 1) == "embedded") { if (dashes != p - $NF) badEmbedded++ } else if ($NF == "gathered") { onIn = 1; onOut = 1; for (d = 1; d <= p; d++) if (entry[d] != "-") { if (entry[d] != lin[d]) onIn = 0; if (entry[d] != lout[d]) onOut = 0 } if (dashes > cap || (!onIn && !onOut)) badGathered++ } else if (dashes) replicatedOwn++ } END { for (k in maps) if (placed[k] != maps[k]) badPlacements++; print "degree", p, "cap", cap, "layouts", total, "listed", listed, "embedded" degrees, "most", most + 0, "bad placements", badPlacements + 0, "cheaper", cheaper + 0, "covered", (own + parts + gathered >= total), "bad embedded", badEmbedded + 0, "bad gathered", badGathered + 0, "replicated own", replicatedOwn + 0 }' %t | FileCheck %s
 
 // A 16-point fft on a 2x2x2 mesh holding positions on all three mesh digits
@@ -18,6 +20,9 @@
 // Both ends hold a position on every mask digit, so the gathered ends are
 // every nonempty subset of the 3 mask digits replicated, 7 per end, less the
 // fully replicated layout the ends share: 13.
+// Under tables=check every ranked run and every run table is priced from the
+// shared run columns and on the unit's own probes, failing on any
+// difference, and the print is the default's to the byte.
 // GATHERED: guide store: shape 0 degree 3 cap 3 layouts {{[1-9][0-9]*}} own {{[1-9][0-9]*}} gathered 13
 // CHECK: degree 3 cap 3 layouts [[LAYOUTS:[1-9][0-9]*]] listed [[LAYOUTS]] embedded 1 2 most {{[1-4]}} bad placements 0 cheaper 0 covered 1 bad embedded 0 bad gathered 0 replicated own 0
 

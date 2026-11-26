@@ -171,12 +171,14 @@ ChangePattern changePattern(RelayoutForms &forms, const FlatPlanUnit &unit,
                             bool isOutput, const Layout &from,
                             const Layout &to);
 
+class RunColumnCache;
+
 // What a solve prices with, on one cost setup at one set of mesh cost
 // parameters (its link setting):
 // - run prices: each dft and twiddle term through the setup's TermPricer, by
 //   its key, at the assignment the run's layout gives it, memoized in the
-//   shared CostCache's term level (each solve builds its own probes). Kernel
-//   prices don't depend on links, so every setting shares the pricer;
+//   shared CostCache's term level, and whole runs in `runColumns`. Kernel
+//   prices don't depend on links, so every setting shares both;
 // - changes and ends: each relayout's normal form from `forms`, which settings
 //   of one setup may share, priced at the setting by priceForm and memoized
 //   here, both keyed as `relayoutKey` says, so repeated solves re-read them.
@@ -194,11 +196,12 @@ struct PathPricing {
   // At `params`, one entry per physical axis of the setup's mesh, with
   // `termPricer` the setup's, or getTermPricer's when null. A PathPricing
   // made inside SetupStates::getOrCreate must be given it: getTermPricer
-  // takes the same lock. `forms` are shared with other pricings of the setup;
-  // null gives the pricing its own.
+  // takes the same lock. `forms` and `runColumns` are shared with other
+  // pricings of the setup; null gives the pricing its own.
   PathPricing(const CostSetup &setup, const MeshCostParams &params,
               std::shared_ptr<TermPricer> termPricer = nullptr,
               std::shared_ptr<RelayoutForms> forms = nullptr,
+              std::shared_ptr<RunColumnCache> runColumns = nullptr,
               RelayoutKey relayoutKey = RelayoutKey::On);
 
   // The relayout of `unit`'s input held at `from` to it held at `to`, 0 when
@@ -229,6 +232,7 @@ struct PathPricing {
 
   std::shared_ptr<TermPricer> termPricer;
   std::shared_ptr<RelayoutForms> forms;
+  std::shared_ptr<RunColumnCache> runColumns;
   KernelCostQuery query;
   RelayoutKey relayoutKey;
 
@@ -265,6 +269,107 @@ private:
 
 struct RunProbe;
 
+// A run from lattice point `from` to point `to`, by index into the unit's
+// lattice, and the positions it consumes.
+struct LatticeMove {
+  size_t from, to;
+  SmallVector<Position> positions;
+};
+
+// The run prices of every unit sharing one run key, kept by layout: per layout
+// a column of one price per lattice move, +inf where the layout holds a
+// position the move consumes, each priced on first request. Kernel prices are
+// link-free, so every table, widening round and alphabet ranking of a setup
+// reads one RunColumns per run key (RunColumnCache).
+//
+// Why units of one run key share prices: a run's price is its terms laid out by
+// layOutRun on the probe derivation of its move, and that reads of the unit
+// only its key, axes and lattice, its batch's extents (the key peels its
+// batch, so one key serves every batch size), its term mesh, its batch's
+// holding (the non-mask holdings of the contract's input) and which mesh
+// digits are mask digits. It never reads the contract's ends, lin and lout:
+// those are relayouts outside the derivation. So a layout putting the same
+// positions on the same mesh digits prices alike on every unit of the key.
+//
+// Layouts are kept in mesh-digit order: entry k is the k-th mask digit by mesh
+// digit index. A unit whose mask digits are in another order (a frontier's
+// solving unit orders them by canonical slots) has its layouts translated on
+// the way in. Probes are built once per move, on the first unit to ask with
+// its mask digits sorted; each price is laid out on the asking unit, which
+// supplies the op and term mesh, so no unit is kept.
+//
+// Not thread-safe.
+class RunColumns {
+public:
+  explicit RunColumns(const FlatPlanUnit &unit);
+  ~RunColumns();
+
+  // The lattice of every unit of the key (as PathTables holds it).
+  ArrayRef<Point> getPoints() const { return points; }
+  ArrayRef<LatticeMove> getMoves() const { return moves; }
+  // The index into getMoves of the move from point `from` to point `to`.
+  size_t moveIndex(const Point &from, const Point &to) const;
+
+  // `unit`'s run prices at `layout`, over the unit's own mask digits: every
+  // move's, or only `move`'s, the other entries then possibly NaN until
+  // asked. `unit` is of this run key. Takes the context's DerivationCache, so
+  // the caller must not hold it. Fails, with an error at the unit's op, when
+  // a run can't be priced. The column stays valid for the columns' life.
+  FailureOr<ArrayRef<double>> column(const FlatPlanUnit &unit,
+                                     const Layout &layout, PathPricing &pricing,
+                                     std::optional<size_t> move = std::nullopt);
+  // The term assignments of `unit`'s run of `move` at `layout`, as `column`
+  // lays them out to price them. TableReuse::Check compares them with the
+  // unit's own, which guards the translation and the probe: a run laid out on
+  // the wrong mesh digits can price alike, since a kernel's price follows its
+  // local tile, which only the positions held decide. It lays the asking
+  // unit's run out again, not the request that priced a cached entry, so a
+  // gap in the run key shows only through check's price comparison. The
+  // move's probe is built. Fails, with an error at the unit's op, as
+  // layOutRun.
+  FailureOr<std::vector<TermAssignment>>
+  layOut(const FlatPlanUnit &unit, const Layout &layout, size_t move) const;
+
+  // Requests (a whole column, or one entry of one) that priced at least one
+  // entry, and those answered from earlier prices alone; probes built.
+  size_t columnsPriced = 0;
+  size_t columnsReused = 0;
+  size_t probesBuilt = 0;
+
+private:
+  SmallVector<Point> points;
+  SmallVector<LatticeMove> moves;
+  // Per dimension, the step between points one position apart in it.
+  SmallVector<size_t> pointStrides;
+  // Per move, its probe, built on first request.
+  std::vector<std::unique_ptr<RunProbe>> probes;
+  std::map<Layout, SmallVector<double>> columns;
+};
+
+// The RunColumns of one cost setup, by run key: what a run's price reads of a
+// unit besides its layout (see RunColumns). Not thread-safe.
+class RunColumnCache {
+public:
+  RunColumns &of(const FlatPlanUnit &unit);
+
+  // The run keys met, and the RunColumns counters summed over them.
+  struct Counts {
+    size_t runKeys = 0;
+    size_t columnsPriced = 0;
+    size_t columnsReused = 0;
+    size_t probesBuilt = 0;
+  };
+  Counts counts() const;
+
+private:
+  // The term mesh's symbol, then the rest flattened to integers (keyOf in
+  // PathSolver.cpp).
+  using Key = std::pair<const void *, std::vector<int64_t>>;
+  static Key keyOf(const FlatPlanUnit &unit);
+
+  std::map<Key, std::unique_ptr<RunColumns>> byKey;
+};
+
 // Prices flat plans over one unit as solvePath's tables do: each run on a
 // probe derivation of its from and to points (built on first use and kept),
 // its terms through the pricing's TermPricer; the changes and both ends
@@ -272,9 +377,13 @@ struct RunProbe;
 // priceFlatPlan's of the materialized plan wherever solvePath's re-price
 // holds, without materializing it, so many placements of one plan are cheap
 // to compare.
+//
+// Run prices come from the pricing's RunColumns, or under TableReuse::Off
+// from the pricer's own probes; under TableReuse::Check from both, compared.
 class FlatPlanPricer {
 public:
-  FlatPlanPricer(const FlatPlanUnit &unit, PathPricing &pricing);
+  FlatPlanPricer(const FlatPlanUnit &unit, PathPricing &pricing,
+                 TableReuse tables = TableReuse::On);
   ~FlatPlanPricer();
 
   // `plan`'s runs, the changes between them and its two end relayouts.
@@ -287,8 +396,14 @@ public:
   FailureOr<SmallVector<double>> runPrices(const FlatPlan &plan);
 
 private:
+  // Per run of `plan`, priced on the pricer's own probes.
+  FailureOr<SmallVector<double>> ownRunPrices(const FlatPlan &plan);
+
   const FlatPlanUnit &unit;
   PathPricing &pricing;
+  TableReuse tables;
+  // The unit's run key's columns; null under TableReuse::Off.
+  RunColumns *columns = nullptr;
   std::map<std::pair<Point, Point>, std::unique_ptr<RunProbe>> probes;
 };
 
@@ -378,13 +493,6 @@ struct Solution {
   std::optional<FlatPlanPrice> price;
 };
 
-// A run from lattice point `from` to point `to`, by index into the unit's
-// lattice, and the positions it consumes.
-struct LatticeMove {
-  size_t from, to;
-  SmallVector<Position> positions;
-};
-
 // What a solve of one unit over one alphabet within one budget reads that
 // doesn't depend on links, built once and solved from at any link setting.
 struct PathTables {
@@ -407,12 +515,17 @@ struct PathTables {
   SmallVector<SmallVector<size_t>> sliceSources;
 
   // Kernel prices come from `pricing`'s TermPricer, which every setting
-  // shares. Takes the context's DerivationCache, so the caller must not hold
-  // it. Fails, with an error at the unit's op, when a run can't be priced.
+  // shares, and under TableReuse::On and Check from its RunColumns, so a
+  // table prices only the runs no earlier table of its run key held. A table
+  // is never extended: each build sorts its own alphabet and finds its own
+  // slice sources. Takes the context's DerivationCache, so the caller must
+  // not hold it. Fails, with an error at the unit's op, when a run can't be
+  // priced, or under TableReuse::Check when the shared and own tables differ.
   static FailureOr<PathTables> build(const FlatPlanUnit &unit,
                                      ArrayRef<Layout> alphabet,
                                      const PathBudget &budget,
-                                     PathPricing &pricing);
+                                     PathPricing &pricing,
+                                     TableReuse tables = TableReuse::On);
 };
 
 // The cheapest flat plan over `unit` whose every run is at a layout of
@@ -435,8 +548,9 @@ FailureOr<Solution> solvePath(const FlatPlanUnit &unit,
 // only on the two layouts, so the cheapest way into a state never depends on
 // the path that reached it (see PathTables::build in PathSolver.cpp). The
 // result depends on the alphabet as a set, with ties going to the lower layout.
-// `prune` decides which changes the DP prices, never the plan or cost it
-// returns (PathPrune).
+// `prune` decides which changes the DP prices, and `tables` where its run
+// prices come from, never the plan or cost it returns (PathPrune,
+// TableReuse).
 //
 // Each layout of `alphabet` has one entry per mask digit, its held positions
 // distinct and in range. Fails, with an error at the unit's op, when a price
@@ -447,7 +561,8 @@ FailureOr<Solution> solvePath(const FlatPlanUnit &unit,
 FailureOr<Solution> solvePath(const FlatPlanUnit &unit,
                               ArrayRef<Layout> alphabet, PathPricing &pricing,
                               const PathBudget &budget = {},
-                              PathPrune prune = PathPrune::On);
+                              PathPrune prune = PathPrune::On,
+                              TableReuse tables = TableReuse::On);
 
 // Every layout one mask digit away from one of `layouts`: mask digit d set to
 // each target other than what it holds, nothing or a position below
@@ -480,9 +595,10 @@ struct Widened {
 // and fails with an error at the unit's op.
 //
 // Rounds share `pricing`, whose relayout memo already holds the earlier
-// rounds' layout pairs, so a round prices only the pairs its new layouts add.
+// rounds' layout pairs and, under TableReuse::On, whose run columns hold
+// their runs, so a round prices only the pairs and runs its new layouts add.
 //
-// `alphabet` and `prune` are as solvePath's. A caller already holding
+// `alphabet`, `prune` and `tables` are as solvePath's. A caller already holding
 // solvePath's solution over `alphabet` and `budget` passes it as `first`, and
 // round 0 isn't solved again. Takes the context's DerivationCache, so the
 // caller must not hold it.
@@ -490,7 +606,8 @@ FailureOr<Widened> widenPath(const FlatPlanUnit &unit,
                              ArrayRef<Layout> alphabet, PathPricing &pricing,
                              const PathBudget &budget, size_t rounds,
                              std::optional<Solution> first = std::nullopt,
-                             PathPrune prune = PathPrune::On);
+                             PathPrune prune = PathPrune::On,
+                             TableReuse tables = TableReuse::On);
 
 // Every legal flat plan over `unit` and `alphabet` within a budget (each run
 // at a layout the budget keeps that holds none of its positions), priced term

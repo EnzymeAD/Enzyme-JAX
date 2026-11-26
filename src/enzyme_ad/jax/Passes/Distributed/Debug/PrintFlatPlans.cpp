@@ -61,6 +61,16 @@ void printPlan(InFlightDiagnostic &remark, const FlatPlanUnit &unit,
          << peak.bytes;
 }
 
+// Appends the run columns' counters to `remark`: what sharing run prices
+// across tables saved (RunColumnCache::Counts).
+void printRunColumns(InFlightDiagnostic &remark,
+                     const lns::RunColumnCache &runColumns) {
+  lns::RunColumnCache::Counts counts = runColumns.counts();
+  remark << "\n  tables: run keys " << counts.runKeys << " columns priced "
+         << counts.columnsPriced << " reused " << counts.columnsReused
+         << " probes " << counts.probesBuilt;
+}
+
 struct PrintFlatPlansPass
     : public impl::PrintFlatPlansPassBase<PrintFlatPlansPass> {
   using PrintFlatPlansPassBase::PrintFlatPlansPassBase;
@@ -82,6 +92,13 @@ struct PrintFlatPlansPass
       return signalPassFailure();
     }
     pathRelayoutKey = *parsedRelayoutKey;
+    std::optional<TableReuse> parsedTables = parseTableReuse(tables);
+    if (!parsedTables) {
+      moduleOp.emitError() << "unknown `tables` '" << tables
+                           << "': expected `on`, `off` or `check`";
+      return signalPassFailure();
+    }
+    pathTables = *parsedTables;
     std::optional<FlatPlan> parsedPlan;
     std::optional<SmallVector<Layout>> alphabet;
     if (!plan.empty()) {
@@ -289,7 +306,7 @@ struct PrintFlatPlansPass
     }
     FailureOr<lns::Widened> widened =
         lns::widenPath(unit, layouts, pricing, budget, widen,
-                       /*first=*/std::nullopt, pathPrune);
+                       /*first=*/std::nullopt, pathPrune, pathTables);
     if (failed(widened))
       return failure();
     const lns::Solution *solution = &widened->solution;
@@ -317,6 +334,9 @@ struct PrintFlatPlansPass
       if (bruteForced)
         remark << "\n  brute force: plans " << bruteForced->plans << " minimum "
                << formatLatency(bruteForced->minimum);
+      // Widening rounds are where one solve reads earlier tables' runs.
+      if (widen != 0)
+        printRunColumns(remark, *pricing.runColumns);
     }
     if (bruteForced && !lns::pricesAgree(solution->cost, bruteForced->minimum))
       return unit.op->emitError()
@@ -366,10 +386,11 @@ struct PrintFlatPlansPass
     SmallVector<std::unique_ptr<lns::PathPricing>> shared;
     for (const MeshCostParams &params : linkSettings)
       shared.push_back(std::make_unique<lns::PathPricing>(
-          setup, params, ownPricing.termPricer, forms, pathRelayoutKey));
+          setup, params, ownPricing.termPricer, forms, ownPricing.runColumns,
+          pathRelayoutKey));
     auto start = Clock::now();
-    FailureOr<lns::PathTables> tables =
-        lns::PathTables::build(unit, layouts, budget, *shared.front());
+    FailureOr<lns::PathTables> tables = lns::PathTables::build(
+        unit, layouts, budget, *shared.front(), pathTables);
     if (failed(tables))
       return failure();
     LLVM_DEBUG(llvm::dbgs() << "print-flat-plans: unit " << index
@@ -416,10 +437,11 @@ struct PrintFlatPlansPass
     for (auto [setting, params, sharedSolution] :
          llvm::enumerate(linkSettings, sharedSolutions)) {
       lns::PathPricing fresh(setup, params, ownPricing.termPricer,
-                             /*forms=*/nullptr, pathRelayoutKey);
+                             /*forms=*/nullptr, /*runColumns=*/nullptr,
+                             pathRelayoutKey);
       start = Clock::now();
       FailureOr<lns::Solution> freshSolution =
-          lns::solvePath(unit, layouts, fresh, budget, pathPrune);
+          lns::solvePath(unit, layouts, fresh, budget, pathPrune, pathTables);
       if (failed(freshSolution))
         return failure();
       LLVM_DEBUG(llvm::dbgs() << "print-flat-plans: unit " << index
@@ -442,9 +464,10 @@ struct PrintFlatPlansPass
     return success();
   }
 
-  // The `prune` and `relayout-key` options, parsed.
+  // The `prune`, `relayout-key` and `tables` options, parsed.
   PathPrune pathPrune = PathPrune::On;
   RelayoutKey pathRelayoutKey = RelayoutKey::On;
+  TableReuse pathTables = TableReuse::On;
 };
 
 } // namespace

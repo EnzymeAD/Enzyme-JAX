@@ -43,8 +43,7 @@ void appendTensorAssignment(std::vector<int64_t> &key,
   }
 }
 
-TermPricer::TermKey TermPricer::termKeyOf(KeyId key,
-                                          const TermAssignment &assignment) {
+std::vector<int64_t> flattenTermAssignment(const TermAssignment &assignment) {
   std::vector<int64_t> flattened;
   appendTermMeshDigits(flattened, assignment.mesh);
   for (ArrayRef<TensorAssignment> tensors :
@@ -53,8 +52,13 @@ TermPricer::TermKey TermPricer::termKeyOf(KeyId key,
     for (const TensorAssignment &tensor : tensors)
       appendTensorAssignment(flattened, tensor);
   }
+  return flattened;
+}
+
+TermPricer::TermKey TermPricer::termKeyOf(KeyId key,
+                                          const TermAssignment &assignment) {
   return {key, assignment.mesh.symbol.getAsOpaquePointer(),
-          std::move(flattened)};
+          flattenTermAssignment(assignment)};
 }
 
 std::string TermPricer::textKeyOf(MLIRContext *context, KeyId key,

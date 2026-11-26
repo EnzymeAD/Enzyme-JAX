@@ -137,14 +137,18 @@ MeshCostParams drawLinks(const MeshCostParams &machine, StringRef seedText,
 // The one PathPricing of `setup` at `params`, made on first use under
 // `relayoutKey` and kept in the context's SetupStates, on a private clone of
 // the mesh so it never refers to the caller's IR. A pricing found keeps the
-// mode it was made with. Every setting shares the setup's TermPricer and its
-// RelayoutForms, so a relayout's normal form is built once per setup.
+// mode it was made with. Every setting shares the setup's TermPricer, its
+// RelayoutForms and its RunColumnCache, so a relayout's normal form and a
+// run's price are each computed once per setup.
 //
 // Not thread-safe: every caller at `params` gets the same PathPricing, whose
 // query and relayout memo aren't safe to use concurrently, and the pricings
 // of every setting share the setup's RelayoutForms.
 PathPricing &pricingAt(const CostSetup &setup, const MeshCostParams &params,
                        RelayoutKey relayoutKey = RelayoutKey::On);
+
+// The counters of the RunColumnCache that `setup`'s pricingAt pricings share.
+RunColumnCache::Counts runColumnCounts(const CostSetup &setup);
 
 // How a store is built. The defaults are untuned.
 struct StoreOptions {
@@ -174,6 +178,10 @@ struct StoreOptions {
   // How those solves key the relayouts they price (PathPricing), set on each
   // pricing pricingAt makes for them. Not part of the store's key either.
   RelayoutKey relayoutKey = RelayoutKey::On;
+  // Where those solves' tables and the store's alphabet rankings take run
+  // prices from (PathTables::build, FlatPlanPricer). Not part of the store's
+  // key either.
+  TableReuse tables = TableReuse::On;
 };
 
 // `plan` on `numDigits` digits: slot w of every layout on digit `slots[w]`,
@@ -237,9 +245,11 @@ public:
   // Fails, with an error at the unit's op, above 6 mask digits (720
   // placements per member) or when a price can't be computed.
   //
-  // Takes the context's DerivationCache, so the caller must not hold it.
+  // Run prices come as `tables` says (FlatPlanPricer). Takes the context's
+  // DerivationCache, so the caller must not hold it.
   FailureOr<SmallVector<RankedMember>>
-  ranked(const FlatPlanUnit &unit, PathPricing &pricing, size_t top) const;
+  ranked(const FlatPlanUnit &unit, PathPricing &pricing, size_t top,
+         TableReuse tables = TableReuse::On) const;
 
 private:
   size_t degree;
@@ -248,10 +258,12 @@ private:
 
 // A mask's own alphabet: the layouts of the `top` cheapest members of `pool`
 // placed on `unit`, with the unit's two ends, and their end hybrids
-// (endHybrids). Fails, and takes the DerivationCache, as Pool::ranked.
+// (endHybrids). Fails, and takes the DerivationCache, as Pool::ranked, which
+// takes `tables`.
 FailureOr<SmallVector<Layout>> ownAlphabet(const Pool &pool,
                                            const FlatPlanUnit &unit,
-                                           PathPricing &pricing, size_t top);
+                                           PathPricing &pricing, size_t top,
+                                           TableReuse tables = TableReuse::On);
 
 // `plan`, a flat plan over slots, on slots `keep` only (ascending): each run
 // keeps its end, and slot w of its layout is slot keep[w] of the plan's. A
@@ -332,11 +344,10 @@ using EmbeddedMember = RankedMember;
 // mask digits than `lower`'s degree, each at its cheapest injective map of its
 // slots into the unit's mask digits (Pool::ranked). An embedded plan holds the
 // member's positions and nothing else, so it is legal on the unit. Fails, and
-// takes the DerivationCache, as Pool::ranked.
-FailureOr<SmallVector<EmbeddedMember>> embedded(const Pool &lower,
-                                                const FlatPlanUnit &unit,
-                                                PathPricing &pricing,
-                                                size_t top);
+// takes the DerivationCache, as Pool::ranked, which takes `tables`.
+FailureOr<SmallVector<EmbeddedMember>>
+embedded(const Pool &lower, const FlatPlanUnit &unit, PathPricing &pricing,
+         size_t top, TableReuse tables = TableReuse::On);
 
 // The layouts of every run of `members`, members of `lower` embedded on
 // `numDigits` mask digits. Sorted, without repeats.
@@ -485,13 +496,14 @@ public:
 // The terms of `plan`, legal over `unit`, in plan order: a `run` term per run
 // at its kernel price (FlatPlanPricer::runPrices) and a `relayout` term per
 // kept relayout, priced at `params` with its steps (planSummary,
-// summaryTerms). `pricing` is pricingAt of `params`. Fails, with an error at
-// the unit's op, when either does.
+// summaryTerms). `pricing` is pricingAt of `params`, and `tables` as
+// FlatPlanPricer's. Fails, with an error at the unit's op, when either does.
 //
 // Takes the context's DerivationCache, so the caller must not hold it.
 FailureOr<std::vector<CostCache::UnitEntry::Term>>
 solvedPlanTerms(const FlatPlanUnit &unit, const FlatPlan &plan,
-                PathPricing &pricing, const MeshCostParams &params);
+                PathPricing &pricing, const MeshCostParams &params,
+                TableReuse tables = TableReuse::On);
 
 } // namespace mlir::enzyme::distributed::lns
 

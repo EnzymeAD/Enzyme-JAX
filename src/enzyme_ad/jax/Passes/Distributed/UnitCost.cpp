@@ -280,6 +280,7 @@ KernelCostQuery::solveGuideUnit(Operation *op, const TermAssignment &contract) {
   lns::StoreOptions storeOptions;
   storeOptions.prune = guide.prune;
   storeOptions.relayoutKey = guide.relayoutKey;
+  storeOptions.tables = guide.tables;
   FailureOr<lns::GuideStore *> store =
       lns::GuideStore::get(*unit, setup, storeOptions);
   if (failed(store))
@@ -302,7 +303,8 @@ KernelCostQuery::solveGuideUnit(Operation *op, const TermAssignment &contract) {
   guideSolveStats.widenings += *widenings;
 
   FailureOr<std::vector<CostCache::UnitEntry::Term>> terms =
-      lns::solvedPlanTerms(*unit, *priced.plan, pricing, meshParams);
+      lns::solvedPlanTerms(*unit, *priced.plan, pricing, meshParams,
+                           guide.tables);
   if (failed(terms))
     return failure();
   double total = 0;

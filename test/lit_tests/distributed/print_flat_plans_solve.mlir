@@ -2,6 +2,8 @@
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="prune=check" %s 2>&1 >/dev/null | FileCheck --check-prefixes=SOLVE,PRUNED %s
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="relayout-key=check" %s 2>&1 >/dev/null | FileCheck --check-prefix=SOLVE %s
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="relayout-key=off" %s 2>&1 >/dev/null | FileCheck --check-prefix=SOLVE %s
+// RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="tables=check" %s 2>&1 >/dev/null | FileCheck --check-prefix=SOLVE %s
+// RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="max-bytes=1 tables=check" %s 2>&1 >/dev/null | FileCheck --check-prefix=NONE %s
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="settings=1 relayout-key=off" %s 2> %t.off >/dev/null
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="settings=1 relayout-key=check" %s 2> %t.check >/dev/null
 // RUN: cat %t.off %t.check | awk '/ remark: settings / { for (i = 1; i <= NF; i++) { if ($i == "forms") forms[++runs] = $(i + 1); if ($i == "patterns") patterns = $(i + 1); if ($i == "checked") checked = $(i + 1) } } END { print "patterns", (patterns < forms[1] ? "below" : "not below"), "full keys, checked", checked }' | FileCheck --check-prefix=PATTERNS %s
@@ -27,6 +29,13 @@
 // any difference in price or steps. The solve prices fewer patterns than
 // relayout-key=off builds forms by full key, and compares some relayouts.
 // PATTERNS: patterns below full keys, checked {{[1-9][0-9]*}}
+
+// Under tables=check the solve's table fails unless its alphabet, slice
+// sources and run prices are those it builds on its own probes.
+
+// A byte budget no layout fits leaves an empty alphabet, so no plan; check
+// compares the two empty tables.
+// NONE: remark: flat plan: none legal over the alphabet
 
 !p0 = !distributed.physical_comm_axis<2, 2>
 !p1 = !distributed.physical_comm_axis<2, 1>
