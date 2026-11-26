@@ -488,9 +488,10 @@ FailureOr<MaterializedPlan> getFixedPlan(DistributedKernelOp unit,
   return plan;
 }
 
-// The flat source: `given` materialized at `contract`, the contract of a
-// unit's body op `op`, with the end relayouts that move something. Fails, with
-// an error at `op`, when `given` doesn't fit the unit.
+// The flat plan `given` (the flat-plan option's, or the guide source's)
+// materialized at `contract`, the contract of a unit's body op `op`, with the
+// end relayouts that move something. Fails, with an error at `op`, when `given`
+// doesn't fit the unit.
 FailureOr<std::pair<MaterializedPlan, EndEdges>>
 getFlatPlan(Operation *op, const TermAssignment &contract,
             const FlatPlan &given) {
@@ -506,26 +507,51 @@ getFlatPlan(Operation *op, const TermAssignment &contract,
   return std::make_pair(std::move(placed->materialized), ends);
 }
 
+// The guide source: the flat plan that `query`, in solve mode, prices `unit`
+// at, its slots read as `reading`. After a plan search in this context at the
+// same key that is the finishing phase's entry; otherwise it is a fresh solve,
+// which the query caches. `cached` says which. Fails, with an error at the
+// unit, when the unit can't be priced or its budget (`budgetDoublings` below 0)
+// is below its tile.
+FailureOr<FlatPlan> getGuidePlan(DistributedKernelOp unit,
+                                 const KernelReading &reading,
+                                 KernelCostQuery &query, int budgetDoublings,
+                                 bool &cached) {
+  KernelCost cost = query.price(unit, reading);
+  assert(cost.unit && "a derivation unit's price carries its entry");
+  if (cost.unit->refused)
+    return unit.emitError()
+           << "distributed-manifest-units: " << cost.rejection
+           << " (unit-budget-doublings=" << budgetDoublings << ")";
+  if (!cost.latency)
+    return unit.emitError()
+           << "distributed-manifest-units: the unit's guide plan can't be "
+              "solved: "
+           << cost.rejection;
+  assert(cost.unit->source == CostCache::UnitEntry::Source::Guide &&
+         cost.unit->flatPlan && "a priced solve-mode unit has a flat plan");
+  cached = cost.cached;
+  return *cost.unit->flatPlan;
+}
+
 // Replaces `unit`, the `ordinal`-th unit of the module, by its plan in program
-// form: `given` when set (the flat source), otherwise the fixed plan.
+// form: `flatPlan` when set (given, or the guide source's), otherwise the
+// fixed plan. `reading` gives the unit's slots (meshFromKernel).
 LogicalResult manifestUnit(DistributedKernelOp unit, int64_t ordinal,
-                           const CostSetup &setup,
+                           const KernelReading &reading, const CostSetup &setup,
                            const MeshCostParams &meshParams,
-                           const std::optional<FlatPlan> &given) {
-  FailureOr<KernelReading> reading = meshFromKernel(unit);
-  if (failed(reading))
-    return failure();
+                           const std::optional<FlatPlan> &flatPlan) {
   Operation *op = &unit.getBody().front().front();
-  FailureOr<TermAssignment> contract = assignmentFromIR(op, *reading);
+  FailureOr<TermAssignment> contract = assignmentFromIR(op, reading);
   if (failed(contract))
     return failure();
   auto mesh =
       resolveSymbolOpFromAttr<PhysicalMeshOp>(unit, contract->mesh.symbol);
   assert(succeeded(mesh) && "the contract's mesh symbol names a PhysicalMesh");
 
-  if (given) {
+  if (flatPlan) {
     FailureOr<std::pair<MaterializedPlan, EndEdges>> flat =
-        getFlatPlan(op, *contract, *given);
+        getFlatPlan(op, *contract, *flatPlan);
     if (failed(flat))
       return failure();
     return lowerPlan(unit, ordinal, *mesh, flat->first, flat->second);
@@ -572,14 +598,16 @@ struct ManifestUnitsPass
       }
       given = std::move(*parsed);
     }
-    // Even without units, so that a pipeline asking for it fails on any input.
-    if (*source == UnitPlans::Guide) {
-      emitError(getOperation().getLoc())
-          << "distributed-manifest-units: the units were priced from their "
-             "guide, whose plans this pass cannot lower until their "
-             "promotion";
-      return signalPassFailure();
-    }
+    // Solve mode: no frontiers.
+    GuideUnitOptions guide{unitBudgetDoublings, finishLevel};
+    // Even without units, so that a pipeline given bad options fails on any
+    // input.
+    if (*source == UnitPlans::Guide)
+      if (std::optional<std::string> error = guideUnitOptionsError(guide)) {
+        emitError(getOperation().getLoc())
+            << "distributed-manifest-units: " << *error;
+        return signalPassFailure();
+      }
     if (units.empty())
       return;
     if (*source == UnitPlans::Explored) {
@@ -592,9 +620,29 @@ struct ManifestUnitsPass
     if (failed(setup))
       return signalPassFailure();
     MeshCostParams meshParams = meshCostParamsFromPhysicalMesh(setup->mesh);
-    for (auto [ordinal, unit] : llvm::enumerate(units))
-      if (failed(manifestUnit(unit, ordinal, *setup, meshParams, given)))
+    // One query for every unit. Its solves share guide stores and path
+    // pricings through the context, with the plan search's among them.
+    std::optional<KernelCostQuery> guideQuery;
+    if (*source == UnitPlans::Guide)
+      guideQuery.emplace(*setup, meshParams, "", UnitPlans::Guide, guide);
+    for (auto [ordinal, unit] : llvm::enumerate(units)) {
+      FailureOr<KernelReading> reading = meshFromKernel(unit);
+      if (failed(reading))
         return signalPassFailure();
+      std::optional<FlatPlan> unitPlan = given;
+      if (guideQuery) {
+        bool cached = false;
+        FailureOr<FlatPlan> solved = getGuidePlan(unit, *reading, *guideQuery,
+                                                  unitBudgetDoublings, cached);
+        if (failed(solved))
+          return signalPassFailure();
+        ++(cached ? numUnitsCached : numUnitsSolved);
+        unitPlan = std::move(*solved);
+      }
+      if (failed(manifestUnit(unit, ordinal, *reading, *setup, meshParams,
+                              unitPlan)))
+        return signalPassFailure();
+    }
   }
 };
 

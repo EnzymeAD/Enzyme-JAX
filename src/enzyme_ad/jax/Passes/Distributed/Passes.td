@@ -407,6 +407,18 @@ def ManifestUnitsPass
     - fixed (the default): choosePlan in UnitPlan.h. Its derivation starts
       and ends at the contract, so it has no end edges. When the search
       priced the unit, the plan must be the one it cached (asserted).
+    - guide (unit-plans=guide): each unit's flat plan as its guide store
+      solves it at the mesh's own links, at finish-level within
+      unit-budget-doublings (KernelCostQuery in solve mode). The solve is a
+      function of its key in the unit level of the cost cache, where the plan
+      search's finishing phase leaves its solves. A unit whose key the cache
+      already holds is read from it (units-cached): after a search in the
+      same context with the same finish-level and unit-budget-doublings, that
+      is the plan the search priced. Any other unit is solved here
+      (units-solved). The plan is lowered as a given flat plan is. A unit
+      that can't be priced is an error at the unit carrying the pricing's
+      errors, and so is one whose budget is below its tile
+      (unit-budget-doublings below 0).
     - flat-plan (debug): every unit is lowered from the given flat plan
       (materializeFlatPlan in FlatPlan.h), and no cache entry is read. A
       plan that doesn't fit a unit is an error at the unit's body op, and the
@@ -427,8 +439,17 @@ def ManifestUnitsPass
     "mlir::sdy::SdyDialect"
   ];
   let options = [
-    Option<"unitPlans", "unit-plans", "std::string", "\"fixed\"", "Where the units' plans come from: 'fixed' (choosePlan) or 'explored' (explore frontiers, which this pass cannot lower). Default: fixed">,
+    Option<"unitPlans", "unit-plans", "std::string", "\"fixed\"", "Where the units' plans come from: 'fixed' (choosePlan), 'explored' (explore frontiers, which this pass cannot lower) or 'guide' (each unit's guide store's solve, as the plan search's finishing phase priced it). Default: fixed">,
+    Option<"finishLevel", "finish-level", "unsigned", "1", "Under unit-plans=guide: the guide store's effort, 1 or 2 (see distributed-search-strategies). Default: 1">,
+    Option<"unitBudgetDoublings", "unit-budget-doublings", "int", "1", "Under unit-plans=guide: a unit's byte budget is its unreplicated tile times 2^r, floored and widened as in distributed-search-strategies; below 0 every unit refuses, an error. Within -62 to 62. Default: 1">,
     Option<"flatPlan", "flat-plan", "std::string", "\"\"", "Debug: lower every unit from this flat plan, in formatPlan's form (e.g. '3:4,5;6:1,0'), instead of its plan source. Needs unit-plans=fixed. Default: empty (off)">
+  ];
+  let statistics = [
+    Statistic<"numUnitsCached", "units-cached",
+              "Units under unit-plans=guide whose solved plan the unit level "
+              "of the cost cache already held">,
+    Statistic<"numUnitsSolved", "units-solved",
+              "Units under unit-plans=guide solved by this pass">
   ];
 }
 
@@ -862,7 +883,7 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"positions", "positions", "std::string", "\"top\"", "Where a chunk decision may hold its symbol's digits. top: the chunk extends the held run from the top of the symbol (any order of free physical factors). all: any free run of the symbol's prime digits, so a symbol can read local, mesh, local; each free physical factor of the symbol decides once, in a canonical order, to place its next chunk at a position or be skipped. Symbols whose extent is not a prime power keep top-only positions under all. Default: top">,
     Option<"positionPrior", "position-prior", "std::string", "\"uniform\"", "Orders the children of a position-aware decision (positions=all) so more promising ones are opened first. uniform: all equal, top position first, skip last. Default: uniform">,
     Option<"maxDecisionExtent", "max-decision-extent", "int", "8", "Upper bound on the chunk one decision takes from a free physical factor. The chunk is built from the prime factors of gcd(remaining extent, factor extent): start at the smallest prime (always taken, even if larger than this bound) and keep multiplying in the next prime while the product stays <= this bound. With 8: 8 -> 8, 16 -> 8, 12 -> 4, 9 -> 3, 11 -> 11, 30 -> 6. One child per free factor, so no branching on chunk size. Must be >= 2; 2 takes one factor of 2 (or the smallest prime) at a time, which equals the old primes-only behavior for power-of-2 extents. The greedy completer uses the same rule. Default: 8">,
-    Option<"unitPlans", "unit-plans", "std::string", "\"fixed\"", "Where a derivation unit's plan, and so its price, comes from: 'fixed' (the first string of its operator that dominates its contract, priced term by term), 'explored' (the cheapest plan of its explore key at the contract's binding; strategy=mcts only) or 'guide' (strategy=lns only: the unit's mask priced from its mask frontier at the candidate's links within its byte budget, never solved per binding; the finishing phase solves the best plans' units at the mesh's own links (finish-level); a plan is infeasible only where a budget is below a unit's tile (unit-budget-doublings below 0), and a unit that can't be priced otherwise is a bad candidate). Lowering a candidate (dump-best, check-parts) cannot lower an explored or guide plan, so those suit scoring alone. A unit that explore cannot price fails its candidate, loudly under fail-on-bad-candidate. Main/info.json's lns.units counts the frontiers built, their solves, the prices, their memo hits and checks, and lns.cpu_seconds.units their guide stores' and own build times. Default: fixed">,
+    Option<"unitPlans", "unit-plans", "std::string", "\"fixed\"", "Where a derivation unit's plan, and so its price, comes from: 'fixed' (the first string of its operator that dominates its contract, priced term by term), 'explored' (the cheapest plan of its explore key at the contract's binding; strategy=mcts only) or 'guide' (strategy=lns only: the unit's mask priced from its mask frontier at the candidate's links within its byte budget, never solved per binding; the finishing phase solves the best plans' units at the mesh's own links (finish-level); a plan is infeasible only where a budget is below a unit's tile (unit-budget-doublings below 0), and a unit that can't be priced otherwise is a bad candidate). Lowering a candidate (dump-best, check-parts) cannot lower an explored plan, so explored suits scoring alone; under guide, dump-best lowers the winner's units as the finishing phase solved them (finish-level, unit-budget-doublings). A unit that explore cannot price fails its candidate, loudly under fail-on-bad-candidate. Main/info.json's lns.units counts the frontiers built, their solves, the prices, their memo hits and checks, and lns.cpu_seconds.units their guide stores' and own build times. Default: fixed">,
     Option<"checkUnitPrices", "check-unit-prices", "bool", "false", "Debug check under unit-plans=explored: each unit's price is compared with its chosen plan priced part by part at the unit's binding, and a difference fails the unit's pricing, on cache hits too, without being cached. Default: false">,
     Option<"unitBudgetDoublings", "unit-budget-doublings", "int", "1", "strategy=lns, unit-plans=guide: a unit's byte budget per device is its unreplicated tile times 2^r, a stand-in for a device's capacity, floored at what the unit is handed and widened until its mask frontier has a plan (Main/info.json's lns.units.widened counts the doublings); below 0 every unit refuses and the plan is infeasible. Within -62 to 62. Untuned. Default: 1">,
     Option<"finishLevel", "finish-level", "unsigned", "1", "strategy=lns, unit-plans=guide: the guide store's effort for the units the finishing phase solves: 1 (a path solve over the unit's guide alphabet) or 2 (level 1 widened). Untuned. Default: 1">,

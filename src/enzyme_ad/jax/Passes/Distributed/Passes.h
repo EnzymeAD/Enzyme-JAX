@@ -41,6 +41,17 @@ void dropKernelBodyShardingAttrs(DistributedKernelOp kernelOp);
 // operand, so the body reads as a standalone single-device program.
 void hoistPartitionId(DistributedKernelOp kernelOp);
 
+// ManifestUnits' plan source in the distributed search lowering pipeline: its
+// unit-plans and, under "guide", the finish-level and unit-budget-doublings of
+// each unit's solve. Only with the plan search's own values does the lowering
+// read the plans the search priced; with others it solves the units at those,
+// and may lower plans the search never priced.
+struct UnitLoweringOptions {
+  std::string unitPlans = "fixed";
+  unsigned finishLevel = 1;
+  int budgetDoublings = 1;
+};
+
 // Lowering pipeline run on a fully-decided distributed-search candidate: as the
 // real final lowering of the search's winner, or on a disposable clone (see
 // cloneAndApplyDecisions in SearchStrategies.cpp) for the search's dumps. It
@@ -49,18 +60,18 @@ void hoistPartitionId(DistributedKernelOp kernelOp);
 // cleanup, collective fusion/atomization, AnnotateKernelLatency, kernel
 // inlining and collective lowering.
 //
-// `dumpKernelModulesTo` is forwarded to AnnotateKernelLatency, and `unitPlans`
-// ("fixed" or "explored") to ManifestUnits.
+// `dumpKernelModulesTo` is forwarded to AnnotateKernelLatency, and `units` to
+// ManifestUnits.
 void buildDistributedSearchLoweringPipeline(
     OpPassManager &pm, llvm::StringRef dumpKernelModulesTo = "",
-    llvm::StringRef unitPlans = "fixed");
+    const UnitLoweringOptions &units = {});
 
 // The prefix of that pipeline that stops before collective lowering: kernels
 // are inlined and carry their distributed.latency, and collectives are still
 // abstract, so each can be priced by planCollective.
 void buildDistributedSearchPipelineBeforeCollectiveLowering(
     OpPassManager &pm, llvm::StringRef dumpKernelModulesTo = "",
-    llvm::StringRef unitPlans = "fixed");
+    const UnitLoweringOptions &units = {});
 
 void registerDistributedSearchLoweringPipeline();
 

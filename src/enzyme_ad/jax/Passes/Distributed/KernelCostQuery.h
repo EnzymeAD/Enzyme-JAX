@@ -133,8 +133,8 @@ enum class UnitPlans {
   // (lookup). distributed-manifest-units cannot lower such a plan.
   Explored,
   // The unit's mask priced from its guide (GuideUnitOptions): from its mask
-  // frontier, or by a path solve. distributed-manifest-units cannot lower
-  // such a plan.
+  // frontier, or by a path solve. distributed-manifest-units lowers the
+  // solve's plan.
   Guide,
 };
 

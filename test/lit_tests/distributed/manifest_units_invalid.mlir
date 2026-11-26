@@ -1,8 +1,4 @@
 // RUN: enzymexlamlir-opt --verify-each --distributed-manifest-units --verify-diagnostics %s
-// RUN: not enzymexlamlir-opt --distributed-manifest-units="unit-plans=guide" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=GUIDE
-
-// A guide plan can't be lowered.
-// GUIDE: error: distributed-manifest-units: the units were priced from their guide, whose plans this pass cannot lower until their promotion
 
 // A unit whose batch dimension of 4 has a slot of 2 only: the manifest's
 // kernels give every digit a slot, so they can't take the unit's operand at

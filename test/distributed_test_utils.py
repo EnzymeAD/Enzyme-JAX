@@ -110,13 +110,17 @@ def search_pipeline_prefix(
     `search_samples` is the search's evaluation budget; None keeps the pass's
     default.
 
-    Two optional environment variables let a run select the search without
-    editing a test; unset, they leave the pipeline as above:
+    Optional environment variables let a run select the search and its
+    lowering without editing a test; unset, they change neither pipeline:
     - DISTRIBUTED_SEARCH_OPTIONS: space-separated `key=value` options appended
       to --distributed-search-strategies' own (e.g. "strategy=lns").
     - DISTRIBUTED_SEARCH_LOGGING_ROOT: a directory under which
       --set-distributed-logging, run just before the search, writes the
-      search's logs (one run directory per pipeline invocation)."""
+      search's logs (one run directory per pipeline invocation).
+    - DISTRIBUTED_LOWERING_OPTIONS: space-separated `key=value` options of
+      --distributed-search-lowering-pipeline, which build_export_pipeline_argv
+      runs after this prefix (e.g. "unit-plans=guide", to lower the units a
+      search under unit-plans=guide priced)."""
     conversion = "--shardy-to-distributed-pipeline"
     if whole_program:
         conversion += "=whole-program=true"
@@ -153,11 +157,16 @@ def build_export_pipeline_argv(
     physical_mesh_config_path, whole_program=False, search_samples=None
 ):
     """The search, then the winner's finalized lowering and its export as a
-    global-shaped StableHLO entry that XLA compiles with SPMD partitioning."""
+    global-shaped StableHLO entry that XLA compiles with SPMD partitioning.
+    The lowering takes DISTRIBUTED_LOWERING_OPTIONS (search_pipeline_prefix)."""
+    lowering_options = os.environ.get("DISTRIBUTED_LOWERING_OPTIONS", "").split()
+    lowering = "--distributed-search-lowering-pipeline"
+    if lowering_options:
+        lowering += "=" + " ".join(lowering_options)
     return search_pipeline_prefix(
         physical_mesh_config_path, whole_program, search_samples
     ) + [
-        "--distributed-search-lowering-pipeline",
+        lowering,
         "--distributed-to-stablehlo",
     ]
 

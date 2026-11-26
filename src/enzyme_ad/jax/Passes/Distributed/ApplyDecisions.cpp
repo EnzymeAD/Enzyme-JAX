@@ -194,7 +194,7 @@ createApplyDecisionsInPlacePass(AxisDecisions decisions,
 OwningOpRef<ModuleOp>
 cloneAndApplyDecisions(ModuleOp originalModule, const AxisDecisions &decisions,
                        std::shared_ptr<const void> keepAlive,
-                       bool disableVerifier, llvm::StringRef unitPlans,
+                       bool disableVerifier, const UnitLoweringOptions &units,
                        bool &pipelineOk, bool lowerCollectives) {
   IRMapping mapper;
   OwningOpRef<ModuleOp> clonedModule(
@@ -204,9 +204,9 @@ cloneAndApplyDecisions(ModuleOp originalModule, const AxisDecisions &decisions,
   pm.enableVerifier(!disableVerifier);
   pm.addPass(createApplyDecisionsPass(decisions, std::move(keepAlive), mapper));
   if (lowerCollectives)
-    buildDistributedSearchLoweringPipeline(pm, "", unitPlans);
+    buildDistributedSearchLoweringPipeline(pm, "", units);
   else
-    buildDistributedSearchPipelineBeforeCollectiveLowering(pm, "", unitPlans);
+    buildDistributedSearchPipelineBeforeCollectiveLowering(pm, "", units);
   pipelineOk = succeeded(pm.run(*clonedModule));
   return clonedModule;
 }

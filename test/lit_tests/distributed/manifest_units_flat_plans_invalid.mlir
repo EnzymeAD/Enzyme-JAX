@@ -2,10 +2,16 @@
 // RUN: not enzymexlamlir-opt --distributed-manifest-units="flat-plan=6:-" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=LENGTH
 // RUN: not enzymexlamlir-opt --distributed-manifest-units="flat-plan=3:1,5;6:1,0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=OWN
 // RUN: not enzymexlamlir-opt --distributed-manifest-units="flat-plan=6:-,- unit-plans=explored" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=WITH-SOURCE
+// RUN: not enzymexlamlir-opt --distributed-manifest-units="flat-plan=6:-,- unit-plans=guide" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=WITH-GUIDE
+// RUN: not enzymexlamlir-opt --distributed-manifest-units="unit-plans=guide finish-level=3" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=LEVEL
+// RUN: not enzymexlamlir-opt --distributed-manifest-units="unit-plans=guide unit-budget-doublings=63" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=DOUBLINGS
+// RUN: not enzymexlamlir-opt --distributed-manifest-units="unit-plans=guide unit-budget-doublings=-1" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=REFUSED
+// RUN: not enzymexlamlir-opt --distributed-search-lowering-pipeline="unit-plans=guide finish-level=3" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=PIPELINE-LEVEL
+// RUN: not enzymexlamlir-opt --distributed-search-lowering-pipeline="unit-plans=guide unit-budget-doublings=-1" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=PIPELINE-REFUSED
 
-// Given flat plans the pass refuses on a 64-point fft on a 2x2 mesh (6
-// positions, 2 mask digits), one case per RUN line. A plan that doesn't fit
-// the unit is an error at the unit's body op.
+// Given flat plans and guide options the pass refuses on a 64-point fft on a
+// 2x2 mesh (6 positions, 2 mask digits), one case per RUN line. A plan that
+// doesn't fit the unit is an error at the unit's body op.
 
 // A run with no layout.
 // MALFORMED: error: distributed-manifest-units: malformed flat-plan '6'
@@ -17,6 +23,20 @@
 // OWN-NEXT: stablehlo.fft
 // A given plan beside a plan source other than the fixed one.
 // WITH-SOURCE: error: distributed-manifest-units: flat-plan replaces the units' plan source, so it doesn't go with unit-plans=explored
+// WITH-GUIDE: error: distributed-manifest-units: flat-plan replaces the units' plan source, so it doesn't go with unit-plans=guide
+
+// The guide source's solve options out of range, and a byte budget below the
+// unit's tile, which refuses every layout: an error at the unit naming the
+// budget.
+// LEVEL: error: distributed-manifest-units: finish-level 3 is neither 1 nor 2
+// DOUBLINGS: error: distributed-manifest-units: unit-budget-doublings 63 is outside -62 to 62
+// REFUSED: error: distributed-manifest-units: the unit's budget of {{[0-9]+}} bytes per device is below its unreplicated tile (unit-budget-doublings=-1)
+// REFUSED-NEXT: distributed.DistributedKernel
+
+// The lowering pipeline forwards its guide options to
+// distributed-manifest-units.
+// PIPELINE-LEVEL: error: distributed-manifest-units: finish-level 3 is neither 1 nor 2
+// PIPELINE-REFUSED: error: distributed-manifest-units: the unit's budget of {{[0-9]+}} bytes per device is below its unreplicated tile (unit-budget-doublings=-1)
 
 !p0 = !distributed.physical_comm_axis<2, 2>
 !p1 = !distributed.physical_comm_axis<2, 1>

@@ -1210,7 +1210,7 @@ public:
     bool pipelineOk;
     OwningOpRef<ModuleOp> lowered = cloneAndApplyDecisions(
         originalModule, completedNode->getPartialDecisions(), completedNode,
-        disableVerifier, unitPlans, pipelineOk,
+        disableVerifier, UnitLoweringOptions{unitPlans}, pipelineOk,
         /*lowerCollectives=*/false);
     if (!pipelineOk)
       return "the winner's lowering of the candidate failed";
@@ -1857,10 +1857,13 @@ struct DistributedSearchStrategiesPass
     const lns::Scored &scored = winner->scored;
 
     if (dumpBest) {
+      // Under unit-plans=guide, the search's solve options let the lowering
+      // read the plans the finishing phase solved.
+      UnitLoweringOptions units{unitPlans, finishLevel, unitBudgetDoublings};
       bool pipelineOk;
       OwningOpRef<ModuleOp> clonedModule =
           cloneAndApplyDecisions(moduleOp, winner->decisions, winner->keepAlive,
-                                 disableVerifier, unitPlans, pipelineOk);
+                                 disableVerifier, units, pipelineOk);
       std::string note;
       llvm::raw_string_ostream(note)
           << "rollout " << scored.record.time << " ns, sum of parts "
@@ -2098,9 +2101,9 @@ struct DistributedSearchStrategiesPass
     if (dumpBest) {
       if (best) {
         bool pipelineOk;
-        OwningOpRef<ModuleOp> clonedModule =
-            cloneAndApplyDecisions(moduleOp, best->getPartialDecisions(), best,
-                                   disableVerifier, unitPlans, pipelineOk);
+        OwningOpRef<ModuleOp> clonedModule = cloneAndApplyDecisions(
+            moduleOp, best->getPartialDecisions(), best, disableVerifier,
+            UnitLoweringOptions{unitPlans}, pipelineOk);
         LeafPricing pricing = scorer.priceNode(best);
         dumpSearchModule("Best search candidate", *clonedModule,
                          pipelineOk && std::isfinite(best->score),

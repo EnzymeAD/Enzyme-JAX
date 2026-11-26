@@ -17,6 +17,8 @@
 
 namespace mlir::enzyme::distributed {
 
+struct UnitLoweringOptions;
+
 // The pass that binds `decisions` into a clone of the module they were made
 // against, which `originalToCloned` maps to. `keepAlive` owns the detached ops
 // the decided factors live on, for as long as the pass does.
@@ -35,8 +37,8 @@ createApplyDecisionsInPlacePass(AxisDecisions decisions,
 // succeeded through `pipelineOk`.
 //
 // With `lowerCollectives` false the pipeline stops before collective lowering,
-// leaving the collectives abstract for check-parts to price. `unitPlans` is the
-// unit-plans option of the pipeline's manifest pass.
+// leaving the collectives abstract for check-parts to price. `units` is the
+// plan source of the pipeline's manifest pass.
 //
 // Runs a standalone PassManager rather than Pass::runPipeline, which requires
 // its target to be nested under the operation the calling pass is processing;
@@ -45,7 +47,7 @@ createApplyDecisionsInPlacePass(AxisDecisions decisions,
 OwningOpRef<ModuleOp>
 cloneAndApplyDecisions(ModuleOp originalModule, const AxisDecisions &decisions,
                        std::shared_ptr<const void> keepAlive,
-                       bool disableVerifier, llvm::StringRef unitPlans,
+                       bool disableVerifier, const UnitLoweringOptions &units,
                        bool &pipelineOk, bool lowerCollectives = true);
 
 // Clones `originalModule` and applies `decisions` to the clone, without

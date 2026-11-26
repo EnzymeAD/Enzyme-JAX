@@ -8,11 +8,13 @@ namespace mlir::enzyme::distributed {
 
 void buildDistributedSearchPipelineBeforeCollectiveLowering(
     OpPassManager &pm, llvm::StringRef dumpKernelModulesTo,
-    llvm::StringRef unitPlans) {
+    const UnitLoweringOptions &units) {
   // Replaces derivation units by their plans' term kernels and edges, which
   // the slot refinement and the per-device lowering then treat like any other.
   ManifestUnitsPassOptions manifestOptions;
-  manifestOptions.unitPlans = unitPlans.str();
+  manifestOptions.unitPlans = units.unitPlans;
+  manifestOptions.finishLevel = units.finishLevel;
+  manifestOptions.unitBudgetDoublings = units.budgetDoublings;
   pm.addPass(createManifestUnitsPass(manifestOptions));
   pm.addPass(createRefinePartitioningSlotsPass());
   // Reads each op's assignment from the refined slots.
@@ -109,9 +111,9 @@ void buildDistributedSearchPipelineBeforeCollectiveLowering(
 
 void buildDistributedSearchLoweringPipeline(OpPassManager &pm,
                                             llvm::StringRef dumpKernelModulesTo,
-                                            llvm::StringRef unitPlans) {
+                                            const UnitLoweringOptions &units) {
   buildDistributedSearchPipelineBeforeCollectiveLowering(
-      pm, dumpKernelModulesTo, unitPlans);
+      pm, dumpKernelModulesTo, units);
   pm.addPass(createLowerCollectivesPass());
   {
     DumpDistributedLoggingCheckpointPassOptions checkpointOptions;
@@ -134,6 +136,16 @@ struct DistributedSearchLoweringPipelineOptions
       *this, "unit-plans",
       llvm::cl::desc("Forwarded to distributed-manifest-units."),
       llvm::cl::init("fixed")};
+  Option<unsigned> finishLevel{
+      *this, "finish-level",
+      llvm::cl::desc("Forwarded to distributed-manifest-units, which reads it "
+                     "under unit-plans=guide."),
+      llvm::cl::init(1)};
+  Option<int> budgetDoublings{
+      *this, "unit-budget-doublings",
+      llvm::cl::desc("Forwarded to distributed-manifest-units, which reads it "
+                     "under unit-plans=guide."),
+      llvm::cl::init(1)};
 };
 } // namespace
 
@@ -144,8 +156,10 @@ void registerDistributedSearchLoweringPipeline() {
       "axes to its sharded form.",
       [](OpPassManager &pm,
          const DistributedSearchLoweringPipelineOptions &options) {
-        buildDistributedSearchLoweringPipeline(pm, options.dumpKernelModulesTo,
-                                               options.unitPlans);
+        buildDistributedSearchLoweringPipeline(
+            pm, options.dumpKernelModulesTo,
+            UnitLoweringOptions{options.unitPlans, options.finishLevel,
+                                options.budgetDoublings});
       });
 }
 

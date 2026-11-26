@@ -232,6 +232,21 @@ WORKLOADS = {
     # This covers both the 1-D and 2-D workloads.
     "fft_1d": Workload(fft_1d, [((4096,), jnp.complex64)]),
     "fft_2d": Workload(fft_2d, [((32, 32), jnp.complex64)]),
+    # Frozen sharded across the whole mesh at both ends, so keeping the
+    # boundary costs communication; the search may still gather around the
+    # unit.
+    "fft_1d_frozen": Workload(
+        fft_1d,
+        [((4096,), jnp.complex64)],
+        argument_specs=(PartitionSpec(("a", "b")),),
+        result_specs=(PartitionSpec(("a", "b")),),
+    ),
+    "fft_2d_frozen": Workload(
+        fft_2d,
+        [((32, 32), jnp.complex64)],
+        argument_specs=(PartitionSpec("a", "b"),),
+        result_specs=(PartitionSpec("a", "b"),),
+    ),
 }
 
 MESHES = {
