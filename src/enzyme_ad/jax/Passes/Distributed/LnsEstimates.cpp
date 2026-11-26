@@ -197,6 +197,17 @@ unsigned GainEstimator::criticalCount(size_t index) const {
 }
 
 FailureOr<GainTerms> GainEstimator::terms(Digit digit, unsigned group) {
+  FailureOr<GainTerms> computed = uncountedTerms(digit, group);
+  if (succeeded(computed) && sources.counts) {
+    ++sources.counts->gains;
+    if (!computed->priceable)
+      ++sources.counts->unpriceable;
+  }
+  return computed;
+}
+
+FailureOr<GainTerms> GainEstimator::uncountedTerms(Digit digit,
+                                                   unsigned group) {
   PlanRead after(sources, add(sources.program, draft.plan, digit, group));
   OpAxes::Touching touching = sources.axes.touching(digit.axis);
   GainTerms terms;

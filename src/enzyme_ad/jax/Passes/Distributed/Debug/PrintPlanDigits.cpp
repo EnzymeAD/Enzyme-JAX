@@ -103,6 +103,15 @@ struct PrintPlanDigitsPass
       moduleOp.emitError() << "gains needs a plan and a binding";
       return signalPassFailure();
     }
+    if (!repair.empty() && repair != "greedy" && repair != "regret") {
+      moduleOp.emitError() << "unknown repair '" << repair
+                           << "' (known: greedy, regret)";
+      return signalPassFailure();
+    }
+    if (!repair.empty() && (plan.empty() || binding.empty())) {
+      moduleOp.emitError() << "repair needs a plan and a binding";
+      return signalPassFailure();
+    }
     if (moves && plan.empty()) {
       moduleOp.emitError() << "moves needs a plan";
       return signalPassFailure();
@@ -174,14 +183,16 @@ struct PrintPlanDigitsPass
       if (failed(printFixes(*program, *parsedPlan, *parsedBinding)))
         return signalPassFailure();
     }
-    if (!leaf && !events && !rollout && !heuristics && !gains)
+    bool estimates = gains || !repair.empty();
+    if (!leaf && !events && !rollout && !heuristics && !estimates)
       return;
     if (lns::legality(*program, *parsedPlan)) {
       moduleOp.emitError() << (leaf         ? "leaf"
                                : events     ? "events"
                                : rollout    ? "rollout"
                                : heuristics ? "heuristics"
-                                            : "gains")
+                               : gains      ? "gains"
+                                            : "repair")
                            << " needs a legal plan";
       return signalPassFailure();
     }
@@ -196,7 +207,7 @@ struct PrintPlanDigitsPass
     }
     if (leaf && failed(printLeaf(*priced)))
       return signalPassFailure();
-    if (!events && !rollout && !heuristics && !gains)
+    if (!events && !rollout && !heuristics && !estimates)
       return;
     FailureOr<lns::ProgramOrder> order = lns::ProgramOrder::build(moduleOp);
     if (failed(order))
@@ -207,7 +218,7 @@ struct PrintPlanDigitsPass
     lns::EventList list = lns::boundEvents(*order, priced->parts, built);
     if (events)
       printEvents(built, list, priced->parts);
-    if (!rollout && !heuristics && !gains)
+    if (!rollout && !heuristics && !estimates)
       return;
     FailureOr<lns::CostRecord> record =
         lns::rollout(list, built, [&] { return moduleOp.emitError(); });
@@ -220,8 +231,16 @@ struct PrintPlanDigitsPass
         failed(printHeuristics(*program, *order, *parsedPlan, *parsedBinding,
                                built, list, *record)))
       return signalPassFailure();
-    if (gains && failed(printGains(*program, *order, *parsedPlan,
-                                   *parsedBinding, built, list, *record)))
+    if (!estimates)
+      return;
+    FailureOr<std::unique_ptr<EstimateSetup>> setup = buildEstimateSetup(
+        *program, *order, *parsedPlan, *parsedBinding, built, list, *record);
+    if (failed(setup))
+      return signalPassFailure();
+    if (gains && failed(printGains(**setup, *parsedPlan, *parsedBinding,
+                                   record->infeasible.has_value())))
+      return signalPassFailure();
+    if (!repair.empty() && failed(printRepair(**setup)))
       return signalPassFailure();
   }
 
@@ -685,27 +704,52 @@ struct PrintPlanDigitsPass
     return lns::kernelSecondsByStep(order, list);
   }
 
-  // Remarks what the plan search's repairs estimate for the draft of the
-  // bound plan less `remove` (lns::GainEstimator): each addable digit's gain
-  // in each legal group beside the critical-path model's difference, its
-  // regret, and each blocked digit's opportunity cost. Estimates read their
-  // own median part cache, as `assignment` reads one; the model reads an
-  // EventReader at the mesh's own links.
-  LogicalResult
-  printGains(const lns::DigitProgram &program, const lns::ProgramOrder &order,
-             const lns::Plan &given, llvm::ArrayRef<unsigned> givenBinding,
-             const lns::Machine &built, const lns::EventList &list,
-             const lns::CostRecord &record) {
+  // What `gains` and `repair` read: the draft of the bound plan less
+  // `remove`, the parent's critical steps and net scores, and a median part
+  // cache of their own, as `assignment` builds one. Its members refer to one
+  // another, so it stays where it is built.
+  struct EstimateSetup {
+    EstimateSetup(ModuleOp moduleOp, const lns::DigitProgram &program,
+                  const lns::ProgramOrder &order, const lns::Machine &built,
+                  PreparedProgram prepared, UnitPlans units, lns::Draft draft)
+        : draft(std::move(draft)),
+          median(lns::preparedAtMedianLink(std::move(prepared))),
+          query(median.setup, median.meshParams),
+          axes(lns::OpAxes::build(median, order, program)),
+          cache(median, query, program, axes, lns::PartCacheMode::On),
+          factors(moduleOp, program),
+          sources{program, order, built, axes, median, cache, factors, units} {}
+
+    lns::Draft draft;
+    // An infeasible parent has neither: every step counts as critical.
+    llvm::SmallVector<bool> criticalSteps;
+    lns::DigitScores net;
+    PreparedProgram median;
+    KernelCostQuery query;
+    lns::OpAxes axes;
+    lns::PartCache cache;
+    lns::LeafFactors factors;
+    lns::EstimateSources sources;
+  };
+
+  FailureOr<std::unique_ptr<EstimateSetup>>
+  buildEstimateSetup(const lns::DigitProgram &program,
+                     const lns::ProgramOrder &order, const lns::Plan &given,
+                     llvm::ArrayRef<unsigned> givenBinding,
+                     const lns::Machine &built, const lns::EventList &list,
+                     const lns::CostRecord &record) {
     ModuleOp moduleOp = getOperation();
     FailureOr<SmallVector<lns::ShardedDigit>> removed =
         parseRemove(program, given);
     if (failed(removed))
       return failure();
-
-    // The parent's critical steps and net scores; an infeasible parent has
-    // neither, and every step counts as critical.
-    llvm::SmallVector<bool> criticalSteps;
-    lns::DigitScores net;
+    FailureOr<PreparedProgram> prepared = PreparedProgram::build(moduleOp);
+    if (failed(prepared))
+      return failure();
+    auto setup = std::make_unique<EstimateSetup>(
+        moduleOp, program, order, built, std::move(*prepared),
+        *parseUnitPlans(unitPlans),
+        lns::takeOut(given, givenBinding, *removed));
     if (!record.infeasible) {
       FailureOr<std::vector<double>> unsharded =
           unshardedSeconds(program, order, built);
@@ -714,22 +758,31 @@ struct PrintPlanDigitsPass
       lns::Heuristics scores =
           lns::creditAndBlame(order, lns::stepAxes(order, program), built,
                               given, givenBinding, list, record, *unsharded);
-      criticalSteps = scores.criticalSteps;
-      net = lns::netScores(scores);
+      setup->criticalSteps = scores.criticalSteps;
+      setup->net = lns::netScores(scores);
     }
+    return setup;
+  }
 
-    FailureOr<PreparedProgram> prepared = PreparedProgram::build(moduleOp);
-    if (failed(prepared))
-      return failure();
-    PreparedProgram median = lns::preparedAtMedianLink(std::move(*prepared));
-    KernelCostQuery query(median.setup, median.meshParams);
-    lns::OpAxes axes = lns::OpAxes::build(median, order, program);
-    lns::PartCache cache(median, query, program, axes, lns::PartCacheMode::On);
-    lns::LeafFactors factors(moduleOp, program);
+  // The error of an estimate that failed on a part-cache check difference.
+  InFlightDiagnostic emitEstimateFailure(llvm::StringRef option,
+                                         const EstimateSetup &setup) {
+    return getOperation().emitError()
+           << option << ": "
+           << setup.cache.checkFailure().value_or("estimate failed");
+  }
+
+  // Remarks what the plan search's repairs estimate for the setup's draft
+  // (lns::GainEstimator): each addable digit's gain in each legal group
+  // beside the critical-path model's difference, its regret, and, for a
+  // feasible parent, each blocked digit's opportunity cost. The model reads
+  // an EventReader at the mesh's own links.
+  LogicalResult printGains(EstimateSetup &setup, const lns::Plan &given,
+                           llvm::ArrayRef<unsigned> givenBinding,
+                           bool infeasibleParent) {
+    ModuleOp moduleOp = getOperation();
+    const lns::DigitProgram &program = setup.sources.program;
     std::optional<UnitPlans> units = parseUnitPlans(unitPlans);
-    lns::EstimateSources sources{program, order, built,   axes,
-                                 median,  cache, factors, *units};
-
     FailureOr<std::unique_ptr<EventReader>> reader =
         buildEventReader(program, *units == UnitPlans::Guide);
     if (failed(reader))
@@ -744,13 +797,10 @@ struct PrintPlanDigitsPass
       return group == plan.groups.size() ? std::string("new")
                                          : std::to_string(group);
     };
-    auto failEstimate = [&]() {
-      return moduleOp.emitError()
-             << "gains: " << cache.checkFailure().value_or("estimate failed");
-    };
+    auto failEstimate = [&]() { return emitEstimateFailure("gains", setup); };
 
-    lns::Draft draft = lns::takeOut(given, givenBinding, *removed);
-    lns::GainEstimator estimator(sources, draft, criticalSteps);
+    const lns::Draft &draft = setup.draft;
+    lns::GainEstimator estimator(setup.sources, draft, setup.criticalSteps);
     double draftModel = modelOf(draft.plan);
     InFlightDiagnostic remark = moduleOp.emitRemark();
     remark << "gains draft " << lns::formatGroups(draft.plan.groups)
@@ -795,11 +845,12 @@ struct PrintPlanDigitsPass
              << value(regret->best) << " into "
              << formatGroup(regret->group, draft.plan);
     }
-    if (record.infeasible)
+    if (infeasibleParent)
       return success();
     for (const lns::Digit &digit : lns::opportunityDigits(program, given)) {
-      FailureOr<lns::Opportunity> opportunity = lns::opportunityCost(
-          sources, given, givenBinding, criticalSteps, net, digit);
+      FailureOr<lns::Opportunity> opportunity =
+          lns::opportunityCost(setup.sources, given, givenBinding,
+                               setup.criticalSteps, setup.net, digit);
       if (failed(opportunity)) {
         remark.abandon();
         return failEstimate();
@@ -816,6 +867,42 @@ struct PrintPlanDigitsPass
                            " ")
              << "]";
     }
+    return success();
+  }
+
+  // Remarks the `repair` kind's run on the setup's draft, step by step, with
+  // skip-best off, so that it draws no random number.
+  LogicalResult printRepair(EstimateSetup &setup) {
+    lns::RepairTrace trace;
+    std::mt19937 unused;
+    FailureOr<lns::Plan> repaired =
+        repair == "greedy"
+            ? lns::greedyRepair(setup.sources, setup.draft, setup.criticalSteps,
+                                /*skipBest=*/0, unused, &trace)
+            : lns::regretRepair(setup.sources, setup.draft, setup.criticalSteps,
+                                &trace);
+    if (failed(repaired))
+      return emitEstimateFailure("repair", setup);
+    auto value = [](double seconds) { return formatDouble("%.6g", seconds); };
+    InFlightDiagnostic remark = getOperation().emitRemark();
+    remark << "repair " << repair << " draft "
+           << lns::formatGroups(setup.draft.plan.groups);
+    for (const lns::RepairTrace::Step &step : trace.steps) {
+      remark << "\n  add " << step.digit.axis << ":" << step.digit.prime
+             << " into "
+             << (step.newGroup ? std::string("new")
+                               : std::to_string(step.group))
+             << ": ";
+      if (repair == "regret")
+        remark << "gap " << value(step.gap) << " ";
+      remark << "gain " << value(step.gain);
+    }
+    remark << "\n  stop: ";
+    if (trace.stopBest)
+      remark << "best " << value(*trace.stopBest);
+    else
+      remark << "nothing addable";
+    remark << "\n  plan " << lns::formatGroups(repaired->groups);
     return success();
   }
 

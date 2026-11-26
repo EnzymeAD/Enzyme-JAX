@@ -85,8 +85,11 @@ struct Settings {
                                           std::end(kDestroyKinds)};
   llvm::SmallVector<RepairKind> repairs{std::begin(kRepairKinds),
                                         std::end(kRepairKinds)};
-  // The blamed destroy's biasedPick power. Untuned.
+  // The biasedPick power of the blamed, opportunity and fix destroys.
+  // Untuned.
   double biasedPickPower = 3.0;
+  // The greedy repair's chance of taking the second-best addition. Untuned.
+  double skipBest = 0.05;
 };
 
 // A plan as evaluated.
@@ -183,9 +186,12 @@ struct Counters {
   };
   std::map<DestroyKind, DestroyUse> destroys;
   std::map<RepairKind, unsigned> repairs;
+  // The gains the greedy and regret repairs and the opportunity destroy
+  // estimated.
+  EstimateCounts estimates;
   struct {
-    // Drawing and applying destroys and repairs, less `heuristics` and
-    // `fix`.
+    // Drawing and applying destroys and repairs, less `heuristics`, `fix`
+    // and `estimates`.
     double moves = 0;
     // Credit and blame of the plans the blamed destroy ranks and the fix
     // destroy orders its extra digits by: re-reading their record bindings'
@@ -195,6 +201,10 @@ struct Counters {
     // of the plan at its record binding and of each changed plan at its
     // inherited binding.
     double fix = 0;
+    // The greedy and regret repairs after placeWanted, and the opportunity
+    // destroy's opportunity costs: mostly their gain estimates' reads through
+    // the median part cache.
+    double estimates = 0;
     // Choosing start bindings: under the assignment, the median parts reads
     // (which lower the kernels they meet first, for the bound reads to
     // share), the unbound events, the charges and the solves.
@@ -355,6 +365,9 @@ public:
             medianPrepared, medianPartCache, *factors, unitPlans};
   }
   const PartCache &getMedianPartCache() const { return medianPartCache; }
+  // Emits the median part cache's check difference, after an estimate or an
+  // assignment failed on it.
+  LogicalResult emitMedianCheckFailure();
   // The mask frontiers' work under UnitPlans::Guide; null otherwise.
   const FrontierStats *getFrontierStats() const {
     return frontiers ? &frontiers->stats() : nullptr;
@@ -465,10 +478,13 @@ private:
   //    colour-group and neighbourhood destroys ignore;
   //  - runs the destroy.
   FailureOr<Draft> drawDestroy(const Scored &current);
-  // Completes a destroyed plan into a legal plan. Currently places the
-  // draft's wanted digits (placeWanted), then runs a uniformly drawn enabled
-  // repair.
-  Plan repair(const Draft &draft);
+  // Completes a destroyed plan of `parent` into a legal plan. Fails, with an
+  // error emitted, only on a part-cache=check difference. Places the
+  // draft's wanted digits (placeWanted), then runs a uniformly drawn
+  // enabled repair. The greedy and regret repairs estimate gains on the
+  // parent's critical steps (every step for an infeasible parent); the random
+  // repair ignores the parent.
+  FailureOr<Plan> repair(const Draft &draft, const Scored &parent);
   // Picks the search's answer once the search phase ends; it must be a plan
   // already evaluated. Under fixed unit plans, the best plan. Under the
   // guide, the finishing phase:
@@ -485,13 +501,20 @@ private:
 
   // Whether `kind` can destroy part of `current`. The fix destroy can when
   // some exchange of `current` scores (fixesOf), which is ranked only once fix
-  // is drawn, and never for an infeasible `current`; every other destroy
-  // always can.
+  // is drawn, and never for an infeasible `current`. The opportunity destroy
+  // can when some digit is blocked with a group that could be cleared for it
+  // (opportunityDigits), which reads the plan alone, so it can for an
+  // infeasible `current` too. Every other destroy always can.
   FailureOr<bool> available(DestroyKind kind, const Scored &current);
   // Runs destroy `kind` on `current`, which `available` allows:
   //  - blamed ranks by current's net scores. An infeasible `current` (a
   //    restart can move to one) has none, so it takes the random destroy's
   //    sample;
+  //  - opportunity ranks the blocked digits by opportunityCost's value
+  //    falling (ties: axis, prime rising), takes one by biasedPick, and
+  //    returns its cleared draft with the digit wanted in the cleared group,
+  //    ignoring `size`. An infeasible `current` takes the random destroy's
+  //    sample, as for blamed;
   //  - fix takes apart a biasedPick of current's ranked exchanges
   //    (fixDestroy), removing up to `size` less its chain more digits of its
   //    two groups, lowest net score first.
@@ -502,12 +525,21 @@ private:
   // binding, is fixed once evaluated. Their CPU goes to cpu.fix. Fails, with an
   // error emitted, only on a part-cache=check difference.
   FailureOr<const FixRanking *> fixesOf(const Scored &scored);
+  // The opportunity destroy of the feasible `current` (see `destroy`); its
+  // opportunity costs' CPU goes to cpu.estimates.
+  FailureOr<Draft> opportunityDestroy(const Scored &current);
   // `scored`'s credit and blame, cached per plan id: a plan's Scored, and so
   // its record binding, is fixed once evaluated. The nothing-sharded plan's
   // events are read on first use. `scored` must be feasible. Its CPU goes to
   // cpu.heuristics. Fails, with an error emitted, only on a part-cache=check
   // difference.
   FailureOr<const Heuristics *> heuristicsOf(const Scored &scored);
+  // The steps a gain estimate counts kernel savings on: `scored`'s critical
+  // steps (heuristicsOf), or none, meaning every step, for an infeasible
+  // `scored`.
+  FailureOr<llvm::ArrayRef<bool>> criticalStepsOf(const Scored &scored);
+  // The evaluator's estimate sources, counting gains in `counters.estimates`.
+  EstimateSources estimateSources();
 
   FailureOr<const Scored *> evaluate(const Plan &plan,
                                      std::optional<unsigned> parentUid);
@@ -562,10 +594,12 @@ struct LnsOptions {
 // the whole search, the whole search's wall-clock seconds, the part caches'
 // operator lookups (`part_cache` and `median_part_cache`: `hits` and
 // `misses`; `part_cache.hits` includes the heuristics' re-reads of record
-// bindings and of the nothing-sharded plan), what the start bindings'
-// assignments did (`assignment`: `solved`, `skipped`, `fallbacks` and `moved`),
-// and the uses of every built destroy and repair kind, enabled or not
-// (`destroys`: `used` and `unavailable`; `repairs`: `used`). Under
+// bindings and of the nothing-sharded plan, and `median_part_cache` the gain
+// estimates' reads), what the start bindings' assignments did (`assignment`:
+// `solved`, `skipped`, `fallbacks` and `moved`), the uses of every built
+// destroy and repair kind, enabled or not (`destroys`: `used` and
+// `unavailable`; `repairs`: `used`), and the gains estimated (`estimates`:
+// `gains` and `unpriceable`). Under
 // UnitPlans::Guide it adds the mask frontiers' work (`units`: `frontiers`,
 // `frontier_solves`, `prices`, `memo_hits`, `checks` and `widened`, the
 // budget doublings of empty frontiers) and their build times

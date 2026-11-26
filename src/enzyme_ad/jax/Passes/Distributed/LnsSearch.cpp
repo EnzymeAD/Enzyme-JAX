@@ -238,6 +238,11 @@ writeLnsMainInfo(ModuleOp module, llvm::StringRef root, unsigned numLogicalAxes,
       {"median_part_cache", cacheLookupsToJson(medianPartCache)},
       {"destroys", destroyUsesToJson(counters)},
       {"repairs", repairUsesToJson(counters)},
+      {"estimates",
+       llvm::json::Object{
+           {"gains", static_cast<int64_t>(counters.estimates.gains)},
+           {"unpriceable",
+            static_cast<int64_t>(counters.estimates.unpriceable)}}},
       {"assignment",
        llvm::json::Object{
            {"solved", static_cast<int64_t>(counters.assignment.solved)},
@@ -249,6 +254,7 @@ writeLnsMainInfo(ModuleOp module, llvm::StringRef root, unsigned numLogicalAxes,
                           {"moves", counters.cpu.moves},
                           {"heuristics", counters.cpu.heuristics},
                           {"fix", counters.cpu.fix},
+                          {"estimates", counters.cpu.estimates},
                           {"binding", counters.cpu.binding},
                           {"parts", counters.cpu.parts},
                           {"events", counters.cpu.events},
@@ -630,6 +636,14 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
   return &memo.emplace(std::move(id), std::move(scored)).first->second;
 }
 
+LogicalResult Evaluator::emitMedianCheckFailure() {
+  assert(medianPartCache.checkFailure() &&
+         "a median read fails only on a check difference");
+  return mlir::emitError(module.getLoc())
+         << "distributed-search-strategies: at the median link, "
+         << *medianPartCache.checkFailure();
+}
+
 FailureOr<Binding> Evaluator::startBinding(const Plan &plan, StartBinding start,
                                            Counters &counters) {
   if (start == StartBinding::FirstFit)
@@ -637,13 +651,8 @@ FailureOr<Binding> Evaluator::startBinding(const Plan &plan, StartBinding start,
   FailureOr<Assignment> assignment =
       assign(program, *factors, order, machine, medianPartCache, plan,
              /*skipAlikeLinks=*/true);
-  if (failed(assignment)) {
-    assert(medianPartCache.checkFailure() &&
-           "assign fails only on a check difference");
-    return mlir::emitError(module.getLoc())
-           << "distributed-search-strategies: at the median link, "
-           << *medianPartCache.checkFailure();
-  }
+  if (failed(assignment))
+    return emitMedianCheckFailure();
   switch (assignment->kind) {
   case Assignment::Kind::Solved:
     ++counters.assignment.solved;
@@ -795,7 +804,9 @@ FailureOr<Draft> SearchCore::drawDestroy(const Scored &current) {
 FailureOr<bool> SearchCore::available(DestroyKind kind, const Scored &current) {
   if (destroyAlwaysAvailable(kind))
     return true;
-  assert(kind == DestroyKind::Fix && "fix is the only conditional destroy");
+  if (kind == DestroyKind::Opportunity)
+    return !opportunityDigits(evaluator.getProgram(), current.plan).empty();
+  assert(kind == DestroyKind::Fix && "opportunity and fix are conditional");
   // An infeasible plan has no model time to gain on.
   if (!current.feasible())
     return false;
@@ -825,6 +836,10 @@ FailureOr<Draft> SearchCore::destroy(DestroyKind kind, const Scored &current,
     return blamedDestroy(current.plan, current.binding, *net, size,
                          settings.biasedPickPower, rng);
   }
+  case DestroyKind::Opportunity:
+    if (!current.feasible())
+      return randomDestroy(current.plan, current.binding, size, rng);
+    return opportunityDestroy(current);
   case DestroyKind::ColorGroup:
     return colorGroupDestroy(current.plan, current.binding, rng);
   case DestroyKind::OperatorNeighborhood:
@@ -849,6 +864,39 @@ FailureOr<Draft> SearchCore::destroy(DestroyKind kind, const Scored &current,
   }
   }
   llvm_unreachable("unknown destroy kind");
+}
+
+FailureOr<Draft> SearchCore::opportunityDestroy(const Scored &current) {
+  FailureOr<const Heuristics *> scores = heuristicsOf(current);
+  if (failed(scores))
+    return failure();
+  DigitScores net = netScores(**scores);
+  std::vector<std::pair<Digit, Opportunity>> ranked;
+  {
+    CpuTimer timer(counters.cpu.estimates);
+    EstimateSources sources = estimateSources();
+    for (const Digit &digit :
+         opportunityDigits(evaluator.getProgram(), current.plan)) {
+      FailureOr<Opportunity> opportunity =
+          opportunityCost(sources, current.plan, current.binding,
+                          (*scores)->criticalSteps, net, digit);
+      if (failed(opportunity))
+        return evaluator.emitMedianCheckFailure();
+      ranked.emplace_back(digit, std::move(*opportunity));
+    }
+  }
+  assert(!ranked.empty() && "opportunity is drawn only when available");
+  llvm::stable_sort(ranked, [](const auto &a, const auto &b) {
+    return std::make_tuple(-a.second.value, a.first.axis, a.first.prime) <
+           std::make_tuple(-b.second.value, b.first.axis, b.first.prime);
+  });
+  auto &[digit, chosen] =
+      ranked[biasedPick(rng, ranked.size(), settings.biasedPickPower)];
+  Draft draft = std::move(chosen.draft);
+  // The cleared group, or, when the blockers emptied it, a new group.
+  draft.wanted.push_back(
+      {digit, chosen.target, chosen.target == draft.plan.groups.size()});
+  return draft;
 }
 
 FailureOr<const FixRanking *> SearchCore::fixesOf(const Scored &scored) {
@@ -888,19 +936,47 @@ FailureOr<const Heuristics *> SearchCore::heuristicsOf(const Scored &scored) {
               .first->second;
 }
 
-Plan SearchCore::repair(const Draft &draft) {
+FailureOr<llvm::ArrayRef<bool>>
+SearchCore::criticalStepsOf(const Scored &scored) {
+  if (!scored.feasible())
+    return llvm::ArrayRef<bool>{};
+  FailureOr<const Heuristics *> scores = heuristicsOf(scored);
+  if (failed(scores))
+    return failure();
+  return llvm::ArrayRef<bool>((*scores)->criticalSteps);
+}
+
+EstimateSources SearchCore::estimateSources() {
+  EstimateSources sources = evaluator.estimateSources();
+  sources.counts = &counters.estimates;
+  return sources;
+}
+
+FailureOr<Plan> SearchCore::repair(const Draft &draft, const Scored &parent) {
   RepairKind kind =
       settings.repairs.size() == 1
           ? settings.repairs.front()
           : settings.repairs[uniform(0, settings.repairs.size() - 1)];
   ++counters.repairs[kind];
   Draft placed = placeWanted(evaluator.getProgram(), draft);
-  switch (kind) {
-  case RepairKind::Random:
+  if (kind == RepairKind::Random)
     return randomRepair(evaluator.getProgram(), placed.plan, placed.removed,
                         rng);
-  }
-  llvm_unreachable("unknown repair kind");
+
+  // The parent's critical steps are read outside the estimates' timer, so
+  // that their CPU stays under cpu.heuristics.
+  FailureOr<llvm::ArrayRef<bool>> criticalSteps = criticalStepsOf(parent);
+  if (failed(criticalSteps))
+    return failure();
+  CpuTimer timer(counters.cpu.estimates);
+  EstimateSources sources = estimateSources();
+  FailureOr<Plan> plan = kind == RepairKind::Greedy
+                             ? greedyRepair(sources, placed, *criticalSteps,
+                                            settings.skipBest, rng)
+                             : regretRepair(sources, placed, *criticalSteps);
+  if (failed(plan))
+    return evaluator.emitMedianCheckFailure();
+  return plan;
 }
 
 FailureOr<const Scored *> SearchCore::finish() {
@@ -972,20 +1048,26 @@ FailureOr<const Scored *> SearchCore::run() {
     ++counters.moves;
     Plan childPlan;
     {
-      // cpu.moves is the move's time less its heuristics and fix ranking.
+      // cpu.moves is the move's time less its heuristics, fix ranking and
+      // estimates.
+      auto rankingCpu = [&] {
+        return counters.cpu.heuristics + counters.cpu.fix +
+               counters.cpu.estimates;
+      };
       double moveCpu = 0;
-      double rankingBefore = counters.cpu.heuristics + counters.cpu.fix;
+      double rankingBefore = rankingCpu();
       FailureOr<Draft> draft;
+      FailureOr<Plan> repaired = failure();
       {
         CpuTimer timer(moveCpu);
         draft = drawDestroy(*current);
         if (succeeded(draft))
-          childPlan = repair(*draft);
+          repaired = repair(*draft, *current);
       }
-      counters.cpu.moves += moveCpu - (counters.cpu.heuristics +
-                                       counters.cpu.fix - rankingBefore);
-      if (failed(draft))
+      counters.cpu.moves += moveCpu - (rankingCpu() - rankingBefore);
+      if (failed(draft) || failed(repaired))
         return failure();
+      childPlan = std::move(*repaired);
     }
     FailureOr<const Scored *> child = screen(childPlan, *current);
     if (failed(child))

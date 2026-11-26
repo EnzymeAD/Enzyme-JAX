@@ -44,6 +44,13 @@
 // hashing a key would.
 namespace mlir::enzyme::distributed::lns {
 
+// How many gains the estimators computed, and how many of those were
+// unpriceable (-inf).
+struct EstimateCounts {
+  unsigned gains = 0;
+  unsigned unpriceable = 0;
+};
+
 // What an estimate reads, all alive for as long as the estimators reading it.
 struct EstimateSources {
   const DigitProgram &program;
@@ -58,6 +65,9 @@ struct EstimateSources {
   LeafFactors &factors;
   // How the search prices units; a unit is read only under UnitPlans::Fixed.
   UnitPlans units;
+  // Where every gain computed (GainEstimator::terms) is counted; null counts
+  // nothing.
+  EstimateCounts *counts = nullptr;
 };
 
 // One op's estimated time per occurrence, in nanoseconds.
@@ -103,8 +113,9 @@ public:
 
   // The terms of adding `digit` to `group`, one of
   // legalGroups(program, draft.plan, digit), `draft.plan.groups.size()` for a
-  // new group. Over the ops reading the digit's axis, with o's estimate
-  // before (the draft's, read once per estimator) and after the addition:
+  // new group. Each call is counted in `sources.counts`. Over the ops reading
+  // the digit's axis, with o's estimate before (the draft's, read once per
+  // estimator) and after the addition:
   //  - saved: for each kernel o, (before.kernel - after.kernel) times o's
   //    critical steps;
   //  - added: for each kernel and edge o, (after.exposed - before.exposed)
@@ -133,6 +144,8 @@ private:
   // An op's estimate; none when it can't be priced.
   using Estimate = std::optional<OpEstimate>;
 
+  // terms() without counting it.
+  FailureOr<GainTerms> uncountedTerms(Digit digit, unsigned group);
   FailureOr<Estimate> kernelEstimate(size_t index, PlanRead &read);
   // A derivation unit's estimate. Under UnitPlans::Fixed it is read as any
   // kernel is, its terms and relayouts summed. Under UnitPlans::Guide it is

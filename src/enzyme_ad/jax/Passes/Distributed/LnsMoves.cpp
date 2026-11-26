@@ -1,5 +1,6 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMoves.h"
 
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsEstimates.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsSearch.h"
 
 #include "llvm/ADT/STLExtras.h"
@@ -69,6 +70,8 @@ llvm::StringRef destroyName(DestroyKind kind) {
     return "random";
   case DestroyKind::Blamed:
     return "blamed";
+  case DestroyKind::Opportunity:
+    return "opportunity";
   case DestroyKind::ColorGroup:
     return "color-group";
   case DestroyKind::OperatorNeighborhood:
@@ -80,13 +83,17 @@ llvm::StringRef destroyName(DestroyKind kind) {
 }
 
 bool destroyAlwaysAvailable(DestroyKind kind) {
-  return kind != DestroyKind::Fix;
+  return kind != DestroyKind::Opportunity && kind != DestroyKind::Fix;
 }
 
 llvm::StringRef repairName(RepairKind kind) {
   switch (kind) {
   case RepairKind::Random:
     return "random";
+  case RepairKind::Greedy:
+    return "greedy";
+  case RepairKind::Regret:
+    return "regret";
   }
   llvm_unreachable("unknown repair kind");
 }
@@ -223,9 +230,13 @@ unsigned uniform(std::mt19937 &rng, unsigned low, unsigned high) {
   return std::uniform_int_distribution<unsigned>(low, high)(rng);
 }
 
+double unitUniform(std::mt19937 &rng) {
+  return std::uniform_real_distribution<double>(0, 1)(rng);
+}
+
 unsigned biasedPick(std::mt19937 &rng, unsigned count, double power) {
   assert(count > 0 && "biasedPick needs a position to pick");
-  double u = std::uniform_real_distribution<double>(0, 1)(rng);
+  double u = unitUniform(rng);
   // generate_canonical may round up to 1.
   return std::min(count - 1, unsigned(std::pow(u, power) * count));
 }
@@ -647,6 +658,107 @@ Plan randomRepair(const DigitProgram &program, const Plan &draft,
   }
   assert(!legality(program, plan) && "a repair keeps the plan legal");
   return plan;
+}
+
+namespace {
+
+// One way to extend a plan: a digit, one of its legal groups, and its gain.
+struct Addition {
+  double gain;
+  Digit digit;
+  unsigned group;
+};
+
+// The estimator a repair step reads: over `plan`, the draft so far, with the
+// draft's hints.
+GainEstimator stepEstimator(const EstimateSources &sources, const Draft &draft,
+                            const Plan &plan,
+                            llvm::ArrayRef<bool> criticalSteps) {
+  return GainEstimator(sources, Draft{plan, draft.removed, {}, draft.hints},
+                       criticalSteps);
+}
+
+void recordStep(RepairTrace *trace, const Plan &plan, const Addition &added,
+                double gap) {
+  if (trace)
+    trace->steps.push_back({added.digit, added.group,
+                            added.group == plan.groups.size(), added.gain,
+                            gap});
+}
+
+} // namespace
+
+FailureOr<Plan> greedyRepair(const EstimateSources &sources, const Draft &draft,
+                             llvm::ArrayRef<bool> criticalSteps,
+                             double skipBest, std::mt19937 &rng,
+                             RepairTrace *trace) {
+  assert(draft.wanted.empty() && "a repair starts from a placed draft");
+  const DigitProgram &program = sources.program;
+  Plan plan = draft.plan;
+  while (true) {
+    GainEstimator estimator =
+        stepEstimator(sources, draft, plan, criticalSteps);
+    llvm::SmallVector<Addition> additions;
+    for (const auto &[digit, groups] : addable(program, plan)) {
+      FailureOr<llvm::SmallVector<std::pair<double, unsigned>>> ranked =
+          estimator.bestGroups(digit, groups);
+      if (failed(ranked))
+        return failure();
+      for (const auto &[gain, group] : *ranked)
+        additions.push_back({gain, digit, group});
+    }
+    llvm::stable_sort(additions, [](const Addition &a, const Addition &b) {
+      return std::make_tuple(-a.gain, a.digit.axis, a.digit.prime, a.group) <
+             std::make_tuple(-b.gain, b.digit.axis, b.digit.prime, b.group);
+    });
+    if (additions.empty() || !(additions.front().gain > 0)) {
+      if (trace && !additions.empty())
+        trace->stopBest = additions.front().gain;
+      return plan;
+    }
+    bool skip = skipBest > 0 && unitUniform(rng) < skipBest &&
+                additions.size() > 1 && additions[1].gain > 0;
+    const Addition &chosen = skip ? additions[1] : additions.front();
+    recordStep(trace, plan, chosen, 0);
+    plan = add(program, plan, chosen.digit, chosen.group);
+  }
+}
+
+FailureOr<Plan> regretRepair(const EstimateSources &sources, const Draft &draft,
+                             llvm::ArrayRef<bool> criticalSteps,
+                             RepairTrace *trace) {
+  assert(draft.wanted.empty() && "a repair starts from a placed draft");
+  const DigitProgram &program = sources.program;
+  Plan plan = draft.plan;
+  while (true) {
+    GainEstimator estimator =
+        stepEstimator(sources, draft, plan, criticalSteps);
+    std::optional<double> bestGain;
+    std::optional<std::pair<Regret, Digit>> chosen;
+    // P's max over (gap, best, axis): ties go to the larger axis and prime.
+    auto key = [](const Regret &regret, Digit digit) {
+      return std::make_tuple(regret.gap, regret.best, digit.axis, digit.prime);
+    };
+    for (const auto &[digit, groups] : addable(program, plan)) {
+      FailureOr<Regret> found = regret(estimator, digit, groups);
+      if (failed(found))
+        return failure();
+      if (!bestGain || found->best > *bestGain)
+        bestGain = found->best;
+      if (!(found->best > 0))
+        continue;
+      if (!chosen || key(chosen->first, chosen->second) < key(*found, digit))
+        chosen = {*found, digit};
+    }
+    if (!chosen) {
+      if (trace)
+        trace->stopBest = bestGain;
+      return plan;
+    }
+    const auto &[found, digit] = *chosen;
+    recordStep(trace, plan, {found.best, digit, found.group}, found.gap);
+    plan = add(program, plan, digit, found.group);
+  }
 }
 
 } // namespace mlir::enzyme::distributed::lns

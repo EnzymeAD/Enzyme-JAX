@@ -32,31 +32,38 @@
 namespace mlir::enzyme::distributed::lns {
 
 class Evaluator;
+struct EstimateSources;
 struct Scored;
 
 enum class DestroyKind {
   Random,
   Blamed,
+  Opportunity,
   ColorGroup,
   OperatorNeighborhood,
   Fix
 };
-enum class RepairKind { Random };
+enum class RepairKind { Random, Greedy, Regret };
 
 // Every built kind, in the order the options and logs list them. The
-// `lns-destroys` default in Passes.td must list every destroy kind.
+// `lns-destroys` and `lns-repairs` defaults in Passes.td must list every kind.
 inline constexpr DestroyKind kDestroyKinds[] = {
-    DestroyKind::Random, DestroyKind::Blamed, DestroyKind::ColorGroup,
-    DestroyKind::OperatorNeighborhood, DestroyKind::Fix};
-inline constexpr RepairKind kRepairKinds[] = {RepairKind::Random};
+    DestroyKind::Random,
+    DestroyKind::Blamed,
+    DestroyKind::Opportunity,
+    DestroyKind::ColorGroup,
+    DestroyKind::OperatorNeighborhood,
+    DestroyKind::Fix};
+inline constexpr RepairKind kRepairKinds[] = {
+    RepairKind::Random, RepairKind::Greedy, RepairKind::Regret};
 
 // The kind's name in `lns-destroys`/`lns-repairs` and Main/info.json.
 llvm::StringRef destroyName(DestroyKind kind);
 llvm::StringRef repairName(RepairKind kind);
 
 // Whether a destroy can act on every plan. The draw passes over one that can't
-// (fix) when it is unavailable, so a destroy list needs at least one that
-// always can.
+// (opportunity, fix) when it is unavailable, so a destroy list needs at least
+// one that always can.
 bool destroyAlwaysAvailable(DestroyKind kind);
 
 // The kinds a comma list names, in its order. Nullopt with `error` set on an
@@ -174,6 +181,9 @@ kernelNeighborhoods(const ProgramOrder &order, llvm::ArrayRef<StepAxes> axes);
 
 // A uniform draw in [low, high].
 unsigned uniform(std::mt19937 &rng, unsigned low, unsigned high);
+
+// A uniform draw in [0, 1).
+double unitUniform(std::mt19937 &rng);
 
 // A position in [0, count), usually near the front: floor(u^power * count)
 // for u uniform in [0, 1). `count` must be positive.
@@ -318,6 +328,47 @@ Draft placeWanted(const DigitProgram &program, const Draft &draft);
 // legal group.
 Plan randomRepair(const DigitProgram &program, const Plan &draft,
                   unsigned removed, std::mt19937 &rng);
+
+// What a greedy or regret repair did, step by step, for the print.
+struct RepairTrace {
+  struct Step {
+    Digit digit;
+    // A group of the plan before the step, or a new group.
+    unsigned group;
+    bool newGroup;
+    double gain;
+    // The digit's regret; 0 for the greedy repair.
+    double gap;
+  };
+  llvm::SmallVector<Step> steps;
+  // The best gain when the repair stopped (not above 0); none when nothing
+  // was addable.
+  std::optional<double> stopBest;
+};
+
+// The estimate-driven repairs. Each starts from `draft` with its wanted digits
+// already placed (placeWanted) and adds one digit per step, estimated by a new
+// GainEstimator over the plan so far, the draft's hints and `criticalSteps`
+// (GainEstimator's), until no addable digit has a positive gain. Groups a step
+// adds go beyond the hints, so the hints stay valid. Fail only where the
+// estimator does, on a part-cache=check difference; `trace`, when given,
+// records the steps.
+
+// Each step adds the (digit, group) of highest gain (ties: axis, prime, group
+// rising). With probability `skipBest`, when the second pair also gains, the
+// second instead, so that the repair does not simply rebuild the parent; the
+// uniform draw is made only on a step that adds and only when `skipBest` is
+// positive.
+FailureOr<Plan> greedyRepair(const EstimateSources &sources, const Draft &draft,
+                             llvm::ArrayRef<bool> criticalSteps,
+                             double skipBest, std::mt19937 &rng,
+                             RepairTrace *trace = nullptr);
+// Each step adds, among the digits whose best gain is positive, the one of
+// largest (regret gap, best gain, axis, prime) into its best group; it draws
+// no random numbers.
+FailureOr<Plan> regretRepair(const EstimateSources &sources, const Draft &draft,
+                             llvm::ArrayRef<bool> criticalSteps,
+                             RepairTrace *trace = nullptr);
 
 } // namespace mlir::enzyme::distributed::lns
 

@@ -52,7 +52,7 @@
 // Operator lists naming an unknown kind, none, an empty name, or one kind
 // twice.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns lns-destroys=random,greedy" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_DESTROY
-// UNKNOWN_DESTROY: error: distributed-search-strategies: lns-destroys 'random,greedy': unknown 'greedy' (known: random, blamed, color-group, operator-neighborhood, fix)
+// UNKNOWN_DESTROY: error: distributed-search-strategies: lns-destroys 'random,greedy': unknown 'greedy' (known: random, blamed, opportunity, color-group, operator-neighborhood, fix)
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns lns-destroys=" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EMPTY_DESTROYS
 // EMPTY_DESTROYS: error: distributed-search-strategies: lns-destroys '': the list is empty
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns lns-destroys=random,,blamed" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EMPTY_NAME
@@ -60,16 +60,20 @@
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns lns-destroys=blamed,random,blamed" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=REPEATED_DESTROY
 // REPEATED_DESTROY: error: distributed-search-strategies: lns-destroys 'blamed,random,blamed': 'blamed' given twice
 
-// A destroy list of kinds that can be unavailable only (fix): the draw would
-// have nothing to fall back on.
+// A destroy list of kinds that can be unavailable only (opportunity, fix):
+// the draw would have nothing to fall back on.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns lns-destroys=fix" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CONDITIONAL_ONLY
 // CONDITIONAL_ONLY: error: distributed-search-strategies: lns-destroys 'fix': every destroy listed can be unavailable; list one that always applies too (random, blamed, color-group, operator-neighborhood)
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns lns-repairs=greedy" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_REPAIR
-// UNKNOWN_REPAIR: error: distributed-search-strategies: lns-repairs 'greedy': unknown 'greedy' (known: random)
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns lns-destroys=opportunity" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=OPPORTUNITY_ONLY
+// OPPORTUNITY_ONLY: error: distributed-search-strategies: lns-destroys 'opportunity': every destroy listed can be unavailable
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns lns-destroys=opportunity,fix" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CONDITIONAL_PAIR
+// CONDITIONAL_PAIR: error: distributed-search-strategies: lns-destroys 'opportunity,fix': every destroy listed can be unavailable
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns lns-repairs=donor" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_REPAIR
+// UNKNOWN_REPAIR: error: distributed-search-strategies: lns-repairs 'donor': unknown 'donor' (known: random, greedy, regret)
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns lns-repairs=" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EMPTY_REPAIRS
 // EMPTY_REPAIRS: error: distributed-search-strategies: lns-repairs '': the list is empty
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns lns-repairs=random,random" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=REPEATED_REPAIR
-// REPEATED_REPAIR: error: distributed-search-strategies: lns-repairs 'random,random': 'random' given twice
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns lns-repairs=greedy,greedy" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=REPEATED_REPAIR
+// REPEATED_REPAIR: error: distributed-search-strategies: lns-repairs 'greedy,greedy': 'greedy' given twice
 
 // MCTS options given to the LNS are ignored, with a warning; the search runs.
 // RUN: enzymexlamlir-opt --distributed-search-strategies="strategy=lns search-rollouts=2 search-samples=5 uct-c=1.0 check-parts=all" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=IGNORED_UNDER_LNS
