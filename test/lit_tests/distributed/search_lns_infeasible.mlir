@@ -6,12 +6,12 @@
 // INFEASIBLE_ALL: error: distributed-search-strategies: no viable candidate found (every plan the search evaluated was infeasible; the first: kernel at {{.*}} can't be priced: {{.*}}a derivation unit's operator (sdy.stablehlo.negate) has no derivation rules
 // INFEASIBLE_ALL-NOT: failing outright
 
-// sparse_fault: under unit-plans=sparse the same unit has no derivation
-// unit, which is not a refusal: the search fails on its first plan as a bad
-// candidate rather than calling every plan infeasible.
-// RUN: not enzymexlamlir-opt --verify-each --mlir-print-op-on-diagnostic=false --distributed-search-strategies="strategy=lns unit-plans=sparse search-rollouts=20" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SPARSE_FAULT
-// SPARSE_FAULT: error: distributed-search-strategies: lns candidate 1 (plan []) can't be priced: {{.*}}segment plans are for operators of registered grammar kinds
-// SPARSE_FAULT-NOT: no viable candidate
+// sparse_no_derivation: under unit-plans=sparse the same unit has no
+// derivation unit, which is not a refusal: the search fails on its first plan
+// as a bad candidate rather than calling every plan infeasible.
+// RUN: not enzymexlamlir-opt --verify-each --mlir-print-op-on-diagnostic=false --distributed-search-strategies="strategy=lns unit-plans=sparse search-rollouts=20" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SPARSE_NO_DERIVATION
+// SPARSE_NO_DERIVATION: error: distributed-search-strategies: lns candidate 1 (plan []) can't be priced: {{.*}}segment plans are for operators of registered grammar kinds
+// SPARSE_NO_DERIVATION-NOT: no viable candidate
 
 // Under a logging root, Main/info.json is written although the search fails,
 // with every rollout counted infeasible.

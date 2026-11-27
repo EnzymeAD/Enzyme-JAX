@@ -10,6 +10,7 @@
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/JSON.h"
@@ -436,6 +437,114 @@ LogicalResult writeLnsMainInfo(
 
 } // namespace
 
+std::optional<ForcedFault> parseForcedFault(llvm::StringRef text) {
+  auto [checkText, phaseText] = text.split('@');
+  std::optional<PricingCheck> check =
+      llvm::StringSwitch<std::optional<PricingCheck>>(checkText)
+          .Case("term-key", PricingCheck::TermKey)
+          .Case("relayout-key", PricingCheck::RelayoutKey)
+          .Case("tables", PricingCheck::Tables)
+          .Case("atom-key", PricingCheck::AtomKey)
+          .Case("solve-summary", PricingCheck::SolveSummary)
+          .Case("frontier-summary", PricingCheck::FrontierSummary)
+          .Case("sparse-reprice", PricingCheck::SparseReprice)
+          .Default(std::nullopt);
+  if (!check)
+    return std::nullopt;
+  ForcedFault fault{*check, std::nullopt};
+  if (text.contains('@')) {
+    fault.phase = llvm::StringSwitch<std::optional<PricingPhase>>(phaseText)
+                      .Case("start", PricingPhase::Start)
+                      .Case("candidate", PricingPhase::Candidate)
+                      .Case("estimate", PricingPhase::Estimate)
+                      .Case("finish", PricingPhase::Finish)
+                      .Default(std::nullopt);
+    if (!fault.phase)
+      return std::nullopt;
+  }
+  return fault;
+}
+
+std::optional<std::string> forcedFaultError(const ForcedFault &fault,
+                                            const UnitPricing &units,
+                                            StartBinding start,
+                                            bool movesEstimate) {
+  auto anyCheck = [](const AtomKeyOptions &keys) {
+    return llvm::is_contained({keys.batchLabels, keys.sameAxis, keys.linkClass,
+                               keys.payloadParameter},
+                              KeyReduction::Check);
+  };
+  bool guide = units.plans == UnitPlans::Guide;
+  bool sparse = units.plans == UnitPlans::Sparse;
+  // The check runs only under its unit plans and mode.
+  switch (fault.check) {
+  case PricingCheck::TermKey:
+    if (!guide || units.termKey != TermKey::Check)
+      return "needs unit-plans=guide with path-term-key=check";
+    break;
+  case PricingCheck::RelayoutKey:
+    if (!guide || units.relayoutKey != RelayoutKey::Check)
+      return "needs unit-plans=guide with path-relayout-key=check";
+    break;
+  case PricingCheck::Tables:
+    if (!guide || units.tables != TableReuse::Check)
+      return "needs unit-plans=guide with path-tables=check";
+    break;
+  case PricingCheck::SolveSummary:
+  case PricingCheck::FrontierSummary:
+    if (!guide)
+      return "needs unit-plans=guide";
+    break;
+  case PricingCheck::AtomKey:
+    if (!sparse || !anyCheck(units.atomKeys))
+      return "needs unit-plans=sparse with atom-key=check";
+    break;
+  case PricingCheck::SparseReprice:
+    if (!sparse)
+      return "needs unit-plans=sparse";
+    break;
+  }
+  if (!fault.phase)
+    return std::nullopt;
+  // The phase prices units only where the search's options have it do so.
+  switch (*fault.phase) {
+  case PricingPhase::Start:
+    if (start == StartBinding::FirstFit)
+      return "is confined to the start bindings' assignments, which "
+             "binding-start=first-fit doesn't make";
+    break;
+  case PricingPhase::Candidate:
+    break;
+  case PricingPhase::Estimate:
+    if (!movesEstimate)
+      return "is confined to the gain estimates, which no destroy or repair "
+             "of lns-destroys and lns-repairs makes";
+    if (guide && units.estimates == UnitEstimates::None)
+      return "is confined to the gain estimates, which price no unit under "
+             "unit-estimates=none";
+    break;
+  case PricingPhase::Finish:
+    if (!guide)
+      return "is confined to the finishing phase, which only unit-plans=guide "
+             "has";
+    break;
+  }
+  // Under guide, the start bindings and the candidates price units from mask
+  // frontiers, the estimates from the charge store's solves and the finishing
+  // phase by solving them: only the first two build frontiers, and only the
+  // last solves units for their price.
+  bool buildsFrontiers = fault.phase == PricingPhase::Start ||
+                         fault.phase == PricingPhase::Candidate;
+  if (fault.check == PricingCheck::FrontierSummary && !buildsFrontiers)
+    return "is met only where frontiers are built, by the start bindings and "
+           "the candidates";
+  if (fault.check == PricingCheck::SolveSummary &&
+      fault.phase != PricingPhase::Finish)
+    return "is met only in the finishing phase, the only one that solves "
+           "units";
+  return std::nullopt;
+}
+
 std::optional<StartBinding> parseStartBinding(llvm::StringRef text) {
   if (text == "assignment")
     return StartBinding::Assignment;
@@ -514,8 +623,22 @@ Evaluator::Evaluator(ModuleOp module, DigitProgram program,
       partCache(this->prepared, query, this->program, opAxes, partCacheMode),
       medianPartCache(medianPrepared, medianQuery, this->program, opAxes,
                       partCacheMode),
-      unitPlans(units.plans), failOnBadCandidate(failOnBadCandidate) {
+      unitPlans(units.plans), failOnBadCandidate(failOnBadCandidate),
+      forcedFault(units.forcedFault) {
   partCache.shareLinkFreeParts(medianPartCache);
+  if (units.plans == UnitPlans::Guide || units.plans == UnitPlans::Sparse) {
+    faultSource = getTermPricer(this->prepared.setup,
+                                /*dumpKernelModulesTo=*/"");
+    faultsBefore = faultSource->pricingFaults().size();
+    // The median query differs only in its links, so its pricing's faults
+    // land in the same list.
+    assert(getTermPricer(medianPrepared.setup, /*dumpKernelModulesTo=*/"") ==
+               faultSource &&
+           "both queries price through the setup's one TermPricer");
+  }
+  assert((!forcedFault || faultSource) &&
+         "a fault is forced only where pricing has checks");
+  setPhase(std::nullopt);
   programHasUnits = llvm::any_of(
       this->prepared.kernels, [](const PreparedProgram::Kernel &kernel) {
         return kernel.op->hasAttr(kDerivationUnitAttrName);
@@ -553,6 +676,47 @@ Evaluator::Evaluator(ModuleOp module, DigitProgram program,
     loggingRoot = root.getValue().str();
 }
 
+Evaluator::~Evaluator() {
+  if (forcedFault)
+    faultSource->setForcedFault(std::nullopt);
+}
+
+void Evaluator::setPhase(std::optional<PricingPhase> phase) {
+  this->phase = phase;
+  if (!forcedFault)
+    return;
+  bool forced = !forcedFault->phase || forcedFault->phase == phase;
+  faultSource->setForcedFault(forced ? std::optional(forcedFault->check)
+                                     : std::nullopt);
+}
+
+Evaluator::PhaseScope::PhaseScope(Evaluator &evaluator, PricingPhase phase)
+    : evaluator(evaluator), enclosing(evaluator.phase) {
+  evaluator.setPhase(phase);
+}
+
+Evaluator::PhaseScope::~PhaseScope() { evaluator.setPhase(enclosing); }
+
+LogicalResult Evaluator::checkUnitPricing(llvm::StringRef noticedAfter) {
+  auto emitFault = [&]() {
+    return mlir::emitError(module.getLoc())
+           << "distributed-search-strategies: the pricing is at fault "
+              "(noticed after "
+           << noticedAfter << "): ";
+  };
+  if (faultSource && faultSource->pricingFaults().size() > faultsBefore)
+    return emitFault() << faultSource->pricingFaults()[faultsBefore];
+  if (const std::optional<std::string> &failure = query.checkFailure())
+    return emitFault() << "a unit priced for the search: " << *failure;
+  if (frontiers && frontiers->checkFailure())
+    return emitFault() << "frontier-check: " << *frontiers->checkFailure();
+  if (finishQuery && finishQuery->checkFailure())
+    return emitFault() << "frontier-check: a unit solved for the finishing "
+                          "phase: "
+                       << *finishQuery->checkFailure();
+  return success();
+}
+
 FailureOr<std::unique_ptr<Evaluator>>
 Evaluator::build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
                  bool failOnBadCandidate, PartCacheMode partCacheMode,
@@ -578,31 +742,14 @@ Evaluator::build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
       failOnBadCandidate, partCacheMode, units));
 }
 
-LogicalResult Evaluator::checkUnitPricing(llvm::StringRef noticedAfter) {
-  auto firstFault =
-      [](const KernelCostQuery &query) -> const std::optional<std::string> & {
-    return query.checkFailure() ? query.checkFailure() : query.pricingFault();
-  };
-  auto emitFault = [&]() {
-    return mlir::emitError(module.getLoc())
-           << "distributed-search-strategies: the pricing is at fault "
-              "(noticed after "
-           << noticedAfter << "): ";
-  };
-  if (const std::optional<std::string> &fault = firstFault(query))
-    return emitFault() << "a unit priced for the search: " << *fault;
-  if (const std::optional<std::string> &fault = firstFault(medianQuery))
-    return emitFault() << "at the median link, a unit priced for the "
-                          "assignment or an estimate: "
-                       << *fault;
-  return success();
-}
-
 FailureOr<Evaluator::Priced> Evaluator::price(PartCache &cache,
                                               const Plan &plan,
                                               llvm::ArrayRef<unsigned> binding,
                                               double &partsCpu,
                                               double &eventsCpu) {
+  bool finishing = &cache == finishPartCache.get();
+  PhaseScope pricing(*this, finishing ? PricingPhase::Finish
+                                      : PricingPhase::Candidate);
   Priced priced;
   std::optional<std::string> refusal;
   {
@@ -619,25 +766,15 @@ FailureOr<Evaluator::Priced> Evaluator::price(PartCache &cache,
       priced.parts = std::move(*read);
     }
   }
-  // Emitted outside the collector above: a cache, or a frontier price, that
-  // disagrees with a fresh read is a fault of the search itself rather than of
-  // the plan.
+  // Emitted outside the collector above: a pricing fault, or a cache or a
+  // frontier price that disagrees with a fresh read, is a fault of the search
+  // itself rather than of the plan.
+  if (failed(checkUnitPricing(finishing ? "a finishing re-price"
+                                        : "pricing a candidate's parts")))
+    return failure();
   if (const std::optional<std::string> &mismatch = cache.checkFailure())
     return mlir::emitError(module.getLoc())
            << "distributed-search-strategies: " << *mismatch;
-  if (frontiers && frontiers->checkFailure())
-    return mlir::emitError(module.getLoc())
-           << "distributed-search-strategies: frontier-check: "
-           << *frontiers->checkFailure();
-  if (finishQuery && finishQuery->checkFailure())
-    return mlir::emitError(module.getLoc())
-           << "distributed-search-strategies: frontier-check: a unit solved "
-              "for the finishing phase: "
-           << *finishQuery->checkFailure();
-  if (failed(checkUnitPricing(&cache == finishPartCache.get()
-                                  ? "a finishing re-price"
-                                  : "pricing a candidate's parts")))
-    return failure();
   // The parts tell a refused unit, which makes the plan infeasible, from a
   // part that can't be priced for another reason, which is a bad candidate
   // and takes precedence. Under the fixed plan every unit rejection is a
@@ -830,6 +967,8 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
 }
 
 LogicalResult Evaluator::emitEstimateCheckFailure() {
+  if (failed(checkUnitPricing("a gain estimate")))
+    return failure();
   if (unitChargeCache && unitChargeCache->checkFailure())
     return mlir::emitError(module.getLoc()) << "distributed-search-strategies: "
                                             << *unitChargeCache->checkFailure();
@@ -844,9 +983,11 @@ FailureOr<Binding> Evaluator::startBinding(const Plan &plan, StartBinding start,
                                            Counters &counters) {
   if (start == StartBinding::FirstFit)
     return firstFitBinding(program, plan);
-  FailureOr<Assignment> assignment =
-      assign(program, *factors, order, machine, medianPartCache, plan,
-             /*skipAlikeLinks=*/true);
+  FailureOr<Assignment> assignment = [&] {
+    PhaseScope assigning(*this, PricingPhase::Start);
+    return assign(program, *factors, order, machine, medianPartCache, plan,
+                  /*skipAlikeLinks=*/true);
+  }();
   // The assignment falls back to first-fit on a unit the median query
   // rejects, so a fault met there would otherwise go unseen until the next
   // price.
@@ -923,13 +1064,16 @@ FailureOr<LeafParts> Evaluator::answerParts(const Scored &scored) {
   PartCache &cache = finishes() ? *finishPartCache : partCache;
   AxisDecisions decisions =
       leafBindingsOf(program, scored.plan, scored.binding, *factors);
-  FailureOr<LeafParts> parts =
-      cache.read(scored.plan, scored.binding, leafBindingsView(decisions));
+  FailureOr<LeafParts> parts = [&] {
+    PhaseScope reading(*this, finishes() ? PricingPhase::Finish
+                                         : PricingPhase::Candidate);
+    return cache.read(scored.plan, scored.binding, leafBindingsView(decisions));
+  }();
+  if (failed(checkUnitPricing("reading the answer's parts")))
+    return failure();
   if (failed(parts) && cache.checkFailure())
     return mlir::emitError(module.getLoc())
            << "distributed-search-strategies: " << *cache.checkFailure();
-  if (failed(checkUnitPricing("reading the answer's parts")))
-    return failure();
   return parts;
 }
 
@@ -1090,6 +1234,7 @@ FailureOr<Draft> SearchCore::opportunityDestroy(const Scored &current) {
   std::vector<std::pair<Digit, Opportunity>> ranked;
   {
     EstimateTimer timer(counters, evaluator.getChargeStore());
+    Evaluator::PhaseScope estimating(evaluator, PricingPhase::Estimate);
     EstimateSources sources = estimateSources();
     for (const Digit &digit :
          opportunityDigits(evaluator.getProgram(), current.plan)) {
@@ -1101,6 +1246,10 @@ FailureOr<Draft> SearchCore::opportunityDestroy(const Scored &current) {
       ranked.emplace_back(digit, std::move(*opportunity));
     }
   }
+  // A unit read that meets a fault leaves its estimate empty rather than
+  // failing it.
+  if (failed(evaluator.checkUnitPricing("a gain estimate")))
+    return failure();
   assert(!ranked.empty() && "opportunity is drawn only when available");
   llvm::stable_sort(ranked, [](const auto &a, const auto &b) {
     return std::make_tuple(-a.second.value, a.first.axis, a.first.prime) <
@@ -1185,13 +1334,20 @@ FailureOr<Plan> SearchCore::repair(const Draft &draft, const Scored &parent) {
   if (failed(criticalSteps))
     return failure();
   EstimateTimer timer(counters, evaluator.getChargeStore());
-  EstimateSources sources = estimateSources();
-  FailureOr<Plan> plan = kind == RepairKind::Greedy
-                             ? greedyRepair(sources, placed, *criticalSteps,
-                                            settings.skipBest, rng)
-                             : regretRepair(sources, placed, *criticalSteps);
+  FailureOr<Plan> plan = [&] {
+    Evaluator::PhaseScope estimating(evaluator, PricingPhase::Estimate);
+    EstimateSources sources = estimateSources();
+    return kind == RepairKind::Greedy
+               ? greedyRepair(sources, placed, *criticalSteps,
+                              settings.skipBest, rng)
+               : regretRepair(sources, placed, *criticalSteps);
+  }();
   if (failed(plan))
     return evaluator.emitEstimateCheckFailure();
+  // As in opportunityDestroy: a unit read that meets a fault leaves its
+  // estimate empty rather than failing it.
+  if (failed(evaluator.checkUnitPricing("a gain estimate")))
+    return failure();
   return plan;
 }
 
@@ -1346,8 +1502,8 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
   FailureOr<const Scored *> answer = core.run();
   if (failed(answer))
     return failure();
-  // The last move's estimates may meet a fault after the last price, which
-  // would otherwise leave the answer reported without it.
+  // Each pricing step checks for faults as it ends; this check catches a
+  // fault from any pricing outside those steps before the answer is reported.
   if (failed((*evaluator)->checkUnitPricing("the search's last move")))
     return failure();
   bool feasible = !(*answer)->finalRecord().infeasible;

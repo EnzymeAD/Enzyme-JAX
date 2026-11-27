@@ -13,6 +13,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/MaskFrontier.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/SparseDerivation.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/TermPricer.h"
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Support/LLVM.h"
@@ -244,6 +245,37 @@ struct SearchProgress {
   const Scored *best = nullptr;
 };
 
+// The parts of a search that price units, which a forced pricing fault can be
+// confined to.
+enum class PricingPhase {
+  // The start binding's assignment, at the median link.
+  Start,
+  // Every read through the main part cache outside the finishing phase: a
+  // candidate's parts at its start binding and its walk's, the heuristics'
+  // and fix rankings' reads, and the answer's parts in a search that doesn't
+  // finish.
+  Candidate,
+  // The gain estimates of the repairs and the opportunity destroy.
+  Estimate,
+  // The finishing phase's re-prices.
+  Finish,
+};
+
+// Debug only: a pricing check forced to disagree (TermPricer::setForcedFault)
+// throughout the search, or only while `phase` prices. A check confined to a
+// phase reaches only the comparisons first made in it: a comparison that
+// agreed in an earlier phase is memoized and not made again.
+struct ForcedFault {
+  PricingCheck check;
+  std::optional<PricingPhase> phase;
+};
+
+// `force-pricing-fault` option values: a check, "term-key", "relayout-key",
+// "tables", "atom-key", "solve-summary", "frontier-summary" or
+// "sparse-reprice", optionally followed by "@" and a phase, "start",
+// "candidate", "estimate" or "finish". Returns nullopt for any other text.
+std::optional<ForcedFault> parseForcedFault(llvm::StringRef text);
+
 // How the search prices derivation units: under their fixed plans; under
 // UnitPlans::Guide from their mask frontiers within budgetDoublings
 // (GuideUnitOptions), and in the finishing phase by solves at finishLevel; or
@@ -277,7 +309,22 @@ struct UnitPricing {
   // positional one.
   bool checkUnitPrices = false;
   AtomKeyOptions atomKeys;
+  // Debug only: a check forced to disagree, under UnitPlans::Guide or Sparse.
+  std::optional<ForcedFault> forcedFault;
 };
+
+// Why `fault` can never fire in a search that prices units as `units` says,
+// starts its plans' bindings as `start` says, and whose moves estimate gains
+// when `movesEstimate` (an opportunity destroy, or a greedy or regret repair),
+// as the end of a sentence about it; none when it can. Each reason is
+// structural: the check is of other unit plans or not in its Check mode, its
+// phase never prices units, or that phase's pricers never make its
+// comparisons. A check confined to a phase that makes its comparisons can
+// still go unmet when earlier phases made them all (ForcedFault).
+std::optional<std::string> forcedFaultError(const ForcedFault &fault,
+                                            const UnitPricing &units,
+                                            StartBinding start,
+                                            bool movesEstimate);
 
 // The sparse deriver's work for one of the search's queries under
 // UnitPlans::Sparse: its reads (KernelCostQuery::SparseStats), what its
@@ -331,8 +378,8 @@ public:
   // off only rates infinite and is counted as a bad trial. A rollout whose
   // simulation stops, a part-cache=check read whose cached part differs from
   // a fresh one, a frontier-check price that differs from its unit's
-  // term-by-term price, or a pricing fault of a unit either query priced
-  // (checkUnitPricing), fails the evaluation with an error.
+  // term-by-term price, or a pricing fault (checkUnitPricing), fails the
+  // evaluation with an error.
   //
   // Under a logging root, a plan evaluated for the first time gets
   // Candidates/<uid>/info.json and parts.json once, at its record binding, a
@@ -351,7 +398,7 @@ public:
   // starts from first-fit, and the bound pricing at the
   // mesh's own links then classifies the plan as it would any other. Fails,
   // with an error emitted, only on a part-cache=check difference in the
-  // median cache.
+  // median cache or a pricing fault.
   FailureOr<Binding> startBinding(const Plan &plan, StartBinding start,
                                   Counters &counters);
 
@@ -378,8 +425,7 @@ public:
   // The parts of the answer `scored` at its record binding as its final
   // record read them: through the finishing part cache under finishes(), else
   // through the main one. Fails, with an error emitted, only on a
-  // part-cache=check difference or a unit's pricing fault in either query
-  // (checkUnitPricing).
+  // part-cache=check difference or a pricing fault (checkUnitPricing).
   FailureOr<LeafParts> answerParts(const Scored &scored);
   // What the finishing query's solves have done; all zero without
   // finishing.
@@ -428,16 +474,44 @@ public:
   const UnitChargeCache *getUnitChargeCache() const {
     return unitChargeCache.get();
   }
-  // Emits the check difference an estimate or an assignment failed on: the
-  // unit charge cache's, or else the median part cache's.
+  // Emits the check difference an estimate or an assignment failed on: a
+  // pricing fault (checkUnitPricing), else the unit charge cache's, else the
+  // median part cache's.
   LogicalResult emitEstimateCheckFailure();
-  // Emits the first pricing fault of a unit the main or the median query
-  // priced (KernelCostQuery::checkFailure, then pricingFault), if any, and
-  // fails then; `noticedAfter` names the phase that noticed it. The median
-  // query's units are also read by the estimates, outside any call here, so
-  // a fault there surfaces at the next call: the next price, a start
-  // binding, or the check at the end of the search.
+
+  // Fails, with an error naming the first fault and `noticedAfter`, the step
+  // the search had just taken, once the search's pricing has met a fault:
+  // - a fault of the setup's pricing (TermPricer::pricingFaults) found since
+  //   the evaluator was built, by either query, the charge store, a frontier
+  //   or the finishing solves;
+  // - else, under UnitPlans::Sparse with checkUnitPrices, a failed check of a
+  //   unit the main query priced (KernelCostQuery::checkFailure); the median
+  //   query doesn't check its units;
+  // - else, under frontier-check, a frontier price or a finishing solve that
+  //   differs from its term-by-term price (MaskFrontiers::checkFailure, the
+  //   finishing query's checkFailure).
+  // A fault says the pricing is wrong, so it fails the search outright
+  // whatever fail-on-bad-candidate says, wherever it was found: the pricers
+  // that meet one may swallow its failure as a rejection or an absent
+  // estimate.
   LogicalResult checkUnitPricing(llvm::StringRef noticedAfter);
+
+  // While alive, the search prices in `phase`, which a forced fault confined
+  // to it waits for (UnitPricing::forcedFault); the enclosing phase is
+  // restored on destruction.
+  class PhaseScope {
+  public:
+    PhaseScope(Evaluator &evaluator, PricingPhase phase);
+    ~PhaseScope();
+    PhaseScope(const PhaseScope &) = delete;
+    PhaseScope &operator=(const PhaseScope &) = delete;
+
+  private:
+    Evaluator &evaluator;
+    std::optional<PricingPhase> enclosing;
+  };
+
+  ~Evaluator();
   // The mask frontiers' work under UnitPlans::Guide; null otherwise.
   std::optional<FrontierStats> getFrontierStats() const {
     if (!frontiers)
@@ -450,6 +524,10 @@ public:
   getSparseStats() const;
 
 private:
+  // Sets the phase the search prices in, and with it whether the forced fault
+  // applies.
+  void setPhase(std::optional<PricingPhase> phase);
+
   // A binding priced part by part.
   struct Priced {
     AxisDecisions decisions;
@@ -468,8 +546,7 @@ private:
   // over a refusal in `events.infeasible`. Fails, with an error emitted, only
   // on:
   // - a part-cache=check difference;
-  // - a frontier-check difference, in a frontier price or a finishing solve;
-  // - a unit's pricing fault in either query (checkUnitPricing).
+  // - a pricing fault or a frontier-check difference (checkUnitPricing).
   FailureOr<Priced> price(PartCache &cache, const Plan &plan,
                           llvm::ArrayRef<unsigned> binding, double &partsCpu,
                           double &eventsCpu);
@@ -522,6 +599,13 @@ private:
   // A std::map, so that nothing reads the memo in pointer order.
   std::map<PlanId, Scored> memo;
   std::optional<std::string> firstInfeasible;
+  // The setup's TermPricer, which keeps its pricing faults, and how many it
+  // kept before this search; null unless units are priced under
+  // UnitPlans::Guide or Sparse.
+  std::shared_ptr<TermPricer> faultSource;
+  size_t faultsBefore = 0;
+  std::optional<ForcedFault> forcedFault;
+  std::optional<PricingPhase> phase;
 };
 
 // One search run: a single current plan, and moves drawn uniformly among the

@@ -279,7 +279,7 @@ FailureOr<const MaskFrontier *> MaskFrontiers::find(const FlatPlanUnit &unit,
 
 FrontierStats MaskFrontiers::stats() const {
   FrontierStats stats = statistics;
-  stats.runColumns = runColumnCounts(setup);
+  stats.runColumns = runColumnCounts(setup, storeOptions.termKey);
   if (!options.keyCounters)
     return stats;
   DenseKeyCounters &counters =
@@ -384,11 +384,18 @@ MaskFrontiers::build(const FlatPlanUnit &unit, FrontierKey key) {
     FailureOr<double> summaryPrice = priceMember(member, params, unit.op);
     if (failed(summaryPrice))
       return failure();
-    if (!pricesAgree(*summaryPrice, solution->cost))
-      return unit.op->emitError()
-             << "the frontier member " << formatPlan(plan) << " costs "
-             << llvm::formatv("{0:f6}", solution->cost) << " solved but "
-             << llvm::formatv("{0:f6}", *summaryPrice) << " from its summary";
+    // The summary prices the member as its solve did, so a difference is a
+    // fault of the pricing.
+    if (!pricesAgree(*summaryPrice, solution->cost) ||
+        pricing.termPricer->forcesFault(PricingCheck::FrontierSummary)) {
+      std::string message;
+      llvm::raw_string_ostream(message)
+          << "the frontier member " << formatPlan(plan) << " costs "
+          << llvm::formatv("{0:f6}", solution->cost) << " solved but "
+          << llvm::formatv("{0:f6}", *summaryPrice) << " from its summary";
+      return pricing.termPricer->emitPricingFault(unit.op->getLoc(),
+                                                  std::move(message));
+    }
     frontier->members.push_back(std::move(member));
   }
   ++statistics.frontiers;

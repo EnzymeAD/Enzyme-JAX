@@ -29,6 +29,18 @@ void appendTensorAssignment(std::vector<int64_t> &key,
 // assignments apart.
 std::vector<int64_t> flattenTermAssignment(const TermAssignment &assignment);
 
+// The checks whose comparisons a test can force to disagree
+// (TermPricer::setForcedFault).
+enum class PricingCheck {
+  TermKey,
+  RelayoutKey,
+  Tables,
+  AtomKey,
+  SolveSummary,
+  FrontierSummary,
+  SparseReprice,
+};
+
 // Prices the base case of a propagation key's term at an assignment, from the
 // key alone. The price is the one a plan containing the term at that assignment
 // pays. Relayout terms are priced by the collective memo instead, so they are
@@ -123,6 +135,40 @@ public:
   size_t ownPrices() const { return ownPriceCount; }
   size_t checks() const { return checkCount; }
 
+  // Faults of the setup's pricing, in the order found: failures that say the
+  // pricing is wrong rather than the thing priced infeasible. They come from
+  //  - the Check modes: TermKey::Check here, RelayoutKey::Check and
+  //    TableReuse::Check in the PathPricings sharing this pricer, and
+  //    KeyReduction::Check in the atom ledgers of the setup;
+  //  - the summary checks of a guide solve and of a mask frontier's member;
+  //  - a sparse unit's failures once it has a derivation unit, its re-price
+  //    disagreeing with its archived price among them
+  //    (KernelCostQuery::sparseUnitOrFault).
+  // A fault fails its price like any other pricing failure, and is kept here
+  // for the life of the context, so that no caller can lose it by swallowing
+  // the failure: a search fails once the count has moved since it started
+  // (lns::Evaluator), and a caller that caches rejections compares it around
+  // a request so as not to cache a fault's (KernelCostQuery::priceUnit).
+  // Each search reads only the first fault after its start, but all are
+  // kept: a fault fails the search that meets it, so few accumulate, and the
+  // list lets each search find its own first without resetting anything.
+  llvm::ArrayRef<std::string> pricingFaults() const { return faults; }
+  void notePricingFault(std::string message) {
+    faults.push_back(std::move(message));
+  }
+  // notePricingFault, with `message` also emitted as an error at `loc`.
+  LogicalResult emitPricingFault(Location loc, std::string message);
+
+  // Debug only: while a check is forced, every comparison of a price it
+  // makes disagrees (TableReuse::Check's comparisons of term layouts and
+  // alphabets aren't forced), so a test can follow a fault to the search's
+  // failure. A forced check still runs only where its mode or option asks
+  // for it.
+  bool forcesFault(PricingCheck check) const { return forcedFault == check; }
+  void setForcedFault(std::optional<PricingCheck> check) {
+    forcedFault = check;
+  }
+
 private:
   // A term by value: its key, its mesh's symbol, and its mesh digits, inputs
   // and outputs flattened (appendTermMeshDigits, appendTensorAssignment),
@@ -136,13 +182,14 @@ private:
                         const TermAssignment &assignment) const;
 
   // A memoized price, whether it was priced at its own assignment rather than
-  // taken from its canonical key, and in assertion builds the text key it was
-  // priced under, which every hit checks against its own: a PositionalKey
-  // that misses a printed field would map two assignments the text tells
-  // apart to one entry.
+  // taken from its canonical key, whether a TermKey::Check request priced it,
+  // and in assertion builds the text key it was priced under, which every hit
+  // checks against its own: a PositionalKey that misses a printed field would
+  // map two assignments the text tells apart to one entry.
   struct PricedTerm {
     CostCache::TermEntry entry;
     bool own = true;
+    bool checked = false;
 #ifndef NDEBUG
     std::string textKey;
 #endif
@@ -169,6 +216,8 @@ private:
   lns::DenseKeyCounters keyCounters;
   size_t ownPriceCount = 0;
   size_t checkCount = 0;
+  std::vector<std::string> faults;
+  std::optional<PricingCheck> forcedFault;
 };
 
 // The values a TermPricer's prices depend on, as the unit cache's key lists

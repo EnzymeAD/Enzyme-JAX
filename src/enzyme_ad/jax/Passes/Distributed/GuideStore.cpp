@@ -284,28 +284,36 @@ struct OwnedPathPricing {
   PathPricing pricing;
 };
 
-// `setup`'s RunColumnCache, which every pricingAt pricing of the setup
-// shares: run prices are link-free. The probes it keeps own their IR.
-std::shared_ptr<RunColumnCache> runColumnsOf(const CostSetup &setup) {
+// `setup`'s RunColumnCache under `termKey`, which every pricingAt pricing of
+// the setup under it shares: run prices are link-free. TermKey::Check has a
+// cache of its own, since a column priced under another mode compared none
+// of its terms. The probes it keeps own their IR.
+std::shared_ptr<RunColumnCache> runColumnsOf(const CostSetup &setup,
+                                             TermKey termKey) {
+  std::string key = "run columns\n" + termPricerKey(setup);
+  if (termKey == TermKey::Check)
+    key += "\nterm key check";
   return std::static_pointer_cast<RunColumnCache>(
       getSetupStates(PhysicalMeshOp(setup.mesh).getContext())
-          .getOrCreate("run columns\n" + termPricerKey(setup),
-                       []() -> std::shared_ptr<void> {
-                         return std::make_shared<RunColumnCache>();
-                       }));
+          .getOrCreate(key, []() -> std::shared_ptr<void> {
+            return std::make_shared<RunColumnCache>();
+          }));
 }
 
 } // namespace
 
-RunColumnCache::Counts runColumnCounts(const CostSetup &setup) {
-  return runColumnsOf(setup)->counts();
+RunColumnCache::Counts runColumnCounts(const CostSetup &setup,
+                                       TermKey termKey) {
+  return runColumnsOf(setup, termKey)->counts();
 }
 
 PathPricing &pricingAt(const CostSetup &setup, const MeshCostParams &params,
                        RelayoutKey relayoutKey, TermKey termKey) {
   std::string setupKey = termPricerKey(setup);
-  std::string key =
-      "path pricing\n" + setupKey + "\nsetting " + meshParamsKey(params);
+  std::string key = "path pricing\n" + setupKey + "\nsetting " +
+                    meshParamsKey(params) + "\nrelayout key " +
+                    std::to_string(static_cast<int>(relayoutKey)) +
+                    " term key " + std::to_string(static_cast<int>(termKey));
   SetupStates &states = getSetupStates(PhysicalMeshOp(setup.mesh).getContext());
   // Taken before getOrCreate, which holds the lock getTermPricer takes.
   std::shared_ptr<TermPricer> termPricer =
@@ -317,7 +325,7 @@ PathPricing &pricingAt(const CostSetup &setup, const MeshCostParams &params,
           "relayout forms\n" + setupKey, []() -> std::shared_ptr<void> {
             return std::make_shared<RelayoutForms>();
           }));
-  std::shared_ptr<RunColumnCache> runColumns = runColumnsOf(setup);
+  std::shared_ptr<RunColumnCache> runColumns = runColumnsOf(setup, termKey);
   std::shared_ptr<void> state =
       states.getOrCreate(key, [&]() -> std::shared_ptr<void> {
         return std::make_shared<OwnedPathPricing>(
@@ -871,6 +879,18 @@ std::optional<size_t> replicationCap(const FlatPlanUnit &unit,
   return cap;
 }
 
+std::string checkModesKey(const StoreOptions &options) {
+  if (options.prune != PathPrune::Check &&
+      options.relayoutKey != RelayoutKey::Check &&
+      options.tables != TableReuse::Check && options.termKey != TermKey::Check)
+    return "";
+  return "\ncheck modes prune " +
+         std::to_string(static_cast<int>(options.prune)) + " relayout key " +
+         std::to_string(static_cast<int>(options.relayoutKey)) + " tables " +
+         std::to_string(static_cast<int>(options.tables)) + " term key " +
+         std::to_string(static_cast<int>(options.termKey));
+}
+
 namespace {
 
 // A store's place in SetupStates. It is made empty under the SetupStates
@@ -888,16 +908,17 @@ FailureOr<GuideStore *> GuideStore::get(const FlatPlanUnit &unit,
                                         const StoreOptions &options) {
   FlatPlanUnit released = releasedUnit(unit);
   ShapeKey shape = shapeKeyOf(released);
-  // The options that change a store's pools or prices; verifyScratch and
-  // prune change only the build's time, so a store keeps the ones it was
-  // built with.
+  // The options that change a store's pools or prices, and the Check modes;
+  // verifyScratch and the other modes change only the build's time, so a
+  // store keeps the ones it was built with.
   std::string key = "guide store\n" + termPricerKey(setup) + "\n" + shape.text +
                     "\noptions rounds " + std::to_string(options.rounds) +
                     " samples " + std::to_string(options.samples) + " widen " +
                     std::to_string(options.widenRounds) + " top " +
                     std::to_string(options.topMembers) + " embedded " +
                     std::to_string(options.embedded) + " level two " +
-                    std::to_string(options.levelTwoRounds);
+                    std::to_string(options.levelTwoRounds) +
+                    checkModesKey(options);
   std::shared_ptr<void> state =
       getSetupStates(unit.op->getContext())
           .getOrCreate(key, []() -> std::shared_ptr<void> {

@@ -472,8 +472,9 @@ LogicalResult PathPricing::checkPattern(
   Type elementType = unitElementType(unit);
   RelayoutForms::Key key = RelayoutForms::keyOf(
       fromTensor, toTensor, unit.contract.mesh, elementType);
-  if (key == patternForm.representative ||
-      !checkedPairs.emplace(pattern, key).second)
+  // A pair is kept as checked only once it agrees, so a mismatch fails every
+  // price that meets it, whichever pricer meets it first.
+  if (key == patternForm.representative || checkedPairs.count({pattern, key}))
     return success();
   FailureOr<Form> full = forms->form(query, fromTensor, toTensor,
                                      unit.contract.mesh, elementType, unit.op);
@@ -506,18 +507,23 @@ LogicalResult PathPricing::checkPattern(
       patternForm.representativePositional.labels == positional.labels;
   bool sameSteps = !relabelled || llvm::equal(patternList, fullList, sameStep);
   bool sameMoving = patternForm.form.has_value() == (*full)->has_value();
-  if (*patternPrice == *fullPrice && sameSteps && sameMoving)
+  bool agree = *patternPrice == *fullPrice && sameSteps && sameMoving;
+  if (agree && !termPricer->forcesFault(PricingCheck::RelayoutKey)) {
+    checkedPairs.emplace(pattern, key);
     return success();
-  return unit.op->emitError()
-         << "relayout-key=check: the " << (isOutput ? "output" : "input")
-         << " relayout " << formatLayout(from) << " -> " << formatLayout(to)
-         << " costs " << llvm::formatv("{0:f3}", *patternPrice).str() << " in "
-         << patternList.size() << " steps by its pattern but "
-         << llvm::formatv("{0:f3}", *fullPrice).str() << " in "
-         << fullList.size() << " steps by its full key"
-         << (!sameMoving                   ? ", one of the two moving nothing"
-             : *patternPrice == *fullPrice ? ", with different steps"
-                                           : "");
+  }
+  std::string message;
+  llvm::raw_string_ostream(message)
+      << "relayout-key=check: the " << (isOutput ? "output" : "input")
+      << " relayout " << formatLayout(from) << " -> " << formatLayout(to)
+      << " costs " << llvm::formatv("{0:f3}", *patternPrice).str() << " in "
+      << patternList.size() << " steps by its pattern but "
+      << llvm::formatv("{0:f3}", *fullPrice).str() << " in " << fullList.size()
+      << " steps by its full key"
+      << (!sameMoving                   ? ", one of the two moving nothing"
+          : *patternPrice == *fullPrice ? ", with different steps"
+                                        : "");
+  return termPricer->emitPricingFault(unit.op->getLoc(), std::move(message));
 }
 
 FailureOr<PathPricing::Form>
@@ -1041,12 +1047,30 @@ bool samePrice(double first, double second) {
   return first == second || (std::isnan(first) && std::isnan(second));
 }
 
+// Whether TableReuse::Check finds a run's two prices the same (samePrice),
+// unless the check is forced to disagree.
+bool tablePricesAgree(const PathPricing &pricing, double shared, double own) {
+  return samePrice(shared, own) &&
+         !pricing.termPricer->forcesFault(PricingCheck::Tables);
+}
+
+// A TableReuse::Check difference in `unit`'s tables, which `describe` words:
+// kept as a pricing fault of the setup and emitted at the unit's op.
+LogicalResult tableReuseFault(const FlatPlanUnit &unit, PathPricing &pricing,
+                              function_ref<void(raw_ostream &)> describe) {
+  std::string message = "table reuse check: ";
+  llvm::raw_string_ostream stream(message);
+  describe(stream);
+  return pricing.termPricer->emitPricingFault(unit.op->getLoc(),
+                                              std::move(message));
+}
+
 // TableReuse::Check: fails, with an error at the unit's op, when `columns`
 // lay out `unit`'s run of `move` at `layout` otherwise than `own`, the unit's
 // own probe of the move, does.
-LogicalResult compareLayOut(const FlatPlanUnit &unit, const RunColumns &columns,
-                            size_t move, const RunProbe &own,
-                            const Layout &layout) {
+LogicalResult compareLayOut(const FlatPlanUnit &unit, PathPricing &pricing,
+                            const RunColumns &columns, size_t move,
+                            const RunProbe &own, const Layout &layout) {
   FailureOr<std::vector<TermAssignment>> shared =
       columns.layOut(unit, layout, move);
   FailureOr<std::vector<TermAssignment>> ownAssignments =
@@ -1062,13 +1086,13 @@ LogicalResult compareLayOut(const FlatPlanUnit &unit, const RunColumns &columns,
   if (flattened(*shared) == flattened(*ownAssignments))
     return success();
   const LatticeMove &lattice = columns.getMoves()[move];
-  return unit.op->emitError()
-         << "table reuse check: the run from "
-         << formatPoint(columns.getPoints()[lattice.from]) << " to "
-         << formatPoint(columns.getPoints()[lattice.to]) << " at "
-         << formatLayout(layout)
-         << " lays out its terms otherwise from the run columns than on the "
-            "unit's own";
+  return tableReuseFault(unit, pricing, [&](raw_ostream &os) {
+    os << "the run from " << formatPoint(columns.getPoints()[lattice.from])
+       << " to " << formatPoint(columns.getPoints()[lattice.to]) << " at "
+       << formatLayout(layout)
+       << " lays out its terms otherwise from the run columns than on the "
+          "unit's own";
+  });
 }
 
 // PathTables::build's tables priced from `pricing`'s RunColumns.
@@ -1098,16 +1122,18 @@ FailureOr<PathTables> buildSharedTables(const FlatPlanUnit &unit,
 
 // TableReuse::Check: fails, with an error at the unit's op, where the tables
 // built from the run columns differ from those the unit builds on its own.
-LogicalResult compareTables(const FlatPlanUnit &unit, const RunColumns &columns,
-                            const PathTables &shared, const PathTables &own) {
+LogicalResult compareTables(const FlatPlanUnit &unit, PathPricing &pricing,
+                            const RunColumns &columns, const PathTables &shared,
+                            const PathTables &own) {
   if (shared.alphabet != own.alphabet)
-    return unit.op->emitError()
-           << "table reuse check: the shared table's alphabet of "
-           << shared.alphabet.size() << " layouts differs from the unit's own "
-           << own.alphabet.size();
+    return tableReuseFault(unit, pricing, [&](raw_ostream &os) {
+      os << "the shared table's alphabet of " << shared.alphabet.size()
+         << " layouts differs from the unit's own " << own.alphabet.size();
+    });
   if (shared.sliceSources != own.sliceSources)
-    return unit.op->emitError() << "table reuse check: the shared table's "
-                                   "slice sources differ from the unit's own";
+    return tableReuseFault(unit, pricing, [&](raw_ostream &os) {
+      os << "the shared table's slice sources differ from the unit's own";
+    });
   if (own.alphabet.empty())
     return success();
   assert(shared.points == own.points &&
@@ -1119,17 +1145,17 @@ LogicalResult compareTables(const FlatPlanUnit &unit, const RunColumns &columns,
         buildRunProbe(unit, own.points[move.from], own.points[move.to]);
     for (auto [layout, sharedPrice, ownPrice] :
          llvm::zip_equal(own.alphabet, sharedRuns, ownRuns)) {
-      if (!samePrice(sharedPrice, ownPrice))
-        return unit.op->emitError()
-               << "table reuse check: the run from "
-               << formatPoint(own.points[move.from]) << " to "
-               << formatPoint(own.points[move.to]) << " at "
-               << formatLayout(layout) << " is "
-               << llvm::formatv("{0:f6}", sharedPrice)
-               << " from the run columns but "
-               << llvm::formatv("{0:f6}", ownPrice) << " on the unit's own";
+      if (!tablePricesAgree(pricing, sharedPrice, ownPrice))
+        return tableReuseFault(unit, pricing, [&](raw_ostream &os) {
+          os << "the run from " << formatPoint(own.points[move.from]) << " to "
+             << formatPoint(own.points[move.to]) << " at "
+             << formatLayout(layout) << " is "
+             << llvm::formatv("{0:f6}", sharedPrice)
+             << " from the run columns but "
+             << llvm::formatv("{0:f6}", ownPrice) << " on the unit's own";
+        });
       if (!std::isinf(ownPrice) &&
-          failed(compareLayOut(unit, columns, index, probe, layout)))
+          failed(compareLayOut(unit, pricing, columns, index, probe, layout)))
         return failure();
     }
   }
@@ -1192,7 +1218,8 @@ FailureOr<PathTables> PathTables::build(const FlatPlanUnit &unit,
     return shared;
   FailureOr<PathTables> own = buildOwnTables(unit, alphabet, budget, pricing);
   if (failed(own) ||
-      failed(compareTables(unit, pricing.runColumns->of(unit), *shared, *own)))
+      failed(compareTables(unit, pricing, pricing.runColumns->of(unit), *shared,
+                           *own)))
     return failure();
   return shared;
 }
@@ -1237,14 +1264,16 @@ FailureOr<SmallVector<double>> FlatPlanPricer::runPrices(const FlatPlan &plan) {
   from = Point(unit.numPositions.size(), 0);
   for (auto [run, shared, ownPrice] :
        llvm::zip_equal(plan.runs, prices, *own)) {
-    if (!samePrice(shared, ownPrice))
-      return unit.op->emitError()
-             << "table reuse check: the run to " << formatPoint(run.end)
-             << " at " << formatLayout(run.layout) << " of plan "
-             << formatPlan(plan) << " is " << llvm::formatv("{0:f6}", shared)
-             << " from the run columns but "
-             << llvm::formatv("{0:f6}", ownPrice) << " on the unit's own";
-    if (failed(compareLayOut(unit, *columns, columns->moveIndex(from, run.end),
+    if (!tablePricesAgree(pricing, shared, ownPrice))
+      return tableReuseFault(unit, pricing, [&](raw_ostream &os) {
+        os << "the run to " << formatPoint(run.end) << " at "
+           << formatLayout(run.layout) << " of plan " << formatPlan(plan)
+           << " is " << llvm::formatv("{0:f6}", shared)
+           << " from the run columns but " << llvm::formatv("{0:f6}", ownPrice)
+           << " on the unit's own";
+      });
+    if (failed(compareLayOut(unit, pricing, *columns,
+                             columns->moveIndex(from, run.end),
                              *probes[{from, run.end}], run.layout)))
       return failure();
     from = run.end;

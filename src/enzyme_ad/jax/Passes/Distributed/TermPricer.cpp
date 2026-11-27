@@ -207,9 +207,15 @@ FailureOr<double> TermPricer::price(DerivationCache::Access &derivation,
     assert(priced->second.textKey == textKeyOf(context, id, assignment) &&
            "a term's memo key covers everything its text key prints");
     // A price the canonical key supplied answers TermKey::On only: Off and
-    // Check price the assignment itself.
-    if (priced->second.own || termKey == TermKey::On)
-      return latencyOf(priced->second.entry);
+    // Check price the assignment itself. Check is answered only by a price a
+    // Check request made, so that it compares every term it meets, whatever
+    // an earlier search under another mode priced.
+    const PricedTerm &memo = priced->second;
+    bool answers = termKey == TermKey::Check
+                       ? memo.checked
+                       : memo.own || termKey == TermKey::On;
+    if (answers)
+      return latencyOf(memo.entry);
   }
 
   bool canonical = termKey != TermKey::Off;
@@ -247,20 +253,20 @@ FailureOr<double> TermPricer::price(DerivationCache::Access &derivation,
             : !ownEntry.latency && !canonicalEntry.latency;
     // Reachable only if the canonical key merges differently priced terms,
     // or a backend's prices break the key's assumptions (AtomKeys.h).
-    if (!agree) {
+    if (!agree || forcesFault(PricingCheck::TermKey)) {
       auto describe = [](const CostCache::TermEntry &described) {
         return described.latency
                    ? llvm::formatv("{0:f3}", *described.latency).str()
                    : "a rejection (" + described.rejection + ")";
       };
-      std::string keyText;
-      llvm::raw_string_ostream keyStream(keyText);
-      key.print(keyStream);
-      return emitError(loc)
-             << "term-key=check: the term " << keyText << " at "
-             << printTermAssignment(context, assignment) << " costs "
+      std::string message;
+      llvm::raw_string_ostream stream(message);
+      stream << "term-key=check: the term ";
+      key.print(stream);
+      stream << " at " << printTermAssignment(context, assignment) << " costs "
              << describe(ownEntry) << " at its own assignment but "
              << describe(canonicalEntry) << " by its canonical key";
+      return emitPricingFault(loc, std::move(message));
     }
   }
   if (counting && entry.latency) {
@@ -271,6 +277,7 @@ FailureOr<double> TermPricer::price(DerivationCache::Access &derivation,
   PricedTerm memoized;
   memoized.entry = entry;
   memoized.own = own;
+  memoized.checked = termKey == TermKey::Check;
 #ifndef NDEBUG
   memoized.textKey = textKeyOf(context, id, assignment);
 #endif
@@ -346,6 +353,12 @@ TermPricer::signatureOf(const PropagationKey &key, KeyId id,
   return lns::termAtomKey(
       id, digitRoles, assignment,
       lns::linkClassesOf(query.getMeshParams(), assignment.mesh));
+}
+
+LogicalResult TermPricer::emitPricingFault(Location loc, std::string message) {
+  mlir::emitError(loc) << message;
+  notePricingFault(std::move(message));
+  return failure();
 }
 
 std::string termPricerKey(const CostSetup &setup) {

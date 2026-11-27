@@ -1780,6 +1780,15 @@ struct DistributedSearchStrategiesPass
         return moduleOp.emitError()
                << "distributed-search-strategies: unknown binding-start '"
                << bindingStart << "' (known: assignment, first-fit)";
+      if (!forcePricingFault.empty() &&
+          !lns::parseForcedFault(forcePricingFault))
+        return moduleOp.emitError()
+               << "distributed-search-strategies: unknown force-pricing-fault '"
+               << forcePricingFault
+               << "' (known: term-key, relayout-key, tables, atom-key, "
+                  "solve-summary, frontier-summary, sparse-reprice, each "
+                  "optionally followed by @start, @candidate, @estimate or "
+                  "@finish)";
       if (searchRollouts == 0)
         return moduleOp.emitError() << "distributed-search-strategies: "
                                        "search-rollouts must be positive";
@@ -1802,6 +1811,35 @@ struct DistributedSearchStrategiesPass
         return moduleOp.emitError()
                << "distributed-search-strategies: lns-repairs '" << lnsRepairs
                << "': " << error;
+      if (std::optional<lns::ForcedFault> fault =
+              lns::parseForcedFault(forcePricingFault);
+          fault && (*unitPlansSource == UnitPlans::Guide ||
+                    *unitPlansSource == UnitPlans::Sparse)) {
+        lns::UnitPricing units;
+        units.plans = *unitPlansSource;
+        units.relayoutKey = *parseRelayoutKey(pathRelayoutKey);
+        units.tables = *parseTableReuse(pathTables);
+        units.termKey = *parseTermKey(pathTermKey);
+        units.estimates = *lns::parseUnitEstimates(unitEstimates);
+        lns::KeyReduction keyReduction = *lns::parseKeyReduction(atomKey);
+        units.atomKeys = {keyReduction, keyReduction, keyReduction,
+                          keyReduction};
+        llvm::SmallVector<lns::DestroyKind> destroys =
+            *lns::parseDestroyKinds(lnsDestroys, error);
+        llvm::SmallVector<lns::RepairKind> repairs =
+            *lns::parseRepairKinds(lnsRepairs, error);
+        bool movesEstimate =
+            llvm::is_contained(destroys, lns::DestroyKind::Opportunity) ||
+            llvm::is_contained(repairs, lns::RepairKind::Greedy) ||
+            llvm::is_contained(repairs, lns::RepairKind::Regret);
+        if (std::optional<std::string> faultError = lns::forcedFaultError(
+                *fault, units, *lns::parseStartBinding(bindingStart),
+                movesEstimate))
+          return moduleOp.emitError()
+                 << "distributed-search-strategies: force-pricing-fault="
+                 << forcePricingFault << " can never fire: the check "
+                 << *faultError;
+      }
     }
 
     llvm::SmallVector<llvm::StringRef> ignored;
@@ -1837,6 +1875,9 @@ struct DistributedSearchStrategiesPass
         noteIgnored(pathTermKey);
         noteIgnored(unitEstimates);
       }
+      if (unitPlansSource != UnitPlans::Guide &&
+          unitPlansSource != UnitPlans::Sparse)
+        noteIgnored(forcePricingFault);
     } else {
       noteIgnored(searchRollouts);
       noteIgnored(searchMoves);
@@ -1859,6 +1900,7 @@ struct DistributedSearchStrategiesPass
       noteIgnored(pathTermKey);
       noteIgnored(unitEstimates);
       noteIgnored(atomKey);
+      noteIgnored(forcePricingFault);
     }
     if (!ignored.empty())
       moduleOp.emitWarning()
@@ -1901,6 +1943,11 @@ struct DistributedSearchStrategiesPass
     lns::KeyReduction keyReduction = *lns::parseKeyReduction(atomKey);
     options.units.atomKeys = {keyReduction, keyReduction, keyReduction,
                               keyReduction};
+    // checkStrategyOptions warns that it is ignored under the fixed plans.
+    if (!forcePricingFault.empty() &&
+        (options.units.plans == UnitPlans::Guide ||
+         options.units.plans == UnitPlans::Sparse))
+      options.units.forcedFault = lns::parseForcedFault(forcePricingFault);
 
     // The same search-wide logs as MCTS writes, before the search: the
     // candidate logs read the logging ids the logical-axes log stamps.

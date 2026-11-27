@@ -285,7 +285,7 @@ struct PathPricing {
   FailureOr<Form> leaveForm(const FlatPlanUnit &unit, const Layout &layout);
 
   // The relayouts priced at this pricing's setting so far, one per key, and
-  // under RelayoutKey::Check the (pattern, full key) pairs compared.
+  // under RelayoutKey::Check the (pattern, full key) pairs found to agree.
   size_t priced() const { return relayouts.size() + patternPrices.size(); }
   size_t checked() const { return checkedPairs.size(); }
 
@@ -325,8 +325,9 @@ private:
   // moves nothing. Their steps are compared too where the relayout's
   // positional pattern is the representative's (a same-axis swap may plan
   // other steps of equal cost, see UnitChangePatterns::of). A full key
-  // compared with this pattern's form before, or the pattern's own
-  // representative, isn't compared again.
+  // found to agree with this pattern's form before, or the pattern's own
+  // representative, isn't compared again. A difference is one of the setup's
+  // pricing faults (TermPricer::pricingFaults).
   LogicalResult
   checkPattern(const FlatPlanUnit &unit, bool isOutput, const Layout &from,
                const Layout &to, RelayoutForms::TensorsFn tensors,

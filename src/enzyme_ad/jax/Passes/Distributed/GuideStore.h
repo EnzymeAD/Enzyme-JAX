@@ -134,12 +134,15 @@ MeshCostParams drawLinks(const MeshCostParams &machine, StringRef seedText);
 MeshCostParams drawLinks(const MeshCostParams &machine, StringRef seedText,
                          ArrayRef<size_t> axes, const MeshCostParams &base);
 
-// The one PathPricing of `setup` at `params`, made on first use under
-// `relayoutKey` and `termKey` and kept in the context's SetupStates, on a
-// private clone of the mesh so it never refers to the caller's IR. A pricing
-// found keeps the mode it was made with. Every setting shares the setup's
-// TermPricer, its RelayoutForms and its RunColumnCache, so a relayout's normal
-// form and a run's price are each computed once per setup.
+// The one PathPricing of `setup` at `params` under `relayoutKey` and
+// `termKey`, made on first use and kept in the context's SetupStates, on a
+// private clone of the mesh so it never refers to the caller's IR. The modes
+// are part of its key, so a relayout memo under RelayoutKey::Check holds only
+// relayouts it compared itself. Every pricing shares the setup's TermPricer
+// and RelayoutForms, and its RunColumnCache with every pricing whose
+// `termKey` is Check exactly when its own is, so a relayout's normal form and
+// a run's price are each computed once per setup, and under TermKey::Check a
+// run is priced, its terms compared, in a column of its own mode.
 //
 // Not thread-safe: every caller at `params` gets the same PathPricing, whose
 // query and relayout memo aren't safe to use concurrently, and the pricings
@@ -148,8 +151,9 @@ PathPricing &pricingAt(const CostSetup &setup, const MeshCostParams &params,
                        RelayoutKey relayoutKey = RelayoutKey::On,
                        TermKey termKey = TermKey::On);
 
-// The counters of the RunColumnCache that `setup`'s pricingAt pricings share.
-RunColumnCache::Counts runColumnCounts(const CostSetup &setup);
+// The counters of the RunColumnCache that `setup`'s pricingAt pricings under
+// `termKey` share.
+RunColumnCache::Counts runColumnCounts(const CostSetup &setup, TermKey termKey);
 
 // How a store is built. The defaults are untuned.
 struct StoreOptions {
@@ -172,22 +176,30 @@ struct StoreOptions {
   // relayout pricing still runs it.
   bool verifyScratch = false;
   // How every path solve of the store, and of the frontiers and solve-mode
-  // prices built on it, visits previous layouts (solvePath). It isn't part of
-  // the store's key: a store found under another mode keeps the mode it was
-  // built with, so `check` covers only the stores it builds.
+  // prices built on it, visits previous layouts (solvePath). This and the
+  // three modes below are part of the store's key only when one of them is
+  // `check` (checkModesKey): a store found under another mode keeps the
+  // modes it was built with.
   PathPrune prune = PathPrune::On;
   // How those solves key the relayouts they price (PathPricing), set on each
-  // pricing pricingAt makes for them. Not part of the store's key either.
+  // pricing pricingAt makes for them.
   RelayoutKey relayoutKey = RelayoutKey::On;
   // Where those solves' tables and the store's alphabet rankings take run
-  // prices from (PathTables::build, FlatPlanPricer). Not part of the store's
-  // key either.
+  // prices from (PathTables::build, FlatPlanPricer).
   TableReuse tables = TableReuse::On;
   // How those run prices find a term priced at another assignment
-  // (TermPricer::price), set on each pricing pricingAt makes for them. Not
-  // part of the store's key either.
+  // (TermPricer::price), set on each pricing pricingAt makes for them.
   TermKey termKey = TermKey::On;
 };
+
+// The path-solve modes of `options`, as the keys of the caches that keep
+// solves (GuideStore::get, the CostCache's unit level) name them. A reused
+// solve makes none of its checks again, so a key names every mode when one is
+// `check`: a Check mode never reuses a solve made under other modes, whose
+// comparisons were never made, though it reuses one made under the same
+// modes, whose comparisons agreed. Otherwise it is empty: `on` and `off`
+// change a solve's time, never its result, so they share entries.
+std::string checkModesKey(const StoreOptions &options);
 
 // `plan` on `numDigits` digits: slot w of every layout on digit `slots[w]`,
 // every other digit holding nothing.

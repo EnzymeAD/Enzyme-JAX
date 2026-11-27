@@ -1,6 +1,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/AtomLedger.h"
 
 #include "src/enzyme_ad/jax/Passes/Distributed/PathSolver.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/TermPricer.h"
 
 #include "llvm/Support/FormatVariadic.h"
 
@@ -48,7 +49,19 @@ AtomLedger::AtomLedger(KernelCostQuery &query, AtomKeyOptions options)
       termOptions(termKeysCanonicalOnMesh ? options
                                           : AtomKeyOptions::positional()) {}
 
+TermPricer &AtomLedger::faultSource() {
+  if (!termPricer)
+    termPricer = getTermPricer(query.getSetup(), /*dumpKernelModulesTo=*/"");
+  return *termPricer;
+}
+
+bool AtomLedger::agree(double price, double own) {
+  return pricesAgree(price, own) &&
+         !faultSource().forcesFault(PricingCheck::AtomKey);
+}
+
 LogicalResult AtomLedger::fail(std::string message) {
+  faultSource().notePricingFault(message);
   if (!firstCheckFailure)
     firstCheckFailure = std::move(message);
   return failure();
@@ -108,7 +121,7 @@ LogicalResult AtomLedger::checkTerm(const GrammarKindEntry &entry,
     own = *priced;
     positionalTermPrices.emplace(positionalKey, own);
   }
-  if (pricesAgree(price, own))
+  if (agree(price, own))
     return success();
   return fail("atom key check: a term costs " + formatPrice(price) +
               " by its canonical key but " + formatPrice(own) +
@@ -189,7 +202,7 @@ FailureOr<double> AtomLedger::priceNewForm(
         return failure();
       own = *priced;
     }
-    if (!pricesAgree(price, own))
+    if (!agree(price, own))
       return fail("atom key check: a relayout costs " + formatPrice(price) +
                   " by its kept form but " + formatPrice(own) +
                   " by its own form");
@@ -226,7 +239,7 @@ LogicalResult AtomLedger::checkRelayout(const TensorAssignment &from,
     own = *priced;
     positionalRelayoutPrices.emplace(std::move(positionalKey), own);
   }
-  if (pricesAgree(price, own))
+  if (agree(price, own))
     return success();
   return fail("atom key check: a relayout costs " + formatPrice(price) +
               " by its canonical key but " + formatPrice(own) +

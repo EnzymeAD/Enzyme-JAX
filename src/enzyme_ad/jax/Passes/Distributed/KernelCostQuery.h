@@ -19,6 +19,7 @@ namespace mlir::enzyme::distributed {
 
 class UnitExplorer;
 struct DerivationUnit;
+class TermPricer;
 struct MaterializedPlan;
 namespace lns {
 class MaskFrontiers;
@@ -454,14 +455,6 @@ public:
   const std::optional<std::string> &checkFailure() const {
     return firstCheckFailure;
   }
-  // The first failure, if any, of sparseUnit in search mode for a unit that
-  // has a derivation unit: the deriver's (its ledger's atom key check
-  // included), a widening fault or a re-price disagreement. Like a check
-  // failure, it is a fault of the pricing itself, whereas a refusal is a
-  // property of the unit.
-  const std::optional<std::string> &pricingFault() const {
-    return firstPricingFault;
-  }
 
   // The cost of `kernel`, whose slots `reading` gives (meshFromKernel). A
   // null `fingerprint` is built here, on every call.
@@ -607,20 +600,38 @@ private:
   // The entry's terms are the answer's plan priced again with its relayouts'
   // steps. Fails, with errors emitted, when the deriver fails, no plan fits
   // even the largest budget, or the terms' price disagrees with the archived
-  // one.
+  // one; the last is also noted as a pricing fault of the setup.
   FailureOr<CostCache::UnitEntry> sparseUnit(Operation *op,
                                              const DerivationUnit &unit,
                                              lns::SparseArchive *archive);
-  // sparseUnit in solve mode for the unit whose body op `op` reads
-  // `contract`. Fails, with errors emitted, also when it has no derivation
-  // unit.
+  // sparseUnit, whose every failure is a fault of the pricing rather than a
+  // property of the unit: the unit has a derivation unit, so a case the
+  // deriver doesn't implement fails loudly too. A failure its source didn't
+  // note as a pricing fault of the setup is noted here, with `errors`' text,
+  // so that no caller caches it as a rejection.
   FailureOr<CostCache::UnitEntry>
-  solveSparseUnit(Operation *op, const TermAssignment &contract);
+  sparseUnitOrFault(Operation *op, const DerivationUnit &unit,
+                    lns::SparseArchive *archive, const ErrorCollector &errors);
+  // sparseUnitOrFault in solve mode for the unit whose body op `op` reads
+  // `contract`. Fails, with errors emitted, also when it has no derivation
+  // unit, which is a property of the unit and no fault.
+  FailureOr<CostCache::UnitEntry>
+  solveSparseUnit(Operation *op, const TermAssignment &contract,
+                  const ErrorCollector &errors);
   // The debug check of a sparse unit (`checkUnitPrices`): its plan text priced
   // afresh, on a skeleton, ledger and pricer of its own, agrees with its price.
   // Emits an error on failure.
   LogicalResult checkSparseUnit(Operation *op, const TermAssignment &contract,
                                 const CostCache::UnitEntry &entry);
+  // The setup's TermPricer, which keeps the pricing faults of every query
+  // on the setup; fetched on first use.
+  TermPricer &getFaultSource();
+  // Whether the query's unit plans, UnitPlans::Guide or Sparse, price with
+  // the checks that find pricing faults.
+  bool pricingChecked() const;
+  // How many pricing faults the setup has met (TermPricer::pricingFaults)
+  // when pricingChecked(); 0 otherwise.
+  size_t pricingFaultCount();
   // The plan of the unit whose body op is `op` (choosePlan) and the prices of
   // its terms (priceTerms). Fails with errors emitted.
   // `unitKey` names the unit in dumped term modules.
@@ -646,7 +657,8 @@ private:
   GuideSolveStats guideSolveStats;
   SparseStats sparseStats;
   std::optional<std::string> firstCheckFailure;
-  std::optional<std::string> firstPricingFault;
+  // getFaultSource's TermPricer.
+  std::shared_ptr<TermPricer> faultSource;
 };
 
 } // namespace mlir::enzyme::distributed

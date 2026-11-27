@@ -10,6 +10,10 @@
 #include <string>
 #include <vector>
 
+namespace mlir::enzyme::distributed {
+class TermPricer;
+} // namespace mlir::enzyme::distributed
+
 namespace mlir::enzyme::distributed::lns {
 
 // Exact prices of atoms by their canonical keys (AtomKeys.h), at one cost
@@ -30,8 +34,9 @@ namespace mlir::enzyme::distributed::lns {
 // Check reductions Off), a relayout from its own form, and compares the two
 // with pricesAgree; so does a new form against the form it was kept from. A
 // difference fails that request, emitting nothing, and is kept in
-// checkFailure for the caller to report. A price is stored only once its
-// check has passed.
+// checkFailure for the caller to report, and as a pricing fault of the setup
+// (TermPricer::pricingFaults), which no caller can lose. A price is stored
+// only once its check has passed.
 //
 // On a mesh that doesn't number its devices densely, terms are keyed
 // positionally whatever `options` asks (termKeysApply), so no two term
@@ -110,7 +115,14 @@ private:
                const TermMesh &termMesh, Type elementType, Operation *op,
                const AtomKey &key,
                std::shared_ptr<const std::vector<PrimitiveStep>> *steps);
-  // Keeps `message` as the request's check failure and fails.
+  // The setup's TermPricer, which keeps the ledger's check differences as
+  // pricing faults; looked up on first use.
+  TermPricer &faultSource();
+  // Whether a Check comparison finds `price` and `own` to agree, unless the
+  // atom key check is forced to disagree.
+  bool agree(double price, double own);
+  // Keeps `message` as the request's check failure and as a pricing fault of
+  // the setup, and fails.
   LogicalResult fail(std::string message);
 
   KernelCostQuery &query;
@@ -132,6 +144,7 @@ private:
   std::map<AtomKey, double> positionalTermPrices;
   std::map<AtomKey, double> positionalRelayoutPrices;
   std::optional<std::string> firstCheckFailure;
+  std::shared_ptr<TermPricer> termPricer;
 };
 
 } // namespace mlir::enzyme::distributed::lns
