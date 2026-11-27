@@ -468,7 +468,7 @@ KernelCostQuery::priceKindTerm(const GrammarKindEntry &entry, Operation *op,
     return failure();
   FailureOr<double> latency = entry.lower
                                   ? lowerTerm(entry, op, assignment, dumpStem)
-                                  : priceParts(*kindParts, op);
+                                  : priceParts(*kindParts, op, dumpStem);
   if (succeeded(latency) && parts)
     *parts = std::move(*kindParts);
   return latency;
@@ -477,17 +477,19 @@ KernelCostQuery::priceKindTerm(const GrammarKindEntry &entry, Operation *op,
 FailureOr<SmallVector<Part, 4>>
 KernelCostQuery::partsInMeshScope(const GrammarKindEntry &entry, Operation *op,
                                   const TermAssignment &assignment) {
+  assert(PhysicalMeshOp(setup.mesh).getSymName() ==
+             assignment.mesh.symbol.getValue() &&
+         "a term is priced on the setup's mesh");
   if (succeeded(
           resolveSymbolOpFromAttr<PhysicalMeshOp>(op, assignment.mesh.symbol)))
     return entry.parts(op, assignment);
-  Operation *root = op;
-  while (Operation *parent = root->getParentOp())
-    root = parent;
+  auto function = op->getParentOfType<FunctionOpInterface>();
+  assert(function && "a term out of its mesh's scope sits in a function");
   OwningOpRef<ModuleOp> scratch = ModuleOp::create(op->getLoc());
   OpBuilder builder = OpBuilder::atBlockBegin(scratch->getBody());
   builder.clone(*setup.mesh);
   IRMapping mapping;
-  builder.clone(*root, mapping);
+  builder.clone(*function, mapping);
   return entry.parts(mapping.lookup(op), assignment);
 }
 
@@ -537,15 +539,16 @@ void buildScanBody(OpBuilder &builder, Location loc, Region &region,
 } // namespace
 
 FailureOr<double> KernelCostQuery::priceParts(ArrayRef<Part> parts,
-                                              Operation *op) {
+                                              Operation *op,
+                                              llvm::StringRef dumpStem) {
   double total = 0;
-  for (const Part &part : parts) {
+  for (auto [index, part] : llvm::enumerate(parts)) {
     FailureOr<double> latency =
         std::holds_alternative<NormalizedCollective>(part.content)
             ? priceForm(std::get<NormalizedCollective>(part.content),
                         meshParams, op)
-            : priceKernelPart(std::get<Part::Kernel>(part.content),
-                              op->getLoc());
+            : priceKernelPart(std::get<Part::Kernel>(part.content), op,
+                              dumpStem.str() + "-part" + std::to_string(index));
     if (failed(latency))
       return failure();
     total += *latency;
@@ -554,7 +557,9 @@ FailureOr<double> KernelCostQuery::priceParts(ArrayRef<Part> parts,
 }
 
 FailureOr<double> KernelCostQuery::priceKernelPart(const Part::Kernel &kernel,
-                                                   Location loc) {
+                                                   Operation *op,
+                                                   llvm::StringRef dumpStem) {
+  Location loc = op->getLoc();
   MLIRContext *context = loc.getContext();
   OpBuilder builder(context);
   auto typesOf = [](ArrayRef<SmallVector<int64_t>> shapes,
@@ -588,6 +593,9 @@ FailureOr<double> KernelCostQuery::priceKernelPart(const Part::Kernel &kernel,
   Operation *partOp = builder.create(state);
   builder.create<func::ReturnOp>(loc, partOp->getResults());
   if (failed(simplifier(*module)))
+    return failure();
+  if (!dumpKernelModulesTo.empty() &&
+      failed(dumpKernelModule(op, *module, dumpKernelModulesTo, dumpStem)))
     return failure();
   return annotatedLatency(*module);
 }

@@ -411,7 +411,10 @@ public:
   //   reduce_window the scan kinds' monoid (an add, or the affine
   //   composition for two operands);
   // - a collective through priceForm at the query's mesh parameters.
-  FailureOr<double> priceParts(ArrayRef<Part> parts, Operation *op);
+  // A kernel part's module is dumped as `<dumpStem>-part<i>`, `i` its index
+  // in `parts`.
+  FailureOr<double> priceParts(ArrayRef<Part> parts, Operation *op,
+                               llvm::StringRef dumpStem);
 
   // The prices of `materialized`'s terms, the plan of the unit whose body op is
   // `op`, in IR order: a relayout through priceRelayout, any other term
@@ -449,12 +452,14 @@ private:
   // are materialized in detached functions with no mesh in scope
   // (MaterializedPlan, TermPricer's scratch term). Such a term is read from a
   // clone of its function in a scratch module beside a clone of the setup's
-  // mesh.
+  // mesh. The assignment's mesh must be the setup's.
   FailureOr<SmallVector<Part, 4>>
   partsInMeshScope(const GrammarKindEntry &entry, Operation *op,
                    const TermAssignment &assignment);
-  // A kernel part's latency (priceParts).
-  FailureOr<double> priceKernelPart(const Part::Kernel &kernel, Location loc);
+  // A kernel part's latency (priceParts), its module dumped as `dumpStem`
+  // when the query dumps kernel modules. Errors are emitted at `op`.
+  FailureOr<double> priceKernelPart(const Part::Kernel &kernel, Operation *op,
+                                    llvm::StringRef dumpStem);
   // The backend's latency of `simplifiedKernelModule`, through the text level
   // of the CostCache: annotated on a miss.
   FailureOr<double> annotatedLatency(ModuleOp simplifiedKernelModule);
