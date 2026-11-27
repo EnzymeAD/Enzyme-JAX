@@ -1,0 +1,27 @@
+// RUN: enzymexlamlir-opt "--distributed-print-general-plans=derivation=tblock,base,base" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=DESCRIBE
+// RUN: enzymexlamlir-opt "--distributed-print-general-plans=mode=price derivation=tblock,base,base holdings=0;0;0|-;-;-" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=PRICE
+
+// A stencil of 4 steps, through tblock's first choice: two stencils of 2
+// steps on the same digits.
+// DESCRIBE: remark: general plan: derivation tblock(2 : i64)[base, base]
+// DESCRIBE: term 0 stencil from tblock(2 : i64): inputs [tensor 0] outputs [tensor 1] key stencil params {radius = 1 : i64, steps = 2 : i64}
+// DESCRIBE-NEXT: term 1 stencil from tblock(2 : i64): inputs [tensor 1] outputs [tensor 2]
+// DESCRIBE: boundary input 0 = tensor 0: dim 0 [d0 d2 d4 d6 d8 d10] dim 1 [d1 d3 d5 d7 d9]
+
+// Each tensor carries 11 plan digits, and plan 0 holds the first, d0: the
+// holding is read against the tensor's own digits, whichever they are.
+// The top digit of dimension 0 held throughout: each stencil gathers its
+// halos over the pair. Replicated, neither communicates.
+// PRICE: plan 0
+// PRICE-NEXT: term 0 stencil cost {{[0-9.]+}}
+// PRICE: part collective
+// PRICE: term 1 stencil cost {{[0-9.]+}}
+// PRICE: part collective
+// PRICE: plan 1
+// PRICE-NOT: collective
+// PRICE: total {{[0-9.]+}}
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+func.func @stencil(%a: tensor<64x32xf32>) -> tensor<64x32xf32> {
+  %0 = distributed.Term "stencil"(%a) roles <([i, j])->([i, j]) {i=64, j=32}> params {radius = 1, steps = 4} : (tensor<64x32xf32>) -> tensor<64x32xf32>
+  return %0 : tensor<64x32xf32>
+}

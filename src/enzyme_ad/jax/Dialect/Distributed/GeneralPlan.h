@@ -1,0 +1,101 @@
+#ifndef ENZYME_AD_JAX_DIALECT_DISTRIBUTED_GENERAL_PLAN_H
+#define ENZYME_AD_JAX_DIALECT_DISTRIBUTED_GENERAL_PLAN_H
+
+#include "UnitPlanPlacement.h"
+
+#include <string>
+
+namespace mlir::enzyme::distributed {
+
+// General plans: a derivation of any registered operator, chosen step by
+// step, with every tensor node of its derivation IR held explicitly. Unlike
+// choosePlan and flat plans, nothing is derived from a contract, and terms
+// may have several inputs and outputs.
+//
+// - The derivation is materialized into an instance of the operator's own
+//   description, batch included: its key's derivation is spliced into the
+//   instance's term, and the batch reaches the spliced terms by dependence.
+// - Plan digits are the atoms of the derivation IR, each cut into its primes
+//   (as flat plans cut theirs), so a mesh digit of a prime extent holds one
+//   plan digit.
+// - The mesh digits are each physical axis's primes, nondecreasing
+//   major-first; the mask digits are those of extent at least 2.
+
+// One step of a derivation, as the user chooses it: the base step, or choice
+// `choice` (in the rule's own order) of the rule named `rule`.
+struct StepChoice {
+  // Empty for the base step.
+  std::string rule;
+  unsigned choice = 0;
+};
+
+// Parses a derivation written as its steps in pre-order, separated by `,`:
+// each step is `base`, `<rule>` (its choice 0) or `<rule>:<choice>`, and a
+// rule step is followed by the derivations of its terms in IR order. Fails,
+// with an error from `emitError`, on an empty step or a choice that isn't a
+// number.
+FailureOr<SmallVector<StepChoice>>
+parseStepChoices(StringRef text, function_ref<InFlightDiagnostic()> emitError);
+
+// The derivation of `key` that `choices` spell (parseStepChoices). Fails,
+// with an error at `loc`, when a rule isn't one of its key's kind, a choice
+// is out of range, or the choices end early or go on after the derivation.
+FailureOr<Derivation> buildDerivation(BottomUpExpander &expander, KeyId key,
+                                      ArrayRef<StepChoice> choices,
+                                      Location loc);
+
+// A derivation of one operator, materialized.
+struct GeneralPlan {
+  // A module holding a copy of the mesh and the function the derivation IR
+  // is in, so that terms resolve the mesh symbol (getAssignmentMesh).
+  OwningOpRef<ModuleOp> module;
+  func::FuncOp derivationIR;
+  std::string derivationText;
+  // In IR order. Each term is a base step of the derivation; `producers[i]`
+  // prints the rule step whose term terms[i] is, or is `operator` when the
+  // derivation is the base step alone.
+  SmallVector<GrammarTermOp> terms;
+  SmallVector<std::string> producers;
+  SmallVector<std::string> keys;
+  // Every tensor node, in IR order.
+  SmallVector<DerivationTensorOp> tensors;
+  // The operator's own roles, and the tensor nodes at its input and output
+  // positions: the derivation's boundary inputs and the tensors it returns.
+  // Operator axis i is instance root i, whose plan digits are
+  // `digits.rootAtoms[i]`.
+  OperatorAxesAttr operatorRoles;
+  SmallVector<DerivationTensorOp> inputs, outputs;
+  PlanDigits digits;
+  TermMesh mesh;
+  // The mesh digits of extent at least 2, as indices into `mesh.digits`.
+  SmallVector<size_t> maskDigits;
+};
+
+// The derivation of `op` (an op that recognizeRegistered describes, a
+// program-form term included) that `choices` spell, on `mesh`. Fails, with
+// an error at `op`, as buildDerivation does.
+//
+// Takes the context's DerivationCache, so the caller must not hold it.
+FailureOr<GeneralPlan> materializeGeneralPlan(Operation *op,
+                                              PhysicalMeshOp mesh,
+                                              ArrayRef<StepChoice> choices);
+
+// The assignment of `term` of `plan` when each of its tensor nodes is held as
+// `holdingOf` gives. Each tensor position is laid out over its role
+// dimensions, then one dimension per batch digit it carries: in its own digit
+// order on an input, and on an output in the order its inputs carry them,
+// so that a batch digit is at the same place on both sides. With one input
+// and one output this is assignTerm's layout.
+TermAssignment
+assignGeneralTerm(const GeneralPlan &plan, GrammarTermOp term,
+                  function_ref<const Holding &(DerivationTensorOp)> holdingOf);
+
+// The batch digits of `term`'s input `position`, in the input's digit order:
+// what a dft's batched copy (buildBatchedDft) lists as its batch.
+SmallVector<PlanDigit> getInputBatchDigits(const GeneralPlan &plan,
+                                           GrammarTermOp term,
+                                           int64_t position);
+
+} // namespace mlir::enzyme::distributed
+
+#endif // ENZYME_AD_JAX_DIALECT_DISTRIBUTED_GENERAL_PLAN_H

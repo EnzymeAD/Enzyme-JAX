@@ -1324,6 +1324,95 @@ def PrintUnitPlansPass
   ];
 }
 
+def PrintGeneralPlansPass
+    : Pass<"distributed-print-general-plans", "::mlir::ModuleOp"> {
+  let summary = "Debug pass: materializes a chosen derivation of one operator "
+                "and prices it at given holdings, reported as a remark.";
+  let description = [{
+    The module holds one operator of a registered grammar kind (a
+    program-form distributed.Term, or an op a registered recognizer
+    describes, such as a complex fft) and one PhysicalMesh. The operator's
+    derivation is chosen step by step (`derivation`) and materialized into an
+    instance of the operator, batch included (GeneralPlan.h). Its plan digits
+    are the derivation IR's atoms cut to primes, and its mesh digits each
+    physical axis's primes; the mesh digits of extent at least 2 are the ones
+    a holding lists.
+
+    `derivation` lists the steps in pre-order, separated by `,`: `base`,
+    `<rule>` (choice 0) or `<rule>:<choice>`, each rule step followed by the
+    derivations of the terms it builds, in IR order. The default is `base`.
+
+    With `mode=describe`, one remark:
+
+      general plan: derivation <derivation>
+        mesh digits: <i> = axis <a> stride <s> extent <e>; ... held: [<i> ...]
+        term <t> <kind> from <step>: inputs [tensor <n>, ...]
+            outputs [tensor <n>, ...] key <key>
+        tensor <n> = term <t> output <p>: dim <d> [d<id>(<extent>, axis <a>)
+            ...] ... batch [d<id>(<extent>) ...]
+
+        boundary input <p> = tensor <n>: dim <d> [d<id> ...] ...
+        boundary output <p> = tensor <n>: dim <d> [d<id> ...] ...
+        relayout term <t>: d<id>->d<id> ... [d<id> ...]->[d<id> ...]
+
+    listing the terms and the tensor nodes in IR order. `from` is the rule
+    step the term is an occurrence of, `operator` for the base derivation. A
+    tensor node is listed at the term position that writes it, or a boundary
+    input at the first that reads it: its role dimensions there, major-first,
+    each digit with the term's operator axis it belongs to, then its batch.
+    The boundary lines give each input and output of the operator per logical
+    dimension, in the operator's own order, as its plan digits major-first.
+    Each relayout line pairs its input plan digits with the output plan digits
+    they become, dimension by dimension; a dimension whose sides are cut into
+    different extents is printed as its two digit lists.
+
+    With `mode=price`, `holdings` holds every tensor node, the boundary ones
+    included, so the plan has no end relayouts: per node in IR order,
+    separated by `;`, the plan digit each held mesh digit holds or `-`,
+    separated by `,`. Each term is assigned the holdings of its tensor nodes
+    (assignGeneralTerm), so a layout changes only across a relayout. One
+    remark:
+
+      general plan: derivation <derivation>
+        term <t> <kind> cost <ns>
+          part <part>
+        term <t> <kind> refused: its base case does not admit <in> -> <out>
+        total <ns>
+
+    with each part as print-parts prints it (printPart). `holdings` may hold
+    several plans separated by `|`: they share the derivation, and each
+    plan's lines follow a `plan <i>` line, in order. Terms are priced as
+    KernelCostQuery::priceTerms prices a unit's: a relayout by the collective
+    between its layouts (relayoutForm), planned and priced at the mesh's cost
+    parameters (priceForm); any other term by priceKindTerm, from its lowered
+    kernel module when its kind has a lowering, else from its parts, each
+    kernel part a module of its one op annotated by the cost backend and each
+    collective priced by priceForm. The parts listed are the kind's own,
+    whichever prices it. A term whose base case doesn't admit its assignment
+    is refused and the others are still priced; the total is then
+    `inf: <n> terms refused`. A pricing failure is an error, with no remark.
+
+    Malformed options are errors and fail the pass. The IR is left unchanged.
+  }];
+  let dependentDialects = [
+    "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
+    "mlir::func::FuncDialect", "mlir::stablehlo::StablehloDialect",
+    "mlir::sdy::SdyDialect"
+  ];
+  let options = [
+    Option<"mode", "mode", "std::string", "\"describe\"",
+           "`describe` prints the materialized derivation; `price` prices it "
+           "at `holdings`">,
+    Option<"derivation", "derivation", "std::string", "\"base\"",
+           "The derivation's steps in pre-order, separated by `,`: `base`, "
+           "`<rule>` or `<rule>:<choice>`">,
+    Option<"holdings", "holdings", "std::string", "\"\"",
+           "Per tensor node in IR order, separated by `;`: per held mesh "
+           "digit, the plan digit it holds or `-`, separated by `,`. Several "
+           "plans are separated by `|`">,
+  ];
+}
+
 def PrintFlatPlansPass
     : Pass<"distributed-print-flat-plans", "::mlir::ModuleOp"> {
   let summary = "Debug pass: prices a given flat plan, or solves for the "
