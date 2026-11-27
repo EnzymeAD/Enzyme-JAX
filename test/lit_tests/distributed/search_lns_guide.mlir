@@ -65,9 +65,10 @@
 // keys: under key-counters the canonical keys met at the dense path's misses
 // are counted, each set non-empty and no larger than the misses it was
 // counted at, and no two relayout misses of one canonical key priced
-// differently. A term miss takes its canonical key's price under the default
-// path-term-key=on, so its conflicts are 0 by construction; the term RUN
-// above checks term keys instead.
+// differently. On this mesh, which numbers its devices densely, a term miss
+// takes its canonical key's price under the default path-term-key=on, so its
+// conflicts are 0 by construction; the term RUN above checks term keys
+// instead.
 // RUN: grep -ho '"keys":{[^}]*}' %t.guide/guide-*/Main/info.json | awk -F'[{},:]' '{ for (i = 3; i < NF; i += 2) { gsub(/"/, "", $i); v[$i] = $(i + 1) } print "masks", (v["mask_keys"] > 0 && v["mask_keys"] <= v["frontier_keys"] ? "within" : "beyond"), "relayouts", (v["relayout_forms"] > 0 && v["relayout_forms"] <= v["relayout_atoms"] && v["relayout_atoms"] <= v["relayout_patterns"] && v["relayout_same_axis_patterns"] <= v["relayout_patterns"] ? "within" : "beyond"), "terms", (v["term_signatures"] > 0 && v["term_signatures"] <= v["terms"] && v["term_latencies"] <= v["terms"] && v["kernel_texts"] > 0 ? "within" : "beyond"), "conflicts", v["term_conflicts"] + v["relayout_conflicts"] }' | FileCheck %s --check-prefix=KEYS
 // KEYS: masks within relayouts within terms within conflicts 0{{$}}
 

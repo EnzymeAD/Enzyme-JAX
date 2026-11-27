@@ -45,7 +45,8 @@ std::vector<int64_t> flattenTermAssignment(const TermAssignment &assignment);
 // - in the pricer, by the term's canonical key (lns::termAtomKey) under
 //   TermKey::On and Check, so the members of an orbit of equally priced
 //   assignments (the same local tiles, held by other mesh digits) are lowered
-//   once between them;
+//   once between them (on a mesh that doesn't number its devices densely,
+//   lns::termKeysApply, both act as TermKey::Off);
 // - in the term level of the shared CostCache, by the printed and hashed
 //   assignment, which other pricers of the setup also read.
 // The positional memo is consulted first because a hit there is cheap, while
@@ -160,6 +161,9 @@ private:
                                 bool countKernelTexts);
 
   KernelCostQuery query;
+  // Whether TermKey::On and Check key terms canonically: whether the setup's
+  // mesh numbers its devices densely (lns::termKeysApply).
+  bool termKeysCanonical;
   std::map<PositionalKey, PricedTerm> pricedTerms;
   std::map<lns::AtomKey, CostCache::TermEntry> pricedSignatures;
   lns::DenseKeyCounters keyCounters;

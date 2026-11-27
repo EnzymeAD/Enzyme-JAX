@@ -46,6 +46,8 @@ namespace mlir::enzyme::distributed::lns {
 // and output hold on it, or a batch digit with the digit of the contract's
 // input it holds. No line names an axis or another line, so sorting the lines
 // renames the axes canonically, and axes with equal lines are interchangeable.
+// On a mesh that doesn't number its devices densely (termKeysApply), each line
+// also holds its axis's id stride.
 struct FrontierKey {
   std::string text;
   size_t cap = 0;
@@ -56,10 +58,12 @@ struct FrontierKey {
   SmallVector<size_t> slotOf;
 };
 
-// `unit`'s frontier key at replication cap `cap`.
+// `unit`'s frontier key at replication cap `cap`, on a mesh whose physical
+// axes are `physicalAxes`.
 //
 // Takes the context's DerivationCache, so the caller must not hold it.
-FrontierKey frontierKeyOf(const FlatPlanUnit &unit, size_t cap);
+FrontierKey frontierKeyOf(const FlatPlanUnit &unit, size_t cap,
+                          ArrayRef<PhysicalCommAxisType> physicalAxes);
 
 // `plan` moved from the mask digits of the unit `key` was made from onto the
 // key's canonical slots, and back. A plan over the slots means the same on
@@ -190,7 +194,8 @@ class MaskFrontiers {
 public:
   MaskFrontiers(const CostSetup &setup, const StoreOptions &storeOptions,
                 const FrontierOptions &options)
-      : setup(setup), storeOptions(storeOptions), options(options) {
+      : setup(setup), physicalAxes(getPhysicalAxes(setup.mesh)),
+        storeOptions(storeOptions), options(options) {
     if (options.keyCounters)
       getTermPricer(setup, /*dumpKernelModulesTo=*/"")
           ->getKeyCounters()
@@ -310,6 +315,7 @@ private:
                                                  FrontierKey key);
 
   CostSetup setup;
+  SmallVector<PhysicalCommAxisType> physicalAxes;
   StoreOptions storeOptions;
   FrontierOptions options;
   // With keepUnitKeys, each unit's key by (op, cap) and its replication cap

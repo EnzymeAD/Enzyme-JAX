@@ -88,7 +88,8 @@ SmallVector<double> tableRunKernels(const PathTables &tables,
 
 } // namespace
 
-FrontierKey frontierKeyOf(const FlatPlanUnit &unit, size_t cap) {
+FrontierKey frontierKeyOf(const FlatPlanUnit &unit, size_t cap,
+                          ArrayRef<PhysicalCommAxisType> physicalAxes) {
   // Per physical axis of extent 2 or more, in physical order: its line and
   // its mask digits, major-first.
   struct AxisPart {
@@ -125,9 +126,21 @@ FrontierKey frontierKeyOf(const FlatPlanUnit &unit, size_t cap) {
     part.digits += " batch " + std::to_string(place->dimension) + "." +
                    std::to_string(place->digit) + "]";
   }
+  // On a mesh that doesn't number its devices densely, two axes with equal
+  // lines can still price apart: term prices there depend on which mesh
+  // digits share a device stride (termKeysApply). Each line then also names
+  // its axis's id stride, so only axes of one type stay interchangeable.
+  bool namesIdStrides = !termKeysApply(physicalAxes);
   SmallVector<std::string> lines;
-  for (const AxisPart &part : parts)
-    lines.push_back("axis " + std::to_string(part.extent) + ":" + part.digits);
+  for (const AxisPart &part : parts) {
+    std::string idStride =
+        namesIdStrides
+            ? " id stride " +
+                  std::to_string(physicalAxes[part.axis].getIdStride())
+            : "";
+    lines.push_back("axis " + std::to_string(part.extent) + idStride + ":" +
+                    part.digits);
+  }
   SmallVector<size_t> order =
       llvm::to_vector(llvm::seq<size_t>(0, parts.size()));
   llvm::stable_sort(order, [&](size_t first, size_t second) {
@@ -233,10 +246,11 @@ FailureOr<const MaskFrontier *> MaskFrontiers::find(const FlatPlanUnit &unit,
     auto [index, derived] =
         unitKeyIndices.try_emplace({unit.op, *cap}, unitKeys.size());
     if (derived)
-      unitKeys.push_back({frontierKeyOf(unit, *cap), std::nullopt});
+      unitKeys.push_back(
+          {frontierKeyOf(unit, *cap, physicalAxes), std::nullopt});
     keyOfUnit = &unitKeys[index->second];
   } else {
-    derivedKey = {frontierKeyOf(unit, *cap), std::nullopt};
+    derivedKey = {frontierKeyOf(unit, *cap, physicalAxes), std::nullopt};
   }
   UnitKey &kept = *keyOfUnit;
   unitKey = &kept;
@@ -414,7 +428,7 @@ FailureOr<FrontierPrice> MaskFrontiers::price(const FlatPlanUnit &unit,
       return std::nullopt;
     if (budget.maxReplicated)
       cap = std::min(*cap, *budget.maxReplicated);
-    return frontierKeyOf(unit, *cap).text;
+    return frontierKeyOf(unit, *cap, physicalAxes).text;
   };
   // A failed check is kept as well as emitted.
   auto failCheck = [&](std::string message) {

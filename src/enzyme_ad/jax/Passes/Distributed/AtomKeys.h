@@ -28,6 +28,14 @@
 // partition-id constants that decode a device's coordinates. A ring or torus
 // model, per-device contention or such a kernel price breaks them; each
 // reduction therefore has a Check mode for the pricer that uses the key.
+//
+// Term keys also need a mesh that numbers its devices densely (termKeysApply).
+// On such a mesh every mesh digit decodes its device coordinate with a stride
+// of its own. Where id strides overlap, two mesh digits can decode alike, the
+// kernel simplifier's CSE merges their coordinates, and a kernel reading both
+// costs less than one reading two distinct digits: which mesh digit holds a
+// digit then changes the price. Relayout keys need no such mesh, since a
+// relayout's price reads axis extents and links, never device ids.
 namespace mlir::enzyme::distributed::lns {
 
 // How one reduction of a key is applied.
@@ -57,6 +65,12 @@ struct AtomKeyOptions {
   KeyReduction linkClass = KeyReduction::On;
   // A relayout's payload is its key's size alone; Off puts it in the form too.
   KeyReduction payloadParameter = KeyReduction::On;
+
+  // Every reduction Off: keys by position.
+  static AtomKeyOptions positional() {
+    return {KeyReduction::Off, KeyReduction::Off, KeyReduction::Off,
+            KeyReduction::Off};
+  }
 };
 
 // An atom's key: a form, and the payload in bytes it moves (0 for terms,
@@ -78,6 +92,12 @@ struct AtomKey {
 // Per physical axis of a mesh, its link class: the index of the first axis
 // with equal bandwidth, round latency and digit extents in a term mesh.
 using LinkClasses = SmallVector<size_t>;
+
+// Whether termAtomKey's reductions are exact on a mesh of `physicalAxes`:
+// whether it numbers its devices densely (numbersDevicesDensely). On any other
+// mesh, such as explore's meshes with repeated axis types, a pricer keys terms
+// positionally whatever reductions it was asked for.
+bool termKeysApply(ArrayRef<PhysicalCommAxisType> physicalAxes);
 
 // The link classes of `mesh`'s physical axes at `params`, which has one entry
 // per physical axis. Axes carrying no digit of `mesh` have an empty digit list.
@@ -215,7 +235,9 @@ struct DenseKeyCounters {
   // nothing for the request, so its kernel texts aren't known: `kernelTexts`
   // undercounts by those. Under TermKey::On and Check a miss counts the
   // canonical key's price, so `termConflicts` stays 0 (Check fails on a
-  // disagreement instead); only TermKey::Off can record conflicts.
+  // disagreement instead); only TermKey::Off can record conflicts, and On and
+  // Check where they act as Off, on a mesh whose term keys are positional
+  // (termKeysApply).
   size_t terms = 0;
   std::map<AtomKey, double> termSignatures;
   size_t termConflicts = 0;

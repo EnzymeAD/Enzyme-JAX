@@ -132,10 +132,11 @@ public:
   // have one (DeriverOptions::firstSkeletons), or none when no skeleton has a
   // plan within `budget`. Memoized per mask key and budget: a unit whose mask
   // is another's up to same-axis or equal-link swaps gets that unit's answer
-  // with its mask digits mapped over, pricing nothing. Fails, with errors
-  // emitted, when an atom can't be priced, a check fails, or the segment-plan
-  // path refuses every skeleton of the unit (a boundary cut it doesn't
-  // implement).
+  // with its mask digits mapped over, pricing nothing; on a mesh whose term
+  // keys are positional (AtomLedger::termKeysCanonical), only an identical
+  // mask does. Fails, with errors emitted, when an atom can't be priced, a
+  // check fails, or the segment-plan path refuses every skeleton of the unit
+  // (a boundary cut it doesn't implement).
   FailureOr<std::optional<Answer>>
   firstAnswer(const DerivationUnit &unit, const PathBudget &budget,
               FirstAnswerTrace *trace = nullptr);

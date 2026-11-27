@@ -905,7 +905,7 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"unitEstimates", "unit-estimates", "std::string", "\"charges\"", "strategy=lns, unit-plans=guide: how the greedy and regret repairs' and the opportunity destroy's gain estimates price derivation units. 'charges' reads each unit from a charge store (per-digit charges read from the guide stores' plans of a few seed masks) at the plan's first-fit binding, each mask digit on the link assumed for the group bound to its mesh digit, or on that mesh digit's own link; its readings are memoized per unit and placement of its key axes, under part-cache=check every memo hit is read again and compared, and part-cache=off turns the memo off. A unit the store can't estimate (a cell whose base case has no plan even within unit-budget-doublings) has no part in a gain. 'none' gives every unit no part in a gain. Main/info.json's lns.charges counts the store's readings, witnesses, base cases, solves, reads and unreadable units and the memo's hits, and lns.cpu_seconds.charges its CPU, out of cpu_seconds.estimates. Default: charges">,
     Option<"pathPrune", "path-prune", "std::string", "\"on\"", "strategy=lns, unit-plans=guide: how the path solves of the guide stores, the mask frontiers and the finishing phase visit previous layouts (lns::solvePath): 'on' skips those a floor of one collective launch shows can't win, 'off' prices every one that could, and 'check' does both and fails the search on any difference. Changes the search's time, never its result. Default: on">,
     Option<"pathRelayoutKey", "path-relayout-key", "std::string", "\"on\"", "strategy=lns, unit-plans=guide: how the path solves of the guide stores, the mask frontiers and the finishing phase key the relayouts they price (lns::PathPricing): 'on' prices one relayout per pattern of mask-digit changes, whatever positions they hold and whichever digits of an axis hold them, 'off' one per pair of tensors, and 'check' compares each pattern's price with every relayout's own, and its steps too where the two differ only in positions, and fails the search on any difference. Changes the search's time, never its result. Default: on">,
-    Option<"pathTermKey", "path-term-key", "std::string", "\"on\"", "strategy=lns, unit-plans=guide: how the run prices of the guide stores, the mask frontiers and the finishing phase find a term whose own assignment hasn't been priced (TermPricer::price): 'on' takes the price of the first term met with the same canonical key (lns::termAtomKey: the same local tiles, held by any mesh digits), 'off' lowers every assignment, and 'check' also prices each term the canonical key answered at its own assignment and fails the search on any difference. Changes the search's time, never its result. Default: on">,
+    Option<"pathTermKey", "path-term-key", "std::string", "\"on\"", "strategy=lns, unit-plans=guide: how the run prices of the guide stores, the mask frontiers and the finishing phase find a term whose own assignment hasn't been priced (TermPricer::price): 'on' takes the price of the first term met with the same canonical key (lns::termAtomKey: the same local tiles, held by any mesh digits), 'off' lowers every assignment, and 'check' also prices each term the canonical key answered at its own assignment and fails the search on any difference. On a mesh that doesn't number its devices densely, 'on' and 'check' act as 'off' (lns::termKeysApply). Changes the search's time, never its result. Default: on">,
     Option<"pathTables", "path-tables", "std::string", "\"on\"", "strategy=lns, unit-plans=guide: where the path solves' run tables and the alphabet rankings of the guide stores, the mask frontiers and the finishing phase take run prices from (lns::RunColumns): 'on' prices each run at each layout once for the life of the context (the cost setup's run columns, shared by every contract that differs only in its ends), 'off' once per table or ranking, and 'check' does both and fails the search on any difference in a price or a run's term layout. Main/info.json's lns.units counts the run keys (run_keys) and the requests for a column or one of its entries that priced an entry (columns_priced) or were answered from earlier prices alone (columns_reused), since the context was made, earlier searches in it included. Changes the search's time, never its result. Default: on">,
     Option<"checkParts", "check-parts", "std::string", "\"\"", "Debug check of the leaf pricing: for the first N priced candidates ('all' for every one; empty for none), compares the parts read from the search leaf (each kernel's slots and assignment, each edge collective's layouts and normal form) with the same parts read from the candidate's IR with its decisions applied. The two readings price through the same cache, so prices are not checked independently. A difference fails the search, or with fail-on-bad-candidate off is warned about, counted as a failed candidate and scores -inf. The readings are the hard check. The check also lowers the candidate up to and including kernel inlining, sums its kernels' distributed.latency and its collectives' planCollective durations, and remarks the leaf's sums against them with their deltas. The sum delta is a remark, not a check, since the lowering can legitimately change the program the leaf prices: FuseCollectives (which can merge chains), MergeAdjacentTrivialKernels and a boundary chain sunk into its consumer (which can duplicate it). Default: empty">
   ];
@@ -1340,6 +1340,13 @@ def PrintAtomKeysPass
       atom ledger: term misses <n> relayout form misses <n> relayout size
           misses <n> hits <n> checks <n>
 
+    On a mesh that doesn't number its devices densely, the ledger keys terms
+    positionally (lns::termKeysApply): their groups still print, but each
+    assignment is priced apart and nothing is compared. The remarks then
+    begin with `atom ledger: term keys positional, the mesh doesn't number
+    its devices densely`, and a group of terms ends `priced apart` in place of
+    `one price`.
+
     Malformed options and assignments are errors and fail the pass. The IR
     is left unchanged.
   }];
@@ -1612,7 +1619,9 @@ def PrintFlatPlansPass
            "How each solve's run prices find a term not yet priced at its "
            "own assignment: `on` (from a term with its canonical key), "
            "`off` (by lowering it) or `check` (from the canonical key, "
-           "compared with its own price, failing on any difference)">
+           "compared with its own price, failing on any difference). On a "
+           "mesh that doesn't number its devices densely, `on` and `check` "
+           "act as `off`">
   ];
 }
 
@@ -1893,7 +1902,8 @@ def PrintGuideStorePass
            "term not yet priced at its own assignment: `on` (from a term "
            "with its canonical key), `off` (by lowering it) or `check` "
            "(from the canonical key, compared with its own price, failing "
-           "on any difference)">
+           "on any difference). On a mesh that doesn't number its devices "
+           "densely, `on` and `check` act as `off`">
   ];
 }
 
@@ -2817,7 +2827,9 @@ def PrintSegmentPlansPass
            "floored at its contract's tiles (lns::tileBudget; not with "
            "`max-bytes`)">,
     Option<"atomKey", "atom-key", "std::string", "\"on\"",
-           "The ledger's key reductions: `on`, `off` or `check`">,
+           "The ledger's key reductions: `on`, `off` or `check`. On a mesh "
+           "that doesn't number its devices densely, term keys are "
+           "positional whatever this says">,
   ];
 }
 
@@ -2897,7 +2909,9 @@ def PrintSparseDerivationPass
     Option<"maxTable", "max-table", "uint64_t", "4000000",
            "Entries of the largest intermediate min-sum table">,
     Option<"atomKey", "atom-key", "std::string", "\"on\"",
-           "The ledger's key reductions: `on`, `off` or `check`">,
+           "The ledger's key reductions: `on`, `off` or `check`. On a mesh "
+           "that doesn't number its devices densely, term keys are "
+           "positional whatever this says">,
   ];
 }
 

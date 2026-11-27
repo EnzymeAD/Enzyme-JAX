@@ -842,11 +842,15 @@ MaskKey SparseDeriver::maskKeyOf(const DerivationUnit &unit) {
   for (auto [index, meshDigit] : llvm::enumerate(unit.maskDigits))
     cells.push_back({meshDigit, packCell(unit, index, 0, numInputs),
                      packCell(unit, index, numInputs, numOutputs)});
-  // Frozen batch digits are in the shape text, so the key needs none.
-  return maskKey(shapeTextOf(unit, operatorKeyOf(unit)), unit.contract.mesh,
-                 cells, /*batch=*/{},
-                 linkClassesOf(query.getMeshParams(), unit.contract.mesh),
-                 options.keys);
+  // Frozen batch digits are in the shape text, so the key needs none. Where
+  // the ledger keys terms positionally (termKeysApply), two masks the
+  // reductions would merge can price apart, so answers are keyed positionally
+  // too.
+  return maskKey(
+      shapeTextOf(unit, operatorKeyOf(unit)), unit.contract.mesh, cells,
+      /*batch=*/{}, linkClassesOf(query.getMeshParams(), unit.contract.mesh),
+      atomLedger->termKeysCanonical() ? options.keys
+                                      : AtomKeyOptions::positional());
 }
 
 FailureOr<SparseDeriver::Shape *>
