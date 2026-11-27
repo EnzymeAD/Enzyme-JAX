@@ -16,9 +16,9 @@
 // Each option run fails on the first split; OPERATORS and CUT on the later
 // ones.
 
-// STAGE: error: unknown `stage` 'library': expected `first` or `epoch`
+// STAGE: error: unknown `stage` 'library': expected `first`, `epoch` or `heavy`
 // REFERENCE: error: unknown `reference` 'heavy': expected `none` or `solve`
-// TRACE: error: `trace` needs `stage=epoch`
+// TRACE: error: `trace` needs `stage=epoch` or `stage=heavy`
 // REFERENCE-STAGE: error: `reference` needs `stage=first`
 // ATOM-KEY: error: unknown `atom-key` 'maybe': expected `on`, `off` or `check`
 // MAX-BYTES: error: `max-bytes` is 0: give a byte count of at least 1

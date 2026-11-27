@@ -2895,7 +2895,7 @@ def PrintSparseDerivationPass
         before: <segment plan> price <ns> source <s> epoch <e>
         after: <segment plan> price <ns> source <s> epoch <e>
         candidates: skeleton <n>/<k> neighbour <n>/<k> move <n>/<k>
-          library <n>/<k> offer <n>/<k>
+          library <n>/<k> offer <n>/<k> random <n>/<k>
         neighbours found <n> transplants discarded <n>
         work: ...
         re-price agrees
@@ -2916,6 +2916,12 @@ def PrintSparseDerivationPass
       entries whose plan is illegal at the unit's mask and budget.
     - `work` is the deriver's work for the unit's part of the epoch.
 
+    With `stage=heavy`, the epoch is followed by the heavy arm
+    (lns::heavyEpochOptions) over the frozen epoch results; each unit prints
+    `first`, `epoch` and `heavy` entries in place of `before` and `after`,
+    and its counts are the heavy arm's. The heavy arm starts from the
+    epoch's entries, so it is a reference never above the epoch.
+
     Every archive is checked, and a failure is an error:
     - no epoch makes an entry dearer or drops one, and every entry ends at
       most as dear as the cheapest plan offered for it during the epoch;
@@ -2933,8 +2939,8 @@ def PrintSparseDerivationPass
   ];
   let options = [
     Option<"stage", "stage", "std::string", "\"first\"",
-           "What to search: `first` (the first answer) or `epoch` (one "
-           "archive epoch)">,
+           "What to search: `first` (the first answer), `epoch` (one "
+           "archive epoch) or `heavy` (an epoch, then the heavy arm)">,
     Option<"traceReads", "trace", "bool", "false",
            "Check that every plan an epoch reads is the frozen snapshot's">,
     Option<"check", "check", "bool", "false",

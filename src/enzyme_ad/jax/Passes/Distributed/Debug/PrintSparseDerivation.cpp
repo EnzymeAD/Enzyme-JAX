@@ -75,11 +75,12 @@ struct PrintSparseDerivationPass
   }
 
   LogicalResult checkOptions(ModuleOp module) {
-    if (stage != "first" && stage != "epoch")
+    if (stage != "first" && stage != "epoch" && stage != "heavy")
       return module.emitError() << "unknown `stage` '" << stage
-                                << "': expected `first` or `epoch`";
+                                << "': expected `first`, `epoch` or `heavy`";
     if (traceReads && stage == "first")
-      return module.emitError() << "`trace` needs `stage=epoch`";
+      return module.emitError()
+             << "`trace` needs `stage=epoch` or `stage=heavy`";
     if (reference != "none" && stage != "first")
       return module.emitError() << "`reference` needs `stage=first`";
     if (reference != "none" && reference != "solve")
@@ -250,10 +251,11 @@ struct PrintSparseDerivationPass
     lns::ArchiveKey key;
   };
 
-  // Prints and checks stage=epoch (output and checks are described in
-  // Passes.td):
+  // Prints and checks stage=epoch and stage=heavy (output and checks are
+  // described in Passes.td):
   // - every unit's first answer goes into one archive;
-  // - one epoch runs over all units against the frozen first answers.
+  // - one epoch runs over all units against the frozen first answers;
+  // - for `heavy`, the heavy arm then runs over the frozen epoch results.
   LogicalResult printArchive(ModuleOp module, ArrayRef<PrintedUnit> printed,
                              const CostSetup &setup,
                              lns::SparseDeriver &deriver) {
@@ -288,6 +290,20 @@ struct PrintSparseDerivationPass
         failed(checkReads(module, trace, archive.snapshot())))
       return failure();
 
+    std::optional<lns::EpochTrace> heavyTrace;
+    std::map<lns::ArchiveKey, std::optional<lns::ArchiveEntry>> epochs;
+    if (stage == "heavy") {
+      archive.freeze();
+      epochs = archive.snapshot();
+      heavyTrace.emplace();
+      if (failed(
+              archive.epoch(listed, lns::heavyEpochOptions(), &*heavyTrace)) ||
+          failed(checkNotDearer(module, epochs, archive)) ||
+          failed(checkKeptCheapest(module, *heavyTrace)) ||
+          failed(checkReads(module, *heavyTrace, archive.snapshot())))
+        return failure();
+    }
+
     // One record per distinct key, in listing order.
     std::map<lns::ArchiveKey, size_t> recordOf;
     for (const ArchivedUnit &unit : units)
@@ -310,12 +326,20 @@ struct PrintSparseDerivationPass
       size_t record = recordOf.at(unit.key);
       if (!isFirst) {
         remark << "\n  same key as unit " << firstUnit->second;
-      } else {
+      } else if (stage == "epoch") {
         printEntry(remark, "before", unit, firsts.at(unit.key), deriver,
                    archive);
         printEntry(remark, "after", unit, entries.at(unit.key), deriver,
                    archive);
         printRecord(remark, trace.units[record]);
+      } else {
+        printEntry(remark, "first", unit, firsts.at(unit.key), deriver,
+                   archive);
+        printEntry(remark, "epoch", unit, epochs.at(unit.key), deriver,
+                   archive);
+        printEntry(remark, "heavy", unit, entries.at(unit.key), deriver,
+                   archive);
+        printRecord(remark, heavyTrace->units[record]);
       }
       if (const lns::ArchiveEntry *entry = entries.at(unit.key)) {
         SegmentPlan plan = archive.planFor(unit.unit, *entry);
@@ -337,13 +361,16 @@ struct PrintSparseDerivationPass
     remark << "sparse derivation: archive entries " << archive.size()
            << " epochs " << archive.epochs() << "\n  epoch: entries cheaper "
            << *cheaper << " offers kept " << trace.offersKept;
+    if (heavyTrace)
+      remark << "\n  heavy: offers kept " << heavyTrace->offersKept;
     if (traceReads)
       remark << "\n  reads from the snapshot checked";
     module.emitRemark() << text;
     return success();
   }
 
-  // `before` or `after`: the entry's plan, price, source and epoch.
+  // `before` or `after` (or `first`, `epoch`, `heavy`): the entry's plan,
+  // price, source and epoch.
   void printEntry(llvm::raw_ostream &remark, StringRef label,
                   const ArchivedUnit &unit, const lns::ArchiveEntry *entry,
                   lns::SparseDeriver &deriver, lns::SparseArchive &archive) {

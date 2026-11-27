@@ -1,11 +1,13 @@
 // RUN: enzymexlamlir-opt --split-input-file "--distributed-print-sparse-derivation=stage=epoch trace=true check=true atom-key=check max-bytes=32" %s 2>&1 >/dev/null | FileCheck %s
 // RUN: enzymexlamlir-opt --split-input-file "--distributed-print-sparse-derivation=stage=epoch trace=true atom-key=check" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=FREE
+// RUN: enzymexlamlir-opt --split-input-file "--distributed-print-sparse-derivation=stage=heavy trace=true atom-key=check max-bytes=32" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=HEAVY
 // RUN: enzymexlamlir-opt --split-input-file "--distributed-print-sparse-derivation=stage=epoch max-bytes=1" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=REFUSED
 
 // Archive epochs of sparse derivation, checked by properties only: no plan,
 // price, source or count of work is pinned. In every run the pass itself
 // errors unless:
-// - no epoch makes an archive entry dearer or drops one;
+// - no epoch makes an archive entry dearer or drops one (the heavy arm
+//   included, which reads the epoch's entries and so is never above them);
 // - every entry re-prices from its text on a fresh ledger to its stored
 //   price within the budget (`re-price agrees`), so a transplanted plan
 //   illegal at its new mask is never stored;
@@ -27,7 +29,7 @@
 // CHECK-LABEL: sparse derivation: unit 0
 // CHECK-NEXT: before: {{.*}} price {{.*}} source first epoch 0
 // CHECK-NEXT: after: {{.*}} price {{.*}} source {{[a-z]+}} epoch {{[01]}}
-// CHECK-NEXT: candidates: skeleton {{[0-9]+}}/{{[0-9]+}} neighbour {{[0-9]+}}/{{[0-9]+}} move {{[0-9]+}}/{{[0-9]+}} library {{[0-9]+}}/{{[0-9]+}} offer {{[0-9]+}}/{{[0-9]+}}
+// CHECK-NEXT: candidates: skeleton {{[0-9]+}}/{{[0-9]+}} neighbour {{[0-9]+}}/{{[0-9]+}} move {{[0-9]+}}/{{[0-9]+}} library {{[0-9]+}}/{{[0-9]+}} offer {{[0-9]+}}/{{[0-9]+}} random 0/0
 // CHECK-NEXT: neighbours found {{[0-9]+}} transplants discarded {{[0-9]+}}
 // CHECK-NEXT: work: plans priced
 // CHECK-NEXT: re-price agrees
@@ -45,6 +47,16 @@
 // CHECK-NEXT: reads from the snapshot checked
 // FREE-COUNT-5: re-price agrees
 // FREE: reads from the snapshot checked
+// HEAVY-LABEL: sparse derivation: unit 0
+// HEAVY-NEXT: first: {{.*}} source first epoch 0
+// HEAVY-NEXT: epoch: {{.*}} price
+// HEAVY-NEXT: heavy: {{.*}} price
+// HEAVY-NEXT: candidates: {{.*}} library 0/0 {{.*}} random {{[0-9]+}}/
+// HEAVY: re-price agrees
+// HEAVY: sparse derivation: archive entries 4 epochs 2
+// HEAVY-NEXT: epoch: entries cheaper
+// HEAVY-NEXT: heavy: offers kept
+// HEAVY-NEXT: reads from the snapshot checked
 // REFUSED-LABEL: sparse derivation: unit 0
 // REFUSED-NEXT: before: refused
 // REFUSED-NEXT: after: refused
@@ -184,6 +196,8 @@ func.func @same_key_swapped(%x: tensor<1xcomplex<f32>>) -> tensor<1xcomplex<f32>
 // CHECK-NEXT: neighbours found 0
 // CHECK: re-price agrees
 // FREE: re-price agrees
+// HEAVY: heavy: {{.*}} price
+// HEAVY: re-price agrees
 // REFUSED: after: refused
 
 !p0 = !distributed.physical_comm_axis<2, 2>

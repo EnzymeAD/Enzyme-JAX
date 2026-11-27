@@ -6,6 +6,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/MinSum.h"
 
 #include <limits>
+#include <random>
 #include <set>
 
 namespace mlir::enzyme::distributed::lns {
@@ -237,6 +238,9 @@ public:
   // here.
   FailureOr<std::optional<Answer>>
   transplant(unsigned skeleton, Layouts layouts, ArrayRef<size_t> pivots);
+  // A legal plan of the skeleton drawn at random, none when a segment finds
+  // none in `kRandomTries` draws.
+  std::optional<Layouts> randomLayouts(unsigned skeleton, std::mt19937_64 &rng);
   // Whether every segment of `layouts` is legal within the budget.
   bool legal(unsigned skeleton, ArrayRef<JointLayout> layouts);
   FailureOr<double> estimate(unsigned skeleton, ArrayRef<JointLayout> layouts) {
@@ -736,6 +740,38 @@ SparseDeriver::Search::transplant(unsigned skeleton, Layouts layouts,
       return failure();
   }
   return std::optional<Answer>(std::move(*current));
+}
+
+// Each segment draws joint layouts until one is legal within the budget, at
+// most kRandomTries times. A draw labels each mask digit, with even odds, by
+// a random star that fits it and isn't yet in the layout; the other digits
+// stay unlabelled.
+std::optional<Layouts>
+SparseDeriver::Search::randomLayouts(unsigned skeleton, std::mt19937_64 &rng) {
+  constexpr unsigned kRandomTries = 100;
+  const SkeletonEntry &entry = entryOf(skeleton);
+  Layouts layouts;
+  for (unsigned segment = 0; segment < entry.stars.size(); ++segment) {
+    std::optional<JointLayout> found;
+    for (unsigned attempt = 0; attempt < kRandomTries && !found; ++attempt) {
+      JointLayout joint(unit.maskDigits.size(), std::nullopt);
+      for (size_t digit = 0; digit < joint.size(); ++digit) {
+        SmallVector<Star> options;
+        for (auto [star, info] : llvm::enumerate(entry.stars[segment]))
+          if (fits(info, digit) && !llvm::is_contained(joint, Star(star)))
+            options.push_back(star);
+        if (options.empty() || rng() % 2 == 0)
+          continue;
+        joint[digit] = options[rng() % options.size()];
+      }
+      if (pricer.legal(unit, entry.skeleton, segment, joint, budget))
+        found = std::move(joint);
+    }
+    if (!found)
+      return std::nullopt;
+    layouts.push_back(std::move(*found));
+  }
+  return layouts;
 }
 
 SparseDeriver::SparseDeriver(KernelCostQuery &query, DeriverOptions options)
@@ -1239,8 +1275,19 @@ StringRef sourceName(Answer::Source source) {
     return "library";
   case Answer::Source::Offer:
     return "offer";
+  case Answer::Source::Random:
+    return "random";
   }
   llvm_unreachable("every source is named");
+}
+
+EpochOptions heavyEpochOptions() {
+  EpochOptions options;
+  options.everySkeleton = true;
+  options.sweeps = 4;
+  options.randomStarts = 5;
+  options.library = 0;
+  return options;
 }
 
 namespace {
@@ -1351,7 +1398,7 @@ public:
 
   Epoch(SparseArchive &archive, const EpochOptions &options, EpochTrace *trace)
       : archive(archive), deriver(archive.deriver), options(options),
-        trace(trace) {}
+        trace(trace), rng(options.seed) {}
 
   SmallVector<Listed, 0> listed;
   // Per key, the cheapest price passed to keepIfCheaper; kept under a trace.
@@ -1390,6 +1437,7 @@ private:
   SparseDeriver &deriver;
   const EpochOptions &options;
   EpochTrace *trace;
+  std::mt19937_64 rng;
   // The unit being improved.
   std::optional<Answer> best;
   EpochTrace::Unit record;
@@ -1503,15 +1551,16 @@ LogicalResult SparseArchive::Epoch::improve(size_t index) {
   }
 
   // Skeletons: the first `skeletons` ranked seeds not yet started that have
-  // a default plan.
+  // a default plan, or every seed under everySkeleton. Each seed visited
+  // also gets `randomStarts` random starts.
   FailureOr<SmallVector<unsigned>> ranked = search.ranked();
   if (failed(ranked))
     return failure();
   size_t startedHere = 0;
   for (unsigned skeleton : *ranked) {
-    if (startedHere == options.skeletons)
+    if (!options.everySkeleton && startedHere == options.skeletons)
       break;
-    if (started.count(skeleton))
+    if (!options.everySkeleton && started.count(skeleton))
       continue;
     FailureOr<std::optional<Answer>> descended =
         search.startFromDefault(skeleton, options.sweeps);
@@ -1521,6 +1570,18 @@ LogicalResult SparseArchive::Epoch::improve(size_t index) {
       ++startedHere;
       started.insert(skeleton);
       consider(std::move(*descended), Answer::Source::Skeleton);
+    }
+    for (unsigned draw = 0; draw < options.randomStarts; ++draw) {
+      std::optional<Layouts> layouts = search.randomLayouts(skeleton, rng);
+      if (!layouts)
+        continue;
+      FailureOr<Answer> random = search.start(skeleton, std::move(*layouts));
+      if (failed(random))
+        return failure();
+      random = search.descend(std::move(*random), options.sweeps);
+      if (failed(random))
+        return failure();
+      consider(std::move(*random), Answer::Source::Random);
     }
   }
 

@@ -71,8 +71,17 @@ struct DeriverOptions {
 // A unit plan and its exact price.
 struct Answer {
   // Where the plan was found: `First` for a first answer, otherwise the
-  // archive epoch's candidate source (SparseArchive::epoch).
-  enum class Source { First, Skeleton, Neighbour, Move, Library, Offer };
+  // archive epoch's candidate source (SparseArchive::epoch). Only the heavy
+  // arm draws `Random` starts.
+  enum class Source {
+    First,
+    Skeleton,
+    Neighbour,
+    Move,
+    Library,
+    Offer,
+    Random
+  };
   SegmentPlan plan;
   // Its skeleton, as an index into the unit shape's skeletons
   // (SparseDeriver::skeleton).
@@ -113,7 +122,7 @@ struct DeriverWork {
 };
 
 // The source's name as reports print it: `first`, `skeleton`, `neighbour`,
-// `move`, `library` or `offer`.
+// `move`, `library`, `offer` or `random`.
 StringRef sourceName(Answer::Source source);
 
 // What a first answer tried, for reports and checks.
@@ -252,11 +261,22 @@ struct EpochOptions {
   bool offers = true;
   // Sweeps of each descend (DeriverOptions::sweeps for first answers).
   unsigned sweeps = 2;
+  // The heavy arm's own sources: every seed skeleton instead of `skeletons`
+  // untried ones, and per skeleton this many random legal starts drawn from
+  // `seed`, each descended.
+  bool everySkeleton = false;
+  unsigned randomStarts = 0;
+  uint64_t seed = 0;
 };
+
+// The heavy arm: every seed skeleton, 4 sweeps, 5 random legal starts
+// per skeleton, neighbours, moves and offers, no library. A reference for
+// reports, never used by the search.
+EpochOptions heavyEpochOptions();
 
 // What an epoch did, per listed unit, for reports and checks.
 struct EpochTrace {
-  static constexpr size_t kNumSources = 6;
+  static constexpr size_t kNumSources = 7;
   // A plan an epoch read from the snapshot, as the snapshot held it.
   struct Read {
     Answer::Source source;
@@ -289,7 +309,7 @@ struct EpochTrace {
   // Offers that replaced an entry.
   size_t offersKept = 0;
 };
-static_assert(EpochTrace::kNumSources == size_t(Answer::Source::Offer) + 1,
+static_assert(EpochTrace::kNumSources == size_t(Answer::Source::Random) + 1,
               "every Answer::Source has a count");
 
 // Answers by mask key and budget at one link setting (the deriver's), and
