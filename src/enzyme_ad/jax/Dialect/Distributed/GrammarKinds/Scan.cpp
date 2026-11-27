@@ -565,40 +565,6 @@ SmallVector<Attribute> blockSplits(GrammarTermOp term) {
   });
 }
 
-// Builds a term of `kind` whose positions have the given dimensions, each a
-// list of operator axes (one axis per dimension).
-DerivationTensor buildTerm(DerivationBuilder &builder, StringRef kind,
-                           ValueRange inputs,
-                           ArrayRef<SmallVector<OperatorAxis>> inputDims,
-                           ArrayRef<OperatorAxis> outputDims,
-                           DictionaryAttr params, Type elementType) {
-  SmallVector<OperatorAxis> axes;
-  auto indexOf = [&](OperatorAxis axis) -> int64_t {
-    auto *found = llvm::find(axes, axis);
-    if (found != axes.end())
-      return found - axes.begin();
-    axes.push_back(axis);
-    return axes.size() - 1;
-  };
-  auto dimsOf = [&](ArrayRef<OperatorAxis> position) {
-    SmallVector<SmallVector<int64_t>> dims;
-    for (OperatorAxis axis : position)
-      dims.push_back({indexOf(axis)});
-    return dims;
-  };
-  SmallVector<SmallVector<SmallVector<int64_t>>> inputRoles;
-  for (ArrayRef<OperatorAxis> position : inputDims)
-    inputRoles.push_back(dimsOf(position));
-  SmallVector<SmallVector<int64_t>> outputRoles = dimsOf(outputDims);
-  SmallVector<int64_t> extents =
-      llvm::map_to_vector(axes, [](OperatorAxis axis) {
-        return static_cast<int64_t>(axis.getType().getExtent());
-      });
-  OperatorAxesAttr roles = OperatorAxesAttr::get(
-      elementType.getContext(), extents, inputRoles, {outputRoles});
-  return builder.term(kind, inputs, axes, roles, params, {elementType})[0];
-}
-
 // The scan `block` rule, on an inclusive scan of extent N, cut into a top h
 // and a bottom l (the choice is h):
 //   y = scan over l, batched over h;
@@ -631,27 +597,27 @@ SmallVector<DerivationTensor> applyBlock(DerivationBuilder &builder,
   DictionaryAttr monoid = inclusive;
 
   DerivationTensor y =
-      buildTerm(builder, "scan", term.getInputs()[0], {withPair({l})},
-                withPair({l}), inclusive, dims.elementType);
+      buildTermOfAxes(builder, "scan", term.getInputs()[0], {withPair({l})},
+                      withPair({l}), inclusive, dims.elementType);
   DerivationTensor totals =
-      buildTerm(builder, "scan_total", ValueRange(y), {withPair({l})},
-                withPair({}), monoid, dims.elementType);
+      buildTermOfAxes(builder, "scan_total", ValueRange(y), {withPair({l})},
+                      withPair({}), monoid, dims.elementType);
   AxisFactor fresh = builder.newAxis(top);
   OperatorAxis h1 = builder.product({fresh});
   DerivationTensor movedTotals =
-      buildTerm(builder, "relayout", ValueRange(totals), {{h}}, {h1},
-                /*params=*/nullptr, dims.elementType);
-  DerivationTensor exclusiveTotals =
-      buildTerm(builder, "scan", ValueRange(movedTotals), {withPair({h1})},
-                withPair({h1}), exclusive, dims.elementType);
+      buildTermOfAxes(builder, "relayout", ValueRange(totals), {{h}}, {h1},
+                      /*params=*/nullptr, dims.elementType);
+  DerivationTensor exclusiveTotals = buildTermOfAxes(
+      builder, "scan", ValueRange(movedTotals), {withPair({h1})},
+      withPair({h1}), exclusive, dims.elementType);
   AxisFactor freshAgain = builder.newAxis(top);
   OperatorAxis h2 = builder.product({freshAgain});
-  DerivationTensor placedTotals =
-      buildTerm(builder, "relayout", ValueRange(exclusiveTotals), {{h1}}, {h2},
-                /*params=*/nullptr, dims.elementType);
-  return {buildTerm(builder, "scan_combine", ValueRange{placedTotals, y},
-                    {withPair({h2}), withPair({h, l})}, withPair({h, l}),
-                    monoid, dims.elementType)};
+  DerivationTensor placedTotals = buildTermOfAxes(
+      builder, "relayout", ValueRange(exclusiveTotals), {{h1}}, {h2},
+      /*params=*/nullptr, dims.elementType);
+  return {buildTermOfAxes(builder, "scan_combine", ValueRange{placedTotals, y},
+                          {withPair({h2}), withPair({h, l})}, withPair({h, l}),
+                          monoid, dims.elementType)};
 }
 
 void registerScanFamilyKind(GrammarRegistry &registry, StringRef name,

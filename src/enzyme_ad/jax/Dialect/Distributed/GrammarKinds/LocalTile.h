@@ -12,7 +12,8 @@
 namespace mlir::enzyme::distributed {
 
 // The value a local program works on, as it is reshaped and transposed. A
-// reshape or transpose that would do nothing emits no op.
+// reshape or transpose that would do nothing emits no op, and a reshape of an
+// unused reshape replaces it.
 class LocalTile {
 public:
   LocalTile(LoweringContext &context, Value value)
@@ -28,6 +29,11 @@ public:
   RankedTensorType typeOf(Type element) const { return type().clone(element); }
 
   void reshape(ArrayRef<int64_t> target) {
+    if (auto previous = value.getDefiningOp<stablehlo::ReshapeOp>();
+        previous && value.use_empty()) {
+      value = previous.getOperand();
+      previous.erase();
+    }
     if (getShape() == target)
       return;
     value =

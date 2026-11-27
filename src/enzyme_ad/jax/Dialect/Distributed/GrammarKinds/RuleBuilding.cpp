@@ -63,4 +63,36 @@ DerivationTensor TermAxes::build(DerivationBuilder &builder, StringRef kind,
   return builder.term(kind, {input}, axes, roles, params, {elementType})[0];
 }
 
+DerivationTensor buildTermOfAxes(DerivationBuilder &builder, StringRef kind,
+                                 ValueRange inputs,
+                                 ArrayRef<SmallVector<OperatorAxis>> inputDims,
+                                 ArrayRef<OperatorAxis> outputDims,
+                                 DictionaryAttr params, Type elementType) {
+  SmallVector<OperatorAxis> axes;
+  auto indexOf = [&](OperatorAxis axis) -> int64_t {
+    auto *found = llvm::find(axes, axis);
+    if (found != axes.end())
+      return found - axes.begin();
+    axes.push_back(axis);
+    return axes.size() - 1;
+  };
+  auto dimsOf = [&](ArrayRef<OperatorAxis> position) {
+    SmallVector<SmallVector<int64_t>> dims;
+    for (OperatorAxis axis : position)
+      dims.push_back({indexOf(axis)});
+    return dims;
+  };
+  SmallVector<SmallVector<SmallVector<int64_t>>> inputRoles;
+  for (ArrayRef<OperatorAxis> position : inputDims)
+    inputRoles.push_back(dimsOf(position));
+  SmallVector<SmallVector<int64_t>> outputRoles = dimsOf(outputDims);
+  SmallVector<int64_t> extents =
+      llvm::map_to_vector(axes, [](OperatorAxis axis) {
+        return static_cast<int64_t>(axis.getType().getExtent());
+      });
+  OperatorAxesAttr roles = OperatorAxesAttr::get(
+      elementType.getContext(), extents, inputRoles, {outputRoles});
+  return builder.term(kind, inputs, axes, roles, params, {elementType})[0];
+}
+
 } // namespace mlir::enzyme::distributed

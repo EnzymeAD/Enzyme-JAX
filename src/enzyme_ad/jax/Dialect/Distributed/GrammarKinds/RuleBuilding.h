@@ -59,6 +59,15 @@ private:
   SmallVector<int64_t> inputDims, outputDims;
 };
 
+// Builds a term of `kind` on `inputs` whose positions have the given
+// dimensions, each one operator axis; an axis listed on several positions is
+// the same operator axis on each.
+DerivationTensor buildTermOfAxes(DerivationBuilder &builder, StringRef kind,
+                                 ValueRange inputs,
+                                 ArrayRef<SmallVector<OperatorAxis>> inputDims,
+                                 ArrayRef<OperatorAxis> outputDims,
+                                 DictionaryAttr params, Type elementType);
+
 } // namespace mlir::enzyme::distributed
 
 #endif // ENZYME_AD_JAX_DIALECT_DISTRIBUTED_GRAMMARKINDS_RULEBUILDING_H
