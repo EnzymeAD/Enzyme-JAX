@@ -261,6 +261,9 @@ struct UnitPricing {
   // Where those solves' tables and rankings take run prices from
   // (StoreOptions::tables).
   TableReuse tables = TableReuse::On;
+  // How those run prices find a term priced at another assignment
+  // (StoreOptions::termKey).
+  TermKey termKey = TermKey::On;
   // How the repairs' gain estimates price units.
   UnitEstimates estimates = UnitEstimates::Charges;
 };
@@ -274,10 +277,10 @@ public:
   // device order, the machine (default MachineOptions), an empty part cache
   // in `partCacheMode`, and the same at the median link for the assignment.
   // Under UnitPlans::Guide both queries share one MaskFrontiers (default
-  // StoreOptions but for `units.prune`, `relayoutKey` and `tables`), and a
-  // third, finishing part cache prices units in solve mode at the mesh's own
-  // links (its query checks each solved plan term by term under
-  // frontier-check), reusing the main cache's link-free parts. Under
+  // StoreOptions but for `units.prune`, `relayoutKey`, `tables` and
+  // `termKey`), and a third, finishing part cache prices units in solve mode
+  // at the mesh's own links (its query checks each solved plan term by term
+  // under frontier-check), reusing the main cache's link-free parts. Under
   // UnitPlans::Guide with UnitEstimates::Charges, the gain estimates read units
   // through a UnitChargeCache in `partCacheMode` from a ChargeStore that asks
   // for guide stores with the frontiers' options. Fails with the builders'

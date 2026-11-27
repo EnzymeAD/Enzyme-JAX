@@ -43,6 +43,10 @@
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns path-tables=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_PATH_TABLES
 // UNKNOWN_PATH_TABLES: error: distributed-search-strategies: unknown path-tables 'sometimes' (known: on, off, check)
 
+// An unknown path-term-key mode.
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns path-term-key=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_PATH_TERM_KEY
+// UNKNOWN_PATH_TERM_KEY: error: distributed-search-strategies: unknown path-term-key 'sometimes' (known: on, off, check)
+
 // An unknown unit-estimates mode.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns unit-estimates=bogus" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_UNIT_ESTIMATES
 // UNKNOWN_UNIT_ESTIMATES: error: distributed-search-strategies: unknown unit-estimates 'bogus' (known: charges, none)

@@ -144,22 +144,23 @@ bool pricesAgree(double first, double second) {
   return std::abs(first - second) <= 1e-6 * std::max(1.0, std::abs(first));
 }
 
-PathPricing::PathPricing(const CostSetup &setup, RelayoutKey relayoutKey)
+PathPricing::PathPricing(const CostSetup &setup, RelayoutKey relayoutKey,
+                         TermKey termKey)
     : PathPricing(setup, meshCostParamsFromPhysicalMesh(setup.mesh),
                   /*termPricer=*/nullptr, /*forms=*/nullptr,
-                  /*runColumns=*/nullptr, relayoutKey) {}
+                  /*runColumns=*/nullptr, relayoutKey, termKey) {}
 
 PathPricing::PathPricing(const CostSetup &setup, const MeshCostParams &params,
                          std::shared_ptr<TermPricer> termPricer,
                          std::shared_ptr<RelayoutForms> forms,
                          std::shared_ptr<RunColumnCache> runColumns,
-                         RelayoutKey relayoutKey)
+                         RelayoutKey relayoutKey, TermKey termKey)
     : termPricer(termPricer ? std::move(termPricer)
                             : getTermPricer(setup, /*dumpKernelModulesTo=*/"")),
       forms(forms ? std::move(forms) : std::make_shared<RelayoutForms>()),
       runColumns(runColumns ? std::move(runColumns)
                             : std::make_shared<RunColumnCache>()),
-      query(setup, params), relayoutKey(relayoutKey) {}
+      query(setup, params), relayoutKey(relayoutKey), termKey(termKey) {}
 
 RelayoutForms::Key RelayoutForms::keyOf(const TensorAssignment &from,
                                         const TensorAssignment &to,
@@ -738,7 +739,7 @@ FailureOr<double> priceRunTerms(const FlatPlanUnit &unit, const RunProbe &probe,
   double price = 0;
   for (auto [key, assignment] : llvm::zip_equal(probe.keys, assignments)) {
     FailureOr<double> term = pricing.termPricer->price(
-        derivation, key, assignment, unit.op->getLoc());
+        derivation, key, assignment, unit.op->getLoc(), pricing.termKey);
     if (failed(term))
       return failure();
     price += *term;

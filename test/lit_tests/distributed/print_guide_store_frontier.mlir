@@ -8,6 +8,8 @@
 // RUN: diff %t.reverse %t.relayout
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-guide-store="stage=frontier rounds=1 samples=0 widen-rounds=1 tile-doublings=1 order=reverse links=true tables=check" %s 2> %t.tables >/dev/null
 // RUN: diff %t.reverse %t.tables
+// RUN: enzymexlamlir-opt --verify-each --distributed-print-guide-store="stage=frontier rounds=1 samples=0 widen-rounds=1 tile-doublings=1 order=reverse links=true term-key=check" %s 2> %t.term >/dev/null
+// RUN: diff %t.reverse %t.term
 // RUN: awk '$1 == "totals" { for (i = 1; i <= NF; i++) { if ($i == "run-keys") keys = $(i + 1); if ($i == "columns-reused") reused = $(i + 1) } if (!first) first = keys } END { print "run keys after the first frontier", keys - first, "columns reused", (reused > 0 ? "some" : "none") }' %t.forward | FileCheck --check-prefix=RUN-KEYS %s
 // RUN: awk '/ guide store: frontier / { for (i = 1; i <= NF; i++) if ($i == "frontier") key = $(i + 1); if ($0 ~ / built 1 /) { sub(/.* cap /, "cap "); print key, $0 } } $1 == "key" || $1 == "setting" || $1 == "member" { print key, $0 }' %t.forward | sort > %t.forward.members
 // RUN: awk '/ guide store: frontier / { for (i = 1; i <= NF; i++) if ($i == "frontier") key = $(i + 1); if ($0 ~ / built 1 /) { sub(/.* cap /, "cap "); print key, $0 } } $1 == "key" || $1 == "setting" || $1 == "member" { print key, $0 }' %t.reverse | sort > %t.reverse.members
@@ -34,6 +36,9 @@
 // shared run columns are those the unit prices on its own probes, and the
 // print is the default's too; there @renamed_axes, solving on its canonical
 // slots, orders its mask digits unlike the run columns' mesh-digit order.
+// Under term-key=check every term priced from another assignment with its
+// canonical key is priced at its own assignment too, the solve failing on
+// any difference, and the print is the default's.
 
 // The three units share one run key, since they differ only in their ends
 // and in which mesh digits hold which positions; the guide store's stand-ins

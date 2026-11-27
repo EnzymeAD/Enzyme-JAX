@@ -286,12 +286,13 @@ KernelCostQuery::solveGuideUnit(Operation *op, const TermAssignment &contract) {
   storeOptions.prune = guide.prune;
   storeOptions.relayoutKey = guide.relayoutKey;
   storeOptions.tables = guide.tables;
+  storeOptions.termKey = guide.termKey;
   FailureOr<lns::GuideStore *> store =
       lns::GuideStore::get(*unit, setup, storeOptions);
   if (failed(store))
     return failure();
   lns::PathPricing &pricing =
-      lns::pricingAt(setup, meshParams, guide.relayoutKey);
+      lns::pricingAt(setup, meshParams, guide.relayoutKey, guide.termKey);
   lns::Priced priced;
   FailureOr<size_t> widenings = lns::widenUntilPlanned(
       *unit, *budget, [&](const lns::PathBudget &within) -> FailureOr<bool> {
@@ -343,7 +344,7 @@ KernelCostQuery::checkSolvedGuideUnit(Operation *op,
   if (failed(materialized))
     return failure();
   FailureOr<lns::FlatPlanPrice> reprice = lns::priceFlatPlan(
-      lns::pricingAt(setup, meshParams, guide.relayoutKey).query,
+      lns::pricingAt(setup, meshParams, guide.relayoutKey, guide.termKey).query,
       *materialized);
   if (failed(reprice))
     return failure();

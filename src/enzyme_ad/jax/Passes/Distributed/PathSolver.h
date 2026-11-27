@@ -196,9 +196,9 @@ class RunColumnCache;
 // What a solve prices with, on one cost setup at one set of mesh cost
 // parameters (its link setting):
 // - run prices: each dft and twiddle term through the setup's TermPricer, by
-//   its key, at the assignment the run's layout gives it, memoized in the
-//   shared CostCache's term level, and whole runs in `runColumns`. Kernel
-//   prices don't depend on links, so every setting shares both;
+//   its key, at the assignment the run's layout gives it, keyed as `termKey`
+//   says (TermPricer::price lists its memos), and whole runs in `runColumns`.
+//   Kernel prices don't depend on links, so every setting shares both;
 // - changes and ends: each relayout's normal form from `forms`, which settings
 //   of one setup may share, priced at the setting by priceForm and memoized
 //   here, both keyed as `relayoutKey` says, so repeated solves re-read them.
@@ -212,7 +212,8 @@ class RunColumnCache;
 struct PathPricing {
   // At the mesh's own cost parameters.
   explicit PathPricing(const CostSetup &setup,
-                       RelayoutKey relayoutKey = RelayoutKey::On);
+                       RelayoutKey relayoutKey = RelayoutKey::On,
+                       TermKey termKey = TermKey::On);
   // At `params`, one entry per physical axis of the setup's mesh, with
   // `termPricer` the setup's, or getTermPricer's when null. A PathPricing
   // made inside SetupStates::getOrCreate must be given it: getTermPricer
@@ -222,7 +223,8 @@ struct PathPricing {
               std::shared_ptr<TermPricer> termPricer = nullptr,
               std::shared_ptr<RelayoutForms> forms = nullptr,
               std::shared_ptr<RunColumnCache> runColumns = nullptr,
-              RelayoutKey relayoutKey = RelayoutKey::On);
+              RelayoutKey relayoutKey = RelayoutKey::On,
+              TermKey termKey = TermKey::On);
 
   // The relayout of `unit`'s input held at `from` to it held at `to`, 0 when
   // they are equal. `patterns`, when given, is the unit's over this pricing's
@@ -259,6 +261,7 @@ struct PathPricing {
   std::shared_ptr<RunColumnCache> runColumns;
   KernelCostQuery query;
   RelayoutKey relayoutKey;
+  TermKey termKey;
 
 private:
   // The price at this pricing's setting, memoized, and the normal form from

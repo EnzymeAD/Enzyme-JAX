@@ -135,17 +135,18 @@ MeshCostParams drawLinks(const MeshCostParams &machine, StringRef seedText,
                          ArrayRef<size_t> axes, const MeshCostParams &base);
 
 // The one PathPricing of `setup` at `params`, made on first use under
-// `relayoutKey` and kept in the context's SetupStates, on a private clone of
-// the mesh so it never refers to the caller's IR. A pricing found keeps the
-// mode it was made with. Every setting shares the setup's TermPricer, its
-// RelayoutForms and its RunColumnCache, so a relayout's normal form and a
-// run's price are each computed once per setup.
+// `relayoutKey` and `termKey` and kept in the context's SetupStates, on a
+// private clone of the mesh so it never refers to the caller's IR. A pricing
+// found keeps the mode it was made with. Every setting shares the setup's
+// TermPricer, its RelayoutForms and its RunColumnCache, so a relayout's normal
+// form and a run's price are each computed once per setup.
 //
 // Not thread-safe: every caller at `params` gets the same PathPricing, whose
 // query and relayout memo aren't safe to use concurrently, and the pricings
 // of every setting share the setup's RelayoutForms.
 PathPricing &pricingAt(const CostSetup &setup, const MeshCostParams &params,
-                       RelayoutKey relayoutKey = RelayoutKey::On);
+                       RelayoutKey relayoutKey = RelayoutKey::On,
+                       TermKey termKey = TermKey::On);
 
 // The counters of the RunColumnCache that `setup`'s pricingAt pricings share.
 RunColumnCache::Counts runColumnCounts(const CostSetup &setup);
@@ -182,6 +183,10 @@ struct StoreOptions {
   // prices from (PathTables::build, FlatPlanPricer). Not part of the store's
   // key either.
   TableReuse tables = TableReuse::On;
+  // How those run prices find a term priced at another assignment
+  // (TermPricer::price), set on each pricing pricingAt makes for them. Not
+  // part of the store's key either.
+  TermKey termKey = TermKey::On;
 };
 
 // `plan` on `numDigits` digits: slot w of every layout on digit `slots[w]`,

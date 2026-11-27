@@ -86,6 +86,13 @@ struct PrintGuideStorePass
       return signalPassFailure();
     }
     pathTables = *parsedTables;
+    std::optional<TermKey> parsedTermKey = parseTermKey(termKey);
+    if (!parsedTermKey) {
+      moduleOp.emitError() << "unknown `term-key` '" << termKey
+                           << "': expected `on`, `off` or `check`";
+      return signalPassFailure();
+    }
+    pathTermKey = *parsedTermKey;
     if ((stage == "frontier" || stage == "charges") && frontierSamples > 3) {
       moduleOp.emitError() << "`frontier-samples` "
                            << frontierSamples.getValue() << " is above 3";
@@ -227,8 +234,8 @@ struct PrintGuideStorePass
       SmallVector<Layout> seed =
           lns::seedAlphabet(mask.lin, mask.lout, stand.getNumPositions());
       for (size_t setting : mask.settings) {
-        lns::PathPricing &pricing =
-            lns::pricingAt(setup, settings[setting], pathRelayoutKey);
+        lns::PathPricing &pricing = lns::pricingAt(
+            setup, settings[setting], pathRelayoutKey, pathTermKey);
         [[maybe_unused]] auto start = std::chrono::steady_clock::now();
         // A family solve refines over injective layouts only, as the
         // guide store's refinement rounds do.
@@ -282,6 +289,7 @@ struct PrintGuideStorePass
     options.prune = pathPrune;
     options.relayoutKey = pathRelayoutKey;
     options.tables = pathTables;
+    options.termKey = pathTermKey;
     return options;
   }
 
@@ -379,7 +387,7 @@ struct PrintGuideStorePass
     FlatPlanUnit stand = lns::standIn(released, degree, lin, lout);
     lns::PathPricing &pricing = lns::pricingAt(
         setup, lns::linkSettings(setup, shape, degree, lin, lout, 0).front(),
-        pathRelayoutKey);
+        pathRelayoutKey, pathTermKey);
     assert(pricing.query.getScratchVerification() &&
            "the build restores the scratch verification");
     FailureOr<SmallVector<lns::RankedMember>> ranking =
@@ -454,7 +462,7 @@ struct PrintGuideStorePass
     lns::StoreOptions options = storeOptions();
     lns::PathPricing &pricing = lns::pricingAt(
         setup, lns::atMedianLink(meshCostParamsFromPhysicalMesh(setup.mesh)),
-        pathRelayoutKey);
+        pathRelayoutKey, pathTermKey);
 
     // A unit with an empty mask reads no pool, so none is built for it.
     lns::PoolsBuild emptyPools;
@@ -712,7 +720,7 @@ struct PrintGuideStorePass
         if (failed(materialized))
           return failure();
         FailureOr<lns::FlatPlanPrice> reprice = lns::priceFlatPlan(
-            lns::pricingAt(setup, params, pathRelayoutKey).query,
+            lns::pricingAt(setup, params, pathRelayoutKey, pathTermKey).query,
             *materialized);
         if (failed(reprice))
           return failure();
@@ -761,7 +769,8 @@ struct PrintGuideStorePass
     else
       os << "no plan";
     if (frontier && frontierReferences) {
-      lns::PathPricing &pricing = lns::pricingAt(setup, links, pathRelayoutKey);
+      lns::PathPricing &pricing =
+          lns::pricingAt(setup, links, pathRelayoutKey, pathTermKey);
       FailureOr<lns::Solution> solution =
           lns::solvePath(lns::onCanonicalSlots(unit, *key), frontier->alphabet,
                          pricing, budget, pathPrune, pathTables);
@@ -829,7 +838,7 @@ struct PrintGuideStorePass
     MeshCostParams machine = meshCostParamsFromPhysicalMesh(setup.mesh);
     lns::PathPricing &pricing =
         lns::pricingAt(setup, ownLinks ? machine : lns::atMedianLink(machine),
-                       pathRelayoutKey);
+                       pathRelayoutKey, pathTermKey);
     lns::StoreOptions options = storeOptions();
 
     SmallVector<std::string> texts(units.size());
@@ -1061,10 +1070,11 @@ struct PrintGuideStorePass
   SmallVector<lns::ShapeKey> shapes;
   // Per shape index, its pools once a unit of that shape has built them.
   std::vector<std::optional<lns::PoolsBuild>> shapePools;
-  // The `prune`, `relayout-key` and `tables` options, parsed.
+  // The `prune`, `relayout-key`, `tables` and `term-key` options, parsed.
   PathPrune pathPrune = PathPrune::On;
   RelayoutKey pathRelayoutKey = RelayoutKey::On;
   TableReuse pathTables = TableReuse::On;
+  TermKey pathTermKey = TermKey::On;
 };
 
 } // namespace

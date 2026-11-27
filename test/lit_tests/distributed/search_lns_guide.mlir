@@ -25,6 +25,14 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e10, 3.0e10], axis_latencies = [1.0e-6, 2.0e-6]}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --set-distributed-logging="root=%t.relayout module-name=guide" --verify-each --distributed-search-strategies="strategy=lns unit-plans=guide frontier-check=true part-cache=check search-rollouts=20 path-relayout-key=check" %s -o /dev/null
 // RUN: sed -n 's/.*"assignment":{[^}]*"solved":\([0-9]*\)}.*"infeasible":\([0-9]*\),.*"units":{"checks":\([0-9]*\),"columns_priced":[0-9]*,"columns_reused":[0-9]*,"frontier_solves":\([0-9]*\),"frontiers":\([0-9]*\),"memo_hits":[0-9]*,"prices":\([0-9]*\),"run_keys":[0-9]*,"widened":[0-9]*}.*/\1 \2 \3 \4 \5 \6/p' %t.relayout/guide-*/Main/info.json | awk '{ print "solved", ($1 > 0 ? "some" : "none"), "infeasible", $2, "checked", ($3 == $6 ? "all" : "some"), "solves", ($4 <= 3 * $5 ? "within" : "beyond"), "prices", ($6 > $4 ? "above" : "not above") }' | FileCheck %s --check-prefix=GUIDE
 
+// term: the guide search under path-term-key=check. It fails unless every
+// term its run prices take from another assignment with the same canonical
+// key prices alike at its own assignment; its counters keep GUIDE's
+// properties.
+// RUN: rm -rf %t.term && mkdir -p %t.term
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e10, 3.0e10], axis_latencies = [1.0e-6, 2.0e-6]}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --set-distributed-logging="root=%t.term module-name=guide" --verify-each --distributed-search-strategies="strategy=lns unit-plans=guide frontier-check=true part-cache=check search-rollouts=20 path-term-key=check" %s -o /dev/null
+// RUN: sed -n 's/.*"assignment":{[^}]*"solved":\([0-9]*\)}.*"infeasible":\([0-9]*\),.*"units":{"checks":\([0-9]*\),"columns_priced":[0-9]*,"columns_reused":[0-9]*,"frontier_solves":\([0-9]*\),"frontiers":\([0-9]*\),"memo_hits":[0-9]*,"prices":\([0-9]*\),"run_keys":[0-9]*,"widened":[0-9]*}.*/\1 \2 \3 \4 \5 \6/p' %t.term/guide-*/Main/info.json | awk '{ print "solved", ($1 > 0 ? "some" : "none"), "infeasible", $2, "checked", ($3 == $6 ? "all" : "some"), "solves", ($4 <= 3 * $5 ? "within" : "beyond"), "prices", ($6 > $4 ? "above" : "not above") }' | FileCheck %s --check-prefix=GUIDE
+
 // tables: the guide search under path-tables=check. It fails unless every
 // run table and every ranked run of its path solves and guide stores prices
 // alike from the shared run columns and on the unit's own probes; its
@@ -56,7 +64,10 @@
 
 // keys: under key-counters the canonical keys met at the dense path's misses
 // are counted, each set non-empty and no larger than the misses it was
-// counted at, and no two misses of one canonical key priced differently.
+// counted at, and no two relayout misses of one canonical key priced
+// differently. A term miss takes its canonical key's price under the default
+// path-term-key=on, so its conflicts are 0 by construction; the term RUN
+// above checks term keys instead.
 // RUN: grep -ho '"keys":{[^}]*}' %t.guide/guide-*/Main/info.json | awk -F'[{},:]' '{ for (i = 3; i < NF; i += 2) { gsub(/"/, "", $i); v[$i] = $(i + 1) } print "masks", (v["mask_keys"] > 0 && v["mask_keys"] <= v["frontier_keys"] ? "within" : "beyond"), "relayouts", (v["relayout_forms"] > 0 && v["relayout_forms"] <= v["relayout_atoms"] && v["relayout_atoms"] <= v["relayout_patterns"] && v["relayout_same_axis_patterns"] <= v["relayout_patterns"] ? "within" : "beyond"), "terms", (v["term_signatures"] > 0 && v["term_signatures"] <= v["terms"] && v["term_latencies"] <= v["terms"] && v["kernel_texts"] > 0 ? "within" : "beyond"), "conflicts", v["term_conflicts"] + v["relayout_conflicts"] }' | FileCheck %s --check-prefix=KEYS
 // KEYS: masks within relayouts within terms within conflicts 0{{$}}
 

@@ -99,6 +99,13 @@ struct PrintFlatPlansPass
       return signalPassFailure();
     }
     pathTables = *parsedTables;
+    std::optional<TermKey> parsedTermKey = parseTermKey(termKey);
+    if (!parsedTermKey) {
+      moduleOp.emitError() << "unknown `term-key` '" << termKey
+                           << "': expected `on`, `off` or `check`";
+      return signalPassFailure();
+    }
+    pathTermKey = *parsedTermKey;
     std::optional<FlatPlan> parsedPlan;
     std::optional<SmallVector<Layout>> alphabet;
     if (!plan.empty()) {
@@ -161,7 +168,7 @@ struct PrintFlatPlansPass
     FailureOr<CostSetup> setup = resolveCostSetup(moduleOp);
     if (failed(setup))
       return signalPassFailure();
-    lns::PathPricing pricing(*setup, pathRelayoutKey);
+    lns::PathPricing pricing(*setup, pathRelayoutKey, pathTermKey);
 
     // The settings' shared solves share one set of forms across every unit,
     // as pricingAt's pricings do.
@@ -383,11 +390,14 @@ struct PrintFlatPlansPass
     };
     size_t formsBefore = forms->built();
     size_t patternsBefore = forms->patterns();
+    TermPricer &termPricer = *ownPricing.termPricer;
+    size_t termsBefore = termPricer.ownPrices();
+    size_t termChecksBefore = termPricer.checks();
     SmallVector<std::unique_ptr<lns::PathPricing>> shared;
     for (const MeshCostParams &params : linkSettings)
       shared.push_back(std::make_unique<lns::PathPricing>(
           setup, params, ownPricing.termPricer, forms, ownPricing.runColumns,
-          pathRelayoutKey));
+          pathRelayoutKey, pathTermKey));
     auto start = Clock::now();
     FailureOr<lns::PathTables> tables = lns::PathTables::build(
         unit, layouts, budget, *shared.front(), pathTables);
@@ -429,6 +439,12 @@ struct PrintFlatPlansPass
            << " patterns " << patterns;
     if (pathRelayoutKey == RelayoutKey::Check)
       remark << " checked " << checked;
+    // Terms the shared solves priced at their own assignment. Under `term-key`
+    // `on` and `check`, an assignment whose canonical key was priced earlier
+    // is not counted. `terms-checked` counts the comparisons `check` made.
+    remark << " terms " << termPricer.ownPrices() - termsBefore;
+    if (pathTermKey == TermKey::Check)
+      remark << " terms-checked " << termPricer.checks() - termChecksBefore;
     auto formatSolved = [](const lns::Solution &solution) {
       return (solution.plan.runs.empty() ? std::string("none")
                                          : lns::formatPlan(solution.plan)) +
@@ -438,7 +454,7 @@ struct PrintFlatPlansPass
          llvm::enumerate(linkSettings, sharedSolutions)) {
       lns::PathPricing fresh(setup, params, ownPricing.termPricer,
                              /*forms=*/nullptr, /*runColumns=*/nullptr,
-                             pathRelayoutKey);
+                             pathRelayoutKey, pathTermKey);
       start = Clock::now();
       FailureOr<lns::Solution> freshSolution =
           lns::solvePath(unit, layouts, fresh, budget, pathPrune, pathTables);
@@ -464,10 +480,11 @@ struct PrintFlatPlansPass
     return success();
   }
 
-  // The `prune`, `relayout-key` and `tables` options, parsed.
+  // The `prune`, `relayout-key`, `tables` and `term-key` options, parsed.
   PathPrune pathPrune = PathPrune::On;
   RelayoutKey pathRelayoutKey = RelayoutKey::On;
   TableReuse pathTables = TableReuse::On;
+  TermKey pathTermKey = TermKey::On;
 };
 
 } // namespace

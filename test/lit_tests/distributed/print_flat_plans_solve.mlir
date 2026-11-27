@@ -3,6 +3,8 @@
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="relayout-key=check" %s 2>&1 >/dev/null | FileCheck --check-prefix=SOLVE %s
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="relayout-key=off" %s 2>&1 >/dev/null | FileCheck --check-prefix=SOLVE %s
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="tables=check" %s 2>&1 >/dev/null | FileCheck --check-prefix=SOLVE %s
+// RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="term-key=check" %s 2>&1 >/dev/null | FileCheck --check-prefix=SOLVE %s
+// RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="term-key=off" %s 2>&1 >/dev/null | FileCheck --check-prefix=SOLVE %s
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="max-bytes=1 tables=check" %s 2>&1 >/dev/null | FileCheck --check-prefix=NONE %s
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="settings=1 relayout-key=off" %s 2> %t.off >/dev/null
 // RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="settings=1 relayout-key=check" %s 2> %t.check >/dev/null
@@ -32,6 +34,10 @@
 
 // Under tables=check the solve's table fails unless its alphabet, slice
 // sources and run prices are those it builds on its own probes.
+
+// Under term-key=check every term priced from another assignment with its
+// canonical key is priced at its own assignment too, and the pass fails on
+// any difference; term-key=off lowers every assignment. Both solve alike.
 
 // A byte budget no layout fits leaves an empty alphabet, so no plan; check
 // compares the two empty tables.

@@ -317,7 +317,7 @@ MaskFrontiers::build(const FlatPlanUnit &unit, FrontierKey key) {
 
   auto alphabetStart = std::chrono::steady_clock::now();
   PathPricing &medianPricing =
-      pricingAt(setup, median, storeOptions.relayoutKey);
+      pricingAt(setup, median, storeOptions.relayoutKey, storeOptions.termKey);
   FailureOr<GuideAlphabet> alphabet =
       (*store)->alphabet(solving, medianPricing, frontierKey.cap);
   if (failed(alphabet))
@@ -338,7 +338,8 @@ MaskFrontiers::build(const FlatPlanUnit &unit, FrontierKey key) {
 
   for (auto [index, params] : llvm::enumerate(frontier->settings)) {
     [[maybe_unused]] auto solveStart = std::chrono::steady_clock::now();
-    PathPricing &pricing = pricingAt(setup, params, storeOptions.relayoutKey);
+    PathPricing &pricing = pricingAt(setup, params, storeOptions.relayoutKey,
+                                     storeOptions.termKey);
     FailureOr<Solution> solution =
         solvePath(solving, *tables, pricing, storeOptions.prune);
     if (failed(solution))
@@ -486,7 +487,9 @@ FailureOr<FrontierPrice> MaskFrontiers::price(const FlatPlanUnit &unit,
   if (failed(materialized))
     return failure();
   FailureOr<FlatPlanPrice> reprice = priceFlatPlan(
-      pricingAt(setup, links, storeOptions.relayoutKey).query, *materialized);
+      pricingAt(setup, links, storeOptions.relayoutKey, storeOptions.termKey)
+          .query,
+      *materialized);
   if (failed(reprice))
     return failure();
   if (!pricesAgree(answer.cost, reprice->total)) {

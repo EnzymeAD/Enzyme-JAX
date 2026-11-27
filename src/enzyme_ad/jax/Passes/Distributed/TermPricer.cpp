@@ -11,6 +11,9 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/SetupStates.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/UnitPlan.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/PathSolver.h"
+
+#include "llvm/Support/FormatVariadic.h"
 
 namespace mlir::enzyme::distributed {
 
@@ -55,8 +58,8 @@ std::vector<int64_t> flattenTermAssignment(const TermAssignment &assignment) {
   return flattened;
 }
 
-TermPricer::TermKey TermPricer::termKeyOf(KeyId key,
-                                          const TermAssignment &assignment) {
+TermPricer::PositionalKey
+TermPricer::positionalKeyOf(KeyId key, const TermAssignment &assignment) {
   return {key, assignment.mesh.symbol.getAsOpaquePointer(),
           flattenTermAssignment(assignment)};
 }
@@ -176,7 +179,8 @@ FailureOr<double> TermPricer::priceAllLocal(DerivationCache::Access &derivation,
 
 FailureOr<double> TermPricer::price(DerivationCache::Access &derivation,
                                     KeyId id, const TermAssignment &assignment,
-                                    std::optional<Location> maybeLoc) {
+                                    std::optional<Location> maybeLoc,
+                                    TermKey termKey) {
   const PropagationKey &key = derivation.expander.key(id);
   MLIRContext *context = key.getKind().getContext();
   Location loc = maybeLoc.value_or(UnknownLoc::get(context));
@@ -187,79 +191,135 @@ FailureOr<double> TermPricer::price(DerivationCache::Access &derivation,
       return emitError(loc) << "term can't be priced: " << entry.rejection;
     return *entry.latency;
   };
-  TermKey termKey = termKeyOf(id, assignment);
-  auto priced = pricedTerms.find(termKey);
-  if (priced != pricedTerms.end()) {
+  PositionalKey positional = positionalKeyOf(id, assignment);
+  auto priced = pricedTerms.find(positional);
+  bool remembered = priced != pricedTerms.end();
+  if (remembered) {
     assert(priced->second.textKey == textKeyOf(context, id, assignment) &&
            "a term's memo key covers everything its text key prints");
-    return latencyOf(priced->second.entry);
+    // A price the canonical key supplied answers TermKey::On only: Off and
+    // Check price the assignment itself.
+    if (priced->second.own || termKey == TermKey::On)
+      return latencyOf(priced->second.entry);
   }
 
+  bool canonical = termKey != TermKey::Off;
+  bool counting = keyCounters.enabled && !remembered;
   std::optional<lns::AtomKey> signature;
-  if (keyCounters.enabled) {
-    ++keyCounters.terms;
+  if (canonical || counting)
     signature = signatureOf(key, id, assignment);
+  if (counting)
+    ++keyCounters.terms;
+  auto known = canonical && signature ? pricedSignatures.find(*signature)
+                                      : pricedSignatures.end();
+  bool found = known != pricedSignatures.end();
+  // A rejection's message can name the mesh digits of the assignment it was
+  // made for, so a term whose canonical key was rejected is priced itself,
+  // for its own message.
+  bool own = !found || !known->second.latency;
+  CostCache::TermEntry entry;
+  if (own) {
+    ++ownPriceCount;
+    entry = priceOwn(key, id, assignment, /*countKernelTexts=*/true);
+    if (canonical && signature && !found)
+      pricedSignatures.emplace(*signature, entry);
+  } else {
+    entry = known->second;
   }
-  CostCache &cache = getCostCache(context);
-  std::string cacheKey = textKeyOf(context, id, assignment);
-
-  std::optional<CostCache::TermEntry> entry = cache.lookupTerm(cacheKey);
-  if (!entry) {
-    CostCache::TermEntry computed;
-    ErrorCollector errors(context, "the term can't be priced");
-    FailureOr<double> latency = [&]() -> FailureOr<double> {
-      const GrammarKindEntry *kind =
-          getGrammarRegistry(context).lookup(key.getKind().getValue());
-      if (!kind)
-        return emitError(UnknownLoc::get(context))
-               << "kind " << key.getKind() << " is not registered";
-
-      Instance instance = buildInstance(key.getSpec());
-      // A dft's base case reads its batch from its roles, so it is lowered on
-      // a copy with the batched roles.
-      size_t roleDimensions =
-          key.getRoles().getMappings(false)[0].getDimMappings().size();
-      SmallVector<int64_t> batchExtents;
-      for (ArrayRef<int64_t> digits :
-           ArrayRef(assignment.inputs.front().dims).drop_front(roleDimensions))
-        batchExtents.push_back(getDimensionSize(digits));
-      OpBuilder builder(context);
-      OwningOpRef<func::FuncOp> scratch =
-          builder.create<func::FuncOp>(UnknownLoc::get(context), "scratch_term",
-                                       builder.getFunctionType({}, {}));
-      builder.setInsertionPointToStart(scratch->addEntryBlock());
-      FailureOr<Operation *> op =
-          prepareLoweringOp(builder, instance.term, batchExtents, assignment,
-                            UnknownLoc::get(context));
-      if (failed(op))
-        return failure();
-      SmallVector<std::string> kernelTextKeys;
-      FailureOr<double> priced = query.priceKindTerm(
-          *kind, *op, assignment, /*dumpStem=*/"term-" + std::to_string(id),
-          /*parts=*/nullptr, keyCounters.enabled ? &kernelTextKeys : nullptr);
-      keyCounters.kernelTexts.insert(kernelTextKeys.begin(),
-                                     kernelTextKeys.end());
-      return priced;
-    }();
-    if (succeeded(latency))
-      computed.latency = *latency;
-    else
-      computed.rejection = errors.str();
-    cache.insertTerm(cacheKey, computed);
-    entry = std::move(computed);
+  if (termKey == TermKey::Check && found) {
+    ++checkCount;
+    CostCache::TermEntry ownEntry =
+        own ? entry : priceOwn(key, id, assignment, /*countKernelTexts=*/false);
+    own = true;
+    const CostCache::TermEntry &canonicalEntry = known->second;
+    bool agree =
+        ownEntry.latency && canonicalEntry.latency
+            ? lns::pricesAgree(*ownEntry.latency, *canonicalEntry.latency)
+            : !ownEntry.latency && !canonicalEntry.latency;
+    // Reachable only if the canonical key merges differently priced terms,
+    // or a backend's prices break the key's assumptions (AtomKeys.h).
+    if (!agree) {
+      auto describe = [](const CostCache::TermEntry &described) {
+        return described.latency
+                   ? llvm::formatv("{0:f3}", *described.latency).str()
+                   : "a rejection (" + described.rejection + ")";
+      };
+      std::string keyText;
+      llvm::raw_string_ostream keyStream(keyText);
+      key.print(keyStream);
+      return emitError(loc)
+             << "term-key=check: the term " << keyText << " at "
+             << printTermAssignment(context, assignment) << " costs "
+             << describe(ownEntry) << " at its own assignment but "
+             << describe(canonicalEntry) << " by its canonical key";
+    }
   }
-  if (keyCounters.enabled && entry->latency) {
-    keyCounters.termLatencies.insert(*entry->latency);
+  if (counting && entry.latency) {
+    keyCounters.termLatencies.insert(*entry.latency);
     if (signature)
-      keyCounters.termPriced(std::move(*signature), *entry->latency);
+      keyCounters.termPriced(std::move(*signature), *entry.latency);
   }
   PricedTerm memoized;
-  memoized.entry = *entry;
+  memoized.entry = entry;
+  memoized.own = own;
 #ifndef NDEBUG
-  memoized.textKey = cacheKey;
+  memoized.textKey = textKeyOf(context, id, assignment);
 #endif
-  pricedTerms.emplace(std::move(termKey), std::move(memoized));
-  return latencyOf(*entry);
+  pricedTerms.insert_or_assign(std::move(positional), std::move(memoized));
+  return latencyOf(entry);
+}
+
+CostCache::TermEntry TermPricer::priceOwn(const PropagationKey &key, KeyId id,
+                                          const TermAssignment &assignment,
+                                          bool countKernelTexts) {
+  MLIRContext *context = key.getKind().getContext();
+  CostCache &cache = getCostCache(context);
+  std::string cacheKey = textKeyOf(context, id, assignment);
+  if (std::optional<CostCache::TermEntry> entry = cache.lookupTerm(cacheKey))
+    return *entry;
+  CostCache::TermEntry computed;
+  ErrorCollector errors(context, "the term can't be priced");
+  FailureOr<double> latency = [&]() -> FailureOr<double> {
+    const GrammarKindEntry *kind =
+        getGrammarRegistry(context).lookup(key.getKind().getValue());
+    if (!kind)
+      return emitError(UnknownLoc::get(context))
+             << "kind " << key.getKind() << " is not registered";
+
+    Instance instance = buildInstance(key.getSpec());
+    // A dft's base case reads its batch from its roles, so it is lowered on
+    // a copy with the batched roles.
+    size_t roleDimensions =
+        key.getRoles().getMappings(false)[0].getDimMappings().size();
+    SmallVector<int64_t> batchExtents;
+    for (ArrayRef<int64_t> digits :
+         ArrayRef(assignment.inputs.front().dims).drop_front(roleDimensions))
+      batchExtents.push_back(getDimensionSize(digits));
+    OpBuilder builder(context);
+    OwningOpRef<func::FuncOp> scratch =
+        builder.create<func::FuncOp>(UnknownLoc::get(context), "scratch_term",
+                                     builder.getFunctionType({}, {}));
+    builder.setInsertionPointToStart(scratch->addEntryBlock());
+    FailureOr<Operation *> op =
+        prepareLoweringOp(builder, instance.term, batchExtents, assignment,
+                          UnknownLoc::get(context));
+    if (failed(op))
+      return failure();
+    SmallVector<std::string> kernelTextKeys;
+    FailureOr<double> priced = query.priceKindTerm(
+        *kind, *op, assignment, /*dumpStem=*/"term-" + std::to_string(id),
+        /*parts=*/nullptr,
+        keyCounters.enabled && countKernelTexts ? &kernelTextKeys : nullptr);
+    keyCounters.kernelTexts.insert(kernelTextKeys.begin(),
+                                   kernelTextKeys.end());
+    return priced;
+  }();
+  if (succeeded(latency))
+    computed.latency = *latency;
+  else
+    computed.rejection = errors.str();
+  cache.insertTerm(cacheKey, computed);
+  return computed;
 }
 
 std::optional<lns::AtomKey>

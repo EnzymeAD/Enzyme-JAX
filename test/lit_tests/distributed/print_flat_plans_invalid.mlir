@@ -26,6 +26,7 @@
 // RUN: not enzymexlamlir-opt --distributed-print-flat-plans="prune=sometimes" %s 2>&1 | FileCheck --check-prefix=UNKNOWN-PRUNE %s
 // RUN: not enzymexlamlir-opt --distributed-print-flat-plans="relayout-key=sometimes" %s 2>&1 | FileCheck --check-prefix=UNKNOWN-RELAYOUT-KEY %s
 // RUN: not enzymexlamlir-opt --distributed-print-flat-plans="tables=sometimes" %s 2>&1 | FileCheck --check-prefix=UNKNOWN-TABLES %s
+// RUN: not enzymexlamlir-opt --distributed-print-flat-plans="term-key=sometimes" %s 2>&1 | FileCheck --check-prefix=UNKNOWN-TERM-KEY %s
 
 // Plans and alphabets the pass refuses on a 64-point fft on a 2x2 mesh (6
 // positions, 2 mask digits), one case per RUN line.
@@ -79,6 +80,8 @@
 // UNKNOWN-RELAYOUT-KEY: error: unknown `relayout-key` 'sometimes': expected `on`, `off` or `check`
 // A tables mode other than on, off and check.
 // UNKNOWN-TABLES: error: unknown `tables` 'sometimes': expected `on`, `off` or `check`
+// A term-key mode other than on, off and check.
+// UNKNOWN-TERM-KEY: error: unknown `term-key` 'sometimes': expected `on`, `off` or `check`
 
 !p0 = !distributed.physical_comm_axis<2, 2>
 !p1 = !distributed.physical_comm_axis<2, 1>

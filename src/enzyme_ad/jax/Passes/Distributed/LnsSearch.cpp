@@ -396,13 +396,14 @@ namespace {
 
 // The guide stores' options under UnitPlans::Guide. The frontiers and the
 // charge store ask with the same options, so whichever builds a guide store
-// first builds it with the search's `prune`, `relayoutKey` and `tables`
-// (GuideStore::get keeps a store's build options).
+// first builds it with the search's `prune`, `relayoutKey`, `tables` and
+// `termKey` (GuideStore::get keeps a store's build options).
 StoreOptions searchStoreOptions(const UnitPricing &units) {
   StoreOptions options;
   options.prune = units.prune;
   options.relayoutKey = units.relayoutKey;
   options.tables = units.tables;
+  options.termKey = units.termKey;
   return options;
 }
 
@@ -458,7 +459,8 @@ Evaluator::Evaluator(ModuleOp module, DigitProgram program,
         this->prepared.setup, dumpKernelModulesTo, UnitPlans::Guide,
         /*checkUnitPrices=*/units.frontier.check,
         GuideUnitOptions{units.budgetDoublings, units.finishLevel, nullptr,
-                         units.prune, units.relayoutKey, units.tables});
+                         units.prune, units.relayoutKey, units.tables,
+                         units.termKey});
     finishPartCache = std::make_unique<PartCache>(
         this->prepared, *finishQuery, this->program, opAxes, partCacheMode);
     finishPartCache->reuseLinkFreePartsOf(partCache);

@@ -1750,6 +1750,10 @@ struct DistributedSearchStrategiesPass
         return moduleOp.emitError()
                << "distributed-search-strategies: unknown path-tables '"
                << pathTables << "' (known: on, off, check)";
+      if (!parseTermKey(pathTermKey))
+        return moduleOp.emitError()
+               << "distributed-search-strategies: unknown path-term-key '"
+               << pathTermKey << "' (known: on, off, check)";
       if (!lns::parseUnitEstimates(unitEstimates))
         return moduleOp.emitError()
                << "distributed-search-strategies: unknown unit-estimates '"
@@ -1811,6 +1815,7 @@ struct DistributedSearchStrategiesPass
         noteIgnored(pathPrune);
         noteIgnored(pathRelayoutKey);
         noteIgnored(pathTables);
+        noteIgnored(pathTermKey);
         noteIgnored(unitEstimates);
       }
     } else {
@@ -1832,6 +1837,7 @@ struct DistributedSearchStrategiesPass
       noteIgnored(pathPrune);
       noteIgnored(pathRelayoutKey);
       noteIgnored(pathTables);
+      noteIgnored(pathTermKey);
       noteIgnored(unitEstimates);
     }
     if (!ignored.empty())
@@ -1869,6 +1875,7 @@ struct DistributedSearchStrategiesPass
     options.units.prune = *parsePathPrune(pathPrune);
     options.units.relayoutKey = *parseRelayoutKey(pathRelayoutKey);
     options.units.tables = *parseTableReuse(pathTables);
+    options.units.termKey = *parseTermKey(pathTermKey);
     options.units.estimates = *lns::parseUnitEstimates(unitEstimates);
 
     // The same search-wide logs as MCTS writes, before the search: the

@@ -181,6 +181,26 @@ enum class RelayoutKey {
 // "check". Returns nullopt for any other text.
 std::optional<RelayoutKey> parseRelayoutKey(llvm::StringRef text);
 
+// How a TermPricer finds a term's price when its own assignment hasn't been
+// priced (TermPricer::price). Every mode gives the same prices as long as a
+// term's price depends only on its local tile and the link classes its
+// communicating digits use (lns::termAtomKey).
+enum class TermKey {
+  // From the term priced first under its canonical key (lns::termAtomKey):
+  // one lowering per canonical key.
+  On,
+  // By lowering the term at its own assignment: one lowering per assignment.
+  Off,
+  // On, and also priced at its own assignment wherever the canonical key
+  // supplied the price, failing at the asking term where the two prices
+  // disagree (lns::pricesAgree) or only one is a rejection.
+  Check,
+};
+
+// `term-key` and `path-term-key` option values: "on", "off" and "check".
+// Returns nullopt for any other text.
+std::optional<TermKey> parseTermKey(llvm::StringRef text);
+
 // Where a path solve's tables and an alphabet ranking's FlatPlanPricer take
 // run prices from. Every mode gives the same prices while a run's price
 // doesn't depend on the contract's ends (see lns::RunColumns).
@@ -220,6 +240,8 @@ struct GuideUnitOptions {
   RelayoutKey relayoutKey = RelayoutKey::On;
   // Solve mode's run prices (lns::StoreOptions::tables).
   TableReuse tables = TableReuse::On;
+  // Solve mode's term prices (lns::StoreOptions::termKey).
+  TermKey termKey = TermKey::On;
 };
 
 // Why `options` are out of range for an option the user gave

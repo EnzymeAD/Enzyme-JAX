@@ -312,6 +312,16 @@ std::optional<RelayoutKey> parseRelayoutKey(llvm::StringRef text) {
   return std::nullopt;
 }
 
+std::optional<TermKey> parseTermKey(llvm::StringRef text) {
+  if (text == "on")
+    return TermKey::On;
+  if (text == "off")
+    return TermKey::Off;
+  if (text == "check")
+    return TermKey::Check;
+  return std::nullopt;
+}
+
 std::optional<TableReuse> parseTableReuse(llvm::StringRef text) {
   if (text == "on")
     return TableReuse::On;

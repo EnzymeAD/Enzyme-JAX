@@ -208,10 +208,14 @@ struct DenseKeyCounters {
   // miss, so the counters are off unless a search asks for them
   // (FrontierOptions::keyCounters).
   bool enabled = false;
-  // TermPricer's memo misses, and per miss its termAtomKey with its latency,
-  // the text keys of the kernel modules its lowering priced, and its latency.
-  // A miss answered by the CostCache's term level lowers nothing, so its
-  // kernel texts aren't known: `kernelTexts` undercounts by those.
+  // TermPricer's positional memo misses, and per miss its termAtomKey with
+  // its latency, the text keys of the kernel modules its lowering priced, and
+  // its latency. A miss answered by the CostCache's term level, or under
+  // TermKey::On and Check by another term with the same termAtomKey, lowers
+  // nothing for the request, so its kernel texts aren't known: `kernelTexts`
+  // undercounts by those. Under TermKey::On and Check a miss counts the
+  // canonical key's price, so `termConflicts` stays 0 (Check fails on a
+  // disagreement instead); only TermKey::Off can record conflicts.
   size_t terms = 0;
   std::map<AtomKey, double> termSignatures;
   size_t termConflicts = 0;
