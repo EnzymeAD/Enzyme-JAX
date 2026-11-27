@@ -55,11 +55,10 @@ public:
                       llvm::StringRef dumpKernelModulesTo = "");
 
   // The latency in nanoseconds of the base case of `key`'s term at
-  // `assignment`, as KernelCostQuery::priceKindTerm prices it: lowered, or
-  // from its parts for a kind without a lowering. Fails, with an error at
-  // `loc`, when the kind has neither, the base case doesn't admit the
-  // assignment, or lowering or annotating fails. `key` must be interned in
-  // `derivation`'s expander.
+  // `assignment`, as KernelCostQuery::priceKindTerm prices it, through its
+  // lowering. Fails, with an error at `loc`, when the base case doesn't admit
+  // the assignment, or lowering or annotating fails. `key` must be interned
+  // in `derivation`'s expander.
   FailureOr<double> price(DerivationCache::Access &derivation, KeyId key,
                           const TermAssignment &assignment,
                           std::optional<Location> loc = std::nullopt);

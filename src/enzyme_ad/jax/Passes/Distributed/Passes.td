@@ -1255,15 +1255,13 @@ def LowerGrammarTermPass
       manual program, and the results leave the same way. Arguments and results
       of `@main` are replicated, so XLA does the slicing and gathering.
 
-    The pass registers the kinds `test_scale` (no parts), `test_negate`
-    (hand-written parts) and `test_unlowered` (no lowering) for exercising the
-    harness. The built-in kinds that have a base case (`dft`, `twiddle`,
-    `relayout`) are lowered by it; the others have no lowering. With
-    `print-parts` alone, a kind priced from its parts without a lowering (the
-    sort family, stencil and scan) has its parts printed and nothing is
-    lowered. The PhysicalMesh is erased from the output unless the lowering left other
-    distributed ops, such as the collectives of a relayout, which
-    `lower-collectives` lowers to StableHLO.
+    The pass registers the kinds `test_scale` (parts read off its lowering)
+    and `test_negate` (hand-written parts) for exercising the harness. Every
+    kind is lowered by its base case; `print-parts` prints its parts, the
+    hand-written ones when it has them and otherwise those read off its
+    lowering (partsOf). The PhysicalMesh is erased from the output unless the
+    lowering left other distributed ops, such as the collectives of a relayout
+    or a held srt_swap, which `lower-collectives` lowers to StableHLO.
   }];
   let dependentDialects = [
     "enzyme::distributed::DistributedDialect",
@@ -1384,13 +1382,14 @@ def PrintGeneralPlansPass
     plan's lines follow a `plan <i>` line, in order. Terms are priced as
     KernelCostQuery::priceTerms prices a unit's: a relayout by the collective
     between its layouts (relayoutForm), planned and priced at the mesh's cost
-    parameters (priceForm); any other term by priceKindTerm, from its lowered
-    kernel module when its kind has a lowering, else from its parts, each
-    kernel part a module of its one op annotated by the cost backend and each
-    collective priced by priceForm. The parts listed are the kind's own,
-    whichever prices it. A term whose base case doesn't admit its assignment
-    is refused and the others are still priced; the total is then
-    `inf: <n> terms refused`. A pricing failure is an error, with no remark.
+    parameters (priceForm); any other term by priceKindTerm, through its
+    lowering: a local lowering is one kernel module annotated by the cost
+    backend, and a lowering that communicates is cut at its collectives, each
+    priced by priceForm and each local run between them a kernel module. The
+    parts listed are the kind's (partsOf). With `dump-kernel-modules-to`, each
+    kernel module a term is priced by is written there. A term whose base case
+    doesn't admit its assignment is refused and the others are still priced;
+    the total is then `inf: <n> terms refused`. A pricing failure is an error, with no remark.
 
     Malformed options are errors and fail the pass. The IR is left unchanged.
   }];
@@ -1410,6 +1409,10 @@ def PrintGeneralPlansPass
            "Per tensor node in IR order, separated by `;`: per held mesh "
            "digit, the plan digit it holds or `-`, separated by `,`. Several "
            "plans are separated by `|`">,
+    Option<"dumpKernelModulesTo", "dump-kernel-modules-to", "std::string",
+           "\"\"",
+           "If non-empty, write each kernel module a term is priced by under "
+           "this directory (dumpKernelModule)">,
   ];
 }
 

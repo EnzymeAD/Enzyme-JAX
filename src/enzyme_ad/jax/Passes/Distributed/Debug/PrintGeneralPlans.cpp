@@ -348,7 +348,7 @@ struct PrintGeneralPlansPass
   LogicalResult pricePlans(Operation *op, const GeneralPlan &plan,
                            ArrayRef<DenseMap<Operation *, Holding>> plans,
                            const CostSetup &setup) {
-    KernelCostQuery query(setup);
+    KernelCostQuery query(setup, dumpKernelModulesTo);
     // A dft term's batched copy depends only on the plan digits, which every
     // plan shares, so one copy per term serves them all.
     BatchedDftMemo batchedDfts;

@@ -458,21 +458,17 @@ KernelCostQuery::priceKindTerm(const GrammarKindEntry &entry, Operation *op,
                                const TermAssignment &assignment,
                                llvm::StringRef dumpStem,
                                SmallVector<Part, 4> *parts) {
-  if (!entry.lower && !entry.parts)
-    return op->emitError() << "the term's grammar kind has neither a lowering "
-                              "nor parts to price it by";
   FailureOr<double> latency = failure();
   LogicalResult priced =
       inMeshScope(op, assignment, [&](Operation *scoped) -> LogicalResult {
-        FailureOr<SmallVector<Part, 4>> kindParts = SmallVector<Part, 4>();
-        if (parts || !entry.lower)
-          kindParts = partsOf(entry, scoped, assignment);
-        if (failed(kindParts))
-          return failure();
-        latency = entry.lower ? lowerTerm(entry, scoped, assignment, dumpStem)
-                              : priceParts(*kindParts, scoped, dumpStem);
-        if (succeeded(latency) && parts)
+        if (parts) {
+          FailureOr<SmallVector<Part, 4>> kindParts =
+              partsOf(entry, scoped, assignment);
+          if (failed(kindParts))
+            return failure();
           *parts = std::move(*kindParts);
+        }
+        latency = lowerTerm(entry, scoped, assignment, dumpStem);
         return success(succeeded(latency));
       });
   if (failed(priced))
@@ -497,113 +493,6 @@ KernelCostQuery::inMeshScope(Operation *op, const TermAssignment &assignment,
   IRMapping mapping;
   builder.clone(*function, mapping);
   return use(mapping.lookup(op));
-}
-
-namespace {
-
-// The comparator a sort part is priced with. Its direction doesn't change the
-// price, so it is `LT`.
-void buildSortComparator(OpBuilder &builder, Location loc, Region &region,
-                         ArrayRef<Type> elementTypes) {
-  OpBuilder::InsertionGuard guard(builder);
-  Block *block = builder.createBlock(&region);
-  for (Type element : elementTypes)
-    for (int side = 0; side < 2; ++side)
-      block->addArgument(RankedTensorType::get({}, element), loc);
-  Value less = stablehlo::CompareOp::create(builder, loc, block->getArgument(0),
-                                            block->getArgument(1),
-                                            stablehlo::ComparisonDirection::LT);
-  stablehlo::ReturnOp::create(builder, loc, less);
-}
-
-// The body a reduce_window part is priced with: a sum for one operand, and
-// for two the composition of affine maps, (a1, b1) then (a2, b2) is
-// (a1 a2, a2 b1 + b2), the scan kinds' monoids (Scan.cpp).
-void buildScanBody(OpBuilder &builder, Location loc, Region &region,
-                   ArrayRef<Type> elementTypes) {
-  OpBuilder::InsertionGuard guard(builder);
-  Block *block = builder.createBlock(&region);
-  for (int side = 0; side < 2; ++side)
-    for (Type element : elementTypes)
-      block->addArgument(RankedTensorType::get({}, element), loc);
-  if (elementTypes.size() == 1) {
-    Value sum = stablehlo::AddOp::create(builder, loc, block->getArgument(0),
-                                         block->getArgument(1));
-    stablehlo::ReturnOp::create(builder, loc, sum);
-    return;
-  }
-  assert(elementTypes.size() == 2 && "an affine scan reduces two operands");
-  Value a = stablehlo::MulOp::create(builder, loc, block->getArgument(0),
-                                     block->getArgument(2));
-  Value scaled = stablehlo::MulOp::create(builder, loc, block->getArgument(2),
-                                          block->getArgument(1));
-  Value b =
-      stablehlo::AddOp::create(builder, loc, scaled, block->getArgument(3));
-  stablehlo::ReturnOp::create(builder, loc, ValueRange{a, b});
-}
-
-} // namespace
-
-FailureOr<double> KernelCostQuery::priceParts(ArrayRef<Part> parts,
-                                              Operation *op,
-                                              llvm::StringRef dumpStem) {
-  double total = 0;
-  for (auto [index, part] : llvm::enumerate(parts)) {
-    FailureOr<double> latency =
-        std::holds_alternative<NormalizedCollective>(part.content)
-            ? priceForm(std::get<NormalizedCollective>(part.content),
-                        meshParams, op)
-            : priceKernelPart(std::get<Part::Kernel>(part.content), op,
-                              dumpStem.str() + "-part" + std::to_string(index));
-    if (failed(latency))
-      return failure();
-    total += *latency;
-  }
-  return total;
-}
-
-FailureOr<double> KernelCostQuery::priceKernelPart(const Part::Kernel &kernel,
-                                                   Operation *op,
-                                                   llvm::StringRef dumpStem) {
-  Location loc = op->getLoc();
-  MLIRContext *context = loc.getContext();
-  OpBuilder builder(context);
-  auto typesOf = [](ArrayRef<SmallVector<int64_t>> shapes,
-                    ArrayRef<Type> elementTypes) {
-    SmallVector<Type> types;
-    for (auto [shape, element] : llvm::zip_equal(shapes, elementTypes))
-      types.push_back(RankedTensorType::get(shape, element));
-    return types;
-  };
-  SmallVector<Type> operandTypes =
-      typesOf(kernel.operandShapes, kernel.operandElementTypes);
-  SmallVector<Type> resultTypes =
-      typesOf(kernel.resultShapes, kernel.resultElementTypes);
-  OwningOpRef<ModuleOp> module = ModuleOp::create(loc);
-  builder.setInsertionPointToStart(module->getBody());
-  auto function = builder.create<func::FuncOp>(
-      loc, "kernel", builder.getFunctionType(operandTypes, resultTypes));
-  Block *body = function.addEntryBlock();
-  builder.setInsertionPointToStart(body);
-  OperationState state(loc, kernel.kind);
-  state.addOperands(body->getArguments());
-  state.addTypes(resultTypes);
-  state.addAttributes(kernel.attributes.getValue());
-  // A part records no regions; these two kinds are the ones that need one.
-  if (kernel.kind == "stablehlo.sort")
-    buildSortComparator(builder, loc, *state.addRegion(),
-                        kernel.operandElementTypes);
-  if (kernel.kind == "stablehlo.reduce_window")
-    buildScanBody(builder, loc, *state.addRegion(),
-                  ArrayRef(kernel.resultElementTypes));
-  Operation *partOp = builder.create(state);
-  builder.create<func::ReturnOp>(loc, partOp->getResults());
-  if (failed(simplifier(*module)))
-    return failure();
-  if (!dumpKernelModulesTo.empty() &&
-      failed(dumpKernelModule(op, *module, dumpKernelModulesTo, dumpStem)))
-    return failure();
-  return annotatedLatency(*module);
 }
 
 FailureOr<double>
@@ -733,7 +622,7 @@ FailureOr<double> KernelCostQuery::lowerTerm(const GrammarKindEntry &entry,
                                              Operation *op,
                                              const TermAssignment &assignment,
                                              llvm::StringRef dumpStem) {
-  assert(entry.lower && "lowerTerm lowers a kind that has a base case");
+  assert(entry.lower && "every grammar kind has a lowering");
   MLIRContext *context = op->getContext();
   Location loc = op->getLoc();
   auto [inputElementTypes, outputElementTypes] = getElementTypes(op);

@@ -515,7 +515,8 @@ struct GrammarKindEntry {
   // shapes and physical-axis collectives, from the local input values to the
   // local outputs, whose types are the assignment's local types. `op` is a
   // program op that recognize() describes or a GrammarTermOp; it is read, not
-  // modified. Null until the kind has codegen.
+  // modified. Every kind has one (TermOp's verifier asserts it), and its terms
+  // are priced through it (KernelCostQuery::lowerTerm).
   std::function<FailureOr<SmallVector<Value>>(
       LoweringContext &context, Operation *op, const TermAssignment &assignment,
       ValueRange localInputs)>

@@ -39,7 +39,6 @@ constexpr StringLiteral kPerDeviceEntryName = "main_per_device";
 
 constexpr StringLiteral kScaleKind = "test_scale";
 constexpr StringLiteral kNegateKind = "test_negate";
-constexpr StringLiteral kUnloweredKind = "test_unlowered";
 
 // A splat of one in `type`, whatever its element type.
 Value createOnes(OpBuilder &builder, Location loc, RankedTensorType type) {
@@ -140,13 +139,12 @@ void registerTestKind(GrammarRegistry &registry, StringRef name,
 }
 
 // Registers the test kinds in the context's grammar registry, skipping any
-// already present. test_scale has no parts; test_negate's parts are written by
-// hand; test_unlowered has no lowering.
+// already present. test_scale's parts are read off its lowering; test_negate's
+// are written by hand.
 void ensureTestKinds(MLIRContext *context) {
   GrammarRegistry &registry = getGrammarRegistry(context);
   registerTestKind(registry, kScaleKind, lowerTestScale);
   registerTestKind(registry, kNegateKind, lowerTestNegate, testNegateParts);
-  registerTestKind(registry, kUnloweredKind, nullptr);
 }
 
 //===----------------------------------------------------------------------===//
@@ -430,28 +428,21 @@ struct LowerGrammarTermPass
 
     const GrammarKindEntry *entry =
         getGrammarRegistry(context).lookup(term.getKind());
-    // A kind priced from its parts alone has no lowering; its parts can still
-    // be printed.
-    bool printsOnly = printParts && !checkParts && mutate.empty();
-    if (!entry || (!entry->lower && !printsOnly))
+    if (!entry)
       return term.emitError()
-             << "the kind " << term.getKind() << " has no lowering";
+             << "the kind " << term.getKind() << " is not registered";
     if (entry->verify && failed(verifyGrammarKind(term, *entry)))
       return failure();
     if (entry->admits && !entry->admits(term, *assignment))
       return term.emitError() << "the kind's base case does not admit this "
                                  "assignment";
     if (printParts) {
-      if (!entry->parts && !entry->lower)
-        return term.emitError() << "the kind has no parts to print";
       FailureOr<SmallVector<Part, 4>> parts =
           partsOf(*entry, term, *assignment);
       if (failed(parts))
         return term.emitError() << "computing the kind's parts failed";
       for (const Part &part : *parts)
         llvm::errs() << printPart(part) << "\n";
-      if (!entry->lower)
-        return success();
     }
     if (checkParts && failed(verifyParts(*entry, term, *assignment, mutate)))
       return failure();
