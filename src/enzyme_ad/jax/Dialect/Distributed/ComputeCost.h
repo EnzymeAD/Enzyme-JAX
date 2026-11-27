@@ -46,6 +46,9 @@ namespace mlir::enzyme::distributed {
 //   convolution               2 * numel(result) * numel(kernel) / C_out,
 //                             i.e. prod(kernel spatial) * C_in / groups per
 //                             output element (batch_group_count is ignored)
+//   sort                      numel(operand 0) * log2(n), n the extent of
+//                             the sorted dimension: n log2(n) compares per
+//                             row (the comparator body is not entered)
 //   reduce, reduce_window     sum of operand numels (the combiner is one flop
 //                             per input element; init values are scalars)
 //   elementwise arithmetic    numel(result): add, subtract, multiply, divide,

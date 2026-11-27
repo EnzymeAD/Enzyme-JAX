@@ -153,6 +153,18 @@ std::optional<OpCost> costOp(Operation *op) {
     cost.flops = (real ? 2.5 : 5.0) * numelOf(transformed) * logSum;
     return cost;
   }
+  if (auto sort = dyn_cast<stablehlo::SortOp>(op)) {
+    // Each row along the sorted dimension takes n log2(n) compares; a
+    // comparison sort can't do with fewer. The comparator body isn't entered.
+    auto type = cast<RankedTensorType>(sort.getInputs().front().getType());
+    int64_t dimension = sort.getDimension();
+    if (dimension < 0)
+      dimension += type.getRank();
+    double length = type.getDimSize(dimension);
+    if (length > 1)
+      cost.flops = numelOf(type) * std::log2(length);
+    return cost;
+  }
   if (isa<stablehlo::ReduceOp, stablehlo::ReduceWindowOp>(op)) {
     for (Type type : op->getOperandTypes())
       cost.flops += numelOf(type);
