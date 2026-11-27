@@ -77,15 +77,19 @@ FailureOr<CollectiveFactors> resolveCollectiveFactors(
       }
       AxisKey key;
       Type type = provenance->getType();
-      if (auto physical = dyn_cast<PhysicalCommAxisType>(type)) {
-        auto meshIdx = llvm::find(meshAxisTypes, physical);
-        if (meshIdx == meshAxisTypes.end()) {
-          error.reasons.push_back("factor over an axis outside the module's "
-                                  "mesh");
-          return failure();
-        }
-        key = {AtomSpace::Mesh,
-               static_cast<size_t>(meshIdx - meshAxisTypes.begin())};
+      if (isa<PhysicalCommAxisType>(type)) {
+        // A mesh axis is identified by its position among the
+        // GetPhysicalMeshAxes results, not by its type: a mesh may repeat an
+        // axis type (explore treats such axes as interchangeable hardware),
+        // and a lookup by type would send all of them to the first. Every
+        // caller passes the axes of the only mesh in scope, which the
+        // GetPhysicalMeshAxes verifier matches to its results.
+        auto meshAxis = cast<OpResult>(Value(*provenance));
+        [[maybe_unused]] auto getAxes =
+            cast<GetPhysicalMeshAxesOp>(meshAxis.getOwner());
+        assert(llvm::equal(getAxes.getAxes().getTypes(), meshAxisTypes) &&
+               "a physical axis is an axis of meshAxisTypes' mesh");
+        key = {AtomSpace::Mesh, meshAxis.getResultNumber()};
       } else if (isa<axis::ShapeAxisType>(type)) {
         key = {tileSpace,
                static_cast<size_t>(axis::getAxisDimIndex(

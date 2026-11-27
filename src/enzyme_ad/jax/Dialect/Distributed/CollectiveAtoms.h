@@ -222,9 +222,9 @@ struct CollectiveResolutionError {
   enum class Kind {
     // The collective is malformed for this resolution, or the module is not
     // fully lowered: a group or mapping not built from axis.product / axis.map,
-    // a factor with no provenance axis, a physical axis outside the module's
-    // mesh, or an axis that is not physical, tensor or replication (logical or
-    // device-local residue). `reasons` has one message per problem found.
+    // a factor with no provenance axis, or an axis that is not physical,
+    // tensor or replication (logical or device-local residue). `reasons` has
+    // one message per problem found.
     Structural,
     // Every factor resolved but no common atom basis exists: the cuts on some
     // axis do not nest (2 and 3 on an axis of 6), or a mapping pair's sides
@@ -256,10 +256,13 @@ struct CollectiveResolutionError {
 // rarely allocates a replicate id at all; the order only matters for
 // determinism.)
 //
-// `meshAxisTypes` is the module's physical mesh; `inputTile` and `outputTile`
-// are the local tile shapes on either side. They index independent axis
-// spaces (InTile/OutTile) and need not have equal rank: a collective may
-// reshape, as when a gather's output has more dims than its per-device input.
+// `meshAxisTypes` is the module's physical mesh. Each physical factor's axis
+// is a GetPhysicalMeshAxes result of that mesh, and its result number, not its
+// type, names the mesh axis, since a mesh may repeat an axis type.
+// `inputTile` and `outputTile` are the local tile shapes on either side. They
+// index independent axis spaces (InTile/OutTile) and need not have equal rank:
+// a collective may reshape, as when a gather's output has more dims than its
+// per-device input.
 //
 // Assumes each group's index space is row-major over its factors,
 // major-first.
