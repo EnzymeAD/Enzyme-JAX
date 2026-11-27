@@ -2007,7 +2007,8 @@ def PrintPlanDigitsPass
 
     where <k> and <e> index PreparedProgram's kernels and edges, <c> is the
     call instance (0 for main, then one per call in walk order), and each
-    input is the step producing an operand or `input` for a program input.
+    input is the step producing an operand, followed by `#<r>` when it is the
+    step's result <r> other than 0, or `input` for a program input.
 
     With `events` (which needs a legal `plan` and a `binding`, else it is an
     error), the bound plan is priced as `leaf` prices it and the events it

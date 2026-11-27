@@ -137,3 +137,23 @@ module {
     return %2 : tensor<8x16xf32>
   }
 }
+
+// -----
+
+// order_two_results: a kernel with two results (a two-operand sort), which
+// main returns. `end` reads each result apart, the second as `2#1`.
+// CHECK: remark: order
+// CHECK: step 2: kernel 0 call 0 inputs
+// CHECK-NEXT: step 3: end call 0 inputs [2 2#1]
+module {
+  sdy.mesh @mesh = <["x"=2, "y"=2]>
+  func.func @main(%a: tensor<8x4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>}, %b: tensor<8x4xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>})
+      -> (tensor<8x4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"y"}]>}, tensor<8x4xi32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>}) {
+    %0:2 = "stablehlo.sort"(%a, %b) ({
+    ^bb0(%x: tensor<f32>, %y: tensor<f32>, %u: tensor<i32>, %v: tensor<i32>):
+      %c = stablehlo.compare GT, %x, %y : (tensor<f32>, tensor<f32>) -> tensor<i1>
+      stablehlo.return %c : tensor<i1>
+    }) {dimension = 1 : i64, is_stable = true} : (tensor<8x4xf32>, tensor<8x4xi32>) -> (tensor<8x4xf32>, tensor<8x4xi32>)
+    return %0#0, %0#1 : tensor<8x4xf32>, tensor<8x4xi32>
+  }
+}

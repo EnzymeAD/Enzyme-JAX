@@ -100,7 +100,8 @@ private:
 
     Operation *op = value.getDefiningOp();
     if (isa<DistributedKernelOp, DistributedCollectiveOp>(op))
-      return Producer{steps.at({instance, op})};
+      return Producer{steps.at({instance, op}),
+                      cast<OpResult>(value).getResultNumber()};
     if (auto toLocal = dyn_cast<DistributedCastGlobalToLocalOp>(op))
       return producerOf(toLocal.getInput(), instance);
     if (auto toGlobal = dyn_cast<DistributedCastLocalToGlobalOp>(op))
@@ -245,11 +246,12 @@ CommEvent commEventOf(const Machine &machine, const PrimitiveStep &primitive,
 
 namespace {
 
-// Builds the events step by step, keeping each step's output events: the
-// events a reader of the step waits on. A kernel's output is its last event,
-// a unit's its last event in a chain-shaped plan or else the output of its
-// unread terms (addUnitTerms), an edge's its last step, and an identity
-// edge's the output of what it reads.
+// Builds the events step by step, keeping each step's output events per
+// result: the events a reader of that result waits on. Every result of a
+// kernel is read after its last event, and of a unit after its last event in
+// a chain-shaped plan; each result of a unit whose terms name their reads is
+// read after its own output end (addUnitTerms). An edge's result is read
+// after its last step, and an identity edge's after what it reads.
 class EventBuilder {
 public:
   EventBuilder(const ProgramOrder &order, const LeafParts &parts,
@@ -282,8 +284,8 @@ public:
         infeasible = addEdge(index, step, std::move(inputs));
         break;
       case ProgramOrder::Step::Kind::End:
-        outputs.push_back({addEvent(index, std::nullopt,
-                                    KernelEvent{0, 0, std::move(inputs)})});
+        addOutputs(step, {addEvent(index, std::nullopt,
+                                   KernelEvent{0, 0, std::move(inputs)})});
         break;
       }
       if (infeasible) {
@@ -303,11 +305,19 @@ private:
     for (const Producer &producer : step.inputs) {
       if (producer.isProgramInput())
         continue;
-      for (unsigned event : outputs[*producer.step])
+      for (unsigned event : outputs[*producer.step][producer.result])
         if (!llvm::is_contained(inputs, event))
           inputs.push_back(event);
     }
     return inputs;
+  }
+
+  // Records every result of `step` as read through `events`: a step whose
+  // results all come from the same events (a kernel priced whole or as a
+  // chain, an edge, the end).
+  void addOutputs(const ProgramOrder::Step &step,
+                  SmallVector<unsigned> events) {
+    outputs.emplace_back(step.op->getNumResults(), std::move(events));
   }
 
   unsigned addEvent(unsigned step, std::optional<unsigned> term,
@@ -351,9 +361,9 @@ private:
              " can't be priced: " + part.cost.rejection;
     double bytes = touchedBytes(part);
     if (!part.cost.unit) {
-      outputs.push_back({addEvent(
-          index, std::nullopt,
-          KernelEvent{*part.cost.latency, bytes, std::move(inputs)})});
+      addOutputs(step, {addEvent(index, std::nullopt,
+                                 KernelEvent{*part.cost.latency, bytes,
+                                             std::move(inputs)})});
       return std::nullopt;
     }
 
@@ -373,19 +383,19 @@ private:
       inputs = {addEvent(index, term,
                          KernelEvent{entry.latency, bytes, std::move(inputs)})};
     }
-    outputs.push_back(std::move(inputs));
+    addOutputs(step, std::move(inputs));
     return std::nullopt;
   }
 
   // The events of `unit`'s terms, each waiting on what its reads name: the
-  // output events of an operand's producer or of an earlier term. Returns
-  // the unit's output event: the last event of the one term no other term
-  // reads, or a join of no time waiting on those of several such terms (a
-  // unit with several results), since a reader's relayout reads one event.
-  SmallVector<unsigned> addUnitTerms(unsigned index,
-                                     const ProgramOrder::Step &step,
-                                     const CostCache::UnitEntry &unit,
-                                     double bytes) {
+  // output events of an operand's producer result or of an earlier term.
+  // Returns, per result of the kernel, the events of the output end of the
+  // op result it yields: a sparse plan's last terms are its output ends, one
+  // per op result in result order (lns::PricedPlan), which no term reads. So
+  // a reader waits only on the result it reads.
+  SmallVector<SmallVector<unsigned>>
+  addUnitTerms(unsigned index, const ProgramOrder::Step &step,
+               const CostCache::UnitEntry &unit, double bytes) {
     // A unit is a singleton kernel, so its op reads the body's arguments,
     // which are the kernel's operands.
     Operation *op =
@@ -411,7 +421,7 @@ private:
             cast<BlockArgument>(op->getOperand(read.index)).getArgNumber();
         const Producer &producer = step.inputs[step.operandInputs[operand]];
         if (!producer.isProgramInput())
-          waitOn(outputs[*producer.step]);
+          waitOn(outputs[*producer.step][producer.result]);
       }
       if (entry.kind == "relayout") {
         termOutputs.push_back(
@@ -421,16 +431,20 @@ private:
       termOutputs.push_back({addEvent(
           index, term, KernelEvent{entry.latency, bytes, std::move(waits)})});
     }
-    SmallVector<unsigned> unitOutputs;
-    for (auto [term, events] : llvm::enumerate(termOutputs))
-      if (!isRead.test(term))
-        for (unsigned event : events)
-          if (!llvm::is_contained(unitOutputs, event))
-            unitOutputs.push_back(event);
-    if (unitOutputs.size() <= 1)
-      return unitOutputs;
-    return {addEvent(index, std::nullopt,
-                     KernelEvent{0, 0, std::move(unitOutputs)})};
+    unsigned numResults = op->getNumResults();
+    assert(numResults <= termOutputs.size() &&
+           "a unit's plan ends in one output end per result");
+    unsigned firstEnd = termOutputs.size() - numResults;
+    // The kernel yields only the op results used outside it, so its result
+    // numbers can differ from the op's.
+    SmallVector<SmallVector<unsigned>> resultOutputs;
+    for (Value yielded :
+         step.op->getRegion(0).front().getTerminator()->getOperands()) {
+      unsigned term = firstEnd + cast<OpResult>(yielded).getResultNumber();
+      assert(!isRead.test(term) && "no term reads an output end");
+      resultOutputs.push_back(termOutputs[term]);
+    }
+    return resultOutputs;
   }
 
   std::optional<std::string> addEdge(unsigned index,
@@ -440,15 +454,15 @@ private:
     // unplannable one included, so an edge without one moves nothing.
     auto found = collectives.find(step.op);
     if (found == collectives.end()) {
-      outputs.push_back(std::move(inputs));
+      addOutputs(step, std::move(inputs));
       return std::nullopt;
     }
     const CollectivePart &part = *found->second;
     if (!part.cost)
       return "collective at " + mlir::debugString(part.collective->getLoc()) +
              " can't be planned: " + part.unplannable;
-    outputs.push_back(
-        addChain(index, std::nullopt, part.steps, std::move(inputs)));
+    addOutputs(step,
+               addChain(index, std::nullopt, part.steps, std::move(inputs)));
     return std::nullopt;
   }
 
@@ -477,8 +491,9 @@ private:
   const Machine &machine;
   llvm::DenseMap<Operation *, const KernelPart *> kernels;
   llvm::DenseMap<Operation *, const CollectivePart *> collectives;
-  // Per step built so far, its output events.
-  SmallVector<SmallVector<unsigned>> outputs;
+  // Per step built so far, per result, the events a reader of that result
+  // waits on.
+  SmallVector<SmallVector<SmallVector<unsigned>>> outputs;
   EventList list;
 };
 

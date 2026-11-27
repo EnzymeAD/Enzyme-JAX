@@ -1239,10 +1239,15 @@ struct PrintPlanDigitsPass
       remark << " call " << step.call << " inputs ["
              << llvm::join(llvm::map_range(step.inputs,
                                            [](const lns::Producer &producer) {
-                                             return producer.isProgramInput()
-                                                        ? std::string("input")
-                                                        : std::to_string(
-                                                              *producer.step);
+                                             if (producer.isProgramInput())
+                                               return std::string("input");
+                                             std::string text =
+                                                 std::to_string(*producer.step);
+                                             if (producer.result != 0)
+                                               text +=
+                                                   "#" + std::to_string(
+                                                             producer.result);
+                                             return text;
                                            }),
                            " ")
              << "]";

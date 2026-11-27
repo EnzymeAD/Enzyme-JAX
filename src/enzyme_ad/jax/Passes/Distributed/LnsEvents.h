@@ -29,9 +29,14 @@ struct Producer {
   // The producing step's index in ProgramOrder::steps; empty for a program
   // input.
   std::optional<unsigned> step;
+  // Which of the producing step's results the input is; 0 for a program
+  // input.
+  unsigned result = 0;
 
   bool isProgramInput() const { return !step; }
-  bool operator==(const Producer &other) const { return step == other.step; }
+  bool operator==(const Producer &other) const {
+    return step == other.step && result == other.result;
+  }
 };
 
 // The kernels and edge collectives in the order one device runs them, with
