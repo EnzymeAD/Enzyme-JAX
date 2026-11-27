@@ -42,6 +42,9 @@ bool isSortDescending(DictionaryAttr params);
 DictionaryAttr getSortParams(MLIRContext *context, bool descending,
                              int64_t flipCount);
 
+// Registers the `stencil` kind and its `tblock` rule (Stencil.cpp).
+void registerStencilKind(GrammarRegistry &registry);
+
 // Registers the `relayout` kind (Relayout.cpp).
 void registerRelayoutKind(GrammarRegistry &registry);
 
