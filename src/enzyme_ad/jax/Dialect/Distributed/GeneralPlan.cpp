@@ -186,6 +186,43 @@ FailureOr<Derivation> buildDerivation(BottomUpExpander &expander, KeyId key,
   return derivation;
 }
 
+LogicalResult translateDerivation(BottomUpExpander &expander,
+                                  const Derivation &derivation, KeyId key,
+                                  SmallVector<StepChoice> &choices) {
+  if (derivation.children.empty()) {
+    choices.emplace_back();
+    return success();
+  }
+  const Step &otherStep = expander.step(derivation.step);
+  ArrayRef<Step> steps = expander.steps(key);
+  unsigned ruleChoice = 0;
+  std::optional<unsigned> found;
+  for (auto [index, step] : llvm::enumerate(steps)) {
+    if (step.rule != otherStep.rule)
+      continue;
+    if (step.choice == otherStep.choice) {
+      found = index;
+      break;
+    }
+    ++ruleChoice;
+  }
+  if (!found)
+    return failure();
+  const GrammarRegistry &registry =
+      getGrammarRegistry(expander.key(key).getKind().getContext());
+  choices.push_back(
+      StepChoice{registry.getRule(*otherStep.rule).name, ruleChoice});
+  SmallVector<KeyId> childKeys = llvm::map_to_vector(
+      expander.graph(StepRef{key, *found}).occurrences,
+      [](const StepGraph::Occurrence &occurrence) { return occurrence.key; });
+  if (childKeys.size() != derivation.children.size())
+    return failure();
+  for (auto [child, childKey] : llvm::zip_equal(derivation.children, childKeys))
+    if (failed(translateDerivation(expander, child, childKey, choices)))
+      return failure();
+  return success();
+}
+
 FailureOr<GeneralPlan> materializeGeneralPlan(Operation *op,
                                               PhysicalMeshOp mesh,
                                               ArrayRef<StepChoice> choices) {

@@ -2821,4 +2821,84 @@ def PrintSegmentPlansPass
   ];
 }
 
+def PrintSparseDerivationPass
+    : Pass<"distributed-print-sparse-derivation", "::mlir::ModuleOp"> {
+  let summary = "Debug pass: searches each derivation unit's plan by sparse "
+                "derivation and checks the answer, reporting a remark per "
+                "unit.";
+  let description = [{
+    The units are the module's derivation units
+    (distributed.DistributedKernel marked distributed.derivation_unit), each
+    at its contract, in module order; without units, the module's one
+    operator of a registered grammar kind, at a contract that holds nothing.
+    One deriver serves every unit, so units share its atom ledger, skeletons
+    and answers. With `stage=first` (the only stage), each unit's first
+    answer is searched (SparseDeriver::firstAnswer) and printed:
+
+      sparse derivation: unit <u> mask key [<cells>]
+        budget: max bytes <b>
+        skeleton <k>: <derivation>
+        tried skeleton <k> default <ns> descended <ns>
+        answer: <segment plan> price <ns> skeleton <k> source first
+        work: plans priced <n> term lowerings <n> relayout forms <n>
+          relayout sizes <n> table entries <n> min-sum calls <n>
+          guard trips <n> fallbacks <n> exact stops <n> estimate violations <n>
+          min-sum checks <n> seeds refused <n> witnesses untranslated <n>
+        re-price agrees
+
+    - `mask key` is the canonical key answers are memoized under; a unit
+      whose key an earlier unit had prints `memoized` in place of the
+      skeleton and tried lines.
+    - `budget` is printed under `tile-doublings` (lns::tileBudget).
+    - `skeleton` lines list the unit shape's skeletons in rank order, and
+      `tried` the ones descended, with their default plan's price (`none`
+      when it has no default plan within the budget) and the price descend
+      reached.
+    - `answer` is the cheapest, in formatSegmentPlan's form, or `answer:
+      refused` when no plan fits the budget.
+    - `work` is the deriver's work for this unit alone.
+
+    Every answer is checked, and a failure is an error:
+    - it is re-priced from its text on a fresh ledger and skeleton, which
+      must agree with its price and not refuse it (`re-price agrees`);
+    - every descended price is at most its default plan's;
+    - with `check=true`, every min-sum below 50,000 labelings is compared
+      with enumeration;
+    - with `reference=solve`, on a dft unit whose answer has a flat plan's
+      shape (a chain of block steps), the unit's flat plans are solved
+      exactly over every layout within the same budget (lns::solvePath), and
+      an answer below that optimum is an error; otherwise the remark ends
+      `at or above the exact optimum`. Other answers, which no flat plan
+      bounds, end `outside the flat plans`. Units of other kinds, units
+      whose flat plans can't be solved (too many layouts), and budgets no
+      flat plan fits end `no exact reference`.
+
+    Malformed options are errors and fail the pass. The IR is left unchanged.
+  }];
+  let dependentDialects = [
+    "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
+    "mlir::func::FuncDialect", "mlir::stablehlo::StablehloDialect",
+    "mlir::sdy::SdyDialect"
+  ];
+  let options = [
+    Option<"stage", "stage", "std::string", "\"first\"",
+           "What to search: `first` (the first answer)">,
+    Option<"check", "check", "bool", "false",
+           "Compare every small min-sum with enumeration">,
+    Option<"reference", "reference", "std::string", "\"none\"",
+           "`none`, or `solve` to check against the exact flat-plan optimum">,
+    Option<"maxBytes", "max-bytes", "int64_t", "0",
+           "Byte budget per device on every tensor node (unset: no limit)">,
+    Option<"maxReplicated", "max-replicated", "unsigned", "0",
+           "Mask digits a tensor node may leave unheld (unset: no limit)">,
+    Option<"tileDoublings", "tile-doublings", "int", "0",
+           "Set the byte budget to the unit's unreplicated tile times 2^this "
+           "(lns::tileBudget; not with `max-bytes`)">,
+    Option<"maxTable", "max-table", "uint64_t", "4000000",
+           "Entries of the largest intermediate min-sum table">,
+    Option<"atomKey", "atom-key", "std::string", "\"on\"",
+           "The ledger's key reductions: `on`, `off` or `check`">,
+  ];
+}
+
 #endif // ENZYME_AD_JAX_DISTRIBUTED_PASSES

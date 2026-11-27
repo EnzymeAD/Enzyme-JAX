@@ -45,6 +45,14 @@ std::optional<MinSumSolution> minSum(llvm::ArrayRef<std::vector<double>> unary,
                                      llvm::ArrayRef<PairTable> pairs,
                                      size_t maxTable);
 
+// Iterated conditional modes from `start`: each variable in turn moves to its
+// best label with the others fixed, for at most `sweeps` sweeps or until one
+// sweep changes nothing. Never worse than `start`; not exact.
+MinSumSolution coordinateDescent(llvm::ArrayRef<std::vector<double>> unary,
+                                 llvm::ArrayRef<PairTable> pairs,
+                                 llvm::ArrayRef<unsigned> start,
+                                 unsigned sweeps = 10);
+
 // The sum of the tables at `labels`.
 double minSumValue(llvm::ArrayRef<std::vector<double>> unary,
                    llvm::ArrayRef<PairTable> pairs,

@@ -49,6 +49,16 @@ FailureOr<Derivation> buildDerivation(BottomUpExpander &expander, KeyId key,
                                       ArrayRef<StepChoice> choices,
                                       Location loc);
 
+// Appends to `choices` the steps of `derivation`, a derivation of a related
+// key of the same operator (a refined or batch-peeled key), re-expressed as
+// steps of `key`: each rule step maps to the step of `key` with the same rule
+// and choice attribute, and each child recurses on the matching child key. A
+// leaf appends the base step. Fails when `key` has no such step or the step
+// has a different number of children.
+LogicalResult translateDerivation(BottomUpExpander &expander,
+                                  const Derivation &derivation, KeyId key,
+                                  SmallVector<StepChoice> &choices);
+
 // A derivation of one operator, materialized.
 struct GeneralPlan {
   // A module holding a copy of the mesh and the function the derivation IR

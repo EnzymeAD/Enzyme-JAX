@@ -58,6 +58,10 @@ struct DerivationUnit {
 FailureOr<DerivationUnit> getDerivationUnit(Operation *op,
                                             const TermAssignment &contract);
 
+// A contract of `op` that holds nothing, on `mesh`'s axes: each tensor with
+// one digit per dimension. What a bare operator is derived at.
+TermAssignment getReplicatedContract(Operation *op, PhysicalMeshOp mesh);
+
 // A star of a segment, as an index into SegmentGraph::Segment::stars.
 using Star = unsigned;
 // Per mask digit, the star it holds, or none.

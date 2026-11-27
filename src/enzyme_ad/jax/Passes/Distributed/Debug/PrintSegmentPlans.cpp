@@ -25,29 +25,6 @@ struct PrintedOperator {
   TermAssignment contract;
 };
 
-// A contract that holds nothing, on `mesh`'s axes: each tensor of `op` with
-// one digit per dimension.
-TermAssignment replicatedContract(Operation *op, PhysicalMeshOp mesh) {
-  TermAssignment contract;
-  contract.mesh.symbol = FlatSymbolRefAttr::get(mesh.getSymNameAttr());
-  for (auto [axis, type] : llvm::enumerate(getPhysicalAxes(mesh)))
-    contract.mesh.digits.push_back(
-        {axis, 1, static_cast<int64_t>(type.getExtent())});
-  auto replicated = [&](Type type) {
-    TensorAssignment tensor;
-    for (int64_t size : cast<ShapedType>(type).getShape())
-      tensor.dims.push_back({size});
-    tensor.layout.assign(contract.mesh.digits.size(), std::nullopt);
-    tensor.localOrder = getNaturalLocalOrder(tensor.dims, tensor.layout);
-    return tensor;
-  };
-  for (Type type : op->getOperandTypes())
-    contract.inputs.push_back(replicated(type));
-  for (Type type : op->getResultTypes())
-    contract.outputs.push_back(replicated(type));
-  return contract;
-}
-
 std::string formatDigits(ArrayRef<std::optional<PlanDigit>> digits) {
   return "[" +
          llvm::join(llvm::map_range(digits,
@@ -224,7 +201,7 @@ struct PrintSegmentPlansPass
                 "registered grammar kind, found "
              << operators.size() << " operators";
     return PrintedOperator{operators.front(),
-                           replicatedContract(operators.front(), mesh)};
+                           getReplicatedContract(operators.front(), mesh)};
   }
 
   // The `impose-ties` option: classes separated by `;`, each its term indices

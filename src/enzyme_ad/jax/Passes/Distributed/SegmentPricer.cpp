@@ -109,9 +109,11 @@ struct SegmentPricer::SkeletonState {
 struct SegmentPricer::SegmentFacts {
   // Why the layout is illegal whatever the budget, if it is.
   std::optional<std::string> refusal;
-  // Over the segment's tensor nodes.
+  // Over the segment's tensor nodes, and per tensor node (Segment::tensors
+  // order).
   int64_t peakBytes = 0;
   size_t peakReplication = 0;
+  SmallVector<std::pair<int64_t, size_t>, 0> tensorBytesAndReplication;
   // Per term of the segment (Segment::terms order), its assignment; empty
   // under a refusal.
   SmallVector<TermAssignment, 0> assignments;
@@ -230,13 +232,14 @@ SegmentPricer::factsOf(const DerivationUnit &unit, const Skeleton &skeleton,
         elements *= plan.digits.extents[digit];
     Type elementType =
         cast<DerivationTensorType>(node.getType()).getElementType();
-    facts.peakBytes =
-        std::max(facts.peakBytes, elements * elementBytesOf(elementType));
+    int64_t bytes = elements * elementBytesOf(elementType);
+    facts.peakBytes = std::max(facts.peakBytes, bytes);
     size_t held = llvm::count_if(unit.maskDigits, [&](size_t meshDigit) {
       return llvm::is_contained(holding, meshDigit);
     });
-    facts.peakReplication =
-        std::max(facts.peakReplication, unit.maskDigits.size() - held);
+    size_t replication = unit.maskDigits.size() - held;
+    facts.peakReplication = std::max(facts.peakReplication, replication);
+    facts.tensorBytesAndReplication.push_back({bytes, replication});
   }
 
   for (unsigned term : segmentInfo.terms) {
@@ -278,6 +281,21 @@ double SegmentPricer::excess(const DerivationUnit &unit,
     over += double(facts.peakBytes) / double(*budget.maxBytes) - 1;
   if (budget.maxReplicated && facts.peakReplication > *budget.maxReplicated)
     over += double(facts.peakReplication - *budget.maxReplicated);
+  return over;
+}
+
+double SegmentPricer::summedExcess(const DerivationUnit &unit,
+                                   const Skeleton &skeleton, unsigned segment,
+                                   const JointLayout &joint,
+                                   const PathBudget &budget) {
+  const SegmentFacts &facts = factsOf(unit, skeleton, segment, joint);
+  double over = 0;
+  for (auto [bytes, replication] : facts.tensorBytesAndReplication) {
+    if (budget.maxBytes && bytes > *budget.maxBytes)
+      over += double(bytes) / double(*budget.maxBytes) - 1;
+    if (budget.maxReplicated && replication > *budget.maxReplicated)
+      over += double(replication - *budget.maxReplicated);
+  }
   return over;
 }
 

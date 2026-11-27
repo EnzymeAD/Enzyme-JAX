@@ -109,6 +109,13 @@ public:
                 unsigned segment, const JointLayout &joint,
                 const PathBudget &budget);
 
+  // excess() summed over the tensor nodes rather than taken at the peak. A
+  // layout that shrinks an over-budget tensor other than the largest lowers
+  // this sum but leaves excess() unchanged.
+  double summedExcess(const DerivationUnit &unit, const Skeleton &skeleton,
+                      unsigned segment, const JointLayout &joint,
+                      const PathBudget &budget);
+
   // The exact price of `layouts`, one per segment, entering every atom it
   // meets into the ledger. Refused when a segment is illegal. With `withSteps`
   // each term also carries its assignment, placement and, for a relayout, its

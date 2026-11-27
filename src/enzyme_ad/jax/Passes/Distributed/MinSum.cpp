@@ -169,6 +169,39 @@ std::optional<MinSumSolution> minSum(llvm::ArrayRef<std::vector<double>> unary,
   return solution;
 }
 
+MinSumSolution coordinateDescent(llvm::ArrayRef<std::vector<double>> unary,
+                                 llvm::ArrayRef<PairTable> pairs,
+                                 llvm::ArrayRef<unsigned> start,
+                                 unsigned sweeps) {
+  MinSumSolution solution;
+  solution.labels.assign(start.begin(), start.end());
+  for (unsigned sweep = 0; sweep < sweeps; ++sweep) {
+    bool changed = false;
+    for (auto [variable, table] : llvm::enumerate(unary)) {
+      std::vector<double> values = table;
+      for (const auto &[first, second, pair] : pairs) {
+        size_t columns = unary[second].size();
+        for (unsigned label = 0; label < values.size(); ++label) {
+          if (first == variable)
+            values[label] += pair[label * columns + solution.labels[second]];
+          else if (second == variable)
+            values[label] += pair[solution.labels[first] * columns + label];
+        }
+      }
+      unsigned &current = solution.labels[variable];
+      unsigned best = llvm::min_element(values) - values.begin();
+      if (values[best] < values[current]) {
+        current = best;
+        changed = true;
+      }
+    }
+    if (!changed)
+      break;
+  }
+  solution.value = minSumValue(unary, pairs, solution.labels);
+  return solution;
+}
+
 MinSumSolution bruteForceMinSum(llvm::ArrayRef<std::vector<double>> unary,
                                 llvm::ArrayRef<PairTable> pairs) {
   MinSumSolution best;

@@ -586,6 +586,27 @@ PlanDigit getStarName(ArrayRef<std::optional<PlanDigit>> star) {
 
 } // namespace
 
+TermAssignment getReplicatedContract(Operation *op, PhysicalMeshOp mesh) {
+  TermAssignment contract;
+  contract.mesh.symbol = FlatSymbolRefAttr::get(mesh.getSymNameAttr());
+  for (auto [axis, type] : llvm::enumerate(getPhysicalAxes(mesh)))
+    contract.mesh.digits.push_back(
+        {axis, 1, static_cast<int64_t>(type.getExtent())});
+  auto replicated = [&](Type type) {
+    TensorAssignment tensor;
+    for (int64_t size : cast<ShapedType>(type).getShape())
+      tensor.dims.push_back({size});
+    tensor.layout.assign(contract.mesh.digits.size(), std::nullopt);
+    tensor.localOrder = getNaturalLocalOrder(tensor.dims, tensor.layout);
+    return tensor;
+  };
+  for (Type type : op->getOperandTypes())
+    contract.inputs.push_back(replicated(type));
+  for (Type type : op->getResultTypes())
+    contract.outputs.push_back(replicated(type));
+  return contract;
+}
+
 FailureOr<Skeleton> buildSkeleton(const DerivationUnit &unit,
                                   PhysicalMeshOp mesh,
                                   ArrayRef<StepChoice> choices,
@@ -913,51 +934,6 @@ FailureOr<PlacedSegmentPlan> placeSegmentPlan(const DerivationUnit &unit,
   placed.leave = {std::move(held), std::move(contract)};
   return placed;
 }
-
-namespace {
-
-// Appends the steps of `flatDerivation`, a derivation of the flat unit's key,
-// to `choices` as steps of `key`, the general unit's key: each rule step the
-// step of `key` with the same rule and choice. Fails when `key` has none.
-LogicalResult translateDerivation(BottomUpExpander &expander,
-                                  const Derivation &flatDerivation, KeyId key,
-                                  SmallVector<StepChoice> &choices) {
-  if (flatDerivation.children.empty()) {
-    choices.emplace_back();
-    return success();
-  }
-  const Step &flatStep = expander.step(flatDerivation.step);
-  ArrayRef<Step> steps = expander.steps(key);
-  unsigned ruleChoice = 0;
-  std::optional<unsigned> found;
-  for (auto [index, step] : llvm::enumerate(steps)) {
-    if (step.rule != flatStep.rule)
-      continue;
-    if (step.choice == flatStep.choice) {
-      found = index;
-      break;
-    }
-    ++ruleChoice;
-  }
-  if (!found)
-    return failure();
-  const GrammarRegistry &registry =
-      getGrammarRegistry(expander.key(key).getKind().getContext());
-  choices.push_back(
-      StepChoice{registry.getRule(*flatStep.rule).name, ruleChoice});
-  SmallVector<KeyId> childKeys = llvm::map_to_vector(
-      expander.graph(StepRef{key, *found}).occurrences,
-      [](const StepGraph::Occurrence &occurrence) { return occurrence.key; });
-  if (childKeys.size() != flatDerivation.children.size())
-    return failure();
-  for (auto [child, childKey] :
-       llvm::zip_equal(flatDerivation.children, childKeys))
-    if (failed(translateDerivation(expander, child, childKey, choices)))
-      return failure();
-  return success();
-}
-
-} // namespace
 
 FailureOr<FlatPlanConversion> fromFlatPlan(const FlatPlanUnit &flatUnit,
                                            const FlatPlan &plan) {
