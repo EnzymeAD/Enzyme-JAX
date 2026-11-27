@@ -833,3 +833,39 @@ module @negative_derivation_unit {
     distributed.DistributedYield (%n : tensor<8xf32>)
   } {distributed.derivation_unit}
 }
+
+// -----
+
+// A program-form term has no Shardy rule to fall back on, so even a term with
+// no strided tile must be lowered by its base case, directly in the kernel's
+// body.
+module @negative_term_nested_in_region {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f0 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %batch = axis.product (%f0 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %l1 = distributed.DeviceLocalAxis 8 : <8>
+  %f1 = axis.factor %l1 : !distributed.device_local_axis<8><8, 1>
+  %sorted = axis.product (%f1 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %global = stablehlo.constant dense<1.0> : tensor<8x2xf32>
+  %x = distributed.CastGlobalToLocal %global axes (%sorted : !axis.factor_group<8>, %batch : !axis.factor_group<2>) : tensor<8x2xf32> -> tensor<1x1xf32>
+  %r = distributed.DistributedKernel (%x : tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1], [0]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1], [0]] : unreduced_axes = []>]>
+    axes (%batch : !axis.factor_group<2>, %sorted : !axis.factor_group<8>) {
+  ^bb0(%arg0: tensor<8x2xf32>):
+    %w = stablehlo.while(%i = %arg0) : tensor<8x2xf32>
+    cond {
+      %c = stablehlo.constant dense<true> : tensor<i1>
+      stablehlo.return %c : tensor<i1>
+    } do {
+      // expected-error@below {{this operator's base case must be lowered directly in its kernel's body, not nested in a region, so that the device coordinates it reads can be hoisted}}
+      %t = distributed.Term "sort"(%i) roles <([i, j])->([i, j]) {i=8, j=2}> {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1], [0]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1], [0]] : unreduced_axes = []>]>} : (tensor<8x2xf32>) -> tensor<8x2xf32>
+      stablehlo.return %t : tensor<8x2xf32>
+    }
+    distributed.DistributedYield (%w : tensor<8x2xf32>)
+  }
+  %y = distributed.CastLocalToGlobal %r axes (%sorted : !axis.factor_group<8>, %batch : !axis.factor_group<2>) : tensor<1x1xf32> -> tensor<8x2xf32>
+}

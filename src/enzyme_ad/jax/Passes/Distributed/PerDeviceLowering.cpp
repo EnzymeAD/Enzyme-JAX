@@ -567,9 +567,9 @@ selectBaseCase(Operation *op, const OpShardings &shardings, bool topLevel) {
 
 // Classifies one body op of `plan`'s kernel. Reports an error and returns false
 // for an op the per-device lowering can't lower. Otherwise the op is either:
-// - recorded for a base case (see selectBaseCase). It must sit directly in the
-//   kernel's body, since the device coordinates its code reads are hoisted only
-//   out of that block; or
+// - recorded for a base case (see selectBaseCase; a program-form term always
+//   is). It must sit directly in the kernel's body, since the device
+//   coordinates its code reads are hoisted only out of that block; or
 // - left to Shardy, which a strided op may be only if it is relabel-invariant.
 bool readBodyOp(Operation *op, KernelPlan &plan, DeclarationCache &cache) {
   const OpShardings &shardings = cache.get(op);
@@ -578,7 +578,11 @@ bool readBodyOp(Operation *op, KernelPlan &plan, DeclarationCache &cache) {
   bool strided = shardings.isStrided();
   bool topLevel = op->getBlock() == &plan.kernel.getBody().front();
 
-  const GrammarKindEntry *entry = selectBaseCase(op, shardings, topLevel);
+  // A program-form term has no Shardy rule to fall back on, so its base case
+  // lowers it wherever it sits.
+  const GrammarKindEntry *entry = isa<TermOp>(op)
+                                      ? getRegisteredBaseCase(op)
+                                      : selectBaseCase(op, shardings, topLevel);
   if (!entry)
     return !strided || checkRelabelInvariant(op, shardings);
   if (!topLevel) {
@@ -1009,7 +1013,8 @@ private:
         bodyBuilder, loc,
         decodeDeviceCoordinates(bodyBuilder, loc,
                                 rewritten.assignment.mesh.digits,
-                                getPhysicalAxes(mesh))};
+                                getPhysicalAxes(mesh)),
+        mesh};
     FailureOr<SmallVector<Value>> outputs = rewritten.entry->lower(
         context, op, rewritten.assignment, body->getArguments());
     if (failed(outputs)) {
