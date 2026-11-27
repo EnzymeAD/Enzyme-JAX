@@ -190,6 +190,14 @@ struct DerivationRule {
   std::function<SmallVector<DerivationTensor>(
       DerivationBuilder &builder, GrammarTermOp term, Attribute choice)>
       apply;
+  // Tie classes over the terms `apply` builds for `choice`, as indices in the
+  // order `apply` builds them. Terms of one class must have equal keys; they
+  // share one derivation and one joint layout. A tie only narrows the plans a
+  // search proposes; it has no effect on which plans are legal. Null means no
+  // ties.
+  std::function<SmallVector<SmallVector<unsigned>>(GrammarTermOp term,
+                                                   Attribute choice)>
+      ties;
 };
 
 // Identifies a rule within its GrammarRegistry.

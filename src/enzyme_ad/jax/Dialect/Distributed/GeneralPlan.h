@@ -37,6 +37,11 @@ struct StepChoice {
 FailureOr<SmallVector<StepChoice>>
 parseStepChoices(StringRef text, function_ref<InFlightDiagnostic()> emitError);
 
+// The tie classes (DerivationRule::ties) that rule step `step` declares over
+// its occurrences, as occurrence indices. Empty for a rule without ties.
+SmallVector<SmallVector<unsigned>> getStepTies(BottomUpExpander &expander,
+                                               StepRef step);
+
 // The derivation of `key` that `choices` spell (parseStepChoices). Fails,
 // with an error at `loc`, when a rule isn't one of its key's kind, a choice
 // is out of range, or the choices end early or go on after the derivation.

@@ -158,6 +158,20 @@ SmallVector<PlanDigit> withoutDigits(ArrayRef<PlanDigit> digits,
 
 } // namespace
 
+SmallVector<SmallVector<unsigned>> getStepTies(BottomUpExpander &expander,
+                                               StepRef step) {
+  const Step &ruleStep = expander.step(step);
+  assert(!ruleStep.isBase() && "only a rule step builds terms to tie");
+  const DerivationRule &rule =
+      getGrammarRegistry(expander.key(step.key).getKind().getContext())
+          .getRule(*ruleStep.rule);
+  if (!rule.ties)
+    return {};
+  // The rule's IR is built on an instance of the key, as the step's graph is.
+  Instance instance = buildInstance(expander.key(step.key).getSpec());
+  return rule.ties(instance.term, ruleStep.choice);
+}
+
 FailureOr<Derivation> buildDerivation(BottomUpExpander &expander, KeyId key,
                                       ArrayRef<StepChoice> choices,
                                       Location loc) {

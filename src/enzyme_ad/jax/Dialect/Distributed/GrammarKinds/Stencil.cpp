@@ -618,6 +618,15 @@ applyTblock(DerivationBuilder &builder, GrammarTermOp term, Attribute choice) {
   return {tensor};
 }
 
+// The blocks are one stencil of `block` steps repeated, so they share one
+// derivation and one layout.
+SmallVector<SmallVector<unsigned>> tblockTies(GrammarTermOp term,
+                                              Attribute choice) {
+  int64_t steps = getIntParam(term.getParams().value_or(nullptr), kSteps);
+  int64_t block = cast<IntegerAttr>(choice).getInt();
+  return {llvm::to_vector(llvm::seq<unsigned>(0, steps / block))};
+}
+
 } // namespace
 
 void registerStencilKind(GrammarRegistry &registry) {
@@ -626,7 +635,8 @@ void registerStencilKind(GrammarRegistry &registry) {
   entry.admits = stencilAdmits;
   entry.lower = stencilLower;
   registry.registerEntry("stencil", std::move(entry));
-  registry.registerRule("stencil", {"tblock", tblockSplits, applyTblock});
+  registry.registerRule("stencil",
+                        {"tblock", tblockSplits, applyTblock, tblockTies});
 }
 
 } // namespace mlir::enzyme::distributed
