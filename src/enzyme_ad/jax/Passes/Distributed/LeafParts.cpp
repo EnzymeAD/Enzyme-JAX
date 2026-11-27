@@ -451,15 +451,18 @@ SmallVector<std::string> describeKernelMismatch(const KernelPart &leaf,
   if (leaf.cost.unit && bound.cost.unit) {
     const CostCache::UnitEntry &leafUnit = *leaf.cost.unit;
     const CostCache::UnitEntry &boundUnit = *bound.cost.unit;
-    auto planText = [](const CostCache::UnitEntry &unit) {
-      return unit.flatPlan ? lns::formatPlan(*unit.flatPlan) : "none";
+    auto planText = [](const CostCache::UnitEntry &unit) -> std::string {
+      if (unit.flatPlan)
+        return lns::formatPlan(*unit.flatPlan);
+      return unit.segmentPlan ? *unit.segmentPlan : "none";
     };
     expectEqual(mismatches, "unit plan", planText(leafUnit),
                 planText(boundUnit));
     expectEqual(mismatches, "unit member",
                 leafUnit.member ? int64_t(*leafUnit.member) : int64_t(-1),
                 boundUnit.member ? int64_t(*boundUnit.member) : int64_t(-1));
-    // Per term, its kind, latency and the physical axes of its steps' atoms.
+    // Per term, its kind, latency, the physical axes of its steps' atoms and
+    // what it reads.
     auto termsText = [](const CostCache::UnitEntry &unit) {
       std::string text;
       llvm::raw_string_ostream os(text);
@@ -469,7 +472,14 @@ SmallVector<std::string> describeKernelMismatch(const KernelPart &leaf,
           for (const PrimitiveStep &step : *term.steps)
             for (const StepAtom &atom : step.atoms)
               os << atom.axis << " ";
-        os << "]; ";
+        os << "]";
+        if (term.reads)
+          for (const CostCache::UnitEntry::Read &read : *term.reads)
+            os << (read.kind == CostCache::UnitEntry::Read::Kind::Operand
+                       ? " operand "
+                       : " term ")
+               << read.index;
+        os << "; ";
       }
       return text;
     };

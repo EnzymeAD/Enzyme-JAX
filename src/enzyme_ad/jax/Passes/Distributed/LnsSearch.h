@@ -12,6 +12,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/MaskFrontier.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/SparseDerivation.h"
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Support/LLVM.h"
@@ -42,7 +43,9 @@
 // - Budget: the search stops after `rollouts` rollouts or `moves` moves.
 // - Finishing: under UnitPlans::Guide, the rollouts held back re-price the
 //   best plans with every derivation unit solved at the plan's own links
-//   (SearchCore::finish), and the best re-priced plan is the answer.
+//   (SearchCore::finish), and the best re-priced plan is the answer. Under
+//   UnitPlans::Sparse the search's prices are already at the mesh's own
+//   links, so the best plan is the answer, as under fixed plans.
 namespace mlir::enzyme::distributed::lns {
 
 // Where a new plan's binding starts.
@@ -241,10 +244,11 @@ struct SearchProgress {
   const Scored *best = nullptr;
 };
 
-// How the search prices derivation units: under their fixed plans, or under
+// How the search prices derivation units: under their fixed plans; under
 // UnitPlans::Guide from their mask frontiers within budgetDoublings
-// (GuideUnitOptions), and in the finishing phase by solves at finishLevel.
-// The defaults are untuned.
+// (GuideUnitOptions), and in the finishing phase by solves at finishLevel; or
+// under UnitPlans::Sparse from archives of sparse plans within
+// budgetDoublings (SparseUnitOptions). The defaults are untuned.
 struct UnitPricing {
   UnitPlans plans = UnitPlans::Fixed;
   int budgetDoublings = 1;
@@ -264,8 +268,24 @@ struct UnitPricing {
   // How those run prices find a term priced at another assignment
   // (StoreOptions::termKey).
   TermKey termKey = TermKey::On;
-  // How the repairs' gain estimates price units.
+  // How the repairs' gain estimates price units under UnitPlans::Guide.
   UnitEstimates estimates = UnitEstimates::Charges;
+  // Under UnitPlans::Sparse: whether each unit the search prices at the
+  // mesh's own links is checked against its plan text priced afresh
+  // (KernelCostQuery's checkUnitPrices), and the reductions of the derivers'
+  // atom keys, whose Check mode compares every canonical-key price with the
+  // positional one.
+  bool checkUnitPrices = false;
+  AtomKeyOptions atomKeys;
+};
+
+// The sparse deriver's work for one of the search's queries under
+// UnitPlans::Sparse: its reads (KernelCostQuery::SparseStats), what its
+// deriver did, and the keys its archive holds.
+struct SparseQueryStats {
+  KernelCostQuery::SparseStats reads;
+  DeriverWork work;
+  size_t archiveKeys = 0;
 };
 
 // What pricing a plan needs, built once per search, and the memo of the plans
@@ -283,7 +303,11 @@ public:
   // under frontier-check), reusing the main cache's link-free parts. Under
   // UnitPlans::Guide with UnitEstimates::Charges, the gain estimates read units
   // through a UnitChargeCache in `partCacheMode` from a ChargeStore that asks
-  // for guide stores with the frontiers' options. Fails with the builders'
+  // for guide stores with the frontiers' options. Under UnitPlans::Sparse each
+  // query reads units from an archive of its own (SparseArchive) over a
+  // deriver pricing through it (`units.atomKeys`), so the main archive holds
+  // plans priced at the mesh's own links and the median archive at the
+  // median link; there is no finishing phase. Fails with the builders'
   // errors. Under the module's distributed.logging_root, every plan evaluated
   // for the first time is logged there, which needs the module's logical axes
   // to carry the distributed.logging_id the logical-axes log stamps.
@@ -298,15 +322,17 @@ public:
   // legal.
   //
   // A plan is infeasible when a unit its fixed plan refuses is part of it, or
-  // under UnitPlans::Guide a unit whose budget is below its tile. Any other
-  // part that can't be priced, a guide unit's included, makes a bad candidate:
+  // under UnitPlans::Guide or Sparse a unit whose budget is below its tile.
+  // Any other part that can't be priced, a guide unit's or a sparse unit
+  // without a derivation unit included, makes a bad candidate:
   // with fail-on-bad-candidate it fails the evaluation with an error, otherwise
   // the plan is infeasible and counted as failed. A binding the walk rates is
   // classified the same way, except that a bad one with fail-on-bad-candidate
   // off only rates infinite and is counted as a bad trial. A rollout whose
   // simulation stops, a part-cache=check read whose cached part differs from
-  // a fresh one, or a frontier-check price that differs from its unit's
-  // term-by-term price, fails the evaluation with an error.
+  // a fresh one, a frontier-check price that differs from its unit's
+  // term-by-term price, or a pricing fault of a unit either query priced
+  // (checkUnitPricing), fails the evaluation with an error.
   //
   // Under a logging root, a plan evaluated for the first time gets
   // Candidates/<uid>/info.json and parts.json once, at its record binding, a
@@ -349,10 +375,12 @@ public:
   // simulation. Needs finishes().
   FailureOr<const Scored *> finishPrice(const Scored &scored,
                                         Counters &counters);
-  // The parts of `scored` at its record binding as finishing read them.
-  // Needs finishes(); fails, with an error emitted, only on a part-cache=check
-  // difference.
-  FailureOr<LeafParts> finishedParts(const Scored &scored);
+  // The parts of the answer `scored` at its record binding as its final
+  // record read them: through the finishing part cache under finishes(), else
+  // through the main one. Fails, with an error emitted, only on a
+  // part-cache=check difference or a unit's pricing fault in either query
+  // (checkUnitPricing).
+  FailureOr<LeafParts> answerParts(const Scored &scored);
   // What the finishing query's solves have done; all zero without
   // finishing.
   KernelCostQuery::GuideSolveStats finishSolves() const {
@@ -403,12 +431,23 @@ public:
   // Emits the check difference an estimate or an assignment failed on: the
   // unit charge cache's, or else the median part cache's.
   LogicalResult emitEstimateCheckFailure();
+  // Emits the first pricing fault of a unit the main or the median query
+  // priced (KernelCostQuery::checkFailure, then pricingFault), if any, and
+  // fails then; `noticedAfter` names the phase that noticed it. The median
+  // query's units are also read by the estimates, outside any call here, so
+  // a fault there surfaces at the next call: the next price, a start
+  // binding, or the check at the end of the search.
+  LogicalResult checkUnitPricing(llvm::StringRef noticedAfter);
   // The mask frontiers' work under UnitPlans::Guide; null otherwise.
   std::optional<FrontierStats> getFrontierStats() const {
     if (!frontiers)
       return std::nullopt;
     return frontiers->stats();
   }
+  // Under UnitPlans::Sparse, the work of the main query's archive and of the
+  // median query's; none otherwise.
+  std::optional<std::pair<SparseQueryStats, SparseQueryStats>>
+  getSparseStats() const;
 
 private:
   // A binding priced part by part.
@@ -427,8 +466,10 @@ private:
   // finishing part cache) and binds their events, charging the read to
   // `partsCpu` and the events to `eventsCpu`. A bad reason takes precedence
   // over a refusal in `events.infeasible`. Fails, with an error emitted, only
-  // on a part-cache=check or frontier-check difference, the latter in a
-  // frontier price or a finishing solve.
+  // on:
+  // - a part-cache=check difference;
+  // - a frontier-check difference, in a frontier price or a finishing solve;
+  // - a unit's pricing fault in either query (checkUnitPricing).
   FailureOr<Priced> price(PartCache &cache, const Plan &plan,
                           llvm::ArrayRef<unsigned> binding, double &partsCpu,
                           double &eventsCpu);
@@ -470,6 +511,11 @@ private:
   // UnitPlans::Guide with UnitEstimates::Charges.
   std::unique_ptr<ChargeStore> chargeStore;
   std::unique_ptr<UnitChargeCache> unitChargeCache;
+  // Under UnitPlans::Sparse, the derivers and archives the main and median
+  // queries read units from; null otherwise. Each archive refers to its
+  // deriver, so it is declared after it and destroyed first.
+  std::unique_ptr<SparseDeriver> deriver, medianDeriver;
+  std::unique_ptr<SparseArchive> archive, medianArchive;
   bool programHasUnits = false;
   UnitPlans unitPlans;
   bool failOnBadCandidate;
@@ -656,16 +702,26 @@ struct LnsOptions {
 // (`finishing`: `plans`, `rollouts`, `solves`, `widened`, `skipped`, the
 // answer's `search_time` and `finish_time`, and `repriced`, per re-priced
 // plan its `uid`, `search_time` and `finish_time`) and CPU
-// (`cpu_seconds.finishing`); and per
-// derivation unit of the answer, as finishing priced it (`winner_units`:
-// `location`, `plan` in formatPlan's form, `level` and `cost`). Under
-// UnitPlans::Guide with UnitEstimates::Charges it adds the charge store's
-// work during the estimates (`charges`: `readings`, `witnesses`,
-// `base_cases`, `solves`, `reads`, `unreadable`, and the unit charge cache's
-// `memo_hits` and `memo_entries`) and its CPU (`cpu_seconds.charges`, out of
-// `cpu_seconds.estimates`), of which its guide-store requests are also
-// counted in `cpu_seconds.units.stores`; neither is written otherwise. The
-// answer is infeasible, and an error, when its final record is.
+// (`cpu_seconds.finishing`); and per derivation unit of the answer, as
+// finishing priced it (`winner_units`: `location` (its body op's), `plan` in
+// formatPlan's form, `level` and `cost`). Under UnitPlans::Guide with
+// UnitEstimates::Charges it adds the charge store's work during the estimates
+// (`charges`: `readings`, `witnesses`, `base_cases`, `solves`, `reads`,
+// `unreadable`, and the unit charge cache's `memo_hits` and `memo_entries`) and
+// its CPU (`cpu_seconds.charges`, out of `cpu_seconds.estimates`), of which its
+// guide-store requests are also counted in `cpu_seconds.units.stores`; neither
+// is written otherwise. Under UnitPlans::Sparse it adds:
+// - `units`: the main query's units answered (`answers`) and their budget
+//   doublings (`widened`), both per read, part-cache=check re-reads
+//   included (KernelCostQuery::SparseStats), its archive's keys
+//   (`archive_keys`) and its deriver's work (`work`, DeriverWork's
+//   counters); the median query's under `median`.
+// - `cpu_seconds.units.sparse`: the CPU seconds of both queries' answers,
+//   which the parts, binding and estimates seconds include.
+// - `winner_units`: per derivation unit of the answer as the search priced
+//   it, its `location` (its body op's), `plan` in formatSegmentPlan's form,
+//   `source` (`sparse`) and `cost`.
+// The answer is infeasible, and an error, when its final record is.
 FailureOr<LnsWinner> runLnsStrategy(ModuleOp module, const LnsOptions &options);
 
 } // namespace mlir::enzyme::distributed::lns

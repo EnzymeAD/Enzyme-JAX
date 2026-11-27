@@ -118,9 +118,9 @@ public:
 
   // The exact price of `layouts`, one per segment, entering every atom it
   // meets into the ledger. Refused when a segment is illegal. With `withSteps`
-  // each term also carries its assignment, placement and, for a relayout, its
-  // collective's steps. Fails, with errors emitted, when an atom can't be
-  // priced or a ledger check differs (the difference is the error).
+  // each term also carries its assignment, placement, reads and, for a
+  // relayout, its collective's steps. Fails, with errors emitted, when an atom
+  // can't be priced or a ledger check differs (the difference is the error).
   FailureOr<PricedPlan> price(const DerivationUnit &unit,
                               const Skeleton &skeleton,
                               ArrayRef<JointLayout> layouts,

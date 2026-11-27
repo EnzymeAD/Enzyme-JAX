@@ -280,7 +280,7 @@ GainEstimator::kernelEstimate(size_t index, PlanRead &read) {
 
 FailureOr<GainEstimator::Estimate> GainEstimator::unitEstimate(size_t index,
                                                                PlanRead &read) {
-  if (sources.units != UnitPlans::Fixed)
+  if (sources.units == UnitPlans::Guide)
     return guideUnitEstimate(index, read);
   FailureOr<const KernelPart *> part;
   {
@@ -295,7 +295,9 @@ FailureOr<GainEstimator::Estimate> GainEstimator::unitEstimate(size_t index,
       return failure();
     return Estimate{};
   }
-  // A unit its fixed plan refuses has no latency.
+  // A unit has no latency when its fixed plan refuses it, when its sparse
+  // budget fits no layout, or when its sparse pricing is at fault (the median
+  // query keeps that for the search to fail on, KernelCostQuery::pricingFault).
   const KernelCost &cost = (*part)->cost;
   if (!cost.latency)
     return Estimate{};

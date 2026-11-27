@@ -225,18 +225,73 @@ llvm::json::Object repairUsesToJson(const Counters &counters) {
   return uses;
 }
 
+// A sparse query's work as Main/info.json reports it: the units it answered,
+// the budget doublings they took, both per read (KernelCostQuery::SparseStats),
+// the keys its archive holds, and its deriver's work. `plans_priced` includes
+// the one re-price with steps each answer takes.
+llvm::json::Object sparseQueryStatsToJson(const SparseQueryStats &stats) {
+  auto count = [](size_t value) { return static_cast<int64_t>(value); };
+  const DeriverWork &work = stats.work;
+  return llvm::json::Object{
+      {"answers", count(stats.reads.answers)},
+      {"widened", count(stats.reads.widenings)},
+      {"archive_keys", count(stats.archiveKeys)},
+      {"work",
+       llvm::json::Object{
+           {"plans_priced", count(work.plansPriced)},
+           {"term_lowerings", count(work.termLowerings)},
+           {"relayout_forms", count(work.relayoutForms)},
+           {"relayout_sizes", count(work.relayoutSizes)},
+           {"table_entries", count(work.tableEntries)},
+           {"min_sum_calls", count(work.minSumCalls)},
+           {"min_sum_checks", count(work.minSumChecks)},
+           {"guard_trips", count(work.guardTrips)},
+           {"fallbacks", count(work.fallbacks)},
+           {"exact_stops", count(work.exactStops)},
+           {"estimate_violations", count(work.estimateViolations)},
+           {"seeds_refused", count(work.seedsRefused)},
+           {"witnesses_untranslated", count(work.witnessesUntranslated)},
+           {"moves_refused", count(work.movesRefused)}}}};
+}
+
+// A winner's unit as Main/info.json's `winner_units` lists it: a guide plan
+// with its level, or a sparse plan with its source; none for a fixed plan.
+// Its location is its body op's, since a clustered kernel takes the location
+// of where it was inserted, which several units can share.
+std::optional<llvm::json::Object>
+winnerUnitToJson(const KernelPart &part, const CostCache::UnitEntry &unit) {
+  if (!unit.flatPlan && !unit.segmentPlan)
+    return std::nullopt;
+  Operation &body = DistributedKernelOp(part.kernel).getBody().front().front();
+  llvm::json::Object entry{{"location", mlir::debugString(body.getLoc())},
+                           {"cost", *unit.latency}};
+  if (unit.flatPlan) {
+    entry["plan"] = formatPlan(*unit.flatPlan);
+    entry["level"] = unit.level ? llvm::json::Value(int64_t(*unit.level))
+                                : llvm::json::Value(nullptr);
+    return entry;
+  }
+  entry["plan"] = *unit.segmentPlan;
+  entry["source"] = "sparse";
+  return entry;
+}
+
 // Writes <root>/Main/info.json once the search has ended. Under guide unit
 // plans, `lns.units` holds the mask frontiers' counters and the run columns'
 // (RunColumnCache::Counts): `run_keys`, and the requests for a column or one
 // of its entries that priced an entry (`columns_priced`) or were answered
 // from earlier prices alone (`columns_reused`), over every table and ranking
 // of the setup since the context was made, earlier searches in it included.
+// Under sparse unit plans it holds the main and median queries' counters
+// (sparseQueryStatsToJson).
 LogicalResult writeLnsMainInfo(
     ModuleOp module, llvm::StringRef root, unsigned numLogicalAxes,
     const Scored &answer, const Settings &settings, const Counters &counters,
     const PartCache &partCache, const PartCache &medianPartCache,
     const std::optional<FrontierStats> &frontierStats,
     const ChargeStore *chargeStore, const UnitChargeCache *unitChargeCache,
+    const std::optional<std::pair<SparseQueryStats, SparseQueryStats>>
+        &sparseStats,
     bool finished, const std::optional<llvm::json::Array> &winnerUnits,
     double cpuTotal, double wallSeconds) {
   auto stringOrNull = [&](llvm::StringRef name) {
@@ -361,9 +416,18 @@ LogicalResult writeLnsMainInfo(
         {"search_time", jsonDoubleOrNull(answer.record.time)},
         {"finish_time", jsonDoubleOrNull(answer.finalRecord().time)}};
     (*lns.getObject("cpu_seconds"))["finishing"] = counters.cpu.finishing;
-    if (winnerUnits)
-      lns["winner_units"] = llvm::json::Array(*winnerUnits);
   }
+  if (sparseStats) {
+    llvm::json::Object &lns = *info.getObject("lns");
+    llvm::json::Object units = sparseQueryStatsToJson(sparseStats->first);
+    units["median"] = sparseQueryStatsToJson(sparseStats->second);
+    lns["units"] = std::move(units);
+    (*lns.getObject("cpu_seconds"))["units"] =
+        llvm::json::Object{{"sparse", sparseStats->first.reads.seconds +
+                                          sparseStats->second.reads.seconds}};
+  }
+  if (winnerUnits)
+    (*info.getObject("lns"))["winner_units"] = llvm::json::Array(*winnerUnits);
 
   llvm::SmallString<128> path(root);
   llvm::sys::path::append(path, "Main", "info.json");
@@ -432,14 +496,17 @@ Evaluator::Evaluator(ModuleOp module, DigitProgram program,
       prepared(std::move(prepared)),
       frontiers(searchFrontiers(this->prepared.setup, units)),
       query(this->prepared.setup, dumpKernelModulesTo, units.plans,
-            /*checkUnitPrices=*/false,
+            /*checkUnitPrices=*/units.plans == UnitPlans::Sparse &&
+                units.checkUnitPrices,
             GuideUnitOptions{units.budgetDoublings, units.finishLevel,
-                             frontiers.get()}),
+                             frontiers.get()},
+            SparseUnitOptions{units.budgetDoublings}),
       medianPrepared(preparedAtMedianLink(this->prepared)),
       medianQuery(medianPrepared.setup, medianPrepared.meshParams,
                   dumpKernelModulesTo, units.plans,
                   GuideUnitOptions{units.budgetDoublings, units.finishLevel,
-                                   frontiers.get()}),
+                                   frontiers.get()},
+                  SparseUnitOptions{units.budgetDoublings}),
       order(std::move(order)),
       axesOfSteps(stepAxes(this->order, this->program)),
       machine(std::move(machine)),
@@ -453,6 +520,16 @@ Evaluator::Evaluator(ModuleOp module, DigitProgram program,
       this->prepared.kernels, [](const PreparedProgram::Kernel &kernel) {
         return kernel.op->hasAttr(kDerivationUnitAttrName);
       });
+  if (units.plans == UnitPlans::Sparse) {
+    DeriverOptions options;
+    options.keys = units.atomKeys;
+    deriver = std::make_unique<SparseDeriver>(query, options);
+    archive = std::make_unique<SparseArchive>(*deriver);
+    query.setSparseArchive(*archive);
+    medianDeriver = std::make_unique<SparseDeriver>(medianQuery, options);
+    medianArchive = std::make_unique<SparseArchive>(*medianDeriver);
+    medianQuery.setSparseArchive(*medianArchive);
+  }
   if (units.plans == UnitPlans::Guide) {
     // Solve mode, at the mesh's own links, as the lowering prices the plan.
     finishQuery = std::make_unique<KernelCostQuery>(
@@ -501,6 +578,26 @@ Evaluator::build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
       failOnBadCandidate, partCacheMode, units));
 }
 
+LogicalResult Evaluator::checkUnitPricing(llvm::StringRef noticedAfter) {
+  auto firstFault =
+      [](const KernelCostQuery &query) -> const std::optional<std::string> & {
+    return query.checkFailure() ? query.checkFailure() : query.pricingFault();
+  };
+  auto emitFault = [&]() {
+    return mlir::emitError(module.getLoc())
+           << "distributed-search-strategies: the pricing is at fault "
+              "(noticed after "
+           << noticedAfter << "): ";
+  };
+  if (const std::optional<std::string> &fault = firstFault(query))
+    return emitFault() << "a unit priced for the search: " << *fault;
+  if (const std::optional<std::string> &fault = firstFault(medianQuery))
+    return emitFault() << "at the median link, a unit priced for the "
+                          "assignment or an estimate: "
+                       << *fault;
+  return success();
+}
+
 FailureOr<Evaluator::Priced> Evaluator::price(PartCache &cache,
                                               const Plan &plan,
                                               llvm::ArrayRef<unsigned> binding,
@@ -537,19 +634,24 @@ FailureOr<Evaluator::Priced> Evaluator::price(PartCache &cache,
            << "distributed-search-strategies: frontier-check: a unit solved "
               "for the finishing phase: "
            << *finishQuery->checkFailure();
+  if (failed(checkUnitPricing(&cache == finishPartCache.get()
+                                  ? "a finishing re-price"
+                                  : "pricing a candidate's parts")))
+    return failure();
   // The parts tell a refused unit, which makes the plan infeasible, from a
   // part that can't be priced for another reason, which is a bad candidate
   // and takes precedence. Under the fixed plan every unit rejection is a
-  // refusal; under the guide only a budget below the unit's tile is
-  // (UnitEntry::refused): a frontier empty at its budget widens it.
-  bool guideUnits = query.getUnitPlans() == UnitPlans::Guide;
+  // refusal; under the guide or the sparse deriver only a budget below the
+  // unit's tile is (UnitEntry::refused): a plan that doesn't fit its budget
+  // widens it.
+  bool fixedUnits = query.getUnitPlans() == UnitPlans::Fixed;
   if (priced.parts) {
     for (const KernelPart &part : priced.parts->kernels) {
       if (part.cost.latency)
         continue;
       std::string reason = "kernel at " + debugString(part.kernel->getLoc()) +
                            " can't be priced: " + part.cost.rejection;
-      if (part.cost.unit && (!guideUnits || part.cost.unit->refused)) {
+      if (part.cost.unit && (fixedUnits || part.cost.unit->refused)) {
         if (!refusal)
           refusal = std::move(reason);
       } else if (!priced.badReason) {
@@ -745,6 +847,11 @@ FailureOr<Binding> Evaluator::startBinding(const Plan &plan, StartBinding start,
   FailureOr<Assignment> assignment =
       assign(program, *factors, order, machine, medianPartCache, plan,
              /*skipAlikeLinks=*/true);
+  // The assignment falls back to first-fit on a unit the median query
+  // rejects, so a fault met there would otherwise go unseen until the next
+  // price.
+  if (failed(checkUnitPricing("a start binding's assignment")))
+    return failure();
   if (failed(assignment))
     return emitEstimateCheckFailure();
   switch (assignment->kind) {
@@ -812,16 +919,31 @@ FailureOr<const Scored *> Evaluator::finishPrice(const Scored &scored,
   return &entry;
 }
 
-FailureOr<LeafParts> Evaluator::finishedParts(const Scored &scored) {
-  assert(finishes() && "only a guide search finishes");
+FailureOr<LeafParts> Evaluator::answerParts(const Scored &scored) {
+  PartCache &cache = finishes() ? *finishPartCache : partCache;
   AxisDecisions decisions =
       leafBindingsOf(program, scored.plan, scored.binding, *factors);
-  FailureOr<LeafParts> parts = finishPartCache->read(
-      scored.plan, scored.binding, leafBindingsView(decisions));
-  if (failed(parts) && finishPartCache->checkFailure())
-    return mlir::emitError(module.getLoc()) << "distributed-search-strategies: "
-                                            << *finishPartCache->checkFailure();
+  FailureOr<LeafParts> parts =
+      cache.read(scored.plan, scored.binding, leafBindingsView(decisions));
+  if (failed(parts) && cache.checkFailure())
+    return mlir::emitError(module.getLoc())
+           << "distributed-search-strategies: " << *cache.checkFailure();
+  if (failed(checkUnitPricing("reading the answer's parts")))
+    return failure();
   return parts;
+}
+
+std::optional<std::pair<SparseQueryStats, SparseQueryStats>>
+Evaluator::getSparseStats() const {
+  if (!archive)
+    return std::nullopt;
+  auto statsOf = [](const KernelCostQuery &query, const SparseDeriver &deriver,
+                    const SparseArchive &archive) {
+    return SparseQueryStats{query.getSparseStats(), deriver.work(),
+                            archive.size()};
+  };
+  return std::make_pair(statsOf(query, *deriver, *archive),
+                        statsOf(medianQuery, *medianDeriver, *medianArchive));
 }
 
 AxisDecisions Evaluator::decisions(const Scored &scored) {
@@ -1224,26 +1346,26 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
   FailureOr<const Scored *> answer = core.run();
   if (failed(answer))
     return failure();
+  // The last move's estimates may meet a fault after the last price, which
+  // would otherwise leave the answer reported without it.
+  if (failed((*evaluator)->checkUnitPricing("the search's last move")))
+    return failure();
   bool feasible = !(*answer)->finalRecord().infeasible;
-  // The answer's units as finishing priced them, which its re-price left in
-  // the finishing part cache.
+  // The answer's units as its final record priced them: under the guide as
+  // finishing did, which its re-price left in the finishing part cache; under
+  // the sparse deriver as the search did.
   std::optional<llvm::json::Array> winnerUnits;
-  if ((*evaluator)->finishes() && feasible) {
-    FailureOr<LeafParts> parts = (*evaluator)->finishedParts(**answer);
+  if (((*evaluator)->finishes() || options.units.plans == UnitPlans::Sparse) &&
+      feasible) {
+    FailureOr<LeafParts> parts = (*evaluator)->answerParts(**answer);
     if (failed(parts))
       return failure();
     winnerUnits.emplace();
-    for (const KernelPart &part : parts->kernels) {
-      if (!part.cost.unit || !part.cost.unit->flatPlan)
-        continue;
-      const CostCache::UnitEntry &unit = *part.cost.unit;
-      winnerUnits->push_back(llvm::json::Object{
-          {"location", mlir::debugString(part.kernel->getLoc())},
-          {"plan", formatPlan(*unit.flatPlan)},
-          {"level", unit.level ? llvm::json::Value(int64_t(*unit.level))
-                               : llvm::json::Value(nullptr)},
-          {"cost", *unit.latency}});
-    }
+    for (const KernelPart &part : parts->kernels)
+      if (part.cost.unit)
+        if (std::optional<llvm::json::Object> unit =
+                winnerUnitToJson(part, *part.cost.unit))
+          winnerUnits->push_back(std::move(*unit));
   }
   if (const std::optional<std::string> &root = (*evaluator)->getLoggingRoot()) {
     std::chrono::duration<double> wall =
@@ -1253,8 +1375,9 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
             options.settings, core.getCounters(), (*evaluator)->getPartCache(),
             (*evaluator)->getMedianPartCache(),
             (*evaluator)->getFrontierStats(), (*evaluator)->getChargeStore(),
-            (*evaluator)->getUnitChargeCache(), (*evaluator)->finishes(),
-            winnerUnits, processSeconds() - cpuStart, wall.count())))
+            (*evaluator)->getUnitChargeCache(), (*evaluator)->getSparseStats(),
+            (*evaluator)->finishes(), winnerUnits, processSeconds() - cpuStart,
+            wall.count())))
       return failure();
   }
   if (!(*answer)->feasible()) {

@@ -189,6 +189,8 @@ public:
   MaskKey maskKeyOf(const DerivationUnit &unit);
 
   AtomLedger &ledger() { return *atomLedger; }
+  // The query every atom is priced through, at its links.
+  const KernelCostQuery &getQuery() const { return query; }
   SegmentPricer &pricer() { return *segmentPricer; }
   DeriverWork work() const;
 

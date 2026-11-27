@@ -53,6 +53,8 @@ struct ProgramOrder {
     // collective's input object, the values main returns), deduplicated and
     // in operand order.
     llvm::SmallVector<Producer> inputs;
+    // Per operand, the index of its producer in `inputs`.
+    llvm::SmallVector<unsigned> operandInputs;
   };
 
   // In device order. The last step is `end`, which reads main's returned
@@ -166,13 +168,16 @@ double roundsOnAxis(const Machine &machine, const CommEvent &comm,
                     unsigned axis, double roundLatency);
 
 // The events `parts` force when run in `order`. `parts` is leafParts' of the
-// program `order` was built from, with units priced under a fixed or guide
-// plan, and `machine` is built from the same module. Each kernel and edge step
-// expands as follows:
+// program `order` was built from, with units priced under a fixed, guide or
+// sparse plan, and `machine` is built from the same module. Each kernel and
+// edge step expands as follows:
 //  - a kernel: one kernel event;
 //  - a unit: its plan's terms in order, dft and twiddle terms (a guide plan's
-//    runs) as kernel events and relayout terms as their plans' steps, each
-//    term reading the one before;
+//    runs) as kernel events and relayout terms as their plans' steps. Under a
+//    fixed or guide plan each term reads the one before; under a sparse plan
+//    each reads the operands and earlier terms it names
+//    (CostCache::UnitEntry::Term::reads), and a unit with several unread
+//    terms ends in a kernel event of no time reading them;
 //  - an edge with a collective part: its plan's steps in chain order;
 //  - an edge without one, an identity: nothing; its readers read its input;
 //  - `end`: a kernel event of no time and no bytes reading main's results.

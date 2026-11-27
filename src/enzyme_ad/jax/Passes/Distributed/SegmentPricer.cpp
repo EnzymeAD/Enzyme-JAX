@@ -13,6 +13,56 @@ namespace {
 
 constexpr double kInfinity = std::numeric_limits<double>::infinity();
 
+using Read = CostCache::UnitEntry::Read;
+
+// Per item of a plan of `skeleton`, in PricedPlan's order, what it reads:
+// - an input end, the unit's operand at its position;
+// - a term, the items producing its input tensor nodes: a term's output, or
+//   the input end of a boundary input;
+// - an output end, the item producing its boundary tensor.
+// They depend on the derivation alone, not on the layouts.
+std::vector<std::vector<Read>> itemReads(const Skeleton &skeleton) {
+  const GeneralPlan &plan = skeleton.plan;
+  const SegmentGraph &graph = skeleton.graph;
+  unsigned numInputEnds = llvm::count_if(
+      graph.ends, [](const SegmentGraph::End &end) { return !end.isOutput; });
+  auto boundaryNode = [&](const SegmentGraph::End &end) {
+    return DerivationTensorOp(plan.tensors[end.tensor]).getOperation();
+  };
+  std::vector<std::vector<Read>> reads;
+  // Per tensor node, the item that produces it.
+  DenseMap<Operation *, unsigned> producerItem;
+  for (const SegmentGraph::End &end : graph.ends) {
+    if (end.isOutput)
+      continue;
+    producerItem[boundaryNode(end)] = reads.size();
+    reads.push_back({Read{Read::Kind::Operand, unsigned(end.position)}});
+  }
+  for (auto [index, term] : llvm::enumerate(plan.terms))
+    for (Value output : term->getResults())
+      for (Operation *user : output.getUsers())
+        if (isa<DerivationTensorOp>(user))
+          producerItem[user] = numInputEnds + index;
+  auto producerOf = [&](Operation *tensor) {
+    auto found = producerItem.find(tensor);
+    assert(found != producerItem.end() &&
+           "a tensor node is a term's output or a boundary input");
+    return Read{Read::Kind::Term, found->second};
+  };
+  for (GrammarTermOp term : plan.terms) {
+    std::vector<Read> &termReads = reads.emplace_back();
+    for (Value input : term.getInputs()) {
+      Read read = producerOf(input.getDefiningOp());
+      if (!llvm::is_contained(termReads, read))
+        termReads.push_back(read);
+    }
+  }
+  for (const SegmentGraph::End &end : graph.ends)
+    if (end.isOutput)
+      reads.push_back({producerOf(boundaryNode(end))});
+  return reads;
+}
+
 int64_t localBytes(const TensorAssignment &tensor, Type elementType) {
   return getLocalType(tensor, elementType).getNumElements() *
          elementBytesOf(elementType);
@@ -549,6 +599,13 @@ FailureOr<PricedPlan> SegmentPricer::price(const DerivationUnit &unit,
   }
   for (const CostCache::UnitEntry::Term &term : priced.terms)
     priced.cost += term.latency;
+  if (withSteps) {
+    std::vector<std::vector<Read>> reads = itemReads(skeleton);
+    assert(reads.size() == priced.terms.size() &&
+           "a plan's items are its ends and its derivation's terms");
+    for (auto [term, termReads] : llvm::zip_equal(priced.terms, reads))
+      term.reads = std::move(termReads);
+  }
   return priced;
 }
 

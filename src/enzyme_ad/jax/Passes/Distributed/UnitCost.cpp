@@ -9,6 +9,7 @@
 #include "mlir/Support/DebugStringHelper.h"
 #include "mlir/Transforms/RegionUtils.h"
 #include "stablehlo/dialect/StablehloOps.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/Support/FormatVariadic.h"
 
@@ -83,13 +84,15 @@ std::string unitPlansKey(UnitPlans unitPlans, const GuideUnitOptions &guide,
 }
 
 // `archive`'s answer for `unit` within `budget`, the byte budget doubled while
-// none fits, which leaves `budget` at the one that found it. Fails, with an
-// error at the unit's op, when a budget that holds every boundary tensor with
-// no mask digit held (lns::unheldBytes) has no plan: a plan that holds no mask
-// digit fits there, so that is a fault.
+// none fits, which leaves `budget` at the one that found it and counts each
+// doubling in `widenings`. Fails, with an error at the unit's op, when a
+// budget that holds every boundary tensor with no mask digit held
+// (lns::unheldBytes) has no plan: a plan that holds no mask digit fits there,
+// so that is a fault.
 FailureOr<const lns::ArchiveEntry *> widenedAnswer(lns::SparseArchive &archive,
                                                    const DerivationUnit &unit,
-                                                   lns::PathBudget &budget) {
+                                                   lns::PathBudget &budget,
+                                                   size_t &widenings) {
   assert(*budget.maxBytes > 0 && "a widened budget starts above zero bytes");
   constexpr int64_t most = std::numeric_limits<int64_t>::max();
   int64_t unheld = lns::unheldBytes(unit);
@@ -103,6 +106,7 @@ FailureOr<const lns::ArchiveEntry *> widenedAnswer(lns::SparseArchive &archive,
              << *budget.maxBytes
              << " bytes per device, where every mask digit can be unheld";
     budget.maxBytes = *budget.maxBytes > most / 2 ? most : *budget.maxBytes * 2;
+    ++widenings;
   }
 }
 
@@ -174,12 +178,35 @@ KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
   }
   bool frontierMode = unitPlans == UnitPlans::Guide && guide.frontiers;
   bool searchMode = unitPlans == UnitPlans::Sparse && sparse.archive;
-  if (succeeded(contract) && (frontierMode || searchMode)) {
-    FailureOr<CostCache::UnitEntry> priced =
-        frontierMode ? guideUnit(op, *contract)
-                     : sparseUnit(op, *contract, sparse.archive);
+  if (succeeded(contract) && frontierMode) {
+    FailureOr<CostCache::UnitEntry> priced = guideUnit(op, *contract);
     CostCache::UnitEntry entry =
         succeeded(priced) ? std::move(*priced) : rejected();
+    KernelCost cost{entry.latency, entry.rejection, /*cached=*/false};
+    cost.unit = std::move(entry);
+    return cost;
+  }
+  if (succeeded(contract) && searchMode) {
+    // A unit that has no derivation unit is rejected as a bad part. Once it
+    // has one, the deriver's failures (its ledger's atom key check included),
+    // a widening fault and a re-price disagreement are faults of the pricing,
+    // as is a failed check under `checkUnitPrices`: each is kept
+    // (pricingFault, checkFailure) for the search to fail on, and the entry
+    // is rejected, never cached.
+    FailureOr<DerivationUnit> unit = getDerivationUnit(op, *contract);
+    FailureOr<CostCache::UnitEntry> priced = failure();
+    if (succeeded(unit)) {
+      priced = sparseUnit(op, *unit, sparse.archive);
+      if (failed(priced) && !firstPricingFault)
+        firstPricingFault = errors.str();
+    }
+    bool checkFailed = succeeded(priced) && checkUnitPrices &&
+                       priced->segmentPlan &&
+                       failed(checkSparseUnit(op, *contract, *priced));
+    if (checkFailed && !firstCheckFailure)
+      firstCheckFailure = errors.str();
+    CostCache::UnitEntry entry =
+        succeeded(priced) && !checkFailed ? std::move(*priced) : rejected();
     KernelCost cost{entry.latency, entry.rejection, /*cached=*/false};
     cost.unit = std::move(entry);
     return cost;
@@ -200,9 +227,8 @@ KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
     FailureOr<CostCache::UnitEntry> planned =
         unitPlans == UnitPlans::Explored ? exploreUnit(op, *contract, reading)
         : unitPlans == UnitPlans::Guide  ? solveGuideUnit(op, *contract)
-        : unitPlans == UnitPlans::Sparse
-            ? sparseUnit(op, *contract, /*archive=*/nullptr)
-            : planUnit(op, *contract, *key);
+        : unitPlans == UnitPlans::Sparse ? solveSparseUnit(op, *contract)
+                                         : planUnit(op, *contract, *key);
     entry = succeeded(planned) ? std::move(*planned) : rejected();
     cache.insertUnit(*key, *entry);
   }
@@ -420,12 +446,25 @@ KernelCostQuery::checkSolvedGuideUnit(Operation *op,
   return success();
 }
 
+void KernelCostQuery::setSparseArchive(lns::SparseArchive &archive) {
+  assert(unitPlans == UnitPlans::Sparse && "only sparse units read an archive");
+  assert(&archive.getDeriver().getQuery() == this &&
+         "the archive's deriver prices at this query's links");
+  sparse.archive = &archive;
+}
+
 FailureOr<CostCache::UnitEntry>
-KernelCostQuery::sparseUnit(Operation *op, const TermAssignment &contract,
-                            lns::SparseArchive *archive) {
+KernelCostQuery::solveSparseUnit(Operation *op,
+                                 const TermAssignment &contract) {
   FailureOr<DerivationUnit> unit = getDerivationUnit(op, contract);
   if (failed(unit))
     return failure();
+  return sparseUnit(op, *unit, /*archive=*/nullptr);
+}
+
+FailureOr<CostCache::UnitEntry>
+KernelCostQuery::sparseUnit(Operation *op, const DerivationUnit &unit,
+                            lns::SparseArchive *archive) {
   CostCache::UnitEntry entry;
   entry.source = CostCache::UnitEntry::Source::Sparse;
   // As guideBudget: below the unit's unreplicated tile no layout fits.
@@ -436,6 +475,9 @@ KernelCostQuery::sparseUnit(Operation *op, const TermAssignment &contract,
                       " times its unreplicated tile fits no layout";
     return entry;
   }
+  double start = lns::processSeconds();
+  llvm::scope_exit countSeconds(
+      [&] { sparseStats.seconds += lns::processSeconds() - start; });
   // Solve mode's deriver and archive are the unit's alone, so its first
   // answer reads no ledger or skeleton another unit filled.
   std::unique_ptr<lns::SparseDeriver> ownDeriver;
@@ -445,20 +487,21 @@ KernelCostQuery::sparseUnit(Operation *op, const TermAssignment &contract,
     ownArchive = std::make_unique<lns::SparseArchive>(*ownDeriver);
     archive = ownArchive.get();
   }
-  lns::PathBudget budget = lns::tileBudget(*unit, sparse.budgetDoublings);
+  lns::PathBudget budget = lns::tileBudget(unit, sparse.budgetDoublings);
   FailureOr<const lns::ArchiveEntry *> answer =
-      widenedAnswer(*archive, *unit, budget);
+      widenedAnswer(*archive, unit, budget, sparseStats.widenings);
   if (failed(answer))
     return failure();
+  ++sparseStats.answers;
 
   // The archived entry keeps the price alone; the terms, with their
   // relayouts' steps, come from pricing its plan again through the deriver's
   // ledger, which knows every atom.
   lns::SparseDeriver &deriver = archive->getDeriver();
-  const Skeleton &skeleton = deriver.skeleton(*unit, (*answer)->skeleton);
-  SegmentPlan plan = archive->planFor(*unit, **answer);
+  const Skeleton &skeleton = deriver.skeleton(unit, (*answer)->skeleton);
+  SegmentPlan plan = archive->planFor(unit, **answer);
   FailureOr<lns::PricedPlan> priced = deriver.pricer().price(
-      *unit, skeleton, plan.layouts, budget, /*withSteps=*/true);
+      unit, skeleton, plan.layouts, budget, /*withSteps=*/true);
   if (failed(priced))
     return failure();
   std::string planText = formatSegmentPlan(skeleton, plan);

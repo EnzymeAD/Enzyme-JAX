@@ -37,10 +37,18 @@
 // SPARSE_BUDGET: error: distributed-search-strategies: unit-budget-doublings 63 is outside -62 to 62
 
 // Under the sparse path the guide's own options are ignored, with a warning,
-// and the budget doublings are not; the LNS does not run it yet.
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns unit-plans=sparse unit-budget-doublings=2 finish-level=2 path-prune=off" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SPARSE_LNS
+// and the budget doublings, the unit price check and the atom keys are not.
+// RUN: enzymexlamlir-opt --distributed-search-strategies="strategy=lns unit-plans=sparse unit-budget-doublings=2 finish-level=2 path-prune=off check-unit-prices=true atom-key=check" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SPARSE_LNS
 // SPARSE_LNS: warning: distributed-search-strategies: strategy=lns ignores finish-level, path-prune{{$}}
-// SPARSE_LNS: error: distributed-search-strategies: not yet implemented: strategy=lns with unit-plans=sparse
+
+// Outside the sparse path the unit price check and the atom keys are
+// ignored, with a warning.
+// RUN: enzymexlamlir-opt --distributed-search-strategies="strategy=lns check-unit-prices=true atom-key=off" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SPARSE_ONLY
+// SPARSE_ONLY: warning: distributed-search-strategies: strategy=lns ignores check-unit-prices, atom-key{{$}}
+
+// An unknown atom-key mode.
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns unit-plans=sparse atom-key=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_ATOM_KEY
+// UNKNOWN_ATOM_KEY: error: distributed-search-strategies: unknown atom-key 'sometimes' (known: on, off, check)
 
 // An unknown part-cache mode.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns part-cache=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_PART_CACHE

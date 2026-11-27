@@ -1748,6 +1748,10 @@ struct DistributedSearchStrategiesPass
                 sparseUnitOptionsError(SparseUnitOptions{unitBudgetDoublings}))
           return moduleOp.emitError()
                  << "distributed-search-strategies: " << *error;
+      if (!lns::parseKeyReduction(atomKey))
+        return moduleOp.emitError()
+               << "distributed-search-strategies: unknown atom-key '" << atomKey
+               << "' (known: on, off, check)";
       if (!parsePathPrune(pathPrune))
         return moduleOp.emitError()
                << "distributed-search-strategies: unknown path-prune '"
@@ -1815,7 +1819,10 @@ struct DistributedSearchStrategiesPass
       noteIgnored(maxDecisionExtent);
       noteIgnored(checkParts);
       noteIgnored(dumpCandidates);
-      noteIgnored(checkUnitPrices);
+      if (unitPlansSource != UnitPlans::Sparse) {
+        noteIgnored(checkUnitPrices);
+        noteIgnored(atomKey);
+      }
       if (unitPlansSource != UnitPlans::Guide &&
           unitPlansSource != UnitPlans::Sparse)
         noteIgnored(unitBudgetDoublings);
@@ -1851,6 +1858,7 @@ struct DistributedSearchStrategiesPass
       noteIgnored(pathTables);
       noteIgnored(pathTermKey);
       noteIgnored(unitEstimates);
+      noteIgnored(atomKey);
     }
     if (!ignored.empty())
       moduleOp.emitWarning()
@@ -1879,12 +1887,6 @@ struct DistributedSearchStrategiesPass
     options.settings.destroys = *lns::parseDestroyKinds(lnsDestroys, error);
     options.settings.repairs = *lns::parseRepairKinds(lnsRepairs, error);
     options.units.plans = *parseUnitPlans(unitPlans);
-    if (options.units.plans == UnitPlans::Sparse) {
-      moduleOp.emitError() << "distributed-search-strategies: not yet "
-                              "implemented: strategy=lns with "
-                              "unit-plans=sparse (the search's archive)";
-      return signalPassFailure();
-    }
     options.units.budgetDoublings = unitBudgetDoublings;
     options.units.finishLevel = finishLevel;
     options.units.frontier.samples = frontierSamples;
@@ -1895,6 +1897,10 @@ struct DistributedSearchStrategiesPass
     options.units.tables = *parseTableReuse(pathTables);
     options.units.termKey = *parseTermKey(pathTermKey);
     options.units.estimates = *lns::parseUnitEstimates(unitEstimates);
+    options.units.checkUnitPrices = checkUnitPrices;
+    lns::KeyReduction keyReduction = *lns::parseKeyReduction(atomKey);
+    options.units.atomKeys = {keyReduction, keyReduction, keyReduction,
+                              keyReduction};
 
     // The same search-wide logs as MCTS writes, before the search: the
     // candidate logs read the logging ids the logical-axes log stamps.

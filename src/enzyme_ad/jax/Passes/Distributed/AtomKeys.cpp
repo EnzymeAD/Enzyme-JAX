@@ -11,6 +11,16 @@
 
 namespace mlir::enzyme::distributed::lns {
 
+std::optional<KeyReduction> parseKeyReduction(StringRef text) {
+  if (text == "on")
+    return KeyReduction::On;
+  if (text == "off")
+    return KeyReduction::Off;
+  if (text == "check")
+    return KeyReduction::Check;
+  return std::nullopt;
+}
+
 namespace {
 
 bool reduces(KeyReduction reduction) { return reduction != KeyReduction::Off; }

@@ -68,6 +68,17 @@ public:
   // from choosePlan in UnitPlan.h, a guide plan from its mask frontier or
   // its guide store's solve, a sparse plan from the sparse deriver).
   struct UnitEntry {
+    // What a term reads: an operand of the unit's op, by position, or an
+    // earlier term of the plan, by index into `terms`.
+    struct Read {
+      enum class Kind { Operand, Term };
+      Kind kind;
+      unsigned index;
+
+      bool operator==(const Read &other) const {
+        return kind == other.kind && index == other.index;
+      }
+    };
     // One term of the plan, in IR order.
     struct Term {
       // A fixed or sparse plan's term kind, or for a guide plan `run` (one
@@ -87,6 +98,12 @@ public:
       // A relayout's collective plan (CollectiveEntry::steps); null for
       // other terms and for a relayout that moves nothing.
       std::shared_ptr<const std::vector<PrimitiveStep>> steps;
+      // What the term waits on, set for a sparse plan, whose derivation may
+      // read several operands or branch; empty for a term that reads nothing.
+      // Either every term of a plan has reads or none does. None for a
+      // chain: each term reads the one before it, the first the unit's
+      // operand.
+      std::optional<std::vector<Read>> reads;
     };
     // Where the plan came from. An explored unit has no terms and no refined
     // key: its plan is entry `exploreEntry` of the frontier of `exploreKey`,

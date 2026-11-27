@@ -49,6 +49,10 @@ enum class KeyReduction {
   Check,
 };
 
+// `atom-key` option values: "on", "off" and "check". Returns nullopt for any
+// other text.
+std::optional<KeyReduction> parseKeyReduction(StringRef text);
+
 // The reductions a key applies. Each is On by default.
 struct AtomKeyOptions {
   // Term keys: held batch digits contribute only through the local shape.

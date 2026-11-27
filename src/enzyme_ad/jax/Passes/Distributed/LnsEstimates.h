@@ -45,6 +45,10 @@
 //   digit, or on the mesh digit's own link when no group is. A unit the store
 //   finds unreadable before or after the addition contributes nothing, as
 //   every unit does under UnitEstimates::None: the rollout judges it.
+// - Units under UnitPlans::Fixed or Sparse. A derivation unit is read through
+//   the median part cache as any kernel is: under Sparse, the median query's
+//   archive answers each mask it meets once, its first answer computed on a
+//   miss, and the part cache keeps it per placement.
 // - Unpriceable. An op whose part can't be priced (a rejected kernel, a unit
 //   its fixed plan refuses or whose read fails, an unplannable
 //   collective) makes the gain -inf, so a repair never picks it, without
@@ -147,9 +151,9 @@ struct EstimateSources {
   PartCache &median;
   // The factors leaf bindings are written with.
   LeafFactors &factors;
-  // How the search prices units: under UnitPlans::Fixed a unit is read
-  // through `median`, under UnitPlans::Guide through `unitCharges`, or not at
-  // all without one.
+  // How the search prices units: under UnitPlans::Fixed or Sparse a unit is
+  // read through `median`, under UnitPlans::Guide through `unitCharges`, or
+  // not at all without one.
   UnitPlans units;
   // Where every gain computed (GainEstimator::terms) is counted; null counts
   // nothing.
@@ -163,11 +167,11 @@ struct EstimateSources {
 
 // One op's estimated time per occurrence, in nanoseconds.
 struct OpEstimate {
-  // The kernel's time; a fixed-plan unit's dft and twiddle terms, a guide
+  // The kernel's time; a fixed or sparse plan's non-relayout terms, a guide
   // unit's charge-store kernel. 0 for an edge.
   double kernel;
   // The communication events the op's part expands to (an edge's steps, a
-  // fixed-plan unit's relayout terms' steps), each timed alone; a guide
+  // fixed or sparse plan's relayout terms' steps), each timed alone; a guide
   // unit's charges (ChargeStore::exposed).
   double exposed;
   // False for a guide unit the charge store finds unreadable, which has no
@@ -244,11 +248,11 @@ private:
   // terms() without counting it.
   FailureOr<GainTerms> uncountedTerms(Digit digit, unsigned group);
   FailureOr<Estimate> kernelEstimate(size_t index, PlanRead &read);
-  // A derivation unit's estimate. Under UnitPlans::Fixed it is read as any
-  // kernel is, its terms and relayouts summed. Under UnitPlans::Guide it is
-  // read from the charge store (guideUnitEstimate), or is {0, 0} without one:
-  // reading it through the median part cache would build a mask frontier per
-  // hypothetical mask.
+  // A derivation unit's estimate. Under UnitPlans::Fixed or Sparse it is read
+  // as any kernel is, its terms and relayouts summed. Under UnitPlans::Guide
+  // it is read from the charge store (guideUnitEstimate), or is {0, 0}
+  // without one: reading it through the median part cache would build a mask
+  // frontier per hypothetical mask.
   FailureOr<Estimate> unitEstimate(size_t index, PlanRead &read);
   // The charge store's kernel and exposed time of the unit at the plan's
   // first-fit binding, each mask digit on meshDigitLink.

@@ -10,6 +10,7 @@
 
 #include "mlir/Support/DebugStringHelper.h"
 
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -73,10 +74,12 @@ private:
 
   void addStep(Step::Kind kind, Operation *op, unsigned instance,
                ValueRange operands) {
-    Step step{kind, op, instance, {}};
+    Step step{kind, op, instance, {}, {}};
     for (Value operand : operands) {
       Producer producer = producerOf(operand, instance);
-      if (!llvm::is_contained(step.inputs, producer))
+      auto found = llvm::find(step.inputs, producer);
+      step.operandInputs.push_back(found - step.inputs.begin());
+      if (found == step.inputs.end())
         step.inputs.push_back(producer);
     }
     steps[{instance, op}] = order.steps.size();
@@ -243,9 +246,10 @@ CommEvent commEventOf(const Machine &machine, const PrimitiveStep &primitive,
 namespace {
 
 // Builds the events step by step, keeping each step's output events: the
-// events a reader of the step waits on. A kernel's or unit's output is its
-// last event, an edge's its last step, and an identity edge's the output of
-// what it reads.
+// events a reader of the step waits on. A kernel's output is its last event,
+// a unit's its last event in a chain-shaped plan or else the output of its
+// unread terms (addUnitTerms), an edge's its last step, and an identity
+// edge's the output of what it reads.
 class EventBuilder {
 public:
   EventBuilder(const ProgramOrder &order, const LeafParts &parts,
@@ -316,11 +320,10 @@ private:
   // reader of the chain's result waits on, `inputs` for a null or empty chain.
   //
   // The chain moves one tensor, so it has at most one input event. An edge
-  // reads one producer. A unit's relayout reads the event before it, or the
-  // kernel's inputs when it is the first term; that holds because every unit
-  // today has one operand. A unit with several operands would have to chain
-  // each relayout from its own tensor's producer rather than from all of the
-  // kernel's inputs.
+  // reads one producer. A unit's relayout reads what its term reads: the
+  // event before it in a chain-shaped plan (the kernel's inputs for the
+  // first term, which holds for a unit with one operand), or the one tensor
+  // its reads name (addUnitTerms).
   SmallVector<unsigned>
   addChain(unsigned step, std::optional<unsigned> term,
            const std::shared_ptr<const std::vector<PrimitiveStep>> &chain,
@@ -356,7 +359,12 @@ private:
 
     const CostCache::UnitEntry &unit = *part.cost.unit;
     assert(!unit.terms.empty() &&
-           "events read a unit's terms, which fixed and guide plans have");
+           "events read a unit's terms, which fixed, guide and sparse plans "
+           "have");
+    if (unit.terms.front().reads) {
+      outputs.push_back(addUnitTerms(index, step, unit, bytes));
+      return std::nullopt;
+    }
     for (auto [term, entry] : llvm::enumerate(unit.terms)) {
       if (entry.kind == "relayout") {
         inputs = addChain(index, term, entry.steps, std::move(inputs));
@@ -367,6 +375,62 @@ private:
     }
     outputs.push_back(std::move(inputs));
     return std::nullopt;
+  }
+
+  // The events of `unit`'s terms, each waiting on what its reads name: the
+  // output events of an operand's producer or of an earlier term. Returns
+  // the unit's output event: the last event of the one term no other term
+  // reads, or a join of no time waiting on those of several such terms (a
+  // unit with several results), since a reader's relayout reads one event.
+  SmallVector<unsigned> addUnitTerms(unsigned index,
+                                     const ProgramOrder::Step &step,
+                                     const CostCache::UnitEntry &unit,
+                                     double bytes) {
+    // A unit is a singleton kernel, so its op reads the body's arguments,
+    // which are the kernel's operands.
+    Operation *op =
+        &cast<DistributedKernelOp>(step.op).getBody().front().front();
+    SmallVector<SmallVector<unsigned>> termOutputs;
+    llvm::BitVector isRead(unit.terms.size());
+    for (auto [term, entry] : llvm::enumerate(unit.terms)) {
+      assert(entry.reads && "a plan's terms all name their reads, or none");
+      SmallVector<unsigned> waits;
+      auto waitOn = [&](ArrayRef<unsigned> events) {
+        for (unsigned event : events)
+          if (!llvm::is_contained(waits, event))
+            waits.push_back(event);
+      };
+      for (const CostCache::UnitEntry::Read &read : *entry.reads) {
+        if (read.kind == CostCache::UnitEntry::Read::Kind::Term) {
+          assert(read.index < term && "a term reads earlier terms");
+          waitOn(termOutputs[read.index]);
+          isRead.set(read.index);
+          continue;
+        }
+        unsigned operand =
+            cast<BlockArgument>(op->getOperand(read.index)).getArgNumber();
+        const Producer &producer = step.inputs[step.operandInputs[operand]];
+        if (!producer.isProgramInput())
+          waitOn(outputs[*producer.step]);
+      }
+      if (entry.kind == "relayout") {
+        termOutputs.push_back(
+            addChain(index, term, entry.steps, std::move(waits)));
+        continue;
+      }
+      termOutputs.push_back({addEvent(
+          index, term, KernelEvent{entry.latency, bytes, std::move(waits)})});
+    }
+    SmallVector<unsigned> unitOutputs;
+    for (auto [term, events] : llvm::enumerate(termOutputs))
+      if (!isRead.test(term))
+        for (unsigned event : events)
+          if (!llvm::is_contained(unitOutputs, event))
+            unitOutputs.push_back(event);
+    if (unitOutputs.size() <= 1)
+      return unitOutputs;
+    return {addEvent(index, std::nullopt,
+                     KernelEvent{0, 0, std::move(unitOutputs)})};
   }
 
   std::optional<std::string> addEdge(unsigned index,

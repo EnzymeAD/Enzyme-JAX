@@ -18,6 +18,7 @@
 namespace mlir::enzyme::distributed {
 
 class UnitExplorer;
+struct DerivationUnit;
 struct MaterializedPlan;
 namespace lns {
 class MaskFrontiers;
@@ -263,9 +264,11 @@ struct SparseUnitOptions {
   // Within -62 to 62.
   int budgetDoublings = 1;
   // - Set: search mode, each unit's answer read from the search's archive at
-  //   its links. The archive must outlive the query. The unit level of the
-  //   cache is bypassed, since an archived plan improves while the archive
-  //   lives.
+  //   its links (set through KernelCostQuery::setSparseArchive, since the
+  //   archive's deriver prices through the query). The archive must outlive
+  //   the query's last price. The unit level of the cache is bypassed, since
+  //   an answer depends on what the deriver's ledger met before, so it is not
+  //   a function of the unit cache key.
   // - Null: solve mode, each unit's first answer from a deriver built for it
   //   alone, so that the answer is a function of its unit cache key and is
   //   cached there.
@@ -389,11 +392,11 @@ class KernelCostQuery {
 public:
   // A non-empty `dumpKernelModulesTo` has each kernel lowered on a cache miss
   // written there (dumpKernelModule). `checkUnitPrices` has each explored
-  // unit's price, and each guide or sparse unit's in solve mode, checked
-  // against its plan priced part by part, which fails the unit's pricing on a
-  // difference. Collectives are priced at the mesh's own cost parameters
-  // (meshCostParamsFromPhysicalMesh).
-  // `guide` is read under UnitPlans::Guide, `sparse` under UnitPlans::Sparse.
+  // unit's price, each guide unit's in solve mode and each sparse unit's,
+  // checked against its plan priced part by part, which fails the unit's
+  // pricing on a difference. Collectives are priced at the mesh's own cost
+  // parameters (meshCostParamsFromPhysicalMesh). `guide` is read under
+  // UnitPlans::Guide, `sparse` under UnitPlans::Sparse.
   explicit KernelCostQuery(CostSetup setup,
                            llvm::StringRef dumpKernelModulesTo = "",
                            UnitPlans unitPlans = UnitPlans::Fixed,
@@ -429,11 +432,35 @@ public:
     size_t widenings = 0;
   };
   const GuideSolveStats &getGuideSolveStats() const { return guideSolveStats; }
-  // The first failure of the check of a unit solved in solve mode
-  // (`checkUnitPrices`), if any; such a failure is a fault of the pricing
-  // itself rather than of the unit.
+  // What the sparse deriver has done for this query: units it answered (in
+  // search mode, every read, so a unit read again, as a part-cache=check
+  // re-read does, counts again; in solve mode, every unit cache miss), the
+  // budget doublings their answers took, again at each answer, and the CPU
+  // seconds those answers and their terms took.
+  struct SparseStats {
+    size_t answers = 0;
+    size_t widenings = 0;
+    double seconds = 0;
+  };
+  const SparseStats &getSparseStats() const { return sparseStats; }
+  // Puts the query in search mode under UnitPlans::Sparse: each unit is
+  // answered from `archive`, whose deriver must price through this query, so
+  // that the archive's answers are at its links. Set before the first price;
+  // the archive must outlive the query's last price.
+  void setSparseArchive(lns::SparseArchive &archive);
+  // The first failure, if any, of the check of a guide unit solved in solve
+  // mode or of a sparse unit (`checkUnitPrices`). Such a failure is a fault of
+  // the pricing itself rather than of the unit.
   const std::optional<std::string> &checkFailure() const {
     return firstCheckFailure;
+  }
+  // The first failure, if any, of sparseUnit in search mode for a unit that
+  // has a derivation unit: the deriver's (its ledger's atom key check
+  // included), a widening fault or a re-price disagreement. Like a check
+  // failure, it is a fault of the pricing itself, whereas a refusal is a
+  // property of the unit.
+  const std::optional<std::string> &pricingFault() const {
+    return firstPricingFault;
   }
 
   // The cost of `kernel`, whose slots `reading` gives (meshFromKernel). A
@@ -569,25 +596,29 @@ private:
   LogicalResult checkSolvedGuideUnit(Operation *op,
                                      const TermAssignment &contract,
                                      const CostCache::UnitEntry &entry);
-  // The unit whose body op is `op` priced by the sparse deriver at
-  // `contract`: `archive`'s answer for its derivation unit, or in solve mode
-  // (null `archive`) the first answer of a deriver and archive built for it
-  // alone.
+  // The unit `unit`, whose body op is `op`, priced by the sparse deriver:
+  // `archive`'s answer for it, or in solve mode (null `archive`) the first
+  // answer of a deriver and archive built for it alone.
   // - Budget: its lns::tileBudget at the budget doublings, which is floored
   //   at the largest boundary tensor's tile at the contract.
   // - Widening: while no plan fits, the byte budget doubles, up to its
   //   largest value, where finding none is a fault.
   // - Refusal: with negative budget doublings, as guideUnit's.
   // The entry's terms are the answer's plan priced again with its relayouts'
-  // steps. Fails, with errors emitted, when the unit has no derivation unit,
-  // the deriver fails, no plan fits even the largest budget, or the terms'
-  // price disagrees with the archived one.
+  // steps. Fails, with errors emitted, when the deriver fails, no plan fits
+  // even the largest budget, or the terms' price disagrees with the archived
+  // one.
   FailureOr<CostCache::UnitEntry> sparseUnit(Operation *op,
-                                             const TermAssignment &contract,
+                                             const DerivationUnit &unit,
                                              lns::SparseArchive *archive);
-  // The debug check of a sparse unit priced in solve mode
-  // (`checkUnitPrices`): its plan text priced afresh, on a skeleton, ledger
-  // and pricer of its own, agrees with its price. Emits an error on failure.
+  // sparseUnit in solve mode for the unit whose body op `op` reads
+  // `contract`. Fails, with errors emitted, also when it has no derivation
+  // unit.
+  FailureOr<CostCache::UnitEntry>
+  solveSparseUnit(Operation *op, const TermAssignment &contract);
+  // The debug check of a sparse unit (`checkUnitPrices`): its plan text priced
+  // afresh, on a skeleton, ledger and pricer of its own, agrees with its price.
+  // Emits an error on failure.
   LogicalResult checkSparseUnit(Operation *op, const TermAssignment &contract,
                                 const CostCache::UnitEntry &entry);
   // The plan of the unit whose body op is `op` (choosePlan) and the prices of
@@ -613,7 +644,9 @@ private:
   size_t keysAtFirstUse = 0;
   UnitExploreStats stats;
   GuideSolveStats guideSolveStats;
+  SparseStats sparseStats;
   std::optional<std::string> firstCheckFailure;
+  std::optional<std::string> firstPricingFault;
 };
 
 } // namespace mlir::enzyme::distributed
