@@ -232,6 +232,8 @@ priceNormalized(const NormalizedCollective &normalized,
   cached = false;
   CostCache::CollectiveEntry entry;
   std::string reason;
+  // Canonical relayout patterns rely on this planning without a PlanBudget
+  // (UnitChangePatterns::of).
   std::optional<std::vector<PrimitiveStep>> chain =
       plan(normalized, params, reason);
   if (chain) {

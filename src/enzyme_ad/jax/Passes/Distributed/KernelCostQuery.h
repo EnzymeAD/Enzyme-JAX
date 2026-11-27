@@ -164,7 +164,8 @@ std::optional<PathPrune> parsePathPrune(llvm::StringRef text);
 
 // How a path solve's pricing keys the relayouts it prices (lns::PathPricing).
 // Every mode gives the same prices and steps while a relayout's price doesn't
-// depend on which positions its mask digits hold (see ChangePattern).
+// depend on which positions its mask digits hold, or on which digits of an
+// axis hold them (see ChangePattern).
 enum class RelayoutKey {
   // By the relayout's ChangePattern: one form and one price per pattern.
   On,
@@ -172,8 +173,9 @@ enum class RelayoutKey {
   Off,
   // On, and also by its full key for every relayout whose tensors differ
   // from those its pattern's form was built from, once per pattern, full key
-  // and setting, failing at the unit where the two forms' prices or steps
-  // differ, or only one of them moves nothing.
+  // and setting, failing at the unit where the two forms' prices differ,
+  // their steps differ though the two relayouts differ only in positions, or
+  // only one of them moves nothing.
   Check,
 };
 

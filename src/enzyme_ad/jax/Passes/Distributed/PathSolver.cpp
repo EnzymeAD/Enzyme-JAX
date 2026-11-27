@@ -1,5 +1,6 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/PathSolver.h"
 
+#include "src/enzyme_ad/jax/Dialect/Distributed/CollectiveDecomposer.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 
@@ -191,8 +192,8 @@ RelayoutForms::form(KernelCostQuery &query, const TensorAssignment &from,
 
 FailureOr<const RelayoutForms::PatternForm *>
 RelayoutForms::form(KernelCostQuery &query, const ChangePattern &pattern,
-                    TensorsFn tensors, const TermMesh &termMesh,
-                    Type elementType, Operation *op) {
+                    const ChangePattern &positional, TensorsFn tensors,
+                    const TermMesh &termMesh, Type elementType, Operation *op) {
   auto found = patternForms.find(pattern);
   if (found != patternForms.end())
     return &found->second;
@@ -206,7 +207,7 @@ RelayoutForms::form(KernelCostQuery &query, const ChangePattern &pattern,
   assert((!*built || (*built)->pieces.empty()) &&
          "a relayout keyed by its pattern has no indivisible pieces");
   PatternForm patternForm{std::move(*built),
-                          keyOf(from, to, termMesh, elementType)};
+                          keyOf(from, to, termMesh, elementType), positional};
   return &patternForms.emplace(pattern, std::move(patternForm)).first->second;
 }
 
@@ -240,6 +241,31 @@ unsigned RelayoutForms::context(const FlatPlanUnit &unit, bool isOutput) {
   return contexts.try_emplace(std::move(key), contexts.size()).first->second;
 }
 
+namespace {
+
+// The most mask digits whose same-axis order a ChangePattern makes canonical;
+// a larger unit keeps mesh-digit order, which is sound but not canonical.
+// plan() keeps every combination of component variants while their product
+// is within kMaxVariantCombinations. A component is two or more moved mask
+// digits (mesh atoms tied by partners) and offers at most three variants: the
+// half-split, the path closure and one conjugation, since only a path's start
+// is a plain gather unit and a relayout has no all-reduce. With d moved digits
+// the product is therefore at most 3^(d / 2), and at this bound no trim drops
+// a variant by component order.
+constexpr size_t kMaxSameAxisDigits = 6;
+
+constexpr size_t variantProductBound(size_t movedDigits) {
+  size_t bound = 1;
+  for (size_t component = 0; component < movedDigits / 2; ++component)
+    bound *= 3;
+  return bound;
+}
+static_assert(variantProductBound(kMaxSameAxisDigits) <=
+                  kMaxVariantCombinations,
+              "canonical same-axis order needs plan() to keep every variant");
+
+} // namespace
+
 UnitChangePatterns::UnitChangePatterns(const FlatPlanUnit &unit,
                                        RelayoutForms &forms)
     : unit(unit), forms(forms), meshDigitOrder(unit.maskDigits.size()) {
@@ -247,10 +273,51 @@ UnitChangePatterns::UnitChangePatterns(const FlatPlanUnit &unit,
   llvm::sort(meshDigitOrder, [&](size_t first, size_t second) {
     return unit.maskDigits[first] < unit.maskDigits[second];
   });
+  if (meshDigitOrder.size() > kMaxSameAxisDigits)
+    return;
+  auto axisOf = [&](size_t index) {
+    return unit.contract.mesh.digits[unit.maskDigits[meshDigitOrder[index]]]
+        .axis;
+  };
+  for (size_t first = 0; first < meshDigitOrder.size();) {
+    size_t end = first + 1;
+    while (end < meshDigitOrder.size() && axisOf(end) == axisOf(first))
+      ++end;
+    if (end - first > 1)
+      axisRuns.push_back({first, end});
+    first = end;
+  }
 }
 
-ChangePattern UnitChangePatterns::of(bool isOutput, const Layout &from,
-                                     const Layout &to) {
+namespace {
+
+// The labels of `from` and `to` over the mask digits taken in `order`: each
+// layout's holdings in that order, positions numbered by first appearance.
+void labelsInOrder(ArrayRef<size_t> order, const Layout &from, const Layout &to,
+                   SmallVectorImpl<int8_t> &labels) {
+  SmallVector<Position, 16> seen;
+  labels.clear();
+  for (const Layout *layout : {&from, &to}) {
+    for (size_t maskIndex : order) {
+      std::optional<Position> position = (*layout)[maskIndex];
+      if (!position) {
+        labels.push_back(-1);
+        continue;
+      }
+      auto found = llvm::find(seen, *position);
+      if (found == seen.end()) {
+        seen.push_back(*position);
+        found = std::prev(seen.end());
+      }
+      labels.push_back(static_cast<int8_t>(found - seen.begin()));
+    }
+  }
+}
+
+} // namespace
+
+ChangePattern UnitChangePatterns::positional(bool isOutput, const Layout &from,
+                                             const Layout &to) {
   // Interned on first use, so contexts get their ids in the order relayouts
   // first meet them.
   std::optional<unsigned> &context = contexts[isOutput];
@@ -258,21 +325,80 @@ ChangePattern UnitChangePatterns::of(bool isOutput, const Layout &from,
     context = forms.context(unit, isOutput);
   ChangePattern pattern;
   pattern.context = *context;
-  SmallVector<Position, 16> seen;
-  auto label = [&](std::optional<Position> position) -> int8_t {
-    if (!position)
-      return -1;
-    auto found = llvm::find(seen, *position);
-    if (found == seen.end()) {
-      seen.push_back(*position);
-      found = std::prev(seen.end());
-    }
-    return static_cast<int8_t>(found - seen.begin());
-  };
-  for (const Layout *layout : {&from, &to})
-    for (size_t maskIndex : meshDigitOrder)
-      pattern.labels.push_back(label((*layout)[maskIndex]));
+  labelsInOrder(meshDigitOrder, from, to, pattern.labels);
   return pattern;
+}
+
+// Same-axis order is exact for prices, not for steps:
+// - priceForm plans without a PlanBudget (priceNormalized), so plan() is an
+//   exact DP over step orders and component variants (CollectiveDecomposer.h,
+//   D6 and D13);
+// - under N1 that search space and every footprint are symmetric under
+//   permuting one axis's atoms, so the minimum is too, and only the argmin's
+//   tie-break among equal-cost chains depends on atom order. A pattern's form
+//   therefore prices a same-axis swap of its representative exactly, but may
+//   list other equal-cost steps;
+// - plan() truncates by order in two places, neither of which drops a
+//   candidate here. Trimming component variants to kMaxVariantCombinations
+//   by component order can't fire at the mask sizes canonicalized
+//   (kMaxSameAxisDigits). A step pool above kMaxSubsetPool gets its single
+//   steps and one maximal group chosen by unit order, but a relayout's
+//   all-gather pool is grouped whole, and a ready all-to-all pool's members
+//   place distinct local extent-2 digits whose product divides the element
+//   count, so its maximal group is the whole pool too.
+// The canonical labels are memoized by the positional ones, since a solve
+// asks for the same relayouts' patterns many times.
+ChangePattern UnitChangePatterns::canonical(const ChangePattern &positional) {
+  if (axisRuns.empty())
+    return positional;
+  auto [memo, inserted] = canonicalOf.try_emplace(positional);
+  if (!inserted)
+    return memo->second;
+  // Every order of each axis run's mask digits, as one odometer of
+  // permutations over the runs' slots; each slot list starts sorted and
+  // next_permutation leaves it sorted again when it wraps. The positional
+  // labels are already numbered by first appearance, so relabelling them in
+  // an order gives that order's labels.
+  ChangePattern least = positional;
+  size_t count = meshDigitOrder.size();
+  SmallVector<size_t, 8> slots =
+      llvm::to_vector<8>(llvm::seq<size_t>(0, count));
+  SmallVector<int8_t, 16> labels, seen;
+  while (true) {
+    size_t run = 0;
+    while (run < axisRuns.size() &&
+           !std::next_permutation(slots.begin() + axisRuns[run].first,
+                                  slots.begin() + axisRuns[run].second))
+      ++run;
+    if (run == axisRuns.size())
+      break;
+    labels.clear();
+    seen.clear();
+    for (size_t side : {0, 1}) {
+      for (size_t slot : slots) {
+        int8_t label = positional.labels[side * count + slot];
+        if (label < 0) {
+          labels.push_back(-1);
+          continue;
+        }
+        auto *found = llvm::find(seen, label);
+        if (found == seen.end()) {
+          seen.push_back(label);
+          found = std::prev(seen.end());
+        }
+        labels.push_back(static_cast<int8_t>(found - seen.begin()));
+      }
+    }
+    if (labels < least.labels)
+      least.labels = labels;
+  }
+  memo->second = least;
+  return least;
+}
+
+ChangePattern UnitChangePatterns::of(bool isOutput, const Layout &from,
+                                     const Layout &to) {
+  return canonical(positional(isOutput, from, to));
 }
 
 namespace {
@@ -319,63 +445,6 @@ FailureOr<double> PathPricing::priceByFullKey(const FlatPlanUnit &unit,
   return price;
 }
 
-namespace {
-
-// `pattern` with `unit`'s mask digits reordered within each physical axis to
-// the least labelling, labels renumbered by first appearance per order, as
-// (context, labels): same-axis order alone, the reduction ChangePattern
-// lacks. ChangePattern::labels lists the mask digits in mesh-digit order, and
-// a term mesh lists each axis's digits together, so they fall into one run
-// per axis.
-std::vector<int64_t> sameAxisCanonical(const FlatPlanUnit &unit,
-                                       const ChangePattern &pattern) {
-  SmallVector<size_t> meshDigits(unit.maskDigits);
-  llvm::sort(meshDigits);
-  size_t count = meshDigits.size();
-  auto axisOf = [&](size_t index) {
-    return unit.contract.mesh.digits[meshDigits[index]].axis;
-  };
-  SmallVector<std::pair<size_t, size_t>> runs;
-  for (size_t index = 0; index < count; ++index) {
-    if (runs.empty() || axisOf(runs.back().first) != axisOf(index))
-      runs.push_back({index, index});
-    runs.back().second = index + 1;
-  }
-  SmallVector<size_t> order = llvm::to_vector(llvm::seq<size_t>(0, count));
-  std::optional<std::vector<int64_t>> least;
-  while (true) {
-    std::vector<int64_t> candidate{pattern.context};
-    SmallVector<int8_t, 16> seen;
-    for (size_t side : {0, 1}) {
-      for (size_t slot : order) {
-        int8_t label = pattern.labels[side * count + slot];
-        if (label < 0) {
-          candidate.push_back(-1);
-          continue;
-        }
-        auto *found = llvm::find(seen, label);
-        if (found == seen.end()) {
-          seen.push_back(label);
-          found = std::prev(seen.end());
-        }
-        candidate.push_back(found - seen.begin());
-      }
-    }
-    if (!least || candidate < *least)
-      least = std::move(candidate);
-    size_t run = 0;
-    while (run < runs.size() &&
-           !std::next_permutation(order.begin() + runs[run].first,
-                                  order.begin() + runs[run].second))
-      ++run;
-    if (run == runs.size())
-      break;
-  }
-  return *least;
-}
-
-} // namespace
-
 void PathPricing::countRelayoutMiss(const FlatPlanUnit &unit,
                                     const TensorAssignment &from,
                                     const TensorAssignment &to, double price,
@@ -387,16 +456,18 @@ void PathPricing::countRelayoutMiss(const FlatPlanUnit &unit,
       relayoutAtomKey(from, to, unit.contract.mesh, unitElementType(unit),
                       linkClassesOf(query.getMeshParams(), unit.contract.mesh));
   counters.relayoutPriced(setting, std::move(key), price);
-  if (pattern)
-    counters.relayoutSameAxisPatterns.emplace(
-        setting, sameAxisCanonical(unit, *pattern));
+  if (pattern) {
+    std::vector<int64_t> labels{pattern->context};
+    llvm::append_range(labels, pattern->labels);
+    counters.relayoutSameAxisPatterns.emplace(setting, std::move(labels));
+  }
 }
 
 LogicalResult PathPricing::checkPattern(
     const FlatPlanUnit &unit, bool isOutput, const Layout &from,
     const Layout &to, RelayoutForms::TensorsFn tensors,
-    const ChangePattern &pattern, const RelayoutForms::PatternForm &patternForm,
-    double price) {
+    const ChangePattern &pattern, const ChangePattern &positional,
+    const RelayoutForms::PatternForm &patternForm, double price) {
   auto [fromTensor, toTensor] = tensors();
   Type elementType = unitElementType(unit);
   RelayoutForms::Key key = RelayoutForms::keyOf(
@@ -429,7 +500,11 @@ LogicalResult PathPricing::checkPattern(
   ArrayRef<PrimitiveStep> fullList = fullSteps
                                          ? ArrayRef<PrimitiveStep>(*fullSteps)
                                          : ArrayRef<PrimitiveStep>();
-  bool sameSteps = llvm::equal(patternList, fullList, sameStep);
+  // Only a relabelling of positions promises the same steps; a same-axis
+  // swap promises the same price. Both relayouts have the pattern's context.
+  bool relabelled =
+      patternForm.representativePositional.labels == positional.labels;
+  bool sameSteps = !relabelled || llvm::equal(patternList, fullList, sameStep);
   bool sameMoving = patternForm.form.has_value() == (*full)->has_value();
   if (*patternPrice == *fullPrice && sameSteps && sameMoving)
     return success();
@@ -448,22 +523,30 @@ LogicalResult PathPricing::checkPattern(
 FailureOr<PathPricing::Form>
 PathPricing::form(const FlatPlanUnit &unit, bool isOutput, const Layout &from,
                   const Layout &to, RelayoutForms::TensorsFn tensors) {
-  if (relayoutKey == RelayoutKey::Off) {
+  auto ownForm = [&]() -> FailureOr<Form> {
     auto [fromTensor, toTensor] = tensors();
     return forms->form(query, fromTensor, toTensor, unit.contract.mesh,
                        unitElementType(unit), unit.op);
-  }
+  };
+  if (relayoutKey == RelayoutKey::Off)
+    return ownForm();
   // Under Check, pricing the relayout compares its pattern's form with its
   // own.
   if (relayoutKey == RelayoutKey::Check &&
       failed(relayout(unit, isOutput, from, to, tensors)))
     return failure();
-  FailureOr<const RelayoutForms::PatternForm *> patternForm = forms->form(
-      query, UnitChangePatterns(unit, *forms).of(isOutput, from, to), tensors,
-      unit.contract.mesh, unitElementType(unit), unit.op);
+  // The pattern's form has this relayout's mesh atoms and steps only when the
+  // two differ by a relabelling of positions alone.
+  UnitChangePatterns patterns(unit, *forms);
+  ChangePattern positional = patterns.positional(isOutput, from, to);
+  FailureOr<const RelayoutForms::PatternForm *> patternForm =
+      forms->form(query, patterns.canonical(positional), positional, tensors,
+                  unit.contract.mesh, unitElementType(unit), unit.op);
   if (failed(patternForm))
     return failure();
-  return &(*patternForm)->form;
+  if ((*patternForm)->representativePositional.labels == positional.labels)
+    return &(*patternForm)->form;
+  return ownForm();
 }
 
 FailureOr<double> PathPricing::relayout(const FlatPlanUnit &unit, bool isOutput,
@@ -476,14 +559,16 @@ FailureOr<double> PathPricing::relayout(const FlatPlanUnit &unit, bool isOutput,
   }
   assert((!patterns || &patterns->getUnit() == &unit) &&
          "the patterns are the priced unit's");
-  ChangePattern pattern =
-      patterns ? patterns->of(isOutput, from, to)
-               : UnitChangePatterns(unit, *forms).of(isOutput, from, to);
+  std::optional<UnitChangePatterns> ownPatterns;
+  if (!patterns)
+    patterns = &ownPatterns.emplace(unit, *forms);
+  ChangePattern positional = patterns->positional(isOutput, from, to);
+  ChangePattern pattern = patterns->canonical(positional);
   auto found = patternPrices.find(pattern);
   if (found != patternPrices.end() && relayoutKey == RelayoutKey::On)
     return found->second;
   FailureOr<const RelayoutForms::PatternForm *> patternForm =
-      forms->form(query, pattern, tensors, unit.contract.mesh,
+      forms->form(query, pattern, positional, tensors, unit.contract.mesh,
                   unitElementType(unit), unit.op);
   if (failed(patternForm))
     return failure();
@@ -506,7 +591,7 @@ FailureOr<double> PathPricing::relayout(const FlatPlanUnit &unit, bool isOutput,
   }
   if (relayoutKey == RelayoutKey::Check &&
       failed(checkPattern(unit, isOutput, from, to, tensors, pattern,
-                          **patternForm, price)))
+                          positional, **patternForm, price)))
     return failure();
   return price;
 }

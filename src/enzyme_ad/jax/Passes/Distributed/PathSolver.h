@@ -63,14 +63,15 @@ inline constexpr llvm::StringLiteral kPlanFormHint =
 // empty `text`.
 FailureOr<Layout> parseLayout(StringRef text);
 
-// A relayout's key without the positions it moves: the path solver's changes,
-// enters and leaves of one context share a form and a price per pattern.
+// A relayout's key without the positions it moves, or which digits of a
+// physical axis move them: the path solver's changes, enters and leaves of one
+// context share a form and a price per pattern.
 //
-// Within a FlatPlanUnit a relayout's price and steps depend only on which mask
-// digits change and how (a position moves to another mask digit's, goes to
-// nothing, comes from nothing, or stays), on the payload, element type and
-// term mesh, and on the holdings no change touches, never on which positions
-// the mask digits hold:
+// Within a FlatPlanUnit a relayout's price depends only on which mask digits
+// change and how (a position moves to another mask digit's, goes to nothing,
+// comes from nothing, or stays), up to swapping mask digits of one physical
+// axis, on the payload, element type and term mesh, and on the holdings no
+// change touches, never on which positions the mask digits hold:
 // - getFlatPlanUnit refuses odd primes, so every position and mesh digit has
 //   extent 2 and a change's normal form has no indivisible pieces;
 // - the decomposer prices only mesh atoms and payload (CollectiveDecomposer.h,
@@ -78,22 +79,30 @@ FailureOr<Layout> parseLayout(StringRef text);
 //   and the mesh parameters;
 // - relabelling positions alike on both layouts keeps every mesh atom's roles
 //   and the payload, so two forms of one pattern differ only in the labels of
-//   their tile atoms, which no price reads.
+//   their tile atoms, which no price reads;
+// - swapping two mask digits of one physical axis alike on both layouts only
+//   moves roles between mesh atoms of that axis, of equal extent, and a
+//   footprint doesn't read which atoms of an axis a step uses (N1,
+//   CollectiveCost.h), so the two forms price alike, though their steps may
+//   be other chains of equal cost (UnitChangePatterns::of).
 // The claim breaks if a unit admits digits of mixed extent in one transformed
-// dimension, or if a price model charges local layout (packing, transposes,
-// contiguity); the pattern would then have to keep the moved positions'
-// places. RelayoutKey::Check compares each relayout's own form with its
-// pattern's.
+// dimension, if a price model charges local layout (packing, transposes,
+// contiguity), or if an axis's links stop being uniform (a ring or torus);
+// the pattern would then have to keep the moved positions' places or the
+// digits' order within an axis. RelayoutKey::Check compares each relayout's
+// own form with its pattern's.
 struct ChangePattern {
   // Everything else the relayout reads (element type, term mesh, side, that
   // side's dims, whether its contract tensor has its natural local order, the
   // holdings outside the mask and the mask's mesh digits), interned by
   // RelayoutForms::context.
   unsigned context = 0;
-  // Per mask digit in mesh-digit order, `from`'s holding, then `to`'s: -1 for
-  // nothing, else the position's index of first appearance across the two.
-  // Indexed by mesh digit, not by the unit's mask-digit order, which a
-  // frontier's solving unit sets by canonical slots.
+  // Per mask digit, `from`'s holding, then `to`'s: -1 for nothing, else the
+  // position's index of first appearance across the two. The mask digits are
+  // in mesh-digit order but for those of one physical axis, which are in the
+  // order that gives the least labels (UnitChangePatterns::of). Indexed by
+  // mesh digit, not by the unit's mask-digit order, which a frontier's
+  // solving unit sets by canonical slots.
   SmallVector<int8_t, 16> labels;
 
   bool operator<(const ChangePattern &other) const {
@@ -112,8 +121,9 @@ struct ChangePattern {
 //   different contracts, such as a guide store's stand-ins, share a form
 //   whenever they relay the same tensors on the same term mesh;
 // - by ChangePattern (RelayoutKey::On and Check): the first relayout met with
-//   a pattern supplies the form every later relayout with the pattern reads,
-//   built from its own tensors.
+//   a pattern supplies the form every later relayout with the pattern prices,
+//   built from its own tensors, so its mesh atoms may be other digits of the
+//   same axes than a later relayout's.
 // A form that fails to build isn't kept. Not thread-safe.
 class RelayoutForms {
 public:
@@ -123,10 +133,12 @@ public:
   static Key keyOf(const TensorAssignment &from, const TensorAssignment &to,
                    const TermMesh &termMesh, Type elementType);
 
-  // A pattern's form, and the full key of the relayout it was built from.
+  // A pattern's form, and the full key and positional pattern
+  // (UnitChangePatterns::positional) of the relayout it was built from.
   struct PatternForm {
     std::optional<NormalizedCollective> form;
     Key representative;
+    ChangePattern representativePositional;
   };
   // Builds the relayout's tensors, (from, to): called only to build a form,
   // under RelayoutKey::Check to compare one, or with the setup's key counters
@@ -141,10 +153,11 @@ public:
   form(KernelCostQuery &query, const TensorAssignment &from,
        const TensorAssignment &to, const TermMesh &termMesh, Type elementType,
        Operation *op);
-  // The form of `pattern`, built from `tensors` when the pattern is new. As
-  // above otherwise.
+  // The form of `pattern`, built from `tensors` when the pattern is new, the
+  // relayout's positional pattern being `positional`. As above otherwise.
   FailureOr<const PatternForm *>
-  form(KernelCostQuery &query, const ChangePattern &pattern, TensorsFn tensors,
+  form(KernelCostQuery &query, const ChangePattern &pattern,
+       const ChangePattern &positional, TensorsFn tensors,
        const TermMesh &termMesh, Type elementType, Operation *op);
 
   // The interned context of `unit`'s relayouts on its input (or, with
@@ -167,18 +180,28 @@ private:
 };
 
 // The patterns of one unit's relayouts. A pattern reads of the unit, besides
-// the two layouts, only its mask digits' order by mesh digit and the side's
-// context, so those are computed once here: the order at construction, each
-// side's context (interned in `forms`) on first use. A solve or a ranking
-// prices many relayouts of one unit and keeps one of these for all of them.
-// Valid while the unit and `forms` live.
+// the two layouts, only its mask digits' order by mesh digit, which of them
+// share a physical axis, and the side's context, so those are computed once
+// here: the order and its axis runs at construction, each side's context
+// (interned in `forms`) on first use. A solve or a ranking prices many
+// relayouts of one unit and keeps one of these for all of them. Valid while
+// the unit and `forms` live.
 class UnitChangePatterns {
 public:
   UnitChangePatterns(const FlatPlanUnit &unit, RelayoutForms &forms);
 
   // The pattern of relaying the unit's input (or, with `isOutput`, its output)
-  // from `from` to `to`, layouts over its mask digits.
+  // from `from` to `to`, layouts over its mask digits: the least labels over
+  // every order of each physical axis's mask digits, so relayouts that differ
+  // by swapping mask digits of one axis alike on both layouts share it.
   ChangePattern of(bool isOutput, const Layout &from, const Layout &to);
+  // As `of`, with the mask digits in mesh-digit order: relayouts share it
+  // only up to relabelling positions, and their forms then plan the same
+  // steps, not just the same price.
+  ChangePattern positional(bool isOutput, const Layout &from, const Layout &to);
+  // The pattern `of` gives for the relayout whose positional pattern is
+  // `positional`.
+  ChangePattern canonical(const ChangePattern &positional);
 
   const FlatPlanUnit &getUnit() const { return unit; }
 
@@ -187,8 +210,15 @@ private:
   RelayoutForms &forms;
   // The unit's mask digits (indices into its layouts) in mesh-digit order.
   SmallVector<size_t, 8> meshDigitOrder;
+  // The runs of `meshDigitOrder` of two or more mask digits on one physical
+  // axis, as (first, end) indices; none above kMaxSameAxisDigits mask digits
+  // (PathSolver.cpp). A term mesh lists an axis's digits together, so each
+  // axis with two or more mask digits is one run.
+  SmallVector<std::pair<size_t, size_t>, 4> axisRuns;
   // Per side, input then output.
   std::array<std::optional<unsigned>, 2> contexts;
+  // The canonical patterns met, by positional pattern.
+  std::map<ChangePattern, ChangePattern> canonicalOf;
 };
 
 class RunColumnCache;
@@ -241,10 +271,13 @@ struct PathPricing {
 
   // The normal forms of the relayouts change, enter and leave price, from
   // `forms`: none when nothing moves, as between equal layouts. Under
-  // RelayoutKey::On and Check a form is its pattern's, built from another
-  // relayout's tensors when that relayout met the pattern first; its mesh
-  // atoms and payload are this relayout's. The pointer stays valid for the
-  // forms' life.
+  // RelayoutKey::On and Check a form is its pattern's when the relayout the
+  // pattern's form was built from differs from this one by a relabelling of
+  // positions alone, so its mesh atoms and steps are this relayout's; else it
+  // is this relayout's own, by full key, since a same-axis swap would
+  // misplace a plan's steps. Under RelayoutKey::Check the relayout's price by
+  // its pattern is checked first. The pointer stays valid for the forms'
+  // life.
   using Form = const std::optional<NormalizedCollective> *;
   FailureOr<Form> changeForm(const FlatPlanUnit &unit, const Layout &from,
                              const Layout &to);
@@ -287,16 +320,18 @@ private:
                          const TensorAssignment &to, double price,
                          const ChangePattern *pattern);
   // RelayoutKey::Check: fails, with an error at the unit's op, when the full
-  // key of `tensors` prices or plans differently from `patternForm`, the form
-  // of `pattern`, whose price at this setting is `price`, or only one of the
-  // two moves nothing. A full key compared with this pattern's form before,
-  // or the pattern's own representative, isn't compared again.
-  LogicalResult checkPattern(const FlatPlanUnit &unit, bool isOutput,
-                             const Layout &from, const Layout &to,
-                             RelayoutForms::TensorsFn tensors,
-                             const ChangePattern &pattern,
-                             const RelayoutForms::PatternForm &patternForm,
-                             double price);
+  // key of `tensors` prices differently from `patternForm`, the form of
+  // `pattern`, whose price at this setting is `price`, or only one of the two
+  // moves nothing. Their steps are compared too where the relayout's
+  // positional pattern is the representative's (a same-axis swap may plan
+  // other steps of equal cost, see UnitChangePatterns::of). A full key
+  // compared with this pattern's form before, or the pattern's own
+  // representative, isn't compared again.
+  LogicalResult
+  checkPattern(const FlatPlanUnit &unit, bool isOutput, const Layout &from,
+               const Layout &to, RelayoutForms::TensorsFn tensors,
+               const ChangePattern &pattern, const ChangePattern &positional,
+               const RelayoutForms::PatternForm &patternForm, double price);
 
   std::map<RelayoutForms::Key, double> relayouts;
   std::map<ChangePattern, double> patternPrices;

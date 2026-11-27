@@ -231,9 +231,11 @@ struct DenseKeyCounters {
   std::set<std::pair<size_t, std::vector<int64_t>>> relayoutForms;
   std::map<std::pair<size_t, AtomKey>, double> relayoutAtoms;
   size_t relayoutConflicts = 0;
-  // Per setting, the ChangePatterns of the misses with same-axis order alone
-  // made canonical (RelayoutKey::On and Check only): what ordering a
-  // pattern's same-axis mask digits would save on its own.
+  // Per setting, the ChangePatterns of the misses, as (context, labels)
+  // (RelayoutKey::On and Check only). A pattern already orders same-axis mask
+  // digits canonically, so this counts the patterns priced; a unit above
+  // kMaxSameAxisDigits mask digits (PathSolver.cpp) keeps positional
+  // patterns, so there it counts positional ones.
   std::set<std::pair<size_t, std::vector<int64_t>>> relayoutSameAxisPatterns;
   std::vector<std::string> settings;
 
