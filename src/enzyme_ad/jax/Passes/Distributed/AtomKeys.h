@@ -108,6 +108,13 @@ TermDigitRoles termDigitRoles(OperatorAxesAttr roles,
                               ArrayRef<int64_t> batchAxes,
                               const TermAssignment &assignment);
 
+// termDigitRoles of `term`'s own roles at `assignment`: `entry`'s sharding
+// types (shardingTypesOf), with the axes its peelBatch peels as batch, so a
+// term whose roles spell out its batch dimensions keys them as batch.
+TermDigitRoles termDigitRolesOf(const GrammarKindEntry &entry,
+                                GrammarTermOp term,
+                                const TermAssignment &assignment);
+
 // The key of the non-relayout term of `key` at `assignment`, whose digits have
 // `digitRoles`. Its form holds:
 // - the KeyId (kind, parameters, roles and element types, batch peeled);

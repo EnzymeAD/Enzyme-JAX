@@ -1,10 +1,12 @@
 // RUN: enzymexlamlir-opt --split-input-file --verify-diagnostics --distributed-print-atom-keys %s -o /dev/null
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-atom-keys=reductions=some" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=REDUCTIONS
+// RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-atom-keys=reductions=off check=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CHECK-OFF
 
 // distributed-print-atom-keys reads its terms' assignments from attributes,
 // so it reports what it can't key on the term.
 
 // REDUCTIONS: reductions must be `on` or `off`, found `some`
+// CHECK-OFF: check needs reductions=on
 
 // A term assignment must be a dictionary.
 !a16 = !distributed.logical_mesh_axis<16>

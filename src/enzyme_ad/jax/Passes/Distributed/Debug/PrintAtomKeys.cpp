@@ -7,6 +7,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Structure.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/AtomKeys.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/AtomLedger.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -58,11 +59,18 @@ LogicalResult verifyAssignmentShape(GrammarTermOp term,
   return success();
 }
 
+// A harness term keyed: its key and, for a non-relayout term, its kind and
+// interned propagation key, which pricing it needs.
+struct KeyedTerm {
+  lns::AtomKey key;
+  const GrammarKindEntry *entry = nullptr;
+  KeyId id = 0;
+};
+
 // `term`'s key at `assignment`: a relayout's from its input to its output,
-// any other term's from its own roles.
-FailureOr<lns::AtomKey> keyOf(GrammarTermOp term,
-                              const TermAssignment &assignment,
-                              const lns::AtomKeyOptions &options) {
+// any other term's from its own roles (termDigitRolesOf).
+FailureOr<KeyedTerm> keyOf(GrammarTermOp term, const TermAssignment &assignment,
+                           const lns::AtomKeyOptions &options) {
   MLIRContext *context = term.getContext();
   PhysicalMeshOp mesh = getAssignmentMesh(term, assignment);
   lns::LinkClasses linkClasses =
@@ -72,9 +80,9 @@ FailureOr<lns::AtomKey> keyOf(GrammarTermOp term,
       return term.emitError() << "a relayout is keyed only between tensors "
                                  "factored alike, but its input and output "
                                  "dims differ";
-    return lns::relayoutAtomKey(
+    return KeyedTerm{lns::relayoutAtomKey(
         assignment.inputs.front(), assignment.outputs.front(), assignment.mesh,
-        getElementTypes(term).first.front(), linkClasses, options);
+        getElementTypes(term).first.front(), linkClasses, options)};
   }
 
   const GrammarKindEntry *entry =
@@ -82,20 +90,17 @@ FailureOr<lns::AtomKey> keyOf(GrammarTermOp term,
   if (!entry)
     return term.emitError()
            << "the kind " << term.getKind() << " is not registered";
-  FailureOr<KeyId> key = [&] {
+  FailureOr<KeyId> id = [&] {
     DerivationCache::Access derivation = getDerivationCache(context).use();
     return derivation.expander.intern(term);
   }();
-  if (failed(key))
+  if (failed(id))
     return failure();
-  OperatorAxesAttr roles = term.getRoles();
-  DictionaryAttr params = term.getParamsAttr();
-  SmallVector<int64_t> batchAxes;
-  if (entry->peelBatch)
-    batchAxes = entry->peelBatch(roles, params).batchAxes;
-  lns::TermDigitRoles digitRoles = lns::termDigitRoles(
-      roles, shardingTypesOf(*entry, roles, params), batchAxes, assignment);
-  return lns::termAtomKey(*key, digitRoles, assignment, linkClasses, options);
+  lns::TermDigitRoles digitRoles =
+      lns::termDigitRolesOf(*entry, term, assignment);
+  return KeyedTerm{
+      lns::termAtomKey(*id, digitRoles, assignment, linkClasses, options),
+      entry, *id};
 }
 
 struct PrintAtomKeysPass
@@ -117,6 +122,24 @@ struct PrintAtomKeysPass
       return module.emitError() << "reductions must be `on` or `off`, found `"
                                 << reductions << "`";
     }
+    if (check && reductions == "off")
+      return module.emitError() << "check needs reductions=on";
+    if (check)
+      options.batchLabels = options.sameAxis = options.linkClass =
+          options.payloadParameter = lns::KeyReduction::Check;
+
+    // Under `check`, every term is priced through one ledger on the module's
+    // cost setup (resolveCostSetup, which needs the module's one
+    // PhysicalMesh), so each hit is compared with its positional price.
+    std::optional<KernelCostQuery> query;
+    std::optional<lns::AtomLedger> ledger;
+    if (check) {
+      FailureOr<CostSetup> setup = resolveCostSetup(module);
+      if (failed(setup))
+        return failure();
+      query.emplace(*setup);
+      ledger.emplace(*query, options);
+    }
 
     SmallVector<GrammarTermOp> terms;
     module.walk([&](GrammarTermOp term) {
@@ -124,6 +147,7 @@ struct PrintAtomKeysPass
         terms.push_back(term);
     });
     std::map<lns::AtomKey, size_t> groups;
+    SmallVector<size_t> groupSizes;
     std::map<std::vector<int64_t>, size_t> forms;
     for (GrammarTermOp term : terms) {
       auto attribute =
@@ -136,18 +160,60 @@ struct PrintAtomKeysPass
       if (failed(assignment) ||
           failed(verifyAssignmentShape(term, *assignment)))
         return failure();
-      FailureOr<lns::AtomKey> key = keyOf(term, *assignment, options);
-      if (failed(key))
+      FailureOr<KeyedTerm> keyed = keyOf(term, *assignment, options);
+      if (failed(keyed))
         return failure();
-      size_t group = groups.try_emplace(*key, groups.size()).first->second;
+      auto [found, inserted] = groups.try_emplace(keyed->key, groups.size());
+      if (inserted)
+        groupSizes.push_back(0);
+      size_t group = found->second;
+      ++groupSizes[group];
       InFlightDiagnostic remark = term.emitRemark()
                                   << "atom key: group " << group;
       if (term.getKind() == kRelayoutKind)
         remark << " form "
-               << forms.try_emplace(key->form, forms.size()).first->second
-               << " payload " << key->size;
+               << forms.try_emplace(keyed->key.form, forms.size()).first->second
+               << " payload " << keyed->key.size;
+      remark.report();
+      if (ledger && failed(price(*ledger, term, *assignment, *keyed)))
+        return failure();
     }
+    if (!ledger)
+      return success();
+    // Every merged assignment was checked against its positional price, and
+    // a difference stopped the pass above, so a group of several priced as
+    // one.
+    for (auto [group, size] : llvm::enumerate(groupSizes))
+      if (size > 1)
+        module.emitRemark() << "atom key: group " << group << ": " << size
+                            << " assignments, one price";
+    const lns::AtomLedger::Stats &stats = ledger->stats;
+    module.emitRemark() << "atom ledger: term misses " << stats.termMisses
+                        << " relayout form misses " << stats.relayoutFormMisses
+                        << " relayout size misses " << stats.relayoutSizeMisses
+                        << " hits " << stats.hits << " checks " << stats.checks;
     return success();
+  }
+
+  // Prices `term` through `ledger`; a check difference is an error on it.
+  LogicalResult price(lns::AtomLedger &ledger, GrammarTermOp term,
+                      const TermAssignment &assignment,
+                      const KeyedTerm &keyed) {
+    FailureOr<double> priced =
+        term.getKind() == kRelayoutKind
+            ? ledger.priceRelayout(assignment.inputs.front(),
+                                   assignment.outputs.front(), assignment.mesh,
+                                   getElementTypes(term).first.front(), term)
+            : ledger.priceTerm(*keyed.entry, term, term, keyed.id, assignment);
+    if (succeeded(priced))
+      return success();
+    // A check difference means a canonical key merged atoms that price
+    // differently: a key bug, or a cost model breaking the keys' assumptions
+    // (AtomKeys.h). No valid input reaches it while the keys hold, so it has
+    // no diagnostic test.
+    if (const std::optional<std::string> &failure = ledger.checkFailure())
+      return term.emitError() << *failure;
+    return failure();
   }
 };
 

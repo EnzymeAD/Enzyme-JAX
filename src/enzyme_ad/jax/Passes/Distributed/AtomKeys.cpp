@@ -218,6 +218,18 @@ TermDigitRoles termDigitRoles(OperatorAxesAttr roles,
   return digitRoles;
 }
 
+TermDigitRoles termDigitRolesOf(const GrammarKindEntry &entry,
+                                GrammarTermOp term,
+                                const TermAssignment &assignment) {
+  OperatorAxesAttr roles = term.getRoles();
+  DictionaryAttr params = term.getParamsAttr();
+  SmallVector<int64_t> batchAxes;
+  if (entry.peelBatch)
+    batchAxes = entry.peelBatch(roles, params).batchAxes;
+  return termDigitRoles(roles, shardingTypesOf(entry, roles, params), batchAxes,
+                        assignment);
+}
+
 AtomKey termAtomKey(KeyId key, const TermDigitRoles &digitRoles,
                     const TermAssignment &assignment,
                     const LinkClasses &linkClasses,

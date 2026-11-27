@@ -1325,8 +1325,22 @@ def PrintAtomKeysPass
     PhysicalMesh's cost parameters.
 
     `reductions=off` keys every term positionally (every reduction Off), so
-    the groups show what the canonical keys merge. Malformed options and
-    assignments are errors and fail the pass. The IR is left unchanged.
+    the groups show what the canonical keys merge.
+
+    With `check`, every reduction is in Check mode and each term is also
+    priced through one AtomLedger on the module's cost setup (its one
+    PhysicalMesh, at that mesh's cost parameters): a term whose key the
+    ledger already holds is priced again by its positional key (a relayout
+    from its own normal form) and compared. The first difference is an error
+    on its term and fails the pass. Otherwise one remark per group of two or
+    more assignments, then the ledger's counters:
+
+      atom key: group <g>: <k> assignments, one price
+      atom ledger: term misses <n> relayout form misses <n> relayout size
+          misses <n> hits <n> checks <n>
+
+    Malformed options and assignments are errors and fail the pass. The IR
+    is left unchanged.
   }];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
@@ -1335,6 +1349,10 @@ def PrintAtomKeysPass
   let options = [
     Option<"reductions", "reductions", "std::string", "\"on\"",
            "`on` applies every key reduction, `off` none">,
+    Option<"check", "check", "bool", "false",
+           "Price every term through an AtomLedger with every reduction in "
+           "Check mode; a merged assignment pricing differently from its "
+           "positional key is an error">,
   ];
 }
 

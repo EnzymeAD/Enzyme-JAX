@@ -1,0 +1,119 @@
+#ifndef ENZYME_AD_JAX_PASSES_DISTRIBUTED_ATOM_LEDGER_H
+#define ENZYME_AD_JAX_PASSES_DISTRIBUTED_ATOM_LEDGER_H
+
+#include "src/enzyme_ad/jax/Passes/Distributed/AtomKeys.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
+
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace mlir::enzyme::distributed::lns {
+
+// Exact prices of atoms by their canonical keys (AtomKeys.h), at one cost
+// setup and one link setting: the query's. Each price-distinct atom is priced
+// once:
+// - a term on a key miss, through its lowering (priceKindTerm);
+// - a relayout's normal form on a form miss, from scratch IR (relayoutForm),
+//   then priced at every payload asked for by re-running the decomposer on
+//   the kept form with the asking payload (priceForm), never building IR
+//   again: the decomposer may choose another algorithm at another payload,
+//   so a price is never scaled.
+//
+// A kept form leaves out the tile atoms a relayout only relabels tile to
+// tile (withoutLocalRelabels in AtomLedger.cpp).
+//
+// Under Check (any reduction of `options` set to Check), every hit and every
+// payload re-price also prices the asking atom by its positional key (the
+// Check reductions Off), a relayout from its own form, and compares the two
+// with pricesAgree; so does a new form against the form it was kept from. A
+// difference fails that request, emitting nothing, and is kept in
+// checkFailure for the caller to report. A price is stored only once its
+// check has passed.
+//
+// Not thread-safe; valid while the query lives.
+class AtomLedger {
+public:
+  AtomLedger(KernelCostQuery &query, AtomKeyOptions options = {});
+
+  // The exact price of the non-relayout `term`, of kind `entry` and interned
+  // as `key`, at `assignment`, its base case lowered on `loweringOp` on a
+  // miss (priceKindTerm). Fails, with errors emitted, when it can't be
+  // priced, or under Check, emitting nothing, on a difference.
+  FailureOr<double> priceTerm(const GrammarKindEntry &entry, GrammarTermOp term,
+                              Operation *loweringOp, KeyId key,
+                              const TermAssignment &assignment);
+
+  // The exact price of relaying a tensor of `elementType` from `from` to `to`
+  // on `termMesh`; 0 when nothing moves. A non-null `steps` receives the
+  // primitive steps on this relayout's own mesh digits, from its own form:
+  // a ledger entry's steps are another relayout's. Fails as priceTerm, with
+  // errors at `op`.
+  FailureOr<double> priceRelayout(
+      const TensorAssignment &from, const TensorAssignment &to,
+      const TermMesh &termMesh, Type elementType, Operation *op,
+      std::shared_ptr<const std::vector<PrimitiveStep>> *steps = nullptr);
+
+  // The price kept under a term key or a relayout key, if any.
+  std::optional<double> knownTerm(const AtomKey &key) const;
+  std::optional<double> knownRelayout(const AtomKey &key) const;
+
+  // First-time work by atom type, and the requests answered from the ledger
+  // and compared under Check.
+  struct Stats {
+    size_t termMisses = 0;
+    size_t relayoutFormMisses = 0;
+    size_t relayoutSizeMisses = 0;
+    size_t hits = 0;
+    size_t checks = 0;
+  } stats;
+
+  // The check difference that failed the last price request, if any; each
+  // request clears it.
+  const std::optional<std::string> &checkFailure() const {
+    return firstCheckFailure;
+  }
+
+private:
+  // Compares `price`, the atom's canonical-key price, with its price by its
+  // positional key (priced on first request). A difference fails and is kept
+  // in checkFailure.
+  LogicalResult checkTerm(const GrammarKindEntry &entry, Operation *loweringOp,
+                          const AtomKey &positionalKey,
+                          const TermAssignment &assignment, double price);
+  LogicalResult checkRelayout(const TensorAssignment &from,
+                              const TensorAssignment &to,
+                              const TermMesh &termMesh, Type elementType,
+                              Operation *op, double price);
+  // priceRelayout on a form miss: builds the form from scratch IR, keeps it
+  // without its local relabels and prices it, with `steps` when asked, since
+  // the form is this relayout's own.
+  FailureOr<double>
+  priceNewForm(const TensorAssignment &from, const TensorAssignment &to,
+               const TermMesh &termMesh, Type elementType, Operation *op,
+               const AtomKey &key,
+               std::shared_ptr<const std::vector<PrimitiveStep>> *steps);
+  // Keeps `message` as the request's check failure and fails.
+  LogicalResult fail(std::string message);
+
+  KernelCostQuery &query;
+  AtomKeyOptions options;
+  // `options` with every Check reduction Off: the key a check prices by.
+  AtomKeyOptions positional;
+  bool checking;
+  std::map<AtomKey, double> termPrices;
+  std::map<AtomKey, double> relayoutPrices;
+  // Per relayout form, the normal form built for its first relayout; none
+  // when nothing moves.
+  std::map<std::vector<int64_t>, std::optional<NormalizedCollective>> forms;
+  // Under Check, prices by positional key.
+  std::map<AtomKey, double> positionalTermPrices;
+  std::map<AtomKey, double> positionalRelayoutPrices;
+  std::optional<std::string> firstCheckFailure;
+};
+
+} // namespace mlir::enzyme::distributed::lns
+
+#endif // ENZYME_AD_JAX_PASSES_DISTRIBUTED_ATOM_LEDGER_H
