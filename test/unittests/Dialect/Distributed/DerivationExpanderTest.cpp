@@ -17,6 +17,16 @@ namespace mlir::enzyme::distributed {
 namespace {
 
 using TensorDigits = SmallVector<SmallVector<int64_t>>;
+
+// Every registered kind has a lowering. The test never lowers its kinds, so
+// theirs is never called.
+GrammarKindEntry withUnusedLowering(GrammarKindEntry entry) {
+  entry.lower = [](LoweringContext &, Operation *, const TermAssignment &,
+                   ValueRange) -> FailureOr<SmallVector<Value>> {
+    llvm_unreachable("the test never lowers its kinds");
+  };
+  return entry;
+}
 // Per operator axis, (root, extent, stride) of each factor.
 using OperatorAxes =
     SmallVector<SmallVector<std::tuple<Value, int64_t, int64_t>>>;
@@ -131,20 +141,22 @@ protected:
   // A one-to-one kind whose sides share nothing, standing in for relayout.
   void registerRelayout() {
     getGrammarRegistry(&context).registerEntry(
-        "test.relayout", {[](OperatorAxesAttr roles, DictionaryAttr) {
+        "test.relayout",
+        withUnusedLowering({[](OperatorAxesAttr roles, DictionaryAttr) {
           return BaseSignature{SmallVector<AxisSignature>(
               roles.getNumAxes(), AxisSignature::local())};
-        }});
+        }}));
   }
 
   // A two-input kind, <([i], [i])->([j])>, whose output depends on both
   // inputs; with one input lacking a batch digit, it is broadcast over it.
   void registerCombine() {
     getGrammarRegistry(&context).registerEntry(
-        "test.combine", {[](OperatorAxesAttr roles, DictionaryAttr) {
+        "test.combine",
+        withUnusedLowering({[](OperatorAxesAttr roles, DictionaryAttr) {
           return BaseSignature{SmallVector<AxisSignature>(
               roles.getNumAxes(), AxisSignature::parallel())};
-        }});
+        }}));
   }
   DerivationTensor combineTerm(DerivationTensor first, DerivationTensor second,
                                AxisFactor in, AxisFactor out) {
@@ -515,10 +527,11 @@ TEST_F(DerivationExpanderTest, ProductKeysLikeOneAxis) {
 // term's tensor there: a conversion from f32 to f64.
 TEST_F(DerivationExpanderTest, TermKeepsTensorElementTypes) {
   getGrammarRegistry(&context).registerEntry(
-      "test.convert", {[](OperatorAxesAttr roles, DictionaryAttr) {
+      "test.convert",
+      withUnusedLowering({[](OperatorAxesAttr roles, DictionaryAttr) {
         return BaseSignature{SmallVector<AxisSignature>(
             roles.getNumAxes(), AxisSignature::parallel())};
-      }});
+      }}));
   AxisFactor n = builder.newAxis(8);
   OperatorAxesAttr roles = axes({8}, {{{0}}}, {{{0}}});
   DerivationTensor output = builder.term(
@@ -947,15 +960,16 @@ TEST_F(DerivationExpanderTest, CheckSpliceReportsCutsThatDontNest) {
 TEST_F(DerivationExpanderTest, GraphsShareOneInstance) {
   int termsBuilt = 0;
   getGrammarRegistry(&context).registerEntry(
-      "test.counted", {[](OperatorAxesAttr roles, DictionaryAttr) {
-                         return BaseSignature{SmallVector<AxisSignature>(
-                             roles.getNumAxes(), AxisSignature::parallel())};
-                       },
-                       /*peelBatch=*/nullptr, /*verify=*/nullptr,
-                       [&](OperatorAxesAttr, DictionaryAttr) {
-                         ++termsBuilt;
-                         return SmallVector<SmallVector<int64_t>>{{0}};
-                       }});
+      "test.counted",
+      withUnusedLowering({[](OperatorAxesAttr roles, DictionaryAttr) {
+                            return BaseSignature{SmallVector<AxisSignature>(
+                                roles.getNumAxes(), AxisSignature::parallel())};
+                          },
+                          /*peelBatch=*/nullptr, /*verify=*/nullptr,
+                          [&](OperatorAxesAttr, DictionaryAttr) {
+                            ++termsBuilt;
+                            return SmallVector<SmallVector<int64_t>>{{0}};
+                          }}));
   // Three choices, each two counted terms through a fresh middle axis.
   getGrammarRegistry(&context).registerRule(
       "test.counted",

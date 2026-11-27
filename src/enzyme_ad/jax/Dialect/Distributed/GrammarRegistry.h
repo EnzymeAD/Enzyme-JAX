@@ -423,6 +423,10 @@ struct LoweringContext {
   // Per mesh digit of the assignment, this device's coordinate on it as a
   // `tensor<i64>` scalar (see decodeDeviceCoordinates).
   SmallVector<Value> deviceCoordinates;
+  // The physical mesh the assignment names. The caller supplies it because the
+  // op may sit in a function with no mesh symbol in scope (a plan's
+  // materialized terms).
+  PhysicalMeshOp mesh;
 };
 
 // One priced piece of a base case's cost.
@@ -515,8 +519,8 @@ struct GrammarKindEntry {
   // shapes and physical-axis collectives, from the local input values to the
   // local outputs, whose types are the assignment's local types. `op` is a
   // program op that recognize() describes or a GrammarTermOp; it is read, not
-  // modified. Every kind has one (TermOp's verifier asserts it), and its terms
-  // are priced through it (KernelCostQuery::lowerTerm).
+  // modified. Every kind has one (registerEntry asserts it), and its terms are
+  // priced through it (KernelCostQuery::lowerTerm).
   std::function<FailureOr<SmallVector<Value>>(
       LoweringContext &context, Operation *op, const TermAssignment &assignment,
       ValueRange localInputs)>
@@ -598,12 +602,20 @@ SmallVector<AxisShardingType> shardingTypesOf(const GrammarKindEntry &entry,
 // DistributedCollective with its one DistributedAwait), since each is priced as
 // one normalized collective.
 //
-// Fails if the entry has no `lower`, the lowering fails, or the mesh symbol
-// doesn't resolve. A collective that can't be normalized fails with an error at
-// `op`'s location giving the reason.
+// Fails if the lowering fails or the mesh symbol doesn't resolve. A collective
+// that can't be normalized fails with an error at `op`'s location giving the
+// reason.
 FailureOr<SmallVector<Part, 4>>
 partsByLowering(const GrammarKindEntry &entry, Operation *op,
                 const TermAssignment &assignment);
+
+// The parts of the ops a `lower` emitted, in order: a Kernel per StableHLO op
+// and the normal form of each distributed collective; other ops (axis values,
+// awaits) aren't priced. A collective that can't be normalized fails with an
+// error at `loc` giving the reason.
+FailureOr<SmallVector<Part, 4>>
+readParts(iterator_range<Block::iterator> emitted,
+          ArrayRef<PhysicalCommAxisType> physicalAxes, Location loc);
 
 // The parts of `op` at `assignment`: the entry's hand-written `parts`, or
 // those read off its lowering (partsByLowering) when it has none.
@@ -634,8 +646,9 @@ FailureOr<SmallVector<Part, 4>> partsOfScratchEmission(
 // may register more through the dialect.
 class GrammarRegistry {
 public:
-  // Registering a kind twice, or a kind in the `sdy.` namespace (reserved for
-  // ops described through their Shardy rule), is a programming error.
+  // Registering a kind twice, a kind without a `lower`, or a kind in the
+  // `sdy.` namespace (reserved for ops described through their Shardy rule),
+  // is a programming error.
   void registerEntry(StringRef kind, GrammarKindEntry entry);
 
   // The entry for `kind`, or null if no such kind is registered.

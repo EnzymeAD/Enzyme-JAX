@@ -409,7 +409,6 @@ LogicalResult TermOp::verify() {
   if (!entry)
     return emitOpError() << "names an unregistered grammar kind '" << getKind()
                          << "'";
-  assert(entry->lower && "every grammar kind a program names has a lowering");
   OperatorAxesAttr roles = getRoles();
   for (bool isOutput : {false, true}) {
     ArrayRef<sdy::TensorMappingAttr> mappings = roles.getMappings(isOutput);

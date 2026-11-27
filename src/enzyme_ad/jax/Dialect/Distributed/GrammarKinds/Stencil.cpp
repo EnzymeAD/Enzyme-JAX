@@ -396,9 +396,9 @@ private:
     gathered.localOrder = getNaturalLocalOrder(gathered.dims, gathered.layout);
     RankedTensorType gatheredType =
         getLocalType(gathered, type.getElementType());
-    FailureOr<Value> everyBlock = buildRelayoutCollective(
-        builder, loc, getAssignmentMesh(op, assignment), assignment.mesh, held,
-        gathered, slabTile.get(), gatheredType);
+    FailureOr<Value> everyBlock =
+        buildRelayoutCollective(builder, loc, context.mesh, assignment.mesh,
+                                held, gathered, slabTile.get(), gatheredType);
     if (failed(everyBlock))
       return failure();
 

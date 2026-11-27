@@ -22,6 +22,16 @@ using Pieces = SmallVector<SmallVector<StringPiece>>;
 using Overlaps = SmallVector<CanonicalString::Overlap>;
 using Strings = SmallVector<CanonicalString>;
 
+// Every registered kind has a lowering. The test never lowers its kinds, so
+// theirs is never called.
+GrammarKindEntry withUnusedLowering(GrammarKindEntry entry) {
+  entry.lower = [](LoweringContext &, Operation *, const TermAssignment &,
+                   ValueRange) -> FailureOr<SmallVector<Value>> {
+    llvm_unreachable("the test never lowers its kinds");
+  };
+  return entry;
+}
+
 StringPiece piece(uint64_t extent, unsigned stringClass) {
   return {extent, stringClass};
 }
@@ -159,7 +169,8 @@ protected:
     pair.dependence = [](OperatorAxesAttr, DictionaryAttr) {
       return SmallVector<SmallVector<int64_t>>{{0}, {1}};
     };
-    getGrammarRegistry(&context).registerEntry("test.pair", std::move(pair));
+    getGrammarRegistry(&context).registerEntry(
+        "test.pair", withUnusedLowering(std::move(pair)));
 
     GrammarRegistry &registry = getGrammarRegistry(&context);
     // test.op becomes test.left (choice 0) or test.right (choice 1).
@@ -219,9 +230,9 @@ protected:
 
   void registerKind(StringRef kind, AxisSignature in, AxisSignature out) {
     getGrammarRegistry(&context).registerEntry(
-        kind, {[=](OperatorAxesAttr, DictionaryAttr) {
+        kind, withUnusedLowering({[=](OperatorAxesAttr, DictionaryAttr) {
           return BaseSignature{{in, out}};
-        }});
+        }}));
   }
 
   // <([i])->([j])> with i and j of the given extents.

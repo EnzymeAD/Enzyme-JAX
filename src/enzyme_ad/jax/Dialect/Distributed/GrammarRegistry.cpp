@@ -225,6 +225,7 @@ SmallVector<AxisShardingType> shardingTypesOf(const GrammarKindEntry &entry,
 void GrammarRegistry::registerEntry(StringRef kind, GrammarKindEntry entry) {
   assert(!isShardyKind(kind) &&
          "the sdy. kind namespace is reserved for Shardy-described ops");
+  assert(entry.lower && "every grammar kind has a lowering");
   [[maybe_unused]] bool inserted =
       entries.try_emplace(kind, std::move(entry)).second;
   assert(inserted && "grammar kind registered twice");
@@ -241,6 +242,7 @@ void GrammarRegistry::registerRecognizer(GrammarRecognizer recognizer) {
 
 void GrammarRegistry::registerLoweringOnlyEntry(
     LoweringOnlyRecognizer recognizes, GrammarKindEntry entry) {
+  assert(entry.lower && "a lowering-only entry has a lowering");
   loweringOnlyEntries.emplace_back(std::move(recognizes), std::move(entry));
 }
 

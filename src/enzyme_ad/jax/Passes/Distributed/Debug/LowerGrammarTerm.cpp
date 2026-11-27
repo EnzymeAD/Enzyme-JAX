@@ -491,7 +491,8 @@ struct LowerGrammarTermPass
       LoweringContext lowering{builder, loc,
                                decodeDeviceCoordinates(builder, loc,
                                                        assignment->mesh.digits,
-                                                       physicalAxes)};
+                                                       physicalAxes),
+                               mesh};
       FailureOr<SmallVector<Value>> outputs =
           entry->lower(lowering, term, *assignment, body->getArguments());
       if (failed(outputs))

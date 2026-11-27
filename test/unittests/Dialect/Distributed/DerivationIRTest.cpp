@@ -15,6 +15,16 @@ namespace {
 
 using TensorDigits = SmallVector<SmallVector<int64_t>>;
 
+// Every registered kind has a lowering. The test never lowers its kinds, so
+// theirs is never called.
+GrammarKindEntry withUnusedLowering(GrammarKindEntry entry) {
+  entry.lower = [](LoweringContext &, Operation *, const TermAssignment &,
+                   ValueRange) -> FailureOr<SmallVector<Value>> {
+    llvm_unreachable("the test never lowers its kinds");
+  };
+  return entry;
+}
+
 class DerivationIRTest : public ::testing::Test {
 protected:
   DerivationIRTest()
@@ -174,14 +184,16 @@ TEST_F(DerivationIRTest, UnusedBatchFactorsAreErased) {
 // on, and the verifier holds outputs to it.
 TEST_F(DerivationIRTest, DeclaredDependenceLimitsBatch) {
   getGrammarRegistry(&context).registerEntry(
-      "test.pair", {[](OperatorAxesAttr pairRoles, DictionaryAttr) {
-                      return BaseSignature{SmallVector<AxisSignature>(
-                          pairRoles.getNumAxes(), AxisSignature::parallel())};
-                    },
-                    /*peelBatch=*/nullptr, /*verify=*/nullptr,
-                    [](OperatorAxesAttr, DictionaryAttr) {
-                      return SmallVector<SmallVector<int64_t>>{{0, 1}, {1}};
-                    }});
+      "test.pair",
+      withUnusedLowering(
+          {[](OperatorAxesAttr pairRoles, DictionaryAttr) {
+             return BaseSignature{SmallVector<AxisSignature>(
+                 pairRoles.getNumAxes(), AxisSignature::parallel())};
+           },
+           /*peelBatch=*/nullptr, /*verify=*/nullptr,
+           [](OperatorAxesAttr, DictionaryAttr) {
+             return SmallVector<SmallVector<int64_t>>{{0, 1}, {1}};
+           }}));
   AxisFactor i = builder.newAxis(4);
   AxisFactor j = builder.newAxis(8);
   AxisFactor b = builder.newAxis(2);

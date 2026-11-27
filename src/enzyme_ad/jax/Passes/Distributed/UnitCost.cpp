@@ -5,8 +5,11 @@
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Support/DebugStringHelper.h"
+#include "mlir/Transforms/RegionUtils.h"
 #include "stablehlo/dialect/StablehloOps.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/Support/FormatVariadic.h"
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
@@ -458,41 +461,14 @@ KernelCostQuery::priceKindTerm(const GrammarKindEntry &entry, Operation *op,
                                const TermAssignment &assignment,
                                llvm::StringRef dumpStem,
                                SmallVector<Part, 4> *parts) {
-  FailureOr<double> latency = failure();
-  LogicalResult priced =
-      inMeshScope(op, assignment, [&](Operation *scoped) -> LogicalResult {
-        if (parts) {
-          FailureOr<SmallVector<Part, 4>> kindParts =
-              partsOf(entry, scoped, assignment);
-          if (failed(kindParts))
-            return failure();
-          *parts = std::move(*kindParts);
-        }
-        latency = lowerTerm(entry, scoped, assignment, dumpStem);
-        return success(succeeded(latency));
-      });
-  if (failed(priced))
-    return failure();
-  return latency;
-}
-
-LogicalResult
-KernelCostQuery::inMeshScope(Operation *op, const TermAssignment &assignment,
-                             function_ref<LogicalResult(Operation *)> use) {
-  assert(PhysicalMeshOp(setup.mesh).getSymName() ==
-             assignment.mesh.symbol.getValue() &&
-         "a term is priced on the setup's mesh");
-  if (succeeded(
-          resolveSymbolOpFromAttr<PhysicalMeshOp>(op, assignment.mesh.symbol)))
-    return use(op);
-  auto function = op->getParentOfType<FunctionOpInterface>();
-  assert(function && "a term out of its mesh's scope sits in a function");
-  OwningOpRef<ModuleOp> scratch = ModuleOp::create(op->getLoc());
-  OpBuilder builder = OpBuilder::atBlockBegin(scratch->getBody());
-  builder.clone(*setup.mesh);
-  IRMapping mapping;
-  builder.clone(*function, mapping);
-  return use(mapping.lookup(op));
+  if (parts && entry.parts) {
+    FailureOr<SmallVector<Part, 4>> handWritten = entry.parts(op, assignment);
+    if (failed(handWritten))
+      return failure();
+    *parts = std::move(*handWritten);
+    parts = nullptr;
+  }
+  return lowerTerm(entry, op, assignment, dumpStem, parts);
 }
 
 FailureOr<double>
@@ -511,6 +487,16 @@ KernelCostQuery::annotatedLatency(ModuleOp simplifiedKernelModule) {
 
 namespace {
 
+// The grammar kind `op` is a term of, or for a program op a recognizer
+// describes, its op name.
+std::string getKindName(Operation *op) {
+  if (auto term = dyn_cast<GrammarTermOp>(op))
+    return term.getKind().str();
+  if (auto term = dyn_cast<TermOp>(op))
+    return term.getKind().str();
+  return op->getName().getStringRef().str();
+}
+
 // A term's lowered body cut at its collectives into local runs. Run k holds
 // the StableHLO ops that run between collectives k - 1 and k, the last run
 // those after the last collective. Each op is placed in the latest run its
@@ -521,7 +507,7 @@ namespace {
 class LocalRuns {
 public:
   LocalRuns(Block &body, ArrayRef<DistributedCollectiveOp> collectives)
-      : numRuns(collectives.size() + 1) {
+      : body(body), numRuns(collectives.size() + 1) {
     for (auto [index, collective] : llvm::enumerate(collectives))
       collectiveIndex[collective] = index;
     for (Operation &op : llvm::reverse(body.without_terminator()))
@@ -531,7 +517,7 @@ public:
 
   // Run `run` as a @kernel function from the values it reads to the values
   // others read, in a module of its own; null when the run has no op.
-  OwningOpRef<ModuleOp> buildModule(Block &body, size_t run, Location loc) {
+  OwningOpRef<ModuleOp> buildModule(size_t run, Location loc) {
     SmallVector<Operation *> ops;
     for (Operation &op : body.without_terminator())
       if (isPlaced(op) && runOf.lookup(&op) == run)
@@ -542,7 +528,7 @@ public:
 
     SmallVector<Value> inputs, outputs;
     for (Operation *op : ops)
-      for (Value operand : op->getOperands()) {
+      for (Value operand : getReadValues(op)) {
         Operation *producer = operand.getDefiningOp();
         if ((producer && (inRun.contains(producer) || isCopied(*producer))) ||
             llvm::is_contained(inputs, operand))
@@ -552,7 +538,7 @@ public:
     for (Operation *op : ops)
       for (Value result : op->getResults())
         if (llvm::any_of(result.getUsers(), [&](Operation *user) {
-              return !inRun.contains(user);
+              return !inRun.contains(body.findAncestorOpInBlock(*user));
             }))
           outputs.push_back(result);
 
@@ -568,7 +554,7 @@ public:
     IRMapping mapping;
     mapping.map(inputs, entry->getArguments());
     for (Operation *op : ops) {
-      for (Value operand : op->getOperands())
+      for (Value operand : getReadValues(op))
         if (Operation *producer = operand.getDefiningOp();
             producer && isCopied(*producer) && !mapping.contains(operand))
           builder.clone(*producer, mapping);
@@ -594,11 +580,22 @@ private:
     return isStablehlo(op) && !isCopied(op);
   }
 
+  // The values `op` reads from outside itself: its operands, and those its
+  // regions read from above.
+  static SmallVector<Value> getReadValues(Operation *op) {
+    SmallVector<Value> values(op->getOperands());
+    llvm::SetVector<Value> above;
+    getUsedValuesDefinedAbove(op->getRegions(), above);
+    values.append(above.begin(), above.end());
+    return values;
+  }
+
   // The latest run `op` may join: no later than any run that reads it, and
   // than the run before any collective it feeds.
   size_t latestRun(Operation &op) {
     size_t run = numRuns - 1;
-    for (Operation *user : op.getUsers()) {
+    for (Operation *nestedUser : op.getUsers()) {
+      Operation *user = body.findAncestorOpInBlock(*nestedUser);
       if (auto collective = dyn_cast<DistributedCollectiveOp>(user))
         run = std::min(run, collectiveIndex.lookup(collective));
       else if (isPlaced(*user))
@@ -611,6 +608,7 @@ private:
     return run;
   }
 
+  Block &body;
   size_t numRuns;
   llvm::DenseMap<Operation *, size_t> collectiveIndex;
   llvm::DenseMap<Operation *, size_t> runOf;
@@ -621,8 +619,8 @@ private:
 FailureOr<double> KernelCostQuery::lowerTerm(const GrammarKindEntry &entry,
                                              Operation *op,
                                              const TermAssignment &assignment,
-                                             llvm::StringRef dumpStem) {
-  assert(entry.lower && "every grammar kind has a lowering");
+                                             llvm::StringRef dumpStem,
+                                             SmallVector<Part, 4> *parts) {
   MLIRContext *context = op->getContext();
   Location loc = op->getLoc();
   auto [inputElementTypes, outputElementTypes] = getElementTypes(op);
@@ -643,14 +641,24 @@ FailureOr<double> KernelCostQuery::lowerTerm(const GrammarKindEntry &entry,
       loc, "kernel", builder.getFunctionType(inputTypes, {}));
   Block *body = function.addEntryBlock();
   builder.setInsertionPointToStart(body);
-  LoweringContext lowering{
-      builder, loc,
-      decodeDeviceCoordinates(builder, loc, assignment.mesh.digits,
-                              getPhysicalAxes(setup.mesh))};
+  SmallVector<PhysicalCommAxisType> physicalAxes = getPhysicalAxes(setup.mesh);
+  LoweringContext lowering{builder, loc,
+                           decodeDeviceCoordinates(builder, loc,
+                                                   assignment.mesh.digits,
+                                                   physicalAxes),
+                           setup.mesh};
+  size_t setupOps = body->getOperations().size();
   FailureOr<SmallVector<Value>> outputs =
       entry.lower(lowering, op, assignment, body->getArguments());
   if (failed(outputs))
     return failure();
+  if (parts) {
+    FailureOr<SmallVector<Part, 4>> emitted =
+        readParts(llvm::drop_begin(*body, setupOps), physicalAxes, loc);
+    if (failed(emitted))
+      return failure();
+    *parts = std::move(*emitted);
+  }
   builder.create<func::ReturnOp>(loc, *outputs);
   // Every partition id, nested ones too, becomes one new argument, as
   // hoistPartitionId does to a kernel.
@@ -687,23 +695,30 @@ FailureOr<double> KernelCostQuery::lowerTerm(const GrammarKindEntry &entry,
     meshCopy->erase();
     return priceKernel(*module);
   }
+  // Ops no output or collective reads (device coordinates of digits the
+  // lowering doesn't read) would make a run of their own a launch.
+  for (Operation &dead :
+       llvm::make_early_inc_range(llvm::reverse(body->without_terminator())))
+    if (isOpTriviallyDead(&dead))
+      dead.erase();
   double total = 0;
-  SmallVector<PhysicalCommAxisType> physicalAxes = getPhysicalAxes(setup.mesh);
   for (DistributedCollectiveOp collective : collectives) {
     std::string reason;
     std::optional<NormalizedCollective> form =
         normalizeCollective(collective, physicalAxes, reason);
-    if (!form)
+    assert(form && "a lowering emits atomic collectives, which normalize");
+    bool cached;
+    CostCache::CollectiveEntry priced =
+        priceNormalized(*form, meshParams, context, cached);
+    if (!priced.cost)
       return op->emitError()
-             << "the term's collective can't be normalized: " << reason;
-    FailureOr<double> latency = priceForm(*form, meshParams, op);
-    if (failed(latency))
-      return failure();
-    total += *latency;
+             << "the " << getKindName(op)
+             << " term's collective can't be planned: " << priced.unplannable;
+    total += *priced.cost;
   }
   LocalRuns runs(*body, collectives);
   for (size_t run = 0; run < runs.getNumRuns(); ++run) {
-    OwningOpRef<ModuleOp> kernel = runs.buildModule(*body, run, loc);
+    OwningOpRef<ModuleOp> kernel = runs.buildModule(run, loc);
     if (!kernel)
       continue;
     FailureOr<double> latency = priceKernel(*kernel);

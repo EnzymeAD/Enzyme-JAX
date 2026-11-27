@@ -318,8 +318,8 @@ FailureOr<SmallVector<Value>> relayoutLower(LoweringContext &context,
   RankedTensorType outputType =
       getLocalType(output, getElementTypes(op).second.front());
   FailureOr<Value> moved = buildRelayoutCollective(
-      context.builder, context.loc, getAssignmentMesh(op, assignment),
-      assignment.mesh, input, output, localInputs[0], outputType);
+      context.builder, context.loc, context.mesh, assignment.mesh, input,
+      output, localInputs[0], outputType);
   if (failed(moved))
     return failure();
   return SmallVector<Value>{*moved};

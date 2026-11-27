@@ -384,9 +384,9 @@ FailureOr<SmallVector<Value>> swapLower(LoweringContext &context, Operation *op,
   gathered.localOrder.push_back({swapped});
   RankedTensorType gatheredType =
       getLocalType(gathered, localType.getElementType());
-  FailureOr<Value> pair = buildRelayoutCollective(
-      builder, loc, getAssignmentMesh(op, assignment), assignment.mesh, tensor,
-      gathered, localInputs[0], gatheredType);
+  FailureOr<Value> pair =
+      buildRelayoutCollective(builder, loc, context.mesh, assignment.mesh,
+                              tensor, gathered, localInputs[0], gatheredType);
   if (failed(pair))
     return failure();
   int64_t last = gatheredType.getRank() - 1;

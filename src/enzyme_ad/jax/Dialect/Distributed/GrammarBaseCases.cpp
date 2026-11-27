@@ -376,8 +376,8 @@ FailureOr<SmallVector<Part, 4>> partsOfScratchEmission(
   SmallVector<Value> localInputs(body->args_begin(), body->args_end());
 
   LoweringContext lowering{
-      builder, loc,
-      decodeDeviceCoordinates(builder, loc, digits, physicalAxes)};
+      builder, loc, decodeDeviceCoordinates(builder, loc, digits, physicalAxes),
+      mesh};
   // Only what `emit` builds counts, not the mesh copy or the coordinate
   // decoding before it.
   size_t setupOps = body->getOperations().size();
@@ -387,8 +387,14 @@ FailureOr<SmallVector<Part, 4>> partsOfScratchEmission(
   assert((!verifyScratch || succeeded(verify(*scratch))) &&
          "scratch IR must verify");
 
+  return readParts(llvm::drop_begin(*body, setupOps), physicalAxes, loc);
+}
+
+FailureOr<SmallVector<Part, 4>>
+readParts(iterator_range<Block::iterator> emitted,
+          ArrayRef<PhysicalCommAxisType> physicalAxes, Location loc) {
   SmallVector<Part, 4> parts;
-  for (Operation &emittedOp : llvm::drop_begin(*body, setupOps)) {
+  for (Operation &emittedOp : emitted) {
     if (auto collective = dyn_cast<DistributedCollectiveOp>(emittedOp)) {
       std::string reason;
       std::optional<NormalizedCollective> normal =
@@ -407,9 +413,6 @@ FailureOr<SmallVector<Part, 4>> partsOfScratchEmission(
 FailureOr<SmallVector<Part, 4>>
 partsByLowering(const GrammarKindEntry &entry, Operation *op,
                 const TermAssignment &assignment) {
-  if (!entry.lower)
-    return failure();
-
   FailureOr<PhysicalMeshOp> mesh =
       resolveSymbolOpFromAttr<PhysicalMeshOp>(op, assignment.mesh.symbol);
   if (failed(mesh))
