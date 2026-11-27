@@ -51,7 +51,7 @@
 // RUN: not enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --distributed-print-plan-digits="plan=0 binding=0 leaf=true unit-plans=guide" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=INVALID
 // INVALID: error: unit-plans=guide prices only events, rollout, heuristics and gains
 // RUN: not enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --distributed-print-plan-digits="plan=0 binding=0 events=true unit-plans=explored" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN
-// UNKNOWN: error: unknown unit-plans 'explored' (known: fixed, guide)
+// UNKNOWN: error: unknown unit-plans 'explored' (known: fixed, guide, sparse)
 
 func.func @main(%a: tensor<4x16xcomplex<f32>>, %b: tensor<4x16xcomplex<f32>>) -> (tensor<4x16xcomplex<f32>>, tensor<4x16xcomplex<f32>>) {
   %0 = stablehlo.fft %a, type = FFT, length = [16] : (tensor<4x16xcomplex<f32>>) -> tensor<4x16xcomplex<f32>>

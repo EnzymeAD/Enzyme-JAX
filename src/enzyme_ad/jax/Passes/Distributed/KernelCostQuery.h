@@ -21,6 +21,7 @@ class UnitExplorer;
 struct MaterializedPlan;
 namespace lns {
 class MaskFrontiers;
+class SparseArchive;
 } // namespace lns
 
 // The mesh a module's kernels are costed on, and the backend and target that
@@ -137,10 +138,14 @@ enum class UnitPlans {
   // frontier, or by a path solve. distributed-manifest-units lowers the
   // solve's plan.
   Guide,
+  // The unit's mask priced by the sparse deriver over segment plans
+  // (SparseUnitOptions, SparseDerivation.h): from a search's archive, or as a
+  // first answer of a deriver of its own.
+  Sparse,
 };
 
-// `unit-plans` option values: "fixed", "explored" and "guide". Returns nullopt
-// for any other text.
+// `unit-plans` option values: "fixed", "explored", "guide" and "sparse".
+// Returns nullopt for any other text.
 std::optional<UnitPlans> parseUnitPlans(llvm::StringRef text);
 
 // How a path solve's DP visits the previous layouts of a change
@@ -251,6 +256,27 @@ struct GuideUnitOptions {
 std::optional<std::string>
 guideUnitOptionsError(const GuideUnitOptions &options);
 
+// How UnitPlans::Sparse prices a unit. The default is untuned.
+struct SparseUnitOptions {
+  // The byte budget, as GuideUnitOptions::budgetDoublings: the unit's tile
+  // (lns::tileBudget) times 2^budgetDoublings, widened while no plan fits.
+  // Within -62 to 62.
+  int budgetDoublings = 1;
+  // - Set: search mode, each unit's answer read from the search's archive at
+  //   its links. The archive must outlive the query. The unit level of the
+  //   cache is bypassed, since an archived plan improves while the archive
+  //   lives.
+  // - Null: solve mode, each unit's first answer from a deriver built for it
+  //   alone, so that the answer is a function of its unit cache key and is
+  //   cached there.
+  lns::SparseArchive *archive = nullptr;
+};
+
+// Why `options` are out of range for unit-budget-doublings, or none when they
+// are in range.
+std::optional<std::string>
+sparseUnitOptionsError(const SparseUnitOptions &options);
+
 // Counters of the units priced by explore.
 struct UnitExploreStats {
   // Keys the explore cache holds frontiers for, child keys included.
@@ -295,14 +321,15 @@ std::string sha256Hex(llvm::StringRef text);
 // The key of the derivation unit `unit` in the unit level of the CostCache,
 // at `contract` (assignmentFromIR of its body op), on the mesh, backend and
 // target of `setup` with `meshParams`, for plans from `unitPlans`; under
-// UnitPlans::Guide also by `guide`'s level and budget doublings, which
-// determine a solve-mode plan. A null `fingerprint` (the unit's
-// kernelFingerprint digest) is built here; fails with an error on the unit
-// when it can't be.
+// UnitPlans::Guide also by `guide`'s level and budget doublings, and under
+// UnitPlans::Sparse by `sparse`'s budget doublings, which determine a
+// solve-mode plan. A null `fingerprint` (the unit's kernelFingerprint digest)
+// is built here; fails with an error on the unit when it can't be.
 FailureOr<std::string>
 unitCacheKey(DistributedKernelOp unit, const TermAssignment &contract,
              const CostSetup &setup, const MeshCostParams &meshParams,
              UnitPlans unitPlans, const GuideUnitOptions &guide = {},
+             const SparseUnitOptions &sparse = {},
              const std::string *fingerprint = nullptr);
 
 // The part of a cache key that tells meshes of the same shape apart by device
@@ -352,35 +379,38 @@ double minimumMovePrice(const MeshCostParams &params);
 // - Fixed: its fixed plan;
 // - Explored: the cheapest explored plan at the unit's binding;
 // - Guide, solve mode: its guide store's solve at the query's links;
-// - Guide, frontier mode: its mask frontier's price at the query's links.
-// All but frontier mode go through the unit level of the cache.
+// - Guide, frontier mode: its mask frontier's price at the query's links;
+// - Sparse, solve mode: its first answer from a deriver of its own;
+// - Sparse, search mode: its answer from the search's archive.
+// All but frontier and search mode go through the unit level of the cache.
 //
 // Needs the func, axis, distributed, stablehlo and Shardy dialects loaded.
 class KernelCostQuery {
 public:
   // A non-empty `dumpKernelModulesTo` has each kernel lowered on a cache miss
   // written there (dumpKernelModule). `checkUnitPrices` has each explored
-  // unit's price, and each guide unit's in solve mode, checked against its
-  // plan priced part by part, which fails the unit's pricing on a difference.
-  // Collectives are priced at the mesh's own cost parameters
+  // unit's price, and each guide or sparse unit's in solve mode, checked
+  // against its plan priced part by part, which fails the unit's pricing on a
+  // difference. Collectives are priced at the mesh's own cost parameters
   // (meshCostParamsFromPhysicalMesh).
-  // `guide` is read under UnitPlans::Guide.
+  // `guide` is read under UnitPlans::Guide, `sparse` under UnitPlans::Sparse.
   explicit KernelCostQuery(CostSetup setup,
                            llvm::StringRef dumpKernelModulesTo = "",
                            UnitPlans unitPlans = UnitPlans::Fixed,
                            bool checkUnitPrices = false,
-                           GuideUnitOptions guide = {});
+                           GuideUnitOptions guide = {},
+                           SparseUnitOptions sparse = {});
   // As above, with collectives priced at `meshParams` instead, which has one
   // entry per physical axis of the setup's mesh. Fixed unit cache keys carry
   // the parameters, so units priced at different ones never share an entry;
-  // guide units are priced from their frontiers at them. Explored plans
-  // aren't offered: exploring a unit prices it at the mesh's own parameters
-  // whatever the query's, so its entry would be keyed by parameters it wasn't
-  // priced at.
+  // guide units are priced from their frontiers at them, sparse units by a
+  // deriver at them. Explored plans aren't offered: exploring a unit prices it
+  // at the mesh's own parameters whatever the query's, so its entry would be
+  // keyed by parameters it wasn't priced at.
   KernelCostQuery(CostSetup setup, MeshCostParams meshParams,
                   llvm::StringRef dumpKernelModulesTo = "",
                   UnitPlans unitPlans = UnitPlans::Fixed,
-                  GuideUnitOptions guide = {});
+                  GuideUnitOptions guide = {}, SparseUnitOptions sparse = {});
 
   const CostSetup &getSetup() const { return setup; }
   UnitPlans getUnitPlans() const { return unitPlans; }
@@ -485,7 +515,9 @@ private:
   // body op reads at `reading` (choosePlan), each term priced like a kernel,
   // summed. Under UnitPlans::Explored, exploreUnit prices the unit instead;
   // under UnitPlans::Guide, solveGuideUnit does in solve mode, and guideUnit
-  // in frontier mode, which bypasses the unit level of the cache.
+  // in frontier mode, which bypasses the unit level of the cache; under
+  // UnitPlans::Sparse, sparseUnit does, in search mode bypassing the unit
+  // level too.
   //
   // A term of a kind with a lowering, such as a dft or twiddle, is lowered
   // alone through its kind's base case in a scratch kernel module that the
@@ -537,6 +569,27 @@ private:
   LogicalResult checkSolvedGuideUnit(Operation *op,
                                      const TermAssignment &contract,
                                      const CostCache::UnitEntry &entry);
+  // The unit whose body op is `op` priced by the sparse deriver at
+  // `contract`: `archive`'s answer for its derivation unit, or in solve mode
+  // (null `archive`) the first answer of a deriver and archive built for it
+  // alone.
+  // - Budget: its lns::tileBudget at the budget doublings, which is floored
+  //   at the largest boundary tensor's tile at the contract.
+  // - Widening: while no plan fits, the byte budget doubles, up to its
+  //   largest value, where finding none is a fault.
+  // - Refusal: with negative budget doublings, as guideUnit's.
+  // The entry's terms are the answer's plan priced again with its relayouts'
+  // steps. Fails, with errors emitted, when the unit has no derivation unit,
+  // the deriver fails, no plan fits even the largest budget, or the terms'
+  // price disagrees with the archived one.
+  FailureOr<CostCache::UnitEntry> sparseUnit(Operation *op,
+                                             const TermAssignment &contract,
+                                             lns::SparseArchive *archive);
+  // The debug check of a sparse unit priced in solve mode
+  // (`checkUnitPrices`): its plan text priced afresh, on a skeleton, ledger
+  // and pricer of its own, agrees with its price. Emits an error on failure.
+  LogicalResult checkSparseUnit(Operation *op, const TermAssignment &contract,
+                                const CostCache::UnitEntry &entry);
   // The plan of the unit whose body op is `op` (choosePlan) and the prices of
   // its terms (priceTerms). Fails with errors emitted.
   // `unitKey` names the unit in dumped term modules.
@@ -550,6 +603,7 @@ private:
   UnitPlans unitPlans;
   bool checkUnitPrices;
   GuideUnitOptions guide;
+  SparseUnitOptions sparse;
   bool verifyScratch = true;
   KernelModuleSimplifier simplifier;
   // Built on the first explored unit.

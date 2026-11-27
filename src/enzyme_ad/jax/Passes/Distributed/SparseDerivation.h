@@ -363,6 +363,8 @@ public:
   }
   size_t size() const { return live.size(); }
   unsigned epochs() const { return epochCount; }
+  // The deriver whose skeletons the entries' plans index.
+  SparseDeriver &getDeriver() { return deriver; }
 
   // The key a unit's entry at `budget` is stored under.
   ArchiveKey keyOf(const DerivationUnit &unit, const PathBudget &budget);
@@ -380,6 +382,17 @@ private:
   std::map<MaskKey, SmallVector<std::pair<int64_t, int64_t>>> cellsOf;
   unsigned epochCount = 0;
 };
+
+// `text`, a plan of `unit` in formatSegmentPlan's form, priced within
+// `budget` on a skeleton, ledger and pricer of its own over `query`, so that
+// nothing a deriver memoized enters the price. Fails, with errors emitted at
+// the unit's op, when the text doesn't parse, its skeleton can't be built or
+// an atom can't be priced.
+FailureOr<PricedPlan> priceSegmentPlanAfresh(KernelCostQuery &query,
+                                             const DerivationUnit &unit,
+                                             StringRef text,
+                                             const PathBudget &budget,
+                                             AtomKeyOptions keys = {});
 
 } // namespace mlir::enzyme::distributed::lns
 

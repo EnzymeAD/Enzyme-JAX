@@ -1751,4 +1751,29 @@ FailureOr<size_t> SparseArchive::epoch(
   return cheaperEntries;
 }
 
+FailureOr<PricedPlan> priceSegmentPlanAfresh(KernelCostQuery &query,
+                                             const DerivationUnit &unit,
+                                             StringRef text,
+                                             const PathBudget &budget,
+                                             AtomKeyOptions keys) {
+  auto emitError = [&] { return unit.op->emitError(); };
+  // The derivation alone gives the skeleton, against which the layouts are
+  // read.
+  FailureOr<SegmentPlan> derivationOnly =
+      parseSegmentPlan(text, nullptr, emitError);
+  if (failed(derivationOnly))
+    return failure();
+  FailureOr<Skeleton> skeleton = buildSkeleton(
+      unit, getAssignmentMesh(unit.op, unit.contract), derivationOnly->choices);
+  if (failed(skeleton))
+    return failure();
+  FailureOr<SegmentPlan> parsed = parseSegmentPlan(text, &*skeleton, emitError);
+  if (failed(parsed))
+    return failure();
+  AtomLedger ledger(query, keys);
+  SegmentPricer pricer(query, ledger);
+  return pricer.price(unit, *skeleton, parsed->layouts, budget,
+                      /*withSteps=*/false);
+}
+
 } // namespace mlir::enzyme::distributed::lns

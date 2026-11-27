@@ -289,6 +289,8 @@ std::optional<UnitPlans> parseUnitPlans(llvm::StringRef text) {
     return UnitPlans::Explored;
   if (text == "guide")
     return UnitPlans::Guide;
+  if (text == "sparse")
+    return UnitPlans::Sparse;
   return std::nullopt;
 }
 
@@ -335,19 +337,21 @@ std::optional<TableReuse> parseTableReuse(llvm::StringRef text) {
 KernelCostQuery::KernelCostQuery(CostSetup setup,
                                  llvm::StringRef dumpKernelModulesTo,
                                  UnitPlans unitPlans, bool checkUnitPrices,
-                                 GuideUnitOptions guide)
+                                 GuideUnitOptions guide,
+                                 SparseUnitOptions sparse)
     : setup(std::move(setup)),
       meshParams(meshCostParamsFromPhysicalMesh(this->setup.mesh)),
       dumpKernelModulesTo(dumpKernelModulesTo.str()), unitPlans(unitPlans),
-      checkUnitPrices(checkUnitPrices), guide(guide),
+      checkUnitPrices(checkUnitPrices), guide(guide), sparse(sparse),
       simplifier(this->setup.mesh.getContext()) {}
 
 KernelCostQuery::KernelCostQuery(CostSetup setup, MeshCostParams meshParams,
                                  llvm::StringRef dumpKernelModulesTo,
-                                 UnitPlans unitPlans, GuideUnitOptions guide)
+                                 UnitPlans unitPlans, GuideUnitOptions guide,
+                                 SparseUnitOptions sparse)
     : setup(std::move(setup)), meshParams(std::move(meshParams)),
       dumpKernelModulesTo(dumpKernelModulesTo.str()), unitPlans(unitPlans),
-      checkUnitPrices(false), guide(guide),
+      checkUnitPrices(false), guide(guide), sparse(sparse),
       simplifier(this->setup.mesh.getContext()) {
   assert(unitPlans != UnitPlans::Explored &&
          "explored plans are priced at the mesh's own parameters");

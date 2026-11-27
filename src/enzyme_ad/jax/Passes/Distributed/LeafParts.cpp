@@ -764,7 +764,8 @@ llvm::json::Value partsToJson(const LeafParts &parts) {
       using Source = CostCache::UnitEntry::Source;
       entry["source"] = unit.source == Source::Fixed      ? "fixed"
                         : unit.source == Source::Explored ? "explored"
-                                                          : "guide";
+                        : unit.source == Source::Guide    ? "guide"
+                                                          : "sparse";
       if (unit.flatPlan) {
         entry["plan"] = lns::formatPlan(*unit.flatPlan);
         // A frontier answer names its member; a solve, its level.
@@ -772,6 +773,11 @@ llvm::json::Value partsToJson(const LeafParts &parts) {
           entry["member"] = static_cast<int64_t>(*unit.member);
         if (unit.level)
           entry["level"] = static_cast<int64_t>(*unit.level);
+        entry["peak_replication"] = static_cast<int64_t>(unit.peakReplication);
+        entry["peak_bytes"] = unit.peakBytes;
+      }
+      if (unit.segmentPlan) {
+        entry["plan"] = *unit.segmentPlan;
         entry["peak_replication"] = static_cast<int64_t>(unit.peakReplication);
         entry["peak_bytes"] = unit.peakBytes;
       }

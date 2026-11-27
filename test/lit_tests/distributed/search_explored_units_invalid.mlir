@@ -6,8 +6,8 @@
 // An unknown unit-plans value is rejected by the search, the manifest pass and
 // distributed-print-kernel-costs.
 // BOGUS: distributed-search-strategies: unknown unit-plans 'bogus' (known: fixed, explored)
-// MANIFEST: distributed-manifest-units: unknown unit-plans 'bogus' (known: fixed, explored, guide)
-// COSTS: unknown unit-plans 'bogus' (known: fixed, explored, guide)
+// MANIFEST: distributed-manifest-units: unknown unit-plans 'bogus' (known: fixed, explored, guide, sparse)
+// COSTS: unknown unit-plans 'bogus' (known: fixed, explored, guide, sparse)
 //
 // The search can score under explored, but lowering cannot lower an explored
 // plan, so the pipeline stops at the unit with an error.

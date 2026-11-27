@@ -493,25 +493,9 @@ struct PrintSparseDerivationPass
   LogicalResult checkReprice(const DerivationUnit &unit, const CostSetup &setup,
                              const lns::PathBudget &budget, StringRef planText,
                              const lns::Answer &answer) {
-    auto emitError = [&] { return unit.op->emitError(); };
-    FailureOr<SegmentPlan> derivationOnly =
-        parseSegmentPlan(planText, nullptr, emitError);
-    if (failed(derivationOnly))
-      return failure();
-    FailureOr<Skeleton> skeleton =
-        buildSkeleton(unit, getAssignmentMesh(unit.op, unit.contract),
-                      derivationOnly->choices);
-    if (failed(skeleton))
-      return failure();
-    FailureOr<SegmentPlan> parsed =
-        parseSegmentPlan(planText, &*skeleton, emitError);
-    if (failed(parsed))
-      return failure();
     KernelCostQuery query(setup);
-    lns::AtomLedger ledger(query, keyOptions());
-    lns::SegmentPricer pricer(query, ledger);
-    FailureOr<lns::PricedPlan> priced = pricer.price(
-        unit, *skeleton, parsed->layouts, budget, /*withSteps=*/false);
+    FailureOr<lns::PricedPlan> priced = lns::priceSegmentPlanAfresh(
+        query, unit, planText, budget, keyOptions());
     if (failed(priced))
       return failure();
     if (priced->refused)

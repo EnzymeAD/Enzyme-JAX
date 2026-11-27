@@ -631,7 +631,7 @@ struct ManifestUnitsPass
     if (!source) {
       emitError(getOperation().getLoc())
           << "distributed-manifest-units: unknown unit-plans '" << unitPlans
-          << "' (known: fixed, explored, guide)";
+          << "' (known: fixed, explored, guide, sparse)";
       return signalPassFailure();
     }
     std::optional<FlatPlan> given;
@@ -696,18 +696,28 @@ struct ManifestUnitsPass
     GuideUnitOptions guide{unitBudgetDoublings, finishLevel};
     // Even without units, so that a pipeline given bad options fails on any
     // input.
-    if (*source == UnitPlans::Guide)
-      if (std::optional<std::string> error = guideUnitOptionsError(guide)) {
-        emitError(getOperation().getLoc())
-            << "distributed-manifest-units: " << *error;
-        return signalPassFailure();
-      }
+    std::optional<std::string> optionsError =
+        *source == UnitPlans::Guide ? guideUnitOptionsError(guide)
+        : *source == UnitPlans::Sparse
+            ? sparseUnitOptionsError(SparseUnitOptions{unitBudgetDoublings})
+            : std::nullopt;
+    if (optionsError) {
+      emitError(getOperation().getLoc())
+          << "distributed-manifest-units: " << *optionsError;
+      return signalPassFailure();
+    }
     if (units.empty())
       return;
     if (*source == UnitPlans::Explored) {
       emitError(units.front().getLoc())
           << "distributed-manifest-units: the units were priced from explored "
              "plans, which this pass cannot lower yet";
+      return signalPassFailure();
+    }
+    if (*source == UnitPlans::Sparse) {
+      emitError(units.front().getLoc())
+          << "distributed-manifest-units: not yet implemented: lowering the "
+             "units' sparse plans";
       return signalPassFailure();
     }
     FailureOr<CostSetup> setup = resolveCostSetup(getOperation());

@@ -207,6 +207,11 @@ private:
 //   unit may always hold what it is handed and hands on.
 PathBudget tileBudget(const DerivationUnit &unit, int doublings);
 
+// The bytes per device of a unit's largest boundary tensor with no mask digit
+// held, the most any of its boundary tensors can take. A budget of this many
+// bytes lets every layout of the boundary tensors fit.
+int64_t unheldBytes(const DerivationUnit &unit);
+
 } // namespace mlir::enzyme::distributed::lns
 
 #endif // ENZYME_AD_JAX_PASSES_DISTRIBUTED_SEGMENT_PRICER_H

@@ -24,6 +24,8 @@ std::string planText(const CostCache::UnitEntry &unit) {
   case CostCache::UnitEntry::Source::Guide:
     return " plan guide level " + std::to_string(*unit.level) + " " +
            lns::formatPlan(*unit.flatPlan);
+  case CostCache::UnitEntry::Source::Sparse:
+    return " plan sparse " + *unit.segmentPlan;
   }
   llvm_unreachable("unknown unit plan source");
 }
@@ -36,16 +38,20 @@ struct PrintKernelCostsPass
     std::optional<UnitPlans> source = parseUnitPlans(unitPlans);
     if (!source) {
       getOperation().emitError() << "unknown unit-plans '" << unitPlans
-                                 << "' (known: fixed, explored, guide)";
+                                 << "' (known: fixed, explored, guide, sparse)";
       return signalPassFailure();
     }
-    // Solve mode: no frontiers.
+    // Solve mode: no frontiers, no archive.
     GuideUnitOptions guide{unitBudgetDoublings, finishLevel};
-    if (*source == UnitPlans::Guide)
-      if (std::optional<std::string> error = guideUnitOptionsError(guide)) {
-        getOperation().emitError() << *error;
-        return signalPassFailure();
-      }
+    SparseUnitOptions sparse{unitBudgetDoublings};
+    std::optional<std::string> optionsError =
+        *source == UnitPlans::Guide    ? guideUnitOptionsError(guide)
+        : *source == UnitPlans::Sparse ? sparseUnitOptionsError(sparse)
+                                       : std::nullopt;
+    if (optionsError) {
+      getOperation().emitError() << *optionsError;
+      return signalPassFailure();
+    }
     SmallVector<DistributedKernelOp> kernels;
     getOperation()->walk(
         [&](DistributedKernelOp kernel) { kernels.push_back(kernel); });
@@ -55,7 +61,7 @@ struct PrintKernelCostsPass
     if (failed(setup))
       return signalPassFailure();
 
-    KernelCostQuery query(*setup, "", *source, checkUnitPrices, guide);
+    KernelCostQuery query(*setup, "", *source, checkUnitPrices, guide, sparse);
     bool ok = true;
     for (DistributedKernelOp kernel : kernels) {
       FailureOr<KernelReading> reading = meshFromKernel(kernel);

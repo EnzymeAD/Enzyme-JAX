@@ -648,29 +648,42 @@ SegmentPricer::tables(const DerivationUnit &unit, const Skeleton &skeleton,
   return tables;
 }
 
+namespace {
+
+// A unit's boundary tensors at its contract, inputs then outputs, each with
+// its element type.
+SmallVector<std::pair<const TensorAssignment *, Type>>
+boundaryTensors(const DerivationUnit &unit) {
+  SmallVector<std::pair<const TensorAssignment *, Type>> boundaries;
+  for (auto [tensor, type] :
+       llvm::zip_equal(unit.contract.inputs, unit.op->getOperandTypes()))
+    boundaries.emplace_back(&tensor, cast<ShapedType>(type).getElementType());
+  for (auto [tensor, type] :
+       llvm::zip_equal(unit.contract.outputs, unit.op->getResultTypes()))
+    boundaries.emplace_back(&tensor, cast<ShapedType>(type).getElementType());
+  return boundaries;
+}
+
+// `tensor`'s frozen holding: the contract's, the unit's mask digits cleared.
+TensorAssignment frozenHolding(const DerivationUnit &unit,
+                               const TensorAssignment &tensor) {
+  TensorAssignment frozen = tensor;
+  for (size_t meshDigit : unit.maskDigits)
+    frozen.layout[meshDigit] = std::nullopt;
+  frozen.localOrder = getNaturalLocalOrder(frozen.dims, frozen.layout);
+  return frozen;
+}
+
+} // namespace
+
 PathBudget tileBudget(const DerivationUnit &unit, int doublings) {
   assert(doublings >= -62 && doublings <= 62 &&
          "a tile's doublings keep every shift of an int64 defined");
   const TermAssignment &contract = unit.contract;
-  SmallVector<Type> elementTypes;
-  for (Type type : unit.op->getOperandTypes())
-    elementTypes.push_back(cast<ShapedType>(type).getElementType());
-  for (Type type : unit.op->getResultTypes())
-    elementTypes.push_back(cast<ShapedType>(type).getElementType());
-  SmallVector<const TensorAssignment *> boundaries;
-  for (const TensorAssignment &tensor : contract.inputs)
-    boundaries.push_back(&tensor);
-  for (const TensorAssignment &tensor : contract.outputs)
-    boundaries.push_back(&tensor);
-
   int64_t tile = 0, contractTile = 0;
-  for (auto [tensor, elementType] : llvm::zip_equal(boundaries, elementTypes)) {
+  for (auto [tensor, elementType] : boundaryTensors(unit)) {
     contractTile = std::max(contractTile, localBytes(*tensor, elementType));
-    // The frozen holding: the contract's, mask digits cleared.
-    TensorAssignment frozen = *tensor;
-    for (size_t meshDigit : unit.maskDigits)
-      frozen.layout[meshDigit] = std::nullopt;
-    frozen.localOrder = getNaturalLocalOrder(frozen.dims, frozen.layout);
+    TensorAssignment frozen = frozenHolding(unit, *tensor);
     // Per extent, the tensor's unheld digits; a mask digit can hold one of
     // its own extent.
     std::map<int64_t, size_t> unheld;
@@ -704,6 +717,14 @@ PathBudget tileBudget(const DerivationUnit &unit, int doublings) {
   PathBudget budget;
   budget.maxBytes = std::max(scaled, contractTile);
   return budget;
+}
+
+int64_t unheldBytes(const DerivationUnit &unit) {
+  int64_t bytes = 0;
+  for (auto [tensor, elementType] : boundaryTensors(unit))
+    bytes =
+        std::max(bytes, localBytes(frozenHolding(unit, *tensor), elementType));
+  return bytes;
 }
 
 } // namespace mlir::enzyme::distributed::lns

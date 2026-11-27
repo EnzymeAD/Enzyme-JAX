@@ -1722,20 +1722,30 @@ struct DistributedSearchStrategiesPass
              << "distributed-search-strategies: unit-plans=guide prices "
                 "units from their mask frontiers, which only strategy=lns "
                 "reads";
+    if (!lns && unitPlansSource == UnitPlans::Sparse)
+      return moduleOp.emitError()
+             << "distributed-search-strategies: unit-plans=sparse prices "
+                "units from the search's archive of sparse plans, which only "
+                "strategy=lns keeps";
     if (lns) {
       if (!unitPlansSource)
         return moduleOp.emitError()
                << "distributed-search-strategies: unknown "
                   "unit-plans '"
-               << unitPlans << "' (known: fixed, explored, guide)";
+               << unitPlans << "' (known: fixed, explored, guide, sparse)";
       if (*unitPlansSource == UnitPlans::Explored)
         return moduleOp.emitError()
                << "distributed-search-strategies: strategy=lns prices units "
-                  "under their fixed plans or their guide only, so "
-                  "unit-plans=explored is not supported";
+                  "under their fixed plans, their guide or the sparse deriver "
+                  "only, so unit-plans=explored is not supported";
       if (*unitPlansSource == UnitPlans::Guide)
         if (std::optional<std::string> error = guideUnitOptionsError(
                 GuideUnitOptions{unitBudgetDoublings, finishLevel}))
+          return moduleOp.emitError()
+                 << "distributed-search-strategies: " << *error;
+      if (*unitPlansSource == UnitPlans::Sparse)
+        if (std::optional<std::string> error =
+                sparseUnitOptionsError(SparseUnitOptions{unitBudgetDoublings}))
           return moduleOp.emitError()
                  << "distributed-search-strategies: " << *error;
       if (!parsePathPrune(pathPrune))
@@ -1806,8 +1816,10 @@ struct DistributedSearchStrategiesPass
       noteIgnored(checkParts);
       noteIgnored(dumpCandidates);
       noteIgnored(checkUnitPrices);
-      if (unitPlansSource != UnitPlans::Guide) {
+      if (unitPlansSource != UnitPlans::Guide &&
+          unitPlansSource != UnitPlans::Sparse)
         noteIgnored(unitBudgetDoublings);
+      if (unitPlansSource != UnitPlans::Guide) {
         noteIgnored(finishLevel);
         noteIgnored(frontierSamples);
         noteIgnored(frontierCheck);
@@ -1867,6 +1879,12 @@ struct DistributedSearchStrategiesPass
     options.settings.destroys = *lns::parseDestroyKinds(lnsDestroys, error);
     options.settings.repairs = *lns::parseRepairKinds(lnsRepairs, error);
     options.units.plans = *parseUnitPlans(unitPlans);
+    if (options.units.plans == UnitPlans::Sparse) {
+      moduleOp.emitError() << "distributed-search-strategies: not yet "
+                              "implemented: strategy=lns with "
+                              "unit-plans=sparse (the search's archive)";
+      return signalPassFailure();
+    }
     options.units.budgetDoublings = unitBudgetDoublings;
     options.units.finishLevel = finishLevel;
     options.units.frontier.samples = frontierSamples;

@@ -66,19 +66,20 @@ public:
 
   // A derivation unit's plan and its price, or why it has none (a fixed plan
   // from choosePlan in UnitPlan.h, a guide plan from its mask frontier or
-  // its guide store's solve).
+  // its guide store's solve, a sparse plan from the sparse deriver).
   struct UnitEntry {
     // One term of the plan, in IR order.
     struct Term {
-      // A fixed plan's term kind, or for a guide plan `run` (one run's dft
-      // and twiddles) or `relayout`.
+      // A fixed or sparse plan's term kind, or for a guide plan `run` (one
+      // run's dft and twiddles) or `relayout`.
       std::string kind;
       // Its TermAssignment, printed (printTermAssignment); empty for a guide
-      // plan's term.
+      // plan's term and a sparse plan's relayout.
       std::string assignment;
       // Its input and output tensors in the short form of
       // describeTensorPlacement, `<input> -> <output>`; for a guide plan's
-      // term, its two layouts (formatLayout).
+      // term, its two layouts (formatLayout); for a sparse plan's term, every
+      // input and output.
       std::string placement;
       // Nanoseconds: a dft's or twiddle's annotated latency, a guide run's
       // kernel time, or a relayout's collective cost.
@@ -91,8 +92,10 @@ public:
     // key: its plan is entry `exploreEntry` of the frontier of `exploreKey`,
     // and `latency` is that entry's price at the unit's binding. A guide unit
     // has no refined key either: its plan is `flatPlan`, and its terms are
-    // the plan's runs and relayouts.
-    enum class Source { Fixed, Explored, Guide };
+    // the plan's runs and relayouts. Nor has a sparse unit: its plan is
+    // `segmentPlan`, and its terms are the plan's ends, terms and handoffs
+    // (lns::PricedPlan).
+    enum class Source { Fixed, Explored, Guide, Sparse };
     Source source = Source::Fixed;
     // The canonical explore key of an explored unit, in the context's
     // DerivationCache.
@@ -107,25 +110,29 @@ public:
     std::optional<unsigned> frontierIndex;
     std::vector<Term> terms;
     // A guide unit's flat plan over its mask digits; for a frontier answer,
-    // the index of the frontier member it is; and the most mask digits it
-    // replicates and the most bytes it holds (PlanPeak).
+    // the index of the frontier member it is.
     std::shared_ptr<const FlatPlan> flatPlan;
     std::optional<size_t> member;
     // The guide store's level a solve-mode guide unit was solved at; none
     // for a frontier answer.
     std::optional<unsigned> level;
+    // A sparse unit's segment plan, in formatSegmentPlan's form.
+    std::shared_ptr<const std::string> segmentPlan;
+    // A guide or sparse unit's most mask digits replicated and most bytes
+    // held per device, on a tensor of its plan other than its ends (PlanPeak,
+    // lns::PricedPlan).
     size_t peakReplication = 0;
     int64_t peakBytes = 0;
-    // The plan's price: the sum of the terms' latencies for a fixed or guide
-    // plan, the frontier entry's price for an explored one. Empty when the
-    // unit was rejected.
+    // The plan's price: the sum of the terms' latencies for a fixed, guide or
+    // sparse plan, the frontier entry's price for an explored one. Empty when
+    // the unit was rejected.
     std::optional<double> latency;
     // Why the unit has no plan or no price; set exactly when `latency` is
     // empty.
     std::string rejection;
-    // Set on a rejected guide unit whose budget is below its unreplicated
-    // tile, so no layout fits. This is a refusal, distinct from a price that
-    // failed.
+    // Set on a rejected guide or sparse unit whose budget is below its
+    // unreplicated tile, so no layout fits. This is a refusal, distinct from a
+    // price that failed.
     bool refused = false;
   };
 

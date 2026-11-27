@@ -18,9 +18,11 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/MaskFrontier.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/SparseDerivation.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/UnitExplorer.h"
 
 #include <algorithm>
+#include <limits>
 
 namespace mlir::enzyme::distributed {
 
@@ -31,22 +33,41 @@ std::string meshStridesKey(const CostSetup &setup) {
   return strides;
 }
 
+namespace {
+
+// Why `doublings` is out of range for unit-budget-doublings, or none when it is
+// in range. The range is tile-doublings': every shift of an int64 tile by it
+// stays defined.
+std::optional<std::string> budgetDoublingsError(int doublings) {
+  if (doublings < -62 || doublings > 62)
+    return "unit-budget-doublings " + std::to_string(doublings) +
+           " is outside -62 to 62";
+  return std::nullopt;
+}
+
+} // namespace
+
 std::optional<std::string>
 guideUnitOptionsError(const GuideUnitOptions &options) {
-  // As tile-doublings: every shift of an int64 tile stays defined.
-  if (options.budgetDoublings < -62 || options.budgetDoublings > 62)
-    return "unit-budget-doublings " + std::to_string(options.budgetDoublings) +
-           " is outside -62 to 62";
+  if (std::optional<std::string> error =
+          budgetDoublingsError(options.budgetDoublings))
+    return error;
   if (options.level != 1 && options.level != 2)
     return "finish-level " + std::to_string(options.level) +
            " is neither 1 nor 2";
   return std::nullopt;
 }
 
+std::optional<std::string>
+sparseUnitOptionsError(const SparseUnitOptions &options) {
+  return budgetDoublingsError(options.budgetDoublings);
+}
+
 namespace {
 
 // `unitPlans` as unitCacheKey's text names it.
-std::string unitPlansKey(UnitPlans unitPlans, const GuideUnitOptions &guide) {
+std::string unitPlansKey(UnitPlans unitPlans, const GuideUnitOptions &guide,
+                         const SparseUnitOptions &sparse) {
   switch (unitPlans) {
   case UnitPlans::Fixed:
     return "fixed";
@@ -55,8 +76,34 @@ std::string unitPlansKey(UnitPlans unitPlans, const GuideUnitOptions &guide) {
   case UnitPlans::Guide:
     return "guide level " + std::to_string(guide.level) + " budget doublings " +
            std::to_string(guide.budgetDoublings);
+  case UnitPlans::Sparse:
+    return "sparse budget doublings " + std::to_string(sparse.budgetDoublings);
   }
   llvm_unreachable("unknown unit plans");
+}
+
+// `archive`'s answer for `unit` within `budget`, the byte budget doubled while
+// none fits, which leaves `budget` at the one that found it. Fails, with an
+// error at the unit's op, when a budget that holds every boundary tensor with
+// no mask digit held (lns::unheldBytes) has no plan: a plan that holds no mask
+// digit fits there, so that is a fault.
+FailureOr<const lns::ArchiveEntry *> widenedAnswer(lns::SparseArchive &archive,
+                                                   const DerivationUnit &unit,
+                                                   lns::PathBudget &budget) {
+  assert(*budget.maxBytes > 0 && "a widened budget starts above zero bytes");
+  constexpr int64_t most = std::numeric_limits<int64_t>::max();
+  int64_t unheld = lns::unheldBytes(unit);
+  while (true) {
+    FailureOr<const lns::ArchiveEntry *> found = archive.answer(unit, budget);
+    if (failed(found) || *found)
+      return found;
+    if (*budget.maxBytes >= unheld)
+      return unit.op->emitError()
+             << "the unit has no sparse plan even within a budget of "
+             << *budget.maxBytes
+             << " bytes per device, where every mask digit can be unheld";
+    budget.maxBytes = *budget.maxBytes > most / 2 ? most : *budget.maxBytes * 2;
+  }
 }
 
 // The byte budget a guide unit is priced within (see guideUnit): its
@@ -86,7 +133,7 @@ FailureOr<std::string>
 unitCacheKey(DistributedKernelOp unit, const TermAssignment &contract,
              const CostSetup &setup, const MeshCostParams &meshParams,
              UnitPlans unitPlans, const GuideUnitOptions &guide,
-             const std::string *fingerprint) {
+             const SparseUnitOptions &sparse, const std::string *fingerprint) {
   FailureOr<std::string> built = failure();
   if (!fingerprint) {
     built = kernelFingerprint(unit);
@@ -99,7 +146,7 @@ unitCacheKey(DistributedKernelOp unit, const TermAssignment &contract,
       mlir::debugString(printTermAssignment(unit.getContext(), contract)) +
       "\n" + setup.backend->name().str() + "\n" + setup.target.cacheKey() +
       "\n" + meshParamsKey(meshParams) + "\n" + meshStridesKey(setup) +
-      "\nunit plans " + unitPlansKey(unitPlans, guide));
+      "\nunit plans " + unitPlansKey(unitPlans, guide, sparse));
 }
 
 KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
@@ -125,8 +172,12 @@ KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
     cost.unit->rejection = fingerprint->error;
     return cost;
   }
-  if (succeeded(contract) && unitPlans == UnitPlans::Guide && guide.frontiers) {
-    FailureOr<CostCache::UnitEntry> priced = guideUnit(op, *contract);
+  bool frontierMode = unitPlans == UnitPlans::Guide && guide.frontiers;
+  bool searchMode = unitPlans == UnitPlans::Sparse && sparse.archive;
+  if (succeeded(contract) && (frontierMode || searchMode)) {
+    FailureOr<CostCache::UnitEntry> priced =
+        frontierMode ? guideUnit(op, *contract)
+                     : sparseUnit(op, *contract, sparse.archive);
     CostCache::UnitEntry entry =
         succeeded(priced) ? std::move(*priced) : rejected();
     KernelCost cost{entry.latency, entry.rejection, /*cached=*/false};
@@ -136,7 +187,7 @@ KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
   FailureOr<std::string> key = failure();
   if (succeeded(contract))
     key = unitCacheKey(kernel, *contract, setup, meshParams, unitPlans, guide,
-                       fingerprint ? &*fingerprint->digest : nullptr);
+                       sparse, fingerprint ? &*fingerprint->digest : nullptr);
   if (failed(contract) || failed(key)) {
     KernelCost cost{std::nullopt, errors.str(), /*cached=*/false};
     cost.unit = rejected();
@@ -149,19 +200,31 @@ KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
     FailureOr<CostCache::UnitEntry> planned =
         unitPlans == UnitPlans::Explored ? exploreUnit(op, *contract, reading)
         : unitPlans == UnitPlans::Guide  ? solveGuideUnit(op, *contract)
-                                         : planUnit(op, *contract, *key);
+        : unitPlans == UnitPlans::Sparse
+            ? sparseUnit(op, *contract, /*archive=*/nullptr)
+            : planUnit(op, *contract, *key);
     entry = succeeded(planned) ? std::move(*planned) : rejected();
     cache.insertUnit(*key, *entry);
   }
   if (cached && unitPlans == UnitPlans::Explored)
     ++stats.answeredFromUnitCache;
-  // The check runs on every explored or solved guide unit, cache hits
-  // included. A failure is reported without being cached, since it indicates
-  // a bug in the pricing rather than a property of the unit. A solved unit's
-  // failure is also kept (checkFailure). Only solve mode sets a level.
+  // The check runs on every explored unit and every guide or sparse unit
+  // priced in solve mode, cache hits included:
+  // - an explored unit has an explore key;
+  // - a solved guide unit has a level, which only solve mode sets;
+  // - a sparse unit has a segment plan, unless it was refused.
+  // A failure is reported without being cached, since it indicates a bug in
+  // the pricing rather than a property of the unit. A solved guide or sparse
+  // unit's failure is also kept (checkFailure).
   bool checkFailed = false;
   if (checkUnitPrices && entry->exploreKey)
     checkFailed = failed(checkExploredUnit(op, *contract, reading, *entry));
+  if (checkUnitPrices && entry->segmentPlan &&
+      failed(checkSparseUnit(op, *contract, *entry))) {
+    checkFailed = true;
+    if (!firstCheckFailure)
+      firstCheckFailure = errors.str();
+  }
   if (checkUnitPrices && entry->level &&
       failed(checkSolvedGuideUnit(op, *contract, *entry))) {
     checkFailed = true;
@@ -354,6 +417,91 @@ KernelCostQuery::checkSolvedGuideUnit(Operation *op,
                            << llvm::formatv("{0:f6}", *entry.latency) << " but "
                            << llvm::formatv("{0:f6}", reprice->total)
                            << " term by term";
+  return success();
+}
+
+FailureOr<CostCache::UnitEntry>
+KernelCostQuery::sparseUnit(Operation *op, const TermAssignment &contract,
+                            lns::SparseArchive *archive) {
+  FailureOr<DerivationUnit> unit = getDerivationUnit(op, contract);
+  if (failed(unit))
+    return failure();
+  CostCache::UnitEntry entry;
+  entry.source = CostCache::UnitEntry::Source::Sparse;
+  // As guideBudget: below the unit's unreplicated tile no layout fits.
+  if (sparse.budgetDoublings < 0) {
+    entry.refused = true;
+    entry.rejection = "the unit's budget of 2^" +
+                      std::to_string(sparse.budgetDoublings) +
+                      " times its unreplicated tile fits no layout";
+    return entry;
+  }
+  // Solve mode's deriver and archive are the unit's alone, so its first
+  // answer reads no ledger or skeleton another unit filled.
+  std::unique_ptr<lns::SparseDeriver> ownDeriver;
+  std::unique_ptr<lns::SparseArchive> ownArchive;
+  if (!archive) {
+    ownDeriver = std::make_unique<lns::SparseDeriver>(*this);
+    ownArchive = std::make_unique<lns::SparseArchive>(*ownDeriver);
+    archive = ownArchive.get();
+  }
+  lns::PathBudget budget = lns::tileBudget(*unit, sparse.budgetDoublings);
+  FailureOr<const lns::ArchiveEntry *> answer =
+      widenedAnswer(*archive, *unit, budget);
+  if (failed(answer))
+    return failure();
+
+  // The archived entry keeps the price alone; the terms, with their
+  // relayouts' steps, come from pricing its plan again through the deriver's
+  // ledger, which knows every atom.
+  lns::SparseDeriver &deriver = archive->getDeriver();
+  const Skeleton &skeleton = deriver.skeleton(*unit, (*answer)->skeleton);
+  SegmentPlan plan = archive->planFor(*unit, **answer);
+  FailureOr<lns::PricedPlan> priced = deriver.pricer().price(
+      *unit, skeleton, plan.layouts, budget, /*withSteps=*/true);
+  if (failed(priced))
+    return failure();
+  std::string planText = formatSegmentPlan(skeleton, plan);
+  assert(!priced->refused && "an archived plan is legal within its budget");
+  if (!lns::pricesAgree(priced->cost, (*answer)->cost))
+    return op->emitError() << "the unit's sparse plan " << planText
+                           << " is archived at "
+                           << llvm::formatv("{0:f6}", (*answer)->cost)
+                           << " but costs "
+                           << llvm::formatv("{0:f6}", priced->cost)
+                           << " term by term";
+  entry.terms = std::move(priced->terms);
+  entry.segmentPlan = std::make_shared<const std::string>(std::move(planText));
+  entry.peakReplication = priced->peakReplication;
+  entry.peakBytes = priced->peakBytes;
+  entry.latency = priced->cost;
+  return entry;
+}
+
+LogicalResult
+KernelCostQuery::checkSparseUnit(Operation *op, const TermAssignment &contract,
+                                 const CostCache::UnitEntry &entry) {
+  FailureOr<DerivationUnit> unit = getDerivationUnit(op, contract);
+  if (failed(unit))
+    return failure();
+  // The plan was legal within the budget it was found at; the check is of
+  // its price, so no budget limits it here. Atoms are keyed positionally, so
+  // two atoms the deriver's canonical keys wrongly merged are priced apart.
+  FailureOr<lns::PricedPlan> reprice = lns::priceSegmentPlanAfresh(
+      *this, *unit, *entry.segmentPlan, lns::PathBudget{},
+      lns::AtomKeyOptions::positional());
+  if (failed(reprice))
+    return failure();
+  if (reprice->refused)
+    return op->emitError() << "the unit's sparse plan " << *entry.segmentPlan
+                           << " is refused when priced afresh: "
+                           << reprice->rejection;
+  if (!lns::pricesAgree(*entry.latency, reprice->cost))
+    return op->emitError() << "the unit's sparse plan " << *entry.segmentPlan
+                           << " costs "
+                           << llvm::formatv("{0:f6}", *entry.latency) << " but "
+                           << llvm::formatv("{0:f6}", reprice->cost)
+                           << " priced afresh";
   return success();
 }
 

@@ -56,9 +56,10 @@ struct PrintPlanDigitsPass
       return signalPassFailure();
     }
     std::optional<UnitPlans> source = parseUnitPlans(unitPlans);
-    if (source != UnitPlans::Fixed && source != UnitPlans::Guide) {
+    if (source != UnitPlans::Fixed && source != UnitPlans::Guide &&
+        source != UnitPlans::Sparse) {
       moduleOp.emitError() << "unknown unit-plans '" << unitPlans
-                           << "' (known: fixed, guide)";
+                           << "' (known: fixed, guide, sparse)";
       return signalPassFailure();
     }
     if (!lns::parseUnitEstimates(unitEstimates)) {
@@ -70,6 +71,13 @@ struct PrintPlanDigitsPass
         (leaf || walk || unboundEvents || assignment)) {
       moduleOp.emitError() << "unit-plans=guide prices only events, rollout, "
                               "heuristics and gains";
+      return signalPassFailure();
+    }
+    if (source == UnitPlans::Sparse &&
+        (leaf || walk || unboundEvents || assignment || fixes || gains ||
+         !repair.empty())) {
+      moduleOp.emitError()
+          << "unit-plans=sparse prices only events, rollout and heuristics";
       return signalPassFailure();
     }
     FailureOr<lns::DigitProgram> program = lns::DigitProgram::build(moduleOp);
@@ -268,16 +276,22 @@ struct PrintPlanDigitsPass
     LeafParts parts;
   };
 
-  // The query at the mesh's own links that prices units by their fixed plans
-  // or, with `guide`, from mask frontiers it builds in `frontiers`, each price
-  // checked term by term on its unit. A query reading several plans keeps no
-  // unit keys, as the plan search's doesn't: one unit op then carries a
-  // contract per plan.
+  // The query at the mesh's own links that prices units:
+  // - by default, by their fixed plans;
+  // - under UnitPlans::Guide, from mask frontiers it builds in `frontiers`,
+  //   each price checked term by term on its unit. A query reading several
+  //   plans keeps no unit keys, as the plan search's doesn't: one unit op then
+  //   carries a contract per plan;
+  // - under UnitPlans::Sparse, by first answers in solve mode, each price
+  //   checked afresh from its plan text (check-unit-prices).
   static std::unique_ptr<KernelCostQuery>
-  buildQuery(const PreparedProgram &prepared, bool guide,
+  buildQuery(const PreparedProgram &prepared, UnitPlans units,
              std::unique_ptr<lns::MaskFrontiers> &frontiers,
              bool severalPlans = false) {
-    if (!guide)
+    if (units == UnitPlans::Sparse)
+      return std::make_unique<KernelCostQuery>(
+          prepared.setup, "", UnitPlans::Sparse, /*checkUnitPrices=*/true);
+    if (units != UnitPlans::Guide)
       return std::make_unique<KernelCostQuery>(prepared.setup);
     lns::FrontierOptions options;
     options.check = true;
@@ -311,13 +325,19 @@ struct PrintPlanDigitsPass
                                                        prepared->meshParams);
     } else {
       priced.query =
-          buildQuery(*prepared, unitPlans == "guide", priced.frontiers);
+          buildQuery(*prepared, *parseUnitPlans(unitPlans), priced.frontiers);
     }
     LeafBindings view = lns::leafBindingsView(priced.decisions);
     FailureOr<LeafParts> parts =
         leafParts(*prepared, *priced.query, leafResolver(view));
     if (failed(parts))
       return failure();
+    // A failed price check is a fault of the pricing, not a unit the plan
+    // can't hold, so it fails the pass rather than reading as infeasible.
+    if (const std::optional<std::string> &failure =
+            priced.query->checkFailure())
+      return moduleOp.emitError()
+             << "a unit's price check failed: " << *failure;
     priced.parts = std::move(*parts);
     return std::move(priced);
   }
@@ -980,7 +1000,9 @@ struct PrintPlanDigitsPass
                 lns::Machine machine, bool guide)
         : moduleOp(moduleOp), program(program), factors(moduleOp, program),
           prepared(std::move(preparedProgram)),
-          query(buildQuery(prepared, guide, frontiers, /*severalPlans=*/true)),
+          query(buildQuery(prepared,
+                           guide ? UnitPlans::Guide : UnitPlans::Fixed,
+                           frontiers, /*severalPlans=*/true)),
           order(std::move(order)), machine(std::move(machine)) {}
 
     lns::EventList read(const lns::Plan &given,

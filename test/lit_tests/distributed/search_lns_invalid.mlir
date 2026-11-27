@@ -5,13 +5,14 @@
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=beam" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_STRATEGY
 // UNKNOWN_STRATEGY: error: distributed-search-strategies: unknown strategy 'beam' (known: mcts, lns)
 
-// The LNS prices units under their fixed plans or their guide only.
+// The LNS prices units under their fixed plans, their guide or the sparse
+// deriver only.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns unit-plans=explored" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EXPLORED_UNITS
-// EXPLORED_UNITS: error: distributed-search-strategies: strategy=lns prices units under their fixed plans or their guide only, so unit-plans=explored is not supported
+// EXPLORED_UNITS: error: distributed-search-strategies: strategy=lns prices units under their fixed plans, their guide or the sparse deriver only, so unit-plans=explored is not supported
 
 // An unknown unit-plans source is an error under the LNS too.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns unit-plans=cheapest" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_UNIT_PLANS
-// UNKNOWN_UNIT_PLANS: error: distributed-search-strategies: unknown unit-plans 'cheapest' (known: fixed, explored, guide)
+// UNKNOWN_UNIT_PLANS: error: distributed-search-strategies: unknown unit-plans 'cheapest' (known: fixed, explored, guide, sparse)
 
 // Only the LNS reads mask frontiers.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=mcts unit-plans=guide" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=GUIDE_MCTS
@@ -26,6 +27,20 @@
 // The finishing phase solves units at the guide store's level 1 or 2 only.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns unit-plans=guide finish-level=3" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FINISH_LEVEL
 // FINISH_LEVEL: error: distributed-search-strategies: finish-level 3 is neither 1 nor 2
+
+// Only the LNS keeps an archive of sparse plans.
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=mcts unit-plans=sparse" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SPARSE_MCTS
+// SPARSE_MCTS: error: distributed-search-strategies: unit-plans=sparse prices units from the search's archive of sparse plans, which only strategy=lns keeps
+
+// The sparse path checks its budget doublings as the guide does.
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns unit-plans=sparse unit-budget-doublings=63" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SPARSE_BUDGET
+// SPARSE_BUDGET: error: distributed-search-strategies: unit-budget-doublings 63 is outside -62 to 62
+
+// Under the sparse path the guide's own options are ignored, with a warning,
+// and the budget doublings are not; the LNS does not run it yet.
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns unit-plans=sparse unit-budget-doublings=2 finish-level=2 path-prune=off" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SPARSE_LNS
+// SPARSE_LNS: warning: distributed-search-strategies: strategy=lns ignores finish-level, path-prune{{$}}
+// SPARSE_LNS: error: distributed-search-strategies: not yet implemented: strategy=lns with unit-plans=sparse
 
 // An unknown part-cache mode.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns part-cache=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_PART_CACHE
