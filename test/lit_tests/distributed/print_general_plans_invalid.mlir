@@ -3,6 +3,7 @@
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-general-plans=derivation=b1,,base" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EMPTY
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-general-plans=derivation=b1:x" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=NUMBER
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-general-plans=derivation=:3" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=NO-RULE
+// RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-general-plans=derivation=base:0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BASE-CHOICE
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-general-plans=derivation=block" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=RULE
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-general-plans=derivation=b1:1" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CHOICE
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-general-plans=derivation=b1,base" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SHORT
@@ -25,6 +26,7 @@
 // EMPTY: error: the derivation 'b1,,base' has an empty step: expected `base`, `<rule>` or `<rule>:<choice>`
 // NUMBER: error: the derivation step 'b1:x' has a choice that isn't a number
 // NO-RULE: error: the derivation step ':3' has a choice but no rule
+// BASE-CHOICE: error: the derivation step 'base:0' gives a choice to `base`, which takes none
 // RULE: error: derivation step 0 names rule `block`, which sort roles {{.*}} doesn't have; its rules are [b1, b1-break]
 // CHOICE: error: derivation step 0 takes choice 1 of rule `b1`, which has 1 choices on sort roles
 // SHORT: error: the derivation ends before choosing a step of merge_bitonic roles

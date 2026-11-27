@@ -349,17 +349,16 @@ struct PrintGeneralPlansPass
                            ArrayRef<DenseMap<Operation *, Holding>> plans,
                            const CostSetup &setup) {
     KernelCostQuery query(setup);
-    OpBuilder batchedBuilder(op->getContext());
-    func::FuncOp derivationIR = plan.derivationIR;
-    batchedBuilder.setInsertionPoint(
-        derivationIR.getBody().front().getTerminator());
+    // A dft term's batched copy depends only on the plan digits, which every
+    // plan shares, so one copy per term serves them all.
+    BatchedDftMemo batchedDfts;
     std::string text;
     llvm::raw_string_ostream remark(text);
     remark << "general plan: derivation " << plan.derivationText;
     for (auto [index, held] : llvm::enumerate(plans)) {
       if (plans.size() > 1)
         remark << "\n  plan " << index;
-      if (failed(pricePlan(remark, plan, held, setup, query, batchedBuilder)))
+      if (failed(pricePlan(remark, plan, held, setup, query, batchedDfts)))
         return failure();
     }
     op->emitRemark() << text;
@@ -369,7 +368,7 @@ struct PrintGeneralPlansPass
   LogicalResult pricePlan(llvm::raw_ostream &remark, const GeneralPlan &plan,
                           const DenseMap<Operation *, Holding> &held,
                           const CostSetup &setup, KernelCostQuery &query,
-                          OpBuilder &batchedBuilder) {
+                          BatchedDftMemo &batchedDfts) {
     PhysicalMeshOp mesh = setup.mesh;
     const GrammarRegistry &registry = getGrammarRegistry(mesh->getContext());
     double total = 0;
@@ -389,7 +388,7 @@ struct PrintGeneralPlansPass
         SmallVector<int64_t> batchExtents;
         for (PlanDigit digit : getInputBatchDigits(plan, term, 0))
           batchExtents.push_back(plan.digits.extents[digit]);
-        loweringOp = buildBatchedDft(batchedBuilder, term, batchExtents);
+        loweringOp = batchedDfts.get(term, batchExtents);
       }
       if (entry->admits && !entry->admits(loweringOp, assignment)) {
         ++refused;

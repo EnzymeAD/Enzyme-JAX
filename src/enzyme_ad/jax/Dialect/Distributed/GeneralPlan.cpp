@@ -25,6 +25,9 @@ parseStepChoices(StringRef text, function_ref<InFlightDiagnostic()> emitError) {
     if (rule.empty())
       return emitError() << "the derivation step '" << piece
                          << "' has a choice but no rule";
+    if (rule == "base")
+      return emitError() << "the derivation step '" << piece
+                         << "' gives a choice to `base`, which takes none";
     StepChoice &choice = choices.emplace_back();
     choice.rule = rule.str();
     if (piece.contains(':') && choiceText.getAsInteger(10, choice.choice))
