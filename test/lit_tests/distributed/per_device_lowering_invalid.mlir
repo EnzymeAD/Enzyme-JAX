@@ -833,3 +833,31 @@ module @negative_derivation_unit {
     distributed.DistributedYield (%n : tensor<8xf32>)
   } {distributed.derivation_unit}
 }
+
+// -----
+
+// A program-form term of a kind priced from its parts alone (the sort family,
+// stencil and scan) has no base case to lower it with.
+module @negative_unlowered_term {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f0 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %batch = axis.product (%f0 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %l1 = distributed.DeviceLocalAxis 8 : <8>
+  %f1 = axis.factor %l1 : !distributed.device_local_axis<8><8, 1>
+  %sorted = axis.product (%f1 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %global = stablehlo.constant dense<1.0> : tensor<8x2xf32>
+  %x = distributed.CastGlobalToLocal %global axes (%sorted : !axis.factor_group<8>, %batch : !axis.factor_group<2>) : tensor<8x2xf32> -> tensor<1x1xf32>
+  %r = distributed.DistributedKernel (%x : tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1], [0]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1], [0]] : unreduced_axes = []>]>
+    axes (%batch : !axis.factor_group<2>, %sorted : !axis.factor_group<8>) {
+  ^bb0(%arg0: tensor<8x2xf32>):
+    // expected-error@+1 {{the grammar kind 'sort' has no lowering}}
+    %t = distributed.Term "sort"(%arg0) roles <([i, j])->([i, j]) {i=8, j=2}> {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1], [0]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1], [0]] : unreduced_axes = []>]>} : (tensor<8x2xf32>) -> tensor<8x2xf32>
+    distributed.DistributedYield (%t : tensor<8x2xf32>)
+  }
+  %y = distributed.CastLocalToGlobal %r axes (%sorted : !axis.factor_group<8>, %batch : !axis.factor_group<2>) : tensor<1x1xf32> -> tensor<8x2xf32>
+}

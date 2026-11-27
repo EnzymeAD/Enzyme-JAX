@@ -25,6 +25,23 @@ void registerDftRules(GrammarRegistry &registry);
 // Registers the `twiddle` kind (Twiddle.cpp).
 void registerTwiddleKind(GrammarRegistry &registry);
 
+// Registers the bitonic sort family, `sort`, `merge_bitonic` and `srt_swap`,
+// and the rules on them (Sort.cpp).
+void registerSortKinds(GrammarRegistry &registry);
+
+// Registers the bitonic rules; the sort family must be registered
+// (SortRules.cpp).
+void registerSortRules(GrammarRegistry &registry);
+
+// The params of the sort family (Sort.cpp): the number of flip dimensions
+// after the ordered one, whether the base direction is descending, and the
+// params with those values, null when both are the defaults so that equal
+// operators have equal params.
+int64_t getSortFlipCount(DictionaryAttr params);
+bool isSortDescending(DictionaryAttr params);
+DictionaryAttr getSortParams(MLIRContext *context, bool descending,
+                             int64_t flipCount);
+
 // Registers the `relayout` kind (Relayout.cpp).
 void registerRelayoutKind(GrammarRegistry &registry);
 
