@@ -2610,4 +2610,76 @@ def PrintChargesPass
   ];
 }
 
+def PrintSegmentPlansPass
+    : Pass<"distributed-print-segment-plans", "::mlir::ModuleOp"> {
+  let summary = "Debug pass: describes a derivation's segment graph and a "
+                "segment plan's holdings, reported as a remark.";
+  let description = [{
+    The operator is the body op of the module's one derivation unit
+    (distributed.DistributedKernel marked distributed.derivation_unit), at its
+    contract, or, without a unit, the module's one operator of a registered
+    grammar kind, at a contract that holds nothing (SegmentPlan.h). Its
+    derivation (`derivation`, as distributed-print-general-plans reads it, or
+    the one `plan` names) is materialized and read as segments. One remark:
+
+      segment graph: derivation <derivation>
+        mask digits [<m> ...] frozen [<m> ...]
+        segment <s>: terms [<t> ...] tensors [<n> ...] stars <count>
+          star [d<id> ...]
+        handoff term <t>: segment <s> -> segment <s>
+        end input <p> = tensor <n>: segment <s> contract [<cell> ...]
+        end output <p> = tensor <n>: segment <s> contract [<cell> ...]
+        tie [<t> ...]
+        lineage [d<id> ...]
+
+    Terms and tensor nodes are numbered as distributed-print-general-plans
+    numbers them. A `star` line lists a star that joins several plan digits,
+    one entry per tensor of its segment (`-` where it has none); an end's
+    `contract` lists, per mask digit, the contract digit it holds there as
+    `<dimension>.<digit>`, or `-`; `lineage` lists each lineage class of
+    several digits.
+
+    With `plan` (`<derivation>|<layout>;...`, formatSegmentPlan's form), the
+    remark goes on:
+
+      segment plan: <text>
+        layout <s>: [star <k>, -, ...]
+        tensor <n> holds [d<id> - ...]
+        end input <p>: contract <placement> tensor <placement>
+
+    with each tensor's held plan digit per mask digit, and each end's two
+    sides. `impose-ties` adds tie classes (`;`-separated, each term indices
+    joined by `,`) beside the rules', to exercise ties across a relayout.
+
+    With `flat-plan` (as distributed-print-flat-plans reads `plan`), the
+    unit's flat plan is converted (fromFlatPlan) and printed as above, then
+
+        positions: d<id>=<position> ...
+      segment plan agrees with flat plan
+
+    once every tensor node's holding, plan digit by plan digit, and both ends
+    match the flat plan's. A disagreement is an error naming the first
+    difference.
+
+    Malformed options are errors and fail the pass. The IR is left unchanged.
+  }];
+  let dependentDialects = [
+    "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
+    "mlir::func::FuncDialect", "mlir::stablehlo::StablehloDialect",
+    "mlir::sdy::SdyDialect"
+  ];
+  let options = [
+    Option<"derivation", "derivation", "std::string", "\"base\"",
+           "The derivation's steps in pre-order, separated by `,`">,
+    Option<"plan", "plan", "std::string", "\"\"",
+           "A segment plan: `<derivation>|<layout>;...`, each layout its "
+           "entries joined by `,`, each a plan digit or `-`">,
+    Option<"flatPlan", "flat-plan", "std::string", "\"\"",
+           "A flat plan, converted to a segment plan and checked against it">,
+    Option<"imposeTies", "impose-ties", "std::string", "\"\"",
+           "Tie classes beside the rules': classes separated by `;`, each "
+           "term indices separated by `,`">,
+  ];
+}
+
 #endif // ENZYME_AD_JAX_DISTRIBUTED_PASSES

@@ -79,6 +79,10 @@ struct FlatPlanUnit {
                                         const Point &to) const;
 };
 
+// `contract`, whose mesh is prime (refineToPrimeMesh), with every digit cut
+// into its primes, major-first. Held digits stay whole.
+TermAssignment refineToPrimeDigits(const TermAssignment &contract);
+
 // The flat-plan view of the unit whose body op is `op`, at `contract`
 // (assignmentFromIR of `op`). Fails, with an error at `op`, for an operator
 // other than a dft, a mesh digit or transformed digit of an odd prime, and a

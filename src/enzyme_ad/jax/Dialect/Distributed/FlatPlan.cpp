@@ -22,15 +22,6 @@ SmallVector<Position> FlatPlanUnit::getRunPositions(const Point &from,
   return positions;
 }
 
-namespace {
-
-bool isPowerOfTwoPrimes(uint64_t extent) {
-  return llvm::all_of(getPrimeFactors(extent),
-                      [](uint64_t prime) { return prime == 2; });
-}
-
-// `contract` with every digit cut into its primes, major-first. The mesh is
-// prime already (refineToPrimeMesh), so held digits stay whole.
 TermAssignment refineToPrimeDigits(const TermAssignment &contract) {
   TermAssignment refined;
   refined.mesh = contract.mesh;
@@ -52,6 +43,13 @@ TermAssignment refineToPrimeDigits(const TermAssignment &contract) {
   for (const TensorAssignment &tensor : contract.outputs)
     refined.outputs.push_back(refineTensor(tensor));
   return refined;
+}
+
+namespace {
+
+bool isPowerOfTwoPrimes(uint64_t extent) {
+  return llvm::all_of(getPrimeFactors(extent),
+                      [](uint64_t prime) { return prime == 2; });
 }
 
 // The peeled number of the unit batch digit that `meshDigit` holds on the
