@@ -8,10 +8,10 @@ namespace mlir::enzyme::distributed {
 
 namespace {
 
-// A relayout moves its input onto fresh axes: input logical dimension i holds
-// the same elements as output dimension i, in another layout. Its sides share
-// no axis, so under the tensor rule nothing ties them, and every axis is
-// sharded by whatever collective lowers it.
+// A relayout moves its input onto axes distinct from its own: input logical
+// dimension i holds the same elements as output dimension i, in another
+// layout. Its sides share no axis, so under the tensor rule nothing ties
+// them, and every axis is sharded by whatever collective lowers it.
 BaseSignature relayoutSignature(OperatorAxesAttr axes, DictionaryAttr) {
   return BaseSignature{SmallVector<AxisSignature>(
       axes.getNumAxes(), AxisSignature::customTerminal())};

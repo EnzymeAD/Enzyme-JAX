@@ -174,8 +174,14 @@ using GrammarRecognizer =
 //
 // Rules see terms of keys, whose batch is peeled. Every term a rule builds
 // must be of a registered kind, and the factors a rule uses must cut each
-// root at nesting boundaries; changing a tensor's factoring takes a relayout
-// term onto fresh axes.
+// root at nesting boundaries. Changing a tensor's factoring takes a relayout
+// term onto axes distinct from its input's, fresh ones or existing ones.
+//
+// Tensors a term needs held alike along a dimension must carry the same
+// atoms there: the term names that dimension with a single operator axis
+// on each. The rule gets there by relaying one operand onto its partner's
+// atoms, or several onto common fresh atoms. Segment plans can hold only
+// shared atoms alike, so distinct axes paired by position are not enough.
 struct DerivationRule {
   std::string name;
   // Every admissible choice for `term`, most preferred first. Choices come

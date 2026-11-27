@@ -19,7 +19,8 @@ namespace mlir::enzyme::distributed {
 // - A star of a segment is a set of plan digits with at most one on each of
 //   the segment's tensors. Without ties a star is one plan digit, the same
 //   atom on every tensor that carries it; a tie pairs the digits of its terms
-//   into one star.
+//   into one star. Tensors a term must hold alike carry the same atoms (see
+//   DerivationRule), so they fall in the same star.
 // - A joint layout names, per mask digit, a star of its segment or nothing. A
 //   tensor holds the mask digit on its digit of that star, and is unheld there
 //   when it has none.

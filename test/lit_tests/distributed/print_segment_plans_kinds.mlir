@@ -1,6 +1,7 @@
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-segment-plans=derivation=b1,base,b2-break,base,base,base" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=SORT
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-segment-plans=derivation=block,base,base,base,base,base,base" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=SCAN
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-segment-plans=derivation=tblock,base,base" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=STENCIL
+// RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-segment-plans=plan=block,base,base,base,base,base,base|0;-" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=SCAN-HELD
 
 // Segments of the grammar kinds beside the dft, each at a contract that holds
 // nothing. The operators are the sort, affine scan and stencil of
@@ -30,6 +31,12 @@
 // SCAN-NEXT: handoff term 4: segment 1 -> segment 0
 // SCAN-NEXT: end input 0 = tensor 0: segment 0
 // SCAN-NEXT: end output 0 = tensor 6: segment 0
+// The combine's two inputs, the blocks (tensor 1) and the relayed exclusive
+// totals (tensor 5), carry the blocks' top digit as one star, so a layout
+// holding it holds both alike.
+// SCAN-HELD: segment plan: block,base,base,base,base,base,base|0;-
+// SCAN-HELD: tensor 1 holds [[[H:d[0-9]+]]]
+// SCAN-HELD: tensor 5 holds [[[H]]]
 
 // The stencil of 4 steps through tblock: its data and its replicated kernel
 // (input 1, read by both blocks) are ends of one segment with no handoff.

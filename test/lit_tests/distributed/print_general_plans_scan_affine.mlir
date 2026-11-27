@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt "--distributed-print-general-plans=mode=price derivation=block,base,base,base,base,base,base holdings=0;0;0;-;-;4;0" %s 2>&1 >/dev/null | FileCheck %s
+// RUN: enzymexlamlir-opt "--distributed-print-general-plans=mode=price derivation=block,base,base,base,base,base,base holdings=0;0;0;-;-;0;0" %s 2>&1 >/dev/null | FileCheck %s
 
 // An affine scan of 16 through the block rule's first choice, priced with the
 // blocks' top digit held, as print_general_plans_scan.mlir prices the add

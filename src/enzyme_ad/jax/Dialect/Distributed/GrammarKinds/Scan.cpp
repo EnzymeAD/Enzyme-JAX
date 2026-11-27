@@ -24,9 +24,11 @@ namespace mlir::enzyme::distributed {
 //   total of an inclusive scan over l; l is local and the output drops it.
 // - scan_combine <([e], [p]?), ([h], [l], [p]?)->([h], [l], [p]?)>: the scan
 //   y (input 1) prefixed by the exclusive scan of the earlier blocks' totals
-//   E (input 0), which is broadcast over l. E's dimension 0 pairs with y's
-//   dimension 0 (the same elements, on distinct digits), and every axis is
-//   parallel.
+//   E (input 0), which is broadcast over l. The combine pairs dimension 0 of
+//   its two inputs by position, and every axis is parallel. The block rule
+//   writes both onto one axis h, so segment plans can hold them alike: a
+//   combine with two distinct axes there verifies, but no segment plan can
+//   hold its blocks.
 
 namespace {
 
@@ -572,8 +574,8 @@ SmallVector<Attribute> blockSplits(GrammarTermOp term) {
 //   a relayout of R onto a fresh h1, so that the scan over h can be local
 //   whatever holds h in y;
 //   E = exclusive scan over h1;
-//   a relayout of E onto a fresh h2, which scan_combine pairs with y's h, so
-//   that E can be held as y holds h;
+//   a relayout of E back onto h, the blocks' own atoms, so that E is held
+//   wherever y holds h;
 //   S = scan_combine(E, y), the key's output.
 // Choices are every h that both cuts the dimension and leaves both parts at
 // least 2, most balanced first.
@@ -610,13 +612,11 @@ SmallVector<DerivationTensor> applyBlock(DerivationBuilder &builder,
   DerivationTensor exclusiveTotals = buildTermOfAxes(
       builder, "scan", ValueRange(movedTotals), {withPair({h1})},
       withPair({h1}), exclusive, dims.elementType);
-  AxisFactor freshAgain = builder.newAxis(top);
-  OperatorAxis h2 = builder.product({freshAgain});
   DerivationTensor placedTotals = buildTermOfAxes(
-      builder, "relayout", ValueRange(exclusiveTotals), {{h1}}, {h2},
+      builder, "relayout", ValueRange(exclusiveTotals), {{h1}}, {h},
       /*params=*/nullptr, dims.elementType);
   return {buildTermOfAxes(builder, "scan_combine", ValueRange{placedTotals, y},
-                          {withPair({h2}), withPair({h, l})}, withPair({h, l}),
+                          {withPair({h}), withPair({h, l})}, withPair({h, l}),
                           monoid, dims.elementType)};
 }
 
