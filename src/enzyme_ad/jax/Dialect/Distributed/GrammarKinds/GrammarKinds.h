@@ -45,6 +45,10 @@ DictionaryAttr getSortParams(MLIRContext *context, bool descending,
 // Registers the `stencil` kind and its `tblock` rule (Stencil.cpp).
 void registerStencilKind(GrammarRegistry &registry);
 
+// Registers the scan family, `scan`, `scan_total` and `scan_combine`, and
+// the scan `block` rule (Scan.cpp).
+void registerScanKinds(GrammarRegistry &registry);
+
 // Registers the `relayout` kind (Relayout.cpp).
 void registerRelayoutKind(GrammarRegistry &registry);
 
