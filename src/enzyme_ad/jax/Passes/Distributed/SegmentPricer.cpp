@@ -1,0 +1,691 @@
+#include "src/enzyme_ad/jax/Passes/Distributed/SegmentPricer.h"
+
+#include "src/enzyme_ad/jax/Dialect/Distributed/DerivationCache.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/NormalizedCollective.h"
+
+#include "mlir/Support/DebugStringHelper.h"
+#include <cmath>
+#include <limits>
+
+namespace mlir::enzyme::distributed::lns {
+
+namespace {
+
+constexpr double kInfinity = std::numeric_limits<double>::infinity();
+
+int64_t localBytes(const TensorAssignment &tensor, Type elementType) {
+  return getLocalType(tensor, elementType).getNumElements() *
+         elementBytesOf(elementType);
+}
+
+// `tensor` with nothing held on any mesh digit.
+TensorAssignment allLocal(TensorAssignment tensor) {
+  llvm::fill(tensor.layout, std::nullopt);
+  tensor.localOrder = getNaturalLocalOrder(tensor.dims, tensor.layout);
+  return tensor;
+}
+
+// A lower-leaning price of communicating `bytes` over each of `meshDigits` of
+// `mesh`: nothing when there are none, else one launch (minimumMovePrice,
+// since the collective model may move all of them in one step, as a permute
+// across several axes does) plus per digit its axis's round latency and the
+// transfer floored to whole nanoseconds (isolatedDuration rounds each step's
+// transfer to the nearest one).
+double communicationEstimate(const MeshCostParams &params, const TermMesh &mesh,
+                             ArrayRef<size_t> meshDigits, double bytes) {
+  if (meshDigits.empty())
+    return 0;
+  double estimate = minimumMovePrice(params);
+  for (size_t meshDigit : meshDigits) {
+    size_t axis = mesh.digits[meshDigit].axis;
+    estimate +=
+        params.roundLatency[axis] + std::floor(bytes / params.bandwidth[axis]);
+  }
+  return estimate;
+}
+
+std::string describeSides(const TermAssignment &assignment) {
+  auto describe = [](ArrayRef<TensorAssignment> tensors) {
+    return llvm::join(llvm::map_range(tensors, describeTensorPlacement), ", ");
+  };
+  return describe(assignment.inputs) + " -> " + describe(assignment.outputs);
+}
+
+// The holdings of tensor nodes at `layouts`, by GeneralPlan::tensors index,
+// each computed once (holdingOf). Only tensors of segments `layouts` sets are
+// asked for.
+struct Holdings {
+  const DerivationUnit &unit;
+  const Skeleton &skeleton;
+  ArrayRef<JointLayout> layouts;
+  DenseMap<unsigned, Holding> held;
+
+  Holdings(const DerivationUnit &unit, const Skeleton &skeleton,
+           ArrayRef<JointLayout> layouts)
+      : unit(unit), skeleton(skeleton), layouts(layouts) {}
+
+  const Holding &of(unsigned tensor) {
+    auto [found, inserted] = held.try_emplace(tensor);
+    if (inserted)
+      found->second = holdingOf(unit, skeleton, tensor, layouts);
+    return found->second;
+  }
+};
+
+// Layouts that set only `segment`, to `joint`; holdingOf reads no other
+// segment's layout for a tensor of `segment`.
+SmallVector<JointLayout> layoutsWith(const Skeleton &skeleton, unsigned segment,
+                                     const JointLayout &joint) {
+  SmallVector<JointLayout> layouts(skeleton.graph.segments.size());
+  layouts[segment] = joint;
+  return layouts;
+}
+
+} // namespace
+
+// What a skeleton's atoms need that doesn't depend on a plan.
+struct SegmentPricer::SkeletonState {
+  struct TermInfo {
+    GrammarTermOp term;
+    // Null for a relayout.
+    const GrammarKindEntry *entry = nullptr;
+    KeyId key = 0;
+    // The op its base case lowers on: the term, or a dft's batched copy.
+    Operation *loweringOp = nullptr;
+    // The element type of its first input.
+    Type elementType;
+    // The price of its assignment holding nothing, once asked (closedForm).
+    // The tensors' digits don't depend on the holdings, so one serves every
+    // plan.
+    std::optional<double> allLocalPrice;
+  };
+  SmallVector<TermInfo> terms;
+  DenseMap<Operation *, unsigned> tensorIndex;
+  BatchedDftMemo batchedDfts;
+  // Per segment, per joint layout asked about.
+  SmallVector<std::map<JointLayout, SegmentFacts>> facts;
+};
+
+struct SegmentPricer::SegmentFacts {
+  // Why the layout is illegal whatever the budget, if it is.
+  std::optional<std::string> refusal;
+  // Over the segment's tensor nodes.
+  int64_t peakBytes = 0;
+  size_t peakReplication = 0;
+  // Per term of the segment (Segment::terms order), its assignment; empty
+  // under a refusal.
+  SmallVector<TermAssignment, 0> assignments;
+};
+
+// A non-relayout term at its assignment, or a relayout from the assignment's
+// input to its output.
+struct SegmentPricer::Atom {
+  // The term; null for an end.
+  SkeletonState::TermInfo *info = nullptr;
+  bool isRelayout = false;
+  TermAssignment assignment;
+  Type elementType;
+  // Where pricing errors go.
+  Operation *op = nullptr;
+};
+
+SegmentPricer::SegmentPricer(KernelCostQuery &query, AtomLedger &ledger)
+    : query(query), ledger(ledger) {}
+
+SegmentPricer::~SegmentPricer() = default;
+
+SegmentPricer::SkeletonState &SegmentPricer::stateOf(const Skeleton &skeleton) {
+  std::unique_ptr<SkeletonState> &state = skeletons[&skeleton];
+  if (state) {
+    assert(state->terms.size() == skeleton.plan.terms.size() &&
+           state->tensorIndex.size() == skeleton.plan.tensors.size() &&
+           state->facts.size() == skeleton.graph.segments.size() &&
+           llvm::all_of(llvm::zip_equal(state->terms, skeleton.plan.terms),
+                        [](auto pair) {
+                          return std::get<0>(pair).term == std::get<1>(pair);
+                        }) &&
+           "a skeleton keeps its address and contents while the pricer lives");
+    return *state;
+  }
+  state = std::make_unique<SkeletonState>();
+  const GeneralPlan &plan = skeleton.plan;
+  for (auto [index, tensor] : llvm::enumerate(plan.tensors))
+    state->tensorIndex[tensor] = index;
+  MLIRContext *context = plan.mesh.symbol.getContext();
+  const GrammarRegistry &registry = getGrammarRegistry(context);
+  DerivationCache::Access derivation = getDerivationCache(context).use();
+  for (GrammarTermOp term : plan.terms) {
+    SkeletonState::TermInfo &info = state->terms.emplace_back();
+    info.term = term;
+    info.elementType = getElementTypes(term).first.front();
+    info.loweringOp = term;
+    if (isRelayout(term))
+      continue;
+    info.entry = registry.lookup(term.getKind());
+    assert(info.entry && "a derivation's terms are of registered kinds");
+    FailureOr<KeyId> key = derivation.expander.intern(term);
+    assert(succeeded(key) && "a materialized derivation's terms intern");
+    info.key = *key;
+    // A dft's base case reads its batch from its roles (buildBatchedDft).
+    if (term.getKind() == "dft") {
+      SmallVector<int64_t> batchExtents;
+      for (PlanDigit digit : getInputBatchDigits(plan, term, 0))
+        batchExtents.push_back(plan.digits.extents[digit]);
+      info.loweringOp = state->batchedDfts.get(term, batchExtents);
+    }
+  }
+  state->facts.resize(skeleton.graph.segments.size());
+  return *state;
+}
+
+const SegmentPricer::SegmentFacts &
+SegmentPricer::factsOf(const DerivationUnit &unit, const Skeleton &skeleton,
+                       unsigned segment, const JointLayout &joint) {
+  SkeletonState &state = stateOf(skeleton);
+  auto [found, inserted] = state.facts[segment].try_emplace(joint);
+  SegmentFacts &facts = found->second;
+  if (!inserted)
+    return facts;
+  const GeneralPlan &plan = skeleton.plan;
+  const SegmentGraph::Segment &segmentInfo = skeleton.graph.segments[segment];
+#ifndef NDEBUG
+  assert(joint.size() == unit.maskDigits.size() &&
+         "a joint layout has an entry per mask digit");
+  for (auto [meshDigit, star] : llvm::zip_equal(unit.maskDigits, joint)) {
+    if (!star)
+      continue;
+    assert(*star < segmentInfo.stars.size() && "a label names a star");
+    for (std::optional<PlanDigit> digit : segmentInfo.stars[*star]) {
+      if (!digit)
+        continue;
+      assert(int64_t(plan.digits.extents[*digit]) ==
+                 unit.contract.mesh.digits[meshDigit].extent &&
+             "a star's extent is its mask digit's");
+      assert(!llvm::is_contained(skeleton.frozenDigits, digit) &&
+             "a label names no star of a frozen digit");
+    }
+  }
+#endif
+
+  SmallVector<Star> named;
+  for (std::optional<Star> star : joint) {
+    if (!star)
+      continue;
+    if (llvm::is_contained(named, *star)) {
+      facts.refusal = "segment " + std::to_string(segment) + " holds star " +
+                      std::to_string(*star) + " twice";
+      return facts;
+    }
+    named.push_back(*star);
+  }
+
+  SmallVector<JointLayout> layouts = layoutsWith(skeleton, segment, joint);
+  Holdings holdings(unit, skeleton, layouts);
+  for (unsigned tensor : segmentInfo.tensors) {
+    const Holding &holding = holdings.of(tensor);
+    DerivationTensorOp node = plan.tensors[tensor];
+    int64_t elements = 1;
+    for (PlanDigit digit : plan.digits.naturalOrder(node))
+      if (!holding[digit])
+        elements *= plan.digits.extents[digit];
+    Type elementType =
+        cast<DerivationTensorType>(node.getType()).getElementType();
+    facts.peakBytes =
+        std::max(facts.peakBytes, elements * elementBytesOf(elementType));
+    size_t held = llvm::count_if(unit.maskDigits, [&](size_t meshDigit) {
+      return llvm::is_contained(holding, meshDigit);
+    });
+    facts.peakReplication =
+        std::max(facts.peakReplication, unit.maskDigits.size() - held);
+  }
+
+  for (unsigned term : segmentInfo.terms) {
+    const SkeletonState::TermInfo &info = state.terms[term];
+    TermAssignment assignment = assignGeneralTerm(
+        plan, info.term, [&](DerivationTensorOp tensor) -> const Holding & {
+          return holdings.of(state.tensorIndex.lookup(tensor));
+        });
+    if (info.entry->admits &&
+        !info.entry->admits(info.loweringOp, assignment)) {
+      facts.refusal = "segment " + std::to_string(segment) + ": term " +
+                      std::to_string(term) + " (" +
+                      GrammarTermOp(info.term).getKind().str() +
+                      ") doesn't admit " + describeSides(assignment);
+      facts.assignments.clear();
+      return facts;
+    }
+    facts.assignments.push_back(std::move(assignment));
+  }
+  return facts;
+}
+
+bool SegmentPricer::legal(const DerivationUnit &unit, const Skeleton &skeleton,
+                          unsigned segment, const JointLayout &joint,
+                          const PathBudget &budget) {
+  return !factsOf(unit, skeleton, segment, joint).refusal &&
+         excess(unit, skeleton, segment, joint, budget) == 0;
+}
+
+double SegmentPricer::excess(const DerivationUnit &unit,
+                             const Skeleton &skeleton, unsigned segment,
+                             const JointLayout &joint,
+                             const PathBudget &budget) {
+  assert((!budget.maxBytes || *budget.maxBytes > 0) &&
+         "a byte budget holds something");
+  const SegmentFacts &facts = factsOf(unit, skeleton, segment, joint);
+  double over = 0;
+  if (budget.maxBytes && facts.peakBytes > *budget.maxBytes)
+    over += double(facts.peakBytes) / double(*budget.maxBytes) - 1;
+  if (budget.maxReplicated && facts.peakReplication > *budget.maxReplicated)
+    over += double(facts.peakReplication - *budget.maxReplicated);
+  return over;
+}
+
+SegmentPricer::Atom
+SegmentPricer::handoffAtom(const DerivationUnit &unit, const Skeleton &skeleton,
+                           const SegmentGraph::Handoff &handoff,
+                           ArrayRef<JointLayout> layouts) {
+  SkeletonState &state = stateOf(skeleton);
+  SkeletonState::TermInfo &info = state.terms[handoff.term];
+  Holdings holdings(unit, skeleton, layouts);
+  Atom atom;
+  atom.info = &info;
+  atom.isRelayout = true;
+  atom.assignment =
+      assignGeneralTerm(skeleton.plan, info.term,
+                        [&](DerivationTensorOp tensor) -> const Holding & {
+                          return holdings.of(state.tensorIndex.lookup(tensor));
+                        });
+  atom.elementType = info.elementType;
+  atom.op = info.term;
+  return atom;
+}
+
+SegmentPricer::Atom SegmentPricer::endAtom(const DerivationUnit &unit,
+                                           const Skeleton &skeleton,
+                                           const SegmentGraph::End &end,
+                                           ArrayRef<JointLayout> layouts) {
+  auto [contract, held] = endAssignments(unit, skeleton, end, layouts);
+  Atom atom;
+  atom.isRelayout = true;
+  atom.assignment.mesh = skeleton.plan.mesh;
+  // An input end relays from the contract into the plan, an output end back.
+  if (end.isOutput)
+    std::swap(contract, held);
+  atom.assignment.inputs.push_back(std::move(contract));
+  atom.assignment.outputs.push_back(std::move(held));
+  atom.elementType =
+      cast<DerivationTensorType>(
+          DerivationTensorOp(skeleton.plan.tensors[end.tensor]).getType())
+          .getElementType();
+  atom.op = unit.op;
+  return atom;
+}
+
+std::optional<std::string>
+SegmentPricer::planAtoms(const DerivationUnit &unit, const Skeleton &skeleton,
+                         ArrayRef<JointLayout> layouts,
+                         SmallVectorImpl<Atom> &atoms) {
+  const SegmentGraph &graph = skeleton.graph;
+  assert(layouts.size() == graph.segments.size() &&
+         "a plan has one layout per segment");
+  SkeletonState &state = stateOf(skeleton);
+  // Per GeneralPlan::terms index, its segment's facts' assignment.
+  DenseMap<unsigned, const TermAssignment *> termAssignments;
+  for (auto [segment, layout] : llvm::enumerate(layouts)) {
+    const SegmentFacts &facts = factsOf(unit, skeleton, segment, layout);
+    if (facts.refusal)
+      return facts.refusal;
+    for (auto [term, assignment] :
+         llvm::zip_equal(graph.segments[segment].terms, facts.assignments))
+      termAssignments[term] = &assignment;
+  }
+
+  auto addEnds = [&](bool outputs) {
+    for (const SegmentGraph::End &end : graph.ends)
+      if (end.isOutput == outputs)
+        atoms.push_back(endAtom(unit, skeleton, end, layouts));
+  };
+  addEnds(/*outputs=*/false);
+  DenseMap<unsigned, const SegmentGraph::Handoff *> handoffOf;
+  for (const SegmentGraph::Handoff &handoff : graph.handoffs)
+    handoffOf[handoff.term] = &handoff;
+  for (unsigned term = 0; term < skeleton.plan.terms.size(); ++term) {
+    if (const SegmentGraph::Handoff *handoff = handoffOf.lookup(term)) {
+      atoms.push_back(handoffAtom(unit, skeleton, *handoff, layouts));
+      continue;
+    }
+    SkeletonState::TermInfo &info = state.terms[term];
+    Atom &atom = atoms.emplace_back();
+    atom.info = &info;
+    atom.assignment = *termAssignments.lookup(term);
+    atom.elementType = info.elementType;
+    atom.op = info.term;
+  }
+  addEnds(/*outputs=*/true);
+  return std::nullopt;
+}
+
+std::optional<double> SegmentPricer::known(const Atom &atom) {
+  const TermAssignment &assignment = atom.assignment;
+  if (atom.isRelayout)
+    return ledger.knownRelayout(assignment.inputs.front(),
+                                assignment.outputs.front(), assignment.mesh,
+                                atom.elementType);
+  return ledger.knownTerm(*atom.info->entry, atom.info->term, atom.info->key,
+                          assignment);
+}
+
+FailureOr<double> SegmentPricer::closedForm(const Atom &atom) {
+  const MeshCostParams &params = query.getMeshParams();
+  const TermAssignment &assignment = atom.assignment;
+  if (atom.isRelayout) {
+    const TensorAssignment &from = assignment.inputs.front();
+    const TensorAssignment &to = assignment.outputs.front();
+    SmallVector<size_t> paying;
+    for (auto [meshDigit, place] : llvm::enumerate(from.layout))
+      if (place && to.layout[meshDigit] != place)
+        paying.push_back(meshDigit);
+    return communicationEstimate(params, assignment.mesh, paying,
+                                 localBytes(from, atom.elementType) / 2.0);
+  }
+
+  SkeletonState::TermInfo &info = *atom.info;
+  if (!info.allLocalPrice) {
+    TermAssignment local = assignment;
+    for (TensorAssignment &tensor : local.inputs)
+      tensor = allLocal(tensor);
+    for (TensorAssignment &tensor : local.outputs)
+      tensor = allLocal(tensor);
+    FailureOr<double> price = priceAtom(
+        Atom{&info, false, std::move(local), atom.elementType, atom.op},
+        /*steps=*/nullptr);
+    if (failed(price))
+      return failure();
+    info.allLocalPrice = *price;
+  }
+
+  // Every mesh digit that holds anything on one of the term's tensors divides
+  // its work; the held communicating digits each add a communication. Its
+  // bytes are the term's smallest local tile, which leans low on purpose: a
+  // stencil's is its kernel, not its halo, but the estimate must stay below
+  // the price for the exact stop.
+  auto [inputTypes, outputTypes] = getElementTypes(info.term);
+  SmallVector<size_t> holding, communicating;
+  double smallestTile = kInfinity;
+  TermDigitRoles roles = termDigitRolesOf(*info.entry, info.term, assignment);
+  auto visit = [&](const TensorAssignment &tensor, Type elementType,
+                   ArrayRef<SmallVector<DigitRole>> tensorRoles) {
+    smallestTile =
+        std::min(smallestTile, double(localBytes(tensor, elementType)));
+    for (auto [dimension, digits] : llvm::enumerate(tensorRoles))
+      for (auto [digit, role] : llvm::enumerate(digits)) {
+        std::optional<size_t> meshDigit = getHoldingMeshDigit(
+            tensor, DigitPlace{int64_t(dimension), int64_t(digit)});
+        if (!meshDigit)
+          continue;
+        if (!llvm::is_contained(holding, *meshDigit))
+          holding.push_back(*meshDigit);
+        if (role == DigitRole::CommunicatingRole &&
+            !llvm::is_contained(communicating, *meshDigit))
+          communicating.push_back(*meshDigit);
+      }
+  };
+  size_t position = 0;
+  for (auto [tensor, elementType] :
+       llvm::zip_equal(assignment.inputs, inputTypes))
+    visit(tensor, elementType, roles[position++]);
+  for (auto [tensor, elementType] :
+       llvm::zip_equal(assignment.outputs, outputTypes))
+    visit(tensor, elementType, roles[position++]);
+  double parallelism = 1;
+  for (size_t meshDigit : holding)
+    parallelism *= assignment.mesh.digits[meshDigit].extent;
+  return *info.allLocalPrice / parallelism +
+         communicationEstimate(params, assignment.mesh, communicating,
+                               smallestTile);
+}
+
+FailureOr<double> SegmentPricer::estimateAtom(const Atom &atom) {
+  if (std::optional<double> price = known(atom))
+    return *price;
+  return closedForm(atom);
+}
+
+FailureOr<double> SegmentPricer::priceAtom(
+    const Atom &atom,
+    std::shared_ptr<const std::vector<PrimitiveStep>> *steps) {
+  const TermAssignment &assignment = atom.assignment;
+  FailureOr<double> price =
+      atom.isRelayout
+          ? ledger.priceRelayout(assignment.inputs.front(),
+                                 assignment.outputs.front(), assignment.mesh,
+                                 atom.elementType, atom.op, steps)
+          : ledger.priceTerm(*atom.info->entry, atom.info->term,
+                             atom.info->loweringOp, atom.info->key, assignment);
+  if (failed(price) && ledger.checkFailure())
+    return atom.op->emitError() << *ledger.checkFailure();
+  return price;
+}
+
+FailureOr<PricedPlan> SegmentPricer::price(const DerivationUnit &unit,
+                                           const Skeleton &skeleton,
+                                           ArrayRef<JointLayout> layouts,
+                                           const PathBudget &budget,
+                                           bool withSteps) {
+  PricedPlan priced;
+  auto refuse = [&](std::string rejection) {
+    ++stats.plansRefused;
+    priced.refused = true;
+    priced.rejection = std::move(rejection);
+    return priced;
+  };
+  SmallVector<Atom, 0> atoms;
+  if (std::optional<std::string> refusal =
+          planAtoms(unit, skeleton, layouts, atoms))
+    return refuse(*refusal);
+  for (auto [segment, layout] : llvm::enumerate(layouts)) {
+    const SegmentFacts &facts = factsOf(unit, skeleton, segment, layout);
+    std::string name = "segment " + std::to_string(segment);
+    if (budget.maxBytes && facts.peakBytes > *budget.maxBytes)
+      return refuse(name + " holds " + std::to_string(facts.peakBytes) +
+                    " bytes of a tensor per device, over the budget's " +
+                    std::to_string(*budget.maxBytes));
+    if (budget.maxReplicated && facts.peakReplication > *budget.maxReplicated)
+      return refuse(name + " leaves " + std::to_string(facts.peakReplication) +
+                    " mask digits unheld on a tensor, over the budget's " +
+                    std::to_string(*budget.maxReplicated));
+    priced.peakBytes = std::max(priced.peakBytes, facts.peakBytes);
+    priced.peakReplication =
+        std::max(priced.peakReplication, facts.peakReplication);
+  }
+
+  ++stats.plansPriced;
+  MLIRContext *context = unit.op->getContext();
+  for (const Atom &atom : atoms) {
+    // An atom met for the first time is estimated before it is priced, to
+    // count where the estimate isn't a lower bound.
+    std::optional<double> estimate;
+    if (!known(atom)) {
+      FailureOr<double> closed = closedForm(atom);
+      if (failed(closed))
+        return failure();
+      estimate = *closed;
+    }
+    CostCache::UnitEntry::Term &term = priced.terms.emplace_back();
+    term.kind = atom.isRelayout ? "relayout" : atom.info->term.getKind().str();
+    FailureOr<double> latency =
+        priceAtom(atom, withSteps && atom.isRelayout ? &term.steps : nullptr);
+    if (failed(latency))
+      return failure();
+    term.latency = *latency;
+    if (estimate && *latency < *estimate && !pricesAgree(*latency, *estimate))
+      ++stats.estimateViolations;
+    (atom.info ? priced.termsCost : priced.endsCost) += *latency;
+    if (withSteps) {
+      if (atom.info)
+        term.assignment =
+            mlir::debugString(printTermAssignment(context, atom.assignment));
+      term.placement = describeSides(atom.assignment);
+    }
+  }
+  for (const CostCache::UnitEntry::Term &term : priced.terms)
+    priced.cost += term.latency;
+  return priced;
+}
+
+FailureOr<double> SegmentPricer::estimate(const DerivationUnit &unit,
+                                          const Skeleton &skeleton,
+                                          ArrayRef<JointLayout> layouts) {
+  SmallVector<Atom, 0> atoms;
+  if (planAtoms(unit, skeleton, layouts, atoms))
+    return kInfinity;
+  double total = 0;
+  for (const Atom &atom : atoms) {
+    FailureOr<double> estimate = estimateAtom(atom);
+    if (failed(estimate))
+      return failure();
+    total += *estimate;
+  }
+  return total;
+}
+
+bool SegmentPricer::allKnown(const DerivationUnit &unit,
+                             const Skeleton &skeleton,
+                             ArrayRef<JointLayout> layouts) {
+  SmallVector<Atom, 0> atoms;
+  (void)planAtoms(unit, skeleton, layouts, atoms);
+  return llvm::all_of(
+      atoms, [&](const Atom &atom) { return known(atom).has_value(); });
+}
+
+FailureOr<MinSumTables>
+SegmentPricer::tables(const DerivationUnit &unit, const Skeleton &skeleton,
+                      ArrayRef<SmallVector<JointLayout>> domains,
+                      const PathBudget &budget) {
+  const SegmentGraph &graph = skeleton.graph;
+  assert(domains.size() == graph.segments.size() && "a domain per segment");
+  SkeletonState &state = stateOf(skeleton);
+  MinSumTables tables;
+  for (auto [segment, domain] : llvm::enumerate(domains)) {
+    std::vector<double> &unary = tables.unary.emplace_back();
+    for (const JointLayout &joint : domain) {
+      ++tables.entries;
+      const SegmentFacts &facts = factsOf(unit, skeleton, segment, joint);
+      if (facts.refusal) {
+        unary.push_back(kInfinity);
+        continue;
+      }
+      double value =
+          kSoftBudgetPenalty * excess(unit, skeleton, segment, joint, budget);
+      SmallVector<JointLayout> layouts = layoutsWith(skeleton, segment, joint);
+      SmallVector<Atom, 0> atoms;
+      for (auto [term, assignment] :
+           llvm::zip_equal(graph.segments[segment].terms, facts.assignments)) {
+        SkeletonState::TermInfo &info = state.terms[term];
+        atoms.push_back(
+            Atom{&info, false, assignment, info.elementType, info.term});
+      }
+      for (const SegmentGraph::End &end : graph.ends)
+        if (end.segment == segment)
+          atoms.push_back(endAtom(unit, skeleton, end, layouts));
+      for (const SegmentGraph::Handoff &handoff : graph.handoffs)
+        if (handoff.from == segment && handoff.to == segment)
+          atoms.push_back(handoffAtom(unit, skeleton, handoff, layouts));
+      for (const Atom &atom : atoms) {
+        FailureOr<double> estimate = estimateAtom(atom);
+        if (failed(estimate))
+          return failure();
+        value += *estimate;
+      }
+      unary.push_back(value);
+    }
+  }
+
+  for (const SegmentGraph::Handoff &handoff : graph.handoffs) {
+    if (handoff.from == handoff.to)
+      continue;
+    std::vector<double> cells;
+    for (auto [row, fromJoint] : llvm::enumerate(domains[handoff.from])) {
+      for (auto [column, toJoint] : llvm::enumerate(domains[handoff.to])) {
+        if (std::isinf(tables.unary[handoff.from][row]) ||
+            std::isinf(tables.unary[handoff.to][column])) {
+          cells.push_back(kInfinity);
+          continue;
+        }
+        ++tables.entries;
+        SmallVector<JointLayout> layouts(graph.segments.size());
+        layouts[handoff.from] = fromJoint;
+        layouts[handoff.to] = toJoint;
+        FailureOr<double> estimate =
+            estimateAtom(handoffAtom(unit, skeleton, handoff, layouts));
+        if (failed(estimate))
+          return failure();
+        cells.push_back(*estimate);
+      }
+    }
+    tables.pair.emplace_back(handoff.from, handoff.to, std::move(cells));
+  }
+  stats.tableEntries += tables.entries;
+  return tables;
+}
+
+PathBudget tileBudget(const DerivationUnit &unit, int doublings) {
+  assert(doublings >= -62 && doublings <= 62 &&
+         "a tile's doublings keep every shift of an int64 defined");
+  const TermAssignment &contract = unit.contract;
+  SmallVector<Type> elementTypes;
+  for (Type type : unit.op->getOperandTypes())
+    elementTypes.push_back(cast<ShapedType>(type).getElementType());
+  for (Type type : unit.op->getResultTypes())
+    elementTypes.push_back(cast<ShapedType>(type).getElementType());
+  SmallVector<const TensorAssignment *> boundaries;
+  for (const TensorAssignment &tensor : contract.inputs)
+    boundaries.push_back(&tensor);
+  for (const TensorAssignment &tensor : contract.outputs)
+    boundaries.push_back(&tensor);
+
+  int64_t tile = 0, contractTile = 0;
+  for (auto [tensor, elementType] : llvm::zip_equal(boundaries, elementTypes)) {
+    contractTile = std::max(contractTile, localBytes(*tensor, elementType));
+    // The frozen holding: the contract's, mask digits cleared.
+    TensorAssignment frozen = *tensor;
+    for (size_t meshDigit : unit.maskDigits)
+      frozen.layout[meshDigit] = std::nullopt;
+    frozen.localOrder = getNaturalLocalOrder(frozen.dims, frozen.layout);
+    // Per extent, the tensor's unheld digits; a mask digit can hold one of
+    // its own extent.
+    std::map<int64_t, size_t> unheld;
+    for (auto [dimension, digits] : llvm::enumerate(frozen.dims))
+      for (auto [digit, extent] : llvm::enumerate(digits))
+        if (extent > 1 &&
+            !getHoldingMeshDigit(
+                frozen, DigitPlace{int64_t(dimension), int64_t(digit)}))
+          ++unheld[extent];
+    int64_t held = 1;
+    for (size_t meshDigit : unit.maskDigits) {
+      int64_t extent = contract.mesh.digits[meshDigit].extent;
+      auto found = unheld.find(extent);
+      if (found == unheld.end() || found->second == 0)
+        continue;
+      --found->second;
+      held *= extent;
+    }
+    tile = std::max(tile, localBytes(frozen, elementType) / held);
+  }
+
+  constexpr int64_t most = std::numeric_limits<int64_t>::max();
+  int64_t scaled;
+  if (doublings < 0)
+    scaled = tile >> -doublings;
+  else if (tile > (most >> doublings))
+    scaled = most;
+  else
+    scaled = tile << doublings;
+  // The unit may always hold what it is handed and hands on (guideBudget).
+  PathBudget budget;
+  budget.maxBytes = std::max(scaled, contractTile);
+  return budget;
+}
+
+} // namespace mlir::enzyme::distributed::lns

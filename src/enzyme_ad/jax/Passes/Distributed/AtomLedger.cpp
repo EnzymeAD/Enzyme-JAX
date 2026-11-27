@@ -227,14 +227,25 @@ LogicalResult AtomLedger::checkRelayout(const TensorAssignment &from,
               " by its own form");
 }
 
-std::optional<double> AtomLedger::knownTerm(const AtomKey &key) const {
-  auto found = termPrices.find(key);
+std::optional<double>
+AtomLedger::knownTerm(const GrammarKindEntry &entry, GrammarTermOp term,
+                      KeyId key, const TermAssignment &assignment) const {
+  AtomKey atomKey = termAtomKey(
+      key, termDigitRolesOf(entry, term, assignment), assignment,
+      linkClassesOf(query.getMeshParams(), assignment.mesh), options);
+  auto found = termPrices.find(atomKey);
   if (found == termPrices.end())
     return std::nullopt;
   return found->second;
 }
 
-std::optional<double> AtomLedger::knownRelayout(const AtomKey &key) const {
+std::optional<double> AtomLedger::knownRelayout(const TensorAssignment &from,
+                                                const TensorAssignment &to,
+                                                const TermMesh &termMesh,
+                                                Type elementType) const {
+  AtomKey key =
+      relayoutAtomKey(from, to, termMesh, elementType,
+                      linkClassesOf(query.getMeshParams(), termMesh), options);
   auto found = relayoutPrices.find(key);
   if (found == relayoutPrices.end())
     return std::nullopt;

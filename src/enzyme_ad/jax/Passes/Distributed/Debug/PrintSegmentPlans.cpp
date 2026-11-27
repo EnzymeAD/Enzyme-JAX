@@ -3,8 +3,12 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/PathSolver.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/SegmentPricer.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "llvm/Support/FormatVariadic.h"
+
+#include <cmath>
 
 namespace mlir::enzyme::distributed {
 
@@ -67,6 +71,16 @@ bool joinsDigits(ArrayRef<std::optional<PlanDigit>> star) {
   return false;
 }
 
+std::string formatLatency(double latency) {
+  if (std::isinf(latency))
+    return "inf";
+  return llvm::formatv("{0:f3}", latency).str();
+}
+
+size_t firstTimeAtoms(const lns::AtomLedger::Stats &stats) {
+  return stats.termMisses + stats.relayoutFormMisses + stats.relayoutSizeMisses;
+}
+
 template <typename Range> std::string formatIndices(const Range &indices) {
   return "[" +
          llvm::join(
@@ -85,6 +99,43 @@ struct PrintSegmentPlansPass
     if (!plan.empty() + !flatPlan.empty() + derivation.hasValue() > 1) {
       module.emitError() << "`derivation`, `plan` and `flat-plan` each give "
                             "the derivation: give at most one";
+      return signalPassFailure();
+    }
+    if (mode != "describe" && mode != "price") {
+      module.emitError() << "unknown `mode` '" << mode
+                         << "': expected `describe` or `price`";
+      return signalPassFailure();
+    }
+    if (atomKey != "on" && atomKey != "off" && atomKey != "check") {
+      module.emitError() << "unknown `atom-key` '" << atomKey
+                         << "': expected `on`, `off` or `check`";
+      return signalPassFailure();
+    }
+    if (mode != "price" && (maxBytes.hasValue() || maxReplicated.hasValue() ||
+                            tileDoublings.hasValue() || atomKey.hasValue())) {
+      module.emitError() << "`max-bytes`, `max-replicated`, `tile-doublings` "
+                            "and `atom-key` go only with `mode=price`";
+      return signalPassFailure();
+    }
+    if (maxBytes.hasValue() && maxBytes.getValue() <= 0) {
+      module.emitError() << "`max-bytes` is " << maxBytes.getValue()
+                         << ": give a byte count of at least 1";
+      return signalPassFailure();
+    }
+    if (maxBytes.hasValue() && tileDoublings.hasValue()) {
+      module.emitError() << "`max-bytes` and `tile-doublings` each set the "
+                            "byte budget: give at most one";
+      return signalPassFailure();
+    }
+    if (tileDoublings.hasValue() &&
+        (tileDoublings.getValue() < -62 || tileDoublings.getValue() > 62)) {
+      module.emitError() << "`tile-doublings` is " << tileDoublings.getValue()
+                         << ": give at most 62 doublings either way";
+      return signalPassFailure();
+    }
+    if (mode == "price" && plan.empty() && flatPlan.empty()) {
+      module.emitError() << "`mode=price` prices a plan: give `plan` or "
+                            "`flat-plan`";
       return signalPassFailure();
     }
     FailureOr<PhysicalMeshOp> mesh = findUniquePhysicalMesh(module);
@@ -130,6 +181,9 @@ struct PrintSegmentPlansPass
       if (failed(parsed))
         return signalPassFailure();
       describePlan(remark, *unit, *skeleton, *parsed);
+      if (mode == "price" &&
+          failed(pricePlan(remark, *unit, *skeleton, parsed->layouts)))
+        return signalPassFailure();
     }
     op->emitRemark() << text;
   }
@@ -279,6 +333,129 @@ struct PrintSegmentPlansPass
     }
   }
 
+  // Appends `segment price: ...` for `layouts`, using a fresh ledger on the
+  // module's cost setup: estimate, price, estimate again (which must now be
+  // the price), check the min-sum tables, then price again to show that no
+  // atom is new.
+  LogicalResult pricePlan(raw_ostream &remark, const DerivationUnit &unit,
+                          const Skeleton &skeleton,
+                          ArrayRef<JointLayout> layouts) {
+    FailureOr<CostSetup> setup = resolveCostSetup(getOperation());
+    if (failed(setup))
+      return failure();
+    lns::KeyReduction reduction = atomKey == "off" ? lns::KeyReduction::Off
+                                  : atomKey == "check"
+                                      ? lns::KeyReduction::Check
+                                      : lns::KeyReduction::On;
+    lns::AtomKeyOptions options{reduction, reduction, reduction, reduction};
+    KernelCostQuery query(*setup);
+    lns::AtomLedger ledger(query, options);
+    lns::SegmentPricer pricer(query, ledger);
+    lns::PathBudget budget;
+    if (maxBytes.hasValue())
+      budget.maxBytes = maxBytes.getValue();
+    if (tileDoublings.hasValue()) {
+      budget = lns::tileBudget(unit, tileDoublings.getValue());
+      remark << "\nbudget: max bytes " << *budget.maxBytes;
+    }
+    if (maxReplicated.hasValue())
+      budget.maxReplicated = maxReplicated.getValue();
+
+    FailureOr<double> before = pricer.estimate(unit, skeleton, layouts);
+    if (failed(before))
+      return failure();
+    FailureOr<lns::PricedPlan> priced =
+        pricer.price(unit, skeleton, layouts, budget, /*withSteps=*/false);
+    if (failed(priced))
+      return failure();
+    if (priced->refused) {
+      remark << "\nsegment price: refused: " << priced->rejection;
+      return success();
+    }
+    remark << "\nsegment price: total " << formatLatency(priced->cost)
+           << " terms " << formatLatency(priced->termsCost) << " ends "
+           << formatLatency(priced->endsCost);
+    // The ends are listed first and last, around the terms in IR order.
+    const SegmentGraph &graph = skeleton.graph;
+    size_t numInputEnds = llvm::count_if(
+        graph.ends, [](const SegmentGraph::End &end) { return !end.isOutput; });
+    for (auto [index, term] : llvm::enumerate(priced->terms)) {
+      size_t termIndex = index - numInputEnds;
+      if (index < numInputEnds)
+        remark << "\n  end input " << graph.ends[index].position;
+      else if (termIndex < skeleton.plan.terms.size())
+        remark << "\n  term " << termIndex << " " << term.kind;
+      else
+        remark << "\n  end output "
+               << graph.ends[index - skeleton.plan.terms.size()].position;
+      remark << " cost " << formatLatency(term.latency);
+    }
+    remark << "\n  peak: replication " << priced->peakReplication << " bytes "
+           << priced->peakBytes;
+    const lns::AtomLedger::Stats &stats = ledger.stats;
+    remark << "\n  first-time atoms: terms " << stats.termMisses
+           << " relayout forms " << stats.relayoutFormMisses
+           << " relayout sizes " << stats.relayoutSizeMisses;
+    FailureOr<double> after = pricer.estimate(unit, skeleton, layouts);
+    if (failed(after))
+      return failure();
+    remark << "\n  estimate before " << formatLatency(*before) << " after "
+           << formatLatency(*after);
+    remark << "\n  estimate violations " << pricer.stats.estimateViolations;
+    if (failed(checkTables(remark, pricer, unit, skeleton, layouts, budget,
+                           *after)))
+      return failure();
+
+    size_t atomsAgain = firstTimeAtoms(ledger.stats);
+    FailureOr<lns::PricedPlan> again =
+        pricer.price(unit, skeleton, layouts, budget, /*withSteps=*/false);
+    if (failed(again))
+      return failure();
+    remark << "\n  again: total " << formatLatency(again->cost)
+           << " first-time atoms " << firstTimeAtoms(ledger.stats) - atomsAgain;
+    return success();
+  }
+
+  // Appends `tables at the plan <ns>`: min-sum tables read at the plan's
+  // labels, which must agree with `estimate` (the plan's estimate under the
+  // same ledger).
+  //
+  // Segment `s`'s domain is `s` layouts holding nothing, the plan's layout,
+  // then one more holding nothing. The padding puts the plan at label `s` of
+  // `s + 2`, so a pair matrix read with the wrong index order lands on a
+  // different cell.
+  LogicalResult checkTables(raw_ostream &remark, lns::SegmentPricer &pricer,
+                            const DerivationUnit &unit,
+                            const Skeleton &skeleton,
+                            ArrayRef<JointLayout> layouts,
+                            const lns::PathBudget &budget, double estimate) {
+    SmallVector<SmallVector<JointLayout>> domains;
+    for (auto [segment, layout] : llvm::enumerate(layouts)) {
+      SmallVector<JointLayout> &domain = domains.emplace_back(
+          segment, JointLayout(layout.size(), std::nullopt));
+      domain.push_back(layout);
+      domain.push_back(JointLayout(layout.size(), std::nullopt));
+    }
+    FailureOr<lns::MinSumTables> tables =
+        pricer.tables(unit, skeleton, domains, budget);
+    if (failed(tables))
+      return failure();
+    double read = 0;
+    for (auto [segment, unary] : llvm::enumerate(tables->unary))
+      read += unary[segment];
+    for (const auto &[from, to, cells] : tables->pair)
+      read += cells[from * domains[to].size() + to];
+    remark << "\n  tables at the plan " << formatLatency(read);
+    // Only a tables indexing bug reaches this error, so it has no diagnostic
+    // test; the padding above is what would expose one.
+    if (!lns::pricesAgree(read, estimate))
+      return unit.op->emitError()
+             << "min-sum tables read " << formatLatency(read)
+             << " at the plan's labels, but its estimate is "
+             << formatLatency(estimate);
+    return success();
+  }
+
   // Converts `flat-plan` on the unit's flat-plan view, describes the result
   // as a segment plan with each digit's position, and checks it against the
   // flat plan as materializeFlatPlan places it.
@@ -311,6 +488,10 @@ struct PrintSegmentPlansPass
     if (failed(checkFlatPlanAgreement(*converted, *placed)))
       return failure();
     remark << "\nsegment plan agrees with flat plan";
+    if (mode == "price" &&
+        failed(pricePlan(remark, converted->unit, converted->skeleton,
+                         converted->plan.layouts)))
+      return failure();
     op->emitRemark() << text;
     return success();
   }

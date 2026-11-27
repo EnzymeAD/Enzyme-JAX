@@ -56,9 +56,15 @@ public:
       const TermMesh &termMesh, Type elementType, Operation *op,
       std::shared_ptr<const std::vector<PrimitiveStep>> *steps = nullptr);
 
-  // The price kept under a term key or a relayout key, if any.
-  std::optional<double> knownTerm(const AtomKey &key) const;
-  std::optional<double> knownRelayout(const AtomKey &key) const;
+  // The price already kept for this atom's canonical key, if any: what
+  // priceTerm or priceRelayout would return without pricing anything.
+  std::optional<double> knownTerm(const GrammarKindEntry &entry,
+                                  GrammarTermOp term, KeyId key,
+                                  const TermAssignment &assignment) const;
+  std::optional<double> knownRelayout(const TensorAssignment &from,
+                                      const TensorAssignment &to,
+                                      const TermMesh &termMesh,
+                                      Type elementType) const;
 
   // First-time work by atom type, and the requests answered from the ledger
   // and compared under Check.

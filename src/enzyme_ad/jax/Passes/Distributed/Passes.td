@@ -2678,7 +2678,8 @@ def PrintChargesPass
 def PrintSegmentPlansPass
     : Pass<"distributed-print-segment-plans", "::mlir::ModuleOp"> {
   let summary = "Debug pass: describes a derivation's segment graph and a "
-                "segment plan's holdings, reported as a remark.";
+                "segment plan's holdings, and prices the plan, reported as a "
+                "remark.";
   let description = [{
     The operator is the body op of the module's one derivation unit
     (distributed.DistributedKernel marked distributed.derivation_unit), at its
@@ -2726,6 +2727,45 @@ def PrintSegmentPlansPass
     match the flat plan's. A disagreement is an error naming the first
     difference.
 
+    With `mode=price` (default `describe`), the plan (`plan` or the converted
+    `flat-plan`) is also priced exactly through an atom ledger
+    (lns::SegmentPricer), and the remark goes on:
+
+      segment price: total <ns> terms <ns> ends <ns>
+        end input <p> cost <ns>
+        term <t> <kind> cost <ns>
+        end output <p> cost <ns>
+        peak: replication <r> bytes <b>
+        first-time atoms: terms <n> relayout forms <n> relayout sizes <n>
+        estimate before <ns> after <ns>
+        estimate violations <n>
+        tables at the plan <ns>
+        again: total <ns> first-time atoms <n>
+
+    `terms` sums the derivation's terms (handoff relayouts included) and
+    `ends` the unit's end relayouts. Then:
+    - `first-time atoms` counts the fresh ledger's misses during the first
+      estimate and the pricing, including the all-local prices the estimate
+      reads;
+    - `estimate before` and `after` are the ledger-aware closed form before
+      and after pricing (after, every atom is known, so it is the price);
+    - `estimate violations` counts first-time atoms whose exact price came
+      out below their estimate (beyond pricesAgree), where the estimate was
+      not a lower bound;
+    - `tables at the plan` reads min-sum tables (SegmentPricer::tables) at
+      the plan's own labels; a read differing from the estimate after is an
+      error;
+    - `again` prices the plan a second time.
+
+    `max-bytes` (at least 1) and `max-replicated` bound every tensor node
+    (lns::PathBudget). `tile-doublings` instead sets the byte bound to
+    lns::tileBudget's, printed before the price as `budget: max bytes <b>`. A plan over the budget, or
+    with a term that doesn't admit its assignment, prints `segment price:
+    refused: <reason>`. `atom-key` (`on`, `off` or `check`) sets every
+    reduction of the ledger's keys (lns::AtomKeyOptions); under `check` a
+    difference between a canonical and a positional price is an error. These
+    four options go only with `mode=price`.
+
     Malformed options are errors and fail the pass. The IR is left unchanged.
   }];
   let dependentDialects = [
@@ -2744,6 +2784,20 @@ def PrintSegmentPlansPass
     Option<"imposeTies", "impose-ties", "std::string", "\"\"",
            "Tie classes beside the rules': classes separated by `;`, each "
            "term indices separated by `,`">,
+    Option<"mode", "mode", "std::string", "\"describe\"",
+           "`describe`, or `price` to also price the plan">,
+    Option<"maxBytes", "max-bytes", "int64_t", "0",
+           "Refuse a plan holding more bytes of a tensor per device (unset: "
+           "no limit)">,
+    Option<"maxReplicated", "max-replicated", "unsigned", "0",
+           "Refuse a plan leaving more mask digits unheld on a tensor "
+           "(unset: no limit)">,
+    Option<"tileDoublings", "tile-doublings", "int", "0",
+           "Set the byte budget to the unit's unreplicated tile times 2^this, "
+           "floored at its contract's tiles (lns::tileBudget; not with "
+           "`max-bytes`)">,
+    Option<"atomKey", "atom-key", "std::string", "\"on\"",
+           "The ledger's key reductions: `on`, `off` or `check`">,
   ];
 }
 

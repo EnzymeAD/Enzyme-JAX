@@ -13,6 +13,13 @@
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-segment-plans=plan=base|-,-,0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EXTENT
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-segment-plans=plan=base|0,-" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FROZEN
 // RUN: not enzymexlamlir-opt --split-input-file --distributed-print-segment-plans %s -o /dev/null 2>&1 | FileCheck %s --check-prefixes=BATCH,UNITS,ORDERS
+// RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-segment-plans=mode=cost" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=MODE
+// RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-segment-plans=atom-key=maybe" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=ATOM-KEY
+// RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-segment-plans=mode=price max-bytes=0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=MAX-BYTES
+// RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-segment-plans=mode=price derivation=base" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=PRICE-PLAN
+// RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-segment-plans=mode=price max-bytes=8 tile-doublings=0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=TWO-BUDGETS
+// RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-segment-plans=mode=price tile-doublings=-2147483648" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=DOUBLINGS
+// RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-segment-plans=max-replicated=1" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=DESCRIBE-BUDGET
 
 // distributed-print-segment-plans rejects malformed or inconsistent options
 // and units it can't represent yet, each with the reason. The errors are
@@ -37,6 +44,13 @@
 // TIES: error: malformed `impose-ties` '0,a': expected classes separated by `;`, each term indices separated by `,`
 // OPTIONS: error: `derivation`, `plan` and `flat-plan` each give the derivation: give at most one
 // FLAT-TIES: error: `impose-ties` doesn't go with `flat-plan`, whose conversion has no ties
+// MODE: error: unknown `mode` 'cost': expected `describe` or `price`
+// ATOM-KEY: error: unknown `atom-key` 'maybe': expected `on`, `off` or `check`
+// MAX-BYTES: error: `max-bytes` is 0: give a byte count of at least 1
+// PRICE-PLAN: error: `mode=price` prices a plan: give `plan` or `flat-plan`
+// TWO-BUDGETS: error: `max-bytes` and `tile-doublings` each set the byte budget: give at most one
+// DOUBLINGS: error: `tile-doublings` is -2147483648: give at most 62 doublings either way
+// DESCRIBE-BUDGET: error: `max-bytes`, `max-replicated`, `tile-doublings` and `atom-key` go only with `mode=price`
 
 !p0 = !distributed.physical_comm_axis<2, 2>
 !p1 = !distributed.physical_comm_axis<2, 1>
