@@ -1,11 +1,12 @@
 // RUN: enzymexlamlir-opt --verify-each --split-input-file --distributed-lower-grammar-term=print-parts %s -o /dev/null 2>&1 | FileCheck %s
 
-// The scan family has no lowering; it is priced from its parts, which
-// print-parts prints. A scan moves its scanned digits last and reduces each
-// row with a reduce_window whose window covers each element's prefix; an
-// exclusive scan shifts the result by one with a pad, and an affine scan
-// reduces its a and b halves together. A scan_total slices each row's last
-// element, and a scan_combine broadcasts the totals over the blocks.
+// print-parts prints the scan family's parts, read off its lowering
+// (scan_lowering.mlir checks the lowering itself). A scan moves its scanned
+// digits last and reduces each row with a reduce_window whose window covers
+// each element's prefix; an exclusive scan shifts the result by one with a pad,
+// and an affine scan reduces its a and b halves together. A scan_total slices
+// each row's last element, and a scan_combine broadcasts the totals over the
+// blocks.
 
 // An exclusive add scan of 8, batched over 4: the batch goes first, the
 // reduce_window's window spans the 8 with 7 elements of low padding, and a
@@ -127,10 +128,14 @@ func.func @scan_total(%arg: !distributed.tensor<f32>) -> !distributed.tensor<f32
 
 // An affine scan_combine of 4 blocks of 8, the blocks' top digit held alike
 // on the totals and the scan: the totals are broadcast over the 8, skipping
-// the scan's dimension 1, and composed with it by a multiply and an add.
+// the scan's dimension 1, and composed with it on the pair's halves, the
+// totals (aE, bE) first: (aE a, a bE + b).
 // CHECK-LABEL: part stablehlo.broadcast_in_dim (tensor<2x2xf32>) -> (tensor<2x8x2xf32>) {broadcast_dimensions = array<i64: 0, 2>}
-// CHECK-NEXT: part stablehlo.multiply (tensor<2x8x2xf32>, tensor<2x8x2xf32>) -> (tensor<2x8x2xf32>)
-// CHECK-NEXT: part stablehlo.add (tensor<2x8x2xf32>, tensor<2x8x2xf32>) -> (tensor<2x8x2xf32>)
+// CHECK-COUNT-4: part stablehlo.slice (tensor<2x8x2xf32>) -> (tensor<2x8x1xf32>)
+// CHECK-NEXT: part stablehlo.multiply (tensor<2x8x1xf32>, tensor<2x8x1xf32>) -> (tensor<2x8x1xf32>)
+// CHECK-NEXT: part stablehlo.multiply (tensor<2x8x1xf32>, tensor<2x8x1xf32>) -> (tensor<2x8x1xf32>)
+// CHECK-NEXT: part stablehlo.add (tensor<2x8x1xf32>, tensor<2x8x1xf32>) -> (tensor<2x8x1xf32>)
+// CHECK-NEXT: part stablehlo.concatenate (tensor<2x8x1xf32>, tensor<2x8x1xf32>) -> (tensor<2x8x2xf32>) {dimension = 2 : i64}
 !a4 = !distributed.logical_mesh_axis<4>
 !f4 = !axis.axis_factor<!a4, 4, 1>
 !a8 = !distributed.logical_mesh_axis<8>

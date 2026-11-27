@@ -1,6 +1,8 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
-#include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/LocalParts.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/LocalTile.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/RuleBuilding.h"
+
+#include "mlir/Dialect/Utils/IndexingUtils.h"
 
 #include <cmath>
 
@@ -25,8 +27,6 @@ namespace mlir::enzyme::distributed {
 //   E (input 0), which is broadcast over l. E's dimension 0 pairs with y's
 //   dimension 0 (the same elements, on distinct digits), and every axis is
 //   parallel.
-//
-// None has a lowering: they are priced from their parts.
 
 namespace {
 
@@ -155,7 +155,7 @@ PeeledBatch scanPeelBatch(ScanKind kind, OperatorAxesAttr roles,
   return peeled;
 }
 
-// The element types whose identities the parts can build (scalarConstant).
+// The element types whose identities the lowering can build (buildSplat).
 // Neither monoid compares elements, so complex ones scan as well.
 bool isScannable(Type type) {
   if (auto complex = dyn_cast<ComplexType>(type))
@@ -287,7 +287,7 @@ bool holdsDimension(const TensorAssignment &tensor, int64_t dimension) {
 }
 
 // Whether `tensor`'s local tile is in natural order (getNaturalLocalOrder),
-// one local dimension per dimension, as totalParts and combineParts read it.
+// one local dimension per dimension, as totalLower and combineLower read it.
 bool inNaturalOrder(const TensorAssignment &tensor) {
   return tensor.localOrder == getNaturalLocalOrder(tensor.dims, tensor.layout);
 }
@@ -334,57 +334,57 @@ bool combineAdmits(Operation *op, const TermAssignment &assignment) {
          heldAlike(rest, 1, scan, 1);
 }
 
-// A constant part of the scalar `type` holding `value`, with a zero
-// imaginary part for a complex element type.
-void scalarConstant(LocalParts &local, RankedTensorType type, int64_t value) {
-  OpBuilder &builder = local.getBuilder();
-  Type element = type.getElementType();
-  auto complex = dyn_cast<ComplexType>(element);
-  if (!complex) {
-    local.constant(type,
-                   isa<FloatType>(element)
-                       ? Attribute(builder.getFloatAttr(element, value))
-                       : Attribute(builder.getIntegerAttr(element, value)));
+// Fills `body` with the scan's monoid on `numOperands` operands of
+// `elementType`: a sum for one, and for two the composition of affine maps,
+// (a1, b1) then (a2, b2) is (a1 a2, a2 b1 + b2). The block's arguments are
+// the left operands, then the right ones.
+void buildMonoidBody(OpBuilder &builder, Location loc, Region &body,
+                     int64_t numOperands, Type elementType) {
+  OpBuilder::InsertionGuard guard(builder);
+  auto scalarType = RankedTensorType::get({}, elementType);
+  SmallVector<Type> argumentTypes(2 * numOperands, scalarType);
+  Block *block = builder.createBlock(
+      &body, {}, argumentTypes, SmallVector<Location>(2 * numOperands, loc));
+  if (numOperands == 1) {
+    Value sum = builder.create<stablehlo::AddOp>(loc, block->getArgument(0),
+                                                 block->getArgument(1));
+    builder.create<stablehlo::ReturnOp>(loc, sum);
     return;
   }
-  const llvm::fltSemantics &semantics =
-      cast<FloatType>(complex.getElementType()).getFloatSemantics();
-  APFloat real(static_cast<double>(value));
-  bool losesInfo;
-  real.convert(semantics, APFloat::rmNearestTiesToEven, &losesInfo);
-  mlir::Complex<APFloat> number(real, APFloat::getZero(semantics));
-  local.add("stablehlo.constant", {}, type,
-            {builder.getNamedAttr(
-                "value", DenseElementsAttr::get(type, ArrayRef(number)))});
+  Value a1 = block->getArgument(0), b1 = block->getArgument(1);
+  Value a2 = block->getArgument(2), b2 = block->getArgument(3);
+  Value a = builder.create<stablehlo::MulOp>(loc, a1, a2);
+  Value scaled = builder.create<stablehlo::MulOp>(loc, a2, b1);
+  Value b = builder.create<stablehlo::AddOp>(loc, scaled, b2);
+  builder.create<stablehlo::ReturnOp>(loc, ValueRange{a, b});
 }
 
 // The local program of a scan: the tile moved to [other digits..., N] with
 // the scanned digits last (as a local sort does), and a reduce_window along
 // the last dimension whose window covers each element's prefix. An affine
 // scan slices its pair into the a and b halves and reduces the two together.
-// An exclusive scan shifts the result by one with a pad. The steps then run
-// back.
-FailureOr<SmallVector<Part, 4>> scanParts(Operation *op,
-                                          const TermAssignment &assignment) {
-  auto [roles, params] = getRolesAndParams(op);
+// An exclusive scan shifts the result by one with a pad of the identity. The
+// steps then run back.
+FailureOr<SmallVector<Value>> scanLower(LoweringContext &context, Operation *op,
+                                        const TermAssignment &assignment,
+                                        ValueRange localInputs) {
+  OpBuilder &builder = context.builder;
+  Location loc = context.loc;
+  DictionaryAttr params = getRolesAndParams(op).params;
   const TensorAssignment &tensor = assignment.inputs[0];
-  Type elementType = getElementTypes(op).first.front();
-  MLIRContext *context = op->getContext();
-  RankedTensorType localType = getLocalType(tensor, elementType);
-  LocalParts local(context, elementType, localType.getShape());
-  OpBuilder &builder = local.getBuilder();
+  auto localType = cast<RankedTensorType>(localInputs[0].getType());
+  Type elementType = localType.getElementType();
 
   SmallVector<DigitPlace> localDigits = getLocalDigits(tensor);
-  SmallVector<int64_t> digitShape, permutation, operandShape;
+  SmallVector<int64_t> permutation, operandShape;
   std::optional<int64_t> pairPosition;
   for (auto [index, place] : llvm::enumerate(localDigits)) {
-    digitShape.push_back(getDigitExtent(tensor, place));
     if (place.dimension == 0)
       continue;
     if (isAffine(params) && place.dimension == 1)
       pairPosition = operandShape.size();
     permutation.push_back(index);
-    operandShape.push_back(digitShape.back());
+    operandShape.push_back(getDigitExtent(tensor, place));
   }
   for (int64_t digit = 0, count = tensor.dims[0].size(); digit < count; ++digit)
     permutation.push_back(llvm::find(localDigits, DigitPlace{0, digit}) -
@@ -393,142 +393,126 @@ FailureOr<SmallVector<Part, 4>> scanParts(Operation *op,
   operandShape.push_back(length);
   int64_t rank = operandShape.size();
 
-  local.reshape(digitShape);
-  local.transpose(permutation);
-  SmallVector<int64_t> permutedShape(local.getShape());
-  local.reshape(operandShape);
+  LocalTile tile(context, localInputs[0]);
+  tile.reshape(getLocalDigitShape(tensor));
+  tile.transpose(permutation);
+  SmallVector<int64_t> permutedShape(tile.getShape());
+  tile.reshape(operandShape);
 
-  SmallVector<int64_t> scannedShape = operandShape;
+  // The operands the window reduces together: the whole tile, or the affine
+  // pair's a and b halves.
+  SmallVector<Value, 2> operands;
   if (pairPosition)
-    scannedShape[*pairPosition] = 1;
-  RankedTensorType scannedType =
-      RankedTensorType::get(scannedShape, elementType);
+    for (int64_t half : {0, 1})
+      operands.push_back(
+          buildUnitSlice(builder, loc, tile.get(), *pairPosition, half));
+  else
+    operands.push_back(tile.get());
+  int64_t numOperands = operands.size();
+  auto scannedType = cast<RankedTensorType>(operands.front().getType());
   RankedTensorType scalarType = RankedTensorType::get({}, elementType);
-  int64_t numOperands = pairPosition ? 2 : 1;
-  if (pairPosition)
-    for (int64_t half : {0, 1}) {
-      SmallVector<int64_t> start(rank, 0), limit(operandShape);
-      start[*pairPosition] = half;
-      limit[*pairPosition] = half + 1;
-      local.add("stablehlo.slice", {local.type()}, scannedType,
-                {builder.getNamedAttr("start_indices",
-                                      builder.getDenseI64ArrayAttr(start)),
-                 builder.getNamedAttr("limit_indices",
-                                      builder.getDenseI64ArrayAttr(limit)),
-                 builder.getNamedAttr("strides",
-                                      builder.getDenseI64ArrayAttr(
-                                          SmallVector<int64_t>(rank, 1)))});
-    }
   // The identities: 0 for add, (1, 0) for affine.
-  SmallVector<Type> operands(numOperands, scannedType);
-  for (int64_t identity = numOperands == 2 ? 1 : 0; identity >= 0; --identity) {
-    scalarConstant(local, scalarType, identity);
-    operands.push_back(scalarType);
-  }
+  auto identityOf = [&](int64_t operand) -> int64_t {
+    return numOperands == 2 && operand == 0 ? 1 : 0;
+  };
+  SmallVector<Value, 2> identities;
+  for (int64_t operand = 0; operand < numOperands; ++operand)
+    identities.push_back(
+        buildSplat(builder, loc, scalarType, identityOf(operand)));
+
   SmallVector<int64_t> window(rank, 1), padding(2 * rank, 0);
   window.back() = length;
   padding[2 * (rank - 1)] = length - 1;
-  local.getParts().push_back(Part{makeKernel(
-      "stablehlo.reduce_window", operands,
-      SmallVector<Type>(numOperands, scannedType),
-      builder.getDictionaryAttr(
-          {builder.getNamedAttr("window_dimensions",
-                                builder.getDenseI64ArrayAttr(window)),
-           builder.getNamedAttr(
-               "padding",
-               DenseIntElementsAttr::get(
-                   RankedTensorType::get({rank, 2}, builder.getI64Type()),
-                   padding))}))});
+  auto reduce = builder.create<stablehlo::ReduceWindowOp>(
+      loc, SmallVector<Type>(numOperands, scannedType), operands, identities,
+      builder.getDenseI64ArrayAttr(window), DenseI64ArrayAttr(),
+      DenseI64ArrayAttr(), DenseI64ArrayAttr(),
+      DenseIntElementsAttr::get(
+          RankedTensorType::get({rank, 2}, builder.getI64Type()), padding));
+  buildMonoidBody(builder, loc, reduce.getBody(), numOperands, elementType);
+  SmallVector<Value, 2> scanned(reduce.getResults());
+
   if (isExclusive(params)) {
     SmallVector<int64_t> low(rank, 0), high(rank, 0), interior(rank, 0);
     low.back() = 1;
     high.back() = -1;
-    for (int64_t operand = 0; operand < numOperands; ++operand) {
-      // The identity a pads with is 1, and b's or a sum's is 0.
-      int64_t identity = operand == 0 && numOperands == 2 ? 1 : 0;
-      scalarConstant(local, scalarType, identity);
-      local.add("stablehlo.pad", {scannedType, scalarType}, scannedType,
-                {builder.getNamedAttr("edge_padding_low",
-                                      builder.getDenseI64ArrayAttr(low)),
-                 builder.getNamedAttr("edge_padding_high",
-                                      builder.getDenseI64ArrayAttr(high)),
-                 builder.getNamedAttr("interior_padding",
-                                      builder.getDenseI64ArrayAttr(interior))});
-    }
+    for (auto [operand, value] : llvm::enumerate(scanned))
+      value = builder.create<stablehlo::PadOp>(
+          loc, value, buildSplat(builder, loc, scalarType, identityOf(operand)),
+          builder.getDenseI64ArrayAttr(low), builder.getDenseI64ArrayAttr(high),
+          builder.getDenseI64ArrayAttr(interior));
   }
   if (pairPosition)
-    local.add("stablehlo.concatenate", {scannedType, scannedType}, local.type(),
-              {builder.getNamedAttr("dimension",
-                                    builder.getI64IntegerAttr(*pairPosition))});
-  local.reshape(permutedShape);
-  SmallVector<int64_t> inverse(permutation.size());
-  for (auto [index, source] : llvm::enumerate(permutation))
-    inverse[source] = index;
-  local.transpose(inverse);
-  local.reshape(localType.getShape());
-  return std::move(local.getParts());
+    tile.set(
+        builder.create<stablehlo::ConcatenateOp>(loc, scanned, *pairPosition));
+  else
+    tile.set(scanned.front());
+  tile.reshape(permutedShape);
+  tile.transpose(invertPermutationVector(permutation));
+  tile.reshape(localType.getShape());
+  return SmallVector<Value>{tile.get()};
 }
 
 // The last element of each row along l: the tile as one dimension per local
 // digit, sliced at the last value of every digit of l, then reshaped to the
 // output's tile.
-FailureOr<SmallVector<Part, 4>> totalParts(Operation *op,
-                                           const TermAssignment &assignment) {
+FailureOr<SmallVector<Value>> totalLower(LoweringContext &context,
+                                         Operation *op,
+                                         const TermAssignment &assignment,
+                                         ValueRange localInputs) {
+  OpBuilder &builder = context.builder;
   const TensorAssignment &tensor = assignment.inputs[0];
-  Type elementType = getElementTypes(op).first.front();
-  LocalParts local(op->getContext(), elementType,
-                   getLocalType(tensor, elementType).getShape());
-  OpBuilder &builder = local.getBuilder();
-  SmallVector<DigitPlace> localDigits = getLocalDigits(tensor);
-  SmallVector<int64_t> digitShape, start, limit;
-  for (DigitPlace place : localDigits) {
-    int64_t extent = getDigitExtent(tensor, place);
-    digitShape.push_back(extent);
-    start.push_back(place.dimension == 0 ? extent - 1 : 0);
-    limit.push_back(extent);
-  }
-  local.reshape(digitShape);
-  SmallVector<int64_t> sliced = digitShape;
-  for (auto [index, place] : llvm::enumerate(localDigits))
-    if (place.dimension == 0)
-      sliced[index] = 1;
-  RankedTensorType from = local.type();
-  local.add("stablehlo.slice", {from},
-            RankedTensorType::get(sliced, elementType),
-            {builder.getNamedAttr("start_indices",
-                                  builder.getDenseI64ArrayAttr(start)),
-             builder.getNamedAttr("limit_indices",
-                                  builder.getDenseI64ArrayAttr(limit)),
-             builder.getNamedAttr(
-                 "strides", builder.getDenseI64ArrayAttr(
-                                SmallVector<int64_t>(sliced.size(), 1)))});
-  local.add("stablehlo.reshape", {RankedTensorType::get(sliced, elementType)},
-            getLocalType(assignment.outputs[0], elementType));
-  return std::move(local.getParts());
+  Type elementType = getElementTypes(op).second.front();
+  LocalTile tile(context, localInputs[0]);
+  tile.reshape(getLocalDigitShape(tensor));
+  SmallVector<int64_t> start, limit(tile.getShape());
+  for (DigitPlace place : getLocalDigits(tensor))
+    start.push_back(place.dimension == 0 ? getDigitExtent(tensor, place) - 1
+                                         : 0);
+  Value last = builder.create<stablehlo::SliceOp>(
+      context.loc, tile.get(), builder.getDenseI64ArrayAttr(start),
+      builder.getDenseI64ArrayAttr(limit),
+      builder.getDenseI64ArrayAttr(SmallVector<int64_t>(start.size(), 1)));
+  tile.set(last);
+  tile.reshape(getLocalType(assignment.outputs[0], elementType).getShape());
+  return SmallVector<Value>{tile.get()};
 }
 
-// The totals broadcast over l onto the scan's tile, then combined with it:
-// an add, or for affine a multiply and an add, priced over the whole pair.
-FailureOr<SmallVector<Part, 4>> combineParts(Operation *op,
-                                             const TermAssignment &assignment) {
-  auto [roles, params] = getRolesAndParams(op);
-  Type elementType = getElementTypes(op).first.front();
-  RankedTensorType totalsType = getLocalType(assignment.inputs[0], elementType);
-  RankedTensorType scanType = getLocalType(assignment.inputs[1], elementType);
-  LocalParts local(op->getContext(), elementType, scanType.getShape());
-  OpBuilder &builder = local.getBuilder();
+// The totals broadcast over l onto the scan's tile, then combined with it,
+// the totals first: an add, or for affine (aE, bE) then (a, b), which is
+// (aE a, a bE + b) on the pair's halves.
+FailureOr<SmallVector<Value>> combineLower(LoweringContext &context,
+                                           Operation *op,
+                                           const TermAssignment &assignment,
+                                           ValueRange localInputs) {
+  OpBuilder &builder = context.builder;
+  Location loc = context.loc;
+  DictionaryAttr params = getRolesAndParams(op).params;
+  Value scan = localInputs[1];
+  auto scanType = cast<RankedTensorType>(scan.getType());
   SmallVector<int64_t> broadcastDimensions;
   for (int64_t dimension = 0; dimension < scanType.getRank(); ++dimension)
     if (dimension != 1)
       broadcastDimensions.push_back(dimension);
-  local.add("stablehlo.broadcast_in_dim", {totalsType}, scanType,
-            {builder.getNamedAttr(
-                "broadcast_dimensions",
-                builder.getDenseI64ArrayAttr(broadcastDimensions))});
-  if (isAffine(params))
-    local.add("stablehlo.multiply", {scanType, scanType}, scanType);
-  local.add("stablehlo.add", {scanType, scanType}, scanType);
-  return std::move(local.getParts());
+  Value totals = builder.create<stablehlo::BroadcastInDimOp>(
+      loc, scanType, localInputs[0],
+      builder.getDenseI64ArrayAttr(broadcastDimensions));
+  if (!isAffine(params))
+    return SmallVector<Value>{
+        builder.create<stablehlo::AddOp>(loc, totals, scan)};
+
+  // combineAdmits keeps the pair local, and the tile is in natural order, so
+  // the pair is local dimension 2.
+  constexpr int64_t pairDimension = 2;
+  Value totalA = buildUnitSlice(builder, loc, totals, pairDimension, 0);
+  Value totalB = buildUnitSlice(builder, loc, totals, pairDimension, 1);
+  Value scanA = buildUnitSlice(builder, loc, scan, pairDimension, 0);
+  Value scanB = buildUnitSlice(builder, loc, scan, pairDimension, 1);
+  Value a = builder.create<stablehlo::MulOp>(loc, totalA, scanA);
+  Value scaled = builder.create<stablehlo::MulOp>(loc, scanA, totalB);
+  Value b = builder.create<stablehlo::AddOp>(loc, scaled, scanB);
+  return SmallVector<Value>{builder.create<stablehlo::ConcatenateOp>(
+      loc, ValueRange{a, b}, pairDimension)};
 }
 
 // The factors of a scan key's scanned dimension and, when affine, its pair.
@@ -685,15 +669,15 @@ void registerScanFamilyKind(GrammarRegistry &registry, StringRef name,
   switch (kind) {
   case ScanKind::Scan:
     entry.admits = scanAdmits;
-    entry.parts = scanParts;
+    entry.lower = scanLower;
     break;
   case ScanKind::Total:
     entry.admits = totalAdmits;
-    entry.parts = totalParts;
+    entry.lower = totalLower;
     break;
   case ScanKind::Combine:
     entry.admits = combineAdmits;
-    entry.parts = combineParts;
+    entry.lower = combineLower;
     break;
   }
   registry.registerEntry(name, std::move(entry));
