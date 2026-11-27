@@ -388,17 +388,21 @@ public:
                    const KernelFingerprint *fingerprint = nullptr);
 
   // The latency of the base case of `entry`, which must have one, lowered on
-  // `op` at `assignment`. A non-empty `dumpKernelModulesTo` writes the
-  // simplified module as `<dumpStem>-<unique>.mlir`. Fails with errors emitted.
+  // `op` at `assignment`, with `op` in its mesh's scope. A local lowering is
+  // priced as one kernel module. A lowering that communicates is cut at its
+  // collectives: each collective is priced through its normal form
+  // (priceForm), and each run of local ops between them as a kernel module of
+  // its own. A non-empty `dumpKernelModulesTo` writes each simplified module
+  // as `<dumpStem>-<unique>.mlir`. Fails with errors emitted.
   FailureOr<double> lowerTerm(const GrammarKindEntry &entry, Operation *op,
                               const TermAssignment &assignment,
                               llvm::StringRef dumpStem);
 
   // The latency of a term of the non-relayout kind `entry` on `op` at
-  // `assignment`: its lowered kernel module (lowerTerm) when the kind has a
-  // lowering, else the sum of its parts (priceParts). A non-null `parts`
-  // receives the kind's parts when it has them, a lowered kind's included.
-  // Fails with errors emitted, among them when the kind has neither.
+  // `assignment`: its lowering (lowerTerm) when the kind has one, else the sum
+  // of its parts (priceParts). A non-null `parts` receives the kind's parts
+  // (partsOf). Fails with errors emitted, among them when the kind has
+  // neither.
   FailureOr<double> priceKindTerm(const GrammarKindEntry &entry, Operation *op,
                                   const TermAssignment &assignment,
                                   llvm::StringRef dumpStem,
@@ -447,15 +451,15 @@ public:
   const MeshCostParams &getMeshParams() const { return meshParams; }
 
 private:
-  // `entry`'s parts of `op` at `assignment`. A kind's parts resolve the
-  // assignment's mesh symbol from `op` (getAssignmentMesh), but a plan's terms
-  // are materialized in detached functions with no mesh in scope
-  // (MaterializedPlan, TermPricer's scratch term). Such a term is read from a
-  // clone of its function in a scratch module beside a clone of the setup's
-  // mesh. The assignment's mesh must be the setup's.
-  FailureOr<SmallVector<Part, 4>>
-  partsInMeshScope(const GrammarKindEntry &entry, Operation *op,
-                   const TermAssignment &assignment);
+  // Calls `use` on `op`, or on a copy of it in the scope of the setup's mesh.
+  // A kind's lowering and parts resolve the assignment's mesh symbol from `op`
+  // (getAssignmentMesh), but a plan's terms are materialized in detached
+  // functions with no mesh in scope (MaterializedPlan, TermPricer's scratch
+  // term). Such a term is read from a clone of its function in a scratch
+  // module beside a clone of the setup's mesh. The assignment's mesh must be
+  // the setup's.
+  LogicalResult inMeshScope(Operation *op, const TermAssignment &assignment,
+                            function_ref<LogicalResult(Operation *)> use);
   // A kernel part's latency (priceParts), its module dumped as `dumpStem`
   // when the query dumps kernel modules. Errors are emitted at `op`.
   FailureOr<double> priceKernelPart(const Part::Kernel &kernel, Operation *op,

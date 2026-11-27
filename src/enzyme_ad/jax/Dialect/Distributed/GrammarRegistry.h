@@ -520,9 +520,8 @@ struct GrammarKindEntry {
       LoweringContext &context, Operation *op, const TermAssignment &assignment,
       ValueRange localInputs)>
       lower;
-  // The parts `op` costs at `assignment`, without building IR in the program.
-  // partsByLowering is the default implementation for a kind with `lower`.
-  // Null until the kind has parts.
+  // The parts `op` costs at `assignment`, written by hand without building IR
+  // in the program. Null reads them off `lower` instead (see partsOf).
   std::function<FailureOr<SmallVector<Part, 4>>(
       Operation *op, const TermAssignment &assignment)>
       parts;
@@ -604,6 +603,12 @@ SmallVector<AxisShardingType> shardingTypesOf(const GrammarKindEntry &entry,
 FailureOr<SmallVector<Part, 4>>
 partsByLowering(const GrammarKindEntry &entry, Operation *op,
                 const TermAssignment &assignment);
+
+// The parts of `op` at `assignment`: the entry's hand-written `parts`, or
+// those read off its lowering (partsByLowering) when it has none.
+FailureOr<SmallVector<Part, 4>> partsOf(const GrammarKindEntry &entry,
+                                        Operation *op,
+                                        const TermAssignment &assignment);
 
 // partsByLowering's scratch IR for any emission: reads the parts off what
 // `emit` builds from the local inputs, in a module holding a copy of `mesh` and

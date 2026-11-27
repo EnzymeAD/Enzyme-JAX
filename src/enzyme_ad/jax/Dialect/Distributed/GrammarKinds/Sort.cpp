@@ -1,5 +1,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
-#include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/LocalParts.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/LocalTile.h"
+
+#include "mlir/Dialect/Utils/IndexingUtils.h"
 
 #include "stablehlo/dialect/StablehloOps.h"
 
@@ -28,8 +30,6 @@ namespace mlir::enzyme::distributed {
 // merge_bitonic are a local sort, so their ordered axes are local. srt_swap's
 // ordered axis is custom-terminal: its base case communicates when a mesh
 // digit holds it.
-//
-// None of the kinds has a lowering; they are priced from their parts.
 
 namespace {
 
@@ -226,6 +226,26 @@ auto isFlipDigit(int64_t flips) {
   };
 }
 
+// A stablehlo.sort of `value` along `dimension`, ascending, or descending when
+// `descending`.
+Value buildSort(OpBuilder &builder, Location loc, Value value,
+                int64_t dimension, bool descending) {
+  auto sort = builder.create<stablehlo::SortOp>(
+      loc, ValueRange(value), builder.getI64IntegerAttr(dimension),
+      builder.getBoolAttr(false));
+  OpBuilder::InsertionGuard guard(builder);
+  auto scalarType = RankedTensorType::get(
+      {}, cast<RankedTensorType>(value.getType()).getElementType());
+  Block *comparator = builder.createBlock(&sort.getComparator(), {},
+                                          {scalarType, scalarType}, {loc, loc});
+  Value ordered = builder.create<stablehlo::CompareOp>(
+      loc, comparator->getArgument(0), comparator->getArgument(1),
+      descending ? stablehlo::ComparisonDirection::GT
+                 : stablehlo::ComparisonDirection::LT);
+  builder.create<stablehlo::ReturnOp>(loc, ordered);
+  return sort.getResult(0);
+}
+
 // The base case of sort and merge_bitonic: a local stablehlo.sort.
 //
 // The local tile is reshaped to one dimension per local digit, transposed so
@@ -235,26 +255,27 @@ auto isFlipDigit(int64_t flips) {
 // rows whose flip parity is odd take the sorted row reversed (a reverse and a
 // select on the parity of the flip digits, held ones read off the device
 // coordinate). The steps then run back to the local tile.
-FailureOr<SmallVector<Part, 4>>
-localSortParts(Operation *op, const TermAssignment &assignment) {
-  auto [roles, params] = getRolesAndParams(op);
+FailureOr<SmallVector<Value>> localSortLower(LoweringContext &context,
+                                             Operation *op,
+                                             const TermAssignment &assignment,
+                                             ValueRange localInputs) {
+  OpBuilder &builder = context.builder;
+  Location loc = context.loc;
+  DictionaryAttr params = getRolesAndParams(op).params;
   int64_t flips = getSortFlipCount(params);
   const TensorAssignment &tensor = assignment.inputs[0];
-  Type elementType = getElementTypes(op).first.front();
-  MLIRContext *context = op->getContext();
-  RankedTensorType localType = getLocalType(tensor, elementType);
-  LocalParts local(context, elementType, localType.getShape());
+  ArrayRef<int64_t> localShape =
+      cast<RankedTensorType>(localInputs[0].getType()).getShape();
 
   SmallVector<DigitPlace> localDigits = getLocalDigits(tensor);
-  SmallVector<int64_t> digitShape, permutation, operandShape;
+  SmallVector<int64_t> permutation, operandShape;
   SmallVector<DigitPlace> otherDigits;
   for (auto [index, place] : llvm::enumerate(localDigits)) {
-    digitShape.push_back(getDigitExtent(tensor, place));
     if (place.dimension == 0)
       continue;
     otherDigits.push_back(place);
     permutation.push_back(index);
-    operandShape.push_back(digitShape.back());
+    operandShape.push_back(getDigitExtent(tensor, place));
   }
   SmallVector<DigitPlace> orderedDigits;
   for (int64_t digit = 0, count = tensor.dims[0].size(); digit < count;
@@ -266,15 +287,14 @@ localSortParts(Operation *op, const TermAssignment &assignment) {
   operandShape.push_back(getDimensionSize(tensor.dims[0]));
   int64_t sortedDimension = operandShape.size() - 1;
 
-  local.reshape(digitShape);
-  local.transpose(permutation);
-  SmallVector<int64_t> permutedShape(local.getShape());
-  local.reshape(operandShape);
-  OpBuilder &builder = local.getBuilder();
-  local.add("stablehlo.sort", {local.type()}, local.type(),
-            {builder.getNamedAttr("dimension",
-                                  builder.getI64IntegerAttr(sortedDimension)),
-             builder.getNamedAttr("is_stable", builder.getBoolAttr(false))});
+  LocalTile tile(context, localInputs[0]);
+  tile.reshape(getLocalDigitShape(tensor));
+  tile.transpose(permutation);
+  SmallVector<int64_t> permutedShape(tile.getShape());
+  tile.reshape(operandShape);
+  Value sorted = buildSort(builder, loc, tile.get(), sortedDimension,
+                           isSortDescending(params));
+  tile.set(sorted);
   if (flips > 0) {
     // The parity of each row's flip digits, on [other digits..., N].
     TensorAssignment rows{tensor.dims, tensor.layout, {}};
@@ -284,21 +304,17 @@ localSortParts(Operation *op, const TermAssignment &assignment) {
     auto countsInParity = [isFlip = isFlipDigit(flips)](DigitPlace place) {
       return isFlip(place) ? int64_t(1) : int64_t(0);
     };
-    appendIndexParts(context, rows, local.typeOf(builder.getI64Type()),
-                     countsInParity, local.getParts());
-    local.parityPredicate(1);
-    local.add("stablehlo.reverse", {local.type()}, local.type(),
-              {builder.getNamedAttr("dimensions", builder.getDenseI64ArrayAttr(
-                                                      sortedDimension))});
-    local.select();
+    Value parity = buildIndexFromDigits(
+        context, rows, tile.typeOf(builder.getI64Type()), countsInParity);
+    Value odd = buildParityPredicate(builder, loc, parity, 1);
+    Value reversed = builder.create<stablehlo::ReverseOp>(
+        loc, sorted, builder.getDenseI64ArrayAttr(sortedDimension));
+    tile.set(builder.create<stablehlo::SelectOp>(loc, odd, reversed, sorted));
   }
-  local.reshape(permutedShape);
-  SmallVector<int64_t> inverse(permutation.size());
-  for (auto [index, source] : llvm::enumerate(permutation))
-    inverse[source] = index;
-  local.transpose(inverse);
-  local.reshape(localType.getShape());
-  return std::move(local.getParts());
+  tile.reshape(permutedShape);
+  tile.transpose(invertPermutationVector(permutation));
+  tile.reshape(localShape);
+  return SmallVector<Value>{tile.get()};
 }
 
 // The base case of srt_swap: a compare-exchange across the two halves of its
@@ -316,15 +332,16 @@ localSortParts(Operation *op, const TermAssignment &assignment) {
 //   dimension). Each device then slices the two halves out of the gathered
 //   tile, and minimum, maximum and a select on the parity, with m read off
 //   the device coordinate, keep its own half's value.
-FailureOr<SmallVector<Part, 4>> swapParts(Operation *op,
-                                          const TermAssignment &assignment) {
-  auto [roles, params] = getRolesAndParams(op);
+FailureOr<SmallVector<Value>> swapLower(LoweringContext &context, Operation *op,
+                                        const TermAssignment &assignment,
+                                        ValueRange localInputs) {
+  OpBuilder &builder = context.builder;
+  Location loc = context.loc;
+  DictionaryAttr params = getRolesAndParams(op).params;
   int64_t flips = getSortFlipCount(params);
   int64_t keepLowParity = isSortDescending(params) ? 1 : 0;
   const TensorAssignment &tensor = assignment.inputs[0];
-  Type elementType = getElementTypes(op).first.front();
-  MLIRContext *context = op->getContext();
-  RankedTensorType localType = getLocalType(tensor, elementType);
+  auto localType = cast<RankedTensorType>(localInputs[0].getType());
   DigitPlace swapped{0, 0};
   // 1 for the digits whose sum, with `keepLowParity`, says whether a position
   // keeps the minimum: m and the flip digits.
@@ -332,76 +349,56 @@ FailureOr<SmallVector<Part, 4>> swapParts(Operation *op,
                          isFlip = isFlipDigit(flips)](DigitPlace place) {
     return place == swapped || isFlip(place) ? int64_t(1) : int64_t(0);
   };
+  // Keeps the minimum or the maximum of each position and its partner.
+  auto exchange = [&](const TensorAssignment &layout, Value own,
+                      Value partner) -> Value {
+    Value minimum = builder.create<stablehlo::MinOp>(loc, own, partner);
+    Value maximum = builder.create<stablehlo::MaxOp>(loc, own, partner);
+    auto type = cast<RankedTensorType>(own.getType());
+    Value parity = buildIndexFromDigits(
+        context, layout, type.clone(builder.getI64Type()), countsInParity);
+    Value keepsMinimum =
+        buildParityPredicate(builder, loc, parity, keepLowParity);
+    return builder.create<stablehlo::SelectOp>(loc, keepsMinimum, minimum,
+                                               maximum);
+  };
 
   std::optional<size_t> holder = getHoldingMeshDigit(tensor, swapped);
   if (!holder) {
+    TensorAssignment digits = withDigitPerLocalDimension(tensor);
     SmallVector<DigitPlace> localDigits = getLocalDigits(tensor);
-    TensorAssignment digits{tensor.dims, tensor.layout, {}};
-    SmallVector<int64_t> digitShape;
-    for (DigitPlace place : localDigits) {
-      digits.localOrder.push_back({place});
-      digitShape.push_back(getDigitExtent(tensor, place));
-    }
     int64_t swappedDimension =
         llvm::find(localDigits, swapped) - localDigits.begin();
-    LocalParts local(context, elementType, localType.getShape());
-    OpBuilder &builder = local.getBuilder();
-    local.reshape(digitShape);
-    RankedTensorType type = local.type();
-    local.add("stablehlo.reverse", {type}, type,
-              {builder.getNamedAttr("dimensions", builder.getDenseI64ArrayAttr(
-                                                      swappedDimension))});
-    local.add("stablehlo.minimum", {type, type}, type);
-    local.add("stablehlo.maximum", {type, type}, type);
-    appendIndexParts(context, digits, local.typeOf(builder.getI64Type()),
-                     countsInParity, local.getParts());
-    local.parityPredicate(keepLowParity);
-    local.select();
-    local.reshape(localType.getShape());
-    return std::move(local.getParts());
+    LocalTile tile(context, localInputs[0]);
+    tile.reshape(getLocalDigitShape(tensor));
+    Value partner = builder.create<stablehlo::ReverseOp>(
+        loc, tile.get(), builder.getDenseI64ArrayAttr(swappedDimension));
+    tile.set(exchange(digits, tile.get(), partner));
+    tile.reshape(localType.getShape());
+    return SmallVector<Value>{tile.get()};
   }
 
   // The term's layout with m local, as the last local dimension.
   TensorAssignment gathered = tensor;
   gathered.layout[*holder] = std::nullopt;
   gathered.localOrder.push_back({swapped});
-  PhysicalMeshOp mesh = getAssignmentMesh(op, assignment);
-  FailureOr<std::optional<NormalizedCollective>> allGather =
-      collectiveFromLayouts(mesh, assignment.mesh, tensor, gathered,
-                            elementType, op->getLoc());
-  if (failed(allGather))
+  RankedTensorType gatheredType =
+      getLocalType(gathered, localType.getElementType());
+  FailureOr<Value> pair = buildRelayoutCollective(
+      builder, loc, getAssignmentMesh(op, assignment), assignment.mesh, tensor,
+      gathered, localInputs[0], gatheredType);
+  if (failed(pair))
     return failure();
-  assert(*allGather && "gathering a held digit moves data");
-
-  RankedTensorType gatheredType = getLocalType(gathered, elementType);
-  LocalParts local(context, elementType, localType.getShape());
-  local.getParts().push_back(Part{**allGather});
-  OpBuilder &builder = local.getBuilder();
-  int64_t rank = gatheredType.getRank();
-  SmallVector<int64_t> halfShape(gatheredType.getShape());
-  halfShape.back() = 1;
-  RankedTensorType halfType = RankedTensorType::get(halfShape, elementType);
+  int64_t last = gatheredType.getRank() - 1;
+  SmallVector<Value, 2> halves;
   for (int64_t half : {0, 1}) {
-    SmallVector<int64_t> start(rank, 0), limit(gatheredType.getShape());
-    start.back() = half;
-    limit.back() = half + 1;
-    local.add(
-        "stablehlo.slice", {gatheredType}, halfType,
-        {builder.getNamedAttr("start_indices",
-                              builder.getDenseI64ArrayAttr(start)),
-         builder.getNamedAttr("limit_indices",
-                              builder.getDenseI64ArrayAttr(limit)),
-         builder.getNamedAttr("strides", builder.getDenseI64ArrayAttr(
-                                             SmallVector<int64_t>(rank, 1)))});
-    local.add("stablehlo.reshape", {halfType}, localType);
+    Value slice = buildUnitSlice(builder, loc, *pair, last, half);
+    halves.push_back(
+        builder.create<stablehlo::ReshapeOp>(loc, localType, slice));
   }
-  local.add("stablehlo.minimum", {localType, localType}, localType);
-  local.add("stablehlo.maximum", {localType, localType}, localType);
-  appendIndexParts(context, tensor, local.typeOf(builder.getI64Type()),
-                   countsInParity, local.getParts());
-  local.parityPredicate(keepLowParity);
-  local.select();
-  return std::move(local.getParts());
+  // Which half is this device's own doesn't matter: minimum and maximum are
+  // symmetric, and the parity reads m off the device coordinate.
+  return SmallVector<Value>{exchange(tensor, halves[0], halves[1])};
 }
 
 void registerSortFamilyKind(GrammarRegistry &registry, StringRef kind,
@@ -417,7 +414,7 @@ void registerSortFamilyKind(GrammarRegistry &registry, StringRef kind,
         return verifySortFamily(input, kind, isSwap);
       }};
   entry.admits = isSwap ? swapAdmits : localSortAdmits;
-  entry.parts = isSwap ? swapParts : localSortParts;
+  entry.lower = isSwap ? swapLower : localSortLower;
   registry.registerEntry(kind, std::move(entry));
 }
 

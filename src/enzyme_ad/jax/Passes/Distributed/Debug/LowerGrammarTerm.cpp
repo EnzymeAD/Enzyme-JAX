@@ -442,9 +442,10 @@ struct LowerGrammarTermPass
       return term.emitError() << "the kind's base case does not admit this "
                                  "assignment";
     if (printParts) {
-      if (!entry->parts)
+      if (!entry->parts && !entry->lower)
         return term.emitError() << "the kind has no parts to print";
-      FailureOr<SmallVector<Part, 4>> parts = entry->parts(term, *assignment);
+      FailureOr<SmallVector<Part, 4>> parts =
+          partsOf(*entry, term, *assignment);
       if (failed(parts))
         return term.emitError() << "computing the kind's parts failed";
       for (const Part &part : *parts)

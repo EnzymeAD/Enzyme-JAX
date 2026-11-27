@@ -1,11 +1,11 @@
 // RUN: enzymexlamlir-opt --verify-each --split-input-file --distributed-lower-grammar-term=print-parts %s -o /dev/null 2>&1 | FileCheck %s
 
-// The sort family has no lowering; it is priced from its parts, which
-// print-parts prints. A sort's base case is a local stablehlo.sort along the
-// ordered digits gathered last; flip dimensions reverse the rows of odd flip
-// parity. A srt_swap compares each element with its partner across its digit
-// of 2: by a reverse when the digit is local, and by an all-gather over the
-// pair of devices when a mesh digit holds it.
+// print-parts prints the sort family's parts, read off its lowering
+// (sort_lowering.mlir checks the lowering itself). A sort's base case is a
+// local stablehlo.sort along the ordered digits gathered last; flip dimensions
+// reverse the rows of odd flip parity. A srt_swap compares each element with
+// its partner across its digit of 2: by a reverse when the digit is local, and
+// by an all-gather over the pair of devices when a mesh digit holds it.
 
 // A sort of a local tile is one sort, with no reshape or transpose around it.
 // CHECK-NOT: part stablehlo.reshape

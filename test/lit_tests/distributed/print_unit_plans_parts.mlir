@@ -1,11 +1,11 @@
 // RUN: enzymexlamlir-opt --split-input-file --verify-each --mlir-print-op-on-diagnostic=false --distributed-print-unit-plans %s 2>&1 >/dev/null | FileCheck %s
 
-// A derivation unit whose operator is a program-form term of a kind without a
-// lowering (the sort family, stencil, scan) is priced from its kind's parts,
-// as print-general-plans prices such a term.
+// A derivation unit whose operator is a program-form term of the sort family
+// is priced through its terms' lowerings, as print-general-plans prices such
+// a term.
 
 // A sort of 8 whose ordered digits are local: the base string places, and
-// the one sort term is priced from its parts.
+// the one sort term is priced from its lowering.
 // CHECK-LABEL: remark: unit plan: contract 0:[L=8] chose base: 0:[L=8] by base cost {{[0-9.]+}}
 // CHECK-NEXT: term 0 sort: (8)(2@0) -> (8)(2@0) local 8x1 -> 8x1 cost {{[0-9.]+}}
 !p0 = !distributed.physical_comm_axis<2, 1>
@@ -31,8 +31,8 @@ func.func @sort_unit(%x: tensor<1x1xf32>) -> tensor<1x1xf32> {
 
 // A sort of 8 whose top digit is held: the plan splits it off through the
 // bitonic rules into srt_swaps. The swap over the held digit gathers its pair
-// of devices, so its parts include a collective, which the term's price
-// counts; the materialized plan has no mesh in scope, so the parts must
+// of devices, so its lowering emits a collective, which the term's price
+// counts; the materialized plan has no mesh in scope, so the lowering must
 // resolve it from the query's setup.
 // CHECK-LABEL: remark: unit plan: contract 0:[c0=2], 1:[L=4] chose 0:
 // CHECK: term {{[0-9]+}} srt_swap: (2@0)(2)(2) -> (2@0)(2)(2) local 1x2x2 -> 1x2x2 cost {{[0-9]{4,}\.[0-9]+}}

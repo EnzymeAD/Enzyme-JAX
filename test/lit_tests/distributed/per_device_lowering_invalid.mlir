@@ -836,8 +836,8 @@ module @negative_derivation_unit {
 
 // -----
 
-// A program-form term of a kind priced from its parts alone (the sort family,
-// stencil and scan) has no base case to lower it with.
+// A program-form term of a kind priced from its parts alone (the stencil) has
+// no base case to lower it with.
 module @negative_unlowered_term {
   func.func @main() {
     return
@@ -855,8 +855,8 @@ module @negative_unlowered_term {
     -> (tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1], [0]] : unreduced_axes = []>]>
     axes (%batch : !axis.factor_group<2>, %sorted : !axis.factor_group<8>) {
   ^bb0(%arg0: tensor<8x2xf32>):
-    // expected-error@+1 {{the grammar kind 'sort' has no lowering}}
-    %t = distributed.Term "sort"(%arg0) roles <([i, j])->([i, j]) {i=8, j=2}> {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1], [0]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1], [0]] : unreduced_axes = []>]>} : (tensor<8x2xf32>) -> tensor<8x2xf32>
+    // expected-error@+1 {{the grammar kind 'stencil' has no lowering}}
+    %t = distributed.Term "stencil"(%arg0) roles <([i, j])->([i, j]) {i=8, j=2}> params {radius = 1, steps = 1} {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1], [0]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1], [0]] : unreduced_axes = []>]>} : (tensor<8x2xf32>) -> tensor<8x2xf32>
     distributed.DistributedYield (%t : tensor<8x2xf32>)
   }
   %y = distributed.CastLocalToGlobal %r axes (%sorted : !axis.factor_group<8>, %batch : !axis.factor_group<2>) : tensor<1x1xf32> -> tensor<8x2xf32>

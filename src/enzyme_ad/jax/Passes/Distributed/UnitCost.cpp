@@ -461,28 +461,34 @@ KernelCostQuery::priceKindTerm(const GrammarKindEntry &entry, Operation *op,
   if (!entry.lower && !entry.parts)
     return op->emitError() << "the term's grammar kind has neither a lowering "
                               "nor parts to price it by";
-  FailureOr<SmallVector<Part, 4>> kindParts = SmallVector<Part, 4>();
-  if (entry.parts && (parts || !entry.lower))
-    kindParts = partsInMeshScope(entry, op, assignment);
-  if (failed(kindParts))
+  FailureOr<double> latency = failure();
+  LogicalResult priced =
+      inMeshScope(op, assignment, [&](Operation *scoped) -> LogicalResult {
+        FailureOr<SmallVector<Part, 4>> kindParts = SmallVector<Part, 4>();
+        if (parts || !entry.lower)
+          kindParts = partsOf(entry, scoped, assignment);
+        if (failed(kindParts))
+          return failure();
+        latency = entry.lower ? lowerTerm(entry, scoped, assignment, dumpStem)
+                              : priceParts(*kindParts, scoped, dumpStem);
+        if (succeeded(latency) && parts)
+          *parts = std::move(*kindParts);
+        return success(succeeded(latency));
+      });
+  if (failed(priced))
     return failure();
-  FailureOr<double> latency = entry.lower
-                                  ? lowerTerm(entry, op, assignment, dumpStem)
-                                  : priceParts(*kindParts, op, dumpStem);
-  if (succeeded(latency) && parts)
-    *parts = std::move(*kindParts);
   return latency;
 }
 
-FailureOr<SmallVector<Part, 4>>
-KernelCostQuery::partsInMeshScope(const GrammarKindEntry &entry, Operation *op,
-                                  const TermAssignment &assignment) {
+LogicalResult
+KernelCostQuery::inMeshScope(Operation *op, const TermAssignment &assignment,
+                             function_ref<LogicalResult(Operation *)> use) {
   assert(PhysicalMeshOp(setup.mesh).getSymName() ==
              assignment.mesh.symbol.getValue() &&
          "a term is priced on the setup's mesh");
   if (succeeded(
           resolveSymbolOpFromAttr<PhysicalMeshOp>(op, assignment.mesh.symbol)))
-    return entry.parts(op, assignment);
+    return use(op);
   auto function = op->getParentOfType<FunctionOpInterface>();
   assert(function && "a term out of its mesh's scope sits in a function");
   OwningOpRef<ModuleOp> scratch = ModuleOp::create(op->getLoc());
@@ -490,7 +496,7 @@ KernelCostQuery::partsInMeshScope(const GrammarKindEntry &entry, Operation *op,
   builder.clone(*setup.mesh);
   IRMapping mapping;
   builder.clone(*function, mapping);
-  return entry.parts(mapping.lookup(op), assignment);
+  return use(mapping.lookup(op));
 }
 
 namespace {
@@ -614,6 +620,115 @@ KernelCostQuery::annotatedLatency(ModuleOp simplifiedKernelModule) {
   return annotated->latency;
 }
 
+namespace {
+
+// A term's lowered body cut at its collectives into local runs. Run k holds
+// the StableHLO ops that run between collectives k - 1 and k, the last run
+// those after the last collective. Each op is placed in the latest run its
+// users allow, so that work which needn't precede a collective (decoding the
+// device coordinates, say) joins the run after it rather than costing a
+// launch of its own. Ops without operands (constants, iotas) are not placed:
+// each run that reads one gets its own copy.
+class LocalRuns {
+public:
+  LocalRuns(Block &body, ArrayRef<DistributedCollectiveOp> collectives)
+      : numRuns(collectives.size() + 1) {
+    for (auto [index, collective] : llvm::enumerate(collectives))
+      collectiveIndex[collective] = index;
+    for (Operation &op : llvm::reverse(body.without_terminator()))
+      if (isPlaced(op))
+        runOf[&op] = latestRun(op);
+  }
+
+  // Run `run` as a @kernel function from the values it reads to the values
+  // others read, in a module of its own; null when the run has no op.
+  OwningOpRef<ModuleOp> buildModule(Block &body, size_t run, Location loc) {
+    SmallVector<Operation *> ops;
+    for (Operation &op : body.without_terminator())
+      if (isPlaced(op) && runOf.lookup(&op) == run)
+        ops.push_back(&op);
+    if (ops.empty())
+      return nullptr;
+    llvm::SmallPtrSet<Operation *, 16> inRun(ops.begin(), ops.end());
+
+    SmallVector<Value> inputs, outputs;
+    for (Operation *op : ops)
+      for (Value operand : op->getOperands()) {
+        Operation *producer = operand.getDefiningOp();
+        if ((producer && (inRun.contains(producer) || isCopied(*producer))) ||
+            llvm::is_contained(inputs, operand))
+          continue;
+        inputs.push_back(operand);
+      }
+    for (Operation *op : ops)
+      for (Value result : op->getResults())
+        if (llvm::any_of(result.getUsers(), [&](Operation *user) {
+              return !inRun.contains(user);
+            }))
+          outputs.push_back(result);
+
+    OpBuilder builder(loc.getContext());
+    OwningOpRef<ModuleOp> module = ModuleOp::create(loc);
+    builder.setInsertionPointToStart(module->getBody());
+    auto function = builder.create<func::FuncOp>(
+        loc, "kernel",
+        builder.getFunctionType(ValueRange(inputs).getTypes(),
+                                ValueRange(outputs).getTypes()));
+    Block *entry = function.addEntryBlock();
+    builder.setInsertionPointToStart(entry);
+    IRMapping mapping;
+    mapping.map(inputs, entry->getArguments());
+    for (Operation *op : ops) {
+      for (Value operand : op->getOperands())
+        if (Operation *producer = operand.getDefiningOp();
+            producer && isCopied(*producer) && !mapping.contains(operand))
+          builder.clone(*producer, mapping);
+      builder.clone(*op, mapping);
+    }
+    builder.create<func::ReturnOp>(
+        loc, llvm::map_to_vector(outputs, [&](Value output) {
+          return mapping.lookup(output);
+        }));
+    return module;
+  }
+
+  size_t getNumRuns() const { return numRuns; }
+
+private:
+  static bool isStablehlo(Operation &op) {
+    return isa_and_nonnull<stablehlo::StablehloDialect>(op.getDialect());
+  }
+  static bool isCopied(Operation &op) {
+    return isStablehlo(op) && op.getNumOperands() == 0;
+  }
+  static bool isPlaced(Operation &op) {
+    return isStablehlo(op) && !isCopied(op);
+  }
+
+  // The latest run `op` may join: no later than any run that reads it, and
+  // than the run before any collective it feeds.
+  size_t latestRun(Operation &op) {
+    size_t run = numRuns - 1;
+    for (Operation *user : op.getUsers()) {
+      if (auto collective = dyn_cast<DistributedCollectiveOp>(user))
+        run = std::min(run, collectiveIndex.lookup(collective));
+      else if (isPlaced(*user))
+        run = std::min(run, runOf.lookup(user));
+      else
+        assert(isa<func::ReturnOp>(user) &&
+               "a lowering's StableHLO values feed StableHLO ops, "
+               "collectives and its outputs");
+    }
+    return run;
+  }
+
+  size_t numRuns;
+  llvm::DenseMap<Operation *, size_t> collectiveIndex;
+  llvm::DenseMap<Operation *, size_t> runOf;
+};
+
+} // namespace
+
 FailureOr<double> KernelCostQuery::lowerTerm(const GrammarKindEntry &entry,
                                              Operation *op,
                                              const TermAssignment &assignment,
@@ -627,13 +742,14 @@ FailureOr<double> KernelCostQuery::lowerTerm(const GrammarKindEntry &entry,
        llvm::zip_equal(assignment.inputs, inputElementTypes))
     inputTypes.push_back(getLocalType(tensor, elementType));
 
-  // The kernel module a cost backend takes (buildKernelBodyModule's form): a
-  // @kernel function from the local inputs to the local outputs, with the
-  // device coordinates decoded from a hoisted partition id argument, as
-  // hoistPartitionId leaves a lowered kernel.
+  // The lowered term: a @kernel function from the local inputs to the local
+  // outputs, with the device coordinates decoded from a hoisted partition id
+  // argument, as hoistPartitionId leaves a lowered kernel. The module holds a
+  // copy of the mesh for the axis values a collective names.
   OpBuilder builder(context);
   OwningOpRef<ModuleOp> module = ModuleOp::create(loc);
   builder.setInsertionPointToStart(module->getBody());
+  Operation *meshCopy = builder.clone(*setup.mesh);
   auto function = builder.create<func::FuncOp>(
       loc, "kernel", builder.getFunctionType(inputTypes, {}));
   Block *body = function.addEntryBlock();
@@ -664,12 +780,49 @@ FailureOr<double> KernelCostQuery::lowerTerm(const GrammarKindEntry &entry,
   function.setType(builder.getFunctionType(body->getArgumentTypes(),
                                            ValueRange(*outputs).getTypes()));
 
-  if (failed(simplifier(*module)))
-    return failure();
-  if (!dumpKernelModulesTo.empty() &&
-      failed(dumpKernelModule(op, *module, dumpKernelModulesTo, dumpStem)))
-    return failure();
-  return annotatedLatency(*module);
+  auto priceKernel = [&](ModuleOp kernel) -> FailureOr<double> {
+    if (failed(simplifier(kernel)))
+      return failure();
+    if (!dumpKernelModulesTo.empty() &&
+        failed(dumpKernelModule(op, kernel, dumpKernelModulesTo, dumpStem)))
+      return failure();
+    return annotatedLatency(kernel);
+  };
+
+  // A local term is one kernel. A term that communicates pays each of its
+  // collectives through its normal form and each local run between them as a
+  // kernel of its own, as a kernel and the collectives around it would be.
+  SmallVector<DistributedCollectiveOp> collectives(
+      body->getOps<DistributedCollectiveOp>());
+  if (collectives.empty()) {
+    meshCopy->erase();
+    return priceKernel(*module);
+  }
+  double total = 0;
+  SmallVector<PhysicalCommAxisType> physicalAxes = getPhysicalAxes(setup.mesh);
+  for (DistributedCollectiveOp collective : collectives) {
+    std::string reason;
+    std::optional<NormalizedCollective> form =
+        normalizeCollective(collective, physicalAxes, reason);
+    if (!form)
+      return op->emitError()
+             << "the term's collective can't be normalized: " << reason;
+    FailureOr<double> latency = priceForm(*form, meshParams, op);
+    if (failed(latency))
+      return failure();
+    total += *latency;
+  }
+  LocalRuns runs(*body, collectives);
+  for (size_t run = 0; run < runs.getNumRuns(); ++run) {
+    OwningOpRef<ModuleOp> kernel = runs.buildModule(*body, run, loc);
+    if (!kernel)
+      continue;
+    FailureOr<double> latency = priceKernel(*kernel);
+    if (failed(latency))
+      return failure();
+    total += *latency;
+  }
+  return total;
 }
 
 } // namespace mlir::enzyme::distributed

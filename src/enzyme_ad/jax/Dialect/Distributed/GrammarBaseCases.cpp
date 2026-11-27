@@ -446,6 +446,14 @@ partsByLowering(const GrammarKindEntry &entry, Operation *op,
       });
 }
 
+FailureOr<SmallVector<Part, 4>> partsOf(const GrammarKindEntry &entry,
+                                        Operation *op,
+                                        const TermAssignment &assignment) {
+  if (entry.parts)
+    return entry.parts(op, assignment);
+  return partsByLowering(entry, op, assignment);
+}
+
 namespace {
 
 // A dictionary entry that is an array of arrays of integers.
