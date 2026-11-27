@@ -382,9 +382,9 @@ def RefinePartitioningSlotsPass
 
 def ManifestUnitsPass
     : Pass<"distributed-manifest-units", "::mlir::ModuleOp"> {
-  let summary = "Replaces each derivation unit by its plan: one kernel per dft "
-                "or twiddle term, one edge collective per run of relayouts "
-                "and one per end relayout that moves something.";
+  let summary = "Replaces each derivation unit by its plan: one kernel per "
+                "term other than a relayout, one edge collective per run of "
+                "relayouts and one per end relayout that moves something.";
   let description = [{
     For each distributed.DistributedKernel marked distributed.derivation_unit,
     reads the contract of its body op from the kernel's slots, takes its plan
@@ -392,9 +392,9 @@ def ManifestUnitsPass
     form, so the per-device lowering lowers the plan the unit was priced at (or
     the given one):
 
-    - each dft or twiddle term becomes a kernel whose slots bind every digit
-      of the term's assignment (assignmentToIR) and whose body holds the term
-      as a distributed.Term, beside free reshape and transpose glue that
+    - each term other than a relayout becomes a kernel whose slots bind every
+      digit of the term's assignment (assignmentToIR) and whose body holds the
+      term as a distributed.Term, beside free reshape and transpose glue that
       converts the kernel's operand from its producer's view and, in the last
       kernel, its result to the unit's output view;
     - each run of consecutive relayouts becomes one edge collective between
@@ -423,6 +423,16 @@ def ManifestUnitsPass
       (materializeFlatPlan in FlatPlan.h), and no cache entry is read. A
       plan that doesn't fit a unit is an error at the unit's body op, and the
       option is an error with any unit-plans other than fixed.
+    - segment-plan (debug): every unit is lowered from the given segment plan
+      (`<derivation>|<layout>;...`, as distributed-print-segment-plans reads
+      `plan`), placed on the unit's own skeleton (placeSegmentPlan in
+      SegmentPlan.h), and no cache entry is read. Only a derivation that is a
+      chain of one-input, one-output terms lowers: any other is an error at
+      the unit's body op, and so is a plan that doesn't fit the unit. The
+      option is an error beside flat-plan and with any unit-plans other than
+      fixed. `impose-ties` (test only) builds the skeleton with the same extra
+      tie classes as distributed-print-segment-plans, so a plan it prints
+      under them reads the same stars here.
 
     Manifested kernels and edges carry distributed.derivation_term =
     array<i64: unit, term>: a change edge's term is its first relayout's, the
@@ -442,7 +452,9 @@ def ManifestUnitsPass
     Option<"unitPlans", "unit-plans", "std::string", "\"fixed\"", "Where the units' plans come from: 'fixed' (choosePlan), 'explored' (explore frontiers, which this pass cannot lower) or 'guide' (each unit's guide store's solve, as the plan search's finishing phase priced it). Default: fixed">,
     Option<"finishLevel", "finish-level", "unsigned", "1", "Under unit-plans=guide: the guide store's effort, 1 or 2 (see distributed-search-strategies). Default: 1">,
     Option<"unitBudgetDoublings", "unit-budget-doublings", "int", "1", "Under unit-plans=guide: a unit's byte budget is its unreplicated tile times 2^r, floored and widened as in distributed-search-strategies; below 0 every unit refuses, an error. Within -62 to 62. Default: 1">,
-    Option<"flatPlan", "flat-plan", "std::string", "\"\"", "Debug: lower every unit from this flat plan, in formatPlan's form (e.g. '3:4,5;6:1,0'), instead of its plan source. Needs unit-plans=fixed. Default: empty (off)">
+    Option<"flatPlan", "flat-plan", "std::string", "\"\"", "Debug: lower every unit from this flat plan, in formatPlan's form (e.g. '3:4,5;6:1,0'), instead of its plan source. Needs unit-plans=fixed. Default: empty (off)">,
+    Option<"segmentPlan", "segment-plan", "std::string", "\"\"", "Debug: lower every unit from this segment plan, in formatSegmentPlan's form (e.g. 'block,base,base,base,base|7,13;9,15'), instead of its plan source. Needs unit-plans=fixed and no flat-plan. Default: empty (off)">,
+    Option<"imposeTies", "impose-ties", "std::string", "\"\"", "Test only, with segment-plan: tie classes beside the rules' for the plan's skeleton, as distributed-print-segment-plans takes them (classes separated by `;`, each term indices separated by `,`), so that a plan it prints under them lowers as printed. Default: empty (none)">
   ];
   let statistics = [
     Statistic<"numUnitsCached", "units-cached",

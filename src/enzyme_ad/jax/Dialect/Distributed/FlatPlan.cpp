@@ -518,22 +518,6 @@ LogicalResult verifyFlatPlan(const FlatPlanUnit &unit, const FlatPlan &plan) {
 
 } // namespace
 
-namespace {
-
-// A builder inserting into a fresh `materialized.batchedTerms`, as placeTerm
-// requires.
-OpBuilder startBatchedTerms(const FlatPlanUnit &unit,
-                            MaterializedPlan &materialized) {
-  OpBuilder builder(unit.op->getContext());
-  // Detached: the builder has no insertion point yet.
-  materialized.batchedTerms = builder.create<func::FuncOp>(
-      unit.op->getLoc(), "batched_terms", builder.getFunctionType({}, {}));
-  builder.setInsertionPointToStart(materialized.batchedTerms->addEntryBlock());
-  return builder;
-}
-
-} // namespace
-
 LogicalResult placeTerm(const FlatPlanUnit &unit, const FlatPlanShape &shape,
                         size_t index, const Layout &inputLayout,
                         const Layout &outputLayout,
@@ -592,7 +576,7 @@ FailureOr<PlacedFlatPlan> materializeFlatPlan(const FlatPlanUnit &unit,
   for (auto [run, term] : llvm::enumerate(shape.changeTerms))
     runOfTerm[term] = run;
 
-  OpBuilder batchedBuilder = startBatchedTerms(unit, materialized);
+  OpBuilder batchedBuilder = startBatchedTerms(unit.op, materialized);
   for (auto [index, term] : llvm::enumerate(shape.chain.terms)) {
     size_t run = runOfTerm[index];
     const Layout &inputLayout = plan.runs[run].layout;

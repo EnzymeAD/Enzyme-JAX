@@ -503,6 +503,15 @@ TensorAssignment layOutTensor(const PlanDigits &digits,
   return tensor;
 }
 
+OpBuilder startBatchedTerms(Operation *op, MaterializedPlan &materialized) {
+  OpBuilder builder(op->getContext());
+  // Detached: the builder has no insertion point yet.
+  materialized.batchedTerms = builder.create<func::FuncOp>(
+      op->getLoc(), "batched_terms", builder.getFunctionType({}, {}));
+  builder.setInsertionPointToStart(materialized.batchedTerms->addEntryBlock());
+  return builder;
+}
+
 LogicalResult assignTerm(Operation *op, MaterializedPlan &materialized,
                          const PlanDigits &digits, GrammarTermOp term,
                          const Holding &inputHolding,
@@ -615,12 +624,7 @@ LogicalResult placeTermsOnce(Operation *op, MaterializedPlan &materialized,
   DenseMap<Operation *, Holding> holdings;
   holdings[chain.input] = *inputHolding;
 
-  OpBuilder batchedBuilder(op->getContext());
-  // Detached: the builder has no insertion point yet.
-  materialized.batchedTerms = batchedBuilder.create<func::FuncOp>(
-      op->getLoc(), "batched_terms", batchedBuilder.getFunctionType({}, {}));
-  batchedBuilder.setInsertionPointToStart(
-      materialized.batchedTerms->addEntryBlock());
+  OpBuilder batchedBuilder = startBatchedTerms(op, materialized);
 
   for (size_t index = 0; index < chain.terms.size(); ++index) {
     GrammarTermOp term = chain.terms[index];

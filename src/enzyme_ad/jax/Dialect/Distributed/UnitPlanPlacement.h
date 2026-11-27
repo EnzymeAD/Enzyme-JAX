@@ -153,6 +153,11 @@ TensorAssignment layOutTensor(const PlanDigits &digits,
                               const PlanView &dimensions,
                               const Holding &holding, const TermMesh &mesh);
 
+// Gives `materialized` a fresh, empty `batchedTerms` function, located at
+// `op`, and returns a builder inserting into it, as assignTerm's
+// `batchedBuilder` must.
+OpBuilder startBatchedTerms(Operation *op, MaterializedPlan &materialized);
+
 // Lays `term` out with its input held as `inputHolding` and its output as
 // `outputHolding`, and appends it to `materialized`'s per-term fields: its
 // kind and assignment, its lowering op (prepareLoweringOp, built at

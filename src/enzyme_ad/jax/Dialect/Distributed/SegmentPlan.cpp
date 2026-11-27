@@ -626,6 +626,25 @@ FailureOr<Skeleton> buildSkeleton(const DerivationUnit &unit,
   return skeleton;
 }
 
+FailureOr<SmallVector<SmallVector<unsigned>>>
+parseImposedTies(StringRef text, function_ref<InFlightDiagnostic()> emitError) {
+  SmallVector<SmallVector<unsigned>> classes;
+  if (text.empty())
+    return classes;
+  SmallVector<StringRef> pieces;
+  text.split(pieces, ';');
+  for (StringRef piece : pieces) {
+    SmallVector<StringRef> terms;
+    piece.split(terms, ',');
+    SmallVector<unsigned> &tied = classes.emplace_back();
+    for (StringRef term : terms)
+      if (term.trim().getAsInteger(10, tied.emplace_back()))
+        return emitError() << "expected classes separated by `;`, each term "
+                              "indices separated by `,`";
+  }
+  return classes;
+}
+
 bool SegmentPlan::operator==(const SegmentPlan &other) const {
   return layouts == other.layouts &&
          llvm::equal(choices, other.choices,
@@ -804,6 +823,95 @@ parseSegmentPlan(StringRef text, const Skeleton *skeleton,
     }
   }
   return plan;
+}
+
+namespace {
+
+// The view of the contract's tensor at boundary `position`: each contract
+// digit as the plan digit it is (Skeleton::boundaryPlaces), none for a digit
+// of extent 1.
+PlanView getBoundaryView(const DerivationUnit &unit, const Skeleton &skeleton,
+                         size_t position) {
+  const TensorAssignment &tensor = getBoundary(unit.contract, position);
+  SmallVector<SmallVector<std::optional<PlanDigit>>> byPlace;
+  for (ArrayRef<int64_t> extents : tensor.dims)
+    byPlace.emplace_back(extents.size(), std::nullopt);
+  for (auto [digit, place] : skeleton.boundaryPlaces[position])
+    byPlace[place.dimension][place.digit] = digit;
+  PlanView view;
+  for (auto [extents, digits] : llvm::zip_equal(tensor.dims, byPlace)) {
+    SmallVector<size_t> &dimension = view.emplace_back();
+    for (auto [extent, digit] : llvm::zip_equal(extents, digits)) {
+      assert((digit || extent == 1) &&
+             "every contract digit above 1 is a plan digit");
+      if (digit)
+        dimension.push_back(*digit);
+    }
+  }
+  return view;
+}
+
+} // namespace
+
+FailureOr<PlacedSegmentPlan> placeSegmentPlan(const DerivationUnit &unit,
+                                              const Skeleton &skeleton,
+                                              const SegmentPlan &plan) {
+  const GeneralPlan &general = skeleton.plan;
+  const SegmentGraph &graph = skeleton.graph;
+  assert(plan.layouts.size() == graph.segments.size() &&
+         "the plan is one of the skeleton's");
+  for (auto [index, constTerm] : llvm::enumerate(general.terms)) {
+    GrammarTermOp term = constTerm;
+    if (term.getInputs().size() != 1 || term.getOutputs().size() != 1)
+      return unit.op->emitError()
+             << "not yet implemented: lowering a segment plan whose derivation "
+             << general.derivationText
+             << " isn't a chain of one-input, one-output terms: term " << index
+             << " (" << term.getKind() << ") has " << term.getInputs().size()
+             << " inputs and " << term.getOutputs().size() << " outputs";
+  }
+  // With every term one-input, one-output, the derivation is a chain from
+  // the unit's one input to its one output.
+  assert(general.inputs.size() == 1 && general.outputs.size() == 1 &&
+         graph.ends.size() == 2 && "a chain has one input and one output");
+  // The manifest lowers the end relayouts as edges at the unit's boundary and
+  // relayout terms as edges between kernels, so it needs a kernel at each end
+  // of the chain. No registered rule puts a relayout first or last today.
+  for (GrammarTermOp term : {general.terms.front(), general.terms.back()})
+    if (isRelayout(term))
+      return unit.op->emitError()
+             << "not yet implemented: lowering a segment plan whose derivation "
+             << general.derivationText
+             << " starts or ends with a relayout term";
+
+  PlacedSegmentPlan placed;
+  placed.op = unit.op;
+  MaterializedPlan &materialized = placed.materialized;
+  materialized.derivationText = general.derivationText;
+  DenseMap<Operation *, unsigned> tensorIndex;
+  for (auto [index, tensor] : llvm::enumerate(general.tensors))
+    tensorIndex[tensor] = index;
+  auto heldAs = [&](DerivationTensorOp tensor) {
+    return holdingOf(unit, skeleton, tensorIndex.lookup(tensor), plan.layouts);
+  };
+  OpBuilder batchedBuilder = startBatchedTerms(unit.op, materialized);
+  for (GrammarTermOp term : general.terms)
+    if (failed(assignTerm(unit.op, materialized, general.digits, term,
+                          heldAs(term.getTensor(/*isOutput=*/false, 0)),
+                          heldAs(term.getTensor(/*isOutput=*/true, 0)),
+                          general.mesh, batchedBuilder)))
+      return failure();
+
+  materialized.digitExtents.assign(general.digits.extents.begin(),
+                                   general.digits.extents.end());
+  materialized.boundaryViews = {
+      getBoundaryView(unit, skeleton, /*position=*/0),
+      getBoundaryView(unit, skeleton, unit.contract.inputs.size())};
+  placed.enter = endAssignments(unit, skeleton, graph.ends[0], plan.layouts);
+  auto [contract, held] =
+      endAssignments(unit, skeleton, graph.ends[1], plan.layouts);
+  placed.leave = {std::move(held), std::move(contract)};
+  return placed;
 }
 
 namespace {

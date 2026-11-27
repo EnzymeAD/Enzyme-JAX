@@ -174,23 +174,10 @@ struct PrintSegmentPlansPass
   // The `impose-ties` option: classes separated by `;`, each its term indices
   // separated by `,`.
   FailureOr<SmallVector<SmallVector<unsigned>>> parseTies(Operation *op) {
-    SmallVector<SmallVector<unsigned>> classes;
-    if (imposeTies.empty())
-      return classes;
-    SmallVector<StringRef> pieces;
-    StringRef(imposeTies).split(pieces, ';');
-    for (StringRef piece : pieces) {
-      SmallVector<StringRef> terms;
-      piece.split(terms, ',');
-      SmallVector<unsigned> &tied = classes.emplace_back();
-      for (StringRef term : terms)
-        if (term.trim().getAsInteger(10, tied.emplace_back()))
-          return op->emitError()
-                 << "malformed `impose-ties` '" << imposeTies
-                 << "': expected classes separated by `;`, each term indices "
-                    "separated by `,`";
-    }
-    return classes;
+    return parseImposedTies(imposeTies, [&] {
+      return op->emitError()
+             << "malformed `impose-ties` '" << imposeTies << "': ";
+    });
   }
 
   // `segment graph: ...`: the mask and frozen digits, each segment with its

@@ -132,6 +132,13 @@ buildSkeleton(const DerivationUnit &unit, PhysicalMeshOp mesh,
               ArrayRef<StepChoice> choices,
               ArrayRef<SmallVector<unsigned>> imposedTies = {});
 
+// Tie classes to impose beside the rules' (buildSkeleton's `imposedTies`),
+// written as classes separated by `;`, each its term indices separated by `,`.
+// Empty text is no classes. Fails, with an error from `emitError` that goes on
+// with what was expected, on an index that isn't a number.
+FailureOr<SmallVector<SmallVector<unsigned>>>
+parseImposedTies(StringRef text, function_ref<InFlightDiagnostic()> emitError);
+
 // A derivation and one joint layout per segment of its skeleton, in segment
 // order.
 struct SegmentPlan {
@@ -171,6 +178,35 @@ std::string formatSegmentPlan(const Skeleton &skeleton,
 FailureOr<SegmentPlan>
 parseSegmentPlan(StringRef text, const Skeleton *skeleton,
                  function_ref<InFlightDiagnostic()> emitError);
+
+// A segment plan placed for the manifest: its terms laid out as lowerPlan
+// reads them, and its end relayouts as (from, to) pairs, as PlacedFlatPlan has
+// them.
+//
+// The terms, and the lowering ops of all but the dfts, are ops of the
+// skeleton's derivation IR, which `materialized.derivationIR` does not own
+// (it is null). The placed plan is therefore valid only while its skeleton
+// lives. The plan's key and derivation are unset; no reader of a placed
+// segment plan needs them.
+struct PlacedSegmentPlan {
+  // The unit's op, where errors about the plan are emitted.
+  Operation *op = nullptr;
+  MaterializedPlan materialized;
+  std::pair<TensorAssignment, TensorAssignment> enter, leave;
+};
+
+// `plan`, a plan of `skeleton` (parseSegmentPlan), laid out term by term at
+// the holdings it gives each tensor node (holdingOf), with the unit's ends at
+// endAssignments.
+//
+// Only a chain of one-input, one-output terms that starts and ends with a
+// term other than a relayout is placed, since MaterializedPlan and the
+// manifest's lowering assume one. Fails, with an error at the unit's op, for
+// any other derivation (naming the first term with several inputs or outputs),
+// and for a term that doesn't admit its assignment.
+FailureOr<PlacedSegmentPlan> placeSegmentPlan(const DerivationUnit &unit,
+                                              const Skeleton &skeleton,
+                                              const SegmentPlan &plan);
 
 // A flat plan as a segment plan.
 struct FlatPlanConversion {

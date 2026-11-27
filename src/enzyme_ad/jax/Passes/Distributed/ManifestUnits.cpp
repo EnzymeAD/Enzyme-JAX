@@ -1,6 +1,6 @@
 // Replaces each derivation unit by its plan in program form: one kernel per
-// dft or twiddle term, one edge collective per run of relayouts and one per end
-// relayout that moves something.
+// term other than a relayout, one edge collective per run of relayouts and one
+// per end relayout that moves something.
 
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 
@@ -13,6 +13,7 @@
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/FlatPlan.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/SegmentPlan.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/UnitPlan.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
@@ -177,8 +178,8 @@ TermSlots buildTermSlots(OpBuilder &builder, Location loc, ValueRange meshAxes,
   return result;
 }
 
-// The kernel of the dft or twiddle term `index` of `plan`, over `slots`. Its
-// operand `operand` arrives in view `argumentView` and it yields view
+// The kernel of term `index` of `plan`, which isn't a relayout, over `slots`.
+// Its operand `operand` arrives in view `argumentView` and it yields view
 // `resultView`. The body converts the argument to the term's input view,
 // applies the term in program form and converts its output to `resultView`.
 DistributedKernelOp buildTermKernel(OpBuilder &builder, Location loc,
@@ -312,25 +313,34 @@ bool isRelayout(StringRef kind) { return kind == "relayout"; }
 
 // Which of a plan's end relayouts move something: from the unit's operand to
 // its first term's argument layout, and from its last term's result layout to
-// the unit's result. A free slice moves something. A flat plan's first and last
-// layouts may differ from the contract's; a fixed plan's derivation starts and
-// ends at the contract, so it has neither.
+// the unit's result. A free slice moves something. A flat or segment plan's
+// first and last layouts may differ from the contract's; a fixed plan's
+// derivation starts and ends at the contract, so it has neither.
 struct EndEdges {
   bool enter = false;
   bool leave = false;
 };
 
+// The end edges of a plan whose end relayouts are `enter` and `leave`, each a
+// (from, to) pair.
+EndEdges
+getEndEdges(const std::pair<TensorAssignment, TensorAssignment> &enter,
+            const std::pair<TensorAssignment, TensorAssignment> &leave) {
+  return {!sameTensorAssignment(enter.first, enter.second),
+          !sameTensorAssignment(leave.first, leave.second)};
+}
+
 // Replaces `unit`, the `ordinal`-th unit of the module, by `plan`, whose
 // slots are built on `mesh`.
 //
-// - Each dft or twiddle term becomes a kernel over slots built from its
+// - Each term other than a relayout becomes a kernel over slots built from its
 //   assignment (assignmentToIR), holding the term as a distributed.Term.
 // - Values between kernels are global tensors in their producer's view. Each
 //   kernel converts its operand to its term's input view in its prologue
 //   (convertView), and its output in its epilogue where the next step needs
 //   another view: the last kernel's to the contract's output view, and a
 //   kernel's before a relayout run to the run's input view, which can group a
-//   dimension's atoms differently from a dft's or twiddle's output. The first
+//   dimension's atoms differently from the kernel's term's output. The first
 //   kernel takes the unit's operand in the contract's input view.
 // - A run of consecutive relayouts becomes one edge collective between the
 //   kernels around it, at the run's input view, from the first relayout's input
@@ -353,11 +363,11 @@ LogicalResult lowerPlan(DistributedKernelOp unit, int64_t ordinal,
   Location loc = unit.getLoc();
   ArrayRef<std::string> kinds = plan.plan.kinds;
   size_t numTerms = kinds.size();
-  // The dft rules only split a dft into dft, [twiddle], relayout, dft, and
-  // only dfts are expanded further, so every relayout sits between two dfts or
-  // twiddles.
+  // Every plan source places a relayout only between two other terms: the
+  // registered rules put one there, and placeSegmentPlan refuses any other
+  // chain. The end edges stand in for relayouts at the ends.
   assert(!isRelayout(kinds.front()) && !isRelayout(kinds.back()) &&
-         "a plan starts and ends with a dft or twiddle");
+         "a plan starts and ends with a term other than a relayout");
   assert(unit.getArguments().size() == 1 && unit.getNumResults() == 1 &&
          "a unit's plan is a chain from one input to one output");
   const std::array<PlanView, 2> &boundary = plan.boundaryViews;
@@ -420,7 +430,7 @@ LogicalResult lowerPlan(DistributedKernelOp unit, int64_t ordinal,
       continue;
     }
 
-    // The dft rules never emit two relayouts in a row today; a run of them
+    // No registered rule emits two relayouts in a row today; a run of them
     // merges into one edge.
     size_t first = index;
     size_t end = index;
@@ -501,10 +511,49 @@ getFlatPlan(Operation *op, const TermAssignment &contract,
   FailureOr<PlacedFlatPlan> placed = materializeFlatPlan(*flatUnit, given);
   if (failed(placed))
     return failure();
-  EndEdges ends{
-      !sameTensorAssignment(placed->enter.first, placed->enter.second),
-      !sameTensorAssignment(placed->leave.first, placed->leave.second)};
+  EndEdges ends = getEndEdges(placed->enter, placed->leave);
   return std::make_pair(std::move(placed->materialized), ends);
+}
+
+// The segment-plan option's plan: its text (formatSegmentPlan's form) and the
+// tie classes its skeleton is built with beside the rules' (impose-ties).
+struct GivenSegmentPlan {
+  StringRef text;
+  SmallVector<SmallVector<unsigned>> imposedTies;
+};
+
+// Replaces `unit` as lowerPlan does, by the segment plan `given` at
+// `contract`, the contract of the unit's body op `op`, with the end relayouts
+// that move something. The plan is placed and lowered inside this function
+// because its terms live in its skeleton's derivation IR (PlacedSegmentPlan),
+// which dies on return. Fails, with an error at `op`, when the plan doesn't
+// fit the unit or its derivation isn't a chain.
+LogicalResult manifestSegmentPlan(DistributedKernelOp unit, int64_t ordinal,
+                                  Operation *op, const TermAssignment &contract,
+                                  PhysicalMeshOp mesh,
+                                  const GivenSegmentPlan &given) {
+  StringRef text = given.text;
+  FailureOr<DerivationUnit> derivationUnit = getDerivationUnit(op, contract);
+  if (failed(derivationUnit))
+    return failure();
+  auto emitError = [&] { return op->emitError(); };
+  FailureOr<SegmentPlan> derivation =
+      parseSegmentPlan(text, nullptr, emitError);
+  if (failed(derivation))
+    return failure();
+  FailureOr<Skeleton> skeleton = buildSkeleton(
+      *derivationUnit, mesh, derivation->choices, given.imposedTies);
+  if (failed(skeleton))
+    return failure();
+  FailureOr<SegmentPlan> plan = parseSegmentPlan(text, &*skeleton, emitError);
+  if (failed(plan))
+    return failure();
+  FailureOr<PlacedSegmentPlan> placed =
+      placeSegmentPlan(*derivationUnit, *skeleton, *plan);
+  if (failed(placed))
+    return failure();
+  return lowerPlan(unit, ordinal, mesh, placed->materialized,
+                   getEndEdges(placed->enter, placed->leave));
 }
 
 // The guide source: the flat plan that `query`, in solve mode, prices `unit`
@@ -535,12 +584,14 @@ FailureOr<FlatPlan> getGuidePlan(DistributedKernelOp unit,
 }
 
 // Replaces `unit`, the `ordinal`-th unit of the module, by its plan in program
-// form: `flatPlan` when set (given, or the guide source's), otherwise the
-// fixed plan. `reading` gives the unit's slots (meshFromKernel).
+// form: `flatPlan` when set (given, or the guide source's), otherwise
+// `segmentPlan` when set, otherwise the fixed plan. `reading` gives the unit's
+// slots (meshFromKernel).
 LogicalResult manifestUnit(DistributedKernelOp unit, int64_t ordinal,
                            const KernelReading &reading, const CostSetup &setup,
                            const MeshCostParams &meshParams,
-                           const std::optional<FlatPlan> &flatPlan) {
+                           const std::optional<FlatPlan> &flatPlan,
+                           const std::optional<GivenSegmentPlan> &segmentPlan) {
   Operation *op = &unit.getBody().front().front();
   FailureOr<TermAssignment> contract = assignmentFromIR(op, reading);
   if (failed(contract))
@@ -556,6 +607,9 @@ LogicalResult manifestUnit(DistributedKernelOp unit, int64_t ordinal,
       return failure();
     return lowerPlan(unit, ordinal, *mesh, flat->first, flat->second);
   }
+  if (segmentPlan)
+    return manifestSegmentPlan(unit, ordinal, op, *contract, *mesh,
+                               *segmentPlan);
   FailureOr<MaterializedPlan> plan =
       getFixedPlan(unit, op, *contract, setup, meshParams);
   if (failed(plan))
@@ -597,6 +651,46 @@ struct ManifestUnitsPass
         return signalPassFailure();
       }
       given = std::move(*parsed);
+    }
+    std::optional<GivenSegmentPlan> givenSegmentPlan;
+    if (!imposeTies.empty() && segmentPlan.empty()) {
+      emitError(getOperation().getLoc())
+          << "distributed-manifest-units: impose-ties goes only with "
+             "segment-plan, whose skeleton it ties";
+      return signalPassFailure();
+    }
+    if (!segmentPlan.empty()) {
+      if (given) {
+        emitError(getOperation().getLoc())
+            << "distributed-manifest-units: flat-plan and segment-plan each "
+               "give the units' plan: give at most one";
+        return signalPassFailure();
+      }
+      if (*source != UnitPlans::Fixed) {
+        emitError(getOperation().getLoc())
+            << "distributed-manifest-units: segment-plan replaces the units' "
+               "plan source, so it doesn't go with unit-plans="
+            << unitPlans;
+        return signalPassFailure();
+      }
+      // The layouts are read per unit, against its skeleton; the derivation
+      // is read here, so that a malformed one fails on any input.
+      auto emitModuleError = [&] {
+        return emitError(getOperation().getLoc())
+               << "distributed-manifest-units: malformed segment-plan '"
+               << segmentPlan << "': ";
+      };
+      if (failed(parseSegmentPlan(segmentPlan, nullptr, emitModuleError)))
+        return signalPassFailure();
+      FailureOr<SmallVector<SmallVector<unsigned>>> ties =
+          parseImposedTies(imposeTies, [&] {
+            return emitError(getOperation().getLoc())
+                   << "distributed-manifest-units: malformed impose-ties '"
+                   << imposeTies << "': ";
+          });
+      if (failed(ties))
+        return signalPassFailure();
+      givenSegmentPlan = GivenSegmentPlan{segmentPlan, std::move(*ties)};
     }
     // Solve mode: no frontiers.
     GuideUnitOptions guide{unitBudgetDoublings, finishLevel};
@@ -640,7 +734,7 @@ struct ManifestUnitsPass
         unitPlan = std::move(*solved);
       }
       if (failed(manifestUnit(unit, ordinal, *reading, *setup, meshParams,
-                              unitPlan)))
+                              unitPlan, givenSegmentPlan)))
         return signalPassFailure();
     }
   }
