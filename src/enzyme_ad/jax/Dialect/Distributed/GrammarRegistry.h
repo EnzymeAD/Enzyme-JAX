@@ -444,6 +444,12 @@ struct Part {
   std::variant<Kernel, NormalizedCollective> content;
 };
 
+// One line per kernel part: its op name, operand and result types, and
+// attributes, which together are everything its price depends on. A
+// collective prints `part collective` with its element width, followed by its
+// normal form on the lines after.
+std::string printPart(const Part &part);
+
 // What a kind's `verify` checks, independent of which op carries the term.
 struct GrammarVerifyInput {
   OperatorAxesAttr roles;

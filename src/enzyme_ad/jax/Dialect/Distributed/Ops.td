@@ -563,7 +563,10 @@ def TermOp : DistributedOp<"Term", [Pure]> {
       %y = distributed.Term "dft"(%x) roles <([i, b])->([j, b]) {i=8, j=8, b=4}>
              : (tensor<8x4xcomplex<f32>>) -> tensor<8x4xcomplex<f32>>
 
-    - `kind` names a registered operator with a base case (a `lower` hook).
+    - `kind` names a registered operator. The per-device lowering lowers it
+      through its kind's base case (a `lower` hook); a kind priced from its
+      parts alone has none, so its terms are described, derived and priced
+      but not lowered.
     - `roles` gives every dimension of every input and output as an ordered
       list of operator axes, as GrammarTerm's roles do for its role
       dimensions. A term's batch, which a GrammarTerm leaves to its tensors,

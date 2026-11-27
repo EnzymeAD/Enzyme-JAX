@@ -1,4 +1,5 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/RuleBuilding.h"
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 
@@ -56,54 +57,6 @@ DftDimensions getDftDimensions(GrammarTermOp term) {
   assert(dimensions.inputs.size() == dimensions.outputs.size() &&
          "a key's dft has only transformed dimensions, paired");
   return dimensions;
-}
-
-// Where the major `top` extent of the digit string `extents` (major-first)
-// ends: the number of whole digits above the cut, and how much of the next
-// digit lies above it (1 when the cut is at a digit border). None when the
-// cut would split a digit at an extent that doesn't divide it.
-std::optional<std::pair<size_t, int64_t>> findCut(ArrayRef<int64_t> extents,
-                                                  int64_t top) {
-  int64_t above = 1;
-  for (auto [index, extent] : llvm::enumerate(extents)) {
-    if (above == top)
-      return std::make_pair(index, int64_t(1));
-    if (top % above != 0)
-      return std::nullopt;
-    int64_t part = top / above;
-    if (part < extent)
-      return extent % part == 0 ? std::optional(std::make_pair(index, part))
-                                : std::nullopt;
-    above *= extent;
-  }
-  return above == top
-             ? std::optional(std::make_pair(extents.size(), int64_t(1)))
-             : std::nullopt;
-}
-
-SmallVector<int64_t> extentsOf(ArrayRef<AxisFactor> factors) {
-  return llvm::map_to_vector(
-      factors, [](AxisFactor factor) { return axis::getFactorExtent(factor); });
-}
-
-// `factors` cut into the major digits of extent `top` and the rest. The cut
-// must exist (findCut).
-std::pair<SmallVector<AxisFactor>, SmallVector<AxisFactor>>
-cutFactors(DerivationBuilder &builder, ArrayRef<AxisFactor> factors,
-           int64_t top) {
-  auto [index, part] = *findCut(extentsOf(factors), top);
-  SmallVector<AxisFactor> major(factors.take_front(index));
-  SmallVector<AxisFactor> minor;
-  if (part != 1) {
-    AxisFactor cut = factors[index];
-    SmallVector<AxisFactor> pieces =
-        builder.split(cut, {part, axis::getFactorExtent(cut) / part});
-    major.push_back(pieces[0]);
-    minor.push_back(pieces[1]);
-    ++index;
-  }
-  llvm::append_range(minor, factors.drop_front(index));
-  return {major, minor};
 }
 
 // Above this many choices on one key, the block rule warns.
@@ -191,50 +144,6 @@ SmallVector<Attribute> blockSplits(GrammarTermOp term) {
     return Attribute(DenseI64ArrayAttr::get(context, candidate.split));
   });
 }
-
-// Collects the operator axes of a one-input, one-output term whose every
-// logical dimension is a single axis, and builds the term. The i-th input
-// dimension pairs with the i-th output dimension.
-class TermAxes {
-public:
-  // `input` as the next input dimension, and `output` as the output dimension
-  // at the same position.
-  void addPair(OperatorAxis input, OperatorAxis output) {
-    inputDims.push_back(add(input));
-    outputDims.push_back(add(output));
-  }
-  // `axis` as the next dimension on both the input and the output.
-  void addCarried(OperatorAxis axis) {
-    int64_t index = add(axis);
-    inputDims.push_back(index);
-    outputDims.push_back(index);
-  }
-
-  DerivationTensor build(DerivationBuilder &builder, StringRef kind,
-                         Value input, DictionaryAttr params,
-                         Type elementType) const {
-    SmallVector<int64_t> extents =
-        llvm::map_to_vector(axes, [](OperatorAxis axis) {
-          return static_cast<int64_t>(axis.getType().getExtent());
-        });
-    auto dimsOf = [](ArrayRef<int64_t> indices) {
-      return llvm::map_to_vector(
-          indices, [](int64_t index) { return SmallVector<int64_t>{index}; });
-    };
-    OperatorAxesAttr roles = OperatorAxesAttr::get(
-        input.getContext(), extents, {dimsOf(inputDims)}, {dimsOf(outputDims)});
-    return builder.term(kind, {input}, axes, roles, params, {elementType})[0];
-  }
-
-private:
-  int64_t add(OperatorAxis axis) {
-    axes.push_back(axis);
-    return axes.size() - 1;
-  }
-
-  SmallVector<OperatorAxis> axes;
-  SmallVector<int64_t> inputDims, outputDims;
-};
 
 SmallVector<DerivationTensor> applyBlock(DerivationBuilder &builder,
                                          GrammarTermOp term, Attribute choice) {

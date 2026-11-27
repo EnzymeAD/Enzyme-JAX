@@ -4,6 +4,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/Support/DebugStringHelper.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/Support/FormatVariadic.h"
@@ -11,6 +12,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Lookup.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/UnitPlan.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/MaskFrontier.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/UnitExplorer.h"
@@ -401,7 +403,7 @@ KernelCostQuery::priceTerms(Operation *op, const MaterializedPlan &materialized,
       std::string dumpStem = "unit-" + unitKey.substr(0, 12).str() + "-term" +
                              std::to_string(index);
       FailureOr<double> latency =
-          lowerTerm(*kindEntry, loweringOp, assignment, dumpStem);
+          priceKindTerm(*kindEntry, loweringOp, assignment, dumpStem);
       if (failed(latency))
         return failure();
       term.latency = *latency;
@@ -451,11 +453,164 @@ double minimumMovePrice(const MeshCostParams &params) {
   return params.launchLatency;
 }
 
+FailureOr<double>
+KernelCostQuery::priceKindTerm(const GrammarKindEntry &entry, Operation *op,
+                               const TermAssignment &assignment,
+                               llvm::StringRef dumpStem,
+                               SmallVector<Part, 4> *parts) {
+  if (!entry.lower && !entry.parts)
+    return op->emitError() << "the term's grammar kind has neither a lowering "
+                              "nor parts to price it by";
+  FailureOr<SmallVector<Part, 4>> kindParts = SmallVector<Part, 4>();
+  if (entry.parts && (parts || !entry.lower))
+    kindParts = partsInMeshScope(entry, op, assignment);
+  if (failed(kindParts))
+    return failure();
+  FailureOr<double> latency = entry.lower
+                                  ? lowerTerm(entry, op, assignment, dumpStem)
+                                  : priceParts(*kindParts, op);
+  if (succeeded(latency) && parts)
+    *parts = std::move(*kindParts);
+  return latency;
+}
+
+FailureOr<SmallVector<Part, 4>>
+KernelCostQuery::partsInMeshScope(const GrammarKindEntry &entry, Operation *op,
+                                  const TermAssignment &assignment) {
+  if (succeeded(
+          resolveSymbolOpFromAttr<PhysicalMeshOp>(op, assignment.mesh.symbol)))
+    return entry.parts(op, assignment);
+  Operation *root = op;
+  while (Operation *parent = root->getParentOp())
+    root = parent;
+  OwningOpRef<ModuleOp> scratch = ModuleOp::create(op->getLoc());
+  OpBuilder builder = OpBuilder::atBlockBegin(scratch->getBody());
+  builder.clone(*setup.mesh);
+  IRMapping mapping;
+  builder.clone(*root, mapping);
+  return entry.parts(mapping.lookup(op), assignment);
+}
+
+namespace {
+
+// The comparator a sort part is priced with. Its direction doesn't change the
+// price, so it is `LT`.
+void buildSortComparator(OpBuilder &builder, Location loc, Region &region,
+                         ArrayRef<Type> elementTypes) {
+  OpBuilder::InsertionGuard guard(builder);
+  Block *block = builder.createBlock(&region);
+  for (Type element : elementTypes)
+    for (int side = 0; side < 2; ++side)
+      block->addArgument(RankedTensorType::get({}, element), loc);
+  Value less = stablehlo::CompareOp::create(builder, loc, block->getArgument(0),
+                                            block->getArgument(1),
+                                            stablehlo::ComparisonDirection::LT);
+  stablehlo::ReturnOp::create(builder, loc, less);
+}
+
+// The body a reduce_window part is priced with: a sum for one operand, and
+// for two the composition of affine maps, (a1, b1) then (a2, b2) is
+// (a1 a2, a2 b1 + b2), the scan kinds' monoids (Scan.cpp).
+void buildScanBody(OpBuilder &builder, Location loc, Region &region,
+                   ArrayRef<Type> elementTypes) {
+  OpBuilder::InsertionGuard guard(builder);
+  Block *block = builder.createBlock(&region);
+  for (int side = 0; side < 2; ++side)
+    for (Type element : elementTypes)
+      block->addArgument(RankedTensorType::get({}, element), loc);
+  if (elementTypes.size() == 1) {
+    Value sum = stablehlo::AddOp::create(builder, loc, block->getArgument(0),
+                                         block->getArgument(1));
+    stablehlo::ReturnOp::create(builder, loc, sum);
+    return;
+  }
+  assert(elementTypes.size() == 2 && "an affine scan reduces two operands");
+  Value a = stablehlo::MulOp::create(builder, loc, block->getArgument(0),
+                                     block->getArgument(2));
+  Value scaled = stablehlo::MulOp::create(builder, loc, block->getArgument(2),
+                                          block->getArgument(1));
+  Value b =
+      stablehlo::AddOp::create(builder, loc, scaled, block->getArgument(3));
+  stablehlo::ReturnOp::create(builder, loc, ValueRange{a, b});
+}
+
+} // namespace
+
+FailureOr<double> KernelCostQuery::priceParts(ArrayRef<Part> parts,
+                                              Operation *op) {
+  double total = 0;
+  for (const Part &part : parts) {
+    FailureOr<double> latency =
+        std::holds_alternative<NormalizedCollective>(part.content)
+            ? priceForm(std::get<NormalizedCollective>(part.content),
+                        meshParams, op)
+            : priceKernelPart(std::get<Part::Kernel>(part.content),
+                              op->getLoc());
+    if (failed(latency))
+      return failure();
+    total += *latency;
+  }
+  return total;
+}
+
+FailureOr<double> KernelCostQuery::priceKernelPart(const Part::Kernel &kernel,
+                                                   Location loc) {
+  MLIRContext *context = loc.getContext();
+  OpBuilder builder(context);
+  auto typesOf = [](ArrayRef<SmallVector<int64_t>> shapes,
+                    ArrayRef<Type> elementTypes) {
+    SmallVector<Type> types;
+    for (auto [shape, element] : llvm::zip_equal(shapes, elementTypes))
+      types.push_back(RankedTensorType::get(shape, element));
+    return types;
+  };
+  SmallVector<Type> operandTypes =
+      typesOf(kernel.operandShapes, kernel.operandElementTypes);
+  SmallVector<Type> resultTypes =
+      typesOf(kernel.resultShapes, kernel.resultElementTypes);
+  OwningOpRef<ModuleOp> module = ModuleOp::create(loc);
+  builder.setInsertionPointToStart(module->getBody());
+  auto function = builder.create<func::FuncOp>(
+      loc, "kernel", builder.getFunctionType(operandTypes, resultTypes));
+  Block *body = function.addEntryBlock();
+  builder.setInsertionPointToStart(body);
+  OperationState state(loc, kernel.kind);
+  state.addOperands(body->getArguments());
+  state.addTypes(resultTypes);
+  state.addAttributes(kernel.attributes.getValue());
+  // A part records no regions; these two kinds are the ones that need one.
+  if (kernel.kind == "stablehlo.sort")
+    buildSortComparator(builder, loc, *state.addRegion(),
+                        kernel.operandElementTypes);
+  if (kernel.kind == "stablehlo.reduce_window")
+    buildScanBody(builder, loc, *state.addRegion(),
+                  ArrayRef(kernel.resultElementTypes));
+  Operation *partOp = builder.create(state);
+  builder.create<func::ReturnOp>(loc, partOp->getResults());
+  if (failed(simplifier(*module)))
+    return failure();
+  return annotatedLatency(*module);
+}
+
+FailureOr<double>
+KernelCostQuery::annotatedLatency(ModuleOp simplifiedKernelModule) {
+  CostCache &cache = getCostCache(simplifiedKernelModule.getContext());
+  std::string textKey =
+      kernelTextKey(*setup.backend, setup.target, simplifiedKernelModule);
+  if (std::optional<double> latency = cache.lookupAnnotatedLatency(textKey))
+    return *latency;
+  FailureOr<CostCache::AnnotatedKernel> annotated = annotateAndCache(
+      cache, textKey, *setup.backend, setup.target, simplifiedKernelModule);
+  if (failed(annotated))
+    return failure();
+  return annotated->latency;
+}
+
 FailureOr<double> KernelCostQuery::lowerTerm(const GrammarKindEntry &entry,
                                              Operation *op,
                                              const TermAssignment &assignment,
                                              llvm::StringRef dumpStem) {
-  assert(entry.lower && "a plan's non-relayout terms have base cases");
+  assert(entry.lower && "lowerTerm lowers a kind that has a base case");
   MLIRContext *context = op->getContext();
   Location loc = op->getLoc();
   auto [inputElementTypes, outputElementTypes] = getElementTypes(op);
@@ -506,15 +661,7 @@ FailureOr<double> KernelCostQuery::lowerTerm(const GrammarKindEntry &entry,
   if (!dumpKernelModulesTo.empty() &&
       failed(dumpKernelModule(op, *module, dumpKernelModulesTo, dumpStem)))
     return failure();
-  CostCache &cache = getCostCache(context);
-  std::string textKey = kernelTextKey(*setup.backend, setup.target, *module);
-  if (std::optional<double> latency = cache.lookupAnnotatedLatency(textKey))
-    return *latency;
-  FailureOr<CostCache::AnnotatedKernel> annotated =
-      annotateAndCache(cache, textKey, *setup.backend, setup.target, *module);
-  if (failed(annotated))
-    return failure();
-  return annotated->latency;
+  return annotatedLatency(*module);
 }
 
 } // namespace mlir::enzyme::distributed

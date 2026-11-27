@@ -394,10 +394,29 @@ public:
                               const TermAssignment &assignment,
                               llvm::StringRef dumpStem);
 
+  // The latency of a term of the non-relayout kind `entry` on `op` at
+  // `assignment`: its lowered kernel module (lowerTerm) when the kind has a
+  // lowering, else the sum of its parts (priceParts). A non-null `parts`
+  // receives the kind's parts when it has them, a lowered kind's included.
+  // Fails with errors emitted, among them when the kind has neither.
+  FailureOr<double> priceKindTerm(const GrammarKindEntry &entry, Operation *op,
+                                  const TermAssignment &assignment,
+                                  llvm::StringRef dumpStem,
+                                  SmallVector<Part, 4> *parts = nullptr);
+
+  // The summed latency of `parts`, errors emitted at `op`:
+  // - a kernel part as a module of its one op, simplified and annotated
+  //   through the text level of the CostCache, as lowerTerm's modules are. A
+  //   part records no regions, so a sort is given an `LT` comparator and a
+  //   reduce_window the scan kinds' monoid (an add, or the affine
+  //   composition for two operands);
+  // - a collective through priceForm at the query's mesh parameters.
+  FailureOr<double> priceParts(ArrayRef<Part> parts, Operation *op);
+
   // The prices of `materialized`'s terms, the plan of the unit whose body op is
   // `op`, in IR order: a relayout through priceRelayout, any other term
-  // through lowerTerm, its module dumped as `unit-<unitKey prefix>-term<i>`.
-  // Fails with errors emitted.
+  // through priceKindTerm, a lowered module dumped as
+  // `unit-<unitKey prefix>-term<i>`. Fails with errors emitted.
   FailureOr<std::vector<CostCache::UnitEntry::Term>>
   priceTerms(Operation *op, const MaterializedPlan &materialized,
              llvm::StringRef unitKey);
@@ -425,6 +444,21 @@ public:
   const MeshCostParams &getMeshParams() const { return meshParams; }
 
 private:
+  // `entry`'s parts of `op` at `assignment`. A kind's parts resolve the
+  // assignment's mesh symbol from `op` (getAssignmentMesh), but a plan's terms
+  // are materialized in detached functions with no mesh in scope
+  // (MaterializedPlan, TermPricer's scratch term). Such a term is read from a
+  // clone of its function in a scratch module beside a clone of the setup's
+  // mesh.
+  FailureOr<SmallVector<Part, 4>>
+  partsInMeshScope(const GrammarKindEntry &entry, Operation *op,
+                   const TermAssignment &assignment);
+  // A kernel part's latency (priceParts).
+  FailureOr<double> priceKernelPart(const Part::Kernel &kernel, Location loc);
+  // The backend's latency of `simplifiedKernelModule`, through the text level
+  // of the CostCache: annotated on a miss.
+  FailureOr<double> annotatedLatency(ModuleOp simplifiedKernelModule);
+
   // Lowers `kernel` at `reading` in a scratch module and annotates it through
   // the text level, returning the text key of its simplified module. Fails with
   // errors emitted when the kernel can't be lowered or annotated.
@@ -437,11 +471,12 @@ private:
   // under UnitPlans::Guide, solveGuideUnit does in solve mode, and guideUnit
   // in frontier mode, which bypasses the unit level of the cache.
   //
-  // A dft or twiddle term is lowered alone through its kind's base case in a
-  // scratch kernel module that the backend annotates; a relayout is the
-  // collective between its two layouts. A unit with no plan, or a term
-  // that can't be lowered or planned, is cached as rejected with the errors
-  // raised (UnitCost.cpp).
+  // A term of a kind with a lowering, such as a dft or twiddle, is lowered
+  // alone through its kind's base case in a scratch kernel module that the
+  // backend annotates; a kind without one, such as a sort, is priced from its
+  // parts; a relayout is the collective between its two layouts. A unit with no
+  // plan, or a term that can't be lowered or planned, is cached as rejected
+  // with the errors raised (UnitCost.cpp).
   KernelCost priceUnit(DistributedKernelOp kernel, const KernelReading &reading,
                        const KernelFingerprint *fingerprint);
   // The unit whose body op is `op` priced by explore: its key at `contract`

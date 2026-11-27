@@ -1258,8 +1258,10 @@ def LowerGrammarTermPass
     The pass registers the kinds `test_scale` (no parts), `test_negate`
     (hand-written parts) and `test_unlowered` (no lowering) for exercising the
     harness. The built-in kinds that have a base case (`dft`, `twiddle`,
-    `relayout`) are lowered by it; the others have no lowering. The
-    PhysicalMesh is erased from the output unless the lowering left other
+    `relayout`) are lowered by it; the others have no lowering. With
+    `print-parts` alone, a kind priced from its parts without a lowering (the
+    sort family, stencil and scan) has its parts printed and nothing is
+    lowered. The PhysicalMesh is erased from the output unless the lowering left other
     distributed ops, such as the collectives of a relayout, which
     `lower-collectives` lowers to StableHLO.
   }];

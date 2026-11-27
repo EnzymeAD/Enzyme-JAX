@@ -409,7 +409,6 @@ LogicalResult TermOp::verify() {
   if (!entry)
     return emitOpError() << "names an unregistered grammar kind '" << getKind()
                          << "'";
-  assert(entry->lower && "every registered grammar kind has a base case");
   OperatorAxesAttr roles = getRoles();
   for (bool isOutput : {false, true}) {
     ArrayRef<sdy::TensorMappingAttr> mappings = roles.getMappings(isOutput);

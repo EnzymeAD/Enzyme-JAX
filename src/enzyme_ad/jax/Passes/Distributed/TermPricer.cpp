@@ -205,9 +205,9 @@ FailureOr<double> TermPricer::price(DerivationCache::Access &derivation,
     FailureOr<double> latency = [&]() -> FailureOr<double> {
       const GrammarKindEntry *kind =
           getGrammarRegistry(context).lookup(key.getKind().getValue());
-      if (!kind || !kind->lower)
+      if (!kind)
         return emitError(UnknownLoc::get(context))
-               << "kind " << key.getKind() << " has no base-case lowering";
+               << "kind " << key.getKind() << " is not registered";
 
       Instance instance = buildInstance(key.getSpec());
       // A dft's base case reads its batch from its roles, so it is lowered on
@@ -228,8 +228,8 @@ FailureOr<double> TermPricer::price(DerivationCache::Access &derivation,
                             UnknownLoc::get(context));
       if (failed(op))
         return failure();
-      return query.lowerTerm(*kind, *op, assignment,
-                             /*dumpStem=*/"term-" + std::to_string(id));
+      return query.priceKindTerm(*kind, *op, assignment,
+                                 /*dumpStem=*/"term-" + std::to_string(id));
     }();
     if (succeeded(latency))
       computed.latency = *latency;

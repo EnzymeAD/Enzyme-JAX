@@ -578,6 +578,13 @@ bool readBodyOp(Operation *op, KernelPlan &plan, DeclarationCache &cache) {
     return false;
   bool strided = shardings.isStrided();
   bool topLevel = op->getBlock() == &plan.kernel.getBody().front();
+  // A program-form term has no Shardy rule to fall back on, and a kind priced
+  // from its parts alone has no base case to lower it with.
+  if (auto term = dyn_cast<TermOp>(op); term && !getRegisteredBaseCase(op)) {
+    op->emitError() << "the grammar kind '" << term.getKind()
+                    << "' has no lowering";
+    return false;
+  }
 
   const GrammarKindEntry *entry = selectBaseCase(op, shardings, topLevel);
   if (!entry)

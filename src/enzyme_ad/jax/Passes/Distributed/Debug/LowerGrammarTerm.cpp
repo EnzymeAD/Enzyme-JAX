@@ -188,33 +188,6 @@ std::optional<std::string> describePartDifference(const Part &actual,
   return std::nullopt;
 }
 
-// One entry per part. A kernel prints on one line: its op name, operand and
-// result types, and attributes. A collective prints `part collective` with its
-// element width, followed by its normal form on the lines after.
-std::string printPart(const Part &part) {
-  std::string text;
-  llvm::raw_string_ostream os(text);
-  if (auto *collective = std::get_if<NormalizedCollective>(&part.content)) {
-    os << "part collective, element bytes " << collective->elementBytes << "\n"
-       << describeNormalizedCollective(*collective);
-    return text;
-  }
-  const auto &kernel = std::get<Part::Kernel>(part.content);
-  auto printTypes = [&](ArrayRef<SmallVector<int64_t>> shapes,
-                        ArrayRef<Type> elementTypes) {
-    llvm::interleaveComma(
-        llvm::zip_equal(shapes, elementTypes), os, [&](auto pair) {
-          os << RankedTensorType::get(std::get<0>(pair), std::get<1>(pair));
-        });
-  };
-  os << "part " << kernel.kind << " (";
-  printTypes(kernel.operandShapes, kernel.operandElementTypes);
-  os << ") -> (";
-  printTypes(kernel.resultShapes, kernel.resultElementTypes);
-  os << ") " << kernel.attributes;
-  return text;
-}
-
 // Fails with an error on `term` unless the kind's parts are what lowering
 // emits. `mutate` optionally breaks the kind's parts first, to see that the
 // check catches it.
@@ -457,7 +430,10 @@ struct LowerGrammarTermPass
 
     const GrammarKindEntry *entry =
         getGrammarRegistry(context).lookup(term.getKind());
-    if (!entry || !entry->lower)
+    // A kind priced from its parts alone has no lowering; its parts can still
+    // be printed.
+    bool printsOnly = printParts && !checkParts && mutate.empty();
+    if (!entry || (!entry->lower && !printsOnly))
       return term.emitError()
              << "the kind " << term.getKind() << " has no lowering";
     if (entry->verify && failed(verifyGrammarKind(term, *entry)))
@@ -473,6 +449,8 @@ struct LowerGrammarTermPass
         return term.emitError() << "computing the kind's parts failed";
       for (const Part &part : *parts)
         llvm::errs() << printPart(part) << "\n";
+      if (!entry->lower)
+        return success();
     }
     if (checkParts && failed(verifyParts(*entry, term, *assignment, mutate)))
       return failure();

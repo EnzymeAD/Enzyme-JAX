@@ -85,6 +85,30 @@ Part::Kernel makeKernel(StringRef kind, TypeRange operandTypes,
   return kernel;
 }
 
+std::string printPart(const Part &part) {
+  std::string text;
+  llvm::raw_string_ostream os(text);
+  if (auto *collective = std::get_if<NormalizedCollective>(&part.content)) {
+    os << "part collective, element bytes " << collective->elementBytes << "\n"
+       << describeNormalizedCollective(*collective);
+    return text;
+  }
+  const auto &kernel = std::get<Part::Kernel>(part.content);
+  auto printTypes = [&](ArrayRef<SmallVector<int64_t>> shapes,
+                        ArrayRef<Type> elementTypes) {
+    llvm::interleaveComma(
+        llvm::zip_equal(shapes, elementTypes), os, [&](auto pair) {
+          os << RankedTensorType::get(std::get<0>(pair), std::get<1>(pair));
+        });
+  };
+  os << "part " << kernel.kind << " (";
+  printTypes(kernel.operandShapes, kernel.operandElementTypes);
+  os << ") -> (";
+  printTypes(kernel.resultShapes, kernel.resultElementTypes);
+  os << ") " << kernel.attributes;
+  return text;
+}
+
 bool sameTensorAssignment(const TensorAssignment &lhs,
                           const TensorAssignment &rhs) {
   return lhs.dims == rhs.dims && lhs.layout == rhs.layout &&
