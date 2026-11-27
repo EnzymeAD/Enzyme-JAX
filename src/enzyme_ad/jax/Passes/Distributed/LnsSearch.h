@@ -642,7 +642,14 @@ struct LnsOptions {
 // `frontier_solves`, `prices`, `memo_hits`, `checks` and `widened`, the
 // budget doublings of empty frontiers) and their build times
 // (`cpu_seconds.units`: `stores`, the guide-store requests, and `frontiers`,
-// the frontier builds less those); the finishing phase's counters
+// the frontier builds less those); with key-counters, the canonical keys of
+// the dense path's misses (`keys`: `terms`, `term_signatures`,
+// `kernel_texts`, `term_latencies`, `term_conflicts`, `relayout_patterns`,
+// `relayout_forms`, `relayout_atoms`, `relayout_same_axis_patterns`,
+// `relayout_conflicts`, `frontier_keys` and `mask_keys`; see
+// DenseKeyCounters). The term and relayout counts are the setup's over the
+// context's life, every search on the mesh included; the frontier and mask
+// counts are this search's. The finishing phase's counters
 // (`finishing`: `plans`, `rollouts`, `solves`, `widened`, `skipped`, the
 // answer's `search_time` and `finish_time`, and `repriced`, per re-priced
 // plan its `uid`, `search_time` and `finish_time`) and CPU

@@ -2,6 +2,7 @@
 #define ENZYME_AD_JAX_PASSES_DISTRIBUTED_MASK_FRONTIER_H
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/FlatPlan.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/AtomKeys.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/GuideStore.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/PathSolver.h"
@@ -113,6 +114,9 @@ struct FrontierOptions {
   // Keep each unit's replication cap and frontier key by its op (see
   // MaskFrontiers), for callers whose ops each carry one contract.
   bool keepUnitKeys = true;
+  // Count canonical keys at the dense path's misses (FrontierStats::keys),
+  // turning on the setup's DenseKeyCounters.
+  bool keyCounters = false;
 };
 
 // A unit's price from its key's frontier at one binding.
@@ -154,7 +158,16 @@ struct FrontierStats {
   // The run columns of the frontiers' setup, which its guide stores and
   // pricingAt's other users share (RunColumnCache::Counts).
   RunColumnCache::Counts runColumns;
+  // With FrontierOptions::keyCounters, the canonical keys of the setup's
+  // dense-path misses as they stand (TermPricer::getKeyCounters), with the
+  // frontiers built and the distinct maskKeys of their solving units.
+  std::optional<DenseKeyCounts> keys;
 };
+
+// `unit`'s maskKey computed as if every physical axis had the same links.
+// A frontier is priced at any links, so the mask keys it is counted against
+// must not distinguish axes by their links either.
+MaskKey linkFreeMaskKey(const FlatPlanUnit &unit);
 
 // The frontiers of one cost setup, built on first request per key. One per
 // search or print; not thread-safe.
@@ -177,7 +190,12 @@ class MaskFrontiers {
 public:
   MaskFrontiers(const CostSetup &setup, const StoreOptions &storeOptions,
                 const FrontierOptions &options)
-      : setup(setup), storeOptions(storeOptions), options(options) {}
+      : setup(setup), storeOptions(storeOptions), options(options) {
+    if (options.keyCounters)
+      getTermPricer(setup, /*dumpKernelModulesTo=*/"")
+          ->getKeyCounters()
+          .enabled = true;
+  }
 
   // The frontier of `unit`'s key at `budget`'s cap: replicationCap of its
   // bytes, lowered to its maxReplicated when set. Null when the budget is
@@ -306,6 +324,8 @@ private:
   llvm::StringMap<size_t> frontierIndices;
   std::map<Binding, KeptPrice> priceMemo;
   FrontierStats statistics;
+  // linkFreeMaskKey of each frontier's solving unit.
+  std::set<MaskKey> maskKeys;
   std::optional<std::string> firstCheckFailure;
 };
 

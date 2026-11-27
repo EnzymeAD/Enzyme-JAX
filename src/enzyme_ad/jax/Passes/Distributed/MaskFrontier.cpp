@@ -149,6 +149,36 @@ FrontierKey frontierKeyOf(const FlatPlanUnit &unit, size_t cap) {
   return key;
 }
 
+MaskKey linkFreeMaskKey(const FlatPlanUnit &unit) {
+  const TermMesh &mesh = unit.contract.mesh;
+  const TensorAssignment &input = unit.contract.inputs.front();
+  SmallVector<MaskDigitCell> cells;
+  for (auto [index, meshDigit] : llvm::enumerate(unit.maskDigits)) {
+    auto position = [](std::optional<Position> held) -> std::optional<int64_t> {
+      if (!held)
+        return std::nullopt;
+      return static_cast<int64_t>(*held);
+    };
+    cells.push_back(
+        {meshDigit, position(unit.lin[index]), position(unit.lout[index])});
+  }
+  // Every mesh digit of extent 2 or more outside the mask holds a batch
+  // digit, the same on both ends, as frontierKeyOf assumes.
+  SmallVector<FrozenBatchDigit> batch;
+  for (auto [meshDigit, place] : llvm::enumerate(input.layout))
+    if (mesh.digits[meshDigit].extent >= 2 &&
+        !llvm::is_contained(unit.maskDigits, meshDigit)) {
+      assert(place && "a mesh digit outside the mask holds a batch digit");
+      batch.push_back({meshDigit, *place});
+    }
+  std::vector<uint64_t> axisExtents(
+      mesh.digits.empty() ? 0 : mesh.digits.back().axis + 1, 1);
+  for (const distributed::MeshDigit &digit : mesh.digits)
+    axisExtents[digit.axis] *= digit.extent;
+  return maskKey(shapeKeyOf(unit).text, mesh, cells, batch,
+                 linkClassesOf(MeshCostParams(axisExtents), mesh));
+}
+
 FlatPlan toCanonicalSlots(const FlatPlan &plan, const FrontierKey &key) {
   SmallVector<size_t> slotOfDigit(key.slotOf.size());
   for (auto [slot, digit] : llvm::enumerate(key.slotOf))
@@ -236,6 +266,22 @@ FailureOr<const MaskFrontier *> MaskFrontiers::find(const FlatPlanUnit &unit,
 FrontierStats MaskFrontiers::stats() const {
   FrontierStats stats = statistics;
   stats.runColumns = runColumnCounts(setup);
+  if (!options.keyCounters)
+    return stats;
+  DenseKeyCounters &counters =
+      getTermPricer(setup, /*dumpKernelModulesTo=*/"")->getKeyCounters();
+  stats.keys = {counters.terms,
+                counters.termSignatures.size(),
+                counters.kernelTexts.size(),
+                counters.termLatencies.size(),
+                counters.relayoutPatterns,
+                counters.relayoutForms.size(),
+                counters.relayoutAtoms.size(),
+                counters.relayoutSameAxisPatterns.size(),
+                counters.termConflicts,
+                counters.relayoutConflicts,
+                statistics.frontiers,
+                maskKeys.size()};
   return stats;
 }
 
@@ -331,6 +377,8 @@ MaskFrontiers::build(const FlatPlanUnit &unit, FrontierKey key) {
     frontier->members.push_back(std::move(member));
   }
   ++statistics.frontiers;
+  if (options.keyCounters)
+    maskKeys.insert(linkFreeMaskKey(unit));
   double seconds = processSeconds() - start;
   statistics.buildSeconds += seconds;
   LLVM_DEBUG(llvm::dbgs() << "mask frontier: built with "

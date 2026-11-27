@@ -8,7 +8,7 @@
 // of its key axes, so the unit's frontier key is derived per price; keyed by
 // the op alone, the check fails on the op's second contract.
 // RUN: rm -rf %t.guide && mkdir -p %t.guide
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e10, 3.0e10], axis_latencies = [1.0e-6, 2.0e-6]}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --set-distributed-logging="root=%t.guide module-name=guide" --verify-each --distributed-search-strategies="strategy=lns unit-plans=guide frontier-check=true part-cache=check search-rollouts=20" %s -o /dev/null
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e10, 3.0e10], axis_latencies = [1.0e-6, 2.0e-6]}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --set-distributed-logging="root=%t.guide module-name=guide" --verify-each --distributed-search-strategies="strategy=lns unit-plans=guide frontier-check=true part-cache=check search-rollouts=20 key-counters=true" %s -o /dev/null
 // RUN: sed -n 's/.*"assignment":{[^}]*"solved":\([0-9]*\)}.*"infeasible":\([0-9]*\),.*"units":{"checks":\([0-9]*\),"columns_priced":[0-9]*,"columns_reused":[0-9]*,"frontier_solves":\([0-9]*\),"frontiers":\([0-9]*\),"memo_hits":[0-9]*,"prices":\([0-9]*\),"run_keys":[0-9]*,"widened":[0-9]*}.*/\1 \2 \3 \4 \5 \6/p' %t.guide/guide-*/Main/info.json | awk '{ print "solved", ($1 > 0 ? "some" : "none"), "infeasible", $2, "checked", ($3 == $6 ? "all" : "some"), "solves", ($4 <= 3 * $5 ? "within" : "beyond"), "prices", ($6 > $4 ? "above" : "not above") }' | FileCheck %s --check-prefix=GUIDE
 
 // prune: the guide search under path-prune=check, which fails unless every
@@ -53,6 +53,12 @@
 // RUN: cat %t.guide/guide-*/Main/info.json | FileCheck %s --check-prefix=GUIDE_INFO
 // GUIDE_INFO: "cpu_seconds":{{.*}}"units":{"frontiers":{{[0-9.e-]+}},"stores":{{[0-9.e-]+}}}
 // GUIDE_INFO-SAME: "units":{"checks":{{[0-9]+}},"columns_priced":{{[1-9][0-9]*}},"columns_reused":{{[0-9]+}},"frontier_solves":{{[0-9]+}},"frontiers":{{[1-9][0-9]*}},"memo_hits":{{[0-9]+}},"prices":{{[1-9][0-9]*}},"run_keys":{{[1-9][0-9]*}},"widened":{{[0-9]+}}}
+
+// keys: under key-counters the canonical keys met at the dense path's misses
+// are counted, each set non-empty and no larger than the misses it was
+// counted at, and no two misses of one canonical key priced differently.
+// RUN: grep -ho '"keys":{[^}]*}' %t.guide/guide-*/Main/info.json | awk -F'[{},:]' '{ for (i = 3; i < NF; i += 2) { gsub(/"/, "", $i); v[$i] = $(i + 1) } print "masks", (v["mask_keys"] > 0 && v["mask_keys"] <= v["frontier_keys"] ? "within" : "beyond"), "relayouts", (v["relayout_forms"] > 0 && v["relayout_forms"] <= v["relayout_atoms"] && v["relayout_atoms"] <= v["relayout_patterns"] && v["relayout_same_axis_patterns"] <= v["relayout_patterns"] ? "within" : "beyond"), "terms", (v["term_signatures"] > 0 && v["term_signatures"] <= v["terms"] && v["term_latencies"] <= v["terms"] && v["kernel_texts"] > 0 ? "within" : "beyond"), "conflicts", v["term_conflicts"] + v["relayout_conflicts"] }' | FileCheck %s --check-prefix=KEYS
+// KEYS: masks within relayouts within terms within conflicts 0{{$}}
 
 // finish: the finishing phase re-prices at least the winner with every unit
 // solved at the plan's own links, and lists the winner's one unit as solved

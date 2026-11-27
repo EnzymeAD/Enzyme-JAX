@@ -1807,6 +1807,7 @@ struct DistributedSearchStrategiesPass
         noteIgnored(finishLevel);
         noteIgnored(frontierSamples);
         noteIgnored(frontierCheck);
+        noteIgnored(keyCounters);
         noteIgnored(pathPrune);
         noteIgnored(pathRelayoutKey);
         noteIgnored(pathTables);
@@ -1827,6 +1828,7 @@ struct DistributedSearchStrategiesPass
       noteIgnored(finishLevel);
       noteIgnored(frontierSamples);
       noteIgnored(frontierCheck);
+      noteIgnored(keyCounters);
       noteIgnored(pathPrune);
       noteIgnored(pathRelayoutKey);
       noteIgnored(pathTables);
@@ -1863,6 +1865,7 @@ struct DistributedSearchStrategiesPass
     options.units.finishLevel = finishLevel;
     options.units.frontier.samples = frontierSamples;
     options.units.frontier.check = frontierCheck;
+    options.units.frontier.keyCounters = keyCounters || frontierCheck;
     options.units.prune = *parsePathPrune(pathPrune);
     options.units.relayoutKey = *parseRelayoutKey(pathRelayoutKey);
     options.units.tables = *parseTableReuse(pathTables);

@@ -195,6 +195,11 @@ FailureOr<double> TermPricer::price(DerivationCache::Access &derivation,
     return latencyOf(priced->second.entry);
   }
 
+  std::optional<lns::AtomKey> signature;
+  if (keyCounters.enabled) {
+    ++keyCounters.terms;
+    signature = signatureOf(key, id, assignment);
+  }
   CostCache &cache = getCostCache(context);
   std::string cacheKey = textKeyOf(context, id, assignment);
 
@@ -228,8 +233,13 @@ FailureOr<double> TermPricer::price(DerivationCache::Access &derivation,
                             UnknownLoc::get(context));
       if (failed(op))
         return failure();
-      return query.priceKindTerm(*kind, *op, assignment,
-                                 /*dumpStem=*/"term-" + std::to_string(id));
+      SmallVector<std::string> kernelTextKeys;
+      FailureOr<double> priced = query.priceKindTerm(
+          *kind, *op, assignment, /*dumpStem=*/"term-" + std::to_string(id),
+          /*parts=*/nullptr, keyCounters.enabled ? &kernelTextKeys : nullptr);
+      keyCounters.kernelTexts.insert(kernelTextKeys.begin(),
+                                     kernelTextKeys.end());
+      return priced;
     }();
     if (succeeded(latency))
       computed.latency = *latency;
@@ -238,6 +248,11 @@ FailureOr<double> TermPricer::price(DerivationCache::Access &derivation,
     cache.insertTerm(cacheKey, computed);
     entry = std::move(computed);
   }
+  if (keyCounters.enabled && entry->latency) {
+    keyCounters.termLatencies.insert(*entry->latency);
+    if (signature)
+      keyCounters.termPriced(std::move(*signature), *entry->latency);
+  }
   PricedTerm memoized;
   memoized.entry = *entry;
 #ifndef NDEBUG
@@ -245,6 +260,23 @@ FailureOr<double> TermPricer::price(DerivationCache::Access &derivation,
 #endif
   pricedTerms.emplace(std::move(termKey), std::move(memoized));
   return latencyOf(*entry);
+}
+
+std::optional<lns::AtomKey>
+TermPricer::signatureOf(const PropagationKey &key, KeyId id,
+                        const TermAssignment &assignment) {
+  const GrammarKindEntry *kind = getGrammarRegistry(key.getKind().getContext())
+                                     .lookup(key.getKind().getValue());
+  if (!kind)
+    return std::nullopt;
+  // A pricer's assignment lays out the key's role dimensions, then its batch
+  // dimensions, so the key's roles have no batch axis of their own.
+  lns::TermDigitRoles digitRoles = lns::termDigitRoles(
+      key.getRoles(), shardingTypesOf(*kind, key.getRoles(), key.getParams()),
+      /*batchAxes=*/{}, assignment);
+  return lns::termAtomKey(
+      id, digitRoles, assignment,
+      lns::linkClassesOf(query.getMeshParams(), assignment.mesh));
 }
 
 std::string termPricerKey(const CostSetup &setup) {

@@ -391,22 +391,27 @@ public:
   // A local lowering is priced as one kernel module. A lowering that
   // communicates is cut at its collectives: each collective is priced through
   // its normal form, and each run of local ops between them as a kernel module
-  // of its own. A non-null `parts` receives the parts read off the lowering. A
-  // non-empty `dumpKernelModulesTo` writes each simplified module as
-  // `<dumpStem>-<unique>.mlir`. Fails with errors emitted.
-  FailureOr<double> lowerTerm(const GrammarKindEntry &entry, Operation *op,
-                              const TermAssignment &assignment,
-                              llvm::StringRef dumpStem,
-                              SmallVector<Part, 4> *parts = nullptr);
+  // of its own. A non-null `parts` receives the parts read off the lowering,
+  // and a non-null `kernelTextKeys` the text key (kernelTextKey) of each
+  // kernel module priced, in order. A non-empty `dumpKernelModulesTo` writes
+  // each simplified module as `<dumpStem>-<unique>.mlir`. Fails with errors
+  // emitted.
+  FailureOr<double>
+  lowerTerm(const GrammarKindEntry &entry, Operation *op,
+            const TermAssignment &assignment, llvm::StringRef dumpStem,
+            SmallVector<Part, 4> *parts = nullptr,
+            SmallVectorImpl<std::string> *kernelTextKeys = nullptr);
 
   // The latency of a term of the non-relayout kind `entry` on `op` at
   // `assignment`, through its lowering (lowerTerm). A non-null `parts`
   // receives the kind's parts (partsOf): its hand-written ones, or those of
-  // the same lowering. Fails with errors emitted.
-  FailureOr<double> priceKindTerm(const GrammarKindEntry &entry, Operation *op,
-                                  const TermAssignment &assignment,
-                                  llvm::StringRef dumpStem,
-                                  SmallVector<Part, 4> *parts = nullptr);
+  // the same lowering, and a non-null `kernelTextKeys` the text keys of the
+  // kernel modules lowerTerm prices. Fails with errors emitted.
+  FailureOr<double>
+  priceKindTerm(const GrammarKindEntry &entry, Operation *op,
+                const TermAssignment &assignment, llvm::StringRef dumpStem,
+                SmallVector<Part, 4> *parts = nullptr,
+                SmallVectorImpl<std::string> *kernelTextKeys = nullptr);
 
   // The prices of `materialized`'s terms, the plan of the unit whose body op is
   // `op`, in IR order: a relayout through priceRelayout, any other term
@@ -440,8 +445,11 @@ public:
 
 private:
   // The backend's latency of `simplifiedKernelModule`, through the text level
-  // of the CostCache: annotated on a miss.
-  FailureOr<double> annotatedLatency(ModuleOp simplifiedKernelModule);
+  // of the CostCache: annotated on a miss. A non-null `textKeys` receives the
+  // module's text key.
+  FailureOr<double>
+  annotatedLatency(ModuleOp simplifiedKernelModule,
+                   SmallVectorImpl<std::string> *textKeys = nullptr);
 
   // Lowers `kernel` at `reading` in a scratch module and annotates it through
   // the text level, returning the text key of its simplified module. Fails with

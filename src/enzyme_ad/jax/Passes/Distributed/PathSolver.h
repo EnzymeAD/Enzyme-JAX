@@ -128,8 +128,9 @@ public:
     std::optional<NormalizedCollective> form;
     Key representative;
   };
-  // Builds the relayout's tensors, (from, to): called only to build a form
-  // or, under RelayoutKey::Check, to compare one.
+  // Builds the relayout's tensors, (from, to): called only to build a form,
+  // under RelayoutKey::Check to compare one, or with the setup's key counters
+  // on to count a miss (DenseKeyCounters).
   using TensorsFn =
       llvm::function_ref<std::pair<TensorAssignment, TensorAssignment>()>;
 
@@ -275,6 +276,13 @@ private:
   FailureOr<double> priceByFullKey(const FlatPlanUnit &unit,
                                    const TensorAssignment &from,
                                    const TensorAssignment &to);
+  // Counts a relayout price miss of `unit`'s tensors `from` and `to`, priced
+  // at `price` at this pricing's setting, in the setup's DenseKeyCounters,
+  // which are on. `pattern` is the miss's ChangePattern, null under
+  // RelayoutKey::Off.
+  void countRelayoutMiss(const FlatPlanUnit &unit, const TensorAssignment &from,
+                         const TensorAssignment &to, double price,
+                         const ChangePattern *pattern);
   // RelayoutKey::Check: fails, with an error at the unit's op, when the full
   // key of `tensors` prices or plans differently from `patternForm`, the form
   // of `pattern`, whose price at this setting is `price`, or only one of the

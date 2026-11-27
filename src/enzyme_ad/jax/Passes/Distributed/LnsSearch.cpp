@@ -311,6 +311,24 @@ LogicalResult writeLnsMainInfo(
         {"stores", frontierStats->storeSeconds + counters.cpu.chargeStores},
         {"frontiers", frontierStats->buildSeconds}};
   }
+  if (frontierStats && frontierStats->keys) {
+    llvm::json::Object &lns = *info.getObject("lns");
+    const DenseKeyCounts &keys = *frontierStats->keys;
+    auto count = [](size_t value) { return static_cast<int64_t>(value); };
+    lns["keys"] = llvm::json::Object{
+        {"terms", count(keys.terms)},
+        {"term_signatures", count(keys.termSignatures)},
+        {"kernel_texts", count(keys.kernelTexts)},
+        {"term_latencies", count(keys.termLatencies)},
+        {"relayout_patterns", count(keys.relayoutPatterns)},
+        {"relayout_forms", count(keys.relayoutForms)},
+        {"relayout_atoms", count(keys.relayoutAtoms)},
+        {"relayout_same_axis_patterns", count(keys.relayoutSameAxisPatterns)},
+        {"term_conflicts", count(keys.termConflicts)},
+        {"relayout_conflicts", count(keys.relayoutConflicts)},
+        {"frontier_keys", count(keys.frontierKeys)},
+        {"mask_keys", count(keys.maskKeys)}};
+  }
   if (chargeStore) {
     llvm::json::Object &lns = *info.getObject("lns");
     const ChargeStats &stats = chargeStore->stats();

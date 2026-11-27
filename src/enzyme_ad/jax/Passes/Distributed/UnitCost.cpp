@@ -456,11 +456,10 @@ double minimumMovePrice(const MeshCostParams &params) {
   return params.launchLatency;
 }
 
-FailureOr<double>
-KernelCostQuery::priceKindTerm(const GrammarKindEntry &entry, Operation *op,
-                               const TermAssignment &assignment,
-                               llvm::StringRef dumpStem,
-                               SmallVector<Part, 4> *parts) {
+FailureOr<double> KernelCostQuery::priceKindTerm(
+    const GrammarKindEntry &entry, Operation *op,
+    const TermAssignment &assignment, llvm::StringRef dumpStem,
+    SmallVector<Part, 4> *parts, SmallVectorImpl<std::string> *kernelTextKeys) {
   if (parts && entry.parts) {
     FailureOr<SmallVector<Part, 4>> handWritten = entry.parts(op, assignment);
     if (failed(handWritten))
@@ -468,14 +467,17 @@ KernelCostQuery::priceKindTerm(const GrammarKindEntry &entry, Operation *op,
     *parts = std::move(*handWritten);
     parts = nullptr;
   }
-  return lowerTerm(entry, op, assignment, dumpStem, parts);
+  return lowerTerm(entry, op, assignment, dumpStem, parts, kernelTextKeys);
 }
 
 FailureOr<double>
-KernelCostQuery::annotatedLatency(ModuleOp simplifiedKernelModule) {
+KernelCostQuery::annotatedLatency(ModuleOp simplifiedKernelModule,
+                                  SmallVectorImpl<std::string> *textKeys) {
   CostCache &cache = getCostCache(simplifiedKernelModule.getContext());
   std::string textKey =
       kernelTextKey(*setup.backend, setup.target, simplifiedKernelModule);
+  if (textKeys)
+    textKeys->push_back(textKey);
   if (std::optional<double> latency = cache.lookupAnnotatedLatency(textKey))
     return *latency;
   FailureOr<CostCache::AnnotatedKernel> annotated = annotateAndCache(
@@ -616,11 +618,10 @@ private:
 
 } // namespace
 
-FailureOr<double> KernelCostQuery::lowerTerm(const GrammarKindEntry &entry,
-                                             Operation *op,
-                                             const TermAssignment &assignment,
-                                             llvm::StringRef dumpStem,
-                                             SmallVector<Part, 4> *parts) {
+FailureOr<double> KernelCostQuery::lowerTerm(
+    const GrammarKindEntry &entry, Operation *op,
+    const TermAssignment &assignment, llvm::StringRef dumpStem,
+    SmallVector<Part, 4> *parts, SmallVectorImpl<std::string> *kernelTextKeys) {
   MLIRContext *context = op->getContext();
   Location loc = op->getLoc();
   auto [inputElementTypes, outputElementTypes] = getElementTypes(op);
@@ -683,7 +684,7 @@ FailureOr<double> KernelCostQuery::lowerTerm(const GrammarKindEntry &entry,
     if (!dumpKernelModulesTo.empty() &&
         failed(dumpKernelModule(op, kernel, dumpKernelModulesTo, dumpStem)))
       return failure();
-    return annotatedLatency(kernel);
+    return annotatedLatency(kernel, kernelTextKeys);
   };
 
   // A local term is one kernel. A term that communicates pays each of its

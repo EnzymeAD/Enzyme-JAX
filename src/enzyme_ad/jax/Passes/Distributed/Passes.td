@@ -901,6 +901,7 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"finishLevel", "finish-level", "unsigned", "1", "strategy=lns, unit-plans=guide: the guide store's effort for the units the finishing phase solves: 1 (a path solve over the unit's guide alphabet) or 2 (level 1 widened). Untuned. Default: 1">,
     Option<"frontierSamples", "frontier-samples", "unsigned", "2", "strategy=lns, unit-plans=guide: the key-seeded link draws a mask frontier is solved at besides the median link. Untuned. Default: 2">,
     Option<"frontierCheck", "frontier-check", "bool", "false", "strategy=lns, unit-plans=guide debug check: every unit price from a frontier is priced again term by term on the asking unit, and a difference fails the search; every unit the finishing phase solves is priced again term by term, and a difference fails the search. Default: false">,
+    Option<"keyCounters", "key-counters", "bool", "false", "strategy=lns, unit-plans=guide: count the canonical atom keys (AtomKeys.h) met at the dense path's term, relayout and frontier misses, with the price conflicts among them, in Main/info.json's lns.keys. Changes no price or plan, but costs CPU on every miss, so it is off unless asked for or under frontier-check. Default: false">,
     Option<"unitEstimates", "unit-estimates", "std::string", "\"charges\"", "strategy=lns, unit-plans=guide: how the greedy and regret repairs' and the opportunity destroy's gain estimates price derivation units. 'charges' reads each unit from a charge store (per-digit charges read from the guide stores' plans of a few seed masks) at the plan's first-fit binding, each mask digit on the link assumed for the group bound to its mesh digit, or on that mesh digit's own link; its readings are memoized per unit and placement of its key axes, under part-cache=check every memo hit is read again and compared, and part-cache=off turns the memo off. A unit the store can't estimate (a cell whose base case has no plan even within unit-budget-doublings) has no part in a gain. 'none' gives every unit no part in a gain. Main/info.json's lns.charges counts the store's readings, witnesses, base cases, solves, reads and unreadable units and the memo's hits, and lns.cpu_seconds.charges its CPU, out of cpu_seconds.estimates. Default: charges">,
     Option<"pathPrune", "path-prune", "std::string", "\"on\"", "strategy=lns, unit-plans=guide: how the path solves of the guide stores, the mask frontiers and the finishing phase visit previous layouts (lns::solvePath): 'on' skips those a floor of one collective launch shows can't win, 'off' prices every one that could, and 'check' does both and fails the search on any difference. Changes the search's time, never its result. Default: on">,
     Option<"pathRelayoutKey", "path-relayout-key", "std::string", "\"on\"", "strategy=lns, unit-plans=guide: how the path solves of the guide stores, the mask frontiers and the finishing phase key the relayouts they price (lns::PathPricing): 'on' prices one relayout per pattern of mask-digit changes, whatever positions they hold, 'off' one per pair of tensors, and 'check' compares each pattern's price and steps with every relayout's own and fails the search on any difference. Changes the search's time, never its result. Default: on">,
@@ -1300,6 +1301,40 @@ def LowerGrammarTermPass
            "Lower the collectives the term's lowering emitted to StableHLO "
            "(distributed-lower-collectives) and drop the axis values left "
            "unused, so the result holds no distributed ops">,
+  ];
+}
+
+def PrintAtomKeysPass
+    : Pass<"distributed-print-atom-keys", "::mlir::ModuleOp"> {
+  let summary = "Debug pass: groups test-harness terms by their canonical "
+                "atom keys.";
+  let description = [{
+    Reads every GrammarTerm carrying a `distributed.term_assignment` attribute
+    (parseTermAssignment, as distributed-lower-grammar-term reads its one
+    term), in IR order, and reports one remark per term:
+
+      atom key: group <g>
+      atom key: group <g> form <f> payload <bytes>
+
+    the second for a relayout term. A group is a distinct AtomKey among the
+    module's terms, numbered by first appearance, and a form a distinct
+    relayout form. A non-relayout term is keyed by termAtomKey, its digit
+    roles read from its own roles with the kind's peeled batch axes as batch;
+    a relayout term by relayoutAtomKey from its input to its output, which
+    must be factored alike. Link classes are the term mesh's at its
+    PhysicalMesh's cost parameters.
+
+    `reductions=off` keys every term positionally (every reduction Off), so
+    the groups show what the canonical keys merge. Malformed options and
+    assignments are errors and fail the pass. The IR is left unchanged.
+  }];
+  let dependentDialects = [
+    "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
+    "mlir::func::FuncDialect"
+  ];
+  let options = [
+    Option<"reductions", "reductions", "std::string", "\"on\"",
+           "`on` applies every key reduction, `off` none">,
   ];
 }
 

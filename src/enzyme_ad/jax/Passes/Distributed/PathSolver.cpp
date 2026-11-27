@@ -1,6 +1,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/PathSolver.h"
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/Debug.h"
@@ -309,9 +310,85 @@ FailureOr<double> PathPricing::priceByFullKey(const FlatPlanUnit &unit,
     return failure();
   FailureOr<double> price =
       **built ? priceForm(***built, query.getMeshParams(), unit.op) : 0.0;
-  if (succeeded(price))
+  if (succeeded(price)) {
+    if (termPricer->getKeyCounters().enabled)
+      countRelayoutMiss(unit, from, to, *price, /*pattern=*/nullptr);
     relayouts.emplace(std::move(key), *price);
+  }
   return price;
+}
+
+namespace {
+
+// `pattern` with `unit`'s mask digits reordered within each physical axis to
+// the least labelling, labels renumbered by first appearance per order, as
+// (context, labels): same-axis order alone, the reduction ChangePattern
+// lacks. ChangePattern::labels lists the mask digits in mesh-digit order, and
+// a term mesh lists each axis's digits together, so they fall into one run
+// per axis.
+std::vector<int64_t> sameAxisCanonical(const FlatPlanUnit &unit,
+                                       const ChangePattern &pattern) {
+  SmallVector<size_t> meshDigits(unit.maskDigits);
+  llvm::sort(meshDigits);
+  size_t count = meshDigits.size();
+  auto axisOf = [&](size_t index) {
+    return unit.contract.mesh.digits[meshDigits[index]].axis;
+  };
+  SmallVector<std::pair<size_t, size_t>> runs;
+  for (size_t index = 0; index < count; ++index) {
+    if (runs.empty() || axisOf(runs.back().first) != axisOf(index))
+      runs.push_back({index, index});
+    runs.back().second = index + 1;
+  }
+  SmallVector<size_t> order = llvm::to_vector(llvm::seq<size_t>(0, count));
+  std::optional<std::vector<int64_t>> least;
+  while (true) {
+    std::vector<int64_t> candidate{pattern.context};
+    SmallVector<int8_t, 16> seen;
+    for (size_t side : {0, 1}) {
+      for (size_t slot : order) {
+        int8_t label = pattern.labels[side * count + slot];
+        if (label < 0) {
+          candidate.push_back(-1);
+          continue;
+        }
+        auto *found = llvm::find(seen, label);
+        if (found == seen.end()) {
+          seen.push_back(label);
+          found = std::prev(seen.end());
+        }
+        candidate.push_back(found - seen.begin());
+      }
+    }
+    if (!least || candidate < *least)
+      least = std::move(candidate);
+    size_t run = 0;
+    while (run < runs.size() &&
+           !std::next_permutation(order.begin() + runs[run].first,
+                                  order.begin() + runs[run].second))
+      ++run;
+    if (run == runs.size())
+      break;
+  }
+  return *least;
+}
+
+} // namespace
+
+void PathPricing::countRelayoutMiss(const FlatPlanUnit &unit,
+                                    const TensorAssignment &from,
+                                    const TensorAssignment &to, double price,
+                                    const ChangePattern *pattern) {
+  DenseKeyCounters &counters = termPricer->getKeyCounters();
+  ++counters.relayoutPatterns;
+  size_t setting = counters.settingIndex(meshParamsKey(query.getMeshParams()));
+  AtomKey key =
+      relayoutAtomKey(from, to, unit.contract.mesh, unitElementType(unit),
+                      linkClassesOf(query.getMeshParams(), unit.contract.mesh));
+  counters.relayoutPriced(setting, std::move(key), price);
+  if (pattern)
+    counters.relayoutSameAxisPatterns.emplace(
+        setting, sameAxisCanonical(unit, *pattern));
 }
 
 LogicalResult PathPricing::checkPattern(
@@ -420,6 +497,10 @@ FailureOr<double> PathPricing::relayout(const FlatPlanUnit &unit, bool isOutput,
     if (failed(priced))
       return failure();
     price = *priced;
+    if (termPricer->getKeyCounters().enabled) {
+      auto [fromTensor, toTensor] = tensors();
+      countRelayoutMiss(unit, fromTensor, toTensor, price, &pattern);
+    }
     patternPrices.emplace(pattern, price);
   }
   if (relayoutKey == RelayoutKey::Check &&

@@ -3,6 +3,7 @@
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/DerivationCache.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Charges.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/AtomKeys.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 
 #include <map>
@@ -98,6 +99,12 @@ public:
   std::optional<TermAssignment> holdingRoleDigit(const PropagationKey &key,
                                                  size_t meshDigit) const;
 
+  // The canonical keys met at the setup's dense-path misses: this pricer's
+  // own, and the relayouts its PathPricings price (DenseKeyCounters). The
+  // pricer is the setup's one (getTermPricer), so they count over the life of
+  // the context.
+  lns::DenseKeyCounters &getKeyCounters() { return keyCounters; }
+
 private:
   // A term by value: its key, its mesh's symbol, and its mesh digits, inputs
   // and outputs flattened (appendTermMeshDigits, appendTensorAssignment),
@@ -120,8 +127,14 @@ private:
 #endif
   };
 
+  // The termAtomKey `keyCounters` counts `key`'s term at `assignment` by;
+  // none for a kind that isn't registered, which can't be priced.
+  std::optional<lns::AtomKey> signatureOf(const PropagationKey &key, KeyId id,
+                                          const TermAssignment &assignment);
+
   KernelCostQuery query;
   std::map<TermKey, PricedTerm> pricedTerms;
+  lns::DenseKeyCounters keyCounters;
 };
 
 // The values a TermPricer's prices depend on, as the unit cache's key lists
