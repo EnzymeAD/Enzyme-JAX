@@ -2753,6 +2753,7 @@ def PrintSegmentPlansPass
         estimate before <ns> after <ns>
         estimate violations <n>
         tables at the plan <ns>
+        min-sum <ns> enumeration <ns>
         again: total <ns> first-time atoms <n>
 
     `terms` sums the derivation's terms (handoff relayouts included) and
@@ -2768,6 +2769,12 @@ def PrintSegmentPlansPass
     - `tables at the plan` reads min-sum tables (SegmentPricer::tables) at
       the plan's own labels; a read differing from the estimate after is an
       error;
+    - `min-sum` minimizes min-sum tables by variable elimination
+      (lns::minSum), and `enumeration` by visiting every labeling, over
+      domains holding, per segment, nothing, the plan's layout, and the plan's
+      layout with any one held mask digit cleared; a difference between the
+      two, or a minimum that the tables don't give at its own labels, is an
+      error. At 50,000 labelings or more it prints `min-sum skipped`;
     - `again` prices the plan a second time.
 
     `max-bytes` (at least 1) and `max-replicated` bound every tensor node

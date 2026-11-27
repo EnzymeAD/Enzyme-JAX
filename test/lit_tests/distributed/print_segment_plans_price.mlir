@@ -24,10 +24,12 @@
 
 // Once a plan is priced, the ledger knows every atom, so the estimate is the
 // price, min-sum tables read at the plan's labels agree with it, and pricing
-// it again meets no atom for the first time.
+// it again meets no atom for the first time. Min-sum over the plan's layout
+// and its one-digit clearings is the minimum by enumeration (else an error).
 // KNOWN: estimate before {{[0-9.]+}} after [[TOTAL]]
 // KNOWN-NEXT: estimate violations
 // KNOWN-NEXT: tables at the plan [[TOTAL]]
+// KNOWN-NEXT: min-sum [[MINIMUM:[0-9.]+]] enumeration [[MINIMUM]]
 // KNOWN-NEXT: again: total [[TOTAL]] first-time atoms 0
 
 // A flat plan whose first layout differs from the contract's input and whose

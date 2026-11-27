@@ -1,6 +1,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/SegmentPlan.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/MinSum.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/PathSolver.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/SegmentPricer.h"
@@ -9,6 +10,7 @@
 #include "llvm/Support/FormatVariadic.h"
 
 #include <cmath>
+#include <limits>
 
 namespace mlir::enzyme::distributed {
 
@@ -335,8 +337,8 @@ struct PrintSegmentPlansPass
 
   // Appends `segment price: ...` for `layouts`, using a fresh ledger on the
   // module's cost setup: estimate, price, estimate again (which must now be
-  // the price), check the min-sum tables, then price again to show that no
-  // atom is new.
+  // the price), check the min-sum tables and their minimization, then price
+  // again to show that no atom is new.
   LogicalResult pricePlan(raw_ostream &remark, const DerivationUnit &unit,
                           const Skeleton &skeleton,
                           ArrayRef<JointLayout> layouts) {
@@ -453,6 +455,63 @@ struct PrintSegmentPlansPass
              << "min-sum tables read " << formatLatency(read)
              << " at the plan's labels, but its estimate is "
              << formatLatency(estimate);
+    return checkMinSum(remark, pricer, unit, skeleton, layouts, budget);
+  }
+
+  // Appends `min-sum <ns> enumeration <ns>`: the minimum of min-sum tables by
+  // variable elimination and by enumerating every labeling, which must agree,
+  // with elimination's labels giving its own minimum.
+  //
+  // Segment `s`'s domain is the layout holding nothing, the plan's layout,
+  // and the plan's layout with each one of its held mask digits cleared, so
+  // that labels differ in price and the pair tables matter.
+  LogicalResult checkMinSum(raw_ostream &remark, lns::SegmentPricer &pricer,
+                            const DerivationUnit &unit,
+                            const Skeleton &skeleton,
+                            ArrayRef<JointLayout> layouts,
+                            const lns::PathBudget &budget) {
+    SmallVector<SmallVector<JointLayout>> domains;
+    for (const JointLayout &layout : layouts) {
+      SmallVector<JointLayout> &domain = domains.emplace_back();
+      domain.push_back(JointLayout(layout.size(), std::nullopt));
+      domain.push_back(layout);
+      for (auto [index, star] : llvm::enumerate(layout)) {
+        if (!star)
+          continue;
+        domain.push_back(layout);
+        domain.back()[index] = std::nullopt;
+      }
+    }
+    FailureOr<lns::MinSumTables> tables =
+        pricer.tables(unit, skeleton, domains, budget);
+    if (failed(tables))
+      return failure();
+    constexpr size_t kMostLabelings = 50'000;
+    if (lns::numLabelings(tables->unary) >= kMostLabelings) {
+      remark << "\n  min-sum skipped";
+      return success();
+    }
+    std::optional<lns::MinSumSolution> eliminated = lns::minSum(
+        tables->unary, tables->pair, std::numeric_limits<size_t>::max());
+    assert(eliminated && "an unbounded table guard never trips");
+    lns::MinSumSolution enumerated =
+        lns::bruteForceMinSum(tables->unary, tables->pair);
+    remark << "\n  min-sum " << formatLatency(eliminated->value)
+           << " enumeration " << formatLatency(enumerated.value);
+    double atLabels =
+        lns::minSumValue(tables->unary, tables->pair, eliminated->labels);
+    // Only a min-sum bug reaches these errors, so they have no diagnostic
+    // test; a mutation of minSum's indexing is what they catch.
+    if (!lns::pricesAgree(eliminated->value, enumerated.value))
+      return unit.op->emitError() << "min-sum by elimination gives "
+                                  << formatLatency(eliminated->value)
+                                  << " but enumerating every labeling gives "
+                                  << formatLatency(enumerated.value);
+    if (!lns::pricesAgree(eliminated->value, atLabels))
+      return unit.op->emitError() << "min-sum by elimination gives "
+                                  << formatLatency(eliminated->value)
+                                  << " but the tables at its labels sum to "
+                                  << formatLatency(atLabels);
     return success();
   }
 
