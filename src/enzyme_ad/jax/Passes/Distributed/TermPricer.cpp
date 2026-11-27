@@ -112,7 +112,8 @@ TermPricer::allLocalAssignment(const PropagationKey &key,
 
 TermAssignment TermPricer::holdingBatchDigit(const PropagationKey &key,
                                              size_t meshDigit) const {
-  ArrayRef<PhysicalCommAxisType> axes = getPhysicalAxes(query.getSetup().mesh);
+  SmallVector<PhysicalCommAxisType> axes =
+      getPhysicalAxes(query.getSetup().mesh);
   assert(meshDigit < axes.size() && "the mesh has no such digit");
   int64_t extent = axes[meshDigit].getExtent();
   TermAssignment assignment = allLocalAssignment(key, {extent});
@@ -128,7 +129,8 @@ TermAssignment TermPricer::holdingBatchDigit(const PropagationKey &key,
 std::optional<TermAssignment>
 TermPricer::holdingRoleDigit(const PropagationKey &key,
                              size_t meshDigit) const {
-  ArrayRef<PhysicalCommAxisType> axes = getPhysicalAxes(query.getSetup().mesh);
+  SmallVector<PhysicalCommAxisType> axes =
+      getPhysicalAxes(query.getSetup().mesh);
   assert(meshDigit < axes.size() && "the mesh has no such digit");
   TermAssignment assignment = allLocalAssignment(key);
   size_t roleDimensions = assignment.inputs.front().dims.size();
