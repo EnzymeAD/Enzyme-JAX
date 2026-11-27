@@ -698,8 +698,9 @@ FailureOr<double> KernelCostQuery::lowerTerm(
   }
   // Ops no output or collective reads (device coordinates of digits the
   // lowering doesn't read) would make a run of their own a launch.
-  for (Operation &dead :
-       llvm::make_early_inc_range(llvm::reverse(body->without_terminator())))
+  // Walks the whole block, terminator included (never trivially dead), so
+  // that erasing the current op leaves the early-incremented iterator valid.
+  for (Operation &dead : llvm::make_early_inc_range(llvm::reverse(*body)))
     if (isOpTriviallyDead(&dead))
       dead.erase();
   double total = 0;
