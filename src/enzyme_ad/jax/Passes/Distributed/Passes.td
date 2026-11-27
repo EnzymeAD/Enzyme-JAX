@@ -2844,8 +2844,10 @@ def PrintSparseDerivationPass
     at its contract, in module order; without units, the module's one
     operator of a registered grammar kind, at a contract that holds nothing.
     One deriver serves every unit, so units share its atom ledger, skeletons
-    and answers. With `stage=first` (the only stage), each unit's first
-    answer is searched (SparseDeriver::firstAnswer) and printed:
+    and answers.
+
+    With `stage=first`, each unit's first answer is searched
+    (SparseDeriver::firstAnswer) and printed:
 
       sparse derivation: unit <u> mask key [<cells>]
         budget: max bytes <b>
@@ -2885,6 +2887,43 @@ def PrintSparseDerivationPass
       whose flat plans can't be solved (too many layouts), and budgets no
       flat plan fits end `no exact reference`.
 
+    With `stage=epoch`, every unit's first answer enters one archive
+    (lns::SparseArchive), which is frozen; one epoch then improves every
+    unit's entry against it. Per unit:
+
+      sparse derivation: unit <u> mask key [<cells>]
+        before: <segment plan> price <ns> source <s> epoch <e>
+        after: <segment plan> price <ns> source <s> epoch <e>
+        candidates: skeleton <n>/<k> neighbour <n>/<k> move <n>/<k>
+          library <n>/<k> offer <n>/<k>
+        neighbours found <n> transplants discarded <n>
+        work: ...
+        re-price agrees
+
+    and once for the module:
+
+      sparse derivation: archive entries <n> epochs <n>
+        epoch: entries cheaper <n> offers kept <n>
+        reads from the snapshot checked
+
+    - `before` and `after` are the unit's entry before and after the epoch,
+      or `refused`; a unit whose key an earlier unit had prints `same key as
+      unit <u>` in their place, and is still re-priced.
+    - `candidates` gives per source the candidates priced (n) and those that
+      improved (k): cheaper than the unit's best so far, which starts at its
+      entry before the epoch. Offers are counted at the unit offering them,
+      and k counts those kept. `transplants discarded` counts the snapshot
+      entries whose plan is illegal at the unit's mask and budget.
+    - `work` is the deriver's work for the unit's part of the epoch.
+
+    Every archive is checked, and a failure is an error:
+    - no epoch makes an entry dearer or drops one, and every entry ends at
+      most as dear as the cheapest plan offered for it during the epoch;
+    - every entry re-prices from its text on a fresh ledger and skeleton to
+      its stored price (`re-price agrees`);
+    - with `trace=true`, every neighbour and library plan an epoch read is
+      the plan the frozen snapshot holds under the key it was read from.
+
     Malformed options are errors and fail the pass. The IR is left unchanged.
   }];
   let dependentDialects = [
@@ -2894,7 +2933,10 @@ def PrintSparseDerivationPass
   ];
   let options = [
     Option<"stage", "stage", "std::string", "\"first\"",
-           "What to search: `first` (the first answer)">,
+           "What to search: `first` (the first answer) or `epoch` (one "
+           "archive epoch)">,
+    Option<"traceReads", "trace", "bool", "false",
+           "Check that every plan an epoch reads is the frozen snapshot's">,
     Option<"check", "check", "bool", "false",
            "Compare every small min-sum with enumeration">,
     Option<"reference", "reference", "std::string", "\"none\"",

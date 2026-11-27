@@ -55,6 +55,11 @@ struct PrintSparseDerivationPass
     options.checkMinSum = check;
     KernelCostQuery query(*setup);
     lns::SparseDeriver deriver(query, options);
+    if (stage != "first") {
+      if (failed(printArchive(module, *printed, *setup, deriver)))
+        return signalPassFailure();
+      return;
+    }
     for (auto [index, unit] : llvm::enumerate(*printed))
       if (failed(printUnit(index, unit, *setup, deriver)))
         return signalPassFailure();
@@ -70,9 +75,13 @@ struct PrintSparseDerivationPass
   }
 
   LogicalResult checkOptions(ModuleOp module) {
-    if (stage != "first")
-      return module.emitError()
-             << "unknown `stage` '" << stage << "': expected `first`";
+    if (stage != "first" && stage != "epoch")
+      return module.emitError() << "unknown `stage` '" << stage
+                                << "': expected `first` or `epoch`";
+    if (traceReads && stage == "first")
+      return module.emitError() << "`trace` needs `stage=epoch`";
+    if (reference != "none" && stage != "first")
+      return module.emitError() << "`reference` needs `stage=first`";
     if (reference != "none" && reference != "solve")
       return module.emitError() << "unknown `reference` '" << reference
                                 << "': expected `none` or `solve`";
@@ -185,20 +194,12 @@ struct PrintSparseDerivationPass
                                    (*answer)->plan);
       remark << "\n  answer: " << planText << " price "
              << formatLatency((*answer)->priced.cost) << " skeleton "
-             << (*answer)->skeleton << " source first";
+             << (*answer)->skeleton << " source "
+             << lns::sourceName((*answer)->source);
     } else {
       remark << "\n  answer: refused";
     }
-    remark << "\n  work: plans priced " << work.plansPriced
-           << " term lowerings " << work.termLowerings << " relayout forms "
-           << work.relayoutForms << " relayout sizes " << work.relayoutSizes
-           << " table entries " << work.tableEntries << " min-sum calls "
-           << work.minSumCalls << " guard trips " << work.guardTrips
-           << " fallbacks " << work.fallbacks << " exact stops "
-           << work.exactStops << " estimate violations "
-           << work.estimateViolations << " min-sum checks " << work.minSumChecks
-           << " seeds refused " << work.seedsRefused
-           << " witnesses untranslated " << work.witnessesUntranslated;
+    printWork(remark, work);
 
     if (failed(checkDescended(*unit, trace)))
       return failure();
@@ -225,6 +226,223 @@ struct PrintSparseDerivationPass
       }
     }
     printed.op->emitRemark() << text;
+    return success();
+  }
+
+  void printWork(llvm::raw_ostream &remark, const lns::DeriverWork &work) {
+    remark << "\n  work: plans priced " << work.plansPriced
+           << " term lowerings " << work.termLowerings << " relayout forms "
+           << work.relayoutForms << " relayout sizes " << work.relayoutSizes
+           << " table entries " << work.tableEntries << " min-sum calls "
+           << work.minSumCalls << " guard trips " << work.guardTrips
+           << " fallbacks " << work.fallbacks << " exact stops "
+           << work.exactStops << " estimate violations "
+           << work.estimateViolations << " min-sum checks " << work.minSumChecks
+           << " seeds refused " << work.seedsRefused
+           << " witnesses untranslated " << work.witnessesUntranslated
+           << " moves refused " << work.movesRefused;
+  }
+
+  // A unit of the archive stages, with its budget and key.
+  struct ArchivedUnit {
+    DerivationUnit unit;
+    lns::PathBudget budget;
+    lns::ArchiveKey key;
+  };
+
+  // Prints and checks stage=epoch (output and checks are described in
+  // Passes.td):
+  // - every unit's first answer goes into one archive;
+  // - one epoch runs over all units against the frozen first answers.
+  LogicalResult printArchive(ModuleOp module, ArrayRef<PrintedUnit> printed,
+                             const CostSetup &setup,
+                             lns::SparseDeriver &deriver) {
+    lns::SparseArchive archive(deriver);
+    SmallVector<ArchivedUnit, 0> units;
+    for (const PrintedUnit &each : printed) {
+      FailureOr<DerivationUnit> unit =
+          getDerivationUnit(each.op, each.contract);
+      if (failed(unit))
+        return failure();
+      lns::PathBudget budget = budgetOf(*unit);
+      lns::ArchiveKey key = archive.keyOf(*unit, budget);
+      units.push_back({std::move(*unit), budget, std::move(key)});
+    }
+    SmallVector<std::pair<const DerivationUnit *, lns::PathBudget>> listed;
+    for (const ArchivedUnit &unit : units) {
+      if (failed(archive.answer(unit.unit, unit.budget)))
+        return failure();
+      listed.push_back({&unit.unit, unit.budget});
+    }
+
+    archive.freeze();
+    std::map<lns::ArchiveKey, std::optional<lns::ArchiveEntry>> firsts =
+        archive.snapshot();
+    lns::EpochTrace trace;
+    FailureOr<size_t> cheaper =
+        archive.epoch(listed, lns::EpochOptions(), &trace);
+    if (failed(cheaper))
+      return failure();
+    if (failed(checkNotDearer(module, firsts, archive)) ||
+        failed(checkKeptCheapest(module, trace)) ||
+        failed(checkReads(module, trace, archive.snapshot())))
+      return failure();
+
+    // One record per distinct key, in listing order.
+    std::map<lns::ArchiveKey, size_t> recordOf;
+    for (const ArchivedUnit &unit : units)
+      recordOf.try_emplace(unit.key, recordOf.size());
+    std::map<lns::ArchiveKey, size_t> firstUnitOf;
+    std::map<lns::ArchiveKey, const lns::ArchiveEntry *> entries =
+        archive.entries();
+    for (auto [index, unit] : llvm::enumerate(units)) {
+      std::string text;
+      llvm::raw_string_ostream remark(text);
+      remark << "sparse derivation: unit " << index << " mask key [";
+      llvm::interleave(std::get<0>(unit.key).cells, remark, " ");
+      remark << "]";
+      if (tileDoublings.hasValue())
+        remark << "\n  budget: max bytes " << *unit.budget.maxBytes;
+      // A unit sharing an earlier unit's key prints no entries of its own but
+      // is still re-priced, which reads the shared entry through its own slot
+      // order.
+      auto [firstUnit, isFirst] = firstUnitOf.try_emplace(unit.key, index);
+      size_t record = recordOf.at(unit.key);
+      if (!isFirst) {
+        remark << "\n  same key as unit " << firstUnit->second;
+      } else {
+        printEntry(remark, "before", unit, firsts.at(unit.key), deriver,
+                   archive);
+        printEntry(remark, "after", unit, entries.at(unit.key), deriver,
+                   archive);
+        printRecord(remark, trace.units[record]);
+      }
+      if (const lns::ArchiveEntry *entry = entries.at(unit.key)) {
+        SegmentPlan plan = archive.planFor(unit.unit, *entry);
+        std::string planText = formatSegmentPlan(
+            deriver.skeleton(unit.unit, entry->skeleton), plan);
+        lns::Answer answer{plan, entry->skeleton, lns::PricedPlan{},
+                           entry->source};
+        answer.priced.cost = entry->cost;
+        if (failed(
+                checkReprice(unit.unit, setup, unit.budget, planText, answer)))
+          return failure();
+        remark << "\n  re-price agrees";
+      }
+      unit.unit.op->emitRemark() << text;
+    }
+
+    std::string text;
+    llvm::raw_string_ostream remark(text);
+    remark << "sparse derivation: archive entries " << archive.size()
+           << " epochs " << archive.epochs() << "\n  epoch: entries cheaper "
+           << *cheaper << " offers kept " << trace.offersKept;
+    if (traceReads)
+      remark << "\n  reads from the snapshot checked";
+    module.emitRemark() << text;
+    return success();
+  }
+
+  // `before` or `after`: the entry's plan, price, source and epoch.
+  void printEntry(llvm::raw_ostream &remark, StringRef label,
+                  const ArchivedUnit &unit, const lns::ArchiveEntry *entry,
+                  lns::SparseDeriver &deriver, lns::SparseArchive &archive) {
+    remark << "\n  " << label << ": ";
+    if (!entry) {
+      remark << "refused";
+      return;
+    }
+    remark << formatSegmentPlan(deriver.skeleton(unit.unit, entry->skeleton),
+                                archive.planFor(unit.unit, *entry))
+           << " price " << formatLatency(entry->cost) << " source "
+           << lns::sourceName(entry->source) << " epoch " << entry->epoch;
+  }
+  void printEntry(llvm::raw_ostream &remark, StringRef label,
+                  const ArchivedUnit &unit,
+                  const std::optional<lns::ArchiveEntry> &entry,
+                  lns::SparseDeriver &deriver, lns::SparseArchive &archive) {
+    printEntry(remark, label, unit, entry ? &*entry : nullptr, deriver,
+               archive);
+  }
+
+  // Per source, the candidates priced and those that improved (see
+  // EpochTrace::Unit); then the neighbour and transplant counts, and the
+  // work.
+  void printRecord(llvm::raw_ostream &remark,
+                   const lns::EpochTrace::Unit &record) {
+    remark << "\n  candidates:";
+    for (size_t source = 1; source < lns::EpochTrace::kNumSources; ++source)
+      remark << " " << lns::sourceName(lns::Answer::Source(source)) << " "
+             << record.candidates[source] << "/" << record.improved[source];
+    remark << "\n  neighbours found " << record.neighboursFound
+           << " transplants discarded " << record.transplantsDiscarded;
+    printWork(remark, record.work);
+  }
+
+  // Every entry of `before` is in `archive`, at most as dear.
+  LogicalResult checkNotDearer(
+      ModuleOp module,
+      const std::map<lns::ArchiveKey, std::optional<lns::ArchiveEntry>> &before,
+      const lns::SparseArchive &archive) {
+    std::map<lns::ArchiveKey, const lns::ArchiveEntry *> after =
+        archive.entries();
+    for (const auto &[key, entry] : before) {
+      if (!entry)
+        continue;
+      auto found = after.find(key);
+      if (found == after.end() || !found->second)
+        return module.emitError() << "an epoch dropped an archive entry of "
+                                  << formatLatency(entry->cost);
+      if (found->second->cost > entry->cost &&
+          !lns::pricesAgree(found->second->cost, entry->cost))
+        return module.emitError() << "an epoch made an archive entry dearer: "
+                                  << formatLatency(entry->cost) << " became "
+                                  << formatLatency(found->second->cost);
+    }
+    return success();
+  }
+
+  // Every entry an epoch listed ends at most as dear as its entry before the
+  // epoch and as every plan offered for it during the epoch. This catches a
+  // keep that overwrites a cheaper entry written earlier in the same epoch,
+  // which checkNotDearer, comparing only with the entry before, can miss.
+  LogicalResult checkKeptCheapest(ModuleOp module,
+                                  const lns::EpochTrace &trace) {
+    for (const lns::EpochTrace::Unit &record : trace.units) {
+      std::optional<double> bound = record.before;
+      if (record.cheapestOffered &&
+          (!bound || *record.cheapestOffered < *bound))
+        bound = record.cheapestOffered;
+      if (!bound)
+        continue;
+      if (!record.after ||
+          (*record.after > *bound && !lns::pricesAgree(*record.after, *bound)))
+        return module.emitError()
+               << "an epoch kept an archive entry dearer than its cheapest "
+                  "plan: "
+               << formatLatency(*bound) << " became "
+               << (record.after ? formatLatency(*record.after) : "refused");
+    }
+    return success();
+  }
+
+  // Under `trace`, every plan an epoch read from the snapshot is the plan
+  // the snapshot holds under the key it was read from.
+  LogicalResult
+  checkReads(ModuleOp module, const lns::EpochTrace &trace,
+             const std::map<lns::ArchiveKey, std::optional<lns::ArchiveEntry>>
+                 &snapshot) {
+    if (!traceReads)
+      return success();
+    for (const lns::EpochTrace::Unit &record : trace.units)
+      for (const lns::EpochTrace::Read &read : record.reads) {
+        auto found = snapshot.find(read.from);
+        if (found == snapshot.end() || !found->second ||
+            !(found->second->plan == read.plan))
+          return module.emitError()
+                 << "a " << lns::sourceName(read.source)
+                 << " candidate was read from outside the frozen snapshot";
+      }
     return success();
   }
 
