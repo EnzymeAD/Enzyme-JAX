@@ -11,7 +11,7 @@ namespace mlir::enzyme::distributed {
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h.inc"
 
 // stablehlo.partition_id shows up inside a DistributedKernelOp body from two
-// sources: Shardy's own local lowering (a sliced constant reads it), and the
+// sources: Shardy's own local lowering (a sharded pad reads it), and the
 // per-device lowering's base cases, which decode the device's digits from it
 // (decodeDeviceCoordinates). Its result is a rank-0 scalar, so hoisting it out
 // costs nothing on the local/global scope invariant

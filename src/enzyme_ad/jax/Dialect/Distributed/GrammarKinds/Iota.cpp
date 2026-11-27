@@ -4,18 +4,17 @@
 
 namespace mlir::enzyme::distributed {
 
-bool isIotaDimensionStrided(Operation *op,
-                            ArrayRef<int64_t> stridedDimensions) {
+bool isIotaDimensionHeld(Operation *op, ArrayRef<int64_t> heldDimensions) {
   return llvm::is_contained(
-      stridedDimensions,
-      (int64_t)cast<stablehlo::IotaOp>(op).getIotaDimension());
+      heldDimensions, (int64_t)cast<stablehlo::IotaOp>(op).getIotaDimension());
 }
 
 namespace {
 
 // Builds each element's index along the iota dimension from its digits of that
-// dimension. Only strided layouts reach it: Shardy would offset each device's
-// iota by a contiguous block, which gives wrong values there.
+// dimension, reading the device's coordinates for the held ones. Shardy's
+// offset is right only for a contiguous layout on a mesh numbered row-major,
+// and this is right for any layout on any mesh.
 FailureOr<SmallVector<Value>> iotaLower(LoweringContext &context, Operation *op,
                                         const TermAssignment &assignment,
                                         ValueRange) {
@@ -36,9 +35,9 @@ FailureOr<SmallVector<Value>> iotaLower(LoweringContext &context, Operation *op,
 void registerIotaKind(GrammarRegistry &registry) {
   GrammarKindEntry entry;
   entry.lower = iotaLower;
-  // Shardy lowers an iota correctly unless it is strided along its own
-  // dimension.
-  entry.needsBaseCase = isIotaDimensionStrided;
+  // An iota held only along other dimensions is the same local iota on every
+  // device, which Shardy lowers on any mesh.
+  entry.needsBaseCase = isIotaDimensionHeld;
   registry.registerLoweringOnlyEntry(llvm::IsaPred<stablehlo::IotaOp>,
                                      std::move(entry));
 }

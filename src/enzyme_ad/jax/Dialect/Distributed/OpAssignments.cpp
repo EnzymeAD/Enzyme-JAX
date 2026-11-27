@@ -62,6 +62,12 @@ bool hasInterleavedDimension(ArrayRef<SlotFactors> dimensionFactors) {
   return llvm::any_of(dimensionFactors, isInterleaved);
 }
 
+bool holdsDigit(const SlotFactors &factors) {
+  return llvm::any_of(factors, [](const SlotFactor &factor) {
+    return factor.kind == Kind::Physical && factor.extent > 1;
+  });
+}
+
 Value buildPhysicalMajorView(OpBuilder &builder, Location loc, Value value,
                              ArrayRef<SlotFactors> dimensionFactors,
                              bool toPhysicalMajor) {

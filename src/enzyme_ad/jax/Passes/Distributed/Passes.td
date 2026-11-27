@@ -490,8 +490,10 @@ def PerDeviceLoweringPass
     - a strided layout (a dimension listing a device-local factor major to a
       physical one) that Shardy can't lower for the op that carries it: an op
       with a position-dependent or multi-factor dimension that holds a mesh
-      digit, an op with no sharding rule, or a base-case op that is nested in a
-      region or declares unreduced axes;
+      digit, or an op with no sharding rule;
+    - a base-case op (a strided one, a non-splat constant or reshape that holds
+      a mesh digit, or an iota held along its own dimension) that is nested in
+      a region or declares unreduced axes; a contiguous reshape may be nested;
     - a value declared differently, with either declaration strided, by its
       producer and its consumer (a body op, the kernel's results, or a cast,
       anchor, call or kernel across the kernel's boundary);
@@ -504,15 +506,20 @@ def PerDeviceLoweringPass
     - a collective that can't be read from its anchors;
     - a collective reducing over a physical mesh digit, which this pass does
       not lower;
-    - a base-case operator (dft, or a strided reshape) whose assignment its
-      base case does not admit.
+    - a base-case operator (dft, or a reshape that holds a mesh digit) whose
+      assignment its base case does not admit.
 
-    Phase 0 classifies each kernel body op. A strided op that is
-    relabel-invariant (see the classification in PerDeviceLowering.cpp) is left
-    to Shardy, which lowers each dimension over its physical factors. An op with
-    a registered base case (dft), a strided reshape, a strided non-splat
-    constant, or an iota strided along its own dimension is lowered by that base
-    case. Contiguous constants and other iotas stay with Shardy.
+    Phase 0 classifies each kernel body op:
+    - a strided op that is relabel-invariant (see the classification in
+      PerDeviceLowering.cpp) is left to Shardy, which lowers each dimension
+      over its physical factors;
+    - an op with a registered base case (dft), a reshape or non-splat constant
+      that holds a mesh digit, and an iota held along its own dimension are
+      lowered by that base case;
+    - a contiguous reshape nested in a region is left to Shardy once its base
+      case admits it;
+    - splat constants and iotas held only along other dimensions stay with
+      Shardy.
 
     Failures inside phase 1's builders (Shardy lowering of a kernel body, a
     base case's lowering, a relayout whose layouts share no atoms) are not

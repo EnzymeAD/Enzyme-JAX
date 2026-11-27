@@ -199,6 +199,12 @@ struct DeclaredShardings {
       return hasInterleavedDimension(dimensions);
     });
   }
+
+  bool holdsDigit() const {
+    return llvm::any_of(factors, [](ArrayRef<SlotFactors> dimensions) {
+      return llvm::any_of(dimensions, distributed::holdsDigit);
+    });
+  }
 };
 
 DeclaredShardings
@@ -219,6 +225,9 @@ struct OpShardings {
   DeclaredShardings results;
 
   bool isStrided() const { return operands.isStrided() || results.isStrided(); }
+  bool holdsDigit() const {
+    return operands.holdsDigit() || results.holdsDigit();
+  }
 };
 
 // What a kernel's body ops, and the kernel itself, declare, each resolved once
@@ -281,13 +290,6 @@ private:
   // Boxed so that a reference stays valid as the map grows.
   DenseMap<Operation *, std::unique_ptr<OpShardings>> byOp;
 };
-
-// Whether a dimension with these factors is held by a mesh digit.
-bool holdsDigit(const SlotFactors &factors) {
-  return llvm::any_of(factors, [](const SlotFactor &factor) {
-    return factor.kind == Kind::Physical && factor.extent > 1;
-  });
-}
 
 // Whether `value`, which a consumer declares with `declared` (its factors are
 // `declaredFactors`), is declared the same way by its producer, or neither
@@ -490,12 +492,11 @@ bool checkRelabelInvariant(Operation *op, const OpShardings &shardings) {
   return true;
 }
 
-// Records `op` as lowered by `entry`, at the assignment its shardings declare.
-// Reports an error and returns false if the entry doesn't admit the
-// assignment, or the op declares unreduced axes, which the manual computation
-// around the base case can't carry.
-bool recordRewritten(Operation *op, const GrammarKindEntry *entry,
-                     KernelPlan &plan) {
+// The assignment `op`'s shardings declare. Reports an error and fails if it
+// can't be read or `entry` doesn't admit it.
+FailureOr<TermAssignment> readAdmittedAssignment(Operation *op,
+                                                 const GrammarKindEntry *entry,
+                                                 const KernelPlan &plan) {
   // The attributes come from an earlier pass, but IR written by hand may lack
   // them. Phase 1 and assignmentFromIR rely on both being present.
   for (StringRef name : {kArgumentShardings, kOutputShardings})
@@ -503,20 +504,11 @@ bool recordRewritten(Operation *op, const GrammarKindEntry *entry,
       op->emitError() << "this operator is lowered by its base case, which "
                          "needs its "
                       << name << " attribute";
-      return false;
+      return failure();
     }
-  for (StringRef name : {kArgumentShardings, kOutputShardings})
-    for (IndexedTensorShardingAttr sharding :
-         cast<IndexedTensorShardingPerValueAttr>(op->getAttr(name))
-             .getShardings())
-      if (!sharding.getUnreducedAxes().empty()) {
-        op->emitError() << "this operator is lowered by its base case, which "
-                           "doesn't carry unreduced axes";
-        return false;
-      }
   FailureOr<TermAssignment> assignment = assignmentFromIR(op, plan.reading);
   if (failed(assignment))
-    return false;
+    return failure();
   if (entry->admits && !entry->admits(op, *assignment)) {
     op->emitError() << (entry->admitsRejection.empty()
                             ? "the base case of this operator doesn't admit "
@@ -524,21 +516,44 @@ bool recordRewritten(Operation *op, const GrammarKindEntry *entry,
                               "dimension held by a mesh digit; the search "
                               "must make it local"
                             : entry->admitsRejection);
-    return false;
+    return failure();
   }
+  return assignment;
+}
+
+// Records `op` as lowered by `entry`, at the assignment its shardings declare.
+// Reports an error and returns false if the entry doesn't admit the
+// assignment, or the op declares unreduced axes, which the manual computation
+// around the base case can't carry.
+bool recordRewritten(Operation *op, const GrammarKindEntry *entry,
+                     KernelPlan &plan) {
+  // A missing attribute is reported by readAdmittedAssignment below.
+  for (StringRef name : {kArgumentShardings, kOutputShardings})
+    if (auto shardings =
+            op->getAttrOfType<IndexedTensorShardingPerValueAttr>(name))
+      for (IndexedTensorShardingAttr sharding : shardings.getShardings())
+        if (!sharding.getUnreducedAxes().empty()) {
+          op->emitError() << "this operator is lowered by its base case, "
+                             "which doesn't carry unreduced axes";
+          return false;
+        }
+  FailureOr<TermAssignment> assignment =
+      readAdmittedAssignment(op, entry, plan);
+  if (failed(assignment))
+    return false;
   plan.rewritten.push_back({op, entry, std::move(*assignment)});
   return true;
 }
 
-// The dimensions of the first result that `shardings` lists with a device-local
-// factor major to a physical one.
-SmallVector<int64_t> getStridedResultDimensions(const OpShardings &shardings) {
+// The dimensions of the first result that `shardings` lists as held by a mesh
+// digit.
+SmallVector<int64_t> getHeldResultDimensions(const OpShardings &shardings) {
   SmallVector<int64_t> dimensions;
   if (shardings.results.factors.empty())
     return dimensions;
   for (auto [dimension, factors] :
        llvm::enumerate(shardings.results.factors.front()))
-    if (isInterleaved(factors))
+    if (holdsDigit(factors))
       dimensions.push_back(dimension);
   return dimensions;
 }
@@ -547,20 +562,21 @@ SmallVector<int64_t> getStridedResultDimensions(const OpShardings &shardings) {
 // lowers it:
 // - An ordinary registered kind (dft) lowers its op when it is strided or
 //   directly in the kernel's body.
-// - A lowering-only entry (reshape, non-splat constant, iota) lowers a strided
-//   op, whose tile Shardy would take as a contiguous block, unless the entry
-//   says the strided dimensions are ones Shardy lowers correctly.
+// - A lowering-only entry (reshape, non-splat constant, iota) lowers an op
+//   that holds a mesh digit, unless the entry says Shardy lowers its held
+//   dimensions correctly on any mesh. Shardy's own lowering of these ops
+//   checks no alignment (reshape) and is right only on meshes numbered
+//   row-major (constant, iota).
 const GrammarKindEntry *
 selectBaseCase(Operation *op, const OpShardings &shardings, bool topLevel) {
-  bool strided = shardings.isStrided();
   if (const GrammarKindEntry *registered = getRegisteredBaseCase(op))
-    return strided || topLevel ? registered : nullptr;
+    return shardings.isStrided() || topLevel ? registered : nullptr;
   const GrammarKindEntry *entry =
       getGrammarRegistry(op->getContext()).lookupLoweringOnlyEntry(op);
-  if (!entry || !strided)
+  if (!entry || !shardings.holdsDigit())
     return nullptr;
   if (!entry->needsBaseCase ||
-      entry->needsBaseCase(op, getStridedResultDimensions(shardings)))
+      entry->needsBaseCase(op, getHeldResultDimensions(shardings)))
     return entry;
   return nullptr;
 }
@@ -570,7 +586,9 @@ selectBaseCase(Operation *op, const OpShardings &shardings, bool topLevel) {
 // - recorded for a base case (see selectBaseCase; a program-form term always
 //   is). It must sit directly in the kernel's body, since the device
 //   coordinates its code reads are hoisted only out of that block; or
-// - left to Shardy, which a strided op may be only if it is relabel-invariant.
+// - left to Shardy, which a strided op may be only if it is relabel-invariant,
+//   and a contiguous reshape nested in a region only if its base case admits
+//   its assignment.
 bool readBodyOp(Operation *op, KernelPlan &plan, DeclarationCache &cache) {
   const OpShardings &shardings = cache.get(op);
   if (!checkOperandsLineUp(op, shardings, cache))
@@ -585,6 +603,10 @@ bool readBodyOp(Operation *op, KernelPlan &plan, DeclarationCache &cache) {
                                       : selectBaseCase(op, shardings, topLevel);
   if (!entry)
     return !strided || checkRelabelInvariant(op, shardings);
+  // A contiguous reshape's base case reads no device coordinates, and once the
+  // entry admits its assignment, Shardy's retype emits the same code.
+  if (!topLevel && !strided && isa<stablehlo::ReshapeOp>(op))
+    return succeeded(readAdmittedAssignment(op, entry, plan));
   if (!topLevel) {
     op->emitError() << "this operator's base case must be lowered directly in "
                        "its kernel's body, not nested in a region, so that "

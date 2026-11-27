@@ -547,11 +547,11 @@ struct GrammarKindEntry {
   // What the per-device lowering reports on an op whose `admits` is false.
   // Empty means the default message.
   std::string admitsRejection;
-  // For a lowering-only entry: whether a strided op needs this entry as its
-  // base case, given the strided dimensions of its first result (empty when
-  // only operands are strided). Null means every strided op needs it. Strided
-  // ops that don't need it are left to Shardy.
-  std::function<bool(Operation *op, ArrayRef<int64_t> stridedDimensions)>
+  // For a lowering-only entry: whether an op that holds a mesh digit needs
+  // this entry as its base case, given the held dimensions of its first result
+  // (empty when only operands hold one). Null means every such op needs it.
+  // Ops that don't need it are left to Shardy.
+  std::function<bool(Operation *op, ArrayRef<int64_t> heldDimensions)>
       needsBaseCase;
 };
 
@@ -680,8 +680,8 @@ public:
   // - no recognize() or term can name the entry;
   // - the entry has no base signature and is never priced;
   // - `recognizes` picks the ops the entry lowers, and the entry sets `admits`,
-  //   `admitsRejection` and `lower`, and `needsBaseCase` when some strided ops
-  //   are left to Shardy.
+  //   `admitsRejection` and `lower`, and `needsBaseCase` when some ops that
+  //   hold a mesh digit are left to Shardy.
   using LoweringOnlyRecognizer = std::function<bool(Operation *op)>;
   void registerLoweringOnlyEntry(LoweringOnlyRecognizer recognizes,
                                  GrammarKindEntry entry);

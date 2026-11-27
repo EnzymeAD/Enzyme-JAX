@@ -61,11 +61,11 @@ void registerReshapeKind(GrammarRegistry &registry);
 void registerConstantKind(GrammarRegistry &registry);
 void registerIotaKind(GrammarRegistry &registry);
 
-// Whether an iota is strided along its own dimension, the only case Shardy
-// lowers wrongly. `stridedDimensions` are the strided dimensions of its result.
-// Used by the per-device lowering's choice of base case and by the check on
-// iotas that reach Shardy.
-bool isIotaDimensionStrided(Operation *op, ArrayRef<int64_t> stridedDimensions);
+// Whether an iota is held along its own dimension, which needs an offset per
+// device. `heldDimensions` are the held dimensions of its result. Used by the
+// per-device lowering's choice of base case and by the check on iotas that
+// reach Shardy.
+bool isIotaDimensionHeld(Operation *op, ArrayRef<int64_t> heldDimensions);
 
 // A reduction a relayout's collective carries: the mesh digits it reduces over
 // (indices into TermMesh::digits, ascending and unique) and the body that

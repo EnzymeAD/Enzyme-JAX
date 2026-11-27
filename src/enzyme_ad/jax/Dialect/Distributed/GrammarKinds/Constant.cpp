@@ -11,8 +11,7 @@ bool isNonSplatConstant(Operation *op) {
   return constant && !constant.getValue().isSplat();
 }
 
-// Lowers a dense literal whose device tile isn't one contiguous block of it,
-// where a device-local digit is major to a held one.
+// Lowers a dense literal that holds a mesh digit, on any layout and any mesh.
 //
 // The literal is viewed with one dimension per digit of its tensor. Each held
 // digit is sliced at the device's coordinate, and each device-local digit is

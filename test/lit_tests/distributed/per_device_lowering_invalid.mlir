@@ -182,7 +182,7 @@ module @negative_kernel_operand_not_per_device {
 
 // -----
 
-// A sharded dense constant Shardy can't slice, nested in a region.
+// A held dense constant nested in a region, where the coordinates its base case reads can't be hoisted.
 module @negative_dense_constant_nested {
   func.func @main() {
     return
@@ -197,7 +197,7 @@ module @negative_dense_constant_nested {
     %init = stablehlo.constant dense<0> : tensor<i32>
     %w = stablehlo.while(%i = %init) : tensor<i32>
     cond {
-      // expected-error@below {{can't slice this sharded constant: it is nested in a region}}
+      // expected-error@below {{this operator's base case must be lowered directly in its kernel's body}}
       %k = stablehlo.constant {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>} dense<[0, 2, 4, 6, 8, 10, 12, 14]> : tensor<8xi32>
       %bound = stablehlo.constant dense<3> : tensor<i32>
       %lt = stablehlo.compare LT, %i, %bound : (tensor<i32>, tensor<i32>) -> tensor<i1>
@@ -206,6 +206,34 @@ module @negative_dense_constant_nested {
       %one = stablehlo.constant dense<1> : tensor<i32>
       %next = stablehlo.add %i, %one : tensor<i32>
       stablehlo.return %next : tensor<i32>
+    }
+    distributed.DistributedYield (%w : tensor<i32>)
+  }
+}
+
+// -----
+
+// A held iota along its own dimension nested in a region, where the coordinates its base case reads can't be hoisted.
+module @negative_iota_held_dimension_nested {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %axes = distributed.GetPhysicalMeshAxes @physical_mesh : !distributed.physical_comm_axis<2, 1>
+  %factor = axis.factor %axes : !distributed.physical_comm_axis<2, 1><2, 1>
+  %group = axis.product (%factor : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %r = distributed.DistributedKernel () #distributed.indexed_tensor_sharding_per_value<[]>
+    -> (tensor<i32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [] : unreduced_axes = []>]>
+    axes (%group : !axis.factor_group<2>) {
+    %init = stablehlo.constant dense<0> : tensor<i32>
+    %w = stablehlo.while(%i = %init) : tensor<i32>
+    cond {
+      %t = stablehlo.constant dense<true> : tensor<i1>
+      stablehlo.return %t : tensor<i1>
+    } do {
+      // expected-error@below {{this operator's base case must be lowered directly in its kernel's body}}
+      %k = stablehlo.iota dim = 0 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>} : tensor<8xi32>
+      stablehlo.return %i : tensor<i32>
     }
     distributed.DistributedYield (%w : tensor<i32>)
   }
@@ -388,6 +416,66 @@ module @negative_reshape_digits_differ {
     // expected-error@below {{the digits of this reshape's operand and result don't line up, so one device's tile isn't a reshape of its operand's}}
     %r0 = stablehlo.reshape %arg0 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[2], [0, 1]] : unreduced_axes = []>]>} : (tensor<32xf32>) -> tensor<8x4xf32>
     distributed.DistributedYield (%r0 : tensor<8x4xf32>)
+  }
+}
+
+// -----
+
+// A contiguous reshape whose held digit is minor in its operand and major in its result is rejected.
+module @negative_reshape_contiguous_digits_differ {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<4, 1>
+  %f4 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <4, 1>
+  %local_axis = distributed.DeviceLocalAxis 4 : !distributed.device_local_axis<4>
+  %l4 = axis.factor %local_axis : !distributed.device_local_axis<4> <4, 1>
+  %slot_local = axis.product (%l4 : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>)
+  %slot_held = axis.product (%f4 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>)
+  %g_in = stablehlo.constant dense<1.0> : tensor<4x4xf32>
+  %in = distributed.CastGlobalToLocal %g_in axes (%slot_local : !axis.factor_group<4>, %slot_held : !axis.factor_group<4>) : tensor<4x4xf32> -> tensor<1x1xf32>
+  %r = distributed.DistributedKernel (%in : tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    -> (tensor<1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1, 0]] : unreduced_axes = []>]>
+    axes (%slot_local : !axis.factor_group<4>, %slot_held : !axis.factor_group<4>) {
+  ^bb0(%arg0: tensor<4x4xf32>):
+    // expected-error@below {{the digits of this reshape's operand and result don't line up, so one device's tile isn't a reshape of its operand's}}
+    %r0 = stablehlo.reshape %arg0 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1, 0]] : unreduced_axes = []>]>} : (tensor<4x4xf32>) -> tensor<16xf32>
+    distributed.DistributedYield (%r0 : tensor<16xf32>)
+  }
+}
+
+// -----
+
+// A misaligned contiguous reshape nested in a region fails its base case's admission check.
+module @negative_reshape_contiguous_digits_differ_nested {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<4, 1>
+  %f4 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <4, 1>
+  %local_axis = distributed.DeviceLocalAxis 4 : !distributed.device_local_axis<4>
+  %l4 = axis.factor %local_axis : !distributed.device_local_axis<4> <4, 1>
+  %slot_local = axis.product (%l4 : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>)
+  %slot_held = axis.product (%f4 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>)
+  %g_in = stablehlo.constant dense<1.0> : tensor<4x4xf32>
+  %in = distributed.CastGlobalToLocal %g_in axes (%slot_local : !axis.factor_group<4>, %slot_held : !axis.factor_group<4>) : tensor<4x4xf32> -> tensor<1x1xf32>
+  %r = distributed.DistributedKernel (%in : tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    -> (tensor<i32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [] : unreduced_axes = []>]>
+    axes (%slot_local : !axis.factor_group<4>, %slot_held : !axis.factor_group<4>) {
+  ^bb0(%arg0: tensor<4x4xf32>):
+    %init = stablehlo.constant dense<0> : tensor<i32>
+    %w = stablehlo.while(%i = %init) : tensor<i32>
+    cond {
+      %t = stablehlo.constant dense<true> : tensor<i1>
+      stablehlo.return %t : tensor<i1>
+    } do {
+      // expected-error@below {{the digits of this reshape's operand and result don't line up, so one device's tile isn't a reshape of its operand's}}
+      %r0 = stablehlo.reshape %arg0 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1, 0]] : unreduced_axes = []>]>} : (tensor<4x4xf32>) -> tensor<16xf32>
+      stablehlo.return %i : tensor<i32>
+    }
+    distributed.DistributedYield (%w : tensor<i32>)
   }
 }
 
@@ -661,6 +749,41 @@ module @negative_base_case_without_shardings {
 
 // -----
 
+// A contiguous reshape nested in a region without its argument shardings is rejected.
+module @negative_base_case_nested_without_shardings {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<4, 1>
+  %f4 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <4, 1>
+  %local_axis = distributed.DeviceLocalAxis 4 : !distributed.device_local_axis<4>
+  %l4 = axis.factor %local_axis : !distributed.device_local_axis<4> <4, 1>
+  %slot_held = axis.product (%f4 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>)
+  %slot_local = axis.product (%l4 : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>)
+  %group_in = axis.product (%f4 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>, %l4 : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>)
+  %g_in = stablehlo.constant dense<1.0> : tensor<16xf32>
+  %in = distributed.CastGlobalToLocal %g_in axes (%group_in : !axis.factor_group<16>) : tensor<16xf32> -> tensor<1xf32>
+  %r = distributed.DistributedKernel (%in : tensor<1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
+    -> (tensor<i32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [] : unreduced_axes = []>]>
+    axes (%slot_held : !axis.factor_group<4>, %slot_local : !axis.factor_group<4>) {
+  ^bb0(%arg0: tensor<16xf32>):
+    %init = stablehlo.constant dense<0> : tensor<i32>
+    %w = stablehlo.while(%i = %init) : tensor<i32>
+    cond {
+      %t = stablehlo.constant dense<true> : tensor<i1>
+      stablehlo.return %t : tensor<i1>
+    } do {
+      // expected-error@below {{this operator is lowered by its base case, which needs its distributed.argument_shardings attribute}}
+      %r0 = stablehlo.reshape %arg0 {distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>} : (tensor<16xf32>) -> tensor<4x4xf32>
+      stablehlo.return %i : tensor<i32>
+    }
+    distributed.DistributedYield (%w : tensor<i32>)
+  }
+}
+
+// -----
+
 // A strided base case nested in a loop body is rejected.
 module @negative_strided_constant_nested_in_region {
   func.func @main() {
@@ -787,28 +910,6 @@ module @negative_strided_entry_argument_used_globally {
     %local = distributed.CastGlobalToLocal %arg0 axes (%group : !axis.factor_group<4>) : tensor<8xf32> -> tensor<2xf32>
     distributed.DistributedYield (%arg0 : tensor<8xf32>)
   }) : (!axis.factor_group<4>) -> ()
-}
-
-// -----
-
-// A dense literal can only be sliced per device on a mesh whose device ids are
-// row-major over its axes, so a sharded dense constant on a strided physical
-// axis is rejected.
-module @negative_constant_without_device_numbering {
-  func.func @main() {
-    return
-  }
-  distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>]
-  %axes = distributed.GetPhysicalMeshAxes @physical_mesh : !distributed.physical_comm_axis<2, 2>
-  %factor = axis.factor %axes : !distributed.physical_comm_axis<2, 2><2, 1>
-  %group = axis.product (%factor : !axis.axis_factor<!distributed.physical_comm_axis<2, 2>, 2, 1>)
-  %r = distributed.DistributedKernel () #distributed.indexed_tensor_sharding_per_value<[]>
-    -> (tensor<4xi32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
-    axes (%group : !axis.factor_group<2>) {
-    // expected-error@below {{can't slice this sharded constant: its kernel's mesh has no device numbering to pick its tile by}}
-    %c = stablehlo.constant {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>} dense<[0, 1, 2, 3, 4, 5, 6, 7]> : tensor<8xi32>
-    distributed.DistributedYield (%c : tensor<8xi32>)
-  }
 }
 
 // -----

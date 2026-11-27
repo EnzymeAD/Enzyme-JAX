@@ -82,9 +82,6 @@ splitPartitioningAxesByShardability(DistributedKernelOp kernelOp,
 struct KernelMesh {
   llvm::SmallVector<mlir::sdy::MeshAxisAttr> axes;
   llvm::SmallVector<llvm::SmallVector<mlir::sdy::AxisRefAttr>> slotAxes;
-  // Whether stablehlo.partition_id, decoded row-major over `axes`, gives each
-  // device's real position on this mesh. False for a synthetic mesh.
-  bool hasRealDeviceNumbering = false;
 
   bool isShardable(int64_t slot) const { return !slotAxes[slot].empty(); }
 };
@@ -160,7 +157,6 @@ buildPhysicalKernelMesh(DistributedKernelOp kernelOp,
   }
 
   KernelMesh mesh;
-  mesh.hasRealDeviceNumbering = true;
   mesh.slotAxes.resize(shardableParts.size());
   llvm::DenseMap<Value, mlir::sdy::AxisRefAttr> atomOfFactor;
   for (auto [axisIndex, axisType] : llvm::enumerate(physicalAxes)) {
@@ -488,22 +484,22 @@ getDeclaredDimensionFactors(IndexedTensorShardingAttr sharding,
   return dimensionFactors;
 }
 
-// The dimensions of a tensor declared with `sharding` whose factors are
-// interleaved (see hasInterleavedDimension). This is the Shardy side's
-// counterpart of the per-device pass's strided reading; it classifies factors
-// by shardability, which is all the Shardy side knows.
+// The dimensions of a tensor declared with `sharding` that hold a mesh digit
+// (see holdsDigit). This is the Shardy side's counterpart of the per-device
+// pass's reading; it classifies factors by shardability, which is all the
+// Shardy side knows.
 [[maybe_unused]] static SmallVector<int64_t>
-getInterleavedDimensions(IndexedTensorShardingAttr sharding,
-                         DistributedKernelOp kernelOp) {
-  SmallVector<int64_t> interleaved;
+getHeldDimensions(IndexedTensorShardingAttr sharding,
+                  DistributedKernelOp kernelOp) {
+  SmallVector<int64_t> held;
   for (int64_t dimension = 0, rank = sharding.getDimPartitioningAxes().size();
        dimension < rank; ++dimension) {
     SlotFactors factors =
         getDeclaredDimensionFactors(sharding, dimension, kernelOp);
-    if (isInterleaved(factors))
-      interleaved.push_back(dimension);
+    if (holdsDigit(factors))
+      held.push_back(dimension);
   }
-  return interleaved;
+  return held;
 }
 
 // The sharding a body op declares for its first result. The Shardy module's own
@@ -516,9 +512,11 @@ static IndexedTensorShardingAttr getDeclaredResultSharding(Operation *op) {
 }
 
 // Shardy's ConvertGlobalToLocal gives an iota that is divided along its own
-// dimension the offset of the device's contiguous block, which is the wrong
-// values when the dimension is interleaved. The per-device lowering sends every
-// such iota to its base case before Shardy sees the kernel, so none remains in
+// dimension the offset of the device's contiguous block, read from a table
+// indexed by stablehlo.partition_id. That offset is wrong when the dimension is
+// interleaved, or on a synthetic mesh, whose partition_id isn't the device's
+// real position. The per-device lowering sends every iota held along its own
+// dimension to its base case before Shardy sees the kernel, so none remains in
 // the Shardy module. Returns whether that holds.
 [[maybe_unused]] static bool iotasAreLowerable(ModuleOp shardyModule,
                                                DistributedKernelOp kernelOp) {
@@ -527,81 +525,40 @@ static IndexedTensorShardingAttr getDeclaredResultSharding(Operation *op) {
     // Only an iota with a sharding is lowered by Shardy as a sharded one.
     if (!mlir::sdy::getSharding(iota.getResult()))
       return;
-    SmallVector<int64_t> interleaved =
-        getInterleavedDimensions(getDeclaredResultSharding(iota), kernelOp);
-    ok &= !isIotaDimensionStrided(iota, interleaved);
+    SmallVector<int64_t> held =
+        getHeldDimensions(getDeclaredResultSharding(iota), kernelOp);
+    ok &= !isIotaDimensionHeld(iota, held);
   });
   return ok;
 }
 
-static void
-assertNotInterleaved([[maybe_unused]] Operation *op,
-                     [[maybe_unused]] DistributedKernelOp kernelOp) {
-  assert(getInterleavedDimensions(getDeclaredResultSharding(op), kernelOp)
-             .empty() &&
-         "the per-device lowering lowers interleaved constants itself");
-}
-
 // Shardy's ConvertGlobalToLocal lowers a constant by its sharding only when it
-// is an sdy.constant: a splat becomes a local splat, and a dense literal
-// becomes the global literal plus a dynamic_slice of the device's tile, offset
-// by stablehlo.partition_id. A stablehlo.constant is only retyped, keeping the
-// global literal, so every sharded constant (one whose local type differs from
-// its global type) must be converted or rejected:
-// - a splat is converted wherever it is and on any mesh: its lowering does
-//   not depend on which device runs it;
-// - a dense literal is converted only on a mesh with real device numbering,
-//   where partition_id decodes to the device's real position (on a synthetic
-//   mesh the slice would take the wrong tile), and only directly in the kernel
-//   body, where HoistKernelPartitionId can hoist the partition_id the slice
-//   reads;
-// - a dense literal whose tile isn't one contiguous block of it (a factor that
-//   stays on the device major to a shardable one in some dimension) is an
-//   error, since Shardy's slice takes a contiguous block;
-// - any other dense literal is an error. Verification is no backstop, since
-//   the search lowers candidates with the verifier off.
+// is an sdy.constant, and a stablehlo.constant is only retyped, keeping the
+// global literal. So every sharded splat (one whose local type differs from its
+// global type) becomes an sdy.constant, which ConvertGlobalToLocal lowers to a
+// local splat on any mesh and wherever it sits. A sharded dense literal never
+// reaches here: it holds a mesh digit, so the per-device lowering lowers it
+// with its base case or rejects it.
 //
 // The sdy.constant copies every attribute so ConvertGlobalToLocal can read its
 // sdy.sharding; the constant ConvertGlobalToLocal emits in its place carries
 // none of them.
-static LogicalResult
-convertConstantsToShardy(ModuleOp shardyModule, const KernelMesh &mesh,
-                         [[maybe_unused]] DistributedKernelOp kernelOp) {
+static void convertConstantsToShardy(ModuleOp shardyModule,
+                                     const KernelMesh &mesh) {
   auto shardyFunc = shardyModule.lookupSymbol<func::FuncOp>("kernel");
   assert(shardyFunc && "buildKernelBodyModule always builds @kernel");
-  Block &body = shardyFunc.getBody().front();
   auto meshAttr =
       mlir::sdy::MeshAttr::get(shardyModule.getContext(), mesh.axes);
-  bool allConverted = true;
   llvm::SmallVector<stablehlo::ConstantOp> constants;
   shardyFunc.walk([&](stablehlo::ConstantOp constant) {
     mlir::sdy::TensorShardingAttr sharding =
         mlir::sdy::getSharding(constant.getResult());
     auto globalType = cast<RankedTensorType>(constant.getType());
     if (!sharding ||
-        sharding.getLocalTensorType(globalType, meshAttr) == globalType) {
+        sharding.getLocalTensorType(globalType, meshAttr) == globalType)
       return;
-    }
-    if (constant.getValue().isSplat()) {
-      constants.push_back(constant);
-      return;
-    }
-    assertNotInterleaved(constant, kernelOp);
-    if (!mesh.hasRealDeviceNumbering) {
-      constant.emitError()
-          << "can't slice this sharded constant: "
-             "its kernel's mesh has no device numbering to pick its tile by";
-      allConverted = false;
-      return;
-    }
-    if (constant->getBlock() != &body) {
-      constant.emitError()
-          << "can't slice this sharded constant: "
-             "it is nested in a region, where the partition_id its slice "
-             "reads can't be hoisted out of the kernel";
-      allConverted = false;
-      return;
-    }
+    assert(constant.getValue().isSplat() &&
+           "the per-device lowering lowers held dense constants itself");
     constants.push_back(constant);
   });
   for (stablehlo::ConstantOp constant : constants) {
@@ -612,7 +569,6 @@ convertConstantsToShardy(ModuleOp shardyModule, const KernelMesh &mesh,
     constant.replaceAllUsesWith(replacement.getResult());
     constant.erase();
   }
-  return success(allConverted);
 }
 
 /**
@@ -929,16 +885,14 @@ lowerKernelBodyThroughShardy(DistributedKernelOp kernelOp,
     return failure();
   ModuleOp shardyModule = *shardyModuleOrFailure;
   constructShardyAttributes(kernelOp, shardyModule, mesh);
-  bool bodyLowerable =
-      succeeded(convertConstantsToShardy(shardyModule, mesh, kernelOp));
+  convertConstantsToShardy(shardyModule, mesh);
   assert(iotasAreLowerable(shardyModule, kernelOp) &&
-         "the per-device lowering lowers interleaved iotas itself");
+         "the per-device lowering lowers held iotas itself");
   if (options.dumpShardyModules) {
     llvm::dbgs() << "Dumping Shardy module:\n";
     llvm::dbgs() << shardyModule << "\n";
   }
   bool lowered =
-      bodyLowerable &&
       succeeded(runShardyLowering(shardyModule, options.verifyShardyLowering));
   stripPlaceholderAllReduces(shardyModule);
   if (options.dumpLoweredModules) {

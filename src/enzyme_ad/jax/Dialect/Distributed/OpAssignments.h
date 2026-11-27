@@ -77,6 +77,10 @@ bool hasInterleavedDimension(ArrayRef<SlotFactors> dimensionFactors);
 // above 1 before a physical factor of extent above 1.
 bool isInterleaved(const SlotFactors &factors);
 
+// Whether a dimension with these factors is held by a mesh digit: it has a
+// physical factor of extent above 1.
+bool holdsDigit(const SlotFactors &factors);
+
 // Re-lays out a global tensor between its declared view and its physical-major
 // view, in which each dimension lists its physical factors before its
 // device-local ones, each group keeping its relative order. `toPhysicalMajor`

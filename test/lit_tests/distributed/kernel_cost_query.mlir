@@ -67,8 +67,8 @@ func.func @main() {
 }
 
 // The same constant with the digit major to the device-local factor: the
-// slot's local digit structure differs, so this misses, and lowers to a
-// contiguous slice that costs less.
+// slot's local digit structure differs, so this misses. Its base case slices
+// it the same way, at the same cost.
 %f0_contiguous = axis.factor %p#0 : !distributed.physical_comm_axis<2, 2> <2, 1>
 %l_contiguous_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
 %l_contiguous = axis.factor %l_contiguous_axis : !distributed.device_local_axis<2> <2, 1>
@@ -76,11 +76,13 @@ func.func @main() {
 // LATENCY: distributed.DistributedKernel
 // LATENCY: stablehlo.convert {{.*}}distributed.latency = 1.200000e+00
 // LATENCY-NOT: distributed.latency = {{[1-9]}}
-// LATENCY: stablehlo.dynamic_slice {{.*}}distributed.latency = 4.800000e+00
+// LATENCY: stablehlo.divide {{.*}}distributed.latency = 2.400000e+00
 // LATENCY-NOT: distributed.latency = {{[1-9]}}
-// LATENCY: stablehlo.dynamic_slice {{.*}}distributed.latency = 5.600000e+00
+// LATENCY: stablehlo.remainder {{.*}}distributed.latency = 2.400000e+00
 // LATENCY-NOT: distributed.latency = {{[1-9]}}
-// COST: remark: kernel cost 11.600 slots [d0:2 L2]{{$}}
+// LATENCY: stablehlo.dynamic_slice {{.*}}distributed.latency = 7.200000e+00
+// LATENCY-NOT: distributed.latency = {{[1-9]}}
+// COST: remark: kernel cost 13.200 slots [d0:2 L2]{{$}}
 %contiguous_axis0 = distributed.DistributedKernel () #distributed.indexed_tensor_sharding_per_value<[]>
   -> (tensor<2xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
   axes (%slot_contiguous : !axis.factor_group<4>) {
