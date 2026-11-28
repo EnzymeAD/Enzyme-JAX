@@ -190,7 +190,7 @@ TEST(CollectiveMemoKey, DivisibilityIsByTheProductOfTheExtents) {
   for (CollectiveBuilder *builder : {&six, &eight}) {
     MeshCostParams params = builder->params({725, 725}, {2000, 2000}, 2000);
     Mask mask = maskFromNormalized(builder->collective);
-    ASSERT_FALSE(isExactClass(mask));
+    ASSERT_FALSE(isGreedyClass(mask));
     std::optional<int64_t> price =
         memo.price(mask, bindingOf(builder->collective, params),
                    builder->collective.payloadBytes);
@@ -221,7 +221,7 @@ TEST(CollectiveMemoMask, IdleDigitsAreDroppedUnlessAConjugationCouldUseThem) {
   EXPECT_EQ(maskFromNormalized(withLargeIdle.collective).digits.size(), 2u);
 }
 
-TEST(CollectiveMemoMask, ExactClass) {
+TEST(CollectiveMemoMask, GreedyClass) {
   CollectiveBuilder oneReduction(1024), twoReductions(1024), freeDigit(1024),
       relayout(1024);
   oneReduction.allReduce(2);
@@ -231,10 +231,10 @@ TEST(CollectiveMemoMask, ExactClass) {
   freeDigit.idle(4);
   relayout.allToAll(2);
   relayout.allToAll(4);
-  EXPECT_FALSE(isExactClass(maskFromNormalized(oneReduction.collective)));
-  EXPECT_TRUE(isExactClass(maskFromNormalized(twoReductions.collective)));
-  EXPECT_TRUE(isExactClass(maskFromNormalized(freeDigit.collective)));
-  EXPECT_FALSE(isExactClass(maskFromNormalized(relayout.collective)));
+  EXPECT_FALSE(isGreedyClass(maskFromNormalized(oneReduction.collective)));
+  EXPECT_TRUE(isGreedyClass(maskFromNormalized(twoReductions.collective)));
+  EXPECT_TRUE(isGreedyClass(maskFromNormalized(freeDigit.collective)));
+  EXPECT_FALSE(isGreedyClass(maskFromNormalized(relayout.collective)));
 }
 
 TEST(CollectiveMemoFrontier, AnAllGatherHasOnePlan) {
@@ -280,7 +280,7 @@ TEST(CollectiveMemoEvaluate, MatchesPlanOutsideTheSample) {
       MeshCostParams params =
           builder.params(net.bandwidth, net.latency, net.launch);
       Mask mask = maskFromNormalized(builder.collective);
-      ASSERT_FALSE(isExactClass(mask));
+      ASSERT_FALSE(isGreedyClass(mask));
       std::optional<int64_t> price =
           memo.price(mask, bindingOf(builder.collective, params),
                      builder.collective.payloadBytes);
@@ -317,7 +317,7 @@ TEST(CollectiveMemoEvaluate, ConjugationNeedsAFasterAxis) {
   builder.allReduce(3);
   builder.idle(3);
   Mask mask = maskFromNormalized(builder.collective);
-  ASSERT_FALSE(isExactClass(mask));
+  ASSERT_FALSE(isGreedyClass(mask));
   int64_t payloadBytes = builder.collective.payloadBytes;
 
   // Axis 0 holds the reduced digit, axis 1 the idle one.
@@ -346,15 +346,16 @@ TEST(CollectiveMemoEvaluate, ConjugationNeedsAFasterAxis) {
   EXPECT_FALSE(
       evaluate(frontier, inCanonicalOrder(slowerBinding), payloadBytes));
 
-  // Through the memo, a frontier with nothing legal falls back to exact().
+  // Through the memo, a frontier with nothing legal falls back to
+  // greedyPrice().
   cache.insertCollectiveFrontier("test", canonicalMask.key, frontier);
   std::optional<int64_t> price = memo.price(mask, slowerBinding, payloadBytes);
   ASSERT_TRUE(price);
-  EXPECT_EQ(*price, exact(mask, slowerBinding, payloadBytes));
-  EXPECT_EQ(memo.stats().exactPrices, 1u);
+  EXPECT_EQ(*price, greedyPrice(mask, slowerBinding, payloadBytes));
+  EXPECT_EQ(memo.stats().greedyPrices, 1u);
 }
 
-TEST(CollectiveMemoEvaluate, ExactClassUsesTheGreedyOrderer) {
+TEST(CollectiveMemoEvaluate, GreedyClassUsesTheGreedyOrderer) {
   CostCache cache;
   CollectiveMemo memo(cache, "test");
   CollectiveBuilder builder(1 << 16);
@@ -362,15 +363,16 @@ TEST(CollectiveMemoEvaluate, ExactClassUsesTheGreedyOrderer) {
   builder.allReduce(4);
   MeshCostParams params = builder.params({80, 30}, {1500, 6000}, 3000);
   Mask mask = maskFromNormalized(builder.collective);
-  ASSERT_TRUE(isExactClass(mask));
+  ASSERT_TRUE(isGreedyClass(mask));
   CostBinding binding = bindingOf(builder.collective, params);
   std::optional<int64_t> price =
       memo.price(mask, binding, builder.collective.payloadBytes);
   ASSERT_TRUE(price);
-  EXPECT_EQ(*price, exact(mask, binding, builder.collective.payloadBytes));
+  EXPECT_EQ(*price,
+            greedyPrice(mask, binding, builder.collective.payloadBytes));
   int64_t reference = planned(builder.collective, params);
   EXPECT_NEAR(double(*price), double(reference), 1e-3 * reference);
-  EXPECT_EQ(memo.stats().exactPrices, 1u);
+  EXPECT_EQ(memo.stats().greedyPrices, 1u);
   EXPECT_EQ(memo.stats().builds, 0u);
 }
 

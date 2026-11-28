@@ -4,7 +4,7 @@
 // The collective memo prices each collective at its mesh's own parameters as
 // the decomposer does: plan= is the exact decomposer's chain duration, memo=
 // the memo's price from a frontier built at other bindings (frontier class) or
-// from the greedy orderer at this one (exact class). Every case here agrees.
+// from the greedy orderer at this one (greedy class). Every case here agrees.
 // Without report-all only a collective whose relative error exceeds the
 // tolerance is reported; a negative tolerance reports all of them as
 // mismatches, which shows the remark.
@@ -174,8 +174,8 @@ module @c3 {
 }
 // -----
 
-// Exact class: several reduced digits.
-// CHECK: class=exact plan=[[PLAN:[0-9]+]] memo=[[PLAN]] relative-error=0.000000
+// Greedy class: several reduced digits.
+// CHECK: class=greedy plan=[[PLAN:[0-9]+]] memo=[[PLAN]] relative-error=0.000000
 module @c4 {
   distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [4.000000e+11, 1.000000e+10, 1.000000e+10], axis_latencies = [1.000000e-06, 5.000000e-06, 5.000000e-06], launch_latency = 5.000000e-06}
   func.func @main() { return }
@@ -222,8 +222,8 @@ module @c4 {
 }
 // -----
 
-// Exact class: a free digit of extent 4 that a conjugation can swap onto.
-// CHECK: class=exact plan=[[PLAN:[0-9]+]] memo=[[PLAN]] relative-error=0.000000
+// Greedy class: a free digit of extent 4 that a conjugation can swap onto.
+// CHECK: class=greedy plan=[[PLAN:[0-9]+]] memo=[[PLAN]] relative-error=0.000000
 module @c5 {
   distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>] {axis_bandwidths = [2.000000e+10, 3.000000e+11], axis_latencies = [5.000000e-06, 2.000000e-06], launch_latency = 4.000000e-06}
   func.func @main() { return }

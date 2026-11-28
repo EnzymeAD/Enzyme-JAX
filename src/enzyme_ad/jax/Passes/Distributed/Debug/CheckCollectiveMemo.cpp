@@ -54,11 +54,11 @@ struct CheckCollectiveMemoPass
 
       Mask mask = maskFromNormalized(normalized);
       CostBinding binding = bindingOf(normalized, params);
-      bool exactClass = isExactClass(mask);
+      bool greedyClass = isGreedyClass(mask);
       std::optional<int64_t> priced =
           memo.price(mask, binding, normalized.payloadBytes);
       ++numChecked;
-      ++(exactClass ? numExactClass : numFrontierClass);
+      ++(greedyClass ? numGreedyClass : numFrontierClass);
       if (!priced) {
         ++numMismatches;
         collective->emitRemark()
@@ -79,7 +79,7 @@ struct CheckCollectiveMemoPass
       collective->emitRemark()
           << "check-collective-memo: " << (mismatch ? "mismatch " : "")
           << "key=" << canonical(mask)
-          << " class=" << (exactClass ? "exact" : "frontier")
+          << " class=" << (greedyClass ? "greedy" : "frontier")
           << " plan=" << planned << " memo=" << *priced
           << " relative-error=" << errorText;
     });

@@ -1169,8 +1169,10 @@ def PrintCollectivePlanPass
            "only">,
     Option<"kOrder", "k-order", "int64_t", "-1",
            "With chain: run the heuristic step orderer, expanding only the "
-           "top N candidates of the lowest size tier at each state (N = 1 is "
-           "greedy); negative leaves the orderer off (exact search)">,
+           "top N ranked candidates at each state (N = 1 is greedy). It ranks "
+           "the lowest size tier, a higher-tier group that a lowest-tier step "
+           "contests (right after that step), then steps that make a waiting "
+           "unit ready; negative leaves the orderer off (exact search)">,
     Option<"kVariant", "k-variant", "int64_t", "-1",
            "With chain: keep only the top N non-baseline variants of each "
            "component; negative leaves it unlimited. Enables the orderer's "
@@ -1227,7 +1229,7 @@ def CheckCollectiveMemoPass
     differs from the plan's by more than `tolerance`, relatively, gets a
     remark with both prices and the relative error. With report-all, every
     collective gets a remark with its canonical key, the class that priced it
-    (frontier or exact), both prices and the relative error. The IR is left
+    (frontier or greedy), both prices and the relative error. The IR is left
     unchanged.
 
     Frontiers are memoised in the context's CostCache, so a mask seen before is
@@ -1248,7 +1250,7 @@ def CheckCollectiveMemoPass
               "Collectives priced by both the decomposer and the memo">,
     Statistic<"numFrontierClass", "frontier-class",
               "Collectives priced from a frontier">,
-    Statistic<"numExactClass", "exact-class",
+    Statistic<"numGreedyClass", "greedy-class",
               "Collectives priced by the greedy orderer">,
     Statistic<"numMismatches", "mismatches",
               "Collectives whose memo price is off by more than the tolerance">,

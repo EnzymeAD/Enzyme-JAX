@@ -363,7 +363,7 @@ CanonicalMask canonicalize(const Mask &mask) {
 
 Key canonical(const Mask &mask) { return canonicalize(mask).key; }
 
-bool isExactClass(const Mask &mask) {
+bool isGreedyClass(const Mask &mask) {
   size_t reduced = 0;
   for (const MaskDigit &digit : mask.digits) {
     if (digit.in.kind == RoleKind::Reduced)
@@ -673,8 +673,8 @@ std::optional<int64_t> samplePayloadBytes(const Mask &mask,
 
 } // namespace
 
-std::optional<int64_t> exact(const Mask &mask, const CostBinding &binding,
-                             int64_t payloadBytes) {
+std::optional<int64_t> greedyPrice(const Mask &mask, const CostBinding &binding,
+                                   int64_t payloadBytes) {
   Instance instance = instantiate(mask, binding, payloadBytes);
   PlanOptions options;
   options.budget = PlanBudget{};
@@ -823,9 +823,9 @@ std::optional<int64_t> CollectiveMemo::price(const Mask &mask,
          (payloadBytes / mask.elementBytes) % divisibilityModulus(mask) ==
              mask.divisibility &&
          "the payload must be in the mask's divisibility class");
-  if (isExactClass(mask)) {
-    ++counters.exactPrices;
-    return exact(mask, binding, payloadBytes);
+  if (isGreedyClass(mask)) {
+    ++counters.greedyPrices;
+    return greedyPrice(mask, binding, payloadBytes);
   }
   CanonicalMask canonicalMask = canonicalize(mask);
   CostBinding canonicalBinding = binding;
@@ -849,8 +849,8 @@ std::optional<int64_t> CollectiveMemo::price(const Mask &mask,
   if (priced)
     return priced;
   // Every plan of the frontier is illegal at this binding.
-  ++counters.exactPrices;
-  return exact(mask, binding, payloadBytes);
+  ++counters.greedyPrices;
+  return greedyPrice(mask, binding, payloadBytes);
 }
 
 std::optional<int64_t> CollectiveMemo::evaluate(const Key &key,

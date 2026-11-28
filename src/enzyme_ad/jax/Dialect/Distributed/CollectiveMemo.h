@@ -42,8 +42,8 @@ namespace mlir::enzyme::distributed {
 // ---------------------------------
 // With several reduced digits, or a free digit that a conjugation can swap
 // onto, the sampled frontier can miss a chain, so such masks (see
-// isExactClass) are priced by exact(), the decomposer's greedy orderer at the
-// binding. Elsewhere the error is a target that the
+// isGreedyClass) are priced by greedyPrice(), the decomposer's greedy orderer
+// at the binding. Elsewhere the error is a target that the
 // distributed-check-collective-memo pass measures against plan(); it is not
 // bounded.
 
@@ -138,9 +138,10 @@ struct CanonicalMask {
 CanonicalMask canonicalize(const Mask &mask);
 Key canonical(const Mask &mask);
 
-// Masks the sampled frontier can miss, priced by exact(): two or more reduced
-// digits, a replicated digit of extent 4 or more, more than five digits.
-bool isExactClass(const Mask &mask);
+// Masks the sampled frontier can miss, priced by greedyPrice(): two or more
+// reduced digits, a replicated digit of extent 4 or more, more than five
+// digits.
+bool isGreedyClass(const Mask &mask);
 
 // The binding of `collective` under `params`, with digits numbered as in
 // maskFromNormalized(collective).
@@ -150,8 +151,8 @@ CostBinding bindingOf(const NormalizedCollective &collective,
 // What the decomposer's greedy orderer (PlanBudget::kOrder = 1) says the
 // collective costs at `binding` and payload `payloadBytes`, in ns. nullopt
 // when it cannot be planned.
-std::optional<int64_t> exact(const Mask &mask, const CostBinding &binding,
-                             int64_t payloadBytes);
+std::optional<int64_t> greedyPrice(const Mask &mask, const CostBinding &binding,
+                                   int64_t payloadBytes);
 
 // The plan() of `mask` at `binding` and payload `payloadBytes` as a symbolic
 // plan over the digits of `mask`; nullopt when it cannot be planned.
@@ -181,8 +182,8 @@ public:
     // frontier.
     uint64_t hits = 0;
     uint64_t builds = 0;
-    // Prices answered by exact().
-    uint64_t exactPrices = 0;
+    // Prices answered by greedyPrice().
+    uint64_t greedyPrices = 0;
     // Plans summed over built frontiers, and the largest frontier built.
     uint64_t builtPlans = 0;
     uint64_t largestFrontier = 0;
@@ -192,9 +193,9 @@ public:
       : cache(cache), target(std::move(target)) {}
 
   // The cost of `mask` at `binding` (digits numbered as in `mask`) and
-  // payload: exact() for the exact class, else the memoised frontier, or
-  // exact() when no plan of the frontier is legal at the binding. nullopt when
-  // it cannot be planned.
+  // payload: greedyPrice() for the greedy class, else the memoised frontier, or
+  // greedyPrice() when no plan of the frontier is legal at the binding.
+  // nullopt when it cannot be planned.
   std::optional<int64_t> price(const Mask &mask, const CostBinding &binding,
                                int64_t payloadBytes);
 

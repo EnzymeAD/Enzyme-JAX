@@ -69,10 +69,11 @@ namespace mlir::enzyme::distributed {
 //       all-reduce never waits, so dependent units may share those groups. With
 //       at most four eligible units of one kind on one axis, every subset is a
 //       candidate alongside the single atoms, since a slice run between two
-//       steps shrinks the second one's payload. With more, and under a
-//       PlanBudget, only the single atoms and the largest dividing group are
-//       offered, to keep the candidate count linear. Slices are never grouped,
-//       and a peel (D17) stays single-atom.
+//       steps shrinks the second one's payload. With more, only the single
+//       atoms and the largest dividing group are offered, to keep the
+//       candidate count linear. Under a PlanBudget the orderer ranks these
+//       groups by the time they save (see PlanBudget::kOrder). Slices are never
+//       grouped, and a peel (D17) stays single-atom.
 //   D2  Local slices communicate nothing, only shrink the payload, so they
 //       are applied as soon as they are available and never branch. Tile
 //       atoms paired with tile atoms of the other side are relabelings of
@@ -261,14 +262,19 @@ using CandidateFilter =
 struct PlanBudget {
   static constexpr size_t kUnlimited = std::numeric_limits<size_t>::max();
 
-  // At each decomposer state with more than one candidate step, restrict the
-  // candidates to the lowest nonempty size-class tier (shrink, neutral,
-  // expand), rank the survivors by the Smith's-rule soft score, and keep only
-  // the top kOrder of them. kOrder = 1 is pure greedy (values below 1 act as
-  // 1); kOrder = kUnlimited still applies the tier restriction (tiers are never
-  // optional once a budget is supplied) but otherwise keeps every candidate,
-  // which reproduces the exact DP's cost on every case the tier order is valid
-  // for.
+  // How many candidate steps each decomposer state with more than one keeps,
+  // after the orderer has:
+  //   - restricted them to the lowest nonempty size-class tier (shrink,
+  //     neutral, expand), keeping the higher-tier steps whose order the tiers
+  //     do not settle: a grouped step that a lowest-tier step takes a member
+  //     from, and a step that makes a waiting unit ready;
+  //   - ranked the survivors by the Smith's-rule soft score, with a grouped
+  //     step ahead of the steps it replaces by the time (mostly launches) it
+  //     saves over them.
+  // kOrder = 1 is pure greedy (values below 1 act as 1). kOrder = kUnlimited
+  // still applies the tier restriction, which is never optional once a budget
+  // is supplied, but otherwise keeps every candidate; that reproduces the
+  // exact DP's cost on every case the tier order is valid for.
   //
   // Also gates symmetry dedupe: candidates whose units are independent of
   // every other live unit (D12) and share an identical (kind, atoms)

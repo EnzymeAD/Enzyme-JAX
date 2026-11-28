@@ -818,57 +818,6 @@ void dedupeInterchangeable(const std::vector<Unit> &units,
   candidates = std::move(kept);
 }
 
-// The heuristic step orderer, applied to a state's candidate list.
-//   1. Keep only the lowest nonempty size tier (shrink, neutral, expand). This
-//      is the exchange argument's cross-class order: shrinks help every later
-//      step, neutral steps do not affect any, expands hurt them.
-//   2. Rank within the tier: by softScore for shrink and expand, reductions
-//      first for neutral. Ties keep enumeration order.
-//   3. Drop interchangeable duplicates.
-//   4. Keep the top budget.kOrder.
-void orderCandidates(const std::vector<Unit> &units, const PlanBudget &budget,
-                     const DecomposerState &state,
-                     std::vector<CandidateStep> &candidates) {
-  SizeTier lowest = SizeTier::Expand;
-  for (const CandidateStep &candidate : candidates)
-    lowest = std::min(lowest, sizeTierOf(candidate.step));
-  llvm::erase_if(candidates, [&](const CandidateStep &candidate) {
-    return sizeTierOf(candidate.step) != lowest;
-  });
-  if (lowest == SizeTier::Neutral)
-    llvm::stable_sort(
-        candidates, [](const CandidateStep &a, const CandidateStep &b) {
-          return neutralRank(a.step.kind) < neutralRank(b.step.kind);
-        });
-  else
-    llvm::stable_sort(candidates,
-                      [](const CandidateStep &a, const CandidateStep &b) {
-                        return softScore(a.step) < softScore(b.step);
-                      });
-  dedupeInterchangeable(units, state, candidates);
-  size_t keep = std::max<size_t>(1, budget.kOrder);
-  if (candidates.size() > keep)
-    candidates.resize(keep);
-}
-
-// The candidate filter plan() gives ChainSearch for `units` under `budget`.
-// The caller's own filter runs first, since it says which primitives are
-// allowed at all and the orderer only ranks what is allowed.
-CandidateFilter budgetedFilter(const CandidateFilter &callerFilter,
-                               const PlanBudget &budget,
-                               const std::vector<Unit> &units) {
-  return
-      [&callerFilter, &budget, &units](const DecomposerState &state,
-                                       std::vector<CandidateStep> &candidates) {
-        if (callerFilter) {
-          callerFilter(state, candidates);
-          assert(!candidates.empty() &&
-                 "the caller's filter dropped every candidate");
-        }
-        orderCandidates(units, budget, state, candidates);
-      };
-}
-
 // Which grouped steps (D1, D8) ChainSearch::candidates offers besides the
 // single-unit ones.
 enum class Grouping {
@@ -878,9 +827,6 @@ enum class Grouping {
   // while at most kMaxSubsetPool units are ready; beyond that, the maximal
   // group only.
   Subsets,
-  // The maximal group only, which keeps the candidate count linear in the
-  // ready units.
-  MaximalOnly,
 };
 
 // Most ready units of one (step kind, axis) whose every subset is offered as a
@@ -888,17 +834,20 @@ enum class Grouping {
 // the limit bounds the offer at 11 groups.
 constexpr size_t kMaxSubsetPool = 4;
 
-// Exact DP over DecomposerState (D6, D7). Candidate generation is separate
-// from the recursion so a filter can rank or truncate candidates.
+// DP over DecomposerState (D6, D7), exact unless a PlanBudget is given, in
+// which case the heuristic step orderer (orderCandidates) prunes each state's
+// candidates. Candidate generation is separate from the recursion so a filter
+// can rank or truncate candidates.
 class ChainSearch {
 public:
   ChainSearch(const std::vector<Unit> &units, int64_t payloadElements,
               int64_t elementBytes, const MeshCostParams &params,
               const CandidateFilter &filter, Grouping grouping,
-              size_t maxStates = PlanBudget::kUnlimited)
+              const PlanBudget *budget = nullptr)
       : units(units), payloadElements(payloadElements),
         elementBytes(elementBytes), params(params), filter(filter),
-        grouping(grouping), maxStates(maxStates) {}
+        grouping(grouping), budget(budget),
+        maxStates(budget ? budget->maxStates : PlanBudget::kUnlimited) {}
 
   // True once solve() expanded more than `maxStates` distinct states and gave
   // up; the returned cost and any extracted chain are then meaningless.
@@ -1007,9 +956,16 @@ public:
     }
     if (grouping != Grouping::Off)
       addGroupedCandidates(state, elements, payload, result);
-    if (result.size() > 1 && filter) {
-      filter(state, result);
-      assert(!result.empty() && "the candidate filter dropped every candidate");
+    if (result.size() > 1) {
+      // The caller's filter runs first, since it says which primitives are
+      // allowed at all and the orderer only ranks what is allowed.
+      if (filter) {
+        filter(state, result);
+        assert(!result.empty() &&
+               "the candidate filter dropped every candidate");
+      }
+      if (budget)
+        orderCandidates(state, payload, result);
     }
     return result;
   }
@@ -1182,7 +1138,7 @@ private:
                                             const std::vector<size_t> &pool,
                                             int64_t elements) const {
     std::vector<std::vector<size_t>> groups;
-    if (grouping == Grouping::MaximalOnly || pool.size() > kMaxSubsetPool) {
+    if (pool.size() > kMaxSubsetPool) {
       std::vector<size_t> maximal = maximalGroup(kind, pool, elements);
       if (maximal.size() >= 2)
         groups.push_back(std::move(maximal));
@@ -1223,6 +1179,189 @@ private:
           result.push_back(makeStep(state, kind, group, payload));
       }
     }
+  }
+
+  // A candidate's place in the orderer's ranking, compared lexicographically,
+  // lower first:
+  //   - its tier score (softScore, or neutralRank in the neutral tier);
+  //   - minus the time a group saves over its members (zero for a single
+  //     step);
+  //   - its index in the candidate list, so ties keep enumeration order;
+  //   - zero, except one for a contested group (contestedRank).
+  // A contested group takes its contester's first three fields, so it sorts
+  // directly after the contester and ahead of the contester's ties.
+  using RankKey = std::tuple<double, int64_t, size_t, int>;
+
+  // The heuristic step orderer, applied to a state's candidate list under a
+  // PlanBudget.
+  //   1. Keep only the lowest nonempty size tier (shrink, neutral, expand).
+  //      This is the exchange argument's cross-class order: shrinks help every
+  //      later step, neutral steps do not affect any, expands hurt them. The
+  //      argument holds only for steps that commute, so two kinds of
+  //      higher-tier step stay:
+  //      - a grouped step that a lowest-tier step contests, by advancing one
+  //        of its members another way (contestedRank);
+  //      - a step that makes a waiting unit ready (D12), which may let that
+  //        unit join a group; it ranks after the tier.
+  //   2. Rank within the tier: by softScore for shrink and expand, reductions
+  //      first for neutral. Ties keep enumeration order.
+  //   3. Rank grouped steps (D1, D8) by the time they save, which the tier
+  //      order and soft score leave out (groupRank).
+  //   4. Drop interchangeable duplicates.
+  //   5. Keep the top budget->kOrder.
+  //
+  // Known weakness against the exact search: a step that makes a waiting unit
+  // ready ranks after the whole tier, so it is never weighed against a wide
+  // gather group in the tier. Where exact first runs a single gather that
+  // makes a unit ready, so that the unit joins a later group, a small budget
+  // takes the wide group instead.
+  void orderCandidates(const DecomposerState &state, int64_t payload,
+                       std::vector<CandidateStep> &candidates) const {
+    SizeTier lowest = SizeTier::Expand;
+    for (const CandidateStep &candidate : candidates)
+      lowest = std::min(lowest, sizeTierOf(candidate.step));
+    auto tierScore = [&](const PrimitiveStep &step) {
+      return lowest == SizeTier::Neutral ? double(neutralRank(step.kind))
+                                         : softScore(step);
+    };
+    std::vector<std::vector<size_t>> advanced;
+    for (const CandidateStep &candidate : candidates)
+      advanced.push_back(candidateUnits(state, candidate));
+    // Unset for a candidate the tier restriction drops.
+    std::vector<std::optional<RankKey>> keys(candidates.size());
+    for (size_t i = 0; i < candidates.size(); ++i) {
+      if (sizeTierOf(candidates[i].step) != lowest)
+        continue;
+      auto [score, minusSaved] =
+          advanced[i].size() == 1
+              ? std::pair(tierScore(candidates[i].step), int64_t(0))
+              : groupRank(state, candidates[i], advanced[i], payload,
+                          tierScore);
+      keys[i] = RankKey(score, minusSaved, i, 0);
+    }
+    // Only lowest-tier candidates contest a group, so every contested rank is
+    // taken before any is added to `keys`.
+    std::vector<std::optional<RankKey>> contested(candidates.size());
+    for (size_t i = 0; i < candidates.size(); ++i)
+      if (!keys[i] && advanced[i].size() > 1)
+        contested[i] = contestedRank(advanced, keys, i);
+    for (size_t i = 0; i < candidates.size(); ++i)
+      if (contested[i])
+        keys[i] = contested[i];
+    for (size_t i = 0; i < candidates.size(); ++i)
+      if (!keys[i] && readiesAUnit(candidates[i].next, advanced[i]))
+        keys[i] =
+            RankKey(std::numeric_limits<double>::infinity(), int64_t(0), i, 0);
+    std::vector<size_t> order;
+    for (size_t i = 0; i < candidates.size(); ++i)
+      if (keys[i])
+        order.push_back(i);
+    llvm::stable_sort(order,
+                      [&](size_t a, size_t b) { return *keys[a] < *keys[b]; });
+    std::vector<CandidateStep> sorted;
+    for (size_t i : order)
+      sorted.push_back(std::move(candidates[i]));
+    candidates = std::move(sorted);
+    dedupeInterchangeable(units, state, candidates);
+    size_t keep = std::max<size_t>(1, budget->kOrder);
+    if (candidates.size() > keep)
+      candidates.resize(keep);
+  }
+
+  // The first two rank fields of a lowest-tier grouped candidate: the tier
+  // score of its best-ranked member and minus the time it saves over its
+  // members run back to back.
+  //
+  // Neither the soft score nor the neutral rank sees a group: its members
+  // share one axis, so its soft score is theirs (the extent cancels), and its
+  // kind is theirs. What a group buys is mostly launches, the latency that
+  // softScore leaves out. So:
+  //   - a group ranks with its best member, scored as candidates() offers that
+  //     member alone (the same footprint at the same payload, so the scores
+  //     compare equal), and ahead of it by the saving;
+  //   - a gather or reduce-scatter group moves what its members together move,
+  //     so its saving is the launches and rounds it drops;
+  //   - a group whose algorithm choice costs more than it saves ranks after
+  //     its members.
+  //
+  // This approximates the exact search's choice (solve over the groups
+  // addGroupedCandidates offers) between a group and its members as separate
+  // steps, pricing both with makeStep. The regret harness
+  // (CollectiveDecomposerRegretTest.cpp) bounds how far the two drift apart.
+  template <typename TierScore>
+  std::pair<double, int64_t>
+  groupRank(const DecomposerState &state, const CandidateStep &candidate,
+            const std::vector<size_t> &group, int64_t payload,
+            TierScore tierScore) const {
+    PrimitiveKind kind = candidate.step.kind;
+    double score = std::numeric_limits<double>::infinity();
+    for (size_t member : group)
+      score = std::min(
+          score, tierScore(makeStep(state, kind, {member}, payload).step));
+    int64_t saved = separately(state, kind, group, payload) -
+                    candidate.step.isolatedDuration();
+    return {score, -saved};
+  }
+
+  // The rank of grouped candidate `g` above the lowest tier, or nullopt when
+  // the tier restriction may drop it.
+  //
+  // The tier order holds for steps that commute, and a higher-tier group that
+  // waits loses nothing: it is offered again once the lower tiers have run.
+  // It does not hold when a lowest-tier step advances one of the group's
+  // members another way (a tile-to-tile unit's all-to-all against its gather
+  // in a gather group, a reduce-scatter against its all-reduce half in an
+  // all-reduce group), since that step takes the group away. Such a group
+  // ranks just after the best-ranked of those steps (the contester): the
+  // contester keeps its place, which the tier order argues for, and the group
+  // stays within reach of a wider budget instead of being dropped.
+  std::optional<RankKey>
+  contestedRank(const std::vector<std::vector<size_t>> &advanced,
+                const std::vector<std::optional<RankKey>> &keys,
+                size_t g) const {
+    std::optional<size_t> contester;
+    for (size_t c = 0; c < keys.size(); ++c) {
+      if (!keys[c] || c == g)
+        continue;
+      bool shares = llvm::any_of(advanced[c], [&](size_t unit) {
+        return llvm::is_contained(advanced[g], unit);
+      });
+      if (shares && (!contester || *keys[c] < *keys[*contester]))
+        contester = c;
+    }
+    if (!contester)
+      return std::nullopt;
+    RankKey key = *keys[*contester];
+    std::get<3>(key) = 1;
+    return key;
+  }
+
+  // Whether a step that advanced `advanced` into `next` made a unit ready that
+  // waits for one of them (D12).
+  bool readiesAUnit(const DecomposerState &next,
+                    const std::vector<size_t> &advanced) const {
+    for (size_t i = 0; i < units.size(); ++i)
+      if (next.stage[i] == 0 &&
+          llvm::any_of(
+              units[i].after,
+              [&](size_t dep) { return llvm::is_contained(advanced, dep); }) &&
+          dependenciesDone(next, units[i]))
+        return true;
+    return false;
+  }
+
+  // Summed duration of `members` each run alone as a step of `kind`, one after
+  // another from `payload`, each on the payload the previous leaves.
+  int64_t separately(const DecomposerState &state, PrimitiveKind kind,
+                     const std::vector<size_t> &members,
+                     int64_t payload) const {
+    int64_t total = 0;
+    for (size_t member : members) {
+      PrimitiveStep alone = makeStep(state, kind, {member}, payload).step;
+      total += alone.isolatedDuration();
+      payload = alone.payloadOut;
+    }
+    return total;
   }
 
   // `group` run as one step of `kind`: a single unit's step is a group of
@@ -1281,6 +1420,9 @@ private:
   const MeshCostParams &params;
   const CandidateFilter &filter;
   Grouping grouping;
+  // Set under a PlanBudget: candidates() then orders and prunes candidates
+  // (orderCandidates) and solve() stops after budget->maxStates states.
+  const PlanBudget *budget;
   size_t maxStates;
   bool exceeded = false;
   // One entry per distinct state expanded so far, which is what maxStates
@@ -1331,20 +1473,11 @@ plan(const NormalizedCollective &collective, const MeshCostParams &params,
                        std::to_string(units.size()) + ") for the exact search";
       continue;
     }
-    // Under a budget, the orderer wraps the caller's filter; with none, the
-    // search uses the caller's filter alone.
-    CandidateFilter budgeted;
-    if (options.budget)
-      budgeted = budgetedFilter(options.filter, *options.budget, units);
-    // A budget bounds the candidate count, so grouping offers only the
-    // maximal group per (kind, axis) under one.
-    Grouping grouping = !options.groupedSteps ? Grouping::Off
-                        : options.budget      ? Grouping::MaximalOnly
-                                              : Grouping::Subsets;
-    ChainSearch search(
-        units, collective.payloadElements(), collective.elementBytes, params,
-        options.budget ? budgeted : options.filter, grouping,
-        options.budget ? options.budget->maxStates : PlanBudget::kUnlimited);
+    Grouping grouping =
+        options.groupedSteps ? Grouping::Subsets : Grouping::Off;
+    ChainSearch search(units, collective.payloadElements(),
+                       collective.elementBytes, params, options.filter,
+                       grouping, options.budget ? &*options.budget : nullptr);
     int64_t cost = search.solve(search.initialState());
     if (search.budgetExceeded()) {
       failureReason = "search budget exceeded (more than " +

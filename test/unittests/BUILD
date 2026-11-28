@@ -18,20 +18,9 @@ cc_test(
 
 cc_test(
     name = "distributed_tests",
-    srcs = glob(
-        [
-            "Dialect/Distributed/*Test.cpp",
-            "Passes/Distributed/*Test.cpp",
-        ],
-        exclude = ["Dialect/Distributed/CollectiveDecomposerRegretTest.cpp"],
-    ),
-    deps = UNITTEST_DEPS,
-)
-
-# A regret harness for CollectiveDecomposer's budgeted planning, kept apart
-# from the unit tests.
-cc_test(
-    name = "collective_decomposer_regret_test",
-    srcs = ["Dialect/Distributed/CollectiveDecomposerRegretTest.cpp"],
+    srcs = glob([
+        "Dialect/Distributed/*Test.cpp",
+        "Passes/Distributed/*Test.cpp",
+    ]),
     deps = UNITTEST_DEPS,
 )
