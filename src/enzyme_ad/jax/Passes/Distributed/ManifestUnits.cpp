@@ -331,8 +331,8 @@ getEndEdges(const std::pair<TensorAssignment, TensorAssignment> &enter,
           !sameTensorAssignment(leave.first, leave.second)};
 }
 
-// Replaces `unit`, the `ordinal`-th unit of the module, by `plan`, whose
-// slots are built on `mesh`.
+// Replaces `unit`, the unit numbered `ordinal`, by `plan`, whose slots are
+// built on `mesh`.
 //
 // - Each term other than a relayout becomes a kernel over slots built from its
 //   assignment (assignmentToIR), holding the term as a distributed.Term.
@@ -727,7 +727,7 @@ getSparsePlan(DistributedKernelOp unit, const KernelReading &reading,
   return plan;
 }
 
-// Replaces `unit`, the `ordinal`-th unit of the module, by its plan in program
+// Replaces `unit`, the unit numbered `ordinal`, by its plan in program
 // form: `flatPlan` when set (given, or the guide source's), otherwise
 // `segmentPlan` when set (given, or the sparse source's), otherwise the fixed
 // plan. `reading` gives the unit's slots (meshFromKernel).
@@ -892,8 +892,20 @@ struct ManifestUnitsPass
       sparseQuery.emplace(*setup, meshParams, "", UnitPlans::Sparse,
                           GuideUnitOptions{},
                           SparseUnitOptions{unitBudgetDoublings});
+    // Units an earlier run manifested keep their tags, so this run numbers
+    // its units after them; a shared number would have check-lowered-units
+    // compare an earlier unit's terms with this run's entry. The earlier
+    // units get no entry in the record.
+    int64_t firstOrdinal = 0;
+    getOperation()->walk([&](Operation *op) {
+      if (auto tag =
+              op->getAttrOfType<DenseI64ArrayAttr>(kDerivationTermAttrName))
+        firstOrdinal = std::max(firstOrdinal, tag[0] + 1);
+    });
     CostCache::ManifestedUnits record;
-    for (auto [ordinal, unit] : llvm::enumerate(units)) {
+    record.units.resize(firstOrdinal);
+    for (auto [index, unit] : llvm::enumerate(units)) {
+      int64_t ordinal = firstOrdinal + static_cast<int64_t>(index);
       FailureOr<KernelReading> reading = meshFromKernel(unit);
       if (failed(reading))
         return signalPassFailure();

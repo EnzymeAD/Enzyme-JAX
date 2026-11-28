@@ -1,6 +1,7 @@
 // RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-print-kernel-costs --distributed-manifest-units=record-unit-entries=true --refine-partitioning-slots --distributed-per-device-lowering=check-lowered-units=true --mlir-pass-statistics --mlir-pass-statistics-display=list %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CHECKED --implicit-check-not=error
 // RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-manifest-units=record-unit-entries=true --refine-partitioning-slots --distributed-per-device-lowering=check-lowered-units=true --mlir-pass-statistics --mlir-pass-statistics-display=list %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SKIPPED --implicit-check-not=error
 // RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-print-kernel-costs --distributed-search-lowering-pipeline=check-lowered-units=true %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=PIPELINE --implicit-check-not=error
+// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-print-kernel-costs --distributed-manifest-units --distributed-search-lowering-pipeline=check-lowered-units=true --mlir-pass-statistics --mlir-pass-statistics-display=list %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EARLIER --implicit-check-not=error
 
 // check-lowered-units compares each term kernel the per-device lowering cuts
 // with the term its unit was priced at: the assignment, and per piece its kind,
@@ -12,6 +13,8 @@
 //   skipped and counted.
 // - The PIPELINE run: in the lowering pipeline, a report after fusion also
 //   counts the term collectives fused or dropped.
+// - The EARLIER run: the units were manifested before the pipeline, whose own
+//   manifest run then records none, so they are skipped and counted.
 
 // A sort of 8 whose top digit the mesh's one axis holds: its fixed plan holds
 // the digit in its swaps, one of which gathers its partner half, so the unit
@@ -24,6 +27,8 @@
 // SKIPPED: (S) 1 units-skipped
 // PIPELINE: remark: check-lowered-units: unit 0: {{[0-9]+}} terms compared with their priced plan
 // PIPELINE: remark: check-lowered-units: unit 0: {{[0-9]+}} of {{[1-9][0-9]*}} term collectives fused or dropped
+// EARLIER: remark: check-lowered-units: unit 0: no priced entry was kept, so its {{[0-9]+}} terms are not compared
+// EARLIER: (S) 1 units-skipped
 !p0 = !distributed.physical_comm_axis<2, 1>
 distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!p0]
 func.func @sort_chain(%g: tensor<8xf32>) -> tensor<8xf32> {
@@ -59,6 +64,8 @@ func.func @sort_chain(%g: tensor<8xf32>) -> tensor<8xf32> {
 // SKIPPED: (S) 1 units-skipped
 // PIPELINE: remark: check-lowered-units: unit 0: {{[0-9]+}} terms compared with their priced plan
 // PIPELINE-NOT: term collectives fused or dropped
+// EARLIER: remark: check-lowered-units: unit 0: no priced entry was kept, so its {{[0-9]+}} terms are not compared
+// EARLIER: (S) 1 units-skipped
 
 !p0 = !distributed.physical_comm_axis<2, 2>
 !p1 = !distributed.physical_comm_axis<2, 1>

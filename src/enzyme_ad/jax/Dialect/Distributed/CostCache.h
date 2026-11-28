@@ -269,8 +269,8 @@ public:
   // A record a failed or unfinished pipeline leaves stays until a pass sets
   // or takes the same record for a module at the same address.
   struct ManifestedUnits {
-    // A unit, by its position among the module's units (the first element of
-    // kDerivationTermAttrName).
+    // A unit, by its number (the first element of kDerivationTermAttrName).
+    // Units an earlier manifest run numbered have no entry.
     struct Unit {
       // The priced entry the unit was manifested from; none when it had none.
       std::optional<UnitEntry> entry;

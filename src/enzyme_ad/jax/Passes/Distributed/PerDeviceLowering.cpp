@@ -1598,10 +1598,13 @@ public:
       byUnit[term.unit].push_back(&term);
     bool ok = true;
     for (auto &[unit, terms] : byUnit) {
-      assert((!record || unit < static_cast<int64_t>(record->units.size())) &&
-             "a tag's unit is one the manifest recorded");
+      // A unit numbered past the record's units was manifested before the run
+      // that kept the record (a run that finds no units records none), so it
+      // has no entry.
       const CostCache::ManifestedUnits::Unit *manifested =
-          record ? &record->units[unit] : nullptr;
+          record && unit < static_cast<int64_t>(record->units.size())
+              ? &record->units[unit]
+              : nullptr;
       auto remark = [&] {
         return emitRemark(module.getLoc())
                << "check-lowered-units: unit " << unit << ": ";
