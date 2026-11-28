@@ -49,16 +49,33 @@ FailureOr<LoweredTerm> emitOnScratch(
     function_ref<FailureOr<SmallVector<Value>>(LoweringContext &, ValueRange)>
         emit);
 
+// Local code emitted in the same function as a term, before or after it: the
+// glue of a term kernel. Sharing the function lets a LocalTile continue
+// across the boundary, so a glue transpose composes with the term's own.
+struct TermGlue {
+  using Emit = function_ref<FailureOr<SmallVector<Value>>(LoweringContext &,
+                                                          ValueRange)>;
+  // The local types the function takes, which `before` reads.
+  SmallVector<Type> inputTypes;
+  // From the function's inputs to the term's local inputs.
+  Emit before;
+  // From the term's local outputs to the function's outputs.
+  Emit after;
+};
+
 // Lowers `entry`'s base case of `op` at `assignment` into scratch IR:
 // @kernel(local inputs..., partition id) -> local outputs, with the device
 // coordinates decoded from the partition id argument, as hoistPartitionId
 // leaves a lowered kernel.
 // - `mesh` is the assignment's mesh.
-// - Fails, with errors emitted, when `lower` does.
+// - With `glue`, the function takes `glue->inputTypes` and returns what
+//   `glue->after` returns, the term emitted between the two.
+// - Fails, with errors emitted, when `lower` or the glue does.
 FailureOr<LoweredTerm> lowerTermPerDevice(const GrammarKindEntry &entry,
                                           Operation *op,
                                           const TermAssignment &assignment,
-                                          PhysicalMeshOp mesh);
+                                          PhysicalMeshOp mesh,
+                                          const TermGlue *glue = nullptr);
 
 // Where a value a piece reads, or a term output, comes from.
 struct TermInputSource {

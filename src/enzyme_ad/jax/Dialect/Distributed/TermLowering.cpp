@@ -307,20 +307,46 @@ FailureOr<LoweredTerm> emitOnScratch(
 FailureOr<LoweredTerm> lowerTermPerDevice(const GrammarKindEntry &entry,
                                           Operation *op,
                                           const TermAssignment &assignment,
-                                          PhysicalMeshOp mesh) {
+                                          PhysicalMeshOp mesh,
+                                          const TermGlue *glue) {
   auto [inputElementTypes, outputElementTypes] = getElementTypes(op);
   SmallVector<Type> inputTypes;
   for (auto [tensor, elementType] :
        llvm::zip_equal(assignment.inputs, inputElementTypes))
     inputTypes.push_back(getLocalType(tensor, elementType));
+  [[maybe_unused]] SmallVector<Type> outputTypes;
+  for (auto [tensor, elementType] :
+       llvm::zip_equal(assignment.outputs, outputElementTypes))
+    outputTypes.push_back(getLocalType(tensor, elementType));
+  auto lowerTerm = [&](LoweringContext &lowering, ValueRange localInputs) {
+    return entry.lower(lowering, op, assignment, localInputs);
+  };
+  auto lowerGlued =
+      [&](LoweringContext &lowering,
+          ValueRange localInputs) -> FailureOr<SmallVector<Value>> {
+    FailureOr<SmallVector<Value>> termInputs =
+        glue->before(lowering, localInputs);
+    if (failed(termInputs))
+      return failure();
+    assert(llvm::equal(ValueRange(*termInputs).getTypes(), inputTypes) &&
+           "the glue before a term returns its local inputs");
+    FailureOr<SmallVector<Value>> termOutputs =
+        lowerTerm(lowering, *termInputs);
+    if (failed(termOutputs))
+      return failure();
+    assert(llvm::equal(ValueRange(*termOutputs).getTypes(), outputTypes) &&
+           "lower returns one value per output, of the assignment's local "
+           "type");
+    return glue->after(lowering, *termOutputs);
+  };
   FailureOr<LoweredTerm> term =
-      emitOnScratch(mesh, assignment.mesh.digits, inputTypes, op->getLoc(),
-                    [&](LoweringContext &lowering, ValueRange localInputs) {
-                      return entry.lower(lowering, op, assignment, localInputs);
-                    });
+      glue ? emitOnScratch(mesh, assignment.mesh.digits, glue->inputTypes,
+                           op->getLoc(), lowerGlued)
+           : emitOnScratch(mesh, assignment.mesh.digits, inputTypes,
+                           op->getLoc(), lowerTerm);
   if (failed(term))
     return failure();
-  assert(hasLocalOutputTypes(*term, assignment, outputElementTypes) &&
+  assert((glue || hasLocalOutputTypes(*term, assignment, outputElementTypes)) &&
          "lower returns one value per output, of the assignment's local type");
   hoistPartitionIds(*term);
   return term;

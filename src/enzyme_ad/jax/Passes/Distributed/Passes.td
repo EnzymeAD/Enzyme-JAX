@@ -510,7 +510,7 @@ def PerDeviceLoweringPass
     Option<"dumpShardyModules", "dump-shardy-modules", "bool", "false", "Print the Shardy module created for each distributed kernel">,
     Option<"dumpLoweredModules", "dump-lowered-modules", "bool", "false", "Print each kernel's module after Shardy lowering, for debugging">,
     Option<"checkLoweredUnits", "check-lowered-units", "bool", "false", "Debug check: fail when a manifested term is not lowered as its unit was priced (see the description). Needs the units' entries kept by distributed-manifest-units' record-unit-entries; a unit without one is skipped and counted. Default: false">,
-    Option<"mutateLoweredUnits", "mutate-lowered-units", "std::string", "\"\"", "Test only, with check-lowered-units: deliberately break what the check compares, to see it catch it. A comma-separated list of mutations, applied to the checked terms in order, one each: `lowering` negates the first result of the term's first run kernel, and `outside` makes that kernel read its first operand through a negate outside the term; `assignment` alters the term's priced assignment, `reads` the reads of its first priced piece, `kind` that piece's kind, `pieces` drops its last priced piece and `collective` alters its first priced collective's normal form; `skip` leaves the term uncompared. A term without the piece a mutation needs (a guide run has no priced pieces) passes it on to the next. Default: empty (off)">
+    Option<"mutateLoweredUnits", "mutate-lowered-units", "std::string", "\"\"", "Test only, with check-lowered-units: deliberately break what the check compares, to see it catch it. A comma-separated list of mutations, applied to the checked terms in order, one each: `lowering` negates the first result of the term's first run kernel, and `outside` makes that kernel read its first operand through a negate outside the term; `assignment` alters the term's priced assignment, `reads` the reads of its first priced piece, `kind` that piece's kind, `pieces` drops its last priced piece, `collective` alters its first priced collective's normal form and `run` its first priced run's text key; `glued` negates the first result of the module its first run holding folded glue was spliced from; `skip` leaves the term uncompared. A term without the piece a mutation needs (a guide run has no priced pieces) passes it on to the next. Default: empty (off)">
   ];
   let statistics = [
     Statistic<"numTermsChecked", "terms-checked",
@@ -518,7 +518,13 @@ def PerDeviceLoweringPass
     Statistic<"numTermsCollectivesOnly", "terms-collectives-only",
               "Terms check-lowered-units compared by their collectives alone: a guide unit's, whose entry records each run as local kernels without pieces">,
     Statistic<"numUnitsSkipped", "units-skipped",
-              "Units check-lowered-units skipped because no priced entry was kept for them">
+              "Units check-lowered-units skipped because no priced entry was kept for them">,
+    Statistic<"numGlueTransposes", "glue-transposes",
+              "Transposes among the glue ops around the terms of term kernels">,
+    Statistic<"numPricedTermTransposes", "priced-term-transposes",
+              "Transposes in the runs of term kernels' terms emitted without their glue, as the search prices them">,
+    Statistic<"numLoweredTermTransposes", "lowered-term-transposes",
+              "Transposes in the run and glue kernels the term kernels became, after glue folded into the runs next to it">
   ];
   let description = [{
     Lowers kernels and edge collectives to per-device form, reading each op's
@@ -579,6 +585,12 @@ def PerDeviceLoweringPass
       after each op with a base case is wrapped in a manual computation of its
       per-device code, which Shardy inlines; the kernel's remaining
       partitioning axes become empty products;
+    - a term kernel (one distributed.Term and its reshape and transpose
+      glue) becomes its term's pieces, cut at the term's collectives as the
+      search prices them: local run kernels and function-level collectives.
+      Glue next to a run folds into it, so that its transposes compose with
+      the term's own; glue next to a collective gets a local kernel of its
+      own;
     - an edge collective is rebuilt as one atomic collective moving its input
       layout to its output layout, or disappears when nothing moves. A
       reduction over a device-local factor needs no collective: the producing
@@ -597,7 +609,10 @@ def PerDeviceLoweringPass
       inputs, earlier pieces, copied constants and partition id;
     - each run kernel's module, built and simplified as
       distributed-annotate-kernel-latency builds it, has the entry's text
-      key, and each collective the entry's normal form.
+      key, and each collective the entry's normal form. A run holding folded
+      glue is compared in two steps: its module must be the one spliced with
+      the glue, and the same run of the term emitted without glue must have
+      the entry's text key.
     A guide unit's entry records each run of its flat plan as local kernels,
     with no pieces, so each term of a run is compared by its collectives
     alone: it must have none.

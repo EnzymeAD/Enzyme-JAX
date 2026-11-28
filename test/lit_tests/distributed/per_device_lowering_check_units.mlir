@@ -54,9 +54,11 @@ func.func @sort_chain(%g: tensor<8xf32>) -> tensor<8xf32> {
 // -----
 
 // A 4x8 fft, length [8], with its input local and its output held by both
-// mesh digits: its fixed plan's dfts and twiddles are local runs, and its
-// glue (reshapes and transposes) is left out of the comparison.
-// CHECKED: remark: check-lowered-units: unit 0: {{[0-9]+}} terms compared with their priced plan; {{[0-9]+}} glue ops outside the comparison
+// mesh digits: its fixed plan's dfts and twiddles are local runs. Its glue
+// (reshapes and transposes) all folds into the runs next to it, so none is
+// left outside the comparison, and those runs are compared through their
+// terms emitted without it.
+// CHECKED: remark: check-lowered-units: unit 0: {{[0-9]+}} terms compared with their priced plan; 0 glue ops outside the comparison; {{[1-9][0-9]*}} runs hold folded glue and are compared through their term emitted without it
 // CHECKED: (S) {{[1-9][0-9]*}} terms-checked
 // CHECKED: (S) 0 units-skipped
 // SKIPPED: remark: check-lowered-units: unit 0: no priced entry was kept, so its {{[0-9]+}} terms are not compared

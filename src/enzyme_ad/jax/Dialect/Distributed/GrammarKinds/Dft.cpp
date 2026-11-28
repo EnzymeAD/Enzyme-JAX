@@ -1,4 +1,5 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/LocalTile.h"
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 #include "stablehlo/dialect/StablehloOps.h"
@@ -164,13 +165,6 @@ std::optional<GrammarDescription> recognizeComplexFft(Operation *op) {
       StringAttr::get(context, "dft"),
       OperatorAxesAttr::get(context, extents, {operandDims}, {resultDims}),
       params, /*signature=*/{}};
-}
-
-SmallVector<DigitPlace> getLocalDigits(const TensorAssignment &tensor) {
-  SmallVector<DigitPlace> digits;
-  for (ArrayRef<DigitPlace> dimension : tensor.localOrder)
-    digits.append(dimension.begin(), dimension.end());
-  return digits;
 }
 
 // A dft's logical dimensions by role. A dimension with no axis has extent 1
@@ -407,27 +401,29 @@ FailureOr<SmallVector<Value>> dftLower(LoweringContext &context, Operation *op,
                                        ValueRange localInputs) {
   OpBuilder &builder = context.builder;
   DftPlan plan = planDft(op, assignment);
-  Value value = localInputs[0];
+  // Transposes go through the tile, so the plan's input transpose composes
+  // with a glue transpose emitted before the term. Reshapes are emitted one
+  // per step, as the plan lists them.
+  LocalTile tile(context, localInputs[0]);
   for (const DftStep &step : plan.steps) {
-    auto type = cast<RankedTensorType>(value.getType()).clone(step.resultShape);
+    RankedTensorType type = tile.type().clone(step.resultShape);
     switch (step.kind) {
     case DftStep::Kind::Reshape:
-      value = builder.create<stablehlo::ReshapeOp>(context.loc, type, value);
+      tile.set(
+          builder.create<stablehlo::ReshapeOp>(context.loc, type, tile.get()));
       break;
     case DftStep::Kind::Transpose:
-      value = builder.create<stablehlo::TransposeOp>(
-          context.loc, type, value,
-          builder.getDenseI64ArrayAttr(step.permutation));
+      tile.transpose(step.permutation);
       break;
     case DftStep::Kind::Fft:
-      value = builder.create<stablehlo::FftOp>(
-          context.loc, type, value,
+      tile.set(builder.create<stablehlo::FftOp>(
+          context.loc, type, tile.get(),
           plan.inverse ? stablehlo::FftType::IFFT : stablehlo::FftType::FFT,
-          step.fftLength);
+          step.fftLength));
       break;
     }
   }
-  return SmallVector<Value>{value};
+  return SmallVector<Value>{tile.get()};
 }
 
 FailureOr<SmallVector<Part, 4>> dftParts(Operation *op,

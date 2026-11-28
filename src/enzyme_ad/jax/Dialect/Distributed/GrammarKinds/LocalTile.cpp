@@ -4,6 +4,52 @@
 
 namespace mlir::enzyme::distributed {
 
+void LocalTile::transpose(ArrayRef<int64_t> permutation) {
+  if (llvm::is_sorted(permutation))
+    return;
+  // The reshapes since the last transpose, latest first, each read only by the
+  // next, and the tile itself unread.
+  SmallVector<Operation *> reshapes;
+  Value current = value;
+  while (auto reshape = current.getDefiningOp<stablehlo::ReshapeOp>()) {
+    if (reshapes.empty() ? !current.use_empty() : !current.hasOneUse())
+      break;
+    reshapes.push_back(reshape);
+    current = reshape.getOperand();
+  }
+  auto previous = current.getDefiningOp<stablehlo::TransposeOp>();
+  bool unread = reshapes.empty() ? current.use_empty() : current.hasOneUse();
+  SmallVector<int64_t> composed(permutation);
+  if (previous && unread &&
+      llvm::equal(previous.getType().getShape(), getShape())) {
+    // Result dimension i is dimension permutation[i] of the earlier result,
+    // which is dimension previous[permutation[i]] of the earlier operand.
+    ArrayRef<int64_t> earlier = previous.getPermutation();
+    for (int64_t &source : composed)
+      source = earlier[source];
+    value = previous.getOperand();
+    for (Operation *reshape : reshapes)
+      reshape->erase();
+    previous.erase();
+    if (llvm::is_sorted(composed))
+      return;
+  }
+  SmallVector<int64_t> shape;
+  for (int64_t source : composed)
+    shape.push_back(getShape()[source]);
+  value = builder.create<stablehlo::TransposeOp>(
+      loc, type().clone(shape), value, builder.getDenseI64ArrayAttr(composed));
+}
+
+bool movesOnlyUnitDimensions(ArrayRef<int64_t> shape,
+                             ArrayRef<int64_t> permutation) {
+  SmallVector<int64_t> moved;
+  for (int64_t source : permutation)
+    if (shape[source] != 1)
+      moved.push_back(source);
+  return llvm::is_sorted(moved);
+}
+
 Value buildSplat(OpBuilder &builder, Location loc, RankedTensorType type,
                  int64_t value) {
   return builder.create<stablehlo::ConstantOp>(

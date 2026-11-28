@@ -1,5 +1,6 @@
-// Building a kind's local program on one device's tile (Sort.cpp, Scan.cpp,
-// Stencil.cpp).
+// Building a kind's local program on one device's tile (Dft.cpp, Sort.cpp,
+// Scan.cpp, Stencil.cpp), and the glue around a term kernel's term
+// (PerDeviceLowering.cpp).
 
 #ifndef ENZYME_AD_JAX_DIALECT_DISTRIBUTED_GRAMMARKINDS_LOCALTILE_H
 #define ENZYME_AD_JAX_DIALECT_DISTRIBUTED_GRAMMARKINDS_LOCALTILE_H
@@ -14,6 +15,17 @@ namespace mlir::enzyme::distributed {
 // The value a local program works on, as it is reshaped and transposed. A
 // reshape or transpose that would do nothing emits no op, and a reshape of an
 // unused reshape replaces it.
+//
+// A transpose composes with the transpose the tile was last reshaped from when:
+// - the reshapes since then bring it back to that transpose's result shape;
+// - nothing reads the earlier transpose or those reshapes.
+// The earlier ops are erased, and a composite identity emits nothing. The
+// earlier transpose is read off the IR, so a tile continues one that another
+// tile or another emission in the same block left behind; this is how glue
+// before a term folds into the term's own input transposes.
+//
+// Callers must not keep an unread intermediate value (in an IRMapping, say)
+// that they mean to read later, since a later transpose may erase it.
 class LocalTile {
 public:
   LocalTile(LoweringContext &context, Value value)
@@ -39,22 +51,19 @@ public:
     value =
         builder.create<stablehlo::ReshapeOp>(loc, type().clone(target), value);
   }
-  void transpose(ArrayRef<int64_t> permutation) {
-    if (llvm::is_sorted(permutation))
-      return;
-    SmallVector<int64_t> shape;
-    for (int64_t source : permutation)
-      shape.push_back(getShape()[source]);
-    value = builder.create<stablehlo::TransposeOp>(
-        loc, type().clone(shape), value,
-        builder.getDenseI64ArrayAttr(permutation));
-  }
+  void transpose(ArrayRef<int64_t> permutation);
 
 private:
   OpBuilder &builder;
   Location loc;
   Value value;
 };
+
+// Whether transposing `shape` by `permutation` moves only extent-1
+// dimensions, which keeps the row-major order of the elements: such a
+// transpose is a reshape.
+bool movesOnlyUnitDimensions(ArrayRef<int64_t> shape,
+                             ArrayRef<int64_t> permutation);
 
 // A splat of `value` in `type`, for any integer, float or complex element
 // type (a complex splat has a zero imaginary part).

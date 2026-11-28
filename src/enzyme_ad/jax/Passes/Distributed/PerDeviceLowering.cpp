@@ -14,6 +14,7 @@
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/CostCache.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/LocalTile.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/NormalizedCollective.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/TermLowering.h"
@@ -938,10 +939,48 @@ struct SplicedTerm {
   // The term's per-device inputs: glue kernel results or the term kernel's
   // operands.
   SmallVector<Value> inputs;
-  // The number of reshapes and transposes around the term, which the check
-  // doesn't compare.
+  // The number of reshapes and transposes around the term in glue kernels of
+  // their own, which the check doesn't compare. Glue folded into a run is
+  // compared with that run.
   size_t glueOps;
+  // A run the glue around the term folded into (spliceTermKernel), with its
+  // module as spliced and as emitted without the glue. Shared, so that a
+  // spliced term stays copyable.
+  struct GluedRun {
+    size_t piece;
+    std::shared_ptr<OwningOpRef<ModuleOp>> glued, unglued;
+  };
+  SmallVector<GluedRun, 2> gluedRuns;
 };
+
+// Transposes in term kernels, for the pass's statistics.
+struct TermTransposeCounts {
+  // Among the glue ops around terms.
+  size_t glue = 0;
+  // In the terms' runs emitted without their glue, as they are priced.
+  size_t priced = 0;
+  // In what the term kernels became: their run and glue kernels.
+  size_t lowered = 0;
+};
+
+size_t countTransposes(Operation *op) {
+  size_t count = 0;
+  op->walk([&](stablehlo::TransposeOp) { ++count; });
+  return count;
+}
+
+// The ops nested in `module` other than reshapes and transposes, counted by
+// name. Glue is reshapes and transposes, and folding it into a run rewrites
+// only those, so a run with its glue folded in has the same counts as the run
+// emitted without it.
+std::map<StringRef, size_t> countNonViewOps(ModuleOp module) {
+  std::map<StringRef, size_t> counts;
+  module->walk([&](Operation *op) {
+    if (op != module && !isa<stablehlo::ReshapeOp, stablehlo::TransposeOp>(op))
+      ++counts[op->getName().getStringRef()];
+  });
+  return counts;
+}
 
 // Rewrites, in program order, the ops that phase 0 read. A producer comes
 // before its consumers, so when an op is rewritten every tensor it takes is
@@ -952,6 +991,10 @@ public:
   ModuleRewriter(const ShardyKernelLoweringOptions &shardyOptions,
                  std::vector<SplicedTerm> *splicedTerms = nullptr)
       : shardyOptions(shardyOptions), splicedTerms(splicedTerms) {}
+
+  const TermTransposeCounts &getTermTransposeCounts() const {
+    return transposeCounts;
+  }
 
   bool rewrite(const Readings &readings) {
     bool ok = true;
@@ -969,6 +1012,7 @@ public:
 private:
   const ShardyKernelLoweringOptions &shardyOptions;
   std::vector<SplicedTerm> *splicedTerms;
+  TermTransposeCounts transposeCounts;
 
   // Narrows each partitioning axes operand of `op` to its physical factors,
   // since a device's tensor is divided by those alone.
@@ -1157,14 +1201,44 @@ private:
   //===--------------------------------------------------------------------===//
   //
   // A term kernel becomes, in place and in this order:
-  // - a local kernel holding the glue before the term, if any;
-  // - the term's pieces, as cutAtCollectives returns them for pricing: each run
-  //   a local kernel whose body is the run's module, each collective at
-  //   function level, every piece reading what its `reads` name;
-  // - a local kernel holding the glue after the term, if any.
-  // The glue has kernels of its own so that each run kernel is exactly the
-  // module the search priced. A local kernel has no slots and declares no
-  // partitioning, so the rest of the pipeline treats it as trivially local.
+  // - a local kernel holding the glue before the term, unless it folds into
+  //   the term's first run;
+  // - the term's pieces, as cutAtCollectives returns them: each run a local
+  //   kernel whose body is the run's module, each collective at function
+  //   level, every piece reading what its `reads` name;
+  // - a local kernel holding the glue after the term, unless it folds into
+  //   the term's last run.
+  //
+  // Folded glue is emitted in the term's own function, where its transposes
+  // compose with the term's (LocalTile). Glue folds into the term's piece next
+  // to it when:
+  // - the kernel's body is a chain (isChain) starting at a kernel argument;
+  // - that piece is a run, since a transpose doesn't compose across a
+  //   collective.
+  // The cut with the glue folded in then has the same pieces, reading the
+  // same values, as the cut without it (haveSamePieces).
+  //
+  // Every other run kernel is exactly the module the search priced; a folded
+  // one is that module with the glue folded in, which check-lowered-units
+  // compares through the term emitted without glue. A local kernel has no
+  // slots and declares no partitioning, so the rest of the pipeline treats it
+  // as trivially local.
+
+  // Whether `ops` form a chain: each op has one operand and one result, each
+  // reads the one before it, and each result but the last is read only by the
+  // next op. No later op reads an intermediate value of a chain, so LocalTile
+  // may fold it away while emitting.
+  static bool isChain(ArrayRef<RewrittenOp> ops) {
+    for (auto [index, op] : llvm::enumerate(ops)) {
+      if (op.op->getNumOperands() != 1 || op.op->getNumResults() != 1)
+        return false;
+      if (index > 0 && op.op->getOperand(0) != ops[index - 1].op->getResult(0))
+        return false;
+      if (index + 1 < ops.size() && !op.op->getResult(0).hasOneUse())
+        return false;
+    }
+    return true;
+  }
 
   // Builds a local kernel before `builder`'s insertion point, reading
   // `operands` and returning `resultTypes`, with an empty body block whose
@@ -1192,30 +1266,44 @@ private:
     return kernel;
   }
 
-  // Emits one glue op of a term kernel on the device's tile, mapping its
-  // operand through `mapping`. A reshape goes through its entry's base case,
-  // given `coordinates`; a transpose permutes the tile's dimensions as it
-  // permutes the global ones, which gives the device's tile of its result
-  // (readTermKernelOp checks a strided one is relabel-invariant).
+  // Emits one glue op of a term kernel on the device's tile `input`.
+  // - A reshape goes through its entry's base case, given `coordinates`.
+  // - A transpose permutes the tile's dimensions as it permutes the global
+  //   ones, which gives the device's tile of its result (readTermKernelOp
+  //   checks a strided one is relabel-invariant).
+  //
+  // With `compose`, a transpose goes through a LocalTile, so it composes with
+  // a transpose the tile was reshaped from, and one that moves only extent-1
+  // dimensions of the tile (a held dimension's slice of one, say) becomes a
+  // reshape. Only glue gets that reshape form; the term's own transposes stay
+  // as the search priced them. Pass `compose` only for a chain (isChain),
+  // since composing may erase intermediate values that other glue reads.
   FailureOr<Value> emitGlue(OpBuilder &builder, const RewrittenOp &glue,
-                            ArrayRef<Value> coordinates, IRMapping &mapping) {
+                            ArrayRef<Value> coordinates, Value input,
+                            bool compose) {
     Operation *op = glue.op;
-    Value input = mapping.lookup(op->getOperand(0));
     auto localType = getLocalType(
         glue.assignment.outputs.front(),
         cast<RankedTensorType>(op->getResult(0).getType()).getElementType());
+    LoweringContext context{builder, op->getLoc(),
+                            SmallVector<Value>(coordinates),
+                            getAssignmentMesh(op, glue.assignment)};
     if (auto transpose = dyn_cast<stablehlo::TransposeOp>(op)) {
       assert(llvm::equal(localType.getShape(),
                          applyPermutation(
                              cast<RankedTensorType>(input.getType()).getShape(),
                              transpose.getPermutation())) &&
              "a term kernel's transpose permutes whole local dimensions");
-      return Value(builder.create<stablehlo::TransposeOp>(
-          op->getLoc(), localType, input, transpose.getPermutation()));
+      if (!compose)
+        return Value(builder.create<stablehlo::TransposeOp>(
+            op->getLoc(), localType, input, transpose.getPermutation()));
+      LocalTile tile(context, input);
+      if (movesOnlyUnitDimensions(tile.getShape(), transpose.getPermutation()))
+        tile.reshape(localType.getShape());
+      else
+        tile.transpose(transpose.getPermutation());
+      return tile.get();
     }
-    LoweringContext context{builder, op->getLoc(),
-                            SmallVector<Value>(coordinates),
-                            getAssignmentMesh(op, glue.assignment)};
     FailureOr<SmallVector<Value>> outputs =
         glue.entry->lower(context, op, glue.assignment, input);
     if (failed(outputs))
@@ -1277,9 +1365,11 @@ private:
         getPhysicalAxes(getAssignmentMesh(plan.kernel, plan.assignment)));
     SmallVector<Operation *> decoding =
         llvm::map_to_vector(*body, [](Operation &op) { return &op; });
+    bool compose = isChain(glue);
     for (const RewrittenOp &op : glue) {
       FailureOr<Value> emitted =
-          emitGlue(bodyBuilder, op, coordinates, mapping);
+          emitGlue(bodyBuilder, op, coordinates,
+                   mapping.lookup(op.op->getOperand(0)), compose);
       if (failed(emitted))
         return false;
       mapping.map(op.op->getResult(0), *emitted);
@@ -1287,6 +1377,7 @@ private:
     for (Operation *op : llvm::reverse(decoding))
       if (op->use_empty())
         op->erase();
+    transposeCounts.lowered += countTransposes(kernel);
     bodyBuilder.create<DistributedYieldOp>(
         loc, TypeRange{}, llvm::map_to_vector(yielded, [&](Value value) {
           return mapping.lookup(value);
@@ -1408,6 +1499,79 @@ private:
     });
   }
 
+  // Whether two cuts of a term have the same pieces, reading the same
+  // sources, and the same outputs, so that a cut with glue folded in differs
+  // from the plain one only in what its runs compute.
+  static bool haveSamePieces(const TermPieces &one, const TermPieces &other) {
+    auto recorded = [](ArrayRef<Source> sources) {
+      return llvm::map_to_vector(sources, recordSource);
+    };
+    if (one.pieces.size() != other.pieces.size() ||
+        recorded(one.outputs) != recorded(other.outputs))
+      return false;
+    for (auto [piece, otherPiece] : llvm::zip_equal(one.pieces, other.pieces))
+      if (piece.content.index() != otherPiece.content.index() ||
+          recorded(piece.reads) != recorded(otherPiece.reads))
+        return false;
+    return true;
+  }
+
+  // Whether each run of one cut has the same non-view ops (countNonViewOps) as
+  // the same run of the other; the cuts have the same pieces.
+  static bool haveSameNonViewOps(const TermPieces &one,
+                                 const TermPieces &other) {
+    for (auto [piece, otherPiece] : llvm::zip_equal(one.pieces, other.pieces)) {
+      auto *run = std::get_if<TermPiece::Run>(&piece.content);
+      if (run && countNonViewOps(*run->kernel) !=
+                     countNonViewOps(
+                         *std::get<TermPiece::Run>(otherPiece.content).kernel))
+        return false;
+    }
+    return true;
+  }
+
+  // Lowers `term` with the glue chains `before` and `after` emitted around it
+  // in its function, and cuts the result at its collectives. Either chain may
+  // be empty. The function takes what `before` reads, or the term's local
+  // inputs when `before` is empty.
+  FailureOr<TermPieces> cutWithGlue(const RewrittenOp &term,
+                                    ArrayRef<RewrittenOp> before,
+                                    ArrayRef<RewrittenOp> after) {
+    auto emitChain = [&](ArrayRef<RewrittenOp> chain, LoweringContext &context,
+                         ValueRange inputs) -> FailureOr<SmallVector<Value>> {
+      SmallVector<Value> values(inputs);
+      for (const RewrittenOp &op : chain) {
+        FailureOr<Value> emitted = emitGlue(
+            context.builder, op, context.deviceCoordinates, values.front(),
+            /*compose=*/true);
+        if (failed(emitted))
+          return failure();
+        values = {*emitted};
+      }
+      return values;
+    };
+    // TermGlue holds function_refs, which don't own their callables, so the
+    // closures are locals that stay alive through the lowering.
+    auto emitBefore = [&](LoweringContext &context, ValueRange inputs) {
+      return emitChain(before, context, inputs);
+    };
+    auto emitAfter = [&](LoweringContext &context, ValueRange outputs) {
+      return emitChain(after, context, outputs);
+    };
+    TermGlue glue{{}, emitBefore, emitAfter};
+    const RewrittenOp &first = before.empty() ? term : before.front();
+    for (auto [operand, tensor] :
+         llvm::zip_equal(first.op->getOperands(), first.assignment.inputs))
+      glue.inputTypes.push_back(getLocalType(
+          tensor, cast<RankedTensorType>(operand.getType()).getElementType()));
+    FailureOr<LoweredTerm> lowered =
+        lowerTermPerDevice(*term.entry, term.op, term.assignment,
+                           getAssignmentMesh(term.op, term.assignment), &glue);
+    if (failed(lowered))
+      return failure();
+    return cutAtCollectives(std::move(*lowered), Placement::Latest);
+  }
+
   // Replaces a term kernel by its glue kernels and its term's pieces (see the
   // section comment). Fails, with the error emitted, when the term's or a
   // reshape's base case does.
@@ -1423,32 +1587,90 @@ private:
       return false;
     TermPieces pieces =
         cutAtCollectives(std::move(*lowered), Placement::Latest);
+    size_t termIndex = term - ops.begin();
+    ArrayRef<RewrittenOp> before = ops.take_front(termIndex);
+    ArrayRef<RewrittenOp> after = ops.drop_front(termIndex + 1);
+    auto isRun = [](const TermPiece &piece) {
+      return std::holds_alternative<TermPiece::Run>(piece.content);
+    };
+    for (TermPiece &piece : pieces.pieces)
+      if (auto *run = std::get_if<TermPiece::Run>(&piece.content))
+        transposeCounts.priced += countTransposes(*run->kernel);
+    for (const RewrittenOp &op : ops)
+      transposeCounts.glue += isa<stablehlo::TransposeOp>(op.op);
+
+    // Recut with the glue folded in when either side can fold (see the section
+    // comment), keeping the plain cut as `unglued` for check-lowered-units.
+    bool chain =
+        isChain(ops) && isa<BlockArgument>(ops.front().op->getOperand(0));
+    bool foldBefore = chain && !before.empty() && isRun(pieces.pieces.front());
+    bool foldAfter = chain && !after.empty() && isRun(pieces.pieces.back());
+    std::optional<TermPieces> unglued;
+    if (foldBefore || foldAfter) {
+      FailureOr<TermPieces> glued =
+          cutWithGlue(*term, foldBefore ? before : ArrayRef<RewrittenOp>(),
+                      foldAfter ? after : ArrayRef<RewrittenOp>());
+      if (failed(glued))
+        return false;
+      assert(haveSamePieces(pieces, *glued) &&
+             "every kind reads a term's input only in its first run and "
+             "produces its output in its last");
+      assert(haveSameNonViewOps(pieces, *glued) &&
+             "folding glue adds and removes only reshapes and transposes");
+      unglued = std::move(pieces);
+      pieces = std::move(*glued);
+    }
 
     Block &body = kernel.getBody().front();
     Attribute tag = kernel->getAttr(kDerivationTermAttrName);
     OpBuilder builder(kernel);
     IRMapping local;
     local.map(body.getArguments(), kernel.getArguments());
-    size_t termIndex = term - ops.begin();
-    if (!spliceGlue(builder, ops.take_front(termIndex), plan, local, tag))
+    if (!foldBefore && !spliceGlue(builder, before, plan, local, tag))
       return false;
+    const RewrittenOp &first = foldBefore ? before.front() : *term;
     SmallVector<Value> termInputs =
-        llvm::map_to_vector(term->op->getOperands(),
+        llvm::map_to_vector(first.op->getOperands(),
                             [&](Value value) { return local.lookup(value); });
     SmallVector<Operation *> pieceOps;
-    local.map(term->op->getResults(),
+    const RewrittenOp &last = foldAfter ? after.back() : *term;
+    local.map(last.op->getResults(),
               spliceTerm(builder, kernel.getLoc(), pieces, termInputs, tag,
                          pieceOps));
-    if (!spliceGlue(builder, ops.drop_front(termIndex + 1), plan, local, tag))
+    for (Operation *piece : pieceOps)
+      if (isa<DistributedKernelOp>(piece))
+        transposeCounts.lowered += countTransposes(piece);
+    if (!foldAfter && !spliceGlue(builder, after, plan, local, tag))
       return false;
     if (auto termTag = dyn_cast_or_null<DenseI64ArrayAttr>(tag);
-        termTag && splicedTerms)
-      splicedTerms->push_back(SplicedTerm{
-          termTag[0], termTag[1], cast<TermOp>(term->op).getKind().str(),
-          kernel.getLoc(),
-          mlir::debugString(
-              printTermAssignment(kernel.getContext(), term->assignment)),
-          std::move(pieceOps), std::move(termInputs), ops.size() - 1});
+        termTag && splicedTerms) {
+      SplicedTerm spliced{termTag[0],
+                          termTag[1],
+                          cast<TermOp>(term->op).getKind().str(),
+                          kernel.getLoc(),
+                          mlir::debugString(printTermAssignment(
+                              kernel.getContext(), term->assignment)),
+                          std::move(pieceOps),
+                          std::move(termInputs),
+                          ops.size() - 1 - (foldBefore ? before.size() : 0) -
+                              (foldAfter ? after.size() : 0),
+                          {}};
+      // The two cuts' pieces correspond one to one (haveSamePieces), so an
+      // index names the same run in each. A single run holding the glue of
+      // both sides is recorded once.
+      auto recordGlued = [&](size_t index) {
+        auto module = [&](TermPieces &cut) {
+          return std::make_shared<OwningOpRef<ModuleOp>>(std::move(
+              std::get<TermPiece::Run>(cut.pieces[index].content).kernel));
+        };
+        spliced.gluedRuns.push_back({index, module(pieces), module(*unglued)});
+      };
+      if (foldBefore)
+        recordGlued(0);
+      if (foldAfter && (!foldBefore || pieces.pieces.size() > 1))
+        recordGlued(pieces.pieces.size() - 1);
+      splicedTerms->push_back(std::move(spliced));
+    }
 
     for (auto [result, yielded] : llvm::zip_equal(
              kernel.getResults(), body.getTerminator()->getOperands())) {
@@ -1620,7 +1842,7 @@ public:
       // local kernels, so only the absence of collectives is compared.
       bool collectivesOnly = entry.flatPlan != nullptr;
       std::set<unsigned> compared;
-      size_t checked = 0, glueOps = 0;
+      size_t checked = 0, glueOps = 0, gluedRuns = 0;
       for (const SplicedTerm *term : terms) {
         auto pricedIndex = manifested->pricedTerms.find(term->term);
         assert(pricedIndex != manifested->pricedTerms.end() &&
@@ -1642,6 +1864,7 @@ public:
         if (collectivesOnly)
           ++counts.termsCollectivesOnly;
         glueOps += term->glueOps;
+        gluedRuns += term->gluedRuns.size();
         if (mismatches->empty())
           continue;
         ok = false;
@@ -1662,9 +1885,14 @@ public:
             << index << " (" << priced.kind
             << ") has no lowered term compared with it";
       }
-      remark() << checked << " terms compared with their priced plan"
-               << (collectivesOnly ? ", by their collectives alone" : "")
-               << "; " << glueOps << " glue ops outside the comparison";
+      InFlightDiagnostic unitRemark = remark();
+      unitRemark << checked << " terms compared with their priced plan"
+                 << (collectivesOnly ? ", by their collectives alone" : "")
+                 << "; " << glueOps << " glue ops outside the comparison";
+      if (gluedRuns > 0)
+        unitRemark << "; " << gluedRuns
+                   << " runs hold folded glue and are compared through their "
+                      "term emitted without it";
     }
     return success(ok);
   }
@@ -1721,6 +1949,24 @@ private:
         return false;
       collective->form += "(mutated)\n";
       priced.pieces = std::move(pieces);
+    } else if (mutation == "run") {
+      auto pieces = pricedPieces();
+      auto run = llvm::find_if(*pieces, [](const RecordedPiece &piece) {
+        return piece.kind == RecordedPiece::Kind::Run;
+      });
+      if (run == pieces->end())
+        return false;
+      run->form += "(mutated)";
+      priced.pieces = std::move(pieces);
+    } else if (mutation == "glued") {
+      if (term.gluedRuns.empty())
+        return false;
+      auto function =
+          (*term.gluedRuns.front().glued)->lookupSymbol<func::FuncOp>("kernel");
+      Operation *ret = function.getBody().front().getTerminator();
+      OpBuilder builder(ret);
+      ret->setOperand(0, builder.create<stablehlo::NegOp>(ret->getLoc(),
+                                                          ret->getOperand(0)));
     } else if (mutation == "outside") {
       auto run = firstPiece(isRun);
       if (run == term.pieces.end() || (*run)->getNumOperands() == 0)
@@ -1790,6 +2036,32 @@ private:
         mismatches.push_back(name + " reads " + describeRecordedReads(*reads) +
                              ", priced " +
                              describeRecordedReads(pricedPiece.reads));
+      const SplicedTerm::GluedRun *glued =
+          llvm::find_if(term.gluedRuns, [&](const SplicedTerm::GluedRun &run) {
+            return run.piece == index;
+          });
+      if (kernel && glued != term.gluedRuns.end()) {
+        // The lowered run is the priced one with glue folded in: it must be
+        // the run spliced with the glue, and the term emitted without glue
+        // must give the priced run.
+        FailureOr<std::string> lowered = textKeyOf(kernel);
+        FailureOr<std::string> withGlue = textKeyOf(**glued->glued);
+        FailureOr<std::string> withoutGlue = textKeyOf(**glued->unglued);
+        if (failed(lowered) || failed(withGlue) || failed(withoutGlue))
+          return failure();
+        if (*lowered != *withGlue)
+          mismatches.push_back(name + "'s kernel module differs from the one "
+                                      "spliced with its glue");
+        if (*withoutGlue != pricedPiece.form)
+          mismatches.push_back(name + "'s kernel module without its glue "
+                                      "differs from the priced one");
+        if (countNonViewOps(**glued->glued) !=
+            countNonViewOps(**glued->unglued))
+          mismatches.push_back(name + "'s kernel module with its glue "
+                                      "differs from the one without it in "
+                                      "more than reshapes and transposes");
+        continue;
+      }
       FailureOr<std::string> form =
           kernel ? textKeyOf(kernel)
                  : normalFormOf(cast<DistributedCollectiveOp>(piece));
@@ -1833,10 +2105,11 @@ private:
 
     Operation *piece = term.pieces[index];
     auto kernel = dyn_cast<DistributedKernelOp>(piece);
-    ValueRange operands =
-        kernel
-            ? ValueRange(kernel.getArguments())
-            : ValueRange(cast<DistributedCollectiveOp>(piece).getInputObject());
+    Value collectiveInput =
+        kernel ? Value()
+               : cast<DistributedCollectiveOp>(piece).getInputObject();
+    ValueRange operands = kernel ? ValueRange(kernel.getArguments())
+                                 : ValueRange(collectiveInput);
     SmallVector<RecordedRead> reads;
     for (Value operand : operands) {
       std::optional<RecordedRead> read = sourceOf(operand);
@@ -1875,6 +2148,16 @@ private:
     if (failed(simplifier(*kernelModule)))
       return failure();
     return kernelTextKey(*setup->backend, setup->target, *kernelModule);
+  }
+
+  // The text key of a run's module as pricing computes it, on a copy.
+  FailureOr<std::string> textKeyOf(ModuleOp run) {
+    if (failed(resolveSetup()))
+      return failure();
+    OwningOpRef<ModuleOp> copy(run.clone());
+    if (failed(simplifier(*copy)))
+      return failure();
+    return kernelTextKey(*setup->backend, setup->target, *copy);
   }
 
   FailureOr<std::string> normalFormOf(DistributedCollectiveOp collective) {
@@ -1922,6 +2205,13 @@ struct PerDeviceLoweringPass
     : public impl::PerDeviceLoweringPassBase<PerDeviceLoweringPass> {
   using PerDeviceLoweringPassBase::PerDeviceLoweringPassBase;
 
+  void countTermTransposes(const ModuleRewriter &rewriter) {
+    const TermTransposeCounts &counts = rewriter.getTermTransposeCounts();
+    numGlueTransposes += counts.glue;
+    numPricedTermTransposes += counts.priced;
+    numLoweredTermTransposes += counts.lowered;
+  }
+
   void runOnOperation() override {
     SmallVector<StringRef> mutations;
     if (!mutateLoweredUnits.empty())
@@ -1934,12 +2224,13 @@ struct PerDeviceLoweringPass
     }
     for (StringRef mutation : mutations)
       if (!llvm::is_contained({"lowering", "assignment", "reads", "pieces",
-                               "kind", "collective", "outside", "skip"},
+                               "kind", "collective", "run", "glued", "outside",
+                               "skip"},
                               mutation)) {
         emitError(getOperation().getLoc())
             << "distributed-per-device-lowering: mutate-lowered-units lists "
                "`lowering`, `assignment`, `reads`, `pieces`, `kind`, "
-               "`collective`, `outside` and `skip`, not `"
+               "`collective`, `run`, `glued`, `outside` and `skip`, not `"
             << mutation << "`";
         return signalPassFailure();
       }
@@ -1961,13 +2252,19 @@ struct PerDeviceLoweringPass
     shardyOptions.dumpShardyModules = dumpShardyModules;
     shardyOptions.dumpLoweredModules = dumpLoweredModules;
     if (!checkLoweredUnits) {
-      if (!ModuleRewriter(shardyOptions).rewrite(readings))
+      ModuleRewriter rewriter(shardyOptions);
+      bool rewritten = rewriter.rewrite(readings);
+      countTermTransposes(rewriter);
+      if (!rewritten)
         signalPassFailure();
       return;
     }
 
     std::vector<SplicedTerm> spliced;
-    if (!ModuleRewriter(shardyOptions, &spliced).rewrite(readings))
+    ModuleRewriter rewriter(shardyOptions, &spliced);
+    bool rewritten = rewriter.rewrite(readings);
+    countTermTransposes(rewriter);
+    if (!rewritten)
       return signalPassFailure();
     CheckCounts counts;
     LogicalResult checked = LoweredUnitsCheck(getOperation(), mutations)

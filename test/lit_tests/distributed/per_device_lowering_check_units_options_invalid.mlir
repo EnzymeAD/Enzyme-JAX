@@ -2,7 +2,7 @@
 // RUN: not enzymexlamlir-opt --distributed-per-device-lowering=mutate-lowered-units=lowering %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=WITHOUT
 
 // mutate-lowered-units lists only the mutations the check knows.
-// expected-error@below {{mutate-lowered-units lists `lowering`, `assignment`, `reads`, `pieces`, `kind`, `collective`, `outside` and `skip`, not `bogus`}}
+// expected-error@below {{mutate-lowered-units lists `lowering`, `assignment`, `reads`, `pieces`, `kind`, `collective`, `run`, `glued`, `outside` and `skip`, not `bogus`}}
 module {
   distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
 }
