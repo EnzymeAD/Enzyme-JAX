@@ -148,6 +148,11 @@ struct SegmentPricer::SkeletonState {
     // The tensors' digits don't depend on the holdings, so one serves every
     // plan.
     std::optional<double> allLocalPrice;
+    // Its pieces at each assignment asked (piecesOf), by the assignment
+    // printed.
+    std::map<std::string,
+             std::shared_ptr<const std::vector<CostCache::UnitEntry::Piece>>>
+        pieces;
   };
   SmallVector<TermInfo> terms;
   DenseMap<Operation *, unsigned> tensorIndex;
@@ -536,11 +541,25 @@ FailureOr<double> SegmentPricer::priceAtom(
   return price;
 }
 
+FailureOr<std::shared_ptr<const std::vector<CostCache::UnitEntry::Piece>>>
+SegmentPricer::piecesOf(const Atom &atom, const std::string &assignment) {
+  auto &pieces = atom.info->pieces[assignment];
+  if (!pieces) {
+    auto emitted = query.termPieces(*atom.info->entry, atom.info->loweringOp,
+                                    atom.assignment);
+    if (failed(emitted))
+      return failure();
+    pieces = std::move(*emitted);
+  }
+  return pieces;
+}
+
 FailureOr<PricedPlan> SegmentPricer::price(const DerivationUnit &unit,
                                            const Skeleton &skeleton,
                                            ArrayRef<JointLayout> layouts,
                                            const PathBudget &budget,
-                                           bool withSteps) {
+                                           bool withSteps, bool withPieces) {
+  assert((withSteps || !withPieces) && "pieces come with the steps");
   PricedPlan priced;
   auto refuse = [&](std::string rejection) {
     ++stats.plansRefused;
@@ -594,6 +613,14 @@ FailureOr<PricedPlan> SegmentPricer::price(const DerivationUnit &unit,
       if (atom.info)
         term.assignment =
             mlir::debugString(printTermAssignment(context, atom.assignment));
+      if (withPieces && atom.info && !atom.isRelayout) {
+        FailureOr<
+            std::shared_ptr<const std::vector<CostCache::UnitEntry::Piece>>>
+            pieces = piecesOf(atom, term.assignment);
+        if (failed(pieces))
+          return failure();
+        term.pieces = std::move(*pieces);
+      }
       term.placement = describeSides(atom.assignment);
     }
   }

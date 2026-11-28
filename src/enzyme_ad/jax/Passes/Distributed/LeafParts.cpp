@@ -671,17 +671,25 @@ SmallVector<std::string> describePartsMismatch(const LeafParts &leaf,
   std::map<int64_t, ManifestedUnit> units;
   SmallVector<const KernelPart *> kernels;
   SmallVector<const CollectivePart *> collectives;
+  // The bound program is the manifest's alone, which tags one kernel or edge
+  // per term; only the per-device lowering, which it hasn't run, tags several.
   for (const KernelPart &part : bound.kernels) {
-    if (auto term = getManifestedTerm(part.kernel))
-      units[term->first].kernels[term->second] = &part;
-    else
+    if (auto term = getManifestedTerm(part.kernel)) {
+      [[maybe_unused]] bool inserted =
+          units[term->first].kernels.try_emplace(term->second, &part).second;
+      assert(inserted && "the manifest tags one kernel per term");
+    } else {
       kernels.push_back(&part);
+    }
   }
   for (const CollectivePart &part : bound.collectives) {
-    if (auto term = getManifestedTerm(part.collective))
-      units[term->first].edges[term->second] = &part;
-    else
+    if (auto term = getManifestedTerm(part.collective)) {
+      [[maybe_unused]] bool inserted =
+          units[term->first].edges.try_emplace(term->second, &part).second;
+      assert(inserted && "the manifest tags one edge per term");
+    } else {
       collectives.push_back(&part);
+    }
   }
   // Numbered as if the manifested edges weren't there.
   SmallVector<size_t> identityEdges;

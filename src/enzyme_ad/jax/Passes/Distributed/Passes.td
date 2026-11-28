@@ -469,7 +469,8 @@ def ManifestUnitsPass
     Option<"unitBudgetDoublings", "unit-budget-doublings", "int", "1", "Under unit-plans=guide: a unit's byte budget is its unreplicated tile times 2^r, floored and widened as in distributed-search-strategies; below 0 every unit refuses, an error. Within -62 to 62. Default: 1">,
     Option<"flatPlan", "flat-plan", "std::string", "\"\"", "Debug: lower every unit from this flat plan, in formatPlan's form (e.g. '3:4,5;6:1,0'), instead of its plan source. Needs unit-plans=fixed. Default: empty (off)">,
     Option<"segmentPlan", "segment-plan", "std::string", "\"\"", "Debug: lower every unit from this segment plan, in formatSegmentPlan's form (e.g. 'block,base,base,base,base|7,13;9,15'), instead of its plan source. Needs unit-plans=fixed and no flat-plan. Default: empty (off)">,
-    Option<"imposeTies", "impose-ties", "std::string", "\"\"", "Test only, with segment-plan: tie classes beside the rules' for the plan's skeleton, as distributed-print-segment-plans takes them (classes separated by `;`, each term indices separated by `,`), so that a plan it prints under them lowers as printed. Default: empty (none)">
+    Option<"imposeTies", "impose-ties", "std::string", "\"\"", "Test only, with segment-plan: tie classes beside the rules' for the plan's skeleton, as distributed-print-segment-plans takes them (classes separated by `;`, each term indices separated by `,`), so that a plan it prints under them lowers as printed. Default: empty (none)">,
+    Option<"recordUnitEntries", "record-unit-entries", "bool", "false", "Keep, in the cost cache, the priced entry each unit is manifested from, for distributed-per-device-lowering's check-lowered-units: the fixed plan's, when the search or another pricing in this context priced the unit; the guide solve's; a given segment plan's, which this pass prices with its pieces. A unit lowered from a given flat plan has none. Default: false">
   ];
   let statistics = [
     Statistic<"numUnitsCached", "units-cached",
@@ -493,6 +494,16 @@ def PerDeviceLoweringPass
     Option<"verifyShardyLowering", "verify-shardy-lowering", "bool", "false", "Run the MLIR verifier between the internal Shardy lowering passes. Default: false">,
     Option<"dumpShardyModules", "dump-shardy-modules", "bool", "false", "Print the Shardy module created for each distributed kernel">,
     Option<"dumpLoweredModules", "dump-lowered-modules", "bool", "false", "Print each kernel's module after Shardy lowering, for debugging">,
+    Option<"checkLoweredUnits", "check-lowered-units", "bool", "false", "Debug check: fail when a manifested term is not lowered as its unit was priced (see the description). Needs the units' entries kept by distributed-manifest-units' record-unit-entries; a unit without one is skipped and counted. Default: false">,
+    Option<"mutateLoweredUnits", "mutate-lowered-units", "std::string", "\"\"", "Test only, with check-lowered-units: deliberately break what the check compares, to see it catch it. A comma-separated list of mutations, applied to the checked terms in order, one each: `lowering` negates the first result of the term's first run kernel, and `outside` makes that kernel read its first operand through a negate outside the term; `assignment` alters the term's priced assignment, `reads` the reads of its first priced piece, `kind` that piece's kind, `pieces` drops its last priced piece and `collective` alters its first priced collective's normal form; `skip` leaves the term uncompared. A term without the piece a mutation needs (a guide run has no priced pieces) passes it on to the next. Default: empty (off)">
+  ];
+  let statistics = [
+    Statistic<"numTermsChecked", "terms-checked",
+              "Manifested terms check-lowered-units compared with their priced plan">,
+    Statistic<"numTermsCollectivesOnly", "terms-collectives-only",
+              "Terms check-lowered-units compared by their collectives alone: a guide unit's, whose entry records each run as local kernels without pieces">,
+    Statistic<"numUnitsSkipped", "units-skipped",
+              "Units check-lowered-units skipped because no priced entry was kept for them">
   ];
   let description = [{
     Lowers kernels and edge collectives to per-device form, reading each op's
@@ -560,6 +571,45 @@ def PerDeviceLoweringPass
 
     The passes after it in distributed-search-lowering-pipeline, from
     drop-kernel-body-sharding-attrs on, run on its output.
+
+    check-lowered-units compares each term kernel this pass lowered, tagged
+    by distributed-manifest-units (distributed.derivation_term), with the
+    term of the priced entry its unit was manifested from, before merging and
+    fusion can change it:
+    - the term's assignment, read from the IR, prints as the entry's;
+    - the term's lowered pieces (its run kernels and collectives, glue
+      excluded) are, in order, of the entry's kinds and read the same term
+      inputs, earlier pieces, copied constants and partition id;
+    - each run kernel's module, built and simplified as
+      distributed-annotate-kernel-latency builds it, has the entry's text
+      key, and each collective the entry's normal form.
+    A guide unit's entry records each run of its flat plan as local kernels,
+    with no pieces, so each term of a run is compared by its collectives
+    alone: it must have none.
+
+    A mismatch is an error at the term's kernel naming the unit, the term
+    and each comparison that failed. So is a priced term other than a
+    relayout that no lowered term was compared with, as an error at the
+    module. A remark per unit reports what was compared and the glue ops left
+    out. Units without a priced entry (a given flat plan, a unit priced in
+    another context) are skipped and counted. Relayouts, which the manifest
+    turns into edges, are not compared.
+  }];
+}
+
+def ReportLoweredUnitsPass
+    : Pass<"distributed-report-lowered-units", "::mlir::ModuleOp"> {
+  let summary = "Reports how many of each unit's term collectives the "
+                "pipeline fused or dropped, after check-lowered-units.";
+  let dependentDialects = ["enzyme::distributed::DistributedDialect"];
+  let description = [{
+    Runs in distributed-search-lowering-pipeline with check-lowered-units,
+    after distributed-fuse-collectives. For each unit whose term kernels
+    distributed-per-device-lowering spliced collectives for, a remark gives
+    how many of them no longer carry distributed.derivation_term on their
+    await: fusion rebuilds the collectives it fuses without it, and dropping
+    an identity collective removes it, and the two aren't told apart. Does
+    nothing on a module the check didn't run on.
   }];
 }
 

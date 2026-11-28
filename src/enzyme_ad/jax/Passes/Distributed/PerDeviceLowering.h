@@ -2,6 +2,7 @@
 #define ENZYME_AD_JAX_PASSES_DISTRIBUTED_PER_DEVICE_LOWERING_H
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ShardyKernelLowering.h"
 
 namespace mlir::enzyme::distributed {
@@ -21,6 +22,16 @@ bool checkRankedTensors(Operation *op);
 Region *getCarriedReductionBody(DistributedCollectiveOp collective,
                                 SlotResolver resolve = readSlotFactors);
 
+// The base case of an ordinary registered grammar kind that `op` is an
+// instance of (dft), or null.
+const GrammarKindEntry *getRegisteredBaseCase(Operation *op);
+
+// Whether `kernel` is a term kernel: its body is one distributed.Term and the
+// reshapes and transposes that convert views around it (ManifestUnits'
+// buildTermKernel). The per-device lowering cuts such a kernel at the term's
+// collectives, as pricing does, instead of running Shardy on it.
+bool isTermKernel(DistributedKernelOp kernel);
+
 // Lowers one kernel as distributed-per-device-lowering does: reads its
 // assignment and classifies its body ops, then rewrites it to the per-device
 // types of its operands and results, with base-case ops lowered directly and
@@ -35,7 +46,8 @@ Region *getCarriedReductionBody(DistributedCollectiveOp collective,
 //
 // The exception is a term kernel: the pass cuts it into several kernels and
 // collectives, while here it stays one kernel with its term lowered in a
-// manual computation, which fails for a base case that communicates.
+// manual computation, which fails for a base case that communicates
+// (KernelCostQuery prices such a kernel through its term's cut instead).
 //
 // Reports errors on the kernel's ops and returns failure when something can't
 // be lowered.

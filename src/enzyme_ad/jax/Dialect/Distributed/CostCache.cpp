@@ -77,6 +77,39 @@ void CostCache::insertTerm(llvm::StringRef key, TermEntry entry) {
   terms.insert(key, std::move(entry));
 }
 
+namespace {
+template <typename Record>
+std::optional<Record> takeRecord(std::map<Operation *, Record> &records,
+                                 Operation *module) {
+  auto found = records.find(module);
+  if (found == records.end())
+    return std::nullopt;
+  Record record = std::move(found->second);
+  records.erase(found);
+  return record;
+}
+} // namespace
+
+void CostCache::setManifestedUnits(Operation *module, ManifestedUnits units) {
+  std::lock_guard<std::mutex> lock(recordsMutex);
+  manifested[module] = std::move(units);
+}
+void CostCache::setSplicedCollectives(Operation *module,
+                                      SplicedCollectives collectives) {
+  std::lock_guard<std::mutex> lock(recordsMutex);
+  spliced[module] = std::move(collectives);
+}
+std::optional<CostCache::ManifestedUnits>
+CostCache::takeManifestedUnits(Operation *module) {
+  std::lock_guard<std::mutex> lock(recordsMutex);
+  return takeRecord(manifested, module);
+}
+std::optional<CostCache::SplicedCollectives>
+CostCache::takeSplicedCollectives(Operation *module) {
+  std::lock_guard<std::mutex> lock(recordsMutex);
+  return takeRecord(spliced, module);
+}
+
 CostCache &getCostCache(MLIRContext *context) {
   auto *dialect = context->getLoadedDialect<DistributedDialect>();
   assert(dialect && "the distributed dialect must be loaded");

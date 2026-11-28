@@ -1,17 +1,24 @@
+#include "mlir/Support/DebugStringHelper.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/StringExtras.h"
 
 #include "mlir/Dialect/Utils/IndexingUtils.h"
 #include "stablehlo/dialect/StablehloOps.h"
 
+#include <map>
 #include <memory>
+#include <set>
 #include <variant>
 #include <vector>
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/CostCache.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/NormalizedCollective.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/TermLowering.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/PerDeviceLowering.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ShardyKernelLowering.h"
@@ -78,8 +85,8 @@ Value physicalOnlyGroup(OpBuilder &builder, Location loc, Value group) {
   return axis::viewFactorsAsProduct(physical, builder, loc);
 }
 
-// The base case of an ordinary registered grammar kind that `op` is an
-// instance of (dft), or null.
+} // namespace
+
 const GrammarKindEntry *getRegisteredBaseCase(Operation *op) {
   std::optional<GrammarDescription> description = recognizeRegistered(op);
   if (!description)
@@ -87,6 +94,8 @@ const GrammarKindEntry *getRegisteredBaseCase(Operation *op) {
   return getGrammarRegistry(op->getContext())
       .lookup(description->kind.getValue());
 }
+
+namespace {
 
 //===----------------------------------------------------------------------===//
 // Phase 0: reading
@@ -623,10 +632,8 @@ bool readBodyOp(Operation *op, KernelPlan &plan, DeclarationCache &cache) {
   return recordRewritten(op, entry, plan);
 }
 
-// Whether `kernel` is a term kernel: its body is one TermOp and the reshapes
-// and transposes that convert views around it (ManifestUnits'
-// buildTermKernel). The per-device lowering cuts such a kernel at the term's
-// collectives, as pricing does, instead of running Shardy on it.
+} // namespace
+
 bool isTermKernel(DistributedKernelOp kernel) {
   unsigned terms = 0;
   for (Operation &op : kernel.getBody().front().without_terminator()) {
@@ -637,6 +644,8 @@ bool isTermKernel(DistributedKernelOp kernel) {
   }
   return terms == 1;
 }
+
+namespace {
 
 // Records one body op of a term kernel at its assignment: the term with its
 // kind's base case, a reshape with the reshape entry, a transpose with none.
@@ -908,13 +917,41 @@ bool readModule(ModuleOp module, Readings &readings) {
 // Phase 1: rewriting
 //===----------------------------------------------------------------------===//
 
+DistributedAwait getAwait(DistributedCollectiveOp collective) {
+  return cast<DistributedAwait>(*collective.getAsyncHandle().user_begin());
+}
+
+// A term kernel the manifest tagged, as check-lowered-units reads it back
+// after the rewrite.
+struct SplicedTerm {
+  // The tag: the unit's position among the module's units, and the term's
+  // index in its plan.
+  int64_t unit;
+  int64_t term;
+  std::string kind;
+  // The term kernel's, which every piece and glue kernel shares.
+  Location loc;
+  // The assignment the term was lowered at, printed (printTermAssignment).
+  std::string assignment;
+  // Per piece of the term's cut, in order, its run kernel or its collective.
+  SmallVector<Operation *> pieces;
+  // The term's per-device inputs: glue kernel results or the term kernel's
+  // operands.
+  SmallVector<Value> inputs;
+  // The number of reshapes and transposes around the term, which the check
+  // doesn't compare.
+  size_t glueOps;
+};
+
 // Rewrites, in program order, the ops that phase 0 read. A producer comes
 // before its consumers, so when an op is rewritten every tensor it takes is
 // already at its per-device type, and it retypes only the values it defines.
 class ModuleRewriter {
 public:
-  ModuleRewriter(const ShardyKernelLoweringOptions &shardyOptions)
-      : shardyOptions(shardyOptions) {}
+  // A non-null `splicedTerms` receives each tagged term kernel's pieces.
+  ModuleRewriter(const ShardyKernelLoweringOptions &shardyOptions,
+                 std::vector<SplicedTerm> *splicedTerms = nullptr)
+      : shardyOptions(shardyOptions), splicedTerms(splicedTerms) {}
 
   bool rewrite(const Readings &readings) {
     bool ok = true;
@@ -931,6 +968,7 @@ public:
 
 private:
   const ShardyKernelLoweringOptions &shardyOptions;
+  std::vector<SplicedTerm> *splicedTerms;
 
   // Narrows each partitioning axes operand of `op` to its physical factors,
   // since a device's tensor is divided by those alone.
@@ -1278,11 +1316,11 @@ private:
   // Splices one run of a term as a local kernel reading `reads`, its body the
   // run's module, with the partition id read in the body, where a kernel
   // lowered through Shardy reads it too.
-  SmallVector<Value> spliceRun(OpBuilder &builder, Location loc,
-                               TermPiece::Run &run, ArrayRef<Source> reads,
-                               ValueRange inputs,
-                               ArrayRef<SmallVector<Value>> pieceResults,
-                               Attribute tag) {
+  DistributedKernelOp spliceRun(OpBuilder &builder, Location loc,
+                                TermPiece::Run &run, ArrayRef<Source> reads,
+                                ValueRange inputs,
+                                ArrayRef<SmallVector<Value>> pieceResults,
+                                Attribute tag) {
     auto function = run.kernel->lookupSymbol<func::FuncOp>("kernel");
     SmallVector<Value> operands;
     for (const Source &source : reads)
@@ -1309,13 +1347,14 @@ private:
         llvm::map_to_vector(
             runBody.getTerminator()->getOperands(),
             [&](Value value) { return mapping.lookup(value); }));
-    return SmallVector<Value>(kernel.getResults());
+    return kernel;
   }
 
   // Splices one collective of a term and its await at function level, reading
-  // `input`, and returns the await's result.
-  Value spliceCollective(OpBuilder &builder, TermPiece::Collective &piece,
-                         Value input, Attribute tag) {
+  // `input`, and returns the spliced collective.
+  DistributedCollectiveOp spliceCollective(OpBuilder &builder,
+                                           TermPiece::Collective &piece,
+                                           Value input, Attribute tag) {
     IRMapping mapping;
     mapping.map(piece.op.getInputObject(), input);
     // The axis operands are cloned from the term's scratch module under an
@@ -1331,32 +1370,38 @@ private:
                "a collective's axis operands are defined by axis ops");
       }
     }
-    builder.clone(*piece.op, mapping);
+    auto collective =
+        cast<DistributedCollectiveOp>(builder.clone(*piece.op, mapping));
     Operation *await = builder.clone(*piece.await, mapping);
     // The tag of a collective sits on its await (kDerivationTermAttrName).
     if (tag)
       await->setAttr(kDerivationTermAttrName, tag);
-    return mapping.lookup(piece.await.getValue());
+    return collective;
   }
 
   // Splices `pieces` before `builder`'s insertion point, in their order,
   // reading the term's per-device `inputs`, and returns the term's outputs.
+  // `pieceOps` receives each piece's run kernel or collective.
   SmallVector<Value> spliceTerm(OpBuilder &builder, Location loc,
                                 TermPieces &pieces, ValueRange inputs,
-                                Attribute tag) {
+                                Attribute tag,
+                                SmallVectorImpl<Operation *> &pieceOps) {
     SmallVector<SmallVector<Value>> pieceResults;
     for (TermPiece &piece : pieces.pieces) {
       if (auto *run = std::get_if<TermPiece::Run>(&piece.content)) {
-        pieceResults.push_back(spliceRun(builder, loc, *run, piece.reads,
-                                         inputs, pieceResults, tag));
+        DistributedKernelOp kernel = spliceRun(builder, loc, *run, piece.reads,
+                                               inputs, pieceResults, tag);
+        pieceOps.push_back(kernel);
+        pieceResults.emplace_back(kernel.getResults());
         continue;
       }
       assert(piece.reads.size() == 1 && "a collective reads its input");
       Value input =
           resolveSource(builder, piece.reads.front(), inputs, pieceResults);
-      pieceResults.push_back({spliceCollective(
-          builder, std::get<TermPiece::Collective>(piece.content), input,
-          tag)});
+      DistributedCollectiveOp collective = spliceCollective(
+          builder, std::get<TermPiece::Collective>(piece.content), input, tag);
+      pieceOps.push_back(collective);
+      pieceResults.push_back({getAwait(collective).getValue()});
     }
     return llvm::map_to_vector(pieces.outputs, [&](const Source &source) {
       return resolveSource(builder, source, inputs, pieceResults);
@@ -1390,10 +1435,20 @@ private:
     SmallVector<Value> termInputs =
         llvm::map_to_vector(term->op->getOperands(),
                             [&](Value value) { return local.lookup(value); });
+    SmallVector<Operation *> pieceOps;
     local.map(term->op->getResults(),
-              spliceTerm(builder, kernel.getLoc(), pieces, termInputs, tag));
+              spliceTerm(builder, kernel.getLoc(), pieces, termInputs, tag,
+                         pieceOps));
     if (!spliceGlue(builder, ops.drop_front(termIndex + 1), plan, local, tag))
       return false;
+    if (auto termTag = dyn_cast_or_null<DenseI64ArrayAttr>(tag);
+        termTag && splicedTerms)
+      splicedTerms->push_back(SplicedTerm{
+          termTag[0], termTag[1], cast<TermOp>(term->op).getKind().str(),
+          kernel.getLoc(),
+          mlir::debugString(
+              printTermAssignment(kernel.getContext(), term->assignment)),
+          std::move(pieceOps), std::move(termInputs), ops.size() - 1});
 
     for (auto [result, yielded] : llvm::zip_equal(
              kernel.getResults(), body.getTerminator()->getOperands())) {
@@ -1507,6 +1562,345 @@ private:
   }
 };
 
+//===----------------------------------------------------------------------===//
+// check-lowered-units
+//===----------------------------------------------------------------------===//
+
+using RecordedPiece = CostCache::UnitEntry::Piece;
+
+// What check-lowered-units found, for the pass's statistics.
+struct CheckCounts {
+  size_t termsChecked = 0;
+  size_t termsCollectivesOnly = 0;
+  size_t unitsSkipped = 0;
+};
+
+// Compares each spliced term with the term of the entry its unit was
+// manifested from (see the pass description). The lowered side is read back
+// from the IR rather than from the cut the rewrite spliced, so that a wrong
+// operand, a dropped piece or a changed kernel body all show.
+class LoweredUnitsCheck {
+public:
+  // `mutations` (mutate-lowered-units) are applied to the checked terms in
+  // order, one each.
+  LoweredUnitsCheck(ModuleOp module, ArrayRef<StringRef> mutations)
+      : module(module), mutations(mutations), simplifier(module.getContext()) {}
+
+  // Reports every mismatch, every priced term no lowered term was compared
+  // with, and a remark per unit. `record` is the manifest's, none when it kept
+  // no entries. Fails when a term mismatches or goes uncompared, or a kernel's
+  // module can't be built.
+  LogicalResult run(ArrayRef<SplicedTerm> spliced,
+                    const std::optional<CostCache::ManifestedUnits> &record,
+                    CheckCounts &counts) {
+    std::map<int64_t, SmallVector<const SplicedTerm *>> byUnit;
+    for (const SplicedTerm &term : spliced)
+      byUnit[term.unit].push_back(&term);
+    bool ok = true;
+    for (auto &[unit, terms] : byUnit) {
+      assert((!record || unit < static_cast<int64_t>(record->units.size())) &&
+             "a tag's unit is one the manifest recorded");
+      const CostCache::ManifestedUnits::Unit *manifested =
+          record ? &record->units[unit] : nullptr;
+      auto remark = [&] {
+        return emitRemark(module.getLoc())
+               << "check-lowered-units: unit " << unit << ": ";
+      };
+      if (!manifested || !manifested->entry) {
+        ++counts.unitsSkipped;
+        remark() << "no priced entry was kept, so its " << terms.size()
+                 << " terms are not compared";
+        continue;
+      }
+      const CostCache::UnitEntry &entry = *manifested->entry;
+      // A guide entry's run terms record no pieces: a run is priced as its
+      // local kernels, so only the absence of collectives is compared.
+      bool collectivesOnly = entry.flatPlan != nullptr;
+      std::set<unsigned> compared;
+      size_t checked = 0, glueOps = 0;
+      for (const SplicedTerm *term : terms) {
+        auto pricedIndex = manifested->pricedTerms.find(term->term);
+        assert(pricedIndex != manifested->pricedTerms.end() &&
+               "a tagged term kernel stands for a priced term of its unit");
+        CostCache::UnitEntry::Term priced = entry.terms[pricedIndex->second];
+        assert((collectivesOnly ? priced.kind == "run" && !priced.pieces
+                                : priced.kind == term->kind && priced.pieces) &&
+               "a fixed or segment plan's kind term records its pieces, a "
+               "guide plan's run none");
+        if (applyMutation(*term, priced))
+          continue;
+        FailureOr<SmallVector<std::string>> mismatches =
+            collectivesOnly ? compareCollectives(*term)
+                            : compare(*term, priced);
+        if (failed(mismatches))
+          return failure();
+        compared.insert(pricedIndex->second);
+        ++checked;
+        if (collectivesOnly)
+          ++counts.termsCollectivesOnly;
+        glueOps += term->glueOps;
+        if (mismatches->empty())
+          continue;
+        ok = false;
+        mlir::emitError(term->loc)
+            << "check-lowered-units: unit " << unit << "'s term " << term->term
+            << " (" << term->kind << ") is not lowered as it was priced: "
+            << llvm::join(*mismatches, "; ");
+      }
+      counts.termsChecked += checked;
+      // A priced kind term whose lowering was not compared would let a unit
+      // pass with part of its plan unchecked.
+      for (auto [index, priced] : llvm::enumerate(entry.terms)) {
+        if (priced.kind == "relayout" || compared.count(index))
+          continue;
+        ok = false;
+        emitError(module.getLoc())
+            << "check-lowered-units: unit " << unit << "'s priced term "
+            << index << " (" << priced.kind
+            << ") has no lowered term compared with it";
+      }
+      remark() << checked << " terms compared with their priced plan"
+               << (collectivesOnly ? ", by their collectives alone" : "")
+               << "; " << glueOps << " glue ops outside the comparison";
+    }
+    return success(ok);
+  }
+
+private:
+  // Applies the next of `mutations` to `term`, to its lowered IR or to
+  // `priced`, and returns whether `term` is to be left uncompared. A mutation
+  // that needs a piece `term` doesn't have passes on to the next term.
+  bool applyMutation(const SplicedTerm &term,
+                     CostCache::UnitEntry::Term &priced) {
+    if (mutations.empty())
+      return false;
+    StringRef mutation = mutations.front();
+    // A guide run is compared by its collectives alone, which no mutation
+    // but `skip` breaks.
+    if (!priced.pieces && mutation != "skip")
+      return false;
+    auto firstPiece = [&](auto isWanted) {
+      return llvm::find_if(term.pieces, isWanted);
+    };
+    auto isRun = [](Operation *piece) {
+      return isa<DistributedKernelOp>(piece);
+    };
+    auto pricedPieces = [&] {
+      return std::make_shared<std::vector<RecordedPiece>>(*priced.pieces);
+    };
+    bool skip = false;
+    if (mutation == "skip") {
+      skip = true;
+    } else if (mutation == "assignment") {
+      priced.assignment += " (mutated)";
+    } else if (mutation == "reads") {
+      auto pieces = pricedPieces();
+      pieces->front().reads.push_back(
+          {RecordedRead::Kind::TermInput, /*index=*/99, 0, ""});
+      priced.pieces = std::move(pieces);
+    } else if (mutation == "pieces") {
+      auto pieces = pricedPieces();
+      pieces->pop_back();
+      priced.pieces = std::move(pieces);
+    } else if (mutation == "kind") {
+      auto pieces = pricedPieces();
+      RecordedPiece &first = pieces->front();
+      first.kind = first.kind == RecordedPiece::Kind::Run
+                       ? RecordedPiece::Kind::Collective
+                       : RecordedPiece::Kind::Run;
+      priced.pieces = std::move(pieces);
+    } else if (mutation == "collective") {
+      auto pieces = pricedPieces();
+      auto collective = llvm::find_if(*pieces, [](const RecordedPiece &piece) {
+        return piece.kind == RecordedPiece::Kind::Collective;
+      });
+      if (collective == pieces->end())
+        return false;
+      collective->form += "(mutated)\n";
+      priced.pieces = std::move(pieces);
+    } else if (mutation == "outside") {
+      auto run = firstPiece(isRun);
+      if (run == term.pieces.end() || (*run)->getNumOperands() == 0)
+        return false;
+      OpBuilder builder(*run);
+      Value read = (*run)->getOperand(0);
+      (*run)->setOperand(
+          0, builder.create<stablehlo::NegOp>((*run)->getLoc(), read));
+    } else {
+      assert(mutation == "lowering" && "the pass checks mutate-lowered-units");
+      auto run = firstPiece(isRun);
+      if (run == term.pieces.end())
+        return false;
+      Operation *yield =
+          cast<DistributedKernelOp>(*run).getBody().front().getTerminator();
+      OpBuilder builder(yield);
+      yield->setOperand(0, builder.create<stablehlo::NegOp>(
+                               yield->getLoc(), yield->getOperand(0)));
+    }
+    mutations = mutations.drop_front();
+    return skip;
+  }
+
+  // What differs between `term`'s lowered pieces and a guide run, priced as
+  // local kernels: each collective among them.
+  FailureOr<SmallVector<std::string>>
+  compareCollectives(const SplicedTerm &term) {
+    SmallVector<std::string> mismatches;
+    for (auto [index, piece] : llvm::enumerate(term.pieces))
+      if (isa<DistributedCollectiveOp>(piece))
+        mismatches.push_back("piece " + std::to_string(index) +
+                             " is a collective, in a run priced as local "
+                             "kernels");
+    return mismatches;
+  }
+
+  // What differs between `term`'s lowered pieces and `priced`.
+  FailureOr<SmallVector<std::string>>
+  compare(const SplicedTerm &term, const CostCache::UnitEntry::Term &priced) {
+    SmallVector<std::string> mismatches;
+    assert(!priced.assignment.empty() &&
+           "a fixed or segment plan's kind term records its assignment");
+    if (priced.assignment != term.assignment)
+      mismatches.push_back("its assignment is " + term.assignment +
+                           ", priced " + priced.assignment);
+    ArrayRef<RecordedPiece> pricedPieces = *priced.pieces;
+    if (term.pieces.size() != pricedPieces.size()) {
+      mismatches.push_back(
+          "it is lowered as " + std::to_string(term.pieces.size()) +
+          " pieces, priced as " + std::to_string(pricedPieces.size()));
+      return mismatches;
+    }
+    for (auto [index, piece, pricedPiece] :
+         llvm::enumerate(term.pieces, pricedPieces)) {
+      std::string name = "piece " + std::to_string(index);
+      auto kernel = dyn_cast<DistributedKernelOp>(piece);
+      bool isRun = pricedPiece.kind == RecordedPiece::Kind::Run;
+      if (bool(kernel) != isRun) {
+        mismatches.push_back(name + " is a " + (kernel ? "run" : "collective") +
+                             ", priced a " + (isRun ? "run" : "collective"));
+        continue;
+      }
+      std::optional<SmallVector<RecordedRead>> reads = readsOf(term, index);
+      if (!reads)
+        mismatches.push_back(name + " reads a value from outside its term");
+      else if (!llvm::equal(*reads, pricedPiece.reads))
+        mismatches.push_back(name + " reads " + describeRecordedReads(*reads) +
+                             ", priced " +
+                             describeRecordedReads(pricedPiece.reads));
+      FailureOr<std::string> form =
+          kernel ? textKeyOf(kernel)
+                 : normalFormOf(cast<DistributedCollectiveOp>(piece));
+      if (failed(form))
+        return failure();
+      if (*form != pricedPiece.form)
+        mismatches.push_back(
+            kernel ? name + "'s kernel module differs from the priced one"
+                   : name + "'s normal form is\n" + *form + "priced\n" +
+                         pricedPiece.form);
+    }
+    return mismatches;
+  }
+
+  // What piece `index` of `term` reads, as a unit entry records it; none
+  // when it reads a value from outside the term.
+  std::optional<SmallVector<RecordedRead>> readsOf(const SplicedTerm &term,
+                                                   size_t index) {
+    auto sourceOf = [&](Value value) -> std::optional<RecordedRead> {
+      for (auto [input, inputValue] : llvm::enumerate(term.inputs))
+        if (value == inputValue)
+          return RecordedRead{RecordedRead::Kind::TermInput,
+                              static_cast<unsigned>(input), 0, ""};
+      Operation *producer = value.getDefiningOp();
+      if (!producer)
+        return std::nullopt;
+      for (auto [earlier, piece] :
+           llvm::enumerate(ArrayRef(term.pieces).take_front(index))) {
+        auto collective = dyn_cast<DistributedCollectiveOp>(piece);
+        if (producer == (collective ? getAwait(collective) : piece))
+          return RecordedRead{RecordedRead::Kind::PieceOutput,
+                              static_cast<unsigned>(earlier),
+                              cast<OpResult>(value).getResultNumber(), ""};
+      }
+      if (producer->getNumOperands() == 0)
+        return RecordedRead{RecordedRead::Kind::CopiedOp, 0,
+                            cast<OpResult>(value).getResultNumber(),
+                            describeCopiedOp(producer)};
+      return std::nullopt;
+    };
+
+    Operation *piece = term.pieces[index];
+    auto kernel = dyn_cast<DistributedKernelOp>(piece);
+    ValueRange operands =
+        kernel
+            ? ValueRange(kernel.getArguments())
+            : ValueRange(cast<DistributedCollectiveOp>(piece).getInputObject());
+    SmallVector<RecordedRead> reads;
+    for (Value operand : operands) {
+      std::optional<RecordedRead> read = sourceOf(operand);
+      if (!read)
+        return std::nullopt;
+      reads.push_back(std::move(*read));
+    }
+    // A run reads the partition id in its body (spliceRun), and pricing lists
+    // it last.
+    if (kernel &&
+        !kernel.getBody().front().getOps<stablehlo::PartitionIdOp>().empty())
+      reads.push_back({RecordedRead::Kind::PartitionId, 0, 0, ""});
+    return reads;
+  }
+
+  // The text key of `kernel`'s module as distributed-annotate-kernel-latency
+  // computes it at the pipeline's end, on a copy: its partition id hoisted,
+  // its body module built and simplified.
+  FailureOr<std::string> textKeyOf(DistributedKernelOp kernel) {
+    if (failed(resolveSetup()))
+      return failure();
+    OpBuilder builder(kernel);
+    auto copy = cast<DistributedKernelOp>(builder.clone(*kernel));
+    size_t numArguments = copy.getArguments().size();
+    hoistPartitionId(copy);
+    Operation *hoisted = copy.getArguments().size() > numArguments
+                             ? copy.getArguments().back().getDefiningOp()
+                             : nullptr;
+    FailureOr<ModuleOp> built = buildKernelBodyModule(copy);
+    copy.erase();
+    if (hoisted)
+      hoisted->erase();
+    if (failed(built))
+      return failure();
+    OwningOpRef<ModuleOp> kernelModule(*built);
+    if (failed(simplifier(*kernelModule)))
+      return failure();
+    return kernelTextKey(*setup->backend, setup->target, *kernelModule);
+  }
+
+  FailureOr<std::string> normalFormOf(DistributedCollectiveOp collective) {
+    if (failed(resolveSetup()))
+      return failure();
+    std::string reason;
+    std::optional<NormalizedCollective> form =
+        normalizeCollective(collective, getPhysicalAxes(setup->mesh), reason);
+    assert(form && "a base case emits atomic collectives, which normalize");
+    return describeNormalizedCollective(*form);
+  }
+
+  // The module's mesh and cost backend, as pricing resolved them, once.
+  LogicalResult resolveSetup() {
+    if (setup)
+      return success();
+    FailureOr<CostSetup> resolved = resolveCostSetup(module);
+    if (failed(resolved))
+      return failure();
+    setup = std::move(*resolved);
+    return success();
+  }
+
+  ModuleOp module;
+  ArrayRef<StringRef> mutations;
+  KernelModuleSimplifier simplifier;
+  std::optional<CostSetup> setup;
+};
+
 } // namespace
 
 LogicalResult lowerKernelPerDevice(DistributedKernelOp kernel,
@@ -1526,6 +1920,33 @@ struct PerDeviceLoweringPass
   using PerDeviceLoweringPassBase::PerDeviceLoweringPassBase;
 
   void runOnOperation() override {
+    SmallVector<StringRef> mutations;
+    if (!mutateLoweredUnits.empty())
+      StringRef(mutateLoweredUnits).split(mutations, ',');
+    if (!mutations.empty() && !checkLoweredUnits) {
+      emitError(getOperation().getLoc())
+          << "distributed-per-device-lowering: mutate-lowered-units goes only "
+             "with check-lowered-units, whose comparisons it breaks";
+      return signalPassFailure();
+    }
+    for (StringRef mutation : mutations)
+      if (!llvm::is_contained({"lowering", "assignment", "reads", "pieces",
+                               "kind", "collective", "outside", "skip"},
+                              mutation)) {
+        emitError(getOperation().getLoc())
+            << "distributed-per-device-lowering: mutate-lowered-units lists "
+               "`lowering`, `assignment`, `reads`, `pieces`, `kind`, "
+               "`collective`, `outside` and `skip`, not `"
+            << mutation << "`";
+        return signalPassFailure();
+      }
+    // Taken before anything can fail, so that no path leaves the manifest's
+    // record behind.
+    CostCache &cache = getCostCache(&getContext());
+    std::optional<CostCache::ManifestedUnits> record;
+    if (checkLoweredUnits)
+      record = cache.takeManifestedUnits(getOperation());
+
     // Read everything first: a collective's layouts come from the casts around
     // it, which the rewrite retypes.
     Readings readings;
@@ -1536,8 +1957,32 @@ struct PerDeviceLoweringPass
     shardyOptions.verifyShardyLowering = verifyShardyLowering;
     shardyOptions.dumpShardyModules = dumpShardyModules;
     shardyOptions.dumpLoweredModules = dumpLoweredModules;
-    if (!ModuleRewriter(shardyOptions).rewrite(readings))
-      signalPassFailure();
+    if (!checkLoweredUnits) {
+      if (!ModuleRewriter(shardyOptions).rewrite(readings))
+        signalPassFailure();
+      return;
+    }
+
+    std::vector<SplicedTerm> spliced;
+    if (!ModuleRewriter(shardyOptions, &spliced).rewrite(readings))
+      return signalPassFailure();
+    CheckCounts counts;
+    LogicalResult checked = LoweredUnitsCheck(getOperation(), mutations)
+                                .run(spliced, record, counts);
+    numTermsChecked += counts.termsChecked;
+    numTermsCollectivesOnly += counts.termsCollectivesOnly;
+    numUnitsSkipped += counts.unitsSkipped;
+    if (failed(checked))
+      return signalPassFailure();
+    // distributed-report-lowered-units counts what fusion did to the spliced
+    // collectives.
+    CostCache::SplicedCollectives splicedRecord;
+    for (const SplicedTerm &term : spliced)
+      splicedRecord[term.unit][term.term] =
+          llvm::count_if(term.pieces, [](Operation *piece) {
+            return isa<DistributedCollectiveOp>(piece);
+          });
+    cache.setSplicedCollectives(getOperation(), std::move(splicedRecord));
   }
 };
 

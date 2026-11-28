@@ -49,11 +49,16 @@ void hoistPartitionId(DistributedKernelOp kernelOp);
 //    those, and may lower plans the search never priced.
 //  - segmentPlan (debug): when set, every unit is lowered from this one
 //    segment plan instead.
+//  - checkLoweredUnits (debug): the manifest keeps each unit's priced entry,
+//    the per-device lowering compares its term kernels with it, and after
+//    fusion distributed-report-lowered-units reports how many of each unit's
+//    term collectives were fused or dropped.
 struct UnitLoweringOptions {
   std::string unitPlans = "fixed";
   unsigned finishLevel = 1;
   int budgetDoublings = 1;
   std::string segmentPlan;
+  bool checkLoweredUnits = false;
 };
 
 // Lowering pipeline run on a fully-decided distributed-search candidate: as the

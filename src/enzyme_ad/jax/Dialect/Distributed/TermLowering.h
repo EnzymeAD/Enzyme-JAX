@@ -5,6 +5,7 @@
 // parts read off a lowering and the single-term test pass all build on these,
 // so that what is priced is what is lowered.
 
+#include "CostCache.h"
 #include "GrammarRegistry.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -140,6 +141,20 @@ struct TermPieces {
 //   run that reads them, and a collective or term output that reads one
 //   directly has a CopiedOpSource.
 TermPieces cutAtCollectives(LoweredTerm term, Placement placement);
+
+// How a unit entry records what a piece reads (CostCache::UnitEntry::Piece),
+// and how the lowered IR's reads are compared with it.
+using RecordedRead = CostCache::UnitEntry::Piece::Read;
+
+// `op`, an op without operands that pieces copy (a constant, an iota), printed
+// without locations or result names.
+std::string describeCopiedOp(Operation *op);
+
+// `source` as a unit entry records it.
+RecordedRead recordSource(const Source &source);
+
+// `reads` as a mismatch message names them, comma separated.
+std::string describeRecordedReads(ArrayRef<RecordedRead> reads);
 
 } // namespace mlir::enzyme::distributed
 

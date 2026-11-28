@@ -8,11 +8,16 @@
 #include "llvm/ADT/StringMap.h"
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
+
+namespace mlir {
+class Operation;
+} // namespace mlir
 
 namespace mlir::enzyme::distributed {
 
@@ -79,6 +84,35 @@ public:
         return kind == other.kind && index == other.index;
       }
     };
+    // One piece of a kind term cut at its collectives: a run of local ops
+    // or a collective, with what it reads (TermLowering.h).
+    struct Piece {
+      // Where a value the piece reads comes from (TermLowering's Source).
+      struct Read {
+        enum class Kind { TermInput, PartitionId, PieceOutput, CopiedOp };
+        Kind kind;
+        // The term input, or the piece, by its index; 0 otherwise.
+        unsigned index = 0;
+        // The piece's or the copied op's result; 0 otherwise.
+        unsigned result = 0;
+        // A copied op (a constant, an iota) printed without locations
+        // (describeCopiedOp); empty otherwise.
+        std::string copiedOp;
+
+        bool operator==(const Read &other) const {
+          return kind == other.kind && index == other.index &&
+                 result == other.result && copiedOp == other.copiedOp;
+        }
+      };
+      enum class Kind { Run, Collective };
+      Kind kind;
+      // For a run, in the order of its kernel's arguments, the partition id
+      // last; for a collective, its input.
+      std::vector<Read> reads;
+      // A run's text key (kernelTextKey of its simplified module), or a
+      // collective's normal form (describeNormalizedCollective).
+      std::string form;
+    };
     // One term of the plan, in IR order.
     struct Term {
       // A fixed or sparse plan's term kind, or for a guide plan `run` (one
@@ -104,6 +138,12 @@ public:
       // chain: each term reads the one before it, the first the unit's
       // operand.
       std::optional<std::vector<Read>> reads;
+      // A kind term's cut at its collectives (cutAtCollectives), emitted at
+      // its own assignment for a fixed plan's terms and for a segment plan
+      // the manifest was given (record-unit-entries); null for other terms,
+      // a sparse search answer's among them. Shared so that a cache hit
+      // doesn't copy them.
+      std::shared_ptr<const std::vector<Piece>> pieces;
     };
     // Where the plan came from. An explored unit has no terms and no refined
     // key: its plan is entry `exploreEntry` of the frontier of `exploreKey`,
@@ -203,6 +243,43 @@ public:
   std::optional<TermEntry> lookupTerm(llvm::StringRef key);
   void insertTerm(llvm::StringRef key, TermEntry entry);
 
+  // What check-lowered-units keeps about a module, from one pass to a later
+  // one on the same module, in two records keyed by the module's address,
+  // which is never read through. In distributed-search-lowering-pipeline:
+  // - distributed-manifest-units sets the ManifestedUnits whenever it runs
+  //   with record-unit-entries, empty when the module has no units;
+  //   distributed-per-device-lowering takes them, before it reads the module,
+  //   and compares its term kernels with them;
+  // - distributed-per-device-lowering sets the SplicedCollectives once its
+  //   check passes; distributed-report-lowered-units takes them and compares
+  //   them with what fusion left.
+  // A record a failed or unfinished pipeline leaves stays until a pass sets
+  // or takes the same record for a module at the same address.
+  struct ManifestedUnits {
+    // A unit, by its position among the module's units (the first element of
+    // kDerivationTermAttrName).
+    struct Unit {
+      // The priced entry the unit was manifested from; none when it had none.
+      std::optional<UnitEntry> entry;
+      // With an entry: per term of the manifested plan other than a relayout
+      // (the second element of the tag), the index in `entry->terms` of the
+      // term it was priced as. That is the term itself for a fixed plan, the
+      // term after the input end for a segment plan, and the run holding it
+      // for a guide plan.
+      std::map<int64_t, unsigned> pricedTerms;
+    };
+    std::vector<Unit> units;
+  };
+  // Per unit, per term, the number of the term's collectives that the
+  // per-device lowering spliced.
+  using SplicedCollectives = std::map<int64_t, std::map<int64_t, unsigned>>;
+  // Keeps a record for `module`, replacing the one kept for it.
+  void setManifestedUnits(Operation *module, ManifestedUnits units);
+  void setSplicedCollectives(Operation *module, SplicedCollectives spliced);
+  // The record kept for `module`, removed from the cache; none if none was.
+  std::optional<ManifestedUnits> takeManifestedUnits(Operation *module);
+  std::optional<SplicedCollectives> takeSplicedCollectives(Operation *module);
+
 private:
   template <typename Entry> struct Level {
     std::mutex mutex;
@@ -227,6 +304,9 @@ private:
   Level<std::shared_ptr<const Frontier>> collectiveFrontiers;
   Level<UnitEntry> units;
   Level<TermEntry> terms;
+  std::mutex recordsMutex;
+  std::map<Operation *, ManifestedUnits> manifested;
+  std::map<Operation *, SplicedCollectives> spliced;
 };
 
 // The cache of the DistributedDialect, which must be loaded in `context`.

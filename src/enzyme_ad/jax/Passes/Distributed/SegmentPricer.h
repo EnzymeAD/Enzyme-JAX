@@ -118,13 +118,16 @@ public:
 
   // The exact price of `layouts`, one per segment, entering every atom it
   // meets into the ledger. Refused when a segment is illegal. With `withSteps`
-  // each term also carries its assignment, placement, reads and, for a
-  // relayout, its collective's steps. Fails, with errors emitted, when an atom
-  // can't be priced or a ledger check differs (the difference is the error).
+  // each term also carries its assignment, placement and reads, and a
+  // relayout its collective's steps; with `withPieces` as well, a kind term
+  // carries its pieces at its own assignment (KernelCostQuery::termPieces).
+  // Fails, with errors emitted, when an atom can't be priced or a ledger check
+  // differs (the difference is the error).
   FailureOr<PricedPlan> price(const DerivationUnit &unit,
                               const Skeleton &skeleton,
                               ArrayRef<JointLayout> layouts,
-                              const PathBudget &budget, bool withSteps);
+                              const PathBudget &budget, bool withSteps,
+                              bool withPieces = false);
 
   // The estimate of `layouts` (see the class comment), ignoring the budget;
   // inf when a segment names a star twice or a term doesn't admit its
@@ -191,6 +194,12 @@ private:
   FailureOr<double>
   priceAtom(const Atom &atom,
             std::shared_ptr<const std::vector<PrimitiveStep>> *steps);
+  // The pieces of `atom`, a kind term whose assignment prints as
+  // `assignment`, emitted once per skeleton and assignment. The ledger's
+  // canonical keys aren't used: a hit may be another placement's term, whose
+  // pieces read and hold other values.
+  FailureOr<std::shared_ptr<const std::vector<CostCache::UnitEntry::Piece>>>
+  piecesOf(const Atom &atom, const std::string &assignment);
 
   KernelCostQuery &query;
   AtomLedger &ledger;

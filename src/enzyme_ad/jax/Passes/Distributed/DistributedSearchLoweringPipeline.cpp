@@ -16,10 +16,15 @@ void buildDistributedSearchPipelineBeforeCollectiveLowering(
   manifestOptions.finishLevel = units.finishLevel;
   manifestOptions.unitBudgetDoublings = units.budgetDoublings;
   manifestOptions.segmentPlan = units.segmentPlan;
+  manifestOptions.recordUnitEntries = units.checkLoweredUnits;
   pm.addPass(createManifestUnitsPass(manifestOptions));
   pm.addPass(createRefinePartitioningSlotsPass());
-  // Reads each op's assignment from the refined slots.
-  pm.addPass(createPerDeviceLoweringPass());
+  // Reads each op's assignment from the refined slots. check-lowered-units
+  // runs inside this pass, on the term kernels it lowers, before merging and
+  // fusion change them.
+  PerDeviceLoweringPassOptions perDeviceOptions;
+  perDeviceOptions.checkLoweredUnits = units.checkLoweredUnits;
+  pm.addPass(createPerDeviceLoweringPass(perDeviceOptions));
   // The per-device lowering builds its axis algebra (axis.getaxis,
   // axis.factor, axis.product, axis.map) at each rewrite site rather than a
   // shared location, so the same computation is often rebuilt at several
@@ -68,6 +73,8 @@ void buildDistributedSearchPipelineBeforeCollectiveLowering(
   // input; atomize then runs last over the fused and unfused collectives
   // alike, and is a no-op on the atomic collectives fusion builds.
   pm.addPass(createFuseCollectivesPass());
+  if (units.checkLoweredUnits)
+    pm.addPass(createReportLoweredUnitsPass());
   pm.addPass(createAtomizeCollectivesPass());
   // A kernel's standalone module returns exactly what the kernel yields, so
   // every yielded value should be consumed outside the kernel. Clustering
@@ -152,6 +159,14 @@ struct DistributedSearchLoweringPipelineOptions
       llvm::cl::desc("Debug: forwarded to distributed-manifest-units, which "
                      "lowers every unit from this segment plan."),
       llvm::cl::init("")};
+  Option<bool> checkLoweredUnits{
+      *this, "check-lowered-units",
+      llvm::cl::desc(
+          "Debug check: fail when a manifested term is not lowered as its "
+          "unit was priced (distributed-per-device-lowering's "
+          "check-lowered-units), and report the term collectives fused or "
+          "dropped after it."),
+      llvm::cl::init(false)};
 };
 } // namespace
 
@@ -165,7 +180,8 @@ void registerDistributedSearchLoweringPipeline() {
         buildDistributedSearchLoweringPipeline(
             pm, options.dumpKernelModulesTo,
             UnitLoweringOptions{options.unitPlans, options.finishLevel,
-                                options.budgetDoublings, options.segmentPlan});
+                                options.budgetDoublings, options.segmentPlan,
+                                options.checkLoweredUnits});
       });
 }
 

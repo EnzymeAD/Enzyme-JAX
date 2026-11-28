@@ -400,4 +400,52 @@ TermPieces cutAtCollectives(LoweredTerm term, Placement placement) {
   return cut;
 }
 
+std::string describeCopiedOp(Operation *op) {
+  std::string text;
+  llvm::raw_string_ostream os(text);
+  op->print(os, OpPrintingFlags().enableDebugInfo(false));
+  // The result names depend on the function the op sits in, which differs
+  // between the priced term and its lowering.
+  StringRef printed(text);
+  if (printed.starts_with("%"))
+    printed = printed.split(" = ").second;
+  return printed.str();
+}
+
+RecordedRead recordSource(const Source &source) {
+  using Kind = RecordedRead::Kind;
+  if (auto *input = std::get_if<TermInputSource>(&source))
+    return {Kind::TermInput, input->index, 0, ""};
+  if (std::holds_alternative<PartitionIdSource>(source))
+    return {Kind::PartitionId, 0, 0, ""};
+  if (auto *output = std::get_if<PieceOutputSource>(&source))
+    return {Kind::PieceOutput, output->piece, output->result, ""};
+  OpResult copied = std::get<CopiedOpSource>(source).value;
+  return {Kind::CopiedOp, 0, copied.getResultNumber(),
+          describeCopiedOp(copied.getOwner())};
+}
+
+std::string describeRecordedReads(ArrayRef<RecordedRead> reads) {
+  std::string text;
+  llvm::raw_string_ostream os(text);
+  llvm::interleaveComma(reads, os, [&](const RecordedRead &read) {
+    switch (read.kind) {
+    case RecordedRead::Kind::TermInput:
+      os << "input " << read.index;
+      break;
+    case RecordedRead::Kind::PartitionId:
+      os << "the partition id";
+      break;
+    case RecordedRead::Kind::PieceOutput:
+      os << "piece " << read.index << " result " << read.result;
+      break;
+    case RecordedRead::Kind::CopiedOp:
+      os << "result " << read.result << " of a copy of `" << read.copiedOp
+         << "`";
+      break;
+    }
+  });
+  return text;
+}
+
 } // namespace mlir::enzyme::distributed

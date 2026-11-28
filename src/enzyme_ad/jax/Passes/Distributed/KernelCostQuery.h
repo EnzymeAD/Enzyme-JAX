@@ -20,6 +20,7 @@ namespace mlir::enzyme::distributed {
 class UnitExplorer;
 struct DerivationUnit;
 class TermPricer;
+struct TermPieces;
 struct MaterializedPlan;
 namespace lns {
 class MaskFrontiers;
@@ -457,7 +458,9 @@ public:
   }
 
   // The cost of `kernel`, whose slots `reading` gives (meshFromKernel). A
-  // null `fingerprint` is built here, on every call.
+  // null `fingerprint` is built here, on every call. A term kernel whose term
+  // communicates is priced through its term's cut instead
+  // (priceCommunicatingTermKernel).
   KernelCost price(DistributedKernelOp kernel, const KernelReading &reading,
                    const KernelFingerprint *fingerprint = nullptr);
 
@@ -468,13 +471,23 @@ public:
   // of its own. A non-null `parts` receives the parts read off the lowering,
   // and a non-null `kernelTextKeys` the text key (kernelTextKey) of each
   // kernel module priced, in order. A non-empty `dumpKernelModulesTo` writes
-  // each simplified module as `<dumpStem>-<unique>.mlir`. Fails with errors
-  // emitted.
-  FailureOr<double>
-  lowerTerm(const GrammarKindEntry &entry, Operation *op,
-            const TermAssignment &assignment, llvm::StringRef dumpStem,
-            SmallVector<Part, 4> *parts = nullptr,
-            SmallVectorImpl<std::string> *kernelTextKeys = nullptr);
+  // each simplified module as `<dumpStem>-<unique>.mlir`. A non-null `pieces`
+  // receives the record of the cut's pieces. Fails with errors emitted.
+  FailureOr<double> lowerTerm(
+      const GrammarKindEntry &entry, Operation *op,
+      const TermAssignment &assignment, llvm::StringRef dumpStem,
+      SmallVector<Part, 4> *parts = nullptr,
+      SmallVectorImpl<std::string> *kernelTextKeys = nullptr,
+      std::shared_ptr<const std::vector<CostCache::UnitEntry::Piece>> *pieces =
+          nullptr);
+
+  // The record lowerTerm gives of the pieces it cuts the base case of `entry`
+  // on `op` at `assignment` into (each run's text key and each collective's
+  // normal form), built without pricing, dumping or annotating anything.
+  // Fails with errors emitted.
+  FailureOr<std::shared_ptr<const std::vector<CostCache::UnitEntry::Piece>>>
+  termPieces(const GrammarKindEntry &entry, Operation *op,
+             const TermAssignment &assignment);
 
   // The latency of a term of the non-relayout kind `entry` on `op` at
   // `assignment`, through its lowering (lowerTerm). A non-null `parts`
@@ -488,8 +501,8 @@ public:
                 SmallVectorImpl<std::string> *kernelTextKeys = nullptr);
 
   // The prices of `materialized`'s terms, the plan of the unit whose body op is
-  // `op`, in IR order: a relayout through priceRelayout, any other term
-  // through priceKindTerm, a lowered module dumped as
+  // `op`, in IR order: a relayout through priceRelayout with its steps, any
+  // other term through lowerTerm with its pieces, a lowered module dumped as
   // `unit-<unitKey prefix>-term<i>`. Fails with errors emitted.
   FailureOr<std::vector<CostCache::UnitEntry::Term>>
   priceTerms(Operation *op, const MaterializedPlan &materialized,
@@ -529,6 +542,24 @@ private:
   // the text level, returning the text key of its simplified module. Fails with
   // errors emitted when the kernel can't be lowered or annotated.
   FailureOr<std::string> lower(DistributedKernelOp kernel,
+                               const KernelReading &reading);
+
+  // lowerTerm's price of `cut`, the cut of the term `op`, with its
+  // `kernelTextKeys` and `pieces`.
+  FailureOr<double> priceCut(
+      TermPieces &cut, Operation *op, llvm::StringRef dumpStem,
+      SmallVectorImpl<std::string> *kernelTextKeys,
+      std::shared_ptr<const std::vector<CostCache::UnitEntry::Piece>> *pieces);
+
+  // The cost of `kernel` at `reading` when it is a term kernel whose term
+  // communicates; none for any other kernel, which `lower` lowers. The
+  // per-device lowering cuts such a kernel into several kernels and
+  // collectives, which one kernel module can't hold, so the term is priced as
+  // a unit's kind term is (lowerTerm), with its glue free as there. The cost
+  // is not cached at the structural level, whose entries name one kernel
+  // module.
+  std::optional<KernelCost>
+  priceCommunicatingTermKernel(DistributedKernelOp kernel,
                                const KernelReading &reading);
 
   // The cost of the derivation unit `kernel`: its plan at the contract its

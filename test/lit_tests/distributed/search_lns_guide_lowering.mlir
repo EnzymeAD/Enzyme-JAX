@@ -7,14 +7,21 @@
 // lower: the winner lowers with no unit, term, kernel or abstract collective
 // left, and its one unit's plan comes from the finishing phase's entry, after
 // the cse, canonicalize and stabilize-axis-order the numerics harness runs
-// between the search and the lowering.
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e10, 3.0e10], axis_latencies = [1.0e-6, 2.0e-6]}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --verify-each --distributed-search-strategies="strategy=lns unit-plans=guide search-rollouts=40" --cse --canonicalize --stabilize-axis-order --distributed-search-lowering-pipeline="unit-plans=guide" --mlir-pass-statistics --mlir-pass-statistics-display=list %s 2>%t.lower.stats | FileCheck %s --check-prefix=LOWER --implicit-check-not=distributed.derivation_unit --implicit-check-not=distributed.Term --implicit-check-not=distributed.DistributedKernel --implicit-check-not=distributed.Collective
+// between the search and the lowering. check-lowered-units finds the guide
+// unit's entry, which records each run as local kernels without pieces, so
+// each of its terms is compared by its collectives alone.
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e10, 3.0e10], axis_latencies = [1.0e-6, 2.0e-6]}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --verify-each --distributed-search-strategies="strategy=lns unit-plans=guide search-rollouts=40" --cse --canonicalize --stabilize-axis-order --distributed-search-lowering-pipeline="unit-plans=guide check-lowered-units=true" --mlir-pass-statistics --mlir-pass-statistics-display=list %s 2>%t.lower.stats | FileCheck %s --check-prefix=LOWER --implicit-check-not=distributed.derivation_unit --implicit-check-not=distributed.Term --implicit-check-not=distributed.DistributedKernel --implicit-check-not=distributed.Collective
 // RUN: FileCheck %s --check-prefix=LOWER_STATS < %t.lower.stats
 // LOWER: sym_name = "main"
 // LOWER: stablehlo.fft
+// LOWER_STATS: remark: check-lowered-units: unit {{[0-9]+}}: {{[1-9][0-9]*}} terms compared with their priced plan, by their collectives alone
 // LOWER_STATS: ManifestUnitsPass
 // LOWER_STATS-NEXT: (S) 1 units-cached
 // LOWER_STATS-NEXT: (S) 0 units-solved
+// LOWER_STATS: PerDeviceLoweringPass
+// LOWER_STATS-NEXT: (S) {{[1-9][0-9]*}} terms-checked
+// LOWER_STATS-NEXT: (S) {{[1-9][0-9]*}} terms-collectives-only
+// LOWER_STATS-NEXT: (S) 0 units-skipped
 
 // mismatch: a search whose finishing phase solved at level 2, lowered at the
 // default level 1, finds no entry under its key and solves the unit again.

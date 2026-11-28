@@ -2,6 +2,8 @@
 // RUN: enzymexlamlir-opt --verify-each "--distributed-manifest-units=segment-plan=b1,base,b2-break,base,base,base|0;0" %s | FileCheck %s --check-prefix=STAYS --implicit-check-not=distributed.derivation_unit --implicit-check-not=distributed.Collective --implicit-check-not=distributed.DistributedKernel
 // RUN: enzymexlamlir-opt --verify-each "--distributed-search-lowering-pipeline=segment-plan=b1,base,b2-break,base,base,base|-;0" %s | FileCheck %s --check-prefix=PER-DEVICE --implicit-check-not=distributed.Term --implicit-check-not=distributed.DistributedKernel --implicit-check-not=distributed.Collective
 // RUN: enzymexlamlir-opt --verify-each "--distributed-search-lowering-pipeline=segment-plan=b1,base,b2-break,base,base,base|0;0" %s | FileCheck %s --check-prefix=STAYS-PER-DEVICE --implicit-check-not=distributed.Term --implicit-check-not=distributed.DistributedKernel --implicit-check-not=distributed.Collective
+// RUN: enzymexlamlir-opt --verify-each "--distributed-search-lowering-pipeline=segment-plan=b1,base,b2-break,base,base,base|-;0 check-lowered-units=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CHECKED --implicit-check-not=error
+// RUN: enzymexlamlir-opt --verify-each "--distributed-search-lowering-pipeline=segment-plan=b1,base,b2-break,base,base,base|0;0 check-lowered-units=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CHECKED --implicit-check-not=error
 
 // Segment plans of a sort derivation with a break, on a sort of 8 whose top
 // digit (d0) the mesh's one axis holds at both ends. The derivation
@@ -39,6 +41,10 @@
 // STAYS-PER-DEVICE: stablehlo.select
 // STAYS-PER-DEVICE: stablehlo.sort
 // STAYS-PER-DEVICE: return
+
+// With check-lowered-units, the manifest prices the given plan with its pieces,
+// and each of its term kernels is compared with it, the swap's gather too.
+// CHECKED: check-lowered-units: unit 0: {{[1-9][0-9]*}} terms compared with their priced plan
 
 // Per device: the enter edge gathers, each sort term sorts, and the relayout
 // slices d0 off again.

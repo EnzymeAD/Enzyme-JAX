@@ -428,6 +428,9 @@ KernelCost KernelCostQuery::price(DistributedKernelOp kernel,
   std::optional<CostCache::StructuralEntry> entry = cache.lookupStructural(key);
   bool cached = entry.has_value();
   if (!entry) {
+    if (std::optional<KernelCost> term =
+            priceCommunicatingTermKernel(kernel, reading))
+      return *term;
     FailureOr<std::string> textKey = lower(kernel, reading);
     entry = failed(textKey)
                 ? CostCache::StructuralEntry{std::nullopt, errors.str()}
