@@ -29,6 +29,7 @@
 
 #include "GrammarRegistry.h"
 #include "NormalizedCollective.h"
+#include "Utilities.h"
 #include "mlir/IR/OwningOpRef.h"
 
 namespace mlir::enzyme::distributed {
@@ -70,6 +71,20 @@ struct TermChunk {
 TermAssignment chunkTermAssignment(const TermAssignment &assignment,
                                    const TermChunk &chunk, size_t chunkAxis);
 
+// Splits `chunk`'s digit in `assignment`, in place, at `count`, which must
+// divide the digit's extent. In each tensor that places the digit, the digit
+// becomes its major part (extent `count`) and the rest, which follows it in
+// its dimension and in its local dimension. Returns the chunk naming the
+// major parts, for chunkTermAssignment. A `count` equal to the extent leaves
+// `assignment` unchanged.
+TermChunk splitChunkDigits(TermAssignment &assignment, const TermChunk &chunk,
+                           int64_t count);
+
+// The partition id chunk `index` of `count` runs with, `id·count + index`,
+// from the device's `partitionId`, built at `builder`.
+Value buildChunkPartitionId(OpBuilder &builder, Location loc, Value partitionId,
+                            int64_t count, int64_t index);
+
 // Whether every mesh atom of `form` on `chunkAxis` is a no-op: the collective
 // doesn't communicate over the chunk axis.
 bool leavesChunkAxisAlone(const NormalizedCollective &form, size_t chunkAxis);
@@ -79,6 +94,19 @@ bool leavesChunkAxisAlone(const NormalizedCollective &form, size_t chunkAxis);
 // chunk's collective, at the chunk's payload, on the real mesh.
 NormalizedCollective withoutChunkAxis(NormalizedCollective form,
                                       size_t chunkAxis);
+
+// The IR counterpart of withoutChunkAxis: emits, at `builder`'s insertion
+// point, one chunk's collective on the real `mesh`, reading `input`.
+//
+// `collective` is an atomic collective built on a chunk mesh (with axes
+// `chunkMeshAxes`) that copies `mesh`; every one of its chunk-axis atoms must
+// be a no-op (leavesChunkAxisAlone). The result has fresh axis operands and
+// reduction bodies cloned from `collective`'s.
+CollectiveAndAwait
+buildWithoutChunkAxis(OpBuilder &builder, Location loc,
+                      DistributedCollectiveOp collective,
+                      ArrayRef<PhysicalCommAxisType> chunkMeshAxes,
+                      PhysicalMeshOp mesh, Value input);
 
 } // namespace mlir::enzyme::distributed
 

@@ -233,11 +233,6 @@ Value buildSlot(OpBuilder &builder, Location loc, const SlotFactors &slot,
 
 // A scratch module holding a clone of `kernel` and what it needs to be lowered
 // alone: see KernelCostQuery.
-struct ScratchKernel {
-  OwningOpRef<ModuleOp> module;
-  DistributedKernelOp kernel;
-};
-
 FailureOr<ScratchKernel> buildScratchKernel(PhysicalMeshOp mesh,
                                             DistributedKernelOp kernel,
                                             const KernelReading &reading) {
@@ -288,6 +283,25 @@ FailureOr<ScratchKernel> buildScratchKernel(PhysicalMeshOp mesh,
 }
 
 } // namespace
+
+FailureOr<ScratchKernel>
+lowerKernelOnScratch(PhysicalMeshOp mesh, DistributedKernelOp kernel,
+                     const KernelReading &reading,
+                     const ShardyKernelLoweringOptions &options) {
+  FailureOr<ScratchKernel> scratch = buildScratchKernel(mesh, kernel, reading);
+  if (failed(scratch))
+    return failure();
+  DistributedKernelOp clone = scratch->kernel;
+  refineKernel(clone);
+  if (failed(lowerKernelPerDevice(clone, options)))
+    return failure();
+  // The lowering is the last reader of these attributes, as in the lowering
+  // pipeline.
+  dropKernelBodyShardingAttrs(clone);
+  sdy::removeShardingRules(clone);
+  hoistPartitionId(clone);
+  return scratch;
+}
 
 std::optional<UnitPlans> parseUnitPlans(llvm::StringRef text) {
   if (text == "fixed")
@@ -377,20 +391,11 @@ KernelCostQuery::lower(DistributedKernelOp kernel, const KernelReading &reading,
                        function_ref<void(ModuleOp)> inspect) {
   if (!checkRankedTensors(kernel))
     return failure();
-  FailureOr<ScratchKernel> scratch = buildScratchKernel(mesh, kernel, reading);
+  FailureOr<ScratchKernel> scratch =
+      lowerKernelOnScratch(mesh, kernel, reading);
   if (failed(scratch))
     return failure();
-  DistributedKernelOp clone = scratch->kernel;
-  refineKernel(clone);
-  if (failed(lowerKernelPerDevice(clone, ShardyKernelLoweringOptions())))
-    return failure();
-  // The lowering is the last reader of these attributes, as in the lowering
-  // pipeline.
-  dropKernelBodyShardingAttrs(clone);
-  sdy::removeShardingRules(clone);
-  hoistPartitionId(clone);
-
-  FailureOr<ModuleOp> built = buildKernelBodyModule(clone);
+  FailureOr<ModuleOp> built = buildKernelBodyModule(scratch->kernel);
   if (failed(built))
     return failure();
   OwningOpRef<ModuleOp> kernelModule(*built);

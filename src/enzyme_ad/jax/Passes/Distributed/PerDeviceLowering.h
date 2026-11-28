@@ -3,6 +3,7 @@
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ShardyKernelLowering.h"
 
 namespace mlir::enzyme::distributed {
@@ -21,6 +22,15 @@ bool checkRankedTensors(Operation *op);
 // over some physical digit.
 Region *getCarriedReductionBody(DistributedCollectiveOp collective,
                                 SlotResolver resolve = readSlotFactors);
+
+// Builds a local kernel before `builder`'s insertion point, reading `operands`
+// and returning `resultTypes`, with an empty body block whose arguments have
+// the operands' types. A local kernel has no slots and declares no
+// partitioning, so the rest of the pipeline treats it as trivially local.
+// `tag` is the manifest's term tag (kDerivationTermAttrName), or null.
+DistributedKernelOp buildLocalKernel(OpBuilder &builder, Location loc,
+                                     ValueRange operands, TypeRange resultTypes,
+                                     Attribute tag);
 
 // The base case of an ordinary registered grammar kind that `op` is an
 // instance of (dft), or null.

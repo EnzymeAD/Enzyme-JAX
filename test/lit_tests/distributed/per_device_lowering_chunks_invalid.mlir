@@ -1,0 +1,500 @@
+// RUN: enzymexlamlir-opt --split-input-file --verify-diagnostics --distributed-per-device-lowering %s
+
+// distributed-per-device-lowering refuses chunk items (distributed.chunk) it
+// can't expand. The cases are on a mesh of 2 devices, a 2x8 tensor whose
+// dimension 0 the mesh axis holds and whose dimension 1 is a device-local
+// digit of 8, as in per_device_lowering_chunks.mlir.
+
+// An item naming a digit a mesh digit holds, which no chunk can take.
+module @negative_held_digit {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %fp = axis.factor %p : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %held = axis.product (%fp : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %l8 = distributed.DeviceLocalAxis 8 : <8>
+  %f8 = axis.factor %l8 : !distributed.device_local_axis<8><8, 1>
+  %local8 = axis.product (%f8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %lg = distributed.DeviceLocalAxis 2 : <2>
+  %fg = axis.factor %lg : !distributed.device_local_axis<2><2, 1>
+  %gathered = axis.product (%fg : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %mesh_in = axis.product (%fp : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %f8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %mesh_out = axis.product (%fg : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %map = axis.map %mesh_in to %mesh_out : [!axis.factor_group<16>] [!axis.factor_group<16>]
+  %g = stablehlo.constant dense<1.0> : tensor<2x8xf32>
+  %x = distributed.CastGlobalToLocal %g axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) : tensor<2x8xf32> -> tensor<1x1xf32>
+  // expected-error @+1 {{'distributed.chunk': digit 0 of dimension 0 of the first output is held by mesh digit 0}}
+  %a = distributed.DistributedKernel (%x : tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) {
+  ^bb0(%arg: tensor<2x8xf32>):
+    %s = stablehlo.add %arg, %arg {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>} : tensor<2x8xf32>
+    distributed.DistributedYield (%s : tensor<2x8xf32>)
+  } {distributed.chunk = {run = 0, dimension = 0, digit = 0, extents = array<i64: 2>, stage = 0, position = 0}}
+  %r = distributed.CastLocalToGlobal %a axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) : tensor<1x1xf32> -> tensor<2x8xf32>
+}
+
+// -----
+
+// A chunk count the digit's extent doesn't divide.
+module @negative_count_not_dividing {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %fp = axis.factor %p : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %held = axis.product (%fp : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %l8 = distributed.DeviceLocalAxis 8 : <8>
+  %f8 = axis.factor %l8 : !distributed.device_local_axis<8><8, 1>
+  %local8 = axis.product (%f8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %lg = distributed.DeviceLocalAxis 2 : <2>
+  %fg = axis.factor %lg : !distributed.device_local_axis<2><2, 1>
+  %gathered = axis.product (%fg : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %mesh_in = axis.product (%fp : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %f8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %mesh_out = axis.product (%fg : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %map = axis.map %mesh_in to %mesh_out : [!axis.factor_group<16>] [!axis.factor_group<16>]
+  %g = stablehlo.constant dense<1.0> : tensor<2x8xf32>
+  %x = distributed.CastGlobalToLocal %g axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) : tensor<2x8xf32> -> tensor<1x1xf32>
+  // expected-error @+1 {{has extent 8, which the chunk count 3 doesn't divide}}
+  %a = distributed.DistributedKernel (%x : tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) {
+  ^bb0(%arg: tensor<2x8xf32>):
+    %s = stablehlo.add %arg, %arg {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>} : tensor<2x8xf32>
+    distributed.DistributedYield (%s : tensor<2x8xf32>)
+  } {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 3>, stage = 0, position = 0}}
+  %r = distributed.CastLocalToGlobal %a axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) : tensor<1x1xf32> -> tensor<2x8xf32>
+}
+
+// -----
+
+// Two items of one run, neither reading the other's tile.
+module @negative_not_connected {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %fp = axis.factor %p : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %held = axis.product (%fp : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %l8 = distributed.DeviceLocalAxis 8 : <8>
+  %f8 = axis.factor %l8 : !distributed.device_local_axis<8><8, 1>
+  %local8 = axis.product (%f8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %lg = distributed.DeviceLocalAxis 2 : <2>
+  %fg = axis.factor %lg : !distributed.device_local_axis<2><2, 1>
+  %gathered = axis.product (%fg : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %mesh_in = axis.product (%fp : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %f8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %mesh_out = axis.product (%fg : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %map = axis.map %mesh_in to %mesh_out : [!axis.factor_group<16>] [!axis.factor_group<16>]
+  %g = stablehlo.constant dense<1.0> : tensor<2x8xf32>
+  %x = distributed.CastGlobalToLocal %g axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) : tensor<2x8xf32> -> tensor<1x1xf32>
+  %a = distributed.DistributedKernel (%x : tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) {
+  ^bb0(%arg: tensor<2x8xf32>):
+    %s = stablehlo.add %arg, %arg {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>} : tensor<2x8xf32>
+    distributed.DistributedYield (%s : tensor<2x8xf32>)
+  } {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 2>, stage = 0, position = 0}}
+  // expected-error @+1 {{this item of run 0 reads no tile of the run's other items}}
+  %b = distributed.DistributedKernel (%x : tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) {
+  ^bb0(%arg: tensor<2x8xf32>):
+    %s = stablehlo.add %arg, %arg {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>} : tensor<2x8xf32>
+    distributed.DistributedYield (%s : tensor<2x8xf32>)
+  } {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 2>, stage = 0, position = 1}}
+  %r = distributed.CastLocalToGlobal %a axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) : tensor<1x1xf32> -> tensor<2x8xf32>
+  %r2 = distributed.CastLocalToGlobal %b axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) : tensor<1x1xf32> -> tensor<2x8xf32>
+}
+
+// -----
+
+// Two items of one run holding chunk digits that aren't prefixes of one list.
+module @negative_not_prefixes {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %fp = axis.factor %p : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %held = axis.product (%fp : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %l8 = distributed.DeviceLocalAxis 8 : <8>
+  %f8 = axis.factor %l8 : !distributed.device_local_axis<8><8, 1>
+  %local8 = axis.product (%f8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %lg = distributed.DeviceLocalAxis 2 : <2>
+  %fg = axis.factor %lg : !distributed.device_local_axis<2><2, 1>
+  %gathered = axis.product (%fg : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %mesh_in = axis.product (%fp : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %f8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %mesh_out = axis.product (%fg : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %map = axis.map %mesh_in to %mesh_out : [!axis.factor_group<16>] [!axis.factor_group<16>]
+  %g = stablehlo.constant dense<1.0> : tensor<2x8xf32>
+  %x = distributed.CastGlobalToLocal %g axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) : tensor<2x8xf32> -> tensor<1x1xf32>
+  %a = distributed.DistributedKernel (%x : tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) {
+  ^bb0(%arg: tensor<2x8xf32>):
+    %s = stablehlo.add %arg, %arg {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>} : tensor<2x8xf32>
+    distributed.DistributedYield (%s : tensor<2x8xf32>)
+  } {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 2>, stage = 0, position = 0}}
+  %h_e = distributed.Collective %a : tensor<1x1xf32> on %mesh_in : <16> to tensor<1x1xf32> on %mesh_out : <16> reduces () maps %map : !axis.map
+  // expected-error @+1 {{this item of run 0 holds the chunk digits [4], and another holds [2]: they aren't prefixes of one list}}
+  %e = distributed.Await %h_e {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 4>, stage = 0, position = 1}} : <tensor<1x1xf32>> -> tensor<1x1xf32>
+  %r = distributed.CastLocalToGlobal %e axes (%gathered : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) : tensor<1x1xf32> -> tensor<2x8xf32>
+}
+
+// -----
+
+// A consumer whose stage and position put its turn before its producer's.
+module @negative_order {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %fp = axis.factor %p : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %held = axis.product (%fp : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %l8 = distributed.DeviceLocalAxis 8 : <8>
+  %f8 = axis.factor %l8 : !distributed.device_local_axis<8><8, 1>
+  %local8 = axis.product (%f8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %lg = distributed.DeviceLocalAxis 2 : <2>
+  %fg = axis.factor %lg : !distributed.device_local_axis<2><2, 1>
+  %gathered = axis.product (%fg : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %mesh_in = axis.product (%fp : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %f8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %mesh_out = axis.product (%fg : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %map = axis.map %mesh_in to %mesh_out : [!axis.factor_group<16>] [!axis.factor_group<16>]
+  %g = stablehlo.constant dense<1.0> : tensor<2x8xf32>
+  %x = distributed.CastGlobalToLocal %g axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) : tensor<2x8xf32> -> tensor<1x1xf32>
+  %a = distributed.DistributedKernel (%x : tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) {
+  ^bb0(%arg: tensor<2x8xf32>):
+    %s = stablehlo.add %arg, %arg {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>} : tensor<2x8xf32>
+    distributed.DistributedYield (%s : tensor<2x8xf32>)
+  } {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 2>, stage = 0, position = 1}}
+  // expected-error @+1 {{this item's turn comes before the chunk it reads}}
+  %b = distributed.DistributedKernel (%a : tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) {
+  ^bb0(%arg: tensor<2x8xf32>):
+    %s = stablehlo.add %arg, %arg {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>} : tensor<2x8xf32>
+    distributed.DistributedYield (%s : tensor<2x8xf32>)
+  } {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 2>, stage = 0, position = 0}}
+  %r = distributed.CastLocalToGlobal %b axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) : tensor<1x1xf32> -> tensor<2x8xf32>
+}
+
+// -----
+
+// An op outside the run reads the first item's tile whole, between two items.
+module @negative_reader_between {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %fp = axis.factor %p : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %held = axis.product (%fp : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %l8 = distributed.DeviceLocalAxis 8 : <8>
+  %f8 = axis.factor %l8 : !distributed.device_local_axis<8><8, 1>
+  %local8 = axis.product (%f8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %lg = distributed.DeviceLocalAxis 2 : <2>
+  %fg = axis.factor %lg : !distributed.device_local_axis<2><2, 1>
+  %gathered = axis.product (%fg : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %mesh_in = axis.product (%fp : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %f8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %mesh_out = axis.product (%fg : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %map = axis.map %mesh_in to %mesh_out : [!axis.factor_group<16>] [!axis.factor_group<16>]
+  %g = stablehlo.constant dense<1.0> : tensor<2x8xf32>
+  %x = distributed.CastGlobalToLocal %g axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) : tensor<2x8xf32> -> tensor<1x1xf32>
+  // expected-error @+1 {{an op between this item and the last item of its run next to it reads the item's tile whole}}
+  %a = distributed.DistributedKernel (%x : tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) {
+  ^bb0(%arg: tensor<2x8xf32>):
+    %s = stablehlo.add %arg, %arg {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>} : tensor<2x8xf32>
+    distributed.DistributedYield (%s : tensor<2x8xf32>)
+  } {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 2>, stage = 0, position = 0}}
+  %z = stablehlo.abs %a : tensor<1x1xf32>
+  %b = distributed.DistributedKernel (%a : tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) {
+  ^bb0(%arg: tensor<2x8xf32>):
+    %s = stablehlo.add %arg, %arg {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>} : tensor<2x8xf32>
+    distributed.DistributedYield (%s : tensor<2x8xf32>)
+  } {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 2>, stage = 1, position = 0}}
+  %r = distributed.CastLocalToGlobal %b axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) : tensor<1x1xf32> -> tensor<2x8xf32>
+}
+
+// -----
+
+// A consumer chunks the producer's tile at the minor digit of a split digit.
+module @negative_other_place {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %fp = axis.factor %p : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %held = axis.product (%fp : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %l8 = distributed.DeviceLocalAxis 8 : <8>
+  %f8 = axis.factor %l8 : !distributed.device_local_axis<8><8, 1>
+  %local8 = axis.product (%f8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %lg = distributed.DeviceLocalAxis 2 : <2>
+  %fg = axis.factor %lg : !distributed.device_local_axis<2><2, 1>
+  %gathered = axis.product (%fg : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %mesh_in = axis.product (%fp : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %f8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %mesh_out = axis.product (%fg : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %map = axis.map %mesh_in to %mesh_out : [!axis.factor_group<16>] [!axis.factor_group<16>]
+  %g = stablehlo.constant dense<1.0> : tensor<2x8xf32>
+  %x = distributed.CastGlobalToLocal %g axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) : tensor<2x8xf32> -> tensor<1x1xf32>
+  %la = distributed.DeviceLocalAxis 2 : <2>
+  %fa = axis.factor %la : !distributed.device_local_axis<2><2, 1>
+  %major = axis.product (%fa : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %lb = distributed.DeviceLocalAxis 4 : <4>
+  %fb = axis.factor %lb : !distributed.device_local_axis<4><4, 1>
+  %minor = axis.product (%fb : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>)
+  %split = axis.product (%fa : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %fb : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>)
+  %a = distributed.DistributedKernel (%x : tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) {
+  ^bb0(%arg: tensor<2x8xf32>):
+    %s = stablehlo.add %arg, %arg {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>} : tensor<2x8xf32>
+    distributed.DistributedYield (%s : tensor<2x8xf32>)
+  } {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 2>, stage = 0, position = 0}}
+  // expected-error @+1 {{this item reads operand 0 chunked at another place of its tile than the item of run 0 writing it}}
+  %b = distributed.DistributedKernel (%a : tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>]>
+    axes (%held : !axis.factor_group<2>, %major : !axis.factor_group<2>, %minor : !axis.factor_group<4>) {
+  ^bb0(%arg: tensor<2x8xf32>):
+    %s = stablehlo.add %arg, %arg {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>, <dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>]>} : tensor<2x8xf32>
+    distributed.DistributedYield (%s : tensor<2x8xf32>)
+  } {distributed.chunk = {run = 0, dimension = 1, digit = 1, extents = array<i64: 2>, stage = 1, position = 0}}
+  %r = distributed.CastLocalToGlobal %b axes (%held : !axis.factor_group<2>, %split : !axis.factor_group<8>) : tensor<1x1xf32> -> tensor<2x8xf32>
+}
+
+// -----
+
+// An item reading a tile that isn't at its per-device type.
+module @negative_operand_type {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %fp = axis.factor %p : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %held = axis.product (%fp : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %l8 = distributed.DeviceLocalAxis 8 : <8>
+  %f8 = axis.factor %l8 : !distributed.device_local_axis<8><8, 1>
+  %local8 = axis.product (%f8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %lg = distributed.DeviceLocalAxis 2 : <2>
+  %fg = axis.factor %lg : !distributed.device_local_axis<2><2, 1>
+  %gathered = axis.product (%fg : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %mesh_in = axis.product (%fp : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %f8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %mesh_out = axis.product (%fg : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %map = axis.map %mesh_in to %mesh_out : [!axis.factor_group<16>] [!axis.factor_group<16>]
+  %g = stablehlo.constant dense<1.0> : tensor<2x8xf32>
+  %x = distributed.CastGlobalToLocal %g axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) : tensor<2x8xf32> -> tensor<1x1xf32>
+  %c = stablehlo.constant dense<1.0> : tensor<1x1xf32>
+  // expected-error @+1 {{'distributed.chunk': operand 0 has type 'tensor<1x1xf32>', not the per-device type 'tensor<1x8xf32>' the item reads it at}}
+  %a = distributed.DistributedKernel (%c : tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) {
+  ^bb0(%arg: tensor<2x8xf32>):
+    %s = stablehlo.add %arg, %arg {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>} : tensor<2x8xf32>
+    distributed.DistributedYield (%s : tensor<2x8xf32>)
+  } {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 2>, stage = 0, position = 0}}
+  %r = distributed.CastLocalToGlobal %a axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) : tensor<1x1xf32> -> tensor<2x8xf32>
+}
+
+// -----
+
+// A program mesh marked as a chunk mesh.
+module @negative_chunk_mesh {
+  func.func @main() {
+    return
+  }
+  // expected-error @+1 {{a program's mesh can't carry distributed.chunk_axis, which marks a kernel's chunk mesh}}
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {distributed.chunk_axis}
+}
+
+// -----
+
+// A term kernel whose input holds the chunk digit as a dimension's remainder.
+module @negative_remainder_digit {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f0 = axis.factor %p : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %s0 = axis.product (%f0 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %a1 = distributed.DeviceLocalAxis 2 : <2>
+  %f1 = axis.factor %a1 : !distributed.device_local_axis<2><2, 1>
+  %s1 = axis.product (%f1 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %a2 = distributed.DeviceLocalAxis 2 : <2>
+  %f2 = axis.factor %a2 : !distributed.device_local_axis<2><2, 1>
+  %s2 = axis.product (%f2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %a3 = distributed.DeviceLocalAxis 2 : <2>
+  %f3 = axis.factor %a3 : !distributed.device_local_axis<2><2, 1>
+  %s3 = axis.product (%f3 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %a4 = distributed.DeviceLocalAxis 2 : <2>
+  %f4 = axis.factor %a4 : !distributed.device_local_axis<2><2, 1>
+  %s4 = axis.product (%f4 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %a5 = distributed.DeviceLocalAxis 2 : <2>
+  %f5 = axis.factor %a5 : !distributed.device_local_axis<2><2, 1>
+  %s5 = axis.product (%f5 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %a6 = distributed.DeviceLocalAxis 2 : <2>
+  %f6 = axis.factor %a6 : !distributed.device_local_axis<2><2, 1>
+  %s6 = axis.product (%f6 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %g = stablehlo.constant dense<1.0> : tensor<2x2x2x2xf32>
+  %none = axis.product ()
+  %x = distributed.CastGlobalToLocal %g axes (%s1 : !axis.factor_group<2>, %s0 : !axis.factor_group<2>, %s2 : !axis.factor_group<2>, %none : !axis.factor_group<1>) : tensor<2x2x2x2xf32> -> tensor<1x1x1x2xf32>
+  // expected-error @+1 {{the chunk digit on input 0 of the kernel's term is its dimension's remainder, which no slot holds}}
+  %y = distributed.DistributedKernel (%x : tensor<1x1x1x2xf32>) <[<dim_partitioning_axes = [[1], [0], [2], []] : unreduced_axes = []>]>
+    -> (tensor<1x1x1x1xf32>) <[<dim_partitioning_axes = [[0], [4], [5], [6]] : unreduced_axes = []>]>
+    axes (%s0 : !axis.factor_group<2>, %s1 : !axis.factor_group<2>, %s2 : !axis.factor_group<2>, %s3 : !axis.factor_group<2>, %s4 : !axis.factor_group<2>, %s5 : !axis.factor_group<2>, %s6 : !axis.factor_group<2>) {
+  ^bb0(%arg1: tensor<2x2x2x2xf32>):
+    %0 = stablehlo.transpose %arg1, dims = [1, 0, 2, 3] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1], [0], [2], []] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1], [2], []] : unreduced_axes = []>]>} : (tensor<2x2x2x2xf32>) -> tensor<2x2x2x2xf32>
+    %1 = distributed.Term "srt_swap"(%0) roles <([i, j, k, l])->([i, j, k, l]) {i=2, j=2, k=2, l=2}> {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1], [2], []] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [4], [5], [6]] : unreduced_axes = []>]>} : (tensor<2x2x2x2xf32>) -> tensor<2x2x2x2xf32>
+    distributed.DistributedYield (%1 : tensor<2x2x2x2xf32>)
+  } {distributed.chunk = {run = 0, dimension = 3, digit = 0, extents = array<i64: 2>, stage = 0, position = 0}}
+  %r = distributed.CastLocalToGlobal %y axes (%s0 : !axis.factor_group<2>, %s4 : !axis.factor_group<2>, %s5 : !axis.factor_group<2>, %s6 : !axis.factor_group<2>) : tensor<1x1x1x1xf32> -> tensor<2x2x2x2xf32>
+}
+
+// -----
+
+// A term kernel whose glue branches off the term's input chain.
+module @negative_glue_not_chain {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f0 = axis.factor %p : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %s0 = axis.product (%f0 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %a1 = distributed.DeviceLocalAxis 2 : <2>
+  %f1 = axis.factor %a1 : !distributed.device_local_axis<2><2, 1>
+  %s1 = axis.product (%f1 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %a2 = distributed.DeviceLocalAxis 2 : <2>
+  %f2 = axis.factor %a2 : !distributed.device_local_axis<2><2, 1>
+  %s2 = axis.product (%f2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %a3 = distributed.DeviceLocalAxis 2 : <2>
+  %f3 = axis.factor %a3 : !distributed.device_local_axis<2><2, 1>
+  %s3 = axis.product (%f3 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %a4 = distributed.DeviceLocalAxis 2 : <2>
+  %f4 = axis.factor %a4 : !distributed.device_local_axis<2><2, 1>
+  %s4 = axis.product (%f4 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %a5 = distributed.DeviceLocalAxis 2 : <2>
+  %f5 = axis.factor %a5 : !distributed.device_local_axis<2><2, 1>
+  %s5 = axis.product (%f5 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %a6 = distributed.DeviceLocalAxis 2 : <2>
+  %f6 = axis.factor %a6 : !distributed.device_local_axis<2><2, 1>
+  %s6 = axis.product (%f6 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %g = stablehlo.constant dense<1.0> : tensor<2x2x2x2xf32>
+  %x = distributed.CastGlobalToLocal %g axes (%s1 : !axis.factor_group<2>, %s0 : !axis.factor_group<2>, %s2 : !axis.factor_group<2>, %s3 : !axis.factor_group<2>) : tensor<2x2x2x2xf32> -> tensor<1x1x1x1xf32>
+  // expected-error @+1 {{the kernel's glue isn't a chain on each side of its term}}
+  %y:2 = distributed.DistributedKernel (%x : tensor<1x1x1x1xf32>) <[<dim_partitioning_axes = [[1], [0], [2], [3]] : unreduced_axes = []>]>
+    -> (tensor<1x1x1x1xf32>, tensor<1x1x1x1xf32>) <[<dim_partitioning_axes = [[0], [4], [5], [6]] : unreduced_axes = []>, <dim_partitioning_axes = [[1], [0], [2], [3]] : unreduced_axes = []>]>
+    axes (%s0 : !axis.factor_group<2>, %s1 : !axis.factor_group<2>, %s2 : !axis.factor_group<2>, %s3 : !axis.factor_group<2>, %s4 : !axis.factor_group<2>, %s5 : !axis.factor_group<2>, %s6 : !axis.factor_group<2>) {
+  ^bb0(%arg1: tensor<2x2x2x2xf32>):
+    %0 = stablehlo.transpose %arg1, dims = [1, 0, 2, 3] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1], [0], [2], [3]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1], [2], [3]] : unreduced_axes = []>]>} : (tensor<2x2x2x2xf32>) -> tensor<2x2x2x2xf32>
+    %1 = distributed.Term "srt_swap"(%0) roles <([i, j, k, l])->([i, j, k, l]) {i=2, j=2, k=2, l=2}> {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1], [2], [3]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [4], [5], [6]] : unreduced_axes = []>]>} : (tensor<2x2x2x2xf32>) -> tensor<2x2x2x2xf32>
+    %2 = stablehlo.transpose %0, dims = [1, 0, 2, 3] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1], [2], [3]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1], [0], [2], [3]] : unreduced_axes = []>]>} : (tensor<2x2x2x2xf32>) -> tensor<2x2x2x2xf32>
+    distributed.DistributedYield (%1 : tensor<2x2x2x2xf32>, %2 : tensor<2x2x2x2xf32>)
+  } {distributed.chunk = {run = 0, dimension = 3, digit = 0, extents = array<i64: 2>, stage = 0, position = 0}}
+  %r2 = distributed.CastLocalToGlobal %y#1 axes (%s1 : !axis.factor_group<2>, %s0 : !axis.factor_group<2>, %s2 : !axis.factor_group<2>, %s3 : !axis.factor_group<2>) : tensor<1x1x1x1xf32> -> tensor<2x2x2x2xf32>
+  %r = distributed.CastLocalToGlobal %y#0 axes (%s0 : !axis.factor_group<2>, %s4 : !axis.factor_group<2>, %s5 : !axis.factor_group<2>, %s6 : !axis.factor_group<2>) : tensor<1x1x1x1xf32> -> tensor<2x2x2x2xf32>
+}
+
+// -----
+
+// A term kernel whose glue sharding drops the chunk digit's slot.
+module @negative_glue_unlisted {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f0 = axis.factor %p : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %s0 = axis.product (%f0 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %a1 = distributed.DeviceLocalAxis 2 : <2>
+  %f1 = axis.factor %a1 : !distributed.device_local_axis<2><2, 1>
+  %s1 = axis.product (%f1 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %a2 = distributed.DeviceLocalAxis 2 : <2>
+  %f2 = axis.factor %a2 : !distributed.device_local_axis<2><2, 1>
+  %s2 = axis.product (%f2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %a3 = distributed.DeviceLocalAxis 2 : <2>
+  %f3 = axis.factor %a3 : !distributed.device_local_axis<2><2, 1>
+  %s3 = axis.product (%f3 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %a4 = distributed.DeviceLocalAxis 2 : <2>
+  %f4 = axis.factor %a4 : !distributed.device_local_axis<2><2, 1>
+  %s4 = axis.product (%f4 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %a5 = distributed.DeviceLocalAxis 2 : <2>
+  %f5 = axis.factor %a5 : !distributed.device_local_axis<2><2, 1>
+  %s5 = axis.product (%f5 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %a6 = distributed.DeviceLocalAxis 2 : <2>
+  %f6 = axis.factor %a6 : !distributed.device_local_axis<2><2, 1>
+  %s6 = axis.product (%f6 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %g = stablehlo.constant dense<1.0> : tensor<2x2x2x2xf32>
+  %x = distributed.CastGlobalToLocal %g axes (%s1 : !axis.factor_group<2>, %s0 : !axis.factor_group<2>, %s2 : !axis.factor_group<2>, %s3 : !axis.factor_group<2>) : tensor<2x2x2x2xf32> -> tensor<1x1x1x1xf32>
+  // expected-error @+1 {{a sharding of the kernel's glue doesn't list the slot that holds the chunk digit}}
+  %y = distributed.DistributedKernel (%x : tensor<1x1x1x1xf32>) <[<dim_partitioning_axes = [[1], [0], [2], [3]] : unreduced_axes = []>]>
+    -> (tensor<1x1x1x1xf32>) <[<dim_partitioning_axes = [[0], [4], [5], [6]] : unreduced_axes = []>]>
+    axes (%s0 : !axis.factor_group<2>, %s1 : !axis.factor_group<2>, %s2 : !axis.factor_group<2>, %s3 : !axis.factor_group<2>, %s4 : !axis.factor_group<2>, %s5 : !axis.factor_group<2>, %s6 : !axis.factor_group<2>) {
+  ^bb0(%arg1: tensor<2x2x2x2xf32>):
+    %0 = stablehlo.transpose %arg1, dims = [1, 0, 2, 3] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1], [0], [2], []] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1], [2], [3]] : unreduced_axes = []>]>} : (tensor<2x2x2x2xf32>) -> tensor<2x2x2x2xf32>
+    %1 = distributed.Term "srt_swap"(%0) roles <([i, j, k, l])->([i, j, k, l]) {i=2, j=2, k=2, l=2}> {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1], [2], [3]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [4], [5], [6]] : unreduced_axes = []>]>} : (tensor<2x2x2x2xf32>) -> tensor<2x2x2x2xf32>
+    distributed.DistributedYield (%1 : tensor<2x2x2x2xf32>)
+  } {distributed.chunk = {run = 0, dimension = 3, digit = 0, extents = array<i64: 2>, stage = 0, position = 0}}
+  %r = distributed.CastLocalToGlobal %y axes (%s0 : !axis.factor_group<2>, %s4 : !axis.factor_group<2>, %s5 : !axis.factor_group<2>, %s6 : !axis.factor_group<2>) : tensor<1x1x1x1xf32> -> tensor<2x2x2x2xf32>
+}
+
+// -----
+
+// A finer operand doesn't excuse a same-count operand from an item placed later.
+module @negative_order_silenced {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %fp = axis.factor %p : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %held = axis.product (%fp : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %l8 = distributed.DeviceLocalAxis 8 : <8>
+  %f8 = axis.factor %l8 : !distributed.device_local_axis<8><8, 1>
+  %local8 = axis.product (%f8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %lg = distributed.DeviceLocalAxis 2 : <2>
+  %fg = axis.factor %lg : !distributed.device_local_axis<2><2, 1>
+  %gathered = axis.product (%fg : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %mesh_in = axis.product (%fp : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %f8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %mesh_out = axis.product (%fg : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f8 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %map = axis.map %mesh_in to %mesh_out : [!axis.factor_group<16>] [!axis.factor_group<16>]
+  %g = stablehlo.constant dense<1.0> : tensor<2x8xf32>
+  %x = distributed.CastGlobalToLocal %g axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) : tensor<2x8xf32> -> tensor<1x1xf32>
+  %a = distributed.DistributedKernel (%x : tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) {
+  ^bb0(%arg: tensor<2x8xf32>):
+    %s = stablehlo.add %arg, %arg {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>} : tensor<2x8xf32>
+    distributed.DistributedYield (%s : tensor<2x8xf32>)
+  } {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 2, 4>, stage = 0, position = 0}}
+  %h_e = distributed.Collective %a : tensor<1x1xf32> on %mesh_in : <16> to tensor<1x1xf32> on %mesh_out : <16> reduces () maps %map : !axis.map
+  %e = distributed.Await %h_e {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 2, 4>, stage = 0, position = 1}} : <tensor<1x1xf32>> -> tensor<1x1xf32>
+  %d = distributed.DistributedKernel (%e : tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    axes (%gathered : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) {
+  ^bb0(%arg: tensor<2x8xf32>):
+    %s = stablehlo.add %arg, %arg {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>} : tensor<2x8xf32>
+    distributed.DistributedYield (%s : tensor<2x8xf32>)
+  } {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 2>, stage = 0, position = 3}}
+  // expected-error @+1 {{this item's turn comes before the chunk it reads}}
+  %b = distributed.DistributedKernel (%e : tensor<1x1xf32>, %d : tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    axes (%gathered : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) {
+  ^bb0(%arg: tensor<2x8xf32>, %arg2: tensor<2x8xf32>):
+    %s = stablehlo.add %arg, %arg2 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>} : tensor<2x8xf32>
+    distributed.DistributedYield (%s : tensor<2x8xf32>)
+  } {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 2>, stage = 0, position = 2}}
+  %r = distributed.CastLocalToGlobal %b axes (%gathered : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) : tensor<1x1xf32> -> tensor<2x8xf32>
+}

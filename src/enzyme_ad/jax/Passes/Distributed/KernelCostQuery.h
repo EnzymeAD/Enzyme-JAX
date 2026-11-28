@@ -11,6 +11,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/NormalizedCollective.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/ShardyKernelLowering.h"
 
 #include <memory>
 #include <optional>
@@ -57,6 +58,26 @@ private:
 
 // `kernelModule` printed without locations.
 std::string printWithoutLocations(ModuleOp kernelModule);
+
+// A clone of a kernel lowered alone in a scratch module, as the cost path
+// lowers it (KernelCostQuery): its body is the per-device program, it has no
+// partitioning left, and it takes the partition id as its last argument when
+// the body reads it.
+struct ScratchKernel {
+  OwningOpRef<ModuleOp> module;
+  DistributedKernelOp kernel;
+};
+
+// Lowers a clone of `kernel` alone on `mesh` (the setup's mesh, or a chunk mesh
+// on which `reading` holds the chunk digit) over slots rebuilt from
+// `reading`'s factors: refineKernel, lowerKernelPerDevice and
+// hoistPartitionId on the clone, with the body's sharding attributes and
+// rules dropped as the lowering pipeline drops them. `options` are the
+// Shardy lowering's. Fails with the lowering's errors emitted.
+FailureOr<ScratchKernel>
+lowerKernelOnScratch(PhysicalMeshOp mesh, DistributedKernelOp kernel,
+                     const KernelReading &reading,
+                     const ShardyKernelLoweringOptions &options = {});
 
 // Writes `kernelModule`, the simplified module built from `op` (a kernel, or
 // the operator a derivation unit's term is lowered for), as a new file

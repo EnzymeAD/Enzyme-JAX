@@ -123,10 +123,6 @@ std::optional<std::string> termKernelRejection(const KernelReading &reading,
   return std::nullopt;
 }
 
-InFlightDiagnostic emitChunkError(Operation *op) {
-  return op->emitError() << "'" << kChunkAttrName << "': ";
-}
-
 LogicalResult verifyKernelChunkItem(DistributedKernelOp kernel,
                                     const ChunkItem &item) {
   FailureOr<KernelReading> reading = meshFromKernel(kernel);

@@ -433,12 +433,15 @@ KernelReading readingOnChunkAxis(const KernelReading &reading, size_t slot,
   assert(chunkAxis && "the chunk is held on a mesh copy with a chunk axis");
   SmallVector<SlotFactors> slots = reading.slots;
   SlotFactor &chunked = slots[slot][factor];
-  assert(chunked.kind == Kind::DeviceLocal &&
-         chunked.extent ==
-             (int64_t)getPhysicalAxes(chunkMesh)[*chunkAxis].getExtent() &&
-         "the chunk digit is a device-local factor of the chunk's extent");
-  chunked = SlotFactor{Kind::Physical, chunked.extent, reading.mesh.mesh.symbol,
+  int64_t count = getPhysicalAxes(chunkMesh)[*chunkAxis].getExtent();
+  assert(chunked.kind == Kind::DeviceLocal && chunked.extent % count == 0 &&
+         "the chunk count divides a device-local factor");
+  int64_t rest = chunked.extent / count;
+  chunked = SlotFactor{Kind::Physical, count, reading.mesh.mesh.symbol,
                        *chunkAxis, /*stride=*/1};
+  if (rest > 1)
+    slots[slot].insert(slots[slot].begin() + factor + 1,
+                       SlotFactor{Kind::DeviceLocal, rest});
   SmallVector<SlotFactor> physical;
   appendPhysical(slots, physical);
   FailureOr<MeshBasis> mesh = buildMeshBasis(

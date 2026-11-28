@@ -168,8 +168,10 @@ meshFromKernel(DistributedKernelOp kernel,
 // `reading` with the device-local factor `factor` of slot `slot` held by the
 // chunk axis of `chunkMesh` instead: the reading a chunk of the kernel is
 // lowered at (see ChunkAxis.h). `chunkMesh` is withChunkAxis of the reading's
-// mesh at the factor's extent. The result's mesh basis is cut on the copy, so
-// its mesh digits are the copy's, the chunk digit last.
+// mesh at a chunk count that divides the factor's extent. A count below the
+// extent holds the factor's major part on the chunk axis and keeps the rest
+// device-local, as the next factor of the slot. The result's mesh basis is cut
+// on the copy, so its mesh digits are the copy's, the chunk digit last.
 KernelReading readingOnChunkAxis(const KernelReading &reading, size_t slot,
                                  size_t factor, PhysicalMeshOp chunkMesh);
 

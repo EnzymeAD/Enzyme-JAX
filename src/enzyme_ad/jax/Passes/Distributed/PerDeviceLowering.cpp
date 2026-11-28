@@ -3,6 +3,7 @@
 #include "llvm/ADT/StringExtras.h"
 
 #include "mlir/Dialect/Utils/IndexingUtils.h"
+#include "mlir/Transforms/RegionUtils.h"
 #include "stablehlo/dialect/StablehloOps.h"
 
 #include <map>
@@ -12,6 +13,8 @@
 #include <vector>
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/ChunkAttribute.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/ChunkAxis.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/CostCache.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/LocalTile.h"
@@ -19,6 +22,9 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/TermLowering.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/ChunkClasses.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/ChunkExpansion.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/ChunkItems.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/PerDeviceLowering.h"
@@ -88,6 +94,28 @@ Value physicalOnlyGroup(OpBuilder &builder, Location loc, Value group) {
 
 } // namespace
 
+DistributedKernelOp buildLocalKernel(OpBuilder &builder, Location loc,
+                                     ValueRange operands, TypeRange resultTypes,
+                                     Attribute tag) {
+  MLIRContext *context = builder.getContext();
+  auto emptyShardings = [&](TypeRange types) {
+    return IndexedTensorShardingPerValueAttr::get(
+        context, llvm::map_to_vector(types, [&](Type type) {
+          return buildEmptyShardingForType(context, type);
+        }));
+  };
+  auto kernel = builder.create<DistributedKernelOp>(
+      loc, resultTypes, operands, ValueRange(),
+      emptyShardings(operands.getTypes()), emptyShardings(resultTypes));
+  if (tag)
+    kernel->setAttr(kDerivationTermAttrName, tag);
+  Block *body = new Block();
+  kernel.getBody().push_back(body);
+  for (Value operand : operands)
+    body->addArgument(operand.getType(), loc);
+  return kernel;
+}
+
 const GrammarKindEntry *getRegisteredBaseCase(Operation *op) {
   std::optional<GrammarDescription> description = recognizeRegistered(op);
   if (!description)
@@ -121,6 +149,8 @@ struct KernelPlan {
   std::vector<RewrittenOp> rewritten;
   // Whether the kernel is a term kernel (isTermKernel), lowered without Shardy.
   bool isTermKernel = false;
+  // The kernel's chunk item, verified, when it is an item of a chunk run.
+  std::optional<ChunkItem> chunk;
 };
 
 // What phase 0 reads of one cast, anchor or call: for each tensor operand and
@@ -144,6 +174,9 @@ struct CollectivePlan {
   // The body of the one reduction group over physical digits, which the
   // rebuilt collective carries. Null when no physical digit is reduced.
   Region *reductionBody = nullptr;
+  // The chunk item its Await carries, verified, when the edge is an item of a
+  // chunk run.
+  std::optional<ChunkItem> chunk;
 };
 
 // One op phase 0 read: a kernel, an edge collective, or a cast, anchor or call.
@@ -758,6 +791,10 @@ Region *getCarriedReductionBody(DistributedCollectiveOp collective,
 
 namespace {
 
+DistributedAwait getAwait(DistributedCollectiveOp collective) {
+  return cast<DistributedAwait>(*collective.getAsyncHandle().user_begin());
+}
+
 bool readCollective(DistributedCollectiveOp collective, Readings &readings) {
   FailureOr<CollectiveLayouts> layouts = collectiveLayouts(collective);
   if (failed(layouts))
@@ -897,15 +934,30 @@ bool readAnchor(PartitioningAnchorOpInterface anchor, Readings &readings) {
   return true;
 }
 
+// Reads the chunk item `op` carries, if any, into `chunk`. Reports an error
+// and returns false when the item names a digit `op` can't be chunked along.
+bool readChunkItem(Operation *op, std::optional<ChunkItem> &chunk) {
+  std::optional<ChunkItem> item = getChunkItem(op);
+  if (!item)
+    return true;
+  if (failed(verifyChunkItem(op, *item)))
+    return false;
+  chunk = std::move(item);
+  return true;
+}
+
 bool readModule(ModuleOp module, Readings &readings) {
   bool ok = true;
   module.walk<WalkOrder::PreOrder>([&](Operation *op) {
     if (auto kernel = dyn_cast<DistributedKernelOp>(op)) {
-      ok &= readKernel(kernel, readings, /*directTermKernels=*/true);
+      ok &= readKernel(kernel, readings, /*directTermKernels=*/true) &&
+            readChunkItem(kernel, std::get<KernelPlan>(readings.back()).chunk);
       return WalkResult::skip();
     }
     if (auto collective = dyn_cast<DistributedCollectiveOp>(op))
-      ok &= readCollective(collective, readings);
+      ok &= readCollective(collective, readings) &&
+            readChunkItem(getAwait(collective),
+                          std::get<CollectivePlan>(readings.back()).chunk);
     else if (isa<DistributedCastGlobalToLocalOp, DistributedCastLocalToGlobalOp,
                  AnchorPartitioningOp, DistributedCallOp>(op))
       ok &= readAnchor(cast<PartitioningAnchorOpInterface>(op), readings);
@@ -917,10 +969,6 @@ bool readModule(ModuleOp module, Readings &readings) {
 //===----------------------------------------------------------------------===//
 // Phase 1: rewriting
 //===----------------------------------------------------------------------===//
-
-DistributedAwait getAwait(DistributedCollectiveOp collective) {
-  return cast<DistributedAwait>(*collective.getAsyncHandle().user_begin());
-}
 
 // A term kernel the manifest tagged, as check-lowered-units reads it back
 // after the rewrite.
@@ -999,20 +1047,35 @@ public:
   }
 
   bool rewrite(const Readings &readings) {
+    if (llvm::any_of(readings, hasChunkItem))
+      return rewriteWithChunks(readings);
     bool ok = true;
-    for (const PlannedOp &planned : readings) {
-      if (auto *kernel = std::get_if<KernelPlan>(&planned))
-        ok &= rewriteKernel(*kernel);
-      else if (auto *collective = std::get_if<CollectivePlan>(&planned))
-        ok &= rewriteCollective(*collective);
-      else
-        rewriteAnchor(std::get<AnchorPlan>(planned));
-    }
+    for (const PlannedOp &planned : readings)
+      ok &= rewriteOne(planned);
     return ok;
+  }
+
+  // Whether `planned` is an item of a chunk run.
+  static bool hasChunkItem(const PlannedOp &planned) {
+    if (auto *kernel = std::get_if<KernelPlan>(&planned))
+      return kernel->chunk.has_value();
+    if (auto *collective = std::get_if<CollectivePlan>(&planned))
+      return collective->chunk.has_value();
+    return false;
   }
 
 private:
   const ShardyKernelLoweringOptions &shardyOptions;
+
+  bool rewriteOne(const PlannedOp &planned) {
+    if (auto *kernel = std::get_if<KernelPlan>(&planned))
+      return rewriteKernel(*kernel);
+    if (auto *collective = std::get_if<CollectivePlan>(&planned))
+      return rewriteCollective(*collective);
+    rewriteAnchor(std::get<AnchorPlan>(planned));
+    return true;
+  }
+
   std::vector<SplicedTerm> *splicedTerms;
   TermTransposeCounts transposeCounts;
 
@@ -1242,33 +1305,8 @@ private:
     return true;
   }
 
-  // Builds a local kernel before `builder`'s insertion point, reading
-  // `operands` and returning `resultTypes`, with an empty body block whose
-  // arguments have the operands' types. `tag` is the manifest's term tag, or
-  // null.
-  DistributedKernelOp buildLocalKernel(OpBuilder &builder, Location loc,
-                                       ValueRange operands,
-                                       TypeRange resultTypes, Attribute tag) {
-    MLIRContext *context = builder.getContext();
-    auto emptyShardings = [&](TypeRange types) {
-      return IndexedTensorShardingPerValueAttr::get(
-          context, llvm::map_to_vector(types, [&](Type type) {
-            return buildEmptyShardingForType(context, type);
-          }));
-    };
-    auto kernel = builder.create<DistributedKernelOp>(
-        loc, resultTypes, operands, ValueRange(),
-        emptyShardings(operands.getTypes()), emptyShardings(resultTypes));
-    if (tag)
-      kernel->setAttr(kDerivationTermAttrName, tag);
-    Block *body = new Block();
-    kernel.getBody().push_back(body);
-    for (Value operand : operands)
-      body->addArgument(operand.getType(), loc);
-    return kernel;
-  }
-
-  // Emits one glue op of a term kernel on the device's tile `input`.
+  // Emits one glue op of a term kernel on the device's tile `input`, lowered
+  // on `mesh`.
   // - A reshape goes through its entry's base case, given `coordinates`.
   // - A transpose permutes the tile's dimensions as it permutes the global
   //   ones, which gives the device's tile of its result (readTermKernelOp
@@ -1281,15 +1319,14 @@ private:
   // as the search priced them. Pass `compose` only for a chain (isChain),
   // since composing may erase intermediate values that other glue reads.
   FailureOr<Value> emitGlue(OpBuilder &builder, const RewrittenOp &glue,
-                            ArrayRef<Value> coordinates, Value input,
-                            bool compose) {
+                            PhysicalMeshOp mesh, ArrayRef<Value> coordinates,
+                            Value input, bool compose) {
     Operation *op = glue.op;
     auto localType = getLocalType(
         glue.assignment.outputs.front(),
         cast<RankedTensorType>(op->getResult(0).getType()).getElementType());
     LoweringContext context{builder, op->getLoc(),
-                            SmallVector<Value>(coordinates),
-                            getAssignmentMesh(op, glue.assignment)};
+                            SmallVector<Value>(coordinates), mesh};
     if (auto transpose = dyn_cast<stablehlo::TransposeOp>(op)) {
       assert(llvm::equal(localType.getShape(),
                          applyPermutation(
@@ -1316,12 +1353,14 @@ private:
   }
 
   // Emits `glue`, ops of a term kernel's body that run before or after the
-  // term, as one local kernel before `builder`'s insertion point. `local` maps
-  // each body value read from outside `glue` to its per-device value; the
-  // values that ops outside `glue` read are mapped to the kernel's results.
-  // Fails, with the error emitted, when a reshape's base case does.
+  // term, as one local kernel before `builder`'s insertion point, lowered on
+  // `mesh` and reading `partitionId` as its partition id when one is given.
+  // `local` maps each body value read from outside `glue` to its per-device
+  // value; the values that ops outside `glue` read are mapped to the kernel's
+  // results. Fails, with the error emitted, when a reshape's base case does.
   bool spliceGlue(OpBuilder &builder, ArrayRef<RewrittenOp> glue,
-                  const KernelPlan &plan, IRMapping &local, Attribute tag) {
+                  const KernelPlan &plan, PhysicalMeshOp mesh,
+                  Value partitionId, IRMapping &local, Attribute tag) {
     if (glue.empty())
       return true;
     llvm::SmallPtrSet<Operation *, 8> inGlue;
@@ -1363,14 +1402,13 @@ private:
     // Every glue op lowers on the kernel's mesh, so one decoding serves them
     // all. It is erased again below when no glue op reads it.
     SmallVector<Value> coordinates = decodeDeviceCoordinates(
-        bodyBuilder, loc, plan.assignment.mesh.digits,
-        getPhysicalAxes(getAssignmentMesh(plan.kernel, plan.assignment)));
+        bodyBuilder, loc, plan.assignment.mesh.digits, getPhysicalAxes(mesh));
     SmallVector<Operation *> decoding =
         llvm::map_to_vector(*body, [](Operation &op) { return &op; });
     bool compose = isChain(glue);
     for (const RewrittenOp &op : glue) {
       FailureOr<Value> emitted =
-          emitGlue(bodyBuilder, op, coordinates,
+          emitGlue(bodyBuilder, op, mesh, coordinates,
                    mapping.lookup(op.op->getOperand(0)), compose);
       if (failed(emitted))
         return false;
@@ -1384,6 +1422,8 @@ private:
         loc, TypeRange{}, llvm::map_to_vector(yielded, [&](Value value) {
           return mapping.lookup(value);
         }));
+    if (partitionId)
+      hoistPartitionId(kernel, partitionId);
     local.map(yielded, kernel.getResults());
     return true;
   }
@@ -1408,12 +1448,13 @@ private:
 
   // Splices one run of a term as a local kernel reading `reads`, its body the
   // run's module, with the partition id read in the body, where a kernel
-  // lowered through Shardy reads it too.
+  // lowered through Shardy reads it too, or, when one is given, as its last
+  // operand `partitionId`.
   DistributedKernelOp spliceRun(OpBuilder &builder, Location loc,
                                 TermPiece::Run &run, ArrayRef<Source> reads,
                                 ValueRange inputs,
                                 ArrayRef<SmallVector<Value>> pieceResults,
-                                Attribute tag) {
+                                Value partitionId, Attribute tag) {
     auto function = run.kernel->lookupSymbol<func::FuncOp>("kernel");
     SmallVector<Value> operands;
     for (const Source &source : reads)
@@ -1440,14 +1481,27 @@ private:
         llvm::map_to_vector(
             runBody.getTerminator()->getOperands(),
             [&](Value value) { return mapping.lookup(value); }));
+    if (partitionId)
+      hoistPartitionId(kernel, partitionId);
     return kernel;
   }
 
   // Splices one collective of a term and its await at function level, reading
-  // `input`, and returns the spliced collective.
+  // `input`, and returns the spliced collective. A collective lowered on a
+  // chunk mesh is rebuilt on `programMesh` without its chunk-axis atoms.
   DistributedCollectiveOp spliceCollective(OpBuilder &builder,
                                            TermPiece::Collective &piece,
+                                           PhysicalMeshOp loweringMesh,
+                                           PhysicalMeshOp programMesh,
                                            Value input, Attribute tag) {
+    if (getChunkAxis(loweringMesh)) {
+      CollectiveAndAwait built = buildWithoutChunkAxis(
+          builder, piece.op.getLoc(), piece.op, getPhysicalAxes(loweringMesh),
+          programMesh, input);
+      if (tag)
+        built.await->setAttr(kDerivationTermAttrName, tag);
+      return built.collective;
+    }
     IRMapping mapping;
     mapping.map(piece.op.getInputObject(), input);
     // The axis operands are cloned from the term's scratch module under an
@@ -1472,18 +1526,22 @@ private:
     return collective;
   }
 
-  // Splices `pieces` before `builder`'s insertion point, in their order,
-  // reading the term's per-device `inputs`, and returns the term's outputs.
+  // Splices `pieces`, lowered on `loweringMesh`, before `builder`'s insertion
+  // point, in their order, reading the term's per-device `inputs`, and returns
+  // the term's outputs. Runs read `partitionId` when one is given.
   // `pieceOps` receives each piece's run kernel or collective.
   SmallVector<Value> spliceTerm(OpBuilder &builder, Location loc,
                                 TermPieces &pieces, ValueRange inputs,
+                                PhysicalMeshOp loweringMesh,
+                                PhysicalMeshOp programMesh, Value partitionId,
                                 Attribute tag,
                                 SmallVectorImpl<Operation *> &pieceOps) {
     SmallVector<SmallVector<Value>> pieceResults;
     for (TermPiece &piece : pieces.pieces) {
       if (auto *run = std::get_if<TermPiece::Run>(&piece.content)) {
-        DistributedKernelOp kernel = spliceRun(builder, loc, *run, piece.reads,
-                                               inputs, pieceResults, tag);
+        DistributedKernelOp kernel =
+            spliceRun(builder, loc, *run, piece.reads, inputs, pieceResults,
+                      partitionId, tag);
         pieceOps.push_back(kernel);
         pieceResults.emplace_back(kernel.getResults());
         continue;
@@ -1492,7 +1550,8 @@ private:
       Value input =
           resolveSource(builder, piece.reads.front(), inputs, pieceResults);
       DistributedCollectiveOp collective = spliceCollective(
-          builder, std::get<TermPiece::Collective>(piece.content), input, tag);
+          builder, std::get<TermPiece::Collective>(piece.content), loweringMesh,
+          programMesh, input, tag);
       pieceOps.push_back(collective);
       pieceResults.push_back({getAwait(collective).getValue()});
     }
@@ -1541,20 +1600,21 @@ private:
     return true;
   }
 
-  // Lowers `term` with the glue chains `before` and `after` emitted around it
-  // in its function, and cuts the result at its collectives. Either chain may
-  // be empty. The function takes what `before` reads, or the term's local
-  // inputs when `before` is empty.
+  // Lowers `term` on `mesh` with the glue chains `before` and `after` emitted
+  // around it in its function, and cuts the result at its collectives. Either
+  // chain may be empty. The function takes what `before` reads, or the term's
+  // local inputs when `before` is empty.
   FailureOr<TermPieces> cutWithGlue(const RewrittenOp &term,
                                     ArrayRef<RewrittenOp> before,
-                                    ArrayRef<RewrittenOp> after) {
+                                    ArrayRef<RewrittenOp> after,
+                                    PhysicalMeshOp mesh) {
     auto emitChain = [&](ArrayRef<RewrittenOp> chain, LoweringContext &context,
                          ValueRange inputs) -> FailureOr<SmallVector<Value>> {
       SmallVector<Value> values(inputs);
       for (const RewrittenOp &op : chain) {
-        FailureOr<Value> emitted = emitGlue(
-            context.builder, op, context.deviceCoordinates, values.front(),
-            /*compose=*/true);
+        FailureOr<Value> emitted =
+            emitGlue(context.builder, op, mesh, context.deviceCoordinates,
+                     values.front(), /*compose=*/true);
         if (failed(emitted))
           return failure();
         values = {*emitted};
@@ -1576,26 +1636,36 @@ private:
       glue.inputTypes.push_back(getLocalType(
           tensor, cast<RankedTensorType>(operand.getType()).getElementType()));
     FailureOr<LoweredTerm> lowered =
-        lowerTermPerDevice(*term.entry, term.op, term.assignment,
-                           getAssignmentMesh(term.op, term.assignment), &glue);
+        lowerTermPerDevice(*term.entry, term.op, term.assignment, mesh, &glue);
     if (failed(lowered))
       return failure();
     return cutAtCollectives(std::move(*lowered));
   }
 
-  // Replaces a term kernel by its glue kernels and its term's pieces (see the
-  // section comment). Fails, with the error emitted, when the term's or a
-  // reshape's base case does.
-  bool spliceTermKernel(const KernelPlan &plan) {
-    DistributedKernelOp kernel = plan.kernel;
+  // A term kernel lowered and cut (see the section comment), ready to be
+  // spliced once, or once per chunk.
+  struct LoweredTermKernel {
+    const RewrittenOp *term;
+    ArrayRef<RewrittenOp> before, after;
+    // Whether the glue on each side folds into the term's run next to it.
+    bool foldBefore, foldAfter;
+    TermPieces pieces;
+    // The cut without the glue when some glue folds, for check-lowered-units.
+    std::optional<TermPieces> unglued;
+  };
+
+  // Lowers the term of `plan`'s term kernel on `mesh` and cuts it, with the
+  // glue folded in where it folds. Fails, with the error emitted, when the
+  // term's or a reshape's base case does.
+  FailureOr<LoweredTermKernel> lowerTermKernel(const KernelPlan &plan,
+                                               PhysicalMeshOp mesh) {
     ArrayRef<RewrittenOp> ops = plan.rewritten;
     const RewrittenOp *term = llvm::find_if(
         ops, [](const RewrittenOp &op) { return isa<TermOp>(op.op); });
     FailureOr<LoweredTerm> lowered =
-        lowerTermPerDevice(*term->entry, term->op, term->assignment,
-                           getAssignmentMesh(term->op, term->assignment));
+        lowerTermPerDevice(*term->entry, term->op, term->assignment, mesh);
     if (failed(lowered))
-      return false;
+      return failure();
     TermPieces pieces = cutAtCollectives(std::move(*lowered));
     size_t termIndex = term - ops.begin();
     ArrayRef<RewrittenOp> before = ops.take_front(termIndex);
@@ -1621,9 +1691,9 @@ private:
     if (foldBefore || foldAfter) {
       FailureOr<TermPieces> glued =
           cutWithGlue(*term, foldBefore ? before : ArrayRef<RewrittenOp>(),
-                      foldAfter ? after : ArrayRef<RewrittenOp>());
+                      foldAfter ? after : ArrayRef<RewrittenOp>(), mesh);
       if (failed(glued))
-        return false;
+        return failure();
       assert(haveSamePieces(pieces, *glued) &&
              "every kind reads a term's input only in its first run and "
              "produces its output in its last");
@@ -1632,68 +1702,131 @@ private:
       unglued = std::move(pieces);
       pieces = std::move(*glued);
     }
+    return LoweredTermKernel{term,
+                             before,
+                             after,
+                             foldBefore,
+                             foldAfter,
+                             std::move(pieces),
+                             std::move(unglued)};
+  }
 
+  // What splicing a lowered term kernel built.
+  struct SplicedTermKernel {
+    // Per result of the kernel, its per-device value.
+    SmallVector<Value> results;
+    // Per piece of the term's cut, its run kernel or collective.
+    SmallVector<Operation *> pieceOps;
+    // The term's per-device inputs and outputs.
+    SmallVector<Value> termInputs, termOutputs;
+  };
+
+  // Splices `lowered`, the term kernel of `plan` lowered on `mesh`, before
+  // `builder`'s insertion point, reading `operands` in place of the kernel's.
+  // Every kernel it builds reads `partitionId` as its partition id when one is
+  // given. Fails, with the error emitted, when a reshape's base case does.
+  FailureOr<SplicedTermKernel>
+  spliceLoweredTermKernel(OpBuilder &builder, const KernelPlan &plan,
+                          LoweredTermKernel &lowered, PhysicalMeshOp mesh,
+                          ValueRange operands, Value partitionId) {
+    DistributedKernelOp kernel = plan.kernel;
     Block &body = kernel.getBody().front();
     Attribute tag = kernel->getAttr(kDerivationTermAttrName);
-    OpBuilder builder(kernel);
+    PhysicalMeshOp programMesh = getAssignmentMesh(kernel, plan.assignment);
     IRMapping local;
-    local.map(body.getArguments(), kernel.getArguments());
-    if (!foldBefore && !spliceGlue(builder, before, plan, local, tag))
-      return false;
-    const RewrittenOp &first = foldBefore ? before.front() : *term;
-    SmallVector<Value> termInputs =
+    local.map(body.getArguments(), operands);
+    if (!lowered.foldBefore && !spliceGlue(builder, lowered.before, plan, mesh,
+                                           partitionId, local, tag))
+      return failure();
+    SplicedTermKernel spliced;
+    const RewrittenOp &first =
+        lowered.foldBefore ? lowered.before.front() : *lowered.term;
+    spliced.termInputs =
         llvm::map_to_vector(first.op->getOperands(),
                             [&](Value value) { return local.lookup(value); });
-    SmallVector<Operation *> pieceOps;
-    const RewrittenOp &last = foldAfter ? after.back() : *term;
-    SmallVector<Value> termOutputs =
-        spliceTerm(builder, kernel.getLoc(), pieces, termInputs, tag, pieceOps);
-    local.map(last.op->getResults(), termOutputs);
-    for (Operation *piece : pieceOps)
+    const RewrittenOp &last =
+        lowered.foldAfter ? lowered.after.back() : *lowered.term;
+    spliced.termOutputs =
+        spliceTerm(builder, kernel.getLoc(), lowered.pieces, spliced.termInputs,
+                   mesh, programMesh, partitionId, tag, spliced.pieceOps);
+    local.map(last.op->getResults(), spliced.termOutputs);
+    for (Operation *piece : spliced.pieceOps)
       if (isa<DistributedKernelOp>(piece))
         transposeCounts.lowered += countTransposes(piece);
-    if (!foldAfter && !spliceGlue(builder, after, plan, local, tag))
-      return false;
-    if (auto termTag = dyn_cast_or_null<DenseI64ArrayAttr>(tag);
-        termTag && splicedTerms) {
-      SplicedTerm spliced{termTag[0],
-                          termTag[1],
-                          cast<TermOp>(term->op).getKind().str(),
-                          kernel.getLoc(),
-                          mlir::debugString(printTermAssignment(
-                              kernel.getContext(), term->assignment)),
-                          std::move(pieceOps),
-                          std::move(termInputs),
-                          std::move(termOutputs),
-                          ops.size() - 1 - (foldBefore ? before.size() : 0) -
-                              (foldAfter ? after.size() : 0),
-                          {}};
-      // The two cuts' pieces correspond one to one (haveSamePieces), so an
-      // index names the same run in each. A single run holding the glue of
-      // both sides is recorded once.
-      auto recordGlued = [&](size_t index) {
-        auto module = [&](TermPieces &cut) {
-          return std::make_shared<OwningOpRef<ModuleOp>>(std::move(
-              std::get<TermPiece::Run>(cut.pieces[index].content).kernel));
-        };
-        spliced.gluedRuns.push_back({index, module(pieces), module(*unglued)});
-      };
-      if (foldBefore)
-        recordGlued(0);
-      if (foldAfter && (!foldBefore || pieces.pieces.size() > 1))
-        recordGlued(pieces.pieces.size() - 1);
-      splicedTerms->push_back(std::move(spliced));
-    }
+    if (!lowered.foldAfter && !spliceGlue(builder, lowered.after, plan, mesh,
+                                          partitionId, local, tag))
+      return failure();
+    spliced.results = llvm::map_to_vector(
+        body.getTerminator()->getOperands(),
+        [&](Value yielded) { return local.lookup(yielded); });
+    return spliced;
+  }
 
-    for (auto [result, yielded] : llvm::zip_equal(
-             kernel.getResults(), body.getTerminator()->getOperands())) {
-      Value spliced = local.lookup(yielded);
-      assert(spliced.getType() == result.getType() &&
+  // Replaces a term kernel by its glue kernels and its term's pieces (see the
+  // section comment). Fails, with the error emitted, when the term's or a
+  // reshape's base case does.
+  bool spliceTermKernel(const KernelPlan &plan) {
+    DistributedKernelOp kernel = plan.kernel;
+    PhysicalMeshOp mesh = getAssignmentMesh(kernel, plan.assignment);
+    FailureOr<LoweredTermKernel> lowered = lowerTermKernel(plan, mesh);
+    if (failed(lowered))
+      return false;
+    OpBuilder builder(kernel);
+    FailureOr<SplicedTermKernel> spliced =
+        spliceLoweredTermKernel(builder, plan, *lowered, mesh,
+                                kernel.getArguments(), /*partitionId=*/{});
+    if (failed(spliced))
+      return false;
+    Attribute tag = kernel->getAttr(kDerivationTermAttrName);
+    if (auto termTag = dyn_cast_or_null<DenseI64ArrayAttr>(tag);
+        termTag && splicedTerms)
+      recordSplicedTerm(plan, *lowered, *spliced, termTag);
+    for (auto [result, splicedResult] :
+         llvm::zip_equal(kernel.getResults(), spliced->results)) {
+      assert(splicedResult.getType() == result.getType() &&
              "a term kernel's pieces yield its per-device results");
-      result.replaceAllUsesWith(spliced);
+      result.replaceAllUsesWith(splicedResult);
     }
     kernel.erase();
     return true;
+  }
+
+  // Records the term kernel of `plan`, tagged `termTag`, as spliced, for
+  // check-lowered-units.
+  void recordSplicedTerm(const KernelPlan &plan, LoweredTermKernel &lowered,
+                         SplicedTermKernel &spliced,
+                         DenseI64ArrayAttr termTag) {
+    DistributedKernelOp kernel = plan.kernel;
+    TermPieces &pieces = lowered.pieces;
+    SplicedTerm record{termTag[0],
+                       termTag[1],
+                       cast<TermOp>(lowered.term->op).getKind().str(),
+                       kernel.getLoc(),
+                       mlir::debugString(printTermAssignment(
+                           kernel.getContext(), lowered.term->assignment)),
+                       std::move(spliced.pieceOps),
+                       std::move(spliced.termInputs),
+                       std::move(spliced.termOutputs),
+                       plan.rewritten.size() - 1 -
+                           (lowered.foldBefore ? lowered.before.size() : 0) -
+                           (lowered.foldAfter ? lowered.after.size() : 0),
+                       {}};
+    // The two cuts' pieces correspond one to one (haveSamePieces), so an
+    // index names the same run in each. A single run holding the glue of
+    // both sides is recorded once.
+    auto recordGlued = [&](size_t index) {
+      auto module = [&](TermPieces &cut) {
+        return std::make_shared<OwningOpRef<ModuleOp>>(std::move(
+            std::get<TermPiece::Run>(cut.pieces[index].content).kernel));
+      };
+      record.gluedRuns.push_back(
+          {index, module(pieces), module(*lowered.unglued)});
+    };
+    if (lowered.foldBefore)
+      recordGlued(0);
+    if (lowered.foldAfter && (!lowered.foldBefore || pieces.pieces.size() > 1))
+      recordGlued(pieces.pieces.size() - 1);
+    splicedTerms->push_back(std::move(record));
   }
 
   static void reportOperandMismatch(DistributedKernelOp kernel, Type actual,
@@ -1794,6 +1927,537 @@ private:
     collective->erase();
     eraseUnusedAxisOps(axisOps.getArrayRef());
     return true;
+  }
+
+  //===--------------------------------------------------------------------===//
+  // Chunked items
+  //===--------------------------------------------------------------------===//
+  //
+  // An item of a chunk run (ChunkAttribute.h) is lowered once, on a chunk
+  // mesh (ChunkAxis.h) whose chunk axis, of the item's chunk count `k`, holds
+  // the major part of the chunk digit, and the result is emitted once per
+  // chunk (ChunkExpansion.h):
+  // - an ordinary kernel through the cost path's own lowering
+  //   (lowerKernelOnScratch), at the reading holding its digit's slot factor
+  //   on the chunk axis;
+  // - a term kernel through its base cases, with every body op's assignment
+  //   holding the class digit at that tensor's own place: the term's places
+  //   come from its kind (termChunkAt), and the glue's follow the slot
+  //   factors of the term's input and output digits, since a manifested
+  //   term kernel gives one plan digit different slots on its two sides;
+  // - an edge collective as the relayout between its layouts with the digit
+  //   held on the chunk axis.
+  // Copy `j` reads the partition id `id·k + j`, so it decodes the device's
+  // own coordinates and chunk coordinate `j`; the copies share one text. A
+  // collective lowered on a chunk mesh is rebuilt on the program's mesh
+  // without its chunk-axis atoms, which are no-ops: one chunk's collective at
+  // the chunk's payload.
+  //
+  // A count below the digit's extent splits the digit, which the chunk-class
+  // rules treat as whole. Holding only its major part preserves what those
+  // rules read: which factor holds the digit, and that every tensor holds it
+  // at the same position of its global order. So:
+  // - a term kernel's base cases admit the same inputs as for a whole digit,
+  //   and are asked again in builds with assertions;
+  // - an ordinary kernel's lowering asks its own;
+  // - a term kernel's glue, which the rules don't judge, holds the digit at
+  //   the same position on both sides, so its reshapes' digit sequences agree.
+  //   The glue must be a chain on each side of the term, and each glue
+  //   sharding must list the digit's slot, for its places to be followed.
+
+  // A chunk mesh of `count` for an item on `mesh`. verifyChunkItem checked the
+  // device bound at the digit's extent, which the count divides.
+  static std::shared_ptr<OwningOpRef<PhysicalMeshOp>>
+  buildChunkMesh(PhysicalMeshOp mesh, int64_t count) {
+    FailureOr<OwningOpRef<PhysicalMeshOp>> chunkMesh =
+        withChunkAxis(mesh, count);
+    assert(succeeded(chunkMesh) && "the chunk count is within the bound");
+    return std::make_shared<OwningOpRef<PhysicalMeshOp>>(std::move(*chunkMesh));
+  }
+
+  // Erases the op defining `value` when nothing reads it, then, in turn, the
+  // ops defining its operands that nothing else reads: a copy's partition id
+  // when none of its kernels reads it.
+  static void eraseIfUnused(Value value) {
+    Operation *op = value.getDefiningOp();
+    if (!op || !op->use_empty())
+      return;
+    SmallVector<Value> operands(op->getOperands());
+    op->erase();
+    for (Value operand : operands)
+      eraseIfUnused(operand);
+  }
+
+  // The partition id copy `copy` of `count` reads, built before `builder`'s
+  // insertion point.
+  static Value buildCopyPartitionId(OpBuilder &builder, Location loc,
+                                    int64_t count, int64_t copy) {
+    Value partitionId = builder.create<stablehlo::PartitionIdOp>(loc);
+    return buildChunkPartitionId(builder, loc, partitionId, count, copy);
+  }
+
+  // The geometry of each tensor of `tensors` at its place in `places`.
+  static SmallVector<std::optional<ChunkGeometry>>
+  geometriesOf(ArrayRef<TensorAssignment> tensors,
+               ArrayRef<std::optional<DigitPlace>> places) {
+    SmallVector<std::optional<ChunkGeometry>> geometries;
+    for (auto [tensor, place] : llvm::zip_equal(tensors, places))
+      geometries.push_back(
+          place ? std::optional<ChunkGeometry>(getChunkGeometry(tensor, *place))
+                : std::nullopt);
+    return geometries;
+  }
+
+  // The item's operands, results and their per-device types for a kernel.
+  static void describeKernelItem(ChunkedItem &item, const KernelPlan &plan) {
+    DistributedKernelOp kernel = plan.kernel;
+    item.anchor = kernel;
+    item.ops = {kernel};
+    item.item = *plan.chunk;
+    for (auto [operand, input] : llvm::zip_equal(kernel.getArgumentsMutable(),
+                                                 plan.assignment.inputs)) {
+      item.operands.push_back(&operand);
+      item.operandTypes.push_back(getLocalType(
+          input,
+          cast<RankedTensorType>(operand.get().getType()).getElementType()));
+    }
+    for (auto [result, output] :
+         llvm::zip_equal(kernel.getResults(), plan.assignment.outputs)) {
+      item.results.push_back(result);
+      item.resultTypes.push_back(getLocalType(
+          output, cast<RankedTensorType>(result.getType()).getElementType()));
+    }
+  }
+
+  // An ordinary kernel's item (see the section comment). Fails, with an error
+  // emitted, when its chunk can't be lowered.
+  FailureOr<ChunkedItem> lowerChunkedKernel(const KernelPlan &plan) {
+    DistributedKernelOp kernel = plan.kernel;
+    const ChunkItem &chunk = *plan.chunk;
+    int64_t count = chunk.count();
+    auto outputShardings = kernel.getOutputShardings().getShardings();
+    std::optional<KernelSlotFactor> factor =
+        getDigitFactor(plan.reading, outputShardings.front(), chunk.place);
+    assert(factor && "verifyChunkItem found the digit's slot factor");
+    std::shared_ptr<OwningOpRef<PhysicalMeshOp>> chunkMesh =
+        buildChunkMesh(getAssignmentMesh(kernel, plan.assignment), count);
+    KernelReading onChunkAxis = readingOnChunkAxis(plan.reading, factor->slot,
+                                                   factor->factor, **chunkMesh);
+    FailureOr<ScratchKernel> scratch =
+        lowerKernelOnScratch(**chunkMesh, kernel, onChunkAxis, shardyOptions);
+    if (failed(scratch))
+      return failure();
+
+    ChunkedItem item;
+    describeKernelItem(item, plan);
+    auto placesOf = [&](ArrayRef<IndexedTensorShardingAttr> shardings) {
+      return llvm::map_to_vector(shardings, [&](auto sharding) {
+        return getFactorDigit(plan.reading, sharding, *factor);
+      });
+    };
+    item.operandChunks =
+        geometriesOf(plan.assignment.inputs,
+                     placesOf(kernel.getArgumentShardings().getShardings()));
+    item.resultChunks =
+        geometriesOf(plan.assignment.outputs, placesOf(outputShardings));
+    auto lowered = std::make_shared<ScratchKernel>(std::move(*scratch));
+    item.emit =
+        [lowered, chunkMesh, kernel,
+         count](OpBuilder &builder, int64_t copy,
+                ValueRange inputs) mutable -> FailureOr<SmallVector<Value>> {
+      DistributedKernelOp chunkKernel = lowered->kernel;
+      Location loc = kernel.getLoc();
+      SmallVector<Value> operands(inputs);
+      // The lowering hoisted a partition id it reads into a last argument.
+      if (chunkKernel.getArguments().size() > inputs.size())
+        operands.push_back(buildCopyPartitionId(builder, loc, count, copy));
+      assert(llvm::equal(ValueRange(operands).getTypes(),
+                         chunkKernel.getArguments().getTypes()) &&
+             "a whole tile's chunk has the chunk lowering's type");
+      // A body reading a value from outside the kernel reads a copy of its
+      // definition, as the scratch kernel did.
+      IRMapping mapping;
+      llvm::SetVector<Value> captured;
+      getUsedValuesDefinedAbove(chunkKernel.getBody(), captured);
+      for (Value value : captured)
+        if (failed(cloneCapturedDefinition(builder, mapping, value, kernel)))
+          return failure();
+      DistributedKernelOp copied = buildLocalKernel(
+          builder, loc, operands, chunkKernel.getResultTypes(), Attribute());
+      Block &source = chunkKernel.getBody().front();
+      Block &body = copied.getBody().front();
+      mapping.map(source.getArguments(), body.getArguments());
+      OpBuilder bodyBuilder = OpBuilder::atBlockEnd(&body);
+      for (Operation &op : source)
+        bodyBuilder.clone(op, mapping);
+      return SmallVector<Value>(copied.getResults());
+    };
+    return item;
+  }
+
+  // A term kernel's item (see the section comment). Fails, with an error
+  // emitted, when
+  // - the chunk digit on a tensor of its term is a dimension's remainder,
+  //   which no slot holds, so the glue can't follow it;
+  // - its glue isn't a chain on each side of the term;
+  // - a glue sharding doesn't list the slot holding the digit on its side;
+  // - the chunk can't be lowered.
+  FailureOr<ChunkedItem> lowerChunkedTermKernel(const KernelPlan &plan) {
+    DistributedKernelOp kernel = plan.kernel;
+    const KernelReading &reading = plan.reading;
+    const ChunkItem &chunk = *plan.chunk;
+    int64_t count = chunk.count();
+    PhysicalMeshOp mesh = getAssignmentMesh(kernel, plan.assignment);
+    const RewrittenOp &term =
+        *llvm::find_if(plan.rewritten, [](const RewrittenOp &op) {
+          return isa<TermOp>(op.op);
+        });
+    auto termOp = cast<TermOp>(term.op);
+    auto shardingsOf = [](Operation *op, bool isOutput) {
+      return op
+          ->getAttrOfType<IndexedTensorShardingPerValueAttr>(
+              isOutput ? kOutputShardings : kArgumentShardings)
+          .getShardings();
+    };
+
+    // The term's chunk, at the term's place of the kernel's digit.
+    std::optional<KernelSlotFactor> outputFactor = getDigitFactor(
+        reading, kernel.getOutputShardings().getShardings().front(),
+        chunk.place);
+    std::optional<DigitPlace> termPlace =
+        outputFactor
+            ? getFactorDigit(reading, shardingsOf(termOp, true).front(),
+                             *outputFactor)
+            : std::nullopt;
+    assert(termPlace && "verifyChunkItem found the term's place of the digit");
+    std::variant<TermChunk, std::string> termChunk = lns::termChunkAt(
+        *term.entry, termOp, termOp.getRoles(), termOp.getParamsAttr(),
+        term.assignment, mesh, *termPlace);
+    assert(std::holds_alternative<TermChunk>(termChunk) &&
+           "verifyChunkItem accepted the term's chunk");
+    const TermChunk &whole = std::get<TermChunk>(termChunk);
+
+    // The slot factor of the class digit on every body value, followed from
+    // each term tensor through the glue on its side.
+    llvm::DenseMap<Value, KernelSlotFactor> factorOf;
+    auto factorAt = [&](bool isOutput, size_t position,
+                        DigitPlace place) -> std::optional<KernelSlotFactor> {
+      std::optional<KernelSlotFactor> factor = getDigitFactor(
+          reading, shardingsOf(termOp, isOutput)[position], place);
+      if (!factor)
+        emitChunkError(kernel)
+            << "the chunk digit on " << (isOutput ? "output " : "input ")
+            << position
+            << " of the kernel's term is its dimension's remainder, which no "
+               "slot holds, so the glue around the term can't follow it";
+      return factor;
+    };
+    // Each side's glue is a chain: from a kernel argument to a term input,
+    // and from a term output to the kernel's yield, each value read once.
+    llvm::DenseSet<Value> onChains;
+    auto chainRejected = [&]() {
+      emitChunkError(kernel)
+          << "the kernel's glue isn't a chain on each side of its term, "
+             "which its chunk's glue places follow";
+      return failure();
+    };
+    for (auto [position, place] : llvm::enumerate(whole.inputs)) {
+      std::optional<KernelSlotFactor> factor;
+      if (place && !(factor = factorAt(false, position, *place)))
+        return failure();
+      for (Value value = termOp->getOperand(position);;) {
+        if (!onChains.insert(value).second || !value.hasOneUse())
+          return chainRejected();
+        if (factor)
+          factorOf[value] = *factor;
+        Operation *producer = value.getDefiningOp();
+        if (!producer)
+          break;
+        value = producer->getOperand(0);
+      }
+    }
+    for (auto [position, place] : llvm::enumerate(whole.outputs)) {
+      std::optional<KernelSlotFactor> factor;
+      if (place && !(factor = factorAt(true, position, *place)))
+        return failure();
+      for (Value value = termOp->getResult(position);;) {
+        if (!onChains.insert(value).second || !value.hasOneUse())
+          return chainRejected();
+        if (factor)
+          factorOf[value] = *factor;
+        Operation *user = *value.getUsers().begin();
+        if (isa<DistributedYieldOp>(user))
+          break;
+        value = user->getResult(0);
+      }
+    }
+    for (const RewrittenOp &op : plan.rewritten)
+      if (&op != &term && !onChains.contains(op.op->getResult(0)))
+        return chainRejected();
+
+    // The place of the class digit on a body value whose sharding is
+    // `sharding`, or none when the value doesn't carry it. A value on a
+    // chunked chain whose sharding doesn't list the digit's slot factor is an
+    // error, reported once; `unlisted` records it.
+    bool unlisted = false;
+    auto placeOf =
+        [&](Value value,
+            IndexedTensorShardingAttr sharding) -> std::optional<DigitPlace> {
+      auto found = factorOf.find(value);
+      if (found == factorOf.end())
+        return std::nullopt;
+      std::optional<DigitPlace> place =
+          getFactorDigit(reading, sharding, found->second);
+      if (!place && !unlisted) {
+        emitChunkError(kernel)
+            << "a sharding of the kernel's glue doesn't list the slot that "
+               "holds the chunk digit on the term's side of it";
+        unlisted = true;
+      }
+      return place;
+    };
+
+    // Every body op's assignment, and the kernel's, with the class digit
+    // split at the count and its major part held on the chunk axis.
+    std::shared_ptr<OwningOpRef<PhysicalMeshOp>> chunkMesh =
+        buildChunkMesh(mesh, count);
+    size_t chunkAxis = *getChunkAxis(**chunkMesh);
+    auto chunkAt = [&](TermAssignment assignment, const TermChunk &places) {
+      TermChunk major = splitChunkDigits(assignment, places, count);
+      return chunkTermAssignment(assignment, major, chunkAxis);
+    };
+    auto chunked = std::make_shared<KernelPlan>(
+        KernelPlan{kernel, reading, {}, {}, /*isTermKernel=*/true, chunk});
+    for (const RewrittenOp &op : plan.rewritten) {
+      TermChunk places = whole;
+      if (&op != &term) {
+        places.inputs = {
+            placeOf(op.op->getOperand(0), shardingsOf(op.op, false).front())};
+        places.outputs = {
+            placeOf(op.op->getResult(0), shardingsOf(op.op, true).front())};
+      }
+      if (unlisted)
+        return failure();
+      TermAssignment assignment = chunkAt(op.assignment, places);
+      assert((!op.entry || !op.entry->admits ||
+              op.entry->admits(op.op, assignment)) &&
+             "a base case admits the chunk of a split digit");
+      chunked->rewritten.push_back({op.op, op.entry, std::move(assignment)});
+    }
+    Block &body = kernel.getBody().front();
+    TermChunk kernelPlaces{whole.extent, {}, {}};
+    for (auto [argument, sharding] : llvm::zip_equal(
+             body.getArguments(), kernel.getArgumentShardings().getShardings()))
+      kernelPlaces.inputs.push_back(placeOf(argument, sharding));
+    for (auto [yielded, sharding] :
+         llvm::zip_equal(body.getTerminator()->getOperands(),
+                         kernel.getOutputShardings().getShardings()))
+      kernelPlaces.outputs.push_back(placeOf(yielded, sharding));
+    if (unlisted)
+      return failure();
+    chunked->assignment = chunkAt(plan.assignment, kernelPlaces);
+
+    FailureOr<LoweredTermKernel> lowered =
+        lowerTermKernel(*chunked, **chunkMesh);
+    if (failed(lowered))
+      return failure();
+
+    ChunkedItem item;
+    describeKernelItem(item, plan);
+    item.operandChunks =
+        geometriesOf(plan.assignment.inputs, kernelPlaces.inputs);
+    item.resultChunks =
+        geometriesOf(plan.assignment.outputs, kernelPlaces.outputs);
+    SmallVector<Type> copyTypes;
+    for (auto [operand, input] :
+         llvm::zip_equal(kernel.getArguments(), chunked->assignment.inputs))
+      copyTypes.push_back(getLocalType(
+          input, cast<RankedTensorType>(operand.getType()).getElementType()));
+    auto loweredKernel =
+        std::make_shared<LoweredTermKernel>(std::move(*lowered));
+    item.emit = [this, chunked, loweredKernel, chunkMesh, copyTypes,
+                 count](OpBuilder &builder, int64_t copy,
+                        ValueRange inputs) -> FailureOr<SmallVector<Value>> {
+      DistributedKernelOp kernel = chunked->kernel;
+      assert(llvm::equal(inputs.getTypes(), copyTypes) &&
+             "a whole tile's chunk has the chunk lowering's type");
+      Value partitionId =
+          buildCopyPartitionId(builder, kernel.getLoc(), count, copy);
+      // The statistic counts the term kernel's transposes once, as an
+      // unchunked kernel's.
+      size_t loweredTransposes = transposeCounts.lowered;
+      FailureOr<SplicedTermKernel> spliced = spliceLoweredTermKernel(
+          builder, *chunked, *loweredKernel, **chunkMesh, inputs, partitionId);
+      if (failed(spliced))
+        return failure();
+      if (copy > 0)
+        transposeCounts.lowered = loweredTransposes;
+      eraseIfUnused(partitionId);
+      return std::move(spliced->results);
+    };
+    return item;
+  }
+
+  // An edge collective's item (see the section comment). Fails, with an error
+  // emitted, when its chunk's collective can't be built.
+  FailureOr<ChunkedItem> lowerChunkedEdge(const CollectivePlan &plan) {
+    DistributedCollectiveOp collective = plan.collective;
+    DistributedAwait await = getAwait(collective);
+    const CollectiveLayouts &layouts = plan.layouts;
+    const ChunkItem &chunk = *plan.chunk;
+    int64_t count = chunk.count();
+    auto mesh = *resolveSymbolOpFromAttr<PhysicalMeshOp>(collective,
+                                                         layouts.mesh.symbol);
+    SmallVector<TermChunk> unmoved =
+        lns::unmovedLocalChunks(layouts.input, layouts.output);
+    const TermChunk *places = llvm::find_if(unmoved, [&](const TermChunk &c) {
+      return c.outputs.front() == chunk.place;
+    });
+    assert(places != unmoved.end() &&
+           "verifyChunkItem found the digit unmoved on both layouts");
+
+    TermAssignment whole{layouts.mesh, {layouts.input}, {layouts.output}};
+    TermChunk major = splitChunkDigits(whole, *places, count);
+    std::shared_ptr<OwningOpRef<PhysicalMeshOp>> chunkMesh =
+        buildChunkMesh(mesh, count);
+    // The chunk digit is appended as the last mesh digit, so the reduction's
+    // digit indices stay valid.
+    TermAssignment chunked =
+        chunkTermAssignment(whole, major, *getChunkAxis(**chunkMesh));
+    Type elementType =
+        cast<RankedTensorType>(collective.getInputObject().getType())
+            .getElementType();
+    RankedTensorType inputType =
+        getLocalType(chunked.inputs.front(), elementType);
+    RankedTensorType outputType =
+        getLocalType(chunked.outputs.front(), elementType);
+
+    // The chunk's collective, built on the chunk mesh in scratch IR; none
+    // when the edge moves nothing.
+    std::shared_ptr<LoweredTerm> scratch;
+    if (!sameTensorAssignment(layouts.input, layouts.output) ||
+        !layouts.reducedDigits.empty()) {
+      std::optional<RelayoutReduction> reduction;
+      if (!layouts.reducedDigits.empty())
+        reduction.emplace(layouts.reducedDigits, *plan.reductionBody);
+      FailureOr<LoweredTerm> built = emitOnScratch(
+          **chunkMesh, chunked.mesh.digits, inputType, collective.getLoc(),
+          [&](LoweringContext &context,
+              ValueRange inputs) -> FailureOr<SmallVector<Value>> {
+            FailureOr<Value> moved = buildRelayoutCollective(
+                context.builder, context.loc, **chunkMesh, chunked.mesh,
+                chunked.inputs.front(), chunked.outputs.front(), inputs[0],
+                outputType, reduction);
+            if (failed(moved))
+              return failure();
+            return SmallVector<Value>{*moved};
+          });
+      if (failed(built))
+        return failure();
+      scratch = std::make_shared<LoweredTerm>(std::move(*built));
+    }
+
+    ChunkedItem item;
+    item.anchor = await;
+    item.ops = {collective, await};
+    item.item = chunk;
+    item.isCollective = true;
+    item.operands = {&collective.getInputObjectMutable()};
+    item.operandTypes = {getLocalType(layouts.input, elementType)};
+    item.operandChunks = {getChunkGeometry(layouts.input, *places->inputs[0])};
+    item.results = {await.getValue()};
+    item.resultTypes = {getLocalType(layouts.output, elementType)};
+    item.resultChunks = {getChunkGeometry(layouts.output, chunk.place)};
+    item.emit =
+        [scratch, chunkMesh, mesh, inputType,
+         await](OpBuilder &builder, int64_t,
+                ValueRange inputs) mutable -> FailureOr<SmallVector<Value>> {
+      Value input = inputs.front();
+      assert(input.getType() == inputType &&
+             "a whole tile's chunk has the chunk collective's type");
+      if (!scratch)
+        return SmallVector<Value>{input};
+      DistributedCollectiveOp source;
+      scratch->function.walk([&](DistributedCollectiveOp op) { source = op; });
+      CollectiveAndAwait built =
+          buildWithoutChunkAxis(builder, await.getLoc(), source,
+                                getPhysicalAxes(**chunkMesh), mesh, input);
+      return SmallVector<Value>{built.await.getValue()};
+    };
+    return item;
+  }
+
+  // The chunked item of `planned`, lowered, or none when it is no item.
+  FailureOr<std::optional<ChunkedItem>>
+  lowerChunkedItem(const PlannedOp &planned) {
+    auto lift = [](FailureOr<ChunkedItem> item)
+        -> FailureOr<std::optional<ChunkedItem>> {
+      if (failed(item))
+        return failure();
+      return std::optional<ChunkedItem>(std::move(*item));
+    };
+    if (auto *kernel = std::get_if<KernelPlan>(&planned);
+        kernel && kernel->chunk)
+      return lift(kernel->isTermKernel ? lowerChunkedTermKernel(*kernel)
+                                       : lowerChunkedKernel(*kernel));
+    if (auto *collective = std::get_if<CollectivePlan>(&planned);
+        collective && collective->chunk)
+      return lift(lowerChunkedEdge(*collective));
+    return std::optional<ChunkedItem>();
+  }
+
+  // Rewrites the readings that are no chunked item, and expands those that
+  // are, in groups of consecutive items of one run in one block.
+  bool rewriteWithChunks(const Readings &readings) {
+    // Every item is lowered and the runs checked before anything changes.
+    std::vector<ChunkedItem> items;
+    SmallVector<int64_t> itemOf;
+    for (const PlannedOp &planned : readings) {
+      FailureOr<std::optional<ChunkedItem>> item = lowerChunkedItem(planned);
+      if (failed(item))
+        return false;
+      itemOf.push_back(*item ? (int64_t)items.size() : -1);
+      if (*item)
+        items.push_back(std::move(**item));
+    }
+    if (failed(checkChunkRuns(items)))
+      return false;
+
+    ChunkExpander expander(items);
+    // An anchor that only passes chunks through is neither rewritten nor
+    // parts the items around it.
+    auto isPassedThrough = [&](size_t index) {
+      auto *anchor = std::get_if<AnchorPlan>(&readings[index]);
+      return anchor && expander.isTransparent(anchor->anchor);
+    };
+    bool ok = true;
+    for (size_t index = 0; index < readings.size();) {
+      if (isPassedThrough(index)) {
+        ++index;
+        continue;
+      }
+      if (itemOf[index] < 0) {
+        ok &= rewriteOne(readings[index++]);
+        continue;
+      }
+      const ChunkedItem &first = items[itemOf[index]];
+      SmallVector<const ChunkedItem *> group{&first};
+      for (++index; index < readings.size(); ++index) {
+        if (isPassedThrough(index))
+          continue;
+        if (itemOf[index] < 0)
+          break;
+        const ChunkedItem &next = items[itemOf[index]];
+        if (next.item.run != first.item.run ||
+            next.ops.front()->getBlock() != first.ops.front()->getBlock())
+          break;
+        group.push_back(&next);
+      }
+      if (failed(expander.expand(group)))
+        return false;
+    }
+    expander.eraseExpanded();
+    return ok;
   }
 };
 
@@ -2270,11 +2934,30 @@ struct PerDeviceLoweringPass
     if (checkLoweredUnits)
       record = cache.takeManifestedUnits(getOperation());
 
+    // A chunk mesh exists only in one kernel's lowering module (ChunkAxis.h).
+    WalkResult markedMesh = getOperation().walk([](PhysicalMeshOp mesh) {
+      if (!mesh->hasAttr(kChunkAxisAttrName))
+        return WalkResult::advance();
+      mesh.emitError() << "a program's mesh can't carry " << kChunkAxisAttrName
+                       << ", which marks a kernel's chunk mesh";
+      return WalkResult::interrupt();
+    });
+    if (markedMesh.wasInterrupted())
+      return signalPassFailure();
+
     // Read everything first: a collective's layouts come from the casts around
     // it, which the rewrite retypes.
     Readings readings;
     if (!readModule(getOperation(), readings))
       return signalPassFailure();
+    if (checkLoweredUnits && llvm::any_of(readings, [](const PlannedOp &p) {
+          return ModuleRewriter::hasChunkItem(p);
+        })) {
+      emitError(getOperation().getLoc())
+          << "distributed-per-device-lowering: check-lowered-units doesn't "
+             "check chunked items yet";
+      return signalPassFailure();
+    }
 
     ShardyKernelLoweringOptions shardyOptions;
     shardyOptions.verifyShardyLowering = verifyShardyLowering;

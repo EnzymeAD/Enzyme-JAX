@@ -21,7 +21,7 @@ namespace mlir::enzyme::distributed {
 // standalone single-device program (buildKernelBodyModule) then see only an
 // ordinary scalar operand, never an op whose value depends on which device runs
 // it.
-void hoistPartitionId(DistributedKernelOp kernelOp) {
+void hoistPartitionId(DistributedKernelOp kernelOp, Value partitionId) {
   Block &body = kernelOp.getBody().front();
   SmallVector<stablehlo::PartitionIdOp> found;
   for (Operation &op : body.without_terminator()) {
@@ -36,7 +36,9 @@ void hoistPartitionId(DistributedKernelOp kernelOp) {
   // Every occurrence is deterministic and identical (no operands), so all of
   // them collapse onto one new hoisted value rather than one per occurrence.
   OpBuilder builder(kernelOp);
-  Value hoisted = builder.create<stablehlo::PartitionIdOp>(kernelOp.getLoc());
+  Value hoisted =
+      partitionId ? partitionId
+                  : builder.create<stablehlo::PartitionIdOp>(kernelOp.getLoc());
 
   kernelOp.getArgumentsMutable().append(hoisted);
   BlockArgument newArg = body.addArgument(hoisted.getType(), kernelOp.getLoc());

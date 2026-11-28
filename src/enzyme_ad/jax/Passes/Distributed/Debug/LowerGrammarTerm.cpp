@@ -460,18 +460,9 @@ void readPartitionIdInBody(func::FuncOp function, unsigned position,
   OpBuilder builder = OpBuilder::atBlockBegin(&body);
   Location loc = function.getLoc();
   Value partitionId = builder.create<stablehlo::PartitionIdOp>(loc);
-  if (chunk) {
-    auto type = cast<RankedTensorType>(partitionId.getType());
-    auto constant = [&](int64_t value) -> Value {
-      return builder.create<stablehlo::ConstantOp>(
-          loc, DenseIntElementsAttr::get(
-                   type, APInt(type.getElementTypeBitWidth(), value)));
-    };
-    Value extent = constant(chunk->chunk.extent);
-    Value scaled = builder.create<stablehlo::MulOp>(loc, partitionId, extent);
-    Value index = constant(chunk->index);
-    partitionId = builder.create<stablehlo::AddOp>(loc, scaled, index);
-  }
+  if (chunk)
+    partitionId = buildChunkPartitionId(builder, loc, partitionId,
+                                        chunk->chunk.extent, chunk->index);
   body.getArgument(position).replaceAllUsesWith(partitionId);
   body.eraseArgument(position);
   function.setType(builder.getFunctionType(body.getArgumentTypes(),

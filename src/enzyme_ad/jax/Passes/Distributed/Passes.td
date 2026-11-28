@@ -606,6 +606,29 @@ def PerDeviceLoweringPass
       reduction over a device-local factor needs no collective: the producing
       kernel's op already reduced the whole dimension.
 
+    A kernel or edge carrying distributed.chunk (an item of a chunk run, see
+    Dialect/Distributed/ChunkAttribute.h) is lowered once on a chunk mesh
+    (ChunkAxis.h) and emitted once per chunk (ChunkExpansion.h):
+    - copy j reads the partition id id * k + j;
+    - a collective lowered on the chunk mesh is rebuilt on the real mesh at the
+      chunk's payload;
+    - splits, partial splits and joins, built as local kernels, pass tiles
+      into, between and out of a run's items, and anchors between items pass
+      the chunks through;
+    - consecutive items of a run are emitted chunk-major within a stage, each
+      collective as soon as what it reads is there.
+
+    Refused: a mesh marked as a chunk mesh; in phase 0, an item that doesn't
+    carry its digit (ChunkItems.h); once every item is lowered and before any
+    op is rewritten, a chunked term kernel whose glue isn't a chain on each
+    side of its term or doesn't list the digit's slot, and runs that are
+    inconsistent (items holding chunk digits that aren't prefixes of one list,
+    items not connected by their tiles, or a tile chunked at different places
+    by its writer and its reader). An item whose turn comes before the chunk
+    it reads, or a tile something between a group's items reads whole, fails
+    the pass on a partially rewritten module. check-lowered-units doesn't
+    compare chunked items and refuses a module holding one.
+
     The passes after it in distributed-search-lowering-pipeline, from
     drop-kernel-body-sharding-attrs on, run on its output.
 

@@ -38,8 +38,10 @@ void refineKernel(DistributedKernelOp kernelOp);
 void dropKernelBodyShardingAttrs(DistributedKernelOp kernelOp);
 
 // Hoists the stablehlo.partition_id ops in `kernelOp`'s body into one kernel
-// operand, so the body reads as a standalone single-device program.
-void hoistPartitionId(DistributedKernelOp kernelOp);
+// operand, so the body reads as a standalone single-device program. The
+// operand is `partitionId` when given (a chunk copy's id·k + j, ChunkAxis.h),
+// else a partition id built before the kernel.
+void hoistPartitionId(DistributedKernelOp kernelOp, Value partitionId = {});
 
 // ManifestUnits' plan source in the distributed search lowering pipeline,
 // forwarded to ManifestUnits' options:

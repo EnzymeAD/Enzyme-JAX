@@ -76,6 +76,10 @@ std::optional<ChunkItem> getChunkItem(Operation *op);
 SmallVector<std::pair<int64_t, ChunkItem>>
 getUnitChunkItems(DistributedKernelOp unit);
 
+// An error on `op` about its `distributed.chunk` attribute, prefixed with the
+// attribute's name.
+InFlightDiagnostic emitChunkError(Operation *op);
+
 // The attribute of `item` on a kernel or an Await.
 DictionaryAttr buildChunkAttribute(MLIRContext *context, const ChunkItem &item);
 

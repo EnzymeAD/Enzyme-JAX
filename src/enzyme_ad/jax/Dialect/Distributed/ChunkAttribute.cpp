@@ -191,4 +191,8 @@ DictionaryAttr buildChunkAttribute(MLIRContext *context,
   });
 }
 
+InFlightDiagnostic emitChunkError(Operation *op) {
+  return op->emitError() << "'" << kChunkAttrName << "': ";
+}
+
 } // namespace mlir::enzyme::distributed
