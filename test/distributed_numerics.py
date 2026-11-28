@@ -18,6 +18,11 @@ Two cost settings on the same 16-device physical mesh reach different
 winners: the default roofline favours gathers, slices and replication, while
 cheap collectives favour permutes, reduce-scatters and all-reduces. Every
 workload runs under both.
+
+A planned unit skips the search: a bound distributed module holding a
+derivation unit is lowered from a given segment plan (the lowering pipeline's
+`segment-plan`), exported and compared with numpy. It tests one lowering of a
+unit without pinning what a search would choose.
 """
 
 import os
@@ -263,18 +268,76 @@ def main_signature(text):
     return next(line for line in text.splitlines() if "func.func public @main" in line)
 
 
-def concrete_inputs(workload, seed=0):
+def concrete_inputs(arguments, index_bound=0, seed=0):
+    """Random inputs for `arguments`, (shape, dtype) pairs; an integer argument
+    is drawn from [0, `index_bound`)."""
     rng = np.random.default_rng(seed)
     inputs = []
-    for shape, dtype in workload.arguments:
+    for shape, dtype in arguments:
         if jnp.issubdtype(dtype, jnp.integer):
-            inputs.append(rng.integers(0, workload.index_bound, shape).astype(dtype))
+            inputs.append(rng.integers(0, index_bound, shape).astype(dtype))
         elif jnp.issubdtype(dtype, jnp.complexfloating):
             real, imaginary = rng.standard_normal((2,) + shape)
             inputs.append((real + 1j * imaginary).astype(dtype))
         else:
             inputs.append(rng.standard_normal(shape).astype(dtype))
     return inputs
+
+
+# A sort of 8 as bound distributed IR: one derivation unit in @main, on a mesh
+# of one axis of 2, which holds the top digit of the input and of the result.
+SORT_UNIT = """
+!p0 = !distributed.physical_comm_axis<2, 1>
+!l4 = !distributed.device_local_axis<4>
+module {
+distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!p0]
+%p0 = distributed.GetPhysicalMeshAxes @mesh0 : !p0
+%f0 = axis.factor %p0 : !p0 <2, 1>
+%held = axis.product (%f0 : !axis.axis_factor<!p0, 2, 1>)
+%l1 = distributed.DeviceLocalAxis 4 : <4>
+%f1 = axis.factor %l1 : !l4 <4, 1>
+%local = axis.product (%f1 : !axis.axis_factor<!l4, 4, 1>)
+%whole = axis.product (%f0 : !axis.axis_factor<!p0, 2, 1>, %f1 : !axis.axis_factor<!l4, 4, 1>)
+"distributed.DistributedFunction"(%whole, %whole) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, function_type = (tensor<8xf32>) -> tensor<8xf32>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1]] : unreduced_axes = []>]>, sym_name = "main"}> ({
+^bb0(%g: tensor<8xf32>):
+  %x = distributed.CastGlobalToLocal %g axes (%whole : !axis.factor_group<8>) : tensor<8xf32> -> tensor<1xf32>
+  %r = distributed.DistributedKernel (%x : tensor<1xf32>) <[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
+    -> (tensor<1xf32>) <[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
+    axes (%held : !axis.factor_group<2>, %local : !axis.factor_group<4>) {
+  ^bb0(%arg0: tensor<8xf32>):
+    %t = distributed.Term "sort"(%arg0) roles <([i])->([i]) {i=8}> {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>} : (tensor<8xf32>) -> tensor<8xf32>
+    distributed.DistributedYield (%t : tensor<8xf32>)
+  } {distributed.derivation_unit}
+  %y = distributed.CastLocalToGlobal %r axes (%whole : !axis.factor_group<8>) : tensor<1xf32> -> tensor<8xf32>
+  distributed.DistributedYield (%y : tensor<8xf32>)
+}) : (!axis.factor_group<8>, !axis.factor_group<8>) -> ()
+}
+"""
+
+
+class PlannedUnit(NamedTuple):
+    # Bound distributed IR whose @main holds the unit.
+    module: str
+    # The unit's segment plan, in formatSegmentPlan's form.
+    segment_plan: str
+    devices: int
+    arguments: list
+    # The unit's operator on the global inputs, in numpy.
+    reference: Callable
+
+
+PLANNED_UNITS = {
+    # A sort, a swap, a relayout and a bitonic merge, both segments holding the
+    # top digit: the relayout moves nothing, and the swap's base case gathers
+    # its partner half over the mesh axis.
+    "sort_swap_held": PlannedUnit(
+        SORT_UNIT,
+        "b1,base,b2-break,base,base,base|0;0",
+        2,
+        [((8,), jnp.float32)],
+        lambda x: (np.sort(x),),
+    ),
+}
 
 
 class DistributedNumericsTest(parameterized.TestCase):
@@ -317,7 +380,7 @@ class DistributedNumericsTest(parameterized.TestCase):
         if frozen and workload.expects_communication:
             self.assertTrue(kinds, "a frozen boundary exported no communication")
 
-        inputs = concrete_inputs(workload)
+        inputs = concrete_inputs(workload.arguments, workload.index_bound)
         expected = run_reference(
             run_through_cli_pipeline(
                 text, build_reference_pipeline_argv, MESHES[mesh_name]
@@ -328,6 +391,28 @@ class DistributedNumericsTest(parameterized.TestCase):
         assert_all_close(
             actual, expected, TOLERANCE, TOLERANCE, context=f"Exported {kinds}."
         )
+
+    @parameterized.named_parameters((name, name) for name in PLANNED_UNITS)
+    def test_planned_unit_matches_reference(self, name):
+        unit = PLANNED_UNITS[name]
+        export = run_through_cli_pipeline(
+            unit.module,
+            lambda _: [
+                "--mlir-print-op-on-diagnostic=false",
+                "--distributed-search-lowering-pipeline="
+                f"segment-plan={unit.segment_plan}",
+                "--distributed-to-stablehlo",
+            ],
+            # The module declares its own mesh.
+            "",
+        )
+        # The swap's base case gathers its partner half, so the unit must
+        # still communicate.
+        self.assertIn("all_gather", exported_collective_kinds(export))
+        inputs = concrete_inputs(unit.arguments)
+        expected = [np.asarray(x) for x in unit.reference(*inputs)]
+        actual = run_exported(export, inputs, num_devices=unit.devices)
+        assert_all_close(actual, expected, TOLERANCE, TOLERANCE)
 
 
 if __name__ == "__main__":

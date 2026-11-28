@@ -15,6 +15,7 @@ void buildDistributedSearchPipelineBeforeCollectiveLowering(
   manifestOptions.unitPlans = units.unitPlans;
   manifestOptions.finishLevel = units.finishLevel;
   manifestOptions.unitBudgetDoublings = units.budgetDoublings;
+  manifestOptions.segmentPlan = units.segmentPlan;
   pm.addPass(createManifestUnitsPass(manifestOptions));
   pm.addPass(createRefinePartitioningSlotsPass());
   // Reads each op's assignment from the refined slots.
@@ -146,6 +147,11 @@ struct DistributedSearchLoweringPipelineOptions
       llvm::cl::desc("Forwarded to distributed-manifest-units, which reads it "
                      "under unit-plans=guide."),
       llvm::cl::init(1)};
+  Option<std::string> segmentPlan{
+      *this, "segment-plan",
+      llvm::cl::desc("Debug: forwarded to distributed-manifest-units, which "
+                     "lowers every unit from this segment plan."),
+      llvm::cl::init("")};
 };
 } // namespace
 
@@ -159,7 +165,7 @@ void registerDistributedSearchLoweringPipeline() {
         buildDistributedSearchLoweringPipeline(
             pm, options.dumpKernelModulesTo,
             UnitLoweringOptions{options.unitPlans, options.finishLevel,
-                                options.budgetDoublings});
+                                options.budgetDoublings, options.segmentPlan});
       });
 }
 

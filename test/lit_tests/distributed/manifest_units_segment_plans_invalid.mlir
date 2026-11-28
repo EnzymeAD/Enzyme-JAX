@@ -7,6 +7,7 @@
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-manifest-units=segment-plan=block:x,base|-" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=MALFORMED
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-manifest-units=flat-plan=6:-,- segment-plan=base|-,-" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BOTH
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-manifest-units=segment-plan=base|-,- unit-plans=guide" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=WITH-GUIDE
+// RUN: not enzymexlamlir-opt --split-input-file "--distributed-search-lowering-pipeline=segment-plan=base|-,- unit-plans=guide" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=WITH-GUIDE
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-manifest-units=impose-ties=0,3" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=TIES-ALONE
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-manifest-units=segment-plan=base|-,- impose-ties=0,a" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=TIES-MALFORMED
 
@@ -18,6 +19,8 @@
 // print_segment_plans_invalid.mlir does). The comment above each function names
 // the prefix of its case; what a plan does on the other splits isn't checked.
 // The option errors come before any unit.
+// WITH-GUIDE runs twice: on the pass, and through
+// distributed-search-lowering-pipeline, which forwards segment-plan to it.
 
 // SCAN: error: not yet implemented: lowering a segment plan whose derivation block(4 : i64)[base, base, base, base, base, base] isn't a chain of one-input, one-output terms: term 5 (scan_combine) has 2 inputs and 1 outputs
 // SCAN-NEXT: distributed.Term "scan"

@@ -41,15 +41,19 @@ void dropKernelBodyShardingAttrs(DistributedKernelOp kernelOp);
 // operand, so the body reads as a standalone single-device program.
 void hoistPartitionId(DistributedKernelOp kernelOp);
 
-// ManifestUnits' plan source in the distributed search lowering pipeline: its
-// unit-plans and, under "guide", the finish-level and unit-budget-doublings of
-// each unit's solve. Only with the plan search's own values does the lowering
-// read the plans the search priced; with others it solves the units at those,
-// and may lower plans the search never priced.
+// ManifestUnits' plan source in the distributed search lowering pipeline,
+// forwarded to ManifestUnits' options:
+//  - unitPlans and, under "guide", the finishLevel and budgetDoublings of each
+//    unit's solve. Only with the plan search's own values does the lowering
+//    read the plans the search priced; with others it solves the units at
+//    those, and may lower plans the search never priced.
+//  - segmentPlan (debug): when set, every unit is lowered from this one
+//    segment plan instead.
 struct UnitLoweringOptions {
   std::string unitPlans = "fixed";
   unsigned finishLevel = 1;
   int budgetDoublings = 1;
+  std::string segmentPlan;
 };
 
 // Lowering pipeline run on a fully-decided distributed-search candidate: as the

@@ -12,15 +12,22 @@ global operator, computed with numpy. The kinds under test are:
 - `twiddle`: multiplies the element at (a, b) by w^(a*b);
 - `relayout`: the identity on values, from one layout to another, so the
   collectives its lowering emits (lowered to StableHLO with `lower-collectives`)
-  must move every element to where the output layout holds it.
+  must move every element to where the output layout holds it;
+- `srt_swap` with its swapped digit held, whose base case all-gathers the
+  partner half;
+- `stencil` with a held digit, whose base case all-gathers every block's halo
+  slabs.
+
+`srt_swap` and `stencil` are lowered with `lower-collectives` too.
 
 Outputs expose every replica's copy (`expose-replicas`), so a result that is
 wrong on only some devices of a replica group is compared too.
 
 Each case is also run with a deliberately broken lowering (`mutate=lowering`) to
-check that the comparison fails on it, and its kind's parts are checked against
-its lowering (`check-parts`). `test_scale` has no parts, so the parts check runs
-on `test_negate` over the same assignment.
+check that the comparison fails on it, and, where its kind has parts, they are
+checked against its lowering (`check-parts`). `test_scale` has no parts, so the
+parts check runs on `test_negate` over the same assignment; `srt_swap` and
+`stencil` have none.
 
 Cases are named `<kind>_<case>_<devices>`. To run only the 4- and 8-device cases:
 
@@ -78,24 +85,38 @@ def global_shape(spec):
 LETTERS = "ijklmn"
 
 
+def case_inputs(case):
+    """The case's input specs: `inputs` for a term of several inputs, otherwise
+    its one `input`."""
+    return case.get("inputs", [case["input"]])
+
+
 def case_roles(case):
+    """The letters of each input's dimensions, one list per input, and of the
+    output's dimensions. A case with one `input` writes its input's letters in
+    `roles` as a single flat list."""
     default = list(LETTERS[: len(case["input"]["dims"])])
-    return case.get("roles", (default, default))
+    letters_in, letters_out = case.get("roles", (default, default))
+    if "inputs" not in case:
+        letters_in = [letters_in]
+    return letters_in, letters_out
 
 
 def term_module(case, kind):
     """A module holding one term of `kind` with the case's roles, params and
     assignment."""
     element = case["element"]
+    inputs = case_inputs(case)
     letters_in, letters_out = case_roles(case)
     # Axes are named i, j, ... in order of first appearance.
     names = {}
-    for letter in letters_in + letters_out:
+    for letter in [l for letters in letters_in for l in letters] + letters_out:
         names.setdefault(letter, LETTERS[len(names)])
-    in_letters = [names[l] for l in letters_in]
+    in_letters = [[names[l] for l in letters] for letters in letters_in]
     out_letters = [names[l] for l in letters_out]
     extents = {}
-    for letters, spec in ((in_letters, case["input"]), (out_letters, case["output"])):
+    sides = list(zip(in_letters, inputs, strict=True)) + [(out_letters, case["output"])]
+    for letters, spec in sides:
         for letter, size in zip(letters, global_shape(spec), strict=True):
             assert extents.setdefault(letter, size) == size, letter
     tensor_type = f"!distributed.tensor<{element}>"
@@ -115,9 +136,13 @@ def term_module(case, kind):
     def factors(letters):
         return ", ".join(f"%f{l} : !f{extents[l]}" for l in letters)
 
+    def bracketed(letters):
+        return f"[{', '.join(letters)}]"
+
     products = ", ".join(f"%p{l} : !axis.factor_group<{n}>" for l, n in extents.items())
     roles = (
-        f"<([{', '.join(in_letters)}])->([{', '.join(out_letters)}]) "
+        f"<({', '.join(bracketed(letters) for letters in in_letters)})"
+        f"->({bracketed(out_letters)}) "
         f"{{{', '.join(f'{l}={n}' for l, n in extents.items())}}}>"
     )
     params = ""
@@ -130,15 +155,21 @@ def term_module(case, kind):
     assignment = (
         "{mesh = @physical_mesh, "
         f"digits = [{', '.join(array_attr(*d) for d in case['digits'])}], "
-        f"inputs = [{tensor_attr(case['input'])}], "
+        f"inputs = [{', '.join(tensor_attr(spec) for spec in inputs)}], "
         f"outputs = [{tensor_attr(case['output'])}]}}"
     )
+    operands = [f"%x{index}" for index in range(len(inputs))]
+    for operand, letters in zip(operands, in_letters, strict=True):
+        lines.append(
+            f"  {operand} = distributed.Tensor axes({factors(letters)}) : "
+            f"{tensor_type}"
+        )
+    operand_types = ", ".join([tensor_type] * len(inputs))
     lines += [
-        f"  %x = distributed.Tensor axes({factors(in_letters)}) : {tensor_type}",
-        f'  %t = distributed.GrammarTerm "{kind}"(%x) axes({products}) '
-        f"roles {roles}{params} "
+        f'  %t = distributed.GrammarTerm "{kind}"({", ".join(operands)}) '
+        f"axes({products}) roles {roles}{params} "
         f"{{distributed.term_assignment = {assignment}}} "
-        f": ({tensor_type}) -> !distributed.term_output",
+        f": ({operand_types}) -> !distributed.term_output",
         f"  %y = distributed.Tensor of %t axes({factors(out_letters)}) : {tensor_type}",
         f"  return %y : {tensor_type}",
         "}",
@@ -189,7 +220,7 @@ def dft_reference(case, x):
     on the output), laid out as the output's dimensions: each batch letter keeps
     its dimension, and the i-th transformed output dimension is the i-th
     transformed input dimension."""
-    in_letters, out_letters = case_roles(case)
+    (in_letters,), out_letters = case_roles(case)
     transformed = [p for p, l in enumerate(in_letters) if l not in out_letters]
     transform = np.fft.ifftn if is_inverse(case) else np.fft.fftn
     result = transform(x, axes=transformed)
@@ -234,7 +265,8 @@ def tensor(dims, layout, local=None):
 
 def make_case(devices, input, output=None, **fields):
     """A case on the mesh of `devices` devices; the output is laid out as the
-    input unless given."""
+    input unless given. A term of several inputs also passes all of them as
+    `inputs` in `fields`, starting with `input`."""
     (mesh, _), digits = MESHES[devices]
     return dict(
         mesh=mesh,
@@ -288,6 +320,61 @@ def relayout_case(devices, input, output):
         devices, input, output, kind="relayout", parts_kind="relayout",
         element="f32", dtype=np.float32, reference=relayout_reference,
         tolerance=1e-6, roles=(["a", "b"], ["c", "d"]),
+        lower_options="lower-collectives",
+    )  # fmt: skip
+
+
+def swap_reference(case, x):
+    """A compare-exchange across dimension 0 (extent 2): the position (m, f,
+    ...) keeps the minimum of x[0, f, ...] and x[1, f, ...] when m plus the
+    flip indices f (dimensions 1 to `flip_dimensions`) plus `descending` is
+    even, and the maximum otherwise."""
+    params = case.get("params", {})
+    flips = int(params.get("flip_dimensions", 0))
+    descending = 1 if params.get("descending") == "true" else 0
+    minimum, maximum = np.minimum(x[0], x[1]), np.maximum(x[0], x[1])
+    parity = sum(np.indices(x.shape)[: 1 + flips]) + descending
+    return np.where(parity % 2 == 0, minimum[None], maximum[None])
+
+
+def swap_case(devices, flips, **spec):
+    """A srt_swap whose dimension 0 is the swapped digit and dimensions 1 to
+    `flips` are its flip dimensions."""
+    return make_case(
+        devices, tensor(**spec), kind="srt_swap",
+        element="f32", dtype=np.float32, reference=swap_reference,
+        tolerance=1e-6, params={"flip_dimensions": flips},
+        lower_options="lower-collectives",
+    )  # fmt: skip
+
+
+def stencil_reference(case, u, kernel):
+    """The 1-D `u` cross-correlated `steps` times with `kernel` (2 `radius` + 1
+    taps), taking u as zero outside the tensor at each step."""
+    radius = int(case["params"]["radius"])
+    for _ in range(int(case["params"]["steps"])):
+        padded = np.pad(u, radius)
+        u = sum(kernel[tap] * padded[tap : tap + u.size] for tap in range(kernel.size))
+    return u
+
+
+# Two steps of 3 taps sum 9 products of normal values per output, which f32
+# keeps to about 1e-6 error, an order below this tolerance.
+STENCIL_TOLERANCE = 1e-5
+
+
+def stencil_case(devices, data, radius, steps):
+    """A 1-D stencil of `radius` applied `steps` times to `data`, with its
+    kernel whole on every device."""
+    taps = 2 * radius + 1
+    _, digits = MESHES[devices]
+    kernel = tensor([[taps]], [None] * len(digits))
+    return make_case(
+        devices, data, inputs=[data, kernel], kind="stencil",
+        element="f32", dtype=np.float32,
+        reference=stencil_reference, tolerance=STENCIL_TOLERANCE,
+        roles=([["i"], ["k"]], ["i"]),
+        params={"radius": radius, "steps": steps},
         lower_options="lower-collectives",
     )  # fmt: skip
 
@@ -483,6 +570,18 @@ CASES = {
     "relayout_unaligned_with_mesh_8": relayout_case(8,
         tensor([[2], [2, 3]], [(0, 0), (1, 0), None]),
         tensor([[2], [3, 2]], [(0, 0), (1, 1), None])),
+
+    # The swapped digit is held by the middle mesh digit, so each device
+    # gathers its partner half from the device two partition ids away. The
+    # flip digit is local and the batch is held by the other two mesh digits.
+    "srt_swap_held_flip_8": swap_case(8, flips=1,
+        dims=[[2], [2], [2, 2, 2]], layout=[(2, 0), (0, 0), (2, 1)]),
+
+    # The top digit is held by the middle mesh digit and the tensor replicated
+    # over the other two: two blocks of 32 that gather each other's halo slabs
+    # (two steps of radius 1 need 2 elements on each side).
+    "stencil_held_top_8": stencil_case(8,
+        tensor([[2, 32]], [None, (0, 0), None]), radius=1, steps=2),
 }  # fmt: skip
 
 
@@ -495,19 +594,20 @@ class GrammarTermNumericsTest(parameterized.TestCase):
             f"expose-replicas {case.get('lower_options', '')} {options}",
         )
         rng = np.random.default_rng(0)
-        shape = global_shape(case["input"])
-        x = rng.standard_normal(shape)
-        if case["dtype"] == np.complex64:
-            x = x + 1j * rng.standard_normal(shape)
-        x = x.astype(case["dtype"])
+        xs = []
+        for spec in case_inputs(case):
+            shape = global_shape(spec)
+            x = rng.standard_normal(shape)
+            if case["dtype"] == np.complex64:
+                x = x + 1j * rng.standard_normal(shape)
+            xs.append(x.astype(case["dtype"]))
         # numpy computes in the wider type; the export in the case's.
-        expected = case["reference"](
-            case, x.astype(np.complex128 if x.dtype == np.complex64 else x.dtype)
-        )
+        wide = np.complex128 if case["dtype"] == np.complex64 else np.float64
+        expected = case["reference"](case, *(x.astype(wide) for x in xs))
         replicas = replica_count(case)
         if replicas > 1:
             expected = np.broadcast_to(expected, (replicas,) + expected.shape)
-        return run_exported(export, [x], num_devices=case["devices"]), expected
+        return run_exported(export, xs, num_devices=case["devices"]), expected
 
     @parameterized.named_parameters(*[(name, name) for name in CASES])
     def test_matches_global_operator(self, name):
@@ -522,7 +622,9 @@ class GrammarTermNumericsTest(parameterized.TestCase):
         with self.assertRaisesRegex(AssertionError, "max abs error"):
             assert_all_close(actual, [expected], tolerance, tolerance)
 
-    @parameterized.named_parameters(*[(name, name) for name in CASES])
+    @parameterized.named_parameters(
+        *[(name, name) for name, case in CASES.items() if "parts_kind" in case]
+    )
     def test_parts_match_lowering(self, name):
         case = CASES[name]
         lower_term(term_module(case, case["parts_kind"]), case["mesh"], "check-parts")
