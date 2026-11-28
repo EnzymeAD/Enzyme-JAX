@@ -532,11 +532,6 @@ struct MaterializeDistributedCollectivesPass
 
       conflict.currentValue = reducedValue;
       conflict.reductionAxes.clear();
-      for (OpOperand *use : conflict.nonConflictingUses) {
-        rewriteUseWithValue(builder, conflict.value.getLoc(), use,
-                            conflict.currentValue,
-                            conflict.producerPartitioningAxes);
-      }
 
       if (conflict.conflictingUses.empty()) {
         continue;
@@ -555,6 +550,9 @@ struct MaterializeDistributedCollectivesPass
       // DistributedCastGlobalToLocalOp/CastLocalToGlobalOp's own
       // canonicalization pattern once nothing downstream still needs the
       // anchor.
+      // The pair must dominate every conflicting reader, so it goes directly
+      // after the reduction's Await.
+      builder.setInsertionPointAfterValue(reducedValue);
       auto globalCast = builder.create<DistributedCastLocalToGlobalOp>(
           conflict.value.getLoc(), conflict.globalType, reducedValue,
           partitioningAxisGroups);
