@@ -6,9 +6,9 @@
 
 #include "llvm/ADT/Hashing.h"
 
-#include <algorithm>
 #include <random>
 #include <set>
+#include <utility>
 
 namespace mlir::enzyme::distributed {
 
@@ -193,13 +193,13 @@ exploreKeyOfContract(Operation *op, const GrammarDescription &description,
 
 namespace {
 
-// Enumerates the bindings of a key's mesh digits to physical axes, one class
-// each (see samples). A digit goes to an axis whose unused capacity its extent
-// divides. Two symmetries are broken as the digits are placed:
-// - physical axes of one type are interchangeable until used, so a digit
-//   opens only the lowest unused axis of a type;
-// - mesh digits that agree in extent and both ends are interchangeable, so
-//   they go to nondecreasing axes.
+// Enumerates the bindings of a key's mesh digits to physical axes, one per
+// class (see samples). A digit goes to an axis whose unused capacity its extent
+// divides. Mesh digits that agree in extent and both ends are interchangeable,
+// so each run of them goes to nondecreasing axes; that makes every binding
+// produced the representative of its class. Explore treats no two physical
+// axes as interchangeable, because on a dense mesh any two axes of extent 2 or
+// more differ in id stride.
 class BindingSpace {
 public:
   BindingSpace(const ExploreKey &key, ArrayRef<PhysicalCommAxisType> axes)
@@ -212,11 +212,10 @@ public:
   // false when the limit cut the walk short.
   SmallVector<MeshBinding> enumerate(size_t limit, bool &complete) {
     SmallVector<MeshBinding> found;
-    std::set<MeshBinding> classes;
     MeshBinding binding;
     SmallVector<uint64_t> remaining = capacity;
     complete = true;
-    walk(binding, remaining, found, classes, limit, complete);
+    walk(binding, remaining, found, limit, complete);
     return found;
   }
 
@@ -236,66 +235,10 @@ public:
     return binding;
   }
 
-  // The least binding of `binding`'s class: the least over the renamings of
-  // the axes of each type, with each run of interchangeable mesh digits sorted.
-  // The walk's two symmetry breaks don't pick one binding per class on their
-  // own, since they interact.
-  MeshBinding canonicalForm(const MeshBinding &binding) const {
-    SmallVector<SmallVector<size_t>> typeGroups;
-    SmallVector<bool> grouped(axes.size(), false);
-    for (size_t axis = 0; axis < axes.size(); ++axis) {
-      if (grouped[axis])
-        continue;
-      SmallVector<size_t> &group = typeGroups.emplace_back();
-      for (size_t other = axis; other < axes.size(); ++other)
-        if (axes[other] == axes[axis]) {
-          group.push_back(other);
-          grouped[other] = true;
-        }
-    }
-    SmallVector<size_t> renaming =
-        llvm::to_vector(llvm::seq<size_t>(0, axes.size()));
-    MeshBinding best;
-    minimizeOverRenamings(typeGroups, 0, renaming, binding, best);
-    return best;
-  }
-
 private:
-  void minimizeOverRenamings(ArrayRef<SmallVector<size_t>> typeGroups,
-                             size_t group, SmallVector<size_t> &renaming,
-                             const MeshBinding &binding,
-                             MeshBinding &best) const {
-    if (group == typeGroups.size()) {
-      MeshBinding renamed;
-      for (size_t axis : binding)
-        renamed.push_back(renaming[axis]);
-      for (size_t start = 0; start < renamed.size();) {
-        size_t end = start + 1;
-        while (end < renamed.size() && sameDigit(end - 1, end))
-          ++end;
-        std::sort(renamed.begin() + start, renamed.begin() + end);
-        start = end;
-      }
-      if (best.empty() || renamed < best)
-        best = std::move(renamed);
-      return;
-    }
-    const SmallVector<size_t> &members = typeGroups[group];
-    SmallVector<size_t> permuted = members;
-    do {
-      for (auto [member, image] : llvm::zip_equal(members, permuted))
-        renaming[member] = image;
-      minimizeOverRenamings(typeGroups, group + 1, renaming, binding, best);
-    } while (std::next_permutation(permuted.begin(), permuted.end()));
-  }
-
   bool sameDigit(size_t lhs, size_t rhs) const {
     return key.meshExtents[lhs] == key.meshExtents[rhs] &&
            key.in[lhs] == key.in[rhs] && key.out[lhs] == key.out[rhs];
-  }
-
-  bool isUntouched(size_t axis, ArrayRef<uint64_t> remaining) const {
-    return remaining[axis] == capacity[axis];
   }
 
   SmallVector<size_t> candidates(const MeshBinding &binding,
@@ -308,35 +251,27 @@ private:
       if (digit != 0 && sameDigit(digit - 1, digit) &&
           axis < binding[digit - 1])
         continue;
-      // Only the lowest untouched axis of a type is a distinct choice.
-      if (isUntouched(axis, remaining) &&
-          llvm::any_of(llvm::seq<size_t>(0, axis), [&](size_t earlier) {
-            return axes[earlier] == axes[axis] &&
-                   isUntouched(earlier, remaining);
-          }))
-        continue;
       options.push_back(axis);
     }
     return options;
   }
 
   void walk(MeshBinding &binding, SmallVector<uint64_t> &remaining,
-            SmallVector<MeshBinding> &found, std::set<MeshBinding> &classes,
-            size_t limit, bool &complete) const {
+            SmallVector<MeshBinding> &found, size_t limit,
+            bool &complete) const {
     if (found.size() >= limit) {
       complete = false;
       return;
     }
     size_t digit = binding.size();
     if (digit == key.numMeshDigits()) {
-      if (classes.insert(canonicalForm(binding)).second)
-        found.push_back(binding);
+      found.push_back(binding);
       return;
     }
     for (size_t axis : candidates(binding, remaining, digit)) {
       remaining[axis] /= key.meshExtents[digit];
       binding.push_back(axis);
-      walk(binding, remaining, found, classes, limit, complete);
+      walk(binding, remaining, found, limit, complete);
       binding.pop_back();
       remaining[axis] *= key.meshExtents[digit];
       if (!complete)
@@ -398,13 +333,13 @@ SmallVector<MeshBinding> samples(const ExploreKey &key,
     return classes;
   }
   SmallVector<MeshBinding> drawn;
-  std::set<MeshBinding> drawnClasses;
+  std::set<MeshBinding> seen;
   for (unsigned attempt = 0;
        attempt < kSamplesPerKey * kDrawAttemptsPerSample &&
        drawn.size() < kSamplesPerKey;
        ++attempt) {
     std::optional<MeshBinding> binding = space.draw(random);
-    if (binding && drawnClasses.insert(space.canonicalForm(*binding)).second)
+    if (binding && seen.insert(*binding).second)
       drawn.push_back(std::move(*binding));
   }
   return drawn;

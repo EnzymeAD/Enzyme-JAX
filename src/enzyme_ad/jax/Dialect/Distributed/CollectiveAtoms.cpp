@@ -80,10 +80,9 @@ FailureOr<CollectiveFactors> resolveCollectiveFactors(
       if (isa<PhysicalCommAxisType>(type)) {
         // A mesh axis is identified by its position among the
         // GetPhysicalMeshAxes results, not by its type: a mesh may repeat an
-        // axis type (explore treats such axes as interchangeable hardware),
-        // and a lookup by type would send all of them to the first. Every
-        // caller passes the axes of the only mesh in scope, which the
-        // GetPhysicalMeshAxes verifier matches to its results.
+        // axis type, and a lookup by type would send all of them to the
+        // first. Every caller passes the axes of the only mesh in scope, which
+        // the GetPhysicalMeshAxes verifier matches to its results.
         auto meshAxis = cast<OpResult>(Value(*provenance));
         [[maybe_unused]] auto getAxes =
             cast<GetPhysicalMeshAxesOp>(meshAxis.getOwner());

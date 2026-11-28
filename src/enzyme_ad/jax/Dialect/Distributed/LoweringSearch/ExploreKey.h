@@ -116,10 +116,12 @@ inline constexpr unsigned kSamplesPerKey = 8;
 // binding classes when there are at most kSamplesPerKey of them, and otherwise
 // that many drawn at random. `key` must be canonical.
 //
-// A class is a binding up to renaming physical axes of one type, and up to
-// swapping mesh digits that agree in extent and in both ends. Co-axial
-// bindings are included. The result is deterministic: it depends only on the
-// extents and ends of the key's mesh digits and on the axes.
+// A class is a binding up to swapping mesh digits that agree in extent and in
+// both ends. Explore treats no two physical axes as interchangeable, even when
+// they share a type, because on a dense mesh any two axes of extent 2 or more
+// differ in id stride. Co-axial bindings are included. The result is
+// deterministic: it depends only on the extents and ends of the key's mesh
+// digits and on the axes.
 SmallVector<MeshBinding> samples(const ExploreKey &key,
                                  ArrayRef<PhysicalCommAxisType> axes);
 

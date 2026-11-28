@@ -6,7 +6,7 @@
 
 // A 64-point dft unit. Its contract holds two input digits and no output digit,
 // each on its own mesh digit. Both bindings of the two digits to the mesh's
-// two axes are classes, since the axes differ in type.
+// two axes are classes, since no two physical axes are interchangeable.
 // CHECK: remark: explore key of dft roles {{.*}}{i=64, j=64}
 // CHECK-NEXT: mesh digit 0: extent 2 in 0:2@8 out none
 // CHECK-NEXT: mesh digit 1: extent 2 in 0:2@16 out none
@@ -206,7 +206,7 @@ func.func @coaxial(%a: tensor<64xcomplex<f32>>) -> tensor<64xcomplex<f32>> {
 // -----
 
 // At most eight bindings are returned: four mesh digits with distinct ends on a
-// mesh of four axes of different types have 24 classes.
+// mesh of four axes of extent 2 have 24 classes.
 // CHECK: remark: explore key of dft roles {{.*}}{i=256, j=256}
 // CHECK: samples 8
 // CHECK-NEXT: sample 0: axes [
@@ -222,22 +222,4 @@ func.func @capped(%a: tensor<256xcomplex<f32>>) -> tensor<256xcomplex<f32>> {
     inputs = [{dims = [array<i64: 2, 2, 2, 2, 2, 2, 2, 2>], layout = [array<i64: 0, 1>, array<i64: 0, 2>, array<i64: 0, 3>, array<i64: 0, 4>]}],
     outputs = [{dims = [array<i64: 2, 2, 2, 2, 2, 2, 2, 2>], layout = [array<i64>, array<i64>, array<i64>, array<i64>]}]}} : (tensor<256xcomplex<f32>>) -> tensor<256xcomplex<f32>>
   return %0 : tensor<256xcomplex<f32>>
-}
-
-// -----
-
-// Physical axes of one type are interchangeable, so mesh digits that agree in
-// their ends are one class however they are spread over them: the two idle
-// digits and the digit holding an input digit have exactly one binding class on
-// two axes of extent 4.
-// CHECK: remark: explore key of dft roles {{.*}}{i=16, j=16}
-// CHECK: samples 1
-// CHECK-NOT: sample 1
-!a = !distributed.physical_comm_axis<4, 1>
-distributed.PhysicalMesh @twin device_target "cpu" axes [!a, !a]
-func.func @same_type_axes(%a: tensor<16xcomplex<f32>>) -> tensor<16xcomplex<f32>> {
-  %0 = stablehlo.fft %a, type = FFT, length = [16] {distributed.term_assignment = {mesh = @twin, digits = [array<i64: 0, 2, 2>, array<i64: 0, 1, 2>, array<i64: 1, 2, 2>, array<i64: 1, 1, 2>],
-    inputs = [{dims = [array<i64: 2, 2, 2, 2>], layout = [array<i64>, array<i64>, array<i64>, array<i64: 0, 3>]}],
-    outputs = [{dims = [array<i64: 2, 2, 2, 2>], layout = [array<i64>, array<i64>, array<i64>, array<i64>]}]}} : (tensor<16xcomplex<f32>>) -> tensor<16xcomplex<f32>>
-  return %0 : tensor<16xcomplex<f32>>
 }
