@@ -15,6 +15,7 @@
 #include "llvm/Support/SHA256.h"
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/ChunkAxis.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
@@ -59,6 +60,12 @@ FailureOr<CostSetup> resolveCostSetup(ModuleOp module) {
   FailureOr<PhysicalMeshOp> mesh = findUniquePhysicalMesh(module);
   if (failed(mesh))
     return failure(); // Diagnostic already emitted.
+  // The marker is how pricing tells a kernel's own chunk mesh copy, which it
+  // builds itself, from the program's mesh.
+  if ((*mesh)->hasAttr(kChunkAxisAttrName))
+    return mesh->emitError()
+           << "a program's mesh can't carry " << kChunkAxisAttrName
+           << ", which marks a kernel's chunk mesh";
   StringRef deviceTarget = mesh->getDeviceTarget();
   CostBackend *backend = lookupCostBackend(deviceTarget);
   if (!backend)
@@ -365,11 +372,11 @@ UnitExploreStats KernelCostQuery::getUnitExploreStats() const {
 }
 
 FailureOr<std::string> KernelCostQuery::lower(DistributedKernelOp kernel,
-                                              const KernelReading &reading) {
+                                              const KernelReading &reading,
+                                              PhysicalMeshOp mesh) {
   if (!checkRankedTensors(kernel))
     return failure();
-  FailureOr<ScratchKernel> scratch =
-      buildScratchKernel(setup.mesh, kernel, reading);
+  FailureOr<ScratchKernel> scratch = buildScratchKernel(mesh, kernel, reading);
   if (failed(scratch))
     return failure();
   DistributedKernelOp clone = scratch->kernel;
@@ -404,11 +411,15 @@ FailureOr<std::string> KernelCostQuery::lower(DistributedKernelOp kernel,
 
 KernelCost KernelCostQuery::price(DistributedKernelOp kernel,
                                   const KernelReading &reading,
-                                  const KernelFingerprint *fingerprint) {
+                                  const KernelFingerprint *fingerprint,
+                                  PhysicalMeshOp loweringMesh) {
   // Checked before the structural cache: a unit and an ordinary kernel with
   // the same text would otherwise share an entry.
-  if (kernel->hasAttr(kDerivationUnitAttrName))
+  if (kernel->hasAttr(kDerivationUnitAttrName)) {
+    assert(!loweringMesh && "a unit's terms are chunked one by one");
     return priceUnit(kernel, reading, fingerprint);
+  }
+  PhysicalMeshOp mesh = loweringMesh ? loweringMesh : setup.mesh;
   CostCache &cache = getCostCache(kernel.getContext());
   ErrorCollector errors(kernel.getContext(), "the kernel can't be lowered");
 
@@ -429,9 +440,9 @@ KernelCost KernelCostQuery::price(DistributedKernelOp kernel,
   bool cached = entry.has_value();
   if (!entry) {
     if (std::optional<KernelCost> term =
-            priceCommunicatingTermKernel(kernel, reading))
+            priceCommunicatingTermKernel(kernel, reading, mesh))
       return *term;
-    FailureOr<std::string> textKey = lower(kernel, reading);
+    FailureOr<std::string> textKey = lower(kernel, reading, mesh);
     entry = failed(textKey)
                 ? CostCache::StructuralEntry{std::nullopt, errors.str()}
                 : CostCache::StructuralEntry{std::move(*textKey), ""};

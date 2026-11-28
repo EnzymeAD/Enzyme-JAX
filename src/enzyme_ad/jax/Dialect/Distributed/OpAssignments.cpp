@@ -1,5 +1,6 @@
 #include "OpAssignments.h"
 
+#include "ChunkAxis.h"
 #include "Utilities.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
@@ -130,6 +131,44 @@ namespace {
 // Mesh digits
 //===----------------------------------------------------------------------===//
 
+// The basis of `meshOp`, named `symbol`, cut at the borders of
+// `physicalFactors`, which all lie on it. Fails, with an error on `anchor`,
+// when the factors on an axis don't nest.
+FailureOr<MeshBasis> buildMeshBasis(Operation *anchor, PhysicalMeshOp meshOp,
+                                    FlatSymbolRefAttr symbol,
+                                    ArrayRef<SlotFactor> physicalFactors) {
+  TermMesh mesh;
+  mesh.symbol = symbol;
+  SmallVector<uint64_t> axisExtents;
+  for (PhysicalCommAxisType axisType : getPhysicalAxes(meshOp))
+    axisExtents.push_back(axisType.getExtent());
+  SmallVector<axis::AtomFactor> atomFactors;
+  for (const SlotFactor &factor : physicalFactors)
+    if (factor.extent > 1)
+      atomFactors.push_back(
+          {factor.axis, (uint64_t)factor.extent, (uint64_t)factor.stride});
+  FailureOr<axis::CommonAtoms> atoms =
+      axis::computeCommonAtoms(axisExtents, atomFactors);
+  if (failed(atoms))
+    return anchor->emitError()
+           << "the factors on a physical axis don't nest, so the axis has no "
+              "common digits";
+  SmallVector<SmallVector<int64_t>> digitOfAtom;
+  for (size_t axisIndex = 0; axisIndex < axisExtents.size(); ++axisIndex) {
+    SmallVector<int64_t> &digits = digitOfAtom.emplace_back();
+    for (const axis::AxisAtom &atom : atoms->atomsOf(axisIndex)) {
+      if (atom.extent == 1) {
+        digits.push_back(-1);
+        continue;
+      }
+      digits.push_back(mesh.digits.size());
+      mesh.digits.push_back(
+          MeshDigit{axisIndex, (int64_t)atom.stride, (int64_t)atom.extent});
+    }
+  }
+  return MeshBasis{std::move(mesh), std::move(*atoms), std::move(digitOfAtom)};
+}
+
 // The mesh that `physicalFactors` live on, with each physical axis cut at the
 // borders of every factor over it. The atoms of extent above 1 become digits.
 //
@@ -161,35 +200,7 @@ FailureOr<MeshBasis> buildMesh(Operation *anchor,
     meshOp = *unique;
     mesh.symbol = FlatSymbolRefAttr::get(meshOp.getSymNameAttr());
   }
-
-  SmallVector<uint64_t> axisExtents;
-  for (PhysicalCommAxisType axisType : getPhysicalAxes(meshOp))
-    axisExtents.push_back(axisType.getExtent());
-  SmallVector<axis::AtomFactor> atomFactors;
-  for (const SlotFactor &factor : physicalFactors)
-    if (factor.extent > 1)
-      atomFactors.push_back(
-          {factor.axis, (uint64_t)factor.extent, (uint64_t)factor.stride});
-  FailureOr<axis::CommonAtoms> atoms =
-      axis::computeCommonAtoms(axisExtents, atomFactors);
-  if (failed(atoms))
-    return anchor->emitError()
-           << "the factors on a physical axis don't nest, so the axis has no "
-              "common digits";
-  SmallVector<SmallVector<int64_t>> digitOfAtom;
-  for (size_t axisIndex = 0; axisIndex < axisExtents.size(); ++axisIndex) {
-    SmallVector<int64_t> &digits = digitOfAtom.emplace_back();
-    for (const axis::AxisAtom &atom : atoms->atomsOf(axisIndex)) {
-      if (atom.extent == 1) {
-        digits.push_back(-1);
-        continue;
-      }
-      digits.push_back(mesh.digits.size());
-      mesh.digits.push_back(
-          MeshDigit{axisIndex, (int64_t)atom.stride, (int64_t)atom.extent});
-    }
-  }
-  return MeshBasis{std::move(mesh), std::move(*atoms), std::move(digitOfAtom)};
+  return buildMeshBasis(anchor, meshOp, mesh.symbol, physicalFactors);
 }
 
 } // namespace
@@ -330,6 +341,27 @@ FailureOr<KernelReading> meshFromKernel(DistributedKernelOp kernel,
   if (failed(mesh))
     return failure();
   return KernelReading{kernel, std::move(slots), std::move(*mesh)};
+}
+
+KernelReading readingOnChunkAxis(const KernelReading &reading, size_t slot,
+                                 size_t factor, PhysicalMeshOp chunkMesh) {
+  std::optional<size_t> chunkAxis = getChunkAxis(chunkMesh);
+  assert(chunkAxis && "the chunk is held on a mesh copy with a chunk axis");
+  SmallVector<SlotFactors> slots = reading.slots;
+  SlotFactor &chunked = slots[slot][factor];
+  assert(chunked.kind == Kind::DeviceLocal &&
+         chunked.extent ==
+             (int64_t)getPhysicalAxes(chunkMesh)[*chunkAxis].getExtent() &&
+         "the chunk digit is a device-local factor of the chunk's extent");
+  chunked = SlotFactor{Kind::Physical, chunked.extent, reading.mesh.mesh.symbol,
+                       *chunkAxis, /*stride=*/1};
+  SmallVector<SlotFactor> physical;
+  appendPhysical(slots, physical);
+  FailureOr<MeshBasis> mesh = buildMeshBasis(
+      reading.kernel, chunkMesh, reading.mesh.mesh.symbol, physical);
+  assert(succeeded(mesh) &&
+         "the chunk axis holds one factor, which covers it whole");
+  return KernelReading{reading.kernel, std::move(slots), std::move(*mesh)};
 }
 
 FailureOr<TermAssignment> assignmentFromIR(Operation *op,

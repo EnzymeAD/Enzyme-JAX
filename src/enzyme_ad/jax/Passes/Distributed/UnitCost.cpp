@@ -9,6 +9,7 @@
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/Support/FormatVariadic.h"
 
+#include "src/enzyme_ad/jax/Dialect/Distributed/ChunkAxis.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Lookup.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/TermLowering.h"
@@ -801,14 +802,15 @@ FailureOr<double> KernelCostQuery::lowerTerm(
     *parts = std::move(*emitted);
   }
   TermPieces cut = cutAtCollectives(std::move(*lowered), Placement::Latest);
-  return priceCut(cut, op, dumpStem, kernelTextKeys, pieces);
+  return priceCut(cut, op, setup.mesh, dumpStem, kernelTextKeys, pieces);
 }
 
 FailureOr<double> KernelCostQuery::priceCut(
-    TermPieces &cut, Operation *op, llvm::StringRef dumpStem,
-    SmallVectorImpl<std::string> *kernelTextKeys,
+    TermPieces &cut, Operation *op, PhysicalMeshOp mesh,
+    llvm::StringRef dumpStem, SmallVectorImpl<std::string> *kernelTextKeys,
     std::shared_ptr<const std::vector<CostCache::UnitEntry::Piece>> *pieces) {
-  SmallVector<PhysicalCommAxisType> physicalAxes = getPhysicalAxes(setup.mesh);
+  SmallVector<PhysicalCommAxisType> physicalAxes = getPhysicalAxes(mesh);
+  std::optional<size_t> chunkAxis = getChunkAxis(mesh);
   SmallVector<std::string> forms, keys;
   auto priceKernel = [&](ModuleOp kernel) -> FailureOr<double> {
     if (failed(simplifier(kernel)))
@@ -839,6 +841,8 @@ FailureOr<double> KernelCostQuery::priceCut(
     std::optional<NormalizedCollective> form =
         normalizeCollective(collective->op, physicalAxes, reason);
     assert(form && "a lowering emits atomic collectives, which normalize");
+    if (chunkAxis)
+      form = withoutChunkAxis(std::move(*form), *chunkAxis);
     bool cached;
     CostCache::CollectiveEntry priced =
         priceNormalized(*form, meshParams, op->getContext(), cached);
@@ -895,7 +899,8 @@ KernelCostQuery::termPieces(const GrammarKindEntry &entry, Operation *op,
 
 std::optional<KernelCost>
 KernelCostQuery::priceCommunicatingTermKernel(DistributedKernelOp kernel,
-                                              const KernelReading &reading) {
+                                              const KernelReading &reading,
+                                              PhysicalMeshOp mesh) {
   if (!isTermKernel(kernel))
     return std::nullopt;
   auto term = *kernel.getBody().front().getOps<TermOp>().begin();
@@ -912,7 +917,7 @@ KernelCostQuery::priceCommunicatingTermKernel(DistributedKernelOp kernel,
   if (failed(assignment))
     return rejected();
   FailureOr<LoweredTerm> lowered =
-      lowerTermPerDevice(*entry, term, *assignment, setup.mesh);
+      lowerTermPerDevice(*entry, term, *assignment, mesh);
   if (failed(lowered))
     return rejected();
   TermPieces cut = cutAtCollectives(std::move(*lowered), Placement::Latest);
@@ -920,7 +925,8 @@ KernelCostQuery::priceCommunicatingTermKernel(DistributedKernelOp kernel,
   // glue in one kernel.
   if (!cut.source)
     return std::nullopt;
-  FailureOr<double> latency = priceCut(cut, term, /*dumpStem=*/"term-kernel",
+  FailureOr<double> latency = priceCut(cut, term, mesh,
+                                       /*dumpStem=*/"term-kernel",
                                        /*kernelTextKeys=*/nullptr,
                                        /*pieces=*/nullptr);
   if (failed(latency))

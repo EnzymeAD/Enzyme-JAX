@@ -1313,6 +1313,12 @@ def PrintKernelCostsPass
 
     A kernel marked distributed.derivation_unit is priced from the plan the
     unit-plans option names, as the search would price it.
+
+    A kernel carrying `distributed.kernel_chunk = {slot = s, factor = f}` is
+    priced as one chunk along factor `f` (major-first) of its slot `s`, a
+    device-local factor whose extent is the chunk count: lowered alone on a
+    copy of the mesh with a chunk axis holding that factor (see ChunkAxis.h).
+    Its remark's slots are the chunk's, the factor a mesh digit.
   }];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
@@ -1323,7 +1329,8 @@ def PrintKernelCostsPass
     Option<"unitPlans", "unit-plans", "std::string", "\"fixed\"", "Where a derivation unit's plan comes from: 'fixed', 'explored', 'guide' or 'sparse' (see distributed-search-strategies). Under 'guide' each unit is solved by its guide store at the mesh's own links (the plan search's finishing pricing), at finish-level within unit-budget-doublings. Under 'sparse' each unit is priced by the first answer of a sparse deriver of its own at the mesh's own links, within unit-budget-doublings; the remark names its segment plan. Default: fixed">,
     Option<"checkUnitPrices", "check-unit-prices", "bool", "false", "Under unit-plans=explored, guide or sparse, check each unit's price against its plan priced part by part (see distributed-search-strategies); under sparse, its segment plan priced afresh. Default: false">,
     Option<"finishLevel", "finish-level", "unsigned", "1", "Under unit-plans=guide: the guide store's effort, 1 or 2 (see distributed-search-strategies). Default: 1">,
-    Option<"unitBudgetDoublings", "unit-budget-doublings", "int", "1", "Under unit-plans=guide or sparse: a unit's byte budget is its unreplicated tile times 2^r, floored and widened as in distributed-search-strategies; below 0 every unit refuses. Within -62 to 62. Default: 1">
+    Option<"unitBudgetDoublings", "unit-budget-doublings", "int", "1", "Under unit-plans=guide or sparse: a unit's byte budget is its unreplicated tile times 2^r, floored and widened as in distributed-search-strategies; below 0 every unit refuses. Within -62 to 62. Default: 1">,
+    Option<"dumpKernelModulesTo", "dump-kernel-modules-to", "std::string", "\"\"", "If non-empty, write each kernel module lowered on a cache miss, simplified, as a new file under this directory (see KernelCostQuery). Default: \"\"">
   ];
   let statistics = [
     Statistic<"numKernelQueryHits", "kernel-query-hits",
@@ -1382,6 +1389,15 @@ def LowerGrammarTermPass
     lowering (partsOf). The PhysicalMesh is erased from the output unless the
     lowering left other distributed ops, such as the collectives of a relayout
     or a held srt_swap, which `lower-collectives` lowers to StableHLO.
+
+    A term also carrying `distributed.term_chunk` (see parseChunk) is lowered
+    as one chunk `j` of `k` along the digit the attribute names on each
+    tensor, which must be independent (termChunkRejection): on a copy of the
+    mesh with a chunk axis holding that digit (see ChunkAxis.h), the
+    per-device program reading the partition id `id·k + j`. `@main` then
+    takes and returns chunk `j`'s tensors, and a mesh the lowering's
+    collectives still name is the chunk mesh. `print-parts`, `check-parts`
+    and `lower-collectives` reject a chunk.
   }];
   let dependentDialects = [
     "enzyme::distributed::DistributedDialect",

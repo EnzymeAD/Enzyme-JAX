@@ -133,6 +133,14 @@ SmallVector<SlotFactors> getShardingFactors(const KernelReading &reading,
 FailureOr<KernelReading> meshFromKernel(DistributedKernelOp kernel,
                                         SlotResolver resolve = readSlotFactors);
 
+// `reading` with the device-local factor `factor` of slot `slot` held by the
+// chunk axis of `chunkMesh` instead: the reading a chunk of the kernel is
+// lowered at (see ChunkAxis.h). `chunkMesh` is withChunkAxis of the reading's
+// mesh at the factor's extent. The result's mesh basis is cut on the copy, so
+// its mesh digits are the copy's, the chunk digit last.
+KernelReading readingOnChunkAxis(const KernelReading &reading, size_t slot,
+                                 size_t factor, PhysicalMeshOp chunkMesh);
+
 // The assignment of `op`, the kernel of `reading` or an op in its body.
 // - The kernel itself: inputs are its arguments and outputs its yielded values,
 //   at the shape of the body's block arguments and yield (the global shape),

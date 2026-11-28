@@ -3,6 +3,11 @@
 // global-shaped entry that XLA compiles with SPMD partitioning, so the result
 // can be run on virtual devices and compared with the global operator.
 //
+// A term carrying a `distributed.term_chunk` attribute is lowered as one chunk
+// (ChunkAxis.h): on a copy of its mesh with a chunk axis, the per-device
+// program reading the partition id `id·k + j`, behind an entry whose global
+// tensors are chunk `j`'s.
+//
 // The export is built here rather than through distributed-to-stablehlo, which
 // takes a lowered DistributedFunction whose boundary is described by factor
 // groups and must not interleave a held digit under a local one. A term's
@@ -18,9 +23,11 @@
 #include "mlir/Dialect/Utils/IndexingUtils.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/ChunkAxis.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/TermLowering.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/ChunkClasses.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/DistributedToStablehlo.h"
 #include "src/enzyme_ad/jax/Utils.h"
 
@@ -32,6 +39,7 @@ namespace mlir::enzyme::distributed {
 namespace {
 
 constexpr StringLiteral kAssignmentAttrName = "distributed.term_assignment";
+constexpr StringLiteral kChunkAttrName = "distributed.term_chunk";
 constexpr StringLiteral kPerDeviceEntryName = "main_per_device";
 
 //===----------------------------------------------------------------------===//
@@ -239,6 +247,89 @@ LogicalResult verifyParts(const GrammarKindEntry &entry, GrammarTermOp term,
 }
 
 //===----------------------------------------------------------------------===//
+// The chunk
+//===----------------------------------------------------------------------===//
+
+// Which chunk of the term to lower, and along which digit.
+struct ChunkRequest {
+  TermChunk chunk;
+  // The chunk coordinate `j`, below the chunk's extent.
+  int64_t index;
+};
+
+// Reads the `distributed.term_chunk` attribute on `term`, whose assignment is
+// `assignment`:
+//
+//   {extent = k, index = j,
+//    inputs = [array<i64: dimension, digit> | array<i64>, ...],
+//    outputs = [...]}
+//
+// with one entry per tensor of the assignment: the place of the chunk digit,
+// or empty for a tensor that doesn't carry it. termChunkRejection checks that
+// the chunk is independent.
+FailureOr<ChunkRequest> parseChunk(GrammarTermOp term, Attribute attribute,
+                                   const TermAssignment &assignment) {
+  auto dictionary = dyn_cast<DictionaryAttr>(attribute);
+  if (!dictionary)
+    return term.emitError() << kChunkAttrName << " must be a dictionary";
+  ChunkRequest request;
+  auto extent = dictionary.getAs<IntegerAttr>("extent");
+  if (!extent || extent.getInt() < 2)
+    return term.emitError()
+           << "the chunk needs an integer `extent` of at least 2";
+  request.chunk.extent = extent.getInt();
+  auto index = dictionary.getAs<IntegerAttr>("index");
+  if (!index || index.getInt() < 0 || index.getInt() >= request.chunk.extent)
+    return term.emitError()
+           << "the chunk needs an integer `index` below its extent";
+  request.index = index.getInt();
+  for (bool isOutput : {false, true}) {
+    ArrayRef<TensorAssignment> tensors =
+        isOutput ? assignment.outputs : assignment.inputs;
+    StringRef name = isOutput ? "outputs" : "inputs";
+    auto entries = dictionary.getAs<ArrayAttr>(name);
+    if (!entries || entries.size() != tensors.size())
+      return term.emitError()
+             << "the chunk needs `" << name << "`, one entry per tensor";
+    SmallVector<std::optional<DigitPlace>> &places =
+        isOutput ? request.chunk.outputs : request.chunk.inputs;
+    for (auto [position, entry, tensor] : llvm::enumerate(entries, tensors)) {
+      auto pair = dyn_cast<DenseI64ArrayAttr>(entry);
+      if (pair && pair.empty()) {
+        places.push_back(std::nullopt);
+        continue;
+      }
+      if (!pair || pair.size() != 2 || pair[0] < 0 ||
+          pair[0] >= (int64_t)tensor.dims.size() || pair[1] < 0 ||
+          pair[1] >= (int64_t)tensor.dims[pair[0]].size())
+        return term.emitError()
+               << "the chunk's entry for "
+               << getTensorPositionName(isOutput, position)
+               << " must be empty or (dimension, digit) naming a digit of "
+                  "its tensor";
+      places.push_back(DigitPlace{pair[0], pair[1]});
+    }
+  }
+  return request;
+}
+
+// `assignment` with each chunk digit of `chunk` at extent 1: the tensors one
+// chunk reads and writes, on the real mesh.
+TermAssignment chunkTensors(const TermAssignment &assignment,
+                            const TermChunk &chunk) {
+  TermAssignment tensors = assignment;
+  auto shrink = [](TensorAssignment &tensor, std::optional<DigitPlace> place) {
+    if (place)
+      tensor.dims[place->dimension][place->digit] = 1;
+  };
+  for (auto [tensor, place] : llvm::zip_equal(tensors.inputs, chunk.inputs))
+    shrink(tensor, place);
+  for (auto [tensor, place] : llvm::zip_equal(tensors.outputs, chunk.outputs))
+    shrink(tensor, place);
+  return tensors;
+}
+
+//===----------------------------------------------------------------------===//
 // The global entry
 //===----------------------------------------------------------------------===//
 
@@ -361,12 +452,26 @@ Value transposeBy(OpBuilder &builder, Location loc, Value value,
 // Turns the partition id argument at `position` of a lowered term
 // (lowerTermPerDevice) back into a stablehlo.partition_id at the start of its
 // body: @main passes the per-device entry only the local tiles, and each
-// device reads its own id.
-void readPartitionIdInBody(func::FuncOp function, unsigned position) {
+// device reads its own id. Lowering chunk `j` of `k`, the argument is
+// `id·k + j`, as ChunkAxis.h numbers the chunk mesh.
+void readPartitionIdInBody(func::FuncOp function, unsigned position,
+                           const ChunkRequest *chunk) {
   Block &body = function.getBody().front();
   OpBuilder builder = OpBuilder::atBlockBegin(&body);
-  Value partitionId =
-      builder.create<stablehlo::PartitionIdOp>(function.getLoc());
+  Location loc = function.getLoc();
+  Value partitionId = builder.create<stablehlo::PartitionIdOp>(loc);
+  if (chunk) {
+    auto type = cast<RankedTensorType>(partitionId.getType());
+    auto constant = [&](int64_t value) -> Value {
+      return builder.create<stablehlo::ConstantOp>(
+          loc, DenseIntElementsAttr::get(
+                   type, APInt(type.getElementTypeBitWidth(), value)));
+    };
+    Value extent = constant(chunk->chunk.extent);
+    Value scaled = builder.create<stablehlo::MulOp>(loc, partitionId, extent);
+    Value index = constant(chunk->index);
+    partitionId = builder.create<stablehlo::AddOp>(loc, scaled, index);
+  }
   body.getArgument(position).replaceAllUsesWith(partitionId);
   body.eraseArgument(position);
   function.setType(builder.getFunctionType(body.getArgumentTypes(),
@@ -449,7 +554,45 @@ struct LowerGrammarTermPass
              << "the kind " << term.getKind() << " is not registered";
     if (entry->verify && failed(verifyGrammarKind(term, *entry)))
       return failure();
-    if (entry->admits && !entry->admits(term, *assignment))
+
+    PhysicalMeshOp mesh = getAssignmentMesh(term, *assignment);
+    if (mesh->hasAttr(kChunkAxisAttrName))
+      return mesh.emitError()
+             << "a program's mesh can't carry " << kChunkAxisAttrName
+             << ", which marks a kernel's chunk mesh";
+    // What is lowered: the term's assignment on its mesh, or one chunk's on a
+    // chunk mesh.
+    std::optional<ChunkRequest> chunk;
+    OwningOpRef<PhysicalMeshOp> chunkMesh;
+    TermAssignment lowered = *assignment;
+    if (Attribute attribute = term->getAttr(kChunkAttrName)) {
+      FailureOr<ChunkRequest> parsed = parseChunk(term, attribute, *assignment);
+      if (failed(parsed))
+        return failure();
+      chunk = std::move(*parsed);
+      // Parts are read on the mesh the assignment names, which a chunk's
+      // assignment doesn't match, and lowered collectives would form groups
+      // over the chunk axis's devices, which don't exist.
+      if (printParts || checkParts)
+        return term.emitError()
+               << "print-parts and check-parts don't read a chunk's parts";
+      if (lowerCollectives)
+        return term.emitError() << "lowering a chunk's collectives is not "
+                                   "implemented: they name the chunk axis";
+      if (std::optional<std::string> rejection = lns::termChunkRejection(
+              *entry, term.getRoles(), term.getParamsAttr(), *assignment,
+              chunk->chunk))
+        return term.emitError()
+               << "the chunk is not independent: " << *rejection;
+      FailureOr<OwningOpRef<PhysicalMeshOp>> copy =
+          withChunkAxis(mesh, chunk->chunk.extent);
+      if (failed(copy))
+        return failure();
+      chunkMesh = std::move(*copy);
+      lowered = chunkTermAssignment(*assignment, chunk->chunk,
+                                    *getChunkAxis(*chunkMesh));
+    }
+    if (entry->admits && !entry->admits(term, lowered))
       return term.emitError() << "the kind's base case does not admit this "
                                  "assignment";
     if (printParts) {
@@ -463,18 +606,20 @@ struct LowerGrammarTermPass
     if (checkParts && failed(verifyParts(*entry, term, *assignment, mutate)))
       return failure();
 
-    PhysicalMeshOp mesh = getAssignmentMesh(term, *assignment);
     SmallVector<PhysicalCommAxisType> physicalAxes = getPhysicalAxes(mesh);
     uint64_t deviceCount = getDenseDeviceCount(physicalAxes);
 
+    // The global tensors @main takes and returns, on the real mesh.
+    TermAssignment global =
+        chunk ? chunkTensors(*assignment, chunk->chunk) : *assignment;
     auto [inputElementTypes, outputElementTypes] = getElementTypes(term);
     SmallVector<Boundary, 2> inputBoundaries, outputBoundaries;
-    for (const TensorAssignment &tensor : assignment->inputs)
-      inputBoundaries.push_back(getBoundary(tensor, assignment->mesh,
-                                            physicalAxes, deviceCount, false));
-    for (const TensorAssignment &tensor : assignment->outputs)
-      outputBoundaries.push_back(getBoundary(
-          tensor, assignment->mesh, physicalAxes, deviceCount, exposeReplicas));
+    for (const TensorAssignment &tensor : global.inputs)
+      inputBoundaries.push_back(
+          getBoundary(tensor, global.mesh, physicalAxes, deviceCount, false));
+    for (const TensorAssignment &tensor : global.outputs)
+      outputBoundaries.push_back(getBoundary(tensor, global.mesh, physicalAxes,
+                                             deviceCount, exposeReplicas));
 
     // Everything the module held but the mesh, for erasing once lowered.
     SmallVector<Operation *> previous;
@@ -485,16 +630,17 @@ struct LowerGrammarTermPass
     OpBuilder builder(context);
     builder.setInsertionPointToEnd(module.getBody());
     Location loc = term.getLoc();
-    FailureOr<LoweredTerm> lowered =
-        lowerTermPerDevice(*entry, term, *assignment, mesh);
-    if (failed(lowered))
+    FailureOr<LoweredTerm> loweredTerm = lowerTermPerDevice(
+        *entry, term, lowered, chunkMesh ? *chunkMesh : mesh);
+    if (failed(loweredTerm))
       return term.emitError() << "lowering the term failed";
-    func::FuncOp perDevice = lowered->function;
+    func::FuncOp perDevice = loweredTerm->function;
     perDevice->remove();
     module.getBody()->push_back(perDevice);
     perDevice.setSymName(kPerDeviceEntryName);
     perDevice.setPrivate();
-    readPartitionIdInBody(perDevice, lowered->numInputs);
+    readPartitionIdInBody(perDevice, loweredTerm->numInputs,
+                          chunk ? &*chunk : nullptr);
     if (mutate == "lowering") {
       Operation *returnOp = perDevice.getBody().front().getTerminator();
       OpBuilder mutation(returnOp);
@@ -507,10 +653,10 @@ struct LowerGrammarTermPass
 
     SmallVector<Type> globalInputs, globalOutputs;
     for (auto [tensor, element] :
-         llvm::zip_equal(assignment->inputs, inputElementTypes))
+         llvm::zip_equal(global.inputs, inputElementTypes))
       globalInputs.push_back(getGlobalType(tensor, element));
     for (auto [tensor, element, boundary] : llvm::zip_equal(
-             assignment->outputs, outputElementTypes, outputBoundaries)) {
+             global.outputs, outputElementTypes, outputBoundaries)) {
       RankedTensorType type = getGlobalType(tensor, element);
       if (boundary.replicas > 1) {
         SmallVector<int64_t> shape{boundary.replicas};
@@ -588,8 +734,14 @@ struct LowerGrammarTermPass
       meshInUse |=
           isa<DistributedDialect>(op->getDialect()) && !isa<PhysicalMeshOp>(op);
     });
-    if (!meshInUse)
+    // The collectives a chunk's lowering left name the chunk mesh, which takes
+    // the mesh's place under the same symbol.
+    if (meshInUse && chunkMesh) {
+      OpBuilder(mesh).clone(**chunkMesh);
       mesh->erase();
+    } else if (!meshInUse) {
+      mesh->erase();
+    }
     module->setAttr("mhlo.num_partitions",
                     builder.getI32IntegerAttr(deviceCount));
     module->setAttr("mhlo.num_replicas", builder.getI32IntegerAttr(1));

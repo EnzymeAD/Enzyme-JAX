@@ -475,8 +475,23 @@ public:
   // null `fingerprint` is built here, on every call. A term kernel whose term
   // communicates is priced through its term's cut instead
   // (priceCommunicatingTermKernel).
+  //
+  // A non-null `loweringMesh` prices one chunk of the kernel (ChunkAxis.h): it
+  // is the chunk mesh (withChunkAxis) the kernel is lowered on in place of the
+  // setup's, on which `reading` holds the chunk digit (readingOnChunkAxis).
+  // The kernel must be independent along that digit (kernelChunkRejection):
+  // nothing here checks it, and builds without assertions would price a
+  // collective over the chunk axis as if it didn't communicate.
+  // - The structural key names digits by first appearance and ignores which
+  //   axis holds them, so a chunk shares its entry with the kernel holding
+  //   that digit on a real axis.
+  // - The collectives of a communicating term kernel are priced without their
+  //   chunk-axis atoms, at the chunk's payload on the real mesh.
+  // - A derivation unit is never priced on a chunk mesh: its terms are
+  //   chunked one by one.
   KernelCost price(DistributedKernelOp kernel, const KernelReading &reading,
-                   const KernelFingerprint *fingerprint = nullptr);
+                   const KernelFingerprint *fingerprint = nullptr,
+                   PhysicalMeshOp loweringMesh = {});
 
   // The latency of the base case of `entry` lowered on `op` at `assignment`.
   // A local lowering is priced as one kernel module. A lowering that
@@ -552,29 +567,33 @@ private:
   annotatedLatency(ModuleOp simplifiedKernelModule,
                    SmallVectorImpl<std::string> *textKeys = nullptr);
 
-  // Lowers `kernel` at `reading` in a scratch module and annotates it through
-  // the text level, returning the text key of its simplified module. Fails with
-  // errors emitted when the kernel can't be lowered or annotated.
+  // Lowers `kernel` at `reading` in a scratch module holding a clone of
+  // `mesh` and annotates it through the text level, returning the text key of
+  // its simplified module. Fails with errors emitted when the kernel can't be
+  // lowered or annotated.
   FailureOr<std::string> lower(DistributedKernelOp kernel,
-                               const KernelReading &reading);
+                               const KernelReading &reading,
+                               PhysicalMeshOp mesh);
 
-  // lowerTerm's price of `cut`, the cut of the term `op`, with its
-  // `kernelTextKeys` and `pieces`.
+  // lowerTerm's price of `cut`, the cut of the term `op` lowered on `mesh`,
+  // with its `kernelTextKeys` and `pieces`. On a chunk mesh each collective is
+  // priced without its chunk-axis atoms (withoutChunkAxis).
   FailureOr<double> priceCut(
-      TermPieces &cut, Operation *op, llvm::StringRef dumpStem,
-      SmallVectorImpl<std::string> *kernelTextKeys,
+      TermPieces &cut, Operation *op, PhysicalMeshOp mesh,
+      llvm::StringRef dumpStem, SmallVectorImpl<std::string> *kernelTextKeys,
       std::shared_ptr<const std::vector<CostCache::UnitEntry::Piece>> *pieces);
 
-  // The cost of `kernel` at `reading` when it is a term kernel whose term
-  // communicates; none for any other kernel, which `lower` lowers. The
-  // per-device lowering cuts such a kernel into several kernels and
-  // collectives, which one kernel module can't hold, so the term is priced as
-  // a unit's kind term is (lowerTerm), with its glue free as there. The cost
-  // is not cached at the structural level, whose entries name one kernel
-  // module.
+  // The cost of `kernel` at `reading`, lowered on `mesh`, when it is a term
+  // kernel whose term communicates; none for any other kernel, which `lower`
+  // lowers. The per-device lowering cuts such a kernel into several kernels
+  // and collectives, which one kernel module can't hold, so the term is
+  // priced as a unit's kind term is (lowerTerm), with its glue free as there.
+  // The cost is not cached at the structural level, whose entries name one
+  // kernel module.
   std::optional<KernelCost>
   priceCommunicatingTermKernel(DistributedKernelOp kernel,
-                               const KernelReading &reading);
+                               const KernelReading &reading,
+                               PhysicalMeshOp mesh);
 
   // The cost of the derivation unit `kernel`: its plan at the contract its
   // body op reads at `reading` (choosePlan), each term priced like a kernel,

@@ -114,6 +114,27 @@ enum class DigitRole : uint8_t {
 // Per tensor position (inputs, then outputs), per dimension, per digit.
 using TermDigitRoles = SmallVector<SmallVector<SmallVector<DigitRole>>>;
 
+// Where a digit of a term's tensor lies among the term's operator axes.
+struct DigitOnAxes {
+  // Whether the digit's dimension is past the roles' own: a batch dimension,
+  // on no operator axis.
+  bool inBatchDimension = false;
+  // The operator axes whose index ranges the digit's own overlaps within its
+  // dimension, major-first.
+  SmallVector<int64_t> axes;
+  // When the digit lies inside one operator axis and nests in it (its stride
+  // in the dimension is a multiple of the axis's): its stride within it.
+  std::optional<uint64_t> strideInAxis;
+};
+
+// Per dimension and digit of `tensor` (the tensor at `position` among the
+// inputs or outputs of a term with `roles`), where the digit lies among the
+// operator axes. A digit and an operator axis are ranges of the dimension's
+// index space, and the digit lies on the axes whose ranges its own overlaps.
+SmallVector<SmallVector<DigitOnAxes>>
+digitAxesOf(OperatorAxesAttr roles, bool isOutput, int64_t position,
+            const TensorAssignment &tensor);
+
 // The digit roles of `assignment`, a term's assignment whose tensors lay out
 // `roles`' dimensions first, any further dimension being a batch dimension.
 // `shardingTypes` has one entry per operator axis of `roles` (shardingTypesOf),

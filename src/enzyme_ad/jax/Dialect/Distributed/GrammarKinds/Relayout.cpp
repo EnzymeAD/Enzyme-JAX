@@ -1,6 +1,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/ChunkAxis.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/CollectiveAtoms.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 
@@ -229,6 +230,23 @@ private:
   }
 };
 
+// Whether `collective`, built on `mesh`, leaves the mesh's chunk axis
+// (ChunkAxis.h) alone; true for a mesh without one. A chunk digit is never
+// communicated over, so a base case lowering a chunk only ever names the chunk
+// axis as a digit that stays put.
+[[maybe_unused]] bool
+collectiveLeavesChunkAxisAlone(DistributedCollectiveOp collective,
+                               PhysicalMeshOp mesh,
+                               ArrayRef<PhysicalCommAxisType> physicalAxes) {
+  std::optional<size_t> chunkAxis = getChunkAxis(mesh);
+  if (!chunkAxis)
+    return true;
+  std::string reason;
+  std::optional<NormalizedCollective> form =
+      normalizeCollective(collective, physicalAxes, reason);
+  return form && leavesChunkAxisAlone(*form, *chunkAxis);
+}
+
 } // namespace
 
 FailureOr<Value>
@@ -300,6 +318,9 @@ buildRelayoutCollective(OpBuilder &builder, Location loc, PhysicalMeshOp mesh,
       atomic.reductionGroups, atomic.mapping, outputType);
   eraseDraft();
   cloneReductionBodies(created.collective);
+  assert(
+      collectiveLeavesChunkAxisAlone(created.collective, mesh, physicalAxes) &&
+      "no collective communicates over a chunk axis");
   return created.await.getValue();
 }
 

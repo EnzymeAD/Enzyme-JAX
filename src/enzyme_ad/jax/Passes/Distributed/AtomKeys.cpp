@@ -171,6 +171,47 @@ LinkClasses linkClassesOf(const MeshCostParams &params, const TermMesh &mesh) {
   return classes;
 }
 
+SmallVector<SmallVector<DigitOnAxes>>
+digitAxesOf(OperatorAxesAttr roles, bool isOutput, int64_t position,
+            const TensorAssignment &tensor) {
+  ArrayRef<sdy::DimMappingAttr> mapped =
+      roles.getMappings(isOutput)[position].getDimMappings();
+  SmallVector<SmallVector<DigitOnAxes>> dimensions;
+  for (auto [dimension, digits] : llvm::enumerate(tensor.dims)) {
+    auto &digitsOfDimension = dimensions.emplace_back();
+    if (dimension >= mapped.size()) {
+      digitsOfDimension.assign(digits.size(),
+                               DigitOnAxes{/*inBatchDimension=*/true, {}, {}});
+      continue;
+    }
+    ArrayRef<int64_t> axes = mapped[dimension].getFactorIndices();
+    SmallVector<uint64_t> axisExtents =
+        llvm::map_to_vector(axes, [&](int64_t axis) -> uint64_t {
+          return roles.getAxisExtent(axis);
+        });
+    SmallVector<uint64_t> axisStrides = axis::digitStrides(axisExtents);
+    SmallVector<uint64_t> digitExtents(digits.begin(), digits.end());
+    SmallVector<uint64_t> digitStrides = axis::digitStrides(digitExtents);
+    for (size_t digit = 0; digit < digits.size(); ++digit) {
+      uint64_t low = digitStrides[digit];
+      uint64_t high = low * digitExtents[digit];
+      DigitOnAxes &onAxes = digitsOfDimension.emplace_back();
+      for (size_t index = 0; index < axes.size(); ++index) {
+        uint64_t axisLow = axisStrides[index];
+        uint64_t axisHigh = axisLow * axisExtents[index];
+        if (low >= axisHigh || axisLow >= high)
+          continue;
+        onAxes.axes.push_back(axes[index]);
+        if (low >= axisLow && high <= axisHigh && low % axisLow == 0)
+          onAxes.strideInAxis = low / axisLow;
+      }
+      if (onAxes.axes.size() != 1)
+        onAxes.strideInAxis.reset();
+    }
+  }
+  return dimensions;
+}
+
 TermDigitRoles termDigitRoles(OperatorAxesAttr roles,
                               ArrayRef<AxisShardingType> shardingTypes,
                               ArrayRef<int64_t> batchAxes,
@@ -185,42 +226,20 @@ TermDigitRoles termDigitRoles(OperatorAxesAttr roles,
     ArrayRef<TensorAssignment> tensors =
         isOutput ? assignment.outputs : assignment.inputs;
     for (auto [position, tensor] : llvm::enumerate(tensors)) {
-      ArrayRef<sdy::DimMappingAttr> mapped =
-          roles.getMappings(isOutput)[position].getDimMappings();
       auto &dimensions = digitRoles.emplace_back();
-      for (auto [dimension, digits] : llvm::enumerate(tensor.dims)) {
+      for (ArrayRef<DigitOnAxes> digits :
+           digitAxesOf(roles, isOutput, position, tensor)) {
         auto &digitRolesOfDimension = dimensions.emplace_back();
-        if (dimension >= mapped.size()) {
-          digitRolesOfDimension.assign(digits.size(), DigitRole::Batch);
-          continue;
-        }
-        // A digit and an operator axis are ranges of the dimension's index
-        // space; the digit lies on the axes whose ranges its own overlaps.
-        ArrayRef<int64_t> axes = mapped[dimension].getFactorIndices();
-        SmallVector<uint64_t> axisExtents =
-            llvm::map_to_vector(axes, [&](int64_t axis) -> uint64_t {
-              return roles.getAxisExtent(axis);
-            });
-        SmallVector<uint64_t> axisStrides = axis::digitStrides(axisExtents);
-        SmallVector<uint64_t> digitExtents(digits.begin(), digits.end());
-        SmallVector<uint64_t> digitStrides = axis::digitStrides(digitExtents);
-        for (size_t digit = 0; digit < digits.size(); ++digit) {
-          uint64_t low = digitStrides[digit];
-          uint64_t high = low * digitExtents[digit];
-          bool anyAxis = false, allBatch = true, anyCommunicates = false;
-          for (size_t index = 0; index < axes.size(); ++index) {
-            uint64_t axisLow = axisStrides[index];
-            uint64_t axisHigh = axisLow * axisExtents[index];
-            if (low >= axisHigh || axisLow >= high)
-              continue;
-            anyAxis = true;
-            allBatch &= llvm::is_contained(batchAxes, axes[index]);
-            anyCommunicates |= communicates(axes[index]);
-          }
+        for (const DigitOnAxes &digit : digits) {
+          bool allBatch = llvm::all_of(digit.axes, [&](int64_t axis) {
+            return llvm::is_contained(batchAxes, axis);
+          });
           digitRolesOfDimension.push_back(
-              anyCommunicates       ? DigitRole::CommunicatingRole
-              : anyAxis && allBatch ? DigitRole::Batch
-                                    : DigitRole::Role);
+              digit.inBatchDimension ? DigitRole::Batch
+              : llvm::any_of(digit.axes, communicates)
+                  ? DigitRole::CommunicatingRole
+              : !digit.axes.empty() && allBatch ? DigitRole::Batch
+                                                : DigitRole::Role);
         }
       }
     }
