@@ -42,10 +42,10 @@ namespace mlir::enzyme::distributed {
 // ---------------------------------
 // With several reduced digits, or a free digit that a conjugation can swap
 // onto, the sampled frontier can miss a chain, so such masks (see
-// isGreedyClass) are priced by greedyPrice(), the decomposer's greedy orderer
-// at the binding. Elsewhere the error is a target that the
-// distributed-check-collective-memo pass measures against plan(); it is not
-// bounded.
+// isGreedyClass) are priced by greedyPrice(), the decomposer's narrowest
+// budget (PlanBudget::kOrder = 1) at the binding. Elsewhere the error is a
+// target that the distributed-check-collective-memo pass measures against
+// plan(); it is not bounded.
 
 enum class RoleKind { Replicate, Reduced, Tile, Mesh, Piece };
 
@@ -148,9 +148,9 @@ bool isGreedyClass(const Mask &mask);
 CostBinding bindingOf(const NormalizedCollective &collective,
                       const MeshCostParams &params);
 
-// What the decomposer's greedy orderer (PlanBudget::kOrder = 1) says the
-// collective costs at `binding` and payload `payloadBytes`, in ns. nullopt
-// when it cannot be planned.
+// What the decomposer under the narrowest budget (PlanBudget::kOrder = 1)
+// says the collective costs at `binding` and payload `payloadBytes`, in ns.
+// nullopt when it cannot be planned.
 std::optional<int64_t> greedyPrice(const Mask &mask, const CostBinding &binding,
                                    int64_t payloadBytes);
 

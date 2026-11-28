@@ -836,8 +836,9 @@ constexpr size_t kMaxSubsetPool = 4;
 
 // DP over DecomposerState (D6, D7), exact unless a PlanBudget is given, in
 // which case the heuristic step orderer (orderCandidates) prunes each state's
-// candidates. Candidate generation is separate from the recursion so a filter
-// can rank or truncate candidates.
+// candidates and, for a finite kOrder, rollout() builds the chain on top of
+// the pruned DP. Candidate generation is separate from the recursion so a
+// filter can rank or truncate candidates.
 class ChainSearch {
 public:
   ChainSearch(const std::vector<Unit> &units, int64_t payloadElements,
@@ -919,8 +920,10 @@ public:
   // followed by the grouped steps (see addGroupedCandidates) when grouping is
   // on. Singles come first so that, with strict comparison in solve, a tie
   // keeps the chain the search finds without grouping. Empty when every unit
-  // is at its final stage, and in a dead end (see solve).
-  std::vector<CandidateStep> candidates(const DecomposerState &state) const {
+  // is at its final stage, and in a dead end (see solve). Under a budget the
+  // orderer keeps the top `keep` (see orderCandidates).
+  std::vector<CandidateStep> candidates(const DecomposerState &state,
+                                        size_t keep) const {
     int64_t elements = elementsOf(state);
     int64_t payload = bytesOf(elements);
     std::vector<CandidateStep> result;
@@ -965,7 +968,7 @@ public:
                "the candidate filter dropped every candidate");
       }
       if (budget)
-        orderCandidates(state, payload, result);
+        orderCandidates(state, payload, result, keep);
     }
     return result;
   }
@@ -980,7 +983,7 @@ public:
       exceeded = true;
       return std::numeric_limits<int64_t>::max();
     }
-    std::vector<CandidateStep> options = candidates(state);
+    std::vector<CandidateStep> options = candidates(state, dpWidth());
     // No candidates with units unfinished is a dead end: a dividing step the
     // element count no longer divides by. Only a peel's divisor (D17) is
     // backed by no digit, so only a chain with a peel can get here. The
@@ -1011,7 +1014,7 @@ public:
     DecomposerState state = initialState();
     solve(state);
     while (true) {
-      std::vector<CandidateStep> options = candidates(state);
+      std::vector<CandidateStep> options = candidates(state, dpWidth());
       if (options.empty()) {
         assert(finished(state) && "the cheapest chain ends in a dead end");
         return chain;
@@ -1022,7 +1025,64 @@ public:
     }
   }
 
+  // The chain plan() takes under a budget with a finite kOrder, built one step
+  // at a time: at each state, every candidate the orderer keeps before
+  // truncating to kOrder is priced as its duration plus solve() from the state
+  // it leads to, and the cheapest is taken (ties to the higher-ranked one).
+  // Fills `chain` and returns its cost, or the infeasible sentinel when every
+  // option of some state is infeasible or the state limit was hit.
+  //
+  // Why not the DP's own chain: no ranking key orders a group's saved launches
+  // against the transfer of the route a single step opens. A gather that makes
+  // an all-to-all ready, taken alone, lets that all-to-all move a small
+  // payload; a wide gather group saves launches but moves more. Which wins
+  // flips with the payload, latency-bound against transfer-bound, so only
+  // pricing both continuations tells them apart.
+  //
+  // Never costlier than solve(initialState()): the DP's candidate list at a
+  // state is a prefix of the options here, so its own choice is always one of
+  // them, and by induction along the chain the rollout costs at most what the
+  // DP does.
+  int64_t rollout(std::vector<PrimitiveStep> &chain) {
+    constexpr int64_t infeasible = std::numeric_limits<int64_t>::max();
+    chain.clear();
+    DecomposerState state = initialState();
+    int64_t total = 0;
+    while (!finished(state)) {
+      std::vector<CandidateStep> options =
+          candidates(state, PlanBudget::kUnlimited);
+      if (options.empty())
+        return infeasible;
+      // A free slice or a lone candidate is taken without pricing.
+      size_t choice = 0;
+      if (options.size() > 1) {
+        int64_t best = infeasible;
+        for (size_t i = 0; i < options.size(); ++i) {
+          int64_t rest = solve(options[i].next);
+          if (rest == infeasible)
+            continue;
+          int64_t cost = options[i].step.isolatedDuration() + rest;
+          if (cost < best) {
+            best = cost;
+            choice = i;
+          }
+        }
+        if (exceeded || best == infeasible)
+          return infeasible;
+      }
+      total += options[choice].step.isolatedDuration();
+      chain.push_back(options[choice].step);
+      state = options[choice].next;
+    }
+    return total;
+  }
+
 private:
+  // How many candidates solve() keeps per state.
+  size_t dpWidth() const {
+    return budget ? budget->kOrder : PlanBudget::kUnlimited;
+  }
+
   struct Entry {
     int64_t cost;
     size_t choice;
@@ -1208,15 +1268,17 @@ private:
   //   3. Rank grouped steps (D1, D8) by the time they save, which the tier
   //      order and soft score leave out (groupRank).
   //   4. Drop interchangeable duplicates.
-  //   5. Keep the top budget->kOrder.
+  //   5. Keep the top `keep`: kOrder for solve(), every survivor for the
+  //      rollout, which prices each one instead of trusting the ranking.
   //
-  // Known weakness against the exact search: a step that makes a waiting unit
-  // ready ranks after the whole tier, so it is never weighed against a wide
-  // gather group in the tier. Where exact first runs a single gather that
-  // makes a unit ready, so that the unit joins a later group, a small budget
-  // takes the wide group instead.
+  // Known weakness of the ranking alone: a step that makes a waiting unit
+  // ready ranks after the whole tier, so solve() never weighs it against a
+  // wide gather group in the tier. The rollout covers this at each step it
+  // takes; the pruned DP's own chain, which plan() falls back to when the
+  // rollout exceeds maxStates, does not.
   void orderCandidates(const DecomposerState &state, int64_t payload,
-                       std::vector<CandidateStep> &candidates) const {
+                       std::vector<CandidateStep> &candidates,
+                       size_t keep) const {
     SizeTier lowest = SizeTier::Expand;
     for (const CandidateStep &candidate : candidates)
       lowest = std::min(lowest, sizeTierOf(candidate.step));
@@ -1263,7 +1325,7 @@ private:
       sorted.push_back(std::move(candidates[i]));
     candidates = std::move(sorted);
     dedupeInterchangeable(units, state, candidates);
-    size_t keep = std::max<size_t>(1, budget->kOrder);
+    keep = std::max<size_t>(1, keep);
     if (candidates.size() > keep)
       candidates.resize(keep);
   }
@@ -1430,6 +1492,51 @@ private:
   std::map<DecomposerState, Entry> memo;
 };
 
+// Plans one variant combination's `units` into `chain` and returns its cost,
+// or nullopt when the search exceeds the budget's state limit. A dead end
+// returns the infeasible sentinel, and `chain` then holds no valid chain.
+//   - Without a budget, or with an unlimited kOrder, the chain is the DP's own.
+//   - With a finite kOrder it is the rollout's. Every option's completion adds
+//     its subtree to the memo, so the rollout can exceed a state limit that
+//     the pruned DP alone fits in; its chain is then the pruned DP's, and the
+//     limit is reported only when that also exceeds it.
+std::optional<int64_t> planUnits(const std::vector<Unit> &units,
+                                 const NormalizedCollective &collective,
+                                 const MeshCostParams &params,
+                                 const PlanOptions &options,
+                                 std::vector<PrimitiveStep> &chain) {
+  Grouping grouping = options.groupedSteps ? Grouping::Subsets : Grouping::Off;
+  const PlanBudget *budget = options.budget ? &*options.budget : nullptr;
+  auto makeSearch = [&] {
+    return ChainSearch(units, collective.payloadElements(),
+                       collective.elementBytes, params, options.filter,
+                       grouping, budget);
+  };
+  if (budget && budget->kOrder != PlanBudget::kUnlimited) {
+    ChainSearch search = makeSearch();
+    int64_t cost = search.rollout(chain);
+    if (!search.budgetExceeded()) {
+#ifndef NDEBUG
+      ChainSearch pruned = makeSearch();
+      int64_t prunedCost = pruned.solve(pruned.initialState());
+      assert((pruned.budgetExceeded() || cost <= prunedCost) &&
+             "the rollout costs more than the pruned DP alone");
+#endif
+      return cost;
+    }
+  }
+  // A fresh search, since an exceeded rollout leaves memo entries priced
+  // without the subtrees it gave up on.
+  ChainSearch search = makeSearch();
+  int64_t cost = search.solve(search.initialState());
+  if (search.budgetExceeded())
+    return std::nullopt;
+  // A dead-ended combination has no chain to extract.
+  if (cost != std::numeric_limits<int64_t>::max())
+    chain = search.extractChain();
+  return cost;
+}
+
 } // namespace
 
 std::optional<std::vector<PrimitiveStep>>
@@ -1473,21 +1580,18 @@ plan(const NormalizedCollective &collective, const MeshCostParams &params,
                        std::to_string(units.size()) + ") for the exact search";
       continue;
     }
-    Grouping grouping =
-        options.groupedSteps ? Grouping::Subsets : Grouping::Off;
-    ChainSearch search(units, collective.payloadElements(),
-                       collective.elementBytes, params, options.filter,
-                       grouping, options.budget ? &*options.budget : nullptr);
-    int64_t cost = search.solve(search.initialState());
-    if (search.budgetExceeded()) {
+    std::vector<PrimitiveStep> chain;
+    std::optional<int64_t> cost =
+        planUnits(units, collective, params, options, chain);
+    if (!cost) {
       failureReason = "search budget exceeded (more than " +
                       std::to_string(options.budget->maxStates) +
                       " decomposer states)";
       return std::nullopt;
     }
-    if (cost < bestCost) {
-      bestCost = cost;
-      best = search.extractChain();
+    if (*cost < bestCost) {
+      bestCost = *cost;
+      best = std::move(chain);
     }
   }
   if (!best) {

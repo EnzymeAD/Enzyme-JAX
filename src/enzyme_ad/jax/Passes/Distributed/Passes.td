@@ -1169,10 +1169,15 @@ def PrintCollectivePlanPass
            "only">,
     Option<"kOrder", "k-order", "int64_t", "-1",
            "With chain: run the heuristic step orderer, expanding only the "
-           "top N ranked candidates at each state (N = 1 is greedy). It ranks "
-           "the lowest size tier, a higher-tier group that a lowest-tier step "
-           "contests (right after that step), then steps that make a waiting "
-           "unit ready; negative leaves the orderer off (exact search)">,
+           "top N ranked candidates at each state (N = 1 is the narrowest). "
+           "It ranks the lowest size tier, a higher-tier group that a "
+           "lowest-tier step contests (right after that step), then steps "
+           "that make a waiting unit ready. The chain is then chosen by its "
+           "completions: at each state, every candidate the orderer ranks is "
+           "priced by that budgeted search from the state it leads to, and "
+           "the cheapest is taken; if that exceeds max-states, the budgeted "
+           "search's own chain is taken. Negative leaves the orderer off "
+           "(exact search)">,
     Option<"kVariant", "k-variant", "int64_t", "-1",
            "With chain: keep only the top N non-baseline variants of each "
            "component; negative leaves it unlimited. Enables the orderer's "

@@ -271,10 +271,21 @@ struct PlanBudget {
   //   - ranked the survivors by the Smith's-rule soft score, with a grouped
   //     step ahead of the steps it replaces by the time (mostly launches) it
   //     saves over them.
-  // kOrder = 1 is pure greedy (values below 1 act as 1). kOrder = kUnlimited
-  // still applies the tier restriction, which is never optional once a budget
-  // is supplied, but otherwise keeps every candidate; that reproduces the
-  // exact DP's cost on every case the tier order is valid for.
+  // kOrder = 1 is the narrowest DP (values below 1 act as 1). kOrder =
+  // kUnlimited still applies the tier restriction, which is never optional once
+  // a budget is supplied, but otherwise keeps every candidate; that reproduces
+  // the exact DP's cost on every case the tier order is valid for.
+  //
+  // A finite kOrder does not take the pruned DP's chain as is. The chain is
+  // built by a rollout: at each state, every candidate the orderer keeps
+  // before truncation is completed by the pruned DP, and the cheapest
+  // completion's step is taken. The ranking cannot weigh a group's saved
+  // launches against the transfer of the route a single step opens, since
+  // which wins depends on the payload; pricing the completions can. The DP's
+  // own choice is always among the options, so the rollout never costs more
+  // than the pruned DP alone. Even kOrder = 1 therefore looks one step ahead
+  // rather than being purely greedy: its completions are single-candidate
+  // DPs, but the first step is chosen among all the survivors.
   //
   // Also gates symmetry dedupe: candidates whose units are independent of
   // every other live unit (D12) and share an identical (kind, atoms)
@@ -292,8 +303,11 @@ struct PlanBudget {
 
   // Fail plan() (nullopt + a reason) once ChainSearch::solve() has expanded
   // more than this many distinct DP states, instead of continuing to search
-  // exactly. kMaxLiveUnits (a static precheck on unit count) still applies
-  // unconditionally as the coarser fallback.
+  // exactly. With a finite kOrder the limit applies to the rollout and, when
+  // the rollout exceeds it, again to the pruned DP that replaces it, so a
+  // variant combination can expand up to twice this many states. kMaxLiveUnits
+  // (a static precheck on unit count) still applies unconditionally as the
+  // coarser fallback.
   size_t maxStates = kUnlimited;
 };
 

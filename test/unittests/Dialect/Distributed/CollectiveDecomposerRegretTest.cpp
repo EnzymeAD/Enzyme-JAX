@@ -30,13 +30,31 @@ AtomLabel label(AtomSpace space, size_t axis, size_t atom) {
   return {space, axis, atom};
 }
 
+// The ranges a CaseGenerator draws from.
+struct GeneratorShape {
+  // Nonuniform axis bandwidths are 2^0 to 2^(bandwidthLevels - 1).
+  size_t bandwidthLevels;
+  size_t maxGadgets;
+  // Whether the pass-through tile dimension carries an extra factor of 1,
+  // 2^5, 2^10 or 2^15, so that transfer time can outweigh latency.
+  bool largePayloads;
+};
+
+// Small payloads and bandwidths 1-4x: mostly latency-bound collectives.
+constexpr GeneratorShape kSmallPayloadShape{3, 4, false};
+// Bandwidths 1-16x, up to 6 gadgets and payloads large enough to be
+// transfer-bound, where a gather that readies an all-to-all is worth more
+// alone than in a wide gather group.
+constexpr GeneratorShape kLargePayloadShape{5, 6, true};
+
 // Builds random collectives out of independent gadgets, each of which is a
 // well-formed row (or component) of the normal form: every role the decomposer
 // handles occurs, and gadgets of equal extent on the same axis give the
 // symmetric atoms that symmetry dedupe acts on.
 class CaseGenerator {
 public:
-  explicit CaseGenerator(uint32_t seed) : rng(seed) {}
+  CaseGenerator(uint32_t seed, GeneratorShape shape = kSmallPayloadShape)
+      : shape(shape), rng(seed) {}
 
   Case generate() {
     size_t numAxes = 2 + pick(3);
@@ -44,13 +62,14 @@ public:
     std::vector<double> bandwidth;
     bool uniform = pick(3) == 0;
     for (size_t a = 0; a < numAxes; ++a)
-      bandwidth.push_back(uniform ? 1.0 : double(1u << pick(3)));
+      bandwidth.push_back(uniform ? 1.0
+                                  : double(1u << pick(shape.bandwidthLevels)));
 
     NormalizedCollective collective;
     std::string description;
     size_t nextTileDim = 0;
     int64_t inputElements = 1;
-    size_t gadgets = 1 + pick(4);
+    size_t gadgets = 1 + pick(shape.maxGadgets);
     std::vector<size_t> atomsOnAxis(numAxes, 0);
 
     // Appends a mesh atom of `extent` on a random axis and returns its index.
@@ -167,7 +186,8 @@ public:
     }
     // A pass-through tile dimension carries every mesh extent as a factor, so
     // any combination of peels and scatters divides the element count evenly.
-    uint64_t passthrough = 1;
+    uint64_t passthrough =
+        shape.largePayloads ? uint64_t(1) << (5 * pick(4)) : 1;
     for (const MeshAtom &atom : collective.meshAtoms)
       passthrough *= atom.extent;
     int64_t elementBytes = 1 + pick(4);
@@ -193,7 +213,10 @@ public:
   }
 
 private:
+  // `%` rather than a distribution, whose output the standard leaves to the
+  // implementation, so every platform generates the same cases.
   size_t pick(size_t n) { return rng() % n; }
+  GeneratorShape shape;
   std::mt19937 rng;
 };
 
@@ -215,24 +238,19 @@ struct Tally {
   std::string worstCase;
 };
 
-// Regret of every configuration over generated collectives. Prints a report and
-// asserts that the pieces of the orderer that claim exactness are exact and
-// that every returned chain passes the independent semantic check.
-TEST(CollectiveDecomposerRegret, GeneratedCollectives) {
+// Plans seeds `firstSeed` to `lastSeed` of `shape` exactly and under each
+// configuration, prints a report, and checks that every returned chain passes
+// the independent semantic check and that the worst regret is at most 2.0. With
+// `tiersExact`, also checks that the tiers-only configuration (every budget
+// field unlimited) finds the exact optimum.
+void checkRegret(const char *harness, GeneratorShape shape, uint32_t firstSeed,
+                 uint32_t lastSeed, const std::vector<Config> &configs,
+                 bool tiersExact) {
   const size_t kUnlimited = PlanBudget::kUnlimited;
-  std::vector<Config> configs;
-  for (size_t k : {1, 2, 4})
-    configs.push_back({"k_order=" + std::to_string(k), k, kUnlimited});
-  for (size_t k : {1, 2, 4})
-    configs.push_back({"k_variant=" + std::to_string(k), kUnlimited, k});
-  for (size_t k : {1, 2, 4})
-    configs.push_back({"both=" + std::to_string(k), k, k});
-  configs.push_back({"k_order=inf (tiers only)", kUnlimited, kUnlimited});
-
   std::vector<Tally> tallies(configs.size());
   size_t total = 0, unsupported = 0;
-  for (uint32_t seed = 1; seed <= 400; ++seed) {
-    Case c = CaseGenerator(seed).generate();
+  for (uint32_t seed = firstSeed; seed <= lastSeed; ++seed) {
+    Case c = CaseGenerator(seed, shape).generate();
     std::string reason;
     std::optional<std::vector<PrimitiveStep>> exact =
         plan(c.collective, c.params, reason);
@@ -267,17 +285,16 @@ TEST(CollectiveDecomposerRegret, GeneratedCollectives) {
         tally.worst = ratio;
         tally.worstCase = "seed " + std::to_string(seed) + " " + c.description;
       }
-      // With every budget field unlimited the orderer restricts the search
-      // to tier order only, which is valid on every generated case (see
-      // orderCandidates), so its optimum equals the exact one.
-      if (configs[i].kOrder == kUnlimited && configs[i].kVariant == kUnlimited)
+      if (tiersExact && configs[i].kOrder == kUnlimited &&
+          configs[i].kVariant == kUnlimited)
         EXPECT_NEAR(chainCost(*chain), exactCost, 1e-9 * (1 + exactCost))
             << "tier order lost the optimum, seed " << seed << " "
             << c.description;
     }
   }
-  std::printf("\nregret harness: %zu supported collectives (%zu unsupported)\n",
-              total, unsupported);
+  std::printf("\n%s regret harness: %zu supported collectives (%zu "
+              "unsupported)\n",
+              harness, total, unsupported);
   std::printf("%-26s %8s %8s %10s %10s  worst case\n", "config", "exact%",
               "failed", "mean", "worst");
   for (size_t i = 0; i < configs.size(); ++i) {
@@ -291,6 +308,40 @@ TEST(CollectiveDecomposerRegret, GeneratedCollectives) {
     EXPECT_LE(t.worst, 2.0) << configs[i].name;
   }
   EXPECT_GT(total, 100u);
+}
+
+std::vector<Config> kOrderConfigs() {
+  std::vector<Config> configs;
+  for (size_t k : {1, 2, 4})
+    configs.push_back(
+        {"k_order=" + std::to_string(k), k, PlanBudget::kUnlimited});
+  return configs;
+}
+
+// Regret of every configuration on small-payload cases. The tier
+// restriction is valid on every case it generates (see orderCandidates), so
+// the tiers-only configuration must match the exact optimum there.
+TEST(CollectiveDecomposerRegret, GeneratedCollectives) {
+  const size_t kUnlimited = PlanBudget::kUnlimited;
+  std::vector<Config> configs = kOrderConfigs();
+  for (size_t k : {1, 2, 4})
+    configs.push_back({"k_variant=" + std::to_string(k), kUnlimited, k});
+  for (size_t k : {1, 2, 4})
+    configs.push_back({"both=" + std::to_string(k), k, k});
+  configs.push_back({"k_order=inf (tiers only)", kUnlimited, kUnlimited});
+  checkRegret("small-payload", kSmallPayloadShape, 1, 400, configs,
+              /*tiersExact=*/true);
+}
+
+// Regret of the k-order budgets on large-payload cases, whose transfer-bound
+// cases are where ranking candidates alone loses most. The seed window, 1001
+// to 1400, is chosen to contain gather-then-slice cases on which the pruned
+// DP's own chain exceeds the 2.0 bound at k-order 1 and 2, so that the bound
+// here holds only through the rollout. The tier restriction itself is not
+// exact on a few of these cases, so it is not checked.
+TEST(CollectiveDecomposerRegret, LargePayloadCollectives) {
+  checkRegret("large-payload", kLargePayloadShape, 1001, 1400, kOrderConfigs(),
+              /*tiersExact=*/false);
 }
 
 MeshAtom meshAtom(size_t axis, MeshAtomRole in, MeshAtomRole out) {
