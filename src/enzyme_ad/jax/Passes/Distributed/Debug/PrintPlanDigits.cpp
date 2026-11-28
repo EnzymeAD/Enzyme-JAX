@@ -83,6 +83,14 @@ struct PrintPlanDigitsPass
           << "unit-plans=sparse prices only events, rollout and heuristics";
       return signalPassFailure();
     }
+    if (!chunkPrices.empty() && !events) {
+      moduleOp.emitError() << "chunk-prices needs events";
+      return signalPassFailure();
+    }
+    if (chunkQuery && chunkPrices.empty()) {
+      moduleOp.emitError() << "chunk-query needs chunk-prices";
+      return signalPassFailure();
+    }
     // Reads only the function bodies, so it does not need the digit program.
     if (schedule && failed(printSchedule()))
       return signalPassFailure();
@@ -238,6 +246,9 @@ struct PrintPlanDigitsPass
     if (events) {
       lns::assignCarries(list, *order, priced->parts, *program);
       printEvents(built, list, priced->parts);
+      if (!chunkPrices.empty() &&
+          failed(printChunkPrices(list, *order, *priced, *program)))
+        return signalPassFailure();
     }
     if (!rollout && !heuristics && !estimates)
       return;
@@ -282,6 +293,9 @@ struct PrintPlanDigitsPass
     std::unique_ptr<lns::MaskFrontiers> frontiers;
     std::unique_ptr<KernelCostQuery> query;
     LeafParts parts;
+    // The link parameters `parts`' edges were priced at
+    // (PreparedProgram::meshParams); set once they are.
+    std::optional<MeshCostParams> edgeParams;
   };
 
   // The query at the mesh's own links that prices units:
@@ -347,6 +361,7 @@ struct PrintPlanDigitsPass
       return moduleOp.emitError()
              << "a unit's price check failed: " << *failure;
     priced.parts = std::move(*parts);
+    priced.edgeParams = prepared->meshParams;
     return std::move(priced);
   }
 
@@ -437,24 +452,159 @@ struct PrintPlanDigitsPass
           << " ns";
   }
 
-  // An event's carried digits, each `<axis>@<stride>x<extent>` for a
-  // logical axis and `u<lineage>@s<step>x<extent>` for a class private to the
-  // unit at step <step>.
+  // An event's carried digits (lns::describeCarriedDigit).
   static std::string formatCarries(ArrayRef<lns::CarriedDigit> carries) {
-    return llvm::join(llvm::map_range(carries,
-                                      [](const lns::CarriedDigit &digit) {
-                                        return formatCarriedDigit(digit);
-                                      }),
-                      " ");
+    return llvm::join(llvm::map_range(carries, lns::describeCarriedDigit), " ");
   }
 
-  static std::string formatCarriedDigit(const lns::CarriedDigit &digit) {
-    std::string extent = "x" + std::to_string(digit.extent);
-    if (digit.cls.kind == lns::ChunkClass::Kind::UnitPrivate)
-      return "u" + std::to_string(digit.cls.index) + "@s" +
-             std::to_string(digit.cls.step) + extent;
-    return std::to_string(digit.cls.index) + "@" +
-           std::to_string(digit.stride) + extent;
+  // `text`, a digit as `carries` prints it, or none when it isn't one.
+  static std::optional<lns::CarriedDigit> parseCarriedDigit(StringRef text) {
+    lns::CarriedDigit digit{{lns::ChunkClass::Kind::LogicalAxis, 0}, 1, 0};
+    bool isPrivate = text.consume_front("u");
+    if (text.consumeInteger(10, digit.cls.index) || !text.consume_front("@"))
+      return std::nullopt;
+    if (isPrivate) {
+      digit.cls.kind = lns::ChunkClass::Kind::UnitPrivate;
+      if (!text.consume_front("s") || text.consumeInteger(10, digit.cls.step))
+        return std::nullopt;
+    } else if (text.consumeInteger(10, digit.stride)) {
+      return std::nullopt;
+    }
+    if (!text.consume_front("x") || text.consumeInteger(10, digit.extent) ||
+        !text.empty())
+      return std::nullopt;
+    return digit;
+  }
+
+  // The (event, digit) pairs `chunk-prices` asks for among `list`'s events:
+  // every carried digit of every event for `all`. Fails, with an error, on a
+  // malformed entry or an event index out of range.
+  FailureOr<SmallVector<std::pair<unsigned, lns::CarriedDigit>>>
+  parseChunkRequests(const lns::EventList &list) {
+    ModuleOp moduleOp = getOperation();
+    SmallVector<std::pair<unsigned, lns::CarriedDigit>> requests;
+    if (chunkPrices == "all") {
+      for (auto [index, event] : llvm::enumerate(list.events))
+        for (const lns::CarriedDigit &digit : event.carries)
+          requests.push_back({(unsigned)index, digit});
+      return requests;
+    }
+    SmallVector<StringRef> entries;
+    StringRef(chunkPrices).split(entries, ',');
+    for (StringRef entry : entries) {
+      auto [eventText, digitText] = entry.split(':');
+      unsigned event;
+      std::optional<lns::CarriedDigit> digit =
+          parseCarriedDigit(digitText.trim());
+      if (eventText.trim().getAsInteger(10, event) || !digit)
+        return moduleOp.emitError()
+               << "chunk-prices entry '" << entry
+               << "' is not `<event>:<digit>` with the digit as `carries` "
+                  "prints it";
+      if (event >= list.events.size())
+        return moduleOp.emitError() << "chunk-prices names event " << event
+                                    << " of " << list.events.size();
+      requests.push_back({event, *digit});
+    }
+    return requests;
+  }
+
+  // Remarks one chunk's price for each event and digit `chunk-prices` asks
+  // for, with each collective's whole plan beside its chunk's. Fails, with
+  // an error, where perChunk does.
+  LogicalResult printChunkPrices(const lns::EventList &list,
+                                 const lns::ProgramOrder &order,
+                                 PricedLeaf &priced,
+                                 const lns::DigitProgram &program) {
+    // printEvents reported why the plan has no events, so there is nothing to
+    // ask about.
+    if (list.infeasible)
+      return success();
+    FailureOr<SmallVector<std::pair<unsigned, lns::CarriedDigit>>> requests =
+        parseChunkRequests(list);
+    if (failed(requests))
+      return failure();
+    LeafBindings view = lns::leafBindingsView(priced.decisions);
+    lns::ChunkPricer pricer(*priced.query, order, priced.parts, program,
+                            leafResolver(view), *priced.edgeParams);
+    // Built in full before the remark is emitted, so a failing perChunk's
+    // error isn't reported inside it.
+    std::string lines;
+    llvm::raw_string_ostream os(lines);
+    for (auto [index, digit] : *requests) {
+      const lns::Event &event = list.events[index];
+      FailureOr<lns::ChunkPrice> price =
+          pricer.perChunk(event, digit, chunkQuery);
+      if (failed(price))
+        return failure();
+      os << "\n  event " << index << " " << lns::describeCarriedDigit(digit)
+         << ": ";
+      if (const auto *kernel = std::get_if<lns::KernelChunkPrice>(&*price)) {
+        os << "kernel over-k " << formatDouble("%.6g", kernel->overChunks);
+        if (!kernel->queried)
+          continue;
+        if (!kernel->queried->latency) {
+          os << " query rejected: " << kernel->queried->rejection;
+          continue;
+        }
+        double queried = *kernel->queried->latency;
+        os << " query " << formatDouble("%.6g", queried)
+           << (relativelyAgree(kernel->overChunks, queried) ? " agrees"
+                                                            : " differs");
+        continue;
+      }
+      const auto &collective = std::get<lns::CollectiveChunkPrice>(*price);
+      auto [wholeLatency, wholeSteps] =
+          wholeCollective(priced.parts, order.steps[event.step].op, event.term);
+      os << "collective chunk " << formatDouble("%.6g", collective.latency)
+         << " ns [" << formatSteps(*collective.steps) << "] whole "
+         << formatDouble("%.6g", wholeLatency) << " ns ["
+         << formatSteps(*wholeSteps) << "]";
+    }
+    getOperation().emitRemark() << "chunk prices" << lines;
+    return success();
+  }
+
+  // Whether two prices agree within 1e-6 of the larger. lns::pricesAgree's
+  // absolute floor of 1e-6 ns would make the check vacuous for prices below
+  // about 1e-5 ns, which a fast mesh's kernels have.
+  static bool relativelyAgree(double first, double second) {
+    return std::abs(first - second) <=
+           1e-6 * std::max(std::abs(first), std::abs(second));
+  }
+
+  // The price and plan steps of the collective of `op`: an edge's part, or
+  // the relayout term `term` of the unit kernel `op`.
+  static std::pair<double, std::shared_ptr<const std::vector<PrimitiveStep>>>
+  wholeCollective(const LeafParts &parts, Operation *op,
+                  std::optional<unsigned> term) {
+    if (term) {
+      const KernelPart &part =
+          *llvm::find_if(parts.kernels, [&](const KernelPart &kernel) {
+            return kernel.kernel == op;
+          });
+      const CostCache::UnitEntry::Term &entry = part.cost.unit->terms[*term];
+      return {entry.latency, entry.steps};
+    }
+    const CollectivePart &part = *llvm::find_if(
+        parts.collectives, [&](const CollectivePart &collective) {
+          return collective.collective == op;
+        });
+    return {(double)*part.cost, part.steps};
+  }
+
+  // A collective's plan steps, each `<kind> in <bytes> out <bytes> <ns> ns`.
+  static std::string formatSteps(ArrayRef<PrimitiveStep> steps) {
+    return llvm::join(
+        llvm::map_range(steps,
+                        [](const PrimitiveStep &step) {
+                          return std::string(toString(step.kind)) + " in " +
+                                 std::to_string(step.payloadIn) + " out " +
+                                 std::to_string(step.payloadOut) + " " +
+                                 std::to_string(step.isolatedDuration()) +
+                                 " ns";
+                        }),
+        "; ");
   }
 
   // An `events` line after its `event <i>: ` prefix.

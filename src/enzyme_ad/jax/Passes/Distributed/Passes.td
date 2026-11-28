@@ -2165,6 +2165,30 @@ def PrintPlanDigitsPass
     plan with a rejected kernel or unit or an unplannable collective gives
     the remark `events infeasible: <reason>` instead.
 
+    With `chunk-prices` (which needs `events`), one more remark gives the
+    price of one chunk of each requested event along a digit it carries
+    (lns::ChunkPricer::perChunk):
+
+      chunk prices
+        event <i> <digit>: kernel over-k <ns>[ query <ns> agrees|differs | query rejected: <reason>]
+        event <i> <digit>: collective chunk <ns> ns [<step>; ...] whole <ns> ns [<step>; ...]
+
+    A kernel event's chunk is its time over the digit's extent; with
+    `chunk-query` the kernel, or the unit's term, is also priced by the cost
+    query lowered at the chunk's placement, and `agrees` says the two agree
+    within a relative 1e-6. The query is the reference: the time over the
+    extent is exact only when every op's cost falls by the extent at the
+    chunk tile. It is too cheap when an op is paid whole by every chunk (an
+    init value, a communicating term's latency) and too dear when an op
+    shrinks or vanishes at the chunk tile (the chunk digit's per-element
+    index decode becomes scalar, a transpose becomes a reshape). A
+    communication event's chunk is its collective re-planned at the chunk's
+    payload, at the link parameters the whole was priced at, beside the
+    whole collective, each step
+    `<kind> in <bytes> out <bytes> <ns> ns`. Asking for a digit the event
+    doesn't carry is an error. A plan whose events are infeasible gets no
+    chunk prices.
+
     With `rollout` (which needs a legal `plan` and a `binding`, else it is an
     error), those events are timed on one device by the fluid simulation
     (lns::rollout), communication overlapping compute, and one more remark on
@@ -2352,6 +2376,14 @@ def PrintPlanDigitsPass
     Option<"events", "events", "bool", "false",
            "Report the events the bound plan of `plan` and `binding` forces, "
            "and check their times alone against its sum of parts.">,
+    Option<"chunkPrices", "chunk-prices", "std::string", "\"\"",
+           "With `events`, report the price of one chunk of events along "
+           "digits they carry: `all` for every digit of every event, or "
+           "comma-separated `<event>:<digit>` with the digit as `carries` "
+           "prints it. Empty reports none.">,
+    Option<"chunkQuery", "chunk-query", "bool", "false",
+           "With `chunk-prices`, also price each kernel event's chunk by the "
+           "cost query at the chunk's placement.">,
     Option<"rollout", "rollout", "bool", "false",
            "Report the time of the bound plan of `plan` and `binding` when "
            "one device runs its events, beside its sum of parts and its "

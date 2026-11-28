@@ -1,14 +1,20 @@
 // RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --verify-each --distributed-print-plan-digits="plan=0 binding=0 events=true" %s -o /dev/null 2>&1 | FileCheck %s
+// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --verify-each --distributed-print-plan-digits="plan=0 binding=0 events=true chunk-prices=all chunk-query=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=PRICES
 
-// The classes hand-written kernels can be chunked along (`carries`), with
-// logical axis 0's major digit on the one mesh digit in every case.
+// The classes hand-written kernels can be chunked along (`carries`) and,
+// under PRICES, one chunk's price along each, with logical axis 0's major
+// digit on the one mesh digit in every case.
 
 // classes_held_swap: a term kernel of a srt_swap of 2 x 4 whose swapped
 // dimension (logical axis 0) is held, so its base case all-gathers the
 // partner half. The all-gather leaves the batch dimension (logical axis 1)
-// where it is, so the kernel carries axis 1 whole.
+// where it is, so the kernel carries axis 1 whole. Its time is mostly the
+// all-gather's latency, which every chunk pays in full, so its time over 4 is
+// far from the query at the chunk.
 // CHECK-LABEL: remark: events{{$}}
 // CHECK-NEXT: event 0: kernel step 0 {{.*}} carries [1@1x4]{{$}}
+// PRICES-LABEL: remark: chunk prices
+// PRICES-NEXT: event 0 1@1x4: kernel over-k {{[0-9.e+-]+}} query {{[0-9.e+-]+}} differs{{$}}
 module {
   %a_axis = distributed.LogicalMeshAxes 2 : <2>
   %a = axis.factor %a_axis : !distributed.logical_mesh_axis<2><2, 1>
@@ -37,10 +43,14 @@ module {
 // classes_region_capture: two kernels over logical axis 0, each negating its
 // argument. The second also reduces the negation inside a stablehlo.if's
 // branch, which captures it; the if's shardings don't describe that read, so
-// that kernel carries nothing, while the first carries axis 0's local digit.
+// that kernel carries nothing, while the first carries axis 0's local digit,
+// along which only the first is priced.
 // CHECK-LABEL: remark: events{{$}}
 // CHECK-NEXT: event 0: kernel step 0 {{.*}} carries [0@1x4]{{$}}
 // CHECK-NEXT: event 1: kernel step 1 {{.*}} carries []{{$}}
+// PRICES-LABEL: remark: chunk prices
+// PRICES-NEXT: event 0 0@1x4: kernel over-k {{[0-9.e+-]+}} query {{[0-9.e+-]+}} agrees{{$}}
+// PRICES-NOT: event 1
 module {
   %a_axis = distributed.LogicalMeshAxes 8 : <8>
   %a = axis.factor %a_axis : !distributed.logical_mesh_axis<8><8, 1>

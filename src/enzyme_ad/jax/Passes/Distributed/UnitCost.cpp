@@ -789,9 +789,12 @@ FailureOr<double> KernelCostQuery::lowerTerm(
     const GrammarKindEntry &entry, Operation *op,
     const TermAssignment &assignment, llvm::StringRef dumpStem,
     SmallVector<Part, 4> *parts, SmallVectorImpl<std::string> *kernelTextKeys,
-    std::shared_ptr<const std::vector<CostCache::UnitEntry::Piece>> *pieces) {
+    std::shared_ptr<const std::vector<CostCache::UnitEntry::Piece>> *pieces,
+    PhysicalMeshOp loweringMesh) {
+  assert(!(loweringMesh && parts) && "a chunk's lowering reads no parts");
+  PhysicalMeshOp mesh = loweringMesh ? loweringMesh : setup.mesh;
   FailureOr<LoweredTerm> lowered =
-      lowerTermPerDevice(entry, op, assignment, setup.mesh);
+      lowerTermPerDevice(entry, op, assignment, mesh);
   if (failed(lowered))
     return failure();
   if (parts) {
@@ -802,7 +805,7 @@ FailureOr<double> KernelCostQuery::lowerTerm(
     *parts = std::move(*emitted);
   }
   TermPieces cut = cutAtCollectives(std::move(*lowered), Placement::Latest);
-  return priceCut(cut, op, setup.mesh, dumpStem, kernelTextKeys, pieces);
+  return priceCut(cut, op, mesh, dumpStem, kernelTextKeys, pieces);
 }
 
 FailureOr<double> KernelCostQuery::priceCut(

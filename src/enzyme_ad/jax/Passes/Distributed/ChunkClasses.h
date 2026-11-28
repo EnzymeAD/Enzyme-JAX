@@ -2,7 +2,7 @@
 #define ENZYME_AD_JAX_PASSES_DISTRIBUTED_CHUNK_CLASSES_H
 
 // Which digits a term, a kernel or an event can be chunked along
-// (ChunkAxis.h).
+// (ChunkAxis.h), and what one chunk of an event costs.
 //
 // A chunk is independent of the others: chunk `j` of a term is computed from
 // chunk `j` of its inputs alone. A scan along the digit, a window across it or
@@ -25,8 +25,13 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
 
+#include <functional>
+#include <map>
+#include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
+#include <variant>
 #include <vector>
 
 namespace mlir::enzyme::distributed {
@@ -91,6 +96,9 @@ struct UnitChunkDigit {
   // The lowest plan digit of the class.
   unsigned lineage;
   uint64_t extent;
+  // Where the digit sits on each of the term's tensors, at the term's
+  // assignment.
+  TermChunk chunk;
 };
 
 // Per term of the fixed plan `plan`, chosen at `contract` (choosePlan), the
@@ -111,6 +119,21 @@ struct UnitChunkDigit {
 // neither end of the unit is private to it.
 std::vector<std::vector<UnitChunkDigit>>
 fixedPlanCarries(const MaterializedPlan &plan, const TermAssignment &contract);
+
+// A digit an event carries, with where the chunk sits in what the event's
+// price is read from:
+// - an ordinary kernel's: a device-local factor of one of its slots, which
+//   readingOnChunkAxis holds on the chunk axis;
+// - a unit term's or an edge collective's: the digit's places on the term's
+//   tensors at its assignment, or on the collective's two layouts.
+struct CarriedChunk {
+  struct KernelFactor {
+    size_t slot;
+    size_t factor;
+  };
+  CarriedDigit digit;
+  std::variant<KernelFactor, TermChunk> source;
+};
 
 // Fills each event's `carries`: the digits along which it can be lowered and
 // priced one chunk at a time, chunk `j` of the event reading and writing chunk
@@ -144,6 +167,100 @@ fixedPlanCarries(const MaterializedPlan &plan, const TermAssignment &contract);
 //   unit and be carried there as private.
 void assignCarries(EventList &events, const ProgramOrder &order,
                    const LeafParts &parts, const DigitProgram &program);
+
+// `digit` as distributed-print-plan-digits prints it:
+// `<axis>@<stride>x<extent>` for a digit of a logical axis,
+// `u<lineage>@s<step>x<extent>` for a class private to the unit at step <step>.
+std::string describeCarriedDigit(const CarriedDigit &digit);
+
+// One chunk of a kernel event, along a digit it carries.
+struct KernelChunkPrice {
+  // The event's time over the chunk count, k (ChunkPricer::perChunk says
+  // when it is exact).
+  double overChunks;
+  // On request, the cost query at the chunk's placement: the kernel lowered
+  // on its chunk mesh (ChunkAxis.h). For an ordinary kernel it shares its
+  // structural key with the kernel holding that digit on a mesh digit, so a
+  // search that priced that placement already holds it.
+  std::optional<KernelCost> queried;
+};
+
+// One chunk of a communication event's collective, along a digit it carries:
+// the whole collective (the chain every step of it belongs to) re-planned at
+// the chunk's payload.
+struct CollectiveChunkPrice {
+  double latency;
+  std::shared_ptr<const std::vector<PrimitiveStep>> steps;
+};
+
+using ChunkPrice = std::variant<KernelChunkPrice, CollectiveChunkPrice>;
+
+class CarriesReader;
+
+// The prices of one chunk of a bound plan's events, each along a digit the
+// event carries (assignCarries). They are the input for choosing how many
+// chunks to run an event in; the rollout doesn't read them.
+//
+// Prices are cached per part (a kernel, a unit's term or an edge), class and
+// extent, so every step of a collective's chain shares one price.
+//
+// The events asked about were built by boundEvents from `order` and `parts`,
+// which `query` priced, and `program` is DigitProgram::build's of the same
+// module. `resolve` reads the slots the parts were read at; edges' reduction
+// bodies are found through it. A collective's chunk is planned at the link
+// parameters its whole was: an edge's at `edgeParams`, those leafParts priced
+// edges at (PreparedProgram::meshParams), and a unit's relayout term's at
+// `query`'s.
+class ChunkPricer {
+public:
+  ChunkPricer(KernelCostQuery &query, const ProgramOrder &order,
+              const LeafParts &parts, const DigitProgram &program,
+              std::function<FailureOr<SlotFactors>(Value)> resolve,
+              MeshCostParams edgeParams);
+  ~ChunkPricer();
+
+  // The price of one chunk of `event` along `digit`, of extent k:
+  // - a kernel event: its time over k, and with `withQuery` the cost query at
+  //   the chunk's placement;
+  // - a communication event: its collective's layouts with the digit held on
+  //   a chunk axis, the collective built between them and priced without its
+  //   chunk-axis atoms (withoutChunkAxis), which is the collective at the
+  //   chunk's payload on the real mesh.
+  //
+  // A kernel's time over k is exact only when every op's cost falls by k at
+  // the chunk tile. Otherwise it is
+  // - too cheap when an op is paid whole by every chunk: an init value every
+  //   chunk reads, or the latency of a term kernel's collective;
+  // - too dear when an op shrinks or vanishes at the chunk tile: the chunk
+  //   digit's per-element index decode becomes scalar arithmetic, and a
+  //   transpose of the tile becomes a reshape.
+  // The query is the reference: it prices the chunk as lowered, under any
+  // backend.
+  //
+  // Fails, with an error emitted, when the event doesn't carry `digit` or the
+  // chunk's collective can't be built. A carried digit's chunk mesh always
+  // fits the device bound (withChunkAxis), and a chunk of a planned
+  // collective is always planned.
+  FailureOr<ChunkPrice> perChunk(const Event &event, const CarriedDigit &digit,
+                                 bool withQuery = false);
+
+private:
+  FailureOr<KernelCost> queryKernelChunk(const Event &event,
+                                         const CarriedChunk &chunk);
+  FailureOr<CollectiveChunkPrice>
+  replanCollectiveChunk(const Event &event, const CarriedChunk &chunk);
+
+  KernelCostQuery &query;
+  const ProgramOrder &order;
+  std::function<FailureOr<SlotFactors>(Value)> resolve;
+  MeshCostParams edgeParams;
+  std::unique_ptr<CarriesReader> reader;
+  // By the part's op, its term (-1 for none), and the digit's class kind,
+  // index and step, stride and extent.
+  using Key = std::tuple<Operation *, int64_t, int, unsigned, unsigned,
+                         uint64_t, uint64_t>;
+  std::map<Key, ChunkPrice> prices;
+};
 
 } // namespace mlir::enzyme::distributed::lns
 

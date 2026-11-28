@@ -502,13 +502,20 @@ public:
   // kernel module priced, in order. A non-empty `dumpKernelModulesTo` writes
   // each simplified module as `<dumpStem>-<unique>.mlir`. A non-null `pieces`
   // receives the record of the cut's pieces. Fails with errors emitted.
+  //
+  // A non-null `loweringMesh` lowers one chunk of the term: it is the chunk
+  // mesh (withChunkAxis) the term is lowered on in place of the setup's, on
+  // which `assignment` holds the chunk digit (chunkTermAssignment), and the
+  // term's collectives are priced without their chunk-axis atoms. Parts are
+  // not read off a chunk's lowering, so `parts` must then be null.
   FailureOr<double> lowerTerm(
       const GrammarKindEntry &entry, Operation *op,
       const TermAssignment &assignment, llvm::StringRef dumpStem,
       SmallVector<Part, 4> *parts = nullptr,
       SmallVectorImpl<std::string> *kernelTextKeys = nullptr,
       std::shared_ptr<const std::vector<CostCache::UnitEntry::Piece>> *pieces =
-          nullptr);
+          nullptr,
+      PhysicalMeshOp loweringMesh = {});
 
   // The record lowerTerm gives of the pieces it cuts the base case of `entry`
   // on `op` at `assignment` into (each run's text key and each collective's
