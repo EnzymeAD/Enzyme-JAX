@@ -12,7 +12,7 @@
 // PRICE: term 0 srt_swap cost {{[0-9.]+}}
 // PRICE-NEXT: part collective
 // PRICE: total
-// MODULE: func.func @kernel(%[[ID:.*]]: tensor<ui32>, %{{.*}}: tensor<1x4x2xf32>)
+// MODULE: func.func @kernel(%{{.*}}: tensor<1x4x2xf32>, %[[ID:.*]]: tensor<ui32>)
 // MODULE-NOT: distributed.
 // MODULE: stablehlo.convert %[[ID]]
 // MODULE: stablehlo.slice

@@ -105,8 +105,7 @@ struct TermPiece {
   };
   std::variant<Run, Collective> content;
   // Where each value the piece reads comes from; for a run, in the order of
-  // its kernel's arguments. The partition id sits wherever the run first
-  // reads it, not necessarily last, so a splice places it by `reads`.
+  // its kernel's arguments, the partition id last.
   SmallVector<Source> reads;
 };
 

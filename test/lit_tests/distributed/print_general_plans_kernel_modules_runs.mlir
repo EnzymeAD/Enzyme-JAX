@@ -17,7 +17,7 @@
 // PRICE-COUNT-2: part collective
 // PRICE: total
 // MODULES-DAG: func.func @kernel(%{{.*}}: tensor<8x8xf32>) -> (tensor<1x1x8x8xf32>, tensor<1x4x8xf32>)
-// MODULES-DAG: func.func @kernel(%{{.*}}: tensor<ui32>, %{{.*}}: tensor<2x4x8xf32>, %{{.*}}: tensor<1x1x8x8xf32>) -> (tensor<i64>, tensor<1xi64>, tensor<1x1x12x8xf32>, tensor<1x4x12xf32>)
+// MODULES-DAG: func.func @kernel(%{{.*}}: tensor<2x4x8xf32>, %{{.*}}: tensor<1x1x8x8xf32>, %{{.*}}: tensor<ui32>) -> (tensor<i64>, tensor<1xi64>, tensor<1x1x12x8xf32>, tensor<1x4x12xf32>)
 // MODULES-DAG: func.func @kernel(%{{.*}}: tensor<i64>, %{{.*}}: tensor<2x4x12xf32>, %{{.*}}: tensor<1x1x12x8xf32>, %{{.*}}: tensor<3x3xf32>, %{{.*}}: tensor<1xi64>) -> tensor<8x8xf32>
 distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]
 func.func @stencil_both_held(%a: tensor<16x16xf32>, %k: tensor<3x3xf32>) -> tensor<16x16xf32> {

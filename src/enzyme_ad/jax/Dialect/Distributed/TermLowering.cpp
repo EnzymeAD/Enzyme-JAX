@@ -120,8 +120,9 @@ public:
     SmallVector<Value> inputs, outputs;
   };
 
-  LocalRuns(Block &body, ArrayRef<DistributedCollectiveOp> collectives)
-      : body(body), numRuns(collectives.size() + 1) {
+  LocalRuns(Block &body, ArrayRef<DistributedCollectiveOp> collectives,
+            Value partitionId)
+      : body(body), numRuns(collectives.size() + 1), partitionId(partitionId) {
     for (auto [index, collective] : llvm::enumerate(collectives))
       collectiveIndex[collective] = index;
     for (Operation &op : llvm::reverse(body.without_terminator()))
@@ -149,6 +150,11 @@ public:
           continue;
         inputs.push_back(operand);
       }
+    // The partition id goes last, where hoistPartitionId puts it when the run
+    // is lowered as a kernel, so the priced run and the lowered kernel have
+    // the same text.
+    std::stable_partition(inputs.begin(), inputs.end(),
+                          [&](Value input) { return input != partitionId; });
     for (Operation *op : ops)
       for (Value result : op->getResults())
         if (llvm::any_of(result.getUsers(), [&](Operation *user) {
@@ -219,6 +225,7 @@ private:
 
   Block &body;
   size_t numRuns;
+  Value partitionId;
   llvm::DenseMap<Operation *, size_t> collectiveIndex;
   llvm::DenseMap<Operation *, size_t> runOf;
 };
@@ -368,7 +375,7 @@ TermPieces cutAtCollectives(LoweredTerm term, Placement placement) {
     });
   };
 
-  LocalRuns runs(body, collectives);
+  LocalRuns runs(body, collectives, body.getArgument(term.numInputs));
   for (size_t run = 0; run < runs.getNumRuns(); ++run) {
     LocalRuns::Built built = runs.build(run, loc);
     if (built.kernel) {

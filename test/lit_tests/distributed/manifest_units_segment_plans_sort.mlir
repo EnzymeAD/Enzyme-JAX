@@ -1,6 +1,7 @@
 // RUN: enzymexlamlir-opt --verify-each "--distributed-manifest-units=segment-plan=b1,base,b2-break,base,base,base|-;0" %s | FileCheck %s --check-prefix=MOVES --implicit-check-not=distributed.derivation_unit --implicit-check-not=distributed.Collective --implicit-check-not=distributed.DistributedKernel
 // RUN: enzymexlamlir-opt --verify-each "--distributed-manifest-units=segment-plan=b1,base,b2-break,base,base,base|0;0" %s | FileCheck %s --check-prefix=STAYS --implicit-check-not=distributed.derivation_unit --implicit-check-not=distributed.Collective --implicit-check-not=distributed.DistributedKernel
 // RUN: enzymexlamlir-opt --verify-each "--distributed-manifest-units=segment-plan=b1,base,b2-break,base,base,base|-;0" --distributed-search-lowering-pipeline %s | FileCheck %s --check-prefix=PER-DEVICE --implicit-check-not=distributed.Term --implicit-check-not=distributed.DistributedKernel --implicit-check-not=distributed.Collective
+// RUN: enzymexlamlir-opt --verify-each "--distributed-manifest-units=segment-plan=b1,base,b2-break,base,base,base|0;0" --distributed-search-lowering-pipeline %s | FileCheck %s --check-prefix=STAYS-PER-DEVICE --implicit-check-not=distributed.Term --implicit-check-not=distributed.DistributedKernel --implicit-check-not=distributed.Collective
 
 // Segment plans of a sort derivation with a break, on a sort of 8 whose top
 // digit (d0) the mesh's one axis holds at both ends. The derivation
@@ -25,12 +26,19 @@
 // MOVES: distributed.CastLocalToGlobal %[[MERGE]]
 
 // Both segments holding d0: the relayout moves nothing, so the three kernels
-// follow one another with no edge. Checked at the manifest only: the lowering
-// pipeline fails on a manifested unit with no edge, as it does for the fixed
-// plan.
+// follow one another with no edge.
 // STAYS-LABEL: func.func @sort_chain
 // STAYS-COUNT-3: distributed.DistributedKernel
 // STAYS: return
+
+// Per device: the swap's base case gathers its partner half over d0, between
+// the two sorts, with no edge collective in the program.
+// STAYS-PER-DEVICE-LABEL: func.func @sort_chain
+// STAYS-PER-DEVICE: stablehlo.sort
+// STAYS-PER-DEVICE: stablehlo.all_gather
+// STAYS-PER-DEVICE: stablehlo.select
+// STAYS-PER-DEVICE: stablehlo.sort
+// STAYS-PER-DEVICE: return
 
 // Per device: the enter edge gathers, each sort term sorts, and the relayout
 // slices d0 off again.

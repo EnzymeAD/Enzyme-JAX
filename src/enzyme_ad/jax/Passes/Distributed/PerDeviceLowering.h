@@ -31,8 +31,14 @@ Region *getCarriedReductionBody(DistributedCollectiveOp collective,
 // the pass produces for the same kernel in a module. The checks the pass makes
 // on edges to neighbouring casts, anchors and calls pass vacuously for a
 // kernel whose operands are function arguments and whose results are only
-// returned. Reports errors on the kernel's ops and returns failure when
-// something can't be lowered.
+// returned.
+//
+// The exception is a term kernel: the pass cuts it into several kernels and
+// collectives, while here it stays one kernel with its term lowered in a
+// manual computation, which fails for a base case that communicates.
+//
+// Reports errors on the kernel's ops and returns failure when something can't
+// be lowered.
 LogicalResult lowerKernelPerDevice(DistributedKernelOp kernel,
                                    const ShardyKernelLoweringOptions &options);
 

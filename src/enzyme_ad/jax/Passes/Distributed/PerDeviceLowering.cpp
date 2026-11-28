@@ -1,5 +1,8 @@
 #include "llvm/ADT/SetVector.h"
 
+#include "mlir/Dialect/Utils/IndexingUtils.h"
+#include "stablehlo/dialect/StablehloOps.h"
+
 #include <memory>
 #include <variant>
 #include <vector>
@@ -7,6 +10,7 @@
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/TermLowering.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/PerDeviceLowering.h"
@@ -89,7 +93,8 @@ const GrammarKindEntry *getRegisteredBaseCase(Operation *op) {
 //===----------------------------------------------------------------------===//
 
 // A body op that a base case lowers in place of Shardy, with the assignment it
-// lowers at.
+// lowers at. In a term kernel, also a transpose of the term's glue, which has
+// no base case (null `entry`) and is emitted on the local tile directly.
 struct RewrittenOp {
   Operation *op;
   const GrammarKindEntry *entry;
@@ -102,8 +107,10 @@ struct KernelPlan {
   KernelReading reading;
   TermAssignment assignment;
   // The body ops whose base case lowers them, in program order. The rest of the
-  // body goes through Shardy.
+  // body goes through Shardy. In a term kernel, every body op.
   std::vector<RewrittenOp> rewritten;
+  // Whether the kernel is a term kernel (isTermKernel), lowered without Shardy.
+  bool isTermKernel = false;
 };
 
 // What phase 0 reads of one cast, anchor or call: for each tensor operand and
@@ -493,7 +500,7 @@ bool checkRelabelInvariant(Operation *op, const OpShardings &shardings) {
 }
 
 // The assignment `op`'s shardings declare. Reports an error and fails if it
-// can't be read or `entry` doesn't admit it.
+// can't be read or `entry`, when there is one, doesn't admit it.
 FailureOr<TermAssignment> readAdmittedAssignment(Operation *op,
                                                  const GrammarKindEntry *entry,
                                                  const KernelPlan &plan) {
@@ -509,7 +516,7 @@ FailureOr<TermAssignment> readAdmittedAssignment(Operation *op,
   FailureOr<TermAssignment> assignment = assignmentFromIR(op, plan.reading);
   if (failed(assignment))
     return failure();
-  if (entry->admits && !entry->admits(op, *assignment)) {
+  if (entry && entry->admits && !entry->admits(op, *assignment)) {
     op->emitError() << (entry->admitsRejection.empty()
                             ? "the base case of this operator doesn't admit "
                               "its assignment, for instance a transformed "
@@ -616,9 +623,49 @@ bool readBodyOp(Operation *op, KernelPlan &plan, DeclarationCache &cache) {
   return recordRewritten(op, entry, plan);
 }
 
+// Whether `kernel` is a term kernel: its body is one TermOp and the reshapes
+// and transposes that convert views around it (ManifestUnits'
+// buildTermKernel). The per-device lowering cuts such a kernel at the term's
+// collectives, as pricing does, instead of running Shardy on it.
+bool isTermKernel(DistributedKernelOp kernel) {
+  unsigned terms = 0;
+  for (Operation &op : kernel.getBody().front().without_terminator()) {
+    if (isa<TermOp>(op))
+      ++terms;
+    else if (!isa<stablehlo::ReshapeOp, stablehlo::TransposeOp>(op))
+      return false;
+  }
+  return terms == 1;
+}
+
+// Records one body op of a term kernel at its assignment: the term with its
+// kind's base case, a reshape with the reshape entry, a transpose with none.
+// Reports an error and returns false where the op's tiles don't line up with
+// its producer's, or its base case doesn't admit its assignment. A strided
+// transpose must be relabel-invariant, so that transposing a device's tile
+// gives its tile of the result.
+bool readTermKernelOp(Operation *op, KernelPlan &plan,
+                      DeclarationCache &cache) {
+  const OpShardings &shardings = cache.get(op);
+  if (!checkOperandsLineUp(op, shardings, cache))
+    return false;
+  const GrammarKindEntry *entry = nullptr;
+  if (isa<TermOp>(op))
+    entry = getRegisteredBaseCase(op);
+  else if (isa<stablehlo::ReshapeOp>(op))
+    entry = getGrammarRegistry(op->getContext()).lookupLoweringOnlyEntry(op);
+  else if (shardings.isStrided() && !checkRelabelInvariant(op, shardings))
+    return false;
+  return recordRewritten(op, entry, plan);
+}
+
 // Reads a kernel's assignment and classifies its body ops. Reports an error and
-// returns false for anything the per-device lowering can't lower.
-bool readKernel(DistributedKernelOp kernel, Readings &readings) {
+// returns false for anything the per-device lowering can't lower. A term
+// kernel is read for the direct lowering only with `directTermKernels`;
+// otherwise its term goes through the manual-computation carrier like any
+// other base case.
+bool readKernel(DistributedKernelOp kernel, Readings &readings,
+                bool directTermKernels) {
   if (kernel->hasAttr(kDerivationUnitAttrName)) {
     kernel.emitError() << "the per-device lowering has no lowering for a "
                           "derivation unit yet";
@@ -644,9 +691,15 @@ bool readKernel(DistributedKernelOp kernel, Readings &readings) {
       if (!isa<DistributedKernelOp>(use.getOwner()))
         ok &= checkEdgeLayouts(use);
 
-  // RefinePartitioningSlots annotates ops nested in the body's regions too.
-  kernel.getBody().walk(
-      [&](Operation *op) { ok &= readBodyOp(op, plan, cache); });
+  plan.isTermKernel = directTermKernels && isTermKernel(kernel);
+  if (plan.isTermKernel) {
+    for (Operation &op : kernel.getBody().front().without_terminator())
+      ok &= readTermKernelOp(&op, plan, cache);
+  } else {
+    // RefinePartitioningSlots annotates ops nested in the body's regions too.
+    kernel.getBody().walk(
+        [&](Operation *op) { ok &= readBodyOp(op, plan, cache); });
+  }
   ok &= checkYieldLinesUp(
       cast<DistributedYieldOp>(kernel.getBody().front().getTerminator()),
       cache);
@@ -838,7 +891,7 @@ bool readModule(ModuleOp module, Readings &readings) {
   bool ok = true;
   module.walk<WalkOrder::PreOrder>([&](Operation *op) {
     if (auto kernel = dyn_cast<DistributedKernelOp>(op)) {
-      ok &= readKernel(kernel, readings);
+      ok &= readKernel(kernel, readings, /*directTermKernels=*/true);
       return WalkResult::skip();
     }
     if (auto collective = dyn_cast<DistributedCollectiveOp>(op))
@@ -1044,10 +1097,320 @@ private:
       manual.erase();
       return false;
     }
+    // Shardy can't lower the collectives, and the axis ops they name, that a
+    // communicating base case emits; only a term kernel cuts them out.
+    if (llvm::any_of(*body, [](Operation &emitted) {
+          return !isa_and_nonnull<stablehlo::StablehloDialect>(
+              emitted.getDialect());
+        })) {
+      op->emitError() << "this operator's base case communicates, so it must "
+                         "be lowered as a term kernel";
+      manual.erase();
+      return false;
+    }
     bodyBuilder.create<DistributedYieldOp>(loc, TypeRange{}, *outputs);
     op->replaceAllUsesWith(manual.getOutputs());
     op->erase();
     return true;
+  }
+
+  //===--------------------------------------------------------------------===//
+  // Term kernels
+  //===--------------------------------------------------------------------===//
+  //
+  // A term kernel becomes, in place and in this order:
+  // - a local kernel holding the glue before the term, if any;
+  // - the term's pieces, as cutAtCollectives returns them for pricing: each run
+  //   a local kernel whose body is the run's module, each collective at
+  //   function level, every piece reading what its `reads` name;
+  // - a local kernel holding the glue after the term, if any.
+  // The glue has kernels of its own so that each run kernel is exactly the
+  // module the search priced. A local kernel has no slots and declares no
+  // partitioning, so the rest of the pipeline treats it as trivially local.
+
+  // Builds a local kernel before `builder`'s insertion point, reading
+  // `operands` and returning `resultTypes`, with an empty body block whose
+  // arguments have the operands' types. `tag` is the manifest's term tag, or
+  // null.
+  DistributedKernelOp buildLocalKernel(OpBuilder &builder, Location loc,
+                                       ValueRange operands,
+                                       TypeRange resultTypes, Attribute tag) {
+    MLIRContext *context = builder.getContext();
+    auto emptyShardings = [&](TypeRange types) {
+      return IndexedTensorShardingPerValueAttr::get(
+          context, llvm::map_to_vector(types, [&](Type type) {
+            return buildEmptyShardingForType(context, type);
+          }));
+    };
+    auto kernel = builder.create<DistributedKernelOp>(
+        loc, resultTypes, operands, ValueRange(),
+        emptyShardings(operands.getTypes()), emptyShardings(resultTypes));
+    if (tag)
+      kernel->setAttr(kDerivationTermAttrName, tag);
+    Block *body = new Block();
+    kernel.getBody().push_back(body);
+    for (Value operand : operands)
+      body->addArgument(operand.getType(), loc);
+    return kernel;
+  }
+
+  // Emits one glue op of a term kernel on the device's tile, mapping its
+  // operand through `mapping`. A reshape goes through its entry's base case,
+  // given `coordinates`; a transpose permutes the tile's dimensions as it
+  // permutes the global ones, which gives the device's tile of its result
+  // (readTermKernelOp checks a strided one is relabel-invariant).
+  FailureOr<Value> emitGlue(OpBuilder &builder, const RewrittenOp &glue,
+                            ArrayRef<Value> coordinates, IRMapping &mapping) {
+    Operation *op = glue.op;
+    Value input = mapping.lookup(op->getOperand(0));
+    auto localType = getLocalType(
+        glue.assignment.outputs.front(),
+        cast<RankedTensorType>(op->getResult(0).getType()).getElementType());
+    if (auto transpose = dyn_cast<stablehlo::TransposeOp>(op)) {
+      assert(llvm::equal(localType.getShape(),
+                         applyPermutation(
+                             cast<RankedTensorType>(input.getType()).getShape(),
+                             transpose.getPermutation())) &&
+             "a term kernel's transpose permutes whole local dimensions");
+      return Value(builder.create<stablehlo::TransposeOp>(
+          op->getLoc(), localType, input, transpose.getPermutation()));
+    }
+    LoweringContext context{builder, op->getLoc(),
+                            SmallVector<Value>(coordinates),
+                            getAssignmentMesh(op, glue.assignment)};
+    FailureOr<SmallVector<Value>> outputs =
+        glue.entry->lower(context, op, glue.assignment, input);
+    if (failed(outputs))
+      return failure();
+    assert(outputs->front().getType() == localType &&
+           "a reshape's base case returns its local tile");
+    return outputs->front();
+  }
+
+  // Emits `glue`, ops of a term kernel's body that run before or after the
+  // term, as one local kernel before `builder`'s insertion point. `local` maps
+  // each body value read from outside `glue` to its per-device value; the
+  // values that ops outside `glue` read are mapped to the kernel's results.
+  // Fails, with the error emitted, when a reshape's base case does.
+  bool spliceGlue(OpBuilder &builder, ArrayRef<RewrittenOp> glue,
+                  const KernelPlan &plan, IRMapping &local, Attribute tag) {
+    if (glue.empty())
+      return true;
+    llvm::SmallPtrSet<Operation *, 8> inGlue;
+    for (const RewrittenOp &op : glue)
+      inGlue.insert(op.op);
+    llvm::SetVector<Value> read;
+    SmallVector<Value> yielded;
+    for (const RewrittenOp &op : glue) {
+      for (Value operand : op.op->getOperands())
+        if (!inGlue.contains(operand.getDefiningOp()))
+          read.insert(operand);
+      for (Value result : op.op->getResults())
+        if (llvm::any_of(result.getUsers(), [&](Operation *user) {
+              return !inGlue.contains(user);
+            }))
+          yielded.push_back(result);
+    }
+    SmallVector<Type> resultTypes;
+    for (Value value : yielded) {
+      const RewrittenOp &producer =
+          *llvm::find_if(glue, [&](const RewrittenOp &op) {
+            return op.op == value.getDefiningOp();
+          });
+      resultTypes.push_back(getLocalType(
+          producer.assignment.outputs.front(),
+          cast<RankedTensorType>(value.getType()).getElementType()));
+    }
+
+    Location loc = plan.kernel->getLoc();
+    DistributedKernelOp kernel = buildLocalKernel(
+        builder, loc,
+        llvm::map_to_vector(read,
+                            [&](Value value) { return local.lookup(value); }),
+        resultTypes, tag);
+    Block *body = &kernel.getBody().front();
+    OpBuilder bodyBuilder = OpBuilder::atBlockBegin(body);
+    IRMapping mapping;
+    mapping.map(read.getArrayRef(), body->getArguments());
+    // Every glue op lowers on the kernel's mesh, so one decoding serves them
+    // all. It is erased again below when no glue op reads it.
+    SmallVector<Value> coordinates = decodeDeviceCoordinates(
+        bodyBuilder, loc, plan.assignment.mesh.digits,
+        getPhysicalAxes(getAssignmentMesh(plan.kernel, plan.assignment)));
+    SmallVector<Operation *> decoding =
+        llvm::map_to_vector(*body, [](Operation &op) { return &op; });
+    for (const RewrittenOp &op : glue) {
+      FailureOr<Value> emitted =
+          emitGlue(bodyBuilder, op, coordinates, mapping);
+      if (failed(emitted))
+        return false;
+      mapping.map(op.op->getResult(0), *emitted);
+    }
+    for (Operation *op : llvm::reverse(decoding))
+      if (op->use_empty())
+        op->erase();
+    bodyBuilder.create<DistributedYieldOp>(
+        loc, TypeRange{}, llvm::map_to_vector(yielded, [&](Value value) {
+          return mapping.lookup(value);
+        }));
+    local.map(yielded, kernel.getResults());
+    return true;
+  }
+
+  // The per-device value at function level of what `source` names, for a
+  // term whose inputs are `inputs` and whose pieces so far yielded
+  // `pieceResults`. A copied op (a constant, an iota) is cloned before
+  // `builder`'s insertion point. `source` must not be the partition id, which
+  // only runs read, inside their kernels.
+  Value resolveSource(OpBuilder &builder, const Source &source,
+                      ValueRange inputs,
+                      ArrayRef<SmallVector<Value>> pieceResults) {
+    if (auto *input = std::get_if<TermInputSource>(&source))
+      return inputs[input->index];
+    if (auto *output = std::get_if<PieceOutputSource>(&source))
+      return pieceResults[output->piece][output->result];
+    if (auto *copied = std::get_if<CopiedOpSource>(&source))
+      return builder.clone(*copied->value.getOwner())
+          ->getResult(copied->value.getResultNumber());
+    llvm_unreachable("only a run reads the partition id");
+  }
+
+  // Splices one run of a term as a local kernel reading `reads`, its body the
+  // run's module, with the partition id read in the body, where a kernel
+  // lowered through Shardy reads it too.
+  SmallVector<Value> spliceRun(OpBuilder &builder, Location loc,
+                               TermPiece::Run &run, ArrayRef<Source> reads,
+                               ValueRange inputs,
+                               ArrayRef<SmallVector<Value>> pieceResults,
+                               Attribute tag) {
+    auto function = run.kernel->lookupSymbol<func::FuncOp>("kernel");
+    SmallVector<Value> operands;
+    for (const Source &source : reads)
+      if (!std::holds_alternative<PartitionIdSource>(source))
+        operands.push_back(
+            resolveSource(builder, source, inputs, pieceResults));
+    DistributedKernelOp kernel = buildLocalKernel(
+        builder, loc, operands, function.getResultTypes(), tag);
+    Block *body = &kernel.getBody().front();
+    OpBuilder bodyBuilder = OpBuilder::atBlockBegin(body);
+    IRMapping mapping;
+    auto bodyArguments = body->getArguments().begin();
+    for (auto [argument, source] :
+         llvm::zip_equal(function.getArguments(), reads))
+      mapping.map(argument,
+                  std::holds_alternative<PartitionIdSource>(source)
+                      ? Value(bodyBuilder.create<stablehlo::PartitionIdOp>(loc))
+                      : Value(*bodyArguments++));
+    Block &runBody = function.getBody().front();
+    for (Operation &op : runBody.without_terminator())
+      bodyBuilder.clone(op, mapping);
+    bodyBuilder.create<DistributedYieldOp>(
+        loc, TypeRange{},
+        llvm::map_to_vector(
+            runBody.getTerminator()->getOperands(),
+            [&](Value value) { return mapping.lookup(value); }));
+    return SmallVector<Value>(kernel.getResults());
+  }
+
+  // Splices one collective of a term and its await at function level, reading
+  // `input`, and returns the await's result.
+  Value spliceCollective(OpBuilder &builder, TermPiece::Collective &piece,
+                         Value input, Attribute tag) {
+    IRMapping mapping;
+    mapping.map(piece.op.getInputObject(), input);
+    // The axis operands are cloned from the term's scratch module under an
+    // IsolatedScopeGuard: at module scope when the nearest isolated op is the
+    // module, otherwise (inside a func) right before the collective. They name
+    // the mesh by symbol, which the scratch module's copy shares.
+    {
+      axis::IsolatedScopeGuard isolatedScope(builder);
+      for (Value operand : piece.op->getOperands()) {
+        [[maybe_unused]] LogicalResult cloned =
+            cloneCapturedDefinition(builder, mapping, operand, piece.op);
+        assert(succeeded(cloned) &&
+               "a collective's axis operands are defined by axis ops");
+      }
+    }
+    builder.clone(*piece.op, mapping);
+    Operation *await = builder.clone(*piece.await, mapping);
+    // The tag of a collective sits on its await (kDerivationTermAttrName).
+    if (tag)
+      await->setAttr(kDerivationTermAttrName, tag);
+    return mapping.lookup(piece.await.getValue());
+  }
+
+  // Splices `pieces` before `builder`'s insertion point, in their order,
+  // reading the term's per-device `inputs`, and returns the term's outputs.
+  SmallVector<Value> spliceTerm(OpBuilder &builder, Location loc,
+                                TermPieces &pieces, ValueRange inputs,
+                                Attribute tag) {
+    SmallVector<SmallVector<Value>> pieceResults;
+    for (TermPiece &piece : pieces.pieces) {
+      if (auto *run = std::get_if<TermPiece::Run>(&piece.content)) {
+        pieceResults.push_back(spliceRun(builder, loc, *run, piece.reads,
+                                         inputs, pieceResults, tag));
+        continue;
+      }
+      assert(piece.reads.size() == 1 && "a collective reads its input");
+      Value input =
+          resolveSource(builder, piece.reads.front(), inputs, pieceResults);
+      pieceResults.push_back({spliceCollective(
+          builder, std::get<TermPiece::Collective>(piece.content), input,
+          tag)});
+    }
+    return llvm::map_to_vector(pieces.outputs, [&](const Source &source) {
+      return resolveSource(builder, source, inputs, pieceResults);
+    });
+  }
+
+  // Replaces a term kernel by its glue kernels and its term's pieces (see the
+  // section comment). Fails, with the error emitted, when the term's or a
+  // reshape's base case does.
+  bool spliceTermKernel(const KernelPlan &plan) {
+    DistributedKernelOp kernel = plan.kernel;
+    ArrayRef<RewrittenOp> ops = plan.rewritten;
+    const RewrittenOp *term = llvm::find_if(
+        ops, [](const RewrittenOp &op) { return isa<TermOp>(op.op); });
+    FailureOr<LoweredTerm> lowered =
+        lowerTermPerDevice(*term->entry, term->op, term->assignment,
+                           getAssignmentMesh(term->op, term->assignment));
+    if (failed(lowered))
+      return false;
+    TermPieces pieces =
+        cutAtCollectives(std::move(*lowered), Placement::Latest);
+
+    Block &body = kernel.getBody().front();
+    Attribute tag = kernel->getAttr(kDerivationTermAttrName);
+    OpBuilder builder(kernel);
+    IRMapping local;
+    local.map(body.getArguments(), kernel.getArguments());
+    size_t termIndex = term - ops.begin();
+    if (!spliceGlue(builder, ops.take_front(termIndex), plan, local, tag))
+      return false;
+    SmallVector<Value> termInputs =
+        llvm::map_to_vector(term->op->getOperands(),
+                            [&](Value value) { return local.lookup(value); });
+    local.map(term->op->getResults(),
+              spliceTerm(builder, kernel.getLoc(), pieces, termInputs, tag));
+    if (!spliceGlue(builder, ops.drop_front(termIndex + 1), plan, local, tag))
+      return false;
+
+    for (auto [result, yielded] : llvm::zip_equal(
+             kernel.getResults(), body.getTerminator()->getOperands())) {
+      Value spliced = local.lookup(yielded);
+      assert(spliced.getType() == result.getType() &&
+             "a term kernel's pieces yield its per-device results");
+      result.replaceAllUsesWith(spliced);
+    }
+    kernel.erase();
+    return true;
+  }
+
+  static void reportOperandMismatch(DistributedKernelOp kernel, Type actual,
+                                    Type perDevice) {
+    kernel.emitError() << "this kernel's operand of type " << actual
+                       << " doesn't match the per-device type " << perDevice
+                       << " of its lowered body's argument";
   }
 
   bool rewriteKernel(const KernelPlan &plan) {
@@ -1056,6 +1419,20 @@ private:
          llvm::zip_equal(kernel.getResults(), plan.assignment.outputs))
       result.setType(getLocalType(
           output, cast<RankedTensorType>(result.getType()).getElementType()));
+    if (plan.isTermKernel) {
+      // The pieces read the operands as they are, so a mistyped one would
+      // only surface as a verifier failure on some spliced op.
+      for (auto [operand, input] :
+           llvm::zip_equal(kernel.getArguments(), plan.assignment.inputs)) {
+        Type localType = getLocalType(
+            input, cast<RankedTensorType>(operand.getType()).getElementType());
+        if (operand.getType() != localType) {
+          reportOperandMismatch(kernel, operand.getType(), localType);
+          return false;
+        }
+      }
+      return spliceTermKernel(plan);
+    }
     for (const RewrittenOp &rewritten : plan.rewritten)
       if (!wrapInManualComputation(rewritten, plan.reading))
         return false;
@@ -1072,11 +1449,7 @@ private:
     for (auto [argument, operand] :
          llvm::zip_equal(body.getArguments(), kernel.getArguments()))
       if (argument.getType() != operand.getType()) {
-        kernel.emitError() << "this kernel's operand of type "
-                           << operand.getType()
-                           << " doesn't match the per-device type "
-                           << argument.getType()
-                           << " of its lowered body's argument";
+        reportOperandMismatch(kernel, operand.getType(), argument.getType());
         return false;
       }
     for (auto [yielded, result] : llvm::zip_equal(
@@ -1139,7 +1512,9 @@ private:
 LogicalResult lowerKernelPerDevice(DistributedKernelOp kernel,
                                    const ShardyKernelLoweringOptions &options) {
   Readings readings;
-  if (!readKernel(kernel, readings))
+  // The caller reads the lowered kernel back, so a term kernel stays one
+  // kernel here, its term in the carrier.
+  if (!readKernel(kernel, readings, /*directTermKernels=*/false))
     return failure();
   return success(ModuleRewriter(options).rewrite(readings));
 }
