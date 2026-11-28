@@ -529,12 +529,21 @@ struct GrammarKindEntry {
   // Extent conditions beyond the signature under which the base case lowers
   // `op` at `assignment`. Null means always.
   std::function<bool(Operation *op, const TermAssignment &assignment)> admits;
-  // Emits `op`'s per-device code at `assignment`: local StableHLO at per-device
-  // shapes and physical-axis collectives, from the local input values to the
-  // local outputs, whose types are the assignment's local types. `op` is a
-  // program op that recognize() describes or a GrammarTermOp; it is read, not
-  // modified. Every kind has one (registerEntry asserts it), and its terms are
-  // priced through it (KernelCostQuery::lowerTerm).
+  // Emits `op`'s per-device code at `assignment`, from the local input values
+  // to the local outputs. `op` is a program op that recognize() describes or a
+  // GrammarTermOp; it is read, not modified. Every kind has one (registerEntry
+  // asserts it), and its terms are lowered and priced through it
+  // (lowerTermPerDevice). The emission rules, which builds with assertions
+  // check after each emission (emitOnScratch, lowerTermPerDevice):
+  // - The inputs and outputs are one device's tiles, of the assignment's local
+  //   types (getLocalType); layouts between the base case's own collectives
+  //   may use any local order.
+  // - It reads the device position only through
+  //   LoweringContext::deviceCoordinates, never a partition id of its own.
+  // - It emits only StableHLO, atomic collectives (buildRelayoutCollective:
+  //   one DistributedCollective with its one DistributedAwait) and the axis
+  //   ops they name, at the top level of the builder's block; their regions
+  //   hold only StableHLO, and a collective's read nothing from above.
   std::function<FailureOr<SmallVector<Value>>(
       LoweringContext &context, Operation *op, const TermAssignment &assignment,
       ValueRange localInputs)>
@@ -637,10 +646,9 @@ FailureOr<SmallVector<Part, 4>> partsOf(const GrammarKindEntry &entry,
                                         Operation *op,
                                         const TermAssignment &assignment);
 
-// partsByLowering's scratch IR for any emission: reads the parts off what
-// `emit` builds from the local inputs, in a module holding a copy of `mesh` and
-// a function whose arguments have `localInputTypes`. `emit` follows the same
-// contract as a `lower` (atomic collectives only).
+// Reads the parts off any emission: what `emit` builds from the local inputs
+// in scratch IR (emitOnScratch) whose function's arguments have
+// `localInputTypes`. `emit` follows the same rules as a `lower`.
 // - `digits` are the mesh digits that the device coordinates handed to `emit`
 //   (LoweringContext::deviceCoordinates) are decoded for.
 // - `loc` is the location of every scratch op, including those `emit` builds

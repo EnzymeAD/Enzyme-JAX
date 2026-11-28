@@ -19,6 +19,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/TermLowering.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/DistributedToStablehlo.h"
 #include "src/enzyme_ad/jax/Utils.h"
@@ -357,6 +358,21 @@ Value transposeBy(OpBuilder &builder, Location loc, Value value,
       loc, type.clone(shape), value, builder.getDenseI64ArrayAttr(permutation));
 }
 
+// Turns the partition id argument at `position` of a lowered term
+// (lowerTermPerDevice) back into a stablehlo.partition_id at the start of its
+// body: @main passes the per-device entry only the local tiles, and each
+// device reads its own id.
+void readPartitionIdInBody(func::FuncOp function, unsigned position) {
+  Block &body = function.getBody().front();
+  OpBuilder builder = OpBuilder::atBlockBegin(&body);
+  Value partitionId =
+      builder.create<stablehlo::PartitionIdOp>(function.getLoc());
+  body.getArgument(position).replaceAllUsesWith(partitionId);
+  body.eraseArgument(position);
+  function.setType(builder.getFunctionType(body.getArgumentTypes(),
+                                           function.getResultTypes()));
+}
+
 struct LowerGrammarTermPass
     : public impl::LowerGrammarTermPassBase<LowerGrammarTermPass> {
   using LowerGrammarTermPassBase::LowerGrammarTermPassBase;
@@ -472,38 +488,24 @@ struct LowerGrammarTermPass
     OpBuilder builder(context);
     builder.setInsertionPointToEnd(module.getBody());
     Location loc = term.getLoc();
-    SmallVector<Type> localInputs, localOutputs;
-    for (auto [tensor, element] :
-         llvm::zip_equal(assignment->inputs, inputElementTypes))
-      localInputs.push_back(getLocalType(tensor, element));
-    for (auto [tensor, element] :
-         llvm::zip_equal(assignment->outputs, outputElementTypes))
-      localOutputs.push_back(getLocalType(tensor, element));
-
-    auto perDevice = builder.create<func::FuncOp>(
-        loc, kPerDeviceEntryName,
-        builder.getFunctionType(localInputs, localOutputs));
+    FailureOr<LoweredTerm> lowered =
+        lowerTermPerDevice(*entry, term, *assignment, mesh);
+    if (failed(lowered))
+      return term.emitError() << "lowering the term failed";
+    func::FuncOp perDevice = lowered->function;
+    perDevice->remove();
+    module.getBody()->push_back(perDevice);
+    perDevice.setSymName(kPerDeviceEntryName);
     perDevice.setPrivate();
-    {
-      OpBuilder::InsertionGuard guard(builder);
-      Block *body = perDevice.addEntryBlock();
-      builder.setInsertionPointToStart(body);
-      LoweringContext lowering{builder, loc,
-                               decodeDeviceCoordinates(builder, loc,
-                                                       assignment->mesh.digits,
-                                                       physicalAxes),
-                               mesh};
-      FailureOr<SmallVector<Value>> outputs =
-          entry->lower(lowering, term, *assignment, body->getArguments());
-      if (failed(outputs))
-        return term.emitError() << "lowering the term failed";
-      if (mutate == "lowering")
-        for (Value &output : *outputs) {
-          Value one = createOnes(builder, loc,
-                                 cast<RankedTensorType>(output.getType()));
-          output = builder.create<stablehlo::AddOp>(loc, output, one);
-        }
-      builder.create<func::ReturnOp>(loc, *outputs);
+    readPartitionIdInBody(perDevice, lowered->numInputs);
+    if (mutate == "lowering") {
+      Operation *returnOp = perDevice.getBody().front().getTerminator();
+      OpBuilder mutation(returnOp);
+      for (OpOperand &output : returnOp->getOpOperands()) {
+        Value one = createOnes(mutation, loc,
+                               cast<RankedTensorType>(output.get().getType()));
+        output.set(mutation.create<stablehlo::AddOp>(loc, output.get(), one));
+      }
     }
 
     SmallVector<Type> globalInputs, globalOutputs;
@@ -532,8 +534,9 @@ struct LowerGrammarTermPass
     builder.setInsertionPointToStart(entryFunction.addEntryBlock());
 
     SmallVector<Value> arguments;
-    for (auto [argument, boundary, localType] : llvm::zip_equal(
-             entryFunction.getArguments(), inputBoundaries, localInputs)) {
+    for (auto [argument, boundary, localType] :
+         llvm::zip_equal(entryFunction.getArguments(), inputBoundaries,
+                         perDevice.getArgumentTypes())) {
       Value value = reshapeTo(builder, loc, argument, boundary.digitShape);
       value = transposeBy(builder, loc, value, boundary.permutation);
       value = reshapeTo(builder, loc, value, boundary.boundaryShape);

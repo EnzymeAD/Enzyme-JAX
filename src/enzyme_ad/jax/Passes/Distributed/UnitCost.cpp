@@ -4,17 +4,14 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/IR/IRMapping.h"
-#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Support/DebugStringHelper.h"
-#include "mlir/Transforms/RegionUtils.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/ScopeExit.h"
-#include "llvm/ADT/SetVector.h"
 #include "llvm/Support/FormatVariadic.h"
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Lookup.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/TermLowering.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/UnitPlan.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
@@ -743,184 +740,24 @@ std::string getKindName(Operation *op) {
   return op->getName().getStringRef().str();
 }
 
-// A term's lowered body cut at its collectives into local runs. Run k holds
-// the StableHLO ops that run between collectives k - 1 and k, the last run
-// those after the last collective. Each op is placed in the latest run its
-// users allow, so that work which needn't precede a collective (decoding the
-// device coordinates, say) joins the run after it rather than costing a
-// launch of its own. Ops without operands (constants, iotas) are not placed:
-// each run that reads one gets its own copy.
-class LocalRuns {
-public:
-  LocalRuns(Block &body, ArrayRef<DistributedCollectiveOp> collectives)
-      : body(body), numRuns(collectives.size() + 1) {
-    for (auto [index, collective] : llvm::enumerate(collectives))
-      collectiveIndex[collective] = index;
-    for (Operation &op : llvm::reverse(body.without_terminator()))
-      if (isPlaced(op))
-        runOf[&op] = latestRun(op);
-  }
-
-  // Run `run` as a @kernel function from the values it reads to the values
-  // others read, in a module of its own; null when the run has no op.
-  OwningOpRef<ModuleOp> buildModule(size_t run, Location loc) {
-    SmallVector<Operation *> ops;
-    for (Operation &op : body.without_terminator())
-      if (isPlaced(op) && runOf.lookup(&op) == run)
-        ops.push_back(&op);
-    if (ops.empty())
-      return nullptr;
-    llvm::SmallPtrSet<Operation *, 16> inRun(ops.begin(), ops.end());
-
-    SmallVector<Value> inputs, outputs;
-    for (Operation *op : ops)
-      for (Value operand : getReadValues(op)) {
-        Operation *producer = operand.getDefiningOp();
-        if ((producer && (inRun.contains(producer) || isCopied(*producer))) ||
-            llvm::is_contained(inputs, operand))
-          continue;
-        inputs.push_back(operand);
-      }
-    for (Operation *op : ops)
-      for (Value result : op->getResults())
-        if (llvm::any_of(result.getUsers(), [&](Operation *user) {
-              return !inRun.contains(body.findAncestorOpInBlock(*user));
-            }))
-          outputs.push_back(result);
-
-    OpBuilder builder(loc.getContext());
-    OwningOpRef<ModuleOp> module = ModuleOp::create(loc);
-    builder.setInsertionPointToStart(module->getBody());
-    auto function = builder.create<func::FuncOp>(
-        loc, "kernel",
-        builder.getFunctionType(ValueRange(inputs).getTypes(),
-                                ValueRange(outputs).getTypes()));
-    Block *entry = function.addEntryBlock();
-    builder.setInsertionPointToStart(entry);
-    IRMapping mapping;
-    mapping.map(inputs, entry->getArguments());
-    for (Operation *op : ops) {
-      for (Value operand : getReadValues(op))
-        if (Operation *producer = operand.getDefiningOp();
-            producer && isCopied(*producer) && !mapping.contains(operand))
-          builder.clone(*producer, mapping);
-      builder.clone(*op, mapping);
-    }
-    builder.create<func::ReturnOp>(
-        loc, llvm::map_to_vector(outputs, [&](Value output) {
-          return mapping.lookup(output);
-        }));
-    return module;
-  }
-
-  size_t getNumRuns() const { return numRuns; }
-
-private:
-  static bool isStablehlo(Operation &op) {
-    return isa_and_nonnull<stablehlo::StablehloDialect>(op.getDialect());
-  }
-  static bool isCopied(Operation &op) {
-    return isStablehlo(op) && op.getNumOperands() == 0;
-  }
-  static bool isPlaced(Operation &op) {
-    return isStablehlo(op) && !isCopied(op);
-  }
-
-  // The values `op` reads from outside itself: its operands, and those its
-  // regions read from above.
-  static SmallVector<Value> getReadValues(Operation *op) {
-    SmallVector<Value> values(op->getOperands());
-    llvm::SetVector<Value> above;
-    getUsedValuesDefinedAbove(op->getRegions(), above);
-    values.append(above.begin(), above.end());
-    return values;
-  }
-
-  // The latest run `op` may join: no later than any run that reads it, and
-  // than the run before any collective it feeds.
-  size_t latestRun(Operation &op) {
-    size_t run = numRuns - 1;
-    for (Operation *nestedUser : op.getUsers()) {
-      Operation *user = body.findAncestorOpInBlock(*nestedUser);
-      if (auto collective = dyn_cast<DistributedCollectiveOp>(user))
-        run = std::min(run, collectiveIndex.lookup(collective));
-      else if (isPlaced(*user))
-        run = std::min(run, runOf.lookup(user));
-      else
-        assert(isa<func::ReturnOp>(user) &&
-               "a lowering's StableHLO values feed StableHLO ops, "
-               "collectives and its outputs");
-    }
-    return run;
-  }
-
-  Block &body;
-  size_t numRuns;
-  llvm::DenseMap<Operation *, size_t> collectiveIndex;
-  llvm::DenseMap<Operation *, size_t> runOf;
-};
-
 } // namespace
 
 FailureOr<double> KernelCostQuery::lowerTerm(
     const GrammarKindEntry &entry, Operation *op,
     const TermAssignment &assignment, llvm::StringRef dumpStem,
     SmallVector<Part, 4> *parts, SmallVectorImpl<std::string> *kernelTextKeys) {
-  MLIRContext *context = op->getContext();
-  Location loc = op->getLoc();
-  auto [inputElementTypes, outputElementTypes] = getElementTypes(op);
-  SmallVector<Type> inputTypes;
-  for (auto [tensor, elementType] :
-       llvm::zip_equal(assignment.inputs, inputElementTypes))
-    inputTypes.push_back(getLocalType(tensor, elementType));
-
-  // The lowered term: a @kernel function from the local inputs to the local
-  // outputs, with the device coordinates decoded from a hoisted partition id
-  // argument, as hoistPartitionId leaves a lowered kernel. The module holds a
-  // copy of the mesh for the axis values a collective names.
-  OpBuilder builder(context);
-  OwningOpRef<ModuleOp> module = ModuleOp::create(loc);
-  builder.setInsertionPointToStart(module->getBody());
-  Operation *meshCopy = builder.clone(*setup.mesh);
-  auto function = builder.create<func::FuncOp>(
-      loc, "kernel", builder.getFunctionType(inputTypes, {}));
-  Block *body = function.addEntryBlock();
-  builder.setInsertionPointToStart(body);
-  SmallVector<PhysicalCommAxisType> physicalAxes = getPhysicalAxes(setup.mesh);
-  LoweringContext lowering{builder, loc,
-                           decodeDeviceCoordinates(builder, loc,
-                                                   assignment.mesh.digits,
-                                                   physicalAxes),
-                           setup.mesh};
-  size_t setupOps = body->getOperations().size();
-  FailureOr<SmallVector<Value>> outputs =
-      entry.lower(lowering, op, assignment, body->getArguments());
-  if (failed(outputs))
+  FailureOr<LoweredTerm> lowered =
+      lowerTermPerDevice(entry, op, assignment, setup.mesh);
+  if (failed(lowered))
     return failure();
+  SmallVector<PhysicalCommAxisType> physicalAxes = getPhysicalAxes(setup.mesh);
   if (parts) {
     FailureOr<SmallVector<Part, 4>> emitted =
-        readParts(llvm::drop_begin(*body, setupOps), physicalAxes, loc);
+        readParts(lowered->getEmittedOps(), physicalAxes, op->getLoc());
     if (failed(emitted))
       return failure();
     *parts = std::move(*emitted);
   }
-  builder.create<func::ReturnOp>(loc, *outputs);
-  // Every partition id, nested ones too, becomes one new argument, as
-  // hoistPartitionId does to a kernel.
-  SmallVector<stablehlo::PartitionIdOp> partitionIds;
-  function.walk([&](stablehlo::PartitionIdOp partitionId) {
-    partitionIds.push_back(partitionId);
-  });
-  if (!partitionIds.empty()) {
-    BlockArgument hoisted =
-        body->addArgument(partitionIds.front().getType(), loc);
-    for (stablehlo::PartitionIdOp partitionId : partitionIds) {
-      partitionId.getResult().replaceAllUsesWith(hoisted);
-      partitionId.erase();
-    }
-  }
-  function.setType(builder.getFunctionType(body->getArgumentTypes(),
-                                           ValueRange(*outputs).getTypes()));
 
   auto priceKernel = [&](ModuleOp kernel) -> FailureOr<double> {
     if (failed(simplifier(kernel)))
@@ -934,40 +771,35 @@ FailureOr<double> KernelCostQuery::lowerTerm(
   // A local term is one kernel. A term that communicates pays each of its
   // collectives through its normal form and each local run between them as a
   // kernel of its own, as a kernel and the collectives around it would be.
-  SmallVector<DistributedCollectiveOp> collectives(
-      body->getOps<DistributedCollectiveOp>());
-  if (collectives.empty()) {
-    meshCopy->erase();
-    return priceKernel(*module);
-  }
-  // Ops no output or collective reads (device coordinates of digits the
-  // lowering doesn't read) would make a run of their own a launch.
-  // Walks the whole block, terminator included (never trivially dead), so
-  // that erasing the current op leaves the early-incremented iterator valid.
-  for (Operation &dead : llvm::make_early_inc_range(llvm::reverse(*body)))
-    if (isOpTriviallyDead(&dead))
-      dead.erase();
+  TermPieces cut = cutAtCollectives(std::move(*lowered), Placement::Latest);
+  // Collectives are summed before runs, not in piece order:
+  // - floating-point addition depends on order, and a term's price is defined
+  //   as its collectives' costs, then its runs', each in emission order;
+  // - a collective that can't be planned fails the term before any run is
+  //   simplified, dumped or recorded in `kernelTextKeys`.
   double total = 0;
-  for (DistributedCollectiveOp collective : collectives) {
+  for (TermPiece &piece : cut.pieces) {
+    auto *collective = std::get_if<TermPiece::Collective>(&piece.content);
+    if (!collective)
+      continue;
     std::string reason;
     std::optional<NormalizedCollective> form =
-        normalizeCollective(collective, physicalAxes, reason);
+        normalizeCollective(collective->op, physicalAxes, reason);
     assert(form && "a lowering emits atomic collectives, which normalize");
     bool cached;
     CostCache::CollectiveEntry priced =
-        priceNormalized(*form, meshParams, context, cached);
+        priceNormalized(*form, meshParams, op->getContext(), cached);
     if (!priced.cost)
       return op->emitError()
              << "the " << getKindName(op)
              << " term's collective can't be planned: " << priced.unplannable;
     total += *priced.cost;
   }
-  LocalRuns runs(*body, collectives);
-  for (size_t run = 0; run < runs.getNumRuns(); ++run) {
-    OwningOpRef<ModuleOp> kernel = runs.buildModule(run, loc);
-    if (!kernel)
+  for (TermPiece &piece : cut.pieces) {
+    auto *run = std::get_if<TermPiece::Run>(&piece.content);
+    if (!run)
       continue;
-    FailureOr<double> latency = priceKernel(*kernel);
+    FailureOr<double> latency = priceKernel(*run->kernel);
     if (failed(latency))
       return failure();
     total += *latency;

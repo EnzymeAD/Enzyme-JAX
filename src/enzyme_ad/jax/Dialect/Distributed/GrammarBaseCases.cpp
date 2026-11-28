@@ -1,5 +1,6 @@
 #include "GrammarRegistry.h"
 
+#include "TermLowering.h"
 #include "Utilities.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
@@ -356,38 +357,13 @@ FailureOr<SmallVector<Part, 4>> partsOfScratchEmission(
     function_ref<FailureOr<SmallVector<Value>>(LoweringContext &, ValueRange)>
         emit,
     bool verifyScratch) {
-  MLIRContext *context = mesh.getContext();
-  context->getOrLoadDialect<stablehlo::StablehloDialect>();
-  context->getOrLoadDialect<func::FuncDialect>();
-  SmallVector<PhysicalCommAxisType> physicalAxes = getPhysicalAxes(mesh);
-
-  // Scratch IR: a module holding a copy of the mesh, so that the axis values
-  // `emit` materialises from its symbol resolve, and a function whose
-  // arguments are the local-typed inputs and whose body receives the emission.
-  // Nothing of it outlives this call.
-  OpBuilder builder(context);
-  OwningOpRef<ModuleOp> scratch = ModuleOp::create(loc);
-  builder.setInsertionPointToStart(scratch->getBody());
-  builder.clone(*mesh);
-  auto function = builder.create<func::FuncOp>(
-      loc, "scratch", builder.getFunctionType(localInputTypes, {}));
-  Block *body = function.addEntryBlock();
-  builder.setInsertionPointToStart(body);
-  SmallVector<Value> localInputs(body->args_begin(), body->args_end());
-
-  LoweringContext lowering{
-      builder, loc, decodeDeviceCoordinates(builder, loc, digits, physicalAxes),
-      mesh};
-  // Only what `emit` builds counts, not the mesh copy or the coordinate
-  // decoding before it.
-  size_t setupOps = body->getOperations().size();
-  if (failed(emit(lowering, localInputs)))
+  FailureOr<LoweredTerm> scratch =
+      emitOnScratch(mesh, digits, localInputTypes, loc, emit);
+  if (failed(scratch))
     return failure();
-  builder.create<func::ReturnOp>(loc);
-  assert((!verifyScratch || succeeded(verify(*scratch))) &&
+  assert((!verifyScratch || succeeded(verify(*scratch->module))) &&
          "scratch IR must verify");
-
-  return readParts(llvm::drop_begin(*body, setupOps), physicalAxes, loc);
+  return readParts(scratch->getEmittedOps(), getPhysicalAxes(mesh), loc);
 }
 
 FailureOr<SmallVector<Part, 4>>
@@ -425,28 +401,13 @@ partsByLowering(const GrammarKindEntry &entry, Operation *op,
     assert(heldExtentsMatchMesh(tensor, assignment.mesh.digits) &&
            "a held mesh digit must have the extent of its place in dims");
 
-  auto [inputElementTypes, outputElementTypes] = getElementTypes(op);
-  SmallVector<Type> localInputTypes;
-  for (auto [tensor, elementType] :
-       llvm::zip_equal(assignment.inputs, inputElementTypes))
-    localInputTypes.push_back(getLocalType(tensor, elementType));
-
-  return partsOfScratchEmission(
-      *mesh, assignment.mesh.digits, localInputTypes, op->getLoc(),
-      [&](LoweringContext &lowering,
-          ValueRange localInputs) -> FailureOr<SmallVector<Value>> {
-        FailureOr<SmallVector<Value>> outputs =
-            entry.lower(lowering, op, assignment, localInputs);
-        if (failed(outputs))
-          return failure();
-        assert(outputs->size() == assignment.outputs.size() &&
-               "lower must return one value per output position");
-        for ([[maybe_unused]] auto [output, tensor, elementType] :
-             llvm::zip_equal(*outputs, assignment.outputs, outputElementTypes))
-          assert(output.getType() == getLocalType(tensor, elementType) &&
-                 "lower's output must have the assignment's local type");
-        return outputs;
-      });
+  FailureOr<LoweredTerm> lowered =
+      lowerTermPerDevice(entry, op, assignment, *mesh);
+  if (failed(lowered))
+    return failure();
+  assert(succeeded(verify(*lowered->module)) && "scratch IR must verify");
+  return readParts(lowered->getEmittedOps(), getPhysicalAxes(*mesh),
+                   op->getLoc());
 }
 
 FailureOr<SmallVector<Part, 4>> partsOf(const GrammarKindEntry &entry,

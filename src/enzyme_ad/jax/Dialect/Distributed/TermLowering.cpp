@@ -1,0 +1,396 @@
+#include "TermLowering.h"
+
+#include "Utilities.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/IRMapping.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/Transforms/RegionUtils.h"
+#include "stablehlo/dialect/StablehloOps.h"
+#include "llvm/ADT/SetVector.h"
+
+namespace mlir::enzyme::distributed {
+
+namespace {
+
+bool isStablehlo(Operation &op) {
+  return isa_and_nonnull<stablehlo::StablehloDialect>(op.getDialect());
+}
+
+// Whether `op` is copied into each run that reads it rather than placed in
+// one: a StableHLO op without operands (a constant, an iota).
+bool isCopied(Operation &op) {
+  return isStablehlo(op) && op.getNumOperands() == 0;
+}
+
+// Whether the emission in `term` keeps the rules written on
+// GrammarKindEntry::lower that the emission alone decides:
+// - it built only in the function's body, after the coordinate decoding that
+//   starts with `partitionId`, and left the inputs' types alone;
+// - it emitted only StableHLO, atomic collectives each with its one await,
+//   and axis ops, with only StableHLO in their regions and collectives'
+//   regions reading nothing from above;
+// - it read the device position only through the decoded coordinates.
+[[maybe_unused]] bool followsEmissionRules(LoweredTerm &term,
+                                           Operation *partitionId,
+                                           TypeRange localInputTypes) {
+  Block &body = term.function.getBody().front();
+  if (!llvm::hasNItems(term.module->getBody()->getOperations(), 2) ||
+      &body.front() != partitionId ||
+      !llvm::equal(body.getArgumentTypes(), localInputTypes))
+    return false;
+  for (Operation &op : term.getEmittedOps()) {
+    if (auto collective = dyn_cast<DistributedCollectiveOp>(op)) {
+      llvm::SetVector<Value> above;
+      getUsedValuesDefinedAbove(collective->getRegions(), above);
+      if (!collective->hasOneUse() ||
+          !isa<DistributedAwait>(*collective->getUsers().begin()) ||
+          !above.empty())
+        return false;
+    } else if (!isStablehlo(op) && !isa<DistributedAwait>(op) &&
+               !isAxisAlgebraOp(&op)) {
+      return false;
+    }
+    if (isa<stablehlo::PartitionIdOp>(op))
+      return false;
+    for (Region &region : op.getRegions())
+      if (region
+              .walk([](Operation *nested) {
+                return isStablehlo(*nested) &&
+                               !isa<stablehlo::PartitionIdOp>(nested)
+                           ? WalkResult::advance()
+                           : WalkResult::interrupt();
+              })
+              .wasInterrupted())
+        return false;
+  }
+  return true;
+}
+
+// Whether `term`'s outputs have `assignment`'s local types.
+[[maybe_unused]] bool hasLocalOutputTypes(LoweredTerm &term,
+                                          const TermAssignment &assignment,
+                                          ArrayRef<Type> outputElementTypes) {
+  ArrayRef<Type> types = term.function.getResultTypes();
+  if (types.size() != assignment.outputs.size())
+    return false;
+  for (auto [type, tensor, elementType] :
+       llvm::zip_equal(types, assignment.outputs, outputElementTypes))
+    if (type != getLocalType(tensor, elementType))
+      return false;
+  return true;
+}
+
+// Replaces every partition id in the function, nested ones too, with one new
+// last argument, as hoistPartitionId does to a kernel. The emission rules
+// leave the decoding's the only one; hoisting all keeps a stray one out of the
+// priced kernels in builds without assertions.
+void hoistPartitionIds(LoweredTerm &term) {
+  Block &body = term.function.getBody().front();
+  SmallVector<stablehlo::PartitionIdOp> partitionIds;
+  term.function.walk([&](stablehlo::PartitionIdOp partitionId) {
+    partitionIds.push_back(partitionId);
+  });
+  assert(!partitionIds.empty() &&
+         "decodeDeviceCoordinates always reads the partition id");
+  BlockArgument hoisted =
+      body.addArgument(partitionIds.front().getType(), term.function.getLoc());
+  for (stablehlo::PartitionIdOp partitionId : partitionIds) {
+    if (partitionId == term.firstEmitted)
+      term.firstEmitted = partitionId->getNextNode();
+    partitionId.getResult().replaceAllUsesWith(hoisted);
+    partitionId.erase();
+  }
+  term.function.setType(FunctionType::get(term.function.getContext(),
+                                          body.getArgumentTypes(),
+                                          term.function.getResultTypes()));
+}
+
+// A lowered body cut at its collectives into local runs. Run k holds the
+// StableHLO ops that run between collectives k - 1 and k, the last run those
+// after the last collective. Each op is placed in the latest run its users
+// allow (Placement::Latest). Ops without operands (constants, iotas) are not
+// placed: each run that reads one gets its own copy.
+class LocalRuns {
+public:
+  // A run built as a module of its own, from the values it reads to the values
+  // others read.
+  struct Built {
+    // Null when the run has no op.
+    OwningOpRef<ModuleOp> kernel;
+    SmallVector<Value> inputs, outputs;
+  };
+
+  LocalRuns(Block &body, ArrayRef<DistributedCollectiveOp> collectives)
+      : body(body), numRuns(collectives.size() + 1) {
+    for (auto [index, collective] : llvm::enumerate(collectives))
+      collectiveIndex[collective] = index;
+    for (Operation &op : llvm::reverse(body.without_terminator()))
+      if (isPlaced(op))
+        runOf[&op] = latestRun(op);
+  }
+
+  // Builds run `run` as a @kernel function in a module of its own.
+  Built build(size_t run, Location loc) {
+    Built built;
+    SmallVector<Operation *> ops;
+    for (Operation &op : body.without_terminator())
+      if (isPlaced(op) && runOf.lookup(&op) == run)
+        ops.push_back(&op);
+    if (ops.empty())
+      return built;
+    llvm::SmallPtrSet<Operation *, 16> inRun(ops.begin(), ops.end());
+
+    SmallVector<Value> &inputs = built.inputs, &outputs = built.outputs;
+    for (Operation *op : ops)
+      for (Value operand : getReadValues(op)) {
+        Operation *producer = operand.getDefiningOp();
+        if ((producer && (inRun.contains(producer) || isCopied(*producer))) ||
+            llvm::is_contained(inputs, operand))
+          continue;
+        inputs.push_back(operand);
+      }
+    for (Operation *op : ops)
+      for (Value result : op->getResults())
+        if (llvm::any_of(result.getUsers(), [&](Operation *user) {
+              return !inRun.contains(body.findAncestorOpInBlock(*user));
+            }))
+          outputs.push_back(result);
+
+    OpBuilder builder(loc.getContext());
+    built.kernel = ModuleOp::create(loc);
+    builder.setInsertionPointToStart(built.kernel->getBody());
+    auto function = builder.create<func::FuncOp>(
+        loc, "kernel",
+        builder.getFunctionType(ValueRange(inputs).getTypes(),
+                                ValueRange(outputs).getTypes()));
+    Block *entry = function.addEntryBlock();
+    builder.setInsertionPointToStart(entry);
+    IRMapping mapping;
+    mapping.map(inputs, entry->getArguments());
+    for (Operation *op : ops) {
+      for (Value operand : getReadValues(op))
+        if (Operation *producer = operand.getDefiningOp();
+            producer && isCopied(*producer) && !mapping.contains(operand))
+          builder.clone(*producer, mapping);
+      builder.clone(*op, mapping);
+    }
+    builder.create<func::ReturnOp>(
+        loc, llvm::map_to_vector(outputs, [&](Value output) {
+          return mapping.lookup(output);
+        }));
+    return built;
+  }
+
+  size_t getNumRuns() const { return numRuns; }
+
+private:
+  static bool isPlaced(Operation &op) {
+    return isStablehlo(op) && !isCopied(op);
+  }
+
+  // The values `op` reads from outside itself: its operands, and those its
+  // regions read from above.
+  static SmallVector<Value> getReadValues(Operation *op) {
+    SmallVector<Value> values(op->getOperands());
+    llvm::SetVector<Value> above;
+    getUsedValuesDefinedAbove(op->getRegions(), above);
+    values.append(above.begin(), above.end());
+    return values;
+  }
+
+  // The latest run `op` may join: no later than any run that reads it, nor
+  // than the run just before any collective it feeds. Relies on `op`'s users
+  // being placed already, which the constructor's reverse walk ensures.
+  size_t latestRun(Operation &op) {
+    size_t run = numRuns - 1;
+    for (Operation *nestedUser : op.getUsers()) {
+      Operation *user = body.findAncestorOpInBlock(*nestedUser);
+      if (auto collective = dyn_cast<DistributedCollectiveOp>(user))
+        run = std::min(run, collectiveIndex.lookup(collective));
+      else if (isPlaced(*user))
+        run = std::min(run, runOf.lookup(user));
+      else
+        assert(isa<func::ReturnOp>(user) &&
+               "a lowering's StableHLO values feed StableHLO ops, "
+               "collectives and its outputs");
+    }
+    return run;
+  }
+
+  Block &body;
+  size_t numRuns;
+  llvm::DenseMap<Operation *, size_t> collectiveIndex;
+  llvm::DenseMap<Operation *, size_t> runOf;
+};
+
+[[maybe_unused]] unsigned getNumResults(const TermPiece &piece) {
+  if (auto *run = std::get_if<TermPiece::Run>(&piece.content))
+    return run->kernel.get()
+        .lookupSymbol<func::FuncOp>("kernel")
+        .getNumResults();
+  return 1;
+}
+
+// Whether every piece, and every term output, reads only term inputs, the
+// partition id, copied ops and existing results of earlier pieces.
+[[maybe_unused]] bool isAcyclic(const TermPieces &cut) {
+  auto isEarlier = [&](const Source &source, size_t piece) {
+    auto *output = std::get_if<PieceOutputSource>(&source);
+    return !output ||
+           (output->piece < piece &&
+            output->result < getNumResults(cut.pieces[output->piece]));
+  };
+  for (size_t index = 0; index < cut.pieces.size(); ++index)
+    if (!llvm::all_of(cut.pieces[index].reads, [&](const Source &source) {
+          return isEarlier(source, index);
+        }))
+      return false;
+  return llvm::all_of(cut.outputs, [&](const Source &source) {
+    return isEarlier(source, cut.pieces.size());
+  });
+}
+
+} // namespace
+
+iterator_range<Block::iterator> LoweredTerm::getEmittedOps() {
+  return llvm::make_range(
+      Block::iterator(firstEmitted),
+      function.getBody().front().getTerminator()->getIterator());
+}
+
+FailureOr<LoweredTerm> emitOnScratch(
+    PhysicalMeshOp mesh, ArrayRef<MeshDigit> digits, TypeRange localInputTypes,
+    Location loc,
+    function_ref<FailureOr<SmallVector<Value>>(LoweringContext &, ValueRange)>
+        emit) {
+  MLIRContext *context = mesh.getContext();
+  context->getOrLoadDialect<stablehlo::StablehloDialect>();
+  context->getOrLoadDialect<func::FuncDialect>();
+
+  LoweredTerm term;
+  OpBuilder builder(context);
+  term.module = ModuleOp::create(loc);
+  builder.setInsertionPointToStart(term.module->getBody());
+  term.meshCopy = cast<PhysicalMeshOp>(builder.clone(*mesh));
+  term.function = builder.create<func::FuncOp>(
+      loc, "kernel", builder.getFunctionType(localInputTypes, {}));
+  term.numInputs = localInputTypes.size();
+  Block *body = term.function.addEntryBlock();
+  builder.setInsertionPointToStart(body);
+
+  LoweringContext lowering{
+      builder, loc,
+      decodeDeviceCoordinates(builder, loc, digits, getPhysicalAxes(mesh)),
+      mesh};
+  [[maybe_unused]] Operation *partitionId = &body->front();
+  Operation *lastSetupOp = &body->back();
+  FailureOr<SmallVector<Value>> outputs = emit(lowering, body->getArguments());
+  if (failed(outputs))
+    return failure();
+  builder.create<func::ReturnOp>(loc, *outputs);
+  term.firstEmitted = lastSetupOp->getNextNode();
+  term.function.setType(builder.getFunctionType(
+      localInputTypes, ValueRange(*outputs).getTypes()));
+  assert(followsEmissionRules(term, partitionId, localInputTypes) &&
+         "an emission builds only StableHLO, atomic collectives and axis ops "
+         "after the coordinate decoding, and reads no partition id");
+  return term;
+}
+
+FailureOr<LoweredTerm> lowerTermPerDevice(const GrammarKindEntry &entry,
+                                          Operation *op,
+                                          const TermAssignment &assignment,
+                                          PhysicalMeshOp mesh) {
+  auto [inputElementTypes, outputElementTypes] = getElementTypes(op);
+  SmallVector<Type> inputTypes;
+  for (auto [tensor, elementType] :
+       llvm::zip_equal(assignment.inputs, inputElementTypes))
+    inputTypes.push_back(getLocalType(tensor, elementType));
+  FailureOr<LoweredTerm> term =
+      emitOnScratch(mesh, assignment.mesh.digits, inputTypes, op->getLoc(),
+                    [&](LoweringContext &lowering, ValueRange localInputs) {
+                      return entry.lower(lowering, op, assignment, localInputs);
+                    });
+  if (failed(term))
+    return failure();
+  assert(hasLocalOutputTypes(*term, assignment, outputElementTypes) &&
+         "lower returns one value per output, of the assignment's local type");
+  hoistPartitionIds(*term);
+  return term;
+}
+
+TermPieces cutAtCollectives(LoweredTerm term, Placement placement) {
+  // Latest is the only placement, LocalRuns' own.
+  (void)placement;
+  Block &body = term.function.getBody().front();
+  Location loc = term.function.getLoc();
+  TermPieces cut;
+  SmallVector<DistributedCollectiveOp> collectives(
+      body.getOps<DistributedCollectiveOp>());
+
+  if (collectives.empty()) {
+    term.meshCopy->erase();
+    TermPiece run{TermPiece::Run{std::move(term.module)}, {}};
+    for (unsigned input = 0; input < term.numInputs; ++input)
+      run.reads.push_back(TermInputSource{input});
+    run.reads.push_back(PartitionIdSource{});
+    for (unsigned result = 0; result < term.function.getNumResults(); ++result)
+      cut.outputs.push_back(PieceOutputSource{0, result});
+    cut.pieces.push_back(std::move(run));
+    return cut;
+  }
+
+  // Walks the whole block, terminator included (never trivially dead), so
+  // that erasing the current op leaves the early-incremented iterator valid.
+  for (Operation &dead : llvm::make_early_inc_range(llvm::reverse(body)))
+    if (isOpTriviallyDead(&dead))
+      dead.erase();
+  cut.source = std::move(term.module);
+
+  // Each value a piece may read, by where it comes from. Pieces are added in
+  // emission order, so a piece finds only values of earlier pieces.
+  llvm::DenseMap<Value, Source> sourceOf;
+  for (BlockArgument argument : body.getArguments())
+    sourceOf[argument] = argument.getArgNumber() < term.numInputs
+                             ? Source(TermInputSource{argument.getArgNumber()})
+                             : Source(PartitionIdSource{});
+  for (Operation &op : body)
+    if (isCopied(op))
+      for (OpResult result : op.getResults())
+        sourceOf[result] = CopiedOpSource{result};
+  auto sourcesOf = [&](ValueRange values) {
+    return llvm::map_to_vector(values, [&](Value value) {
+      auto found = sourceOf.find(value);
+      assert(found != sourceOf.end() &&
+             "a piece reads term inputs, the partition id, earlier pieces and "
+             "copied ops");
+      return found->second;
+    });
+  };
+
+  LocalRuns runs(body, collectives);
+  for (size_t run = 0; run < runs.getNumRuns(); ++run) {
+    LocalRuns::Built built = runs.build(run, loc);
+    if (built.kernel) {
+      unsigned piece = cut.pieces.size();
+      for (auto [result, output] : llvm::enumerate(built.outputs))
+        sourceOf[output] = PieceOutputSource{piece, (unsigned)result};
+      cut.pieces.push_back(TermPiece{TermPiece::Run{std::move(built.kernel)},
+                                     sourcesOf(built.inputs)});
+    }
+    if (run == collectives.size())
+      break;
+    DistributedCollectiveOp collective = collectives[run];
+    auto await = cast<DistributedAwait>(*collective->getUsers().begin());
+    unsigned piece = cut.pieces.size();
+    cut.pieces.push_back(
+        TermPiece{TermPiece::Collective{collective, await},
+                  sourcesOf(Value(collective.getInputObject()))});
+    sourceOf[await.getValue()] = PieceOutputSource{piece, 0};
+  }
+  cut.outputs = sourcesOf(body.getTerminator()->getOperands());
+  assert(isAcyclic(cut) && "pieces read only earlier pieces");
+  return cut;
+}
+
+} // namespace mlir::enzyme::distributed
