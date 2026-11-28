@@ -74,9 +74,7 @@ std::string TermPricer::textKeyOf(MLIRContext *context, KeyId key,
 }
 
 TermPricer::TermPricer(CostSetup setup, llvm::StringRef dumpKernelModulesTo)
-    : query(std::move(setup), dumpKernelModulesTo),
-      termKeysCanonical(
-          lns::termKeysApply(getPhysicalAxes(query.getSetup().mesh))) {}
+    : query(std::move(setup), dumpKernelModulesTo) {}
 
 TermAssignment
 TermPricer::allLocalAssignment(const PropagationKey &key,
@@ -190,11 +188,6 @@ FailureOr<double> TermPricer::price(DerivationCache::Access &derivation,
   Location loc = maybeLoc.value_or(UnknownLoc::get(context));
   if (key.getKind() == "relayout")
     return emitError(loc) << "relayout terms are priced by the collective memo";
-  // Canonical keys can merge differently priced terms on a mesh that doesn't
-  // number its devices densely (lns::termKeysApply), so there every term is
-  // priced at its own assignment and Check has nothing to compare.
-  if (!termKeysCanonical)
-    termKey = TermKey::Off;
   auto latencyOf = [&](const CostCache::TermEntry &entry) -> FailureOr<double> {
     if (!entry.latency)
       return emitError(loc) << "term can't be priced: " << entry.rejection;

@@ -43,11 +43,7 @@ AtomLedger::AtomLedger(KernelCostQuery &query, AtomKeyOptions options)
                  positionalOf(options.payloadParameter)},
       checking(llvm::is_contained({options.batchLabels, options.sameAxis,
                                    options.linkClass, options.payloadParameter},
-                                  KeyReduction::Check)),
-      termKeysCanonicalOnMesh(
-          termKeysApply(getPhysicalAxes(query.getSetup().mesh))),
-      termOptions(termKeysCanonicalOnMesh ? options
-                                          : AtomKeyOptions::positional()) {}
+                                  KeyReduction::Check)) {}
 
 TermPricer &AtomLedger::faultSource() {
   if (!termPricer)
@@ -76,15 +72,13 @@ FailureOr<double> AtomLedger::priceTerm(const GrammarKindEntry &entry,
       linkClassesOf(query.getMeshParams(), assignment.mesh);
   TermDigitRoles digitRoles = termDigitRolesOf(entry, term, assignment);
   AtomKey atomKey =
-      termAtomKey(key, digitRoles, assignment, linkClasses, termOptions);
-  bool checkingTerm = checking && termKeysCanonicalOnMesh;
+      termAtomKey(key, digitRoles, assignment, linkClasses, options);
   if (auto found = termPrices.find(atomKey); found != termPrices.end()) {
     ++stats.hits;
-    if (checkingTerm &&
-        failed(checkTerm(
-            entry, loweringOp,
-            termAtomKey(key, digitRoles, assignment, linkClasses, positional),
-            assignment, found->second)))
+    if (checking && failed(checkTerm(entry, loweringOp,
+                                     termAtomKey(key, digitRoles, assignment,
+                                                 linkClasses, positional),
+                                     assignment, found->second)))
       return failure();
     return found->second;
   }
@@ -95,7 +89,7 @@ FailureOr<double> AtomLedger::priceTerm(const GrammarKindEntry &entry,
   if (failed(price))
     return failure();
   termPrices.emplace(std::move(atomKey), *price);
-  if (checkingTerm)
+  if (checking)
     positionalTermPrices.emplace(
         termAtomKey(key, digitRoles, assignment, linkClasses, positional),
         *price);
@@ -251,7 +245,7 @@ AtomLedger::knownTerm(const GrammarKindEntry &entry, GrammarTermOp term,
                       KeyId key, const TermAssignment &assignment) const {
   AtomKey atomKey = termAtomKey(
       key, termDigitRolesOf(entry, term, assignment), assignment,
-      linkClassesOf(query.getMeshParams(), assignment.mesh), termOptions);
+      linkClassesOf(query.getMeshParams(), assignment.mesh), options);
   auto found = termPrices.find(atomKey);
   if (found == termPrices.end())
     return std::nullopt;

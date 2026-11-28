@@ -2,7 +2,6 @@
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/NormalizedCollective.h"
-#include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/PathSolver.h"
 
 #include "llvm/ADT/DenseMap.h"
@@ -152,10 +151,6 @@ void appendDims(std::vector<int64_t> &form, const TensorAssignment &tensor) {
 }
 
 } // namespace
-
-bool termKeysApply(ArrayRef<PhysicalCommAxisType> physicalAxes) {
-  return numbersDevicesDensely(physicalAxes);
-}
 
 LinkClasses linkClassesOf(const MeshCostParams &params, const TermMesh &mesh) {
   SmallVector<SmallVector<int64_t>> digitExtents(params.numAxes());

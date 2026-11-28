@@ -500,13 +500,12 @@ func.func @payload_parameter_smaller_tile(%arg: !distributed.tensor<f32>) -> !di
 
 // A srt_swap holding its two flip digits on mesh digits 0 and 3, then on
 // mesh digits 1 and 2. Its parity reads both held digits off the device
-// coordinate, and on this dense mesh the two placements decode alike up to
-// constants: one key, one price.
+// coordinate, and the two placements decode alike up to constants: one key,
+// one price.
 // CHECK: remark: atom key: group 0
 // CHECK-NEXT: remark: atom key: group 0
 // OFF: remark: atom key: group 0
 // OFF-NEXT: remark: atom key: group 1
-// CHECKED-NOT: term keys positional
 // CHECKED: remark: atom key: group 0: 2 assignments, one price
 // CHECKED-NEXT: remark: atom ledger: term misses 1 relayout form misses 0 relayout size misses 0 hits 1 checks 1
 !a2 = !distributed.logical_mesh_axis<2>

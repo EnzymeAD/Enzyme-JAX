@@ -619,8 +619,6 @@ struct PrintGuideStorePass
   LogicalResult printFrontiers(ArrayRef<DistributedKernelOp> kernels,
                                const CostSetup &setup,
                                std::optional<int> doublings) {
-    SmallVector<PhysicalCommAxisType> physicalAxes =
-        getPhysicalAxes(setup.mesh);
     std::vector<FlatPlanUnit> units;
     SmallVector<lns::PathBudget> budgets;
     SmallVector<std::optional<size_t>> keyIndices;
@@ -635,7 +633,7 @@ struct PrintGuideStorePass
       std::optional<size_t> keyIndex;
       std::optional<lns::FrontierKey> key;
       if (cap) {
-        key = lns::frontierKeyOf(*unit, *cap, physicalAxes);
+        key = lns::frontierKeyOf(*unit, *cap);
         const auto *found = llvm::find(keyTexts, key->text);
         keyIndex = found - keyTexts.begin();
         if (found == keyTexts.end())

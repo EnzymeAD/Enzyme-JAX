@@ -148,7 +148,6 @@ struct PrintAtomKeysPass
     });
     std::map<lns::AtomKey, size_t> groups;
     SmallVector<size_t> groupSizes;
-    SmallVector<bool> groupIsRelayout;
     std::map<std::vector<int64_t>, size_t> forms;
     for (GrammarTermOp term : terms) {
       auto attribute =
@@ -165,10 +164,8 @@ struct PrintAtomKeysPass
       if (failed(keyed))
         return failure();
       auto [found, inserted] = groups.try_emplace(keyed->key, groups.size());
-      if (inserted) {
+      if (inserted)
         groupSizes.push_back(0);
-        groupIsRelayout.push_back(term.getKind() == kRelayoutKind);
-      }
       size_t group = found->second;
       ++groupSizes[group];
       InFlightDiagnostic remark = term.emitRemark()
@@ -183,20 +180,12 @@ struct PrintAtomKeysPass
     }
     if (!ledger)
       return success();
-    // Every merged assignment was checked against its positional price, and
-    // a difference stopped the pass above, so a group of several priced as
-    // one. Where the ledger keys terms positionally (termKeysApply), a term
-    // group's assignments were each priced apart and nothing was compared.
-    bool termsMerged = ledger->termKeysCanonical();
-    if (!termsMerged)
-      module.emitRemark() << "atom ledger: term keys positional, the mesh "
-                             "doesn't number its devices densely";
+    // Every merged assignment was checked against its positional price, and a
+    // difference stopped the pass above, so a group of several priced as one.
     for (auto [group, size] : llvm::enumerate(groupSizes))
       if (size > 1)
-        module.emitRemark()
-            << "atom key: group " << group << ": " << size << " assignments, "
-            << (termsMerged || groupIsRelayout[group] ? "one price"
-                                                      : "priced apart");
+        module.emitRemark() << "atom key: group " << group << ": " << size
+                            << " assignments, one price";
     const lns::AtomLedger::Stats &stats = ledger->stats;
     module.emitRemark() << "atom ledger: term misses " << stats.termMisses
                         << " relayout form misses " << stats.relayoutFormMisses

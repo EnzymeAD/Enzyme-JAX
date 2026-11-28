@@ -38,11 +38,6 @@ namespace mlir::enzyme::distributed::lns {
 // (TermPricer::pricingFaults), which no caller can lose. A price is stored
 // only once its check has passed.
 //
-// On a mesh that doesn't number its devices densely, terms are keyed
-// positionally whatever `options` asks (termKeysApply), so no two term
-// assignments share a price and a term has nothing to check; relayouts keep
-// `options`. termKeysCanonical says which applies.
-//
 // Not thread-safe; valid while the query lives.
 class AtomLedger {
 public:
@@ -86,10 +81,6 @@ public:
     size_t checks = 0;
   } stats;
 
-  // Whether term keys apply the reductions asked for, rather than being
-  // positional because the query's mesh doesn't number its devices densely.
-  bool termKeysCanonical() const { return termKeysCanonicalOnMesh; }
-
   // The check difference that failed the last price request, if any; each
   // request clears it.
   const std::optional<std::string> &checkFailure() const {
@@ -130,11 +121,6 @@ private:
   // `options` with every Check reduction Off: the key a check prices by.
   AtomKeyOptions positional;
   bool checking;
-  // Whether term keys apply on the query's mesh (termKeysApply), and the
-  // options terms are keyed by: `options` where they do,
-  // AtomKeyOptions::positional() where they don't.
-  bool termKeysCanonicalOnMesh;
-  AtomKeyOptions termOptions;
   std::map<AtomKey, double> termPrices;
   std::map<AtomKey, double> relayoutPrices;
   // Per relayout form, the normal form built for its first relayout; none
