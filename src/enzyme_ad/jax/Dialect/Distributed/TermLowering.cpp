@@ -107,9 +107,22 @@ void hoistPartitionIds(LoweredTerm &term) {
 
 // A lowered body cut at its collectives into local runs. Run k holds the
 // StableHLO ops that run between collectives k - 1 and k, the last run those
-// after the last collective. Each op is placed in the latest run its users
-// allow (Placement::Latest). Ops without operands (constants, iotas) are not
+// after the last collective. Ops without operands (constants, iotas) are not
 // placed: each run that reads one gets its own copy.
+//
+// Each op is placed in the latest run its users allow, so that work which
+// needn't precede a collective (decoding the device coordinates, say) runs
+// after it. An op ends up before the last collective only because it feeds a
+// collective, so the ops that read no collective's result, directly or
+// through other ops, are all in the last run. They form its independent part,
+// emitted before the rest of the run, which may read it.
+//
+// The independent part doesn't wait on the last collective, so the rollout
+// can overlap the two. In exchange:
+// - it costs a launch of its own, which pricing doesn't charge, since it
+//   doesn't model launch cost;
+// - the values it passes to the rest are kernel results, so a transpose next
+//   to the split may be priced rather than fused into its neighbour.
 class LocalRuns {
 public:
   // A run built as a module of its own, from the values it reads to the values
@@ -128,14 +141,18 @@ public:
     for (Operation &op : llvm::reverse(body.without_terminator()))
       if (isPlaced(op))
         runOf[&op] = latestRun(op);
+    findIndependentOps();
   }
 
-  // Builds run `run` as a @kernel function in a module of its own.
-  Built build(size_t run, Location loc) {
+  // Builds one part of run `run` as a @kernel function in a module of its own:
+  // its independent part if `independentPart`, else the rest (see the class
+  // comment). Only the last run has an independent part.
+  Built build(size_t run, bool independentPart, Location loc) {
     Built built;
     SmallVector<Operation *> ops;
     for (Operation &op : body.without_terminator())
-      if (isPlaced(op) && runOf.lookup(&op) == run)
+      if (isPlaced(op) && runOf.lookup(&op) == run &&
+          independent.contains(&op) == independentPart)
         ops.push_back(&op);
     if (ops.empty())
       return built;
@@ -223,11 +240,31 @@ private:
     return run;
   }
 
+  // Fills `independent` (see the class comment). Block order is a topological
+  // order, so a forward walk sees an op's producers first.
+  void findIndependentOps() {
+    llvm::SmallPtrSet<Operation *, 16> readsCollective;
+    for (Operation &op : body.without_terminator()) {
+      if (!isPlaced(op))
+        continue;
+      if (llvm::any_of(getReadValues(&op), [&](Value value) {
+            Operation *producer = value.getDefiningOp();
+            return producer && (isa<DistributedAwait>(producer) ||
+                                readsCollective.contains(producer));
+          }))
+        readsCollective.insert(&op);
+      else if (runOf.lookup(&op) == numRuns - 1)
+        independent.insert(&op);
+    }
+  }
+
   Block &body;
   size_t numRuns;
   Value partitionId;
   llvm::DenseMap<Operation *, size_t> collectiveIndex;
   llvm::DenseMap<Operation *, size_t> runOf;
+  // The ops of the last run's independent part.
+  llvm::SmallPtrSet<Operation *, 16> independent;
 };
 
 [[maybe_unused]] unsigned getNumResults(const TermPiece &piece) {
@@ -352,9 +389,7 @@ FailureOr<LoweredTerm> lowerTermPerDevice(const GrammarKindEntry &entry,
   return term;
 }
 
-TermPieces cutAtCollectives(LoweredTerm term, Placement placement) {
-  // Latest is the only placement, LocalRuns' own.
-  (void)placement;
+TermPieces cutAtCollectives(LoweredTerm term) {
   Block &body = term.function.getBody().front();
   Location loc = term.function.getLoc();
   TermPieces cut;
@@ -403,8 +438,10 @@ TermPieces cutAtCollectives(LoweredTerm term, Placement placement) {
 
   LocalRuns runs(body, collectives, body.getArgument(term.numInputs));
   for (size_t run = 0; run < runs.getNumRuns(); ++run) {
-    LocalRuns::Built built = runs.build(run, loc);
-    if (built.kernel) {
+    for (bool independentPart : {true, false}) {
+      LocalRuns::Built built = runs.build(run, independentPart, loc);
+      if (!built.kernel)
+        continue;
       unsigned piece = cut.pieces.size();
       for (auto [result, output] : llvm::enumerate(built.outputs))
         sourceOf[output] = PieceOutputSource{piece, (unsigned)result};

@@ -240,9 +240,10 @@ module @twiddle_term_batch {
 // manifest's term tag:
 // - the glue kernel before the term, which can't fold into the gather;
 // - the gather at function level;
-// - a kernel that keeps the minimum or the maximum of the gathered pair by the
-//   parity of the device's coordinate, with the glue after the term folded
-//   in.
+// - a kernel computing the parity of the device's coordinate, which reads no
+//   collective result and so sits between the gather and its reader;
+// - a kernel that keeps the minimum or the maximum of the gathered pair by
+//   that parity, with the glue after the term folded in.
 // The glue's transposes move only the device's extent-1 slice of the held
 // dimension, so both are reshapes.
 // CHECK-LABEL: func.func @srt_swap_held_swapped_digit
@@ -253,15 +254,20 @@ module @twiddle_term_batch {
 // CHECK: } {distributed.derivation_term = array<i64: 0, 1>}
 // CHECK: %[[TOKEN:.*]] = distributed.Collective %[[GLUE_IN]] : tensor<1x2x2xf32> {{.*}} to tensor<1x2x2x2xf32>
 // CHECK-NEXT: %[[PAIR:.*]] = distributed.Await %[[TOKEN]] {distributed.derivation_term = array<i64: 0, 1>}
-// CHECK-NEXT: %[[SWAPPED:.*]] = distributed.DistributedKernel (%[[PAIR]] : tensor<1x2x2x2xf32>)
-// CHECK: ^bb0(%{{.*}}: tensor<1x2x2x2xf32>):
-// CHECK-NEXT: %[[PARTITION:.*]] = stablehlo.partition_id
+// CHECK-NEXT: %[[PARITY:.*]] = distributed.DistributedKernel ()
+// CHECK-NEXT: -> (tensor<1x2x2xi1>)
+// CHECK: %[[PARTITION:.*]] = stablehlo.partition_id
 // CHECK-NEXT: %[[PARTITION64:.*]] = stablehlo.convert %[[PARTITION]]
 // CHECK: %[[QUOTIENT:.*]] = stablehlo.divide %[[PARTITION64]]
 // CHECK: %[[COORDINATE:.*]] = stablehlo.remainder %[[QUOTIENT]]
 // CHECK: stablehlo.multiply %[[COORDINATE]]
 // CHECK: %[[KEEPS_MINIMUM:.*]] = stablehlo.compare EQ
-// CHECK: %[[KEPT:.*]] = stablehlo.select %[[KEEPS_MINIMUM]]
+// CHECK-NEXT: distributed.DistributedYield (%[[KEEPS_MINIMUM]] : tensor<1x2x2xi1>)
+// CHECK: } {distributed.derivation_term = array<i64: 0, 1>}
+// CHECK-NEXT: %[[SWAPPED:.*]] = distributed.DistributedKernel (%[[PAIR]] : tensor<1x2x2x2xf32>, %[[PARITY]] : tensor<1x2x2xi1>)
+// CHECK: ^bb0(%{{.*}}: tensor<1x2x2x2xf32>, %[[PARITY_ARG:.*]]: tensor<1x2x2xi1>):
+// CHECK-NOT: stablehlo.partition_id
+// CHECK: %[[KEPT:.*]] = stablehlo.select %[[PARITY_ARG]]
 // CHECK-NEXT: stablehlo.reshape %[[KEPT]] : (tensor<1x2x2xf32>) -> tensor<2x2x1xf32>
 // CHECK-NOT: stablehlo.transpose
 // CHECK: } {distributed.derivation_term = array<i64: 0, 1>}
@@ -309,15 +315,21 @@ func.func @srt_swap_held_swapped_digit(%g: tensor<4x2xf32>) -> tensor<4x2xf32> {
 
 // A stencil term with the top digit of its data held. Its base case cuts at
 // the gather of every block's slabs: the slabs' kernel also yields the
-// device's block, which the convolutions' kernel reads beside the gathered
-// table and the filter, the term's second input.
+// device's block. The work that reads neither the gathered table nor feeds the
+// gather (the device's table indices, the reshaped filter, the boundary mask)
+// is a kernel of its own after the gather, which the convolutions' kernel
+// reads beside the table and the device's block.
 // CHECK-LABEL: func.func @stencil_held_top_digit
 // CHECK: %[[FILTER:.*]] = distributed.CastGlobalToLocal %{{.*}} -> tensor<3xf32>
 // CHECK: %[[SLABS:.*]]:2 = distributed.DistributedKernel (%{{.*}} : tensor<8xf32>)
 // CHECK: %[[TOKEN:.*]] = distributed.Collective %[[SLABS]]#1 : tensor<1x4x1xf32> {{.*}} to tensor<2x4x1xf32>
 // CHECK-NEXT: %[[TABLE:.*]] = distributed.Await %[[TOKEN]]
-// CHECK-NEXT: %[[RESULT:.*]] = distributed.DistributedKernel (%[[TABLE]] : tensor<2x4x1xf32>, %[[SLABS]]#0 : tensor<1x8xf32>, %[[FILTER]] : tensor<3xf32>)
+// CHECK-NEXT: %[[INDEPENDENT:[0-9]+]]:{{[0-9]+}} = distributed.DistributedKernel (%[[FILTER]] : tensor<3xf32>)
 // CHECK: stablehlo.partition_id
+// CHECK: } {distributed.derivation_term = array<i64: 0, 0>}
+// CHECK-NEXT: %[[RESULT:.*]] = distributed.DistributedKernel (%[[TABLE]] : tensor<2x4x1xf32>, {{.*}}%[[INDEPENDENT]]#{{.*}}%[[SLABS]]#0 : tensor<1x8xf32>
+// CHECK-NOT: stablehlo.partition_id
+// CHECK: stablehlo.convolution
 // CHECK-NOT: distributed.Collective
 // CHECK: distributed.CastLocalToGlobal %[[RESULT]]
 !p0 = !distributed.physical_comm_axis<2, 1>

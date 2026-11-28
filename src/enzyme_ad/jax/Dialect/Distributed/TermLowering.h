@@ -128,23 +128,15 @@ struct TermPiece {
   SmallVector<Source> reads;
 };
 
-// Where cutAtCollectives places an op among the runs.
-enum class Placement {
-  // In the latest run its users allow, so that work which needn't precede a
-  // collective (decoding the device coordinates, say) joins the run after it
-  // rather than costing a launch of its own.
-  Latest,
-};
-
 // A term cut at its collectives: a graph of pieces, each reading term inputs,
 // the partition id, earlier pieces' outputs or copied ops.
 struct TermPieces {
   // The lowered term, which holds the collectives. Null for a term without
   // collectives, whose one run is the lowered function itself.
   OwningOpRef<ModuleOp> source;
-  // Runs and collectives in emission order. A run holds the StableHLO ops
-  // between two adjacent collectives, or before the first or after the last;
-  // empty runs are left out.
+  // Runs and collectives in emission order. A run holds part of the StableHLO
+  // ops between two adjacent collectives, or before the first or after the
+  // last (see cutAtCollectives); empty runs are left out.
   SmallVector<TermPiece> pieces;
   // Per term output, where it comes from.
   SmallVector<Source> outputs;
@@ -154,11 +146,18 @@ struct TermPieces {
 // - A term without collectives is one run: the lowered function, mesh copy
 //   removed, reading every input and the partition id.
 // - Otherwise ops nothing reads are erased first, since a run of their own
-//   would cost a launch. Each StableHLO op with operands is placed by
-//   `placement`; ops without operands (constants, iotas) are copied into each
-//   run that reads them, and a collective or term output that reads one
-//   directly has a CopiedOpSource.
-TermPieces cutAtCollectives(LoweredTerm term, Placement placement);
+//   would cost a launch. Each StableHLO op with operands goes in the latest
+//   run its users allow, except that the ops which read no collective's
+//   result, all of them after the last collective, go in a run of their own
+//   ahead of the rest of the last run. That run doesn't wait on the last
+//   collective, so the rollout can overlap the two.
+// - Ops without operands (constants, iotas) are copied into each run that
+//   reads them, and a collective or term output that reads one directly has a
+//   CopiedOpSource.
+//
+// Pricing, lowering and the rollout's events all use this one cut, so that
+// they see the same pieces.
+TermPieces cutAtCollectives(LoweredTerm term);
 
 // The transposes of `cut`'s run `piece` that term pricing prices free, assuming
 // a backend fuses each into a neighbour. A transpose, looking through

@@ -53,10 +53,9 @@ func.func @main() {
 
 // A held srt_swap of 2 x 4 along dimension 0: its all-gather names the chunk
 // axis as a digit that stays put, and the run after it reads the gathered
-// chunk.
+// chunk beside the device's parity, which is a run of its own.
 // COST: remark: kernel cost {{.*}} slots [d0:2][d1:2]{{$}}
-// CUT-LABEL: func.func @kernel(
-// CUT-SAME: tensor<1x2x2xf32>, %{{.*}}: tensor<ui32>) -> tensor<1x2xf32>
+// CUT: func.func @kernel(%{{.*}}: tensor<1x2x2xf32>, %{{.*}}: tensor<1x2xi1>) -> tensor<1x2xf32>
 // CUT: stablehlo.minimum %{{.*}}, %{{.*}} : tensor<1x2xf32>
 %y = stablehlo.constant dense<1.0> : tensor<1x2xf32>
 %s = distributed.DistributedKernel (%y : tensor<1x2xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>

@@ -807,7 +807,7 @@ FailureOr<double> KernelCostQuery::lowerTerm(
       return failure();
     *parts = std::move(*emitted);
   }
-  TermPieces cut = cutAtCollectives(std::move(*lowered), Placement::Latest);
+  TermPieces cut = cutAtCollectives(std::move(*lowered));
   return priceCut(cut, op, mesh, dumpStem, kernelTextKeys, recordedCut);
 }
 
@@ -992,7 +992,7 @@ KernelCostQuery::termCut(const GrammarKindEntry &entry, Operation *op,
       lowerTermPerDevice(entry, op, assignment, setup.mesh);
   if (failed(lowered))
     return failure();
-  TermPieces cut = cutAtCollectives(std::move(*lowered), Placement::Latest);
+  TermPieces cut = cutAtCollectives(std::move(*lowered));
   std::shared_ptr<const CostCache::UnitEntry::Cut> recordedCut;
   if (failed(priceCut(cut, op, setup.mesh, /*dumpStem=*/"",
                       /*kernelTextKeys=*/nullptr, &recordedCut)))
@@ -1024,7 +1024,7 @@ std::optional<KernelCost> KernelCostQuery::priceTermKernel(
       lowerTermPerDevice(*entry, term, *assignment, mesh);
   if (failed(lowered))
     return rejected();
-  TermPieces cut = cutAtCollectives(std::move(*lowered), Placement::Latest);
+  TermPieces cut = cutAtCollectives(std::move(*lowered));
   // A term without collectives is one run, which the carrier lowers with its
   // glue in one kernel; the term's run is simplified as priceCut simplifies
   // it, to find the same fused transposes, and outlives this call in

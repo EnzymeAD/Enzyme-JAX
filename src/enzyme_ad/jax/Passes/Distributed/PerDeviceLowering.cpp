@@ -1501,6 +1501,15 @@ private:
     });
   }
 
+  // Whether every output of `cut` is a result of its last piece, the one glue
+  // after the term folds into.
+  [[maybe_unused]] static bool comesFromLastPiece(const TermPieces &cut) {
+    return llvm::all_of(cut.outputs, [&](const Source &source) {
+      auto *output = std::get_if<PieceOutputSource>(&source);
+      return output && output->piece + 1 == cut.pieces.size();
+    });
+  }
+
   // Whether two cuts of a term have the same pieces, reading the same
   // sources, and the same outputs, so that a cut with glue folded in differs
   // from the plain one only in what its runs compute.
@@ -1571,7 +1580,7 @@ private:
                            getAssignmentMesh(term.op, term.assignment), &glue);
     if (failed(lowered))
       return failure();
-    return cutAtCollectives(std::move(*lowered), Placement::Latest);
+    return cutAtCollectives(std::move(*lowered));
   }
 
   // Replaces a term kernel by its glue kernels and its term's pieces (see the
@@ -1587,8 +1596,7 @@ private:
                            getAssignmentMesh(term->op, term->assignment));
     if (failed(lowered))
       return false;
-    TermPieces pieces =
-        cutAtCollectives(std::move(*lowered), Placement::Latest);
+    TermPieces pieces = cutAtCollectives(std::move(*lowered));
     size_t termIndex = term - ops.begin();
     ArrayRef<RewrittenOp> before = ops.take_front(termIndex);
     ArrayRef<RewrittenOp> after = ops.drop_front(termIndex + 1);
@@ -1607,6 +1615,8 @@ private:
         isChain(ops) && isa<BlockArgument>(ops.front().op->getOperand(0));
     bool foldBefore = chain && !before.empty() && isRun(pieces.pieces.front());
     bool foldAfter = chain && !after.empty() && isRun(pieces.pieces.back());
+    assert((!foldAfter || comesFromLastPiece(pieces)) &&
+           "every kind produces its output in its last piece");
     std::optional<TermPieces> unglued;
     if (foldBefore || foldAfter) {
       FailureOr<TermPieces> glued =
