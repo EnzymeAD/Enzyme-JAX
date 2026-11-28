@@ -36,11 +36,13 @@ namespace {
 // The charges of the unit `kernel` at the leaf bindings `view`: its contract
 // read as KernelCostQuery::priceUnit reads it, refined to a flat-plan unit and
 // read from `store`; none when the store finds it unreadable. Fails, with
-// errors emitted, where any of those does.
+// errors emitted, where any of those does. `programMesh` is the module's only
+// PhysicalMesh.
 FailureOr<std::optional<UnitCharges>>
 readUnitCharges(DistributedKernelOp kernel, const LeafBindings &view,
-                ChargeStore &store) {
-  FailureOr<KernelReading> reading = meshFromKernel(kernel, leafResolver(view));
+                PhysicalMeshOp programMesh, ChargeStore &store) {
+  FailureOr<KernelReading> reading =
+      meshFromKernel(kernel, leafResolver(view), programMesh);
   if (failed(reading))
     return failure();
   // A unit is a singleton kernel: its body is the one op and the yield.
@@ -113,7 +115,7 @@ UnitChargeCache::read(size_t index, const Placement &placement,
   const std::optional<UnitCharges> *failedRead = nullptr;
   if (mode == PartCacheMode::Off) {
     FailureOr<std::optional<UnitCharges>> fresh =
-        readUnitCharges(kernel, view(), store);
+        readUnitCharges(kernel, view(), prepared.setup.mesh, store);
     if (failed(fresh))
       return failedRead;
     scratch = std::move(*fresh);
@@ -127,7 +129,7 @@ UnitChargeCache::read(size_t index, const Placement &placement,
     ++hits;
     if (mode == PartCacheMode::Check) {
       FailureOr<std::optional<UnitCharges>> fresh =
-          readUnitCharges(kernel, view(), store);
+          readUnitCharges(kernel, view(), prepared.setup.mesh, store);
       SmallVector<std::string> mismatches =
           failed(fresh) ? SmallVector<std::string>{"the fresh read failed"}
                         : describeChargesMismatch(found->second, *fresh);
@@ -155,7 +157,7 @@ UnitChargeCache::read(size_t index, const Placement &placement,
   }
 #endif
   FailureOr<std::optional<UnitCharges>> fresh =
-      readUnitCharges(kernel, *readView, store);
+      readUnitCharges(kernel, *readView, prepared.setup.mesh, store);
   if (failed(fresh))
     return failedRead;
   return &unitEntries.emplace(std::move(key), std::move(*fresh)).first->second;

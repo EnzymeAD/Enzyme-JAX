@@ -156,8 +156,14 @@ std::optional<DigitPlace> getFactorDigit(const KernelReading &reading,
                                          IndexedTensorShardingAttr sharding,
                                          KernelSlotFactor factor);
 
-FailureOr<KernelReading> meshFromKernel(DistributedKernelOp kernel,
-                                        SlotResolver resolve = readSlotFactors);
+// The kernel's slots, read through `resolve`, and their mesh (KernelReading).
+// `programMesh`, when given, is the module's only PhysicalMesh, which every
+// factor must name. It saves looking the mesh up per kernel for callers that
+// read many kernels of one program.
+FailureOr<KernelReading>
+meshFromKernel(DistributedKernelOp kernel,
+               SlotResolver resolve = readSlotFactors,
+               PhysicalMeshOp programMesh = PhysicalMeshOp());
 
 // `reading` with the device-local factor `factor` of slot `slot` held by the
 // chunk axis of `chunkMesh` instead: the reading a chunk of the kernel is
@@ -263,9 +269,12 @@ getCollectiveBindings(DistributedCollectiveOp collective);
 // - the input layout is partitioned by a digit the collective reduces over;
 // - the factors aren't readable (see readFactor) or don't nest on a physical
 //   axis.
+//
+// `programMesh` is as for meshFromKernel.
 FailureOr<CollectiveLayouts>
 collectiveLayouts(DistributedCollectiveOp collective,
-                  SlotResolver resolve = readSlotFactors);
+                  SlotResolver resolve = readSlotFactors,
+                  PhysicalMeshOp programMesh = PhysicalMeshOp());
 
 } // namespace mlir::enzyme::distributed
 

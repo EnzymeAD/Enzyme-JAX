@@ -186,9 +186,11 @@ FailureOr<KernelPart> partOfReading(const KernelReading &reading,
 
 FailureOr<KernelPart> readKernelPart(DistributedKernelOp kernel,
                                      int64_t multiplicity, SlotResolver resolve,
+                                     PhysicalMeshOp programMesh,
                                      KernelCostQuery *query,
                                      const KernelFingerprint *fingerprint) {
-  FailureOr<KernelReading> reading = meshFromKernel(kernel, resolve);
+  FailureOr<KernelReading> reading =
+      meshFromKernel(kernel, resolve, programMesh);
   if (failed(reading))
     return failure();
   FailureOr<KernelPart> part = partOfReading(*reading, multiplicity);
@@ -251,15 +253,18 @@ priceNormalized(const NormalizedCollective &normalized,
 
 namespace {
 
-// The part of `edge`, or nullopt when it is an identity. A part whose reduction
-// the per-device lowering can't carry has no normal form and says why in
-// `unplannable`. Fails, with an error, when its layouts can't be read or the
-// collective can't be normalized.
+// The part of `edge`, on the program's only PhysicalMesh `programMesh`, or
+// nullopt when it is an identity. A part whose reduction the per-device
+// lowering can't carry has no normal form and says why in `unplannable`. Fails,
+// with an error, when its layouts can't be read or the collective can't be
+// normalized.
 FailureOr<std::optional<CollectivePart>>
 readCollectivePart(const PreparedProgram::Edge &edge, SlotResolver resolve,
+                   PhysicalMeshOp programMesh,
                    const MeshCostParams &meshParams) {
   DistributedCollectiveOp collective = edge.op;
-  FailureOr<CollectiveLayouts> layouts = collectiveLayouts(collective, resolve);
+  FailureOr<CollectiveLayouts> layouts =
+      collectiveLayouts(collective, resolve, programMesh);
   if (failed(layouts))
     return failure();
   if (sameTensorAssignment(layouts->input, layouts->output) &&
@@ -286,14 +291,11 @@ readCollectivePart(const PreparedProgram::Edge &edge, SlotResolver resolve,
     }
     reduction.emplace(layouts->reducedDigits, *body);
   }
-  FailureOr<PhysicalMeshOp> mesh =
-      resolveSymbolOpFromAttr<PhysicalMeshOp>(collective, layouts->mesh.symbol);
-  assert(succeeded(mesh) && "the layouts' mesh symbol names a PhysicalMesh");
   Type elementType =
       cast<RankedTensorType>(collective.getInputObject().getType())
           .getElementType();
   FailureOr<std::optional<NormalizedCollective>> normalized =
-      collectiveFromLayouts(*mesh, layouts->mesh, layouts->input,
+      collectiveFromLayouts(programMesh, layouts->mesh, layouts->input,
                             layouts->output, elementType, collective.getLoc(),
                             reduction);
   if (failed(normalized))
@@ -318,7 +320,8 @@ readCollectivePart(const PreparedProgram::Edge &edge, SlotResolver resolve,
 FailureOr<std::optional<CollectivePart>>
 readEdgePart(const PreparedProgram &program, size_t index,
              SlotResolver resolve) {
-  return readCollectivePart(program.edges[index], resolve, program.meshParams);
+  return readCollectivePart(program.edges[index], resolve, program.setup.mesh,
+                            program.meshParams);
 }
 
 std::optional<std::pair<int64_t, int64_t>> getManifestedTerm(Operation *op) {
@@ -336,8 +339,8 @@ FailureOr<LeafParts> leafParts(const PreparedProgram &program,
   LeafParts parts;
   for (const PreparedProgram::Kernel &prepared : program.kernels) {
     FailureOr<KernelPart> part =
-        readKernelPart(prepared.op, prepared.multiplicity, resolve, &query,
-                       &prepared.fingerprint);
+        readKernelPart(prepared.op, prepared.multiplicity, resolve,
+                       program.setup.mesh, &query, &prepared.fingerprint);
     if (failed(part))
       return failure();
     parts.kernels.push_back(std::move(*part));

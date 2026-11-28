@@ -6,6 +6,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -122,7 +123,17 @@ protected:
   FailureOr<KernelPart> readLeaf(DistributedKernelOp kernel,
                                  const LeafBindings &bindings) {
     auto resolve = leafResolver(bindings);
-    return readKernelPart(kernel, /*multiplicity=*/1, resolve);
+    return readKernelPart(kernel, /*multiplicity=*/1, resolve, meshOf(kernel));
+  }
+
+  // The reference part of the kernel as the bound IR states it.
+  FailureOr<KernelPart> readBound(DistributedKernelOp kernel) {
+    return readKernelPart(kernel, /*multiplicity=*/1, readSlotFactors,
+                          meshOf(kernel));
+  }
+
+  static PhysicalMeshOp meshOf(DistributedKernelOp kernel) {
+    return *findUniquePhysicalMesh(kernel->getParentOfType<ModuleOp>());
   }
 
   std::string unbound() {
@@ -145,8 +156,7 @@ TEST_F(LeafPartsTest, MatchingDecisionsAgreeWithBoundReading) {
 
   FailureOr<KernelPart> leaf =
       readLeaf(getKernel(*unboundModule), decisions.bindings);
-  FailureOr<KernelPart> reference =
-      readKernelPart(getKernel(*boundModule), 1, readSlotFactors);
+  FailureOr<KernelPart> reference = readBound(getKernel(*boundModule));
   ASSERT_TRUE(succeeded(leaf));
   ASSERT_TRUE(succeeded(reference));
 
@@ -176,8 +186,7 @@ TEST_F(LeafPartsTest, WrongExtentIsReported) {
 
   FailureOr<KernelPart> leaf =
       readLeaf(getKernel(*unboundModule), decisions.bindings);
-  FailureOr<KernelPart> reference =
-      readKernelPart(getKernel(*boundModule), 1, readSlotFactors);
+  FailureOr<KernelPart> reference = readBound(getKernel(*boundModule));
   ASSERT_TRUE(succeeded(leaf));
   ASSERT_TRUE(succeeded(reference));
 
@@ -198,8 +207,7 @@ TEST_F(LeafPartsTest, SwappedDigitIsReported) {
 
   FailureOr<KernelPart> leaf =
       readLeaf(getKernel(*unboundModule), decisions.bindings);
-  FailureOr<KernelPart> reference =
-      readKernelPart(getKernel(*boundModule), 1, readSlotFactors);
+  FailureOr<KernelPart> reference = readBound(getKernel(*boundModule));
   ASSERT_TRUE(succeeded(leaf));
   ASSERT_TRUE(succeeded(reference));
   EXPECT_EQ(leaf->canonicalSlots, reference->canonicalSlots);

@@ -258,8 +258,8 @@ PartCache::lookupKernel(size_t index, const Placement &placement,
       kernelEntries[index], kernelScratch[index], axes.kernels[index],
       placement, view, kernel.op,
       [&](SlotResolver resolve) {
-        return readKernelPart(kernel.op, kernel.multiplicity, resolve, &query,
-                              &kernel.fingerprint);
+        return readKernelPart(kernel.op, kernel.multiplicity, resolve,
+                              prepared.setup.mesh, &query, &kernel.fingerprint);
       },
       reuse, describeKernelMismatch);
 }

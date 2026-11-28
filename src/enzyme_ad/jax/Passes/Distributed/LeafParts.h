@@ -113,9 +113,11 @@ struct LeafParts {
 
 // Reads `kernel`'s slots through `resolve`, and prices it through `query`
 // unless that is null, with `fingerprint` if given (KernelCostQuery::price).
+// `programMesh` is as for meshFromKernel: a PreparedProgram's setup.mesh.
 FailureOr<KernelPart>
 readKernelPart(DistributedKernelOp kernel, int64_t multiplicity,
-               SlotResolver resolve, KernelCostQuery *query = nullptr,
+               SlotResolver resolve, PhysicalMeshOp programMesh,
+               KernelCostQuery *query = nullptr,
                const KernelFingerprint *fingerprint = nullptr);
 
 // The part of `program.edges[index]` at the leaf `resolve` reads, or nullopt

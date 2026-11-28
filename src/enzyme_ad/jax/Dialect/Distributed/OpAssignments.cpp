@@ -175,8 +175,12 @@ FailureOr<MeshBasis> buildMeshBasis(Operation *anchor, PhysicalMeshOp meshOp,
 // - Factors of extent above 1 must all name one PhysicalMesh.
 // - With only unit factors, the first factor's mesh is used.
 // - With no physical factor, the module's only PhysicalMesh is used.
+// - A non-null `programMesh` must be the module's only PhysicalMesh, which
+//   the mesh chosen above names. It is used directly, skipping a symbol lookup
+//   that is linear in the module's top-level ops.
 FailureOr<MeshBasis> buildMesh(Operation *anchor,
-                               ArrayRef<SlotFactor> physicalFactors) {
+                               ArrayRef<SlotFactor> physicalFactors,
+                               PhysicalMeshOp programMesh = PhysicalMeshOp()) {
   TermMesh mesh;
   for (const SlotFactor &factor : physicalFactors) {
     if (factor.extent == 1)
@@ -190,7 +194,18 @@ FailureOr<MeshBasis> buildMesh(Operation *anchor,
   if (!mesh.symbol && !physicalFactors.empty())
     mesh.symbol = physicalFactors.front().mesh;
   PhysicalMeshOp meshOp;
-  if (mesh.symbol) {
+  if (programMesh) {
+    // A chunk copy of the mesh (withChunkAxis) keeps its name, so the name
+    // alone doesn't identify the program's mesh.
+    assert((!mesh.symbol ||
+            mesh.symbol.getAttr() == programMesh.getSymNameAttr()) &&
+           programMesh->getParentOp() ==
+               SymbolTable::getNearestSymbolTable(anchor) &&
+           !getChunkAxis(programMesh) &&
+           "the factors are on the program's own PhysicalMesh");
+    meshOp = programMesh;
+    mesh.symbol = FlatSymbolRefAttr::get(meshOp.getSymNameAttr());
+  } else if (mesh.symbol) {
     meshOp = *resolveSymbolOpFromAttr<PhysicalMeshOp>(anchor, mesh.symbol);
   } else {
     FailureOr<PhysicalMeshOp> unique =
@@ -395,7 +410,8 @@ std::optional<DigitPlace> getFactorDigit(const KernelReading &reading,
 }
 
 FailureOr<KernelReading> meshFromKernel(DistributedKernelOp kernel,
-                                        SlotResolver resolve) {
+                                        SlotResolver resolve,
+                                        PhysicalMeshOp programMesh) {
   SmallVector<SlotFactors> slots;
   for (Value slot : kernel.getPartitioningAxes()) {
     FailureOr<SlotFactors> factors = resolve(slot);
@@ -405,7 +421,7 @@ FailureOr<KernelReading> meshFromKernel(DistributedKernelOp kernel,
   }
   SmallVector<SlotFactor> physical;
   appendPhysical(slots, physical);
-  FailureOr<MeshBasis> mesh = buildMesh(kernel, physical);
+  FailureOr<MeshBasis> mesh = buildMesh(kernel, physical, programMesh);
   if (failed(mesh))
     return failure();
   return KernelReading{kernel, std::move(slots), std::move(*mesh)};
@@ -685,7 +701,8 @@ getCollectiveBindings(DistributedCollectiveOp collective) {
 }
 
 FailureOr<CollectiveLayouts> collectiveLayouts(DistributedCollectiveOp op,
-                                               SlotResolver resolve) {
+                                               SlotResolver resolve,
+                                               PhysicalMeshOp programMesh) {
   FailureOr<Binding> inputBinding = getInputBinding(op);
   if (failed(inputBinding))
     return failure();
@@ -747,7 +764,7 @@ FailureOr<CollectiveLayouts> collectiveLayouts(DistributedCollectiveOp op,
   for (ArrayRef<SlotFactors> factors : outputFactors)
     appendPhysical(factors, physical);
   appendPhysical(reduced, physical);
-  FailureOr<MeshBasis> basis = buildMesh(op, physical);
+  FailureOr<MeshBasis> basis = buildMesh(op, physical, programMesh);
   if (failed(basis))
     return failure();
 

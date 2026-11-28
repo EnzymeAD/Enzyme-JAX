@@ -1087,7 +1087,7 @@ void Evaluator::keepSparseAnswers(const Scored &scored,
     if (!part.cost.unit || !part.cost.unit->segmentPlan)
       continue;
     FailureOr<KernelReading> reading =
-        meshFromKernel(part.kernel, leafResolver(view));
+        meshFromKernel(part.kernel, leafResolver(view), prepared.setup.mesh);
     assert(succeeded(reading) && "the answer's parts were read at its binding");
     query.keepSparseAnswer(part.kernel, *reading, *part.cost.unit);
   }
