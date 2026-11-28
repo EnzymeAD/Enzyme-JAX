@@ -738,20 +738,33 @@ GrammarRegistry &getGrammarRegistry(MLIRContext *context);
 // - the first registered recognizer that matches;
 // - otherwise the op's Shardy sharding rule, as operator axes of kind
 //   `sdy.<op name>`.
-// Fails for an op with neither, or with a tensor that isn't statically shaped.
+// Fails for an op with neither, with a tensor that isn't statically shaped, or
+// with a rule that leaves a factor no dimension to describe (see below).
 // Requires the DistributedDialect to be loaded.
 //
-// A Shardy rule may size a factor from one side only (slice, pad, concat), so
-// some dimension's extents multiply to something other than its size. Such a
-// dimension gets its own `local` axis, appended after the rule's factors so
-// that the first axes still line up with the rule. Being local, the op is
-// realized by resharding around it.
+// A Shardy rule may size a factor from one side only (slice, pad, concat), or
+// from neither (a strided convolution's window), so some dimension's extents
+// multiply to something other than its size. Such a dimension becomes a
+// `local` axis, so the op is realized by resharding around it:
+// - if the dimension maps a single factor that no correctly sized dimension
+//   maps, that factor is resized to the dimension and made local;
+// - otherwise a new `local` axis is appended after the rule's factors, so
+//   that the first axes still line up with the rule, and the dimension's
+//   factors are made local too.
+// A rule written on the op can leave a factor only in mismatched dimensions
+// that map several factors; recognize() then fails.
 FailureOr<GrammarDescription> recognize(Operation *op);
 
 // The first registered recognizer's description of `op`, with its base
 // signature, or nullopt when none matches. Unlike recognize(), this does not
 // fall back to the op's Shardy rule.
 std::optional<GrammarDescription> recognizeRegistered(Operation *op);
+
+// Warns on `op` when its sharding rule leaves a factor describing no
+// dimension, which makes recognize() fail. Only a rule written on the op is
+// expected to. Like the warning below, this is
+// separate from recognize() and called once per op by the first consumer.
+void warnIfRuleLeavesFactorsUndescribed(Operation *op);
 
 // A custom Shardy rule (JAX custom_partitioning, for one) does not say how its
 // reduction factors combine, so recognize() describes them as additions.

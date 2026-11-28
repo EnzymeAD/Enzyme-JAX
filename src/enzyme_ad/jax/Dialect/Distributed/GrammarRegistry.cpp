@@ -43,58 +43,125 @@ BaseSignature shardyRuleSignature(const OpShardingRuleAndReductionKind &rule) {
   return signature;
 }
 
-// The adapter that recognize() falls back on. See its header comment for the
-// one-sided dimensions.
-FailureOr<GrammarDescription> describeByShardyRule(Operation *op) {
-  OpShardingRuleAndReductionKind rule = getOrSynthesizeOpShardingRule(op);
-  if (!rule.rule)
-    return failure();
-  // Ops reach this from arbitrary input IR, where Shardy rules can exist for
-  // dynamic shapes that no operator axis can describe.
+// Ops reach the Shardy rule adapter from arbitrary input IR, where Shardy
+// rules can exist for dynamic shapes that no operator axis can describe.
+bool hasStaticShapes(Operation *op) {
   auto isStatic = [](Type type) {
     auto tensorType = dyn_cast<RankedTensorType>(type);
     return tensorType && tensorType.hasStaticShape();
   };
-  if (!llvm::all_of(op->getOperandTypes(), isStatic) ||
-      !llvm::all_of(op->getResultTypes(), isStatic))
-    return failure();
+  return llvm::all_of(op->getOperandTypes(), isStatic) &&
+         llvm::all_of(op->getResultTypes(), isStatic);
+}
+
+// A Shardy rule's factors fitted to `op`'s shapes: the operator axes and base
+// signature that recognize()'s header comment describes, and the factors left
+// describing no dimension.
+struct FittedRule {
+  SmallVector<int64_t> extents;
+  SmallVector<sdy::TensorMappingAttr> operandMappings;
+  SmallVector<sdy::TensorMappingAttr> resultMappings;
+  BaseSignature signature;
+  // A factor stays in use when some dimension that maps it fits, or when a
+  // dimension maps it alone and is resized to it. Every factor of the rules
+  // Shardy builds has one of these, but a rule written on the op (which
+  // nothing upstream checks against its shapes) can leave a factor only in
+  // mismatched dimensions that map several factors.
+  SmallVector<int64_t> undescribedFactors;
+};
+
+FittedRule fitRuleToShapes(Operation *op,
+                           const OpShardingRuleAndReductionKind &rule) {
   MLIRContext *context = op->getContext();
   ArrayRef<int64_t> factorSizes = rule.rule.getFactorSizes();
-  SmallVector<int64_t> extents(factorSizes);
-  BaseSignature signature = shardyRuleSignature(rule);
+  FittedRule fitted{
+      SmallVector<int64_t>(factorSizes), {}, {}, shardyRuleSignature(rule), {}};
+  auto fits = [&](sdy::DimMappingAttr dimMapping, int64_t size) {
+    int64_t product = 1;
+    for (int64_t factor : dimMapping.getFactorIndices())
+      product *= factorSizes[factor];
+    return product == size;
+  };
+  // The uses of each factor that fitting keeps: dimensions whose factors
+  // multiply to their size.
+  SmallVector<int64_t> keptUses(factorSizes.size(), 0);
+  auto countKeptUses = [&](ArrayRef<sdy::TensorMappingAttr> mappings,
+                           TypeRange types) {
+    for (auto [mapping, type] : llvm::zip_equal(mappings, types)) {
+      ArrayRef<int64_t> shape = cast<RankedTensorType>(type).getShape();
+      for (auto [dim, dimMapping] : llvm::enumerate(mapping.getDimMappings()))
+        if (fits(dimMapping, shape[dim]))
+          for (int64_t factor : dimMapping.getFactorIndices())
+            ++keptUses[factor];
+    }
+  };
+  countKeptUses(rule.rule.getOperandMappings(), op->getOperandTypes());
+  countKeptUses(rule.rule.getResultMappings(), op->getResultTypes());
+
   auto fitToShapes = [&](ArrayRef<sdy::TensorMappingAttr> mappings,
                          TypeRange types) {
-    SmallVector<sdy::TensorMappingAttr> fitted;
+    SmallVector<sdy::TensorMappingAttr> tensors;
     for (auto [mapping, type] : llvm::zip_equal(mappings, types)) {
       ArrayRef<int64_t> shape = cast<RankedTensorType>(type).getShape();
       SmallVector<sdy::DimMappingAttr> dims;
       for (auto [dim, dimMapping] : llvm::enumerate(mapping.getDimMappings())) {
-        int64_t product = 1;
-        for (int64_t factor : dimMapping.getFactorIndices())
-          product *= factorSizes[factor];
-        if (product == shape[dim]) {
+        if (fits(dimMapping, shape[dim])) {
           dims.push_back(dimMapping);
           continue;
         }
-        dims.push_back(
-            sdy::DimMappingAttr::get(context, {(int64_t)extents.size()}));
-        extents.push_back(shape[dim]);
-        signature.axes.push_back(AxisSignature::local());
+        // A lone factor that no fitting dimension maps is resized to this
+        // dimension and made local; appending a new axis would leave it
+        // unused. Shardy sizes some factors from neither dimension that maps
+        // them, such as a convolution's window factor clamped to what is left
+        // of the input, and gives a dimension its rule doesn't cover a size-1
+        // factor of its own.
+        ArrayRef<int64_t> factors = dimMapping.getFactorIndices();
+        if (factors.size() == 1 && keptUses[factors.front()] == 0) {
+          fitted.extents[factors.front()] = shape[dim];
+          fitted.signature.axes[factors.front()] = AxisSignature::local();
+          keptUses[factors.front()] = 1;
+          dims.push_back(dimMapping);
+          continue;
+        }
+        // Otherwise the dimension gets a new local axis. Its factors are made
+        // local too: they no longer reach this dimension, so sharding one of
+        // them would leave this tensor whole while the others are split.
+        for (int64_t factor : factors)
+          fitted.signature.axes[factor] = AxisSignature::local();
+        dims.push_back(sdy::DimMappingAttr::get(
+            context, {(int64_t)fitted.extents.size()}));
+        fitted.extents.push_back(shape[dim]);
+        fitted.signature.axes.push_back(AxisSignature::local());
       }
-      fitted.push_back(sdy::TensorMappingAttr::get(context, dims));
+      tensors.push_back(sdy::TensorMappingAttr::get(context, dims));
     }
-    return fitted;
+    return tensors;
   };
-  // Every factor Shardy builds is sized from some tensor's dimension, so each
-  // keeps at least one use and the attribute stays valid.
-  SmallVector<sdy::TensorMappingAttr> operandMappings =
+  fitted.operandMappings =
       fitToShapes(rule.rule.getOperandMappings(), op->getOperandTypes());
-  SmallVector<sdy::TensorMappingAttr> resultMappings =
+  fitted.resultMappings =
       fitToShapes(rule.rule.getResultMappings(), op->getResultTypes());
+  for (auto [factor, uses] : llvm::enumerate(keptUses))
+    if (uses == 0)
+      fitted.undescribedFactors.push_back(factor);
+  return fitted;
+}
+
+// The adapter that recognize() falls back on. See its header comment for the
+// one-sided dimensions. An op whose rule leaves a factor describing no
+// dimension has no operator axes and is left undescribed.
+FailureOr<GrammarDescription> describeByShardyRule(Operation *op) {
+  OpShardingRuleAndReductionKind rule = getOrSynthesizeOpShardingRule(op);
+  if (!rule.rule || !hasStaticShapes(op))
+    return failure();
+  FittedRule fitted = fitRuleToShapes(op, rule);
+  if (!fitted.undescribedFactors.empty())
+    return failure();
   auto axes =
-      OperatorAxesAttr::get(context, extents, operandMappings, resultMappings);
+      OperatorAxesAttr::get(op->getContext(), fitted.extents,
+                            fitted.operandMappings, fitted.resultMappings);
   return GrammarDescription{getShardyKind(op), axes, /*params=*/nullptr,
-                            std::move(signature)};
+                            std::move(fitted.signature)};
 }
 
 StringRef reduceKindName(stablehlo::ReduceOpKind kind) {
@@ -324,6 +391,27 @@ FailureOr<GrammarDescription> recognize(Operation *op) {
   if (std::optional<GrammarDescription> description = recognizeRegistered(op))
     return *description;
   return describeByShardyRule(op);
+}
+
+void warnIfRuleLeavesFactorsUndescribed(Operation *op) {
+  if (recognizeRegistered(op))
+    return;
+  OpShardingRuleAndReductionKind rule = getOrSynthesizeOpShardingRule(op);
+  if (!rule.rule || !hasStaticShapes(op))
+    return;
+  FittedRule fitted = fitRuleToShapes(op, rule);
+  if (fitted.undescribedFactors.empty())
+    return;
+  std::string factors;
+  llvm::raw_string_ostream os(factors);
+  llvm::interleaveComma(fitted.undescribedFactors, os, [&](int64_t factor) {
+    os << sdy::factorSymbolString(factor);
+  });
+  op->emitWarning() << "sharding rule leaves "
+                    << (fitted.undescribedFactors.size() == 1 ? "factor "
+                                                              : "factors ")
+                    << factors
+                    << " describing no dimension; the op is left undescribed";
 }
 
 void warnIfCustomRuleReductionsAreAdditions(Operation *op) {

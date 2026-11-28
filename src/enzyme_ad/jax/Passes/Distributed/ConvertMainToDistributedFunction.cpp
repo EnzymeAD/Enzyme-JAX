@@ -442,6 +442,13 @@ struct ConvertMainToDistributedFunctionPass
     axisBuilder->setInsertionPointToStart(&moduleOp.getBodyRegion().front());
     axisLoc = mainFunc.getLoc();
 
+    // An op left undescribed can make the analysis below fail, so this warning
+    // comes before it and covers every function body.
+    for (auto func : moduleOp.getOps<func::FuncOp>())
+      if (!func.isExternal())
+        for (Operation &op : func.getBody().front())
+          warnIfRuleLeavesFactorsUndescribed(&op);
+
     const auto &mainAxisAnalysis = withRecordedChoices(
         getAnalysis<MainFunctionShardyLogicalAxisAnalysis>());
     if (!mainAxisAnalysis.isValid()) {

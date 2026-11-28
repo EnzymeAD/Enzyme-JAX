@@ -42,6 +42,7 @@ struct PrintGrammarOperatorsPass
         }
         return;
       }
+      warnIfRuleLeavesFactorsUndescribed(op);
       FailureOr<GrammarDescription> description = recognize(op);
       if (failed(description))
         return;

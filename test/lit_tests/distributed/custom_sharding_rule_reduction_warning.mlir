@@ -27,3 +27,13 @@ func.func @ordinary_rule_with_reduction(%a: tensor<4x8xf32>, %b: tensor<8x16xf32
   %0 = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0] : (tensor<4x8xf32>, tensor<8x16xf32>) -> tensor<4x16xf32>
   return %0 : tensor<4x16xf32>
 }
+
+// -----
+
+// A rule whose factors (i, j) only map a dimension they don't fit, together,
+// leaves them describing nothing: the op gets no description and a warning.
+func.func @rule_leaves_factors_undescribed(%a: tensor<8xf32>) -> tensor<8xf32> {
+  // expected-warning @below {{sharding rule leaves factors i, j describing no dimension; the op is left undescribed}}
+  %0 = stablehlo.custom_call @my_op(%a) {sdy.sharding_rule = #sdy.op_sharding_rule<([ij])->([ij]) {i=2, j=3}, custom>} : (tensor<8xf32>) -> tensor<8xf32>
+  return %0 : tensor<8xf32>
+}
