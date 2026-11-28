@@ -274,14 +274,36 @@ struct MaterializeDistributedCollectivesPass
     }
   }
 
-  // The axes a use consumes its operand with: the function's result axes for
-  // a terminator operand, otherwise the consuming op's own view.
+  // The axes a use consumes its operand with:
+  // - a terminator operand: the function's result axes;
+  // - a read from a nested op, such as a reducer capturing a top-level value:
+  //   no axes, and fully reduced. The nested op has no sharding rule, so every
+  //   device evaluates it on the whole value;
+  // - otherwise the consuming op's own view.
   std::optional<ShardyLogicalAxisAnalysis::TensorAxesToPartitionAxes>
   getConsumerAxes(OpOperand &use) {
     if (auto it = returnedAxes.find(&use); it != returnedAxes.end()) {
       return it->second;
     }
+    if (use.getOwner()->getBlock() != use.get().getParentBlock()) {
+      auto type = dyn_cast<RankedTensorType>(use.get().getType());
+      if (!type) {
+        return std::nullopt;
+      }
+      return ShardyLogicalAxisAnalysis::TensorAxesToPartitionAxes(
+          type.getRank());
+    }
     return axisAnalysis.getTensorPartitionDims(use);
+  }
+
+  // The op of the function body that holds `use`: the owner itself, or for a
+  // read from a nested op, its ancestor. Rewrites of the use go before it, so
+  // that collectives and casts stay at the top level.
+  static Operation *getReaderInBlock(OpOperand &use) {
+    Operation *reader =
+        use.get().getParentBlock()->findAncestorOpInBlock(*use.getOwner());
+    assert(reader && "a value of the body is used only within it");
+    return reader;
   }
 
   // Scans SSA uses to find sharding conflicts and reduction requirements.
@@ -380,7 +402,7 @@ struct MaterializeDistributedCollectivesPass
       llvm::ArrayRef<llvm::SmallVector<axis::AxisSymbol>> partitioningAxes) {
     Type expectedUseType = use->get().getType();
     Value valueForUse = replacement;
-    builder.setInsertionPoint(use->getOwner());
+    builder.setInsertionPoint(getReaderInBlock(*use));
     if (isa<RankedTensorType>(valueForUse.getType()) &&
         isa<RankedTensorType>(expectedUseType)) {
       auto partitioningAxisGroups =
@@ -572,7 +594,7 @@ struct MaterializeDistributedCollectivesPass
       }
 
       for (OpOperand *use : conflict.conflictingUses) {
-        builder.setInsertionPoint(use->getOwner());
+        builder.setInsertionPoint(getReaderInBlock(*use));
         auto rhsPartitioningAxes = getConsumerAxes(*use);
         if (!rhsPartitioningAxes) {
           use->getOwner()->emitError()

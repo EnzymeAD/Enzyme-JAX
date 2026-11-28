@@ -2,6 +2,7 @@
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/ComputeCost.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 
 #include "mlir/Interfaces/FunctionInterfaces.h"
 
@@ -45,21 +46,6 @@ double globalBytes(Value value) {
                  .getResultTypes()[number];
   }
   return staticTensorBytes(type).value_or(0);
-}
-
-// The values of `block` that `op` reads: its operands and its nested ops'
-// operands that are arguments of `block` or results of ops in it. A nested op
-// may capture such a value implicitly, so it is as much a dependency as a
-// direct operand (as in mlir::sortTopologically). The op's own operands come
-// first.
-SmallVector<Value> blockValuesReadBy(Operation *op, Block &block) {
-  llvm::SetVector<Value> values;
-  op->walk<WalkOrder::PreOrder>([&](Operation *nested) {
-    for (Value operand : nested->getOperands())
-      if (operand.getParentBlock() == &block)
-        values.insert(operand);
-  });
-  return values.takeVector();
 }
 
 // The reads of `reader` in `block`, followed back through glue to a section

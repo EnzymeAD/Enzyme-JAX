@@ -201,6 +201,38 @@ filterOutReplicationFactors(
   return filteredFactors;
 }
 
+// `rule` with its reduction factors made need-replication: the op runs whole
+// along those dimensions, so no partial results need combining.
+static ::mlir::sdy::OpShardingRuleAttr
+replicateReductionFactors(::mlir::sdy::OpShardingRuleAttr rule) {
+  llvm::SmallVector<int64_t> needReplication(rule.getNeedReplicationFactors());
+  llvm::append_range(needReplication, rule.getReductionFactors());
+  llvm::sort(needReplication);
+  needReplication.erase(llvm::unique(needReplication), needReplication.end());
+  return ::mlir::sdy::OpShardingRuleAttr::get(
+      rule.getContext(), rule.getFactorSizes(), rule.getOperandMappings(),
+      rule.getResultMappings(), /*reduction_factors=*/{}, needReplication,
+      rule.getPermutationFactors(), rule.getBlockedPropagationFactors(),
+      rule.isCustom());
+}
+
+// The kind of reduction `reduceOp`'s reducer performs, restricting `rule` to
+// match. The reduction factors stay splittable only for a reducer of an
+// associative kind that classifyReduceBlockKind recognizes, which is what the
+// collective lowerings carry; floating-point reassociation is accepted. Any
+// other reducer, including one that captures a value from outside its region,
+// gets its reduction factors made need-replication, so the reduce runs whole
+// along the reduced dimensions.
+static ::mlir::stablehlo::ReduceOpKind
+classifyReduceAndRestrictRule(::mlir::stablehlo::ReduceOp reduceOp,
+                              ::mlir::sdy::OpShardingRuleAttr &rule) {
+  ::mlir::stablehlo::ReduceOpKind kind =
+      ::mlir::stablehlo::CheckCommonReduceOp(reduceOp).kind;
+  if (kind == ::mlir::stablehlo::ReduceOpKind::Unknown)
+    rule = replicateReductionFactors(rule);
+  return kind;
+}
+
 OpShardingRuleAndReductionKind
 getOrSynthesizeOpShardingRule(::mlir::Operation *op) {
   // Calls, collectives and local/global boundary ops (casts, anchors,
@@ -240,7 +272,7 @@ getOrSynthesizeOpShardingRule(::mlir::Operation *op) {
         ::mlir::stablehlo::ReduceOpKind::Add;
     std::shared_ptr<::mlir::Region> reductionBody;
     if (auto reduceOp = dyn_cast<::mlir::stablehlo::ReduceOp>(op)) {
-      reductionKind = ::mlir::stablehlo::CheckCommonReduceOp(reduceOp).kind;
+      reductionKind = classifyReduceAndRestrictRule(reduceOp, shardingRule);
       reductionBody = std::make_shared<::mlir::Region>();
       ::mlir::IRMapping regionMapper;
       reduceOp.getRegion().cloneInto(reductionBody.get(), regionMapper);
@@ -280,8 +312,8 @@ getOrSynthesizeOpShardingRule(::mlir::Operation *op) {
             .build();
   } else if (auto reduceOp = dyn_cast<::mlir::stablehlo::ReduceOp>(op)) {
     // Reductions can be split on any non-reduce dimension and require a
-    // reduction factor on the dimensions being reduced.
-    reductionKind = ::mlir::stablehlo::CheckCommonReduceOp(reduceOp).kind;
+    // reduction factor on the dimensions being reduced, restricted by
+    // classifyReduceAndRestrictRule.
     reductionBody = std::make_shared<::mlir::Region>();
     ::mlir::IRMapping regionMapper;
     reduceOp.getRegion().cloneInto(reductionBody.get(), regionMapper);
@@ -323,6 +355,7 @@ getOrSynthesizeOpShardingRule(::mlir::Operation *op) {
     }
 
     synthesizedRule = builder.build();
+    reductionKind = classifyReduceAndRestrictRule(reduceOp, synthesizedRule);
   }
   if (!synthesizedRule) {
     return {};
@@ -503,6 +536,36 @@ IndexedTensorShardingAttr buildEmptyShardingForType(::mlir::MLIRContext *ctx,
     dimPartitioningAxes.append(rankedType.getRank(), emptyAxes);
   }
   return IndexedTensorShardingAttr::get(ctx, dimPartitioningAxes, emptyAxes);
+}
+
+SmallVector<Value> blockValuesReadBy(Operation *op, Block &block) {
+  // Clustering calls this on every op its searches visit, so an op without
+  // regions only filters its operands.
+  if (op->getNumRegions() == 0) {
+    SmallVector<Value> values;
+    for (Value operand : op->getOperands())
+      if (operand.getParentBlock() == &block)
+        values.push_back(operand);
+    return values;
+  }
+  llvm::SetVector<Value> values;
+  op->walk<WalkOrder::PreOrder>([&](Operation *nested) {
+    for (Value operand : nested->getOperands())
+      if (operand.getParentBlock() == &block)
+        values.insert(operand);
+  });
+  return values.takeVector();
+}
+
+SmallVector<Operation *> blockReadersOf(Operation *op, Block &block) {
+  SmallVector<Operation *> readers;
+  for (Operation *user : op->getUsers()) {
+    if (user->getBlock() == &block)
+      readers.push_back(user);
+    else if (Operation *reader = block.findAncestorOpInBlock(*user))
+      readers.push_back(reader);
+  }
+  return readers;
 }
 
 LogicalResult cloneCapturedDefinition(OpBuilder &builder, IRMapping &mapping,

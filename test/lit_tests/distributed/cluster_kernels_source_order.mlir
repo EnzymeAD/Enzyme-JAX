@@ -66,16 +66,19 @@ module @source_order_waits_for_producer {
 // -----
 
 // source_order_nested_capture: the reducer reads the dot's result only through
-// an implicit capture. The reduce's kernel is created at the negate's position,
-// before the dot, so the schedule must count reads inside nested regions to
-// place it after the dot's kernel. The init value is an argument so that no
-// other dependency places it there.
+// an implicit capture, which reaches its kernel as an input: the awaited
+// reduction of the dot. The reduce's kernel is created at the negate's
+// position, before the dot, so the schedule must count reads inside nested
+// regions to place it after the dot's kernel. The init value is an argument so
+// that no other dependency places it there.
 // CHECK-LABEL: module @source_order_nested_capture
-// CHECK: %[[DOT:.+]] = distributed.DistributedKernel
-// CHECK: stablehlo.dot_general
 // CHECK: distributed.DistributedKernel
+// CHECK: stablehlo.dot_general
+// CHECK: distributed.Await
+// CHECK: distributed.DistributedKernel ({{.*}}, %{{.+}} : tensor<f32>)
+// CHECK: ^bb0({{.*}}, %[[CAPTURED:.+]]: tensor<f32>):
 // CHECK: stablehlo.reduce
-// CHECK: stablehlo.multiply %{{.+}}, %[[DOT]]
+// CHECK: stablehlo.multiply %{{.+}}, %[[CAPTURED]]
 module @source_order_nested_capture {
   sdy.mesh @mesh = <["x"=2, "y"=2]>
   func.func @main(%x: tensor<2x2xf32>, %y: tensor<2xf32>, %z: tensor<2xf32>, %init: tensor<f32>) -> (tensor<2xf32>, tensor<2x2xf32>) {

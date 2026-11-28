@@ -98,7 +98,8 @@ template <typename KeyType> void PartialOrder<KeyType>::close() {
 
 /**
  * Gives a partial order for a single block, where dependency is defined solely
- * by SSA use-def chains.
+ * by SSA use-def chains. A use from a nested op counts as a use by the op of
+ * the block that holds it.
  */
 class SSABlockPartialOrderAnalysis {
 public:

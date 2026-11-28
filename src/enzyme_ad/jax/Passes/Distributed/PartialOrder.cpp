@@ -3,6 +3,7 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Pass/AnalysisManager.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 
 namespace mlir::enzyme::distributed {
 
@@ -31,13 +32,8 @@ static bool setOrInvalidateMain(Operation *candidate, Operation *&currentMain,
 
 void SSABlockPartialOrderAnalysis::buildPartialOrder() {
   for (Operation &op : block->getOperations()) {
-    for (Value result : op.getResults()) {
-      for (Operation *user : result.getUsers()) {
-        if (user->getBlock() != block) {
-          continue;
-        }
-        partial_order.addOrder(&op, user);
-      }
+    for (Operation *reader : blockReadersOf(&op, *block)) {
+      partial_order.addOrder(&op, reader);
     }
   }
   partial_order.close();

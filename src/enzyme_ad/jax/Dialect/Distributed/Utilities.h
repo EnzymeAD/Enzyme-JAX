@@ -287,6 +287,20 @@ bool isTriviallyLocalKernel(DistributedKernelOp kernelOp);
 IndexedTensorShardingAttr buildEmptyShardingForType(::mlir::MLIRContext *ctx,
                                                     ::mlir::Type type);
 
+// The values of `block` that `op` reads: its operands and its nested ops'
+// operands that are arguments of `block` or results of ops in it. A nested op
+// may capture such a value implicitly, so it is as much a dependency as a
+// direct operand (as in mlir::sortTopologically). The op's own operands come
+// first; a value may be listed more than once.
+::llvm::SmallVector<::mlir::Value> blockValuesReadBy(::mlir::Operation *op,
+                                                     ::mlir::Block &block);
+
+// The ops of `block` that read a result of `op`, directly or from a nested op:
+// the inverse of blockValuesReadBy. They are in the order of the results' use
+// lists, listed once per use.
+::llvm::SmallVector<::mlir::Operation *> blockReadersOf(::mlir::Operation *op,
+                                                        ::mlir::Block &block);
+
 // Makes `value` available to the ops that `builder` is about to clone with
 // `mapping`, when it is defined outside the region being cloned: clones its
 // defining op, recursively, before the insertion point and records the clone in

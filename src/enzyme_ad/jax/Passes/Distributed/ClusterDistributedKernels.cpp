@@ -5,6 +5,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/OperationSupport.h"
+#include "mlir/Transforms/RegionUtils.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/StringMap.h"
@@ -151,10 +152,11 @@ struct ColorState {
   llvm::DenseSet<Operation *> externalConsumers;
 };
 
-// Whether walking from `start` along operands (`upstream`) or along uses
-// reaches an op of color `colorId`, through ops of `block`. Every finished
-// color in `colors` is walked as one node, since its members run in one kernel:
-// reaching any member reaches all of them.
+// Whether walking from `start` along the values it reads (`upstream`) or along
+// its readers reaches an op of color `colorId`, through ops of `block`. Reads
+// from nested ops count, as in blockValuesReadBy. Every finished color in
+// `colors` is walked as one node, since its members run in one kernel: reaching
+// any member reaches all of them.
 //
 // Worst case this visits every op in the block, so it is O(N) in the number of
 // ops.
@@ -179,18 +181,13 @@ static bool reachesColor(Operation *start, int64_t colorId, bool upstream,
       }
     }
     if (upstream) {
-      for (Value operand : op->getOperands()) {
-        Operation *producer = operand.getDefiningOp();
-        if (producer && producer->getBlock() == block) {
+      for (Value value : blockValuesReadBy(op, *block)) {
+        if (Operation *producer = value.getDefiningOp()) {
           worklist.push_back(producer);
         }
       }
     } else {
-      for (Operation *user : op->getUsers()) {
-        if (user->getBlock() == block) {
-          worklist.push_back(user);
-        }
-      }
+      llvm::append_range(worklist, blockReadersOf(op, *block));
     }
   }
   return false;
@@ -220,18 +217,17 @@ wouldCloseKernelCycle(Operation *candidate, const ColorState &color,
     auto it = opToColor.find(op);
     return it == opToColor.end() || it->second != color.id;
   };
-  for (Value operand : candidate->getOperands()) {
-    Operation *producer = operand.getDefiningOp();
-    if (producer && producer->getBlock() == block && isExternal(producer) &&
+  for (Value value : blockValuesReadBy(candidate, *block)) {
+    Operation *producer = value.getDefiningOp();
+    if (producer && isExternal(producer) &&
         reachesColor(producer, color.id, /*upstream=*/true, block, opToColor,
                      colors)) {
       return true;
     }
   }
-  for (Operation *user : candidate->getUsers()) {
-    if (user->getBlock() == block && isExternal(user) &&
-        reachesColor(user, color.id, /*upstream=*/false, block, opToColor,
-                     colors)) {
+  for (Operation *reader : blockReadersOf(candidate, *block)) {
+    if (isExternal(reader) && reachesColor(reader, color.id, /*upstream=*/false,
+                                           block, opToColor, colors)) {
       return true;
     }
   }
@@ -402,8 +398,8 @@ struct ClusterDistributedKernelsPass
     //   must not be after any external consumer boundary. It must also not
     //   make two kernels depend on each other (see wouldCloseKernelCycle).
     // - After each accepted op, producer/consumer boundaries are recomputed
-    //   from direct SSA use/def edges. Sweeps continue until a fixed point
-    //   is reached.
+    //   from SSA use/def edges, counting those of nested ops. Sweeps continue
+    //   until a fixed point is reached.
     //
     // After colors are finalized, one distributed.kernel is materialized per
     // color and the block is reordered as kernelOrderKind says.
@@ -497,9 +493,9 @@ struct ClusterDistributedKernelsPass
 
     auto updateBoundary = [&](Operation *accepted, ColorState &color,
                               llvm::DenseMap<Operation *, int64_t> &opToColor) {
-      for (OpOperand &operand : accepted->getOpOperands()) {
-        Operation *producer = operand.get().getDefiningOp();
-        if (!producer || producer->getBlock() != mainBlock) {
+      for (Value value : blockValuesReadBy(accepted, *mainBlock)) {
+        Operation *producer = value.getDefiningOp();
+        if (!producer) {
           continue;
         }
         auto producerColor = opToColor.find(producer);
@@ -509,17 +505,11 @@ struct ClusterDistributedKernelsPass
         }
       }
 
-      for (Value result : accepted->getResults()) {
-        for (OpOperand &use : result.getUses()) {
-          Operation *consumer = use.getOwner();
-          if (!consumer || consumer->getBlock() != mainBlock) {
-            continue;
-          }
-          auto consumerColor = opToColor.find(consumer);
-          if (consumerColor == opToColor.end() ||
-              consumerColor->second != color.id) {
-            color.externalConsumers.insert(consumer);
-          }
+      for (Operation *consumer : blockReadersOf(accepted, *mainBlock)) {
+        auto consumerColor = opToColor.find(consumer);
+        if (consumerColor == opToColor.end() ||
+            consumerColor->second != color.id) {
+          color.externalConsumers.insert(consumer);
         }
       }
     };
@@ -653,37 +643,57 @@ struct ClusterDistributedKernelsPass
       llvm::DenseMap<Value, int64_t> outputIndices;
       llvm::SmallVector<Value> kernelOutputs;
 
+      auto addKernelInput = [&](Value input, OpOperand *use) {
+        Operation *producer = input.getDefiningOp();
+        bool producedInsideColor = producer &&
+                                   producer->getBlock() == mainBlock &&
+                                   memberSet.contains(producer);
+        if (producedInsideColor) {
+          return;
+        }
+        if (!inputIndices.contains(input)) {
+          inputIndices[input] = static_cast<int64_t>(kernelInputs.size());
+          kernelInputs.push_back(input);
+        }
+        if (use) {
+          representativeInputUse.try_emplace(input, use);
+        }
+      };
+      // A value of the block that a member's nested op captures is an input
+      // too, so the clone reads it through the kernel's block argument. Such a
+      // read has no sharding rule of its own. Materialization gives every
+      // nested read the whole value, so a captured input is replicated, also
+      // when a member reads it directly (see the input sharding lookup below).
+#ifndef NDEBUG
+      llvm::DenseSet<Value> capturedInputs;
+#endif
       for (Operation *member : orderedMembers) {
         for (OpOperand &operand : member->getOpOperands()) {
-          Value input = operand.get();
-          Operation *producer = input.getDefiningOp();
-          bool producedInsideColor = producer &&
-                                     producer->getBlock() == mainBlock &&
-                                     memberSet.contains(producer);
-          if (producedInsideColor) {
-            continue;
-          }
-          if (!inputIndices.contains(input)) {
-            inputIndices[input] = static_cast<int64_t>(kernelInputs.size());
-            kernelInputs.push_back(input);
-            representativeInputUse[input] = &operand;
-          }
+          addKernelInput(operand.get(), &operand);
         }
+        for (Value captured : blockValuesReadBy(member, *mainBlock)) {
+          addKernelInput(captured, /*use=*/nullptr);
+        }
+#ifndef NDEBUG
+        visitUsedValuesDefinedAbove(
+            member->getRegions(),
+            [&](OpOperand *capture) { capturedInputs.insert(capture->get()); });
+#endif
       }
 
+      // A use is attributed to the op of the block that holds it, so a read
+      // from a member's nested op stays inside the kernel.
+      auto readerInBlock = [&](OpOperand &use) {
+        Operation *reader = mainBlock->findAncestorOpInBlock(*use.getOwner());
+        assert(reader && "a value of the block is used only within it");
+        return reader;
+      };
       for (Operation *member : orderedMembers) {
         for (Value result : member->getResults()) {
-          bool escapesColor = false;
-          for (OpOperand &use : result.getUses()) {
-            Operation *consumer = use.getOwner();
-            bool consumedInsideColor = consumer &&
-                                       consumer->getBlock() == mainBlock &&
-                                       memberSet.contains(consumer);
-            if (!consumedInsideColor) {
-              escapesColor = true;
-              break;
-            }
-          }
+          bool escapesColor =
+              llvm::any_of(result.getUses(), [&](OpOperand &use) {
+                return !memberSet.contains(readerInBlock(use));
+              });
           if (!escapesColor) {
             continue;
           }
@@ -718,12 +728,37 @@ struct ClusterDistributedKernelsPass
         // structurally for any op with a sharding rule, even when nothing
         // ever unioned it back to the value's true identity, which would
         // silently materialize a phantom partitioning axis if tried first.
-        auto maybePartitioning =
-            axisAnalysis.getProducerTensorPartitionDims(input);
-        if (!maybePartitioning) {
-          maybePartitioning = axisAnalysis.getTensorPartitionDims(
-              *representativeInputUse[input]);
+        //
+        // An input only nested ops read takes the replicated view without a
+        // lookup: the earlier rewiring of another kernel's outputs may have
+        // replaced it with a value the analysis doesn't know.
+        std::optional<ShardyLogicalAxisAnalysis::TensorAxesToPartitionAxes>
+            maybePartitioning;
+        OpOperand *use = representativeInputUse.lookup(input);
+        auto rankedInputType = dyn_cast<RankedTensorType>(input.getType());
+        if (!use && rankedInputType) {
+          maybePartitioning =
+              ShardyLogicalAxisAnalysis::TensorAxesToPartitionAxes(
+                  rankedInputType.getRank());
+        } else {
+          maybePartitioning =
+              axisAnalysis.getProducerTensorPartitionDims(input);
+          if (!maybePartitioning && use) {
+            maybePartitioning = axisAnalysis.getTensorPartitionDims(*use);
+          }
         }
+#ifndef NDEBUG
+        auto isReplicated = [](const auto &partitioning) {
+          return !partitioning ||
+                 llvm::all_of(*partitioning,
+                              [](const auto &axes) { return axes.empty(); });
+        };
+        assert((!capturedInputs.contains(input) ||
+                (isReplicated(maybePartitioning) &&
+                 isReplicated(
+                     axisAnalysis.getProducerTensorPartitionDims(input)))) &&
+               "materialization replicates a value read by a nested op");
+#endif
 
         if (!maybePartitioning && isa<RankedTensorType>(input.getType())) {
           insertBefore->emitError()
@@ -937,15 +972,12 @@ struct ClusterDistributedKernelsPass
       for (auto [resultIdx, oldValue] : llvm::enumerate(kernelOutputs)) {
         Value newValue = kernel.getResult(resultIdx);
         for (OpOperand &use : llvm::make_early_inc_range(oldValue.getUses())) {
-          Operation *consumer = use.getOwner();
-          bool consumedInsideColor = consumer &&
-                                     consumer->getBlock() == mainBlock &&
-                                     memberSet.contains(consumer);
-          if (!consumedInsideColor) {
+          Operation *consumer = readerInBlock(use);
+          if (!memberSet.contains(consumer)) {
             Type expectedUseType = use.get().getType();
             Value valueForUse = newValue;
             if (valueForUse.getType() != expectedUseType) {
-              builder.setInsertionPoint(use.getOwner());
+              builder.setInsertionPoint(consumer);
               // The kernel's own result is local; the outside use still
               // expects the pre-clustering global type. oldValue's defining
               // op hasn't been erased yet (that happens below), so its
