@@ -470,6 +470,16 @@ def ManifestUnitsPass
     bound IR (every factor physical or device-local), before
     refine-partitioning-slots.
 
+    Chunks (distributed.chunk, ChunkAttribute.h): a unit's attribute lists
+    its chunked terms.
+    - Each term's item passes to the kernel or edge built for it, with its
+      place moved to the view that kernel yields or that edge's output is in.
+    - Before any unit is lowered, every chunked kernel and edge of the module
+      is checked to carry the digit it names (verifyChunkItems).
+    - Before a unit is lowered, its items are checked against its plan: an
+      item that names no term, a digit its term can't be chunked along, or a
+      relayout that moves nothing (it builds no edge) is an error at the unit.
+
     With unit-plans=explored, the units were priced from explore frontiers,
     which this pass cannot lower: any unit is an error.
   }];

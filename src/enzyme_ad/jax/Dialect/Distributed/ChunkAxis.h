@@ -38,12 +38,16 @@ namespace mlir::enzyme::distributed {
 inline constexpr llvm::StringLiteral kChunkAxisAttrName =
     "distributed.chunk_axis";
 
+// Whether `mesh` with a chunk axis of `extent` appended numbers no more
+// devices than a mesh may (the PhysicalMesh verifier's bound).
+bool fitsChunkAxis(PhysicalMeshOp mesh, int64_t extent);
+
 // A detached copy of `mesh` with a chunk axis of extent `extent` appended, the
 // real axes' id strides multiplied by `extent`. Its symbol is the mesh's, so
 // IR naming the mesh resolves to the copy in a module holding it instead. The
 // chunk axis's link values are placeholders: no collective communicates over
 // it, so they are never read. Fails, with an error on `mesh`, when the copy
-// would number more devices than a mesh may.
+// would number more devices than a mesh may (fitsChunkAxis).
 FailureOr<OwningOpRef<PhysicalMeshOp>> withChunkAxis(PhysicalMeshOp mesh,
                                                      int64_t extent);
 

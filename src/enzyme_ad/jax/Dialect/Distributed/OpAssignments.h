@@ -130,6 +130,32 @@ SmallVector<size_t> getMeshDigits(const MeshBasis &basis,
 SmallVector<SlotFactors> getShardingFactors(const KernelReading &reading,
                                             IndexedTensorShardingAttr sharding);
 
+// A device-local factor of one of a kernel's slots: the slot's index and the
+// factor's index within the slot.
+struct KernelSlotFactor {
+  size_t slot;
+  size_t factor;
+
+  bool operator==(const KernelSlotFactor &other) const {
+    return slot == other.slot && factor == other.factor;
+  }
+};
+
+// The device-local factor that forms the digit at `place` of a tensor that
+// `sharding` partitions over the kernel's slots, with the tensor's digits as
+// assignmentFromIR reads them; none when the place is no digit, or a digit
+// that a physical factor or the dimension's remainder forms.
+std::optional<KernelSlotFactor>
+getDigitFactor(const KernelReading &reading, IndexedTensorShardingAttr sharding,
+               DigitPlace place);
+
+// The place of the digit that the device-local factor `factor` forms in a
+// tensor that `sharding` partitions over the kernel's slots, the inverse of
+// getDigitFactor; none when the tensor doesn't list it or it has extent 1.
+std::optional<DigitPlace> getFactorDigit(const KernelReading &reading,
+                                         IndexedTensorShardingAttr sharding,
+                                         KernelSlotFactor factor);
+
 FailureOr<KernelReading> meshFromKernel(DistributedKernelOp kernel,
                                         SlotResolver resolve = readSlotFactors);
 

@@ -9,13 +9,16 @@
 #include "stablehlo/dialect/StablehloOps.h"
 
 #include <algorithm>
+#include <map>
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/ChunkAttribute.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/FlatPlan.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/SegmentPlan.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/UnitPlan.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/ChunkItems.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/PathSolver.h"
@@ -144,6 +147,21 @@ Value convertView(OpBuilder &builder, Location loc, Value value,
   if (current != to)
     reshapeTo(to);
   return value;
+}
+
+// `item` with its place, a digit of view `from`, moved to view `to` of the
+// same digits: the place of the same plan digit.
+ChunkItem moveChunkPlace(ChunkItem item, const PlanView &from,
+                         const PlanView &to) {
+  size_t digit = from[item.place.dimension][item.place.digit];
+  for (auto [dimension, digits] : llvm::enumerate(to)) {
+    auto found = llvm::find(digits, digit);
+    if (found != digits.end()) {
+      item.place = {(int64_t)dimension, found - digits.begin()};
+      return item;
+    }
+  }
+  llvm_unreachable("two views of a tensor list its digits");
 }
 
 //===----------------------------------------------------------------------===//
@@ -357,6 +375,13 @@ getEndEdges(const std::pair<TensorAssignment, TensorAssignment> &enter,
 // term's index (the first relayout's for an edge), so check-parts can line
 // them up with the unit's priced terms. The enter edge is tagged with the
 // number of terms and the leave edge with one more: they stand for no term.
+//
+// A term the unit's chunk attribute names (ChunkAttribute.h) passes its item
+// to its kernel, or to its relayout's edge, with the item's place moved from
+// the term's output view to the view the kernel yields or the edge's output
+// is in. Fails, with an error at `unit`, when an item names a digit its term
+// can't be chunked along, or a relayout that moves nothing and so builds no
+// edge (verifyUnitChunkItem).
 LogicalResult lowerPlan(DistributedKernelOp unit, int64_t ordinal,
                         PhysicalMeshOp mesh, const MaterializedPlan &plan,
                         EndEdges ends) {
@@ -384,12 +409,35 @@ LogicalResult lowerPlan(DistributedKernelOp unit, int64_t ordinal,
              << value.getType() << " uncovered";
   }
 
+  std::map<int64_t, ChunkItem> chunks;
+  for (auto &[term, item] : getUnitChunkItems(unit)) {
+    if (failed(verifyUnitChunkItem(unit, plan, term, item)))
+      return failure();
+    // A relayout is always between two other terms (asserted above), so
+    // only its successor can be a relayout.
+    assert(!(isRelayout(kinds[term]) && isRelayout(kinds[term + 1])) &&
+           "not yet implemented: a chunk on a relayout of a run of several, "
+           "which lowers to one edge (no rule emits such a run)");
+    chunks.emplace(term, std::move(item));
+  }
+
   OpBuilder builder(unit);
   GetPhysicalMeshAxesOp meshAxes = buildGetPhysicalMeshAxes(builder, loc, mesh);
   auto tag = [&](Operation *built, size_t term) {
     built->setAttr(
         kDerivationTermAttrName,
         builder.getDenseI64ArrayAttr({ordinal, static_cast<int64_t>(term)}));
+  };
+  // Passes term `term`'s chunk item, if any, to `built`, which yields the
+  // term's output in view `view`.
+  auto passChunk = [&](Operation *built, size_t term, const PlanView &view) {
+    auto found = chunks.find(term);
+    if (found == chunks.end())
+      return;
+    built->setAttr(kChunkAttrName,
+                   buildChunkAttribute(
+                       context, moveChunkPlace(found->second,
+                                               plan.termViews[term][1], view)));
   };
 
   Value current = unit.getArguments().front();
@@ -425,6 +473,7 @@ LogicalResult lowerPlan(DistributedKernelOp unit, int64_t ordinal,
       producer = buildTermKernel(builder, loc, plan, index, slots, current,
                                  currentView, resultView);
       tag(producer, index);
+      passChunk(producer, index, resultView);
       current = producer.getResult(0);
       currentView = resultView;
       ++index;
@@ -452,6 +501,7 @@ LogicalResult lowerPlan(DistributedKernelOp unit, int64_t ordinal,
           getViewSharding(context, edgeView, nextSlots->slotOfDigit[0]),
           nextSlots->slots.slots);
       tag(await, first);
+      passChunk(await, first, edgeView);
       current = await.getValue();
     }
     currentView = edgeView;
@@ -870,6 +920,11 @@ struct ManifestUnitsPass
           << "distributed-manifest-units: " << *optionsError;
       return signalPassFailure();
     }
+    // This pass is the first to read the chunks of kernels and edges, so they
+    // are checked here, before any unit is lowered. A unit's chunks are
+    // checked against its plan in lowerPlan.
+    if (failed(verifyChunkItems(getOperation())))
+      return signalPassFailure();
     if (units.empty())
       return;
     if (*source == UnitPlans::Explored) {

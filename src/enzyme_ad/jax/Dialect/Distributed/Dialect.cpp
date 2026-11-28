@@ -1,5 +1,6 @@
 #include "llvm/ADT/TypeSwitch.h"
 
+#include "ChunkAttribute.h"
 #include "CostBackend.h"
 #include "CostCache.h"
 #include "DerivationCache.h"
@@ -246,11 +247,12 @@ static mlir::LogicalResult verifySlotConflicts(mlir::Operation *op,
   return mlir::success();
 }
 
-// Discardable attributes in this dialect's namespace are unchecked except
-// distributed.latency, whose consumers rely on it being a duration,
-// distributed.sharding_choice, which must be a ShardingChoiceAttr, and
-// distributed.slot_conflicts, which must list ordered slot pairs of a kernel's
-// partitioning axes.
+// Discardable attributes in this dialect's namespace are unchecked except:
+// - distributed.latency, whose consumers rely on it being a duration;
+// - distributed.sharding_choice, which must be a ShardingChoiceAttr;
+// - distributed.slot_conflicts, which must list ordered slot pairs of a
+//   kernel's partitioning axes;
+// - distributed.chunk, whose form verifyChunkAttribute checks.
 mlir::LogicalResult
 mlir::enzyme::distributed::DistributedDialect::verifyOperationAttribute(
     Operation *op, NamedAttribute attribute) {
@@ -260,6 +262,8 @@ mlir::enzyme::distributed::DistributedDialect::verifyOperationAttribute(
                              << "' to be a #distributed.sharding_choice";
   if (attribute.getName() == kSlotConflictsAttrName)
     return verifySlotConflicts(op, attribute.getValue());
+  if (attribute.getName() == kChunkAttrName)
+    return verifyChunkAttribute(op, attribute.getValue());
   if (attribute.getName() != kLatencyAttrName)
     return success();
   auto latency = dyn_cast<FloatAttr>(attribute.getValue());

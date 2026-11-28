@@ -326,6 +326,74 @@ void appendShardedTensors(const KernelReading &reading,
 
 } // namespace
 
+namespace {
+
+// Calls `visit` with the place and the factor of each digit that a
+// device-local factor forms in a tensor `sharding` partitions over the
+// kernel's slots, stopping when `visit` returns true.
+//
+// Digits are counted as layoutTensor counts them:
+// - a factor of extent 1, or a replication factor, takes none;
+// - a physical factor takes one per mesh digit it covers;
+// - a device-local factor takes one.
+void visitLocalDigits(const KernelReading &reading,
+                      IndexedTensorShardingAttr sharding,
+                      function_ref<bool(DigitPlace, KernelSlotFactor)> visit) {
+  for (auto [dimension, slotIndices] :
+       llvm::enumerate(sharding.getDimPartitioningAxes())) {
+    int64_t digit = 0;
+    for (int64_t slot : slotIndices.asArrayRef()) {
+      for (auto [index, factor] : llvm::enumerate(reading.slots[slot])) {
+        if (factor.extent == 1)
+          continue;
+        switch (factor.kind) {
+        case Kind::Physical:
+          digit += getMeshDigits(reading.mesh, factor).size();
+          break;
+        case Kind::DeviceLocal:
+          if (visit(DigitPlace{(int64_t)dimension, digit},
+                    KernelSlotFactor{(size_t)slot, index}))
+            return;
+          ++digit;
+          break;
+        case Kind::Replication:
+          break;
+        }
+      }
+    }
+  }
+}
+
+} // namespace
+
+std::optional<KernelSlotFactor>
+getDigitFactor(const KernelReading &reading, IndexedTensorShardingAttr sharding,
+               DigitPlace place) {
+  std::optional<KernelSlotFactor> found;
+  visitLocalDigits(reading, sharding,
+                   [&](DigitPlace at, KernelSlotFactor factor) {
+                     if (at != place)
+                       return false;
+                     found = factor;
+                     return true;
+                   });
+  return found;
+}
+
+std::optional<DigitPlace> getFactorDigit(const KernelReading &reading,
+                                         IndexedTensorShardingAttr sharding,
+                                         KernelSlotFactor factor) {
+  std::optional<DigitPlace> found;
+  visitLocalDigits(reading, sharding,
+                   [&](DigitPlace at, KernelSlotFactor other) {
+                     if (!(other == factor))
+                       return false;
+                     found = at;
+                     return true;
+                   });
+  return found;
+}
+
 FailureOr<KernelReading> meshFromKernel(DistributedKernelOp kernel,
                                         SlotResolver resolve) {
   SmallVector<SlotFactors> slots;

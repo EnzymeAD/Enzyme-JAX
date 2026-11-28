@@ -19,7 +19,6 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
 
-#include <limits>
 #include <numeric>
 #include <variant>
 
@@ -304,33 +303,21 @@ size_t chunkAxisOf(const TermMesh &mesh) {
   return axes;
 }
 
-// The chunks along `input`'s unheld digits of extent at least 2 that `output`
-// also leaves unheld at the same place of the tensor: the same dimension,
-// stride and extent. A collective between the two layouts leaves each such
-// digit where it is on every device. Each chunk names the digit's place on
-// both layouts, which may differ in index when their cuts differ elsewhere.
-SmallVector<TermChunk> unmovedLocalChunks(const TensorAssignment &input,
-                                          const TensorAssignment &output) {
-  SmallVector<TermChunk> unmoved;
-  for (auto [dimension, extents] : llvm::enumerate(input.dims)) {
-    for (auto [index, extent] : llvm::enumerate(extents)) {
-      DigitPlace place{(int64_t)dimension, (int64_t)index};
-      if (extent < 2 || getHoldingMeshDigit(input, place))
-        continue;
-      int64_t stride = getDigitWeight(input, place);
-      for (int64_t other = 0, count = output.dims[dimension].size();
-           other < count; ++other) {
-        DigitPlace outputPlace{(int64_t)dimension, other};
-        if (output.dims[dimension][other] == extent &&
-            getDigitWeight(output, outputPlace) == stride &&
-            !getHoldingMeshDigit(output, outputPlace)) {
-          unmoved.push_back(TermChunk{extent, {place}, {outputPlace}});
-          break;
-        }
-      }
-    }
-  }
-  return unmoved;
+// Why `chunk` is not an independent chunk of the term `op` of `entry`, which
+// `term` describes, at `assignment`, or none when it is: the rule
+// (chunkRejection), then the kind's base case at the chunk's placement.
+std::optional<std::string>
+admittedChunkRejection(const ChunkedTerm &term, const GrammarKindEntry &entry,
+                       Operation *op, const TermAssignment &assignment,
+                       const TermChunk &chunk) {
+  if (std::optional<std::string> rejection =
+          chunkRejection(term, assignment, chunk))
+    return rejection;
+  if (entry.admits &&
+      !entry.admits(op, chunkTermAssignment(assignment, chunk,
+                                            chunkAxisOf(assignment.mesh))))
+    return std::string("its base case doesn't admit the chunk");
+  return std::nullopt;
 }
 
 // Per plan digit of a fixed plan, the lowest plan digit of its lineage
@@ -501,6 +488,80 @@ std::optional<std::string> statefulOpOf(DistributedKernelOp kernel) {
 
 } // namespace
 
+std::optional<std::string>
+bodyOpShardingsRejection(Operation &op, ArrayRef<SlotFactors> slots) {
+  std::string name = "`" + op.getName().getStringRef().str() + "`";
+  auto argumentShardings = op.getAttrOfType<IndexedTensorShardingPerValueAttr>(
+      "distributed.argument_shardings");
+  auto outputShardings = op.getAttrOfType<IndexedTensorShardingPerValueAttr>(
+      "distributed.output_shardings");
+  // Hand-written kernels may lack the shardings a body op is read from,
+  // which the per-device lowering reports too.
+  if (!argumentShardings || !outputShardings)
+    return name + " has no distributed.argument_shardings and "
+                  "distributed.output_shardings to read the chunk from";
+  // Nothing verifies a body op's shardings against its values, and reading a
+  // mismatched one asserts.
+  auto matches = [&](IndexedTensorShardingPerValueAttr shardings,
+                     TypeRange types) {
+    if (shardings.getShardings().size() != types.size())
+      return false;
+    for (auto [sharding, type] :
+         llvm::zip_equal(shardings.getShardings(), types)) {
+      auto tensor = dyn_cast<RankedTensorType>(type);
+      if (!tensor ||
+          (int64_t)sharding.getDimPartitioningAxes().size() != tensor.getRank())
+        return false;
+      llvm::SmallDenseSet<int64_t> listed;
+      for (auto [dimension, dimensionSlots] :
+           llvm::enumerate(sharding.getDimPartitioningAxes())) {
+        int64_t partitioned = 1;
+        for (int64_t slot : dimensionSlots.asArrayRef()) {
+          if (slot < 0 || (size_t)slot >= slots.size() ||
+              !listed.insert(slot).second)
+            return false;
+          for (const SlotFactor &factor : slots[slot])
+            if (factor.kind != SlotFactor::Kind::Replication)
+              partitioned *= factor.extent;
+        }
+        if (tensor.getDimSize(dimension) % partitioned != 0)
+          return false;
+      }
+    }
+    return true;
+  };
+  if (!matches(argumentShardings, op.getOperandTypes()) ||
+      !matches(outputShardings, op.getResultTypes()))
+    return name + "'s shardings don't give each operand and result one "
+                  "entry per dimension over the kernel's slots, each slot "
+                  "once, dividing the dimension";
+  return std::nullopt;
+}
+
+SmallVector<TermChunk> unmovedLocalChunks(const TensorAssignment &input,
+                                          const TensorAssignment &output) {
+  SmallVector<TermChunk> unmoved;
+  for (auto [dimension, extents] : llvm::enumerate(input.dims)) {
+    for (auto [index, extent] : llvm::enumerate(extents)) {
+      DigitPlace place{(int64_t)dimension, (int64_t)index};
+      if (extent < 2 || getHoldingMeshDigit(input, place))
+        continue;
+      int64_t stride = getDigitWeight(input, place);
+      for (int64_t other = 0, count = output.dims[dimension].size();
+           other < count; ++other) {
+        DigitPlace outputPlace{(int64_t)dimension, other};
+        if (output.dims[dimension][other] == extent &&
+            getDigitWeight(output, outputPlace) == stride &&
+            !getHoldingMeshDigit(output, outputPlace)) {
+          unmoved.push_back(TermChunk{extent, {place}, {outputPlace}});
+          break;
+        }
+      }
+    }
+  }
+  return unmoved;
+}
+
 std::optional<std::string> termChunkRejection(const GrammarKindEntry &entry,
                                               OperatorAxesAttr roles,
                                               DictionaryAttr params,
@@ -539,13 +600,9 @@ kernelChunkRejection(const KernelReading &reading,
 
   for (Operation &op : body.without_terminator()) {
     std::string name = op.getName().getStringRef().str();
-    // Hand-written kernels may lack the shardings a body op is read from,
-    // which the per-device lowering reports too.
-    if (!op.hasAttr("distributed.argument_shardings") ||
-        !op.hasAttr("distributed.output_shardings"))
-      return "`" + name +
-             "` has no distributed.argument_shardings and "
-             "distributed.output_shardings to read the chunk from";
+    if (std::optional<std::string> rejection =
+            bodyOpShardingsRejection(op, reading.slots))
+      return rejection;
     // An op's regions can read values defined outside them (a reduction
     // inside a stablehlo.if). Neither the op's shardings nor its rule
     // describe such a read, so the op can't be shown free along a chunk the
@@ -618,7 +675,6 @@ SmallVector<TermChunk> independentTermChunks(const GrammarKindEntry &entry,
                                              const TermAssignment &assignment) {
   ChunkedTerm described =
       describeTerm(entry, term.getRoles(), term.getParamsAttr());
-  size_t chunkAxis = chunkAxisOf(assignment.mesh);
   SmallVector<ClassDigit> tried;
   SmallVector<TermChunk> chunks;
   for (bool isOutput : {false, true}) {
@@ -638,18 +694,36 @@ SmallVector<TermChunk> independentTermChunks(const GrammarKindEntry &entry,
           tried.push_back(*classDigit);
           TermChunk chunk =
               chunkAlong(described, assignment, *classDigit, extent);
-          if (chunkRejection(described, assignment, chunk))
-            continue;
-          if (entry.admits &&
-              !entry.admits(term,
-                            chunkTermAssignment(assignment, chunk, chunkAxis)))
-            continue;
-          chunks.push_back(std::move(chunk));
+          if (!admittedChunkRejection(described, entry, term, assignment,
+                                      chunk))
+            chunks.push_back(std::move(chunk));
         }
       }
     }
   }
   return chunks;
+}
+
+std::variant<TermChunk, std::string>
+termChunkAt(const GrammarKindEntry &entry, Operation *op,
+            OperatorAxesAttr roles, DictionaryAttr params,
+            const TermAssignment &assignment, DigitPlace place) {
+  ChunkedTerm described = describeTerm(entry, roles, params);
+  const TensorAssignment &output = assignment.outputs.front();
+  std::variant<ClassDigit, std::string> digit =
+      described.classDigitOf(/*isOutput=*/true, 0, output, place);
+  if (auto *rejection = std::get_if<std::string>(&digit))
+    return "the chunk digit of " + getTensorPositionName(/*isOutput=*/true, 0) +
+           " " + *rejection;
+  TermChunk chunk =
+      chunkAlong(described, assignment, std::get<ClassDigit>(digit),
+                 getDigitExtent(output, place));
+  assert(chunk.outputs.front() == place &&
+         "a tensor holds a class digit at one place");
+  if (std::optional<std::string> rejection =
+          admittedChunkRejection(described, entry, op, assignment, chunk))
+    return *rejection;
+  return chunk;
 }
 
 std::vector<std::vector<UnitChunkDigit>>
@@ -884,13 +958,6 @@ private:
         });
   }
 #endif
-
-  // Whether `mesh` with a chunk axis of `extent` numbers no more devices than
-  // a mesh may (withChunkAxis' bound).
-  static bool fitsChunkAxis(PhysicalMeshOp mesh, int64_t extent) {
-    return mesh.getDeviceCount() <=
-           (uint64_t)std::numeric_limits<int32_t>::max() / (uint64_t)extent;
-  }
 
   // The PhysicalMesh `symbol` names from `op`.
   static PhysicalMeshOp meshNamed(Operation *op, FlatSymbolRefAttr symbol) {

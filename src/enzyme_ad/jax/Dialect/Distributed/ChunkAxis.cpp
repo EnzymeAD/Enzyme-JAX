@@ -8,16 +8,24 @@
 
 namespace mlir::enzyme::distributed {
 
+namespace {
+// The PhysicalMesh verifier's bound on a mesh's device count.
+constexpr uint64_t kMaxDeviceCount = std::numeric_limits<int32_t>::max();
+} // namespace
+
+bool fitsChunkAxis(PhysicalMeshOp mesh, int64_t extent) {
+  // The product saturates, as the verifier's does, so one past 64 bits
+  // exceeds the bound too.
+  return llvm::SaturatingMultiply(mesh.getDeviceCount(), (uint64_t)extent) <=
+         kMaxDeviceCount;
+}
+
 FailureOr<OwningOpRef<PhysicalMeshOp>> withChunkAxis(PhysicalMeshOp mesh,
                                                      int64_t extent) {
   assert(extent >= 1 && "a chunk axis has a positive extent");
-  // The PhysicalMesh verifier's bound, checked before the id strides are
-  // multiplied, which could otherwise wrap their 32 bits. The product
-  // saturates, as the verifier's does, so one past 64 bits exceeds it too.
-  constexpr uint64_t kMaxDeviceCount = std::numeric_limits<int32_t>::max();
-  uint64_t deviceCount =
-      llvm::SaturatingMultiply(mesh.getDeviceCount(), (uint64_t)extent);
-  if (deviceCount > kMaxDeviceCount)
+  // Checked before the id strides are multiplied, which could otherwise wrap
+  // their 32 bits.
+  if (!fitsChunkAxis(mesh, extent))
     return mesh.emitError() << "a chunk axis of extent " << extent
                             << " would give the mesh more than "
                             << kMaxDeviceCount << " devices";

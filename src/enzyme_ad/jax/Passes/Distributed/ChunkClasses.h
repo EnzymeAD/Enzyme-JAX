@@ -79,6 +79,36 @@ SmallVector<TermChunk> independentTermChunks(const GrammarKindEntry &entry,
                                              GrammarTermOp term,
                                              const TermAssignment &assignment);
 
+// Why the chunk's reading can't read `op`, a body op of a kernel whose slots
+// have the factors `slots`, or none when it can: it lacks
+// distributed.argument_shardings or distributed.output_shardings, or they
+// don't give each of its operands and results one entry per dimension over
+// the kernel's slots, each slot listed once per value and the slots'
+// non-replication extents dividing the dimension's size.
+std::optional<std::string>
+bodyOpShardingsRejection(Operation &op, ArrayRef<SlotFactors> slots);
+
+// The chunks along `input`'s unheld digits of extent at least 2 that `output`
+// also leaves unheld at the same place of the tensor: the same dimension,
+// stride and extent. A collective between the two layouts leaves each such
+// digit where it is on every device. Each chunk names the digit's place on
+// both layouts, which may differ in index when their cuts differ elsewhere.
+SmallVector<TermChunk> unmovedLocalChunks(const TensorAssignment &input,
+                                          const TensorAssignment &output);
+
+// The chunk of the term `op` (of kind `entry`, with `roles` and `params`) at
+// `assignment` along the digit at `place` on its first output, with that
+// digit's place on every tensor that has it. When the term isn't an
+// independent chunk along it, the reason instead, from the same tests by
+// which independentTermChunks keeps a chunk:
+// - the digit belongs to no class of the term;
+// - termChunkRejection rejects the chunk;
+// - the kind's base case doesn't admit the chunk's placement.
+std::variant<TermChunk, std::string>
+termChunkAt(const GrammarKindEntry &entry, Operation *op,
+            OperatorAxesAttr roles, DictionaryAttr params,
+            const TermAssignment &assignment, DigitPlace place);
+
 // A digit a unit's term can be chunked along, named within the unit alone. It
 // stands for its lineage class (fixedPlanCarries), named by where the class
 // meets the unit's boundary, or private to the unit when it meets neither end.
