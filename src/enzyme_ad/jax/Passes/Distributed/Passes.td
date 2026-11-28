@@ -178,6 +178,13 @@ def ClusterDistributedKernelsPass
   let options = [
     Option<"dumpLogicalAxes", "dump-logical-axes", "bool", "false",
            "Print ShardyLogicalAxisAnalysis axis symbols for each operation in main">,
+    Option<"kernelOrder", "kernel-order", "std::string", "\"waves\"",
+           "How the kernels are ordered once formed: 'waves' (MLIR's "
+           "topological sort of the block with the kernels appended, which "
+           "tends to group them by communication depth) or 'source' (each "
+           "kernel at its first member's position, then the block ordered by "
+           "the section list schedule, keeping that order where dependencies "
+           "allow). Default: waves">,
   ];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "sdy::SdyDialect",
@@ -193,6 +200,14 @@ def ClusterDistributedKernelsPass
     derive-operators) is clustered alone, and its kernel carries the unit
     attribute `distributed.derivation_unit`. The attribute is the only trace
     of the derivation that outlives distributed-drop-sharding-choice.
+
+    `kernel-order` chooses the order of the kernels in each function body.
+    Under `waves` the kernels are created at the end of the block and MLIR's
+    topological sort orders it. Under `source` each kernel and its input
+    casts are created at its first member's position, and the list schedule
+    of SectionSchedule.h orders the body's kernels and calls by that
+    position where dependencies allow, each other op placed as early as its
+    operands allow. Any other value is an error.
   }];
 }
 
@@ -2017,6 +2032,23 @@ def PrintPlanDigitsPass
     input is the step producing an operand, followed by `#<r>` when it is the
     step's result <r> other than 0, or `input` for a program input.
 
+    With `schedule`, one more remark per distributed function body, in module
+    order, gives the body's sections (SectionGraph) in their order and the
+    measure of that order:
+
+      schedule @<function>: peak held <bytes> B
+        section <i>: kernel | unit | call @<callee>
+        edge <j>|input -> <i>: head start <n>[ tight]
+
+    The peak is the most bytes held while one section runs: a section's
+    result from its section to its last reader (to the end when returned),
+    the body's arguments throughout, all at global static bytes. An `edge`
+    line is given per producer and reader linked through a collective, by
+    reader, then producer: the head start is the number of sections between
+    them (before the reader, for an input), and `tight` marks an edge that no
+    other section can sit between in any order. A top-level op with a region
+    other than a kernel, a call or a collective is an error.
+
     With `events` (which needs a legal `plan` and a `binding`, else it is an
     error), the bound plan is priced as `leaf` prices it and the events it
     forces in that order (lns::boundEvents) are reported in one more remark on
@@ -2218,6 +2250,10 @@ def PrintPlanDigitsPass
     Option<"order", "order", "bool", "false",
            "Report the order of steps one device runs the program in, with "
            "each step's producers.">,
+    Option<"schedule", "schedule", "bool", "false",
+           "Report, per distributed function body, its sections, its peak "
+           "held bytes at global sizes and its candidate edges with their "
+           "head start and tightness.">,
     Option<"events", "events", "bool", "false",
            "Report the events the bound plan of `plan` and `binding` forces, "
            "and check their times alone against its sum of parts.">,

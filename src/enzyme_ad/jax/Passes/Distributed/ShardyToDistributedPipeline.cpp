@@ -4,6 +4,8 @@
 #include "mlir/Pass/PassOptions.h"
 #include "mlir/Transforms/Passes.h"
 
+#include <string>
+
 namespace mlir::enzyme::distributed {
 
 namespace {
@@ -49,6 +51,11 @@ struct ShardyToDistributedPipelineOptions
       llvm::cl::desc("Print every break the axis analysis leaves (see "
                      "convert-main-to-distributed-function)"),
       llvm::cl::init(false)};
+  Option<std::string> kernelOrder{
+      *this, "kernel-order",
+      llvm::cl::desc("How the kernels are ordered once formed: 'waves' or "
+                     "'source' (see cluster-distributed-kernels)"),
+      llvm::cl::init("waves")};
 };
 } // namespace
 
@@ -88,7 +95,9 @@ void registerShardyToDistributedPipeline() {
         // were already merged before the analysis, so a recorded choice only
         // separates ops the analysis saw as distinct.
         pm.addPass(createCSEPass());
-        pm.addPass(createClusterDistributedKernelsPass());
+        ClusterDistributedKernelsPassOptions clusterOptions;
+        clusterOptions.kernelOrder = options.kernelOrder;
+        pm.addPass(createClusterDistributedKernelsPass(clusterOptions));
         // The last analysis build was Cluster's; the search never sees the
         // recorded choices.
         pm.addPass(createDropShardingChoicePass());

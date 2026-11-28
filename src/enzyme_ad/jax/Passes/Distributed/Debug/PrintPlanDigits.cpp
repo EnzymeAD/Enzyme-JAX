@@ -14,10 +14,12 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsWalk.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/MaskFrontier.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/SectionSchedule.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/Format.h"
+#include "llvm/Support/FormatVariadic.h"
 
 #include <algorithm>
 #include <cmath>
@@ -80,6 +82,9 @@ struct PrintPlanDigitsPass
           << "unit-plans=sparse prices only events, rollout and heuristics";
       return signalPassFailure();
     }
+    // Reads only the function bodies, so it does not need the digit program.
+    if (schedule && failed(printSchedule()))
+      return signalPassFailure();
     FailureOr<lns::DigitProgram> program = lns::DigitProgram::build(moduleOp);
     if (failed(program))
       return signalPassFailure();
@@ -1251,6 +1256,42 @@ struct PrintPlanDigitsPass
                                            }),
                            " ")
              << "]";
+    }
+    return success();
+  }
+
+  LogicalResult printSchedule() {
+    for (auto function : getOperation().getOps<DistributedFunctionOp>()) {
+      // A function without a body has no sections to order.
+      if (function.getBody().empty())
+        continue;
+      FailureOr<SectionGraph> graph =
+          SectionGraph::build(function.getBody().front());
+      if (failed(graph))
+        return failure();
+      SmallVector<unsigned> given =
+          llvm::to_vector(llvm::seq<unsigned>(graph->sections.size()));
+      ScheduleMeasure measured = measure(*graph, given);
+
+      InFlightDiagnostic remark = function.emitRemark();
+      remark << "schedule @" << function.getSymName() << ": peak held "
+             << llvm::formatv("{0:F0}", measured.peakBytes).str() << " B";
+      for (auto [index, section] : llvm::enumerate(graph->sections)) {
+        remark << "\n  section " << index << ": ";
+        if (auto call = dyn_cast<DistributedCallOp>(section))
+          remark << "call @" << call.getCallee();
+        else if (section->hasAttr(kDerivationUnitAttrName))
+          remark << "unit";
+        else
+          remark << "kernel";
+      }
+      for (const CandidateEdge &edge : measured.candidateEdges) {
+        remark << "\n  edge "
+               << (edge.producer ? std::to_string(*edge.producer) : "input")
+               << " -> " << edge.reader << ": head start " << edge.headStart;
+        if (edge.tight)
+          remark << " tight";
+      }
     }
     return success();
   }

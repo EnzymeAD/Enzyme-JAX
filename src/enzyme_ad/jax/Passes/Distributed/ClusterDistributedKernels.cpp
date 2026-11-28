@@ -8,6 +8,7 @@
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -15,6 +16,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/MainFunctionAnalysis.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/PartialOrder.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/SectionSchedule.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ShardyLogicalAxisAnalysis.h"
 
 #include <algorithm>
@@ -29,6 +31,18 @@ namespace mlir::enzyme::distributed {
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h.inc"
 
 namespace {
+
+// Where the kernels end up once formed (the kernel-order option).
+enum class KernelOrder {
+  // MLIR's topological sort of the block with the kernels appended at its
+  // end. Its repeated sweeps tend to group the kernels by communication
+  // depth.
+  Waves,
+  // Each kernel created at its first member's position, then the block
+  // reordered by the section list schedule, which keeps that order wherever
+  // dependencies allow.
+  Source,
+};
 
 static void
 dumpLogicalAxesForMainBlock(Block *mainBlock,
@@ -363,7 +377,8 @@ struct ClusterDistributedKernelsPass
 
   LogicalResult clusterOpsIntoKernels(Block *mainBlock,
                                       PartialOrder<Operation *> &order,
-                                      ShardyLogicalAxisAnalysis &axisAnalysis) {
+                                      ShardyLogicalAxisAnalysis &axisAnalysis,
+                                      KernelOrder kernelOrderKind) {
     // Partition compute operations into groups that can be outlined into
     // distributed.kernel regions without changing dataflow ordering.
     //
@@ -391,7 +406,7 @@ struct ClusterDistributedKernelsPass
     //   is reached.
     //
     // After colors are finalized, one distributed.kernel is materialized per
-    // color and the block is topologically reordered.
+    // color and the block is reordered as kernelOrderKind says.
     using PartitioningAxes =
         ShardyLogicalAxisAnalysis::SymbolsPerPartitioningAxis;
 
@@ -688,8 +703,12 @@ struct ClusterDistributedKernelsPass
       SmallVector<IndexedTensorShardingAttr> inputShardings;
       inputShardings.reserve(kernelInputs.size());
 
+      // The terminator anchors locations and diagnostics under either order;
+      // only the insertion point depends on kernelOrderKind.
       Operation *insertBefore = mainBlock->getTerminator();
-      builder.setInsertionPoint(insertBefore);
+      builder.setInsertionPoint(kernelOrderKind == KernelOrder::Source
+                                    ? orderedMembers.front()
+                                    : insertBefore);
 
       for (Value input : kernelInputs) {
         kernelBlockArgTypes.push_back(input.getType());
@@ -959,7 +978,17 @@ struct ClusterDistributedKernelsPass
       }
     }
 
-    // Phase 5: normalize final block order after outlining.
+    // Phase 5: normalize final block order after outlining. Under Source a
+    // kernel created at its first member's position may precede the producer
+    // of a later member's operand; the list schedule places it after.
+    if (kernelOrderKind == KernelOrder::Source) {
+      FailureOr<SectionGraph> graph = SectionGraph::build(*mainBlock);
+      assert(succeeded(graph) && "after clustering every top-level op with a "
+                                 "region is a kernel, a call or a collective");
+      apply(*mainBlock, *graph,
+            listSchedule(*graph, SectionPriority::Position));
+      return success();
+    }
     if (!mlir::sortTopologically(mainBlock)) {
       mainBlock->getParentOp()->emitError()
           << "failed to reorder block operations topologically";
@@ -971,6 +1000,17 @@ struct ClusterDistributedKernelsPass
 
   void runOnOperation() override {
     ModuleOp module_op = getOperation();
+    std::optional<KernelOrder> parsedKernelOrder =
+        llvm::StringSwitch<std::optional<KernelOrder>>(kernelOrder)
+            .Case("waves", KernelOrder::Waves)
+            .Case("source", KernelOrder::Source)
+            .Default(std::nullopt);
+    if (!parsedKernelOrder) {
+      emitError(module_op.getLoc()) << "unknown kernel-order '" << kernelOrder
+                                    << "' (known: waves, source)";
+      signalPassFailure();
+      return;
+    }
 
     const auto &mainFunctionAnalysis = getAnalysis<FindMainFunctionAnalysis>();
     if (!mainFunctionAnalysis.isValid()) {
@@ -1034,7 +1074,7 @@ struct ClusterDistributedKernelsPass
         return;
       }
       if (failed(clusterOpsIntoKernels(block, orderAnalysis.getPartialOrder(),
-                                       axisAnalysis))) {
+                                       axisAnalysis, *parsedKernelOrder))) {
         signalPassFailure();
         return;
       }
