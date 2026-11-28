@@ -92,3 +92,146 @@ module attributes {distributed.test_timeline = "channel x 100; channel y 100; ev
 // CHECK: remark: c: start 5 finish 5 delay 3{{$}}
 module attributes {distributed.test_timeline = "channel link 50; op a seconds 1; event ea uses link:100 after a; op b seconds 1; event eb uses link:100 after b; op c seconds 0 after ea,eb"} {
 }
+
+// -----
+
+// The in-flight rule on links. A stream of 8 chunks: each chunk is a
+// collective of latency L then a transfer of a/8, read (incoming) or supplied
+// (outgoing) by its own operator of P/8. Its steady period is
+// max(a/8, (L + a/8)/N) for N collectives in flight.
+
+// incoming_chunks_n1: L = 1, a/8 = 2, P/8 = 1. One in flight: e_k is admitted
+// at 3k when e_(k-1) finishes, so the 8 chunks pay 8 latencies: e7 finishes
+// at 8L + a = 24 and p7 at 25.
+// CHECK-LABEL: remark: time 25{{$}}
+// CHECK: remark: e1: start 3 finish 6{{$}}
+// CHECK: remark: e7: start 21 finish 24{{$}}
+// CHECK: remark: p7: start 24 finish 25 delay 2{{$}}
+module attributes {distributed.test_timeline = "link l 100 in-flight 1; event e0 latency 1 uses l:200; event e1 latency 1 uses l:200; event e2 latency 1 uses l:200; event e3 latency 1 uses l:200; event e4 latency 1 uses l:200; event e5 latency 1 uses l:200; event e6 latency 1 uses l:200; event e7 latency 1 uses l:200; op p0 seconds 1 after e0; op p1 seconds 1 after e1; op p2 seconds 1 after e2; op p3 seconds 1 after e3; op p4 seconds 1 after e4; op p5 seconds 1 after e5; op p6 seconds 1 after e6; op p7 seconds 1 after e7"} {
+}
+
+// -----
+
+// incoming_chunks_n2: as incoming_chunks_n1 with two in flight. e1's latency
+// runs under e0's transfer, and each later chunk is admitted as the one two
+// ahead finishes, its latency over before the link is free: the link moves
+// bytes from 1 to 17 without a gap, so the time is L + a + P/8 = 18. e0 and
+// e1 are served one after the other, not side by side.
+// CHECK-LABEL: remark: time 18{{$}}
+// CHECK: remark: e0: start 0 finish 3{{$}}
+// CHECK: remark: e1: start 0 finish 5{{$}}
+// CHECK: remark: e2: start 3 finish 7{{$}}
+// CHECK: remark: e7: start 13 finish 17{{$}}
+// CHECK: remark: p7: start 17 finish 18 delay 1{{$}}
+module attributes {distributed.test_timeline = "link l 100 in-flight 2; event e0 latency 1 uses l:200; event e1 latency 1 uses l:200; event e2 latency 1 uses l:200; event e3 latency 1 uses l:200; event e4 latency 1 uses l:200; event e5 latency 1 uses l:200; event e6 latency 1 uses l:200; event e7 latency 1 uses l:200; op p0 seconds 1 after e0; op p1 seconds 1 after e1; op p2 seconds 1 after e2; op p3 seconds 1 after e3; op p4 seconds 1 after e4; op p5 seconds 1 after e5; op p6 seconds 1 after e6; op p7 seconds 1 after e7"} {
+}
+
+// -----
+
+// incoming_chunks_short_transfers_n1: L = 3, a/8 = 1, P/8 = 1: a chunk's
+// transfer is below its latency. One in flight pays every latency, 4 ns per
+// chunk, so the time is 33, slower than the whole transfer and compute
+// (3 + 8 + 8 = 19).
+// CHECK-LABEL: remark: time 33{{$}}
+// CHECK: remark: e7: start 28 finish 32{{$}}
+module attributes {distributed.test_timeline = "link l 100 in-flight 1; event e0 latency 3 uses l:100; event e1 latency 3 uses l:100; event e2 latency 3 uses l:100; event e3 latency 3 uses l:100; event e4 latency 3 uses l:100; event e5 latency 3 uses l:100; event e6 latency 3 uses l:100; event e7 latency 3 uses l:100; op p0 seconds 1 after e0; op p1 seconds 1 after e1; op p2 seconds 1 after e2; op p3 seconds 1 after e3; op p4 seconds 1 after e4; op p5 seconds 1 after e5; op p6 seconds 1 after e6; op p7 seconds 1 after e7"} {
+}
+
+// -----
+
+// incoming_chunks_short_transfers_n2: two in flight give a period of
+// (L + a/8)/2 = 2: each chunk is admitted as the one two ahead of it
+// finishes (e2 at 4, e3 at 5, e4 at 8, e5 at 9), a pair every 4 ns, so e7
+// finishes at 17 and the time is 18.
+// CHECK-LABEL: remark: time 18{{$}}
+// CHECK: remark: e2: start 4 finish 8{{$}}
+// CHECK: remark: e3: start 5 finish 9{{$}}
+// CHECK: remark: e7: start 13 finish 17{{$}}
+module attributes {distributed.test_timeline = "link l 100 in-flight 2; event e0 latency 3 uses l:100; event e1 latency 3 uses l:100; event e2 latency 3 uses l:100; event e3 latency 3 uses l:100; event e4 latency 3 uses l:100; event e5 latency 3 uses l:100; event e6 latency 3 uses l:100; event e7 latency 3 uses l:100; op p0 seconds 1 after e0; op p1 seconds 1 after e1; op p2 seconds 1 after e2; op p3 seconds 1 after e3; op p4 seconds 1 after e4; op p5 seconds 1 after e5; op p6 seconds 1 after e6; op p7 seconds 1 after e7"} {
+}
+
+// -----
+
+// incoming_chunks_short_transfers_n4: N = 1 + L*8/a = 4 hides every latency
+// but the first: e4 is admitted at 4, when e0 finishes, and its latency ends
+// at 7, as e3's transfer does. The link is busy from 3 to 11, so the time is
+// L + a + P/8 = 12.
+// CHECK-LABEL: remark: time 12{{$}}
+// CHECK: remark: e3: start 0 finish 7{{$}}
+// CHECK: remark: e4: start 4 finish 8{{$}}
+// CHECK: remark: e7: start 7 finish 11{{$}}
+module attributes {distributed.test_timeline = "link l 100 in-flight 4; event e0 latency 3 uses l:100; event e1 latency 3 uses l:100; event e2 latency 3 uses l:100; event e3 latency 3 uses l:100; event e4 latency 3 uses l:100; event e5 latency 3 uses l:100; event e6 latency 3 uses l:100; event e7 latency 3 uses l:100; op p0 seconds 1 after e0; op p1 seconds 1 after e1; op p2 seconds 1 after e2; op p3 seconds 1 after e3; op p4 seconds 1 after e4; op p5 seconds 1 after e5; op p6 seconds 1 after e6; op p7 seconds 1 after e7"} {
+}
+
+// -----
+
+// outgoing_chunks_n1: p_k supplies e_k (L = 1, a/8 = 2, P/8 = 1) and z reads
+// them all. One in flight: e0 runs 1..4, and each later chunk, released
+// while the one before is in flight, is admitted when it finishes, at
+// 4, 7, ...: e7 finishes at P/8 + 8L + a = 25.
+// CHECK-LABEL: remark: time 25{{$}}
+// CHECK: remark: e1: start 4 finish 7{{$}}
+// CHECK: remark: e7: start 22 finish 25{{$}}
+module attributes {distributed.test_timeline = "link l 100 in-flight 1; op p0 seconds 1; event e0 latency 1 uses l:200 after p0; op p1 seconds 1; event e1 latency 1 uses l:200 after p1; op p2 seconds 1; event e2 latency 1 uses l:200 after p2; op p3 seconds 1; event e3 latency 1 uses l:200 after p3; op p4 seconds 1; event e4 latency 1 uses l:200 after p4; op p5 seconds 1; event e5 latency 1 uses l:200 after p5; op p6 seconds 1; event e6 latency 1 uses l:200 after p6; op p7 seconds 1; event e7 latency 1 uses l:200 after p7; op z seconds 0 after e0,e1,e2,e3,e4,e5,e6,e7"} {
+}
+
+// -----
+
+// outgoing_chunks_n2: two in flight. e_k (k >= 2) is released at k + 1, is
+// admitted at 2k when e_(k-2) finishes, and its latency is over before the
+// link is free: the link moves bytes from 2 to 18 without a gap, so the time
+// is P/8 + L + a = 18.
+// CHECK-LABEL: remark: time 18{{$}}
+// CHECK: remark: e1: start 2 finish 6{{$}}
+// CHECK: remark: e2: start 4 finish 8{{$}}
+// CHECK: remark: e7: start 14 finish 18{{$}}
+module attributes {distributed.test_timeline = "link l 100 in-flight 2; op p0 seconds 1; event e0 latency 1 uses l:200 after p0; op p1 seconds 1; event e1 latency 1 uses l:200 after p1; op p2 seconds 1; event e2 latency 1 uses l:200 after p2; op p3 seconds 1; event e3 latency 1 uses l:200 after p3; op p4 seconds 1; event e4 latency 1 uses l:200 after p4; op p5 seconds 1; event e5 latency 1 uses l:200 after p5; op p6 seconds 1; event e6 latency 1 uses l:200 after p6; op p7 seconds 1; event e7 latency 1 uses l:200 after p7; op z seconds 0 after e0,e1,e2,e3,e4,e5,e6,e7"} {
+}
+
+// -----
+
+// admission_by_release: e0 holds the only place until 10. eb, listed after
+// ea, is released at 1 (after b) and ea at 3 (after a), so eb is admitted
+// first.
+// CHECK-LABEL: remark: time 12{{$}}
+// CHECK: remark: e0: start 0 finish 10{{$}}
+// CHECK: remark: ea: start 11 finish 12{{$}}
+// CHECK: remark: eb: start 10 finish 11{{$}}
+module attributes {distributed.test_timeline = "link l 100 in-flight 1; event e0 uses l:1000; op b seconds 1; op a seconds 2; event ea uses l:100 after a; event eb uses l:100 after b"} {
+}
+
+// -----
+
+// two_axes_overlap: one in flight per link. ex2 waits for ex1 on x, but ey,
+// released with them and listed after ex2, has y to itself from 0.
+// CHECK-LABEL: remark: time 3{{$}}
+// CHECK: remark: ex1: start 0 finish 2{{$}}
+// CHECK: remark: ex2: start 2 finish 3{{$}}
+// CHECK: remark: ey: start 0 finish 1{{$}}
+module attributes {distributed.test_timeline = "link x 100 in-flight 1; link y 100 in-flight 1; event ex1 uses x:200; event ex2 uses x:100; event ey uses y:100"} {
+}
+
+// -----
+
+// two_step_chunks: two chunks of a two-step collective, step 1 on x and step
+// 2 on y, one in flight per link (L = 1, 2 ns of bytes per step). Step 2 of
+// chunk a runs 3..6 on y while step 1 of chunk b runs 3..6 on x, so the time
+// is 9, not 12.
+// CHECK-LABEL: remark: time 9{{$}}
+// CHECK: remark: s1a: start 0 finish 3{{$}}
+// CHECK: remark: s1b: start 3 finish 6{{$}}
+// CHECK: remark: s2a: start 3 finish 6{{$}}
+// CHECK: remark: s2b: start 6 finish 9{{$}}
+module attributes {distributed.test_timeline = "link x 100 in-flight 1; link y 100 in-flight 1; event s1a latency 1 uses x:200; event s1b latency 1 uses x:200; event s2a latency 1 uses y:200 after s1a; event s2b latency 1 uses y:200 after s1b"} {
+}
+
+// -----
+
+// unbounded: with no limit all four latencies (5 each) overlap, and the link
+// serves the transfers (1 each) in admission order: 5..6, ..., 8..9.
+// CHECK-LABEL: remark: time 9{{$}}
+// CHECK: remark: e0: start 0 finish 6{{$}}
+// CHECK: remark: e1: start 0 finish 7{{$}}
+// CHECK: remark: e3: start 0 finish 9{{$}}
+module attributes {distributed.test_timeline = "link l 100; event e0 latency 5 uses l:100; event e1 latency 5 uses l:100; event e2 latency 5 uses l:100; event e3 latency 5 uses l:100; op o seconds 0 after e0,e1,e2,e3"} {
+}

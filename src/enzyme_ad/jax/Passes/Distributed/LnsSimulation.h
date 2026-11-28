@@ -10,12 +10,29 @@
 //   ending its latency) and are worked out afresh at each moment.
 // - Operators run one at a time in timeline order; an operator starts once the
 //   one before it and everything it waits on have finished. Events run in the
-//   background: an event starts when its supplier has finished, or at time 0
-//   if it has none, waits out its latency using nothing, then moves its bytes.
+//   background: an event is released when its supplier has finished, or at
+//   time 0 if it has none. Once admitted (below) it starts: it waits out its
+//   latency using nothing, then moves its bytes.
+// - The in-flight rule, on links (channels marked as such, one per physical
+//   axis in the rollout):
+//   - a link holds at most its count of events in flight (admitted and not
+//     finished), and an event holds a place on every link it uses;
+//   - released events are admitted in release order, ties by activity order,
+//     and none passes an earlier released event that still waits for a link
+//     they share;
+//   - a link serves the events past their latency in admission order: the
+//     earliest admitted takes what it can of the link, the next what is left,
+//     and so on. A backend that keeps N collectives in flight thus pipelines
+//     up to N - 1 latencies under the transfer it is serving, while a stream
+//     of chunks still arrives in order.
 // - Sharing: the running activities' rates rise together, each at one byte per
 //   ns of its main channel, until its own cap or a full channel stops it; the
-//   rest go on. With nothing else limiting them this splits a channel equally,
-//   and what one user cannot take goes to the others.
+//   rest go on. On a link only the earliest admitted of the events still
+//   rising there rises. On any other channel (memory) this splits the channel
+//   equally, and what one user cannot take goes to the others. Hence memory
+//   is shared among events on different links but taken in turn among events
+//   on one link: those form one stream, and a later one advances only on what
+//   the earlier ones leave.
 // - Attribution: the operator holding the device loses time while it waits on
 //   an input or runs below its alone rate. Each slice of that lost time goes
 //   to the events responsible at that moment (see SimResult), so an
@@ -31,6 +48,7 @@
 #ifndef ENZYMEXLA_PASSES_DISTRIBUTED_LNSSIMULATION_H
 #define ENZYMEXLA_PASSES_DISTRIBUTED_LNSSIMULATION_H
 
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
 
 #include <cstddef>
@@ -69,12 +87,75 @@ struct Activity {
   std::optional<unsigned> supplier;
 };
 
+/// How a channel serves the activities using it.
+struct Service {
+  /// Whether the channel is a link under the in-flight rule. Only events use
+  /// links. Every other channel is shared.
+  bool link = false;
+  /// For a link, the most events in flight on it; none for no limit.
+  std::optional<unsigned> inFlight;
+};
+
 /// Activities refer to each other by index. A supplier and everything an
 /// operator waits on come before it in `activities`.
 struct Timeline {
   /// Bytes per ns, per channel.
   llvm::SmallVector<double> capacity;
+  /// Per channel.
+  llvm::SmallVector<Service> service;
   llvm::SmallVector<Activity> activities;
+};
+
+/// The admission half of the in-flight rule, shared by the simulation and the
+/// rollout's critical-path model: per link a count of events in flight, and a
+/// queue of released events not yet admitted.
+class FlightGate {
+public:
+  /// `limits` per channel: the most events in flight on it, none for no
+  /// limit. Only the channels named as links at release are counted.
+  explicit FlightGate(llvm::ArrayRef<std::optional<unsigned>> limits);
+
+  /// Queues `activity`, released at `time`, which needs a place on each of
+  /// `links` (channel indices).
+  void release(unsigned activity, double time, llvm::ArrayRef<unsigned> links);
+
+  /// Admits the queued activities that can go now, in release order (ties by
+  /// activity): one goes when each of its links has a free place and no
+  /// activity queued before it still waits for one of them. Returns them in
+  /// admission order.
+  llvm::SmallVector<unsigned> admit();
+
+  /// Frees the places of a finished activity on `links`.
+  void leave(llvm::ArrayRef<unsigned> links);
+
+  /// Whether `link` has no free place.
+  bool isFull(unsigned link) const;
+
+  struct Queued {
+    unsigned activity;
+    double released;
+    llvm::SmallVector<unsigned> links;
+  };
+
+  /// The queued activities in release order.
+  llvm::ArrayRef<Queued> queued() const { return queue; }
+
+  /// What a queued activity waits for: a full link, or else the activity
+  /// queued before it that holds it back on a link they share.
+  struct Wait {
+    std::optional<unsigned> fullLink;
+    std::optional<unsigned> earlier;
+  };
+
+  /// Per queued activity, in release order, what it waits for. `earlier` is
+  /// the latest queued of the activities ahead of it on any of its links.
+  /// One pass over the queue.
+  llvm::SmallVector<Wait> waits() const;
+
+private:
+  llvm::SmallVector<std::optional<unsigned>> limits;
+  llvm::SmallVector<unsigned> flying;
+  llvm::SmallVector<Queued> queue;
 };
 
 /// Part of an operator's lost time given to one event.
@@ -86,7 +167,8 @@ struct Slice {
 struct SimResult {
   /// When the last activity finished.
   double time = 0.0;
-  /// Per activity.
+  /// Per activity. An event starts when it is admitted, which may be after
+  /// its release.
   llvm::SmallVector<double> start, finish;
   /// Per activity, for operators only (0 for events): the operator's finish,
   /// less the previous operator's finish (0 for the first), less its time
@@ -95,8 +177,10 @@ struct SimResult {
   /// Per activity, the operators' lost time given to it (0 for operators).
   /// Lost time goes, at each moment:
   /// - while the operator waits on inputs, equally to each input not done,
-  ///   each followed back through suppliers that have not started to the
-  ///   event it really waits on;
+  ///   each followed to the event it really waits on: from an event not yet
+  ///   released back to its supplier, and from an event queued for a place,
+  ///   or past its latency but not served, to the event holding the link it
+  ///   waits for;
   /// - while a full channel holds it below its alone rate, to the running
   ///   events on that channel, in proportion to their bytes per ns on it.
   llvm::SmallVector<double> exposed;
@@ -105,8 +189,8 @@ struct SimResult {
   llvm::SmallVector<llvm::SmallVector<Slice>> slices;
   /// Per activity, whether it is on the critical path: from the last
   /// operator back through the events each operator last waited on (or the
-  /// operator before it, if it never waited) and from each event to its
-  /// supplier.
+  /// operator before it, if it never waited), and from each event to the
+  /// event it last waited behind for a link, or else to its supplier.
   llvm::SmallVector<bool> critical;
   /// Set when the guard stops the simulation; the times are then meaningless.
   std::optional<std::string> failure;

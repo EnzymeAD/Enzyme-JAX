@@ -62,6 +62,10 @@ struct Machine {
   llvm::SmallVector<llvm::SmallVector<unsigned>> digitShared;
   // Per physical axis, nanoseconds of one communication round.
   llvm::SmallVector<int64_t> roundLatency;
+  // Per physical axis, the most collectives in flight on its link (none for
+  // no limit), which the rollout admits in release order and serves in
+  // admission order (LnsSimulation.h).
+  llvm::SmallVector<std::optional<unsigned>> inFlight;
   // Nanoseconds to launch a collective that moves data.
   int64_t launchLatency;
   // Peak FLOP per nanosecond of one device.

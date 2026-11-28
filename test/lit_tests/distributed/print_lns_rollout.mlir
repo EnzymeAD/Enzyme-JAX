@@ -1,5 +1,7 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=1 binding=1 rollout=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SERIAL
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0;1 binding=0,1 rollout=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=TWO-LINKS
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<4, 1>] {axis_collectives_in_flight = [0], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0;1 binding=0,1 rollout=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=ONE-AXIS
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<4, 1>] {axis_collectives_in_flight = [1], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0;1 binding=0,1 rollout=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=ONE-AXIS-SERIAL
 
 // The rollout of a bound plan of two independent matmuls on a 2x2 mesh,
 // beside its sum of parts and its critical-path model. Logical axis 0 is the
@@ -7,8 +9,8 @@
 // case, named by its check prefix. Memory carries 1e9 B/ns, so a 4-byte
 // all-reduce's memory traffic takes no visible time and the cases show only
 // how communication overlaps the kernels and other communication. Kernels take
-// about 4e-6 ns. No channel fills in either case, so the model, which times
-// every event alone, equals the rollout.
+// about 4e-6 ns. No channel fills in any case, so the model, which times
+// every event alone under the same in-flight rule, equals the rollout.
 
 // rollout_serial_equals_sum: the second dot's axis on mesh digit 1. Its one
 // all-reduce (event 2: 6000 ns of latency and 4 B over 50 B/ns) follows the
@@ -31,6 +33,25 @@
 // TWO-LINKS: remark: rollout time 6000 ns, sum of parts 12000 ns
 // TWO-LINKS-NEXT: model time 6000 ns
 // TWO-LINKS: op 4: step 4 start 6000 finish 6000 delay 6000
+
+// rollout_one_axis_unbounded: both dots' axes on the two mesh digits of one
+// 4-way physical axis, with no limit on collectives in flight. Both
+// all-reduces (events 2 and 3) are admitted at 0 and their latencies overlap,
+// so the time is 6000 ns.
+// ONE-AXIS: remark: rollout time 6000 ns, sum of parts 12000 ns
+// ONE-AXIS-NEXT: model time 6000 ns
+// ONE-AXIS: event 3: start 0 finish 6000
+
+// rollout_one_axis_serial: as rollout_one_axis_unbounded with one collective
+// in flight on the axis: event 3 is admitted when event 2 finishes, so the
+// latencies add up to 12000 ns in the rollout and in the model. The
+// rollout's wait on event 3 while it is queued goes to event 2, which holds
+// the axis, and both paths reach event 2 through event 3.
+// ONE-AXIS-SERIAL: remark: rollout time 12000 ns, sum of parts 12000 ns
+// ONE-AXIS-SERIAL-NEXT: model time 12000 ns critical [0 2 3 4]
+// ONE-AXIS-SERIAL: op 4: step 4 start 12000 finish 12000 delay 12000 slices [2: 6000 3: 6000]
+// ONE-AXIS-SERIAL: event 3: start 6000 finish 12000
+// ONE-AXIS-SERIAL: rollout critical [0 2 3 4]
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>
   func.func @main(

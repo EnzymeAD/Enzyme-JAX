@@ -50,6 +50,8 @@ Machine Machine::build(PhysicalMeshOp mesh, const DigitProgram &program,
   }
   machine.roundLatency.assign(params.roundLatency.begin(),
                               params.roundLatency.end());
+  llvm::append_range(machine.inFlight,
+                     collectivesInFlightFromPhysicalMesh(mesh));
   machine.launchLatency = params.launchLatency;
   machine.flops = device.flops;
   machine.eventMemoryFactor = options.eventMemoryFactor;

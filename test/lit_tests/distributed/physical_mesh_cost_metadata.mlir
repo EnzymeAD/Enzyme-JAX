@@ -56,3 +56,25 @@ module {
   // expected-error @+1 {{requires device_mem_bandwidth to be positive and finite}}
   distributed.PhysicalMesh @m device_target "gpu" axes [!distributed.physical_comm_axis<2, 1>] {device_mem_bandwidth = 0.0e0}
 }
+
+// -----
+
+// The collectives in flight per axis roundtrip, 0 standing for no limit.
+module {
+  // CHECK: distributed.PhysicalMesh @in_flight device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_collectives_in_flight = [2, 0]}
+  distributed.PhysicalMesh @in_flight device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_collectives_in_flight = [2, 0]}
+}
+
+// -----
+
+module {
+  // expected-error @+1 {{requires axis_collectives_in_flight to have one entry per axis (2), got 1}}
+  distributed.PhysicalMesh @m device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_collectives_in_flight = [2]}
+}
+
+// -----
+
+module {
+  // expected-error @+1 {{requires axis_collectives_in_flight[0] to be non-negative}}
+  distributed.PhysicalMesh @m device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {axis_collectives_in_flight = [-1]}
+}

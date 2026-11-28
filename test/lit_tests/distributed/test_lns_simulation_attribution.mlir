@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt %s --split-input-file --verify-each --distributed-test-lns-simulation 2>&1 >/dev/null | FileCheck %s --check-prefixes=WAIT_SPLIT,TWO_INPUTS,CONTENTION,MEMORY,MEMORY_SHARED,CRITICAL,CRITICAL_SHORT,ACCOUNTING
+// RUN: enzymexlamlir-opt %s --split-input-file --verify-each --distributed-test-lns-simulation 2>&1 >/dev/null | FileCheck %s --check-prefixes=WAIT_SPLIT,TWO_INPUTS,CONTENTION,MEMORY,MEMORY_SHARED,CRITICAL,CRITICAL_SHORT,ACCOUNTING,QUEUED,UNSERVED,MEMORY_TURN,QUEUED_TWO_LINKS
 
 // Gives each slice of an operator's lost time to the event responsible, sums
 // the slices into each event's exposed time and marks the critical path, on
@@ -119,4 +119,64 @@ module attributes {distributed.test_timeline = "channel link 100; op a seconds 1
 // ACCOUNTING: remark: h: slices [e2: 1]{{$}}
 // ACCOUNTING: remark: critical [e2 h end]{{$}}
 module attributes {distributed.test_timeline = "channel memory 100; channel link 100; op a seconds 1 uses memory:100; event m uses memory:100; event e1 uses link:100; event e2 uses link:200; op h seconds 1 after e2; op end seconds 0"} {
+}
+
+// -----
+
+// queued: one in flight on l, so e2 waits for e1's place until 2, then moves
+// 2..3. h waits 0..3: 0..2 to e1, the event holding the link e2 is queued
+// for, then 2..3 to e2. The path goes from e2 to e1, which it waited behind.
+// QUEUED-LABEL: remark: time 4{{$}}
+// QUEUED: remark: e2: start 2 finish 3{{$}}
+// QUEUED: remark: h: start 3 finish 4 delay 3{{$}}
+// QUEUED: remark: h: slices [e1: 2 e2: 1]{{$}}
+// QUEUED: remark: critical [e1 e2 h]{{$}}
+module attributes {distributed.test_timeline = "link l 100 in-flight 1; event e1 uses l:200; event e2 uses l:100; op h seconds 1 after e2"} {
+}
+
+// -----
+
+// unserved: e2 is admitted at once, but past its latency at 1 it waits for
+// e1, admitted before it, to finish moving at 2. h waits 0..3: 0..1 to e2 in
+// its latency, 1..2 to e1, which holds the link, and 2..3 to e2.
+// UNSERVED-LABEL: remark: time 4{{$}}
+// UNSERVED: remark: e2: start 0 finish 3{{$}}
+// UNSERVED: remark: h: slices [e1: 1 e2: 2]{{$}}
+// UNSERVED: remark: critical [e1 e2 h]{{$}}
+module attributes {distributed.test_timeline = "link l 100; event e1 uses l:200; event e2 latency 1 uses l:100; op h seconds 1 after e2"} {
+}
+
+// -----
+
+// memory_turn: e1 and e2 share one link, and each needs 2 ns of memory alone
+// against 1 ns of link. e1, admitted first, fills memory at half the link, so
+// e2, whose turn on the link has not come, gets nothing until e1 finishes at
+// 2, then runs alone until 4. h's wait 0..2 goes to e1, the event ahead on
+// the link, not to e2, and the path goes from e2 to e1.
+// MEMORY_TURN-LABEL: remark: time 5{{$}}
+// MEMORY_TURN: remark: e1: start 0 finish 2{{$}}
+// MEMORY_TURN: remark: e2: start 0 finish 4{{$}}
+// MEMORY_TURN: remark: h: slices [e1: 2 e2: 2]{{$}}
+// MEMORY_TURN: remark: critical [e1 e2 h]{{$}}
+module attributes {distributed.test_timeline = "channel m 100; link l 100; event e1 uses l:100,m:200; event e2 uses l:100,m:200; op h seconds 1 after e2"} {
+}
+
+// -----
+
+// queued_two_links: C is queued behind A on x and behind B on w. A waits for
+// P on y (until 1), B for Q on z (until 2), so C is held until 2, when B is
+// admitted. h's wait goes 0..2 to Q, through B, the later queued of the two
+// C waits behind, then 2..3 to B, which C waits behind on w, then 3..4 to C.
+// QUEUED_TWO_LINKS-LABEL: remark: time 5{{$}}
+// QUEUED_TWO_LINKS: remark: h: slices [Q: 2 B: 1 C: 1]{{$}}
+module attributes {distributed.test_timeline = "link x 100 in-flight 3; link w 100 in-flight 3; link y 100 in-flight 1; link z 100 in-flight 1; event P uses y:100; event Q uses z:200; event A uses x:100,y:100; event B uses w:100,z:100; event C uses x:100,w:100; op h seconds 1 after C"} {
+}
+
+// -----
+
+// queued_two_links_swapped: the same with C's links listed the other way
+// round gives the same slices.
+// QUEUED_TWO_LINKS-LABEL: remark: time 5{{$}}
+// QUEUED_TWO_LINKS: remark: h: slices [Q: 2 B: 1 C: 1]{{$}}
+module attributes {distributed.test_timeline = "link x 100 in-flight 3; link w 100 in-flight 3; link y 100 in-flight 1; link z 100 in-flight 1; event P uses y:100; event Q uses z:200; event A uses x:100,y:100; event B uses w:100,z:100; event C uses w:100,x:100; op h seconds 1 after C"} {
 }

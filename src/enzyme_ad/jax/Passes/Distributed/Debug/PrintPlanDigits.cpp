@@ -1193,7 +1193,9 @@ struct PrintPlanDigitsPass
     for (auto [axis, link] : llvm::enumerate(built.axisLink))
       remark << "\n  link " << axis << ": bandwidth "
              << general(built.channels[link].capacity) << " B/ns round latency "
-             << built.roundLatency[axis] << " ns";
+             << built.roundLatency[axis] << " ns in flight "
+             << (built.inFlight[axis] ? std::to_string(*built.inFlight[axis])
+                                      : "unbounded");
     remark << "\n  memory: bandwidth "
            << general(built.channels[built.memory].capacity)
            << " B/ns event factor " << general(built.eventMemoryFactor);

@@ -87,6 +87,9 @@ FailureOr<CostRecord> rollout(const EventList &events, const Machine &machine,
   Timeline timeline;
   for (const Channel &channel : machine.channels)
     timeline.capacity.push_back(channel.capacity);
+  timeline.service.resize(machine.channels.size());
+  for (auto [axis, link] : llvm::enumerate(machine.axisLink))
+    timeline.service[link] = {true, machine.inFlight[axis]};
   SmallVector<unsigned> operatorEvents;
   for (auto [index, event] : llvm::enumerate(events.events)) {
     if (const auto *kernel = std::get_if<KernelEvent>(&event.body)) {
@@ -127,6 +130,212 @@ FailureOr<CostRecord> rollout(const EventList &events, const Machine &machine,
   return record;
 }
 
+namespace {
+
+// The forward pass of criticalPathModel: a moment-by-moment timing in which
+// kernel events run alone, one after another, and communication events pass
+// the in-flight rule's admission (FlightGate), wait out their latency, then
+// move while they hold every link they use.
+class ModelTiming {
+public:
+  ModelTiming(const EventList &events, const Machine &machine)
+      : events(events), gate(flightLimits(machine)) {
+    unsigned count = events.events.size();
+    start.assign(count, 0);
+    finish.assign(count, 0);
+    heldBehind.assign(count, std::nullopt);
+    previousKernel.assign(count, std::nullopt);
+    done.assign(count, false);
+    latencyEnd.assign(count, 0);
+    left.assign(count, 0);
+    links.resize(count);
+    dependents.resize(count);
+    taker.resize(machine.channels.size());
+    std::optional<unsigned> lastKernel;
+    for (auto [index, event] : llvm::enumerate(events.events)) {
+      if (std::holds_alternative<KernelEvent>(event.body)) {
+        previousKernel[index] = lastKernel;
+        lastKernel = index;
+        kernels.push_back(index);
+        continue;
+      }
+      const CommEvent &comm = std::get<CommEvent>(event.body);
+      for (auto [axis, volume] : llvm::enumerate(comm.volume))
+        if (volume != 0)
+          links[index].push_back(machine.axisLink[axis]);
+      left[index] = aloneSeconds(machine, event) - comm.latency;
+      if (comm.supplier)
+        dependents[*comm.supplier].push_back(index);
+      else
+        gate.release(index, 0, links[index]);
+    }
+  }
+
+  void run() {
+    while (true) {
+      settle();
+      if (doneCount == events.events.size())
+        return;
+      serve();
+      advance();
+    }
+  }
+
+  // Per event: when it started (a kernel event) or was admitted (a
+  // communication event), and when it finished.
+  SmallVector<double> start, finish;
+  // Per communication event, the event it last waited behind for a link, if
+  // it ever did.
+  SmallVector<std::optional<unsigned>> heldBehind;
+  // Per kernel event, the kernel event before it.
+  SmallVector<std::optional<unsigned>> previousKernel;
+
+private:
+  static SmallVector<std::optional<unsigned>>
+  flightLimits(const Machine &machine) {
+    SmallVector<std::optional<unsigned>> limits(machine.channels.size());
+    for (auto [axis, link] : llvm::enumerate(machine.axisLink))
+      limits[link] = machine.inFlight[axis];
+    return limits;
+  }
+
+  void markDone(unsigned index) {
+    done[index] = true;
+    finish[index] = t;
+    ++doneCount;
+    gate.leave(links[index]);
+    for (unsigned dependent : dependents[index])
+      gate.release(dependent, t, links[dependent]);
+  }
+
+  // Applies every change at `t`: finishes, the next kernel event's start and
+  // admissions. As in the rollout, admission waits until the rest settles,
+  // so ties in release go by event order.
+  void settle() {
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      if (runningKernel && finish[*runningKernel] <= t) {
+        markDone(*runningKernel);
+        runningKernel.reset();
+        changed = true;
+      }
+      llvm::erase_if(flying, [&](unsigned index) {
+        if (latencyEnd[index] > t || left[index] > 0)
+          return false;
+        markDone(index);
+        changed = true;
+        return true;
+      });
+      if (!runningKernel && nextKernel < kernels.size()) {
+        unsigned index = kernels[nextKernel];
+        const auto &kernel = std::get<KernelEvent>(events.events[index].body);
+        if (llvm::all_of(kernel.inputs,
+                         [&](unsigned input) { return done[input]; })) {
+          ++nextKernel;
+          start[index] = t;
+          finish[index] = t + kernel.seconds;
+          runningKernel = index;
+          changed = true;
+        }
+      }
+      if (changed)
+        continue;
+      for (unsigned index : gate.admit()) {
+        start[index] = t;
+        latencyEnd[index] =
+            t + std::get<CommEvent>(events.events[index].body).latency;
+        flying.push_back(index);
+        changed = true;
+      }
+    }
+  }
+
+  // Chooses this moment's moving events: in admission order, an event past
+  // its latency moves if none of its links is taken yet, and takes them. One
+  // that can't, and every queued event, records what it waits behind.
+  void serve() {
+    moving.clear();
+    llvm::fill(taker, std::nullopt);
+    for (unsigned index : flying) {
+      if (latencyEnd[index] > t)
+        continue;
+      const unsigned *taken = llvm::find_if(
+          links[index], [&](unsigned link) { return taker[link].has_value(); });
+      if (taken != links[index].end()) {
+        heldBehind[index] = taker[*taken];
+        continue;
+      }
+      for (unsigned link : links[index])
+        taker[link] = index;
+      moving.push_back(index);
+    }
+    // A full link's holder: the event moving on it, else the earliest
+    // admitted in flight on it.
+    SmallVector<std::optional<unsigned>> holder = taker;
+    for (unsigned index : flying)
+      for (unsigned link : links[index])
+        if (!holder[link])
+          holder[link] = index;
+    for (auto [queued, wait] : llvm::zip_equal(gate.queued(), gate.waits())) {
+      assert((!wait.fullLink || holder[*wait.fullLink]) &&
+             "a full link has an event in flight");
+      heldBehind[queued.activity] =
+          wait.fullLink ? *holder[*wait.fullLink] : *wait.earlier;
+    }
+  }
+
+  // Moves to the next moment: a kernel event finishing, a latency ending or
+  // a moving event finishing.
+  void advance() {
+    double next = std::numeric_limits<double>::infinity();
+    if (runningKernel)
+      next = finish[*runningKernel];
+    for (unsigned index : flying)
+      if (latencyEnd[index] > t)
+        next = std::min(next, latencyEnd[index]);
+    for (unsigned index : moving)
+      next = std::min(next, t + left[index]);
+    assert(next < std::numeric_limits<double>::infinity() &&
+           "nothing can happen: the model is stuck");
+    // What ends within the rollout's tolerance of `next` ends exactly at it,
+    // so that near-equal finishes release their dependents in one moment, in
+    // event order, as in the rollout.
+    double snap = next * (1.0 + kTight);
+    if (runningKernel && finish[*runningKernel] <= snap)
+      finish[*runningKernel] = next;
+    for (unsigned index : flying)
+      if (latencyEnd[index] > t && latencyEnd[index] <= snap)
+        latencyEnd[index] = next;
+    for (unsigned index : moving)
+      left[index] = t + left[index] <= snap ? 0 : left[index] - (next - t);
+    t = next;
+  }
+
+  const EventList &events;
+  FlightGate gate;
+  SmallVector<bool> done;
+  // Per communication event: when its latency ends, its transfer seconds
+  // left, and the links it uses.
+  SmallVector<double> latencyEnd, left;
+  SmallVector<SmallVector<unsigned>> links;
+  // Per event, the communication events it supplies.
+  SmallVector<SmallVector<unsigned>> dependents;
+  // The kernel events in order, the next to start and the one running.
+  SmallVector<unsigned> kernels;
+  size_t nextKernel = 0;
+  std::optional<unsigned> runningKernel;
+  // The admitted communication events not finished, in admission order, and
+  // those moving this moment.
+  SmallVector<unsigned> flying, moving;
+  // Per channel, the event moving on it this moment.
+  SmallVector<std::optional<unsigned>> taker;
+  size_t doneCount = 0;
+  double t = 0;
+};
+
+} // namespace
+
 ModelRecord criticalPathModel(const EventList &events, const Machine &machine) {
   ModelRecord model;
   if (events.infeasible) {
@@ -134,28 +343,14 @@ ModelRecord criticalPathModel(const EventList &events, const Machine &machine) {
     return model;
   }
 
-  // Forward pass. Per event, its start and, for a kernel event, the kernel
-  // event before it.
   unsigned count = events.events.size();
-  SmallVector<double> start(count, 0);
-  SmallVector<std::optional<unsigned>> previousKernel(count);
-  model.finish.assign(count, 0);
-  std::optional<unsigned> lastKernel;
-  for (auto [index, event] : llvm::enumerate(events.events)) {
-    if (const auto *kernel = std::get_if<KernelEvent>(&event.body)) {
-      double ready = lastKernel ? model.finish[*lastKernel] : 0;
-      for (unsigned input : kernel->inputs)
-        ready = std::max(ready, model.finish[input]);
-      start[index] = ready;
-      previousKernel[index] = lastKernel;
-      lastKernel = index;
-    } else if (std::optional<unsigned> supplier =
-                   std::get<CommEvent>(event.body).supplier) {
-      start[index] = model.finish[*supplier];
-    }
-    model.finish[index] = start[index] + aloneSeconds(machine, event);
-    model.time = std::max(model.time, model.finish[index]);
-  }
+  ModelTiming timing(events, machine);
+  timing.run();
+  model.finish = timing.finish;
+  for (double finish : model.finish)
+    model.time = std::max(model.time, finish);
+  ArrayRef<double> start = timing.start;
+  ArrayRef<std::optional<unsigned>> previousKernel = timing.previousKernel;
 
   // Backtrack from the events that finish last through what each waited on.
   double tolerance = 1e-9 * model.time;
@@ -186,6 +381,8 @@ ModelRecord criticalPathModel(const EventList &events, const Machine &machine) {
       for (unsigned input : kernel->inputs)
         if (waitedOn(input))
           reach(input);
+    } else if (timing.heldBehind[index]) {
+      reach(*timing.heldBehind[index]);
     } else if (std::optional<unsigned> supplier =
                    std::get<CommEvent>(event.body).supplier) {
       reach(*supplier);

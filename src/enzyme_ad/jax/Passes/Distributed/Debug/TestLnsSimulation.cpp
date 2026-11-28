@@ -57,7 +57,7 @@ private:
 
   LogicalResult parseStatement(ArrayRef<StringRef> tokens) {
     StringRef keyword = tokens.front();
-    if (keyword == "channel")
+    if (keyword == "channel" || keyword == "link")
       return parseChannel(tokens);
     if (keyword == "op" || keyword == "event")
       return parseActivity(tokens);
@@ -70,9 +70,22 @@ private:
     return success();
   }
 
+  /// `channel <name> <capacity>` or `link <name> <capacity> [in-flight <n>]`.
   LogicalResult parseChannel(ArrayRef<StringRef> tokens) {
-    if (tokens.size() != 3)
-      return fail("expected 'channel <name> <capacity>'");
+    lns::Service service;
+    service.link = tokens[0] == "link";
+    if (service.link && tokens.size() == 5 && tokens[3] == "in-flight") {
+      unsigned count;
+      if (tokens[4].getAsInteger(10, count) || count == 0)
+        return fail("link '" + tokens[1] +
+                    "' needs a positive integer after 'in-flight', got '" +
+                    tokens[4] + "'");
+      service.inFlight = count;
+    } else if (tokens.size() != 3) {
+      return fail(service.link
+                      ? "expected 'link <name> <capacity> [in-flight <n>]'"
+                      : "expected 'channel <name> <capacity>'");
+    }
     double capacity;
     if (failed(parseNumber(tokens[2], capacity)))
       return failure();
@@ -81,6 +94,7 @@ private:
     if (!channels.try_emplace(tokens[1], timeline.capacity.size()).second)
       return fail("channel '" + tokens[1] + "' is defined twice");
     timeline.capacity.push_back(capacity);
+    timeline.service.push_back(service);
     return success();
   }
 
@@ -124,7 +138,7 @@ private:
         if (activity.latency < 0)
           return fail("event '" + name + "' has negative latency");
       } else if (keyword == "uses") {
-        if (failed(parseUses(name, value, activity.uses)))
+        if (failed(parseUses(name, activity.isOperator, value, activity.uses)))
           return failure();
       } else if (failed(parseAfter(name, value, activity))) {
         return failure();
@@ -139,7 +153,7 @@ private:
     return success();
   }
 
-  LogicalResult parseUses(StringRef name, StringRef list,
+  LogicalResult parseUses(StringRef name, bool isOperator, StringRef list,
                           SmallVectorImpl<lns::Use> &uses) {
     SmallVector<StringRef> items;
     list.split(items, ',');
@@ -148,6 +162,9 @@ private:
       auto channel = channels.find(channelName);
       if (channel == channels.end())
         return fail("unknown channel '" + channelName + "' in '" + name + "'");
+      if (isOperator && timeline.service[channel->second].link)
+        return fail("operator '" + name + "' uses link '" + channelName +
+                    "'; only events use links");
       double weight;
       if (failed(parseNumber(weightText, weight)))
         return failure();

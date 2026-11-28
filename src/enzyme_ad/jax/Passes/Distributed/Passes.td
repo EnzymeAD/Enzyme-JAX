@@ -2079,13 +2079,14 @@ def PrintPlanDigitsPass
     `event-memory-factor`:
 
       machine
-        link <a>: bandwidth <B/ns> B/ns round latency <ns> ns
+        link <a>: bandwidth <B/ns> B/ns round latency <ns> ns in flight <n|unbounded>
         memory: bandwidth <B/ns> B/ns event factor <f>
         device: flops <per ns> per ns launch latency <ns> ns vector width <n> capacity none
         mesh digit <m>: link <a> level <a> shared []
         median link: bandwidth <B/ns> B/ns round latency <ns> ns
 
-    with a link line per physical axis and a mesh digit line per mesh digit.
+    with a link line per physical axis, giving the most collectives in flight
+    on it, and a mesh digit line per mesh digit.
     The median link line is left out on a mesh without mesh digits. A zero
     `vector-width` or a negative or non-finite `event-memory-factor` is an
     error that fails the pass.
@@ -2166,11 +2167,11 @@ def PrintPlanDigitsPass
     share its slices out over their events' owners (lns::delaysByOwner),
     given when some slice is owned; both list digits by group, then axis. The
     model line gives the critical-path model (lns::criticalPathModel), the
-    same events timed with nothing shared, and the events on its critical
-    path, by event index; the `rollout critical` line gives the rollout's own
-    critical path (lns::CostRecord::criticalPath). Times are whole
-    nanoseconds. An infeasible plan gives the remark
-    `rollout infeasible: <reason>` instead.
+    same events timed alone except that links take them in turn under the
+    in-flight rule, and the events on its critical path, by event index; the
+    `rollout critical` line gives the rollout's own critical path
+    (lns::CostRecord::criticalPath). Times are whole nanoseconds. An
+    infeasible plan gives the remark `rollout infeasible: <reason>` instead.
 
     With `heuristics` (which needs a legal `plan` and a `binding`, else it is
     an error), the rollout's record gives the credit and blame of each sharded
@@ -2732,14 +2733,17 @@ def TestLnsSimulationPass
     The timeline is statements separated by `;`:
 
       channel <name> <capacity>
+      link <name> <capacity> [in-flight <n>]
       op <name> seconds <s> [uses <channel>:<bytes>,...] [after <name>,...]
       event <name> [latency <l>] uses <channel>:<bytes>,... [after <name>]
 
-    Capacities are in bytes per ns, seconds and latencies in ns. Operators run
-    in statement order; `after` names earlier activities: what an operator
-    waits on, or an event's one supplier. A malformed timeline, or a
-    simulation the guard stops, is an error on the module. The program is left
-    unchanged.
+    Capacities are in bytes per ns, seconds and latencies in ns. A `channel`
+    is shared by its users; a `link` serves events under the in-flight rule
+    (LnsSimulation.h), at most `n` in flight (no limit without the clause),
+    and operators can't use it. Operators run in statement order; `after`
+    names earlier activities: what an operator waits on, or an event's one
+    supplier. A malformed timeline, or a simulation the guard stops, is an
+    error on the module. The program is left unchanged.
   }];
 }
 

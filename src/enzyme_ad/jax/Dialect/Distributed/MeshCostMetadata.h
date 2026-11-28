@@ -4,6 +4,9 @@
 #include "CollectiveCost.h"
 #include "Dialect.h"
 
+#include <optional>
+#include <vector>
+
 namespace mlir::enzyme::distributed {
 
 // Cost parameters read from the optional performance attributes of a
@@ -41,6 +44,17 @@ struct DeviceCostParams {
 };
 
 DeviceCostParams deviceCostParamsFromPhysicalMesh(PhysicalMeshOp mesh);
+
+// The most collectives in flight on one axis when the mesh does not say: no
+// limit.
+inline constexpr std::optional<unsigned> kDefaultCollectivesInFlight =
+    std::nullopt;
+
+// Per physical axis of `mesh`, the most collectives the backend keeps in
+// flight on one device's port (axis_collectives_in_flight), none for no limit.
+// Every axis takes kDefaultCollectivesInFlight when the attribute is absent.
+std::vector<std::optional<unsigned>>
+collectivesInFlightFromPhysicalMesh(PhysicalMeshOp mesh);
 
 } // namespace mlir::enzyme::distributed
 

@@ -10,6 +10,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <tuple>
 
 namespace mlir::enzyme::distributed::lns {
 
@@ -17,7 +18,8 @@ namespace {
 
 constexpr double kInfinity = std::numeric_limits<double>::infinity();
 
-enum class State { Pending, Latent, Running, Done };
+/// An event is Pending until released, then Queued until admitted.
+enum class State { Pending, Queued, Latent, Running, Done };
 
 /// An activity that neither its cap nor any channel limits takes no time once
 /// its latency is over.
@@ -34,7 +36,8 @@ double rateAlone(const Activity &activity, llvm::ArrayRef<double> capacity) {
 }
 
 /// The running activities' rates and, per activity, the channel that stopped
-/// its rise: the first full one among its uses, or none when its cap did.
+/// its rise: for an event still waiting for its turn on a link, that link;
+/// else the first full channel among its uses; none when its cap did.
 struct Sharing {
   llvm::SmallVector<double> rate;
   llvm::SmallVector<std::optional<unsigned>> heldBy;
@@ -42,10 +45,14 @@ struct Sharing {
 
 /// Rates of the `running` activities under the sharing rule. Every activity
 /// still rising gains rate at one byte per ns of its main channel (an activity
-/// without channels rises straight to its cap). Each round rises until the
-/// first activity reaches its cap or the first channel fills; the activities
-/// that this stops keep their rate, and the rest rise in the next round.
-Sharing shareRates(const Timeline &timeline, llvm::ArrayRef<unsigned> running) {
+/// without channels rises straight to its cap), except that on a link only
+/// the one of lowest `rank` (admission order) among those still rising there
+/// rises. Each round rises until the first activity reaches its cap or the
+/// first channel fills; the activities that this stops keep their rate, and
+/// the rest rise in the next round. A full link stops every event on it,
+/// including those still waiting for their turn there.
+Sharing shareRates(const Timeline &timeline, llvm::ArrayRef<unsigned> running,
+                   llvm::ArrayRef<unsigned> rank) {
   Sharing sharing;
   llvm::SmallVector<double> &rate = sharing.rate;
   rate.assign(running.size(), 0.0);
@@ -59,10 +66,33 @@ Sharing shareRates(const Timeline &timeline, llvm::ArrayRef<unsigned> running) {
   }
   llvm::SmallVector<bool> moving(running.size(), true);
   while (llvm::is_contained(moving, true)) {
+    // Per link, the slot of the earliest admitted event still rising on it.
+    llvm::SmallVector<std::optional<unsigned>> turn(timeline.capacity.size());
+    for (auto [slot, index] : llvm::enumerate(running)) {
+      if (!moving[slot])
+        continue;
+      for (const Use &use : timeline.activities[index].uses) {
+        std::optional<unsigned> &head = turn[use.channel];
+        if (timeline.service[use.channel].link &&
+            (!head || rank[index] < rank[running[*head]]))
+          head = slot;
+      }
+    }
+    // The earliest admitted rising event holds the turn on all its links, so
+    // some activity always rises.
+    llvm::SmallVector<bool> rising(running.size(), false);
+    for (auto [slot, index] : llvm::enumerate(running))
+      rising[slot] =
+          moving[slot] &&
+          llvm::all_of(timeline.activities[index].uses, [&](const Use &use) {
+            return !timeline.service[use.channel].link ||
+                   turn[use.channel] == slot;
+          });
+
     llvm::SmallVector<double> growth(timeline.capacity.size(), 0.0);
     double step = kInfinity;
     for (auto [slot, index] : llvm::enumerate(running)) {
-      if (!moving[slot])
+      if (!rising[slot])
         continue;
       const Activity &activity = timeline.activities[index];
       if (activity.cap < kInfinity)
@@ -77,8 +107,8 @@ Sharing shareRates(const Timeline &timeline, llvm::ArrayRef<unsigned> running) {
     assert(step < kInfinity && "a running activity has neither a cap nor a "
                                "channel");
 
-    for (auto [slot, isMoving] : llvm::enumerate(moving))
-      if (isMoving)
+    for (auto [slot, isRising] : llvm::enumerate(rising))
+      if (isRising)
         rate[slot] += speed[slot] * step;
     for (auto [channel, channelGrowth] : llvm::enumerate(growth))
       load[channel] += channelGrowth * step;
@@ -95,10 +125,18 @@ Sharing shareRates(const Timeline &timeline, llvm::ArrayRef<unsigned> running) {
         continue;
       }
       const Use *full = llvm::find_if(activity.uses, isFull);
-      if (full != activity.uses.end()) {
-        moving[slot] = false;
-        sharing.heldBy[slot] = full->channel;
-      }
+      if (full == activity.uses.end())
+        continue;
+      moving[slot] = false;
+      sharing.heldBy[slot] = full->channel;
+      // An event that never had its turn waits for the link, whichever
+      // channel filled first.
+      if (!rising[slot])
+        sharing.heldBy[slot] =
+            llvm::find_if(activity.uses, [&](const Use &use) {
+              return timeline.service[use.channel].link &&
+                     turn[use.channel] != slot;
+            })->channel;
     }
   }
   return sharing;
@@ -119,14 +157,21 @@ llvm::SmallVector<unsigned> extractIf(llvm::SmallVector<unsigned> &list,
 }
 
 /// The moments loop. Each iteration settles everything that happens at the
-/// current time (latencies ending, activities finishing, activities whose
-/// gates have opened starting), allocates rates, and advances to the next
+/// current time (latencies ending, activities finishing, events released and
+/// admitted, operators starting), allocates rates, and advances to the next
 /// moment: the earliest latency expiry or finish under those rates.
 class Simulation {
 public:
-  explicit Simulation(const Timeline &timeline) : timeline(timeline) {
+  explicit Simulation(const Timeline &timeline)
+      : timeline(timeline), gate(flightLimits(timeline)) {
+    assert(timeline.service.size() == timeline.capacity.size() &&
+           "every channel has a service");
     size_t count = timeline.activities.size();
     state.assign(count, State::Pending);
+    rank.assign(count, 0);
+    links.resize(count);
+    heldBehind.assign(count, std::nullopt);
+    queuedBehind.assign(count, std::nullopt);
     progress.assign(count, 0.0);
     rate.assign(count, 0.0);
     heldBy.assign(count, std::nullopt);
@@ -140,6 +185,11 @@ public:
     result.slices.resize(count);
     result.critical.assign(count, false);
     for (auto [index, activity] : llvm::enumerate(timeline.activities)) {
+      for (const Use &use : activity.uses)
+        if (timeline.service[use.channel].link)
+          links[index].push_back(use.channel);
+      assert((!activity.isOperator || links[index].empty()) &&
+             "operators use no link");
       if (activity.isOperator) {
         if (!operators.empty())
           previousOperator[index] = operators.back();
@@ -169,6 +219,7 @@ public:
       }
       --momentsLeft;
       allocate();
+      noteHolders();
       double step = nextMoment();
       account(step);
       advance(step);
@@ -185,6 +236,14 @@ public:
   }
 
 private:
+  static llvm::SmallVector<std::optional<unsigned>>
+  flightLimits(const Timeline &timeline) {
+    llvm::SmallVector<std::optional<unsigned>> limits;
+    for (const Service &service : timeline.service)
+      limits.push_back(service.inFlight);
+    return limits;
+  }
+
   bool isDone(unsigned index) const { return state[index] == State::Done; }
 
   void finish(unsigned index) {
@@ -193,6 +252,7 @@ private:
     rate[index] = 0.0;
     result.finish[index] = t;
     ++doneCount;
+    gate.leave(links[index]);
     // Only the operator holding the device can be running or finishing.
     if (timeline.activities[index].isOperator)
       ++turn;
@@ -221,7 +281,23 @@ private:
 
   /// Applies every change that happens at time `t` until none is left, since
   /// one change (a finish) can open another activity's gate at the same time.
+  /// Admission waits until nothing else changes, so that every event released
+  /// at `t` is queued before any of them is admitted and ties go by activity
+  /// order.
   void settle() {
+    bool changed = true;
+    while (changed) {
+      settleReleases();
+      changed = false;
+      for (unsigned index : gate.admit()) {
+        rank[index] = admitted++;
+        start(index);
+        changed = true;
+      }
+    }
+  }
+
+  void settleReleases() {
     bool changed = true;
     while (changed) {
       changed = false;
@@ -242,7 +318,8 @@ private:
                  timeline.activities[index].supplier;
              return !supplier || isDone(*supplier);
            })) {
-        start(index);
+        state[index] = State::Queued;
+        gate.release(index, t, links[index]);
         changed = true;
       }
       if (turn < operators.size()) {
@@ -260,7 +337,7 @@ private:
   void allocate() {
     // Rates rise in activity order; the order changes nothing but rounding.
     llvm::sort(running);
-    Sharing sharing = shareRates(timeline, running);
+    Sharing sharing = shareRates(timeline, running, rank);
     for (auto [index, value, held] :
          llvm::zip_equal(running, sharing.rate, sharing.heldBy)) {
       rate[index] = value;
@@ -338,17 +415,102 @@ private:
   }
 
   /// The event an operator waiting on `input` really waits on: back through
-  /// suppliers while the event has not started. Nothing is pipelined, so no
-  /// running event is held to another's pace and a started event is its own
-  /// bottleneck.
+  /// suppliers while the event is not released, and from an event waiting
+  /// for a link to the event holding it (waitingBehind). An event in its
+  /// latency or moving bytes is its own bottleneck.
   unsigned bottleneck(unsigned input) const {
-    while (state[input] == State::Pending &&
-           timeline.activities[input].supplier)
-      input = *timeline.activities[input].supplier;
+    while (true) {
+      if (state[input] == State::Pending) {
+        assert(timeline.activities[input].supplier &&
+               "an event without a supplier is released at 0");
+        input = *timeline.activities[input].supplier;
+      } else if (std::optional<unsigned> holder = waitingBehind(input)) {
+        input = *holder;
+      } else {
+        break;
+      }
+    }
     assert(!timeline.activities[input].isOperator &&
            (state[input] == State::Latent || state[input] == State::Running) &&
            "an operator waits on an event under way");
     return input;
+  }
+
+  /// What a released event waits behind, if it waits for a link:
+  /// - queued at a full link: that link's holder;
+  /// - queued behind an earlier queued event on a link they share: that
+  ///   event;
+  /// - past its latency but given no rate, as the link that stopped it is
+  ///   full: that link's holder.
+  /// For a queued event, the event in flight it waits behind at the end of
+  /// that chain (queuedBehind, set by noteHolders), so a long queue is not
+  /// walked again per operator.
+  std::optional<unsigned> waitingBehind(unsigned index) const {
+    if (state[index] == State::Queued)
+      return queuedBehind[index];
+    if (std::optional<unsigned> link = unservedLink(index))
+      return linkHolder(*link);
+    return std::nullopt;
+  }
+
+  /// The link a running event past its latency waits for, if it is given no
+  /// rate there: its turn has not come, or the link is full.
+  std::optional<unsigned> unservedLink(unsigned index) const {
+    if (state[index] == State::Running && rate[index] == 0 && heldBy[index] &&
+        timeline.service[*heldBy[index]].link)
+      return heldBy[index];
+    return std::nullopt;
+  }
+
+  /// The event holding `link`: the earliest admitted of those moving bytes
+  /// on it, or, if none is, the earliest admitted in flight on it.
+  unsigned linkHolder(unsigned link) const {
+    std::optional<unsigned> moving, flying;
+    auto earlier = [&](std::optional<unsigned> current, unsigned index) {
+      return !current || rank[index] < rank[*current];
+    };
+    for (llvm::ArrayRef<unsigned> list :
+         {llvm::ArrayRef(latent), llvm::ArrayRef(running)})
+      for (unsigned index : list) {
+        if (!llvm::is_contained(links[index], link))
+          continue;
+        if (earlier(flying, index))
+          flying = index;
+        if (state[index] == State::Running && rate[index] > 0 &&
+            earlier(moving, index))
+          moving = index;
+      }
+    assert(flying && "a link an event waits for has an event in flight");
+    return moving ? *moving : *flying;
+  }
+
+  /// Records, per event waiting for a link at this moment, what it waits
+  /// behind (heldBehind, for the critical path) and, for a queued event, the
+  /// event in flight at the end of that chain (queuedBehind, for
+  /// attribution). One pass over the queue, each link's holder found once.
+  void noteHolders() {
+    llvm::SmallVector<std::optional<unsigned>> holders(
+        timeline.capacity.size());
+    auto holderOf = [&](unsigned link) {
+      if (!holders[link])
+        holders[link] = linkHolder(link);
+      return *holders[link];
+    };
+    for (auto [queued, wait] : llvm::zip_equal(gate.queued(), gate.waits())) {
+      unsigned index = queued.activity;
+      if (wait.fullLink) {
+        heldBehind[index] = holderOf(*wait.fullLink);
+        queuedBehind[index] = heldBehind[index];
+      } else {
+        assert(wait.earlier && "a queued event waits for a full link or "
+                               "behind an earlier one");
+        heldBehind[index] = wait.earlier;
+        queuedBehind[index] = queuedBehind[*wait.earlier];
+      }
+    }
+    for (unsigned index : running)
+      if (std::optional<unsigned> link = unservedLink(index))
+        heldBehind[index] = holderOf(*link);
   }
 
   void give(unsigned op, unsigned event, double seconds) {
@@ -379,8 +541,9 @@ private:
 
   /// Marks the critical path back from the last operator: an operator to
   /// the events it last waited on, or to the operator before it if it never
-  /// waited; an event to its supplier. An event without a supplier starts at
-  /// 0, so the path ends there.
+  /// waited; an event to the event it last waited behind for a link, or else
+  /// to its supplier. An event without a supplier that never waited starts
+  /// at 0, so the path ends there.
   void markCriticalPath() {
     if (operators.empty())
       return;
@@ -392,7 +555,9 @@ private:
       result.critical[index] = true;
       const Activity &activity = timeline.activities[index];
       if (!activity.isOperator) {
-        if (activity.supplier)
+        if (heldBehind[index])
+          pendingMarks.push_back(*heldBehind[index]);
+        else if (activity.supplier)
           pendingMarks.push_back(*activity.supplier);
       } else if (!lastCulprits[index].empty()) {
         llvm::append_range(pendingMarks, lastCulprits[index]);
@@ -416,7 +581,18 @@ private:
 
   const Timeline &timeline;
   SimResult result;
+  FlightGate gate;
   llvm::SmallVector<State> state;
+  /// Per activity, its place in admission order, which orders service on
+  /// links.
+  llvm::SmallVector<unsigned> rank;
+  unsigned admitted = 0;
+  /// Per activity, the links among its channels.
+  llvm::SmallVector<llvm::SmallVector<unsigned>> links;
+  /// Per event, what it last waited behind for a link, if it ever did.
+  llvm::SmallVector<std::optional<unsigned>> heldBehind;
+  /// Per queued event, the event in flight its wait comes down to.
+  llvm::SmallVector<std::optional<unsigned>> queuedBehind;
   llvm::SmallVector<double> progress, rate, latentUntil;
   /// Per running activity, what stopped its rise (see Sharing).
   llvm::SmallVector<std::optional<unsigned>> heldBy;
@@ -432,6 +608,76 @@ private:
 };
 
 } // namespace
+
+FlightGate::FlightGate(llvm::ArrayRef<std::optional<unsigned>> limits)
+    : limits(limits), flying(limits.size(), 0) {}
+
+void FlightGate::release(unsigned activity, double time,
+                         llvm::ArrayRef<unsigned> links) {
+  Queued entry{activity, time, llvm::SmallVector<unsigned>(links)};
+  auto *position =
+      llvm::upper_bound(queue, entry, [](const Queued &lhs, const Queued &rhs) {
+        return std::tie(lhs.released, lhs.activity) <
+               std::tie(rhs.released, rhs.activity);
+      });
+  queue.insert(position, std::move(entry));
+}
+
+bool FlightGate::isFull(unsigned link) const {
+  return limits[link] && flying[link] >= *limits[link];
+}
+
+llvm::SmallVector<unsigned> FlightGate::admit() {
+  llvm::SmallVector<unsigned> admitted;
+  llvm::SmallVector<bool> blocked(limits.size(), false);
+  llvm::erase_if(queue, [&](const Queued &entry) {
+    if (llvm::any_of(entry.links, [&](unsigned link) {
+          return blocked[link] || isFull(link);
+        })) {
+      for (unsigned link : entry.links)
+        blocked[link] = true;
+      return false;
+    }
+    for (unsigned link : entry.links)
+      ++flying[link];
+    admitted.push_back(entry.activity);
+    return true;
+  });
+  return admitted;
+}
+
+void FlightGate::leave(llvm::ArrayRef<unsigned> links) {
+  for (unsigned link : links) {
+    assert(flying[link] > 0 && "an event leaves a link it was admitted to");
+    --flying[link];
+  }
+}
+
+llvm::SmallVector<FlightGate::Wait> FlightGate::waits() const {
+  llvm::SmallVector<Wait> result;
+  // Per link, the queue position of the last entry on it so far.
+  llvm::SmallVector<std::optional<size_t>> last(limits.size());
+  for (auto [position, entry] : llvm::enumerate(queue)) {
+    Wait &wait = result.emplace_back();
+    const unsigned *full =
+        llvm::find_if(entry.links, [&](unsigned link) { return isFull(link); });
+    if (full != entry.links.end()) {
+      wait.fullLink = *full;
+    } else {
+      // The latest queued of those ahead on its links admits last, so it is
+      // what this entry really waits for, whatever the order of its links.
+      std::optional<size_t> latest;
+      for (unsigned link : entry.links)
+        if (last[link] && (!latest || *last[link] > *latest))
+          latest = last[link];
+      if (latest)
+        wait.earlier = queue[*latest].activity;
+    }
+    for (unsigned link : entry.links)
+      last[link] = position;
+  }
+  return result;
+}
 
 SimResult simulate(const Timeline &timeline, unsigned momentsPerActivity) {
   return Simulation(timeline).run(momentsPerActivity);

@@ -94,6 +94,21 @@ LogicalResult PhysicalMeshOp::verify() {
     return failure();
   }
 
+  if (ArrayAttr inFlight = getAxisCollectivesInFlightAttr()) {
+    if (inFlight.size() != getAxesAttr().size()) {
+      return emitOpError() << "requires axis_collectives_in_flight to have one "
+                           << "entry per axis (" << getAxesAttr().size()
+                           << "), got " << inFlight.size();
+    }
+    for (auto [idx, value] :
+         llvm::enumerate(inFlight.getAsValueRange<IntegerAttr>())) {
+      if (value.isNegative()) {
+        return emitOpError() << "requires axis_collectives_in_flight[" << idx
+                             << "] to be non-negative";
+      }
+    }
+  }
+
   auto verifyScalar = [&](FloatAttr value, StringRef name,
                           bool strictlyPositive) -> LogicalResult {
     if (!value) {

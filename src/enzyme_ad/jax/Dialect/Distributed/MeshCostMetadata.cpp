@@ -1,5 +1,8 @@
 #include "MeshCostMetadata.h"
 
+#include <algorithm>
+#include <limits>
+
 namespace mlir::enzyme::distributed {
 
 namespace {
@@ -47,6 +50,24 @@ DeviceCostParams deviceCostParamsFromPhysicalMesh(PhysicalMeshOp mesh) {
   if (FloatAttr memBandwidth = mesh.getDeviceMemBandwidthAttr())
     params.memBandwidth = memBandwidth.getValueAsDouble() / kNsPerSecond;
   return params;
+}
+
+std::vector<std::optional<unsigned>>
+collectivesInFlightFromPhysicalMesh(PhysicalMeshOp mesh) {
+  ArrayAttr counts = mesh.getAxisCollectivesInFlightAttr();
+  if (!counts)
+    return std::vector<std::optional<unsigned>>(mesh.getAxesAttr().size(),
+                                                kDefaultCollectivesInFlight);
+  // The verifier guarantees one non-negative entry per axis; 0 sets no limit.
+  std::vector<std::optional<unsigned>> result;
+  for (const llvm::APInt &count : counts.getAsValueRange<IntegerAttr>()) {
+    if (count.isZero())
+      result.push_back(std::nullopt);
+    else
+      result.push_back(unsigned(std::min<uint64_t>(
+          count.getZExtValue(), std::numeric_limits<unsigned>::max())));
+  }
+  return result;
 }
 
 } // namespace mlir::enzyme::distributed

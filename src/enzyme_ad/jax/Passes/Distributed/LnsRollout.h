@@ -73,7 +73,8 @@ bool better(const CostRecord &a, const CostRecord &b);
 
 // Simulates `events` on `machine`. Each kernel event is an operator running at
 // most at 1 / seconds, with its memory traffic on the memory channel; each
-// communication event waits out its latency, then moves its volumes over its
+// communication event, once admitted under its axes' in-flight counts
+// (Machine::inFlight), waits out its latency, then moves its volumes over its
 // axes' links and its memory traffic over memory. An infeasible list gives an
 // infeasible record without simulating.
 //
@@ -85,9 +86,10 @@ rollout(const EventList &events, const Machine &machine,
         function_ref<InFlightDiagnostic()> emitError,
         unsigned momentsPerActivity = kDefaultMomentsPerActivity);
 
-// The critical-path model of a bound plan: its events timed in one pass with
-// nothing shared, a cheap stand-in for the rollout when comparing bindings.
-// Times are nanoseconds.
+// The critical-path model of a bound plan, a cheap stand-in for the rollout
+// when comparing bindings: its events timed alone, except that links take
+// communication events in turn under the in-flight rule. Times are
+// nanoseconds.
 struct ModelRecord {
   // The latest finish. Infinity for an infeasible list.
   double time = 0;
@@ -97,21 +99,28 @@ struct ModelRecord {
   llvm::SmallVector<unsigned> critical;
 };
 
-// Times `events` with the rollout's ordering rules and every event alone on
-// its channels (aloneSeconds):
+// Times `events` with the rollout's ordering rules and its in-flight rule,
+// each event taking its time alone (aloneSeconds) once it runs:
 //  - a kernel event starts once the kernel event before it and every event it
 //    reads have finished;
-//  - a communication event starts once its supplier has finished, or at 0 for
-//    a program input.
-// Hence the model equals the rollout wherever no channel fills while events
-// share it; contention only slows the rollout, so up to rounding the model is
-// never above it.
+//  - a communication event is released once its supplier has finished, or at
+//    0 for a program input, and admitted as in the rollout (FlightGate). Past
+//    its latency it moves only while it holds every link it uses: at each
+//    moment, in admission order, an event past its latency takes its links if
+//    none is taken yet.
+// Against the rollout:
+//  - the model equals it wherever memory never fills while activities share
+//    it and no event moves on several links, since there the rollout's links,
+//    too, serve one event at a time;
+//  - an event on several links may take what another leaves of a link in the
+//    rollout but waits here, so there the model can be above the rollout.
 //
 // The critical path steps back from every event finishing at the time, within
 // a tolerance of 1e-9 of the time:
 //  - from a kernel event to the kernel before it and to each input that
 //    finished at its start, unless it started at 0;
-//  - from a communication event to its supplier.
+//  - from a communication event to the event it last waited behind for a
+//    link, if it ever waited, else to its supplier.
 ModelRecord criticalPathModel(const EventList &events, const Machine &machine);
 
 // A sharded digit's share of a communication event: the digit of `axis` in

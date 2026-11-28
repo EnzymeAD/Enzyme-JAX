@@ -17,8 +17,8 @@ module attributes {distributed.test_timeline = "channel link 1", distributed.tes
 // -----
 
 // unknown_statement_keyword: a statement starts with no known keyword.
-// expected-error @below {{unknown keyword 'link'}}
-module attributes {distributed.test_timeline = "link l 100"} {
+// expected-error @below {{unknown keyword 'wire'}}
+module attributes {distributed.test_timeline = "wire l 100"} {
 }
 
 // -----
@@ -173,4 +173,26 @@ module attributes {distributed.test_timeline = "channel link 1; event e latency 
 // guard: with no moments allowed, the first moment trips the guard.
 // expected-error @below {{the simulation is not getting anywhere: 0 moments per activity used up at t = 0, operator 0}}
 module attributes {distributed.test_timeline = "channel link 1; op o seconds 1 uses link:1", distributed.test_moments_per_activity = 0} {
+}
+
+// -----
+
+// link_in_flight_not_positive: a link's count of events in flight is at
+// least 1.
+// expected-error @below {{link 'l' needs a positive integer after 'in-flight', got '0'}}
+module attributes {distributed.test_timeline = "link l 100 in-flight 0"} {
+}
+
+// -----
+
+// link_malformed: a link takes a name, a capacity and an optional count.
+// expected-error @below {{expected 'link <name> <capacity> [in-flight <n>]'}}
+module attributes {distributed.test_timeline = "link l 100 in-flight"} {
+}
+
+// -----
+
+// operator_uses_link: only events use links.
+// expected-error @below {{operator 'o' uses link 'l'; only events use links}}
+module attributes {distributed.test_timeline = "link l 100; op o seconds 1 uses l:10"} {
 }

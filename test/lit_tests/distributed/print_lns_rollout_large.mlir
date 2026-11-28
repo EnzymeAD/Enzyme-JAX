@@ -12,34 +12,32 @@
 // 2 x (6000 + 83886) + 2 x 2.097 = 179776 ns in both.
 
 // rollout_contend_one_link: both axes in one group on mesh digit 0, so both
-// all-reduces use physical axis 0's link. The first starts at 2.097 ns, the
-// second at 4.194; from the first's latency ending at 6002.097 the link is
-// busy until both have moved 2 x 4194304 B, at
+// all-reduces use physical axis 0's link, which serves them in admission
+// order. The first (event 2) starts at 2.097 ns and has the link from its
+// latency's end at 6002.097 until 89888.18; the second (event 3), whose
+// latency ends at 6004.194, waits for it and then moves until
 // 2.097 + 6000 + 2 x 83886.08 = 173774.26 ns.
-// The critical-path model is blind to the sharing: it times each all-reduce
-// alone on the link, so the second ends at 4.194 + 6000 + 83886.08 =
-// 89890.27 ns, below the rollout. The model's critical path is the two
-// kernels, the second all-reduce (event 3) and `end`, not the first
-// all-reduce (event 2).
+// The critical-path model serves the link in the same order, so it equals
+// the rollout here. Both critical paths run from `end` through event 3 to
+// event 2, which it waited behind, and event 2's supplier, kernel 0.
 // The rollout gives `end`'s delay to the all-reduces it waits on: equally
-// while both are in flight, (173772.16 - 4.194) / 2 = 86883.98 ns each, and
-// the 2.097 ns that event 3 runs on alone to event 3 (86886.08 ns in all).
-// These are the exposed times, and the time is the kernels' 4.194 ns alone
-// plus the delay.
-// `end` last waited on event 3 alone, so the rollout's critical path runs
-// through it and its supplier, kernel 1, and leaves event 2 off.
+// while both are in their latency, 3000 ns each; then to event 2, which holds
+// the link event 3 waits for, until 89888.18; then to event 3 alone. That is
+// 3000 + 83883.98 = 86883.98 ns for event 2 and 3000 + 83886.08 = 86886.08
+// ns for event 3. These are the exposed times, and the time is the kernels'
+// 4.194 ns alone plus the delay.
 // Each all-reduce sums over its contracting axis, so event 2 is owned by axis
 // 1 and event 3 by axis 4, both in group 0, whole. `end`'s delay by owner is
 // then its slices by event: [1@0:86884 4@0:86886], summing to its delay.
 // ONE-LINK: remark: rollout time 173774 ns, sum of parts 179776 ns
-// ONE-LINK-NEXT: model time 89890 ns critical [0 1 3 4]
+// ONE-LINK-NEXT: model time 173774 ns critical [0 2 3 4]
 // ONE-LINK: op 4: step 4 start 173774 finish 173774 delay 173770
 // ONE-LINK-SAME: slices [2: 86884 3: 86886] delays [1@0:86884 4@0:86886]{{$}}
-// ONE-LINK-NEXT: event 2: start 2 finish 173772 exposed 86884
+// ONE-LINK-NEXT: event 2: start 2 finish 89888 exposed 86884
 // ONE-LINK-SAME: owners [1@0:1.00]{{$}}
 // ONE-LINK-NEXT: event 3: start 4 finish 173774 exposed 86886
 // ONE-LINK-SAME: owners [4@0:1.00]{{$}}
-// ONE-LINK-NEXT: rollout critical [0 1 3 4]
+// ONE-LINK-NEXT: rollout critical [0 2 3 4]
 
 // rollout_overlap_large_two_links: each axis on a mesh digit of its own
 // physical axis. The two all-reduces overlap fully on separate links, and the
