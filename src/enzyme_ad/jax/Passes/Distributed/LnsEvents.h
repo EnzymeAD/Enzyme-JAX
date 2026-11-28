@@ -134,6 +134,34 @@ llvm::SmallVector<unsigned> meshDigitsOf(const Machine &machine,
 CommEvent commEventOf(const Machine &machine, const PrimitiveStep &primitive,
                       unsigned chainIndex);
 
+// A chunk class: one tensor digit followed through the program. Between
+// steps it is a logical axis, the same on every tensor that names it. Inside a
+// unit it is a lineage class of the unit's plan, which is the logical axis of
+// the boundary tensor it reaches, or private to the unit when it reaches none.
+struct ChunkClass {
+  enum class Kind { LogicalAxis, UnitPrivate };
+  Kind kind;
+  // The logical axis, as an index into DigitProgram::axes; for a private
+  // class, the lowest plan digit of its lineage class
+  // (UnitChunkDigit::lineage, ChunkClasses.h).
+  unsigned index;
+  // For a private class, the unit's step; 0 otherwise.
+  unsigned step = 0;
+
+  bool operator==(const ChunkClass &other) const {
+    return kind == other.kind && index == other.index && step == other.step;
+  }
+};
+
+// A digit of a class that an event can be chunked along: chunk `j` of the
+// event reads and writes chunk `j` of that digit alone (ChunkClasses.h).
+struct CarriedDigit {
+  ChunkClass cls;
+  // The digit's stride within its logical axis; 1 for a private class.
+  uint64_t stride;
+  uint64_t extent;
+};
+
 struct Event {
   // The step of ProgramOrder it is part of.
   unsigned step;
@@ -141,6 +169,9 @@ struct Event {
   // (CostCache::UnitEntry::terms).
   std::optional<unsigned> term;
   std::variant<KernelEvent, CommEvent> body;
+  // The digits it can be chunked along. boundEvents leaves them empty, and
+  // assignCarries (ChunkClasses.h) fills them.
+  llvm::SmallVector<CarriedDigit> carries = {};
 };
 
 // The events of a bound plan in device order: each step's kernel events,

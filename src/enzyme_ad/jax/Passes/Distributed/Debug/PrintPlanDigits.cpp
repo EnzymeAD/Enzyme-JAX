@@ -2,6 +2,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ApplyDecisions.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/ChunkClasses.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsAssignment.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEstimates.h"
@@ -234,8 +235,10 @@ struct PrintPlanDigitsPass
         *findUniquePhysicalMesh(moduleOp), *program,
         lns::MachineOptions{eventMemoryFactor, vectorWidth});
     lns::EventList list = lns::boundEvents(*order, priced->parts, built);
-    if (events)
+    if (events) {
+      lns::assignCarries(list, *order, priced->parts, *program);
       printEvents(built, list, priced->parts);
+    }
     if (!rollout && !heuristics && !estimates)
       return;
     FailureOr<lns::CostRecord> record =
@@ -413,7 +416,8 @@ struct PrintPlanDigitsPass
       alone += lns::aloneSeconds(built, event);
       if (std::holds_alternative<lns::CommEvent>(event.body))
         ++commEvents;
-      remark << "\n  event " << index << ": " << formatEvent(event);
+      remark << "\n  event " << index << ": " << formatEvent(event)
+             << " carries [" << formatCarries(event.carries) << "]";
     }
     double parts = sumLeafCost(pricedParts).total();
     remark << "\n  events alone " << formatDouble("%.6g", alone)
@@ -431,6 +435,26 @@ struct PrintPlanDigitsPass
           << "events alone take " << formatDouble("%.17g", alone)
           << " ns but the parts sum to " << formatDouble("%.17g", parts)
           << " ns";
+  }
+
+  // An event's carried digits, each `<axis>@<stride>x<extent>` for a
+  // logical axis and `u<lineage>@s<step>x<extent>` for a class private to the
+  // unit at step <step>.
+  static std::string formatCarries(ArrayRef<lns::CarriedDigit> carries) {
+    return llvm::join(llvm::map_range(carries,
+                                      [](const lns::CarriedDigit &digit) {
+                                        return formatCarriedDigit(digit);
+                                      }),
+                      " ");
+  }
+
+  static std::string formatCarriedDigit(const lns::CarriedDigit &digit) {
+    std::string extent = "x" + std::to_string(digit.extent);
+    if (digit.cls.kind == lns::ChunkClass::Kind::UnitPrivate)
+      return "u" + std::to_string(digit.cls.index) + "@s" +
+             std::to_string(digit.cls.step) + extent;
+    return std::to_string(digit.cls.index) + "@" +
+           std::to_string(digit.stride) + extent;
   }
 
   // An `events` line after its `event <i>: ` prefix.

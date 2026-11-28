@@ -278,3 +278,60 @@ distributed.PhysicalMesh @mesh0 device_target "cpu" axes [] {distributed.chunk_a
   %s = stablehlo.negate %arg {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>} : tensor<8xf32>
   distributed.DistributedYield (%s : tensor<8xf32>)
 } {distributed.kernel_chunk = {slot = 0, factor = 0}}
+
+// -----
+
+// A random number generator draws every chunk from the same state, so a kernel
+// holding one carries no chunk, whatever its shardings say.
+distributed.PhysicalMesh @mesh0 device_target "cpu" axes [] {axis_bandwidths = [], axis_latencies = [], device_flops = 1.0e9, device_mem_bandwidth = 1.0e10}
+%axis_l = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+%l2 = axis.factor %axis_l : !distributed.device_local_axis<2> <2, 1>
+%slot_local = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+%x = stablehlo.constant dense<1> : tensor<2xui64>
+// expected-error@+1 {{the chunk is not independent: `stablehlo.rng_bit_generator` generates random numbers from a state every chunk would share}}
+%r = distributed.DistributedKernel (%x : tensor<2xui64>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[]] : unreduced_axes = []>]>
+  -> (tensor<4xui32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
+  axes (%slot_local : !axis.factor_group<2>) {
+^bb0(%state: tensor<2xui64>):
+  %next, %bits = "stablehlo.rng_bit_generator"(%state) {rng_algorithm = #stablehlo<rng_algorithm DEFAULT>, distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[]] : unreduced_axes = []>, <dim_partitioning_axes = [[0]] : unreduced_axes = []>]>} : (tensor<2xui64>) -> (tensor<2xui64>, tensor<8xui32>)
+  distributed.DistributedYield (%bits : tensor<8xui32>)
+} {distributed.kernel_chunk = {slot = 0, factor = 0}}
+
+// -----
+
+// The same for stablehlo.rng, which reads no explicit state.
+distributed.PhysicalMesh @mesh0 device_target "cpu" axes [] {axis_bandwidths = [], axis_latencies = [], device_flops = 1.0e9, device_mem_bandwidth = 1.0e10}
+%axis_l = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+%l2 = axis.factor %axis_l : !distributed.device_local_axis<2> <2, 1>
+%slot_local = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+%x = stablehlo.constant dense<1.0> : tensor<4xf32>
+// expected-error@+1 {{the chunk is not independent: `stablehlo.rng` generates random numbers from a state every chunk would share}}
+%r = distributed.DistributedKernel (%x : tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
+  -> (tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
+  axes (%slot_local : !axis.factor_group<2>) {
+^bb0(%arg: tensor<8xf32>):
+  %low = stablehlo.constant dense<0.0> : tensor<f32>
+  %high = stablehlo.constant dense<1.0> : tensor<f32>
+  %shape = stablehlo.constant dense<8> : tensor<1xi64>
+  %u = stablehlo.rng %low, %high, %shape, distribution = UNIFORM : (tensor<f32>, tensor<f32>, tensor<1xi64>) -> tensor<8xf32>
+  %s = stablehlo.add %arg, %u {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>, <dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>} : tensor<8xf32>
+  distributed.DistributedYield (%s : tensor<8xf32>)
+} {distributed.kernel_chunk = {slot = 0, factor = 0}}
+
+// -----
+
+// An op with memory effects, here a custom call with side effects, would
+// repeat them once per chunk.
+distributed.PhysicalMesh @mesh0 device_target "cpu" axes [] {axis_bandwidths = [], axis_latencies = [], device_flops = 1.0e9, device_mem_bandwidth = 1.0e10}
+%axis_l = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+%l2 = axis.factor %axis_l : !distributed.device_local_axis<2> <2, 1>
+%slot_local = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+%x = stablehlo.constant dense<1.0> : tensor<4xf32>
+// expected-error@+1 {{the chunk is not independent: `stablehlo.custom_call` has memory effects that every chunk would repeat}}
+%r = distributed.DistributedKernel (%x : tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
+  -> (tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
+  axes (%slot_local : !axis.factor_group<2>) {
+^bb0(%arg: tensor<8xf32>):
+  %s = stablehlo.custom_call @foo(%arg) {has_side_effect = true, distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>} : (tensor<8xf32>) -> tensor<8xf32>
+  distributed.DistributedYield (%s : tensor<8xf32>)
+} {distributed.kernel_chunk = {slot = 0, factor = 0}}

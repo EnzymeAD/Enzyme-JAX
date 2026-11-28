@@ -210,6 +210,13 @@ struct CollectiveLayouts {
   SmallVector<size_t> reducedDigits;
 };
 
+// The per-dimension factor groups that `collective`'s neighbours declare for
+// its input and output, as collectiveLayouts reads them; the output's are its
+// first consumer's. Fails with an error where collectiveLayouts does for a
+// neighbour that declares no partitioning.
+FailureOr<std::pair<Binding, Binding>>
+getCollectiveBindings(DistributedCollectiveOp collective);
+
 // Reads the two layouts of `collective` from its neighbours, as
 // MaterializeDistributedCollectives builds them: the input from the op that
 // produces its operand and the output from the ops consuming its Await, each

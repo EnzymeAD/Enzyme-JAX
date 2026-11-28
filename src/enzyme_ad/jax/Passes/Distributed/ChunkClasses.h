@@ -1,7 +1,8 @@
 #ifndef ENZYME_AD_JAX_PASSES_DISTRIBUTED_CHUNK_CLASSES_H
 #define ENZYME_AD_JAX_PASSES_DISTRIBUTED_CHUNK_CLASSES_H
 
-// Which digits a term can be chunked along (ChunkAxis.h).
+// Which digits a term, a kernel or an event can be chunked along
+// (ChunkAxis.h).
 //
 // A chunk is independent of the others: chunk `j` of a term is computed from
 // chunk `j` of its inputs alone. A scan along the digit, a window across it or
@@ -20,9 +21,17 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/ChunkAxis.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
 
 #include <optional>
 #include <string>
+#include <vector>
+
+namespace mlir::enzyme::distributed {
+struct MaterializedPlan;
+} // namespace mlir::enzyme::distributed
 
 namespace mlir::enzyme::distributed::lns {
 
@@ -44,9 +53,97 @@ std::optional<std::string> termChunkRejection(const GrammarKindEntry &entry,
 // that a lowering-only base case lowers at the chunk's placement (an iota
 // along the chunked dimension) is free along it: that base case reads the
 // position from the decoded coordinates.
+//
+// A kernel holding a stateful op carries no chunk at all, whatever the op's
+// shardings: a random number generator (stablehlo.rng, rng_bit_generator),
+// whose chunks would each draw from the same state, or an op with declared
+// memory effects (infeed, outfeed, send, recv, a custom call with side
+// effects), which repeating per chunk would reorder or duplicate.
 std::optional<std::string>
 kernelChunkRejection(const KernelReading &reading,
                      const KernelReading &onChunkAxis);
+
+// The chunks along which the term `term` (of kind `entry`) at `assignment` is
+// independent, each with its digit's place on every tensor that has it.
+//
+// The candidates are the class digits of the tensors' unheld digits of extent
+// at least 2. One is kept when termChunkRejection accepts it and the kind's
+// base case admits its placement (GrammarKindEntry::admits). They are ordered
+// by the first tensor that has them, inputs first, then by place.
+SmallVector<TermChunk> independentTermChunks(const GrammarKindEntry &entry,
+                                             GrammarTermOp term,
+                                             const TermAssignment &assignment);
+
+// A digit a unit's term can be chunked along, named within the unit alone. It
+// stands for its lineage class (fixedPlanCarries), named by where the class
+// meets the unit's boundary, or private to the unit when it meets neither end.
+struct UnitChunkDigit {
+  // A digit of a boundary tensor: its position among the unit op's inputs,
+  // then outputs, its dimension, and its stride within that dimension.
+  struct BoundaryPlace {
+    unsigned position;
+    unsigned dimension;
+    uint64_t stride;
+  };
+  // The class's first digit on an input boundary tensor, else on an output
+  // one; none for a class private to the unit.
+  std::optional<BoundaryPlace> boundary;
+  // The lowest plan digit of the class.
+  unsigned lineage;
+  uint64_t extent;
+};
+
+// Per term of the fixed plan `plan`, chosen at `contract` (choosePlan), the
+// digits it can be chunked along, each named by its lineage class:
+// - a relayout term: each digit unheld on both its sides at the same place of
+//   the tensor, which its collective leaves where it is;
+// - any other term: for each of its independentTermChunks, the digit on the
+//   first tensor that has it.
+//
+// A lineage class is one digit of the data followed through the plan: the
+// plan digits that a relayout's dimensions, or another term's paired
+// dimensions, place at the same stride with the same extent. A batch digit is
+// the same plan digit on both sides of a term, so its class runs through the
+// plan.
+//
+// Lineage breaks at a relayout that cuts a digit differently on its two
+// sides: the pieces start classes of their own, and a piece that reaches
+// neither end of the unit is private to it.
+std::vector<std::vector<UnitChunkDigit>>
+fixedPlanCarries(const MaterializedPlan &plan, const TermAssignment &contract);
+
+// Fills each event's `carries`: the digits along which it can be lowered and
+// priced one chunk at a time, chunk `j` of the event reading and writing chunk
+// `j` of the digit alone (CarriedDigit).
+//
+// A digit is named by its chunk class (ChunkClass): between steps a logical
+// axis, at a stride within it; inside a unit, a lineage class of the unit's
+// plan (fixedPlanCarries), which takes the logical axis of the boundary digit
+// it reaches, or is private to the unit when it reaches none.
+//
+// `events` are boundEvents' of `order` and `parts`, and `program` is
+// DigitProgram::build's of the same module. Per event:
+// - an ordinary kernel: for each partitioning slot that is one logical axis
+//   whole, each of its device-local factors along which the kernel is an
+//   independent chunk (kernelChunkRejection);
+// - a unit's term under a fixed plan: the term's fixedPlanCarries, from the
+//   unit's plan chosen again at its contract (nothing the search keeps holds
+//   them), a boundary digit named by the logical axis of the kernel's binding
+//   that holds it, else private to the unit;
+// - an edge collective's step: each digit both layouts leave unheld at the
+//   same place of the tensor, which the collective's normal form pairs tile
+//   atom to tile atom, when both sides name it by the same logical axis at
+//   the same stride. Every step of one collective's chain carries what the
+//   collective does;
+// - the `end` event and a unit's closing event of no time: nothing.
+//
+// Known limits:
+// - terms of guide and sparse plans carry nothing;
+// - lineage breaks at a relayout that cuts digits differently on its two
+//   sides (fixedPlanCarries), so a digit can lose its logical axis inside a
+//   unit and be carried there as private.
+void assignCarries(EventList &events, const ProgramOrder &order,
+                   const LeafParts &parts, const DigitProgram &program);
 
 } // namespace mlir::enzyme::distributed::lns
 

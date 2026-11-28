@@ -605,6 +605,17 @@ FailureOr<bool> haveSameLayout(Operation *at, ArrayRef<SlotFactors> lhs,
                                withRemainders(rhs, type.getShape()))));
 }
 
+FailureOr<std::pair<Binding, Binding>>
+getCollectiveBindings(DistributedCollectiveOp collective) {
+  FailureOr<Binding> input = getInputBinding(collective);
+  if (failed(input))
+    return failure();
+  FailureOr<SmallVector<Binding>> outputs = getOutputBindings(collective);
+  if (failed(outputs))
+    return failure();
+  return std::make_pair(std::move(*input), std::move(outputs->front()));
+}
+
 FailureOr<CollectiveLayouts> collectiveLayouts(DistributedCollectiveOp op,
                                                SlotResolver resolve) {
   FailureOr<Binding> inputBinding = getInputBinding(op);

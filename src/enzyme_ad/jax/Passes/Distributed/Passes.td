@@ -2144,14 +2144,20 @@ def PrintPlanDigitsPass
     the module, with the sum of their times alone (lns::aloneSeconds):
 
       events
-        event <i>: kernel step <s>[ term <t>] seconds <ns> bytes <b> inputs [<j> ...]
-        event <i>: <kind> step <s>[ term <t>] chain <c> latency <ns> ns volume [<axis>:<bytes> ...] digits [<m> ...] after <j>|input
+        event <i>: kernel step <s>[ term <t>] seconds <ns> bytes <b> inputs [<j> ...] carries [<digit> ...]
+        event <i>: <kind> step <s>[ term <t>] chain <c> latency <ns> ns volume [<axis>:<bytes> ...] digits [<m> ...] after <j>|input carries [<digit> ...]
         events alone <ns> ns, sum of parts <ns> ns
 
     where <s> is the step of the `order` lines, <t> a unit's term, <c> the
     position in the collective's chain, the volume lists the physical axes
     the step moves bytes on, and `after` names the event that supplies the
-    data. Times are nanoseconds. A remark `events match the sum of parts`
+    data. `carries` lists the digits the event can be chunked along
+    (lns::assignCarries), each `<a>@<stride>x<extent>` for a digit of
+    logical axis <a> at that stride within it, or `u<p>@s<s>x<extent>` for a
+    class private to the unit of step <s>, named by its lowest plan digit
+    <p>. Kernels and edges carry digits under any plan source; among units,
+    only the terms of fixed-plan units carry digits.
+    Times are nanoseconds. A remark `events match the sum of parts`
     follows when the two sums differ by at most half a nanosecond per
     communication event (the rounding of each step's price) plus 1e-9 of the
     larger sum's magnitude (floating-point summation), else a warning gives

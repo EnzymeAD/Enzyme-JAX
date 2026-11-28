@@ -1,13 +1,27 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/ChunkClasses.h"
 
+#include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/UnitPlan.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/UnitPlanPlacement.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/AtomKeys.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LogicalAxisOverlap.h"
 
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/Support/DebugStringHelper.h"
 #include "mlir/Transforms/RegionUtils.h"
+#include "stablehlo/dialect/StablehloOps.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <limits>
+#include <numeric>
 #include <variant>
+
+#define DEBUG_TYPE "distributed-chunk-classes"
 
 namespace mlir::enzyme::distributed::lns {
 
@@ -249,6 +263,239 @@ std::optional<std::string> chunkRejection(const ChunkedTerm &term,
   return std::nullopt;
 }
 
+// The chunk of `term` along `digit`, of extent `extent`: on each tensor, the
+// first place whose class digit `digit` is, or none.
+TermChunk chunkAlong(const ChunkedTerm &term, const TermAssignment &assignment,
+                     const ClassDigit &digit, int64_t extent) {
+  TermChunk chunk{extent, {}, {}};
+  for (bool isOutput : {false, true}) {
+    ArrayRef<TensorAssignment> tensors =
+        isOutput ? assignment.outputs : assignment.inputs;
+    SmallVector<std::optional<DigitPlace>> &places =
+        isOutput ? chunk.outputs : chunk.inputs;
+    for (auto [position, tensor] : llvm::enumerate(tensors)) {
+      std::optional<DigitPlace> &found = places.emplace_back();
+      for (auto [dimension, extents] : llvm::enumerate(tensor.dims)) {
+        for (int64_t index = 0, count = extents.size(); index < count && !found;
+             ++index) {
+          DigitPlace place{(int64_t)dimension, index};
+          std::variant<ClassDigit, std::string> other =
+              term.classDigitOf(isOutput, position, tensor, place);
+          if (auto *otherDigit = std::get_if<ClassDigit>(&other);
+              otherDigit && *otherDigit == digit)
+            found = place;
+        }
+        if (found)
+          break;
+      }
+    }
+  }
+  return chunk;
+}
+
+// The index the chunk axis takes on a chunk mesh of `mesh`'s physical mesh:
+// one past its last physical axis.
+size_t chunkAxisOf(const TermMesh &mesh) {
+  size_t axes = 0;
+  for (const distributed::MeshDigit &digit : mesh.digits)
+    axes = std::max(axes, digit.axis + 1);
+  return axes;
+}
+
+// The places of `input`'s unheld digits of extent at least 2 that `output`
+// also leaves unheld at the same place of the tensor: the same dimension,
+// stride and extent. A collective between the two layouts leaves each such
+// digit where it is on every device.
+SmallVector<DigitPlace> unmovedLocalDigits(const TensorAssignment &input,
+                                           const TensorAssignment &output) {
+  SmallVector<DigitPlace> unmoved;
+  for (auto [dimension, extents] : llvm::enumerate(input.dims)) {
+    for (auto [index, extent] : llvm::enumerate(extents)) {
+      DigitPlace place{(int64_t)dimension, (int64_t)index};
+      if (extent < 2 || getHoldingMeshDigit(input, place))
+        continue;
+      int64_t stride = getDigitWeight(input, place);
+      for (int64_t other = 0, count = output.dims[dimension].size();
+           other < count; ++other) {
+        DigitPlace outputPlace{(int64_t)dimension, other};
+        if (output.dims[dimension][other] == extent &&
+            getDigitWeight(output, outputPlace) == stride &&
+            !getHoldingMeshDigit(output, outputPlace)) {
+          unmoved.push_back(place);
+          break;
+        }
+      }
+    }
+  }
+  return unmoved;
+}
+
+// Per plan digit of a fixed plan, the lowest plan digit of its lineage
+// class: the digits that a relayout's dimensions, or another term's paired
+// dimensions, place at the same stride with the same extent.
+SmallVector<unsigned> fixedPlanLineage(const MaterializedPlan &plan) {
+  SmallVector<unsigned> parent(plan.digitExtents.size());
+  std::iota(parent.begin(), parent.end(), 0);
+  auto find = [&](unsigned digit) {
+    while (parent[digit] != digit)
+      digit = parent[digit] = parent[parent[digit]];
+    return digit;
+  };
+  // Joins the digits of two dimensions whose elements coincide when they sit
+  // at the same stride with the same extent, which makes them the same digit
+  // of the data.
+  auto join = [&](ArrayRef<size_t> input, ArrayRef<size_t> output) {
+    auto extentsOf = [&](ArrayRef<size_t> digits) {
+      return llvm::map_to_vector(
+          digits, [&](size_t digit) { return plan.digitExtents[digit]; });
+    };
+    SmallVector<uint64_t> inputStrides = axis::digitStrides(extentsOf(input));
+    SmallVector<uint64_t> outputStrides = axis::digitStrides(extentsOf(output));
+    for (auto [inputDigit, inputStride] : llvm::zip_equal(input, inputStrides))
+      for (auto [outputDigit, outputStride] :
+           llvm::zip_equal(output, outputStrides))
+        if (inputStride == outputStride &&
+            plan.digitExtents[inputDigit] == plan.digitExtents[outputDigit]) {
+          unsigned lhs = find(inputDigit);
+          unsigned rhs = find(outputDigit);
+          parent[std::max(lhs, rhs)] = std::min(lhs, rhs);
+        }
+  };
+  const GrammarRegistry &registry =
+      getGrammarRegistry(plan.terms.front()->getContext());
+  for (auto [planTerm, views] : llvm::zip_equal(plan.terms, plan.termViews)) {
+    GrammarTermOp term = planTerm;
+    if (isRelayout(term)) {
+      for (auto [input, output] : llvm::zip_equal(views[0], views[1]))
+        join(input, output);
+      continue;
+    }
+    const GrammarKindEntry *entry = registry.lookup(term.getKind());
+    if (!entry->pairedDimensions)
+      continue;
+    for (auto [input, output] : entry->pairedDimensions(term.getRoles()))
+      join(views[0][input], views[1][output]);
+  }
+  return llvm::map_to_vector(llvm::seq<unsigned>(0, parent.size()), find);
+}
+
+// One factor of a tensor's binding whose provenance is a logical axis: where
+// it lies in its dimension, and which part of the axis it is.
+struct LogicalSpan {
+  // An index into DigitProgram::axes.
+  unsigned axis;
+  // The factor's stride within the tensor's dimension.
+  uint64_t dimensionStride;
+  uint64_t extent;
+  // The factor's stride within the logical axis.
+  uint64_t axisStride;
+};
+
+// Per dimension of a tensor bound by `binding`, the spans of its factors on
+// logical axes that `axisIndex` indexes; other factors have none.
+// `remainders` gives each dimension's extent past its factors, at its minor
+// end, as the tensor's assignment lays it out.
+SmallVector<SmallVector<LogicalSpan>>
+logicalSpans(const distributed::Binding &binding, ArrayRef<int64_t> remainders,
+             const llvm::DenseMap<Value, unsigned> &axisIndex) {
+  SmallVector<SmallVector<LogicalSpan>> spans;
+  for (auto [groups, remainder] : llvm::zip_equal(binding, remainders)) {
+    SmallVector<TypedValue<axis::AxisFactorType>> factors;
+    for (Value group : groups) {
+      FailureOr<SmallVector<TypedValue<axis::AxisFactorType>>> groupFactors =
+          axis::getProductProvenanceFactors(
+              cast<TypedValue<axis::FactorGroupType>>(group));
+      assert(succeeded(groupFactors) &&
+             "a binding the parts were read from names factor products");
+      llvm::append_range(factors, *groupFactors);
+    }
+    SmallVector<LogicalSpan> &dimension = spans.emplace_back();
+    uint64_t stride = remainder;
+    for (TypedValue<axis::AxisFactorType> factor : llvm::reverse(factors)) {
+      uint64_t extent = axis::getFactorExtent(factor);
+      FailureOr<TypedValue<axis::AxisTypeInterface>> provenance =
+          axis::getFactorProvenanceAxis(factor);
+      if (succeeded(provenance))
+        if (auto found = axisIndex.find(Value(*provenance));
+            found != axisIndex.end())
+          dimension.push_back({found->second, stride, extent,
+                               (uint64_t)axis::getFactorStride(factor)});
+      stride *= extent;
+    }
+  }
+  return spans;
+}
+
+// The logical axis, and the stride within it, of the digit of `spans`'
+// dimension at `stride` and `extent`, when one span holds the digit whole.
+std::optional<std::pair<unsigned, uint64_t>>
+nameDigit(ArrayRef<LogicalSpan> spans, uint64_t stride, uint64_t extent) {
+  for (const LogicalSpan &span : spans)
+    if (stride >= span.dimensionStride && stride % span.dimensionStride == 0 &&
+        stride * extent <= span.dimensionStride * span.extent)
+      return std::make_pair(span.axis,
+                            span.axisStride * (stride / span.dimensionStride));
+  return std::nullopt;
+}
+
+// The remainders of a kernel's tensor of global shape `shape` bound by
+// `binding`: each dimension's size over its factors' extents.
+SmallVector<int64_t> kernelRemainders(const distributed::Binding &binding,
+                                      ArrayRef<int64_t> shape) {
+  SmallVector<int64_t> remainders;
+  for (auto [groups, size] : llvm::zip_equal(binding, shape)) {
+    int64_t covered = 1;
+    for (Value group : groups) {
+      FailureOr<uint64_t> extent = axis::getFactorGroupExtent(
+          cast<TypedValue<axis::FactorGroupType>>(group));
+      assert(succeeded(extent) && "a kernel's slots are factor products");
+      covered *= *extent;
+    }
+    remainders.push_back(size / covered);
+  }
+  return remainders;
+}
+
+// The logical axis (by `axisIndex`) that the factor group `slot` is whole:
+// one factor, the axis at its full extent. None for any other slot.
+std::optional<unsigned>
+wholeLogicalAxis(Value slot, const llvm::DenseMap<Value, unsigned> &axisIndex) {
+  FailureOr<SmallVector<TypedValue<axis::AxisFactorType>>> factors =
+      axis::getProductProvenanceFactors(
+          cast<TypedValue<axis::FactorGroupType>>(slot));
+  if (failed(factors) || factors->size() != 1)
+    return std::nullopt;
+  TypedValue<axis::AxisFactorType> factor = factors->front();
+  FailureOr<TypedValue<axis::AxisTypeInterface>> provenance =
+      axis::getFactorProvenanceAxis(factor);
+  if (failed(provenance))
+    return std::nullopt;
+  auto found = axisIndex.find(Value(*provenance));
+  if (found == axisIndex.end() || axis::getFactorStride(factor) != 1 ||
+      axis::getFactorExtent(factor) != axis::getAxisExtent(*provenance))
+    return std::nullopt;
+  return found->second;
+}
+
+// Why `kernel` holds a stateful op, at any depth, or none: a random number
+// generator, or an op that declares memory effects. Running it once per chunk
+// would draw every chunk from the same state, or repeat its effects.
+std::optional<std::string> statefulOpOf(DistributedKernelOp kernel) {
+  std::optional<std::string> found;
+  kernel.getBody().walk([&](Operation *op) {
+    auto effects = dyn_cast<MemoryEffectOpInterface>(op);
+    if (isa<stablehlo::RngOp, stablehlo::RngBitGeneratorOp>(op))
+      found = "`" + op->getName().getStringRef().str() +
+              "` generates random numbers from a state every chunk would "
+              "share";
+    else if (effects && !effects.hasNoEffect())
+      found = "`" + op->getName().getStringRef().str() +
+              "` has memory effects that every chunk would repeat";
+    return found ? WalkResult::interrupt() : WalkResult::advance();
+  });
+  return found;
+}
+
 } // namespace
 
 std::optional<std::string> termChunkRejection(const GrammarKindEntry &entry,
@@ -272,6 +519,9 @@ kernelChunkRejection(const KernelReading &reading,
       return tensor.layout[chunkDigit];
     });
   };
+
+  if (std::optional<std::string> stateful = statefulOpOf(kernel))
+    return *stateful;
 
   // Which values of the body carry the chunk: the kernel's arguments, then
   // each body op's results, as their shardings place them.
@@ -358,6 +608,383 @@ kernelChunkRejection(const KernelReading &reading,
       return "output " + std::to_string(index) +
              " of the kernel doesn't carry the chunk its value carries";
   return std::nullopt;
+}
+
+SmallVector<TermChunk> independentTermChunks(const GrammarKindEntry &entry,
+                                             GrammarTermOp term,
+                                             const TermAssignment &assignment) {
+  ChunkedTerm described =
+      describeTerm(entry, term.getRoles(), term.getParamsAttr());
+  size_t chunkAxis = chunkAxisOf(assignment.mesh);
+  SmallVector<ClassDigit> tried;
+  SmallVector<TermChunk> chunks;
+  for (bool isOutput : {false, true}) {
+    ArrayRef<TensorAssignment> tensors =
+        isOutput ? assignment.outputs : assignment.inputs;
+    for (auto [position, tensor] : llvm::enumerate(tensors)) {
+      for (auto [dimension, extents] : llvm::enumerate(tensor.dims)) {
+        for (auto [index, extent] : llvm::enumerate(extents)) {
+          DigitPlace place{(int64_t)dimension, (int64_t)index};
+          if (extent < 2 || getHoldingMeshDigit(tensor, place))
+            continue;
+          std::variant<ClassDigit, std::string> digit =
+              described.classDigitOf(isOutput, position, tensor, place);
+          auto *classDigit = std::get_if<ClassDigit>(&digit);
+          if (!classDigit || llvm::is_contained(tried, *classDigit))
+            continue;
+          tried.push_back(*classDigit);
+          TermChunk chunk =
+              chunkAlong(described, assignment, *classDigit, extent);
+          if (chunkRejection(described, assignment, chunk))
+            continue;
+          if (entry.admits &&
+              !entry.admits(term,
+                            chunkTermAssignment(assignment, chunk, chunkAxis)))
+            continue;
+          chunks.push_back(std::move(chunk));
+        }
+      }
+    }
+  }
+  return chunks;
+}
+
+std::vector<std::vector<UnitChunkDigit>>
+fixedPlanCarries(const MaterializedPlan &plan, const TermAssignment &contract) {
+  LLVM_DEBUG(llvm::dbgs() << "fixedPlanCarries: a plan of " << plan.terms.size()
+                          << " terms\n");
+  SmallVector<unsigned> lineage = fixedPlanLineage(plan);
+
+  // Each class's first boundary place. A fixed plan is a chain from the
+  // contract's one input to its one output, which follows the inputs.
+  assert(contract.inputs.size() == 1 && contract.outputs.size() == 1 &&
+         "a fixed plan's boundary views are its contract's one input and one "
+         "output");
+  llvm::DenseMap<unsigned, UnitChunkDigit::BoundaryPlace> boundaryOf;
+  for (auto [isOutput, view] : llvm::enumerate(plan.boundaryViews))
+    for (auto [dimension, digits] : llvm::enumerate(view)) {
+      unsigned position = isOutput ? contract.inputs.size() : 0;
+      uint64_t stride = 1;
+      for (size_t digit : llvm::reverse(digits)) {
+        boundaryOf.try_emplace(lineage[digit],
+                               UnitChunkDigit::BoundaryPlace{
+                                   position, (unsigned)dimension, stride});
+        stride *= plan.digitExtents[digit];
+      }
+    }
+  auto chunkDigitOf = [&](size_t digit) {
+    unsigned root = lineage[digit];
+    std::optional<UnitChunkDigit::BoundaryPlace> boundary;
+    if (auto found = boundaryOf.find(root); found != boundaryOf.end())
+      boundary = found->second;
+    return UnitChunkDigit{boundary, root, plan.digitExtents[digit]};
+  };
+
+  const GrammarRegistry &registry =
+      getGrammarRegistry(plan.terms.front()->getContext());
+  std::vector<std::vector<UnitChunkDigit>> carries;
+  for (auto [planTerm, termViews, assignment, loweringOp] :
+       llvm::zip_equal(plan.terms, plan.termViews, plan.plan.assignments,
+                       plan.loweringOps)) {
+    GrammarTermOp term = planTerm;
+    const std::array<PlanView, 2> &views = termViews;
+    std::vector<UnitChunkDigit> &termCarries = carries.emplace_back();
+    auto digitAt = [&](bool isOutput, DigitPlace place) {
+      return views[isOutput][place.dimension][place.digit];
+    };
+    if (isRelayout(term)) {
+      for (DigitPlace place : unmovedLocalDigits(assignment.inputs.front(),
+                                                 assignment.outputs.front()))
+        termCarries.push_back(chunkDigitOf(digitAt(false, place)));
+      continue;
+    }
+    const GrammarKindEntry *entry = registry.lookup(term.getKind());
+    for (const TermChunk &chunk : independentTermChunks(
+             *entry, cast<GrammarTermOp>(loweringOp), assignment)) {
+      // A fixed plan's terms have one input and one output, and an
+      // independent chunk is carried by one of them.
+      bool isOutput = !chunk.inputs.front();
+      DigitPlace place =
+          isOutput ? *chunk.outputs.front() : *chunk.inputs.front();
+      termCarries.push_back(chunkDigitOf(digitAt(isOutput, place)));
+    }
+  }
+  return carries;
+}
+
+namespace {
+
+// assignCarries' reading of one event list: the parts by op, the program's
+// logical axes, and the carries of each kernel and edge, read once.
+class CarriesReader {
+public:
+  CarriesReader(const LeafParts &parts, const DigitProgram &program) {
+    for (const KernelPart &part : parts.kernels)
+      kernels[part.kernel] = &part;
+    for (const CollectivePart &part : parts.collectives)
+      collectives[part.collective] = &part;
+    for (auto [index, axis] : llvm::enumerate(program.axes))
+      axisIndex[axis.value] = index;
+  }
+
+  SmallVector<CarriedDigit> carriesOf(const Event &event,
+                                      const ProgramOrder::Step &step) {
+    switch (step.kind) {
+    case ProgramOrder::Step::Kind::Kernel: {
+      const KernelPart &part = *kernels.at(step.op);
+      if (!part.cost.unit)
+        return memoized(kernelCarries, step.op,
+                        [&] { return ordinaryKernelCarries(part); });
+      if (!event.term)
+        return {};
+      return unitTermCarries(part, *event.term, event.step);
+    }
+    case ProgramOrder::Step::Kind::Edge:
+      return memoized(edgeCarries, step.op, [&] {
+        return collectiveCarries(*collectives.at(step.op));
+      });
+    case ProgramOrder::Step::Kind::End:
+      return {};
+    }
+    llvm_unreachable("unknown step kind");
+  }
+
+private:
+  template <typename Compute>
+  static SmallVector<CarriedDigit>
+  memoized(llvm::DenseMap<Operation *, SmallVector<CarriedDigit>> &memo,
+           Operation *op, Compute compute) {
+    auto found = memo.find(op);
+    if (found == memo.end())
+      found = memo.try_emplace(op, compute()).first;
+    return found->second;
+  }
+
+  // Each slot's device-local factor along which the kernel is an
+  // independent chunk, for a slot that is one logical axis whole. Its
+  // stride within the axis is that of the factors after it, which are minor
+  // to it in the slot.
+  SmallVector<CarriedDigit> ordinaryKernelCarries(const KernelPart &part) {
+    DistributedKernelOp kernel = part.kernel;
+    SmallVector<Value> slots(kernel.getPartitioningAxes());
+    KernelReading reading = readingOf(part);
+    FailureOr<PhysicalMeshOp> mesh = resolveSymbolOpFromAttr<PhysicalMeshOp>(
+        kernel, reading.mesh.mesh.symbol);
+    assert(succeeded(mesh) && "a kernel's reading names its PhysicalMesh");
+
+    SmallVector<CarriedDigit> carries;
+    for (auto [slot, value] : llvm::enumerate(slots)) {
+      std::optional<unsigned> axis = wholeLogicalAxis(value, axisIndex);
+      if (!axis)
+        continue;
+      const SlotFactors &factors = part.slots[slot];
+      uint64_t stride = 1;
+      SmallVector<CarriedDigit> slotCarries;
+      for (size_t factor = factors.size(); factor-- > 0;) {
+        int64_t extent = factors[factor].extent;
+        if (factors[factor].kind == SlotFactor::Kind::DeviceLocal &&
+            extent >= 2 && fitsChunkAxis(*mesh, extent)) {
+          FailureOr<OwningOpRef<PhysicalMeshOp>> copy =
+              withChunkAxis(*mesh, extent);
+          assert(succeeded(copy) && "the chunk mesh's device count fits");
+          KernelReading onChunkAxis =
+              readingOnChunkAxis(reading, slot, factor, **copy);
+          if (!kernelChunkRejection(reading, onChunkAxis))
+            slotCarries.push_back({{ChunkClass::Kind::LogicalAxis, *axis},
+                                   stride,
+                                   (uint64_t)extent});
+        }
+        stride *= extent;
+      }
+      llvm::append_range(carries, llvm::reverse(slotCarries));
+    }
+    return carries;
+  }
+
+  // The kernel's reading at the part's slots.
+  static KernelReading readingOf(const KernelPart &part) {
+    DistributedKernelOp kernel = part.kernel;
+    SmallVector<Value> slots(kernel.getPartitioningAxes());
+    auto resolve = [&](Value slot) -> FailureOr<SlotFactors> {
+      return part.slots[llvm::find(slots, slot) - slots.begin()];
+    };
+    FailureOr<KernelReading> reading = meshFromKernel(kernel, resolve);
+    assert(succeeded(reading) && "a kernel whose part was read reads");
+    return std::move(*reading);
+  }
+
+  // The fixedPlanCarries of a fixed-plan unit's plan, chosen again at the
+  // unit's contract as the part's price chose it: the price keeps only its
+  // terms, and the search never reads carries. Units of other plans carry
+  // nothing.
+  std::vector<std::vector<UnitChunkDigit>> planCarries(const KernelPart &part) {
+    const CostCache::UnitEntry &unit = *part.cost.unit;
+    if (unit.source != CostCache::UnitEntry::Source::Fixed)
+      return std::vector<std::vector<UnitChunkDigit>>(unit.terms.size());
+    DistributedKernelOp kernel = part.kernel;
+    Operation *op = &kernel.getBody().front().front();
+    FailureOr<TermAssignment> contract = assignmentFromIR(op, readingOf(part));
+    assert(succeeded(contract) && "a priced unit's contract reads");
+    FailureOr<MaterializedPlan> plan = choosePlan(op, *contract);
+    assert(succeeded(plan) && "a priced unit's fixed plan is chosen again");
+    assert(isPricedPlan(*plan, unit, op->getContext()) &&
+           "the plan chosen again is the one the unit was priced by");
+    return fixedPlanCarries(*plan, *contract);
+  }
+
+#ifndef NDEBUG
+  // Whether `plan` is the fixed plan `unit` records: the same refined key and
+  // frontier string, and term by term the same kind and printed assignment,
+  // as KernelCostQuery::priceTerms records them.
+  static bool isPricedPlan(const MaterializedPlan &plan,
+                           const CostCache::UnitEntry &unit,
+                           MLIRContext *context) {
+    if (plan.plan.key != unit.key ||
+        plan.plan.frontierIndex != unit.frontierIndex ||
+        plan.plan.kinds.size() != unit.terms.size())
+      return false;
+    return llvm::all_of(
+        llvm::zip_equal(unit.terms, plan.plan.kinds, plan.plan.assignments),
+        [&](auto entry) {
+          auto [term, kind, assignment] = entry;
+          return term.kind == kind &&
+                 term.assignment == mlir::debugString(printTermAssignment(
+                                        context, assignment));
+        });
+  }
+#endif
+
+  // Whether `mesh` with a chunk axis of `extent` numbers no more devices than
+  // a mesh may (withChunkAxis' bound).
+  static bool fitsChunkAxis(PhysicalMeshOp mesh, int64_t extent) {
+    return mesh.getDeviceCount() <=
+           (uint64_t)std::numeric_limits<int32_t>::max() / (uint64_t)extent;
+  }
+
+  // Term `term`'s carries, at step `step`: each boundary digit named through
+  // the unit kernel's binding of that boundary tensor, and the rest private
+  // to the unit at `step`.
+  SmallVector<CarriedDigit> unitTermCarries(const KernelPart &part,
+                                            unsigned term, unsigned step) {
+    DistributedKernelOp kernel = part.kernel;
+    Block &body = kernel.getBody().front();
+    // A unit is a singleton kernel: its op reads the body's arguments.
+    Operation *op = &body.front();
+    auto found = unitCarries.find(kernel);
+    if (found == unitCarries.end())
+      found = unitCarries.try_emplace(kernel, planCarries(part)).first;
+    SmallVector<CarriedDigit> carries;
+    for (const UnitChunkDigit &digit : found->second[term]) {
+      std::optional<std::pair<unsigned, uint64_t>> named;
+      if (digit.boundary)
+        named = nameBoundaryDigit(kernel, op, *digit.boundary, digit.extent);
+      if (named)
+        carries.push_back({{ChunkClass::Kind::LogicalAxis, named->first},
+                           named->second,
+                           digit.extent});
+      else
+        carries.push_back({{ChunkClass::Kind::UnitPrivate, digit.lineage, step},
+                           1,
+                           digit.extent});
+    }
+    return carries;
+  }
+
+  // The logical axis and stride of the unit's boundary digit at `place`, of
+  // `extent`, through the kernel's binding of the boundary tensor; none when
+  // no logical axis of the binding holds it.
+  std::optional<std::pair<unsigned, uint64_t>>
+  nameBoundaryDigit(DistributedKernelOp kernel, Operation *op,
+                    const UnitChunkDigit::BoundaryPlace &place,
+                    uint64_t extent) {
+    Block &body = kernel.getBody().front();
+    FailureOr<distributed::Binding> binding;
+    RankedTensorType type;
+    if (place.position < op->getNumOperands()) {
+      auto argument = cast<BlockArgument>(op->getOperand(place.position));
+      binding = kernel.getBindingInfoForOperand(
+          kernel.getArgumentsMutable()[argument.getArgNumber()]);
+      type = cast<RankedTensorType>(argument.getType());
+    } else {
+      Value result = op->getResult(place.position - op->getNumOperands());
+      auto yielded = llvm::find(body.getTerminator()->getOperands(), result);
+      // A fixed plan is a chain to the unit's one output, which a unit
+      // kernel yields.
+      assert(yielded != body.getTerminator()->operand_end() &&
+             "a unit kernel yields its op's output");
+      binding = kernel.getBindingInfoForResult(
+          kernel->getResult(yielded - body.getTerminator()->operand_begin()));
+      type = cast<RankedTensorType>(result.getType());
+    }
+    assert(succeeded(binding) && "a kernel binds its arguments and results");
+    SmallVector<SmallVector<LogicalSpan>> spans = logicalSpans(
+        *binding, kernelRemainders(*binding, type.getShape()), axisIndex);
+    return nameDigit(spans[place.dimension], place.stride, extent);
+  }
+
+  // Each digit both layouts leave unheld at the same place, named by the same
+  // logical axis at the same stride on both sides.
+  SmallVector<CarriedDigit> collectiveCarries(const CollectivePart &part) {
+    DistributedCollectiveOp collective = part.collective;
+    FailureOr<std::pair<distributed::Binding, distributed::Binding>> bindings =
+        getCollectiveBindings(collective);
+    assert(succeeded(bindings) &&
+           "a collective whose layouts were read has bindings");
+    // A collective's types are local, so their extents are the dimensions'
+    // remainders past their factors, as collectiveLayouts reads them.
+    auto shapeOf = [](Type type) {
+      return cast<RankedTensorType>(type).getShape();
+    };
+    SmallVector<SmallVector<LogicalSpan>> inputSpans =
+        logicalSpans(bindings->first,
+                     shapeOf(collective.getInputObject().getType()), axisIndex);
+    SmallVector<SmallVector<LogicalSpan>> outputSpans = logicalSpans(
+        bindings->second, shapeOf(collective.getOutputType()), axisIndex);
+#ifndef NDEBUG
+    // A reduction group's axis was contracted by the kernel before it, so it
+    // is no digit of the tensor and never names a carried digit.
+    llvm::SmallDenseSet<unsigned> reduced;
+    for (TypedValue<LogicalMeshAxisType> axis :
+         resolveLogicalAxes(collective.getReductionGroups()))
+      if (auto found = axisIndex.find(axis); found != axisIndex.end())
+        reduced.insert(found->second);
+#endif
+
+    const TensorAssignment &input = part.layouts.input;
+    SmallVector<CarriedDigit> carries;
+    for (DigitPlace place : unmovedLocalDigits(input, part.layouts.output)) {
+      uint64_t stride = getDigitWeight(input, place);
+      uint64_t extent = getDigitExtent(input, place);
+      std::optional<std::pair<unsigned, uint64_t>> named =
+          nameDigit(inputSpans[place.dimension], stride, extent);
+      if (!named ||
+          named != nameDigit(outputSpans[place.dimension], stride, extent))
+        continue;
+      assert(!reduced.contains(named->first) &&
+             "no tensor digit lies on an axis the collective reduces over");
+      carries.push_back({{ChunkClass::Kind::LogicalAxis, named->first},
+                         named->second,
+                         extent});
+    }
+    return carries;
+  }
+
+  llvm::DenseMap<Operation *, const KernelPart *> kernels;
+  llvm::DenseMap<Operation *, const CollectivePart *> collectives;
+  llvm::DenseMap<Value, unsigned> axisIndex;
+  llvm::DenseMap<Operation *, SmallVector<CarriedDigit>> kernelCarries;
+  llvm::DenseMap<Operation *, SmallVector<CarriedDigit>> edgeCarries;
+  llvm::DenseMap<Operation *, std::vector<std::vector<UnitChunkDigit>>>
+      unitCarries;
+};
+
+} // namespace
+
+void assignCarries(EventList &events, const ProgramOrder &order,
+                   const LeafParts &parts, const DigitProgram &program) {
+  CarriesReader reader(parts, program);
+  for (Event &event : events.events)
+    event.carries = reader.carriesOf(event, order.steps[event.step]);
 }
 
 } // namespace mlir::enzyme::distributed::lns
