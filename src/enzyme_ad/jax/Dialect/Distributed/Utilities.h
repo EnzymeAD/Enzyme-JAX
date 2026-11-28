@@ -9,6 +9,7 @@
 #include "llvm/ADT/SetVector.h"
 
 #include <memory>
+#include <optional>
 
 namespace mlir::enzyme::distributed {
 
@@ -31,10 +32,30 @@ flattenNested(const ::llvm::SmallVector<::llvm::SmallVector<T>> &nested) {
 lookupSymbolInEnclosingScopes(::mlir::Operation *from,
                               ::mlir::FlatSymbolRefAttr symRef);
 
-// Whether the id strides of `physicalAxes` number their devices densely as
-// 0..count-1: in order of id stride, each axis's id stride is the product of
-// the extents of the axes before it. Extent-1 axes hold no digit and don't
-// count.
+// The first axis, in order of id stride, at which `physicalAxes` stop
+// numbering their devices densely: its position in `physicalAxes` and the id
+// stride a dense numbering would give it.
+struct DenseNumberingFault {
+  size_t axisIndex;
+  uint64_t expectedIdStride;
+};
+
+// Where `physicalAxes` fail to number their devices densely as 0..count-1, if
+// anywhere.
+//
+// The numbering is dense when, in order of id stride, each axis's id stride is
+// the product of the extents of the axes before it; this holds exactly when
+// every id in 0..count-1 names one device.
+// - Extent-1 axes hold no digit and don't count.
+// - Axes of equal id stride are walked in declaration order, so of two that
+//   share an id stride the later one is the fault.
+// - The product of the extents must fit in 64 bits; the PhysicalMesh verifier
+//   bounds it before calling this.
+std::optional<DenseNumberingFault>
+findDenseNumberingFault(::llvm::ArrayRef<PhysicalCommAxisType> physicalAxes);
+
+// Whether `physicalAxes` number their devices densely
+// (findDenseNumberingFault). The PhysicalMesh verifier requires it.
 bool numbersDevicesDensely(::llvm::ArrayRef<PhysicalCommAxisType> physicalAxes);
 
 // The number of devices on `physicalAxes`. Device-id arithmetic (explicit

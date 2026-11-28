@@ -262,14 +262,6 @@ module {
 
 // -----
 
-// Device ids 0, 2 on a single axis of id stride 2 aren't 0..N-1.
-module {
-  // expected-error @+1 {{expected the physical axes to number devices densely as 0..N-1}}
-  distributed.PhysicalMesh @m device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>]
-}
-
-// -----
-
 // The export needs the entry function @main.
 // expected-error @+1 {{expected a distributed.DistributedFunction named @main}}
 module {

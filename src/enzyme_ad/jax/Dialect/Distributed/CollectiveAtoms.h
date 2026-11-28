@@ -257,8 +257,8 @@ struct CollectiveResolutionError {
 // determinism.)
 //
 // `meshAxisTypes` is the module's physical mesh. Each physical factor's axis
-// is a GetPhysicalMeshAxes result of that mesh, and its result number, not its
-// type, names the mesh axis, since a mesh may repeat an axis type.
+// is a GetPhysicalMeshAxes result of that mesh, and its result number names
+// the mesh axis, as PhysicalCommAxisType::equivalent does.
 // `inputTile` and `outputTile` are the local tile shapes on either side. They
 // index independent axis spaces (InTile/OutTile) and need not have equal rank:
 // a collective may reshape, as when a gather's output has more dims than its

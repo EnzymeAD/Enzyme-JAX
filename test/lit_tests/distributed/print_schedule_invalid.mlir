@@ -31,5 +31,5 @@ module @negative_function_without_body {
   "distributed.DistributedFunction"() <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, function_type = () -> (), output_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, sym_name = "f"}> ({
   }) : () -> ()
   // expected-remark @below {{mesh digits}}
-  distributed.PhysicalMesh @mesh4 device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>]
+  distributed.PhysicalMesh @mesh4 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
 }

@@ -2,9 +2,12 @@
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/SymbolTable.h"
+#include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Threading.h"
 
 #include <limits>
 #include <string>
@@ -65,16 +68,44 @@ struct InsertPhysicalMeshPass
       return;
     }
 
-    // Assert that we read an actual PhysicalMeshOp from the configuration
-    // Relies on parsing into a block inserting at the back
-    PhysicalMeshOp meshOp = configBlock.empty()
-                                ? PhysicalMeshOp()
-                                : dyn_cast<PhysicalMeshOp>(configBlock.back());
+    // The whole block is spliced into the module below, so the configuration
+    // must be the one mesh that is verified and checked for a clash.
+    PhysicalMeshOp meshOp = llvm::hasSingleElement(configBlock)
+                                ? dyn_cast<PhysicalMeshOp>(configBlock.front())
+                                : PhysicalMeshOp();
     if (!meshOp) {
-      // technically we don't know if the last inserted op is the only op added,
-      // but that's fine for our purposes.
       moduleOp.emitError() << "insert-physical-mesh: configuration was not "
                               "exactly a PhysicalMeshOp";
+      signalPassFailure();
+      return;
+    }
+
+    // The configuration is a boundary nothing upstream has checked, and the
+    // pipeline may not verify after this pass, so the mesh is verified here.
+    // The verifier's diagnostic would point into the configuration string, so
+    // its message is captured and reported on the module instead.
+    std::string verifierMessage;
+    LogicalResult verified = success();
+    {
+      // The handler is registered on the shared context, and instances of this
+      // pass on sibling modules may run on other threads at the same time, so
+      // it takes only this thread's diagnostics and passes the rest on.
+      uint64_t verifyingThread = llvm::get_threadid();
+      ScopedDiagnosticHandler captureVerifier(
+          moduleOp.getContext(), [&](Diagnostic &diagnostic) {
+            if (llvm::get_threadid() != verifyingThread)
+              return failure();
+            if (verifierMessage.empty() &&
+                diagnostic.getSeverity() == DiagnosticSeverity::Error)
+              verifierMessage = diagnostic.str();
+            return success();
+          });
+      verified = mlir::verify(meshOp);
+    }
+    if (failed(verified)) {
+      moduleOp.emitError() << "insert-physical-mesh: the configured mesh is "
+                              "invalid: "
+                           << verifierMessage;
       signalPassFailure();
       return;
     }

@@ -869,11 +869,6 @@ struct DistributedToStablehloPass
     for (Attribute axisAttr : mesh->getAxesAttr())
       physicalAxes.push_back(
           cast<PhysicalCommAxisType>(cast<TypeAttr>(axisAttr).getValue()));
-    if (!numbersDevicesDensely(physicalAxes)) {
-      mesh->emitError() << "expected the physical axes to number devices "
-                           "densely as 0..N-1";
-      return signalPassFailure();
-    }
     uint64_t deviceCount = getDenseDeviceCount(physicalAxes);
 
     DistributedFunctionOp entry;

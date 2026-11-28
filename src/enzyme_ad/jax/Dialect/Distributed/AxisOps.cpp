@@ -3,7 +3,11 @@
 
 #include "mlir/IR/PatternMatch.h"
 
+#include "llvm/Support/MathExtras.h"
+
 #include <cmath>
+#include <cstdint>
+#include <limits>
 
 namespace mlir::enzyme::distributed {
 
@@ -17,15 +21,51 @@ uint64_t PhysicalMeshOp::getDeviceCount() {
 }
 
 LogicalResult PhysicalMeshOp::verify() {
+  SmallVector<PhysicalCommAxisType> physicalAxes;
   for (auto [idx, axisAttr] : llvm::enumerate(getAxesAttr())) {
     auto typeAttr = dyn_cast<TypeAttr>(axisAttr);
     if (!typeAttr) {
       return emitOpError() << "requires axes[" << idx << "] to be a TypeAttr";
     }
-    if (!isa<PhysicalCommAxisType>(typeAttr.getValue())) {
+    auto axisType = dyn_cast<PhysicalCommAxisType>(typeAttr.getValue());
+    if (!axisType) {
       return emitOpError() << "requires axes[" << idx
                            << "] to be a PhysicalCommAxisType attribute";
     }
+    if (axisType.getExtent() == 0) {
+      return emitOpError() << "requires axes[" << idx
+                           << "] to have a positive extent";
+    }
+    physicalAxes.push_back(axisType);
+  }
+
+  // The export writes the device count as a 32-bit mhlo.num_partitions, and
+  // on a dense mesh every id stride is below the device count, so this bound
+  // also keeps the id strides within their 32 bits. The product saturates, so
+  // one beyond 64 bits still exceeds the bound.
+  constexpr uint64_t kMaxDeviceCount = std::numeric_limits<int32_t>::max();
+  uint64_t deviceCount = 1;
+  for (PhysicalCommAxisType axis : physicalAxes)
+    deviceCount = llvm::SaturatingMultiply(deviceCount, axis.getExtent());
+  if (deviceCount > kMaxDeviceCount) {
+    return emitOpError() << "requires the product of the axis extents to be "
+                            "at most "
+                         << kMaxDeviceCount
+                         << ", the largest device count the export can number";
+  }
+
+  // Device-id arithmetic everywhere downstream (coordinate decoding, replica
+  // groups, permute tables, the export's device count) assumes the ids are
+  // exactly 0..N-1, each naming one device.
+  if (std::optional<DenseNumberingFault> fault =
+          findDenseNumberingFault(physicalAxes)) {
+    return emitOpError()
+           << "requires the axes to number devices densely as 0..N-1, but axes["
+           << fault->axisIndex << "] has id stride "
+           << physicalAxes[fault->axisIndex].getIdStride() << ", not "
+           << fault->expectedIdStride
+           << ", the product of the extents of the axes before it in order of "
+              "id stride";
   }
 
   auto verifyPerAxis = [&](ArrayAttr values, StringRef name,

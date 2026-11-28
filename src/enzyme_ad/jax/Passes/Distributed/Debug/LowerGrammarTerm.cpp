@@ -465,9 +465,6 @@ struct LowerGrammarTermPass
 
     PhysicalMeshOp mesh = getAssignmentMesh(term, *assignment);
     SmallVector<PhysicalCommAxisType> physicalAxes = getPhysicalAxes(mesh);
-    if (!numbersDevicesDensely(physicalAxes))
-      return mesh.emitError() << "expected the physical axes to number devices "
-                                 "densely as 0..N-1";
     uint64_t deviceCount = getDenseDeviceCount(physicalAxes);
 
     auto [inputElementTypes, outputElementTypes] = getElementTypes(term);

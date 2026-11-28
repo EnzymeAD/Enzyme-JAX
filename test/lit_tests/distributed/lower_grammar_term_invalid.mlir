@@ -382,21 +382,6 @@ func.func @negative_assignment_not_dictionary(%arg: !distributed.tensor<f32>) ->
   return %y : !distributed.tensor<f32>
 }
 // -----
-// The physical axes must number devices densely.
-!a4 = !distributed.logical_mesh_axis<4>
-!f4 = !axis.axis_factor<!a4, 4, 1>
-// expected-error@+1 {{expected the physical axes to number devices densely}}
-distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<2, 1>]
-func.func @negative_sparse_device_ids(%arg: !distributed.tensor<f32>) -> !distributed.tensor<f32> {
-  %a = distributed.LogicalMeshAxes 4 : !a4
-  %f = axis.factor %a : !distributed.logical_mesh_axis<4><4, 1>
-  %p = axis.product(%f : !f4)
-  %x = distributed.Tensor axes(%f : !f4) : !distributed.tensor<f32>
-  %t = distributed.GrammarTerm "test_scale"(%x) axes(%p : !axis.factor_group<4>) roles <([i])->([i]) {i=4}> {distributed.term_assignment = {mesh = @physical_mesh, digits = [array<i64: 0, 1, 2>, array<i64: 1, 1, 2>], inputs = [{dims = [array<i64: 2, 2>], layout = [array<i64: 0, 0>, array<i64: 0, 1>]}], outputs = [{dims = [array<i64: 2, 2>], layout = [array<i64: 0, 0>, array<i64: 0, 1>]}]}} : (!distributed.tensor<f32>) -> !distributed.term_output
-  %y = distributed.Tensor of %t axes(%f : !f4) : !distributed.tensor<f32>
-  return %y : !distributed.tensor<f32>
-}
-// -----
 // The assignment's dims must have the term's rank.
 !a4 = !distributed.logical_mesh_axis<4>
 !f4 = !axis.axis_factor<!a4, 4, 1>

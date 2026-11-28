@@ -8,9 +8,7 @@
 // positionally, so the groups it splits are the ones the reductions merge.
 // The 16-device meshes have two physical axes of two extent-2 digits each.
 // CHECKED prices every term through an AtomLedger in check mode, which fails
-// unless each merged assignment prices as its own positional key does. On a
-// mesh that doesn't number its devices densely the ledger keys terms
-// positionally instead, which the last cases show.
+// unless each merged assignment prices as its own positional key does.
 
 // One dft holding its two batch digits at five arrangements over the four
 // mesh digits: the local tile is the same at each, so one key.
@@ -543,93 +541,4 @@ func.func @same_key_swap_flip_holders(%arg: !distributed.tensor<f32>) {
       : (!distributed.tensor<f32>) -> !distributed.term_output
   %yt12 = distributed.Tensor of %t12 axes(%fi : !f2, %fj : !f2, %fl : !f2, %fk : !f64) : !distributed.tensor<f32>
   return
-}
-
-// -----
-
-// The same two placements on a mesh whose id strides overlap (<4, 2> and
-// <4, 1>: mesh digits 1 and 2 both decode as (id / 2) % 2), so the second
-// placement's two coordinates merge into one and its kernel costs less. The
-// keys still merge, but the ledger keys terms positionally on such a mesh:
-// it prices both placements and compares nothing.
-// CHECK: remark: atom key: group 0
-// CHECK-NEXT: remark: atom key: group 0
-// CHECKED: remark: atom ledger: term keys positional, the mesh doesn't number its devices densely
-// CHECKED-NEXT: remark: atom key: group 0: 2 assignments, priced apart
-// CHECKED-NEXT: remark: atom ledger: term misses 2 relayout form misses 0 relayout size misses 0 hits 0 checks 0
-!a2 = !distributed.logical_mesh_axis<2>
-!f2 = !axis.axis_factor<!a2, 2, 1>
-!a64 = !distributed.logical_mesh_axis<64>
-!f64 = !axis.axis_factor<!a64, 64, 1>
-distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 2>, !distributed.physical_comm_axis<4, 1>] {axis_bandwidths = [1.0e10, 2.0e10], axis_latencies = [1.0e-6, 2.0e-6]}
-func.func @positional_swap_flip_holders_non_dense_mesh(%arg: !distributed.tensor<f32>) {
-  %ai = distributed.LogicalMeshAxes 2 : !a2
-  %fi = axis.factor %ai : !distributed.logical_mesh_axis<2><2, 1>
-  %pi = axis.product(%fi : !f2)
-  %aj = distributed.LogicalMeshAxes 2 : !a2
-  %fj = axis.factor %aj : !distributed.logical_mesh_axis<2><2, 1>
-  %pj = axis.product(%fj : !f2)
-  %al = distributed.LogicalMeshAxes 2 : !a2
-  %fl = axis.factor %al : !distributed.logical_mesh_axis<2><2, 1>
-  %pl = axis.product(%fl : !f2)
-  %ak = distributed.LogicalMeshAxes 64 : !a64
-  %fk = axis.factor %ak : !distributed.logical_mesh_axis<64><64, 1>
-  %pk = axis.product(%fk : !f64)
-  %x = distributed.Tensor axes(%fi : !f2, %fj : !f2, %fl : !f2, %fk : !f64) : !distributed.tensor<f32>
-  %t03 = distributed.GrammarTerm "srt_swap"(%x) axes(%pi : !axis.factor_group<2>, %pj : !axis.factor_group<2>, %pl : !axis.factor_group<2>, %pk : !axis.factor_group<64>) roles <([i, j, k, l])->([i, j, k, l]) {i=2, j=2, k=2, l=64}> params {flip_dimensions = 2 : i64} {distributed.term_assignment = {
-      mesh = @physical_mesh, digits = [array<i64: 0, 2, 2>, array<i64: 0, 1, 2>, array<i64: 1, 2, 2>, array<i64: 1, 1, 2>],
-      inputs = [{dims = [array<i64: 2>, array<i64: 2>, array<i64: 2>, array<i64: 64>], layout = [array<i64: 1, 0>, array<i64>, array<i64>, array<i64: 2, 0>]}],
-      outputs = [{dims = [array<i64: 2>, array<i64: 2>, array<i64: 2>, array<i64: 64>], layout = [array<i64: 1, 0>, array<i64>, array<i64>, array<i64: 2, 0>]}]}}
-      : (!distributed.tensor<f32>) -> !distributed.term_output
-  %yt03 = distributed.Tensor of %t03 axes(%fi : !f2, %fj : !f2, %fl : !f2, %fk : !f64) : !distributed.tensor<f32>
-  %t12 = distributed.GrammarTerm "srt_swap"(%x) axes(%pi : !axis.factor_group<2>, %pj : !axis.factor_group<2>, %pl : !axis.factor_group<2>, %pk : !axis.factor_group<64>) roles <([i, j, k, l])->([i, j, k, l]) {i=2, j=2, k=2, l=64}> params {flip_dimensions = 2 : i64} {distributed.term_assignment = {
-      mesh = @physical_mesh, digits = [array<i64: 0, 2, 2>, array<i64: 0, 1, 2>, array<i64: 1, 2, 2>, array<i64: 1, 1, 2>],
-      inputs = [{dims = [array<i64: 2>, array<i64: 2>, array<i64: 2>, array<i64: 64>], layout = [array<i64>, array<i64: 1, 0>, array<i64: 2, 0>, array<i64>]}],
-      outputs = [{dims = [array<i64: 2>, array<i64: 2>, array<i64: 2>, array<i64: 64>], layout = [array<i64>, array<i64: 1, 0>, array<i64: 2, 0>, array<i64>]}]}}
-      : (!distributed.tensor<f32>) -> !distributed.term_output
-  %yt12 = distributed.Tensor of %t12 axes(%fi : !f2, %fj : !f2, %fl : !f2, %fk : !f64) : !distributed.tensor<f32>
-  return
-}
-
-// -----
-
-// A relayout moving one digit between dimensions on mesh digit 0, then on
-// mesh digit 1 of the same axis, on the overlapping mesh: a relayout's price
-// reads no device ids, so its keys keep their reductions there and the two
-// price as one, checked against their own forms.
-// CHECK: remark: atom key: group 0 form 0 payload 32
-// CHECK-NEXT: remark: atom key: group 0 form 0 payload 32
-// CHECKED: remark: atom ledger: term keys positional, the mesh doesn't number its devices densely
-// CHECKED-NEXT: remark: atom key: group 0: 2 assignments, one price
-// CHECKED-NEXT: remark: atom ledger: term misses 0 relayout form misses 1 relayout size misses 0 hits 1 checks 2
-!a4 = !distributed.logical_mesh_axis<4>
-!f4 = !axis.axis_factor<!a4, 4, 1>
-distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 2>, !distributed.physical_comm_axis<4, 1>] {axis_bandwidths = [1.0e10, 3.0e10], axis_latencies = [1.0e-6, 2.0e-6]}
-func.func @same_key_same_axis_relayout_non_dense_mesh(%arg: !distributed.tensor<f32>) -> !distributed.tensor<f32> {
-  %ai = distributed.LogicalMeshAxes 4 : !a4
-  %fi = axis.factor %ai : !distributed.logical_mesh_axis<4><4, 1>
-  %pi = axis.product(%fi : !f4)
-  %aj = distributed.LogicalMeshAxes 4 : !a4
-  %fj = axis.factor %aj : !distributed.logical_mesh_axis<4><4, 1>
-  %pj = axis.product(%fj : !f4)
-  %ak = distributed.LogicalMeshAxes 4 : !a4
-  %fk = axis.factor %ak : !distributed.logical_mesh_axis<4><4, 1>
-  %pk = axis.product(%fk : !f4)
-  %al = distributed.LogicalMeshAxes 4 : !a4
-  %fl = axis.factor %al : !distributed.logical_mesh_axis<4><4, 1>
-  %pl = axis.product(%fl : !f4)
-  %x = distributed.Tensor axes(%fi : !f4, %fj : !f4) : !distributed.tensor<f32>
-  %t0 = distributed.GrammarTerm "relayout"(%x) axes(%pi : !axis.factor_group<4>, %pj : !axis.factor_group<4>, %pk : !axis.factor_group<4>, %pl : !axis.factor_group<4>) roles <([i, j])->([k, l]) {i=4, j=4, k=4, l=4}> {distributed.term_assignment = {
-      mesh = @physical_mesh, digits = [array<i64: 0, 2, 2>, array<i64: 0, 1, 2>, array<i64: 1, 2, 2>, array<i64: 1, 1, 2>],
-      inputs = [{dims = [array<i64: 2, 2>, array<i64: 2, 2>], layout = [array<i64: 0, 0>, array<i64>, array<i64>, array<i64>]}],
-      outputs = [{dims = [array<i64: 2, 2>, array<i64: 2, 2>], layout = [array<i64: 1, 0>, array<i64>, array<i64>, array<i64>]}]}}
-      : (!distributed.tensor<f32>) -> !distributed.term_output
-  %y0 = distributed.Tensor of %t0 axes(%fk : !f4, %fl : !f4) : !distributed.tensor<f32>
-  %t1 = distributed.GrammarTerm "relayout"(%x) axes(%pi : !axis.factor_group<4>, %pj : !axis.factor_group<4>, %pk : !axis.factor_group<4>, %pl : !axis.factor_group<4>) roles <([i, j])->([k, l]) {i=4, j=4, k=4, l=4}> {distributed.term_assignment = {
-      mesh = @physical_mesh, digits = [array<i64: 0, 2, 2>, array<i64: 0, 1, 2>, array<i64: 1, 2, 2>, array<i64: 1, 1, 2>],
-      inputs = [{dims = [array<i64: 2, 2>, array<i64: 2, 2>], layout = [array<i64>, array<i64: 0, 0>, array<i64>, array<i64>]}],
-      outputs = [{dims = [array<i64: 2, 2>, array<i64: 2, 2>], layout = [array<i64>, array<i64: 1, 0>, array<i64>, array<i64>]}]}}
-      : (!distributed.tensor<f32>) -> !distributed.term_output
-  %y1 = distributed.Tensor of %t1 axes(%fk : !f4, %fl : !f4) : !distributed.tensor<f32>
-  return %y0 : !distributed.tensor<f32>
 }

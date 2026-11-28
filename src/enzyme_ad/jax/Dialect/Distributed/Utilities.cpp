@@ -76,21 +76,27 @@ Operation *lookupSymbolInEnclosingScopes(Operation *from,
   return nullptr;
 }
 
-bool numbersDevicesDensely(ArrayRef<PhysicalCommAxisType> physicalAxes) {
-  SmallVector<PhysicalCommAxisType> byIdStride(physicalAxes);
-  llvm::sort(byIdStride,
-             [](PhysicalCommAxisType lhs, PhysicalCommAxisType rhs) {
-               return lhs.getIdStride() < rhs.getIdStride();
-             });
+std::optional<DenseNumberingFault>
+findDenseNumberingFault(ArrayRef<PhysicalCommAxisType> physicalAxes) {
+  SmallVector<size_t> byIdStride =
+      llvm::to_vector(llvm::seq<size_t>(0, physicalAxes.size()));
+  llvm::stable_sort(byIdStride, [&](size_t lhs, size_t rhs) {
+    return physicalAxes[lhs].getIdStride() < physicalAxes[rhs].getIdStride();
+  });
   uint64_t count = 1;
-  for (PhysicalCommAxisType axis : byIdStride) {
+  for (size_t index : byIdStride) {
+    PhysicalCommAxisType axis = physicalAxes[index];
     if (axis.getExtent() == 1)
       continue;
     if (axis.getIdStride() != count)
-      return false;
+      return DenseNumberingFault{index, count};
     count *= axis.getExtent();
   }
-  return true;
+  return std::nullopt;
+}
+
+bool numbersDevicesDensely(ArrayRef<PhysicalCommAxisType> physicalAxes) {
+  return !findDenseNumberingFault(physicalAxes).has_value();
 }
 
 uint64_t getDenseDeviceCount(ArrayRef<PhysicalCommAxisType> physicalAxes) {
