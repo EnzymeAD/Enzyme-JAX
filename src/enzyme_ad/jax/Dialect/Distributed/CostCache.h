@@ -7,6 +7,7 @@
 #include "mlir/IR/MLIRContext.h"
 #include "llvm/ADT/StringMap.h"
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -139,10 +140,12 @@ public:
       // operand.
       std::optional<std::vector<Read>> reads;
       // A kind term's cut at its collectives (cutAtCollectives), emitted at
-      // its own assignment for a fixed plan's terms and for a segment plan
-      // the manifest was given (record-unit-entries); null for other terms,
-      // a sparse search answer's among them. Shared so that a cache hit
-      // doesn't copy them.
+      // its own assignment. Set for:
+      // - a fixed plan's terms;
+      // - a segment plan's terms, given or the sparse source's, in the
+      //   entries the manifest records (record-unit-entries).
+      // Null for other terms, a cached sparse entry's among them. Shared so
+      // that a cache hit doesn't copy them.
       std::shared_ptr<const std::vector<Piece>> pieces;
     };
     // Where the plan came from. An explored unit has no terms and no refined
@@ -175,6 +178,8 @@ public:
     std::optional<unsigned> level;
     // A sparse unit's segment plan, in formatSegmentPlan's form.
     std::shared_ptr<const std::string> segmentPlan;
+    // Set on a plan search's answer kept for the unit (keepSearchAnswer).
+    bool keptBySearch = false;
     // A guide or sparse unit's most mask digits replicated and most bytes
     // held per device, on a tensor of its plan other than its ends (PlanPeak,
     // lns::PricedPlan).
@@ -236,7 +241,15 @@ public:
   // relayouts are collectives, whose price depends on which physical axes they
   // cross.
   std::optional<UnitEntry> lookupUnit(llvm::StringRef key);
+  // Inserts `entry` unless `key` already holds one, which is kept.
   void insertUnit(llvm::StringRef key, UnitEntry entry);
+  // Inserts `entry`, a plan search's answer for the unit, replacing any entry
+  // already held under `key`, and counts it in numSearchAnswersKept.
+  void keepSearchAnswer(llvm::StringRef key, UnitEntry entry);
+  // How many unit entries plan searches in this context have kept. A unit
+  // whose entry a later solve-mode query finds not kept by a search, while
+  // this is nonzero, likely had its key changed after the search.
+  size_t numSearchAnswersKept() const { return searchAnswersKept; }
 
   // Term level: a key over a propagation key and a base-case assignment of it,
   // the backend and the target, to the base case's price (TermPricer).
@@ -264,8 +277,8 @@ public:
       // With an entry: per term of the manifested plan other than a relayout
       // (the second element of the tag), the index in `entry->terms` of the
       // term it was priced as. That is the term itself for a fixed plan, the
-      // term after the input end for a segment plan, and the run holding it
-      // for a guide plan.
+      // term after the plan's input ends for a segment plan, and the run
+      // holding it for a guide plan.
       std::map<int64_t, unsigned> pricedTerms;
     };
     std::vector<Unit> units;
@@ -296,6 +309,10 @@ private:
       std::lock_guard<std::mutex> lock(mutex);
       entries.try_emplace(key, std::move(entry));
     }
+    void replace(llvm::StringRef key, Entry entry) {
+      std::lock_guard<std::mutex> lock(mutex);
+      entries.insert_or_assign(key, std::move(entry));
+    }
   };
 
   Level<StructuralEntry> structural;
@@ -304,6 +321,7 @@ private:
   Level<std::shared_ptr<const Frontier>> collectiveFrontiers;
   Level<UnitEntry> units;
   Level<TermEntry> terms;
+  std::atomic<size_t> searchAnswersKept = 0;
   std::mutex recordsMutex;
   std::map<Operation *, ManifestedUnits> manifested;
   std::map<Operation *, SplicedCollectives> spliced;

@@ -427,6 +427,12 @@ public:
   // through the main one. Fails, with an error emitted, only on a
   // part-cache=check difference or a pricing fault (checkUnitPricing).
   FailureOr<LeafParts> answerParts(const Scored &scored);
+  // Under UnitPlans::Sparse: keeps each unit entry of `parts`, the answer
+  // `scored`'s parts as answerParts read them, in the cost cache under the
+  // unit's solve-mode key (KernelCostQuery::keepSparseAnswer), so that
+  // distributed-manifest-units in the same context lowers the plans the
+  // search priced.
+  void keepSparseAnswers(const Scored &scored, const LeafParts &parts);
   // What the finishing query's solves have done; all zero without
   // finishing.
   KernelCostQuery::GuideSolveStats finishSolves() const {

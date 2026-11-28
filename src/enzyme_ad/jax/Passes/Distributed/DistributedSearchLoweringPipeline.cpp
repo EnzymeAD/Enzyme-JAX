@@ -152,7 +152,7 @@ struct DistributedSearchLoweringPipelineOptions
   Option<int> budgetDoublings{
       *this, "unit-budget-doublings",
       llvm::cl::desc("Forwarded to distributed-manifest-units, which reads it "
-                     "under unit-plans=guide."),
+                     "under unit-plans=guide or sparse."),
       llvm::cl::init(1)};
   Option<std::string> segmentPlan{
       *this, "segment-plan",

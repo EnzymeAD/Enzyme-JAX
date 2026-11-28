@@ -1967,7 +1967,8 @@ struct DistributedSearchStrategiesPass
 
     if (dumpBest) {
       // Under unit-plans=guide, the search's solve options let the lowering
-      // read the plans the finishing phase solved.
+      // read the plans the finishing phase solved; under sparse, the plans
+      // the search kept for its answer.
       UnitLoweringOptions units{unitPlans, finishLevel, unitBudgetDoublings};
       bool pipelineOk;
       OwningOpRef<ModuleOp> clonedModule =

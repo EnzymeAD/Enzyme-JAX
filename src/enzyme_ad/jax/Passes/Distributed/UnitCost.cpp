@@ -488,6 +488,25 @@ void KernelCostQuery::setSparseArchive(lns::SparseArchive &archive) {
   sparse.archive = &archive;
 }
 
+void KernelCostQuery::keepSparseAnswer(DistributedKernelOp kernel,
+                                       const KernelReading &reading,
+                                       const CostCache::UnitEntry &entry) {
+  assert(unitPlans == UnitPlans::Sparse && sparse.archive &&
+         "only a search's sparse answers are kept");
+  assert(entry.source == CostCache::UnitEntry::Source::Sparse &&
+         entry.segmentPlan && "a kept answer has a segment plan");
+  // The search priced the unit at this reading, so its contract and
+  // fingerprint were built then. The archive isn't part of the key, so a
+  // solve-mode query, which has none, reads the entry at the same key.
+  Operation *op = &kernel.getBody().front().front();
+  FailureOr<TermAssignment> contract = assignmentFromIR(op, reading);
+  assert(succeeded(contract) && "a priced unit has a contract");
+  FailureOr<std::string> key = unitCacheKey(
+      kernel, *contract, setup, meshParams, unitPlans, guide, sparse);
+  assert(succeeded(key) && "a priced unit has a fingerprint");
+  getCostCache(kernel.getContext()).keepSearchAnswer(*key, entry);
+}
+
 FailureOr<CostCache::UnitEntry>
 KernelCostQuery::solveSparseUnit(Operation *op, const TermAssignment &contract,
                                  const ErrorCollector &errors) {

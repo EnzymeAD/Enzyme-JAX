@@ -543,24 +543,79 @@ guidePricedTerms(const PlacedFlatPlan &placed,
   return priced;
 }
 
-// The segment-plan option's plan: its text (formatSegmentPlan's form) and the
-// tie classes its skeleton is built with beside the rules' (impose-ties).
+// A segment plan to lower: the segment-plan option's or the sparse source's.
+// Its text (formatSegmentPlan's form) and the tie classes its skeleton is
+// built with beside the rules' (impose-ties; none for the sparse source).
 struct GivenSegmentPlan {
   StringRef text;
   SmallVector<SmallVector<unsigned>> imposedTies;
 };
+
+// `priced`, the pricing of `plan` of `skeleton`, as a sparse unit entry.
+CostCache::UnitEntry sparseEntry(const Skeleton &skeleton,
+                                 const SegmentPlan &plan,
+                                 lns::PricedPlan priced) {
+  CostCache::UnitEntry entry;
+  entry.source = CostCache::UnitEntry::Source::Sparse;
+  entry.terms = std::move(priced.terms);
+  entry.segmentPlan =
+      std::make_shared<const std::string>(formatSegmentPlan(skeleton, plan));
+  entry.peakReplication = priced.peakReplication;
+  entry.peakBytes = priced.peakBytes;
+  entry.latency = priced.cost;
+  return entry;
+}
+
+// Gives each term of `entry`, a sparse unit's entry priced without pieces,
+// the pieces of `priced`, its plan priced again with them. Fails, with an
+// error at `op`, when the two pricings differ in price, term count or a
+// term's kind or assignment. Both price the same plan, so a difference is a
+// pricing fault (for example a canonical atom key that prices differently
+// under another ledger's history). Without the agreement, the pieces would
+// not belong to the price the search chose the plan at.
+LogicalResult addPieces(Operation *op, CostCache::UnitEntry &entry,
+                        const lns::PricedPlan &priced) {
+  assert(entry.source == CostCache::UnitEntry::Source::Sparse &&
+         entry.segmentPlan && "the sparse source's entry has a segment plan");
+  auto disagree = [&] {
+    return op->emitError() << "distributed-manifest-units: the unit's sparse "
+                              "plan "
+                           << *entry.segmentPlan << " ";
+  };
+  if (!lns::pricesAgree(*entry.latency, priced.cost))
+    return disagree() << "is priced at " << *entry.latency
+                      << " ns by its source but " << priced.cost
+                      << " ns by the manifest";
+  if (entry.terms.size() != priced.terms.size())
+    return disagree() << "has " << entry.terms.size()
+                      << " terms by its source but " << priced.terms.size()
+                      << " by the manifest";
+  for (auto [index, term, repriced] :
+       llvm::enumerate(entry.terms, priced.terms))
+    if (term.kind != repriced.kind || term.assignment != repriced.assignment)
+      return disagree() << "prices its term " << index << " as " << term.kind
+                        << " at `" << term.assignment << "` by its source but "
+                        << repriced.kind << " at `" << repriced.assignment
+                        << "` by the manifest";
+  for (auto [term, repriced] : llvm::zip_equal(entry.terms, priced.terms))
+    term.pieces = repriced.pieces;
+  return success();
+}
 
 // Replaces `unit` as lowerPlan does, by the segment plan `given` at
 // `contract`, the contract of the unit's body op `op`, with the end relayouts
 // that move something. The plan is placed and lowered inside this function
 // because its terms live in its skeleton's derivation IR (PlacedSegmentPlan),
 // which dies on return. Fails, with an error at `op`, when the plan doesn't
-// fit the unit or its derivation isn't a chain.
+// fit the unit or its derivation isn't a chain, or when `record`'s entry
+// prices the plan otherwise (addPieces).
 //
 // A non-null `record` receives the plan priced with its pieces, as a sparse
 // entry, so that check-lowered-units can compare the unit's lowering with it.
 // The price is the segment pricer's, at no budget, through a ledger of the
-// unit's own.
+// unit's own. When `record` already holds the sparse source's entry for the
+// plan, that entry is kept and its terms take the pieces of this pricing, so
+// the check compares the lowering with the plan the search priced.
 LogicalResult manifestSegmentPlan(DistributedKernelOp unit, int64_t ordinal,
                                   Operation *op, const TermAssignment &contract,
                                   PhysicalMeshOp mesh,
@@ -599,17 +654,14 @@ LogicalResult manifestSegmentPlan(DistributedKernelOp unit, int64_t ordinal,
     if (failed(priced))
       return failure();
     assert(!priced->refused && "a placed plan's segments are legal");
-    CostCache::UnitEntry entry;
-    entry.source = CostCache::UnitEntry::Source::Sparse;
-    entry.terms = std::move(priced->terms);
-    entry.segmentPlan = std::make_shared<const std::string>(
-        formatSegmentPlan(*skeleton, *plan));
-    entry.peakReplication = priced->peakReplication;
-    entry.peakBytes = priced->peakBytes;
-    entry.latency = priced->cost;
-    record->entry = std::move(entry);
-    // A chain has one input end, which the pricer lists first.
-    record->pricedTerms = offsetPricedTerms(placed->materialized, 1);
+    if (record->entry) {
+      if (failed(addPieces(op, *record->entry, *priced)))
+        return failure();
+    } else
+      record->entry = sparseEntry(*skeleton, *plan, std::move(*priced));
+    // The pricer lists the input ends before the derivation's terms.
+    record->pricedTerms =
+        offsetPricedTerms(placed->materialized, skeleton->graph.numInputEnds());
   }
   return lowerPlan(unit, ordinal, mesh, placed->materialized,
                    getEndEdges(placed->enter, placed->leave));
@@ -645,15 +697,45 @@ FailureOr<FlatPlan> getGuidePlan(DistributedKernelOp unit,
   return plan;
 }
 
+// The sparse source: the segment plan text that `query`, in solve mode,
+// prices `unit` at, its slots read as `reading`. After a plan search in this
+// context it is the search's answer, which the search keeps under the unit's
+// key; otherwise it is the unit's first answer, which the query caches.
+// `cached` says which. Fails, with an error at the unit, when the unit can't
+// be priced or its budget (`budgetDoublings` below 0) is below its tile.
+// `priced` receives the entry.
+FailureOr<std::string>
+getSparsePlan(DistributedKernelOp unit, const KernelReading &reading,
+              KernelCostQuery &query, int budgetDoublings, bool &cached,
+              std::optional<CostCache::UnitEntry> &priced) {
+  KernelCost cost = query.price(unit, reading);
+  assert(cost.unit && "a derivation unit's price carries its entry");
+  if (cost.unit->refused)
+    return unit.emitError()
+           << "distributed-manifest-units: " << cost.rejection
+           << " (unit-budget-doublings=" << budgetDoublings << ")";
+  if (!cost.latency)
+    return unit.emitError()
+           << "distributed-manifest-units: the unit's sparse plan can't be "
+              "derived: "
+           << cost.rejection;
+  assert(cost.unit->source == CostCache::UnitEntry::Source::Sparse &&
+         cost.unit->segmentPlan && "a priced sparse unit has a segment plan");
+  cached = cost.cached;
+  std::string plan = *cost.unit->segmentPlan;
+  priced = std::move(cost.unit);
+  return plan;
+}
+
 // Replaces `unit`, the `ordinal`-th unit of the module, by its plan in program
 // form: `flatPlan` when set (given, or the guide source's), otherwise
-// `segmentPlan` when set, otherwise the fixed plan. `reading` gives the unit's
-// slots (meshFromKernel).
+// `segmentPlan` when set (given, or the sparse source's), otherwise the fixed
+// plan. `reading` gives the unit's slots (meshFromKernel).
 //
 // A non-null `record` receives the unit's priced entry and which of its terms
 // each manifested term was priced as: the fixed plan's entry when one was
-// cached, the guide source's (already in `record`), or the given segment
-// plan's, priced here. A given flat plan has none.
+// cached, the guide or sparse source's (already in `record`), or the given
+// segment plan's, priced here. A given flat plan has none.
 LogicalResult manifestUnit(DistributedKernelOp unit, int64_t ordinal,
                            const KernelReading &reading, const CostSetup &setup,
                            const MeshCostParams &meshParams,
@@ -796,21 +878,20 @@ struct ManifestUnitsPass
              "plans, which this pass cannot lower yet";
       return signalPassFailure();
     }
-    if (*source == UnitPlans::Sparse) {
-      emitError(units.front().getLoc())
-          << "distributed-manifest-units: not yet implemented: lowering the "
-             "units' sparse plans";
-      return signalPassFailure();
-    }
     FailureOr<CostSetup> setup = resolveCostSetup(getOperation());
     if (failed(setup))
       return signalPassFailure();
     MeshCostParams meshParams = meshCostParamsFromPhysicalMesh(setup->mesh);
-    // One query for every unit. Its solves share guide stores and path
-    // pricings through the context, with the plan search's among them.
-    std::optional<KernelCostQuery> guideQuery;
+    // One query for every unit. Through the context, a guide query's solves
+    // share guide stores and path pricings with the plan search's, and a
+    // sparse query reads the unit entries the search kept.
+    std::optional<KernelCostQuery> guideQuery, sparseQuery;
     if (*source == UnitPlans::Guide)
       guideQuery.emplace(*setup, meshParams, "", UnitPlans::Guide, guide);
+    if (*source == UnitPlans::Sparse)
+      sparseQuery.emplace(*setup, meshParams, "", UnitPlans::Sparse,
+                          GuideUnitOptions{},
+                          SparseUnitOptions{unitBudgetDoublings});
     CostCache::ManifestedUnits record;
     for (auto [ordinal, unit] : llvm::enumerate(units)) {
       FailureOr<KernelReading> reading = meshFromKernel(unit);
@@ -829,8 +910,30 @@ struct ManifestUnitsPass
         ++(cached ? numUnitsCached : numUnitsSolved);
         unitPlan = std::move(*solved);
       }
+      // Owns the text the sparse source's plan reads.
+      std::string sparseText;
+      std::optional<GivenSegmentPlan> unitSegmentPlan = givenSegmentPlan;
+      if (sparseQuery) {
+        bool cached = false;
+        FailureOr<std::string> derived =
+            getSparsePlan(unit, *reading, *sparseQuery, unitBudgetDoublings,
+                          cached, unitRecord.entry);
+        if (failed(derived))
+          return signalPassFailure();
+        ++(cached ? numUnitsCached : numUnitsSolved);
+        size_t kept = getCostCache(&getContext()).numSearchAnswersKept();
+        if (kept && !unitRecord.entry->keptBySearch)
+          unit.emitRemark()
+              << "distributed-manifest-units: a plan search in this context "
+                 "kept "
+              << kept
+              << " unit plans, but none under this unit's key, so it lowers "
+                 "a first answer";
+        sparseText = std::move(*derived);
+        unitSegmentPlan = GivenSegmentPlan{sparseText, {}};
+      }
       if (failed(manifestUnit(unit, ordinal, *reading, *setup, meshParams,
-                              unitPlan, givenSegmentPlan,
+                              unitPlan, unitSegmentPlan,
                               recordUnitEntries ? &unitRecord : nullptr)))
         return signalPassFailure();
     }

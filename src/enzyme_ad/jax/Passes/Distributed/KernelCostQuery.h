@@ -271,9 +271,12 @@ struct SparseUnitOptions {
   //   the query's last price. The unit level of the cache is bypassed, since
   //   an answer depends on what the deriver's ledger met before, so it is not
   //   a function of the unit cache key.
-  // - Null: solve mode, each unit's first answer from a deriver built for it
-  //   alone, so that the answer is a function of its unit cache key and is
-  //   cached there.
+  // - Null: solve mode, each unit read from the unit level of the cache. On
+  //   a miss the unit's first answer, from a deriver built for it alone, is
+  //   cached there; it is a function of the unit cache key. A plan search
+  //   earlier in the same context replaces the entry under each of its
+  //   answers' keys with the search's plan (keepSparseAnswer), which is not
+  //   a function of the key.
   lns::SparseArchive *archive = nullptr;
 };
 
@@ -385,7 +388,8 @@ double minimumMovePrice(const MeshCostParams &params);
 // - Explored: the cheapest explored plan at the unit's binding;
 // - Guide, solve mode: its guide store's solve at the query's links;
 // - Guide, frontier mode: its mask frontier's price at the query's links;
-// - Sparse, solve mode: its first answer from a deriver of its own;
+// - Sparse, solve mode: the plan a search in the same context kept under its
+//   key (keepSparseAnswer), else its first answer from a deriver of its own;
 // - Sparse, search mode: its answer from the search's archive.
 // All but frontier and search mode go through the unit level of the cache.
 //
@@ -450,6 +454,16 @@ public:
   // that the archive's answers are at its links. Set before the first price;
   // the archive must outlive the query's last price.
   void setSparseArchive(lns::SparseArchive &archive);
+  // In search mode under UnitPlans::Sparse: keeps `entry`, this query's price
+  // of the unit `kernel` whose slots `reading` gives, in the unit level of the
+  // cost cache under the key solve mode reads it at. A solve-mode query later
+  // in the same context (distributed-manifest-units) then reads the plan the
+  // search priced instead of deriving a first answer of its own. Any entry
+  // already held under that key (an earlier solve's first answer or an
+  // earlier search's answer) is replaced.
+  void keepSparseAnswer(DistributedKernelOp kernel,
+                        const KernelReading &reading,
+                        const CostCache::UnitEntry &entry);
   // The first failure, if any, of the check of a guide unit solved in solve
   // mode or of a sparse unit (`checkUnitPrices`). Such a failure is a fault of
   // the pricing itself rather than of the unit.

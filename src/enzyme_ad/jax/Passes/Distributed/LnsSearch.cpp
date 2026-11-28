@@ -1077,6 +1077,22 @@ FailureOr<LeafParts> Evaluator::answerParts(const Scored &scored) {
   return parts;
 }
 
+void Evaluator::keepSparseAnswers(const Scored &scored,
+                                  const LeafParts &parts) {
+  assert(archive && "only a sparse search keeps its answers");
+  AxisDecisions decisions =
+      leafBindingsOf(program, scored.plan, scored.binding, *factors);
+  LeafBindings view = leafBindingsView(decisions);
+  for (const KernelPart &part : parts.kernels) {
+    if (!part.cost.unit || !part.cost.unit->segmentPlan)
+      continue;
+    FailureOr<KernelReading> reading =
+        meshFromKernel(part.kernel, leafResolver(view));
+    assert(succeeded(reading) && "the answer's parts were read at its binding");
+    query.keepSparseAnswer(part.kernel, *reading, *part.cost.unit);
+  }
+}
+
 std::optional<std::pair<SparseQueryStats, SparseQueryStats>>
 Evaluator::getSparseStats() const {
   if (!archive)
@@ -1509,13 +1525,17 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
   bool feasible = !(*answer)->finalRecord().infeasible;
   // The answer's units as its final record priced them: under the guide as
   // finishing did, which its re-price left in the finishing part cache; under
-  // the sparse deriver as the search did.
+  // the sparse deriver as the search did. Search mode doesn't write the unit
+  // level of the cost cache, so the sparse answer's units are kept there for
+  // distributed-manifest-units.
   std::optional<llvm::json::Array> winnerUnits;
   if (((*evaluator)->finishes() || options.units.plans == UnitPlans::Sparse) &&
       feasible) {
     FailureOr<LeafParts> parts = (*evaluator)->answerParts(**answer);
     if (failed(parts))
       return failure();
+    if (options.units.plans == UnitPlans::Sparse)
+      (*evaluator)->keepSparseAnswers(**answer, *parts);
     winnerUnits.emplace();
     for (const KernelPart &part : parts->kernels)
       if (part.cost.unit)

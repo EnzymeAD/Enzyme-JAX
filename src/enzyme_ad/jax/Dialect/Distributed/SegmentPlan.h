@@ -100,6 +100,10 @@ struct SegmentGraph {
   // term's paired dimensions join (a relayout pairs every dimension). Read
   // only to propose plans; legality and price don't depend on it.
   SmallVector<PlanDigit> lineage;
+
+  unsigned numInputEnds() const {
+    return llvm::count_if(ends, [](const End &end) { return !end.isOutput; });
+  }
 };
 
 // A derivation of a unit, materialized and read as segments. It depends on

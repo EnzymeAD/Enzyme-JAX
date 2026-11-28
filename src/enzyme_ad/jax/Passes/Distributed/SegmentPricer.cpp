@@ -24,8 +24,7 @@ using Read = CostCache::UnitEntry::Read;
 std::vector<std::vector<Read>> itemReads(const Skeleton &skeleton) {
   const GeneralPlan &plan = skeleton.plan;
   const SegmentGraph &graph = skeleton.graph;
-  unsigned numInputEnds = llvm::count_if(
-      graph.ends, [](const SegmentGraph::End &end) { return !end.isOutput; });
+  unsigned numInputEnds = graph.numInputEnds();
   auto boundaryNode = [&](const SegmentGraph::End &end) {
     return DerivationTensorOp(plan.tensors[end.tensor]).getOperation();
   };

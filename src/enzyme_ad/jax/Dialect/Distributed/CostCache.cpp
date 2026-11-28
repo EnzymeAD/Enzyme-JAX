@@ -69,6 +69,11 @@ std::optional<CostCache::UnitEntry> CostCache::lookupUnit(llvm::StringRef key) {
 void CostCache::insertUnit(llvm::StringRef key, UnitEntry entry) {
   units.insert(key, std::move(entry));
 }
+void CostCache::keepSearchAnswer(llvm::StringRef key, UnitEntry entry) {
+  entry.keptBySearch = true;
+  units.replace(key, std::move(entry));
+  ++searchAnswersKept;
+}
 
 std::optional<CostCache::TermEntry> CostCache::lookupTerm(llvm::StringRef key) {
   return terms.lookup(key);
