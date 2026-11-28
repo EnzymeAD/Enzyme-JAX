@@ -510,7 +510,7 @@ def PerDeviceLoweringPass
     Option<"dumpShardyModules", "dump-shardy-modules", "bool", "false", "Print the Shardy module created for each distributed kernel">,
     Option<"dumpLoweredModules", "dump-lowered-modules", "bool", "false", "Print each kernel's module after Shardy lowering, for debugging">,
     Option<"checkLoweredUnits", "check-lowered-units", "bool", "false", "Debug check: fail when a manifested term is not lowered as its unit was priced (see the description). Needs the units' entries kept by distributed-manifest-units' record-unit-entries; a unit without one is skipped and counted. Default: false">,
-    Option<"mutateLoweredUnits", "mutate-lowered-units", "std::string", "\"\"", "Test only, with check-lowered-units: deliberately break what the check compares, to see it catch it. A comma-separated list of mutations, applied to the checked terms in order, one each: `lowering` negates the first result of the term's first run kernel, and `outside` makes that kernel read its first operand through a negate outside the term; `assignment` alters the term's priced assignment, `reads` the reads of its first priced piece, `kind` that piece's kind, `pieces` drops its last priced piece, `collective` alters its first priced collective's normal form and `run` its first priced run's text key; `glued` negates the first result of the module its first run holding folded glue was spliced from; `skip` leaves the term uncompared. A term without the piece a mutation needs (a guide run has no priced pieces) passes it on to the next. Default: empty (off)">
+    Option<"mutateLoweredUnits", "mutate-lowered-units", "std::string", "\"\"", "Test only, with check-lowered-units: deliberately break what the check compares, to see it catch it. A comma-separated list of mutations, applied to the checked terms in order, one each: `lowering` negates the first result of the term's first run kernel, and `outside` makes that kernel read its first operand through a negate outside the term; `assignment` alters the term's priced assignment, `reads` the reads of its first priced piece, `kind` that piece's kind, `pieces` drops its last priced piece, `outputs` alters the source of its first priced output, `collective` alters its first priced collective's normal form and `run` its first priced run's text key; `glued` negates the first result of the module its first run holding folded glue was spliced from; `skip` leaves the term uncompared. A term without the piece a mutation needs (a guide run has no priced pieces) passes it on to the next. Default: empty (off)">
   ];
   let statistics = [
     Statistic<"numTermsChecked", "terms-checked",
@@ -607,6 +607,8 @@ def PerDeviceLoweringPass
     - the term's lowered pieces (its run kernels and collectives, glue
       excluded) are, in order, of the entry's kinds and read the same term
       inputs, earlier pieces, copied constants and partition id;
+    - the term's outputs come from the entry's term inputs, pieces and
+      copied constants;
     - each run kernel's module, built and simplified as
       distributed-annotate-kernel-latency builds it, has the entry's text
       key, and each collective the entry's normal form. A run holding folded
@@ -2149,11 +2151,12 @@ def PrintPlanDigitsPass
     the module, with the sum of their times alone (lns::aloneSeconds):
 
       events
-        event <i>: kernel step <s>[ term <t>] seconds <ns> bytes <b> inputs [<j> ...] carries [<digit> ...]
-        event <i>: <kind> step <s>[ term <t>] chain <c> latency <ns> ns volume [<axis>:<bytes> ...] digits [<m> ...] after <j>|input carries [<digit> ...]
+        event <i>: kernel step <s>[ term <t>[ piece <p>]] seconds <ns> bytes <b> inputs [<j> ...] carries [<digit> ...]
+        event <i>: <kind> step <s>[ term <t>[ piece <p>]] chain <c> latency <ns> ns volume [<axis>:<bytes> ...] digits [<m> ...] after <j>|input carries [<digit> ...]
         events alone <ns> ns, sum of parts <ns> ns
 
-    where <s> is the step of the `order` lines, <t> a unit's term, <c> the
+    where <s> is the step of the `order` lines, <t> a unit's term, <p> the
+    piece of a communicating kind term the event is part of, <c> the
     position in the collective's chain, the volume lists the physical axes
     the step moves bytes on, and `after` names the event that supplies the
     data. `carries` lists the digits the event can be chunked along
@@ -2161,7 +2164,8 @@ def PrintPlanDigitsPass
     logical axis <a> at that stride within it, or `u<p>@s<s>x<extent>` for a
     class private to the unit of step <s>, named by its lowest plan digit
     <p>. Kernels and edges carry digits under any plan source; among units,
-    only the terms of fixed-plan units carry digits.
+    only the terms of fixed-plan units carry digits, and not a
+    communicating term's pieces.
     Times are nanoseconds. A remark `events match the sum of parts`
     follows when the two sums differ by at most half a nanosecond per
     communication event (the rounding of each step's price) plus 1e-9 of the
@@ -2202,7 +2206,7 @@ def PrintPlanDigitsPass
 
       rollout time <ns> ns, sum of parts <ns> ns
         model time <ns> ns critical [<i> ...]
-        op <i>: step <s>[ term <t>] start <ns> finish <ns> delay <ns> slices [<j>: <ns> ...][ delays [<a>@<g>:<ns> ...]]
+        op <i>: step <s>[ term <t>[ piece <p>]] start <ns> finish <ns> delay <ns> slices [<j>: <ns> ...][ delays [<a>@<g>:<ns> ...]]
         event <j>: start <ns> finish <ns> exposed <ns> owners [<a>@<g>:<fraction> ...]
         rollout critical [<i> ...]
 
@@ -2221,7 +2225,9 @@ def PrintPlanDigitsPass
     same events timed alone except that links take them in turn under the
     in-flight rule, and the events on its critical path, by event index; the
     `rollout critical` line gives the rollout's own critical path
-    (lns::CostRecord::criticalPath). Times are whole nanoseconds. An
+    (lns::CostRecord::criticalPath). Times are whole nanoseconds. A last
+    remark `rollout matches|is below|is above the sum of parts` compares the
+    time with the sum of parts, within the tolerance of `events`' check. An
     infeasible plan gives the remark `rollout infeasible: <reason>` instead.
 
     With `heuristics` (which needs a legal `plan` and a `binding`, else it is

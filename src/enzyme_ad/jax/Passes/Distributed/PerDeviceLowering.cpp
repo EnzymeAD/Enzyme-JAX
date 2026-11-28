@@ -939,6 +939,8 @@ struct SplicedTerm {
   // The term's per-device inputs: glue kernel results or the term kernel's
   // operands.
   SmallVector<Value> inputs;
+  // The term's per-device outputs, as its pieces produce them.
+  SmallVector<Value> outputs;
   // The number of reshapes and transposes around the term in glue kernels of
   // their own, which the check doesn't compare. Glue folded into a run is
   // compared with that run.
@@ -1634,9 +1636,9 @@ private:
                             [&](Value value) { return local.lookup(value); });
     SmallVector<Operation *> pieceOps;
     const RewrittenOp &last = foldAfter ? after.back() : *term;
-    local.map(last.op->getResults(),
-              spliceTerm(builder, kernel.getLoc(), pieces, termInputs, tag,
-                         pieceOps));
+    SmallVector<Value> termOutputs =
+        spliceTerm(builder, kernel.getLoc(), pieces, termInputs, tag, pieceOps);
+    local.map(last.op->getResults(), termOutputs);
     for (Operation *piece : pieceOps)
       if (isa<DistributedKernelOp>(piece))
         transposeCounts.lowered += countTransposes(piece);
@@ -1652,6 +1654,7 @@ private:
                               kernel.getContext(), term->assignment)),
                           std::move(pieceOps),
                           std::move(termInputs),
+                          std::move(termOutputs),
                           ops.size() - 1 - (foldBefore ? before.size() : 0) -
                               (foldAfter ? after.size() : 0),
                           {}};
@@ -1848,8 +1851,8 @@ public:
         assert(pricedIndex != manifested->pricedTerms.end() &&
                "a tagged term kernel stands for a priced term of its unit");
         CostCache::UnitEntry::Term priced = entry.terms[pricedIndex->second];
-        assert((collectivesOnly ? priced.kind == "run" && !priced.pieces
-                                : priced.kind == term->kind && priced.pieces) &&
+        assert((collectivesOnly ? priced.kind == "run" && !priced.cut
+                                : priced.kind == term->kind && priced.cut) &&
                "a fixed or segment plan's kind term records its pieces, a "
                "guide plan's run none");
         if (applyMutation(*term, priced))
@@ -1908,7 +1911,7 @@ private:
     StringRef mutation = mutations.front();
     // A guide run is compared by its collectives alone, which no mutation
     // but `skip` breaks.
-    if (!priced.pieces && mutation != "skip")
+    if (!priced.cut && mutation != "skip")
       return false;
     auto firstPiece = [&](auto isWanted) {
       return llvm::find_if(term.pieces, isWanted);
@@ -1916,8 +1919,11 @@ private:
     auto isRun = [](Operation *piece) {
       return isa<DistributedKernelOp>(piece);
     };
-    auto pricedPieces = [&] {
-      return std::make_shared<std::vector<RecordedPiece>>(*priced.pieces);
+    // A copy of the priced cut, whose pieces a mutation changes.
+    auto mutatedCut = [&] {
+      auto cut = std::make_shared<CostCache::UnitEntry::Cut>(*priced.cut);
+      priced.cut = cut;
+      return cut;
     };
     bool skip = false;
     if (mutation == "skip") {
@@ -1925,39 +1931,32 @@ private:
     } else if (mutation == "assignment") {
       priced.assignment += " (mutated)";
     } else if (mutation == "reads") {
-      auto pieces = pricedPieces();
-      pieces->front().reads.push_back(
+      mutatedCut()->pieces.front().reads.push_back(
           {RecordedRead::Kind::TermInput, /*index=*/99, 0, ""});
-      priced.pieces = std::move(pieces);
     } else if (mutation == "pieces") {
-      auto pieces = pricedPieces();
-      pieces->pop_back();
-      priced.pieces = std::move(pieces);
+      mutatedCut()->pieces.pop_back();
+    } else if (mutation == "outputs") {
+      mutatedCut()->outputs.front() = {RecordedRead::Kind::TermInput,
+                                       /*index=*/99, 0, ""};
     } else if (mutation == "kind") {
-      auto pieces = pricedPieces();
-      RecordedPiece &first = pieces->front();
+      RecordedPiece &first = mutatedCut()->pieces.front();
       first.kind = first.kind == RecordedPiece::Kind::Run
                        ? RecordedPiece::Kind::Collective
                        : RecordedPiece::Kind::Run;
-      priced.pieces = std::move(pieces);
     } else if (mutation == "collective") {
-      auto pieces = pricedPieces();
-      auto collective = llvm::find_if(*pieces, [](const RecordedPiece &piece) {
+      auto isCollective = [](const RecordedPiece &piece) {
         return piece.kind == RecordedPiece::Kind::Collective;
-      });
-      if (collective == pieces->end())
+      };
+      if (llvm::none_of(priced.cut->pieces, isCollective))
         return false;
-      collective->form += "(mutated)\n";
-      priced.pieces = std::move(pieces);
+      llvm::find_if(mutatedCut()->pieces, isCollective)->form += "(mutated)\n";
     } else if (mutation == "run") {
-      auto pieces = pricedPieces();
-      auto run = llvm::find_if(*pieces, [](const RecordedPiece &piece) {
+      auto isPricedRun = [](const RecordedPiece &piece) {
         return piece.kind == RecordedPiece::Kind::Run;
-      });
-      if (run == pieces->end())
+      };
+      if (llvm::none_of(priced.cut->pieces, isPricedRun))
         return false;
-      run->form += "(mutated)";
-      priced.pieces = std::move(pieces);
+      llvm::find_if(mutatedCut()->pieces, isPricedRun)->form += "(mutated)";
     } else if (mutation == "glued") {
       if (term.gluedRuns.empty())
         return false;
@@ -2012,7 +2011,7 @@ private:
     if (priced.assignment != term.assignment)
       mismatches.push_back("its assignment is " + term.assignment +
                            ", priced " + priced.assignment);
-    ArrayRef<RecordedPiece> pricedPieces = *priced.pieces;
+    ArrayRef<RecordedPiece> pricedPieces = priced.cut->pieces;
     if (term.pieces.size() != pricedPieces.size()) {
       mismatches.push_back(
           "it is lowered as " + std::to_string(term.pieces.size()) +
@@ -2073,13 +2072,22 @@ private:
                    : name + "'s normal form is\n" + *form + "priced\n" +
                          pricedPiece.form);
     }
+    std::optional<SmallVector<RecordedRead>> outputs =
+        sourcesOf(term, term.outputs, term.pieces.size());
+    if (!outputs)
+      mismatches.push_back("an output is a value from outside its term");
+    else if (!llvm::equal(*outputs, priced.cut->outputs))
+      mismatches.push_back("its outputs are " +
+                           describeRecordedReads(*outputs) + ", priced " +
+                           describeRecordedReads(priced.cut->outputs));
     return mismatches;
   }
 
-  // What piece `index` of `term` reads, as a unit entry records it; none
-  // when it reads a value from outside the term.
-  std::optional<SmallVector<RecordedRead>> readsOf(const SplicedTerm &term,
-                                                   size_t index) {
+  // Where each of `values` comes from as a unit entry records it, among
+  // `term`'s inputs, the results of its first `before` pieces and copied ops;
+  // none when one is a value from outside those.
+  std::optional<SmallVector<RecordedRead>>
+  sourcesOf(const SplicedTerm &term, ValueRange values, size_t before) {
     auto sourceOf = [&](Value value) -> std::optional<RecordedRead> {
       for (auto [input, inputValue] : llvm::enumerate(term.inputs))
         if (value == inputValue)
@@ -2089,7 +2097,7 @@ private:
       if (!producer)
         return std::nullopt;
       for (auto [earlier, piece] :
-           llvm::enumerate(ArrayRef(term.pieces).take_front(index))) {
+           llvm::enumerate(ArrayRef(term.pieces).take_front(before))) {
         auto collective = dyn_cast<DistributedCollectiveOp>(piece);
         if (producer == (collective ? getAwait(collective) : piece))
           return RecordedRead{RecordedRead::Kind::PieceOutput,
@@ -2102,7 +2110,20 @@ private:
                             describeCopiedOp(producer)};
       return std::nullopt;
     };
+    SmallVector<RecordedRead> sources;
+    for (Value value : values) {
+      std::optional<RecordedRead> source = sourceOf(value);
+      if (!source)
+        return std::nullopt;
+      sources.push_back(std::move(*source));
+    }
+    return sources;
+  }
 
+  // What piece `index` of `term` reads, as a unit entry records it; none
+  // when it reads a value from outside the term.
+  std::optional<SmallVector<RecordedRead>> readsOf(const SplicedTerm &term,
+                                                   size_t index) {
     Operation *piece = term.pieces[index];
     auto kernel = dyn_cast<DistributedKernelOp>(piece);
     Value collectiveInput =
@@ -2110,18 +2131,15 @@ private:
                : cast<DistributedCollectiveOp>(piece).getInputObject();
     ValueRange operands = kernel ? ValueRange(kernel.getArguments())
                                  : ValueRange(collectiveInput);
-    SmallVector<RecordedRead> reads;
-    for (Value operand : operands) {
-      std::optional<RecordedRead> read = sourceOf(operand);
-      if (!read)
-        return std::nullopt;
-      reads.push_back(std::move(*read));
-    }
+    std::optional<SmallVector<RecordedRead>> reads =
+        sourcesOf(term, operands, index);
+    if (!reads)
+      return std::nullopt;
     // A run reads the partition id in its body (spliceRun), and pricing lists
     // it last.
     if (kernel &&
         !kernel.getBody().front().getOps<stablehlo::PartitionIdOp>().empty())
-      reads.push_back({RecordedRead::Kind::PartitionId, 0, 0, ""});
+      reads->push_back({RecordedRead::Kind::PartitionId, 0, 0, ""});
     return reads;
   }
 
@@ -2224,13 +2242,14 @@ struct PerDeviceLoweringPass
     }
     for (StringRef mutation : mutations)
       if (!llvm::is_contained({"lowering", "assignment", "reads", "pieces",
-                               "kind", "collective", "run", "glued", "outside",
-                               "skip"},
+                               "outputs", "kind", "collective", "run", "glued",
+                               "outside", "skip"},
                               mutation)) {
         emitError(getOperation().getLoc())
             << "distributed-per-device-lowering: mutate-lowered-units lists "
-               "`lowering`, `assignment`, `reads`, `pieces`, `kind`, "
-               "`collective`, `run`, `glued`, `outside` and `skip`, not `"
+               "`lowering`, `assignment`, `reads`, `pieces`, `outputs`, "
+               "`kind`, `collective`, `run`, `glued`, `outside` and `skip`, "
+               "not `"
             << mutation << "`";
         return signalPassFailure();
       }

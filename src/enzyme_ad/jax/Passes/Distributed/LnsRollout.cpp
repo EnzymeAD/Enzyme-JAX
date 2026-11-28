@@ -439,7 +439,8 @@ eventOwners(const EventList &events, const ProgramOrder &order,
     const StepAxes &stepAxes = axes[event.step];
     bool edge = order.steps[event.step].kind == ProgramOrder::Step::Kind::Edge;
     assert((edge || event.term) &&
-           "communication belongs to an edge or a unit's relayout term");
+           "communication belongs to an edge, a unit's relayout term or a "
+           "kind term's collective piece");
 
     // Per owned mesh digit, its group, the group's share time on its link and
     // its owning axes.

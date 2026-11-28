@@ -500,8 +500,10 @@ public:
   // of its own. A non-null `parts` receives the parts read off the lowering,
   // and a non-null `kernelTextKeys` the text key (kernelTextKey) of each
   // kernel module priced, in order. A non-empty `dumpKernelModulesTo` writes
-  // each simplified module as `<dumpStem>-<unique>.mlir`. A non-null `pieces`
-  // receives the record of the cut's pieces. Fails with errors emitted.
+  // each simplified module as `<dumpStem>-<unique>.mlir`. A non-null
+  // `recordedCut` receives the record of the cut: each piece's reads, text key
+  // or normal form, price, and a run's bytes or a collective's steps, then the
+  // term's outputs. Fails with errors emitted.
   //
   // A non-null `loweringMesh` lowers one chunk of the term: it is the chunk
   // mesh (withChunkAxis) the term is lowered on in place of the setup's, on
@@ -513,17 +515,15 @@ public:
       const TermAssignment &assignment, llvm::StringRef dumpStem,
       SmallVector<Part, 4> *parts = nullptr,
       SmallVectorImpl<std::string> *kernelTextKeys = nullptr,
-      std::shared_ptr<const std::vector<CostCache::UnitEntry::Piece>> *pieces =
-          nullptr,
+      std::shared_ptr<const CostCache::UnitEntry::Cut> *recordedCut = nullptr,
       PhysicalMeshOp loweringMesh = {});
 
-  // The record lowerTerm gives of the pieces it cuts the base case of `entry`
-  // on `op` at `assignment` into (each run's text key and each collective's
-  // normal form), built without pricing, dumping or annotating anything.
-  // Fails with errors emitted.
-  FailureOr<std::shared_ptr<const std::vector<CostCache::UnitEntry::Piece>>>
-  termPieces(const GrammarKindEntry &entry, Operation *op,
-             const TermAssignment &assignment);
+  // The record lowerTerm gives of the cut of the base case of `entry` on `op`
+  // at `assignment`, without dumping its kernel modules. Fails with errors
+  // emitted.
+  FailureOr<std::shared_ptr<const CostCache::UnitEntry::Cut>>
+  termCut(const GrammarKindEntry &entry, Operation *op,
+          const TermAssignment &assignment);
 
   // The latency of a term of the non-relayout kind `entry` on `op` at
   // `assignment`, through its lowering (lowerTerm). A non-null `parts`
@@ -583,12 +583,14 @@ private:
                                PhysicalMeshOp mesh);
 
   // lowerTerm's price of `cut`, the cut of the term `op` lowered on `mesh`,
-  // with its `kernelTextKeys` and `pieces`. On a chunk mesh each collective is
-  // priced without its chunk-axis atoms (withoutChunkAxis).
-  FailureOr<double> priceCut(
-      TermPieces &cut, Operation *op, PhysicalMeshOp mesh,
-      llvm::StringRef dumpStem, SmallVectorImpl<std::string> *kernelTextKeys,
-      std::shared_ptr<const std::vector<CostCache::UnitEntry::Piece>> *pieces);
+  // with its `kernelTextKeys` and `recordedCut`. An empty `dumpStem` dumps no
+  // kernel module. On a chunk mesh each collective is priced without its
+  // chunk-axis atoms (withoutChunkAxis).
+  FailureOr<double>
+  priceCut(TermPieces &cut, Operation *op, PhysicalMeshOp mesh,
+           llvm::StringRef dumpStem,
+           SmallVectorImpl<std::string> *kernelTextKeys,
+           std::shared_ptr<const CostCache::UnitEntry::Cut> *recordedCut);
 
   // The cost of `kernel` at `reading`, lowered on `mesh`, when it is a term
   // kernel whose term communicates; none for any other kernel, which `lower`

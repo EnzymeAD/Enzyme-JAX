@@ -10,6 +10,7 @@
 #include "llvm/Support/FormatVariadic.h"
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/ChunkAxis.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/ComputeCost.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Lookup.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/TermLowering.h"
@@ -561,13 +562,15 @@ KernelCostQuery::sparseUnit(Operation *op, const DerivationUnit &unit,
   ++sparseStats.answers;
 
   // The archived entry keeps the price alone; the terms, with their
-  // relayouts' steps, come from pricing its plan again through the deriver's
-  // ledger, which knows every atom.
+  // relayouts' steps and kind terms' pieces, which the rollout times, come
+  // from pricing its plan again through the deriver's ledger, which knows
+  // every atom.
   lns::SparseDeriver &deriver = archive->getDeriver();
   const Skeleton &skeleton = deriver.skeleton(unit, (*answer)->skeleton);
   SegmentPlan plan = archive->planFor(unit, **answer);
-  FailureOr<lns::PricedPlan> priced = deriver.pricer().price(
-      unit, skeleton, plan.layouts, budget, /*withSteps=*/true);
+  FailureOr<lns::PricedPlan> priced =
+      deriver.pricer().price(unit, skeleton, plan.layouts, budget,
+                             /*withSteps=*/true, /*withPieces=*/true);
   if (failed(priced))
     return failure();
   std::string planText = formatSegmentPlan(skeleton, plan);
@@ -667,9 +670,9 @@ KernelCostQuery::priceTerms(Operation *op, const MaterializedPlan &materialized,
       assert(kindEntry && "a plan's terms are of registered kinds");
       std::string dumpStem = "unit-" + unitKey.substr(0, 12).str() + "-term" +
                              std::to_string(index);
-      FailureOr<double> latency = lowerTerm(
-          *kindEntry, loweringOp, assignment, dumpStem,
-          /*parts=*/nullptr, /*kernelTextKeys=*/nullptr, &term.pieces);
+      FailureOr<double> latency =
+          lowerTerm(*kindEntry, loweringOp, assignment, dumpStem,
+                    /*parts=*/nullptr, /*kernelTextKeys=*/nullptr, &term.cut);
       if (failed(latency))
         return failure();
       term.latency = *latency;
@@ -762,25 +765,19 @@ std::string getKindName(Operation *op) {
   return op->getName().getStringRef().str();
 }
 
-// The record of `cut`'s pieces, given the normal form of each collective and
-// the text key of each run, each in piece order.
-std::vector<CostCache::UnitEntry::Piece>
-recordPieces(const TermPieces &cut, ArrayRef<std::string> forms,
-             ArrayRef<std::string> keys) {
-  using Piece = CostCache::UnitEntry::Piece;
-  std::vector<Piece> pieces;
-  const std::string *nextForm = forms.begin(), *nextKey = keys.begin();
-  for (const TermPiece &piece : cut.pieces) {
-    bool isRun = std::holds_alternative<TermPiece::Run>(piece.content);
-    Piece &recorded = pieces.emplace_back();
-    recorded.kind = isRun ? Piece::Kind::Run : Piece::Kind::Collective;
-    llvm::transform(piece.reads, std::back_inserter(recorded.reads),
-                    recordSource);
-    recorded.form = isRun ? *nextKey++ : *nextForm++;
+// The per-device bytes of `kernel`'s @kernel arguments and results, a run's
+// local tensors, the partition id among them.
+double runTouchedBytes(ModuleOp kernel) {
+  auto function = kernel.lookupSymbol<func::FuncOp>("kernel");
+  FunctionType type = function.getFunctionType();
+  double bytes = 0;
+  for (Type value :
+       llvm::concat<const Type>(type.getInputs(), type.getResults())) {
+    std::optional<double> tensorBytes = staticTensorBytes(value);
+    assert(tensorBytes && "a run's local types are static and sized");
+    bytes += *tensorBytes;
   }
-  assert(nextForm == forms.end() && nextKey == keys.end() &&
-         "one form per collective and one key per run");
-  return pieces;
+  return bytes;
 }
 
 } // namespace
@@ -789,7 +786,7 @@ FailureOr<double> KernelCostQuery::lowerTerm(
     const GrammarKindEntry &entry, Operation *op,
     const TermAssignment &assignment, llvm::StringRef dumpStem,
     SmallVector<Part, 4> *parts, SmallVectorImpl<std::string> *kernelTextKeys,
-    std::shared_ptr<const std::vector<CostCache::UnitEntry::Piece>> *pieces,
+    std::shared_ptr<const CostCache::UnitEntry::Cut> *recordedCut,
     PhysicalMeshOp loweringMesh) {
   assert(!(loweringMesh && parts) && "a chunk's lowering reads no parts");
   PhysicalMeshOp mesh = loweringMesh ? loweringMesh : setup.mesh;
@@ -805,25 +802,31 @@ FailureOr<double> KernelCostQuery::lowerTerm(
     *parts = std::move(*emitted);
   }
   TermPieces cut = cutAtCollectives(std::move(*lowered), Placement::Latest);
-  return priceCut(cut, op, mesh, dumpStem, kernelTextKeys, pieces);
+  return priceCut(cut, op, mesh, dumpStem, kernelTextKeys, recordedCut);
 }
 
 FailureOr<double> KernelCostQuery::priceCut(
     TermPieces &cut, Operation *op, PhysicalMeshOp mesh,
     llvm::StringRef dumpStem, SmallVectorImpl<std::string> *kernelTextKeys,
-    std::shared_ptr<const std::vector<CostCache::UnitEntry::Piece>> *pieces) {
+    std::shared_ptr<const CostCache::UnitEntry::Cut> *recordedCut) {
+  using Piece = CostCache::UnitEntry::Piece;
   SmallVector<PhysicalCommAxisType> physicalAxes = getPhysicalAxes(mesh);
   std::optional<size_t> chunkAxis = getChunkAxis(mesh);
-  SmallVector<std::string> forms, keys;
-  auto priceKernel = [&](ModuleOp kernel) -> FailureOr<double> {
+  // Filled per piece as it is priced, kinds and reads last.
+  std::vector<Piece> recorded(recordedCut ? cut.pieces.size() : 0);
+  // The latency of `kernel` simplified, with its text key in `key`.
+  auto priceKernel = [&](ModuleOp kernel,
+                         std::string &key) -> FailureOr<double> {
     if (failed(simplifier(kernel)))
       return failure();
-    if (!dumpKernelModulesTo.empty() &&
+    if (!dumpStem.empty() && !dumpKernelModulesTo.empty() &&
         failed(dumpKernelModule(op, kernel, dumpKernelModulesTo, dumpStem)))
       return failure();
+    SmallVector<std::string, 1> keys;
     FailureOr<double> latency = annotatedLatency(kernel, &keys);
+    key = std::move(keys.back());
     if (kernelTextKeys)
-      kernelTextKeys->push_back(keys.back());
+      kernelTextKeys->push_back(key);
     return latency;
   };
 
@@ -836,7 +839,7 @@ FailureOr<double> KernelCostQuery::priceCut(
   // - a collective that can't be planned fails the term before any run is
   //   simplified, dumped or recorded in `kernelTextKeys`.
   double total = 0;
-  for (TermPiece &piece : cut.pieces) {
+  for (auto [index, piece] : llvm::enumerate(cut.pieces)) {
     auto *collective = std::get_if<TermPiece::Collective>(&piece.content);
     if (!collective)
       continue;
@@ -854,50 +857,57 @@ FailureOr<double> KernelCostQuery::priceCut(
              << "the " << getKindName(op)
              << " term's collective can't be planned: " << priced.unplannable;
     total += *priced.cost;
-    if (pieces)
-      forms.push_back(describeNormalizedCollective(*form));
+    if (recordedCut) {
+      recorded[index].form = describeNormalizedCollective(*form);
+      recorded[index].latency = *priced.cost;
+      recorded[index].steps = std::move(priced.steps);
+    }
   }
-  for (TermPiece &piece : cut.pieces) {
+  for (auto [index, piece] : llvm::enumerate(cut.pieces)) {
     auto *run = std::get_if<TermPiece::Run>(&piece.content);
     if (!run)
       continue;
-    FailureOr<double> latency = priceKernel(*run->kernel);
+    std::string key;
+    FailureOr<double> latency = priceKernel(*run->kernel, key);
     if (failed(latency))
       return failure();
     total += *latency;
+    if (recordedCut) {
+      recorded[index].form = std::move(key);
+      recorded[index].latency = *latency;
+      recorded[index].touchedBytes = runTouchedBytes(*run->kernel);
+    }
   }
-  if (pieces)
-    *pieces = std::make_shared<const std::vector<CostCache::UnitEntry::Piece>>(
-        recordPieces(cut, forms, keys));
+  if (!recordedCut)
+    return total;
+  for (auto [piece, record] : llvm::zip_equal(cut.pieces, recorded)) {
+    record.kind = std::holds_alternative<TermPiece::Run>(piece.content)
+                      ? Piece::Kind::Run
+                      : Piece::Kind::Collective;
+    llvm::transform(piece.reads, std::back_inserter(record.reads),
+                    recordSource);
+  }
+  auto cutRecord = std::make_shared<CostCache::UnitEntry::Cut>();
+  cutRecord->pieces = std::move(recorded);
+  llvm::transform(cut.outputs, std::back_inserter(cutRecord->outputs),
+                  recordSource);
+  *recordedCut = std::move(cutRecord);
   return total;
 }
 
-FailureOr<std::shared_ptr<const std::vector<CostCache::UnitEntry::Piece>>>
-KernelCostQuery::termPieces(const GrammarKindEntry &entry, Operation *op,
-                            const TermAssignment &assignment) {
+FailureOr<std::shared_ptr<const CostCache::UnitEntry::Cut>>
+KernelCostQuery::termCut(const GrammarKindEntry &entry, Operation *op,
+                         const TermAssignment &assignment) {
   FailureOr<LoweredTerm> lowered =
       lowerTermPerDevice(entry, op, assignment, setup.mesh);
   if (failed(lowered))
     return failure();
   TermPieces cut = cutAtCollectives(std::move(*lowered), Placement::Latest);
-  SmallVector<PhysicalCommAxisType> physicalAxes = getPhysicalAxes(setup.mesh);
-  SmallVector<std::string> forms, keys;
-  for (TermPiece &piece : cut.pieces) {
-    if (auto *run = std::get_if<TermPiece::Run>(&piece.content)) {
-      if (failed(simplifier(*run->kernel)))
-        return failure();
-      keys.push_back(kernelTextKey(*setup.backend, setup.target, *run->kernel));
-      continue;
-    }
-    std::string reason;
-    std::optional<NormalizedCollective> form =
-        normalizeCollective(std::get<TermPiece::Collective>(piece.content).op,
-                            physicalAxes, reason);
-    assert(form && "a lowering emits atomic collectives, which normalize");
-    forms.push_back(describeNormalizedCollective(*form));
-  }
-  return std::make_shared<const std::vector<CostCache::UnitEntry::Piece>>(
-      recordPieces(cut, forms, keys));
+  std::shared_ptr<const CostCache::UnitEntry::Cut> recordedCut;
+  if (failed(priceCut(cut, op, setup.mesh, /*dumpStem=*/"",
+                      /*kernelTextKeys=*/nullptr, &recordedCut)))
+    return failure();
+  return recordedCut;
 }
 
 std::optional<KernelCost>
@@ -931,7 +941,7 @@ KernelCostQuery::priceCommunicatingTermKernel(DistributedKernelOp kernel,
   FailureOr<double> latency = priceCut(cut, term, mesh,
                                        /*dumpStem=*/"term-kernel",
                                        /*kernelTextKeys=*/nullptr,
-                                       /*pieces=*/nullptr);
+                                       /*recordedCut=*/nullptr);
   if (failed(latency))
     return rejected();
   return KernelCost{*latency, "", /*cached=*/false};

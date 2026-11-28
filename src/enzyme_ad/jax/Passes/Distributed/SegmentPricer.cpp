@@ -147,11 +147,9 @@ struct SegmentPricer::SkeletonState {
     // The tensors' digits don't depend on the holdings, so one serves every
     // plan.
     std::optional<double> allLocalPrice;
-    // Its pieces at each assignment asked (piecesOf), by the assignment
-    // printed.
-    std::map<std::string,
-             std::shared_ptr<const std::vector<CostCache::UnitEntry::Piece>>>
-        pieces;
+    // Its cut at each assignment asked (cutOf), by the assignment printed.
+    std::map<std::string, std::shared_ptr<const CostCache::UnitEntry::Cut>>
+        cuts;
   };
   SmallVector<TermInfo> terms;
   DenseMap<Operation *, unsigned> tensorIndex;
@@ -540,17 +538,17 @@ FailureOr<double> SegmentPricer::priceAtom(
   return price;
 }
 
-FailureOr<std::shared_ptr<const std::vector<CostCache::UnitEntry::Piece>>>
-SegmentPricer::piecesOf(const Atom &atom, const std::string &assignment) {
-  auto &pieces = atom.info->pieces[assignment];
-  if (!pieces) {
-    auto emitted = query.termPieces(*atom.info->entry, atom.info->loweringOp,
-                                    atom.assignment);
+FailureOr<std::shared_ptr<const CostCache::UnitEntry::Cut>>
+SegmentPricer::cutOf(const Atom &atom, const std::string &assignment) {
+  auto &cut = atom.info->cuts[assignment];
+  if (!cut) {
+    auto emitted = query.termCut(*atom.info->entry, atom.info->loweringOp,
+                                 atom.assignment);
     if (failed(emitted))
       return failure();
-    pieces = std::move(*emitted);
+    cut = std::move(*emitted);
   }
-  return pieces;
+  return cut;
 }
 
 FailureOr<PricedPlan> SegmentPricer::price(const DerivationUnit &unit,
@@ -613,12 +611,11 @@ FailureOr<PricedPlan> SegmentPricer::price(const DerivationUnit &unit,
         term.assignment =
             mlir::debugString(printTermAssignment(context, atom.assignment));
       if (withPieces && atom.info && !atom.isRelayout) {
-        FailureOr<
-            std::shared_ptr<const std::vector<CostCache::UnitEntry::Piece>>>
-            pieces = piecesOf(atom, term.assignment);
-        if (failed(pieces))
+        FailureOr<std::shared_ptr<const CostCache::UnitEntry::Cut>> cut =
+            cutOf(atom, term.assignment);
+        if (failed(cut))
           return failure();
-        term.pieces = std::move(*pieces);
+        term.cut = std::move(*cut);
       }
       term.placement = describeSides(atom.assignment);
     }

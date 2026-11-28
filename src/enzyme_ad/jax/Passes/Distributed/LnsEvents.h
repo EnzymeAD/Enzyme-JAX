@@ -93,11 +93,12 @@ std::vector<StepAxes> stepAxes(const ProgramOrder &order,
 // moves `touchedBytes` through its memory.
 struct KernelEvent {
   // Nanoseconds the kernel holds the device: its KernelCostQuery latency, or
-  // one term's for a unit. The machine's time unit is nanoseconds throughout.
+  // one term's or piece's for a unit. The machine's time unit is nanoseconds
+  // throughout.
   double seconds;
   // The kernel's per-device operand and result bytes. A unit's dft and
   // twiddle terms, or a guide plan's runs, are each charged the whole unit
-  // kernel's.
+  // kernel's; a piece of a communicating term its own run's.
   double touchedBytes;
   // The events whose outputs it reads, in its step's input order; none for
   // program inputs.
@@ -169,6 +170,9 @@ struct Event {
   // (CostCache::UnitEntry::terms).
   std::optional<unsigned> term;
   std::variant<KernelEvent, CommEvent> body;
+  // For a communicating kind term, the index of its piece the event is part
+  // of (CostCache::UnitEntry::Cut::pieces).
+  std::optional<unsigned> piece = {};
   // The digits it can be chunked along. boundEvents leaves them empty, and
   // assignCarries (ChunkClasses.h) fills them.
   llvm::SmallVector<CarriedDigit> carries = {};
@@ -208,12 +212,22 @@ double roundsOnAxis(const Machine &machine, const CommEvent &comm,
 // sparse plan, and `machine` is built from the same module. Each kernel and
 // edge step expands as follows:
 //  - a kernel: one kernel event;
-//  - a unit: its plan's terms in order, dft and twiddle terms (a guide plan's
-//    runs) as kernel events and relayout terms as their plans' steps. Under a
-//    fixed or guide plan each term reads the one before; under a sparse plan
-//    each reads the operands and earlier terms it names
+//  - a unit: its plan's terms in order, kind terms (a guide plan's runs) as
+//    kernel events except as below, and relayout terms as their plans' steps.
+//    Under a fixed or guide plan each term reads the one before; under a sparse
+//    plan each reads the operands and earlier terms it names
 //    (CostCache::UnitEntry::Term::reads), and a unit with several unread
 //    terms ends in a kernel event of no time reading them;
+//  - within a unit, a kind term whose recorded cut
+//    (CostCache::UnitEntry::Term::cut) holds a collective: its pieces in
+//    emission order, runs as kernel events and collectives as their plans'
+//    steps. The lowered program emits such a collective at function level,
+//    like an edge's, so it takes a link and other work can run beside it.
+//    A piece waits on what it reads: the term's inputs for a term input, an
+//    earlier piece's events for its result, nothing for the partition id or
+//    a copied op. Alone, the term's events take its price up to each step's
+//    rounding. The search's estimates (OpEstimate) and charges see the term
+//    as one term at the sum of its pieces' prices;
 //  - an edge with a collective part: its plan's steps in chain order;
 //  - an edge without one, an identity: nothing; its readers read its input;
 //  - `end`: a kernel event of no time and no bytes reading main's results.

@@ -1,6 +1,7 @@
 // RUN: enzymexlamlir-opt --verify-diagnostics --mlir-print-op-on-diagnostic=false --distributed-print-kernel-costs --distributed-manifest-units=record-unit-entries=true --refine-partitioning-slots "--distributed-per-device-lowering=check-lowered-units=true mutate-lowered-units=lowering,assignment,reads" %s -o /dev/null
 // RUN: not enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --distributed-print-kernel-costs --distributed-manifest-units=record-unit-entries=true --refine-partitioning-slots "--distributed-per-device-lowering=check-lowered-units=true mutate-lowered-units=collective" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=COLLECTIVE
 // RUN: not enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --distributed-print-kernel-costs --distributed-manifest-units=record-unit-entries=true --refine-partitioning-slots "--distributed-per-device-lowering=check-lowered-units=true mutate-lowered-units=pieces" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=PIECES
+// RUN: not enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --distributed-print-kernel-costs --distributed-manifest-units=record-unit-entries=true --refine-partitioning-slots "--distributed-per-device-lowering=check-lowered-units=true mutate-lowered-units=outputs" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=OUTPUTS
 // RUN: not enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --distributed-print-kernel-costs --distributed-manifest-units=record-unit-entries=true --refine-partitioning-slots "--distributed-per-device-lowering=check-lowered-units=true mutate-lowered-units=kind" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=KIND
 // RUN: not enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --distributed-print-kernel-costs --distributed-manifest-units=record-unit-entries=true --refine-partitioning-slots "--distributed-per-device-lowering=check-lowered-units=true mutate-lowered-units=outside" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=OUTSIDE
 // RUN: not enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --distributed-print-kernel-costs --distributed-manifest-units=record-unit-entries=true --refine-partitioning-slots "--distributed-per-device-lowering=check-lowered-units=true mutate-lowered-units=skip" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SKIP
@@ -19,6 +20,7 @@
 // - the first run holding folded glue, in the module it was spliced from, by
 //   more than reshapes and transposes (glued);
 // - the first term's priced piece count (pieces);
+// - the source of the first term's first priced output (outputs);
 // - the first term's first priced piece's kind (kind);
 // - what the first run kernel reads, through an op outside its term (outside);
 // - whether the first term is compared at all, so that its priced term has no
@@ -28,6 +30,7 @@
 // PRICED-KEY: error: check-lowered-units: unit 0's term 0 ({{[a-z_]+}}) is not lowered as it was priced: piece 0's kernel module without its glue differs from the priced one
 // GLUED: error: check-lowered-units: unit 0's term 0 ({{[a-z_]+}}) is not lowered as it was priced: {{.*}}piece 0's kernel module with its glue differs from the one without it in more than reshapes and transposes
 // PIECES: error: check-lowered-units: unit 0's term 0 ({{[a-z_]+}}) is not lowered as it was priced: it is lowered as {{[0-9]+}} pieces, priced as {{[0-9]+}}
+// OUTPUTS: error: check-lowered-units: unit 0's term 0 ({{[a-z_]+}}) is not lowered as it was priced: its outputs are {{.*}}, priced {{.*}}
 // KIND: error: check-lowered-units: unit 0's term 0 ({{[a-z_]+}}) is not lowered as it was priced: piece 0 is a {{run|collective}}, priced a {{run|collective}}
 // OUTSIDE: error: check-lowered-units: unit 0's term 0 ({{[a-z_]+}}) is not lowered as it was priced: piece 0 reads a value from outside its term
 // SKIP: error: check-lowered-units: unit 0's priced term 0 ({{[a-z_]+}}) has no lowered term compared with it

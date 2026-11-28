@@ -748,7 +748,9 @@ public:
       if (!part.cost.unit)
         return memoized(kernelChunks, step.op,
                         [&] { return ordinaryKernelChunks(part); });
-      if (!event.term)
+      // A piece of a communicating term is not chunked alone: the term's
+      // chunks are read for the term as a whole.
+      if (!event.term || event.piece)
         return {};
       return unitTermChunks(part, *event.term, event.step);
     }
@@ -1140,7 +1142,7 @@ FailureOr<KernelCost> ChunkPricer::queryKernelChunk(const Event &event,
   ErrorCollector errors(context, "the term's chunk can't be lowered");
   FailureOr<double> latency = query.lowerTerm(
       *entry, plan.loweringOps[term], chunked, /*dumpStem=*/"chunk-term",
-      /*parts=*/nullptr, /*kernelTextKeys=*/nullptr, /*pieces=*/nullptr,
+      /*parts=*/nullptr, /*kernelTextKeys=*/nullptr, /*recordedCut=*/nullptr,
       **chunkMesh);
   if (failed(latency))
     return KernelCost{std::nullopt, errors.str(), /*cached=*/false};

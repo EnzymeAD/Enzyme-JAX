@@ -566,8 +566,8 @@ CostCache::UnitEntry sparseEntry(const Skeleton &skeleton,
   return entry;
 }
 
-// Gives each term of `entry`, a sparse unit's entry priced without pieces,
-// the pieces of `priced`, its plan priced again with them. Fails, with an
+// Gives each term of `entry`, a sparse unit's entry, the cut of its term in
+// `priced`, its plan priced again with pieces by the manifest. Fails, with an
 // error at `op`, when the two pricings differ in price, term count or a
 // term's kind or assignment. Both price the same plan, so a difference is a
 // pricing fault (for example a canonical atom key that prices differently
@@ -598,7 +598,7 @@ LogicalResult addPieces(Operation *op, CostCache::UnitEntry &entry,
                         << repriced.kind << " at `" << repriced.assignment
                         << "` by the manifest";
   for (auto [term, repriced] : llvm::zip_equal(entry.terms, priced.terms))
-    term.pieces = repriced.pieces;
+    term.cut = repriced.cut;
   return success();
 }
 

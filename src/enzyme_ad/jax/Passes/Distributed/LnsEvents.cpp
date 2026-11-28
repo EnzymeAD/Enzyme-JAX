@@ -248,10 +248,10 @@ namespace {
 
 // Builds the events step by step, keeping each step's output events per
 // result: the events a reader of that result waits on. Every result of a
-// kernel is read after its last event, and of a unit after its last event in
-// a chain-shaped plan; each result of a unit whose terms name their reads is
-// read after its own output end (addUnitTerms). An edge's result is read
-// after its last step, and an identity edge's after what it reads.
+// kernel is read after its last event, and of a unit after its last term's
+// output events in a chain-shaped plan; each result of a unit whose terms name
+// their reads is read after its own output end (addUnitTerms). An edge's result
+// is read after its last step, and an identity edge's after what it reads.
 class EventBuilder {
 public:
   EventBuilder(const ProgramOrder &order, const LeafParts &parts,
@@ -321,8 +321,9 @@ private:
   }
 
   unsigned addEvent(unsigned step, std::optional<unsigned> term,
-                    std::variant<KernelEvent, CommEvent> body) {
-    list.events.push_back({step, term, std::move(body)});
+                    std::variant<KernelEvent, CommEvent> body,
+                    std::optional<unsigned> piece = std::nullopt) {
+    list.events.push_back({step, term, std::move(body), piece});
     return list.events.size() - 1;
   }
 
@@ -333,11 +334,13 @@ private:
   // reads one producer. A unit's relayout reads what its term reads: the
   // event before it in a chain-shaped plan (the kernel's inputs for the
   // first term, which holds for a unit with one operand), or the one tensor
-  // its reads name (addUnitTerms).
+  // its reads name (addUnitTerms). A term's collective piece reads one event,
+  // a join when it reads several (addTermPieces).
   SmallVector<unsigned>
   addChain(unsigned step, std::optional<unsigned> term,
            const std::shared_ptr<const std::vector<PrimitiveStep>> &chain,
-           SmallVector<unsigned> inputs) {
+           SmallVector<unsigned> inputs,
+           std::optional<unsigned> piece = std::nullopt) {
     if (!chain)
       return inputs;
     assert(inputs.size() <= 1 && "a collective reads one tensor");
@@ -347,9 +350,97 @@ private:
         supplier = inputs.front();
       CommEvent comm = commEventOf(machine, primitive, chainIndex);
       comm.supplier = supplier;
-      inputs = {addEvent(step, term, std::move(comm))};
+      inputs = {addEvent(step, term, std::move(comm), piece)};
     }
     return inputs;
+  }
+
+  // Whether `entry` is a kind term whose recorded cut holds a collective,
+  // whose events are its pieces (addTermPieces). Any other kind term is one
+  // kernel event: a cut without collectives is one run at the term's price.
+  static bool hasPieceEvents(const CostCache::UnitEntry::Term &entry) {
+    return entry.cut &&
+           llvm::any_of(entry.cut->pieces,
+                        [](const CostCache::UnitEntry::Piece &piece) {
+                          return piece.kind ==
+                                 CostCache::UnitEntry::Piece::Kind::Collective;
+                        });
+  }
+
+  // The events of term `term` of the unit at `step`, a kind term whose cut
+  // holds a collective (hasPieceEvents), whose inputs are read after
+  // `inputs`. Returns the events a reader of the term's outputs waits on.
+  //
+  // - Reads. Each piece waits on what it reads: `inputs` for a term input, an
+  //   earlier piece's events for its result, nothing for the partition id or
+  //   a copied op, which the piece computes itself.
+  // - Events. A run is a kernel event of its own latency and bytes. A
+  //   collective is its plan's steps, after a kernel event of no time joining
+  //   what it reads when that is several events, since a communication event
+  //   has one supplier.
+  // - Price. Alone the events take the term's price, the sum of its pieces',
+  //   up to each step's rounding of its transfer time. Only the rollout sees
+  //   the pieces: the search's estimates and charges see one term at that
+  //   sum.
+  //
+  // A sparse plan's term records its reads without saying which input each
+  // feeds, so every term input waits on all of them; a chain's term has one.
+  SmallVector<unsigned> addTermPieces(unsigned step, unsigned term,
+                                      const CostCache::UnitEntry::Cut &cut,
+                                      ArrayRef<unsigned> inputs) {
+    using Read = CostCache::UnitEntry::Piece::Read;
+    // Per piece so far, the events a reader of its results waits on.
+    SmallVector<SmallVector<unsigned>> pieceOutputs;
+    auto eventsOf = [&](const Read &read) -> SmallVector<unsigned> {
+      switch (read.kind) {
+      case Read::Kind::TermInput:
+        return SmallVector<unsigned>(inputs);
+      case Read::Kind::PieceOutput:
+        assert(read.index < pieceOutputs.size() &&
+               "a piece reads earlier pieces");
+        return pieceOutputs[read.index];
+      case Read::Kind::PartitionId:
+      case Read::Kind::CopiedOp:
+        return {};
+      }
+      llvm_unreachable("unknown read kind");
+    };
+    auto eventsOfAll = [&](ArrayRef<Read> reads) {
+      SmallVector<unsigned> events;
+      for (const Read &read : reads)
+        for (unsigned event : eventsOf(read))
+          if (!llvm::is_contained(events, event))
+            events.push_back(event);
+      return events;
+    };
+
+    for (auto [index, piece] : llvm::enumerate(cut.pieces)) {
+      SmallVector<unsigned> waits = eventsOfAll(piece.reads);
+      if (piece.kind == CostCache::UnitEntry::Piece::Kind::Run) {
+        pieceOutputs.push_back({addEvent(
+            step, term,
+            KernelEvent{piece.latency, piece.touchedBytes, std::move(waits)},
+            index)});
+        continue;
+      }
+      // A communication event has one supplier, so several reads are joined
+      // by a kernel event of no time. The join is an operator, and operators
+      // run one at a time in timeline order, so it also holds the collective
+      // behind every earlier kernel in device order: no worse than the term
+      // as one event.
+      if (waits.size() > 1)
+        waits = {
+            addEvent(step, term, KernelEvent{0, 0, std::move(waits)}, index)};
+      pieceOutputs.push_back(
+          addChain(step, term, piece.steps, std::move(waits), index));
+    }
+    // A later relayout term reads each output through addChain, which takes
+    // one supplier, so each output must be made by one event.
+    assert(llvm::all_of(
+               cut.outputs,
+               [&](const Read &read) { return eventsOf(read).size() == 1; }) &&
+           "each term output is one event");
+    return eventsOfAll(cut.outputs);
   }
 
   std::optional<std::string> addKernel(unsigned index,
@@ -378,6 +469,10 @@ private:
     for (auto [term, entry] : llvm::enumerate(unit.terms)) {
       if (entry.kind == "relayout") {
         inputs = addChain(index, term, entry.steps, std::move(inputs));
+        continue;
+      }
+      if (hasPieceEvents(entry)) {
+        inputs = addTermPieces(index, term, *entry.cut, inputs);
         continue;
       }
       inputs = {addEvent(index, term,
@@ -426,6 +521,10 @@ private:
       if (entry.kind == "relayout") {
         termOutputs.push_back(
             addChain(index, term, entry.steps, std::move(waits)));
+        continue;
+      }
+      if (hasPieceEvents(entry)) {
+        termOutputs.push_back(addTermPieces(index, term, *entry.cut, waits));
         continue;
       }
       termOutputs.push_back({addEvent(

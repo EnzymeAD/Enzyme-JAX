@@ -113,6 +113,20 @@ public:
       // A run's text key (kernelTextKey of its simplified module), or a
       // collective's normal form (describeNormalizedCollective).
       std::string form;
+      // Nanoseconds: a run's annotated latency, or a collective's cost.
+      double latency = 0;
+      // A run's per-device argument and result bytes, as its kernel module
+      // declares them; 0 for a collective.
+      double touchedBytes = 0;
+      // A collective's plan (CollectiveEntry::steps); null for a run.
+      std::shared_ptr<const std::vector<PrimitiveStep>> steps;
+    };
+    // A kind term's pieces in emission order, and where each of the term's
+    // outputs comes from. Its price is its collectives' latencies, then its
+    // runs', each summed in emission order.
+    struct Cut {
+      std::vector<Piece> pieces;
+      std::vector<Piece::Read> outputs;
     };
     // One term of the plan, in IR order.
     struct Term {
@@ -142,11 +156,13 @@ public:
       // A kind term's cut at its collectives (cutAtCollectives), emitted at
       // its own assignment. Set for:
       // - a fixed plan's terms;
-      // - a segment plan's terms, given or the sparse source's, in the
-      //   entries the manifest records (record-unit-entries).
-      // Null for other terms, a cached sparse entry's among them. Shared so
-      // that a cache hit doesn't copy them.
-      std::shared_ptr<const std::vector<Piece>> pieces;
+      // - a sparse unit's terms, the sparse source's entry included: the
+      //   manifest prices its plan again (addPieces) only to check that the
+      //   two agree;
+      // - a given segment plan's terms, in the entries the manifest records
+      //   (record-unit-entries).
+      // Null for other terms. Shared so that a cache hit doesn't copy it.
+      std::shared_ptr<const Cut> cut;
     };
     // Where the plan came from. An explored unit has no terms and no refined
     // key: its plan is entry `exploreEntry` of the frontier of `exploreKey`,

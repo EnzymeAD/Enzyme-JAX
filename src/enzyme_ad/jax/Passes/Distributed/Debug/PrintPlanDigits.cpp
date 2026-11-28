@@ -413,6 +413,22 @@ struct PrintPlanDigitsPass
     return success();
   }
 
+  // Whether `time`, of `list`'s events, agrees with the sum of parts `parts`:
+  // they differ by at most half a nanosecond per communication event, since
+  // each step's isolatedDuration rounds its transfer time to a nanosecond
+  // where aloneSeconds does not, plus 1e-9 of the larger for summation.
+  // Kernel latencies are not rounded.
+  static bool agreeWithParts(const lns::EventList &list, double time,
+                             double parts) {
+    double commEvents =
+        llvm::count_if(list.events, [](const lns::Event &event) {
+          return std::holds_alternative<lns::CommEvent>(event.body);
+        });
+    double tolerance =
+        0.5 * commEvents + 1e-9 * std::max(std::abs(time), std::abs(parts));
+    return std::abs(time - parts) <= tolerance;
+  }
+
   // Remarks the events the bound plan forces, then checks that their times
   // alone add up to the leaf's sum of parts.
   void printEvents(const lns::Machine &built, const lns::EventList &list,
@@ -426,11 +442,8 @@ struct PrintPlanDigitsPass
     InFlightDiagnostic remark = moduleOp.emitRemark();
     remark << "events";
     double alone = 0;
-    unsigned commEvents = 0;
     for (auto [index, event] : llvm::enumerate(list.events)) {
       alone += lns::aloneSeconds(built, event);
-      if (std::holds_alternative<lns::CommEvent>(event.body))
-        ++commEvents;
       remark << "\n  event " << index << ": " << formatEvent(event)
              << " carries [" << formatCarries(event.carries) << "]";
     }
@@ -439,11 +452,7 @@ struct PrintPlanDigitsPass
            << " ns, sum of parts " << formatDouble("%.6g", parts) << " ns";
     remark.report();
 
-    // Each step's isolatedDuration rounds its transfer time to a nanosecond,
-    // where aloneSeconds does not; kernel latencies are not rounded.
-    double tolerance =
-        0.5 * commEvents + 1e-9 * std::max(std::abs(alone), std::abs(parts));
-    if (std::abs(alone - parts) <= tolerance)
+    if (agreeWithParts(list, alone, parts))
       moduleOp.emitRemark() << "events match the sum of parts";
     else
       moduleOp.emitWarning()
@@ -612,6 +621,8 @@ struct PrintPlanDigitsPass
     std::string text;
     llvm::raw_string_ostream os(text);
     std::string term = event.term ? " term " + std::to_string(*event.term) : "";
+    if (event.piece)
+      term += " piece " + std::to_string(*event.piece);
     if (const auto *kernel = std::get_if<lns::KernelEvent>(&event.body)) {
       os << "kernel step " << event.step << term << " seconds "
          << formatDouble("%.6g", kernel->seconds) << " bytes "
@@ -814,6 +825,8 @@ struct PrintPlanDigitsPass
       remark << "\n  op " << op.event << ": step " << event.step;
       if (event.term)
         remark << " term " << *event.term;
+      if (event.piece)
+        remark << " piece " << *event.piece;
       remark << " start " << nanoseconds(op.start) << " finish "
              << nanoseconds(op.finish) << " delay " << nanoseconds(op.delay)
              << " slices [";
@@ -854,6 +867,16 @@ struct PrintPlanDigitsPass
     }
     remark << "\n  rollout critical [" << formatList(record.criticalPath)
            << "]";
+    remark.report();
+
+    // Whether anything overlapped, as a property a test can check without
+    // pinning a time: the events taken one after another give the sum of
+    // parts.
+    double parts = sumLeafCost(pricedParts).total();
+    StringRef relation = agreeWithParts(list, record.time, parts) ? "matches"
+                         : record.time < parts                    ? "is below"
+                                                                  : "is above";
+    moduleOp.emitRemark() << "rollout " << relation << " the sum of parts";
   }
 
   // Remarks the credit, blame and net score of each sharded digit of the
