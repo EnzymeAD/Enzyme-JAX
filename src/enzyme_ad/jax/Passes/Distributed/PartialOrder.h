@@ -9,33 +9,39 @@
 #include "mlir/IR/Operation.h"
 #include "mlir/Pass/AnalysisManager.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/MainFunctionAnalysis.h"
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
 
 namespace mlir::enzyme::distributed {
 
 enum class Order { LessThan, Equal, GreaterThan, Incomparable };
 
 /**
- * A build-then-query data structure for a partial order.
- * Not necessarly the most efficient: at least N^2 memory.
- * After building the transitive closure, lookups should be
- * relatively cheap (lookup within O(N) size set)
+ * A build-then-query partial order: record the direct orderings with addOrder,
+ * take the transitive closure once with close(), then compare. The orderings
+ * must be acyclic.
+ *
+ * The closure is stored as N^2 bits for N keys, so compare is two lookups and
+ * a bit test.
  */
 template <typename KeyType> class PartialOrder {
 private:
-  llvm::DenseMap<KeyType, llvm::DenseSet<KeyType>> direct_edges;
-  llvm::DenseMap<KeyType, llvm::DenseSet<KeyType>> transitive_edges;
-  bool closed;
-  int node_count = 0;
+  llvm::DenseMap<KeyType, unsigned> index_of;
+  // successors[i]: the indices of the keys directly greater than key i.
+  llvm::SmallVector<llvm::SmallVector<unsigned, 2>> successors;
+  // greater_than[i]: bit j is set when key j is greater than key i.
+  llvm::SmallVector<llvm::BitVector> greater_than;
+  bool closed = false;
+
+  unsigned indexFor(const KeyType key);
 
 public:
-  PartialOrder() : closed(false) {}
-
   /**
    * This can only be called after closing the partial order
    */
-  Order compare(const KeyType lhs, const KeyType rhs);
+  Order compare(const KeyType lhs, const KeyType rhs) const;
   /**
    * Adding cycles is not allowed!
    */
@@ -44,56 +50,84 @@ public:
 };
 
 template <typename KeyType>
-Order PartialOrder<KeyType>::compare(const KeyType lhs, const KeyType rhs) {
+Order PartialOrder<KeyType>::compare(const KeyType lhs,
+                                     const KeyType rhs) const {
   assert(closed && "Partial order must be closed before comparing");
   if (lhs == rhs) {
     return Order::Equal;
   }
-  if (transitive_edges[lhs].count(rhs)) {
+  auto lhsIt = index_of.find(lhs);
+  auto rhsIt = index_of.find(rhs);
+  if (lhsIt == index_of.end() || rhsIt == index_of.end()) {
+    return Order::Incomparable;
+  }
+  if (greater_than[lhsIt->second].test(rhsIt->second)) {
     return Order::LessThan;
   }
-  if (transitive_edges[rhs].count(lhs)) {
+  if (greater_than[rhsIt->second].test(lhsIt->second)) {
     return Order::GreaterThan;
   }
   return Order::Incomparable;
+}
+
+// A key's index is assigned when an ordering first names it.
+template <typename KeyType>
+unsigned PartialOrder<KeyType>::indexFor(const KeyType key) {
+  auto [it, inserted] = index_of.try_emplace(key, successors.size());
+  if (inserted) {
+    successors.emplace_back();
+  }
+  return it->second;
 }
 
 template <typename KeyType>
 void PartialOrder<KeyType>::addOrder(const KeyType lesser,
                                      const KeyType greater) {
   assert(!closed && "Cannot add order after closing the partial order");
-  if (!direct_edges.count(lesser)) {
-    node_count++;
-  }
-  if (!direct_edges.count(greater)) {
-    node_count++;
-    direct_edges[greater] = llvm::DenseSet<KeyType>();
-  }
-  direct_edges[lesser].insert(greater);
+  unsigned lesserIndex = indexFor(lesser);
+  unsigned greaterIndex = indexFor(greater);
+  successors[lesserIndex].push_back(greaterIndex);
 }
 
 template <typename KeyType> void PartialOrder<KeyType>::close() {
   assert(!closed && "Cannot close an already closed partial order");
   closed = true;
 
-  // In an acyclic graph, we can follow to the end of the graph recursively
-  // so that each downstream set is complete before we add it to the lesser
-  // node's set. As a cycle defence, check depth is less than N
-  auto dfs = [&](const KeyType node, int depth, auto &&dfs_ref) -> void {
-    assert(depth < node_count && "Cycle detected in partial order");
-    for (const auto &child : direct_edges[node]) {
-      dfs_ref(child, depth + 1, dfs_ref);
-      transitive_edges[node].insert(child);
-      transitive_edges[node].insert(transitive_edges[child].begin(),
-                                    transitive_edges[child].end());
+  // Order the keys so that every key comes before its successors (Kahn's
+  // algorithm), then fill the rows back to front: a key's row is the union of
+  // its successors' rows and the successors themselves, all complete by then.
+  unsigned keyCount = successors.size();
+  llvm::SmallVector<unsigned> predecessorCount(keyCount, 0);
+  for (const auto &keySuccessors : successors) {
+    for (unsigned successor : keySuccessors) {
+      ++predecessorCount[successor];
     }
-    // To avoid revisiting the same child, we can clear the direct edges after
-    // processing
-    direct_edges[node].clear();
-  };
-  for (const auto &node : direct_edges) {
-    dfs(node.first, 0, dfs);
   }
+  llvm::SmallVector<unsigned> topologicalOrder;
+  topologicalOrder.reserve(keyCount);
+  for (unsigned key = 0; key < keyCount; ++key) {
+    if (predecessorCount[key] == 0) {
+      topologicalOrder.push_back(key);
+    }
+  }
+  for (size_t next = 0; next < topologicalOrder.size(); ++next) {
+    for (unsigned successor : successors[topologicalOrder[next]]) {
+      if (--predecessorCount[successor] == 0) {
+        topologicalOrder.push_back(successor);
+      }
+    }
+  }
+  assert(topologicalOrder.size() == keyCount &&
+         "Cycle detected in partial order");
+
+  greater_than.assign(keyCount, llvm::BitVector(keyCount));
+  for (unsigned key : llvm::reverse(topologicalOrder)) {
+    for (unsigned successor : successors[key]) {
+      greater_than[key].set(successor);
+      greater_than[key] |= greater_than[successor];
+    }
+  }
+  successors.clear();
 }
 
 /**

@@ -7,6 +7,7 @@
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/Transforms/RegionUtils.h"
 #include "stablehlo/dialect/StablehloOps.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -152,49 +153,9 @@ struct ColorState {
   llvm::DenseSet<Operation *> externalConsumers;
 };
 
-// Whether walking from `start` along the values it reads (`upstream`) or along
-// its readers reaches an op of color `colorId`, through ops of `block`. Reads
-// from nested ops count, as in blockValuesReadBy. Every finished color in
-// `colors` is walked as one node, since its members run in one kernel: reaching
-// any member reaches all of them.
-//
-// Worst case this visits every op in the block, so it is O(N) in the number of
-// ops.
-static bool reachesColor(Operation *start, int64_t colorId, bool upstream,
-                         Block *block,
-                         const llvm::DenseMap<Operation *, int64_t> &opToColor,
-                         llvm::ArrayRef<ColorState> colors) {
-  llvm::SmallPtrSet<Operation *, 16> visited;
-  llvm::SmallVector<Operation *> worklist{start};
-  while (!worklist.empty()) {
-    Operation *op = worklist.pop_back_val();
-    if (!visited.insert(op).second) {
-      continue;
-    }
-    if (auto it = opToColor.find(op); it != opToColor.end()) {
-      if (it->second == colorId) {
-        return true;
-      }
-      if (it->second < static_cast<int64_t>(colors.size())) {
-        worklist.append(colors[it->second].members.begin(),
-                        colors[it->second].members.end());
-      }
-    }
-    if (upstream) {
-      for (Value value : blockValuesReadBy(op, *block)) {
-        if (Operation *producer = value.getDefiningOp()) {
-          worklist.push_back(producer);
-        }
-      }
-    } else {
-      llvm::append_range(worklist, blockReadersOf(op, *block));
-    }
-  }
-  return false;
-}
-
-// Whether adding `candidate` to `color` would make two kernels depend on each
-// other, counting every color finished so far as a single node.
+// Decides whether adding a candidate to the color being formed would make two
+// kernels depend on each other, counting every color finished so far as a
+// single node.
 //
 // The op-level partial order alone cannot rule this out. Two ops with no
 // dependence between them can each be linked to a third color: A -> X in one
@@ -203,36 +164,115 @@ static bool reachesColor(Operation *start, int64_t colorId, bool upstream,
 // candidate is rejected when one of its producers outside the color already
 // depends on a member, or one of its consumers outside the color feeds one.
 //
-// Complexity: O(N^2) in the number of ops N in `block`. Each check walks up to
-// the whole block once per operand and user of the candidate, and one check
-// runs per candidate per sweep. This pass runs once per compilation, so this
-// is not optimized; an incremental reachability structure over the contracted
-// graph would make it near-linear.
-static bool
-wouldCloseKernelCycle(Operation *candidate, const ColorState &color,
-                      Block *block,
-                      const llvm::DenseMap<Operation *, int64_t> &opToColor,
-                      llvm::ArrayRef<ColorState> colors) {
-  auto isExternal = [&](Operation *op) {
-    auto it = opToColor.find(op);
-    return it == opToColor.end() || it->second != color.id;
-  };
-  for (Value value : blockValuesReadBy(candidate, *block)) {
-    Operation *producer = value.getDefiningOp();
-    if (producer && isExternal(producer) &&
-        reachesColor(producer, color.id, /*upstream=*/true, block, opToColor,
-                     colors)) {
-      return true;
+// A check walks the block's dataflow graph upstream from the candidate's
+// producers and downstream from its readers. The walks of one direction share
+// their visited ops, so a check is O(N + E) in the block's ops and use edges,
+// and one check runs per candidate that passes the cheaper boundary test.
+//
+// Assumes the block's ops and their use edges do not change while the check is
+// in use.
+class KernelCycleCheck {
+public:
+  explicit KernelCycleCheck(Block *block) {
+    // Index the ops by block position and record each op's distinct producers
+    // and readers once, counting reads from nested ops as blockValuesReadBy
+    // and blockReadersOf do.
+    for (Operation &op : block->getOperations()) {
+      positionOf[&op] = opAt.size();
+      opAt.push_back(&op);
     }
-  }
-  for (Operation *reader : blockReadersOf(candidate, *block)) {
-    if (isExternal(reader) && reachesColor(reader, color.id, /*upstream=*/false,
-                                           block, opToColor, colors)) {
-      return true;
+    producers.resize(opAt.size());
+    readers.resize(opAt.size());
+    for (auto [position, op] : llvm::enumerate(opAt)) {
+      for (Value value : blockValuesReadBy(op, *block)) {
+        if (Operation *producer = value.getDefiningOp()) {
+          producers[position].push_back(positionOf.at(producer));
+        }
+      }
+      for (Operation *reader : blockReadersOf(op, *block)) {
+        readers[position].push_back(positionOf.at(reader));
+      }
+      sortAndDeduplicate(producers[position]);
+      sortAndDeduplicate(readers[position]);
     }
+    visitedEpoch.assign(opAt.size(), 0);
   }
-  return false;
-}
+
+  bool
+  wouldCloseKernelCycle(Operation *candidate, const ColorState &color,
+                        const llvm::DenseMap<Operation *, int64_t> &opToColor,
+                        llvm::ArrayRef<ColorState> colors) {
+    unsigned candidatePosition = positionOf.at(candidate);
+    return anyReachesColor(producers[candidatePosition], color.id,
+                           /*upstream=*/true, opToColor, colors) ||
+           anyReachesColor(readers[candidatePosition], color.id,
+                           /*upstream=*/false, opToColor, colors);
+  }
+
+private:
+  static void sortAndDeduplicate(llvm::SmallVectorImpl<unsigned> &positions) {
+    llvm::sort(positions);
+    positions.erase(llvm::unique(positions), positions.end());
+  }
+
+  // Whether walking from any op of `starts` outside color `colorId`, along
+  // producers (`upstream`) or along readers, reaches an op of that color.
+  // Every finished color in `colors` is walked as one node, since its members
+  // run in one kernel: reaching any member reaches all of them.
+  //
+  // The walks from all of `starts` share one epoch: an op an earlier walk
+  // visited without reaching the color cannot reach it from a later start
+  // either, since neither the graph nor the colors change in between.
+  bool anyReachesColor(llvm::ArrayRef<unsigned> starts, int64_t colorId,
+                       bool upstream,
+                       const llvm::DenseMap<Operation *, int64_t> &opToColor,
+                       llvm::ArrayRef<ColorState> colors) {
+    ++epoch;
+    expandedEpoch.resize(colors.size(), 0);
+    for (unsigned start : starts) {
+      auto startColor = opToColor.find(opAt[start]);
+      if (startColor != opToColor.end() && startColor->second == colorId) {
+        continue;
+      }
+      worklist.assign({start});
+      while (!worklist.empty()) {
+        unsigned position = worklist.pop_back_val();
+        if (visitedEpoch[position] == epoch) {
+          continue;
+        }
+        visitedEpoch[position] = epoch;
+        if (auto it = opToColor.find(opAt[position]); it != opToColor.end()) {
+          if (it->second == colorId) {
+            return true;
+          }
+          if (it->second < static_cast<int64_t>(colors.size()) &&
+              expandedEpoch[it->second] != epoch) {
+            expandedEpoch[it->second] = epoch;
+            for (Operation *member : colors[it->second].members) {
+              worklist.push_back(positionOf.at(member));
+            }
+          }
+        }
+        llvm::append_range(worklist,
+                           upstream ? producers[position] : readers[position]);
+      }
+    }
+    return false;
+  }
+
+  llvm::DenseMap<Operation *, unsigned> positionOf;
+  llvm::SmallVector<Operation *> opAt;
+  llvm::SmallVector<llvm::SmallVector<unsigned, 2>> producers;
+  llvm::SmallVector<llvm::SmallVector<unsigned, 2>> readers;
+  // Per-walk stamps: the epoch of the last walk that visited each op or
+  // expanded each color. Comparing against the current epoch avoids
+  // allocating or clearing a visited set per walk.
+  llvm::SmallVector<uint64_t> visitedEpoch;
+  llvm::SmallVector<uint64_t> expandedEpoch;
+  uint64_t epoch = 0;
+  // Scratch worklist, reused across walks.
+  llvm::SmallVector<unsigned> worklist;
+};
 
 struct ClusterDistributedKernelsPass
     : public impl::ClusterDistributedKernelsPassBase<
@@ -396,7 +436,7 @@ struct ClusterDistributedKernelsPass
     // - A candidate is accepted if it does not violate topology boundaries of
     //   the color: it must not be before any external producer boundary and
     //   must not be after any external consumer boundary. It must also not
-    //   make two kernels depend on each other (see wouldCloseKernelCycle).
+    //   make two kernels depend on each other (see KernelCycleCheck).
     // - After each accepted op, producer/consumer boundaries are recomputed
     //   from SSA use/def edges, counting those of nested ops. Sweeps continue
     //   until a fixed point is reached.
@@ -454,6 +494,7 @@ struct ClusterDistributedKernelsPass
       return key;
     };
 
+    KernelCycleCheck cycleCheck(mainBlock);
     auto tryAcceptCandidate =
         [&](Operation *candidate, ColorState &color,
             llvm::DenseMap<Operation *, int64_t> &opToColor,
@@ -463,15 +504,10 @@ struct ClusterDistributedKernelsPass
             return false;
           }
 
-          // The boundary checks below only compare against boundary ops
-          // recorded for the members so far, not the candidate's own, and
-          // cannot see cycles through other kernels.
-          if (wouldCloseKernelCycle(candidate, color, mainBlock, opToColor,
-                                    colors)) {
-            return false;
-          }
-
-          // Respect color boundary topology constraints.
+          // Cheap rejection: a candidate ordered before an external
+          // producer, or after an external consumer, would close a cycle
+          // through it. This rejects a subset of what the cycle check below
+          // rejects, using bit tests instead of a walk.
           for (Operation *externalProducer : color.externalProducers) {
             if (order.compare(candidate, externalProducer) == Order::LessThan) {
               return false;
@@ -482,6 +518,13 @@ struct ClusterDistributedKernelsPass
                 Order::GreaterThan) {
               return false;
             }
+          }
+
+          // Also catches cycles through other kernels, which the boundary
+          // checks above cannot see.
+          if (cycleCheck.wouldCloseKernelCycle(candidate, color, opToColor,
+                                               colors)) {
+            return false;
           }
 
           opToColor[candidate] = color.id;

@@ -4,10 +4,10 @@
 // A shrunk llama forward pass whose layers are calls of one function (24 wide,
 // 6 heads, 2 layers, exported from test/distributed_llama.py). Ops with no
 // shardable axes, such as the calls and the rotary matrix computation, share a
-// kernel bucket. Grouping them into kernels must not make two kernels depend on
-// each other, even when that only shows up once each kernel is treated as a
-// single node. Under kernel-order=source, the list schedule that orders the
-// kernels by their first members must also leave a valid block.
+// kernel bucket. Clustering them must leave the kernels acyclic, and under
+// kernel-order=source the list schedule that orders the kernels by their first
+// members must leave a valid block. Cycles that only close through another
+// kernel are tested in cluster_kernels_kernel_cycles.mlir.
 module @jit_forward_batched attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} {
   sdy.mesh @mesh = <["tp"=4]>
   func.func public @main(%arg0: tensor<2x24xf32>, %arg1: tensor<2x24xf32>, %arg2: tensor<2x24xf32>, %arg3: tensor<24xf32>, %arg4: tensor<2x32x24xf32>, %arg5: tensor<2x24x32xf32>, %arg6: tensor<2x32x24xf32>, %arg7: tensor<2x24x24xf32>, %arg8: tensor<2x24x24xf32>, %arg9: tensor<2x24x24xf32>, %arg10: tensor<2x24x24xf32>, %arg11: tensor<2x2x4x24xf32>, %arg12: tensor<2x2x4x24xf32>) -> (tensor<2x24xf32> {jax.result_info = "result"}) {
