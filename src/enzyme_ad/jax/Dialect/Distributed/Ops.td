@@ -37,7 +37,7 @@ def PhysicalMeshOp
       - launch_latency: seconds of fixed cost to launch any collective.
       - axis_collectives_in_flight: on each axis, the most collectives the
         backend keeps in flight on one device's port, one per entry of axes;
-        0 sets no limit.
+        0 sets no limit. Without it, every axis keeps two in flight.
       - device_flops: peak FLOP/s of one device.
       - device_mem_bandwidth: peak local memory bytes/s of one device.
   }];

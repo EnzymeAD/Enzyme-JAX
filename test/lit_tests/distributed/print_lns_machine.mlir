@@ -24,8 +24,8 @@
 // machine_defaults: an unannotated 2x2 mesh takes the cost model's defaults,
 // and the options are passed through as given.
 // DEFAULTS: remark: machine
-// DEFAULTS-NEXT: link 0: bandwidth 50 B/ns round latency 1000 ns in flight unbounded{{$}}
-// DEFAULTS-NEXT: link 1: bandwidth 50 B/ns round latency 1000 ns in flight unbounded{{$}}
+// DEFAULTS-NEXT: link 0: bandwidth 50 B/ns round latency 1000 ns in flight 2{{$}}
+// DEFAULTS-NEXT: link 1: bandwidth 50 B/ns round latency 1000 ns in flight 2{{$}}
 // DEFAULTS-NEXT: memory: bandwidth 3000 B/ns event factor 0
 // DEFAULTS-NEXT: device: flops 100000 per ns launch latency 5000 ns vector width 8 capacity none
 // DEFAULTS-NEXT: mesh digit 0: link 0 level 0 shared []

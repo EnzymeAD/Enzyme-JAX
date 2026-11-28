@@ -2,6 +2,9 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0;1 binding=0,1 rollout=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=TWO-LINKS
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<4, 1>] {axis_collectives_in_flight = [0], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0;1 binding=0,1 rollout=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=ONE-AXIS
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<4, 1>] {axis_collectives_in_flight = [1], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0;1 binding=0,1 rollout=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=ONE-AXIS-SERIAL
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh8 device_target \"cpu\" axes [!distributed.physical_comm_axis<8, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0;1;2 binding=0,1,2 rollout=true" %S/print_lns_rollout_three_dots.mlir.txt -o /dev/null 2>&1 | FileCheck %s --check-prefix=THREE-DEFAULT
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh8 device_target \"cpu\" axes [!distributed.physical_comm_axis<8, 1>] {axis_collectives_in_flight = [2], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0;1;2 binding=0,1,2 rollout=true" %S/print_lns_rollout_three_dots.mlir.txt -o /dev/null 2>&1 | FileCheck %s --check-prefix=THREE-TWO
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh8 device_target \"cpu\" axes [!distributed.physical_comm_axis<8, 1>] {axis_collectives_in_flight = [0], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0;1;2 binding=0,1,2 rollout=true" %S/print_lns_rollout_three_dots.mlir.txt -o /dev/null 2>&1 | FileCheck %s --check-prefix=THREE-UNBOUNDED
 
 // The rollout of a bound plan of two independent matmuls on a 2x2 mesh,
 // beside its sum of parts and its critical-path model. Logical axis 0 is the
@@ -52,6 +55,26 @@
 // ONE-AXIS-SERIAL: op 4: step 4 start 12000 finish 12000 delay 12000 slices [2: 6000 3: 6000]
 // ONE-AXIS-SERIAL: event 3: start 6000 finish 12000
 // ONE-AXIS-SERIAL: rollout critical [0 2 3 4]
+
+// The THREE- cases roll out three independent dots
+// (print_lns_rollout_three_dots.mlir.txt), each dot's axis on one of the
+// three mesh digits of one 8-way physical axis, so their all-reduces (events
+// 3, 4 and 5, 6000 ns each) are ready together on one link.
+
+// rollout_default_two_in_flight: a mesh without axis_collectives_in_flight
+// keeps two in flight, so event 5 is admitted when the first two finish.
+// THREE-DEFAULT: remark: rollout time 12000 ns, sum of parts 18000 ns
+// THREE-DEFAULT-NEXT: model time 12000 ns
+// THREE-DEFAULT: event 5: start 6000 finish 12000
+
+// rollout_two_in_flight: stating two in flight gives the default's time.
+// THREE-TWO: remark: rollout time 12000 ns, sum of parts 18000 ns
+// THREE-TWO-NEXT: model time 12000 ns
+
+// rollout_unbounded_in_flight: with no limit all three latencies overlap.
+// THREE-UNBOUNDED: remark: rollout time 6000 ns, sum of parts 18000 ns
+// THREE-UNBOUNDED-NEXT: model time 6000 ns
+// THREE-UNBOUNDED: event 5: start 0 finish 6000
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>
   func.func @main(

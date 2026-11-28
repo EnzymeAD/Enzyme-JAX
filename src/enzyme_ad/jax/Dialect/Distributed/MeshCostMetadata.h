@@ -45,10 +45,11 @@ struct DeviceCostParams {
 
 DeviceCostParams deviceCostParamsFromPhysicalMesh(PhysicalMeshOp mesh);
 
-// The most collectives in flight on one axis when the mesh does not say: no
-// limit.
-inline constexpr std::optional<unsigned> kDefaultCollectivesInFlight =
-    std::nullopt;
+// The most collectives in flight on one axis when the mesh does not say: two,
+// for a backend whose collectives are emitted as separate ops, so that the
+// next collective's latency runs under the current one's transfer. A backend
+// that streams by itself states its own count on its mesh.
+inline constexpr std::optional<unsigned> kDefaultCollectivesInFlight = 2;
 
 // Per physical axis of `mesh`, the most collectives the backend keeps in
 // flight on one device's port (axis_collectives_in_flight), none for no limit.
