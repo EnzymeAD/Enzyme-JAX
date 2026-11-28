@@ -1221,7 +1221,9 @@ public:
   // by the winner's pipeline. It is not a check: FuseCollectives and
   // MergeAdjacentTrivialKernels, which the leaf's cost doesn't model, and
   // sinking a kernel's boundary chain into its consumer legitimately change the
-  // sums.
+  // sums. The leaf prices a term's fused transposes free (getFusedTransposes)
+  // and the lowered kernels don't, so the lowered kernel sum is the larger by
+  // them.
   void remarkLoweredSums(const StrategySearchNode &completedNode,
                          const LeafCost &leaf, const LoweredSums &sums) {
     auto scientific = [](double value) {

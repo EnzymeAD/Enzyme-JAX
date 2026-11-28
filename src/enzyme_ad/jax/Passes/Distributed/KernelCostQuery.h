@@ -3,6 +3,7 @@
 
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/Pass/PassManager.h"
+#include "stablehlo/dialect/StablehloOps.h"
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/CollectiveCost.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/CostBackend.h"
@@ -359,6 +360,12 @@ priceForm(const NormalizedCollective &form, const MeshCostParams &params,
 // model that charges a data-moving collective less must lower it here.
 double minimumMovePrice(const MeshCostParams &params);
 
+// `latency`, a kernel's backend latency, less `fused`, the latency of the
+// fused transposes it holds (getFusedTransposes), each priced as a kernel of
+// its own. Asserts the difference isn't negative, which a backend charging a
+// kernel less than the transposes it holds cost alone would break.
+double withoutFusedTransposes(double latency, double fused);
+
 // Prices a kernel's lowered single-device program through the shared
 // CostCache, without lowering the module the kernel sits in.
 //
@@ -449,6 +456,10 @@ public:
     double seconds = 0;
   };
   const SparseStats &getSparseStats() const { return sparseStats; }
+  // How many fused transposes (getFusedTransposes) this query has taken off
+  // the terms and term kernels it lowered and priced. A price read from a
+  // cache adds nothing.
+  size_t getFusedTransposeCount() const { return fusedTransposeCount; }
   // Puts the query in search mode under UnitPlans::Sparse: each unit is
   // answered from `archive`, whose deriver must price through this query, so
   // that the archive's answers are at its links. Set before the first price;
@@ -473,8 +484,8 @@ public:
 
   // The cost of `kernel`, whose slots `reading` gives (meshFromKernel). A
   // null `fingerprint` is built here, on every call. A term kernel whose term
-  // communicates is priced through its term's cut instead
-  // (priceCommunicatingTermKernel).
+  // communicates is priced through its term's cut instead, and a local one
+  // leaves out its term's fused transposes (priceTermKernel).
   //
   // A non-null `loweringMesh` prices one chunk of the kernel (ChunkAxis.h): it
   // is the chunk mesh (withChunkAxis) the kernel is lowered on in place of the
@@ -574,13 +585,21 @@ private:
   annotatedLatency(ModuleOp simplifiedKernelModule,
                    SmallVectorImpl<std::string> *textKeys = nullptr);
 
+  // The backend's latency of `transpose` as a kernel of its own, through the
+  // text level of the CostCache: what a fused transpose takes off its run's
+  // price (priceCut).
+  FailureOr<double> transposeLatency(stablehlo::TransposeOp transpose);
+
   // Lowers `kernel` at `reading` in a scratch module holding a clone of
   // `mesh` and annotates it through the text level, returning the text key of
   // its simplified module. Fails with errors emitted when the kernel can't be
   // lowered or annotated.
+  // A non-null `inspect` is called on the simplified module before it is
+  // annotated.
   FailureOr<std::string> lower(DistributedKernelOp kernel,
                                const KernelReading &reading,
-                               PhysicalMeshOp mesh);
+                               PhysicalMeshOp mesh,
+                               function_ref<void(ModuleOp)> inspect = nullptr);
 
   // lowerTerm's price of `cut`, the cut of the term `op` lowered on `mesh`,
   // with its `kernelTextKeys` and `recordedCut`. An empty `dumpStem` dumps no
@@ -599,10 +618,29 @@ private:
   // priced as a unit's kind term is (lowerTerm), with its glue free as there.
   // The cost is not cached at the structural level, whose entries name one
   // kernel module.
+  //
+  // A local term kernel is one kernel module, which `lower` prices with its
+  // glue op by op; `fusedTransposes` then receives its term's fused
+  // transposes (getFusedTransposes), which its price leaves out
+  // (heldFusedLatency), so the term costs what a unit's term at the same
+  // assignment does. `fusedSource` keeps the module they are in alive.
   std::optional<KernelCost>
-  priceCommunicatingTermKernel(DistributedKernelOp kernel,
-                               const KernelReading &reading,
-                               PhysicalMeshOp mesh);
+  priceTermKernel(DistributedKernelOp kernel, const KernelReading &reading,
+                  PhysicalMeshOp mesh,
+                  SmallVectorImpl<stablehlo::TransposeOp> &fusedTransposes,
+                  OwningOpRef<ModuleOp> &fusedSource);
+
+  // The backend's latency of the transposes among `fused` that the
+  // simplified `kernelModule` still holds, each matched to one transpose of
+  // its @kernel with the same operand type and permutation. Glue lowered
+  // with a term can compose its transposes with the term's or cancel them,
+  // and a transpose the module no longer holds takes nothing off its price.
+  FailureOr<double> heldFusedLatency(ModuleOp kernelModule,
+                                     ArrayRef<stablehlo::TransposeOp> fused);
+
+  // The backend's latency of the fused transposes (getFusedTransposes) of
+  // `cut`'s run `piece`, whose module the simplifier has simplified.
+  FailureOr<double> fusedLatency(const TermPieces &cut, unsigned piece);
 
   // The cost of the derivation unit `kernel`: its plan at the contract its
   // body op reads at `reading` (choosePlan), each term priced like a kernel,
@@ -729,6 +767,9 @@ private:
   UnitExploreStats stats;
   GuideSolveStats guideSolveStats;
   SparseStats sparseStats;
+  size_t fusedTransposeCount = 0;
+  // transposeLatency's prices, by operand type and permutation.
+  DenseMap<std::pair<Type, Attribute>, double> transposeLatencies;
   std::optional<std::string> firstCheckFailure;
   // getFaultSource's TermPricer.
   std::shared_ptr<TermPricer> faultSource;

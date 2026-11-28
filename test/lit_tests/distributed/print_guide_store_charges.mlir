@@ -87,23 +87,23 @@
 
 // A 4x16 fft whose batch holds one mesh digit has degree 1 and half the tile
 // of its degree's witnesses (128 bytes against 256): its kernel is half
-// theirs, 0.634844 * 128 = 81.26 against 162.52, and its cell's bytes are
+// theirs, 0.594844 * 128 = 76.14 against 152.28, and its cell's bytes are
 // 0.5 * 128 = 64.
 // TILE: remark: guide store: charges totals
 // TILE: remark: guide store: charges totals
-// TILE: remark: guide store: charges shape 0 degree 1 tile 128 witnesses 4 factor 1 kernel-per-tile-byte 0.634844
-// TILE-NEXT: witness [0] -> [0] tile 256 kernel 162.520
+// TILE: remark: guide store: charges shape 0 degree 1 tile 128 witnesses 4 factor 1 kernel-per-tile-byte 0.594844
+// TILE-NEXT: witness [0] -> [0] tile 256 kernel 152.280
 // TILE: cell 0 3->0 seen launches 1 rounds 1 bytes 64 link class 1
-// TILE-NEXT: estimate kernel 81.260 exposed 3006.400
+// TILE-NEXT: estimate kernel 76.140 exposed 3006.400
 
 // Its batch on every mesh digit leaves no mask: one witness, the degree-0
 // stand-in holding the whole tensor (512 bytes), no charge, and the kernel at
-// the unit's tile: 30.72 * 128 / 512 = 7.68.
+// the unit's tile: 20.48 * 128 / 512 = 5.12.
 // EMPTY: remark: guide store: charges totals
 // EMPTY: remark: guide store: charges totals
-// EMPTY: remark: guide store: charges shape 0 degree 0 tile 128 witnesses 1 factor 1 kernel-per-tile-byte 0.06
-// EMPTY-NEXT: witness [] -> [] tile 512 kernel 30.720 relayouts 0.000 unshared-launches 0
-// EMPTY-NEXT: estimate kernel 7.680 exposed 0.000
+// EMPTY: remark: guide store: charges shape 0 degree 0 tile 128 witnesses 1 factor 1 kernel-per-tile-byte 0.04
+// EMPTY-NEXT: witness [] -> [] tile 512 kernel 20.480 relayouts 0.000 unshared-launches 0
+// EMPTY-NEXT: estimate kernel 5.120 exposed 0.000
 
 // The witnesses of degree 2 are the seed family's masks, as `stage=family`
 // lists them for the same unit, the last of its seven remarks.
@@ -136,13 +136,13 @@
 // LINKS-MEDIAN: remark: guide store: charges totals
 // LINKS-MEDIAN: cell 0 2->1 seen launches 1 rounds 1 bytes 16 link class 0
 // LINKS-MEDIAN-NEXT: cell 1 3->0 seen launches 1 rounds 1 bytes 16 link class 1
-// LINKS-MEDIAN-NEXT: estimate kernel 0.641 exposed 13001.600
+// LINKS-MEDIAN-NEXT: estimate kernel 0.630 exposed 13001.600
 // LINKS-OWN: remark: guide store: charges totals
 // LINKS-OWN: remark: guide store: charges totals
 // LINKS-OWN: remark: guide store: charges totals
 // LINKS-OWN: cell 0 2->1 seen launches 1 rounds 1 bytes 16 link class 0
 // LINKS-OWN-NEXT: cell 1 3->0 seen launches 1 rounds 1 bytes 16 link class 1
-// LINKS-OWN-NEXT: estimate kernel 0.641 exposed 13002.133
+// LINKS-OWN-NEXT: estimate kernel 0.630 exposed 13002.133
 
 // `order=reverse` reads @base before @exact, so the witness lines move to
 // @base's remark; the cells and estimates print the same.

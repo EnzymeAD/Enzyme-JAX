@@ -28,7 +28,10 @@ namespace mlir::enzyme::distributed {
 //       value is read once per use and written once; intermediate values are
 //       never assumed to stay on chip.
 //   R4  No fusion: every op is costed alone, so a chain of elementwise ops
-//       pays for each intermediate's memory traffic.
+//       pays for each intermediate's memory traffic. Only the pricing of terms
+//       and term kernels takes a term's fused transposes off this sum
+//       (getFusedTransposes); other kernels, glue and the lowered program's
+//       annotated kernels pay for every transpose.
 //   R5  Compute and communication do not overlap: the compute total is added
 //       to the collective total.
 //   R6  Shapes are static. An op with a non-static-shaped or non-tensor

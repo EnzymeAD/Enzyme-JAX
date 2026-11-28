@@ -426,6 +426,62 @@ TermPieces cutAtCollectives(LoweredTerm term, Placement placement) {
   return cut;
 }
 
+namespace {
+
+// Whether every use of `value`, looking through reshapes, is an elementwise op
+// or a result of the run for which `resultFuses` holds. A value nothing reads
+// fuses into nothing.
+bool feedsFusingUses(Value value, function_ref<bool(unsigned)> resultFuses) {
+  if (value.use_empty())
+    return false;
+  return llvm::all_of(value.getUses(), [&](OpOperand &use) {
+    Operation *user = use.getOwner();
+    if (isa<stablehlo::ReshapeOp>(user))
+      return feedsFusingUses(user->getResult(0), resultFuses);
+    if (isa<func::ReturnOp>(user))
+      return resultFuses(use.getOperandNumber());
+    return stablehlo::hasTraitElementwise(user);
+  });
+}
+
+// Whether `value`, looking through reshapes, is the result of an elementwise
+// op that nothing else reads. A result that is read elsewhere is written in
+// its own layout anyway, so the transpose is a copy of its own.
+bool comesFromElementwise(Value value) {
+  while (value.hasOneUse()) {
+    Operation *producer = value.getDefiningOp();
+    if (!producer)
+      return false;
+    if (!isa<stablehlo::ReshapeOp>(producer))
+      return stablehlo::hasTraitElementwise(producer);
+    value = producer->getOperand(0);
+  }
+  return false;
+}
+
+} // namespace
+
+SmallVector<stablehlo::TransposeOp> getFusedTransposes(const TermPieces &cut,
+                                                       unsigned piece) {
+  // Whether only collectives and term outputs read the run's result `result`.
+  auto resultFuses = [&](unsigned result) {
+    PieceOutputSource source{piece, result};
+    for (const TermPiece &reader : cut.pieces)
+      if (std::holds_alternative<TermPiece::Run>(reader.content) &&
+          llvm::is_contained(reader.reads, Source(source)))
+        return false;
+    return true;
+  };
+  ModuleOp module = *std::get<TermPiece::Run>(cut.pieces[piece].content).kernel;
+  auto kernel = SymbolTable(module).lookup<func::FuncOp>("kernel");
+  SmallVector<stablehlo::TransposeOp> fused;
+  for (auto transpose : kernel.getOps<stablehlo::TransposeOp>())
+    if (feedsFusingUses(transpose.getResult(), resultFuses) ||
+        comesFromElementwise(transpose.getOperand()))
+      fused.push_back(transpose);
+  return fused;
+}
+
 std::string describeCopiedOp(Operation *op) {
   std::string text;
   llvm::raw_string_ostream os(text);

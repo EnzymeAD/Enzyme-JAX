@@ -14,13 +14,21 @@
 // The kernel is never held. The top digit of dimension 0 held throughout:
 // each stencil gathers its halos over the pair. Replicated, neither
 // communicates.
+//
+// With d0 held, each stencil's first run ends in the slab transpose that its
+// halo all-gather reads, which is fused. The two transposes that put the
+// gathered halos back in the blocked form read a slice of the gather and
+// feed a concatenate, so they stay priced: one fused transpose per term.
+// Replicated, the tile is already in blocked order and there is no
+// transpose to fuse.
 // PRICE: plan 0
-// PRICE-NEXT: term 0 stencil cost {{[0-9.]+}}
+// PRICE-NEXT: term 0 stencil cost {{[0-9.]+}} fused transposes 1{{$}}
 // PRICE: part collective
-// PRICE: term 1 stencil cost {{[0-9.]+}}
+// PRICE: term 1 stencil cost {{[0-9.]+}} fused transposes 1{{$}}
 // PRICE: part collective
 // PRICE: plan 1
 // PRICE-NOT: collective
+// PRICE-NOT: fused
 // PRICE: total {{[0-9.]+}}
 distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
 func.func @stencil(%a: tensor<64x32xf32>, %k: tensor<3x3xf32>) -> tensor<64x32xf32> {

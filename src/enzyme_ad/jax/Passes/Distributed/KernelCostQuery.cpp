@@ -371,9 +371,10 @@ UnitExploreStats KernelCostQuery::getUnitExploreStats() const {
   return result;
 }
 
-FailureOr<std::string> KernelCostQuery::lower(DistributedKernelOp kernel,
-                                              const KernelReading &reading,
-                                              PhysicalMeshOp mesh) {
+FailureOr<std::string>
+KernelCostQuery::lower(DistributedKernelOp kernel, const KernelReading &reading,
+                       PhysicalMeshOp mesh,
+                       function_ref<void(ModuleOp)> inspect) {
   if (!checkRankedTensors(kernel))
     return failure();
   FailureOr<ScratchKernel> scratch = buildScratchKernel(mesh, kernel, reading);
@@ -398,6 +399,8 @@ FailureOr<std::string> KernelCostQuery::lower(DistributedKernelOp kernel,
   if (!dumpKernelModulesTo.empty() &&
       failed(dumpKernelModule(kernel, *kernelModule, dumpKernelModulesTo)))
     return failure();
+  if (inspect)
+    inspect(*kernelModule);
 
   CostCache &cache = getCostCache(kernel.getContext());
   std::string textKey =
@@ -439,20 +442,28 @@ KernelCost KernelCostQuery::price(DistributedKernelOp kernel,
   std::optional<CostCache::StructuralEntry> entry = cache.lookupStructural(key);
   bool cached = entry.has_value();
   if (!entry) {
+    SmallVector<stablehlo::TransposeOp> fused;
+    OwningOpRef<ModuleOp> fusedSource;
     if (std::optional<KernelCost> term =
-            priceCommunicatingTermKernel(kernel, reading, mesh))
+            priceTermKernel(kernel, reading, mesh, fused, fusedSource))
       return *term;
-    FailureOr<std::string> textKey = lower(kernel, reading, mesh);
-    entry = failed(textKey)
+    FailureOr<double> fusedTransposes = 0.0;
+    FailureOr<std::string> textKey =
+        lower(kernel, reading, mesh, [&](ModuleOp kernelModule) {
+          fusedTransposes = heldFusedLatency(kernelModule, fused);
+        });
+    entry = failed(textKey) || failed(fusedTransposes)
                 ? CostCache::StructuralEntry{std::nullopt, errors.str()}
-                : CostCache::StructuralEntry{std::move(*textKey), ""};
+                : CostCache::StructuralEntry{std::move(*textKey), "",
+                                             *fusedTransposes};
     cache.insertStructural(key, *entry);
   }
   if (!entry->textKey)
     return KernelCost{std::nullopt, entry->rejection, cached};
   std::optional<double> latency = cache.lookupAnnotatedLatency(*entry->textKey);
   assert(latency && "the text level is filled before the structural level");
-  return KernelCost{latency, "", cached};
+  return KernelCost{withoutFusedTransposes(*latency, entry->fusedTransposes),
+                    "", cached};
 }
 
 } // namespace mlir::enzyme::distributed

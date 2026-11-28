@@ -753,6 +753,12 @@ KernelCostQuery::annotatedLatency(ModuleOp simplifiedKernelModule,
   return annotated->latency;
 }
 
+double withoutFusedTransposes(double latency, double fused) {
+  assert(fused <= latency &&
+         "a kernel costs at least the transposes it holds alone");
+  return latency - fused;
+}
+
 namespace {
 
 // The grammar kind `op` is a term of, or for a program op a recognizer
@@ -814,25 +820,35 @@ FailureOr<double> KernelCostQuery::priceCut(
   std::optional<size_t> chunkAxis = getChunkAxis(mesh);
   // Filled per piece as it is priced, kinds and reads last.
   std::vector<Piece> recorded(recordedCut ? cut.pieces.size() : 0);
-  // The latency of `kernel` simplified, with its text key in `key`.
-  auto priceKernel = [&](ModuleOp kernel,
-                         std::string &key) -> FailureOr<double> {
+  // The latency of run `piece`'s `kernel` simplified, less its fused
+  // transposes, with its text key in `key`. The fused transposes are read off
+  // the simplified module before the backend annotates it, which may move ops
+  // out of @kernel.
+  auto priceRun = [&](unsigned piece, ModuleOp kernel,
+                      std::string &key) -> FailureOr<double> {
     if (failed(simplifier(kernel)))
       return failure();
     if (!dumpStem.empty() && !dumpKernelModulesTo.empty() &&
         failed(dumpKernelModule(op, kernel, dumpKernelModulesTo, dumpStem)))
+      return failure();
+    FailureOr<double> fused = fusedLatency(cut, piece);
+    if (failed(fused))
       return failure();
     SmallVector<std::string, 1> keys;
     FailureOr<double> latency = annotatedLatency(kernel, &keys);
     key = std::move(keys.back());
     if (kernelTextKeys)
       kernelTextKeys->push_back(key);
-    return latency;
+    if (failed(latency))
+      return failure();
+    return withoutFusedTransposes(*latency, *fused);
   };
 
   // A local term is one kernel. A term that communicates pays each of its
   // collectives through its normal form and each local run between them as a
-  // kernel of its own, as a kernel and the collectives around it would be.
+  // kernel of its own, as a kernel and the collectives around it would be,
+  // less its fused transposes (getFusedTransposes), each priced by the
+  // backend as a kernel holding that transpose alone.
   // Collectives are summed before runs, not in piece order:
   // - floating-point addition depends on order, and a term's price is defined
   //   as its collectives' costs, then its runs', each in emission order;
@@ -868,7 +884,7 @@ FailureOr<double> KernelCostQuery::priceCut(
     if (!run)
       continue;
     std::string key;
-    FailureOr<double> latency = priceKernel(*run->kernel, key);
+    FailureOr<double> latency = priceRun(index, *run->kernel, key);
     if (failed(latency))
       return failure();
     total += *latency;
@@ -895,6 +911,80 @@ FailureOr<double> KernelCostQuery::priceCut(
   return total;
 }
 
+FailureOr<double> KernelCostQuery::fusedLatency(const TermPieces &cut,
+                                                unsigned piece) {
+  SmallVector<stablehlo::TransposeOp> fused = getFusedTransposes(cut, piece);
+  double total = 0;
+  for (stablehlo::TransposeOp transpose : fused) {
+    FailureOr<double> latency = transposeLatency(transpose);
+    if (failed(latency))
+      return failure();
+    total += *latency;
+  }
+  fusedTransposeCount += fused.size();
+  return total;
+}
+
+FailureOr<double>
+KernelCostQuery::heldFusedLatency(ModuleOp kernelModule,
+                                  ArrayRef<stablehlo::TransposeOp> fused) {
+  // Transposes are matched by kind, so this relies on the simplifier
+  // (canonicalization and CSE) never composing a transpose into another of
+  // the same kind: a fused term transpose that the glued module lost while one
+  // of its kind survives would otherwise still be taken off.
+  auto kernel = SymbolTable(kernelModule).lookup<func::FuncOp>("kernel");
+  SmallVector<stablehlo::TransposeOp> held(
+      kernel.getOps<stablehlo::TransposeOp>());
+  double total = 0;
+  size_t count = 0;
+  for (stablehlo::TransposeOp transpose : fused) {
+    auto *match = llvm::find_if(held, [&](stablehlo::TransposeOp candidate) {
+      return candidate &&
+             candidate.getOperand().getType() ==
+                 transpose.getOperand().getType() &&
+             candidate.getPermutation() == transpose.getPermutation();
+    });
+    if (match == held.end())
+      continue;
+    *match = nullptr;
+    FailureOr<double> latency = transposeLatency(transpose);
+    if (failed(latency))
+      return failure();
+    total += *latency;
+    ++count;
+  }
+  fusedTransposeCount += count;
+  return total;
+}
+
+FailureOr<double>
+KernelCostQuery::transposeLatency(stablehlo::TransposeOp transpose) {
+  std::pair<Type, Attribute> kind{transpose.getOperand().getType(),
+                                  transpose.getPermutationAttr()};
+  if (auto found = transposeLatencies.find(kind);
+      found != transposeLatencies.end())
+    return found->second;
+  Location loc = transpose.getLoc();
+  OwningOpRef<ModuleOp> module = ModuleOp::create(loc);
+  OpBuilder builder(transpose.getContext());
+  builder.setInsertionPointToEnd(module->getBody());
+  auto kernel = builder.create<func::FuncOp>(
+      loc, "kernel",
+      builder.getFunctionType(transpose.getOperand().getType(),
+                              transpose.getType()));
+  builder.setInsertionPointToEnd(kernel.addEntryBlock());
+  Value alone = builder.create<stablehlo::TransposeOp>(
+      loc, transpose.getType(), kernel.getArgument(0),
+      transpose.getPermutationAttr());
+  builder.create<func::ReturnOp>(loc, alone);
+  if (failed(simplifier(*module)))
+    return failure();
+  FailureOr<double> latency = annotatedLatency(*module);
+  if (succeeded(latency))
+    transposeLatencies[kind] = *latency;
+  return latency;
+}
+
 FailureOr<std::shared_ptr<const CostCache::UnitEntry::Cut>>
 KernelCostQuery::termCut(const GrammarKindEntry &entry, Operation *op,
                          const TermAssignment &assignment) {
@@ -910,10 +1000,11 @@ KernelCostQuery::termCut(const GrammarKindEntry &entry, Operation *op,
   return recordedCut;
 }
 
-std::optional<KernelCost>
-KernelCostQuery::priceCommunicatingTermKernel(DistributedKernelOp kernel,
-                                              const KernelReading &reading,
-                                              PhysicalMeshOp mesh) {
+std::optional<KernelCost> KernelCostQuery::priceTermKernel(
+    DistributedKernelOp kernel, const KernelReading &reading,
+    PhysicalMeshOp mesh,
+    SmallVectorImpl<stablehlo::TransposeOp> &fusedTransposes,
+    OwningOpRef<ModuleOp> &fusedSource) {
   if (!isTermKernel(kernel))
     return std::nullopt;
   auto term = *kernel.getBody().front().getOps<TermOp>().begin();
@@ -935,9 +1026,20 @@ KernelCostQuery::priceCommunicatingTermKernel(DistributedKernelOp kernel,
     return rejected();
   TermPieces cut = cutAtCollectives(std::move(*lowered), Placement::Latest);
   // A term without collectives is one run, which the carrier lowers with its
-  // glue in one kernel.
-  if (!cut.source)
+  // glue in one kernel; the term's run is simplified as priceCut simplifies
+  // it, to find the same fused transposes, and outlives this call in
+  // `fusedSource`.
+  if (!cut.source) {
+    OwningOpRef<ModuleOp> &run =
+        std::get<TermPiece::Run>(cut.pieces.front().content).kernel;
+    // Without a simplified run there is nothing to take off; `lower` prices
+    // the kernel, or rejects it, as for any other kernel.
+    if (failed(simplifier(*run)))
+      return std::nullopt;
+    llvm::append_range(fusedTransposes, getFusedTransposes(cut, 0));
+    fusedSource = std::move(run);
     return std::nullopt;
+  }
   FailureOr<double> latency = priceCut(cut, term, mesh,
                                        /*dumpStem=*/"term-kernel",
                                        /*kernelTextKeys=*/nullptr,

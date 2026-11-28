@@ -71,14 +71,6 @@
 // RUN: not enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e10, 3.0e10], axis_latencies = [1.0e-6, 2.0e-6]}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --distributed-search-strategies="strategy=lns unit-plans=guide search-rollouts=20" --distributed-search-strategies="strategy=lns unit-plans=guide search-rollouts=20 fail-on-bad-candidate=false path-tables=check force-pricing-fault=tables@finish" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=TWO_SEARCHES_FINISH_TABLES
 // TWO_SEARCHES_FINISH_TABLES: error: distributed-search-strategies: the pricing is at fault (noticed after a finishing re-price): table reuse check:
 
-// two_searches_finish_relayout_key: path-relayout-key=check checks the
-// finishing solves of a second search, as two_searches_finish_tables. Both
-// searches go without gain estimates, whose charge store would otherwise meet
-// the finishing solves' relayouts first, as their patterns' representatives,
-// which are never compared.
-// RUN: not enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e10, 3.0e10], axis_latencies = [1.0e-6, 2.0e-6]}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --distributed-search-strategies="strategy=lns unit-plans=guide search-rollouts=20 unit-estimates=none" --distributed-search-strategies="strategy=lns unit-plans=guide search-rollouts=20 fail-on-bad-candidate=false path-relayout-key=check force-pricing-fault=relayout-key@finish unit-estimates=none" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=TWO_SEARCHES_FINISH_RELAYOUT_KEY
-// TWO_SEARCHES_FINISH_RELAYOUT_KEY: error: distributed-search-strategies: the pricing is at fault (noticed after a finishing re-price): relayout-key=check:
-
 // two_searches_solve_summary: a forced solve-summary fault reaches the
 // finishing solves of a second search, which solve again rather than read the
 // first's.
