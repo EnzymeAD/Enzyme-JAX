@@ -588,6 +588,36 @@ module {
 
 // -----
 
+// ok_body_sharding_replicated: the negate's argument sharding puts slot 2, a
+// replication factor of 8, on dimension 0, of size 4. A replication factor
+// partitions nothing, so it needn't divide the dimension.
+module {
+  distributed.PhysicalMesh @mesh2 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  func.func @ok_body_sharding_replicated(%x: tensor<1x1xf32>) -> tensor<1x1xf32> {
+    %mesh = distributed.GetPhysicalMeshAxes @mesh2 : !distributed.physical_comm_axis<2, 1>
+    %f0 = axis.factor %mesh : !distributed.physical_comm_axis<2, 1><2, 1>
+    %l0 = distributed.DeviceLocalAxis 2 : <2>
+    %g0 = axis.factor %l0 : !distributed.device_local_axis<2><2, 1>
+    %s0 = axis.product (%f0 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %g0 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+    %l1 = distributed.DeviceLocalAxis 8 : <8>
+    %g1 = axis.factor %l1 : !distributed.device_local_axis<8><8, 1>
+    %s1 = axis.product (%g1 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+    %rep8 = distributed.ReplicationAxis 8 : !distributed.replication_axis<8>
+    %r8 = axis.factor %rep8 : !distributed.replication_axis<8><8, 1>
+    %s2 = axis.product (%r8 : !axis.axis_factor<!distributed.replication_axis<8>, 8, 1>)
+    %y = distributed.DistributedKernel (%x : tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+      -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+      axes (%s0 : !axis.factor_group<4>, %s1 : !axis.factor_group<8>, %s2 : !axis.factor_group<8>) {
+    ^bb0(%arg: tensor<4x8xf32>):
+      %r = stablehlo.negate %arg {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 2], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>} : tensor<4x8xf32>
+      distributed.DistributedYield (%r : tensor<4x8xf32>)
+    } {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 2>, stage = 0, position = 0}}
+    return %y : tensor<1x1xf32>
+  }
+}
+
+// -----
+
 // negative_term_kernel_no_argument_shardings: the term declares its output
 // sharding but not its argument's, so its assignment can't be read.
 module {
@@ -691,4 +721,36 @@ func.func @negative_unit_identity_relayout(%x: tensor<1x1xcomplex<f32>>) -> tens
     distributed.DistributedYield (%f : tensor<4x8xcomplex<f32>>)
   } {distributed.derivation_unit, distributed.chunk = [{term = 2, run = 2, dimension = 2, digit = 0, extents = array<i64: 2>, stage = 0, position = 1}]}
   return %y : tensor<1x1xcomplex<f32>>
+}
+
+// -----
+
+// negative_composite_effects: a composite declares no effects, though its
+// decomposition prints, so the kernel is refused as if it had them.
+module {
+  distributed.PhysicalMesh @mesh2 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  func.func private @effect(%a: tensor<f32>) -> tensor<f32> {
+    %0 = stablehlo.custom_call @print(%a) {has_side_effect = true} : (tensor<f32>) -> tensor<f32>
+    return %0 : tensor<f32>
+  }
+  func.func @negative_composite_effects(%x: tensor<1x1xf32>, %s: tensor<f32>) -> tensor<1x1xf32> {
+    %mesh = distributed.GetPhysicalMeshAxes @mesh2 : !distributed.physical_comm_axis<2, 1>
+    %f0 = axis.factor %mesh : !distributed.physical_comm_axis<2, 1><2, 1>
+    %l0 = distributed.DeviceLocalAxis 2 : <2>
+    %g0 = axis.factor %l0 : !distributed.device_local_axis<2><2, 1>
+    %s0 = axis.product (%f0 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %g0 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+    %l1 = distributed.DeviceLocalAxis 8 : <8>
+    %g1 = axis.factor %l1 : !distributed.device_local_axis<8><8, 1>
+    %s1 = axis.product (%g1 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+    // expected-error@+1 {{'distributed.chunk': the kernel isn't an independent chunk along the digit: `stablehlo.composite` may have memory effects that every chunk would repeat}}
+    %y = distributed.DistributedKernel (%x : tensor<1x1xf32>, %s : tensor<f32>) <[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [] : unreduced_axes = []>]>
+      -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+      axes (%s0 : !axis.factor_group<4>, %s1 : !axis.factor_group<8>) {
+    ^bb0(%arg: tensor<4x8xf32>, %sc: tensor<f32>):
+      %c = stablehlo.composite "my.effect" %sc {decomposition = @effect, distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [] : unreduced_axes = []>]>} : (tensor<f32>) -> tensor<f32>
+      %r = stablehlo.negate %arg {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>} : tensor<4x8xf32>
+      distributed.DistributedYield (%r : tensor<4x8xf32>)
+    } {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 2>, stage = 0, position = 0}}
+    return %y : tensor<1x1xf32>
+  }
 }

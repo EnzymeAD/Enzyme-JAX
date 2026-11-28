@@ -61,15 +61,17 @@ std::optional<std::string> termChunkRejection(const GrammarKindEntry &entry,
 //
 // A kernel holding a stateful op carries no chunk at all, whatever the op's
 // shardings: a random number generator (stablehlo.rng, rng_bit_generator),
-// whose chunks would each draw from the same state, or an op with declared
-// memory effects (infeed, outfeed, send, recv, a custom call with side
-// effects), which repeating per chunk would reorder or duplicate.
+// whose chunks would each draw from the same state, or an op that isn't
+// known to be free of memory effects (infeed, outfeed, send, recv, a custom
+// call with side effects, a composite, a collective), which repeating per
+// chunk could reorder or duplicate.
 std::optional<std::string>
 kernelChunkRejection(const KernelReading &reading,
                      const KernelReading &onChunkAxis);
 
-// The chunks along which the term `term` (of kind `entry`) at `assignment` is
-// independent, each with its digit's place on every tensor that has it.
+// The chunks along which the term `term` (of kind `entry`) at `assignment`,
+// on the physical mesh `mesh`, is independent, each with its digit's place on
+// every tensor that has it.
 //
 // The candidates are the class digits of the tensors' unheld digits of extent
 // at least 2. One is kept when termChunkRejection accepts it and the kind's
@@ -77,7 +79,8 @@ kernelChunkRejection(const KernelReading &reading,
 // by the first tensor that has them, inputs first, then by place.
 SmallVector<TermChunk> independentTermChunks(const GrammarKindEntry &entry,
                                              GrammarTermOp term,
-                                             const TermAssignment &assignment);
+                                             const TermAssignment &assignment,
+                                             PhysicalMeshOp mesh);
 
 // Why the chunk's reading can't read `op`, a body op of a kernel whose slots
 // have the factors `slots`, or none when it can: it lacks
@@ -97,32 +100,24 @@ SmallVector<TermChunk> unmovedLocalChunks(const TensorAssignment &input,
                                           const TensorAssignment &output);
 
 // The chunk of the term `op` (of kind `entry`, with `roles` and `params`) at
-// `assignment` along the digit at `place` on its first output, with that
-// digit's place on every tensor that has it. When the term isn't an
-// independent chunk along it, the reason instead, from the same tests by
-// which independentTermChunks keeps a chunk:
+// `assignment` on the physical mesh `mesh` along the digit at `place` on its
+// first output, with that digit's place on every tensor that has it. When the
+// term isn't an independent chunk along it, the reason instead, from the same
+// tests by which independentTermChunks keeps a chunk:
 // - the digit belongs to no class of the term;
 // - termChunkRejection rejects the chunk;
 // - the kind's base case doesn't admit the chunk's placement.
 std::variant<TermChunk, std::string>
 termChunkAt(const GrammarKindEntry &entry, Operation *op,
             OperatorAxesAttr roles, DictionaryAttr params,
-            const TermAssignment &assignment, DigitPlace place);
+            const TermAssignment &assignment, PhysicalMeshOp mesh,
+            DigitPlace place);
 
 // A digit a unit's term can be chunked along, named within the unit alone. It
-// stands for its lineage class (fixedPlanCarries), named by where the class
-// meets the unit's boundary, or private to the unit when it meets neither end.
+// stands for its lineage class (fixedPlanCarries). assignCarries names the
+// class by the boundary digit it reaches, or keeps it private to the unit when
+// it reaches none or another class shares that name.
 struct UnitChunkDigit {
-  // A digit of a boundary tensor: its position among the unit op's inputs,
-  // then outputs, its dimension, and its stride within that dimension.
-  struct BoundaryPlace {
-    unsigned position;
-    unsigned dimension;
-    uint64_t stride;
-  };
-  // The class's first digit on an input boundary tensor, else on an output
-  // one; none for a class private to the unit.
-  std::optional<BoundaryPlace> boundary;
   // The lowest plan digit of the class.
   unsigned lineage;
   uint64_t extent;
@@ -131,8 +126,9 @@ struct UnitChunkDigit {
   TermChunk chunk;
 };
 
-// Per term of the fixed plan `plan`, chosen at `contract` (choosePlan), the
-// digits it can be chunked along, each named by its lineage class:
+// Per term of the fixed plan `plan`, chosen at `contract` (choosePlan) on the
+// physical mesh `mesh`, the digits it can be chunked along, each named by its
+// lineage class:
 // - a relayout term: each digit unheld on both its sides at the same place of
 //   the tensor, which its collective leaves where it is;
 // - any other term: for each of its independentTermChunks, the digit on the
@@ -148,7 +144,8 @@ struct UnitChunkDigit {
 // sides: the pieces start classes of their own, and a piece that reaches
 // neither end of the unit is private to it.
 std::vector<std::vector<UnitChunkDigit>>
-fixedPlanCarries(const MaterializedPlan &plan, const TermAssignment &contract);
+fixedPlanCarries(const MaterializedPlan &plan, const TermAssignment &contract,
+                 PhysicalMeshOp mesh);
 
 // A digit an event carries, with where the chunk sits in what the event's
 // price is read from:
@@ -182,7 +179,9 @@ struct CarriedChunk {
 // - a unit's term under a fixed plan: the term's fixedPlanCarries, from the
 //   unit's plan chosen again at its contract (nothing the search keeps holds
 //   them), a boundary digit named by the logical axis of the kernel's binding
-//   that holds it, else private to the unit;
+//   that holds it, else private to the unit. A name the bindings give to the
+//   boundary digits of two classes (an add of the unit's output with its
+//   input ties them) is no class's, and those classes are private too;
 // - an edge collective's step: each digit both layouts leave unheld at the
 //   same place of the tensor, which the collective's normal form pairs tile
 //   atom to tile atom, when both sides name it by the same logical axis at

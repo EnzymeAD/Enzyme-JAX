@@ -94,6 +94,7 @@ std::optional<std::string> ordinaryKernelRejection(const KernelReading &reading,
 // of `item` on its first output, or none when it is: its term's rule, at the
 // term's own place of the digit, which shares the digit's slot.
 std::optional<std::string> termKernelRejection(const KernelReading &reading,
+                                               PhysicalMeshOp mesh,
                                                const ChunkItem &item) {
   DistributedKernelOp kernel = reading.kernel;
   auto term = *kernel.getBody().front().getOps<TermOp>().begin();
@@ -116,7 +117,7 @@ std::optional<std::string> termKernelRejection(const KernelReading &reading,
       getGrammarRegistry(kernel.getContext()).lookup(term.getKind());
   std::variant<TermChunk, std::string> chunk =
       lns::termChunkAt(*entry, term, term.getRoles(), term.getParamsAttr(),
-                       *assignment, *termPlace);
+                       *assignment, mesh, *termPlace);
   if (auto *rejection = std::get_if<std::string>(&chunk))
     return "`" + term.getKind().str() + "`: " + *rejection;
   return std::nullopt;
@@ -140,7 +141,7 @@ LogicalResult verifyKernelChunkItem(DistributedKernelOp kernel,
           digitRejection(assignment->outputs.front(), item, *mesh))
     return emitChunkError(kernel) << *rejection;
   std::optional<std::string> rejection =
-      isTermKernel(kernel) ? termKernelRejection(*reading, item)
+      isTermKernel(kernel) ? termKernelRejection(*reading, *mesh, item)
                            : ordinaryKernelRejection(*reading, *mesh, item);
   if (rejection)
     return emitChunkError(kernel)
@@ -221,9 +222,10 @@ LogicalResult verifyUnitChunkItem(DistributedKernelOp unit,
     // A dft's base case reads its batch from its roles, so the term is judged
     // as the op its base case lowers (MaterializedPlan::loweringOps).
     auto lowered = cast<GrammarTermOp>(plan.loweringOps[term]);
-    std::variant<TermChunk, std::string> chunk = lns::termChunkAt(
-        *getGrammarRegistry(unit.getContext()).lookup(kind), lowered,
-        lowered.getRoles(), lowered.getParamsAttr(), assignment, item.place);
+    std::variant<TermChunk, std::string> chunk =
+        lns::termChunkAt(*getGrammarRegistry(unit.getContext()).lookup(kind),
+                         lowered, lowered.getRoles(), lowered.getParamsAttr(),
+                         assignment, *mesh, item.place);
     if (auto *reason = std::get_if<std::string>(&chunk))
       rejection = *reason;
   }

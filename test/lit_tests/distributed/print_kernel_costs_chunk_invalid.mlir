@@ -327,7 +327,7 @@ distributed.PhysicalMesh @mesh0 device_target "cpu" axes [] {axis_bandwidths = [
 %l2 = axis.factor %axis_l : !distributed.device_local_axis<2> <2, 1>
 %slot_local = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
 %x = stablehlo.constant dense<1.0> : tensor<4xf32>
-// expected-error@+1 {{the chunk is not independent: `stablehlo.custom_call` has memory effects that every chunk would repeat}}
+// expected-error@+1 {{the chunk is not independent: `stablehlo.custom_call` may have memory effects that every chunk would repeat}}
 %r = distributed.DistributedKernel (%x : tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
   -> (tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
   axes (%slot_local : !axis.factor_group<2>) {

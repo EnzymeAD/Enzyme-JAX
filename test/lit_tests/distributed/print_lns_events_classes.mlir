@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --split-input-file --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=1 binding=0 events=true" %s -o /dev/null 2>&1 | FileCheck %s
+// RUN: enzymexlamlir-opt --split-input-file --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=1 binding=0 events=true chunk-prices=all" %s -o /dev/null 2>&1 | FileCheck %s
 
 // The classes each event can be chunked along (`carries`), with logical
 // axis 1's major digit on mesh digit 0 in every case.
@@ -67,4 +67,47 @@ func.func @main(%a: tensor<4x8xf32>, %state: tensor<2xui64>) -> tensor<4x8xf32> 
   %noise = stablehlo.convert %bits : (tensor<4x8xui32>) -> tensor<4x8xf32>
   %0 = stablehlo.add %a, %noise : tensor<4x8xf32>
   return %0 : tensor<4x8xf32>
+}
+
+// -----
+
+// classes_tied_boundary: the fft unit of classes_dft_unit with its output
+// added to its input. The add ties the output's binding to the input's
+// logical axes, so the unit's boundary bindings give one name to classes the
+// plan keeps apart. The fft transforms every bit, so the input's classes end
+// inside the unit and the output's begin there, yet the output takes the
+// input's names: the input's four bits of axis 1 and the output's four
+// transformed bits are both 1@1x8, and the input's one-bit axis 2 and the
+// output's transformed bit are both 2@1x2. Every class claiming a shared name
+// stays private to the unit, so no event carries one name twice, and the
+// twiddle of the first stage carries its two one-bit classes as two. Pricing
+// these private classes' chunks completes.
+// CHECK-LABEL: remark: events{{$}}
+// CHECK-NOT: {{carries \[(.* )?([^ ]+@[^ ]+) (.* )?\2[] ]}}
+// CHECK: kernel step 1 term 1 {{.*}} carries [u{{[0-9]+}}@s1x2 u{{[0-9]+}}@s1x8 u{{[0-9]+}}@s1x2]{{$}}
+// CHECK-NOT: {{carries \[(.* )?([^ ]+@[^ ]+) (.* )?\2[] ]}}
+// CHECK: remark: events match the sum of parts
+// CHECK: remark: chunk prices
+// CHECK-NEXT: event {{[0-9]+}} u{{[0-9]+}}@s1x{{[0-9]+}}: kernel
+func.func @main(%a: tensor<64xcomplex<f32>>) -> tensor<64xcomplex<f32>> {
+  %0 = stablehlo.fft %a, type = FFT, length = [64] : (tensor<64xcomplex<f32>>) -> tensor<64xcomplex<f32>>
+  %1 = stablehlo.add %0, %a : tensor<64xcomplex<f32>>
+  return %1 : tensor<64xcomplex<f32>>
+}
+
+// -----
+
+// classes_tied_boundary_residual: the same fft with its input reaching the
+// add through a negate, as a residual connection does. The first stage's
+// four input bits and the last stage's four output bits are different
+// classes that the boundary bindings both name 1@1x8, so neither term
+// carries that name; the add after the unit still does.
+// CHECK-LABEL: remark: events{{$}}
+// CHECK-NOT: {{step 1 term [0-9]+ .*carries \[(.* )?1@1x8[] ]}}
+// CHECK: kernel step 3 {{.*}} carries [{{.*}}1@1x8{{.*}}]{{$}}
+func.func @main(%a: tensor<64xcomplex<f32>>) -> tensor<64xcomplex<f32>> {
+  %0 = stablehlo.fft %a, type = FFT, length = [64] : (tensor<64xcomplex<f32>>) -> tensor<64xcomplex<f32>>
+  %n = stablehlo.negate %a : tensor<64xcomplex<f32>>
+  %1 = stablehlo.add %0, %n : tensor<64xcomplex<f32>>
+  return %1 : tensor<64xcomplex<f32>>
 }
