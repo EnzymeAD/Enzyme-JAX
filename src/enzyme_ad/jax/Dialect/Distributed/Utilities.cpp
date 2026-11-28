@@ -207,19 +207,88 @@ filterOutReplicationFactors(
   return filteredFactors;
 }
 
-// `rule` with its reduction factors made need-replication: the op runs whole
-// along those dimensions, so no partial results need combining.
+// `rule` with `factors` made need-replication: the op runs whole along their
+// dimensions. Shardy requires each factor to have one type, so `factors` may
+// hold only reduction and pass-through factors; reduction ones leave the
+// reduction list, so no partial results need combining.
 static ::mlir::sdy::OpShardingRuleAttr
-replicateReductionFactors(::mlir::sdy::OpShardingRuleAttr rule) {
+replicateFactors(::mlir::sdy::OpShardingRuleAttr rule,
+                 ::llvm::ArrayRef<int64_t> factors) {
+  assert(llvm::all_of(factors,
+                      [&](int64_t factor) {
+                        return rule.isReductionFactor(factor) ||
+                               rule.isPassThroughFactor(factor);
+                      }) &&
+         "only reduction and pass-through factors can be made "
+         "need-replication");
   llvm::SmallVector<int64_t> needReplication(rule.getNeedReplicationFactors());
-  llvm::append_range(needReplication, rule.getReductionFactors());
+  llvm::append_range(needReplication, factors);
   llvm::sort(needReplication);
   needReplication.erase(llvm::unique(needReplication), needReplication.end());
+  llvm::SmallVector<int64_t> reduction;
+  for (int64_t factor : rule.getReductionFactors())
+    if (!llvm::is_contained(factors, factor))
+      reduction.push_back(factor);
   return ::mlir::sdy::OpShardingRuleAttr::get(
       rule.getContext(), rule.getFactorSizes(), rule.getOperandMappings(),
-      rule.getResultMappings(), /*reduction_factors=*/{}, needReplication,
+      rule.getResultMappings(), reduction, needReplication,
       rule.getPermutationFactors(), rule.getBlockedPropagationFactors(),
       rule.isCustom());
+}
+
+// The dimensions along which `op` moves elements to other positions while
+// keeping the dimension's size: those of a pad with nonzero low, high or
+// interior padding, and those of a dynamic_update_slice where the update is
+// smaller than the operand. Empty for every other op.
+static ::llvm::SmallVector<int64_t>
+getDataMovingDimensions(::mlir::Operation *op) {
+  ::llvm::SmallVector<int64_t> dimensions;
+  if (auto pad = dyn_cast<::mlir::stablehlo::PadOp>(op)) {
+    for (auto [dimension, low, high, interior] :
+         llvm::enumerate(pad.getEdgePaddingLow(), pad.getEdgePaddingHigh(),
+                         pad.getInteriorPadding()))
+      if (low != 0 || high != 0 || interior != 0)
+        dimensions.push_back(dimension);
+  } else if (auto update =
+                 dyn_cast<::mlir::stablehlo::DynamicUpdateSliceOp>(op)) {
+    for (auto [dimension, operandSize, updateSize] :
+         llvm::enumerate(update.getOperand().getType().getShape(),
+                         update.getUpdate().getType().getShape()))
+      if (operandSize != updateSize)
+        dimensions.push_back(dimension);
+  }
+  return dimensions;
+}
+
+// `rule` with every pass-through factor of `op`'s data-moving dimensions made
+// need-replication.
+//
+// Shardy calls a factor pass-through whenever the dimension keeps its size,
+// which only guides its propagation: XLA's partitioner still exchanges halos
+// for a shifting pad and offsets the start indices of a dynamic_update_slice.
+// Our readers take pass-through to mean that each device computes its own
+// block with no communication, and the per-device lowering emits the op on
+// local blocks unchanged, so these dimensions must run whole.
+//
+// For both ops the data-moving dimensions index the leading tensor operands
+// (pad's operand, dynamic_update_slice's operand and update), and every other
+// operand is a scalar, so a dimension is looked up in each operand of a
+// higher rank. This covers the update's own factor of a dynamic_update_slice
+// with constant start indices, which Shardy leaves pass-through.
+static ::mlir::sdy::OpShardingRuleAttr
+replicateDataMovingFactors(::mlir::Operation *op,
+                           ::mlir::sdy::OpShardingRuleAttr rule) {
+  ::llvm::SmallVector<int64_t> factors;
+  for (int64_t dimension : getDataMovingDimensions(op))
+    for (::mlir::sdy::TensorMappingAttr mapping : rule.getOperandMappings())
+      if (dimension < mapping.getRank())
+        for (int64_t factor :
+             mapping.getDimMappings()[dimension].getFactorIndices())
+          if (rule.isPassThroughFactor(factor))
+            factors.push_back(factor);
+  if (factors.empty())
+    return rule;
+  return replicateFactors(rule, factors);
 }
 
 // The kind of reduction `reduceOp`'s reducer performs, restricting `rule` to
@@ -235,7 +304,7 @@ classifyReduceAndRestrictRule(::mlir::stablehlo::ReduceOp reduceOp,
   ::mlir::stablehlo::ReduceOpKind kind =
       ::mlir::stablehlo::CheckCommonReduceOp(reduceOp).kind;
   if (kind == ::mlir::stablehlo::ReduceOpKind::Unknown)
-    rule = replicateReductionFactors(rule);
+    rule = replicateFactors(rule, rule.getReductionFactors());
   return kind;
 }
 
@@ -274,6 +343,9 @@ getOrSynthesizeOpShardingRule(::mlir::Operation *op) {
           /*permutation_factors=*/{}, /*blocked_propagation_factors=*/{},
           shardingRule.isCustom());
     }
+    // A pad or dynamic_update_slice can't run block by block along a
+    // dimension it moves data along, though Shardy calls it pass-through.
+    shardingRule = replicateDataMovingFactors(op, shardingRule);
     ::mlir::stablehlo::ReduceOpKind reductionKind =
         ::mlir::stablehlo::ReduceOpKind::Add;
     std::shared_ptr<::mlir::Region> reductionBody;

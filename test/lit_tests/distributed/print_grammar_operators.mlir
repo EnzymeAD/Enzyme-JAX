@@ -80,6 +80,68 @@ func.func @pad(%a: tensor<8xf32>, %value: tensor<f32>) -> tensor<12xf32> {
 
 // -----
 
+// A pad that keeps a dimension's size but shifts it is local there: each
+// device's block needs elements of its neighbour's. The untouched dimension
+// stays parallel.
+// CHECK: remark: grammar sdy.stablehlo.pad axes #distributed.operator_axes<([i, j], [])->([i, j]) {i=8, j=4}> signature [local, parallel]
+func.func @pad_shift_same_size(%a: tensor<8x4xf32>, %value: tensor<f32>) -> tensor<8x4xf32> {
+  %0 = stablehlo.pad %a, %value, low = [-1, 0], high = [1, 0], interior = [0, 0] : (tensor<8x4xf32>, tensor<f32>) -> tensor<8x4xf32>
+  return %0 : tensor<8x4xf32>
+}
+
+// -----
+
+// Interior padding with a cropping edge also keeps the size and moves data.
+// CHECK: remark: grammar sdy.stablehlo.pad axes #distributed.operator_axes<([i, j], [])->([i, j]) {i=8, j=4}> signature [local, parallel]
+func.func @pad_interior_same_size(%a: tensor<8x4xf32>, %value: tensor<f32>) -> tensor<8x4xf32> {
+  %0 = stablehlo.pad %a, %value, low = [0, 0], high = [-7, 0], interior = [1, 0] : (tensor<8x4xf32>, tensor<f32>) -> tensor<8x4xf32>
+  return %0 : tensor<8x4xf32>
+}
+
+// -----
+
+// negative_pad_zero: a pad with no padding moves nothing and stays parallel.
+// CHECK: remark: grammar sdy.stablehlo.pad axes #distributed.operator_axes<([i, j], [])->([i, j]) {i=8, j=4}> signature [parallel, parallel]
+func.func @negative_pad_zero(%a: tensor<8x4xf32>, %value: tensor<f32>) -> tensor<8x4xf32> {
+  %0 = stablehlo.pad %a, %value, low = [0, 0], high = [0, 0], interior = [0, 0] : (tensor<8x4xf32>, tensor<f32>) -> tensor<8x4xf32>
+  return %0 : tensor<8x4xf32>
+}
+
+// -----
+
+// A dynamic_update_slice is local along a dimension where the update is
+// smaller than the operand: the operand/result axis and the update's own axis.
+// The full-size dimension stays parallel.
+// CHECK: remark: grammar sdy.stablehlo.dynamic_update_slice axes #distributed.operator_axes<([i, k], [j, k], [], [])->([i, k]) {i=8, j=2, k=4}> signature [local, local, parallel]
+func.func @dynamic_update_slice_partial(%a: tensor<8x4xf32>, %update: tensor<2x4xf32>, %i: tensor<i32>, %j: tensor<i32>) -> tensor<8x4xf32> {
+  %0 = stablehlo.dynamic_update_slice %a, %update, %i, %j : (tensor<8x4xf32>, tensor<2x4xf32>, tensor<i32>, tensor<i32>) -> tensor<8x4xf32>
+  return %0 : tensor<8x4xf32>
+}
+
+// -----
+
+// With constant start indices, Shardy leaves the update's own axis
+// pass-through; it is local all the same.
+// CHECK: remark: grammar sdy.stablehlo.dynamic_update_slice axes #distributed.operator_axes<([i, k], [j, k], [], [])->([i, k]) {i=8, j=2, k=4}> signature [local, local, parallel]
+func.func @dynamic_update_slice_constant_indices(%a: tensor<8x4xf32>, %update: tensor<2x4xf32>) -> tensor<8x4xf32> {
+  %i = stablehlo.constant dense<5> : tensor<i32>
+  %j = stablehlo.constant dense<0> : tensor<i32>
+  %0 = stablehlo.dynamic_update_slice %a, %update, %i, %j : (tensor<8x4xf32>, tensor<2x4xf32>, tensor<i32>, tensor<i32>) -> tensor<8x4xf32>
+  return %0 : tensor<8x4xf32>
+}
+
+// -----
+
+// negative_dynamic_update_slice_full: a full-size update overwrites each
+// block in place and stays parallel.
+// CHECK: remark: grammar sdy.stablehlo.dynamic_update_slice axes #distributed.operator_axes<([i, j], [i, j], [], [])->([i, j]) {i=8, j=4}> signature [parallel, parallel]
+func.func @negative_dynamic_update_slice_full(%a: tensor<8x4xf32>, %update: tensor<8x4xf32>, %i: tensor<i32>, %j: tensor<i32>) -> tensor<8x4xf32> {
+  %0 = stablehlo.dynamic_update_slice %a, %update, %i, %j : (tensor<8x4xf32>, tensor<8x4xf32>, tensor<i32>, tensor<i32>) -> tensor<8x4xf32>
+  return %0 : tensor<8x4xf32>
+}
+
+// -----
+
 // A complex FFT is a dft: the transformed dimension's input and output axes
 // are local, and the batch axis is carried through.
 // CHECK: remark: grammar dft axes #distributed.operator_axes<([i, j])->([i, k]) {i=2, j=16, k=16}> signature [parallel, local, local]
