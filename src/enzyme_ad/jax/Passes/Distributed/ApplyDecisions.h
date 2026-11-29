@@ -53,13 +53,12 @@ cloneAndApplyDecisions(ModuleOp originalModule, const AxisDecisions &decisions,
 
 // Clones `originalModule` and applies `decisions` to the clone, without
 // lowering it: the IR a leaf's parts are checked against. With
-// `manifestUnits` its derivation units are then replaced by their plans of the
-// `unitPlans` source, as the winner's lowering replaces them. Null when either
-// fails.
+// `manifestUnits` its derivation units are then replaced by their plans from
+// `units`, as the winner's lowering replaces them. Null when either fails.
 OwningOpRef<ModuleOp>
 cloneAndBindDecisions(ModuleOp originalModule, const AxisDecisions &decisions,
                       std::shared_ptr<const void> keepAlive,
-                      bool disableVerifier, llvm::StringRef unitPlans,
+                      bool disableVerifier, const UnitLoweringOptions &units,
                       bool manifestUnits = false);
 
 } // namespace mlir::enzyme::distributed

@@ -63,9 +63,12 @@ struct UnitLoweringOptions {
   bool checkLoweredUnits = false;
 };
 
+// Adds distributed-manifest-units with the plan source `units`.
+void addManifestUnitsPass(OpPassManager &pm, const UnitLoweringOptions &units);
+
 // Lowering pipeline run on a fully-decided distributed-search candidate: as the
 // real final lowering of the search's winner, or on a disposable clone (see
-// cloneAndApplyDecisions in SearchStrategies.cpp) for the search's dumps. It
+// cloneAndApplyDecisions in ApplyDecisions.h) for dump-best and check-parts. It
 // takes the candidate from physical-axis sharding down through per-kernel local
 // lowering (RefinePartitioningSlots, then PerDeviceLowering), kernel-body
 // cleanup, collective fusion/atomization, AnnotateKernelLatency, kernel

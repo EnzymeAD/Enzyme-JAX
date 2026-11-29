@@ -6,11 +6,7 @@
 
 namespace mlir::enzyme::distributed {
 
-void buildDistributedSearchPipelineBeforeCollectiveLowering(
-    OpPassManager &pm, llvm::StringRef dumpKernelModulesTo,
-    const UnitLoweringOptions &units) {
-  // Replaces derivation units by their plans' term kernels and edges, which
-  // the slot refinement and the per-device lowering then treat like any other.
+void addManifestUnitsPass(OpPassManager &pm, const UnitLoweringOptions &units) {
   ManifestUnitsPassOptions manifestOptions;
   manifestOptions.unitPlans = units.unitPlans;
   manifestOptions.finishLevel = units.finishLevel;
@@ -18,6 +14,14 @@ void buildDistributedSearchPipelineBeforeCollectiveLowering(
   manifestOptions.segmentPlan = units.segmentPlan;
   manifestOptions.recordUnitEntries = units.checkLoweredUnits;
   pm.addPass(createManifestUnitsPass(manifestOptions));
+}
+
+void buildDistributedSearchPipelineBeforeCollectiveLowering(
+    OpPassManager &pm, llvm::StringRef dumpKernelModulesTo,
+    const UnitLoweringOptions &units) {
+  // Replaces derivation units by their plans' term kernels and edges, which
+  // the slot refinement and the per-device lowering then treat like any other.
+  addManifestUnitsPass(pm, units);
   pm.addPass(createRefinePartitioningSlotsPass());
   // Reads each op's assignment from the refined slots. check-lowered-units
   // runs inside this pass, on the term kernels it lowers, before merging and

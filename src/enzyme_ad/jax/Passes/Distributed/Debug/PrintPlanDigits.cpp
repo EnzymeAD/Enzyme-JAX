@@ -392,7 +392,7 @@ struct PrintPlanDigitsPass
 
     OwningOpRef<ModuleOp> bound =
         cloneAndBindDecisions(moduleOp, priced.decisions, priced.factors,
-                              /*disableVerifier=*/false, /*unitPlans=*/"fixed",
+                              /*disableVerifier=*/false, UnitLoweringOptions{},
                               /*manifestUnits=*/true);
     if (!bound)
       return moduleOp.emitError()

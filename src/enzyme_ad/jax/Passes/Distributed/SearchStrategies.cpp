@@ -268,14 +268,6 @@ struct DistributedSearchStrategiesPass
                 "unit-plans=guide: its candidates price units from their "
                 "mask frontiers, while the lowering manifests the plans the "
                 "finishing phase solves";
-    // describePartsMismatch compares a unit term by term with its plan's
-    // parts only for a fixed plan: a sparse plan's relayouts carry no
-    // assignment and its end relayouts no term.
-    if (*unitPlansSource == UnitPlans::Sparse && *partsToCheck > 0)
-      return moduleOp.emitError()
-             << "distributed-search-strategies: not yet implemented: "
-                "check-parts under unit-plans=sparse (a sparse unit isn't "
-                "compared term by term with its manifested plan)";
     if (*unitPlansSource == UnitPlans::Guide)
       if (std::optional<std::string> error = guideUnitOptionsError(
               GuideUnitOptions{unitBudgetDoublings, finishLevel}))
@@ -445,8 +437,11 @@ struct DistributedSearchStrategiesPass
     options.units.atomKeys = {keyReduction, keyReduction, keyReduction,
                               keyReduction};
     options.partsCheck.plans = *parsePartsToCheck(checkParts);
-    options.partsCheck.options =
-        PartsCheckOptions{disableVerifier, UnitLoweringOptions{unitPlans}};
+    // The clones' units are manifested as the winner's lowering manifests
+    // them.
+    options.partsCheck.options = PartsCheckOptions{
+        disableVerifier,
+        UnitLoweringOptions{unitPlans, finishLevel, unitBudgetDoublings}};
     // checkStrategyOptions warns that it is ignored under the fixed plans.
     if (!forcePricingFault.empty() &&
         (options.units.plans == UnitPlans::Guide ||

@@ -1118,10 +1118,21 @@ FailureOr<LeafParts> Evaluator::answerParts(const Scored &scored) {
 std::string Evaluator::checkPlanParts(const Scored &scored,
                                       const LeafParts &parts,
                                       const AxisDecisions &decisions) {
-  assert(unitPlans == UnitPlans::Fixed &&
-         "check-parts reads units in a fixed plan's form only");
-  return checkCandidateParts(module, decisions, factors, parts, query,
-                             partsCheck.options, scored.uid);
+  assert(unitPlans != UnitPlans::Guide &&
+         "check-parts can't read the guide's units");
+  if (unitPlans == UnitPlans::Sparse)
+    keepSparseAnswers(scored, parts);
+  PartsCheckOutcome outcome = checkCandidateParts(
+      module, decisions, factors, parts, query, partsCheck.options, scored.uid);
+  // A limit of the lowering, not a difference in the pricing, so the plan
+  // stays a candidate.
+  if (outcome.unchecked)
+    mlir::emitWarning(module.getLoc())
+        << "distributed-search-strategies: check-parts can't check lns "
+           "candidate "
+        << scored.uid << " (plan " << formatGroups(planId(scored.plan).groups)
+        << "): its units can't be manifested: " << *outcome.unchecked;
+  return outcome.mismatch;
 }
 
 void Evaluator::keepSparseAnswers(const Scored &scored,

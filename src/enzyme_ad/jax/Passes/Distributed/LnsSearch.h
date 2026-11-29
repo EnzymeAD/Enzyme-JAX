@@ -584,7 +584,14 @@ private:
 
   // What differs between `parts`, the feasible `scored`'s parts as read at its
   // record binding under `decisions`, and its IR (checkCandidateParts), empty
-  // when nothing does. Only under UnitPlans::Fixed.
+  // when nothing does. Not under UnitPlans::Guide. A plan whose units the
+  // manifest doesn't lower yet is warned about and counts as agreeing.
+  //
+  // Under UnitPlans::Sparse the parts' unit plans are first kept for
+  // distributed-manifest-units (keepSparseAnswers), so that the clone's units
+  // become the plans the search priced. The answer's plans are kept after the
+  // search and replace any under the same keys, so the winner's lowering
+  // reads the answer's.
   std::string checkPlanParts(const Scored &scored, const LeafParts &parts,
                              const AxisDecisions &decisions);
 

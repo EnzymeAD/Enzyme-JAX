@@ -175,7 +175,8 @@ LeafCost sumLeafCost(const LeafParts &parts);
 //
 // The bound program has its derivation units manifested: each unit of the leaf
 // is compared term by term with the kernels and edges its plan became
-// (describeUnitMismatch), and the other parts one to one.
+// (describeUnitMismatch; a sparse unit's relayouts only by whether they have
+// an edge and by its cost), and the other parts one to one.
 SmallVector<std::string> describePartsMismatch(const LeafParts &leaf,
                                                const LeafParts &bound);
 // Two reads of one kernel; when both are unit parts, also their plans (a guide

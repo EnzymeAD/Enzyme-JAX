@@ -88,29 +88,40 @@ std::string sumLoweredModule(ModuleOp lowered, LoweredSums &sums) {
 }
 
 // What differs between `parts` and the parts read from the candidate's IR
-// with its decisions applied and its units manifested, empty if nothing.
-std::string compareWithBoundParts(ModuleOp originalModule,
-                                  const AxisDecisions &decisions,
-                                  std::shared_ptr<const void> keepAlive,
-                                  const LeafParts &parts,
-                                  KernelCostQuery &query,
-                                  const PartsCheckOptions &options) {
-  OwningOpRef<ModuleOp> bound = cloneAndBindDecisions(
-      originalModule, decisions, std::move(keepAlive), options.disableVerifier,
-      options.units.unitPlans, /*manifestUnits=*/true);
-  if (!bound)
-    return "applying the decisions to a clone or manifesting its units "
-           "failed";
+// with its decisions applied and its units manifested (PartsCheckOutcome).
+PartsCheckOutcome compareWithBoundParts(ModuleOp originalModule,
+                                        const AxisDecisions &decisions,
+                                        std::shared_ptr<const void> keepAlive,
+                                        const LeafParts &parts,
+                                        KernelCostQuery &query,
+                                        const PartsCheckOptions &options) {
+  OwningOpRef<ModuleOp> bound;
+  std::string bindErrors;
+  {
+    ErrorCollector errors(originalModule.getContext(),
+                          "applying the decisions to a clone or manifesting "
+                          "its units failed");
+    bound = cloneAndBindDecisions(originalModule, decisions,
+                                  std::move(keepAlive), options.disableVerifier,
+                                  options.units, /*manifestUnits=*/true);
+    bindErrors = errors.str();
+  }
+  if (!bound) {
+    if (llvm::StringRef(bindErrors).contains("not yet implemented"))
+      return {"", bindErrors};
+    return {bindErrors, std::nullopt};
+  }
   ErrorCollector errors(originalModule.getContext(),
                         "the bound program's parts can't be read");
   FailureOr<PreparedProgram> boundProgram = PreparedProgram::build(*bound);
   if (failed(boundProgram))
-    return errors.str();
+    return {errors.str(), std::nullopt};
   FailureOr<LeafParts> boundParts =
       leafParts(*boundProgram, query, readSlotFactors);
   if (failed(boundParts))
-    return errors.str();
-  return llvm::join(describePartsMismatch(parts, *boundParts), "; ");
+    return {errors.str(), std::nullopt};
+  return {llvm::join(describePartsMismatch(parts, *boundParts), "; "),
+          std::nullopt};
 }
 
 // Lowers the candidate by the winner's pipeline, up to collective lowering,
@@ -168,22 +179,21 @@ std::optional<size_t> parsePartsToCheck(llvm::StringRef text) {
   return count;
 }
 
-std::string checkCandidateParts(ModuleOp originalModule,
-                                const AxisDecisions &decisions,
-                                std::shared_ptr<const void> keepAlive,
-                                const LeafParts &parts, KernelCostQuery &query,
-                                const PartsCheckOptions &options,
-                                uint64_t uid) {
-  std::string difference = compareWithBoundParts(
+PartsCheckOutcome
+checkCandidateParts(ModuleOp originalModule, const AxisDecisions &decisions,
+                    std::shared_ptr<const void> keepAlive,
+                    const LeafParts &parts, KernelCostQuery &query,
+                    const PartsCheckOptions &options, uint64_t uid) {
+  PartsCheckOutcome outcome = compareWithBoundParts(
       originalModule, decisions, keepAlive, parts, query, options);
-  if (!difference.empty())
-    return difference;
+  if (!outcome.mismatch.empty() || outcome.unchecked)
+    return outcome;
   LoweredSums sums;
-  difference = sumLoweredParts(originalModule, decisions, std::move(keepAlive),
-                               options, sums);
-  if (difference.empty())
+  outcome.mismatch = sumLoweredParts(originalModule, decisions,
+                                     std::move(keepAlive), options, sums);
+  if (outcome.mismatch.empty())
     remarkLoweredSums(originalModule, uid, sumLeafCost(parts), sums);
-  return difference;
+  return outcome;
 }
 
 } // namespace mlir::enzyme::distributed

@@ -214,7 +214,7 @@ cloneAndApplyDecisions(ModuleOp originalModule, const AxisDecisions &decisions,
 OwningOpRef<ModuleOp>
 cloneAndBindDecisions(ModuleOp originalModule, const AxisDecisions &decisions,
                       std::shared_ptr<const void> keepAlive,
-                      bool disableVerifier, llvm::StringRef unitPlans,
+                      bool disableVerifier, const UnitLoweringOptions &units,
                       bool manifestUnits) {
   IRMapping mapper;
   OwningOpRef<ModuleOp> clonedModule(
@@ -222,11 +222,8 @@ cloneAndBindDecisions(ModuleOp originalModule, const AxisDecisions &decisions,
   PassManager pm(originalModule.getContext(), ModuleOp::getOperationName());
   pm.enableVerifier(!disableVerifier);
   pm.addPass(createApplyDecisionsPass(decisions, std::move(keepAlive), mapper));
-  if (manifestUnits) {
-    ManifestUnitsPassOptions manifestOptions;
-    manifestOptions.unitPlans = unitPlans.str();
-    pm.addPass(createManifestUnitsPass(manifestOptions));
-  }
+  if (manifestUnits)
+    addManifestUnitsPass(pm, units);
   if (failed(pm.run(*clonedModule)))
     return nullptr;
   return clonedModule;

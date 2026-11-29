@@ -573,17 +573,129 @@ TermAssignment withoutUnheldDigits(const TermAssignment &assignment) {
   return result;
 }
 
+// What differs between `term`, a priced term other than a relayout, and
+// `kernel`, the term kernel its plan became: the kernel must lower and its
+// term read the priced assignment exactly. Appends to `mismatches`, naming
+// the term `name`. A term kernel's latency isn't compared: its glue is priced
+// at 0.
+void describeTermKernelMismatch(const std::string &name,
+                                const CostCache::UnitEntry::Term &term,
+                                const KernelPart &kernel,
+                                SmallVector<std::string> &mismatches) {
+  if (!kernel.cost.latency)
+    mismatches.push_back(
+        name + "'s kernel can't be lowered: " + kernel.cost.rejection);
+  FailureOr<std::string> assignment = readTermAssignment(kernel.kernel);
+  if (failed(assignment))
+    mismatches.push_back(name + "'s assignment can't be read");
+  else if (*assignment != term.assignment)
+    mismatches.push_back(name + "'s kernel holds assignment " + *assignment +
+                         ", priced " + term.assignment);
+}
+
+// What differs between the sparse unit `leaf` priced and the kernels and edges
+// its segment plan became in the bound program.
+//
+// How entry and manifest line up:
+// - the entry lists the plan's input-end relayout, its terms in plan order
+//   (handoff relayouts among them) and its output-end relayout
+//   (lns::PricedPlan);
+// - the manifest tags each term kernel and handoff edge with the term's plan
+//   index, the input end's edge with the plan's term count and the output
+//   end's with one more.
+//
+// What is checked:
+// - a sparse relayout carries no assignment, so its layouts aren't compared.
+//   Its edge must be there exactly when the relayout moves something (has
+//   steps), run as often as the unit and cost what it was priced at;
+// - every other term is checked as a fixed plan's, by
+//   describeTermKernelMismatch.
+SmallVector<std::string>
+describeSparseUnitMismatch(const KernelPart &leaf,
+                           const ManifestedUnit &bound) {
+  SmallVector<std::string> mismatches;
+  ArrayRef<CostCache::UnitEntry::Term> terms = leaf.cost.unit->terms;
+  auto isRelayout = [](const CostCache::UnitEntry::Term &term) {
+    return term.kind == "relayout";
+  };
+  // A unit's plan is a chain from one input to one output, and its terms
+  // start and end with a term other than a relayout.
+  assert(terms.size() >= 3 && isRelayout(terms.front()) &&
+         isRelayout(terms.back()) && !isRelayout(terms[1]) &&
+         !isRelayout(terms[terms.size() - 2]) &&
+         "a sparse entry lists one end relayout on each side of its terms");
+  int64_t numPlanTerms = terms.size() - 2;
+
+  size_t numKernels = 0, numEdges = 0;
+  auto multiplicityOf = [&](auto *part, const std::string &name) {
+    if (part->multiplicity != leaf.multiplicity)
+      mismatches.push_back(name + " runs a different number of times");
+  };
+  auto checkEdge = [&](const std::string &name,
+                       const CostCache::UnitEntry::Term &term, int64_t tag) {
+    auto found = bound.edges.find(tag);
+    if (!term.steps) {
+      if (found != bound.edges.end())
+        mismatches.push_back(name + " moves nothing but has an edge");
+      return;
+    }
+    if (found == bound.edges.end()) {
+      mismatches.push_back(name + " has no edge");
+      return;
+    }
+    ++numEdges;
+    const CollectivePart &edge = *found->second;
+    multiplicityOf(&edge, name);
+    if (!edge.layouts.reducedDigits.empty())
+      mismatches.push_back(name + "'s edge reduces");
+    if (!edge.cost || static_cast<double>(*edge.cost) != term.latency)
+      mismatches.push_back(
+          name + "'s edge costs " +
+          (edge.cost ? std::to_string(*edge.cost) : edge.unplannable) +
+          ", priced " + std::to_string(term.latency));
+  };
+
+  checkEdge("the input end", terms.front(), numPlanTerms);
+  for (int64_t index = 0; index < numPlanTerms; ++index) {
+    const CostCache::UnitEntry::Term &term = terms[index + 1];
+    std::string name = "term " + std::to_string(index) + " (" + term.kind + ")";
+    if (isRelayout(term)) {
+      // The edge stands for this relayout alone, as a sparse plan places one
+      // relayout between two other terms.
+      assert(!isRelayout(terms[index + 2]) &&
+             "a sparse plan's relayout run has one relayout");
+      checkEdge(name, term, index);
+      continue;
+    }
+    auto found = bound.kernels.find(index);
+    if (found == bound.kernels.end()) {
+      mismatches.push_back(name + " has no kernel");
+      continue;
+    }
+    ++numKernels;
+    multiplicityOf(found->second, name);
+    describeTermKernelMismatch(name, term, *found->second, mismatches);
+  }
+  checkEdge("the output end", terms.back(), numPlanTerms + 1);
+  if (numKernels != bound.kernels.size() || numEdges != bound.edges.size())
+    mismatches.push_back("the unit's plan became parts that no term stands "
+                         "for");
+  return mismatches;
+}
+
 // What differs between the unit `leaf` priced and the kernels and edges its
 // plan became in the bound program. Each dft or twiddle term must be one kernel
 // whose term reads the priced assignment exactly and lowers. Each run of
 // relayouts must be one edge moving the run's first input layout to its last
 // output layout, or none when the two agree; a run of one relayout must cost
 // what it was priced at. A term kernel's latency isn't compared: its glue is
-// priced at 0.
+// priced at 0. A sparse unit is compared by describeSparseUnitMismatch.
 SmallVector<std::string> describeUnitMismatch(const KernelPart &leaf,
                                               const ManifestedUnit &bound) {
-  SmallVector<std::string> mismatches;
   const CostCache::UnitEntry &entry = *leaf.cost.unit;
+  if (entry.source == CostCache::UnitEntry::Source::Sparse)
+    return describeSparseUnitMismatch(leaf, bound);
+  SmallVector<std::string> mismatches;
   MLIRContext *context = leaf.kernel->getContext();
   auto parse = [&](const std::string &text) {
     return cast<DictionaryAttr>(parseAttribute(text, context));
@@ -608,15 +720,7 @@ SmallVector<std::string> describeUnitMismatch(const KernelPart &leaf,
       ++numKernels;
       const KernelPart &kernel = *found->second;
       multiplicityOf(&kernel, index - 1);
-      if (!kernel.cost.latency)
-        mismatches.push_back(
-            name + "'s kernel can't be lowered: " + kernel.cost.rejection);
-      FailureOr<std::string> assignment = readTermAssignment(kernel.kernel);
-      if (failed(assignment))
-        mismatches.push_back(name + "'s assignment can't be read");
-      else if (*assignment != term.assignment)
-        mismatches.push_back(name + "'s kernel holds assignment " +
-                             *assignment + ", priced " + term.assignment);
+      describeTermKernelMismatch(name, term, kernel, mismatches);
       continue;
     }
 
