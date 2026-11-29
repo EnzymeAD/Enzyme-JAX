@@ -288,6 +288,18 @@ public:
     tesseraDefineOp->setAttr("tessera.original_name",
                              rewriter.getStringAttr(funcName));
 
+    funcOp.walk([&](Operation *op) {
+    if (auto shape = op->getAttrOfType<StringAttr>("tessera_shape")) {
+        llvm::outs() << "found: " << shape.getValue() << " on " << op->getName() << "\n";
+        auto attr = shape.getValue();
+        SmallVector<StringRef> parts;
+        attr.split(parts, ',');
+        for (StringRef s : parts) {
+          llvm::outs() << "shape: " << s << "\n";
+        }
+        op->removeAttr("tessera_shape");
+      }
+    });
     if (!funcOp.isExternal()) {
       rewriter.inlineRegionBefore(funcOp.getBody(), tesseraDefineOp.getBody(),
                                   tesseraDefineOp.end());

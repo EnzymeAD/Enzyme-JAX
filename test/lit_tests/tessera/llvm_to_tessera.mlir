@@ -235,3 +235,15 @@ llvm.func @val_and_dev_args_func_caller() {
 // CHECK-NEXT: llvm.store %[[RES]]#0, %[[AL]] : i32, !llvm.ptr
 // CHECK-NEXT: llvm.return
 // CHECK-NEXT: }
+
+// -----
+
+llvm.func @shape_annotated() attributes {tessera_op = "tessera_shape_annotated()"} {
+  %c1 = llvm.mlir.constant(1 : i32) : i32
+  %mat = llvm.alloca %c1 x i32 {tessera_shape = "2D_Mat,N,M"} : (i32) -> !llvm.ptr
+  llvm.return
+}
+
+// CHECK: found: 2D_Mat,N,M on llvm.alloca
+// CHECK: tessera.define @tessera_shape_annotated()
+
