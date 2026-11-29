@@ -132,15 +132,23 @@ LogicalResult PhysicalMeshOp::verify() {
   return success();
 }
 
-LogicalResult GetPhysicalMeshAxesOp::verify() {
-  FailureOr<PhysicalMeshOp> physicalMesh =
-      resolveSymbolOpFromAttr<PhysicalMeshOp>(*this, getPhysicalMeshAttr());
-  if (failed(physicalMesh)) {
+// Resolves the mesh through the module-wide SymbolTableCollection. Like
+// resolveSymbolOpFromAttr, it searches the enclosing symbol tables from the
+// nearest outward and stops at the first op with the name.
+LogicalResult
+GetPhysicalMeshAxesOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
+  Operation *named = nullptr;
+  for (Operation *scope = (*this)->getParentOp(); scope && !named;
+       scope = scope->getParentOp())
+    if (scope->hasTrait<OpTrait::SymbolTable>())
+      named = symbolTable.lookupSymbolIn(scope, getPhysicalMeshAttr());
+  auto physicalMesh = dyn_cast_or_null<PhysicalMeshOp>(named);
+  if (!physicalMesh) {
     return emitOpError() << "references unknown physical mesh symbol "
                          << getPhysicalMeshAttr();
   }
 
-  ArrayAttr axisAttrs = physicalMesh->getAxesAttr();
+  ArrayAttr axisAttrs = physicalMesh.getAxesAttr();
   if (getAxes().size() != axisAttrs.size()) {
     return emitOpError() << "requires result count to match referenced "
                             "physical mesh axes size ("

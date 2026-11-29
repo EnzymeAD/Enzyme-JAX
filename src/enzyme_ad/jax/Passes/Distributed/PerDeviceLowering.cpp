@@ -709,9 +709,10 @@ bool readTermKernelOp(Operation *op, KernelPlan &plan,
 // returns false for anything the per-device lowering can't lower. A term
 // kernel is read for the direct lowering only with `directTermKernels`;
 // otherwise its term goes through the manual-computation carrier like any
-// other base case.
+// other base case. `programMesh` is as for resolvePhysicalMesh.
 bool readKernel(DistributedKernelOp kernel, Readings &readings,
-                bool directTermKernels) {
+                bool directTermKernels,
+                PhysicalMeshOp programMesh = PhysicalMeshOp()) {
   if (kernel->hasAttr(kDerivationUnitAttrName)) {
     kernel.emitError() << "the per-device lowering has no lowering for a "
                           "derivation unit yet";
@@ -719,7 +720,8 @@ bool readKernel(DistributedKernelOp kernel, Readings &readings,
   }
   if (!checkRankedTensors(kernel))
     return false;
-  FailureOr<KernelReading> reading = meshFromKernel(kernel);
+  FailureOr<KernelReading> reading =
+      meshFromKernel(kernel, readSlotFactors, programMesh);
   if (failed(reading))
     return false;
   FailureOr<TermAssignment> assignment = assignmentFromIR(kernel, *reading);
@@ -798,8 +800,10 @@ DistributedAwait getAwait(DistributedCollectiveOp collective) {
   return cast<DistributedAwait>(*collective.getAsyncHandle().user_begin());
 }
 
-bool readCollective(DistributedCollectiveOp collective, Readings &readings) {
-  FailureOr<CollectiveLayouts> layouts = collectiveLayouts(collective);
+bool readCollective(DistributedCollectiveOp collective, Readings &readings,
+                    PhysicalMeshOp programMesh) {
+  FailureOr<CollectiveLayouts> layouts =
+      collectiveLayouts(collective, readSlotFactors, programMesh);
   if (failed(layouts))
     return false;
   // A reduction over device-local factors alone leaves no digit to carry.
@@ -949,16 +953,19 @@ bool readChunkItem(Operation *op, std::optional<ChunkItem> &chunk) {
   return true;
 }
 
-bool readModule(ModuleOp module, Readings &readings) {
+// `programMesh` is as for resolvePhysicalMesh.
+bool readModule(ModuleOp module, Readings &readings,
+                PhysicalMeshOp programMesh) {
   bool ok = true;
   module.walk<WalkOrder::PreOrder>([&](Operation *op) {
     if (auto kernel = dyn_cast<DistributedKernelOp>(op)) {
-      ok &= readKernel(kernel, readings, /*directTermKernels=*/true) &&
+      ok &= readKernel(kernel, readings, /*directTermKernels=*/true,
+                       programMesh) &&
             readChunkItem(kernel, std::get<KernelPlan>(readings.back()).chunk);
       return WalkResult::skip();
     }
     if (auto collective = dyn_cast<DistributedCollectiveOp>(op))
-      ok &= readCollective(collective, readings) &&
+      ok &= readCollective(collective, readings, programMesh) &&
             readChunkItem(getAwait(collective),
                           std::get<CollectivePlan>(readings.back()).chunk);
     else if (isa<DistributedCastGlobalToLocalOp, DistributedCastLocalToGlobalOp,
@@ -1086,13 +1093,15 @@ class ModuleRewriter {
 public:
   // A non-null `splicedTerms` receives each tagged term kernel's pieces, and
   // a non-null `expandedItems` each chunked item's sub-event, priced by
-  // `subEventQuery`, and copies.
+  // `subEventQuery`, and copies. `programMesh` is as for resolvePhysicalMesh.
   ModuleRewriter(const ShardyKernelLoweringOptions &shardyOptions,
+                 PhysicalMeshOp programMesh = PhysicalMeshOp(),
                  std::vector<SplicedTerm> *splicedTerms = nullptr,
                  std::vector<ExpandedItem> *expandedItems = nullptr,
                  KernelCostQuery *subEventQuery = nullptr)
-      : shardyOptions(shardyOptions), splicedTerms(splicedTerms),
-        expandedItems(expandedItems), subEventQuery(subEventQuery) {
+      : shardyOptions(shardyOptions), programMesh(programMesh),
+        splicedTerms(splicedTerms), expandedItems(expandedItems),
+        subEventQuery(subEventQuery) {
     assert(!expandedItems == !subEventQuery &&
            "chunked items are recorded with a query to price their chunks");
   }
@@ -1124,6 +1133,7 @@ public:
 
 private:
   const ShardyKernelLoweringOptions &shardyOptions;
+  PhysicalMeshOp programMesh;
 
   bool rewriteOne(const PlannedOp &planned) {
     if (auto *kernel = std::get_if<KernelPlan>(&planned))
@@ -1291,7 +1301,8 @@ private:
         builder.createBlock(&manual.getBody(), {}, localTypes,
                             SmallVector<Location>(localTypes.size(), loc));
     OpBuilder bodyBuilder = OpBuilder::atBlockBegin(body);
-    PhysicalMeshOp mesh = getAssignmentMesh(op, rewritten.assignment);
+    PhysicalMeshOp mesh =
+        getAssignmentMesh(op, rewritten.assignment, programMesh);
     LoweringContext context{
         bodyBuilder, loc,
         decodeDeviceCoordinates(bodyBuilder, loc,
@@ -1793,7 +1804,6 @@ private:
     DistributedKernelOp kernel = plan.kernel;
     Block &body = kernel.getBody().front();
     Attribute tag = kernel->getAttr(kDerivationTermAttrName);
-    PhysicalMeshOp programMesh = getAssignmentMesh(kernel, plan.assignment);
     IRMapping local;
     local.map(body.getArguments(), operands);
     if (!lowered.foldBefore && !spliceGlue(builder, lowered.before, plan, mesh,
@@ -1807,9 +1817,10 @@ private:
                             [&](Value value) { return local.lookup(value); });
     const RewrittenOp &last =
         lowered.foldAfter ? lowered.after.back() : *lowered.term;
-    spliced.termOutputs =
-        spliceTerm(builder, kernel.getLoc(), lowered.pieces, spliced.termInputs,
-                   mesh, programMesh, partitionId, tag, spliced.pieceOps);
+    spliced.termOutputs = spliceTerm(
+        builder, kernel.getLoc(), lowered.pieces, spliced.termInputs, mesh,
+        getAssignmentMesh(kernel, plan.assignment, programMesh), partitionId,
+        tag, spliced.pieceOps);
     local.map(last.op->getResults(), spliced.termOutputs);
     for (Operation *piece : spliced.pieceOps)
       if (isa<DistributedKernelOp>(piece))
@@ -1828,7 +1839,8 @@ private:
   // reshape's base case does.
   bool spliceTermKernel(const KernelPlan &plan) {
     DistributedKernelOp kernel = plan.kernel;
-    PhysicalMeshOp mesh = getAssignmentMesh(kernel, plan.assignment);
+    PhysicalMeshOp mesh =
+        getAssignmentMesh(kernel, plan.assignment, programMesh);
     FailureOr<LoweredTermKernel> lowered = lowerTermKernel(plan, mesh);
     if (failed(lowered))
       return false;
@@ -1909,7 +1921,8 @@ private:
     for (const RewrittenOp &rewritten : plan.rewritten)
       if (!wrapInManualComputation(rewritten, plan.reading))
         return false;
-    if (failed(lowerKernelBodyThroughShardy(kernel, shardyOptions)))
+    if (failed(
+            lowerKernelBodyThroughShardy(kernel, shardyOptions, programMesh)))
       return false;
     emptyKernelSlots(kernel);
 
@@ -1953,8 +1966,8 @@ private:
           cast<RankedTensorType>(input.getType()).getElementType();
       assert(input.getType() == getLocalType(layouts.input, elementType) &&
              "the collective's input is already at its per-device type");
-      auto mesh = *resolveSymbolOpFromAttr<PhysicalMeshOp>(collective,
-                                                           layouts.mesh.symbol);
+      auto mesh =
+          *resolvePhysicalMesh(collective, layouts.mesh.symbol, programMesh);
       OpBuilder builder(collective);
       std::optional<RelayoutReduction> reduction;
       if (!layouts.reducedDigits.empty())
@@ -2125,8 +2138,8 @@ private:
     std::optional<KernelSlotFactor> factor =
         getDigitFactor(plan.reading, outputShardings.front(), chunk.place);
     assert(factor && "verifyChunkItem found the digit's slot factor");
-    std::shared_ptr<OwningOpRef<PhysicalMeshOp>> chunkMesh =
-        buildChunkMesh(getAssignmentMesh(kernel, plan.assignment), count);
+    std::shared_ptr<OwningOpRef<PhysicalMeshOp>> chunkMesh = buildChunkMesh(
+        getAssignmentMesh(kernel, plan.assignment, programMesh), count);
     KernelReading onChunkAxis = readingOnChunkAxis(plan.reading, factor->slot,
                                                    factor->factor, **chunkMesh);
     FailureOr<ScratchKernel> scratch =
@@ -2217,7 +2230,8 @@ private:
     const KernelReading &reading = plan.reading;
     const ChunkItem &chunk = *plan.chunk;
     int64_t count = chunk.count();
-    PhysicalMeshOp mesh = getAssignmentMesh(kernel, plan.assignment);
+    PhysicalMeshOp mesh =
+        getAssignmentMesh(kernel, plan.assignment, programMesh);
     const RewrittenOp &term =
         *llvm::find_if(plan.rewritten, [](const RewrittenOp &op) {
           return isa<TermOp>(op.op);
@@ -2494,8 +2508,8 @@ private:
     const CollectiveLayouts &layouts = plan.layouts;
     const ChunkItem &chunk = *plan.chunk;
     int64_t count = chunk.count();
-    auto mesh = *resolveSymbolOpFromAttr<PhysicalMeshOp>(collective,
-                                                         layouts.mesh.symbol);
+    auto mesh =
+        *resolvePhysicalMesh(collective, layouts.mesh.symbol, programMesh);
     SmallVector<TermChunk> unmoved =
         lns::unmovedLocalChunks(layouts.input, layouts.output);
     const TermChunk *places = llvm::find_if(unmoved, [&](const TermChunk &c) {
@@ -3707,10 +3721,12 @@ struct PerDeviceLoweringPass
     if (markedMesh.wasInterrupted())
       return signalPassFailure();
 
+    PhysicalMeshOp programMesh = getProgramMesh(getOperation());
+
     // Read everything first: a collective's layouts come from the casts around
     // it, which the rewrite retypes.
     Readings readings;
-    if (!readModule(getOperation(), readings))
+    if (!readModule(getOperation(), readings, programMesh))
       return signalPassFailure();
 
     ShardyKernelLoweringOptions shardyOptions;
@@ -3718,7 +3734,7 @@ struct PerDeviceLoweringPass
     shardyOptions.dumpShardyModules = dumpShardyModules;
     shardyOptions.dumpLoweredModules = dumpLoweredModules;
     if (!checkLoweredUnits) {
-      ModuleRewriter rewriter(shardyOptions);
+      ModuleRewriter rewriter(shardyOptions, programMesh);
       bool rewritten = rewriter.rewrite(readings);
       countTermTransposes(rewriter);
       if (!rewritten)
@@ -3737,7 +3753,7 @@ struct PerDeviceLoweringPass
     }
     std::vector<SplicedTerm> spliced;
     std::vector<ExpandedItem> expanded;
-    ModuleRewriter rewriter(shardyOptions, &spliced,
+    ModuleRewriter rewriter(shardyOptions, programMesh, &spliced,
                             subEventQuery ? &expanded : nullptr,
                             subEventQuery ? &*subEventQuery : nullptr);
     bool rewritten = rewriter.rewrite(readings);

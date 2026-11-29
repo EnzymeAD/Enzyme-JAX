@@ -27,15 +27,16 @@ struct DumpDistributedLoggingCheckpointPass
     //   the winner's lowering writes under Candidates/<uid>/ir.
     //
     // A module with the root but no identity is not a candidate's lowering, so
-    // it is a no-op, the same as logging being off.
+    // it is a no-op, the same as logging being off. Preserving all analyses
+    // lets the pass manager skip re-verifying the unchanged module.
     auto loggingRoot =
         moduleOp->getAttrOfType<StringAttr>("distributed.logging_root");
-    if (!loggingRoot)
-      return;
     auto candidateUid = moduleOp->getAttrOfType<IntegerAttr>(
         "distributed.logging_candidate_uid");
-    if (!candidateUid)
+    if (!loggingRoot || !candidateUid) {
+      markAllAnalysesPreserved();
       return;
+    }
 
     llvm::SmallString<128> irDir(loggingRoot.getValue());
     llvm::sys::path::append(irDir, "Candidates",

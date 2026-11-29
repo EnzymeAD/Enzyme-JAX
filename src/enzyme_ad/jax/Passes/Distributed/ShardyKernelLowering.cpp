@@ -107,10 +107,12 @@ buildSyntheticKernelMesh(MLIRContext *ctx,
 
 // Returns std::nullopt if the shardable factors aren't all physical factors of
 // one mesh whose device ids are row-major over its axes (the numbering Shardy
-// assumes), or if two factors overlap on one physical axis.
+// assumes), or if two factors overlap on one physical axis. `programMesh` is
+// as for resolvePhysicalMesh.
 static std::optional<KernelMesh>
 buildPhysicalKernelMesh(DistributedKernelOp kernelOp,
-                        const FactorsPerDim &shardableParts) {
+                        const FactorsPerDim &shardableParts,
+                        PhysicalMeshOp programMesh) {
   MLIRContext *ctx = kernelOp.getContext();
   PhysicalMeshOp meshOp;
   // Physical axis index -> the shardable factors on it.
@@ -130,12 +132,12 @@ buildPhysicalKernelMesh(DistributedKernelOp kernelOp,
       if (!getAxes) {
         return std::nullopt;
       }
-      auto factorMesh = SymbolTable::lookupNearestSymbolFrom<PhysicalMeshOp>(
-          getAxes, getAxes.getPhysicalMeshAttr());
-      if (!factorMesh || (meshOp && factorMesh != meshOp)) {
+      FailureOr<PhysicalMeshOp> factorMesh = resolvePhysicalMesh(
+          getAxes, getAxes.getPhysicalMeshAttr(), programMesh);
+      if (failed(factorMesh) || (meshOp && *factorMesh != meshOp)) {
         return std::nullopt;
       }
-      meshOp = factorMesh;
+      meshOp = *factorMesh;
       factorsByAxis[axisResult.getResultNumber()].push_back(factor);
     }
   }
@@ -203,8 +205,10 @@ buildPhysicalKernelMesh(DistributedKernelOp kernelOp,
 }
 
 static KernelMesh buildKernelMesh(DistributedKernelOp kernelOp,
-                                  const FactorsPerDim &shardableParts) {
-  if (auto physical = buildPhysicalKernelMesh(kernelOp, shardableParts)) {
+                                  const FactorsPerDim &shardableParts,
+                                  PhysicalMeshOp programMesh) {
+  if (auto physical =
+          buildPhysicalKernelMesh(kernelOp, shardableParts, programMesh)) {
     return *physical;
   }
   return buildSyntheticKernelMesh(kernelOp.getContext(), shardableParts);
@@ -978,12 +982,13 @@ static LogicalResult runShardyLowering(ModuleOp shardyModule, bool verify) {
 
 LogicalResult
 lowerKernelBodyThroughShardy(DistributedKernelOp kernelOp,
-                             const ShardyKernelLoweringOptions &options) {
+                             const ShardyKernelLoweringOptions &options,
+                             PhysicalMeshOp programMesh) {
   FactorsPerDim shardableParts;
   FactorsPerDim nonShardableParts;
   splitPartitioningAxesByShardability(kernelOp, shardableParts,
                                       nonShardableParts);
-  KernelMesh mesh = buildKernelMesh(kernelOp, shardableParts);
+  KernelMesh mesh = buildKernelMesh(kernelOp, shardableParts, programMesh);
 
   // The temporary func.func is a thin wrapper: Shardy works on function-shaped
   // IR, while the kernel op itself carries the local ABI types. It is built

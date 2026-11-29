@@ -185,6 +185,10 @@ void computeRelayoutPermutation(::mlir::RankedTensorType type,
 ::mlir::FailureOr<::mlir::enzyme::distributed::PhysicalMeshOp>
 findUniquePhysicalMesh(::mlir::ModuleOp moduleOp);
 
+// The module's only top-level PhysicalMesh (the program's mesh), for
+// resolvePhysicalMesh. Null when the module has none or several.
+PhysicalMeshOp getProgramMesh(::mlir::ModuleOp moduleOp);
+
 // Builds a GetPhysicalMeshAxes exposing every axis of `physicalMesh`.
 GetPhysicalMeshAxesOp buildGetPhysicalMeshAxes(::mlir::OpBuilder &builder,
                                                ::mlir::Location loc,
@@ -215,6 +219,18 @@ template <typename OpTy>
 
   return ::mlir::failure();
 }
+
+// The PhysicalMesh `symbol` names from `from`, with the same result as
+// resolveSymbolOpFromAttr.
+//
+// `programMesh` (from getProgramMesh, or null) is a shortcut for callers
+// resolving many ops of one program: a symbol naming it, from its own module's
+// scope, resolves to it without a symbol-table scan. Any other symbol, such as
+// a chunk mesh's in a kernel's lowering module, and a null `programMesh` use
+// the full lookup.
+::mlir::FailureOr<PhysicalMeshOp>
+resolvePhysicalMesh(::mlir::Operation *from, ::mlir::FlatSymbolRefAttr symbol,
+                    PhysicalMeshOp programMesh);
 
 // Creates a new range with all replication axes removed from the input range.
 ::llvm::SmallVector<TypedValue<::mlir::enzyme::axis::AxisFactorType>>

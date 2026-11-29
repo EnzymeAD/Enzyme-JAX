@@ -268,8 +268,9 @@ SmallVector<uint64_t> getDigitExtents(const TensorAssignment &tensor,
 }
 
 PhysicalMeshOp getAssignmentMesh(Operation *op,
-                                 const TermAssignment &assignment) {
-  return *resolveSymbolOpFromAttr<PhysicalMeshOp>(op, assignment.mesh.symbol);
+                                 const TermAssignment &assignment,
+                                 PhysicalMeshOp programMesh) {
+  return *resolvePhysicalMesh(op, assignment.mesh.symbol, programMesh);
 }
 
 int64_t getDigitWeight(const TensorAssignment &tensor, DigitPlace place) {

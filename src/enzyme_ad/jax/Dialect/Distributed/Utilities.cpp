@@ -108,6 +108,21 @@ uint64_t getDenseDeviceCount(ArrayRef<PhysicalCommAxisType> physicalAxes) {
   return count;
 }
 
+PhysicalMeshOp getProgramMesh(ModuleOp moduleOp) {
+  auto meshes = moduleOp.getOps<PhysicalMeshOp>();
+  return llvm::hasSingleElement(meshes) ? *meshes.begin() : PhysicalMeshOp();
+}
+
+FailureOr<PhysicalMeshOp> resolvePhysicalMesh(Operation *from,
+                                              FlatSymbolRefAttr symbol,
+                                              PhysicalMeshOp programMesh) {
+  if (programMesh && symbol &&
+      symbol.getAttr() == programMesh.getSymNameAttr() &&
+      SymbolTable::getNearestSymbolTable(from) == programMesh->getParentOp())
+    return programMesh;
+  return resolveSymbolOpFromAttr<PhysicalMeshOp>(from, symbol);
+}
+
 FailureOr<PhysicalMeshOp> findUniquePhysicalMesh(ModuleOp moduleOp) {
   if (!moduleOp) {
     return failure();

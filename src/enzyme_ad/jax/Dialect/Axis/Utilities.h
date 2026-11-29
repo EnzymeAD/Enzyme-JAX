@@ -378,7 +378,9 @@ findAxisFactors(::mlir::TypedValue<AxisTypeInterface> axis);
 // independently-factored sides) to find a common refinement, so a single old
 // factor may end up replaced by one or more new sub-factors. Each axis.product
 // using an old factor has that operand spliced out and the corresponding new
-// sub-factor(s) spliced in; every other operand is left untouched.
+// sub-factor(s) spliced in; every other operand is left untouched. The old
+// factors' users must be products in a block: each replaced product is erased
+// once its uses are redirected.
 // `oldFactors` should come from findAxisFactors, called before any of
 // `newFactors` were built (see its comment for why). Builds new ops at
 // `builder`'s current insertion point, which the caller must choose to dominate

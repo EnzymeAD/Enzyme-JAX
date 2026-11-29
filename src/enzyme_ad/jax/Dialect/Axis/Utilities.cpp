@@ -1282,8 +1282,11 @@ LogicalResult replaceAxisFactors(TypedValueArrayRef<AxisFactorType> oldFactors,
 
   for (auto [oldFactor, replacement] :
        llvm::zip_equal(oldFactors, replacementPerOldFactor)) {
+    // Copied up front because each rewritten product is erased in the loop.
+    llvm::SetVector<Operation *> users(oldFactor.getUsers().begin(),
+                                       oldFactor.getUsers().end());
     bool foundUse = false;
-    for (Operation *user : llvm::make_early_inc_range(oldFactor.getUsers())) {
+    for (Operation *user : users) {
       auto productOp = dyn_cast<AxisProductOp>(user);
       if (!productOp) {
         return user->emitError(
@@ -1313,6 +1316,16 @@ LogicalResult replaceAxisFactors(TypedValueArrayRef<AxisFactorType> oldFactors,
                                          newProductOp.getProduct()))) {
         return failure();
       }
+      // Erased so the product's remaining uses of the axis's other old factors
+      // are not rebuilt by later replacements. A builder inserting right
+      // before the product is first moved past it.
+      assert(productOp->getBlock() &&
+             "replaceAxisFactors replaces products in a block");
+      Block::iterator position(productOp);
+      if (builder.getInsertionBlock() == productOp->getBlock() &&
+          builder.getInsertionPoint() == position)
+        builder.setInsertionPoint(productOp->getBlock(), std::next(position));
+      productOp.erase();
     }
     if (!foundUse) {
       return oldFactor.getDefiningOp()->emitError(

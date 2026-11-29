@@ -386,9 +386,10 @@ struct TermAssignment {
 std::pair<SmallVector<Type>, SmallVector<Type>> getElementTypes(Operation *op);
 
 // The physical mesh `assignment` names. parseTermAssignment resolved the
-// symbol, so it is a PhysicalMesh.
+// symbol, so it is a PhysicalMesh. `programMesh` is as for resolvePhysicalMesh.
 PhysicalMeshOp getAssignmentMesh(Operation *op,
-                                 const TermAssignment &assignment);
+                                 const TermAssignment &assignment,
+                                 PhysicalMeshOp programMesh = PhysicalMeshOp());
 
 // The mesh's physical axis types, in physical order.
 SmallVector<PhysicalCommAxisType> getPhysicalAxes(PhysicalMeshOp mesh);

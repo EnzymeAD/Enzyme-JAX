@@ -61,14 +61,15 @@ def PhysicalMeshOp
 }
 
 def GetPhysicalMeshAxesOp
-    : DistributedOp<"GetPhysicalMeshAxes", [PureDistributedMetadata]> {
+    : DistributedOp<"GetPhysicalMeshAxes", [
+  PureDistributedMetadata, DeclareOpInterfaceMethods<SymbolUserOpInterface>
+]> {
   let description =
       [{Resolves a module -
         level physical mesh symbol into one SSA axis value per mesh axis.}];
   let arguments = (ins FlatSymbolRefAttr : $physical_mesh);
   let results = (outs Variadic<PhysicalCommAxisType> : $axes);
   let assemblyFormat = "$physical_mesh attr-dict `:` type($axes)";
-  let hasVerifier = 1;
 }
 
 def LogicalMeshAxesOp : DistributedOp<"LogicalMeshAxes", [

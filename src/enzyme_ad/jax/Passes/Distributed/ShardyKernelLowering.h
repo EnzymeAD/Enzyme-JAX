@@ -35,9 +35,12 @@ struct ShardyKernelLoweringOptions {
 // iota is strided along its own dimension, or Shardy's pipeline fails. The body
 // is still spliced back, so a caller lowering many kernels can report every
 // failure in one run.
+//
+// `programMesh` is as for resolvePhysicalMesh.
 LogicalResult
 lowerKernelBodyThroughShardy(DistributedKernelOp kernel,
-                             const ShardyKernelLoweringOptions &options);
+                             const ShardyKernelLoweringOptions &options,
+                             PhysicalMeshOp programMesh);
 
 } // namespace mlir::enzyme::distributed
 
