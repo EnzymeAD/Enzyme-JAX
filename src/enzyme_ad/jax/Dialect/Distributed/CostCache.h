@@ -89,8 +89,9 @@ public:
         return kind == other.kind && index == other.index;
       }
     };
-    // One piece of a kind term cut at its collectives: a run of local ops
-    // or a collective, with what it reads (TermLowering.h).
+    // One piece of a kind term cut at its collectives and communication ops:
+    // a run of local ops, a collective or a communication op, with what it
+    // reads (TermLowering.h).
     struct Piece {
       // Where a value the piece reads comes from (TermLowering's Source).
       struct Read {
@@ -109,20 +110,24 @@ public:
                  result == other.result && copiedOp == other.copiedOp;
         }
       };
-      enum class Kind { Run, Collective };
+      enum class Kind { Run, Collective, Communication };
       Kind kind;
       // For a run, in the order of its kernel's arguments, the partition id
-      // last; for a collective, its input.
+      // last; for a collective, its input; for a communication op, its
+      // operands.
       std::vector<Read> reads;
-      // A run's text key (kernelTextKey of its simplified module), or a
-      // collective's normal form (describeNormalizedCollective).
+      // A run's text key (kernelTextKey of its simplified module), a
+      // collective's normal form (describeNormalizedCollective), or a
+      // communication op's describeCommunication.
       std::string form;
-      // Nanoseconds: a run's annotated latency, or a collective's cost.
+      // Nanoseconds: a run's annotated latency, a collective's cost, or a
+      // communication op's step's isolated duration.
       double latency = 0;
       // A run's per-device argument and result bytes, as its kernel module
-      // declares them; 0 for a collective.
+      // declares them; 0 for other pieces.
       double touchedBytes = 0;
-      // A collective's plan (CollectiveEntry::steps); null for a run.
+      // A collective's plan (CollectiveEntry::steps), or a communication op's
+      // one step (priceCommunication); null for a run.
       std::shared_ptr<const std::vector<PrimitiveStep>> steps;
     };
     // A kind term's pieces in emission order, and where each of the term's

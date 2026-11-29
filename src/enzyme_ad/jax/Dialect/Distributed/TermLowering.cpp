@@ -1,5 +1,7 @@
 #include "TermLowering.h"
 
+#include "ChunkAxis.h"
+#include "LoweredCommunication.h"
 #include "Utilities.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/IRMapping.h"
@@ -22,6 +24,26 @@ bool isCopied(Operation &op) {
   return isStablehlo(op) && op.getNumOperands() == 0;
 }
 
+// Whether `op` is a piece of its own in a cut (cutAtCollectives): a collective
+// or a communication op.
+bool isCutPoint(Operation &op) {
+  return isa<DistributedCollectiveOp>(op) || op.hasAttr(kCommunicationAttrName);
+}
+
+// Whether `op`, a StableHLO communication op, is declared as the emission
+// rules ask: it carries a summary naming only digits among `digits`, none on
+// `mesh`'s chunk axis.
+bool isDeclaredCommunication(Operation &op, ArrayRef<MeshDigit> digits,
+                             PhysicalMeshOp mesh) {
+  std::optional<CommunicationSummary> summary = readCommunicationSummary(&op);
+  std::optional<size_t> chunkAxis = getChunkAxis(mesh);
+  return summary &&
+         llvm::all_of(summary->digits, [&](const CrossedDigit &crossed) {
+           return llvm::is_contained(digits, crossed.digit) &&
+                  crossed.digit.axis != chunkAxis;
+         });
+}
+
 // Whether the emission in `term` keeps the rules written on
 // GrammarKindEntry::lower that the emission alone decides:
 // - it built only in the function's body, after the coordinate decoding that
@@ -29,10 +51,15 @@ bool isCopied(Operation &op) {
 // - it emitted only StableHLO, atomic collectives each with its one await,
 //   and axis ops, with only StableHLO in their regions and collectives'
 //   regions reading nothing from above;
+// - each StableHLO communication op sits at the top level and is declared
+//   (isDeclaredCommunication) on the mesh digits `digits` of `mesh`, and only
+//   such ops carry a summary;
 // - it read the device position only through the decoded coordinates.
 [[maybe_unused]] bool followsEmissionRules(LoweredTerm &term,
                                            Operation *partitionId,
-                                           TypeRange localInputTypes) {
+                                           TypeRange localInputTypes,
+                                           ArrayRef<MeshDigit> digits,
+                                           PhysicalMeshOp mesh) {
   Block &body = term.function.getBody().front();
   if (!llvm::hasNItems(term.module->getBody()->getOperations(), 2) ||
       &body.front() != partitionId ||
@@ -52,11 +79,16 @@ bool isCopied(Operation &op) {
     }
     if (isa<stablehlo::PartitionIdOp>(op))
       return false;
+    if (isHloCommunication(&op) ? !isDeclaredCommunication(op, digits, mesh)
+                                : op.hasAttr(kCommunicationAttrName))
+      return false;
     for (Region &region : op.getRegions())
       if (region
               .walk([](Operation *nested) {
                 return isStablehlo(*nested) &&
-                               !isa<stablehlo::PartitionIdOp>(nested)
+                               !isa<stablehlo::PartitionIdOp>(nested) &&
+                               !isHloCommunication(nested) &&
+                               !nested->hasAttr(kCommunicationAttrName)
                            ? WalkResult::advance()
                            : WalkResult::interrupt();
               })
@@ -105,20 +137,20 @@ void hoistPartitionIds(LoweredTerm &term) {
                                           term.function.getResultTypes()));
 }
 
-// A lowered body cut at its collectives into local runs. Run k holds the
-// StableHLO ops that run between collectives k - 1 and k, the last run those
-// after the last collective. Ops without operands (constants, iotas) are not
-// placed: each run that reads one gets its own copy.
+// A lowered body cut at its cut points (isCutPoint) into local runs. Run k
+// holds the StableHLO ops that run between cut points k - 1 and k, the last
+// run those after the last cut point. Ops without operands (constants, iotas)
+// are not placed: each run that reads one gets its own copy.
 //
 // Each op is placed in the latest run its users allow, so that work which
-// needn't precede a collective (decoding the device coordinates, say) runs
-// after it. An op ends up before the last collective only because it feeds a
-// collective, so the ops that read no collective's result, directly or
-// through other ops, are all in the last run. They form its independent part,
-// emitted before the rest of the run, which may read it.
+// needn't precede a cut point (decoding the device coordinates, say) runs
+// after it. An op ends up before the last cut point only because it feeds a
+// cut point, so the ops that read no cut point's result, directly or through
+// other ops, are all in the last run. They form its independent part, emitted
+// before the rest of the run, which may read it.
 //
-// The independent part doesn't wait on the last collective, so the rollout
-// can overlap the two. In exchange:
+// The independent part doesn't wait on the last cut point, so the rollout can
+// overlap the two. In exchange:
 // - it costs a launch of its own, which pricing doesn't charge, since it
 //   doesn't model launch cost;
 // - the values it passes to the rest are kernel results, so a transpose next
@@ -133,11 +165,10 @@ public:
     SmallVector<Value> inputs, outputs;
   };
 
-  LocalRuns(Block &body, ArrayRef<DistributedCollectiveOp> collectives,
-            Value partitionId)
-      : body(body), numRuns(collectives.size() + 1), partitionId(partitionId) {
-    for (auto [index, collective] : llvm::enumerate(collectives))
-      collectiveIndex[collective] = index;
+  LocalRuns(Block &body, ArrayRef<Operation *> cutPoints, Value partitionId)
+      : body(body), numRuns(cutPoints.size() + 1), partitionId(partitionId) {
+    for (auto [index, cutPoint] : llvm::enumerate(cutPoints))
+      cutPointIndex[cutPoint] = index;
     for (Operation &op : llvm::reverse(body.without_terminator()))
       if (isPlaced(op))
         runOf[&op] = latestRun(op);
@@ -208,7 +239,7 @@ public:
 
 private:
   static bool isPlaced(Operation &op) {
-    return isStablehlo(op) && !isCopied(op);
+    return isStablehlo(op) && !isCopied(op) && !isCutPoint(op);
   }
 
   // The values `op` reads from outside itself: its operands, and those its
@@ -222,20 +253,21 @@ private:
   }
 
   // The latest run `op` may join: no later than any run that reads it, nor
-  // than the run just before any collective it feeds. Relies on `op`'s users
+  // than the run just before any cut point it feeds. Relies on `op`'s users
   // being placed already, which the constructor's reverse walk ensures.
   size_t latestRun(Operation &op) {
     size_t run = numRuns - 1;
     for (Operation *nestedUser : op.getUsers()) {
       Operation *user = body.findAncestorOpInBlock(*nestedUser);
-      if (auto collective = dyn_cast<DistributedCollectiveOp>(user))
-        run = std::min(run, collectiveIndex.lookup(collective));
+      if (auto cutPoint = cutPointIndex.find(user);
+          cutPoint != cutPointIndex.end())
+        run = std::min(run, cutPoint->second);
       else if (isPlaced(*user))
         run = std::min(run, runOf.lookup(user));
       else
         assert(isa<func::ReturnOp>(user) &&
                "a lowering's StableHLO values feed StableHLO ops, "
-               "collectives and its outputs");
+               "cut points and its outputs");
     }
     return run;
   }
@@ -243,16 +275,17 @@ private:
   // Fills `independent` (see the class comment). Block order is a topological
   // order, so a forward walk sees an op's producers first.
   void findIndependentOps() {
-    llvm::SmallPtrSet<Operation *, 16> readsCollective;
+    llvm::SmallPtrSet<Operation *, 16> readsCutPoint;
     for (Operation &op : body.without_terminator()) {
       if (!isPlaced(op))
         continue;
       if (llvm::any_of(getReadValues(&op), [&](Value value) {
             Operation *producer = value.getDefiningOp();
-            return producer && (isa<DistributedAwait>(producer) ||
-                                readsCollective.contains(producer));
+            return producer &&
+                   (isa<DistributedAwait>(producer) || isCutPoint(*producer) ||
+                    readsCutPoint.contains(producer));
           }))
-        readsCollective.insert(&op);
+        readsCutPoint.insert(&op);
       else if (runOf.lookup(&op) == numRuns - 1)
         independent.insert(&op);
     }
@@ -261,7 +294,7 @@ private:
   Block &body;
   size_t numRuns;
   Value partitionId;
-  llvm::DenseMap<Operation *, size_t> collectiveIndex;
+  llvm::DenseMap<Operation *, size_t> cutPointIndex;
   llvm::DenseMap<Operation *, size_t> runOf;
   // The ops of the last run's independent part.
   llvm::SmallPtrSet<Operation *, 16> independent;
@@ -272,6 +305,9 @@ private:
     return run->kernel.get()
         .lookupSymbol<func::FuncOp>("kernel")
         .getNumResults();
+  if (auto *communication =
+          std::get_if<TermPiece::Communication>(&piece.content))
+    return communication->op->getNumResults();
   return 1;
 }
 
@@ -336,9 +372,11 @@ FailureOr<LoweredTerm> emitOnScratch(
   term.firstEmitted = lastSetupOp->getNextNode();
   term.function.setType(builder.getFunctionType(
       localInputTypes, ValueRange(*outputs).getTypes()));
-  assert(followsEmissionRules(term, partitionId, localInputTypes) &&
-         "an emission builds only StableHLO, atomic collectives and axis ops "
-         "after the coordinate decoding, and reads no partition id");
+  assert(
+      followsEmissionRules(term, partitionId, localInputTypes, digits, mesh) &&
+      "an emission builds only StableHLO, atomic collectives and axis ops "
+      "after the coordinate decoding, declares its StableHLO communication "
+      "at the top level, and reads no partition id");
   return term;
 }
 
@@ -393,10 +431,15 @@ TermPieces cutAtCollectives(LoweredTerm term) {
   Block &body = term.function.getBody().front();
   Location loc = term.function.getLoc();
   TermPieces cut;
-  SmallVector<DistributedCollectiveOp> collectives(
-      body.getOps<DistributedCollectiveOp>());
+  auto getCutPoints = [&] {
+    SmallVector<Operation *> cutPoints;
+    for (Operation &op : body)
+      if (isCutPoint(op))
+        cutPoints.push_back(&op);
+    return cutPoints;
+  };
 
-  if (collectives.empty()) {
+  if (getCutPoints().empty()) {
     term.meshCopy->erase();
     TermPiece run{TermPiece::Run{std::move(term.module)}, {}};
     for (unsigned input = 0; input < term.numInputs; ++input)
@@ -414,6 +457,7 @@ TermPieces cutAtCollectives(LoweredTerm term) {
     if (isOpTriviallyDead(&dead))
       dead.erase();
   cut.source = std::move(term.module);
+  SmallVector<Operation *> cutPoints = getCutPoints();
 
   // Each value a piece may read, by where it comes from. Pieces are added in
   // emission order, so a piece finds only values of earlier pieces.
@@ -436,7 +480,7 @@ TermPieces cutAtCollectives(LoweredTerm term) {
     });
   };
 
-  LocalRuns runs(body, collectives, body.getArgument(term.numInputs));
+  LocalRuns runs(body, cutPoints, body.getArgument(term.numInputs));
   for (size_t run = 0; run < runs.getNumRuns(); ++run) {
     for (bool independentPart : {true, false}) {
       LocalRuns::Built built = runs.build(run, independentPart, loc);
@@ -448,11 +492,19 @@ TermPieces cutAtCollectives(LoweredTerm term) {
       cut.pieces.push_back(TermPiece{TermPiece::Run{std::move(built.kernel)},
                                      sourcesOf(built.inputs)});
     }
-    if (run == collectives.size())
+    if (run == cutPoints.size())
       break;
-    DistributedCollectiveOp collective = collectives[run];
-    auto await = cast<DistributedAwait>(*collective->getUsers().begin());
+    Operation *cutPoint = cutPoints[run];
     unsigned piece = cut.pieces.size();
+    auto collective = dyn_cast<DistributedCollectiveOp>(cutPoint);
+    if (!collective) {
+      cut.pieces.push_back(TermPiece{TermPiece::Communication{cutPoint},
+                                     sourcesOf(cutPoint->getOperands())});
+      for (OpResult result : cutPoint->getResults())
+        sourceOf[result] = PieceOutputSource{piece, result.getResultNumber()};
+      continue;
+    }
+    auto await = cast<DistributedAwait>(*collective->getUsers().begin());
     cut.pieces.push_back(
         TermPiece{TermPiece::Collective{collective, await},
                   sourcesOf(Value(collective.getInputObject()))});
@@ -501,10 +553,12 @@ bool comesFromElementwise(Value value) {
 SmallVector<stablehlo::TransposeOp> getFusedTransposes(const TermPieces &cut,
                                                        unsigned piece) {
   // Whether only collectives and term outputs read the run's result `result`.
+  // A communication op reads its operand as the run left it in memory, so a
+  // transpose it reads is a copy of its own.
   auto resultFuses = [&](unsigned result) {
     PieceOutputSource source{piece, result};
     for (const TermPiece &reader : cut.pieces)
-      if (std::holds_alternative<TermPiece::Run>(reader.content) &&
+      if (!std::holds_alternative<TermPiece::Collective>(reader.content) &&
           llvm::is_contained(reader.reads, Source(source)))
         return false;
     return true;

@@ -59,6 +59,12 @@ bool hasDeviceIds(Operation *op);
 // The part of `op`, which carries a summary.
 Part::Communication makeCommunicationPart(Operation *op);
 
+// The price of an op with `summary`, as one step on the mesh of `params`. The
+// summary says what moves and the target's line how: each pattern's line is
+// the footprint of CollectiveCost.h, and only Permute has one.
+PrimitiveStep priceCommunication(const CommunicationSummary &summary,
+                                 const MeshCostParams &params);
+
 // The first way the device ids of `op`, a communication op carrying a summary,
 // disagree with the summary on `realMesh` (a mesh without a chunk axis), or
 // nullopt:

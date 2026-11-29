@@ -12,6 +12,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/ChunkAxis.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/ComputeCost.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/LoweredCommunication.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Lookup.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/TermLowering.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/UnitPlan.h"
@@ -838,17 +839,37 @@ FailureOr<double> KernelCostQuery::priceCut(
   };
 
   // A local term is one kernel. A term that communicates pays each of its
-  // collectives through its normal form and each local run between them as a
+  // collectives through its normal form, each communication op through its
+  // summary alone (priceCommunication), and each local run between them as a
   // kernel of its own, as a kernel and the collectives around it would be,
   // less its fused transposes (getFusedTransposes), each priced by the
   // backend as a kernel holding that transpose alone.
-  // Collectives are summed before runs, not in piece order:
+  // Collectives and communication ops are summed before runs, not in piece
+  // order:
   // - floating-point addition depends on order, and a term's price is defined
-  //   as its collectives' costs, then its runs', each in emission order;
+  //   as its collectives' and communication ops' costs, then its runs', each in
+  //   emission order;
   // - a collective that can't be planned fails the term before any run is
   //   simplified, dumped or recorded in `kernelTextKeys`.
   double total = 0;
   for (auto [index, piece] : llvm::enumerate(cut.pieces)) {
+    if (auto *communication =
+            std::get_if<TermPiece::Communication>(&piece.content)) {
+      assert(!hasDeviceIds(communication->op) &&
+             "pricing lowerings build no ids");
+      PrimitiveStep step = priceCommunication(
+          *readCommunicationSummary(communication->op), meshParams);
+      double latency = step.isolatedDuration();
+      total += latency;
+      if (recordedCut) {
+        recorded[index].form = describeCommunication(communication->op);
+        recorded[index].latency = latency;
+        recorded[index].steps =
+            std::make_shared<const std::vector<PrimitiveStep>>(1,
+                                                               std::move(step));
+      }
+      continue;
+    }
     auto *collective = std::get_if<TermPiece::Collective>(&piece.content);
     if (!collective)
       continue;
@@ -892,7 +913,9 @@ FailureOr<double> KernelCostQuery::priceCut(
   for (auto [piece, record] : llvm::zip_equal(cut.pieces, recorded)) {
     record.kind = std::holds_alternative<TermPiece::Run>(piece.content)
                       ? Piece::Kind::Run
-                      : Piece::Kind::Collective;
+                  : std::holds_alternative<TermPiece::Collective>(piece.content)
+                      ? Piece::Kind::Collective
+                      : Piece::Kind::Communication;
     llvm::transform(piece.reads, std::back_inserter(record.reads),
                     recordSource);
   }
@@ -1018,10 +1041,10 @@ std::optional<KernelCost> KernelCostQuery::priceTermKernel(
   if (failed(lowered))
     return rejected();
   TermPieces cut = cutAtCollectives(std::move(*lowered));
-  // A term without collectives is one run, which the carrier lowers with its
-  // glue in one kernel; the term's run is simplified as priceCut simplifies
-  // it, to find the same fused transposes, and outlives this call in
-  // `fusedSource`.
+  // A term without cut points (collectives and communication ops) is one run,
+  // which the carrier lowers with its glue in one kernel; the term's run is
+  // simplified as priceCut simplifies it, to find the same fused transposes,
+  // and outlives this call in `fusedSource`.
   if (!cut.source) {
     OwningOpRef<ModuleOp> &run =
         std::get<TermPiece::Run>(cut.pieces.front().content).kernel;

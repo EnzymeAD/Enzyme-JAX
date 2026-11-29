@@ -125,37 +125,47 @@ struct TermPiece {
     DistributedCollectiveOp op;
     DistributedAwait await;
   };
-  std::variant<Run, Collective> content;
+  // A StableHLO communication op in TermPieces::source, which carries a
+  // summary (LoweredCommunication.h). It reads its operands, and its results
+  // are the piece's outputs. The pointer is valid only while
+  // TermPieces::source lives.
+  struct Communication {
+    Operation *op;
+  };
+  std::variant<Run, Collective, Communication> content;
   // Where each value the piece reads comes from; for a run, in the order of
   // its kernel's arguments, the partition id last.
   SmallVector<Source> reads;
 };
 
-// A term cut at its collectives: a graph of pieces, each reading term inputs,
-// the partition id, earlier pieces' outputs or copied ops.
+// A term cut at its cut points, its collectives and its communication ops: a
+// graph of pieces, each reading term inputs, the partition id, earlier pieces'
+// outputs or copied ops.
 struct TermPieces {
-  // The lowered term, which holds the collectives. Null for a term without
-  // collectives, whose one run is the lowered function itself.
+  // The lowered term, which holds the cut points. Null for a term without
+  // any, whose one run is the lowered function itself.
   OwningOpRef<ModuleOp> source;
-  // Runs and collectives in emission order. A run holds part of the StableHLO
-  // ops between two adjacent collectives, or before the first or after the
+  // Runs and cut points in emission order. A run holds part of the StableHLO
+  // ops between two adjacent cut points, or before the first or after the
   // last (see cutAtCollectives); empty runs are left out.
   SmallVector<TermPiece> pieces;
   // Per term output, where it comes from.
   SmallVector<Source> outputs;
 };
 
-// Cuts `term` (from lowerTermPerDevice) at its collectives.
-// - A term without collectives is one run: the lowered function, mesh copy
+// Cuts `term` (from lowerTermPerDevice) at its cut points: its collectives
+// and its communication ops (those carrying a summary, LoweredCommunication.h),
+// each a piece of its own.
+// - A term without cut points is one run: the lowered function, mesh copy
 //   removed, reading every input and the partition id.
 // - Otherwise ops nothing reads are erased first, since a run of their own
-//   would cost a launch. Each StableHLO op with operands goes in the latest
-//   run its users allow, except that the ops which read no collective's
-//   result, all of them after the last collective, go in a run of their own
-//   ahead of the rest of the last run. That run doesn't wait on the last
-//   collective, so the rollout can overlap the two.
+//   would cost a launch. Each other StableHLO op with operands goes in the
+//   latest run its users allow, except that the ops which read no cut point's
+//   result, all of them after the last cut point, go in a run of their own
+//   ahead of the rest of the last run. That run doesn't wait on the last cut
+//   point, so the rollout can overlap the two.
 // - Ops without operands (constants, iotas) are copied into each run that
-//   reads them, and a collective or term output that reads one directly has a
+//   reads them, and a cut point or term output that reads one directly has a
 //   CopiedOpSource.
 //
 // Pricing, lowering and the rollout's events all use this one cut, so that
@@ -166,7 +176,8 @@ TermPieces cutAtCollectives(LoweredTerm term);
 // a backend fuses each into a neighbour. A transpose, looking through
 // reshapes, is fused when
 // - every use of its result is an elementwise op, or a run result that only
-//   collectives and term outputs read; or
+//   collectives and term outputs read (a communication op absorbs nothing);
+//   or
 // - its operand comes from an elementwise op that nothing else reads.
 // Any other transpose stays priced, notably one between a collective or term
 // input and a compute op (fft, sort, reduce_window, convolution, gather): it

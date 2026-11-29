@@ -248,6 +248,23 @@ Part::Communication makeCommunicationPart(Operation *op) {
                              std::move(*summary)};
 }
 
+PrimitiveStep priceCommunication(const CommunicationSummary &summary,
+                                 const MeshCostParams &params) {
+  assert(summary.pattern == PrimitiveKind::Permute &&
+         "only permutes have a price line");
+  // An atom's index only relates a step to a normal form, which a summary
+  // has none of; the summary's order numbers them.
+  std::vector<StepAtom> atoms;
+  std::vector<double> shares;
+  for (auto [index, crossed] : llvm::enumerate(summary.digits)) {
+    atoms.push_back(StepAtom{crossed.digit.axis, index,
+                             (uint64_t)crossed.digit.extent,
+                             (uint64_t)crossed.digit.stride});
+    shares.push_back(crossed.share);
+  }
+  return permuteFootprint(atoms, shares, summary.bytesIn, params);
+}
+
 std::optional<std::string> checkCommunicationIds(Operation *op,
                                                  PhysicalMeshOp realMesh) {
   assert(!getChunkAxis(realMesh) && "ids are numbered on the real mesh");

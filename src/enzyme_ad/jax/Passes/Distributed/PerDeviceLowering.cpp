@@ -21,6 +21,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/CostCache.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/LocalTile.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/LoweredCommunication.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/NormalizedCollective.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/TermLowering.h"
@@ -1316,11 +1317,13 @@ private:
       manual.erase();
       return false;
     }
-    // Shardy can't lower the collectives, and the axis ops they name, that a
-    // communicating base case emits; only a term kernel cuts them out.
+    // Shardy can't lower the collectives, and the axis ops they name, or the
+    // StableHLO communication that a communicating base case emits; only a
+    // term kernel cuts them out.
     if (llvm::any_of(*body, [](Operation &emitted) {
           return !isa_and_nonnull<stablehlo::StablehloDialect>(
-              emitted.getDialect());
+                     emitted.getDialect()) ||
+                 isHloCommunication(&emitted);
         })) {
       op->emitError() << "this operator's base case communicates, so it must "
                          "be lowered as a term kernel";

@@ -355,29 +355,28 @@ private:
     return inputs;
   }
 
-  // Whether `entry` is a kind term whose recorded cut holds a collective,
-  // whose events are its pieces (addTermPieces). Any other kind term is one
-  // kernel event: a cut without collectives is one run at the term's price.
+  // Whether `entry` is a kind term whose recorded cut holds a collective or a
+  // communication op, whose events are its pieces (addTermPieces). Any other
+  // kind term is one kernel event: a cut of one run at the term's price.
   static bool hasPieceEvents(const CostCache::UnitEntry::Term &entry) {
     return entry.cut &&
-           llvm::any_of(entry.cut->pieces,
-                        [](const CostCache::UnitEntry::Piece &piece) {
-                          return piece.kind ==
-                                 CostCache::UnitEntry::Piece::Kind::Collective;
-                        });
+           llvm::any_of(
+               entry.cut->pieces, [](const CostCache::UnitEntry::Piece &piece) {
+                 return piece.kind != CostCache::UnitEntry::Piece::Kind::Run;
+               });
   }
 
   // The events of term `term` of the unit at `step`, a kind term whose cut
-  // holds a collective (hasPieceEvents), whose inputs are read after
-  // `inputs`. Returns the events a reader of the term's outputs waits on.
+  // communicates (hasPieceEvents), whose inputs are read after `inputs`.
+  // Returns the events a reader of the term's outputs waits on.
   //
   // - Reads. Each piece waits on what it reads: `inputs` for a term input, an
   //   earlier piece's events for its result, nothing for the partition id or
   //   a copied op, which the piece computes itself.
   // - Events. A run is a kernel event of its own latency and bytes. A
-  //   collective is its plan's steps, after a kernel event of no time joining
-  //   what it reads when that is several events, since a communication event
-  //   has one supplier.
+  //   collective is its plan's steps, and a communication op its one step,
+  //   after a kernel event of no time joining what it reads when that is
+  //   several events, since a communication event has one supplier.
   // - Price. Alone the events take the term's price, the sum of its pieces',
   //   up to each step's rounding of its transfer time. Only the rollout sees
   //   the pieces: the search's estimates and charges see one term at that
@@ -425,9 +424,9 @@ private:
       }
       // A communication event has one supplier, so several reads are joined
       // by a kernel event of no time. The join is an operator, and operators
-      // run one at a time in timeline order, so it also holds the collective
-      // behind every earlier kernel in device order: no worse than the term
-      // as one event.
+      // run one at a time in timeline order, so it also holds the
+      // communication behind every earlier kernel in device order: no worse
+      // than the term as one event.
       if (waits.size() > 1)
         waits = {
             addEvent(step, term, KernelEvent{0, 0, std::move(waits)}, index)};

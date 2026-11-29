@@ -620,8 +620,9 @@ private:
 
   // lowerTerm's price of `cut`, the cut of the term `op` lowered on `mesh`,
   // with its `kernelTextKeys` and `recordedCut`. An empty `dumpStem` dumps no
-  // kernel module. On a chunk mesh each collective is priced without its
-  // chunk-axis atoms (withoutChunkAxis).
+  // kernel module. Each communication op is priced from its summary
+  // (priceCommunication). On a chunk mesh each collective is priced without
+  // its chunk-axis atoms (withoutChunkAxis).
   FailureOr<double>
   priceCut(TermPieces &cut, Operation *op, PhysicalMeshOp mesh,
            llvm::StringRef dumpStem,

@@ -584,6 +584,12 @@ struct GrammarKindEntry {
   //   one DistributedCollective with its one DistributedAwait) and the axis
   //   ops they name, at the top level of the builder's block; their regions
   //   hold only StableHLO, and a collective's read nothing from above.
+  // - It emits StableHLO communication (isHloCommunication) only through a
+  //   helper of LoweredCommunication.h, which declares the op in a summary,
+  //   and only at the top level, never in a region, so that the cut makes it
+  //   a piece of its own rather than pricing it as a local kernel. The
+  //   summary names only digits of the assignment's mesh, none on a chunk
+  //   axis.
   std::function<FailureOr<SmallVector<Value>>(
       LoweringContext &context, Operation *op, const TermAssignment &assignment,
       ValueRange localInputs)>

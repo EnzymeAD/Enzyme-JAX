@@ -3,7 +3,7 @@
 
 // Units whose plan holds a digit their kind term communicates over: the
 // term's events are its pieces. The sort cases run under fixed plans, the
-// stencil case under sparse plans (SPARSE).
+// stencil and test_shift cases under sparse plans (SPARSE).
 
 // pieces_alone: a communicating term's pieces follow their reads and, alone, add up to its price.
 // A sort of 4 with its top digit on the mesh digit, whose plan swaps over the
@@ -168,5 +168,43 @@ module {
     %5 = distributed.CastLocalToGlobal %4 axes (%slot_a : !axis.factor_group<2>) : tensor<8xf32> -> tensor<16xf32>
     distributed.DistributedYield (%5 : tensor<16xf32>)
   }) : (!axis.factor_group<2>) -> ()
+  distributed.PhysicalMesh @mesh2 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+}
+
+// -----
+
+// communication_pieces: under a sparse plan, a term's communication op is a piece of its own, priced from its summary.
+// A test_shift of 4 with its top digit on the mesh digit (test_shift has no
+// rules, so its unit has no fixed plan):
+// - the slice of the device's last element is a run, and the permute a
+//   communication event after it;
+// - the slice of its other elements reads no permuted value, a piece of its
+//   own;
+// - the concatenation is a run reading the permute and that slice.
+// The permute crosses the one axis on every device, so it takes the launch
+// plus one round: 5000 + 1000 ns.
+// SPARSE: {{.*}}:[[@LINE+6]]:1: remark: events{{$}}
+// SPARSE: event [[SLICE:[0-9]+]]: kernel step [[STEP:[0-9]+]] term [[TERM:[0-9]+]] piece 0
+// SPARSE: event [[PERMUTE:[0-9]+]]: permute step [[STEP]] term [[TERM]] piece 1 chain 0 latency 6000 ns {{.*}} after [[SLICE]] carries
+// SPARSE: event [[REST:[0-9]+]]: kernel step [[STEP]] term [[TERM]] piece 2 {{.*}} inputs []
+// SPARSE: kernel step [[STEP]] term [[TERM]] piece 3 {{.*}} inputs {{\[}}[[PERMUTE]] [[REST]]{{\]}}
+// SPARSE: remark: events match the sum of parts
+module {
+  %a_axis = distributed.LogicalMeshAxes 4 : <4>
+  %a = axis.factor %a_axis : !distributed.logical_mesh_axis<4><4, 1>
+  %slot_a = axis.product (%a : !axis.axis_factor<!distributed.logical_mesh_axis<4>, 4, 1>)
+  "distributed.DistributedFunction"(%slot_a) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, function_type = (tensor<4xf32>) -> tensor<4xf32>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, sym_name = "main"}> ({
+  ^bb0(%arg0: tensor<4xf32>):
+    %0 = distributed.CastGlobalToLocal %arg0 axes (%slot_a : !axis.factor_group<4>) : tensor<4xf32> -> tensor<1xf32>
+    %1 = distributed.DistributedKernel (%0 : tensor<1xf32>) <[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
+      -> (tensor<1xf32>) <[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
+      axes (%slot_a : !axis.factor_group<4>) {
+    ^bb0(%arg1: tensor<4xf32>):
+      %t = distributed.Term "test_shift"(%arg1) roles <([i])->([i]) {i=4}> {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>} : (tensor<4xf32>) -> tensor<4xf32>
+      distributed.DistributedYield (%t : tensor<4xf32>)
+    } {distributed.derivation_unit}
+    %2 = distributed.CastLocalToGlobal %1 axes (%slot_a : !axis.factor_group<4>) : tensor<1xf32> -> tensor<4xf32>
+    distributed.DistributedYield (%2 : tensor<4xf32>)
+  }) : (!axis.factor_group<4>) -> ()
   distributed.PhysicalMesh @mesh2 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
 }
