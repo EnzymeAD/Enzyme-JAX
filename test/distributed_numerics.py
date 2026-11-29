@@ -319,6 +319,71 @@ distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!p0]
 """
 
 
+# A stencil of radius 1, two steps, on 32x8 data with a 3x3 kernel, as bound
+# distributed IR: one term kernel in @main, the kernel the manifest makes of a
+# stencil unit holding dimension 0's middle digits, on a mesh of two axes of
+# 2, axis 0 major. The rows are digits [local 2, p0, p1, local 4], so each
+# device holds two blocks of 4 rows, b and b + 4. A segment
+# plan's lowering takes only chains of one-input terms, so the kernel is
+# written as the manifest would leave it, and lowered without a plan.
+STENCIL_UNIT = """
+!p0 = !distributed.physical_comm_axis<2, 2>
+!p1 = !distributed.physical_comm_axis<2, 1>
+!l2 = !distributed.device_local_axis<2>
+!l4 = !distributed.device_local_axis<4>
+!l8 = !distributed.device_local_axis<8>
+!l3 = !distributed.device_local_axis<3>
+module {
+distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!p0, !p1]
+%mesh:2 = distributed.GetPhysicalMeshAxes @mesh0 : !p0, !p1
+%f0 = axis.factor %mesh#0 : !p0 <2, 1>
+%f1 = axis.factor %mesh#1 : !p1 <2, 1>
+%l1 = distributed.DeviceLocalAxis 2 : <2>
+%f6 = axis.factor %l1 : !l2 <2, 1>
+%l2 = distributed.DeviceLocalAxis 4 : <4>
+%f2 = axis.factor %l2 : !l4 <4, 1>
+%l3 = distributed.DeviceLocalAxis 8 : <8>
+%f3 = axis.factor %l3 : !l8 <8, 1>
+%l4 = distributed.DeviceLocalAxis 3 : <3>
+%f4 = axis.factor %l4 : !l3 <3, 1>
+%l5 = distributed.DeviceLocalAxis 3 : <3>
+%f5 = axis.factor %l5 : !l3 <3, 1>
+%rows = axis.product (%f6 : !axis.axis_factor<!l2, 2, 1>, %f0 : !axis.axis_factor<!p0, 2, 1>, %f1 : !axis.axis_factor<!p1, 2, 1>, %f2 : !axis.axis_factor<!l4, 4, 1>)
+%columns = axis.product (%f3 : !axis.axis_factor<!l8, 8, 1>)
+%taps0 = axis.product (%f4 : !axis.axis_factor<!l3, 3, 1>)
+%taps1 = axis.product (%f5 : !axis.axis_factor<!l3, 3, 1>)
+"distributed.DistributedFunction"(%rows, %columns, %taps0, %taps1) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[2], [3]] : unreduced_axes = []>]>, function_type = (tensor<32x8xf32>, tensor<3x3xf32>) -> tensor<32x8xf32>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, sym_name = "main"}> ({
+^bb0(%u: tensor<32x8xf32>, %k: tensor<3x3xf32>):
+  %x = distributed.CastGlobalToLocal %u axes (%rows : !axis.factor_group<32>, %columns : !axis.factor_group<8>) : tensor<32x8xf32> -> tensor<1x1xf32>
+  %w = distributed.CastGlobalToLocal %k axes (%taps0 : !axis.factor_group<3>, %taps1 : !axis.factor_group<3>) : tensor<3x3xf32> -> tensor<1x1xf32>
+  %r = distributed.DistributedKernel (%x : tensor<1x1xf32>, %w : tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[2], [3]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    axes (%rows : !axis.factor_group<32>, %columns : !axis.factor_group<8>, %taps0 : !axis.factor_group<3>, %taps1 : !axis.factor_group<3>) {
+  ^bb0(%data: tensor<32x8xf32>, %kernel: tensor<3x3xf32>):
+    %t = distributed.Term "stencil"(%data, %kernel) roles <([i, j], [k, l])->([i, j]) {i=32, j=8, k=3, l=3}> params {radius = 1, steps = 2} {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[2], [3]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>} : (tensor<32x8xf32>, tensor<3x3xf32>) -> tensor<32x8xf32>
+    distributed.DistributedYield (%t : tensor<32x8xf32>)
+  }
+  %y = distributed.CastLocalToGlobal %r axes (%rows : !axis.factor_group<32>, %columns : !axis.factor_group<8>) : tensor<1x1xf32> -> tensor<32x8xf32>
+  distributed.DistributedYield (%y : tensor<32x8xf32>)
+}) : (!axis.factor_group<32>, !axis.factor_group<8>, !axis.factor_group<3>, !axis.factor_group<3>) -> ()
+}
+"""
+
+
+def stencil_reference(data, kernel):
+    """`data` cross-correlated twice with the 3x3 `kernel`, taking the data as
+    zero outside the tensor at each step."""
+    for _ in range(2):
+        padded = np.pad(data, 1)
+        data = sum(
+            kernel[row, column]
+            * padded[row : row + data.shape[0], column : column + data.shape[1]]
+            for row in range(3)
+            for column in range(3)
+        )
+    return data
+
+
 class PlannedUnit(NamedTuple):
     # Bound distributed IR whose @main holds the unit (or, in a chunked program
     # without one, the kernels and edges).
@@ -330,6 +395,10 @@ class PlannedUnit(NamedTuple):
     arguments: list
     # The unit's operator on the global inputs, in numpy.
     reference: Callable
+    # The collective kinds (exported_collective_kinds) the export must and must
+    # not contain.
+    exports: tuple = ()
+    excludes: tuple = ()
 
 
 PLANNED_UNITS = {
@@ -342,6 +411,19 @@ PLANNED_UNITS = {
         2,
         [((8,), jnp.float32)],
         lambda x: (np.sort(x),),
+        exports=("all_gather",),
+    ),
+    # The stencil with dimension 0's middle digits held: each side's halo is
+    # a shift over both axes, the carry crossing axis 0, the received slabs
+    # move one local block along at the group's ends, and nothing is gathered.
+    "stencil_held_dimension": PlannedUnit(
+        STENCIL_UNIT,
+        "",
+        4,
+        [((32, 8), jnp.float32), ((3, 3), jnp.float32)],
+        lambda data, kernel: (stencil_reference(data, kernel),),
+        exports=("collective_permute",),
+        excludes=("all_gather",),
     ),
 }
 
@@ -591,9 +673,13 @@ class DistributedNumericsTest(parameterized.TestCase):
     def test_planned_unit_matches_reference(self, name):
         unit = PLANNED_UNITS[name]
         export = lower_from_plan(unit.module, unit.segment_plan)
-        # The swap's base case gathers its partner half, so the unit must
-        # still communicate.
-        self.assertIn("all_gather", exported_collective_kinds(export))
+        # The unit's base cases communicate as the case says, so a lowering
+        # that moved nothing, or moved it another way, fails here.
+        kinds = exported_collective_kinds(export)
+        for kind in unit.exports:
+            self.assertIn(kind, kinds)
+        for kind in unit.excludes:
+            self.assertNotIn(kind, kinds)
         inputs = concrete_inputs(unit.arguments)
         expected = [np.asarray(x) for x in unit.reference(*inputs)]
         actual = run_exported(export, inputs, num_devices=unit.devices)

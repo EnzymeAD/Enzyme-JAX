@@ -12,20 +12,21 @@
 // Each data tensor carries 11 plan digits, and plan 0 holds the first, d0:
 // the holding is read against the tensor's own digits, whichever they are.
 // The kernel is never held. The top digit of dimension 0 held throughout:
-// each stencil gathers its halos over the pair. Replicated, neither
-// communicates.
+// each stencil sends both halo slabs over the pair in one permute.
+// Replicated, neither communicates.
 //
-// With d0 held, each stencil's first run ends in the slab transpose that its
-// halo all-gather reads, which is fused. The two transposes that put the
-// gathered halos back in the blocked form read a slice of the gather and
-// feed a concatenate, so they stay priced: one fused transpose per term.
-// Replicated, the tile is already in blocked order and there is no
-// transpose to fuse.
+// With d0 held, the permute reads its slabs as the run before it leaves them,
+// so no transpose is fused into it, and none of a term's other transposes
+// fuse.
+// Replicated, the tile is already in blocked order and there is no transpose
+// to fuse either.
 // PRICE: plan 0
-// PRICE-NEXT: term 0 stencil cost {{[0-9.]+}} fused transposes 1{{$}}
-// PRICE: part collective
-// PRICE: term 1 stencil cost {{[0-9.]+}} fused transposes 1{{$}}
-// PRICE: part collective
+// PRICE-NEXT: term 0 stencil cost {{[0-9.]+}}{{$}}
+// PRICE: part communication stablehlo.collective_permute
+// PRICE-NOT: part communication
+// PRICE: term 1 stencil cost {{[0-9.]+}}{{$}}
+// PRICE: part communication stablehlo.collective_permute
+// PRICE-NOT: part communication
 // PRICE: plan 1
 // PRICE-NOT: collective
 // PRICE-NOT: fused

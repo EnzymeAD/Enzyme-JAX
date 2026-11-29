@@ -1,7 +1,7 @@
 // RUN: enzymexlamlir-opt --verify-each --split-input-file --distributed-lower-grammar-term=print-parts %s -o /dev/null 2>&1 | FileCheck %s
 
 // A stencil's parts, read off its lowering: per dimension with held digits,
-// an all-gather of the blocks' halo slabs over the holding mesh digits and the
+// an exchange of the blocks' halo slabs over the holding mesh digits and the
 // halos' concatenation, then one convolution with the kernel per step, padded
 // along local dimensions and valid along held ones, whose halos each step
 // consumes. Between steps, the halo elements past the tensor's ends are
@@ -39,12 +39,13 @@ func.func @stencil_local(%arg: !distributed.tensor<f32>) -> !distributed.tensor<
 // -----
 
 // The top digit held: each device's tile of 8 is one block. Its halos, 2 per
-// side (radius 1 times 2 steps), are gathered over the pair (4 elements of 4
-// bytes), concatenated to 12, and the two valid convolutions consume them,
-// the halo past the tensor's ends zeroed between them.
-// CHECK: part collective, element bytes 4
-// CHECK-NEXT: mesh0.0: extent 2 stride 1 in tile(out0.0) out replicate => all-gather
-// CHECK: payload bytes: 16
+// side (radius 1 times 2 steps), come from the other device of the pair in
+// one permute carrying both sides' slabs (4 elements of 4 bytes), are
+// concatenated to 12, and the two valid convolutions consume them, the halo
+// past the tensor's ends zeroed between them.
+// CHECK-NOT: part collective
+// CHECK: part communication stablehlo.collective_permute (tensor<2x2x1xf32>) -> (tensor<2x2x1xf32>) permute over (0, 1, 2) share 1.000000e+00, bytes 16 -> 16
+// CHECK-NOT: part collective
 // CHECK: part stablehlo.concatenate (tensor<1x2xf32>, tensor<1x8xf32>, tensor<1x2xf32>) -> (tensor<1x12xf32>)
 // CHECK: part stablehlo.convolution (tensor<1x12x1xf32>, tensor<3x1x1xf32>) -> (tensor<1x10x1xf32>) {{.*}}padding = dense<0>
 // CHECK: part stablehlo.select (tensor<1x10x1xi1>, tensor<1x10x1xf32>, tensor<1x10x1xf32>) -> (tensor<1x10x1xf32>)

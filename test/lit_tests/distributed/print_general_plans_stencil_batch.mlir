@@ -10,15 +10,15 @@
 // DESCRIBE: tensor 0 = term 0 input 0: dim 0 [{{.*}}] batch [d1(2) d4(2)]
 // DESCRIBE-NEXT: tensor 1 = term 0 input 1: dim 0 [d2(3, axis 1)] batch []
 
-// Plan 0 holds the top data digit: the halo slabs of each local block carry
-// the 4 batch elements (2 slabs x 2 halo x 4 batch x 4 bytes), and the
-// convolutions see the batch as their batch dimension. Plan 1 holds the top
-// batch digit, which needs no communication: each device convolves its 2
-// batch elements whole.
+// Plan 0 holds the top data digit: the one permute on the pair carries both
+// halo slabs with the 4 batch elements (2 sides x 2 halo x 4 batch x 4
+// bytes), and the convolutions see the batch as their batch dimension. Plan 1
+// holds the top batch digit, which needs no communication: each device
+// convolves its 2 batch elements whole.
 // PRICE: plan 0
 // PRICE: term 0 stencil
-// PRICE: part collective
-// PRICE: payload bytes: 64
+// PRICE: part communication stablehlo.collective_permute {{.*}} bytes 64 -> 64
+// PRICE-NOT: part communication
 // PRICE: part stablehlo.convolution (tensor<4x36x1xf32>, tensor<3x1x1xf32>) -> (tensor<4x34x1xf32>)
 // PRICE: plan 1
 // PRICE-NOT: collective

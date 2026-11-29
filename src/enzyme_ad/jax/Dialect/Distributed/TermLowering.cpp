@@ -144,10 +144,13 @@ void hoistPartitionIds(LoweredTerm &term) {
 //
 // Each op is placed in the latest run its users allow, so that work which
 // needn't precede a cut point (decoding the device coordinates, say) runs
-// after it. An op ends up before the last cut point only because it feeds a
-// cut point, so the ops that read no cut point's result, directly or through
-// other ops, are all in the last run. They form its independent part, emitted
-// before the rest of the run, which may read it.
+// after it. A middle run that reads nothing of the cut point before it then
+// joins the run before, saving its launch: the two cut points follow each
+// other, as two halo shifts reading slabs of one block do. An op ends up
+// before the last cut point only because it feeds a cut point, so the ops
+// that read no cut point's result, directly or through other ops, are all in
+// the last run. They form its independent part, emitted before the rest of
+// the run, which may read it.
 //
 // The independent part doesn't wait on the last cut point, so the rollout can
 // overlap the two. In exchange:
@@ -172,6 +175,7 @@ public:
     for (Operation &op : llvm::reverse(body.without_terminator()))
       if (isPlaced(op))
         runOf[&op] = latestRun(op);
+    joinRunsBefore();
     findIndependentOps();
   }
 
@@ -270,6 +274,39 @@ private:
                "cut points and its outputs");
     }
     return run;
+  }
+
+  // Moves each run before the last whose ops all read nothing of the cut point
+  // before it into the run before (see the class comment). Runs are visited
+  // in order; a run that moves leaves its slot empty, and the next run may
+  // move into that slot.
+  void joinRunsBefore() {
+    for (size_t run = 1; run + 1 < numRuns; ++run) {
+      SmallVector<Operation *> ops;
+      for (Operation &op : body.without_terminator())
+        if (isPlaced(op) && runOf.lookup(&op) == run)
+          ops.push_back(&op);
+      if (!ops.empty() && llvm::all_of(ops, [&](Operation *op) {
+            return readsOnlyBefore(op, run);
+          }))
+        for (Operation *op : ops)
+          runOf[op] = run - 1;
+    }
+  }
+
+  // Whether `op` reads no cut point at or after the one ending run
+  // `run - 1`, so that it can join that run. Every other value it reads comes
+  // from an earlier run or from `run` itself, which moves with it.
+  bool readsOnlyBefore(Operation *op, size_t run) {
+    return llvm::none_of(getReadValues(op), [&](Value value) {
+      Operation *producer = value.getDefiningOp();
+      if (!producer)
+        return false;
+      if (auto await = dyn_cast<DistributedAwait>(producer))
+        producer = await.getAsyncHandle().getDefiningOp();
+      auto cutPoint = cutPointIndex.find(producer);
+      return cutPoint != cutPointIndex.end() && cutPoint->second + 1 >= run;
+    });
   }
 
   // Fills `independent` (see the class comment). Block order is a topological

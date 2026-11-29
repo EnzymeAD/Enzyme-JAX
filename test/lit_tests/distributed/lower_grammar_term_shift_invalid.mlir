@@ -119,3 +119,38 @@ func.func @negative_shift_scalar(%arg: !distributed.tensor<f32>) -> !distributed
   %y = distributed.Tensor of %t axes() : !distributed.tensor<f32>
   return %y : !distributed.tensor<f32>
 }
+
+// -----
+
+// A stencil on a pair sends both halo slabs in one permute over axis 0, whose
+// summary declares that digit alone; the first pair is retargeted across
+// axis 1.
+!a16 = !distributed.logical_mesh_axis<16>
+!f16 = !axis.axis_factor<!a16, 16, 1>
+!a4 = !distributed.logical_mesh_axis<4>
+!f4 = !axis.axis_factor<!a4, 4, 1>
+!a3 = !distributed.logical_mesh_axis<3>
+!f3 = !axis.axis_factor<!a3, 3, 1>
+distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]
+func.func @negative_stencil_pair_crosses_undeclared_digit(%arg: !distributed.tensor<f32>) -> !distributed.tensor<f32> {
+  %a = distributed.LogicalMeshAxes 16 : !a16
+  %f = axis.factor %a : !distributed.logical_mesh_axis<16><16, 1>
+  %p = axis.product(%f : !f16)
+  %b = distributed.LogicalMeshAxes 4 : !a4
+  %fb = axis.factor %b : !distributed.logical_mesh_axis<4><4, 1>
+  %pb = axis.product(%fb : !f4)
+  %k = distributed.LogicalMeshAxes 3 : !a3
+  %fk = axis.factor %k : !distributed.logical_mesh_axis<3><3, 1>
+  %pk = axis.product(%fk : !f3)
+  %x = distributed.Tensor axes(%f : !f16, %fb : !f4) : !distributed.tensor<f32>
+  %kernel = distributed.Tensor axes(%fk : !f3) : !distributed.tensor<f32>
+  // expected-error@+1 {{the device ids disagree with the communication summary: the pair (0, 1) crosses a digit of axis 1 that the summary doesn't declare}}
+  %t = distributed.GrammarTerm "stencil"(%x, %kernel) axes(%p : !axis.factor_group<16>, %pb : !axis.factor_group<4>, %pk : !axis.factor_group<3>) roles <([i, j], [k])->([i, j]) {i=16, j=4, k=3}> params {radius = 1, steps = 1} {distributed.term_assignment = {
+      mesh = @physical_mesh, digits = [array<i64: 0, 1, 2>, array<i64: 1, 1, 2>],
+      inputs = [{dims = [array<i64: 2, 8>, array<i64: 2, 2>], layout = [array<i64: 0, 0>, array<i64: 1, 0>]},
+                {dims = [array<i64: 3>], layout = [array<i64>, array<i64>]}],
+      outputs = [{dims = [array<i64: 2, 8>, array<i64: 2, 2>], layout = [array<i64: 0, 0>, array<i64: 1, 0>]}]}}
+      : (!distributed.tensor<f32>, !distributed.tensor<f32>) -> !distributed.term_output
+  %y = distributed.Tensor of %t axes(%f : !f16, %fb : !f4) : !distributed.tensor<f32>
+  return %y : !distributed.tensor<f32>
+}

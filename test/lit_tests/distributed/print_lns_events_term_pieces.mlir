@@ -125,17 +125,19 @@ module {
 
 // -----
 
-// sparse_pieces: under a sparse plan, a communicating term's collective waits on its run piece and, alone, the events take its price.
-// A stencil of 16 on 2 devices whose sparse plan holds the stencil term:
-// - a run piece and its all-gather;
-// - the work that reads no gathered value (the table indices, the reshaped
-//   filter, the boundary mask), a piece of its own;
-// - the run reading the gather beside the other two runs.
+// sparse_pieces: under a sparse plan, a communicating term's permute waits only on its run piece, and, alone, the events take its price.
+// A stencil of 16 on 2 devices whose sparse plan holds the stencil term. Its
+// mesh's axis is slow, 1 MB/s, so that one halo permute costs less than
+// gathering the data to make the stencil local:
+// - a run piece slicing the device's first and last slabs, and the permute
+//   carrying both, which waits only on that run;
+// - the work that reads no received slab, a piece of its own;
+// - the run reading the permute.
 // SPARSE: {{.*}}:[[@LINE+6]]:1: remark: events{{$}}
 // SPARSE: event [[FIRST:[0-9]+]]: kernel step [[STEP:[0-9]+]] term [[TERM:[0-9]+]] piece 0
-// SPARSE: event [[GATHER:[0-9]+]]: all-gather step [[STEP]] term [[TERM]] piece 1 chain 0 {{.*}} after [[FIRST]] carries
-// SPARSE: kernel step [[STEP]] term [[TERM]] piece 2
-// SPARSE: kernel step [[STEP]] term [[TERM]] piece 3 {{.*}} inputs {{\[(.* )?}}[[GATHER]]{{( .*)?\]}}
+// SPARSE-NEXT: event [[RECEIVED:[0-9]+]]: permute step [[STEP]] term [[TERM]] piece 1 chain 0 {{.*}} after [[FIRST]] carries
+// SPARSE-NEXT: event [[INDEPENDENT:[0-9]+]]: kernel step [[STEP]] term [[TERM]] piece 2
+// SPARSE-NEXT: kernel step [[STEP]] term [[TERM]] piece 3 {{.*}} inputs {{\[}}[[RECEIVED]] [[INDEPENDENT]] [[FIRST]]{{\]}}
 // SPARSE: remark: events match the sum of parts
 module {
   %a_axis = distributed.LogicalMeshAxes 2 : <2>
@@ -168,7 +170,7 @@ module {
     %5 = distributed.CastLocalToGlobal %4 axes (%slot_a : !axis.factor_group<2>) : tensor<8xf32> -> tensor<16xf32>
     distributed.DistributedYield (%5 : tensor<16xf32>)
   }) : (!axis.factor_group<2>) -> ()
-  distributed.PhysicalMesh @mesh2 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  distributed.PhysicalMesh @mesh2 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e6]}
 }
 
 // -----
