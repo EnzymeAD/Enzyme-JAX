@@ -222,8 +222,11 @@ def ConvertMainToDistributedFunctionPass
     no Shardy IR but operator sharding rules (run distributed-strip-shardy
     first); anything else is an error. The module must carry its
     distributed.PhysicalMesh, whose axis extents' primes the analysis prices
-    breaks against. Axis metadata written in a converted body (an anchor's
-    factors) moves to module scope.
+    breaks against. Main's transitive callees are converted the same way, and
+    every converted function's results pass through an AnchorPartitioning on
+    its output contract, so later analysis builds keep them there. Axis
+    metadata written in a converted body (an anchor's factors) moves to module
+    scope.
   }];
 }
 

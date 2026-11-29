@@ -98,10 +98,10 @@ static IndexedTensorShardingAttr buildIndexedShardingAttr(
 }
 
 // Replaces a func.func with a distributed.function and preserves sharding
-// intent. With anchorResults, each yielded tensor passes through an
-// AnchorPartitioning naming its output contract axes (see below).
+// intent. Each yielded tensor passes through an AnchorPartitioning naming its
+// output contract axes (see below).
 static LogicalResult convertFunctionToDistributedFunction(
-    ModuleOp moduleOp, func::FuncOp mainFunc, bool anchorResults,
+    ModuleOp moduleOp, func::FuncOp mainFunc,
     ShardyLogicalAxisAnalysis &axisAnalysis, OpBuilder &axisBuilder,
     Location axisLoc,
     llvm::DenseMap<axis::AxisSymbol, TV_AxisFactor> &symbolToLogicalAxis) {
@@ -203,18 +203,23 @@ static LogicalResult convertFunctionToDistributedFunction(
     return failure();
   }
 
-  // An unannotated main's results are anchored to their output contract axes.
+  // Every function's results are anchored to their output contract axes.
   // ShardyLogicalAxisAnalysis anchors only arguments, through function
   // metadata, so without the anchor the contract axes do not appear in the
-  // body and could land on any mesh factor, including one shared with another
-  // contract axis. Annotated mains already end in FreezeContracts' anchor, and
-  // a callee's results are anchored by their call site's cast.
+  // body:
+  // - In main they could land on any mesh factor, including one shared with
+  //   another contract axis. An annotated main already ends in FreezeContracts'
+  //   anchor.
+  // - In a callee, only an edge to the call site's cast would tie a result to
+  //   the contract, and a later analysis build may break that edge rather than
+  //   one inside the body. A carry chained from one call site to the next
+  //   forces a break somewhere on its loop, so the returned value could then
+  //   contradict output_shardings.
   builder.setInsertionPoint(movedReturnOp);
   SmallVector<Value> yielded;
   for (auto [operand, partitioning] :
        llvm::zip_equal(movedReturnOp->getOpOperands(), outputPartitionings)) {
-    if (!anchorResults || !partitioning ||
-        operand.get().getDefiningOp<AnchorPartitioningOp>()) {
+    if (!partitioning || operand.get().getDefiningOp<AnchorPartitioningOp>()) {
       yielded.push_back(operand.get());
       continue;
     }
@@ -499,8 +504,8 @@ struct ConvertMainToDistributedFunctionPass
 
     for (func::FuncOp func : funcs) {
       if (failed(convertFunctionToDistributedFunction(
-              moduleOp, func, /*anchorResults=*/func == mainFunc, axisAnalysis,
-              *axisBuilder, *axisLoc, symbolToLogicalAxis))) {
+              moduleOp, func, axisAnalysis, *axisBuilder, *axisLoc,
+              symbolToLogicalAxis))) {
         signalPassFailure();
         return;
       }

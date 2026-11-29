@@ -27,15 +27,16 @@
 // SEPARATE: ===== End Logical Axes per Value =====
 //
 // Lowered, the callee delivers its result in the reshard point's output axes,
-// so the reshard point becomes one collective before its return, shared by
-// both call sites.
+// so the reshard point becomes one collective before the result's anchor,
+// shared by both call sites.
 // LOWER: sym_name = "re"
 // LOWER: ^bb0(%[[H:.*]]: tensor<8x8xf32>):
 // LOWER: %[[LOCAL:.*]] = distributed.CastGlobalToLocal %[[H]]
 // LOWER: %[[C:.*]] = distributed.Collective %[[LOCAL]] {{.*}} reduces ()
 // LOWER: %[[AWAIT:.*]] = distributed.Await %[[C]]
 // LOWER: %[[RES:.*]] = distributed.CastLocalToGlobal %[[AWAIT]]
-// LOWER: distributed.DistributedYield (%[[RES]] : tensor<8x8xf32>)
+// LOWER: %[[ANCHOR:.*]] = distributed.AnchorPartitioning %[[RES]]
+// LOWER: distributed.DistributedYield (%[[ANCHOR]] : tensor<8x8xf32>)
 // LOWER: sym_name = "main"
 // LOWER-NOT: distributed.Collective
 module @reshard_point_result {
