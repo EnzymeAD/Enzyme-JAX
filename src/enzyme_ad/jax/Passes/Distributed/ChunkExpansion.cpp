@@ -385,6 +385,7 @@ void ChunkExpander::emitPendingJoins(OpBuilder &builder) {
     Tiles &tiles = produced.find(result)->second;
     tiles.whole = buildJoinKernel(builder, tiles.item->anchor->getLoc(),
                                   tiles.chunks, *tiles.geometry);
+    joins.push_back(tiles.whole.getDefiningOp());
   }
   pendingJoins.clear();
 }

@@ -598,6 +598,14 @@ public:
 
   const MeshCostParams &getMeshParams() const { return meshParams; }
 
+  // The text key (kernelTextKey) of the module `price` annotates for the
+  // ordinary kernel `kernel` at `reading`, lowered on `loweringMesh` (the
+  // setup's mesh when null), annotated through the text level. Fails with
+  // errors emitted.
+  FailureOr<std::string> kernelModuleKey(DistributedKernelOp kernel,
+                                         const KernelReading &reading,
+                                         PhysicalMeshOp loweringMesh = {});
+
 private:
   // The backend's latency of `simplifiedKernelModule`, through the text level
   // of the CostCache: annotated on a miss. A non-null `textKeys` receives the

@@ -146,6 +146,11 @@ public:
   // Erases the ops of every expanded item and the transparent anchors.
   void eraseExpanded();
 
+  // The join kernels built, in order. A copy reading a joined tile whole is
+  // ready only once its join is built, which happens after the collectives a
+  // copy releases (see `expand`).
+  ArrayRef<Operation *> getJoins() const { return joins; }
+
 private:
   // Whether `use` of an item's tile reads it whole: it is neither an item's
   // chunk read nor a transparent anchor's.
@@ -190,6 +195,7 @@ private:
   std::map<std::tuple<void *, int64_t, int64_t>, Value> regrouped;
   SmallVector<const ChunkedItem *> expanded;
   SmallVector<Value> pendingJoins;
+  SmallVector<Operation *> joins;
 };
 
 } // namespace mlir::enzyme::distributed

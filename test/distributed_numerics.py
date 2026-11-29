@@ -22,10 +22,14 @@ workload runs under both.
 A planned unit skips the search: a bound distributed module holding a
 derivation unit is lowered from a given segment plan (the lowering pipeline's
 `segment-plan`), exported and compared with numpy. It tests one lowering of a
-unit without pinning what a search would choose.
+unit without pinning what a search would choose. A chunked program, whose
+items carry hand-written `distributed.chunk` attributes, is lowered the same
+way with them and without them, and the two results are compared with each
+other and with numpy.
 """
 
 import os
+import re
 from typing import Callable, NamedTuple
 
 import numpy as np
@@ -316,9 +320,11 @@ distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!p0]
 
 
 class PlannedUnit(NamedTuple):
-    # Bound distributed IR whose @main holds the unit.
+    # Bound distributed IR whose @main holds the unit (or, in a chunked program
+    # without one, the kernels and edges).
     module: str
-    # The unit's segment plan, in formatSegmentPlan's form.
+    # The unit's segment plan, in formatSegmentPlan's form; empty for a module
+    # without a unit.
     segment_plan: str
     devices: int
     arguments: list
@@ -338,6 +344,195 @@ PLANNED_UNITS = {
         lambda x: (np.sort(x),),
     ),
 }
+
+
+# A sort of 8 along dimension 0 of an 8x4 tensor, batched by 4 along dimension
+# 1, as one derivation unit on a mesh of one axis of 2 that holds the sorted
+# dimension's top digit. Under the plan of "sort_swap_held" its terms are the
+# sort (0), the swap (1), a relayout that moves nothing (2) and the merge (3);
+# the swap's output holds the batch's major digit as dimension 3, on which it
+# is chunked.
+BATCHED_SORT_UNIT = """
+!p0 = !distributed.physical_comm_axis<2, 1>
+!l4 = !distributed.device_local_axis<4>
+module {
+distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!p0]
+%p0 = distributed.GetPhysicalMeshAxes @mesh0 : !p0
+%f0 = axis.factor %p0 : !p0 <2, 1>
+%held = axis.product (%f0 : !axis.axis_factor<!p0, 2, 1>)
+%l1 = distributed.DeviceLocalAxis 4 : <4>
+%f1 = axis.factor %l1 : !l4 <4, 1>
+%local = axis.product (%f1 : !axis.axis_factor<!l4, 4, 1>)
+%lb = distributed.DeviceLocalAxis 4 : <4>
+%fb = axis.factor %lb : !l4 <4, 1>
+%batch = axis.product (%fb : !axis.axis_factor<!l4, 4, 1>)
+%whole = axis.product (%f0 : !axis.axis_factor<!p0, 2, 1>, %f1 : !axis.axis_factor<!l4, 4, 1>)
+"distributed.DistributedFunction"(%whole, %batch, %whole, %batch) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, function_type = (tensor<8x4xf32>) -> tensor<8x4xf32>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[2], [3]] : unreduced_axes = []>]>, sym_name = "main"}> ({
+^bb0(%g: tensor<8x4xf32>):
+  %x = distributed.CastGlobalToLocal %g axes (%whole : !axis.factor_group<8>, %batch : !axis.factor_group<4>) : tensor<8x4xf32> -> tensor<1x1xf32>
+  %r = distributed.DistributedKernel (%x : tensor<1x1xf32>) <[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>
+    axes (%held : !axis.factor_group<2>, %local : !axis.factor_group<4>, %batch : !axis.factor_group<4>) {
+  ^bb0(%arg0: tensor<8x4xf32>):
+    %t = distributed.Term "sort"(%arg0) roles <([i, j])->([i, j]) {i=8, j=4}> {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>} : (tensor<8x4xf32>) -> tensor<8x4xf32>
+    distributed.DistributedYield (%t : tensor<8x4xf32>)
+  } {distributed.derivation_unit, distributed.chunk = [{term = 1, run = 0, dimension = 3, digit = 0, extents = array<i64: 2>, stage = 0, position = 0}]}
+  %y = distributed.CastLocalToGlobal %r axes (%whole : !axis.factor_group<8>, %batch : !axis.factor_group<4>) : tensor<1x1xf32> -> tensor<8x4xf32>
+  distributed.DistributedYield (%y : tensor<8x4xf32>)
+}) : (!axis.factor_group<8>, !axis.factor_group<4>, !axis.factor_group<8>, !axis.factor_group<4>) -> ()
+}
+"""
+
+# An 8-point fft batched by 4 as one derivation unit on a mesh of two axes of
+# 2: the input is local, and the output's transformed dimension ends held by
+# both mesh axes. Under its plan the terms are a dft (0), a twiddle (1), a
+# relayout that moves nothing (2), a dft (3), a twiddle (4), a relayout edge
+# that slices the mesh's digits off (5) and a dft (6). Two runs are chunked on
+# the batch's major digit: the first dft and twiddle, and the edge and the
+# last dft.
+DFT_UNIT = """
+!p0 = !distributed.physical_comm_axis<2, 2>
+!p1 = !distributed.physical_comm_axis<2, 1>
+!l2 = !distributed.device_local_axis<2>
+!l4 = !distributed.device_local_axis<4>
+module {
+distributed.PhysicalMesh @mesh4 device_target "cpu" axes [!p0, !p1]
+%mesh:2 = distributed.GetPhysicalMeshAxes @mesh4 : !p0, !p1
+%l0 = distributed.DeviceLocalAxis 4 : <4>
+%f0 = axis.factor %l0 : !l4 <4, 1>
+%s0 = axis.product (%f0 : !axis.axis_factor<!l4, 4, 1>)
+%l1 = distributed.DeviceLocalAxis 2 : <2>
+%f1 = axis.factor %l1 : !l2 <2, 1>
+%s1 = axis.product (%f1 : !axis.axis_factor<!l2, 2, 1>)
+%l2 = distributed.DeviceLocalAxis 2 : <2>
+%f2 = axis.factor %l2 : !l2 <2, 1>
+%s2 = axis.product (%f2 : !axis.axis_factor<!l2, 2, 1>)
+%l3 = distributed.DeviceLocalAxis 2 : <2>
+%f3 = axis.factor %l3 : !l2 <2, 1>
+%s3 = axis.product (%f3 : !axis.axis_factor<!l2, 2, 1>)
+%l4 = distributed.DeviceLocalAxis 2 : <2>
+%f4 = axis.factor %l4 : !l2 <2, 1>
+%s4 = axis.product (%f4 : !axis.axis_factor<!l2, 2, 1>)
+%f5 = axis.factor %mesh#0 : !p0 <2, 1>
+%f6 = axis.factor %mesh#1 : !p1 <2, 1>
+%s5 = axis.product (%f5 : !axis.axis_factor<!p0, 2, 1>, %f6 : !axis.axis_factor<!p1, 2, 1>)
+%in1 = axis.product (%f1 : !axis.axis_factor<!l2, 2, 1>, %f2 : !axis.axis_factor<!l2, 2, 1>, %f3 : !axis.axis_factor<!l2, 2, 1>)
+%out1 = axis.product (%f4 : !axis.axis_factor<!l2, 2, 1>, %f5 : !axis.axis_factor<!p0, 2, 1>, %f6 : !axis.axis_factor<!p1, 2, 1>)
+"distributed.DistributedFunction"(%s0, %in1, %s0, %out1) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, function_type = (tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[2], [3]] : unreduced_axes = []>]>, sym_name = "main"}> ({
+^bb0(%g: tensor<4x8xcomplex<f32>>):
+  %x = distributed.CastGlobalToLocal %g axes (%s0 : !axis.factor_group<4>, %in1 : !axis.factor_group<8>) : tensor<4x8xcomplex<f32>> -> tensor<1x1xcomplex<f32>>
+  %y = distributed.DistributedKernel (%x : tensor<1x1xcomplex<f32>>) <[<dim_partitioning_axes = [[0], [1, 2, 3]] : unreduced_axes = []>]>
+    -> (tensor<1x1xcomplex<f32>>) <[<dim_partitioning_axes = [[0], [4, 5]] : unreduced_axes = []>]>
+    axes (%s0 : !axis.factor_group<4>, %s1 : !axis.factor_group<2>, %s2 : !axis.factor_group<2>, %s3 : !axis.factor_group<2>, %s4 : !axis.factor_group<2>, %s5 : !axis.factor_group<4>) {
+  ^bb0(%arg: tensor<4x8xcomplex<f32>>):
+    %f = stablehlo.fft %arg, type = FFT, length = [8] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1, 2, 3]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [4, 5]] : unreduced_axes = []>]>} : (tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
+    distributed.DistributedYield (%f : tensor<4x8xcomplex<f32>>)
+  } {distributed.derivation_unit, distributed.chunk = [{term = 0, run = 0, dimension = 1, digit = 0, extents = array<i64: 2>, stage = 0, position = 0}, {term = 1, run = 0, dimension = 2, digit = 0, extents = array<i64: 2>, stage = 0, position = 1}, {term = 5, run = 1, dimension = 3, digit = 0, extents = array<i64: 2>, stage = 0, position = 0}, {term = 6, run = 1, dimension = 3, digit = 0, extents = array<i64: 2>, stage = 1, position = 0}]}
+  %r = distributed.CastLocalToGlobal %y axes (%s0 : !axis.factor_group<4>, %out1 : !axis.factor_group<8>) : tensor<1x1xcomplex<f32>> -> tensor<4x8xcomplex<f32>>
+  distributed.DistributedYield (%r : tensor<4x8xcomplex<f32>>)
+}) : (!axis.factor_group<4>, !axis.factor_group<8>, !axis.factor_group<4>, !axis.factor_group<8>) -> ()
+}
+"""
+
+# Two ordinary kernels on a 2x8 tensor and the all-gather between them, on a
+# mesh of one axis of 2 that holds dimension 0 until the edge gathers it. All
+# three are one run chunked in 2 along dimension 1, the consumer in a later
+# stage than the producer and the edge.
+EDGE_PROGRAM = """
+!p0 = !distributed.physical_comm_axis<2, 1>
+!l2 = !distributed.device_local_axis<2>
+!l8 = !distributed.device_local_axis<8>
+module {
+distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!p0]
+%p = distributed.GetPhysicalMeshAxes @mesh0 : !p0
+%fp = axis.factor %p : !p0 <2, 1>
+%held = axis.product (%fp : !axis.axis_factor<!p0, 2, 1>)
+%l8 = distributed.DeviceLocalAxis 8 : <8>
+%f8 = axis.factor %l8 : !l8 <8, 1>
+%local8 = axis.product (%f8 : !axis.axis_factor<!l8, 8, 1>)
+%lg = distributed.DeviceLocalAxis 2 : <2>
+%fg = axis.factor %lg : !l2 <2, 1>
+%gathered = axis.product (%fg : !axis.axis_factor<!l2, 2, 1>)
+%mesh_in = axis.product (%fp : !axis.axis_factor<!p0, 2, 1>, %f8 : !axis.axis_factor<!l8, 8, 1>)
+%mesh_out = axis.product (%fg : !axis.axis_factor<!l2, 2, 1>, %f8 : !axis.axis_factor<!l8, 8, 1>)
+%map = axis.map %mesh_in to %mesh_out : [!axis.factor_group<16>] [!axis.factor_group<16>]
+"distributed.DistributedFunction"(%held, %local8, %gathered, %local8) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, function_type = (tensor<2x8xf32>) -> tensor<2x8xf32>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[2], [3]] : unreduced_axes = []>]>, sym_name = "main"}> ({
+^bb0(%g: tensor<2x8xf32>):
+  %x = distributed.CastGlobalToLocal %g axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) : tensor<2x8xf32> -> tensor<1x1xf32>
+  %a = distributed.DistributedKernel (%x : tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) {
+  ^bb0(%arg: tensor<2x8xf32>):
+    %s = stablehlo.sine %arg {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>} : tensor<2x8xf32>
+    distributed.DistributedYield (%s : tensor<2x8xf32>)
+  } {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 2>, stage = 0, position = 0}}
+  %h = distributed.Collective %a : tensor<1x1xf32> on %mesh_in : <16> to tensor<1x1xf32> on %mesh_out : <16> reduces () maps %map : !axis.map
+  %e = distributed.Await %h {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 2>, stage = 0, position = 1}} : <tensor<1x1xf32>> -> tensor<1x1xf32>
+  %b = distributed.DistributedKernel (%e : tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    axes (%gathered : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) {
+  ^bb0(%arg: tensor<2x8xf32>):
+    %s = stablehlo.multiply %arg, %arg {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>} : tensor<2x8xf32>
+    distributed.DistributedYield (%s : tensor<2x8xf32>)
+  } {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 2>, stage = 1, position = 0}}
+  %r = distributed.CastLocalToGlobal %b axes (%gathered : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) : tensor<1x1xf32> -> tensor<2x8xf32>
+  distributed.DistributedYield (%r : tensor<2x8xf32>)
+}) : (!axis.factor_group<2>, !axis.factor_group<8>, !axis.factor_group<2>, !axis.factor_group<8>) -> ()
+}
+"""
+
+
+def without_chunks(module):
+    """`module` with its distributed.chunk attributes removed: a unit's list
+    of per-term items and a kernel's or edge's own item."""
+    module = re.sub(r", distributed\.chunk = \[[^\]]*\]", "", module)
+    return re.sub(r" \{distributed\.chunk = \{[^}]*\}\}", "", module)
+
+
+# Modules whose items carry hand-written distributed.chunk attributes, each
+# lowered from its given plan (none for a module without a unit).
+CHUNKED_PROGRAMS = {
+    # A sort unit's held swap chunked on a batch digit: each chunk gathers its
+    # own partner half.
+    "sort_swap_held_batch_chunks": PlannedUnit(
+        BATCHED_SORT_UNIT,
+        "b1,base,b2-break,base,base,base|0;0",
+        2,
+        [((8, 4), jnp.float32)],
+        lambda x: (np.sort(x, axis=0),),
+    ),
+    # A dft unit with two chunked runs on its batch, one through a relayout
+    # edge.
+    "dft_batch_chunks": PlannedUnit(
+        DFT_UNIT,
+        "block,base,base,base,block,base,base,base,base|-,-;-,-;4,5",
+        4,
+        [((4, 8), jnp.complex64)],
+        lambda x: (np.fft.fft(x, axis=1),),
+    ),
+    # Two ordinary kernels and the all-gather between them, chunked as one run.
+    "kernels_and_edge_chunks": PlannedUnit(
+        EDGE_PROGRAM,
+        "",
+        2,
+        [((2, 8), jnp.float32)],
+        lambda x: (np.sin(x) ** 2,),
+    ),
+}
+
+
+def lower_from_plan(module, segment_plan):
+    """Lowers bound distributed IR that declares its own mesh, its units from
+    `segment_plan`, and exports it."""
+    return run_through_cli_pipeline(
+        module,
+        lambda _: [
+            "--mlir-print-op-on-diagnostic=false",
+            f"--distributed-search-lowering-pipeline=segment-plan={segment_plan}",
+            "--distributed-to-stablehlo",
+        ],
+        "",
+    )
 
 
 class DistributedNumericsTest(parameterized.TestCase):
@@ -395,17 +590,7 @@ class DistributedNumericsTest(parameterized.TestCase):
     @parameterized.named_parameters((name, name) for name in PLANNED_UNITS)
     def test_planned_unit_matches_reference(self, name):
         unit = PLANNED_UNITS[name]
-        export = run_through_cli_pipeline(
-            unit.module,
-            lambda _: [
-                "--mlir-print-op-on-diagnostic=false",
-                "--distributed-search-lowering-pipeline="
-                f"segment-plan={unit.segment_plan}",
-                "--distributed-to-stablehlo",
-            ],
-            # The module declares its own mesh.
-            "",
-        )
+        export = lower_from_plan(unit.module, unit.segment_plan)
         # The swap's base case gathers its partner half, so the unit must
         # still communicate.
         self.assertIn("all_gather", exported_collective_kinds(export))
@@ -413,6 +598,35 @@ class DistributedNumericsTest(parameterized.TestCase):
         expected = [np.asarray(x) for x in unit.reference(*inputs)]
         actual = run_exported(export, inputs, num_devices=unit.devices)
         assert_all_close(actual, expected, TOLERANCE, TOLERANCE)
+
+    @parameterized.named_parameters((name, name) for name in CHUNKED_PROGRAMS)
+    def test_chunked_lowering_matches_unchunked(self, name):
+        program = CHUNKED_PROGRAMS[name]
+        unchunked_module = without_chunks(program.module)
+        self.assertNotIn("distributed.chunk", unchunked_module)
+        chunked = lower_from_plan(program.module, program.segment_plan)
+        unchunked = lower_from_plan(unchunked_module, program.segment_plan)
+        # Every case joins a chunked tile that something reads whole, which the
+        # unchunked lowering has no concatenate for.
+        joins = r"\bstablehlo\.concatenate\b"
+        self.assertGreater(
+            len(re.findall(joins, chunked)),
+            len(re.findall(joins, unchunked)),
+            "the chunked lowering joins no chunks",
+        )
+        inputs = concrete_inputs(program.arguments)
+        expected = [np.asarray(x) for x in program.reference(*inputs)]
+        actual = run_exported(chunked, inputs, num_devices=program.devices)
+        assert_all_close(
+            actual,
+            run_exported(unchunked, inputs, num_devices=program.devices),
+            TOLERANCE,
+            TOLERANCE,
+            context="Chunked against unchunked.",
+        )
+        assert_all_close(
+            actual, expected, TOLERANCE, TOLERANCE, context="Chunked against numpy."
+        )
 
 
 if __name__ == "__main__":

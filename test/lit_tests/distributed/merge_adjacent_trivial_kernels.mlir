@@ -379,3 +379,24 @@ func.func @hoist_stops_at_group(%g: tensor<4xf32>) -> tensor<2xf32> {
   %x = distributed.CastGlobalToLocal %g axes (%s : !axis.factor_group<2>) : tensor<4xf32> -> tensor<2xf32>
   return %x : tensor<2xf32>
 }
+
+// -----
+
+// A block-argument CastGlobalToLocal doesn't hoist above a leading constant, so the pass terminates.
+// CHECK-LABEL: module @hoist_stops_at_leading_constant
+// CHECK: ^bb0
+// CHECK-NEXT: stablehlo.constant
+// CHECK-NEXT: distributed.CastGlobalToLocal
+module @hoist_stops_at_leading_constant {
+  %l = distributed.DeviceLocalAxis 4 : <4>
+  %f = axis.factor %l : !distributed.device_local_axis<4><4, 1>
+  %g = axis.product (%f : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>)
+  "distributed.DistributedFunction"(%g, %g, %g) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, function_type = (tensor<4xf32>) -> (tensor<4xf32>, tensor<4xui32>), output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1]] : unreduced_axes = []>, <dim_partitioning_axes = [[2]] : unreduced_axes = []>]>, sym_name = "main"}> ({
+  ^bb0(%arg0: tensor<4xf32>):
+    %c = stablehlo.constant dense<1> : tensor<1xui32>
+    %x = distributed.CastGlobalToLocal %arg0 axes (%g : !axis.factor_group<4>) : tensor<4xf32> -> tensor<1xf32>
+    %r = distributed.CastLocalToGlobal %x axes (%g : !axis.factor_group<4>) : tensor<1xf32> -> tensor<4xf32>
+    %y = distributed.CastLocalToGlobal %c axes (%g : !axis.factor_group<4>) : tensor<1xui32> -> tensor<4xui32>
+    distributed.DistributedYield (%r : tensor<4xf32>, %y : tensor<4xui32>)
+  }) : (!axis.factor_group<4>, !axis.factor_group<4>, !axis.factor_group<4>) -> ()
+}

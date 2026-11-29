@@ -1,4 +1,5 @@
 // RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-manifest-units --refine-partitioning-slots --distributed-per-device-lowering %s | FileCheck %s
+// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-print-kernel-costs --distributed-manifest-units=record-unit-entries=true --refine-partitioning-slots --distributed-per-device-lowering=check-lowered-units=true --mlir-pass-statistics --mlir-pass-statistics-display=list %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CHECKED --implicit-check-not=error
 
 // distributed-per-device-lowering expands the term kernels and edges a unit's
 // chunked terms become. The manifest builds them, so the cases run it first:
@@ -11,6 +12,12 @@
 // relayout, dft). Each term's output carries the fft's batch of 4 as one
 // local digit, dimension 3 of the dfts' outputs; the chunks take 2 of it, the
 // digit's major part.
+//
+// check-lowered-units (the CHECKED run, after the units are priced and their
+// entries kept) finds each chunked term's copies lowered as its sub-events,
+// the term lowered on the chunk mesh, and the unit's other terms as priced.
+// CHECKED: remark: check-lowered-units: unit 0: {{[1-9][0-9]*}} terms compared with their priced plan
+// CHECKED-COUNT-3: (S) {{[1-9][0-9]*}} chunk-items-checked
 
 // The first dft alone in 2 chunks of its batch, which its input and output tiles hold in different dimensions.
 // The split slices the input's rows and the join concatenates the output's dimension 3.

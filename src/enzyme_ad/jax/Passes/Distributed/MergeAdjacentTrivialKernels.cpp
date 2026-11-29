@@ -18,7 +18,9 @@ namespace {
 // than emission order, exposing them to MergeAdjacentTrivialKernels. Moves one
 // hop at a time so the greedy driver naturally settles once every such cast
 // has bubbled as far up as it may. A cast never swaps with another bubbled
-// cast, which avoids oscillating forever.
+// cast, nor with a constant that only constants and bubbled casts precede: the
+// greedy driver moves constants to the block's start, so either swap would
+// oscillate forever.
 struct HoistBlockArgCastUp
     : public OpRewritePattern<DistributedCastGlobalToLocalOp> {
   using OpRewritePattern::OpRewritePattern;
@@ -37,10 +39,22 @@ struct HoistBlockArgCastUp
         })) {
       return failure();
     }
+    auto isSettled = [](Operation &op) {
+      auto cast = dyn_cast<DistributedCastGlobalToLocalOp>(op);
+      return (cast && isa<BlockArgument>(cast.getInput())) ||
+             op.hasTrait<OpTrait::ConstantLike>();
+    };
     if (auto prevCast = dyn_cast<DistributedCastGlobalToLocalOp>(prev)) {
       if (isa<BlockArgument>(prevCast.getInput())) {
         return failure();
       }
+    }
+    if (prev->hasTrait<OpTrait::ConstantLike>()) {
+      Operation *op = prev;
+      while (op && isSettled(*op))
+        op = op->getPrevNode();
+      if (!op)
+        return failure();
     }
     rewriter.moveOpBefore(castOp, prev);
     return success();

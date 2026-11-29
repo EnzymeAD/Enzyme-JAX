@@ -1,5 +1,6 @@
 // RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-per-device-lowering %s | FileCheck %s --implicit-check-not="distributed.chunk ="
 // RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-per-device-lowering --distributed-fuse-collectives %s | FileCheck %s --check-prefix=FUSE
+// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-per-device-lowering=check-lowered-units=true --mlir-pass-statistics --mlir-pass-statistics-display=list %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CHECKED --implicit-check-not=error
 
 // distributed-per-device-lowering expands the items of a chunk run
 // (distributed.chunk) into one copy per chunk:
@@ -11,7 +12,9 @@
 //   concatenate kernel after its last chunk;
 // - within a stage the kernels go chunk-major, and each collective directly
 //   after what it reads.
-// No chunk attribute is left.
+// No chunk attribute is left. check-lowered-units (the CHECKED run) finds
+// every case's copies lowered as its sub-events.
+// CHECKED-COUNT-16: (S) {{[1-9][0-9]*}} chunk-items-checked
 //
 // Every case is on a mesh of 2 devices. Most chain kernels adding or
 // multiplying a tensor by itself and an all-gather edge. The tensor is 2x8;

@@ -19,6 +19,7 @@
 // LOWER_STATS-NEXT: (S) 1 units-cached
 // LOWER_STATS-NEXT: (S) 0 units-solved
 // LOWER_STATS: PerDeviceLoweringPass
+// LOWER_STATS-NEXT: (S) {{[0-9]+}} chunk-items-checked
 // LOWER_STATS-NEXT: (S) {{[0-9]+}} glue-transposes
 // LOWER_STATS-NEXT: (S) {{[0-9]+}} lowered-term-transposes
 // LOWER_STATS-NEXT: (S) {{[0-9]+}} priced-term-transposes

@@ -3,11 +3,14 @@
 #include "llvm/ADT/StringExtras.h"
 
 #include "mlir/Dialect/Utils/IndexingUtils.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Transforms/RegionUtils.h"
 #include "stablehlo/dialect/StablehloOps.h"
 
+#include <deque>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <set>
 #include <variant>
 #include <vector>
@@ -1001,6 +1004,50 @@ struct SplicedTerm {
     std::shared_ptr<OwningOpRef<ModuleOp>> glued, unglued;
   };
   SmallVector<GluedRun, 2> gluedRuns;
+  // A chunk copy's partition id, which its runs read as their last operand;
+  // null for an unchunked term, whose runs read one in their bodies.
+  Value partitionId;
+};
+
+// A chunked item, as check-lowered-units compares it: the sub-event each of
+// its copies must be, and the copies the expansion emitted, read back from
+// the IR after the rewrite.
+struct ExpandedItem {
+  enum class Kind { Kernel, TermKernel, Edge };
+  Kind kind;
+  // The item's attribute and location, kept since the rewrite erases its op.
+  ChunkItem item;
+  Location loc;
+  // The group of consecutive items of its run it was expanded with.
+  int64_t group = -1;
+  // One chunk of the item as the cost path prices it (ChunkPricer::perChunk):
+  // an ordinary kernel's module text key at the chunk's placement, an edge's
+  // collective normal form at the chunk's payload (empty when the chunk
+  // moves nothing), or a term kernel's term lowered on the chunk mesh, as a
+  // unit entry records a term.
+  std::string form;
+  std::optional<CostCache::UnitEntry::Term> term;
+  // A term kernel's runs holding folded glue, as the copies share them.
+  SmallVector<SplicedTerm::GluedRun, 2> gluedRuns;
+  // A term kernel's tag (its unit and term, -1 when untagged), and its
+  // term's kind and printed assignment before chunking, which
+  // check-lowered-units compares with the unit's priced term.
+  int64_t unit = -1, termIndex = -1;
+  std::string termKind, wholeAssignment;
+
+  struct Copy {
+    int64_t chunk;
+    // A kernel's copy, an edge's collective (none when it moves nothing), or
+    // a term's runs and collectives in order.
+    SmallVector<Operation *> pieces;
+    // The first and last op the copy built, glue and partition id included.
+    Operation *first = nullptr, *last = nullptr;
+    // The partition id the copy's kernels read, when they read one.
+    Value partitionId;
+    // A term kernel's copy, as the check compares a spliced term.
+    std::optional<SplicedTerm> term;
+  };
+  std::vector<Copy> copies;
 };
 
 // Transposes in term kernels, for the pass's statistics.
@@ -1037,14 +1084,25 @@ std::map<StringRef, size_t> countNonViewOps(ModuleOp module) {
 // already at its per-device type, and it retypes only the values it defines.
 class ModuleRewriter {
 public:
-  // A non-null `splicedTerms` receives each tagged term kernel's pieces.
+  // A non-null `splicedTerms` receives each tagged term kernel's pieces, and
+  // a non-null `expandedItems` each chunked item's sub-event, priced by
+  // `subEventQuery`, and copies.
   ModuleRewriter(const ShardyKernelLoweringOptions &shardyOptions,
-                 std::vector<SplicedTerm> *splicedTerms = nullptr)
-      : shardyOptions(shardyOptions), splicedTerms(splicedTerms) {}
+                 std::vector<SplicedTerm> *splicedTerms = nullptr,
+                 std::vector<ExpandedItem> *expandedItems = nullptr,
+                 KernelCostQuery *subEventQuery = nullptr)
+      : shardyOptions(shardyOptions), splicedTerms(splicedTerms),
+        expandedItems(expandedItems), subEventQuery(subEventQuery) {
+    assert(!expandedItems == !subEventQuery &&
+           "chunked items are recorded with a query to price their chunks");
+  }
 
   const TermTransposeCounts &getTermTransposeCounts() const {
     return transposeCounts;
   }
+
+  // The join kernels the expansion of chunked items built.
+  ArrayRef<Operation *> getChunkJoins() const { return chunkJoins; }
 
   bool rewrite(const Readings &readings) {
     if (llvm::any_of(readings, hasChunkItem))
@@ -1077,6 +1135,9 @@ private:
   }
 
   std::vector<SplicedTerm> *splicedTerms;
+  std::vector<ExpandedItem> *expandedItems;
+  KernelCostQuery *subEventQuery;
+  SmallVector<Operation *> chunkJoins;
   TermTransposeCounts transposeCounts;
 
   // Narrows each partitioning axes operand of `op` to its physical factors,
@@ -1777,10 +1838,11 @@ private:
                                 kernel.getArguments(), /*partitionId=*/{});
     if (failed(spliced))
       return false;
-    Attribute tag = kernel->getAttr(kDerivationTermAttrName);
-    if (auto termTag = dyn_cast_or_null<DenseI64ArrayAttr>(tag);
-        termTag && splicedTerms)
-      recordSplicedTerm(plan, *lowered, *spliced, termTag);
+    if (isa_and_nonnull<DenseI64ArrayAttr>(
+            kernel->getAttr(kDerivationTermAttrName)) &&
+        splicedTerms)
+      splicedTerms->push_back(
+          describeSplicedTerm(plan, *lowered, *spliced, gluedRunsOf(*lowered)));
     for (auto [result, splicedResult] :
          llvm::zip_equal(kernel.getResults(), spliced->results)) {
       assert(splicedResult.getType() == result.getType() &&
@@ -1791,42 +1853,30 @@ private:
     return true;
   }
 
-  // Records the term kernel of `plan`, tagged `termTag`, as spliced, for
-  // check-lowered-units.
-  void recordSplicedTerm(const KernelPlan &plan, LoweredTermKernel &lowered,
-                         SplicedTermKernel &spliced,
-                         DenseI64ArrayAttr termTag) {
+  // The term kernel of `plan`, lowered as `lowered` and spliced as
+  // `spliced`, as check-lowered-units reads it back, with `gluedRuns` its runs
+  // holding folded glue. A kernel the manifest didn't tag has unit and term
+  // -1.
+  static SplicedTerm
+  describeSplicedTerm(const KernelPlan &plan, const LoweredTermKernel &lowered,
+                      const SplicedTermKernel &spliced,
+                      SmallVector<SplicedTerm::GluedRun, 2> gluedRuns) {
     DistributedKernelOp kernel = plan.kernel;
-    TermPieces &pieces = lowered.pieces;
-    SplicedTerm record{termTag[0],
-                       termTag[1],
+    auto tag = dyn_cast_or_null<DenseI64ArrayAttr>(
+        kernel->getAttr(kDerivationTermAttrName));
+    return SplicedTerm{tag ? tag[0] : -1,
+                       tag ? tag[1] : -1,
                        cast<TermOp>(lowered.term->op).getKind().str(),
                        kernel.getLoc(),
                        mlir::debugString(printTermAssignment(
                            kernel.getContext(), lowered.term->assignment)),
-                       std::move(spliced.pieceOps),
-                       std::move(spliced.termInputs),
-                       std::move(spliced.termOutputs),
+                       spliced.pieceOps,
+                       spliced.termInputs,
+                       spliced.termOutputs,
                        plan.rewritten.size() - 1 -
                            (lowered.foldBefore ? lowered.before.size() : 0) -
                            (lowered.foldAfter ? lowered.after.size() : 0),
-                       {}};
-    // The two cuts' pieces correspond one to one (haveSamePieces), so an
-    // index names the same run in each. A single run holding the glue of
-    // both sides is recorded once.
-    auto recordGlued = [&](size_t index) {
-      auto module = [&](TermPieces &cut) {
-        return std::make_shared<OwningOpRef<ModuleOp>>(std::move(
-            std::get<TermPiece::Run>(cut.pieces[index].content).kernel));
-      };
-      record.gluedRuns.push_back(
-          {index, module(pieces), module(*lowered.unglued)});
-    };
-    if (lowered.foldBefore)
-      recordGlued(0);
-    if (lowered.foldAfter && (!lowered.foldBefore || pieces.pieces.size() > 1))
-      recordGlued(pieces.pieces.size() - 1);
-    splicedTerms->push_back(std::move(record));
+                       std::move(gluedRuns)};
   }
 
   static void reportOperandMismatch(DistributedKernelOp kernel, Type actual,
@@ -1996,6 +2046,42 @@ private:
     return buildChunkPartitionId(builder, loc, partitionId, count, copy);
   }
 
+  // Starts the record of a chunked item for check-lowered-units, when it
+  // runs, and returns its index among the records.
+  std::optional<size_t> recordItem(ExpandedItem::Kind kind,
+                                   const ChunkItem &chunk, Location loc) {
+    if (!expandedItems)
+      return std::nullopt;
+    expandedItems->push_back(ExpandedItem{kind, chunk, loc});
+    return expandedItems->size() - 1;
+  }
+
+  // Runs `build`, which emits copy `copy` of an item before `builder`'s
+  // insertion point and fills in the copy's pieces, then keeps the copy in
+  // the item's record `recorded`, when there is one.
+  FailureOr<SmallVector<Value>> recordCopy(
+      OpBuilder &builder, std::optional<size_t> recorded, int64_t copy,
+      function_ref<FailureOr<SmallVector<Value>>(ExpandedItem::Copy &)> build) {
+    Block *block = builder.getInsertionBlock();
+    Block::iterator point = builder.getInsertionPoint();
+    Operation *previous =
+        point == block->begin() ? nullptr : &*std::prev(point);
+    ExpandedItem::Copy record{copy};
+    FailureOr<SmallVector<Value>> results = build(record);
+    if (failed(results) || !recorded)
+      return results;
+    Block::iterator end = builder.getInsertionPoint();
+    Operation *first = previous ? previous->getNextNode()
+                                : (block->empty() ? nullptr : &block->front());
+    Operation *atEnd = end == block->end() ? nullptr : &*end;
+    if (first != atEnd) {
+      record.first = first;
+      record.last = &*std::prev(end);
+    }
+    (*expandedItems)[*recorded].copies.push_back(std::move(record));
+    return results;
+  }
+
   // The geometry of each tensor of `tensors` at its place in `places`.
   static SmallVector<std::optional<ChunkGeometry>>
   geometriesOf(ArrayRef<TensorAssignment> tensors,
@@ -2060,39 +2146,63 @@ private:
                      placesOf(kernel.getArgumentShardings().getShardings()));
     item.resultChunks =
         geometriesOf(plan.assignment.outputs, placesOf(outputShardings));
+    std::optional<size_t> recorded =
+        recordItem(ExpandedItem::Kind::Kernel, chunk, kernel.getLoc());
+    if (recorded) {
+      FailureOr<std::string> form =
+          subEventQuery->kernelModuleKey(kernel, onChunkAxis, **chunkMesh);
+      if (failed(form))
+        return failure();
+      (*expandedItems)[*recorded].form = std::move(*form);
+    }
     auto lowered = std::make_shared<ScratchKernel>(std::move(*scratch));
-    item.emit =
-        [lowered, chunkMesh, kernel,
-         count](OpBuilder &builder, int64_t copy,
-                ValueRange inputs) mutable -> FailureOr<SmallVector<Value>> {
-      DistributedKernelOp chunkKernel = lowered->kernel;
-      Location loc = kernel.getLoc();
-      SmallVector<Value> operands(inputs);
-      // The lowering hoisted a partition id it reads into a last argument.
-      if (chunkKernel.getArguments().size() > inputs.size())
-        operands.push_back(buildCopyPartitionId(builder, loc, count, copy));
-      assert(llvm::equal(ValueRange(operands).getTypes(),
-                         chunkKernel.getArguments().getTypes()) &&
-             "a whole tile's chunk has the chunk lowering's type");
-      // A body reading a value from outside the kernel reads a copy of its
-      // definition, as the scratch kernel did.
-      IRMapping mapping;
-      llvm::SetVector<Value> captured;
-      getUsedValuesDefinedAbove(chunkKernel.getBody(), captured);
-      for (Value value : captured)
-        if (failed(cloneCapturedDefinition(builder, mapping, value, kernel)))
-          return failure();
-      DistributedKernelOp copied = buildLocalKernel(
-          builder, loc, operands, chunkKernel.getResultTypes(), Attribute());
-      Block &source = chunkKernel.getBody().front();
-      Block &body = copied.getBody().front();
-      mapping.map(source.getArguments(), body.getArguments());
-      OpBuilder bodyBuilder = OpBuilder::atBlockEnd(&body);
-      for (Operation &op : source)
-        bodyBuilder.clone(op, mapping);
-      return SmallVector<Value>(copied.getResults());
+    item.emit = [this, lowered, chunkMesh, kernel, count,
+                 recorded](OpBuilder &builder, int64_t copy,
+                           ValueRange inputs) -> FailureOr<SmallVector<Value>> {
+      return recordCopy(builder, recorded, copy,
+                        [&](ExpandedItem::Copy &record) {
+                          return emitKernelCopy(builder, *lowered, kernel,
+                                                count, copy, inputs, record);
+                        });
     };
     return item;
+  }
+
+  // Emits copy `copy` of `count` of the ordinary kernel `kernel`, lowered on
+  // its chunk mesh as `lowered`, reading `inputs`, and fills in `record`.
+  static FailureOr<SmallVector<Value>>
+  emitKernelCopy(OpBuilder &builder, ScratchKernel &lowered,
+                 DistributedKernelOp kernel, int64_t count, int64_t copy,
+                 ValueRange inputs, ExpandedItem::Copy &record) {
+    DistributedKernelOp chunkKernel = lowered.kernel;
+    Location loc = kernel.getLoc();
+    SmallVector<Value> operands(inputs);
+    // The lowering hoisted a partition id it reads into a last argument.
+    if (chunkKernel.getArguments().size() > inputs.size()) {
+      record.partitionId = buildCopyPartitionId(builder, loc, count, copy);
+      operands.push_back(record.partitionId);
+    }
+    assert(llvm::equal(ValueRange(operands).getTypes(),
+                       chunkKernel.getArguments().getTypes()) &&
+           "a whole tile's chunk has the chunk lowering's type");
+    // A body reading a value defined outside the kernel reads a copy of its
+    // definition made before the copy.
+    IRMapping mapping;
+    llvm::SetVector<Value> captured;
+    getUsedValuesDefinedAbove(chunkKernel.getBody(), captured);
+    for (Value value : captured)
+      if (failed(cloneCapturedDefinition(builder, mapping, value, kernel)))
+        return failure();
+    DistributedKernelOp copied = buildLocalKernel(
+        builder, loc, operands, chunkKernel.getResultTypes(), Attribute());
+    Block &source = chunkKernel.getBody().front();
+    Block &body = copied.getBody().front();
+    mapping.map(source.getArguments(), body.getArguments());
+    OpBuilder bodyBuilder = OpBuilder::atBlockEnd(&body);
+    for (Operation &op : source)
+      bodyBuilder.clone(op, mapping);
+    record.pieces = {copied};
+    return SmallVector<Value>(copied.getResults());
   }
 
   // A term kernel's item (see the section comment). Fails, with an error
@@ -2275,27 +2385,105 @@ private:
           input, cast<RankedTensorType>(operand.getType()).getElementType()));
     auto loweredKernel =
         std::make_shared<LoweredTermKernel>(std::move(*lowered));
-    item.emit = [this, chunked, loweredKernel, chunkMesh, copyTypes,
-                 count](OpBuilder &builder, int64_t copy,
-                        ValueRange inputs) -> FailureOr<SmallVector<Value>> {
-      DistributedKernelOp kernel = chunked->kernel;
-      assert(llvm::equal(inputs.getTypes(), copyTypes) &&
-             "a whole tile's chunk has the chunk lowering's type");
-      Value partitionId =
-          buildCopyPartitionId(builder, kernel.getLoc(), count, copy);
-      // The statistic counts the term kernel's transposes once, as an
-      // unchunked kernel's.
-      size_t loweredTransposes = transposeCounts.lowered;
-      FailureOr<SplicedTermKernel> spliced = spliceLoweredTermKernel(
-          builder, *chunked, *loweredKernel, **chunkMesh, inputs, partitionId);
-      if (failed(spliced))
+    std::optional<size_t> recorded =
+        recordItem(ExpandedItem::Kind::TermKernel, chunk, kernel.getLoc());
+    if (recorded) {
+      ExpandedItem &expanded = (*expandedItems)[*recorded];
+      if (auto tag = dyn_cast_or_null<DenseI64ArrayAttr>(
+              kernel->getAttr(kDerivationTermAttrName))) {
+        expanded.unit = tag[0];
+        expanded.termIndex = tag[1];
+      }
+      expanded.termKind = termOp.getKind().str();
+      expanded.wholeAssignment = mlir::debugString(
+          printTermAssignment(kernel.getContext(), term.assignment));
+      if (failed(recordTermSubEvent(expanded, *loweredKernel, **chunkMesh)))
         return failure();
-      if (copy > 0)
-        transposeCounts.lowered = loweredTransposes;
-      eraseIfUnused(partitionId);
-      return std::move(spliced->results);
+    }
+    item.emit = [this, chunked, loweredKernel, chunkMesh, copyTypes, count,
+                 recorded](OpBuilder &builder, int64_t copy,
+                           ValueRange inputs) -> FailureOr<SmallVector<Value>> {
+      return recordCopy(
+          builder, recorded, copy,
+          [&](ExpandedItem::Copy &record) -> FailureOr<SmallVector<Value>> {
+            DistributedKernelOp kernel = chunked->kernel;
+            assert(llvm::equal(inputs.getTypes(), copyTypes) &&
+                   "a whole tile's chunk has the chunk lowering's type");
+            Value partitionId =
+                buildCopyPartitionId(builder, kernel.getLoc(), count, copy);
+            // Each chunk copy would add the term kernel's transposes to the
+            // statistic, so the count is taken once, as for an unchunked
+            // kernel.
+            size_t loweredTransposes = transposeCounts.lowered;
+            FailureOr<SplicedTermKernel> spliced =
+                spliceLoweredTermKernel(builder, *chunked, *loweredKernel,
+                                        **chunkMesh, inputs, partitionId);
+            if (failed(spliced))
+              return failure();
+            if (copy > 0)
+              transposeCounts.lowered = loweredTransposes;
+            if (recorded) {
+              record.partitionId =
+                  partitionId.use_empty() ? Value() : partitionId;
+              record.pieces = spliced->pieceOps;
+              record.term =
+                  describeSplicedTerm(*chunked, *loweredKernel, *spliced,
+                                      (*expandedItems)[*recorded].gluedRuns);
+              record.term->partitionId = record.partitionId;
+            }
+            eraseIfUnused(partitionId);
+            return std::move(spliced->results);
+          });
     };
     return item;
+  }
+
+  // Fills in `expanded`'s sub-event: the term of the chunked term kernel
+  // `lowered`, lowered on `chunkMesh` as the cost path lowers one chunk of
+  // it (lns::ChunkPricer), and the runs with folded glue its copies share.
+  // Fails with errors emitted.
+  LogicalResult recordTermSubEvent(ExpandedItem &expanded,
+                                   const LoweredTermKernel &lowered,
+                                   PhysicalMeshOp chunkMesh) {
+    const RewrittenOp &term = *lowered.term;
+    std::shared_ptr<const CostCache::UnitEntry::Cut> cut;
+    if (failed(subEventQuery->lowerTerm(
+            *term.entry, term.op, term.assignment, /*dumpStem=*/"",
+            /*parts=*/nullptr, /*kernelTextKeys=*/nullptr, &cut, chunkMesh)))
+      return failure();
+    CostCache::UnitEntry::Term priced;
+    priced.kind = cast<TermOp>(term.op).getKind().str();
+    priced.assignment = mlir::debugString(
+        printTermAssignment(term.op->getContext(), term.assignment));
+    priced.cut = std::move(cut);
+    expanded.term = std::move(priced);
+    expanded.gluedRuns = gluedRunsOf(lowered);
+    return success();
+  }
+
+  // The runs of `lowered`'s cut that hold folded glue, each with its module
+  // as spliced and as cut without the glue, copied.
+  static SmallVector<SplicedTerm::GluedRun, 2>
+  gluedRunsOf(const LoweredTermKernel &lowered) {
+    const TermPieces &pieces = lowered.pieces;
+    // The two cuts' pieces correspond one to one (haveSamePieces), so an
+    // index names the same run in each. A single run holding the glue of
+    // both sides is listed once.
+    auto module = [](const TermPieces &cut, size_t index) {
+      ModuleOp run =
+          *std::get<TermPiece::Run>(cut.pieces[index].content).kernel;
+      return std::make_shared<OwningOpRef<ModuleOp>>(run.clone());
+    };
+    SmallVector<SplicedTerm::GluedRun, 2> runs;
+    auto add = [&](size_t index) {
+      runs.push_back(
+          {index, module(pieces, index), module(*lowered.unglued, index)});
+    };
+    if (lowered.foldBefore)
+      add(0);
+    if (lowered.foldAfter && (!lowered.foldBefore || pieces.pieces.size() > 1))
+      add(pieces.pieces.size() - 1);
+    return runs;
   }
 
   // An edge collective's item (see the section comment). Fails, with an error
@@ -2332,14 +2520,24 @@ private:
     RankedTensorType outputType =
         getLocalType(chunked.outputs.front(), elementType);
 
+    std::optional<RelayoutReduction> reduction;
+    if (!layouts.reducedDigits.empty())
+      reduction.emplace(layouts.reducedDigits, *plan.reductionBody);
+    std::optional<size_t> recorded =
+        recordItem(ExpandedItem::Kind::Edge, chunk, await.getLoc());
+    if (recorded) {
+      FailureOr<std::string> form = chunkCollectiveForm(
+          **chunkMesh, chunked, elementType, collective.getLoc(), reduction);
+      if (failed(form))
+        return failure();
+      (*expandedItems)[*recorded].form = std::move(*form);
+    }
+
     // The chunk's collective, built on the chunk mesh in scratch IR; none
     // when the edge moves nothing.
     std::shared_ptr<LoweredTerm> scratch;
     if (!sameTensorAssignment(layouts.input, layouts.output) ||
         !layouts.reducedDigits.empty()) {
-      std::optional<RelayoutReduction> reduction;
-      if (!layouts.reducedDigits.empty())
-        reduction.emplace(layouts.reducedDigits, *plan.reductionBody);
       FailureOr<LoweredTerm> built = emitOnScratch(
           **chunkMesh, chunked.mesh.digits, inputType, collective.getLoc(),
           [&](LoweringContext &context,
@@ -2368,23 +2566,48 @@ private:
     item.results = {await.getValue()};
     item.resultTypes = {getLocalType(layouts.output, elementType)};
     item.resultChunks = {getChunkGeometry(layouts.output, chunk.place)};
-    item.emit =
-        [scratch, chunkMesh, mesh, inputType,
-         await](OpBuilder &builder, int64_t,
-                ValueRange inputs) mutable -> FailureOr<SmallVector<Value>> {
-      Value input = inputs.front();
-      assert(input.getType() == inputType &&
-             "a whole tile's chunk has the chunk collective's type");
-      if (!scratch)
-        return SmallVector<Value>{input};
-      DistributedCollectiveOp source;
-      scratch->function.walk([&](DistributedCollectiveOp op) { source = op; });
-      CollectiveAndAwait built =
-          buildWithoutChunkAxis(builder, await.getLoc(), source,
-                                getPhysicalAxes(**chunkMesh), mesh, input);
-      return SmallVector<Value>{built.await.getValue()};
+    item.emit = [this, scratch, chunkMesh, mesh, inputType,
+                 loc = await.getLoc(),
+                 recorded](OpBuilder &builder, int64_t copy,
+                           ValueRange inputs) -> FailureOr<SmallVector<Value>> {
+      return recordCopy(
+          builder, recorded, copy,
+          [&](ExpandedItem::Copy &record) -> FailureOr<SmallVector<Value>> {
+            Value input = inputs.front();
+            assert(input.getType() == inputType &&
+                   "a whole tile's chunk has the chunk collective's type");
+            if (!scratch)
+              return SmallVector<Value>{input};
+            DistributedCollectiveOp source;
+            scratch->function.walk(
+                [&](DistributedCollectiveOp op) { source = op; });
+            CollectiveAndAwait built = buildWithoutChunkAxis(
+                builder, loc, source, getPhysicalAxes(**chunkMesh), mesh,
+                input);
+            record.pieces = {built.collective};
+            return SmallVector<Value>{built.await.getValue()};
+          });
     };
     return item;
+  }
+
+  // The normal form of one chunk's collective as the cost path plans it
+  // (lns::ChunkPricer): the collective between the layouts of `chunked`, on
+  // `chunkMesh`, without its chunk-axis atoms; empty when it moves nothing.
+  // Fails with an error emitted when it can't be built.
+  static FailureOr<std::string>
+  chunkCollectiveForm(PhysicalMeshOp chunkMesh, const TermAssignment &chunked,
+                      Type elementType, Location loc,
+                      const std::optional<RelayoutReduction> &reduction) {
+    FailureOr<std::optional<NormalizedCollective>> form = collectiveFromLayouts(
+        chunkMesh, chunked.mesh, chunked.inputs.front(),
+        chunked.outputs.front(), elementType, loc, reduction);
+    if (failed(form))
+      return failure();
+    if (!*form)
+      return std::string();
+    return describeNormalizedCollective(
+        withoutChunkAxis(std::move(**form), *getChunkAxis(chunkMesh)));
   }
 
   // The chunked item of `planned`, lowered, or none when it is no item.
@@ -2420,6 +2643,8 @@ private:
       if (*item)
         items.push_back(std::move(**item));
     }
+    assert((!expandedItems || expandedItems->size() == items.size()) &&
+           "every chunked item is recorded, in order");
     if (failed(checkChunkRuns(items)))
       return false;
 
@@ -2431,6 +2656,7 @@ private:
       return anchor && expander.isTransparent(anchor->anchor);
     };
     bool ok = true;
+    int64_t groups = 0;
     for (size_t index = 0; index < readings.size();) {
       if (isPassedThrough(index)) {
         ++index;
@@ -2453,10 +2679,16 @@ private:
           break;
         group.push_back(&next);
       }
+      // The records are kept in the order of the items.
+      if (expandedItems)
+        for (const ChunkedItem *item : group)
+          (*expandedItems)[item - items.data()].group = groups;
+      ++groups;
       if (failed(expander.expand(group)))
         return false;
     }
     expander.eraseExpanded();
+    chunkJoins.assign(expander.getJoins().begin(), expander.getJoins().end());
     return ok;
   }
 };
@@ -2472,7 +2704,29 @@ struct CheckCounts {
   size_t termsChecked = 0;
   size_t termsCollectivesOnly = 0;
   size_t unitsSkipped = 0;
+  size_t chunkItemsChecked = 0;
 };
+
+// The (count, chunk) of a chunk copy's partition id `id * count + chunk`
+// (buildChunkPartitionId); none when `value` isn't of that form.
+std::optional<std::pair<int64_t, int64_t>> readCopyPartitionId(Value value) {
+  auto add = value.getDefiningOp<stablehlo::AddOp>();
+  auto scaled = add ? add.getLhs().getDefiningOp<stablehlo::MulOp>() : nullptr;
+  APInt count, chunk;
+  if (!scaled || !scaled.getLhs().getDefiningOp<stablehlo::PartitionIdOp>() ||
+      !matchPattern(scaled.getRhs(), m_ConstantInt(&count)) ||
+      !matchPattern(add.getRhs(), m_ConstantInt(&chunk)))
+    return std::nullopt;
+  return std::make_pair((int64_t)count.getZExtValue(),
+                        (int64_t)chunk.getZExtValue());
+}
+
+// A chunked item as the check's messages name it.
+std::string describeChunkItem(const ExpandedItem &item) {
+  return "the chunk item of run " + std::to_string(item.item.run) +
+         " at stage " + std::to_string(item.item.stage) + ", position " +
+         std::to_string(item.item.position);
+}
 
 // Compares each spliced term with the term of the entry its unit was
 // manifested from (see the pass description). The lowered side is read back
@@ -2480,23 +2734,38 @@ struct CheckCounts {
 // operand, a dropped piece or a changed kernel body all show.
 class LoweredUnitsCheck {
 public:
-  // `mutations` (mutate-lowered-units) are applied to the checked terms in
-  // order, one each.
+  // `mutations` (mutate-lowered-units) are applied in order, one each: those
+  // named `chunk-...` to the chunked items, the others to the checked terms.
   LoweredUnitsCheck(ModuleOp module, ArrayRef<StringRef> mutations)
-      : module(module), mutations(mutations), simplifier(module.getContext()) {}
+      : module(module), simplifier(module.getContext()) {
+    for (StringRef mutation : mutations)
+      (mutation.starts_with("chunk-") ? chunkMutations : this->mutations)
+          .push_back(mutation);
+  }
 
   // Reports every mismatch, every priced term no lowered term was compared
   // with, and a remark per unit. `record` is the manifest's, none when it kept
   // no entries. Fails when a term mismatches or goes uncompared, or a kernel's
   // module can't be built.
+  // A chunked term kernel among `expanded` is compared here by its kind and
+  // its assignment before chunking; runChunks compares its copies with its
+  // sub-events.
   LogicalResult run(ArrayRef<SplicedTerm> spliced,
+                    ArrayRef<ExpandedItem> expanded,
                     const std::optional<CostCache::ManifestedUnits> &record,
                     CheckCounts &counts) {
     std::map<int64_t, SmallVector<const SplicedTerm *>> byUnit;
     for (const SplicedTerm &term : spliced)
       byUnit[term.unit].push_back(&term);
+    std::map<int64_t, SmallVector<const ExpandedItem *>> chunkedByUnit;
+    for (const ExpandedItem &item : expanded)
+      if (item.unit >= 0) {
+        chunkedByUnit[item.unit].push_back(&item);
+        byUnit[item.unit];
+      }
     bool ok = true;
     for (auto &[unit, terms] : byUnit) {
+      ArrayRef<const ExpandedItem *> chunkedTerms = chunkedByUnit[unit];
       // A unit numbered past the record's units was manifested before the run
       // that kept the record (a run that finds no units records none), so it
       // has no entry.
@@ -2510,7 +2779,8 @@ public:
       };
       if (!manifested || !manifested->entry) {
         ++counts.unitsSkipped;
-        remark() << "no priced entry was kept, so its " << terms.size()
+        remark() << "no priced entry was kept, so its "
+                 << terms.size() + chunkedTerms.size()
                  << " terms are not compared";
         continue;
       }
@@ -2550,6 +2820,43 @@ public:
             << " (" << term->kind << ") is not lowered as it was priced: "
             << llvm::join(*mismatches, "; ");
       }
+      for (const ExpandedItem *item : chunkedTerms) {
+        auto pricedIndex = manifested->pricedTerms.find(item->termIndex);
+        assert(pricedIndex != manifested->pricedTerms.end() &&
+               "a tagged term kernel stands for a priced term of its unit");
+        CostCache::UnitEntry::Term priced = entry.terms[pricedIndex->second];
+        applyChunkAssignmentMutation(priced);
+        compared.insert(pricedIndex->second);
+        ++checked;
+        SmallVector<std::string> mismatches;
+        if (collectivesOnly) {
+          // A guide entry records the run its term belongs to, without an
+          // assignment, priced as local kernels: no copy may communicate.
+          ++counts.termsCollectivesOnly;
+          for (const ExpandedItem::Copy &copy : item->copies) {
+            FailureOr<SmallVector<std::string>> collectives =
+                compareCollectives(*copy.term);
+            if (failed(collectives))
+              return failure();
+            for (const std::string &mismatch : *collectives)
+              mismatches.push_back("chunk " + std::to_string(copy.chunk) +
+                                   ": " + mismatch);
+          }
+        } else if (priced.kind != item->termKind)
+          mismatches.push_back("it is a " + item->termKind + ", priced a " +
+                               priced.kind);
+        else if (priced.assignment != item->wholeAssignment)
+          mismatches.push_back("its assignment is " + item->wholeAssignment +
+                               ", priced " + priced.assignment);
+        if (mismatches.empty())
+          continue;
+        ok = false;
+        mlir::emitError(item->loc)
+            << "check-lowered-units: unit " << unit << "'s chunked term "
+            << item->termIndex << " (" << item->termKind
+            << ") is not lowered as it was priced: "
+            << llvm::join(mismatches, "; ");
+      }
       counts.termsChecked += checked;
       // A priced kind term whose lowering was not compared would let a unit
       // pass with part of its plan unchecked.
@@ -2574,7 +2881,457 @@ public:
     return success(ok);
   }
 
+  // Compares each chunked item's copies with its sub-events, and the order
+  // of each group's copies with chunk-major order (see the pass
+  // description). Reports every mismatch; fails when one is found or a
+  // kernel's module can't be built.
+  // `joins` are the join kernels the expansion built.
+  LogicalResult runChunks(MutableArrayRef<ExpandedItem> items,
+                          ArrayRef<Operation *> joins, CheckCounts &counts) {
+    applyChunkMutations(items);
+    bool ok = true;
+    std::map<int64_t, SmallVector<const ExpandedItem *>> groups;
+    for (const ExpandedItem &item : items) {
+      groups[item.group].push_back(&item);
+      FailureOr<SmallVector<std::string>> mismatches = compareCopies(item);
+      if (failed(mismatches))
+        return failure();
+      ++counts.chunkItemsChecked;
+      if (mismatches->empty())
+        continue;
+      ok = false;
+      mlir::emitError(item.loc)
+          << "check-lowered-units: " << describeChunkItem(item)
+          << " is not lowered as its sub-events: "
+          << llvm::join(*mismatches, "; ");
+    }
+    for (auto &[group, members] : groups) {
+      SmallVector<std::string> mismatches = compareOrder(members, joins);
+      if (mismatches.empty())
+        continue;
+      ok = false;
+      mlir::emitError(members.front()->loc)
+          << "check-lowered-units: the copies of run "
+          << members.front()->item.run
+          << " are not in chunk-major order: " << llvm::join(mismatches, "; ");
+    }
+    return success(ok);
+  }
+
 private:
+  // The partition id `copy` of `item` reads in the IR: an ordinary kernel's
+  // last operand, or the value a term copy's runs read last.
+  static Value readPartitionIdOf(const ExpandedItem &item,
+                                 const ExpandedItem::Copy &copy) {
+    if (item.kind == ExpandedItem::Kind::Kernel)
+      return cast<DistributedKernelOp>(copy.pieces.front())
+          .getArguments()
+          .back();
+    return copy.partitionId;
+  }
+
+  // Applies `chunk-assignment`, when it is among the chunk mutations, to
+  // `priced`, a chunked term's priced term.
+  void applyChunkAssignmentMutation(CostCache::UnitEntry::Term &priced) {
+    auto found = llvm::find(chunkMutations, "chunk-assignment");
+    if (found == chunkMutations.end())
+      return;
+    priced.assignment += " (mutated)";
+    chunkMutations.erase(found);
+  }
+
+  // Applies the chunk mutations other than `chunk-assignment`, each to the
+  // first of `items` it applies to, breaking the IR or the record:
+  // - `chunk-count` forgets an item's last copy;
+  // - `chunk-swap` moves a copy 0 after its copy 1, where nothing reads it in
+  //   between;
+  // - `chunk-partition` gives an ordinary kernel's copy 0 the partition id of
+  //   copy 1;
+  // - `chunk-late-edge` moves an edge's copy 0 past the next kernel copy,
+  //   when that copy doesn't read it.
+  void applyChunkMutations(MutableArrayRef<ExpandedItem> items) {
+    auto copyOf = [](ExpandedItem &item,
+                     int64_t chunk) -> ExpandedItem::Copy * {
+      auto found = llvm::find_if(item.copies, [&](const auto &copy) {
+        return copy.chunk == chunk && copy.first;
+      });
+      return found == item.copies.end() ? nullptr : &*found;
+    };
+    auto rangeOf = [](const ExpandedItem::Copy &copy) {
+      SmallVector<Operation *> ops;
+      for (Operation *op = copy.first;; op = op->getNextNode()) {
+        ops.push_back(op);
+        if (op == copy.last)
+          return ops;
+      }
+    };
+    // The first op in the block after `copy` that reads one of its results.
+    auto firstReader = [&](const ExpandedItem::Copy &copy) -> Operation * {
+      SmallVector<Operation *> ops = rangeOf(copy);
+      Operation *first = nullptr;
+      for (Operation *op : ops)
+        for (Operation *user : op->getUsers()) {
+          Operation *reader =
+              copy.first->getBlock()->findAncestorOpInBlock(*user);
+          if (reader && !llvm::is_contained(ops, reader) &&
+              (!first || reader->isBeforeInBlock(first)))
+            first = reader;
+        }
+      return first;
+    };
+    auto kernelCopyStartingAt =
+        [&](Operation *op) -> const ExpandedItem::Copy * {
+      for (const ExpandedItem &item : items)
+        if (item.kind != ExpandedItem::Kind::Edge)
+          for (const ExpandedItem::Copy &copy : item.copies)
+            if (copy.first == op)
+              return &copy;
+      return nullptr;
+    };
+    for (StringRef mutation : chunkMutations) {
+      if (mutation == "chunk-assignment")
+        continue;
+      for (ExpandedItem &item : items) {
+        ExpandedItem::Copy *zero = copyOf(item, 0), *one = copyOf(item, 1);
+        if (mutation == "chunk-count" && item.copies.size() > 1) {
+          item.copies.pop_back();
+          break;
+        }
+        if (mutation == "chunk-swap" && zero && one) {
+          Operation *reader = firstReader(*zero);
+          if (reader && !one->last->isBeforeInBlock(reader))
+            continue;
+          Operation *after = one->last;
+          for (Operation *op : rangeOf(*zero)) {
+            op->moveAfter(after);
+            after = op;
+          }
+          break;
+        }
+        if (mutation == "chunk-partition" &&
+            item.kind == ExpandedItem::Kind::Kernel && zero &&
+            zero->partitionId) {
+          auto add =
+              readPartitionIdOf(item, *zero).getDefiningOp<stablehlo::AddOp>();
+          OpBuilder builder(add);
+          add->setOperand(
+              1, builder.create<stablehlo::ConstantOp>(
+                     add.getLoc(), DenseIntElementsAttr::get(
+                                       cast<RankedTensorType>(add.getType()),
+                                       APInt(getElementTypeOrSelf(add.getType())
+                                                 .getIntOrFloatBitWidth(),
+                                             1))));
+          break;
+        }
+        if (mutation == "chunk-late-edge" &&
+            item.kind == ExpandedItem::Kind::Edge && zero) {
+          // The first kernel copy after the edge's copy, when it doesn't
+          // read the edge's copy.
+          const ExpandedItem::Copy *passed = nullptr;
+          for (Operation *op = zero->last->getNextNode(); op && !passed;
+               op = op->getNextNode())
+            passed = kernelCopyStartingAt(op);
+          Operation *reader = firstReader(*zero);
+          if (!passed || (reader && !passed->last->isBeforeInBlock(reader)))
+            continue;
+          Operation *after = passed->last;
+          for (Operation *op : rangeOf(*zero)) {
+            op->moveAfter(after);
+            after = op;
+          }
+          break;
+        }
+      }
+    }
+    chunkMutations.clear();
+  }
+
+  // What differs between `item`'s copies and its sub-events: one copy per
+  // chunk, each reading its chunk's partition id where it reads one, and each
+  // the item's sub-event.
+  FailureOr<SmallVector<std::string>> compareCopies(const ExpandedItem &item) {
+    SmallVector<std::string> mismatches;
+    int64_t count = item.item.count();
+    if ((int64_t)item.copies.size() != count)
+      mismatches.push_back(
+          "it is lowered as " + std::to_string(item.copies.size()) +
+          " copies, priced as " + std::to_string(count) + " sub-events");
+    std::set<int64_t> chunks;
+    for (const ExpandedItem::Copy &copy : item.copies) {
+      std::string name = "chunk " + std::to_string(copy.chunk);
+      if (!chunks.insert(copy.chunk).second)
+        mismatches.push_back(name + " is lowered twice");
+      if (copy.partitionId &&
+          readCopyPartitionId(readPartitionIdOf(item, copy)) !=
+              std::make_pair(count, copy.chunk))
+        mismatches.push_back(name + " doesn't read the partition id id * " +
+                             std::to_string(count) + " + " +
+                             std::to_string(copy.chunk));
+      switch (item.kind) {
+      case ExpandedItem::Kind::Kernel: {
+        FailureOr<std::string> form =
+            textKeyOf(cast<DistributedKernelOp>(copy.pieces.front()));
+        if (failed(form))
+          return failure();
+        if (*form != item.form)
+          mismatches.push_back(name +
+                               "'s kernel module differs from the priced one");
+        break;
+      }
+      case ExpandedItem::Kind::Edge: {
+        if (copy.pieces.empty() != item.form.empty()) {
+          mismatches.push_back(name + (copy.pieces.empty()
+                                           ? " moves nothing, priced as a "
+                                             "collective"
+                                           : " is a collective, priced as "
+                                             "moving nothing"));
+          break;
+        }
+        if (copy.pieces.empty())
+          break;
+        FailureOr<std::string> form =
+            normalFormOf(cast<DistributedCollectiveOp>(copy.pieces.front()));
+        if (failed(form))
+          return failure();
+        if (*form != item.form)
+          mismatches.push_back(name + "'s normal form is\n" + *form +
+                               "priced\n" + item.form);
+        break;
+      }
+      case ExpandedItem::Kind::TermKernel: {
+        FailureOr<SmallVector<std::string>> termMismatches =
+            compare(*copy.term, *item.term);
+        if (failed(termMismatches))
+          return failure();
+        for (const std::string &mismatch : *termMismatches)
+          mismatches.push_back(name + ": " + mismatch);
+        break;
+      }
+      }
+    }
+    return mismatches;
+  }
+
+  // What breaks chunk-major order among `members`, the items of one group,
+  // whose copies sit in one block. The expected order is rebuilt from the
+  // items' attributes and from what each copy reads in the IR, and the
+  // copies must be in exactly that order:
+  // - kernels (ordinary and term) take turns stage by stage, and within a
+  //   stage step by step over the largest count `K` of the stage: an item of
+  //   `k` chunks takes its turn at every `K / k`-th step, by position;
+  // - a copy whose turn comes before what it reads is there waits, in turn
+  //   order, and the item's later copies wait behind it;
+  // - after each kernel copy, and before the first, every edge copy whose
+  //   input is there follows at once, then the joins whose chunks are all
+  //   there, then every waiting copy that is ready. A copy reading a tile
+  //   whole through a join is ready once the join is built, which matters
+  //   for a reader the same sweep would otherwise reach first.
+  // A term kernel's copy, whose pieces are one sub-event, must also be
+  // contiguous. An edge's copy that moves nothing emits no op and takes no
+  // place in the order.
+  SmallVector<std::string> compareOrder(ArrayRef<const ExpandedItem *> members,
+                                        ArrayRef<Operation *> joins) {
+    struct Placed {
+      const ExpandedItem *item;
+      const ExpandedItem::Copy *copy;
+      size_t first, last;
+    };
+    SmallVector<Placed> placed;
+    llvm::DenseMap<Operation *, size_t> position;
+    for (const ExpandedItem *item : members)
+      for (const ExpandedItem::Copy &copy : item->copies) {
+        if (!copy.first)
+          continue;
+        if (position.empty())
+          for (auto [index, op] : llvm::enumerate(*copy.first->getBlock()))
+            position[&op] = index;
+        placed.push_back(
+            {item, &copy, position.at(copy.first), position.at(copy.last)});
+      }
+    llvm::sort(placed, [](const Placed &one, const Placed &other) {
+      return one.first < other.first;
+    });
+    auto name = [](const Placed &copy) {
+      return "chunk " + std::to_string(copy.copy->chunk) + " of " +
+             describeChunkItem(*copy.item);
+    };
+
+    // The copies each copy reads, directly or through splits, regroupings
+    // and anchors.
+    llvm::DenseMap<Operation *, size_t> copyOf;
+    for (auto [index, copy] : llvm::enumerate(placed))
+      for (Operation *op = copy.copy->first;; op = op->getNextNode()) {
+        copyOf[op] = index;
+        if (op == copy.copy->last)
+          break;
+      }
+    // A copy reading a tile whole through a join reads the join, which is
+    // built once its chunks are all there, after the edge copies they
+    // release.
+    llvm::DenseMap<Operation *, size_t> joinOf;
+    for (Operation *join : joins)
+      if (position.count(join))
+        joinOf.try_emplace(join, joinOf.size());
+    struct Reads {
+      SmallVector<size_t> copies, joins;
+    };
+    auto readsOf = [&](SmallVector<Value> pending, Operation *self) {
+      Reads reads;
+      llvm::DenseSet<Operation *> visited;
+      while (!pending.empty()) {
+        Operation *op = pending.pop_back_val().getDefiningOp();
+        // Nothing before the group's first copy is a copy.
+        if (!op || !position.count(op) ||
+            position.at(op) < placed.front().first ||
+            !visited.insert(op).second)
+          continue;
+        if (auto join = joinOf.find(op); join != joinOf.end() && op != self) {
+          reads.joins.push_back(join->second);
+          continue;
+        }
+        auto found = copyOf.find(op);
+        if (found == copyOf.end())
+          llvm::append_range(pending, op->getOperands());
+        else if (placed[found->second].copy->first != self)
+          reads.copies.push_back(found->second);
+      }
+      return reads;
+    };
+    SmallVector<Reads> reads;
+    for (const Placed &copy : placed) {
+      SmallVector<Value> pending;
+      for (Operation *op = copy.copy->first;; op = op->getNextNode()) {
+        op->walk([&](Operation *nested) {
+          llvm::append_range(pending, nested->getOperands());
+        });
+        if (op == copy.copy->last)
+          break;
+      }
+      reads.push_back(readsOf(std::move(pending), copy.copy->first));
+    }
+    SmallVector<Reads> joinReads(joinOf.size());
+    for (auto [join, index] : joinOf)
+      joinReads[index] = readsOf(SmallVector<Value>(join->getOperands()), join);
+
+    SmallVector<std::string> mismatches;
+    for (auto [index, copy] : llvm::enumerate(placed))
+      if (copy.item->kind == ExpandedItem::Kind::TermKernel &&
+          index + 1 < placed.size() && placed[index + 1].first <= copy.last)
+        mismatches.push_back(name(placed[index + 1]) + " is emitted inside " +
+                             name(copy));
+
+    // The expected order. A copy with no op (or none recorded) counts as
+    // emitted from the start.
+    std::map<std::pair<const ExpandedItem *, int64_t>, size_t> placedAt;
+    for (auto [index, copy] : llvm::enumerate(placed))
+      placedAt[{copy.item, copy.copy->chunk}] = index;
+    SmallVector<size_t> expected;
+    llvm::DenseSet<size_t> emitted;
+    auto emit = [&](const ExpandedItem *item, int64_t chunk) {
+      auto found = placedAt.find({item, chunk});
+      if (found == placedAt.end() || !emitted.insert(found->second).second)
+        return;
+      expected.push_back(found->second);
+    };
+    llvm::DenseSet<size_t> built;
+    auto isMet = [&](const Reads &needs) {
+      return llvm::all_of(needs.copies,
+                          [&](size_t read) { return emitted.count(read); }) &&
+             llvm::all_of(needs.joins,
+                          [&](size_t join) { return built.count(join); });
+    };
+    auto isReady = [&](const ExpandedItem *item, int64_t chunk) {
+      auto found = placedAt.find({item, chunk});
+      return found == placedAt.end() || isMet(reads[found->second]);
+    };
+    SmallVector<const ExpandedItem *> kernels, edges;
+    for (const ExpandedItem *item : members)
+      (item->kind == ExpandedItem::Kind::Edge ? edges : kernels)
+          .push_back(item);
+    auto byPlace = [](const ExpandedItem *one, const ExpandedItem *other) {
+      return std::make_pair(one->item.stage, one->item.position) <
+             std::make_pair(other->item.stage, other->item.position);
+    };
+    llvm::stable_sort(kernels, byPlace);
+    llvm::stable_sort(edges, byPlace);
+    SmallVector<std::pair<const ExpandedItem *, int64_t>> turns;
+    for (auto stage = kernels.begin(); stage != kernels.end();) {
+      auto end = std::find_if(stage, kernels.end(), [&](auto *item) {
+        return item->item.stage != (*stage)->item.stage;
+      });
+      int64_t steps = 1;
+      for (const ExpandedItem *item : llvm::make_range(stage, end))
+        steps = std::max(steps, item->item.count());
+      for (int64_t step = 0; step < steps; ++step)
+        for (const ExpandedItem *item : llvm::make_range(stage, end))
+          if (int64_t period = steps / item->item.count(); step % period == 0)
+            turns.push_back({item, step / period});
+      stage = end;
+    }
+    llvm::DenseMap<const ExpandedItem *, int64_t> nextEdgeCopy;
+    std::deque<std::pair<const ExpandedItem *, int64_t>> waiting;
+    auto isWaiting = [&](const ExpandedItem *item) {
+      return llvm::any_of(waiting,
+                          [&](const auto &turn) { return turn.first == item; });
+    };
+    auto settle = [&] {
+      for (bool progress = true; progress;) {
+        progress = false;
+        for (bool edgeProgress = true; edgeProgress;) {
+          edgeProgress = false;
+          for (const ExpandedItem *edge : edges) {
+            int64_t &copy = nextEdgeCopy[edge];
+            if (copy == edge->item.count() || !isReady(edge, copy))
+              continue;
+            emit(edge, copy++);
+            edgeProgress = true;
+          }
+        }
+        for (size_t join = 0; join < joinReads.size(); ++join)
+          if (!built.count(join) && isMet(joinReads[join])) {
+            built.insert(join);
+            progress = true;
+          }
+        for (auto turn = waiting.begin(); turn != waiting.end();) {
+          bool earlier = llvm::any_of(
+              llvm::make_range(waiting.begin(), turn),
+              [&](const auto &other) { return other.first == turn->first; });
+          if (earlier || !isReady(turn->first, turn->second)) {
+            ++turn;
+            continue;
+          }
+          emit(turn->first, turn->second);
+          turn = waiting.erase(turn);
+          progress = true;
+        }
+      }
+    };
+    settle();
+    for (auto [item, chunk] : turns) {
+      if (!isReady(item, chunk) || isWaiting(item)) {
+        waiting.push_back({item, chunk});
+        continue;
+      }
+      emit(item, chunk);
+      settle();
+    }
+    // What never became ready (a copy reading a later one) closes the order,
+    // so that it shows as a difference.
+    for (auto [index, copy] : llvm::enumerate(placed))
+      if (!emitted.count(index))
+        expected.push_back(index);
+
+    for (auto [index, actual] : llvm::enumerate(placed))
+      if (expected[index] != index) {
+        mismatches.push_back(name(actual) +
+                             " is emitted where chunk-major "
+                             "order puts " +
+                             name(placed[expected[index]]));
+        break;
+      }
+    return mismatches;
+  }
+
   // Applies the next of `mutations` to `term`, to its lowered IR or to
   // `priced`, and returns whether `term` is to be left uncompared. A mutation
   // that needs a piece `term` doesn't have passes on to the next term.
@@ -2659,7 +3416,7 @@ private:
       yield->setOperand(0, builder.create<stablehlo::NegOp>(
                                yield->getLoc(), yield->getOperand(0)));
     }
-    mutations = mutations.drop_front();
+    mutations.erase(mutations.begin());
     return skip;
   }
 
@@ -2763,6 +3520,8 @@ private:
   std::optional<SmallVector<RecordedRead>>
   sourcesOf(const SplicedTerm &term, ValueRange values, size_t before) {
     auto sourceOf = [&](Value value) -> std::optional<RecordedRead> {
+      if (term.partitionId && value == term.partitionId)
+        return RecordedRead{RecordedRead::Kind::PartitionId, 0, 0, ""};
       for (auto [input, inputValue] : llvm::enumerate(term.inputs))
         if (value == inputValue)
           return RecordedRead{RecordedRead::Kind::TermInput,
@@ -2809,8 +3568,8 @@ private:
         sourcesOf(term, operands, index);
     if (!reads)
       return std::nullopt;
-    // A run reads the partition id in its body (spliceRun), and pricing lists
-    // it last.
+    // A run reads the partition id in its body (spliceRun), or a chunk
+    // copy's as its last operand, and pricing lists it last.
     if (kernel &&
         !kernel.getBody().front().getOps<stablehlo::PartitionIdOp>().empty())
       reads->push_back({RecordedRead::Kind::PartitionId, 0, 0, ""});
@@ -2874,7 +3633,7 @@ private:
   }
 
   ModuleOp module;
-  ArrayRef<StringRef> mutations;
+  SmallVector<StringRef> mutations, chunkMutations;
   KernelModuleSimplifier simplifier;
   std::optional<CostSetup> setup;
 };
@@ -2917,13 +3676,16 @@ struct PerDeviceLoweringPass
     for (StringRef mutation : mutations)
       if (!llvm::is_contained({"lowering", "assignment", "reads", "pieces",
                                "outputs", "kind", "collective", "run", "glued",
-                               "outside", "skip"},
+                               "outside", "skip", "chunk-assignment",
+                               "chunk-count", "chunk-swap", "chunk-partition",
+                               "chunk-late-edge"},
                               mutation)) {
         emitError(getOperation().getLoc())
             << "distributed-per-device-lowering: mutate-lowered-units lists "
                "`lowering`, `assignment`, `reads`, `pieces`, `outputs`, "
-               "`kind`, `collective`, `run`, `glued`, `outside` and `skip`, "
-               "not `"
+               "`kind`, `collective`, `run`, `glued`, `outside`, `skip`, "
+               "`chunk-assignment`, `chunk-count`, `chunk-swap`, "
+               "`chunk-partition` and `chunk-late-edge`, not `"
             << mutation << "`";
         return signalPassFailure();
       }
@@ -2950,14 +3712,6 @@ struct PerDeviceLoweringPass
     Readings readings;
     if (!readModule(getOperation(), readings))
       return signalPassFailure();
-    if (checkLoweredUnits && llvm::any_of(readings, [](const PlannedOp &p) {
-          return ModuleRewriter::hasChunkItem(p);
-        })) {
-      emitError(getOperation().getLoc())
-          << "distributed-per-device-lowering: check-lowered-units doesn't "
-             "check chunked items yet";
-      return signalPassFailure();
-    }
 
     ShardyKernelLoweringOptions shardyOptions;
     shardyOptions.verifyShardyLowering = verifyShardyLowering;
@@ -2972,19 +3726,34 @@ struct PerDeviceLoweringPass
       return;
     }
 
+    // A chunked item's sub-events are priced as the cost path prices one
+    // chunk, at the module's cost setup.
+    std::optional<KernelCostQuery> subEventQuery;
+    if (llvm::any_of(readings, ModuleRewriter::hasChunkItem)) {
+      FailureOr<CostSetup> setup = resolveCostSetup(getOperation());
+      if (failed(setup))
+        return signalPassFailure();
+      subEventQuery.emplace(std::move(*setup));
+    }
     std::vector<SplicedTerm> spliced;
-    ModuleRewriter rewriter(shardyOptions, &spliced);
+    std::vector<ExpandedItem> expanded;
+    ModuleRewriter rewriter(shardyOptions, &spliced,
+                            subEventQuery ? &expanded : nullptr,
+                            subEventQuery ? &*subEventQuery : nullptr);
     bool rewritten = rewriter.rewrite(readings);
     countTermTransposes(rewriter);
     if (!rewritten)
       return signalPassFailure();
     CheckCounts counts;
-    LogicalResult checked = LoweredUnitsCheck(getOperation(), mutations)
-                                .run(spliced, record, counts);
+    LoweredUnitsCheck check(getOperation(), mutations);
+    LogicalResult checked = check.run(spliced, expanded, record, counts);
+    LogicalResult chunksChecked =
+        check.runChunks(expanded, rewriter.getChunkJoins(), counts);
     numTermsChecked += counts.termsChecked;
     numTermsCollectivesOnly += counts.termsCollectivesOnly;
     numUnitsSkipped += counts.unitsSkipped;
-    if (failed(checked))
+    numChunkItemsChecked += counts.chunkItemsChecked;
+    if (failed(checked) || failed(chunksChecked))
       return signalPassFailure();
     // distributed-report-lowered-units counts what fusion did to the spliced
     // collectives.

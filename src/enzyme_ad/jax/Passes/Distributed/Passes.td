@@ -519,8 +519,8 @@ def PerDeviceLoweringPass
     Option<"verifyShardyLowering", "verify-shardy-lowering", "bool", "false", "Run the MLIR verifier between the internal Shardy lowering passes. Default: false">,
     Option<"dumpShardyModules", "dump-shardy-modules", "bool", "false", "Print the Shardy module created for each distributed kernel">,
     Option<"dumpLoweredModules", "dump-lowered-modules", "bool", "false", "Print each kernel's module after Shardy lowering, for debugging">,
-    Option<"checkLoweredUnits", "check-lowered-units", "bool", "false", "Debug check: fail when a manifested term is not lowered as its unit was priced (see the description). Needs the units' entries kept by distributed-manifest-units' record-unit-entries; a unit without one is skipped and counted. Default: false">,
-    Option<"mutateLoweredUnits", "mutate-lowered-units", "std::string", "\"\"", "Test only, with check-lowered-units: deliberately break what the check compares, to see it catch it. A comma-separated list of mutations, applied to the checked terms in order, one each: `lowering` negates the first result of the term's first run kernel, and `outside` makes that kernel read its first operand through a negate outside the term; `assignment` alters the term's priced assignment, `reads` the reads of its first priced piece, `kind` that piece's kind, `pieces` drops its last priced piece, `outputs` alters the source of its first priced output, `collective` alters its first priced collective's normal form and `run` its first priced run's text key; `glued` negates the first result of the module its first run holding folded glue was spliced from; `skip` leaves the term uncompared. A term without the piece a mutation needs (a guide run has no priced pieces) passes it on to the next. Default: empty (off)">
+    Option<"checkLoweredUnits", "check-lowered-units", "bool", "false", "Debug check: fail when a manifested term is not lowered as its unit was priced, or a chunked item as its sub-events (see the description). Needs the units' entries kept by distributed-manifest-units' record-unit-entries; a unit without one is skipped and counted. Default: false">,
+    Option<"mutateLoweredUnits", "mutate-lowered-units", "std::string", "\"\"", "Test only, with check-lowered-units: deliberately break what the check compares, to see it catch it. A comma-separated list of mutations, applied to the checked terms in order, one each: `lowering` negates the first result of the term's first run kernel, and `outside` makes that kernel read its first operand through a negate outside the term; `assignment` alters the term's priced assignment, `reads` the reads of its first priced piece, `kind` that piece's kind, `pieces` drops its last priced piece, `outputs` alters the source of its first priced output, `collective` alters its first priced collective's normal form and `run` its first priced run's text key; `glued` negates the first result of the module its first run holding folded glue was spliced from; `skip` leaves the term uncompared. A term without the piece a mutation needs (a guide run has no priced pieces) passes it on to the next. On chunked items, each applied to the first item it applies to: `chunk-assignment` alters a chunked term's priced assignment, `chunk-count` forgets an item's last copy, `chunk-swap` moves a copy 0 after its copy 1, `chunk-partition` gives an ordinary kernel's copy 0 the partition id of copy 1, and `chunk-late-edge` moves an edge's copy 0 past the next kernel copy, when that copy doesn't read it. Default: empty (off)">
   ];
   let statistics = [
     Statistic<"numTermsChecked", "terms-checked",
@@ -529,6 +529,8 @@ def PerDeviceLoweringPass
               "Terms check-lowered-units compared by their collectives alone: a guide unit's, whose entry records each run as local kernels without pieces">,
     Statistic<"numUnitsSkipped", "units-skipped",
               "Units check-lowered-units skipped because no priced entry was kept for them">,
+    Statistic<"numChunkItemsChecked", "chunk-items-checked",
+              "Chunked items check-lowered-units compared with their sub-events">,
     Statistic<"numGlueTransposes", "glue-transposes",
               "Transposes among the glue ops around the terms of term kernels">,
     Statistic<"numPricedTermTransposes", "priced-term-transposes",
@@ -626,8 +628,7 @@ def PerDeviceLoweringPass
     items not connected by their tiles, or a tile chunked at different places
     by its writer and its reader). An item whose turn comes before the chunk
     it reads, or a tile something between a group's items reads whole, fails
-    the pass on a partially rewritten module. check-lowered-units doesn't
-    compare chunked items and refuses a module holding one.
+    the pass on a partially rewritten module.
 
     The passes after it in distributed-search-lowering-pipeline, from
     drop-kernel-body-sharding-attrs on, run on its output.
@@ -651,6 +652,44 @@ def PerDeviceLoweringPass
     A guide unit's entry records each run of its flat plan as local kernels,
     with no pieces, so each term of a run is compared by its collectives
     alone: it must have none.
+
+    check-lowered-units also compares each chunked item's copies with its
+    sub-events, with or without a priced entry. A sub-event is one chunk
+    priced through the cost path's own routes (those of lns::ChunkPricer),
+    at the chunk placement this pass reads off the item's attribute:
+    - count: one copy per chunk of the item;
+    - payload: each copy that reads a partition id reads id * k + j, and is
+      the sub-event: an ordinary kernel's module has the text key of the
+      kernel priced at the chunk's placement, an edge's collective the normal
+      form of the collective between its chunked layouts without its
+      chunk-axis atoms, and a term kernel's copy is compared as a term is
+      above, with the term lowered on the chunk mesh;
+    - order: the copies of each group of items expanded together are in the
+      order rebuilt from the items' attributes and from what each copy reads
+      in the IR. Kernels take turns stage by stage and, within a stage, step
+      by step over the stage's largest count K, an item of k chunks at every
+      K / k-th step, by position; a copy whose input isn't there waits, its
+      item's later copies behind it; after each kernel copy (and before the
+      first) every edge copy whose input is there follows, then the joins
+      whose chunks are all there, then every waiting copy that is ready; a
+      copy reading a tile whole through a join is ready once its join is.
+    A chunked term kernel's term is also compared with the unit's priced
+    term, by its kind and its assignment before chunking. A term kernel's
+    copy emits its pieces together and counts as one sub-event for the
+    order, and its pieces must be contiguous. A schedule that interleaves the
+    pieces of consecutive copies is not representable as a chunk item, so
+    the check never sees one.
+
+    Limits:
+    - which chunk, slice or regrouping each copy reads, and ops in a copy
+      beyond its pieces, are not compared; the order is rebuilt from the
+      reads the IR shows, so wiring that serializes copies (a join of every
+      chunk split again) makes its order consistent too;
+    - the sub-event shares the translation from attribute to chunk
+      placement with the copies. Once the search writes chunk items, it is
+      to record each item's priced sub-event for the check to compare with.
+    The check runs inside this pass, before merge-adjacent-trivial-kernels
+    and fusion can merge copies, so it compares what was priced.
 
     A mismatch is an error at the term's kernel naming the unit, the term
     and each comparison that failed. So is a priced term other than a

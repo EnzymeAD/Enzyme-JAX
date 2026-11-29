@@ -417,6 +417,15 @@ KernelCostQuery::lower(DistributedKernelOp kernel, const KernelReading &reading,
   return textKey;
 }
 
+FailureOr<std::string>
+KernelCostQuery::kernelModuleKey(DistributedKernelOp kernel,
+                                 const KernelReading &reading,
+                                 PhysicalMeshOp loweringMesh) {
+  assert(!kernel->hasAttr(kDerivationUnitAttrName) && !isTermKernel(kernel) &&
+         "an ordinary kernel is priced as one module");
+  return lower(kernel, reading, loweringMesh ? loweringMesh : setup.mesh);
+}
+
 KernelCost KernelCostQuery::price(DistributedKernelOp kernel,
                                   const KernelReading &reading,
                                   const KernelFingerprint *fingerprint,
