@@ -1,5 +1,6 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/ApplyDecisions.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/BeamSearchDriver.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/CheckParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsSearch.h"
@@ -1013,70 +1014,6 @@ writeCandidateLog(ModuleOp originalModule, llvm::StringRef loggingRoot,
                                        {"error", pricing.readError}}));
 }
 
-// The prices of a lowered candidate's parts: kernels from the
-// distributed.latency each op carries, collectives from planCollective.
-struct LoweredSums {
-  double kernels = 0;
-  int64_t collectives = 0;
-};
-
-// The mesh a lowered candidate's collectives are planned on.
-struct LoweredMesh {
-  SmallVector<PhysicalCommAxisType> axisTypes;
-  MeshCostParams params;
-};
-
-// Adds the prices of the ops in `block` to `sums`, entering each call's callee
-// once per call, as a call path runs it. An op carrying distributed.latency is
-// one priced unit (an annotated call is not entered); an abstract collective
-// is planned and its steps' isolated durations summed. Returns why the block
-// can't be priced, empty on success.
-static std::string sumLoweredBlock(Block &block, const LoweredMesh &mesh,
-                                   LoweredSums &sums) {
-  for (Operation &op : block) {
-    if (auto collective = dyn_cast<DistributedCollectiveOp>(op)) {
-      std::string failureReason;
-      std::optional<CollectivePlan> plan = planCollective(
-          collective, mesh.axisTypes, mesh.params, failureReason);
-      if (!plan)
-        return "a collective of the lowered candidate can't be planned (" +
-               failureReason + ")";
-      sums.collectives += plan->totalDuration();
-    } else if (std::optional<double> latency = getLatency(&op)) {
-      sums.kernels += *latency;
-    } else if (auto call = dyn_cast<CallOpInterface>(op)) {
-      auto callee =
-          dyn_cast_or_null<FunctionOpInterface>(call.resolveCallable());
-      if (!callee || !callee.getCallableRegion() ||
-          !callee.getCallableRegion()->hasOneBlock())
-        return "a call of the lowered candidate has no single-block callee";
-      std::string failure =
-          sumLoweredBlock(callee.getCallableRegion()->front(), mesh, sums);
-      if (!failure.empty())
-        return failure;
-    }
-  }
-  return "";
-}
-
-// Adds the prices of the parts of `lowered`, reached from its main function,
-// to `sums`. Returns why they can't be priced, empty on success. `lowered` is
-// a candidate lowered up to but not through collective lowering
-// (cloneAndApplyDecisions).
-//
-// The walk covers the top-level ops of main and of the functions it calls.
-// The leaf's PreparedProgram::build also counts module-scope and nested ops,
-// which show as a spurious delta in the check-parts remark.
-static std::string sumLoweredModule(ModuleOp lowered, LoweredSums &sums) {
-  FailureOr<PhysicalMeshOp> physicalMesh = findUniquePhysicalMesh(lowered);
-  assert(succeeded(physicalMesh) && "the search pipeline keeps the mesh");
-  LoweredMesh mesh{getPhysicalAxes(*physicalMesh),
-                   meshCostParamsFromPhysicalMesh(*physicalMesh)};
-  auto main = lowered.lookupSymbol<FunctionOpInterface>(kEntryFunctionName);
-  assert(main && "the search pipeline keeps the entry function");
-  return sumLoweredBlock(main.getFunctionBody().front(), mesh, sums);
-}
-
 // The text a dump prints beside a candidate: its kernels' and collectives'
 // sums, whose total is the candidate's score negated, and the parts they come
 // from, or why the candidate isn't priced.
@@ -1176,86 +1113,17 @@ public:
     return pricing;
   }
 
-  // What differs between `leaf` and the parts read from the candidate's IR with
-  // its decisions applied, empty if nothing. Both readings price through the
-  // same cache, so this compares what was read, not the prices.
-  std::string compareWithBoundParts(
-      const std::shared_ptr<StrategySearchNode> &completedNode,
-      const LeafParts &leaf) {
-    OwningOpRef<ModuleOp> bound = cloneAndBindDecisions(
-        originalModule, completedNode->getPartialDecisions(), completedNode,
-        disableVerifier, unitPlans,
-        /*manifestUnits=*/true);
-    if (!bound)
-      return "applying the decisions to a clone or manifesting its units "
-             "failed";
-    ErrorCollector errors(originalModule.getContext(),
-                          "the bound program's parts can't be read");
-    FailureOr<PreparedProgram> boundProgram = PreparedProgram::build(*bound);
-    if (failed(boundProgram))
-      return errors.str();
-    FailureOr<LeafParts> boundParts =
-        leafParts(*boundProgram, partsContext.query, readSlotFactors);
-    if (failed(boundParts))
-      return errors.str();
-    return llvm::join(describePartsMismatch(leaf, *boundParts), "; ");
-  }
-
-  // Lowers the candidate by the winner's pipeline, up to collective lowering,
-  // and sums the prices of its kernels and collectives into `sums`. Returns why
-  // it can't, empty on success.
-  std::string
-  sumLoweredParts(const std::shared_ptr<StrategySearchNode> &completedNode,
-                  LoweredSums &sums) {
-    bool pipelineOk;
-    OwningOpRef<ModuleOp> lowered = cloneAndApplyDecisions(
-        originalModule, completedNode->getPartialDecisions(), completedNode,
-        disableVerifier, UnitLoweringOptions{unitPlans}, pipelineOk,
-        /*lowerCollectives=*/false);
-    if (!pipelineOk)
-      return "the winner's lowering of the candidate failed";
-    return sumLoweredModule(*lowered, sums);
-  }
-
-  // Reports how the leaf's cost differs from the sums of the candidate lowered
-  // by the winner's pipeline. It is not a check: FuseCollectives and
-  // MergeAdjacentTrivialKernels, which the leaf's cost doesn't model, and
-  // sinking a kernel's boundary chain into its consumer legitimately change the
-  // sums. The leaf prices a term's fused transposes free (getFusedTransposes)
-  // and the lowered kernels don't, so the lowered kernel sum is the larger by
-  // them.
-  void remarkLoweredSums(const StrategySearchNode &completedNode,
-                         const LeafCost &leaf, const LoweredSums &sums) {
-    auto scientific = [](double value) {
-      std::string text;
-      llvm::raw_string_ostream(text) << llvm::format("%.6e", value);
-      return text;
-    };
-    mlir::emitRemark(originalModule.getLoc())
-        << "distributed-search-strategies: check-parts lowered sums for "
-           "search candidate uid="
-        << completedNode.getUid() << ": kernels: leaf "
-        << scientific(leaf.kernels) << ", lowered " << scientific(sums.kernels)
-        << ", delta " << scientific(sums.kernels - leaf.kernels)
-        << "; collectives: leaf " << scientific(leaf.collectives)
-        << ", lowered " << sums.collectives << ", delta "
-        << sums.collectives - leaf.collectives;
-  }
-
-  // Compares the priced leaf with the candidate's IR read two ways, and
-  // reports a difference like a bad candidate. Returns whether they agree. The
-  // sums of the lowered candidate are only remarked on (remarkLoweredSums).
+  // Compares the priced leaf with the candidate's IR (checkCandidateParts),
+  // and reports a difference like a bad candidate. Returns whether they agree.
   bool checkParts(const std::shared_ptr<StrategySearchNode> &completedNode,
                   const LeafPricing &pricing) {
-    std::string difference =
-        compareWithBoundParts(completedNode, *pricing.parts);
-    LoweredSums sums;
+    std::string difference = checkCandidateParts(
+        originalModule, completedNode->getPartialDecisions(), completedNode,
+        *pricing.parts, partsContext.query,
+        PartsCheckOptions{disableVerifier, UnitLoweringOptions{unitPlans}},
+        completedNode->getUid());
     if (difference.empty())
-      difference = sumLoweredParts(completedNode, sums);
-    if (difference.empty()) {
-      remarkLoweredSums(*completedNode, pricing.cost, sums);
       return true;
-    }
     std::string message = "check-parts mismatch for search candidate uid=" +
                           std::to_string(completedNode->getUid()) + ": " +
                           difference;
@@ -1718,6 +1586,12 @@ struct DistributedSearchStrategiesPass
       llvm::raw_string_ostream(text) << llvm::format("%g", value);
       return text;
     };
+    std::optional<size_t> partsToCheck = parsePartsToCheck(checkParts);
+    if (!partsToCheck)
+      return moduleOp.emitError()
+             << "distributed-search-strategies: check-parts must be empty, "
+                "'all' or a count, got '"
+             << checkParts << "'";
     std::optional<UnitPlans> unitPlansSource = parseUnitPlans(unitPlans);
     if (!lns && unitPlansSource == UnitPlans::Guide)
       return moduleOp.emitError()
@@ -1740,6 +1614,20 @@ struct DistributedSearchStrategiesPass
                << "distributed-search-strategies: strategy=lns prices units "
                   "under their fixed plans, their guide or the sparse deriver "
                   "only, so unit-plans=explored is not supported";
+      if (*unitPlansSource == UnitPlans::Guide && *partsToCheck > 0)
+        return moduleOp.emitError()
+               << "distributed-search-strategies: check-parts can't check "
+                  "unit-plans=guide: its candidates price units from their "
+                  "mask frontiers, while the lowering manifests the plans the "
+                  "finishing phase solves";
+      // describePartsMismatch compares a unit term by term with its plan's
+      // parts only for a fixed plan: a sparse plan's relayouts carry no
+      // assignment and its end relayouts no term.
+      if (*unitPlansSource == UnitPlans::Sparse && *partsToCheck > 0)
+        return moduleOp.emitError()
+               << "distributed-search-strategies: not yet implemented: "
+                  "check-parts under unit-plans=sparse (a sparse unit isn't "
+                  "compared term by term with its manifested plan)";
       if (*unitPlansSource == UnitPlans::Guide)
         if (std::optional<std::string> error = guideUnitOptionsError(
                 GuideUnitOptions{unitBudgetDoublings, finishLevel}))
@@ -1857,7 +1745,6 @@ struct DistributedSearchStrategiesPass
       noteIgnored(positions);
       noteIgnored(positionPrior);
       noteIgnored(maxDecisionExtent);
-      noteIgnored(checkParts);
       noteIgnored(dumpCandidates);
       if (unitPlansSource != UnitPlans::Sparse) {
         noteIgnored(checkUnitPrices);
@@ -1945,6 +1832,9 @@ struct DistributedSearchStrategiesPass
     lns::KeyReduction keyReduction = *lns::parseKeyReduction(atomKey);
     options.units.atomKeys = {keyReduction, keyReduction, keyReduction,
                               keyReduction};
+    options.partsCheck.plans = *parsePartsToCheck(checkParts);
+    options.partsCheck.options =
+        PartsCheckOptions{disableVerifier, UnitLoweringOptions{unitPlans}};
     // checkStrategyOptions warns that it is ignored under the fixed plans.
     if (!forcePricingFault.empty() &&
         (options.units.plans == UnitPlans::Guide ||
@@ -2108,16 +1998,8 @@ struct DistributedSearchStrategiesPass
                                        positionMode);
     bool sawBadCandidate = false;
 
-    size_t partsToCheck = 0;
-    if (checkParts == "all") {
-      partsToCheck = std::numeric_limits<size_t>::max();
-    } else if (!checkParts.empty() &&
-               llvm::StringRef(checkParts).getAsInteger(10, partsToCheck)) {
-      moduleOp.emitError() << "distributed-search-strategies: check-parts "
-                              "must be empty, 'all' or a count, got '"
-                           << checkParts << "'";
-      return signalPassFailure();
-    }
+    // checkStrategyOptions has parsed it.
+    size_t partsToCheck = *parsePartsToCheck(checkParts);
     std::optional<UnitPlans> unitPlansSource = parseUnitPlans(unitPlans);
     if (!unitPlansSource) {
       moduleOp.emitError() << "distributed-search-strategies: unknown "

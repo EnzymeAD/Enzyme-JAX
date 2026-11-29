@@ -158,8 +158,8 @@
 // REPEATED_REPAIR: error: distributed-search-strategies: lns-repairs 'greedy,greedy': 'greedy' given twice
 
 // MCTS options given to the LNS are ignored, with a warning; the search runs.
-// RUN: enzymexlamlir-opt --distributed-search-strategies="strategy=lns search-rollouts=2 search-samples=5 uct-c=1.0 check-parts=all" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=IGNORED_UNDER_LNS
-// IGNORED_UNDER_LNS: warning: distributed-search-strategies: strategy=lns ignores search-samples, uct-c, check-parts
+// RUN: enzymexlamlir-opt --distributed-search-strategies="strategy=lns search-rollouts=2 search-samples=5 uct-c=1.0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=IGNORED_UNDER_LNS
+// IGNORED_UNDER_LNS: warning: distributed-search-strategies: strategy=lns ignores search-samples, uct-c{{$}}
 
 // The guide's options are ignored under the fixed plans, with a warning.
 // RUN: enzymexlamlir-opt --distributed-search-strategies="strategy=lns search-rollouts=2 unit-budget-doublings=2 finish-level=2 frontier-samples=1 frontier-check=true unit-estimates=none force-pricing-fault=tables" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=GUIDE_IGNORED
@@ -168,6 +168,11 @@
 // LNS options given to MCTS are ignored, with a warning; the search runs.
 // RUN: enzymexlamlir-opt --distributed-search-strategies="search-samples=2 search-rollouts=5 patience=3 binding-start=first-fit lns-destroys=blamed lns-repairs=random unit-budget-doublings=99 frontier-check=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=IGNORED_UNDER_MCTS
 // IGNORED_UNDER_MCTS: warning: distributed-search-strategies: strategy=mcts ignores search-rollouts, patience, binding-start, lns-destroys, lns-repairs, unit-budget-doublings, frontier-check
+
+// A module without a function @main is reported, under either search.
+// RUN: echo 'distributed.PhysicalMesh @mesh2 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]' | not enzymexlamlir-opt --distributed-search-strategies="strategy=lns search-rollouts=2" -o /dev/null 2>&1 | FileCheck %s --check-prefix=NO_MAIN
+// RUN: echo 'distributed.PhysicalMesh @mesh2 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]' | not enzymexlamlir-opt --distributed-search-strategies="strategy=mcts search-samples=2" -o /dev/null 2>&1 | FileCheck %s --check-prefix=NO_MAIN
+// NO_MAIN: error: the prepared program needs a function @main
 
 module {
   %a_axis = distributed.LogicalMeshAxes 2 : <2>

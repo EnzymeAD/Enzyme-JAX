@@ -2,6 +2,7 @@
 #define ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSSEARCH_H
 
 #include "src/enzyme_ad/jax/Passes/Distributed/AxisDecisions.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/CheckParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEstimates.h"
@@ -335,6 +336,15 @@ struct SparseQueryStats {
   size_t archiveKeys = 0;
 };
 
+// check-parts in the search: how many plans have their parts compared with
+// their IR (checkCandidateParts), and how their clones are bound and lowered.
+struct PartsCheck {
+  // The first plans evaluated with a feasible record are checked, at their
+  // record binding.
+  size_t plans = 0;
+  PartsCheckOptions options;
+};
+
 // What pricing a plan needs, built once per search, and the memo of the plans
 // met so far.
 class Evaluator {
@@ -358,10 +368,13 @@ public:
   // errors. Under the module's distributed.logging_root, every plan evaluated
   // for the first time is logged there, which needs the module's logical axes
   // to carry the distributed.logging_id the logical-axes log stamps.
+  //
+  // Under `partsCheck`, the first plans evaluated with a feasible record are
+  // checked against their IR (checkPlanParts).
   static FailureOr<std::unique_ptr<Evaluator>>
   build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
         bool failOnBadCandidate, PartCacheMode partCacheMode,
-        const UnitPricing &units = {});
+        const UnitPricing &units = {}, const PartsCheck &partsCheck = {});
 
   // The plan's record: from the memo if the plan was met before (by planId),
   // else bound by `bind` (the start binding), priced part by part and rolled
@@ -373,13 +386,18 @@ public:
   // Any other part that can't be priced, a guide unit's or a sparse unit
   // without a derivation unit included, makes a bad candidate:
   // with fail-on-bad-candidate it fails the evaluation with an error, otherwise
-  // the plan is infeasible and counted as failed. A binding the walk rates is
-  // classified the same way, except that a bad one with fail-on-bad-candidate
-  // off only rates infinite and is counted as a bad trial. A rollout whose
-  // simulation stops, a part-cache=check read whose cached part differs from
-  // a fresh one, a frontier-check price that differs from its unit's
-  // term-by-term price, or a pricing fault (checkUnitPricing), fails the
-  // evaluation with an error.
+  // the plan is infeasible and counted as failed. A plan whose parts
+  // check-parts finds differ from its IR (checkPlanParts) is a bad candidate
+  // too.
+  //
+  // A binding the walk rates is classified the same way, except that a bad
+  // one with fail-on-bad-candidate off only rates infinite and is counted as a
+  // bad trial.
+  //
+  // A rollout whose simulation stops, a part-cache=check read whose cached
+  // part differs from a fresh one, a frontier-check price that differs from
+  // its unit's term-by-term price, or a pricing fault (checkUnitPricing),
+  // fails the evaluation with an error.
   //
   // Under a logging root, a plan evaluated for the first time gets
   // Candidates/<uid>/info.json and parts.json once, at its record binding, a
@@ -561,7 +579,14 @@ private:
             std::shared_ptr<LeafFactors> factors, PreparedProgram prepared,
             ProgramOrder order, Machine machine,
             llvm::StringRef dumpKernelModulesTo, bool failOnBadCandidate,
-            PartCacheMode partCacheMode, const UnitPricing &units);
+            PartCacheMode partCacheMode, const UnitPricing &units,
+            const PartsCheck &partsCheck);
+
+  // What differs between `parts`, the feasible `scored`'s parts as read at its
+  // record binding under `decisions`, and its IR (checkCandidateParts), empty
+  // when nothing does. Only under UnitPlans::Fixed.
+  std::string checkPlanParts(const Scored &scored, const LeafParts &parts,
+                             const AxisDecisions &decisions);
 
   ModuleOp module;
   std::optional<std::string> loggingRoot;
@@ -602,6 +627,8 @@ private:
   bool programHasUnits = false;
   UnitPlans unitPlans;
   bool failOnBadCandidate;
+  // `plans` counts the plans still to check.
+  PartsCheck partsCheck;
   // A std::map, so that nothing reads the memo in pointer order.
   std::map<PlanId, Scored> memo;
   std::optional<std::string> firstInfeasible;
@@ -758,6 +785,7 @@ struct LnsOptions {
   bool failOnBadCandidate = true;
   PartCacheMode partCache = PartCacheMode::On;
   UnitPricing units;
+  PartsCheck partsCheck;
 };
 
 // Searches `module`'s plans and returns the best one's decisions. Fails, with

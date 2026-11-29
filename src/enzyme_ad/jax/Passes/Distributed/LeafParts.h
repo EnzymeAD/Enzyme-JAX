@@ -57,7 +57,8 @@ struct PreparedProgram {
   SmallVector<Edge> edges;
 
   // Emits an error and fails when there is no unique mesh, no backend for its
-  // device_target, or a call cycle ("call cycle through <function>").
+  // device_target, no function @main, or a call cycle ("call cycle through
+  // <function>").
   // `module` must outlive the result.
   //
   // A kernel or edge runs once per path of calls from main to its function (a

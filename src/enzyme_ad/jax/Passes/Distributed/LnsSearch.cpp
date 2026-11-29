@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <limits>
 
 #define DEBUG_TYPE "distributed-lns-search"
 
@@ -600,7 +601,7 @@ Evaluator::Evaluator(ModuleOp module, DigitProgram program,
                      PreparedProgram prepared, ProgramOrder order,
                      Machine machine, llvm::StringRef dumpKernelModulesTo,
                      bool failOnBadCandidate, PartCacheMode partCacheMode,
-                     const UnitPricing &units)
+                     const UnitPricing &units, const PartsCheck &partsCheck)
     : module(module), program(std::move(program)), factors(std::move(factors)),
       prepared(std::move(prepared)),
       frontiers(searchFrontiers(this->prepared.setup, units)),
@@ -624,7 +625,7 @@ Evaluator::Evaluator(ModuleOp module, DigitProgram program,
       medianPartCache(medianPrepared, medianQuery, this->program, opAxes,
                       partCacheMode),
       unitPlans(units.plans), failOnBadCandidate(failOnBadCandidate),
-      forcedFault(units.forcedFault) {
+      partsCheck(partsCheck), forcedFault(units.forcedFault) {
   partCache.shareLinkFreeParts(medianPartCache);
   if (units.plans == UnitPlans::Guide || units.plans == UnitPlans::Sparse) {
     faultSource = getTermPricer(this->prepared.setup,
@@ -720,7 +721,7 @@ LogicalResult Evaluator::checkUnitPricing(llvm::StringRef noticedAfter) {
 FailureOr<std::unique_ptr<Evaluator>>
 Evaluator::build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
                  bool failOnBadCandidate, PartCacheMode partCacheMode,
-                 const UnitPricing &units) {
+                 const UnitPricing &units, const PartsCheck &partsCheck) {
   FailureOr<DigitProgram> program = DigitProgram::build(module);
   if (failed(program))
     return failure();
@@ -739,7 +740,7 @@ Evaluator::build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
   return std::unique_ptr<Evaluator>(new Evaluator(
       module, std::move(*program), std::move(factors), std::move(*prepared),
       std::move(*order), std::move(machine), dumpKernelModulesTo,
-      failOnBadCandidate, partCacheMode, units));
+      failOnBadCandidate, partCacheMode, units, partsCheck));
 }
 
 FailureOr<Evaluator::Priced> Evaluator::price(PartCache &cache,
@@ -929,32 +930,70 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
   if (record->parts)
     scored.sumOfParts = sumLeafCost(*record->parts);
 
+  // Checked before the log is written, so that a mismatched plan is logged as
+  // infeasible (or, under fail-on-bad-candidate, logged before the search
+  // fails).
+  std::string partsMismatch;
+  if (partsCheck.plans > 0 && scored.feasible()) {
+    assert(record->parts && "a feasible record's parts were read");
+    --partsCheck.plans;
+    partsMismatch = checkPlanParts(scored, *record->parts, record->decisions);
+    // Given the record a rollout gives an infeasible plan, so it ranks after
+    // every feasible one.
+    if (!partsMismatch.empty() && !failOnBadCandidate) {
+      CostRecord mismatched;
+      mismatched.time = std::numeric_limits<double>::infinity();
+      mismatched.overflow = std::numeric_limits<uint64_t>::max();
+      mismatched.infeasible = "check-parts: " + partsMismatch;
+      scored.record = std::move(mismatched);
+    }
+  }
+
   if (loggingRoot && failed(writeLnsCandidateLog(
                          module, *loggingRoot, scored, record->decisions,
                          record->parts ? &*record->parts : nullptr,
                          record->readError, progress)))
     return failure();
 
+  // Under fail-on-bad-candidate, a bad candidate's first error says why; this
+  // second one fails the search and says where its parts are.
+  auto failOutright = [&]() -> FailureOr<const Scored *> {
+    InFlightDiagnostic diagnostic = mlir::emitError(module.getLoc());
+    diagnostic << "distributed-search-strategies: failing outright because "
+                  "fail-on-bad-candidate is set and lns candidate "
+               << scored.uid << " failed; ";
+    if (loggingRoot) {
+      diagnostic << "its log is in "
+                 << candidateLogDir(*loggingRoot, scored.uid);
+    } else {
+      diagnostic << "rerun with --set-distributed-logging=root=<dir> to get "
+                    "its parts";
+    }
+    return failure();
+  };
+  // The errors are on a bare location, since an op-based error would attach
+  // the whole module as a note.
   if (start.badReason) {
     if (failOnBadCandidate) {
-      // On a bare location, since an op-based error would attach the whole
-      // module as a note.
       mlir::emitError(module.getLoc())
           << "distributed-search-strategies: lns candidate " << scored.uid
           << " (plan " << formatGroups(id.groups)
           << ") can't be priced: " << *start.badReason;
-      InFlightDiagnostic diagnostic = mlir::emitError(module.getLoc());
-      diagnostic << "distributed-search-strategies: failing outright because "
-                    "fail-on-bad-candidate is set and lns candidate "
-                 << scored.uid << " failed; ";
-      if (loggingRoot) {
-        diagnostic << "its log is in "
-                   << candidateLogDir(*loggingRoot, scored.uid);
-      } else {
-        diagnostic << "rerun with --set-distributed-logging=root=<dir> to get "
-                      "its parts";
-      }
-      return failure();
+      return failOutright();
+    }
+    ++counters.failed;
+  }
+  if (!partsMismatch.empty()) {
+    InFlightDiagnostic diagnostic = failOnBadCandidate
+                                        ? mlir::emitError(module.getLoc())
+                                        : mlir::emitWarning(module.getLoc());
+    diagnostic << "distributed-search-strategies: check-parts mismatch for "
+                  "lns candidate "
+               << scored.uid << " (plan " << formatGroups(id.groups)
+               << "): " << partsMismatch;
+    if (failOnBadCandidate) {
+      diagnostic.report();
+      return failOutright();
     }
     ++counters.failed;
   }
@@ -1075,6 +1114,15 @@ FailureOr<LeafParts> Evaluator::answerParts(const Scored &scored) {
     return mlir::emitError(module.getLoc())
            << "distributed-search-strategies: " << *cache.checkFailure();
   return parts;
+}
+
+std::string Evaluator::checkPlanParts(const Scored &scored,
+                                      const LeafParts &parts,
+                                      const AxisDecisions &decisions) {
+  assert(unitPlans == UnitPlans::Fixed &&
+         "check-parts reads units in a fixed plan's form only");
+  return checkCandidateParts(module, decisions, factors, parts, query,
+                             partsCheck.options, scored.uid);
 }
 
 void Evaluator::keepSparseAnswers(const Scored &scored,
@@ -1511,7 +1559,7 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
   auto wallStart = std::chrono::steady_clock::now();
   FailureOr<std::unique_ptr<Evaluator>> evaluator = Evaluator::build(
       module, options.dumpKernelModulesTo, options.failOnBadCandidate,
-      options.partCache, options.units);
+      options.partCache, options.units, options.partsCheck);
   if (failed(evaluator))
     return failure();
   SearchCore core(options.settings, **evaluator);

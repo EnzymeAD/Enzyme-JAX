@@ -74,13 +74,16 @@ namespace {
 // How many paths of calls from the program's entry points reach each function.
 class CallPathCounter {
 public:
-  // Fails, with an error at the call that closes it, on a call cycle.
+  // Fails, with an error, on a module without a main function, or at the
+  // call that closes a call cycle.
   static FailureOr<DenseMap<Operation *, int64_t>> count(ModuleOp module) {
     CallPathCounter counter;
     DenseMap<Operation *, int64_t> paths;
     // The entry point is main, run once.
     Operation *main = SymbolTable::lookupSymbolIn(module, kEntryFunctionName);
-    assert(main && "a distributed program has a main function");
+    if (!main)
+      return module.emitError()
+             << "the prepared program needs a function @" << kEntryFunctionName;
     if (failed(counter.visit(main)))
       return failure();
     paths[main] += 1;
