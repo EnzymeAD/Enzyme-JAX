@@ -3,6 +3,58 @@
 
 include "mlir/Pass/PassBase.td"
 
+def ImportDistributedOperatorsPass
+    : Pass<"distributed-import-operators", "::mlir::ModuleOp"> {
+  let summary = "Turns operator tags into distributed.Term ops.";
+  let dependentDialects = [
+    "enzyme::distributed::DistributedDialect",
+    "mlir::stablehlo::StablehloDialect",
+    "mlir::chlo::ChloDialect",
+    "mlir::func::FuncDialect",
+  ];
+  let description = [{
+    Runs first, before Shardy propagation and CHLO legalization, and turns
+    the operators the grammar knows as kinds into distributed.Term ops that
+    the distributed passes read through their kind. Every function is
+    rewritten, since JAX wraps ops in private callees.
+
+    A frontend tags an operator as a stablehlo.composite named
+    "enzyme.distributed.<kind>", for the kinds sort, scan and stencil, with
+    version 0 and the single-device reference as its decomposition:
+
+      %y = stablehlo.composite "enzyme.distributed.scan" %x {
+             composite_attributes = {dimension = 1 : i64, monoid = "add"},
+             decomposition = @reference_scan}
+           : (tensor<4x1024xf32>) -> tensor<4x1024xf32>
+
+    Its composite_attributes name tensor dimensions and the kind's params:
+      - sort: `dimension`, `descending` (default false); one operand, of
+        integers.
+      - scan: `dimension`, `monoid` ("add" or "affine"), `exclusive` and
+        `reverse` (default false), and for affine `pair_dimension`, of
+        extent 2; one operand.
+      - stencil: `dimensions`, the data's spatial ones in the kernel's order,
+        and `steps`; operands are the data and a kernel of extent 2 r + 1,
+        r at least 1, in every dimension. Each step is a cross-correlation
+        of the data with the kernel, as stablehlo.convolution computes it,
+        with the data zero outside its extent.
+    Every dimension not named is batch, of the same extent on the operand
+    and the result.
+
+    A taken tag becomes a Term with the kind's dimensions first and batch
+    after, in their original order, between transposes and reshapes that
+    drop and restore the batch dimensions of extent 1. A reverse scan is a
+    scan between two reverses. A declined tag is warned about, naming the
+    condition it fails, and its decomposition's body is cloned in its place.
+    A decomposition left without uses is erased, so no tag reaches the
+    distributed passes. The op's sdy.sharding is not carried over:
+    propagation runs after.
+
+    Rejected with a diagnostic: a declined tag whose decomposition has no
+    body or more than one block, which can't be cloned in place.
+  }];
+}
+
 def ConvertShardyBreaksPass
     : Pass<"distributed-convert-shardy-breaks", "::mlir::ModuleOp"> {
   let summary = "Turns Shardy reshards and propagation barriers into reshard "

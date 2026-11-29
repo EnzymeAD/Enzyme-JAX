@@ -3,6 +3,7 @@
 #include "src/enzyme_ad/jax/Utils.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Utils/IndexingUtils.h"
 #include "mlir/IR/AttrTypeSubElements.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Transforms/RegionUtils.h"
@@ -961,6 +962,24 @@ Value buildRelayout(OpBuilder &builder, Location loc, Value tensor,
   Value transposed = builder.create<stablehlo::TransposeOp>(
       loc, RankedTensorType::get(transposedShape, elem), split, permutation);
   return builder.create<stablehlo::ReshapeOp>(loc, type, transposed);
+}
+
+Value transposeBy(OpBuilder &builder, Location loc, Value value,
+                  ArrayRef<int64_t> permutation) {
+  if (isIdentityPermutation(permutation))
+    return value;
+  auto type = cast<RankedTensorType>(value.getType());
+  return builder.create<stablehlo::TransposeOp>(
+      loc, type.clone(applyPermutation(type.getShape(), permutation)), value,
+      builder.getDenseI64ArrayAttr(permutation));
+}
+
+Value reshapeTo(OpBuilder &builder, Location loc, Value value,
+                ArrayRef<int64_t> shape) {
+  auto type = cast<RankedTensorType>(value.getType());
+  if (type.getShape() == shape)
+    return value;
+  return builder.create<stablehlo::ReshapeOp>(loc, type.clone(shape), value);
 }
 
 } // namespace mlir::enzyme::distributed

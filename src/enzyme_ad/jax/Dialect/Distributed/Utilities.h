@@ -409,6 +409,17 @@ buildKernelBodyModule(DistributedKernelOp kernelOp);
 ::mlir::LogicalResult spliceKernelBodyModule(DistributedKernelOp kernelOp,
                                              ::mlir::ModuleOp patchedModule);
 
+// Transposes `value` so that result dimension i is its dimension
+// permutation[i]; returns `value` itself for the identity permutation.
+::mlir::Value transposeBy(::mlir::OpBuilder &builder, ::mlir::Location loc,
+                          ::mlir::Value value,
+                          ::llvm::ArrayRef<int64_t> permutation);
+
+// Reshapes `value` to `shape`; returns `value` itself when it already has
+// that shape.
+::mlir::Value reshapeTo(::mlir::OpBuilder &builder, ::mlir::Location loc,
+                        ::mlir::Value value, ::llvm::ArrayRef<int64_t> shape);
+
 } // namespace mlir::enzyme::distributed
 
 #endif // ENZYME_AD_JAX_DIALECT_DISTRIBUTED_UTILITIES_H

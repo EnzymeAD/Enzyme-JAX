@@ -39,14 +39,6 @@ int64_t getIntParam(DictionaryAttr params, StringRef name) {
   return value ? value.getInt() : 0;
 }
 
-DictionaryAttr getStencilParams(MLIRContext *context, int64_t radius,
-                                int64_t steps) {
-  Builder builder(context);
-  return builder.getDictionaryAttr(
-      {builder.getNamedAttr(kRadius, builder.getI64IntegerAttr(radius)),
-       builder.getNamedAttr(kSteps, builder.getI64IntegerAttr(steps))});
-}
-
 // The number of spatial dimensions: the kernel's rank, or with no kernel
 // (roles that `verify` rejects) the data's.
 int64_t getSpatialRank(OperatorAxesAttr roles) {
@@ -98,11 +90,7 @@ LogicalResult stencilVerify(const GrammarVerifyInput &input) {
                    [&](Type type) { return type != element; }))
     return input.emitError()
            << "a stencil's data, kernel and output have one element type";
-  // The element types a convolution takes: integers, floats and complex
-  // floats.
-  auto complex = dyn_cast<ComplexType>(element);
-  if (complex ? !isa<FloatType>(complex.getElementType())
-              : !isa<IntegerType, FloatType>(element))
+  if (!isStencilElementType(element))
     return input.emitError() << "a stencil's elements are integers, floats or "
                                 "complex floats, found "
                              << element;
@@ -707,6 +695,22 @@ SmallVector<SmallVector<unsigned>> tblockTies(GrammarTermOp term,
 }
 
 } // namespace
+
+// The element types a convolution takes: integers, floats and complex
+// floats.
+bool isStencilElementType(Type element) {
+  if (auto complex = dyn_cast<ComplexType>(element))
+    return isa<FloatType>(complex.getElementType());
+  return isa<IntegerType, FloatType>(element);
+}
+
+DictionaryAttr getStencilParams(MLIRContext *context, int64_t radius,
+                                int64_t steps) {
+  Builder builder(context);
+  return builder.getDictionaryAttr(
+      {builder.getNamedAttr(kRadius, builder.getI64IntegerAttr(radius)),
+       builder.getNamedAttr(kSteps, builder.getI64IntegerAttr(steps))});
+}
 
 void registerStencilKind(GrammarRegistry &registry) {
   GrammarKindEntry entry{stencilSignature, stencilPeelBatch, stencilVerify};

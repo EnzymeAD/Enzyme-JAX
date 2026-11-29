@@ -333,26 +333,6 @@ Boundary getBoundary(const TensorAssignment &tensor, const TermMesh &mesh,
   return boundary;
 }
 
-Value reshapeTo(OpBuilder &builder, Location loc, Value value,
-                ArrayRef<int64_t> shape) {
-  auto type = cast<RankedTensorType>(value.getType());
-  if (type.getShape() == shape)
-    return value;
-  return builder.create<stablehlo::ReshapeOp>(loc, type.clone(shape), value);
-}
-
-Value transposeBy(OpBuilder &builder, Location loc, Value value,
-                  ArrayRef<int64_t> permutation) {
-  if (llvm::is_sorted(permutation))
-    return value;
-  auto type = cast<RankedTensorType>(value.getType());
-  SmallVector<int64_t> shape;
-  for (int64_t source : permutation)
-    shape.push_back(type.getDimSize(source));
-  return builder.create<stablehlo::TransposeOp>(
-      loc, type.clone(shape), value, builder.getDenseI64ArrayAttr(permutation));
-}
-
 // Turns the partition id argument at `position` of a lowered term
 // (lowerTermPerDevice) back into a stablehlo.partition_id at the start of its
 // body: @main passes the per-device entry only the local tiles, and each

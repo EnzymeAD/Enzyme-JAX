@@ -45,9 +45,23 @@ DictionaryAttr getSortParams(MLIRContext *context, bool descending,
 // Registers the `stencil` kind and its `tblock` rule (Stencil.cpp).
 void registerStencilKind(GrammarRegistry &registry);
 
+// The params of a stencil of `radius` applied `steps` times (Stencil.cpp).
+DictionaryAttr getStencilParams(MLIRContext *context, int64_t radius,
+                                int64_t steps);
+
+// Whether a stencil computes on elements of `element` type (Stencil.cpp).
+bool isStencilElementType(Type element);
+
 // Registers the scan family, `scan`, `scan_total` and `scan_combine`, and
 // the scan `block` rule (Scan.cpp).
 void registerScanKinds(GrammarRegistry &registry);
+
+// The params of the scan family over the add or affine monoid; `exclusive`
+// applies to `scan` only (Scan.cpp).
+DictionaryAttr getScanParams(MLIRContext *context, bool affine, bool exclusive);
+
+// Whether the scan family computes on elements of `type` (Scan.cpp).
+bool isScannable(Type type);
 
 // Registers the `relayout` kind (Relayout.cpp).
 void registerRelayoutKind(GrammarRegistry &registry);

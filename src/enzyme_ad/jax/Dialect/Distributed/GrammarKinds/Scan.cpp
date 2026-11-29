@@ -45,17 +45,6 @@ bool isExclusive(DictionaryAttr params) {
   return exclusive && exclusive.getValue();
 }
 
-DictionaryAttr getScanParams(MLIRContext *context, bool affine,
-                             bool exclusive) {
-  Builder builder(context);
-  SmallVector<NamedAttribute> params{builder.getNamedAttr(
-      kMonoid, builder.getStringAttr(affine ? "affine" : "add"))};
-  if (exclusive)
-    params.push_back(
-        builder.getNamedAttr(kExclusive, builder.getBoolAttr(true)));
-  return builder.getDictionaryAttr(params);
-}
-
 ArrayRef<sdy::DimMappingAttr> getDims(OperatorAxesAttr roles, bool isOutput,
                                       int64_t position) {
   return roles.getMappings(isOutput)[position].getDimMappings();
@@ -113,14 +102,6 @@ PeeledBatch scanPeelBatch(ScanKind kind, OperatorAxesAttr roles,
                           DictionaryAttr params) {
   return peelTrailingBatch(roles, params,
                            ownDimensions(kind, isAffine(params)));
-}
-
-// The element types whose identities the lowering can build (buildSplat).
-// Neither monoid compares elements, so complex ones scan as well.
-bool isScannable(Type type) {
-  if (auto complex = dyn_cast<ComplexType>(type))
-    return isa<FloatType>(complex.getElementType());
-  return isa<IntegerType, FloatType>(type);
 }
 
 // Checks shared by the family: params, positions, element types, and that
@@ -608,6 +589,25 @@ void registerScanFamilyKind(GrammarRegistry &registry, StringRef name,
 }
 
 } // namespace
+
+// The element types whose identities the lowering can build (buildSplat).
+// Neither monoid compares elements, so complex ones scan as well.
+bool isScannable(Type type) {
+  if (auto complex = dyn_cast<ComplexType>(type))
+    return isa<FloatType>(complex.getElementType());
+  return isa<IntegerType, FloatType>(type);
+}
+
+DictionaryAttr getScanParams(MLIRContext *context, bool affine,
+                             bool exclusive) {
+  Builder builder(context);
+  SmallVector<NamedAttribute> params{builder.getNamedAttr(
+      kMonoid, builder.getStringAttr(affine ? "affine" : "add"))};
+  if (exclusive)
+    params.push_back(
+        builder.getNamedAttr(kExclusive, builder.getBoolAttr(true)));
+  return builder.getDictionaryAttr(params);
+}
 
 void registerScanKinds(GrammarRegistry &registry) {
   registerScanFamilyKind(registry, "scan", ScanKind::Scan);
