@@ -130,4 +130,11 @@ def TesseraApplyPDLPass : Pass<"tessera-apply-pdl", "ModuleOp"> {
   ];
 }
 
+def TesseraGPUOffloadingPass : Pass<"tessera-gpu-offloading", "ModuleOp"> {
+  let summary = "Handle data movement operations to make GPU kernel offloading feasible";
+  let dependentDialects = [
+    "enzyme::tessera::TesseraDialect"
+  ];
+}
+
 #endif // ENZYME_AD_JAX_TESSERA_PASSES
