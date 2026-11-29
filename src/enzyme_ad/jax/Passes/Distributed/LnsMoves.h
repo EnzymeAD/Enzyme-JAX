@@ -136,7 +136,9 @@ struct Heuristics {
 };
 
 // Per step of `order`, the seconds of its kernel events in `events`: a
-// kernel's one event, or a unit's dft and twiddle terms. An edge has 0, and so
+// kernel's one event, a unit's dft and twiddle terms, or a communicating term
+// kernel's runs and glue kernels. A term kernel's communication pieces are not
+// counted; their time goes to blame through eventOwners. An edge has 0, and so
 // does `end`, whose kernel event takes no time.
 std::vector<double> kernelSecondsByStep(const ProgramOrder &order,
                                         const EventList &events);

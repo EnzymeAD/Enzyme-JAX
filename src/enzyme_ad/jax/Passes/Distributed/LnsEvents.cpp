@@ -253,7 +253,8 @@ namespace {
 
 // Builds the events step by step, keeping each step's output events per
 // result: the events a reader of that result waits on. Every result of a
-// kernel is read after its last event, and of a unit after its last term's
+// kernel is read after its last event, of a term kernel with pieces after its
+// own output's events (addTermPieces), and of a unit after its last term's
 // output events in a chain-shaped plan; each result of a unit whose terms name
 // their reads is read after its own output end (addUnitTerms). An edge's result
 // is read after its last step, and an identity edge's after what it reads.
@@ -359,24 +360,39 @@ private:
     return inputs;
   }
 
-  // Whether `entry` is a kind term whose recorded cut holds a collective or a
-  // communication op, whose events are its pieces (addTermPieces). Any other
-  // kind term is one kernel event: a cut of one run at the term's price.
-  static bool hasPieceEvents(const CostCache::UnitEntry::Term &entry) {
-    return entry.cut &&
-           llvm::any_of(
-               entry.cut->pieces, [](const CostCache::UnitEntry::Piece &piece) {
-                 return piece.kind != CostCache::UnitEntry::Piece::Kind::Run;
-               });
+  // Whether `cut`, a kind term's recorded cut or a term kernel's pieces
+  // (KernelCost::pieces), holds a collective or a communication op, so that
+  // its events are its pieces (addTermPieces). A kind term or a kernel without
+  // such a cut is one kernel event: a cut of one run at its price.
+  static bool
+  hasPieceEvents(const std::shared_ptr<const CostCache::UnitEntry::Cut> &cut) {
+    return cut && llvm::any_of(cut->pieces,
+                               [](const CostCache::UnitEntry::Piece &piece) {
+                                 return piece.kind !=
+                                        CostCache::UnitEntry::Piece::Kind::Run;
+                               });
   }
 
-  // The events of term `term` of the unit at `step`, a kind term whose cut
-  // communicates (hasPieceEvents), whose inputs are read after `inputs`.
-  // Returns the events a reader of the term's outputs waits on.
+  // The events in `outputs` in order, without repeats.
+  static SmallVector<unsigned>
+  joinEvents(ArrayRef<SmallVector<unsigned>> outputs) {
+    SmallVector<unsigned> events;
+    for (ArrayRef<unsigned> output : outputs)
+      for (unsigned event : output)
+        if (!llvm::is_contained(events, event))
+          events.push_back(event);
+    return events;
+  }
+
+  // The events of `cut`, whose events are its pieces (hasPieceEvents): term
+  // `term` of the unit at `step`, or with no term the term kernel at `step`.
+  // Its input `i` is read after `inputEvents(i)`: a term's input, or a term
+  // kernel's operand. Returns, per output of the cut, the events a reader of
+  // it waits on.
   //
-  // - Reads. Each piece waits on what it reads: `inputs` for a term input, an
-  //   earlier piece's events for its result, nothing for the partition id or
-  //   a copied op, which the piece computes itself.
+  // - Reads. Each piece waits on what it reads: its input's events for an
+  //   input, an earlier piece's events for its result, nothing for the
+  //   partition id or a copied op, which the piece computes itself.
   // - Events. A run is a kernel event of its own latency and bytes. A
   //   collective is its plan's steps, and a communication op its one step,
   //   after a kernel event of no time joining what it reads when that is
@@ -387,17 +403,20 @@ private:
   //   sum.
   //
   // A sparse plan's term records its reads without saying which input each
-  // feeds, so every term input waits on all of them; a chain's term has one.
-  SmallVector<unsigned> addTermPieces(unsigned step, unsigned term,
-                                      const CostCache::UnitEntry::Cut &cut,
-                                      ArrayRef<unsigned> inputs) {
+  // feeds, so a unit passes the same events for every term input; a chain's
+  // term has one. A term kernel's operands each wait on their own producer,
+  // so a piece waits only on the operands it reads.
+  SmallVector<SmallVector<unsigned>>
+  addTermPieces(unsigned step, std::optional<unsigned> term,
+                const CostCache::UnitEntry::Cut &cut,
+                function_ref<ArrayRef<unsigned>(unsigned)> inputEvents) {
     using Read = CostCache::UnitEntry::Piece::Read;
     // Per piece so far, the events a reader of its results waits on.
     SmallVector<SmallVector<unsigned>> pieceOutputs;
     auto eventsOf = [&](const Read &read) -> SmallVector<unsigned> {
       switch (read.kind) {
       case Read::Kind::TermInput:
-        return SmallVector<unsigned>(inputs);
+        return SmallVector<unsigned>(inputEvents(read.index));
       case Read::Kind::PieceOutput:
         assert(read.index < pieceOutputs.size() &&
                "a piece reads earlier pieces");
@@ -437,13 +456,31 @@ private:
       pieceOutputs.push_back(
           addChain(step, term, piece.steps, std::move(waits), index));
     }
-    // A later relayout term reads each output through addChain, which takes
-    // one supplier, so each output must be made by one event.
+    // A later relayout term, or an edge reading a term kernel's result, reads
+    // each output through addChain, which takes one supplier, so each output
+    // is made by at most one event. An output made by none passes through a
+    // program input, as a term kernel that yields its own argument does, or
+    // comes from a collective with an empty plan that reads only program
+    // inputs.
+    SmallVector<SmallVector<unsigned>> outputEvents =
+        llvm::map_to_vector(cut.outputs, eventsOf);
     assert(llvm::all_of(
-               cut.outputs,
-               [&](const Read &read) { return eventsOf(read).size() == 1; }) &&
-           "each term output is one event");
-    return eventsOfAll(cut.outputs);
+               outputEvents,
+               [](ArrayRef<unsigned> events) { return events.size() <= 1; }) &&
+           "each output is at most one event");
+    return outputEvents;
+  }
+
+  // The kernel operands' events of the kernel at `step`: per operand, its
+  // producer result's output events; none for a program input.
+  SmallVector<SmallVector<unsigned>>
+  operandEvents(const ProgramOrder::Step &step) const {
+    return llvm::map_to_vector(step.operandInputs, [&](unsigned input) {
+      const Producer &producer = step.inputs[input];
+      if (producer.isProgramInput())
+        return SmallVector<unsigned>();
+      return outputs[*producer.step][producer.result];
+    });
   }
 
   std::optional<std::string> addKernel(unsigned index,
@@ -455,6 +492,15 @@ private:
              " can't be priced: " + part.cost.rejection;
     assert(part.touchedBytes && "a kernel's local types are static and sized");
     double bytes = *part.touchedBytes;
+    if (hasPieceEvents(part.cost.pieces)) {
+      SmallVector<SmallVector<unsigned>> operands = operandEvents(step);
+      outputs.push_back(
+          addTermPieces(index, std::nullopt, *part.cost.pieces,
+                        [&](unsigned operand) -> ArrayRef<unsigned> {
+                          return operands[operand];
+                        }));
+      return std::nullopt;
+    }
     if (!part.cost.unit) {
       addOutputs(step, {addEvent(index, std::nullopt,
                                  KernelEvent{*part.cost.latency, bytes,
@@ -475,8 +521,10 @@ private:
         inputs = addChain(index, term, entry.steps, std::move(inputs));
         continue;
       }
-      if (hasPieceEvents(entry)) {
-        inputs = addTermPieces(index, term, *entry.cut, inputs);
+      if (hasPieceEvents(entry.cut)) {
+        inputs = joinEvents(addTermPieces(
+            index, term, *entry.cut,
+            [&](unsigned) -> ArrayRef<unsigned> { return inputs; }));
         continue;
       }
       inputs = {addEvent(index, term,
@@ -527,8 +575,10 @@ private:
             addChain(index, term, entry.steps, std::move(waits)));
         continue;
       }
-      if (hasPieceEvents(entry)) {
-        termOutputs.push_back(addTermPieces(index, term, *entry.cut, waits));
+      if (hasPieceEvents(entry.cut)) {
+        termOutputs.push_back(joinEvents(addTermPieces(
+            index, term, *entry.cut,
+            [&](unsigned) -> ArrayRef<unsigned> { return waits; })));
         continue;
       }
       termOutputs.push_back({addEvent(

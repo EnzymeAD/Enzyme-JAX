@@ -102,7 +102,7 @@ struct KernelEvent {
   double seconds;
   // The kernel's per-device operand and result bytes. A unit's dft and
   // twiddle terms, or a guide plan's runs, are each charged the whole unit
-  // kernel's; a piece of a communicating term its own run's.
+  // kernel's; a piece of a communicating term or term kernel its own run's.
   double touchedBytes;
   // The events whose outputs it reads, in its step's input order; none for
   // program inputs.
@@ -174,8 +174,9 @@ struct Event {
   // (CostCache::UnitEntry::terms).
   std::optional<unsigned> term;
   std::variant<KernelEvent, CommEvent> body;
-  // For a communicating kind term, the index of its piece the event is part
-  // of (CostCache::UnitEntry::Cut::pieces).
+  // For a communicating kind term, or a term kernel whose term communicates
+  // (KernelCost::pieces), the index of its piece the event is part of
+  // (CostCache::UnitEntry::Cut::pieces).
   std::optional<unsigned> piece = {};
   // The digits it can be chunked along. boundEvents leaves them empty, and
   // assignCarries (ChunkClasses.h) fills them.
@@ -215,7 +216,10 @@ double roundsOnAxis(const Machine &machine, const CommEvent &comm,
 // program `order` was built from, read as leafParts reads them, with units
 // priced under a fixed, guide or sparse plan, and `machine` is built from the
 // same module. Each kernel and edge step expands as follows:
-//  - a kernel: one kernel event;
+//  - a kernel: one kernel event, except a term kernel whose term communicates
+//    (KernelCost::pieces): its pieces as a unit's kind term's below, with no
+//    term. Each piece waits only on the operands it reads, and each result
+//    is read after its own output's events;
 //  - a unit: its plan's terms in order, kind terms (a guide plan's runs) as
 //    kernel events except as below, and relayout terms as their plans' steps.
 //    Under a fixed or guide plan each term reads the one before; under a sparse

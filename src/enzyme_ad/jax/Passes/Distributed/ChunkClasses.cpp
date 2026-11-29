@@ -836,13 +836,16 @@ public:
                                      const ProgramOrder::Step &step) {
     switch (step.kind) {
     case ProgramOrder::Step::Kind::Kernel: {
+      // A piece of a communicating term, a unit's or a term kernel's, is not
+      // chunked alone: ChunkPricer prices a chunk by op and term, which can't
+      // tell its pieces apart.
+      if (event.piece)
+        return {};
       const KernelPart &part = kernelPart(step.op);
       if (!part.cost.unit)
         return memoized(kernelChunks, step.op,
                         [&] { return ordinaryKernelChunks(part); });
-      // A piece of a communicating term is not chunked alone: the term's
-      // chunks are read for the term as a whole.
-      if (!event.term || event.piece)
+      if (!event.term)
         return {};
       return unitTermChunks(part, *event.term, event.step);
     }

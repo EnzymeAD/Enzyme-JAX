@@ -7,14 +7,14 @@
 
 // classes_held_swap: a term kernel of a srt_swap of 2 x 4 whose swapped
 // dimension (logical axis 0) is held, so its base case all-gathers the
-// partner half. The all-gather leaves the batch dimension (logical axis 1)
-// where it is, so the kernel carries axis 1 whole. Its time is mostly the
-// all-gather's latency, which every chunk pays in full, so its time over 4 is
-// far from the query at the chunk.
+// partner half. Its events are its pieces, which carry nothing: a piece is
+// not chunked alone, so no chunk of it is priced.
 // CHECK-LABEL: remark: events{{$}}
-// CHECK-NEXT: event 0: kernel step 0 {{.*}} carries [1@1x4]{{$}}
+// CHECK-NEXT: event 0: all-gather step 0 piece 0 {{.*}} carries []{{$}}
+// CHECK-NEXT: event 1: kernel step 0 piece 1 {{.*}} carries []{{$}}
+// CHECK-NEXT: event 2: kernel step 0 piece 2 {{.*}} carries []{{$}}
 // PRICES-LABEL: remark: chunk prices
-// PRICES-NEXT: event 0 1@1x4: kernel over-k {{[0-9.e+-]+}} query {{[0-9.e+-]+}} differs{{$}}
+// PRICES-NOT: {{^  event [0-9]+ }}
 module {
   %a_axis = distributed.LogicalMeshAxes 2 : <2>
   %a = axis.factor %a_axis : !distributed.logical_mesh_axis<2><2, 1>
