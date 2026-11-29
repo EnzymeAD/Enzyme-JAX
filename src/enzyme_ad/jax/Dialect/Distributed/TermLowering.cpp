@@ -306,7 +306,8 @@ FailureOr<LoweredTerm> emitOnScratch(
     PhysicalMeshOp mesh, ArrayRef<MeshDigit> digits, TypeRange localInputTypes,
     Location loc,
     function_ref<FailureOr<SmallVector<Value>>(LoweringContext &, ValueRange)>
-        emit) {
+        emit,
+    bool emitDeviceIds) {
   MLIRContext *context = mesh.getContext();
   context->getOrLoadDialect<stablehlo::StablehloDialect>();
   context->getOrLoadDialect<func::FuncDialect>();
@@ -325,7 +326,7 @@ FailureOr<LoweredTerm> emitOnScratch(
   LoweringContext lowering{
       builder, loc,
       decodeDeviceCoordinates(builder, loc, digits, getPhysicalAxes(mesh)),
-      mesh};
+      mesh, emitDeviceIds};
   [[maybe_unused]] Operation *partitionId = &body->front();
   Operation *lastSetupOp = &body->back();
   FailureOr<SmallVector<Value>> outputs = emit(lowering, body->getArguments());
@@ -341,11 +342,10 @@ FailureOr<LoweredTerm> emitOnScratch(
   return term;
 }
 
-FailureOr<LoweredTerm> lowerTermPerDevice(const GrammarKindEntry &entry,
-                                          Operation *op,
-                                          const TermAssignment &assignment,
-                                          PhysicalMeshOp mesh,
-                                          const TermGlue *glue) {
+FailureOr<LoweredTerm>
+lowerTermPerDevice(const GrammarKindEntry &entry, Operation *op,
+                   const TermAssignment &assignment, PhysicalMeshOp mesh,
+                   const TermGlue *glue, bool emitDeviceIds) {
   auto [inputElementTypes, outputElementTypes] = getElementTypes(op);
   SmallVector<Type> inputTypes;
   for (auto [tensor, elementType] :
@@ -378,9 +378,9 @@ FailureOr<LoweredTerm> lowerTermPerDevice(const GrammarKindEntry &entry,
   };
   FailureOr<LoweredTerm> term =
       glue ? emitOnScratch(mesh, assignment.mesh.digits, glue->inputTypes,
-                           op->getLoc(), lowerGlued)
+                           op->getLoc(), lowerGlued, emitDeviceIds)
            : emitOnScratch(mesh, assignment.mesh.digits, inputTypes,
-                           op->getLoc(), lowerTerm);
+                           op->getLoc(), lowerTerm, emitDeviceIds);
   if (failed(term))
     return failure();
   assert((glue || hasLocalOutputTypes(*term, assignment, outputElementTypes)) &&

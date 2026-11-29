@@ -1708,7 +1708,8 @@ private:
       glue.inputTypes.push_back(getLocalType(
           tensor, cast<RankedTensorType>(operand.getType()).getElementType()));
     FailureOr<LoweredTerm> lowered =
-        lowerTermPerDevice(*term.entry, term.op, term.assignment, mesh, &glue);
+        lowerTermPerDevice(*term.entry, term.op, term.assignment, mesh, &glue,
+                           /*emitDeviceIds=*/true);
     if (failed(lowered))
       return failure();
     return cutAtCollectives(std::move(*lowered));
@@ -1735,7 +1736,8 @@ private:
     const RewrittenOp *term = llvm::find_if(
         ops, [](const RewrittenOp &op) { return isa<TermOp>(op.op); });
     FailureOr<LoweredTerm> lowered =
-        lowerTermPerDevice(*term->entry, term->op, term->assignment, mesh);
+        lowerTermPerDevice(*term->entry, term->op, term->assignment, mesh,
+                           /*glue=*/nullptr, /*emitDeviceIds=*/true);
     if (failed(lowered))
       return failure();
     TermPieces pieces = cutAtCollectives(std::move(*lowered));

@@ -44,11 +44,14 @@ struct LoweredTerm {
 //   holds a copy of it.
 // - `digits` are the mesh digits the device coordinates are decoded for.
 // - `loc` is the location of every scratch op and error.
+// - `emitDeviceIds` is LoweringContext::emitDeviceIds: true only for a
+//   lowering that runs.
 FailureOr<LoweredTerm> emitOnScratch(
     PhysicalMeshOp mesh, ArrayRef<MeshDigit> digits, TypeRange localInputTypes,
     Location loc,
     function_ref<FailureOr<SmallVector<Value>>(LoweringContext &, ValueRange)>
-        emit);
+        emit,
+    bool emitDeviceIds = false);
 
 // Local code emitted in the same function as a term, before or after it: the
 // glue of a term kernel. Sharing the function lets a LocalTile continue
@@ -71,12 +74,12 @@ struct TermGlue {
 // - `mesh` is the assignment's mesh.
 // - With `glue`, the function takes `glue->inputTypes` and returns what
 //   `glue->after` returns, the term emitted between the two.
+// - `emitDeviceIds` is as for emitOnScratch.
 // - Fails, with errors emitted, when `lower` or the glue does.
-FailureOr<LoweredTerm> lowerTermPerDevice(const GrammarKindEntry &entry,
-                                          Operation *op,
-                                          const TermAssignment &assignment,
-                                          PhysicalMeshOp mesh,
-                                          const TermGlue *glue = nullptr);
+FailureOr<LoweredTerm>
+lowerTermPerDevice(const GrammarKindEntry &entry, Operation *op,
+                   const TermAssignment &assignment, PhysicalMeshOp mesh,
+                   const TermGlue *glue = nullptr, bool emitDeviceIds = false);
 
 // Where a value a piece reads, or a term output, comes from.
 struct TermInputSource {

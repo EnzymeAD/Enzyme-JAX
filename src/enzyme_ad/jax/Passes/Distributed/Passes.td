@@ -1452,13 +1452,18 @@ def LowerGrammarTermPass
       manual program, and the results leave the same way. Arguments and results
       of `@main` are replicated, so XLA does the slicing and gathering.
 
-    The pass registers the kinds `test_scale` (parts read off its lowering)
-    and `test_negate` (hand-written parts) for exercising the harness. Every
-    kind is lowered by its base case; `print-parts` prints its parts, the
+    enzymexlamlir-opt registers the test kinds `test_scale` (parts read off
+    its lowering), `test_negate` (hand-written parts) and `test_shift` (a
+    cyclic shift, which communicates) for exercising the harness. Every kind
+    is lowered by its base case; `print-parts` prints its parts, the
     hand-written ones when it has them and otherwise those read off its
     lowering (partsOf). The PhysicalMesh is erased from the output unless the
     lowering left other distributed ops, such as the collectives of a relayout
     or a held srt_swap, which `lower-collectives` lowers to StableHLO.
+
+    The lowering builds device ids for the StableHLO communication its base
+    case emits, and the pass fails unless each such op's ids agree with its
+    `distributed.communication` summary (checkCommunicationIds).
 
     A term also carrying `distributed.term_chunk` (see parseChunk) is lowered
     as one chunk `j` of `k` along the digit the attribute names on each
@@ -1485,7 +1490,9 @@ def LowerGrammarTermPass
            "`lowering` adds one to every output of the lowering; `part` "
            "alters the first part (a kernel's result shape, or a "
            "collective's payload), and `drop-part` drops the last part, "
-           "before check-parts compares them">,
+           "before check-parts compares them; `communication-ids` retargets "
+           "the first communication op's first pair across a digit its "
+           "summary doesn't declare, before its ids are checked">,
     Option<"exposeReplicas", "expose-replicas", "bool", "false",
            "Give each output of @main a leading dimension over the mesh "
            "digits the output doesn't hold, so every replica's copy is "

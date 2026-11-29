@@ -1,5 +1,6 @@
 #include "GrammarRegistry.h"
 
+#include "LoweredCommunication.h"
 #include "TermLowering.h"
 #include "Utilities.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -94,6 +95,8 @@ std::string printPart(const Part &part) {
        << describeNormalizedCollective(*collective);
     return text;
   }
+  if (auto *communication = std::get_if<Part::Communication>(&part.content))
+    return "part communication " + describeCommunication(*communication);
   const auto &kernel = std::get<Part::Kernel>(part.content);
   auto printTypes = [&](ArrayRef<SmallVector<int64_t>> shapes,
                         ArrayRef<Type> elementTypes) {
@@ -379,6 +382,10 @@ readParts(iterator_range<Block::iterator> emitted,
       if (!normal)
         return mlir::emitError(loc) << reason;
       parts.push_back(Part{std::move(*normal)});
+    } else if (emittedOp.hasAttr(kCommunicationAttrName)) {
+      assert(!hasDeviceIds(&emittedOp) &&
+             "parts are read off pricing lowerings, which build no ids");
+      parts.push_back(Part{makeCommunicationPart(&emittedOp)});
     } else if (isa_and_nonnull<stablehlo::StablehloDialect>(
                    emittedOp.getDialect())) {
       parts.push_back(Part{makeKernelFromOp(emittedOp)});

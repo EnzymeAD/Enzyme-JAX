@@ -17,7 +17,7 @@
 // MUTATED-NEXT: stablehlo.add %[[NEGATED]], %[[ONE]]
 // PART: error: part 0 differs from the lowering: kernel stablehlo.negate with different shapes
 // NEEDS: error: mutate=part needs check-parts
-// BOGUS: error: mutate must be `lowering`, `part` or `drop-part`, found `bogus`
+// BOGUS: error: mutate must be `lowering`, `part`, `drop-part` or `communication-ids`, found `bogus`
 !a8 = !distributed.logical_mesh_axis<8>
 !a4 = !distributed.logical_mesh_axis<4>
 !f8 = !axis.axis_factor<!a8, 8, 1>

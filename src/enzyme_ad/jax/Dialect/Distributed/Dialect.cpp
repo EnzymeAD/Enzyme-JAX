@@ -7,6 +7,7 @@
 #include "Dialect.h"
 #include "GrammarKinds/GrammarKinds.h"
 #include "GrammarRegistry.h"
+#include "LoweredCommunication.h"
 #include "LoweringSearch/Charges.h"
 #include "LoweringSearch/Legality.h"
 #include "LoweringSearch/Structure.h"
@@ -252,7 +253,8 @@ static mlir::LogicalResult verifySlotConflicts(mlir::Operation *op,
 // - distributed.sharding_choice, which must be a ShardingChoiceAttr;
 // - distributed.slot_conflicts, which must list ordered slot pairs of a
 //   kernel's partitioning axes;
-// - distributed.chunk, whose form verifyChunkAttribute checks.
+// - distributed.chunk, whose form verifyChunkAttribute checks;
+// - distributed.communication, whose form verifyCommunicationAttribute checks.
 mlir::LogicalResult
 mlir::enzyme::distributed::DistributedDialect::verifyOperationAttribute(
     Operation *op, NamedAttribute attribute) {
@@ -264,6 +266,8 @@ mlir::enzyme::distributed::DistributedDialect::verifyOperationAttribute(
     return verifySlotConflicts(op, attribute.getValue());
   if (attribute.getName() == kChunkAttrName)
     return verifyChunkAttribute(op, attribute.getValue());
+  if (attribute.getName() == kCommunicationAttrName)
+    return verifyCommunicationAttribute(op, attribute.getValue());
   if (attribute.getName() != kLatencyAttrName)
     return success();
   auto latency = dyn_cast<FloatAttr>(attribute.getValue());

@@ -1,6 +1,7 @@
 #ifndef ENZYME_AD_JAX_DIALECT_DISTRIBUTED_GRAMMAR_REGISTRY_H
 #define ENZYME_AD_JAX_DIALECT_DISTRIBUTED_GRAMMAR_REGISTRY_H
 
+#include "CollectiveCost.h"
 #include "DerivationIR.h"
 #include "Dialect.h"
 #include "NormalizedCollective.h"
@@ -287,6 +288,30 @@ struct MeshDigit {
   }
 };
 
+// A mesh digit a lowered communication op crosses, with the fraction of the
+// mesh's devices whose coordinate on it changes.
+struct CrossedDigit {
+  MeshDigit digit;
+  double share;
+};
+
+// What a StableHLO communication op that a base case emits sends, declared by
+// the helper that builds it (LoweredCommunication.h). Pricing reads only this,
+// never the op's device ids.
+//
+// The fields are the permute pattern's: a digit is crossed when a device's
+// coordinate on it changes. Other patterns would give the digits a meaning of
+// their own.
+struct CommunicationSummary {
+  // Only Permute has a helper.
+  PrimitiveKind pattern;
+  // Real mesh digits; a shift lists its group major first.
+  SmallVector<CrossedDigit> digits;
+  // Per device.
+  int64_t bytesIn;
+  int64_t bytesOut;
+};
+
 // The mesh a term is assigned on: a PhysicalMesh symbol and digits covering
 // each of its physical axes whole, in physical axis order and major-first
 // within an axis. A digit that no tensor holds is unheld everywhere (every
@@ -442,6 +467,10 @@ struct LoweringContext {
   // op may sit in a function with no mesh symbol in scope (a plan's
   // materialized terms).
   PhysicalMeshOp mesh;
+  // Whether communication helpers (LoweredCommunication.h) build device ids.
+  // Only a lowering that runs sets it; pricing lowerings leave ids out, since
+  // nothing priced reads them and the table grows with the device count.
+  bool emitDeviceIds = false;
 };
 
 // One priced piece of a base case's cost.
@@ -460,13 +489,23 @@ struct Part {
     // dimensions, an iota's dimension).
     DictionaryAttr attributes;
   };
-  std::variant<Kernel, NormalizedCollective> content;
+  // A StableHLO communication op a helper emitted, priced from its summary
+  // alone (LoweredCommunication.h).
+  struct Communication {
+    // The op's name.
+    std::string kind;
+    SmallVector<Type> operandTypes;
+    SmallVector<Type> resultTypes;
+    CommunicationSummary summary;
+  };
+  std::variant<Kernel, NormalizedCollective, Communication> content;
 };
 
 // One line per kernel part: its op name, operand and result types, and
 // attributes, which together are everything its price depends on. A
 // collective prints `part collective` with its element width, followed by its
-// normal form on the lines after.
+// normal form on the lines after. A communication op prints `part
+// communication` and describeCommunication's text.
 std::string printPart(const Part &part);
 
 // What a kind's `verify` checks, independent of which op carries the term.
@@ -618,9 +657,8 @@ SmallVector<AxisShardingType> shardingTypesOf(const GrammarKindEntry &entry,
 
 // Reads parts off lowering. Lowers `op` (a program op or a GrammarTermOp) with
 // `entry.lower` into scratch IR on local-typed inputs, in a module holding a
-// copy of the assignment's PhysicalMesh. Returns a Kernel per emitted StableHLO
-// op and the normal form of each distributed collective emitted; other ops
-// (axis values, awaits) aren't priced.
+// copy of the assignment's PhysicalMesh. Returns what readParts reads off the
+// emitted ops.
 //
 // A `lower` read this way must emit atomic collectives (each one a single
 // DistributedCollective with its one DistributedAwait), since each is priced as
@@ -633,9 +671,10 @@ FailureOr<SmallVector<Part, 4>>
 partsByLowering(const GrammarKindEntry &entry, Operation *op,
                 const TermAssignment &assignment);
 
-// The parts of the ops a `lower` emitted, in order: a Kernel per StableHLO op
-// and the normal form of each distributed collective; other ops (axis values,
-// awaits) aren't priced. A collective that can't be normalized fails with an
+// The parts of the ops a `lower` emitted, in order: a Communication per op
+// carrying a communication summary, a Kernel per other StableHLO op and the
+// normal form of each distributed collective; other ops (axis values, awaits)
+// aren't priced. A collective that can't be normalized fails with an
 // error at `loc` giving the reason.
 FailureOr<SmallVector<Part, 4>>
 readParts(iterator_range<Block::iterator> emitted,

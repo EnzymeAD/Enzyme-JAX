@@ -25,6 +25,7 @@
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/ChunkAxis.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/LoweredCommunication.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/TermLowering.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ChunkClasses.h"
@@ -42,118 +43,10 @@ constexpr StringLiteral kAssignmentAttrName = "distributed.term_assignment";
 constexpr StringLiteral kChunkAttrName = "distributed.term_chunk";
 constexpr StringLiteral kPerDeviceEntryName = "main_per_device";
 
-//===----------------------------------------------------------------------===//
-// The test kinds
-//===----------------------------------------------------------------------===//
-
-constexpr StringLiteral kScaleKind = "test_scale";
-constexpr StringLiteral kNegateKind = "test_negate";
-
 // A splat of one in `type`, whatever its element type.
 Value createOnes(OpBuilder &builder, Location loc, RankedTensorType type) {
   return builder.create<stablehlo::ConstantOp>(
       loc, cast<ElementsAttr>(makeAttr(type, 1)));
-}
-
-// The global flat (row-major) index of each local element, as i64. The digits
-// of all dimensions, major to minor, form one mixed-radix number, so each digit
-// contributes its value times its flat weight whether it is held or local.
-Value buildGlobalIndex(LoweringContext &context, const TensorAssignment &tensor,
-                       RankedTensorType indexType) {
-  SmallVector<uint64_t> flatExtents;
-  SmallVector<size_t> firstDigit;
-  for (ArrayRef<int64_t> digits : tensor.dims) {
-    firstDigit.push_back(flatExtents.size());
-    flatExtents.append(digits.begin(), digits.end());
-  }
-  SmallVector<uint64_t> flatWeights = axis::digitStrides(flatExtents);
-  return buildIndexFromDigits(
-      context, tensor, indexType, [&](DigitPlace place) {
-        return (int64_t)flatWeights[firstDigit[place.dimension] + place.digit];
-      });
-}
-
-// Test-only: multiplies each element by one plus its global flat index. The
-// factor depends on every digit of every dimension, held or local, so a wrong
-// digit weight, device coordinate or local order shows up in the values.
-FailureOr<SmallVector<Value>> lowerTestScale(LoweringContext &context,
-                                             Operation *,
-                                             const TermAssignment &assignment,
-                                             ValueRange localInputs) {
-  OpBuilder &builder = context.builder;
-  auto type = cast<RankedTensorType>(localInputs[0].getType());
-  Value index = buildGlobalIndex(
-      context, assignment.inputs[0],
-      RankedTensorType::get(type.getShape(), builder.getI64Type()));
-  Value one = createOnes(builder, context.loc, type);
-  Value converted =
-      builder.create<stablehlo::ConvertOp>(context.loc, type, index);
-  Value factor = builder.create<stablehlo::AddOp>(context.loc, converted, one);
-  return SmallVector<Value>{
-      builder.create<stablehlo::MulOp>(context.loc, localInputs[0], factor)};
-}
-
-// Test-only: negates each element, a lowering of one operator whose parts can
-// be written down by hand.
-FailureOr<SmallVector<Value>> lowerTestNegate(LoweringContext &context,
-                                              Operation *,
-                                              const TermAssignment &,
-                                              ValueRange localInputs) {
-  return SmallVector<Value>{
-      context.builder.create<stablehlo::NegOp>(context.loc, localInputs[0])};
-}
-
-FailureOr<SmallVector<Part, 4>>
-testNegateParts(Operation *op, const TermAssignment &assignment) {
-  RankedTensorType local =
-      getLocalType(assignment.inputs[0], getElementTypes(op).first.front());
-  return SmallVector<Part, 4>{Part{makeKernel(
-      "stablehlo.negate", ArrayRef<Type>(local), ArrayRef<Type>(local),
-      DictionaryAttr::get(op->getContext()))}};
-}
-
-// Registers an elementwise test kind: parallel on every axis, one input and one
-// output of the same element type, laid out identically.
-void registerTestKind(GrammarRegistry &registry, StringRef name,
-                      decltype(GrammarKindEntry::lower) lower,
-                      decltype(GrammarKindEntry::parts) parts = nullptr) {
-  if (registry.lookup(name))
-    return;
-  GrammarKindEntry entry;
-  entry.getBaseSignature = [](OperatorAxesAttr axes, DictionaryAttr) {
-    return BaseSignature{SmallVector<AxisSignature>(axes.getNumAxes(),
-                                                    AxisSignature::parallel())};
-  };
-  entry.verify =
-      [name = name.str()](const GrammarVerifyInput &input) -> LogicalResult {
-    if (input.inputElementTypes.size() != 1 ||
-        input.outputElementTypes.size() != 1)
-      return input.emitError()
-             << name << " takes one input and one output, found "
-             << input.inputElementTypes.size() << " and "
-             << input.outputElementTypes.size();
-    if (input.inputElementTypes.front() != input.outputElementTypes.front())
-      return input.emitError()
-             << name << " needs an output of the input's element type "
-             << input.inputElementTypes.front() << ", found "
-             << input.outputElementTypes.front();
-    return success();
-  };
-  entry.admits = [](Operation *, const TermAssignment &assignment) {
-    return sameTensorAssignment(assignment.inputs[0], assignment.outputs[0]);
-  };
-  entry.lower = std::move(lower);
-  entry.parts = std::move(parts);
-  registry.registerEntry(name, std::move(entry));
-}
-
-// Registers the test kinds in the context's grammar registry, skipping any
-// already present. test_scale's parts are read off its lowering; test_negate's
-// are written by hand.
-void ensureTestKinds(MLIRContext *context) {
-  GrammarRegistry &registry = getGrammarRegistry(context);
-  registerTestKind(registry, kScaleKind, lowerTestScale);
-  registerTestKind(registry, kNegateKind, lowerTestNegate, testNegateParts);
 }
 
 //===----------------------------------------------------------------------===//
@@ -162,14 +55,22 @@ void ensureTestKinds(MLIRContext *context) {
 
 // The first way `actual` differs from `expected`, or nullopt. Collectives are
 // compared by their printed normal form and element width, which together cover
-// every field.
+// every field, and communication ops by describeCommunication.
 std::optional<std::string> describePartDifference(const Part &actual,
                                                   const Part &expected) {
+  if (actual.content.index() != expected.content.index())
+    return std::string("parts of different kinds");
+  if (auto *communication = std::get_if<Part::Communication>(&actual.content)) {
+    std::string actualText = describeCommunication(*communication);
+    std::string expectedText =
+        describeCommunication(std::get<Part::Communication>(expected.content));
+    if (actualText != expectedText)
+      return "communication " + actualText + " against " + expectedText;
+    return std::nullopt;
+  }
   auto *actualKernel = std::get_if<Part::Kernel>(&actual.content);
   auto *expectedKernel = std::get_if<Part::Kernel>(&expected.content);
-  if (!actualKernel || !expectedKernel) {
-    if (actualKernel || expectedKernel)
-      return std::string("a kernel against a collective");
+  if (!actualKernel) {
     auto &a = std::get<NormalizedCollective>(actual.content);
     auto &b = std::get<NormalizedCollective>(expected.content);
     if (a.elementBytes != b.elementBytes)
@@ -211,14 +112,17 @@ LogicalResult verifyParts(const GrammarKindEntry &entry, GrammarTermOp term,
     return term.emitError() << "lowering the term to read off its parts failed";
   if (mutate == "part") {
     // Alters the first part that can change: a kernel with results gets another
-    // result dimension, and a collective gets a payload size that always
-    // differs.
+    // result dimension, and a collective or communication op a payload size
+    // that always differs.
     bool altered = false;
     for (Part &part : *parts) {
       if (auto *kernel = std::get_if<Part::Kernel>(&part.content)) {
         if (kernel->resultShapes.empty())
           continue;
         kernel->resultShapes.front().push_back(1);
+      } else if (auto *communication =
+                     std::get_if<Part::Communication>(&part.content)) {
+        communication->summary.bytesIn = communication->summary.bytesIn * 2 + 1;
       } else {
         NormalizedCollective &collective =
             std::get<NormalizedCollective>(part.content);
@@ -478,17 +382,40 @@ struct LowerGrammarTermPass
       signalPassFailure();
   }
 
+  // Fails, with an error on the first communication op of `term` whose device
+  // ids disagree with its summary on `mesh`. With mutate=communication-ids,
+  // first retargets the first op's first pair across one of `digits` that it
+  // doesn't declare.
+  LogicalResult checkCommunication(LoweredTerm &term, PhysicalMeshOp mesh,
+                                   ArrayRef<MeshDigit> digits) {
+    SmallVector<Operation *> communication;
+    for (Operation &op : term.getEmittedOps())
+      if (op.hasAttr(kCommunicationAttrName))
+        communication.push_back(&op);
+    if (mutate == "communication-ids" &&
+        (communication.empty() || failed(retargetFirstPairOffSummary(
+                                      communication.front(), mesh, digits))))
+      return term.function.emitError()
+             << "mutate=communication-ids found no pair to retarget across an "
+                "undeclared digit";
+    for (Operation *op : communication)
+      if (std::optional<std::string> mismatch = checkCommunicationIds(op, mesh))
+        return op->emitError()
+               << "the device ids disagree with the communication summary: "
+               << *mismatch;
+    return success();
+  }
+
   LogicalResult run() {
     ModuleOp module = getOperation();
     MLIRContext *context = &getContext();
     if (!mutate.empty() && mutate != "lowering" && mutate != "part" &&
-        mutate != "drop-part")
-      return module.emitError() << "mutate must be `lowering`, `part` or "
-                                   "`drop-part`, found `"
+        mutate != "drop-part" && mutate != "communication-ids")
+      return module.emitError() << "mutate must be `lowering`, `part`, "
+                                   "`drop-part` or `communication-ids`, found `"
                                 << mutate << "`";
     if ((mutate == "part" || mutate == "drop-part") && !checkParts)
       return module.emitError() << "mutate=" << mutate << " needs check-parts";
-    ensureTestKinds(context);
 
     SmallVector<GrammarTermOp> terms;
     module.walk([&](GrammarTermOp term) {
@@ -621,10 +548,18 @@ struct LowerGrammarTermPass
     OpBuilder builder(context);
     builder.setInsertionPointToEnd(module.getBody());
     Location loc = term.getLoc();
-    FailureOr<LoweredTerm> loweredTerm = lowerTermPerDevice(
-        *entry, term, lowered, chunkMesh ? *chunkMesh : mesh);
+    FailureOr<LoweredTerm> loweredTerm =
+        lowerTermPerDevice(*entry, term, lowered, chunkMesh ? *chunkMesh : mesh,
+                           /*glue=*/nullptr, /*emitDeviceIds=*/true);
     if (failed(loweredTerm))
       return term.emitError() << "lowering the term failed";
+    // The per-device program runs, so its communication needs channels, as
+    // the per-device lowering gives each spliced op one.
+    for (Operation &op : loweredTerm->getEmittedOps())
+      if (op.hasAttr(kCommunicationAttrName))
+        assignFreshChannel(&op);
+    if (failed(checkCommunication(*loweredTerm, mesh, lowered.mesh.digits)))
+      return failure();
     func::FuncOp perDevice = loweredTerm->function;
     perDevice->remove();
     module.getBody()->push_back(perDevice);

@@ -15,6 +15,7 @@
 #include "mlir/Target/LLVMIR/Dialect/NVVM/NVVMToLLVMIRTranslation.h"
 #include "mlir/Tools/mlir-opt/MlirOptMain.h"
 #include "mlir/Transforms/Passes.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/TestGrammarKinds.h"
 #include "src/enzyme_ad/jax/RegistryUtils.h"
 #include "stablehlo/reference/InterpreterOps.h"
 #include "stablehlo/tests/CheckOps.h"
@@ -35,6 +36,9 @@ int main(int argc, char **argv) {
   registry.insert<mlir::stablehlo::interpreter::InterpreterDialect>();
 
   mlir::enzyme::registerInterfaces(registry);
+  // Lit tests lower terms of the test kinds, which must be registered before
+  // the input is parsed.
+  mlir::enzyme::distributed::registerTestGrammarKinds(registry);
   mlir::enzyme::initializePasses();
   mlir::registerTransformsPasses();
 

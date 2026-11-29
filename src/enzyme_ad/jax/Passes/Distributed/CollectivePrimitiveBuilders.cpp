@@ -1,6 +1,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/CollectivePrimitiveBuilders.h"
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/LoweredCommunication.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/NormalizedCollective.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 
@@ -8,28 +9,12 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/ErrorHandling.h"
 
-#include <atomic>
 #include <optional>
 #include <string>
 
 namespace mlir::enzyme::distributed {
 
 namespace {
-
-int64_t nextStablehloChannelId() {
-  // StableHLO channel ids are global within this process and independent of
-  // which communication op kind requests the next id.
-  static std::atomic<int64_t> nextChannelId{1};
-  return nextChannelId.fetch_add(1, std::memory_order_relaxed);
-}
-
-stablehlo::ChannelHandleAttr
-createUniqueStablehloChannelHandle(MLIRContext *ctx) {
-  // StableHLO collectives use channel type 0.
-  constexpr int64_t kCollectiveChannelType = 0;
-  return stablehlo::ChannelHandleAttr::get(ctx, nextStablehloChannelId(),
-                                           kCollectiveChannelType);
-}
 
 // `type` with `dimension` divided by `extent`: the piece of it one device
 // keeps.
