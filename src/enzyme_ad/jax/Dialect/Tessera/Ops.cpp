@@ -606,3 +606,35 @@ LogicalResult YieldOp::verify() {
                          << results[i] << ")";
   return success();
 }
+
+//===----------------------------------------------------------------------===//
+// ToDeviceOp, FromDeviceOp, FreeDeviceOp
+//===----------------------------------------------------------------------===//
+
+void ToDeviceOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  effects.emplace_back(MemoryEffects::Effect::get<MemoryEffects::Read>(),
+                       &getHostMutable());
+  OpResult dev = cast<OpResult>(getDev());
+  effects.emplace_back(MemoryEffects::Effect::get<MemoryEffects::Write>(), dev,
+                       DeviceMemoryResource::get());
+  effects.emplace_back(MemoryEffects::Effect::get<MemoryEffects::Allocate>(),
+                       dev, DeviceMemoryResource::get());
+}
+
+void FromDeviceOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  effects.emplace_back(MemoryEffects::Effect::get<MemoryEffects::Read>(),
+                       &getDevMutable(), DeviceMemoryResource::get());
+  effects.emplace_back(MemoryEffects::Effect::get<MemoryEffects::Write>(),
+                       &getHostMutable());
+}
+
+void FreeDeviceOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  effects.emplace_back(MemoryEffects::Effect::get<MemoryEffects::Free>(),
+                       &getDevMutable(), DeviceMemoryResource::get());
+}

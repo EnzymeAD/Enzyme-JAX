@@ -1,6 +1,7 @@
 #ifndef ENZYME_AD_JAX_DIALECT_TESSERA_OPS_TD
 #define ENZYME_AD_JAX_DIALECT_TESSERA_OPS_TD
 
+include "mlir/Dialect/LLVMIR/LLVMOpBase.td"
 include "mlir/IR/BuiltinAttributes.td"
 include "mlir/IR/EnumAttr.td"
 include "mlir/IR/OpAsmInterface.td"
@@ -391,6 +392,70 @@ def OptimizationsOp : TesseraOp<"optimizations", [NoTerminator]> {
   let regions = (region SizedRegion<1>:$body);
 
   let assemblyFormat = "$body attr-dict";
+}
+
+//===----------------------------------------------------------------------===//
+// ToDeviceOp
+//===----------------------------------------------------------------------===//
+
+def ToDeviceOp : TesseraOp<"to_device", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let summary = "copy host memory to a new device buffer";
+  let description = [{
+    The 'tessera.to_device' operation allocates 'bytes' bytes of device memory, copies 'bytes'
+    bytes from 'host' into it, and returns the device pointer. The result is null when 'bytes'
+    is 0. The buffer is freed by 'tessera.free_device'.
+
+    ```mlir
+    %dev = tessera.to_device %host, %bytes : (!llvm.ptr, i64) -> !llvm.ptr
+    ```
+  }];
+
+  let arguments = (ins LLVM_AnyPointer:$host, I64:$bytes);
+  let results = (outs LLVM_AnyPointer:$dev);
+
+  let assemblyFormat = "$host `,` $bytes attr-dict `:` functional-type(operands, results)";
+}
+
+//===----------------------------------------------------------------------===//
+// FromDeviceOp
+//===----------------------------------------------------------------------===//
+
+def FromDeviceOp : TesseraOp<"from_device", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let summary = "copy device memory back to host";
+  let description = [{
+    The 'tessera.from_device' operation copies 'bytes' bytes from the device buffer 'dev', made by
+    'tessera.to_device', to host. Does nothing when 'bytes' is 0.
+
+    ```mlir
+    tessera.from_device %host, %dev, %bytes : !llvm.ptr, !llvm.ptr, i64
+    ```
+  }];
+
+  let arguments = (ins LLVM_AnyPointer:$host, LLVM_AnyPointer:$dev, I64:$bytes);
+  let results = (outs);
+
+  let assemblyFormat = "$host `,` $dev `,` $bytes attr-dict `:` type(operands)";
+}
+
+//===----------------------------------------------------------------------===//
+// FreeDeviceOp
+//===----------------------------------------------------------------------===//
+
+def FreeDeviceOp : TesseraOp<"free_device", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let summary = "free device memory";
+  let description = [{
+    The 'tessera.free_device' operation frees a device buffer made by 'tessera.to_device'.
+    Does nothing when 'dev' is null.
+
+    ```mlir
+    tessera.free_device %dev : !llvm.ptr
+    ```
+  }];
+
+  let arguments = (ins LLVM_AnyPointer:$dev);
+  let results = (outs);
+
+  let assemblyFormat = "$dev attr-dict `:` type($dev)";
 }
 
 //===----------------------------------------------------------------------===//

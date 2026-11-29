@@ -9,7 +9,7 @@
 //   conj  ::= unary { '&&' unary }
 //   unary ::= '!' unary | '(' cond ')' | pred
 //   pred  ::= ident '(' [ expr { ',' expr } ] ')'
-//           | expr relop expr
+//           | expr relop expr | call
 //   relop ::= '==' | '!=' | '<' | '<=' | '>' | '>='
 //   expr  ::= term { ('+' | '-') term }
 //   term  ::= factor { ('*' | '/' | '%') factor }
