@@ -316,6 +316,63 @@ struct FoldRedundantAnchor : public OpRewritePattern<AnchorPartitioningOp> {
   }
 };
 
+// Returns another cast of `input` in castOp's block with structurally equal
+// partitioning axes and the same attributes, or a null op if there is none.
+static DistributedCastGlobalToLocalOp
+findCopyOfCast(DistributedCastGlobalToLocalOp castOp, Value input) {
+  for (Operation *user : input.getUsers()) {
+    auto other = dyn_cast<DistributedCastGlobalToLocalOp>(user);
+    if (other && other->getBlock() == castOp->getBlock() &&
+        arePartitioningsStructurallyEqual(other.getPartitioningAxes(),
+                                          castOp.getPartitioningAxes()) &&
+        other->getAttrDictionary() == castOp->getAttrDictionary()) {
+      return other;
+    }
+  }
+  return {};
+}
+
+// Rewires a DistributedCastGlobalToLocalOp to read the input of an
+// AnchorPartitioningOp with structurally equal partitioning axes. The cast
+// already binds those axes to the tensor, so the anchor is redundant on this
+// edge and is erased once it has no other uses.
+//
+// FoldCastRoundTrip leaves this shape when a value is cast to local, back to
+// global and to local again under the same axes. At an entry argument that
+// gives one cast reading the argument directly and another reading it through
+// the anchor. Per-device lowering and export support a strided argument layout
+// only when a single cast reads the argument, so the rewired cast is also
+// merged with any equal cast of the same input. The search pipeline runs no
+// CSE between this canonicalization and per-device lowering, so the merge
+// cannot be left to CSE.
+struct BypassAnchorIntoGlobalToLocalCast
+    : public OpRewritePattern<DistributedCastGlobalToLocalOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(DistributedCastGlobalToLocalOp castOp,
+                                PatternRewriter &rewriter) const override {
+    auto anchor = castOp.getInput().getDefiningOp<AnchorPartitioningOp>();
+    if (!anchor ||
+        !arePartitioningsStructurallyEqual(anchor.getPartitioningAxes(),
+                                           castOp.getPartitioningAxes())) {
+      return failure();
+    }
+    Value input = anchor.getInput();
+    DistributedCastGlobalToLocalOp copy = findCopyOfCast(castOp, input);
+    // Keep the earlier cast: it dominates the later cast's uses.
+    if (copy && copy->isBeforeInBlock(castOp)) {
+      rewriter.replaceOp(castOp, copy);
+      return success();
+    }
+    rewriter.modifyOpInPlace(castOp,
+                             [&] { castOp.getInputMutable().assign(input); });
+    if (copy) {
+      rewriter.replaceOp(copy, castOp);
+    }
+    return success();
+  }
+};
+
 // Shared PartitioningAnchorOpInterface implementation for every op whose
 // own partitioning_axes operand is already one factor-group value per
 // tensor dimension (both Cast ops, and AnchorPartitioningOp) -- as opposed
@@ -938,7 +995,8 @@ LogicalResult DistributedCastGlobalToLocalOp::inferReturnTypes(
 void DistributedCastGlobalToLocalOp::getCanonicalizationPatterns(
     RewritePatternSet &results, MLIRContext *context) {
   results.add<FoldCastRoundTrip<DistributedCastGlobalToLocalOp,
-                                DistributedCastLocalToGlobalOp>>(context);
+                                DistributedCastLocalToGlobalOp>,
+              BypassAnchorIntoGlobalToLocalCast>(context);
 }
 
 FailureOr<SmallVector<SmallVector<Value>>>
