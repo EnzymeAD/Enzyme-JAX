@@ -198,13 +198,8 @@ GainEstimator::GainEstimator(const EstimateSources &sources, Draft draft,
                              llvm::ArrayRef<bool> criticalSteps)
     : sources(sources), draft(std::move(draft)),
       criticalSteps(criticalSteps.begin(), criticalSteps.end()),
-      roundLatency(sources.machine.digitLevel.empty()
-                       ? 0
-                       : medianRoundLatency(sources.machine)),
-      machineMedianLink(
-          sources.machine.digitLevel.empty()
-              ? std::nullopt
-              : std::optional<Link>(sources.machine.medianLink())),
+      roundLatency(medianRoundLatency(sources.machine)),
+      machineMedianLink(sources.machine.medianLink()),
       kernelsBefore(sources.prepared.kernels.size()),
       edgesBefore(sources.prepared.edges.size()) {
   assert((criticalSteps.empty() ||
@@ -218,9 +213,7 @@ GainEstimator::~GainEstimator() = default;
 Link GainEstimator::linkOf(unsigned group) const {
   if (group < draft.hints.size() && draft.hints[group])
     return sources.machine.link(*draft.hints[group]);
-  assert(machineMedianLink &&
-         "a group without a hint needs a mesh digit's link");
-  return *machineMedianLink;
+  return machineMedianLink;
 }
 
 Link GainEstimator::meshDigitLink(unsigned meshDigit,

@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline --cse --canonicalize --distributed-search-strategies="search-samples=20 search-seed=1" --cse --canonicalize --stabilize-axis-order --distributed-search-lowering-pipeline --distributed-to-stablehlo %s 2>/dev/null | FileCheck %s --check-prefix=FROZEN
+// RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline --cse --canonicalize --distributed-search-strategies="search-rollouts=20 search-seed=1" --cse --canonicalize --stabilize-axis-order --distributed-search-lowering-pipeline --distributed-to-stablehlo %s 2>/dev/null | FileCheck %s --check-prefix=FROZEN
 
 // Main's declared layouts survive the search and the export unchanged, and
 // the frozen boundaries cost collectives: the argument layouts shard the

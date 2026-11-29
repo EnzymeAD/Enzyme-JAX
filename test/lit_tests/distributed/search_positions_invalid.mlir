@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --verify-diagnostics --distributed-search-strategies="positions=middle" %s -o /dev/null
+// RUN: enzymexlamlir-opt --verify-diagnostics --distributed-search-strategies="strategy=mcts positions=middle" %s -o /dev/null
 
 // positions takes top or all.
 // expected-error@+1 {{unknown positions 'middle' (known: top, all)}}

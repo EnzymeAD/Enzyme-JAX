@@ -1,5 +1,5 @@
-// RUN: enzymexlamlir-opt --verify-each --distributed-search-strategies="search-samples=20 search-seed=1 max-decision-extent=2" --verify-diagnostics %s -o /dev/null
-// RUN: grep -v expected- %s | enzymexlamlir-opt --verify-each --mlir-print-op-on-diagnostic=false --distributed-search-strategies="search-samples=20 search-seed=1 max-decision-extent=2 fail-on-bad-candidate=false" 2>&1 >/dev/null | FileCheck %s --check-prefix=OPTOUT
+// RUN: enzymexlamlir-opt --verify-each --distributed-search-strategies="strategy=mcts search-samples=20 search-seed=1 max-decision-extent=2" --verify-diagnostics %s -o /dev/null
+// RUN: grep -v expected- %s | enzymexlamlir-opt --verify-each --mlir-print-op-on-diagnostic=false --distributed-search-strategies="strategy=mcts search-samples=20 search-seed=1 max-decision-extent=2 fail-on-bad-candidate=false" 2>&1 >/dev/null | FileCheck %s --check-prefix=OPTOUT
 
 // A kernel the per-device lowering rejects makes its candidate fail, and the
 // error names the kernel and the reason. The kernel reverses a dimension that

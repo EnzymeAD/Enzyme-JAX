@@ -1,5 +1,5 @@
 // RUN: rm -rf %t.dir && mkdir -p %t.dir
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh2 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=testmod" --distributed-search-strategies="search-samples=20 search-seed=1" %s -o /dev/null 2>/dev/null
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh2 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=testmod" --distributed-search-strategies="strategy=mcts search-samples=20 search-seed=1" %s -o /dev/null 2>/dev/null
 // RUN: cat %t.dir/testmod-*/Main/info.json | FileCheck %s --check-prefix=MAIN
 // RUN: ls %t.dir/testmod-*/Candidates | wc -l | FileCheck %s --check-prefix=CANDIDATE_DIRS
 // RUN: grep -oh '"scored_sequence":[0-9]*' %t.dir/testmod-*/Candidates/*/info.json | sort -u | wc -l | FileCheck %s --check-prefix=UNIQUE_SEQUENCES

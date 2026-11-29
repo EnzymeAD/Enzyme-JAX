@@ -1,5 +1,5 @@
 // check-parts takes a count or 'all', under either search.
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="check-parts=bogus" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BOGUS
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=mcts check-parts=bogus" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BOGUS
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns check-parts=bogus" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BOGUS
 // BOGUS: error: distributed-search-strategies: check-parts must be empty, 'all' or a count, got 'bogus'
 

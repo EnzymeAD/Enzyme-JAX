@@ -1,12 +1,13 @@
-"""Exports a llama-style transformer forward pass (a standalone copy of
-llama.py's forward(), not an import -- sharding annotations are easiest to
-read/maintain sitting directly next to the tensors they describe) as
-Shardy-annotated StableHLO, then runs it through the whole distributed
-pipeline -- propagation, distributed conversion, physical mesh insertion, the
-sharding/scheduling search (a small MCTS budget, just enough to exercise it), and
-kernel latency annotation -- and checks that it compiles without
-crashing. This is a smoke test: it doesn't check the result is correct, just
-that this more realistic model makes it through the pipeline in one piece.
+"""Exports a llama-style transformer forward pass as Shardy-annotated StableHLO,
+then runs it through the whole distributed pipeline and checks that it compiles
+without crashing. This is a smoke test: it doesn't check the result is correct,
+just that this more realistic model makes it through the pipeline in one piece.
+
+The forward pass is a standalone copy of llama.py's forward() rather than an
+import, since sharding annotations are easiest to read and maintain next to the
+tensors they describe. The pipeline covers propagation, distributed conversion,
+physical mesh insertion, the sharding/scheduling search (with a small rollout
+budget, just enough to exercise it) and kernel latency annotation.
 
 Set DISTRIBUTED_LLAMA_DUMP_DIR to also write out the intermediate/final
 modules for manual inspection, in particular the per-kernel modules under
@@ -75,7 +76,7 @@ BATCH = 8
 # This is a smoke test for "does it crash", not a check on the quality of the
 # chosen sharding/scheduling decisions, so the search budget only needs to be
 # large enough to exercise the search machinery.
-SEARCH_SAMPLES = 10
+SEARCH_ROLLOUTS = 20
 
 # ---------------------------------------------------------------------------
 # Mesh / sharding plan selection. "tp" and "fsdp" are two different strategies
@@ -126,9 +127,9 @@ WHOLE_PROGRAM = True
 
 def build_pipeline_argv(physical_mesh_config_path, kernel_modules_dir=""):
     args = search_pipeline_prefix(
-        physical_mesh_config_path, WHOLE_PROGRAM, SEARCH_SAMPLES
+        physical_mesh_config_path, WHOLE_PROGRAM, SEARCH_ROLLOUTS
     )
-    # The registered pipeline is what the search scores each candidate with.
+    # The winner's lowering, optionally writing each kernel's per-device module.
     if kernel_modules_dir:
         args.append(
             f"--distributed-search-lowering-pipeline=dump-kernel-modules-to={kernel_modules_dir}"
@@ -499,7 +500,7 @@ class DistributedLlamaNumericTest(absltest.TestCase):
         export = run_through_cli_pipeline(
             text,
             lambda path: build_export_pipeline_argv(
-                path, WHOLE_PROGRAM, SEARCH_SAMPLES
+                path, WHOLE_PROGRAM, SEARCH_ROLLOUTS
             ),
             PHYSICAL_MESH_16,
             dump_dir=dump_dir,
@@ -532,7 +533,7 @@ def dry_run_dump(output_path):
     out_path = output_path + ".export_out.mlir"
     argv = (
         [opt_binary]
-        + build_export_pipeline_argv(mesh_config_path, WHOLE_PROGRAM, SEARCH_SAMPLES)
+        + build_export_pipeline_argv(mesh_config_path, WHOLE_PROGRAM, SEARCH_ROLLOUTS)
         + [output_path, "-o", out_path]
     )
 

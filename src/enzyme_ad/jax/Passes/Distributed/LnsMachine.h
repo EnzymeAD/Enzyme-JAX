@@ -96,14 +96,16 @@ struct Machine {
   // The link an estimate assumes for a group not yet bound to a mesh digit:
   // the medians, over mesh digits, of their links' bandwidths and round
   // latencies, so an axis with more digits weighs more. An even count takes
-  // the mean of the middle two. The mesh must have a mesh digit.
+  // the mean of the middle two. A mesh without mesh digits (one device) gives
+  // its first physical axis's link: nothing crosses a link there, so any link
+  // serves.
   Link medianLink() const;
 };
 
 // Machine::medianLink's rule on mesh cost parameters: the medians over the
 // mesh's prime digits, each physical axis contributing one digit per prime
 // factor of its extent. Equals Machine::medianLink of a machine built from
-// the same mesh. The mesh must have an axis of extent 2 or more.
+// the same mesh, a one-device mesh included.
 Link medianLink(const MeshCostParams &params);
 
 // `params` with every physical axis at medianLink(params), its round latency

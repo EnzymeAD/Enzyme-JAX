@@ -283,13 +283,12 @@ private:
   EstimateSources sources;
   Draft draft;
   llvm::SmallVector<bool> criticalSteps;
-  // medianRoundLatency of the machine; 0 on a mesh without mesh digits, which
-  // has no communication.
+  // medianRoundLatency of the machine.
   double roundLatency;
-  // The machine's median link, which linkOf gives every group without a hint;
-  // none on a mesh without mesh digits. Kept since the machine is fixed for
-  // the estimator's life and its median takes two sorts.
-  std::optional<Link> machineMedianLink;
+  // The machine's median link, which linkOf gives every group without a hint.
+  // Kept since the machine is fixed for the estimator's life and its median
+  // takes two sorts.
+  Link machineMedianLink;
   std::unique_ptr<PlanRead> before;
   // Per kernel and edge, its estimate under the draft once read.
   std::vector<std::optional<Estimate>> kernelsBefore;

@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --verify-each --distributed-search-strategies="search-samples=20 search-seed=1 max-decision-extent=2" --verify-diagnostics %s -o /dev/null
+// RUN: enzymexlamlir-opt --verify-each --distributed-search-strategies="strategy=mcts search-samples=20 search-seed=1 max-decision-extent=2" --verify-diagnostics %s -o /dev/null
 
 // A derivation unit is priced from its fixed plan, so a unit with no plan
 // fails the candidate holding it: the error names the candidate, the kernel and

@@ -1,5 +1,5 @@
 // RUN: enzymexlamlir-opt --convert-main-to-distributed-function %s | FileCheck %s --check-prefix=CONVERT
-// RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline --cse --canonicalize --distributed-search-strategies="search-samples=50" --cse --canonicalize --stabilize-axis-order --distributed-search-lowering-pipeline --distributed-to-stablehlo %s -o %t 2>%t.err
+// RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline --cse --canonicalize --distributed-search-strategies="search-rollouts=10 search-seed=1" --cse --canonicalize --stabilize-axis-order --distributed-search-lowering-pipeline --distributed-to-stablehlo %s -o %t 2>%t.err
 // RUN: FileCheck %s --check-prefix=EXPORT --input-file=%t
 
 // A main with no sharding annotations computes its result inline. Its output

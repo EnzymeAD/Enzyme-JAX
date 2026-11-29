@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --verify-diagnostics --distributed-search-strategies="position-prior=bogus" %s -o /dev/null
+// RUN: enzymexlamlir-opt --verify-diagnostics --distributed-search-strategies="strategy=mcts position-prior=bogus" %s -o /dev/null
 
 // An unknown position-prior name is rejected.
 // expected-error@+1 {{unknown position-prior 'bogus' (known: uniform)}}

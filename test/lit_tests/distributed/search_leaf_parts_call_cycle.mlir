@@ -1,7 +1,7 @@
-// RUN: enzymexlamlir-opt --distributed-search-strategies="search-samples=20 search-seed=1" --verify-diagnostics %s -o /dev/null
-// RUN: enzymexlamlir-opt --verify-diagnostics --set-distributed-logging="root=%t.dir module-name=testmod" --distributed-search-strategies="search-seed=1 search-samples=2" %s -o /dev/null
-// RUN: enzymexlamlir-opt --distributed-search-strategies="search-samples=4" --verify-diagnostics %s -o /dev/null
-// RUN: enzymexlamlir-opt --distributed-search-strategies="search-seed=1 search-samples=4" --verify-diagnostics %s -o /dev/null
+// RUN: enzymexlamlir-opt --distributed-search-strategies="search-rollouts=20 search-seed=1" --verify-diagnostics %s -o /dev/null
+// RUN: enzymexlamlir-opt --verify-diagnostics --set-distributed-logging="root=%t.dir module-name=testmod" --distributed-search-strategies="search-seed=1 search-rollouts=20" %s -o /dev/null
+// RUN: enzymexlamlir-opt --distributed-search-strategies="search-rollouts=20 search-seed=1" --verify-diagnostics %s -o /dev/null
+// RUN: enzymexlamlir-opt --distributed-search-strategies="search-seed=1 search-rollouts=20" --verify-diagnostics %s -o /dev/null
 
 // Reading a leaf's parts needs a call graph without cycles. The search prepares
 // the program once before scoring any candidate, for every strategy and with or

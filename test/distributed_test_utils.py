@@ -102,18 +102,17 @@ def export_shardy_module(fn, *avals, in_shardings=None, out_shardings=None):
 
 
 def search_pipeline_prefix(
-    physical_mesh_config_path, whole_program=False, search_samples=None
+    physical_mesh_config_path, whole_program=False, search_rollouts=None
 ):
-    """Conversion to the distributed dialect and the sharding/scheduling search
-    (MCTS by default), up to the winner's lowering. Unless `whole_program`, main's
-    declared argument and result shardings are kept as a contract.
-    `search_samples` is the search's evaluation budget; None keeps the pass's
-    default.
+    """Conversion to the distributed dialect and the sharding/scheduling search,
+    up to the winner's lowering. Unless `whole_program`, main's declared argument
+    and result shardings are kept as a contract. `search_rollouts` is the
+    search's budget in rollouts; None keeps the pass's default.
 
     Optional environment variables let a run select the search and its
     lowering without editing a test; unset, they change neither pipeline:
     - DISTRIBUTED_SEARCH_OPTIONS: space-separated `key=value` options appended
-      to --distributed-search-strategies' own (e.g. "strategy=lns").
+      to --distributed-search-strategies' own (e.g. "unit-plans=sparse").
     - DISTRIBUTED_SEARCH_LOGGING_ROOT: a directory under which
       --set-distributed-logging, run just before the search, writes the
       search's logs (one run directory per pipeline invocation).
@@ -125,7 +124,7 @@ def search_pipeline_prefix(
     if whole_program:
         conversion += "=whole-program=true"
     search_options = (
-        [] if search_samples is None else [f"search-samples={search_samples}"]
+        [] if search_rollouts is None else [f"search-rollouts={search_rollouts}"]
     )
     search_options += os.environ.get("DISTRIBUTED_SEARCH_OPTIONS", "").split()
     search = "--distributed-search-strategies"
@@ -154,7 +153,7 @@ def search_pipeline_prefix(
 
 
 def build_export_pipeline_argv(
-    physical_mesh_config_path, whole_program=False, search_samples=None
+    physical_mesh_config_path, whole_program=False, search_rollouts=None
 ):
     """The search, then the winner's finalized lowering and its export as a
     global-shaped StableHLO entry that XLA compiles with SPMD partitioning.
@@ -164,7 +163,7 @@ def build_export_pipeline_argv(
     if lowering_options:
         lowering += "=" + " ".join(lowering_options)
     return search_pipeline_prefix(
-        physical_mesh_config_path, whole_program, search_samples
+        physical_mesh_config_path, whole_program, search_rollouts
     ) + [
         lowering,
         "--distributed-to-stablehlo",
