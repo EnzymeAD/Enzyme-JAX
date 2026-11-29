@@ -1,6 +1,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPartCache.h"
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/PerDeviceLowering.h"
 
 #include "mlir/Support/DebugStringHelper.h"
 
@@ -260,6 +261,14 @@ PartCache::lookupKernel(size_t index, const Placement &placement,
     const std::map<Key, KernelPart> &entries = partner->kernelEntries[index];
     auto found = entries.find(key);
     if (found == entries.end())
+      return std::nullopt;
+    // A communicating term kernel's price reads link parameters, as a unit's
+    // does, and so may its rejection, when a collective can't be planned at
+    // the partner's links. A local term kernel's rejection reads none, but
+    // telling the two apart would take its lowering, so every rejected term
+    // kernel is read fresh.
+    const KernelCost &cost = found->second.cost;
+    if (cost.pieces || (!cost.latency && isTermKernel(kernel.op)))
       return std::nullopt;
     KernelPart part = found->second;
     // A fresh read here would hit the structural level the partner filled,

@@ -149,6 +149,14 @@ struct KernelCost {
   bool cached = false;
   // For a derivation unit, its plan and price as cached.
   std::optional<CostCache::UnitEntry> unit;
+  // For a term kernel whose term communicates, its pieces as the per-device
+  // lowering emits them (priceTermKernel): the glue kernel before the term,
+  // the term's cut, then the glue kernel after it. Their reads name the
+  // kernel's operands as TermInput, and the term's pieces read a folded glue
+  // chain where the lowering does. Only the rollout reads them, as it reads a
+  // unit's communicating term; `latency` stays their serial sum. Null for any
+  // other kernel. Shared, so that copying a part doesn't copy it.
+  std::shared_ptr<const CostCache::UnitEntry::Cut> pieces;
 };
 
 // Where a derivation unit's plan, and so its price, comes from.
@@ -635,8 +643,11 @@ private:
   // and collectives, which one kernel module can't hold, so the term is
   // priced as a unit's kind term is (lowerTerm). Glue that folds into the
   // term's runs is free, as there; glue that doesn't is a kernel of its own
-  // in the lowering, priced as one (buildUnfoldedTermGlue). The cost is not
-  // cached at the structural level, whose entries name one kernel module.
+  // in the lowering, priced as one (buildUnfoldedTermGlue). The price is the
+  // term's (priceCut), then each glue kernel's in emission order, and the
+  // cost records the same addends as its pieces (KernelCost::pieces). The cost
+  // is not cached at the structural level, whose entries name one kernel
+  // module.
   //
   // A local term kernel is one kernel module, which `lower` prices with its
   // glue op by op; `fusedTransposes` then receives its term's fused

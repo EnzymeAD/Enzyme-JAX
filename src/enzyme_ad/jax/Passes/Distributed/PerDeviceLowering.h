@@ -7,6 +7,8 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/TermLowering.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ShardyKernelLowering.h"
 
+#include <map>
+
 namespace mlir::enzyme::distributed {
 
 // Reports an error on `op` and returns false if a tensor it takes or yields is
@@ -43,22 +45,62 @@ const GrammarKindEntry *getRegisteredBaseCase(Operation *op);
 // collectives, as pricing does, instead of running Shardy on it.
 bool isTermKernel(DistributedKernelOp kernel);
 
-// The glue of term kernel `kernel` at `reading` (the reshapes and transposes
-// around its term) that the per-device lowering emits as a local kernel of
-// its own, because it doesn't fold into the term's run next to it. Pricing
-// charges each such kernel as a run of its own, since a term's cut prices
-// only folded glue, as free (KernelCostQuery::priceTermKernel).
-//
-// Returns one module per side with unfolded glue, whose @kernel is that local
-// kernel's body on `mesh`: it takes the device's tiles the glue reads and
-// returns those the rest of the kernel reads. Before the term, it holds only
-// the chains that don't fold. `cut` is the kernel's term cut without glue
-// (cutAtCollectives), whose pieces decide which chains fold. Fails, with
-// errors emitted, on whatever the lowering's reading of the kernel's ops
-// (readTermKernelOp) refuses.
-FailureOr<SmallVector<OwningOpRef<ModuleOp>, 2>>
-buildUnfoldedTermGlue(DistributedKernelOp kernel, const KernelReading &reading,
-                      PhysicalMeshOp mesh, const TermPieces &cut);
+// A value of a term kernel's lowering that a glue kernel, the term or the
+// kernel's results read.
+struct TermKernelValue {
+  enum class Kind {
+    // A kernel argument, by its number.
+    Argument,
+    // A result of the glue kernel before the term.
+    GlueBefore,
+    // A result of the term.
+    TermResult,
+    // A result of the glue kernel after the term.
+    GlueAfter,
+  };
+  Kind kind;
+  unsigned index;
+};
+
+// The glue of a term kernel (the reshapes and transposes around its term)
+// that the per-device lowering emits as local kernels of their own, and where
+// each value the lowering's pieces read comes from.
+struct UnfoldedTermGlue {
+  // Per side, the glue kernel's body as a module holding @kernel, which takes
+  // the device's tiles the glue reads and returns those the rest of the kernel
+  // reads; null when the side's glue all folds, or it has none. Before the
+  // term, it holds only the chains that don't fold.
+  OwningOpRef<ModuleOp> before, after;
+  // Per argument of each glue kernel, what it reads.
+  SmallVector<TermKernelValue> beforeReads, afterReads;
+  // Per term operand, what the term reads there: a kernel argument or a
+  // result of the glue kernel before it. A folded chain is read where it
+  // starts, a kernel argument, by the term's first run.
+  struct TermOperand {
+    TermKernelValue source;
+    bool folded;
+  };
+  SmallVector<TermOperand> termOperands;
+  // Per term operand whose folded chain a later piece or a term output
+  // reads, the result of the term's first run that exports the chain's
+  // output, numbered after the run's own results (getFoldedGlueOutputs).
+  std::map<unsigned, unsigned> foldedOutputs;
+  // Per kernel result, its value. Glue after the term that folds into its last
+  // run yields the term's result.
+  SmallVector<TermKernelValue> results;
+};
+
+// The glue of term kernel `kernel` at `reading`, on `mesh`, that doesn't fold
+// into the term's run next to it, and where the lowering's pieces read their
+// values. Pricing charges each glue kernel as a run of its own, since a term's
+// cut prices only folded glue, as free (KernelCostQuery::priceTermKernel).
+// `cut` is the kernel's term cut without glue (cutAtCollectives), whose
+// pieces decide which chains fold. Fails, with errors emitted, on whatever
+// the lowering's reading of the kernel's ops (readTermKernelOp) refuses.
+FailureOr<UnfoldedTermGlue> buildUnfoldedTermGlue(DistributedKernelOp kernel,
+                                                  const KernelReading &reading,
+                                                  PhysicalMeshOp mesh,
+                                                  const TermPieces &cut);
 
 // Lowers one kernel as distributed-per-device-lowering does: reads its
 // assignment and classifies its body ops, then rewrites it to the per-device

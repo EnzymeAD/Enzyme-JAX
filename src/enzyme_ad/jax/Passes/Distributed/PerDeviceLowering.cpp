@@ -1352,6 +1352,37 @@ std::vector<RewrittenOp> getUnfoldedBefore(const TermGlueShape &shape,
   return unfolded;
 }
 
+// Per folded term input whose chain's output a later piece or a term output
+// reads, the result number under which the term's first run exports it.
+// `cut` is the term cut without glue and `folds` marks the folded chains; the
+// numbers continue after the first run's own results in `cut`.
+//
+// They only keep a pricing record's reads apart. The lowering's numbers for
+// the glued run (findGlueOutputs) can differ, since they depend on where the
+// run's other ops sit.
+GlueOutputs getFoldedGlueOutputs(const TermPieces &cut,
+                                 const GlueFolds &folds) {
+  auto readsLater = [&](unsigned input) {
+    Source source = TermInputSource{input};
+    return llvm::is_contained(cut.outputs, source) ||
+           llvm::any_of(llvm::drop_begin(cut.pieces),
+                        [&](const TermPiece &piece) {
+                          return llvm::is_contained(piece.reads, source);
+                        });
+  };
+  GlueOutputs outputs;
+  if (folds.chains.empty())
+    return outputs;
+  unsigned result = std::get<TermPiece::Run>(cut.pieces.front().content)
+                        .kernel.get()
+                        .lookupSymbol<func::FuncOp>("kernel")
+                        .getNumResults();
+  for (auto [input, foldsChain] : llvm::enumerate(folds.chains))
+    if (foldsChain && readsLater(input))
+      outputs.emplace(input, result++);
+  return outputs;
+}
+
 // Rewrites, in program order, the ops that phase 0 read. A producer comes
 // before its consumers, so when an op is rewritten every tensor it takes is
 // already at its per-device type, and it retypes only the values it defines.
@@ -4105,9 +4136,10 @@ private:
 
 } // namespace
 
-FailureOr<SmallVector<OwningOpRef<ModuleOp>, 2>>
-buildUnfoldedTermGlue(DistributedKernelOp kernel, const KernelReading &reading,
-                      PhysicalMeshOp mesh, const TermPieces &cut) {
+FailureOr<UnfoldedTermGlue> buildUnfoldedTermGlue(DistributedKernelOp kernel,
+                                                  const KernelReading &reading,
+                                                  PhysicalMeshOp mesh,
+                                                  const TermPieces &cut) {
   FailureOr<TermAssignment> kernelAssignment =
       assignmentFromIR(kernel, reading);
   if (failed(kernelAssignment))
@@ -4117,7 +4149,8 @@ buildUnfoldedTermGlue(DistributedKernelOp kernel, const KernelReading &reading,
   KernelPlan plan{kernel, reading, *kernelAssignment, {}};
   DeclarationCache cache(kernel, plan.reading);
   bool ok = true;
-  for (Operation &op : kernel.getBody().front().without_terminator())
+  Block &body = kernel.getBody().front();
+  for (Operation &op : body.without_terminator())
     ok &= readTermKernelOp(&op, plan, cache);
   if (!ok)
     return failure();
@@ -4137,14 +4170,10 @@ buildUnfoldedTermGlue(DistributedKernelOp kernel, const KernelReading &reading,
         term.assignment.outputs[cast<OpResult>(value).getResultNumber()],
         elementType);
   };
-  std::vector<RewrittenOp> unfoldedBefore = getUnfoldedBefore(shape, folds);
-  SmallVector<OwningOpRef<ModuleOp>, 2> modules;
-  for (ArrayRef<RewrittenOp> glue :
-       {ArrayRef<RewrittenOp>(unfoldedBefore),
-        folds.after ? ArrayRef<RewrittenOp>() : shape.after}) {
-    if (glue.empty())
-      continue;
-    GlueBoundary boundary = getGlueBoundary(glue);
+  // The glue of one side as a local kernel's body, reading `boundary.read`.
+  auto buildGlueKernel =
+      [&](ArrayRef<RewrittenOp> glue,
+          const GlueBoundary &boundary) -> FailureOr<OwningOpRef<ModuleOp>> {
     SmallVector<Type> inputTypes = llvm::map_to_vector(boundary.read, tileType);
     FailureOr<LoweredTerm> emitted = emitOnScratch(
         mesh, kernelAssignment->mesh.digits, inputTypes, kernel.getLoc(),
@@ -4162,9 +4191,59 @@ buildUnfoldedTermGlue(DistributedKernelOp kernel, const KernelReading &reading,
     if (failed(emitted))
       return failure();
     emitted->meshCopy->erase();
-    modules.push_back(std::move(emitted->module));
+    return std::move(emitted->module);
+  };
+
+  // Where each body value the pieces read comes from, filled side by side
+  // with the glue kernels in emission order.
+  using Kind = TermKernelValue::Kind;
+  llvm::DenseMap<Value, TermKernelValue> valueOf;
+  for (BlockArgument argument : body.getArguments())
+    valueOf[argument] = {Kind::Argument, argument.getArgNumber()};
+  auto valueAt = [&](Value value) {
+    assert(valueOf.count(value) && "glue and the term read earlier values");
+    return valueOf.at(value);
+  };
+  auto valuesOf = [&](ValueRange values) {
+    return llvm::map_to_vector(values, valueAt);
+  };
+  UnfoldedTermGlue glue;
+  std::vector<RewrittenOp> unfoldedBefore = getUnfoldedBefore(shape, folds);
+  if (!unfoldedBefore.empty()) {
+    GlueBoundary boundary = getGlueBoundary(unfoldedBefore);
+    FailureOr<OwningOpRef<ModuleOp>> module =
+        buildGlueKernel(unfoldedBefore, boundary);
+    if (failed(module))
+      return failure();
+    glue.before = std::move(*module);
+    glue.beforeReads = valuesOf(boundary.read.getArrayRef());
+    for (auto [result, value] : llvm::enumerate(boundary.yielded))
+      valueOf[value] = {Kind::GlueBefore, (unsigned)result};
   }
-  return modules;
+  for (auto [index, operand] : llvm::enumerate(term.op->getOperands())) {
+    bool folded = folds.before && folds.chains[index];
+    Value read =
+        folded ? (*shape.chains)[index].front()->op->getOperand(0) : operand;
+    glue.termOperands.push_back({valueAt(read), folded});
+  }
+  glue.foldedOutputs = getFoldedGlueOutputs(cut, folds);
+  for (OpResult result : term.op->getResults())
+    valueOf[result] = {Kind::TermResult, result.getResultNumber()};
+  if (folds.after) {
+    valueOf[shape.after.back().op->getResult(0)] = {Kind::TermResult, 0};
+  } else if (!shape.after.empty()) {
+    GlueBoundary boundary = getGlueBoundary(shape.after);
+    FailureOr<OwningOpRef<ModuleOp>> module =
+        buildGlueKernel(shape.after, boundary);
+    if (failed(module))
+      return failure();
+    glue.after = std::move(*module);
+    glue.afterReads = valuesOf(boundary.read.getArrayRef());
+    for (auto [result, value] : llvm::enumerate(boundary.yielded))
+      valueOf[value] = {Kind::GlueAfter, (unsigned)result};
+  }
+  glue.results = valuesOf(body.getTerminator()->getOperands());
+  return glue;
 }
 
 LogicalResult lowerKernelPerDevice(DistributedKernelOp kernel,

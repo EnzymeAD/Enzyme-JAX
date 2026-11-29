@@ -522,6 +522,54 @@ void expectEqual(SmallVectorImpl<std::string> &mismatches, StringRef what,
   }
 }
 
+// The physical axes of `steps`' atoms, each followed by a space.
+std::string describeStepAxes(const std::vector<PrimitiveStep> *steps) {
+  std::string text;
+  llvm::raw_string_ostream os(text);
+  if (steps)
+    for (const PrimitiveStep &step : *steps)
+      for (const StepAtom &atom : step.atoms)
+        os << atom.axis << " ";
+  return text;
+}
+
+// A recorded cut (a unit term's, or a term kernel's pieces) as text: per
+// piece its kind, latency, form, its steps' atom axes and what it reads, then
+// the outputs' sources.
+std::string describeCut(const CostCache::UnitEntry::Cut &cut) {
+  using Piece = CostCache::UnitEntry::Piece;
+  std::string text;
+  llvm::raw_string_ostream os(text);
+  auto printRead = [&](const Piece::Read &read) {
+    switch (read.kind) {
+    case Piece::Read::Kind::TermInput:
+      os << " input " << read.index;
+      return;
+    case Piece::Read::Kind::PartitionId:
+      os << " partition-id";
+      return;
+    case Piece::Read::Kind::PieceOutput:
+      os << " piece " << read.index << "#" << read.result;
+      return;
+    case Piece::Read::Kind::CopiedOp:
+      os << " copied " << read.copiedOp;
+      return;
+    }
+  };
+  for (const Piece &piece : cut.pieces) {
+    os << (piece.kind == Piece::Kind::Run          ? "run"
+           : piece.kind == Piece::Kind::Collective ? "collective"
+                                                   : "communication")
+       << " " << piece.latency << " " << piece.form << " ["
+       << describeStepAxes(piece.steps.get()) << "] reads";
+    llvm::for_each(piece.reads, printRead);
+    os << "; ";
+  }
+  os << "outputs";
+  llvm::for_each(cut.outputs, printRead);
+  return text;
+}
+
 } // namespace
 
 SmallVector<std::string> describeKernelMismatch(const KernelPart &leaf,
@@ -540,6 +588,10 @@ SmallVector<std::string> describeKernelMismatch(const KernelPart &leaf,
               bound.cost.latency.value_or(-1));
   expectEqual(mismatches, "rejection", leaf.cost.rejection,
               bound.cost.rejection);
+  if (leaf.cost.pieces || bound.cost.pieces)
+    expectEqual(mismatches, "pieces",
+                leaf.cost.pieces ? describeCut(*leaf.cost.pieces) : "none",
+                bound.cost.pieces ? describeCut(*bound.cost.pieces) : "none");
   if (leaf.cost.unit && bound.cost.unit) {
     const CostCache::UnitEntry &leafUnit = *leaf.cost.unit;
     const CostCache::UnitEntry &boundUnit = *bound.cost.unit;
@@ -553,18 +605,16 @@ SmallVector<std::string> describeKernelMismatch(const KernelPart &leaf,
     expectEqual(mismatches, "unit member",
                 leafUnit.member ? int64_t(*leafUnit.member) : int64_t(-1),
                 boundUnit.member ? int64_t(*boundUnit.member) : int64_t(-1));
-    // Per term, its kind, latency, the physical axes of its steps' atoms and
-    // what it reads.
+    // Per term, its kind, latency, the physical axes of its steps' atoms,
+    // what it reads and its cut.
     auto termsText = [](const CostCache::UnitEntry &unit) {
       std::string text;
       llvm::raw_string_ostream os(text);
       for (const CostCache::UnitEntry::Term &term : unit.terms) {
-        os << term.kind << " " << term.latency << " [";
-        if (term.steps)
-          for (const PrimitiveStep &step : *term.steps)
-            for (const StepAtom &atom : step.atoms)
-              os << atom.axis << " ";
-        os << "]";
+        os << term.kind << " " << term.latency << " ["
+           << describeStepAxes(term.steps.get()) << "]";
+        if (term.cut)
+          os << " cut {" << describeCut(*term.cut) << "}";
         if (term.reads)
           for (const CostCache::UnitEntry::Read &read : *term.reads)
             os << (read.kind == CostCache::UnitEntry::Read::Kind::Operand

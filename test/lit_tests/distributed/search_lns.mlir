@@ -45,6 +45,11 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=40 search-moves=1000 log-progress=true part-cache=check" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=PART_CACHE_CHECK
 // PART_CACHE_CHECK: distributed-search-strategies: lns: {{[0-9]+}} rollouts,
 
+// The same holds for a communicating term kernel on a mesh whose links differ,
+// whose price reads those links.
+// RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --verify-each --distributed-search-strategies="search-rollouts=20 log-progress=true part-cache=check" %S/search_lns_term_kernel_links.mlir.txt -o /dev/null 2>&1 | FileCheck %s --check-prefix=PART_CACHE_CHECK_LINKS
+// PART_CACHE_CHECK_LINKS: distributed-search-strategies: lns: {{[0-9]+}} rollouts,
+
 // Main/info.json counts the cache's hits and misses; with the cache off it is
 // never consulted.
 // RUN: rm -rf %t.counts && mkdir -p %t.counts/on %t.counts/off

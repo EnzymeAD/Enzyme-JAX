@@ -108,9 +108,12 @@ std::optional<PartCacheMode> parsePartCacheMode(llvm::StringRef text);
 // - an edge takes the partner's layouts and normal form, which read no link
 //   parameters, and only prices the form at this cache's parameters; an
 //   identity, or a reduction the per-device lowering can't carry, is copied;
-// - a kernel that isn't a derivation unit is copied, price included: its
-//   lowering reads no link parameters. A unit's price includes its relayouts'
-//   collectives, so units are always read here.
+// - a kernel is copied, price included, when its lowering reads no link
+//   parameters. A unit's price includes its relayouts' collectives, and a
+//   communicating term kernel's its term's collectives and communication ops
+//   (KernelCost::pieces), so these are always read here, as is a rejected
+//   term kernel, whose collective may be unplannable at the partner's links
+//   alone.
 // In check mode every reused entry is also read fresh and compared, as a hit
 // is.
 class PartCache {
