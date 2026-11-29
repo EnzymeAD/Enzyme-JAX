@@ -1,22 +1,18 @@
-// Malformed strategy options are errors, and options the chosen strategy
-// ignores draw one warning listing them.
+// Malformed search options are errors, and options the chosen unit plans
+// ignore draw one warning listing them.
 
 // An unknown strategy.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=beam" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_STRATEGY
-// UNKNOWN_STRATEGY: error: distributed-search-strategies: unknown strategy 'beam' (known: mcts, lns)
+// UNKNOWN_STRATEGY: error: distributed-search-strategies: unknown strategy 'beam' (known: lns)
 
-// The LNS prices units under their fixed plans, their guide or the sparse
+// The search prices units under their fixed plans, their guide or the sparse
 // deriver only.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns unit-plans=explored" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EXPLORED_UNITS
-// EXPLORED_UNITS: error: distributed-search-strategies: strategy=lns prices units under their fixed plans, their guide or the sparse deriver only, so unit-plans=explored is not supported
+// EXPLORED_UNITS: error: distributed-search-strategies: unknown unit-plans 'explored' (known: fixed, guide, sparse)
 
-// An unknown unit-plans source is an error under the LNS too.
+// An unknown unit-plans source.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns unit-plans=cheapest" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_UNIT_PLANS
-// UNKNOWN_UNIT_PLANS: error: distributed-search-strategies: unknown unit-plans 'cheapest' (known: fixed, explored, guide, sparse)
-
-// Only the LNS reads mask frontiers.
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=mcts unit-plans=guide" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=GUIDE_MCTS
-// GUIDE_MCTS: error: distributed-search-strategies: unit-plans=guide prices units from their mask frontiers, which only strategy=lns reads
+// UNKNOWN_UNIT_PLANS: error: distributed-search-strategies: unknown unit-plans 'cheapest' (known: fixed, guide, sparse)
 
 // A unit budget whose tile shift would leave int64.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns unit-plans=guide unit-budget-doublings=63" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BUDGET_ABOVE
@@ -28,10 +24,6 @@
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns unit-plans=guide finish-level=3" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FINISH_LEVEL
 // FINISH_LEVEL: error: distributed-search-strategies: finish-level 3 is neither 1 nor 2
 
-// Only the LNS keeps an archive of sparse plans.
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=mcts unit-plans=sparse" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SPARSE_MCTS
-// SPARSE_MCTS: error: distributed-search-strategies: unit-plans=sparse prices units from the search's archive of sparse plans, which only strategy=lns keeps
-
 // The sparse path checks its budget doublings as the guide does.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns unit-plans=sparse unit-budget-doublings=63" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SPARSE_BUDGET
 // SPARSE_BUDGET: error: distributed-search-strategies: unit-budget-doublings 63 is outside -62 to 62
@@ -39,12 +31,12 @@
 // Under the sparse path the guide's own options are ignored, with a warning,
 // and the budget doublings, the unit price check and the atom keys are not.
 // RUN: enzymexlamlir-opt --distributed-search-strategies="strategy=lns unit-plans=sparse unit-budget-doublings=2 finish-level=2 path-prune=off check-unit-prices=true atom-key=check" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SPARSE_LNS
-// SPARSE_LNS: warning: distributed-search-strategies: strategy=lns ignores finish-level, path-prune{{$}}
+// SPARSE_LNS: warning: distributed-search-strategies: unit-plans=sparse ignores finish-level, path-prune{{$}}
 
 // Outside the sparse path the unit price check and the atom keys are
 // ignored, with a warning.
 // RUN: enzymexlamlir-opt --distributed-search-strategies="strategy=lns check-unit-prices=true atom-key=off" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SPARSE_ONLY
-// SPARSE_ONLY: warning: distributed-search-strategies: strategy=lns ignores check-unit-prices, atom-key{{$}}
+// SPARSE_ONLY: warning: distributed-search-strategies: unit-plans=fixed ignores check-unit-prices, atom-key{{$}}
 
 // An unknown atom-key mode.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns unit-plans=sparse atom-key=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_ATOM_KEY
@@ -157,21 +149,12 @@
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="strategy=lns lns-repairs=greedy,greedy" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=REPEATED_REPAIR
 // REPEATED_REPAIR: error: distributed-search-strategies: lns-repairs 'greedy,greedy': 'greedy' given twice
 
-// MCTS options given to the LNS are ignored, with a warning; the search runs.
-// RUN: enzymexlamlir-opt --distributed-search-strategies="strategy=lns search-rollouts=2 search-samples=5 uct-c=1.0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=IGNORED_UNDER_LNS
-// IGNORED_UNDER_LNS: warning: distributed-search-strategies: strategy=lns ignores search-samples, uct-c{{$}}
-
 // The guide's options are ignored under the fixed plans, with a warning.
 // RUN: enzymexlamlir-opt --distributed-search-strategies="strategy=lns search-rollouts=2 unit-budget-doublings=2 finish-level=2 frontier-samples=1 frontier-check=true unit-estimates=none force-pricing-fault=tables" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=GUIDE_IGNORED
-// GUIDE_IGNORED: warning: distributed-search-strategies: strategy=lns ignores unit-budget-doublings, finish-level, frontier-samples, frontier-check, unit-estimates, force-pricing-fault
+// GUIDE_IGNORED: warning: distributed-search-strategies: unit-plans=fixed ignores unit-budget-doublings, finish-level, frontier-samples, frontier-check, unit-estimates, force-pricing-fault
 
-// LNS options given to MCTS are ignored, with a warning; the search runs.
-// RUN: enzymexlamlir-opt --distributed-search-strategies="strategy=mcts search-samples=2 search-rollouts=5 patience=3 binding-start=first-fit lns-destroys=blamed lns-repairs=random unit-budget-doublings=99 frontier-check=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=IGNORED_UNDER_MCTS
-// IGNORED_UNDER_MCTS: warning: distributed-search-strategies: strategy=mcts ignores search-rollouts, patience, binding-start, lns-destroys, lns-repairs, unit-budget-doublings, frontier-check
-
-// A module without a function @main is reported, under either search.
+// A module without a function @main is reported.
 // RUN: echo 'distributed.PhysicalMesh @mesh2 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]' | not enzymexlamlir-opt --distributed-search-strategies="strategy=lns search-rollouts=2" -o /dev/null 2>&1 | FileCheck %s --check-prefix=NO_MAIN
-// RUN: echo 'distributed.PhysicalMesh @mesh2 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]' | not enzymexlamlir-opt --distributed-search-strategies="strategy=mcts search-samples=2" -o /dev/null 2>&1 | FileCheck %s --check-prefix=NO_MAIN
 // NO_MAIN: error: the prepared program needs a function @main
 
 module {

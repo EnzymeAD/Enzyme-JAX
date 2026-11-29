@@ -1,14 +1,11 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/ApplyDecisions.h"
-#include "src/enzyme_ad/jax/Passes/Distributed/BeamSearchDriver.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/CheckParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsSearch.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LogicalAxisOverlap.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
-#include "src/enzyme_ad/jax/Passes/Distributed/ReplayTree.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/SearchLogging.h"
-#include "src/enzyme_ad/jax/Passes/Distributed/SearchStrategyRunners.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ShardyLogicalAxisAnalysis.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/SharedOpRef.h"
 
@@ -73,1207 +70,6 @@ using namespace mlir::enzyme::axis;
  *    during each lowering pass.
  */
 namespace {
-
-/**
- * Organization (see SharedOpRef.h for the lifetime of the temporary ops):
- *
- * Search state is split into two pieces:
- *  - The replay tree stores committed distribution decisions. A decision says
- *    which factor values have been bound to one logical axis. If a decision
- *    creates temporary MLIR metadata, the replay-tree delta for that decision
- *    must keep the temporary ops alive.
- *  - A candidate search node stores the available physical space for the axis
- *    currently being explored. This is candidate-local working state, not a
- *    decision that should be replayed. Available-space factors do not introduce
- *    extra axis declarations, so retaining the factor op itself is enough for
- *    their lifetime.
- */
-
-using LogicalAxisOrder = std::vector<TypedValue<LogicalMeshAxisType>>;
-
-struct AxisMappingReplayState {
-  llvm::DenseMap<TypedValue<LogicalMeshAxisType>,
-                 std::vector<TypedValue<AxisFactorType>>>
-      axisMapping;
-  // Store ownership of temporary IR items (axes) supporting the state
-  std::vector<SharedOpRef<Operation *>> supportingIR;
-  // Retains ownership of each decided factor's underlying (possibly
-  // detached) op. axisMapping only stores the non-owning Value, so without
-  // this the op -- built via a detached builder during search -- would be
-  // destroyed as soon as the caller's own SharedOpRef goes out of scope,
-  // leaving a dangling Value for anything that reads the decision back later
-  // (e.g. ApplyPartialDecisions).
-  std::vector<SharedOpRef<AxisFactorOp>> ownedFactors;
-
-  void apply(const AxisMappingReplayState &other) {
-    for (auto &entry : other.axisMapping) {
-      auto &vec = axisMapping[entry.first];
-      vec.insert(vec.end(), entry.second.begin(), entry.second.end());
-    }
-    supportingIR.insert(supportingIR.end(), other.supportingIR.begin(),
-                        other.supportingIR.end());
-    ownedFactors.insert(ownedFactors.end(), other.ownedFactors.begin(),
-                        other.ownedFactors.end());
-  }
-};
-
-class AxisMappingReplayTree
-    : public mlir::enzyme::distributed::ReplayTree<AxisMappingReplayTree,
-                                                   AxisMappingReplayState> {
-public:
-  using mlir::enzyme::distributed::ReplayTree<
-      AxisMappingReplayTree, AxisMappingReplayState>::ReplayTree;
-
-  // Returns what, if any, factors are currently bound to
-  // the given logical axis in the current replay tree.
-  llvm::SmallVector<TypedValue<AxisFactorType>>
-  getBindings(TypedValue<LogicalMeshAxisType> axis) {
-    struct LookupOperator {
-      ReplayQueryShortCircuit
-      operator()(const AxisMappingReplayState &state,
-                 TypedValue<LogicalMeshAxisType> axis,
-                 llvm::SmallVector<TypedValue<AxisFactorType>> &result) {
-        auto it = state.axisMapping.find(axis);
-        if (it != state.axisMapping.end()) {
-          result.insert(result.end(), it->second.rbegin(), it->second.rend());
-        }
-        return mlir::enzyme::distributed::Continue;
-      }
-    };
-    LookupOperator lookup;
-    llvm::SmallVector<TypedValue<AxisFactorType>> result;
-    queryReplayReverse(lookup, axis, result);
-    std::reverse(result.begin(), result.end());
-    return result;
-  }
-
-  llvm::SmallVector<TypedValue<AxisFactorType>>
-  getBindings(llvm::ArrayRef<TypedValue<LogicalMeshAxisType>> axes) {
-    llvm::SmallVector<TypedValue<AxisFactorType>> result;
-    for (auto axis : axes) {
-      auto bindings = getBindings(axis);
-      result.insert(result.end(), bindings.begin(), bindings.end());
-    }
-    return result;
-  }
-};
-
-// The single chunk a decision takes from a free physical factor of extent
-// `factorExtent` for an axis with `extent` left. The chunk must divide both,
-// so it is built from the prime multiset of gcd(extent, factorExtent):
-// start at the smallest prime (always taken, even above `maxDecisionExtent`,
-// since a large prime is indivisible), then keep multiplying in the next prime
-// while the product stays <= `maxDecisionExtent`. Returns 1 when the two
-// share no divisor. Deterministic, so the search does not branch on chunk
-// size. E.g. with max 8: 8 -> 8, 16 -> 8, 12 -> 4, 9 -> 3, 11 -> 11, 30 -> 6.
-static int64_t nextChunkSize(int64_t extent, int64_t factorExtent,
-                             int64_t maxDecisionExtent) {
-  int64_t g = std::gcd(extent, factorExtent);
-  int64_t chunk = 1;
-  for (int64_t p = 2; g > 1;) {
-    if (g % p != 0) {
-      ++p;
-      continue;
-    }
-    if (chunk != 1 && chunk * p > maxDecisionExtent)
-      break;
-    chunk *= p;
-    g /= p;
-  }
-  return chunk;
-}
-
-// A chunk peeled off a physical factor: `takenFactor` is bound to the axis
-// being decided, `residualFactor` covers what's left of the physical factor
-// and goes back into the available space.
-struct ChunkDecision {
-  SharedOpRef<AxisFactorOp> takenFactor;
-  SharedOpRef<AxisFactorOp> residualFactor;
-};
-
-// Peels a chunk of extent `chunk` off of `physicalFactor`, which must have an
-// extent divisible by `chunk`. The chunk takes the high-stride digits and the
-// residual (extent / chunk) keeps the low ones.
-static ChunkDecision peelChunk(SharedOpRef<AxisFactorOp> physicalFactor,
-                               int64_t chunk, OpBuilder &builder) {
-  int64_t factorExtent = getFactorExtent(physicalFactor->get());
-  assert(factorExtent % chunk == 0 && "chunk must divide the factor's extent");
-  int64_t residualExtent = factorExtent / chunk;
-  auto takenFactor =
-      sharedOpRefFromValue<TypedValue<AxisFactorType>, AxisFactorOp>(
-          createSubfactor(physicalFactor->get(), chunk, residualExtent, builder,
-                          physicalFactor->get().getLoc()));
-  auto residualFactor =
-      sharedOpRefFromValue<TypedValue<AxisFactorType>, AxisFactorOp>(
-          createSubfactor(physicalFactor->get(), residualExtent, 1, builder,
-                          physicalFactor->get().getLoc()));
-  return ChunkDecision{takenFactor, residualFactor};
-}
-
-// Position-aware chunk decisions (`positions=all`) let a chunk of a symbol's
-// digits sit at any position within the symbol, not only extending the held
-// run from the top.
-//
-// A symbol's extent is a product of prime digits, major first. A chunk holds a
-// contiguous run of those digits; its position is the product of the digits
-// above the run (`aboveExtent`), so a chunk at the top has aboveExtent 1.
-// Digits no chunk holds are device-local, so a symbol's factor list reads
-// major-first as local, chunk, local, chunk, ... Only a symbol of prime-power
-// extent p^n has freely placeable digits; any other symbol is decided as under
-// `positions=top`.
-struct PlacedChunk {
-  SharedOpRef<AxisFactorOp> factor;
-  int64_t aboveExtent;
-  int64_t extent;
-};
-
-// What a search node needs from the search to advance through a symbol's
-// factors and to close a symbol.
-struct SymbolContext {
-  LogicalAxisOverlap &overlap;
-  llvm::ArrayRef<SharedOpRef<AxisFactorOp>> totalMeshSpace;
-  OpBuilder &builder;
-  Location loc;
-  int64_t maxDecisionExtent;
-};
-
-// The chunk the factor at the node's cursor would take and the positions that
-// can hold it, most major first.
-struct ChunkOptions {
-  int64_t chunk;
-  llvm::SmallVector<int64_t> positions;
-};
-
-// Returns {p, n} when `extent` is p^n with n >= 1.
-static std::optional<std::pair<int64_t, int>> asPrimePower(int64_t extent) {
-  if (extent < 2)
-    return std::nullopt;
-  int64_t prime = 2;
-  while (extent % prime != 0)
-    ++prime;
-  int digits = 0;
-  for (; extent % prime == 0; extent /= prime)
-    ++digits;
-  if (extent != 1)
-    return std::nullopt;
-  return std::make_pair(prime, digits);
-}
-
-// The number of digits of base `prime` in `power`, a power of `prime`.
-static int digitCount(int64_t power, int64_t prime) {
-  int digits = 0;
-  for (; power > 1; power /= prime)
-    ++digits;
-  return digits;
-}
-
-class StrategySearchNode : public BeamSearchNodeBase {
-
-  std::shared_ptr<const LogicalAxisOrder> axes;
-  std::size_t axisIndex;
-  std::shared_ptr<AxisMappingReplayTree> decisions;
-  int64_t extentRemaining;
-
-  // Factors of the physical mesh available for this axis
-  std::vector<SharedOpRef<AxisFactorOp>> availableSpace;
-
-  // Position-aware decisions only (`positions=all`): the symbol's whole
-  // extent, the chunks placed so far, and the index in `availableSpace` of the
-  // factor deciding next. The chunks join the replay tree when the symbol
-  // closes, in position order.
-  int64_t symbolExtent = 1;
-  std::vector<PlacedChunk> placed;
-  std::size_t factorCursor = 0;
-
-  // Identity of this node in the search tree, so a later reader can
-  // reconstruct the tree purely from these ids: `uid` names this node,
-  // `parentUid` names the node it branched from (absent for the root).
-  // Mirrors AxisSymbol's atomic-counter pattern (IncrementalAxisConstraints.h).
-  uint64_t uid;
-  std::optional<uint64_t> parentUid;
-  inline static std::atomic<uint64_t> nextUid{1};
-
-  StrategySearchNode() = delete; // disable default constructor
-
-  // Picks between makeChild()'s real search-tree branch (fresh uid, this
-  // node recorded as parent) and clone()'s identity-preserving working copy
-  // (uid/parentUid copied verbatim, nothing newly minted).
-  enum class IdentityMode { Branch, Preserve };
-
-  StrategySearchNode(const StrategySearchNode &other,
-                     std::shared_ptr<AxisMappingReplayTree> childDecisions,
-                     IdentityMode mode)
-      : axes(other.axes), axisIndex(other.axisIndex), decisions(childDecisions),
-        extentRemaining(other.extentRemaining),
-        availableSpace(other.availableSpace), symbolExtent(other.symbolExtent),
-        placed(other.placed), factorCursor(other.factorCursor),
-        uid(mode == IdentityMode::Branch
-                ? nextUid.fetch_add(1, std::memory_order_relaxed)
-                : other.uid),
-        parentUid(mode == IdentityMode::Branch
-                      ? std::optional<uint64_t>(other.uid)
-                      : other.parentUid) {}
-
-public:
-  StrategySearchNode(std::shared_ptr<const LogicalAxisOrder> axes,
-                     std::shared_ptr<AxisMappingReplayTree> decisions)
-      : axes(axes), axisIndex(-1 /* incremented to 0 upon setupNextAxis */),
-        decisions(decisions), availableSpace(), extentRemaining(-1),
-        uid(nextUid.fetch_add(1, std::memory_order_relaxed)) {}
-
-  TypedValue<LogicalMeshAxisType> currentAxis() const {
-    assert(!finalized());
-    return (*axes)[axisIndex];
-  }
-  bool finalized() const override { return axisIndex >= axes->size(); }
-  // How many axes this node has advanced past -- equals axes->size() once
-  // finalized(). Search-progress reporting's notion of "depth".
-  std::size_t getAxisIndex() const { return axisIndex; }
-  std::size_t getTotalAxisCount() const { return axes->size(); }
-  int64_t getExtentRemaining() const { return extentRemaining; }
-  const auto &getAvailableSpace() const { return availableSpace; }
-  uint64_t getUid() const override { return uid; }
-  std::optional<uint64_t> getParentUid() const { return parentUid; }
-
-  // getAxes(): every logical axis in this node's fixed decision order.
-  // getAxisBindings(axis): the physical factor(s) this node's decisions bind
-  // that axis to (see AxisMappingReplayTree::getBindings), used for
-  // axis_bindings logging. Empty if this node has not yet made a decision
-  // for the axis.
-  llvm::ArrayRef<TypedValue<LogicalMeshAxisType>> getAxes() const {
-    return *axes;
-  }
-  llvm::SmallVector<TypedValue<AxisFactorType>>
-  getAxisBindings(TypedValue<LogicalMeshAxisType> axis) const {
-    return decisions->getBindings(axis);
-  }
-
-  // Branches the search tree: used by StrategyExplorer to turn one node into
-  // several real candidates. The child gets a fresh uid with this node as
-  // its parent.
-  std::shared_ptr<StrategySearchNode> makeChild() const {
-    auto childDecisions = AxisMappingReplayTree::makeChild(decisions);
-    return std::shared_ptr<StrategySearchNode>(
-        new StrategySearchNode(*this, childDecisions, IdentityMode::Branch));
-  }
-
-  // Forks a working copy that keeps this node's uid/parentUid. For a caller
-  // that needs a derived node only to mutate and discard (e.g. heuristic
-  // completion ahead of scoring), so it does not count as a new branch in the
-  // search tree.
-  std::shared_ptr<StrategySearchNode> clone() const {
-    auto childDecisions = AxisMappingReplayTree::makeChild(decisions);
-    return std::shared_ptr<StrategySearchNode>(
-        new StrategySearchNode(*this, childDecisions, IdentityMode::Preserve));
-  }
-
-  void setupNextAxis(LogicalAxisOverlap &overlap,
-                     llvm::ArrayRef<SharedOpRef<AxisFactorOp>> totalMeshSpace,
-                     OpBuilder &builder) {
-
-    axisIndex++;
-    if (finalized()) {
-      return;
-    }
-    availableSpace = std::vector<SharedOpRef<AxisFactorOp>>(
-        totalMeshSpace.begin(), totalMeshSpace.end());
-
-    auto axis = currentAxis();
-    extentRemaining = getAxisExtent(axis);
-    symbolExtent = extentRemaining;
-    placed.clear();
-    factorCursor = 0;
-
-    // Look up what decisions have already been made for any overlapping axes,
-    // then remove those from availableSpace.
-    auto overlappingAxes = overlap.getOverlaps(axis);
-    if (!overlappingAxes) {
-      return;
-    }
-    auto overlappingBinds = decisions->getBindings(*overlappingAxes);
-
-    // Extract result values from the factor ops to use with existing utilities
-    // The SharedOpRef ensures the ops survive this scope, so we can safely
-    // use non-owning references to their result values
-    llvm::SmallVector<TypedValue<AxisFactorType>> availableSpaceValues;
-    for (const auto &factorOpRef : availableSpace) {
-      availableSpaceValues.push_back(
-          sharedOpRefToUniqueValue<TypedValue<AxisFactorType>, AxisFactorOp>(
-              factorOpRef));
-    }
-
-    // Use axis dialect utilities to get the space subtraction
-    auto remainingSpace =
-        subtractSpace(availableSpaceValues, overlappingBinds, builder);
-    assert(succeeded(remainingSpace) && "Failed to subtract space");
-
-    // Lift unique ownership: pass-through values reuse their original refs,
-    // while new/transformed values get fresh ownership
-    availableSpace =
-        liftUniqueOwnership<TypedValue<AxisFactorType>, AxisFactorOp>(
-            *remainingSpace, availableSpace);
-  }
-
-  // Moves to next axis if this one is complete
-  void
-  considerNextAxis(LogicalAxisOverlap &overlap,
-                   llvm::ArrayRef<SharedOpRef<AxisFactorOp>> totalMeshSpace,
-                   OpBuilder &builder) {
-    if (extentRemaining == 1) {
-      setupNextAxis(overlap, totalMeshSpace, builder);
-    }
-  }
-
-  // Whether the symbol's digits can be placed freely: its extent is a prime
-  // power. Any other symbol is decided as under `positions=top`.
-  bool placesFreely() const {
-    return symbolExtent == 1 || asPrimePower(symbolExtent).has_value();
-  }
-
-  // The physical factor deciding next (position-aware decisions).
-  SharedOpRef<AxisFactorOp> currentPhysicalFactor() const {
-    return availableSpace[factorCursor];
-  }
-
-  // The chunk the current factor would place and where it could go, or
-  // nullopt when it can place none (it shares no divisor with what remains, or
-  // no free run of digits is long enough). Requires a freely placeable symbol.
-  std::optional<ChunkOptions>
-  currentChunkOptions(int64_t maxDecisionExtent) const {
-    if (factorCursor >= availableSpace.size())
-      return std::nullopt;
-    int64_t chunk = nextChunkSize(
-        extentRemaining, getFactorExtent(availableSpace[factorCursor]->get()),
-        maxDecisionExtent);
-    if (chunk == 1)
-      return std::nullopt;
-    ChunkOptions options{chunk, {}};
-    auto [prime, digits] = *asPrimePower(symbolExtent);
-    uint64_t held = 0;
-    for (const PlacedChunk &chunkPlaced : placed) {
-      int first = digitCount(chunkPlaced.aboveExtent, prime);
-      int count = digitCount(chunkPlaced.extent, prime);
-      held |= ((uint64_t(1) << count) - 1) << first;
-    }
-    int chunkDigits = digitCount(chunk, prime);
-    uint64_t run = (uint64_t(1) << chunkDigits) - 1;
-    int64_t above = 1;
-    for (int first = 0; first + chunkDigits <= digits; ++first, above *= prime)
-      if (!(held & (run << first)))
-        options.positions.push_back(above);
-    if (options.positions.empty())
-      return std::nullopt;
-    return options;
-  }
-
-  // Places the current factor's next chunk at `aboveExtent`. The factor's
-  // residual takes its slot and decides next.
-  void placeChunk(const ChunkDecision &decision, int64_t aboveExtent) {
-    int64_t chunk = getFactorExtent(decision.takenFactor->get());
-    assert(extentRemaining % chunk == 0 && "chunk exceeds the free digits");
-    placed.push_back({decision.takenFactor, aboveExtent, chunk});
-    extentRemaining /= chunk;
-    availableSpace[factorCursor] = decision.residualFactor;
-  }
-
-  // Leaves the current factor unused for this symbol.
-  void skipFactor() { ++factorCursor; }
-
-  // Each free physical factor of the symbol is visited once, in the canonical
-  // order of the available space, and decides between placing its next chunk at
-  // some position and being skipped. When a factor places a chunk, its residual
-  // takes the factor's slot and decides next. This gives every set of placed
-  // chunks exactly one path.
-  //
-  // Moves forward until a factor has a decision to make, closing symbols that
-  // have none left. Leaves the node finalized, at a factor with options, or at
-  // a symbol that is not freely placeable (see `placesFreely`).
-  void settle(const SymbolContext &context) {
-    while (!finalized() && placesFreely()) {
-      if (extentRemaining == 1 || factorCursor >= availableSpace.size()) {
-        closeSymbol(context);
-        setupNextAxis(context.overlap, context.totalMeshSpace, context.builder);
-      } else if (!currentChunkOptions(context.maxDecisionExtent)) {
-        skipFactor();
-      } else {
-        return;
-      }
-    }
-  }
-
-  // Writes the symbol's factor list, major first: the placed chunks in
-  // position order, with device-local factors for the digits between them and
-  // below the last.
-  void closeSymbol(const SymbolContext &context) {
-    llvm::stable_sort(placed, [](const PlacedChunk &a, const PlacedChunk &b) {
-      return a.aboveExtent < b.aboveExtent;
-    });
-    auto &delta = decisions->getDelta();
-    auto &bound = delta.axisMapping[currentAxis()];
-    auto bind = [&](SharedOpRef<AxisFactorOp> factor) {
-      bound.push_back(
-          sharedOpRefToUniqueValue<TypedValue<AxisFactorType>, AxisFactorOp>(
-              factor));
-      delta.ownedFactors.push_back(factor);
-    };
-    auto bindLocal = [&](int64_t extent) {
-      if (extent == 1)
-        return;
-      DeviceLocalFactor local =
-          makeDeviceLocalFactor(context.builder, context.loc, extent);
-      bind(local.factor);
-      delta.supportingIR.push_back(local.axis);
-    };
-    int64_t covered = 1;
-    for (const PlacedChunk &chunk : placed) {
-      assert(chunk.aboveExtent % covered == 0 && "placed chunks overlap");
-      bindLocal(chunk.aboveExtent / covered);
-      bind(chunk.factor);
-      covered = chunk.aboveExtent * chunk.extent;
-    }
-    bindLocal(symbolExtent / covered);
-  }
-
-  void addFactor(SharedOpRef<AxisFactorOp> factor) {
-    TypedValue<AxisFactorType> factorValue =
-        sharedOpRefToUniqueValue<TypedValue<AxisFactorType>, AxisFactorOp>(
-            factor);
-    int64_t factorExtent = getFactorExtent(factorValue);
-    assert(factorExtent > 1 && "Expect search to make progress");
-    assert(extentRemaining >= factorExtent &&
-           "Factor exceeds remaining extent");
-
-    // add factor to the taken list for working axis
-    decisions->getDelta().axisMapping[currentAxis()].push_back(factorValue);
-    // Retain ownership alongside the non-owning Value recorded above.
-    decisions->getDelta().ownedFactors.push_back(factor);
-    extentRemaining /= factorExtent;
-  }
-
-  void addSupportingIR(SharedOpRef<Operation *> op) {
-    decisions->getDelta().supportingIR.push_back(op);
-  }
-
-  // We expect exact quality between the axis factor op
-  // being removed and one in the current space. Does not
-  // do space subtraction from partial overlaps.
-  void removeAvailableSpace(SharedOpRef<AxisFactorOp> factor) {
-    auto it = std::find(availableSpace.begin(), availableSpace.end(), factor);
-    if (it != availableSpace.end()) {
-      availableSpace.erase(it);
-    } else {
-      llvm::errs()
-          << "Attempted to remove a factor that was not in available space\n";
-      assert(false &&
-             "Attempted to remove a factor that was not in available space");
-    }
-  }
-
-  void addAvailableSpace(SharedOpRef<AxisFactorOp> factor) {
-    availableSpace.push_back(factor);
-  }
-
-  // Returns, for every axis touched so far (everything before axisIndex, plus
-  // axisIndex itself if not finalized), the factors committed to it. The
-  // in-progress axis (axisIndex, if not finalized) may come back with an
-  // empty factor list if it was just advanced to via setupNextAxis and no
-  // addFactor call has happened yet.
-  AxisDecisions getPartialDecisions() const {
-    std::size_t count = finalized() ? axes->size() : axisIndex + 1;
-    AxisDecisions result;
-    for (std::size_t i = 0; i < count; ++i) {
-      TypedValue<LogicalMeshAxisType> axis = (*axes)[i];
-      result.emplace_back(axis, decisions->getBindings(axis));
-    }
-    return result;
-  }
-};
-
-// Commits a chunk decision (see peelChunk) to `node`: binds the taken
-// chunk to the axis currently being decided, and swaps the physical factor
-// it came from for its residual in the available space.
-static void applyChunkDecision(StrategySearchNode &node,
-                               SharedOpRef<AxisFactorOp> physicalFactor,
-                               const ChunkDecision &decision) {
-  node.addFactor(decision.takenFactor);
-  node.removeAvailableSpace(physicalFactor);
-  node.addAvailableSpace(decision.residualFactor);
-}
-
-// Consumes the entirety of `node`'s current axis's remaining extent by
-// serializing it within the device (i.e. no further physical space needed).
-static void applySerializeRemaining(StrategySearchNode &node,
-                                    OpBuilder &builder, Location loc) {
-  DeviceLocalFactor local =
-      makeDeviceLocalFactor(builder, loc, node.getExtentRemaining());
-  node.addFactor(local.factor);
-  node.addSupportingIR(local.axis);
-}
-
-// Which digit positions a chunk decision may take within its symbol.
-//  - top: the chunk extends the held run from the top of the symbol, in any
-//    order of free physical factors.
-//  - all: any free run of digits, with the canonical factor order described at
-//    StrategySearchNode::settle. Symbols whose extent is not a prime power are
-//    decided as under top.
-enum class PositionMode { Top, All };
-
-// One child of a position-aware decision: placing the current factor's chunk
-// at a position, or skipping the factor.
-struct PositionCandidate {
-  int64_t chunk;
-  int64_t aboveExtent;
-  bool skip;
-};
-
-// Weights the children of a position-aware decision so the search opens the
-// more promising ones first. A higher weight ranks earlier; equal weights keep
-// the order candidates are listed in (top position first, skip last).
-class PositionPrior {
-public:
-  virtual ~PositionPrior() = default;
-  // `node` is at the decision: it names the symbol (`currentAxis`) and the
-  // physical factor (`currentPhysicalFactor`) the candidates are for.
-  virtual std::vector<double>
-  weights(const StrategySearchNode &node,
-          llvm::ArrayRef<PositionCandidate> candidates) const = 0;
-};
-
-class UniformPositionPrior : public PositionPrior {
-public:
-  std::vector<double>
-  weights(const StrategySearchNode &,
-          llvm::ArrayRef<PositionCandidate> candidates) const override {
-    return std::vector<double>(candidates.size(), 1.0);
-  }
-};
-
-static std::unique_ptr<PositionPrior> makePositionPrior(llvm::StringRef name) {
-  if (name == "uniform")
-    return std::make_unique<UniformPositionPrior>();
-  return nullptr;
-}
-
-class StrategyExplorer : public BeamSearchExplorerBase<StrategySearchNode> {
-public:
-  LogicalAxisOverlap &overlap;
-  OpBuilder &builder;
-  ArrayRef<SharedOpRef<AxisFactorOp>> totalMeshSpace;
-  Location defaultLoc;
-  int64_t maxDecisionExtent;
-  PositionMode positions;
-  const PositionPrior &prior;
-  bool logProgress;
-
-  StrategyExplorer(LogicalAxisOverlap &overlap, OpBuilder &builder,
-                   ArrayRef<SharedOpRef<AxisFactorOp>> totalMeshSpace,
-                   Location defaultLoc, int64_t maxDecisionExtent,
-                   PositionMode positions, const PositionPrior &prior,
-                   bool logProgress = false)
-      : BeamSearchExplorerBase<StrategySearchNode>(), overlap(overlap),
-        builder(builder), totalMeshSpace(totalMeshSpace),
-        defaultLoc(defaultLoc), maxDecisionExtent(maxDecisionExtent),
-        positions(positions), prior(prior), logProgress(logProgress) {}
-
-  // The children of a position-aware decision for the node's current factor:
-  // one per position that can hold its next chunk, then skipping the factor,
-  // ordered by the prior.
-  std::vector<std::shared_ptr<StrategySearchNode>>
-  generatePositionCandidates(std::shared_ptr<StrategySearchNode> node) {
-    SymbolContext context{overlap, totalMeshSpace, builder, defaultLoc,
-                          maxDecisionExtent};
-    std::optional<ChunkOptions> options =
-        node->currentChunkOptions(maxDecisionExtent);
-    assert(options && "a settled node is at a factor with options");
-    ChunkDecision decision =
-        peelChunk(node->currentPhysicalFactor(), options->chunk, builder);
-
-    std::vector<std::shared_ptr<StrategySearchNode>> children;
-    std::vector<PositionCandidate> described;
-    for (int64_t aboveExtent : options->positions) {
-      auto child = node->makeChild();
-      child->placeChunk(decision, aboveExtent);
-      child->settle(context);
-      children.push_back(child);
-      described.push_back({options->chunk, aboveExtent, false});
-    }
-    auto skipChild = node->makeChild();
-    skipChild->skipFactor();
-    skipChild->settle(context);
-    children.push_back(skipChild);
-    described.push_back({options->chunk, 0, true});
-
-    std::vector<double> weights = prior.weights(*node, described);
-    assert(weights.size() == described.size() &&
-           "a prior weights every candidate");
-    if (logProgress) {
-      llvm::errs() << "distributed-search-strategies: parent at axis depth "
-                   << node->getAxisIndex() << " of "
-                   << node->getTotalAxisCount() << ", extent remaining "
-                   << node->getExtentRemaining()
-                   << ", deciding a chunk of extent " << options->chunk
-                   << " from a physical factor of extent "
-                   << getFactorExtent(node->currentPhysicalFactor()->get())
-                   << "\n";
-      for (size_t index = 0; index < children.size(); ++index) {
-        llvm::errs() << "distributed-search-strategies:   child " << index
-                     << ": ";
-        if (described[index].skip)
-          llvm::errs() << "skipped the factor";
-        else
-          llvm::errs() << "placed the chunk above extent "
-                       << described[index].aboveExtent;
-        llvm::errs() << ", now at axis depth "
-                     << children[index]->getAxisIndex() << ", weight "
-                     << weights[index] << "\n";
-      }
-    }
-    std::vector<size_t> order(children.size());
-    std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-      return weights[a] > weights[b];
-    });
-    std::vector<std::shared_ptr<StrategySearchNode>> ranked;
-    for (size_t index : order)
-      ranked.push_back(children[index]);
-    return ranked;
-  }
-
-  virtual std::vector<std::shared_ptr<StrategySearchNode>>
-  generateCandidatesFromNode(
-      std::shared_ptr<StrategySearchNode> node) override {
-    // For the axis being worked on, decide if we want to
-    // apply a sharding axis, pipeline (TODO), or place within
-    // a device.
-    if (positions == PositionMode::All && node->placesFreely())
-      return generatePositionCandidates(node);
-
-    // Under positions=all, a child that closes this symbol is moved on to the
-    // next freely placeable decision.
-    SymbolContext context{overlap, totalMeshSpace, builder, defaultLoc,
-                          maxDecisionExtent};
-    auto advance = [&](StrategySearchNode &child) {
-      child.considerNextAxis(overlap, totalMeshSpace, builder);
-      if (positions == PositionMode::All)
-        child.settle(context);
-    };
-
-    const int64_t extentRemaining = node->getExtentRemaining();
-
-    if (logProgress) {
-      llvm::errs() << "distributed-search-strategies: parent at axis depth "
-                   << node->getAxisIndex() << " of "
-                   << node->getTotalAxisCount() << ", extent remaining "
-                   << extentRemaining << ", "
-                   << node->getAvailableSpace().size()
-                   << " available physical factor(s)\n";
-    }
-
-    std::vector<std::shared_ptr<StrategySearchNode>> candidates;
-
-    // Decision type 1: from each free physical factor, take its
-    // nextChunkSize.
-    {
-      auto availableFactors = node->getAvailableSpace();
-      for (auto physicalFactor : availableFactors) {
-        int64_t factorExtent = getFactorExtent(physicalFactor->get());
-        int64_t chunk =
-            nextChunkSize(extentRemaining, factorExtent, maxDecisionExtent);
-        if (chunk == 1)
-          continue;
-        ChunkDecision decision = peelChunk(physicalFactor, chunk, builder);
-        auto child = node->makeChild();
-        applyChunkDecision(*child, physicalFactor, decision);
-        advance(*child);
-        if (logProgress) {
-          llvm::errs() << "distributed-search-strategies:   child "
-                       << candidates.size() << ": took chunk (extent " << chunk
-                       << ") from a physical factor of extent " << factorExtent
-                       << ", now at axis depth " << child->getAxisIndex()
-                       << "\n";
-        }
-        candidates.push_back(child);
-      }
-    }
-
-    // Decision type 2: serialize remaining
-    {
-      auto child = node->makeChild();
-      applySerializeRemaining(*child, builder, defaultLoc);
-      advance(*child);
-      if (logProgress) {
-        llvm::errs() << "distributed-search-strategies:   child "
-                     << candidates.size() << ": serialized remaining extent "
-                     << extentRemaining << ", now at axis depth "
-                     << child->getAxisIndex() << "\n";
-      }
-      candidates.push_back(child);
-    }
-    return candidates;
-  }
-};
-
-// Heuristically completes every remaining decision on a node so it can be
-// lowered/scored as a full candidate. Implementations mutate `node` in
-// place; callers are expected to pass an already-detached scratch clone
-// (StrategySearchNode::makeChild()), never the live search node, since
-// completion is meant to inform scoring without narrowing what the real
-// search explores.
-class StrategyCompleterBase {
-public:
-  virtual void complete(StrategySearchNode &node) = 0;
-  virtual ~StrategyCompleterBase() = default;
-};
-
-// Completes axes in the same frozen order the search itself uses. For each
-// axis, greedily takes the largest available chunk of free physical mesh
-// space that still divides the remaining extent, repeating until the axis
-// is fully divided; once no available factor can supply any usable chunk
-// (out of free space, or no factor shares a divisor with what's left),
-// serializes whatever extent remains within the device.
-//
-// With `PositionMode::All`, a freely placeable symbol instead gets each chunk
-// at its most major position.
-class StrategyInOrderCompleter : public StrategyCompleterBase {
-  LogicalAxisOverlap &overlap;
-  OpBuilder &builder;
-  llvm::ArrayRef<SharedOpRef<AxisFactorOp>> totalMeshSpace;
-  Location defaultLoc;
-  int64_t maxDecisionExtent;
-  PositionMode positions;
-
-public:
-  StrategyInOrderCompleter(
-      LogicalAxisOverlap &overlap, OpBuilder &builder,
-      llvm::ArrayRef<SharedOpRef<AxisFactorOp>> totalMeshSpace,
-      Location defaultLoc, int64_t maxDecisionExtent, PositionMode positions)
-      : overlap(overlap), builder(builder), totalMeshSpace(totalMeshSpace),
-        defaultLoc(defaultLoc), maxDecisionExtent(maxDecisionExtent),
-        positions(positions) {}
-
-  void complete(StrategySearchNode &node) override {
-    SymbolContext context{overlap, totalMeshSpace, builder, defaultLoc,
-                          maxDecisionExtent};
-    while (!node.finalized()) {
-      if (positions == PositionMode::All && node.placesFreely()) {
-        // Places each chunk at its most major position, without consulting
-        // the prior.
-        std::optional<ChunkOptions> options =
-            node.currentChunkOptions(maxDecisionExtent);
-        assert(options && "a settled node is at a factor with options");
-        node.placeChunk(
-            peelChunk(node.currentPhysicalFactor(), options->chunk, builder),
-            options->positions.front());
-        node.settle(context);
-        continue;
-      }
-      int64_t extentRemaining = node.getExtentRemaining();
-      assert(extentRemaining > 1 &&
-             "considerNextAxis should have advanced past a done axis");
-
-      // Same chunk rule as the explorer, from the first factor that can
-      // supply one.
-      auto availableSnapshot = node.getAvailableSpace(); // stable copy
-      bool took = false;
-      for (auto physicalFactor : availableSnapshot) {
-        int64_t chunk = nextChunkSize(extentRemaining,
-                                      getFactorExtent(physicalFactor->get()),
-                                      maxDecisionExtent);
-        if (chunk == 1)
-          continue;
-        applyChunkDecision(node, physicalFactor,
-                           peelChunk(physicalFactor, chunk, builder));
-        took = true;
-        break;
-      }
-      if (!took) {
-        applySerializeRemaining(node, builder, defaultLoc);
-      }
-      node.considerNextAxis(overlap, totalMeshSpace, builder);
-      if (positions == PositionMode::All)
-        node.settle(context);
-    }
-  }
-};
-// This candidate's own logical-axis-to-physical-factor decisions: for every
-// logical axis in `node`'s fixed decision order (identified by the
-// distributed.logging_id that writeLogicalAxesJson stamps on its
-// LogicalMeshAxesOp), the physical factor(s) `node`'s decisions bind it to.
-//
-// Lets a reader join this against op_axis_tags.json, which tags an op with
-// logical-axis logging ids but not physical factors, to answer "what
-// physical factor did this op's axis end up on, for this candidate": no
-// single existing log file records that, since op_axis_tags.json is written
-// once for the whole search and is shared by every candidate.
-//
-// A physical factor is reported as its axis_factor type's printed form
-// (e.g. "!axis.axis_factor<!distributed.physical_comm_axis<4, 2>, 2, 2>"),
-// the same mlir::debugString convention op_axis_tags.json uses for a
-// location: the type already names which physical axis the factor lives on
-// and its extent/stride within it.
-static llvm::json::Array axisBindingsToJson(const StrategySearchNode &node) {
-  llvm::json::Array result;
-  for (TypedValue<LogicalMeshAxisType> axis : node.getAxes()) {
-    auto loggingId = axis.getDefiningOp()->getAttrOfType<IntegerAttr>(
-        "distributed.logging_id");
-    assert(loggingId && "writeLogicalAxesJson stamps every LogicalMeshAxesOp "
-                        "in the module before the search that builds `axes` "
-                        "runs");
-    llvm::json::Array factorsJson;
-    for (TypedValue<AxisFactorType> factor : node.getAxisBindings(axis))
-      factorsJson.push_back(mlir::debugString(factor.getType()));
-    llvm::json::Object entry;
-    entry["logging_id"] = loggingId.getInt();
-    entry["physical_factors"] = std::move(factorsJson);
-    result.push_back(std::move(entry));
-  }
-  return result;
-}
-
-// What pricing a completed leaf gives.
-struct LeafPricing {
-  // Empty when the parts could not be read, which `readError` then explains.
-  std::optional<LeafParts> parts;
-  std::string readError;
-  // Meaningful only when the parts were read.
-  LeafCost cost;
-
-  // The candidate is priced: its parts were read and every part has a price.
-  bool ok() const { return parts && cost.unpriceable.empty(); }
-  // Why the candidate isn't priced, when it isn't.
-  std::string failure() const {
-    return parts ? cost.unpriceable
-                 : "the leaf's parts can't be read: " + readError;
-  }
-};
-
-// Writes info.json and parts.json into Candidates/<uid>/ for one scored search
-// candidate.
-//
-// Called for every scored candidate, failed ones included. A candidate that
-// isn't priced has no `summary` block, and its parts.json shows the parts that
-// failed (or the error that stopped them being read).
-//
-// `scoredSequence`/`scoredAtMs`/`runningBestScore` record this candidate's
-// position in the order every search strategy actually scored candidates in,
-// distinct from the candidate's uid/parent_uid (search-tree shape).
-static LogicalResult
-writeCandidateLog(ModuleOp originalModule, llvm::StringRef loggingRoot,
-                  const StrategySearchNode &node, const LeafPricing &pricing,
-                  size_t numEdges, double heuristicScore,
-                  int64_t scoredSequence, int64_t scoredAtMs,
-                  double runningBestScore) {
-  llvm::SmallString<128> candidateDir(loggingRoot);
-  llvm::sys::path::append(candidateDir, "Candidates",
-                          llvm::Twine(node.getUid()));
-  if (auto ec = llvm::sys::fs::create_directories(candidateDir))
-    return originalModule.emitError()
-           << "distributed-search-strategies: failed to create '"
-           << candidateDir << "': " << ec.message();
-
-  llvm::json::Object info;
-  info["uid"] = static_cast<int64_t>(node.getUid());
-  info["parent_uid"] =
-      node.getParentUid()
-          ? llvm::json::Value(static_cast<int64_t>(*node.getParentUid()))
-          : llvm::json::Value(nullptr);
-  info["priced_ok"] = pricing.ok();
-  info["heuristic_score"] = jsonDoubleOrNull(heuristicScore);
-  // num_edges counts every edge collective of the program; num_collectives
-  // only those that move something (the rest lower to their input).
-  info["num_edges"] = static_cast<int64_t>(numEdges);
-  info["num_collectives"] = pricing.parts
-                                ? llvm::json::Value(static_cast<int64_t>(
-                                      pricing.parts->collectives.size()))
-                                : llvm::json::Value(nullptr);
-  info["scored_sequence"] = scoredSequence;
-  info["scored_at_ms"] = scoredAtMs;
-  info["running_best_score"] = jsonDoubleOrNull(runningBestScore);
-  info["axis_bindings"] = axisBindingsToJson(node);
-
-  if (pricing.ok()) {
-    llvm::json::Object summary;
-    summary["compute_time"] = pricing.cost.kernels;
-    summary["communication_time"] = pricing.cost.collectives;
-    summary["total_time"] = pricing.cost.total();
-    info["summary"] = std::move(summary);
-  }
-
-  llvm::SmallString<128> infoPath(candidateDir);
-  llvm::sys::path::append(infoPath, "info.json");
-  if (failed(writeJsonAtomically(originalModule, infoPath,
-                                 llvm::json::Value(std::move(info)))))
-    return failure();
-
-  llvm::SmallString<128> partsPath(candidateDir);
-  llvm::sys::path::append(partsPath, "parts.json");
-  return writeJsonAtomically(originalModule, partsPath,
-                             pricing.parts
-                                 ? partsToJson(*pricing.parts)
-                                 : llvm::json::Value(llvm::json::Object{
-                                       {"error", pricing.readError}}));
-}
-
-// The text a dump prints beside a candidate: its kernels' and collectives'
-// sums, whose total is the candidate's score negated, and the parts they come
-// from, or why the candidate isn't priced.
-static std::string describePricing(const LeafPricing &pricing) {
-  std::string note;
-  llvm::raw_string_ostream os(note);
-  if (pricing.parts)
-    os << "kernels: " << pricing.cost.kernels
-       << ", collectives: " << pricing.cost.collectives << "\n"
-       << llvm::formatv("{0:2}", partsToJson(*pricing.parts));
-  else
-    os << pricing.failure();
-  return note;
-}
-
-// What pricing a leaf needs, built once per search.
-struct LeafPartsContext {
-  LeafPartsContext(PreparedProgram preparedProgram, size_t checks,
-                   llvm::StringRef dumpKernelModulesTo, UnitPlans unitPlans,
-                   bool checkUnitPrices)
-      : program(std::move(preparedProgram)),
-        query(program.setup, dumpKernelModulesTo, unitPlans, checkUnitPrices),
-        checksRemaining(checks) {}
-
-  PreparedProgram program;
-  KernelCostQuery query;
-  // How many more candidates check-parts compares.
-  size_t checksRemaining;
-};
-
-class StrategyScorer : public BeamSearchScorerBase<StrategySearchNode> {
-  ModuleOp originalModule;
-  bool dumpCandidates;
-  bool disableVerifier;
-  // The unit-plans option, for the clones the dumps and check-parts lower.
-  std::string unitPlans;
-  bool failOnBadCandidate;
-  bool &sawBadCandidate;
-  StrategyCompleterBase &completer;
-  LeafPartsContext &partsContext;
-  size_t numScored = 0;
-  // Candidates that weren't priced: a part could not be read, lowered or
-  // planned.
-  size_t numFailed = 0;
-  // Start time for scored_at_ms: candidates log elapsed time since this
-  // search run started (steady_clock, immune to wall-clock adjustments)
-  // rather than epoch time, so a convergence-vs-time plot doesn't need to
-  // reconcile clocks across machines.
-  std::chrono::steady_clock::time_point startTime =
-      std::chrono::steady_clock::now();
-  // Best heuristic_score seen among every candidate scored so far (including
-  // -infinity ones, which never move it), recorded on each candidate's log
-  // entry so a convergence curve can be built from any single candidate's
-  // info.json without first scanning and sorting the whole Candidates/ tree.
-  double bestScoreSoFar = -std::numeric_limits<double>::infinity();
-
-public:
-  StrategyScorer(ModuleOp originalModule, bool dumpCandidates,
-                 bool disableVerifier, llvm::StringRef unitPlans,
-                 bool failOnBadCandidate, bool &sawBadCandidate,
-                 StrategyCompleterBase &completer,
-                 LeafPartsContext &partsContext)
-      : originalModule(originalModule), dumpCandidates(dumpCandidates),
-        disableVerifier(disableVerifier), unitPlans(unitPlans.str()),
-        failOnBadCandidate(failOnBadCandidate),
-        sawBadCandidate(sawBadCandidate), completer(completer),
-        partsContext(partsContext) {}
-
-  // Search statistics: candidates scored, and how many failed.
-  size_t getNumScored() const { return numScored; }
-  size_t getNumFailed() const { return numFailed; }
-
-  // Completes a copy of `node`'s decisions and prices it, for the dumps of a
-  // finished search.
-  LeafPricing priceNode(const std::shared_ptr<StrategySearchNode> &node) {
-    std::shared_ptr<StrategySearchNode> completedNode = node->clone();
-    completer.complete(*completedNode);
-    return priceLeaf(*completedNode);
-  }
-
-  // Reads the parts of the completed candidate from the search leaf and sums
-  // their prices.
-  LeafPricing priceLeaf(const StrategySearchNode &completedNode) {
-    LeafBindings bindings =
-        lns::leafBindingsView(completedNode.getPartialDecisions());
-    ErrorCollector errors(originalModule.getContext(),
-                          "the leaf's parts can't be read");
-    FailureOr<LeafParts> parts = leafParts(
-        partsContext.program, partsContext.query, leafResolver(bindings));
-    LeafPricing pricing;
-    if (failed(parts)) {
-      pricing.readError = errors.str();
-      return pricing;
-    }
-    pricing.cost = sumLeafCost(*parts);
-    pricing.parts = std::move(*parts);
-    return pricing;
-  }
-
-  // Compares the priced leaf with the candidate's IR (checkCandidateParts),
-  // and reports a difference like a bad candidate. Returns whether they agree.
-  bool checkParts(const std::shared_ptr<StrategySearchNode> &completedNode,
-                  const LeafPricing &pricing) {
-    std::string difference = checkCandidateParts(
-        originalModule, completedNode->getPartialDecisions(), completedNode,
-        *pricing.parts, partsContext.query,
-        PartsCheckOptions{disableVerifier, UnitLoweringOptions{unitPlans}},
-        completedNode->getUid());
-    if (difference.empty())
-      return true;
-    std::string message = "check-parts mismatch for search candidate uid=" +
-                          std::to_string(completedNode->getUid()) + ": " +
-                          difference;
-    ++numFailed;
-    if (!reportBadCandidate(message) && !sawBadCandidate)
-      mlir::emitWarning(originalModule.getLoc())
-          << "distributed-search-strategies: " << message;
-    return false;
-  }
-
-  // Reports a candidate that can't be scored. Under fail-on-bad-candidate it
-  // ends the search (the first report is the only one) and returns true;
-  // without it the candidate scores -infinity and the caller counts it.
-  bool reportBadCandidate(const std::string &message) {
-    if (sawBadCandidate || !failOnBadCandidate)
-      return false;
-    sawBadCandidate = true;
-    // The errors are emitted on a bare location, since an op-based emitError
-    // would attach the whole module as a note.
-    mlir::emitError(originalModule.getLoc())
-        << "distributed-search-strategies: " << message;
-    return true;
-  }
-
-  // The score is the negated sum of the candidate's part prices, in
-  // nanoseconds, each multiplied by how many times its call paths run it
-  // (higher is better, as the search maximizes). The candidate's decisions are
-  // completed on a copy of the node, its kernels and edge collectives are read
-  // at the completed slot assignment (leafParts) and priced through the shared
-  // cost cache; nothing is lowered. The sum doesn't credit independent work
-  // for overlapping.
-  //
-  // A candidate fails if a kernel can't be lowered for pricing, a collective
-  // can't be planned or its parts can't be read. A failure ends the search
-  // with a pass failure under fail-on-bad-candidate, the default. With it off,
-  // the candidate scores -infinity.
-  double score(const std::shared_ptr<StrategySearchNode> &node) override {
-    // Once a bad candidate has been seen the search stops and no score is used,
-    // so skip the pricing a later candidate would cost. Skipped candidates are
-    // neither counted nor logged.
-    if (sawBadCandidate)
-      return -std::numeric_limits<double>::infinity();
-
-    // Complete decisions on a throwaway clone so scoring can see a fully
-    // decided candidate without narrowing what the real search explores.
-    // clone() keeps `node`'s uid: the copy is discarded after scoring and is
-    // never itself a node in the search tree.
-    std::shared_ptr<StrategySearchNode> completedNode = node->clone();
-    completer.complete(*completedNode);
-
-    ++numScored;
-    LeafPricing pricing = priceLeaf(*completedNode);
-    double result = pricing.ok() ? 0.0 - pricing.cost.total()
-                                 : -std::numeric_limits<double>::infinity();
-    if (!pricing.ok())
-      ++numFailed;
-    else if (partsContext.checksRemaining > 0) {
-      --partsContext.checksRemaining;
-      if (!checkParts(completedNode, pricing))
-        result = -std::numeric_limits<double>::infinity();
-    }
-    bestScoreSoFar = std::max(bestScoreSoFar, result);
-
-    // Every scored candidate is logged, not only finalized ones, so the search
-    // tree can be reconstructed afterward (see writeCandidateLog). numScored
-    // is this candidate's 1-indexed scoredSequence. completedNode combines
-    // node's decisions with the completer's, so it reflects the physical
-    // factors this candidate used; clone() preserves node's uid/parentUid, so
-    // identity logging is unaffected by using completedNode here.
-    if (auto loggingRoot = originalModule->getAttrOfType<StringAttr>(
-            "distributed.logging_root")) {
-      int64_t elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                              std::chrono::steady_clock::now() - startTime)
-                              .count();
-      if (failed(writeCandidateLog(
-              originalModule, loggingRoot.getValue(), *completedNode, pricing,
-              partsContext.program.edges.size(), result,
-              static_cast<int64_t>(numScored), elapsedMs, bestScoreSoFar))) {
-        // A write failure (already reported by writeCandidateLog) indicates a
-        // broken logging destination, e.g. a full or unwritable disk. Abort
-        // the whole search, as fail-on-bad-candidate does for a failed
-        // candidate, since continuing would silently drop logged data.
-        sawBadCandidate = true;
-      }
-    }
-
-    if (dumpCandidates)
-      dumpPricedCandidate(completedNode, pricing, result);
-
-    if (!pricing.ok()) {
-      std::string uid = std::to_string(node->getUid());
-      // The candidate's IR can be many MB, so it is printed only on request.
-      if (reportBadCandidate("search candidate uid=" + uid + ": " +
-                             pricing.failure()))
-        mlir::emitError(originalModule.getLoc())
-            << "distributed-search-strategies: failing outright because "
-               "fail-on-bad-candidate is set and search candidate uid="
-            << uid
-            << " failed; rerun with dump-candidates or "
-               "--set-distributed-logging=root=<dir> to get its parts";
-    }
-
-    return result;
-  }
-
-private:
-  // Prints the candidate's IR with its decisions applied and the parts it was
-  // priced from.
-  void
-  dumpPricedCandidate(const std::shared_ptr<StrategySearchNode> &completedNode,
-                      const LeafPricing &pricing, double result) {
-    OwningOpRef<ModuleOp> bound = cloneAndBindDecisions(
-        originalModule, completedNode->getPartialDecisions(), completedNode,
-        disableVerifier, unitPlans);
-    assert(bound && "a completed leaf's decisions can be applied");
-    dumpSearchModule("Search candidate", *bound, std::isfinite(result),
-                     completedNode->getUid(), completedNode->getParentUid(),
-                     result, describePricing(pricing));
-  }
-};
-
-// Writes <loggingRoot>/Main/info.json once the search has finished:
-// per-compilation counts, and which candidate (if any) won.
-static LogicalResult
-writeMainInfoJson(ModuleOp moduleOp, llvm::StringRef loggingRoot,
-                  size_t numLogicalAxes, const StrategyScorer &scorer,
-                  const std::shared_ptr<StrategySearchNode> &best) {
-  llvm::json::Object info;
-  info["num_logical_axes"] = static_cast<int64_t>(numLogicalAxes);
-  if (auto moduleName = moduleOp->getAttrOfType<StringAttr>(
-          "distributed.logging_module_name"))
-    info["input_module_name"] = moduleName.getValue();
-  else
-    info["input_module_name"] = nullptr;
-  if (auto commit =
-          moduleOp->getAttrOfType<StringAttr>("distributed.logging_commit"))
-    info["commit_or_version"] = commit.getValue();
-  else
-    info["commit_or_version"] = nullptr;
-  info["best_candidate_uid"] =
-      best ? llvm::json::Value(static_cast<int64_t>(best->getUid()))
-           : llvm::json::Value(nullptr);
-  info["num_candidates_scored"] = static_cast<int64_t>(scorer.getNumScored());
-  info["num_candidates_failed"] = static_cast<int64_t>(scorer.getNumFailed());
-
-  llvm::SmallString<128> finalPath(loggingRoot);
-  llvm::sys::path::append(finalPath, "Main", "info.json");
-  return writeJsonAtomically(moduleOp, finalPath,
-                             llvm::json::Value(std::move(info)));
-}
 
 // Writes <loggingRoot>/Main/logical_axes.json: every logical/device-local
 // axis in the module, keyed by a distributed.logging_id that this walk mints
@@ -1472,115 +268,21 @@ static LogicalResult writeOpAxisTagsJson(ModuleOp moduleOp,
                              llvm::json::Value(std::move(root)));
 }
 
-// Coarse, per-axis proxy for how much a logical axis's binding decision
-// matters, used only to order `LogicalAxisOrder` (the fixed sequence the
-// search decides axes in) so that the search's budget goes first to the axes
-// most worth deciding well.
-//
-// Simplifications, since this is a relative ordering signal rather than a
-// real cost model:
-//  - An op's whole roofline compute time is charged to every axis it is
-//    tagged with, with no attempt to divide it across several axes.
-//  - A sharded tensor's whole global byte size is charged, as a
-//    communication-time estimate, to every axis it touches.
-//  - Both terms use the integer-nanosecond convention MeshCostMetadata.h
-//    documents, so they are directly comparable and summable.
-//  - This runs before any axis is bound to a physical factor, so kernel-body
-//    ops are still at their original (global, unsharded) tensor shapes:
-//    costOp's flops/bytes are an upper-bound, mesh-wide estimate rather than
-//    the true per-device cost the same helper computes post-lowering.
-//
-// Walks the same distributed.argument_shardings/output_shardings metadata
-// writeOpAxisTagsJson does (ClusterDistributedKernels stamps these before
-// search starts, so one walk over the un-lowered module covers every
-// candidate), but resolves indices to the logical axis's own SSA value
-// instead of a logging id.
-static llvm::DenseMap<Value, double>
-estimateAxisImportance(ModuleOp moduleOp, const DeviceCostParams &device,
-                       double avgBandwidth) {
-  llvm::DenseMap<Value, double> importance;
-  llvm::DenseMap<Operation *, llvm::SmallVector<Value>> kernelAxisCache;
-
-  moduleOp.walk([&](Operation *op) {
-    auto argShardings = op->getAttrOfType<IndexedTensorShardingPerValueAttr>(
-        "distributed.argument_shardings");
-    auto outShardings = op->getAttrOfType<IndexedTensorShardingPerValueAttr>(
-        "distributed.output_shardings");
-    if (!argShardings && !outShardings)
-      return;
-
-    auto kernelOp = op->getParentOfType<DistributedKernelOp>();
-    assert(kernelOp && "distributed.argument_shardings/output_shardings only "
-                       "ever appears on a DistributedKernelOp body member");
-    Operation *kernelOpPtr = kernelOp.getOperation();
-    auto cacheIt = kernelAxisCache.find(kernelOpPtr);
-    if (cacheIt == kernelAxisCache.end())
-      cacheIt = kernelAxisCache
-                    .try_emplace(kernelOpPtr,
-                                 resolvePartitioningAxesToAxisValues(kernelOp))
-                    .first;
-    llvm::ArrayRef<Value> axisIndexToValue = cacheIt->second;
-
-    // Adds each axis a value's sharding touches (its dim or unreduced
-    // indices) to `touchedByOp`, and separately charges that value's whole
-    // global byte size, converted to a communication-time estimate, to each
-    // such axis.
-    llvm::SmallPtrSet<Value, 4> touchedByOp;
-    auto chargeValue = [&](IndexedTensorShardingAttr sharding, Value value) {
-      llvm::SmallPtrSet<Value, 4> touchedByValue;
-      auto noteAxis = [&](int64_t idx) {
-        Value axis = axisIndexToValue[idx];
-        if (axis) {
-          touchedByOp.insert(axis);
-          touchedByValue.insert(axis);
-        }
-      };
-      for (DenseI64ArrayAttr dimAxes : sharding.getDimPartitioningAxes())
-        for (int64_t idx : dimAxes.asArrayRef())
-          noteAxis(idx);
-      for (int64_t idx : sharding.getUnreducedAxes().asArrayRef())
-        noteAxis(idx);
-      if (touchedByValue.empty())
-        return;
-      std::optional<double> bytes = staticTensorBytes(value.getType());
-      if (!bytes)
-        return;
-      double commTime = *bytes / avgBandwidth;
-      for (Value axis : touchedByValue)
-        importance[axis] += commTime;
-    };
-    if (argShardings)
-      for (auto [i, sharding] : llvm::enumerate(argShardings.getShardings()))
-        chargeValue(sharding, op->getOperand(i));
-    if (outShardings)
-      for (auto [i, sharding] : llvm::enumerate(outShardings.getShardings()))
-        chargeValue(sharding, op->getResult(i));
-
-    if (std::optional<OpCost> cost = costOp(op)) {
-      double computeTime = cost->time(device);
-      for (Value axis : touchedByOp)
-        importance[axis] += computeTime;
-    }
-  });
-  return importance;
-}
-
 struct DistributedSearchStrategiesPass
     : public impl::DistributedSearchStrategiesPassBase<
           DistributedSearchStrategiesPass> {
   using DistributedSearchStrategiesPassBase::
       DistributedSearchStrategiesPassBase;
 
-  // Checks the strategy option and the LNS options, and warns about options
-  // given explicitly that the chosen strategy ignores. Runs before anything is
-  // built from the module.
+  // Checks the search's options, and warns about options given explicitly
+  // that the chosen unit plans ignore. Runs before anything is built from the
+  // module.
   LogicalResult checkStrategyOptions() {
     ModuleOp moduleOp = getOperation();
-    if (strategy != "mcts" && strategy != "lns")
+    if (strategy != "lns")
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown strategy '" << strategy
-             << "' (known: mcts, lns)";
-    bool lns = strategy == "lns";
+             << "' (known: lns)";
     auto general = [](double value) {
       std::string text;
       llvm::raw_string_ostream(text) << llvm::format("%g", value);
@@ -1593,143 +295,125 @@ struct DistributedSearchStrategiesPass
                 "'all' or a count, got '"
              << checkParts << "'";
     std::optional<UnitPlans> unitPlansSource = parseUnitPlans(unitPlans);
-    if (!lns && unitPlansSource == UnitPlans::Guide)
+    // parseUnitPlans also knows explored, which only the print passes and
+    // distributed-manifest-units read.
+    if (!unitPlansSource || *unitPlansSource == UnitPlans::Explored)
       return moduleOp.emitError()
-             << "distributed-search-strategies: unit-plans=guide prices "
-                "units from their mask frontiers, which only strategy=lns "
-                "reads";
-    if (!lns && unitPlansSource == UnitPlans::Sparse)
+             << "distributed-search-strategies: unknown unit-plans '"
+             << unitPlans << "' (known: fixed, guide, sparse)";
+    if (*unitPlansSource == UnitPlans::Guide && *partsToCheck > 0)
       return moduleOp.emitError()
-             << "distributed-search-strategies: unit-plans=sparse prices "
-                "units from the search's archive of sparse plans, which only "
-                "strategy=lns keeps";
-    if (lns) {
-      if (!unitPlansSource)
+             << "distributed-search-strategies: check-parts can't check "
+                "unit-plans=guide: its candidates price units from their "
+                "mask frontiers, while the lowering manifests the plans the "
+                "finishing phase solves";
+    // describePartsMismatch compares a unit term by term with its plan's
+    // parts only for a fixed plan: a sparse plan's relayouts carry no
+    // assignment and its end relayouts no term.
+    if (*unitPlansSource == UnitPlans::Sparse && *partsToCheck > 0)
+      return moduleOp.emitError()
+             << "distributed-search-strategies: not yet implemented: "
+                "check-parts under unit-plans=sparse (a sparse unit isn't "
+                "compared term by term with its manifested plan)";
+    if (*unitPlansSource == UnitPlans::Guide)
+      if (std::optional<std::string> error = guideUnitOptionsError(
+              GuideUnitOptions{unitBudgetDoublings, finishLevel}))
         return moduleOp.emitError()
-               << "distributed-search-strategies: unknown "
-                  "unit-plans '"
-               << unitPlans << "' (known: fixed, explored, guide, sparse)";
-      if (*unitPlansSource == UnitPlans::Explored)
+               << "distributed-search-strategies: " << *error;
+    if (*unitPlansSource == UnitPlans::Sparse)
+      if (std::optional<std::string> error =
+              sparseUnitOptionsError(SparseUnitOptions{unitBudgetDoublings}))
         return moduleOp.emitError()
-               << "distributed-search-strategies: strategy=lns prices units "
-                  "under their fixed plans, their guide or the sparse deriver "
-                  "only, so unit-plans=explored is not supported";
-      if (*unitPlansSource == UnitPlans::Guide && *partsToCheck > 0)
+               << "distributed-search-strategies: " << *error;
+    if (!lns::parseKeyReduction(atomKey))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: unknown atom-key '" << atomKey
+             << "' (known: on, off, check)";
+    if (!parsePathPrune(pathPrune))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: unknown path-prune '"
+             << pathPrune << "' (known: on, off, check)";
+    if (!parseRelayoutKey(pathRelayoutKey))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: unknown path-relayout-key '"
+             << pathRelayoutKey << "' (known: on, off, check)";
+    if (!parseTableReuse(pathTables))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: unknown path-tables '"
+             << pathTables << "' (known: on, off, check)";
+    if (!parseTermKey(pathTermKey))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: unknown path-term-key '"
+             << pathTermKey << "' (known: on, off, check)";
+    if (!lns::parseUnitEstimates(unitEstimates))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: unknown unit-estimates '"
+             << unitEstimates << "' (known: charges, none)";
+    if (!lns::parsePartCacheMode(partCache))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: unknown part-cache '"
+             << partCache << "' (known: on, off, check)";
+    if (!lns::parseStartBinding(bindingStart))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: unknown binding-start '"
+             << bindingStart << "' (known: assignment, first-fit)";
+    if (!forcePricingFault.empty() && !lns::parseForcedFault(forcePricingFault))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: unknown force-pricing-fault '"
+             << forcePricingFault
+             << "' (known: term-key, relayout-key, tables, atom-key, "
+                "solve-summary, frontier-summary, sparse-reprice, each "
+                "optionally followed by @start, @candidate, @estimate or "
+                "@finish)";
+    if (searchRollouts == 0)
+      return moduleOp.emitError() << "distributed-search-strategies: "
+                                     "search-rollouts must be positive";
+    if (!(destroyFraction > 0 && destroyFraction <= 1))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: destroy-fraction must be in "
+                "(0, 1], got "
+             << general(destroyFraction);
+    if (!(finishFraction >= 0 && finishFraction < 1))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: finish-fraction must be in "
+                "[0, 1), got "
+             << general(finishFraction);
+    std::string error;
+    if (!lns::parseDestroyKinds(lnsDestroys, error))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: lns-destroys '" << lnsDestroys
+             << "': " << error;
+    if (!lns::parseRepairKinds(lnsRepairs, error))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: lns-repairs '" << lnsRepairs
+             << "': " << error;
+    if (std::optional<lns::ForcedFault> fault =
+            lns::parseForcedFault(forcePricingFault);
+        fault && (*unitPlansSource == UnitPlans::Guide ||
+                  *unitPlansSource == UnitPlans::Sparse)) {
+      lns::UnitPricing units;
+      units.plans = *unitPlansSource;
+      units.relayoutKey = *parseRelayoutKey(pathRelayoutKey);
+      units.tables = *parseTableReuse(pathTables);
+      units.termKey = *parseTermKey(pathTermKey);
+      units.estimates = *lns::parseUnitEstimates(unitEstimates);
+      lns::KeyReduction keyReduction = *lns::parseKeyReduction(atomKey);
+      units.atomKeys = {keyReduction, keyReduction, keyReduction, keyReduction};
+      llvm::SmallVector<lns::DestroyKind> destroys =
+          *lns::parseDestroyKinds(lnsDestroys, error);
+      llvm::SmallVector<lns::RepairKind> repairs =
+          *lns::parseRepairKinds(lnsRepairs, error);
+      bool movesEstimate =
+          llvm::is_contained(destroys, lns::DestroyKind::Opportunity) ||
+          llvm::is_contained(repairs, lns::RepairKind::Greedy) ||
+          llvm::is_contained(repairs, lns::RepairKind::Regret);
+      if (std::optional<std::string> faultError = lns::forcedFaultError(
+              *fault, units, *lns::parseStartBinding(bindingStart),
+              movesEstimate))
         return moduleOp.emitError()
-               << "distributed-search-strategies: check-parts can't check "
-                  "unit-plans=guide: its candidates price units from their "
-                  "mask frontiers, while the lowering manifests the plans the "
-                  "finishing phase solves";
-      // describePartsMismatch compares a unit term by term with its plan's
-      // parts only for a fixed plan: a sparse plan's relayouts carry no
-      // assignment and its end relayouts no term.
-      if (*unitPlansSource == UnitPlans::Sparse && *partsToCheck > 0)
-        return moduleOp.emitError()
-               << "distributed-search-strategies: not yet implemented: "
-                  "check-parts under unit-plans=sparse (a sparse unit isn't "
-                  "compared term by term with its manifested plan)";
-      if (*unitPlansSource == UnitPlans::Guide)
-        if (std::optional<std::string> error = guideUnitOptionsError(
-                GuideUnitOptions{unitBudgetDoublings, finishLevel}))
-          return moduleOp.emitError()
-                 << "distributed-search-strategies: " << *error;
-      if (*unitPlansSource == UnitPlans::Sparse)
-        if (std::optional<std::string> error =
-                sparseUnitOptionsError(SparseUnitOptions{unitBudgetDoublings}))
-          return moduleOp.emitError()
-                 << "distributed-search-strategies: " << *error;
-      if (!lns::parseKeyReduction(atomKey))
-        return moduleOp.emitError()
-               << "distributed-search-strategies: unknown atom-key '" << atomKey
-               << "' (known: on, off, check)";
-      if (!parsePathPrune(pathPrune))
-        return moduleOp.emitError()
-               << "distributed-search-strategies: unknown path-prune '"
-               << pathPrune << "' (known: on, off, check)";
-      if (!parseRelayoutKey(pathRelayoutKey))
-        return moduleOp.emitError()
-               << "distributed-search-strategies: unknown path-relayout-key '"
-               << pathRelayoutKey << "' (known: on, off, check)";
-      if (!parseTableReuse(pathTables))
-        return moduleOp.emitError()
-               << "distributed-search-strategies: unknown path-tables '"
-               << pathTables << "' (known: on, off, check)";
-      if (!parseTermKey(pathTermKey))
-        return moduleOp.emitError()
-               << "distributed-search-strategies: unknown path-term-key '"
-               << pathTermKey << "' (known: on, off, check)";
-      if (!lns::parseUnitEstimates(unitEstimates))
-        return moduleOp.emitError()
-               << "distributed-search-strategies: unknown unit-estimates '"
-               << unitEstimates << "' (known: charges, none)";
-      if (!lns::parsePartCacheMode(partCache))
-        return moduleOp.emitError()
-               << "distributed-search-strategies: unknown part-cache '"
-               << partCache << "' (known: on, off, check)";
-      if (!lns::parseStartBinding(bindingStart))
-        return moduleOp.emitError()
-               << "distributed-search-strategies: unknown binding-start '"
-               << bindingStart << "' (known: assignment, first-fit)";
-      if (!forcePricingFault.empty() &&
-          !lns::parseForcedFault(forcePricingFault))
-        return moduleOp.emitError()
-               << "distributed-search-strategies: unknown force-pricing-fault '"
-               << forcePricingFault
-               << "' (known: term-key, relayout-key, tables, atom-key, "
-                  "solve-summary, frontier-summary, sparse-reprice, each "
-                  "optionally followed by @start, @candidate, @estimate or "
-                  "@finish)";
-      if (searchRollouts == 0)
-        return moduleOp.emitError() << "distributed-search-strategies: "
-                                       "search-rollouts must be positive";
-      if (!(destroyFraction > 0 && destroyFraction <= 1))
-        return moduleOp.emitError()
-               << "distributed-search-strategies: destroy-fraction must be in "
-                  "(0, 1], got "
-               << general(destroyFraction);
-      if (!(finishFraction >= 0 && finishFraction < 1))
-        return moduleOp.emitError()
-               << "distributed-search-strategies: finish-fraction must be in "
-                  "[0, 1), got "
-               << general(finishFraction);
-      std::string error;
-      if (!lns::parseDestroyKinds(lnsDestroys, error))
-        return moduleOp.emitError()
-               << "distributed-search-strategies: lns-destroys '" << lnsDestroys
-               << "': " << error;
-      if (!lns::parseRepairKinds(lnsRepairs, error))
-        return moduleOp.emitError()
-               << "distributed-search-strategies: lns-repairs '" << lnsRepairs
-               << "': " << error;
-      if (std::optional<lns::ForcedFault> fault =
-              lns::parseForcedFault(forcePricingFault);
-          fault && (*unitPlansSource == UnitPlans::Guide ||
-                    *unitPlansSource == UnitPlans::Sparse)) {
-        lns::UnitPricing units;
-        units.plans = *unitPlansSource;
-        units.relayoutKey = *parseRelayoutKey(pathRelayoutKey);
-        units.tables = *parseTableReuse(pathTables);
-        units.termKey = *parseTermKey(pathTermKey);
-        units.estimates = *lns::parseUnitEstimates(unitEstimates);
-        lns::KeyReduction keyReduction = *lns::parseKeyReduction(atomKey);
-        units.atomKeys = {keyReduction, keyReduction, keyReduction,
-                          keyReduction};
-        llvm::SmallVector<lns::DestroyKind> destroys =
-            *lns::parseDestroyKinds(lnsDestroys, error);
-        llvm::SmallVector<lns::RepairKind> repairs =
-            *lns::parseRepairKinds(lnsRepairs, error);
-        bool movesEstimate =
-            llvm::is_contained(destroys, lns::DestroyKind::Opportunity) ||
-            llvm::is_contained(repairs, lns::RepairKind::Greedy) ||
-            llvm::is_contained(repairs, lns::RepairKind::Regret);
-        if (std::optional<std::string> faultError = lns::forcedFaultError(
-                *fault, units, *lns::parseStartBinding(bindingStart),
-                movesEstimate))
-          return moduleOp.emitError()
-                 << "distributed-search-strategies: force-pricing-fault="
-                 << forcePricingFault << " can never fire: the check "
-                 << *faultError;
-      }
+               << "distributed-search-strategies: force-pricing-fault="
+               << forcePricingFault << " can never fire: the check "
+               << *faultError;
     }
 
     llvm::SmallVector<llvm::StringRef> ignored;
@@ -1737,48 +421,14 @@ struct DistributedSearchStrategiesPass
       if (option.hasValue())
         ignored.push_back(option.ArgStr);
     };
-    if (lns) {
-      noteIgnored(searchSamples);
-      noteIgnored(uctC);
-      noteIgnored(uctBackup);
-      noteIgnored(mctsGreedyCompleteAfter);
-      noteIgnored(positions);
-      noteIgnored(positionPrior);
-      noteIgnored(maxDecisionExtent);
-      noteIgnored(dumpCandidates);
-      if (unitPlansSource != UnitPlans::Sparse) {
-        noteIgnored(checkUnitPrices);
-        noteIgnored(atomKey);
-      }
-      if (unitPlansSource != UnitPlans::Guide &&
-          unitPlansSource != UnitPlans::Sparse)
-        noteIgnored(unitBudgetDoublings);
-      if (unitPlansSource != UnitPlans::Guide) {
-        noteIgnored(finishLevel);
-        noteIgnored(frontierSamples);
-        noteIgnored(frontierCheck);
-        noteIgnored(keyCounters);
-        noteIgnored(pathPrune);
-        noteIgnored(pathRelayoutKey);
-        noteIgnored(pathTables);
-        noteIgnored(pathTermKey);
-        noteIgnored(unitEstimates);
-      }
-      if (unitPlansSource != UnitPlans::Guide &&
-          unitPlansSource != UnitPlans::Sparse)
-        noteIgnored(forcePricingFault);
-    } else {
-      noteIgnored(searchRollouts);
-      noteIgnored(searchMoves);
-      noteIgnored(destroyFraction);
-      noteIgnored(patience);
-      noteIgnored(finishFraction);
-      noteIgnored(bindingWalk);
-      noteIgnored(partCache);
-      noteIgnored(bindingStart);
-      noteIgnored(lnsDestroys);
-      noteIgnored(lnsRepairs);
+    if (unitPlansSource != UnitPlans::Sparse) {
+      noteIgnored(checkUnitPrices);
+      noteIgnored(atomKey);
+    }
+    if (unitPlansSource != UnitPlans::Guide &&
+        unitPlansSource != UnitPlans::Sparse)
       noteIgnored(unitBudgetDoublings);
+    if (unitPlansSource != UnitPlans::Guide) {
       noteIgnored(finishLevel);
       noteIgnored(frontierSamples);
       noteIgnored(frontierCheck);
@@ -1788,12 +438,13 @@ struct DistributedSearchStrategiesPass
       noteIgnored(pathTables);
       noteIgnored(pathTermKey);
       noteIgnored(unitEstimates);
-      noteIgnored(atomKey);
-      noteIgnored(forcePricingFault);
     }
+    if (unitPlansSource != UnitPlans::Guide &&
+        unitPlansSource != UnitPlans::Sparse)
+      noteIgnored(forcePricingFault);
     if (!ignored.empty())
       moduleOp.emitWarning()
-          << "distributed-search-strategies: strategy=" << strategy
+          << "distributed-search-strategies: unit-plans=" << unitPlans
           << " ignores " << llvm::join(ignored, ", ");
     return success();
   }
@@ -1908,231 +559,7 @@ struct DistributedSearchStrategiesPass
   void runOnOperation() override {
     if (failed(checkStrategyOptions()))
       return signalPassFailure();
-    if (strategy == "lns")
-      return runLnsSearch();
-
-    ModuleOp moduleOp = getOperation();
-    mlir::OpBuilder builder(moduleOp.getContext());
-    builder.clearInsertionPoint();
-
-    // Walks the original module before any candidate is cloned from it. The
-    // op-to-logical-axis correspondence these files record is the same for
-    // every candidate, so it is written once here.
-    //
-    // Assumes kernel-body ops still carry the distributed.argument_shardings/
-    // output_shardings that the shardy-to-distributed pipeline stamped; those
-    // are stripped only per candidate, inside the lowering pipeline.
-    // writeOpAxisTagsJson reads the logging_id that writeLogicalAxesJson
-    // stamps, so the two must run in this order.
-    if (auto loggingRoot =
-            moduleOp->getAttrOfType<StringAttr>("distributed.logging_root")) {
-      if (failed(writeLogicalAxesJson(moduleOp, loggingRoot.getValue())))
-        return signalPassFailure();
-      if (failed(writeOpAxisTagsJson(moduleOp, loggingRoot.getValue())))
-        return signalPassFailure();
-    }
-
-    auto overlap = LogicalAxisOverlap(moduleOp);
-
-    auto logicalAxes = lns::findAllLogicalAxes(moduleOp);
-    FailureOr<llvm::SmallVector<SharedOpRef<AxisFactorOp>>> foundPhysicalAxes =
-        lns::findAllPhysicalAxes(moduleOp, builder, moduleOp.getLoc());
-    if (failed(foundPhysicalAxes))
-      return signalPassFailure();
-    llvm::SmallVector<SharedOpRef<AxisFactorOp>> physicalAxes =
-        std::move(*foundPhysicalAxes);
-
-    // Orders axes by estimateAxisImportance so the fixed decision sequence
-    // decides the axes most worth deciding well first.
-    PhysicalMeshOp physicalMesh = *findUniquePhysicalMesh(moduleOp);
-    DeviceCostParams device = deviceCostParamsFromPhysicalMesh(physicalMesh);
-    MeshCostParams mesh = meshCostParamsFromPhysicalMesh(physicalMesh);
-    assert(!mesh.bandwidth.empty() &&
-           "a physical mesh always declares at least one axis");
-    double avgBandwidth =
-        std::accumulate(mesh.bandwidth.begin(), mesh.bandwidth.end(), 0.0) /
-        mesh.bandwidth.size();
-    llvm::DenseMap<Value, double> axisImportance =
-        estimateAxisImportance(moduleOp, device, avgBandwidth);
-    llvm::stable_sort(logicalAxes, [&](Value a, Value b) {
-      return axisImportance.lookup(a) > axisImportance.lookup(b);
-    });
-    auto axes =
-        std::make_shared<const LogicalAxisOrder>(std::move(logicalAxes));
-    auto decisions = AxisMappingReplayTree::makeRoot();
-
-    auto initialNode = std::make_shared<StrategySearchNode>(axes, decisions);
-    initialNode->setupNextAxis(overlap, physicalAxes, builder);
-
-    if (maxDecisionExtent < 2) {
-      moduleOp.emitError() << "distributed-search-strategies: "
-                              "max-decision-extent must be >= 2, got "
-                           << static_cast<int>(maxDecisionExtent);
-      return signalPassFailure();
-    }
-    if (positions != "top" && positions != "all") {
-      moduleOp.emitError() << "distributed-search-strategies: unknown "
-                              "positions '"
-                           << positions << "' (known: top, all)";
-      return signalPassFailure();
-    }
-    PositionMode positionMode =
-        positions == "all" ? PositionMode::All : PositionMode::Top;
-    std::unique_ptr<PositionPrior> prior = makePositionPrior(positionPrior);
-    if (!prior) {
-      moduleOp.emitError() << "distributed-search-strategies: unknown "
-                              "position-prior '"
-                           << positionPrior << "' (known: uniform)";
-      return signalPassFailure();
-    }
-    if (positionMode == PositionMode::All) {
-      SymbolContext context{overlap, physicalAxes, builder, moduleOp.getLoc(),
-                            maxDecisionExtent};
-      initialNode->settle(context);
-    }
-    StrategyExplorer explorer(overlap, builder, physicalAxes, moduleOp.getLoc(),
-                              maxDecisionExtent, positionMode, *prior,
-                              logProgress);
-    StrategyInOrderCompleter completer(overlap, builder, physicalAxes,
-                                       moduleOp.getLoc(), maxDecisionExtent,
-                                       positionMode);
-    bool sawBadCandidate = false;
-
-    // checkStrategyOptions has parsed it.
-    size_t partsToCheck = *parsePartsToCheck(checkParts);
-    std::optional<UnitPlans> unitPlansSource = parseUnitPlans(unitPlans);
-    if (!unitPlansSource) {
-      moduleOp.emitError() << "distributed-search-strategies: unknown "
-                              "unit-plans '"
-                           << unitPlans << "' (known: fixed, explored)";
-      return signalPassFailure();
-    }
-    // Fails once, before any candidate is priced, on an unknown device target
-    // or a call cycle.
-    FailureOr<PreparedProgram> program = PreparedProgram::build(moduleOp);
-    if (failed(program))
-      return signalPassFailure();
-    LeafPartsContext partsContext(std::move(*program), partsToCheck,
-                                  dumpKernelModulesTo, *unitPlansSource,
-                                  checkUnitPrices);
-
-    StrategyScorer scorer(moduleOp, dumpCandidates, disableVerifier, unitPlans,
-                          failOnBadCandidate, sawBadCandidate, completer,
-                          partsContext);
-
-    if (uctBackup != "mean" && uctBackup != "max") {
-      moduleOp.emitError() << "distributed-search-strategies: unknown "
-                              "uct-backup '"
-                           << uctBackup << "' (known: mean, max)";
-      return signalPassFailure();
-    }
-    if (mctsGreedyCompleteAfter < kGreedyCompleteAfterDisabled) {
-      moduleOp.emitError()
-          << "distributed-search-strategies: mcts-greedy-complete-after must "
-             "be -1 (fully random rollouts) or >= 0 (random steps before "
-             "greedy completion), got "
-          << static_cast<int>(mctsGreedyCompleteAfter);
-      return signalPassFailure();
-    }
-    if (positionPrior.hasValue() && positionMode == PositionMode::Top) {
-      moduleOp.emitWarning()
-          << "distributed-search-strategies: position-prior only applies to "
-             "positions=all and is ignored for 'top'";
-    }
-
-    // A real search-tree branch (makeChild) rather than scoring's discarded
-    // clone(): the completed plan is itself scored and logged, with the node
-    // where completion began as its parent. Scoring's own completion of the
-    // finalized result is then a no-op.
-    std::function<std::shared_ptr<StrategySearchNode>(
-        const std::shared_ptr<StrategySearchNode> &)>
-        greedyCompleter = [&](const std::shared_ptr<StrategySearchNode> &n) {
-          auto completed = n->makeChild();
-          completer.complete(*completed);
-          return completed;
-        };
-    std::shared_ptr<StrategySearchNode> best =
-        runMcts(initialNode, explorer, scorer, searchSamples, searchSeed, uctC,
-                uctBackup == "max", mctsGreedyCompleteAfter, greedyCompleter,
-                sawBadCandidate);
-
-    if (sawBadCandidate) {
-      signalPassFailure();
-      return;
-    }
-
-    if (*unitPlansSource == UnitPlans::Explored) {
-      UnitExploreStats stats = partsContext.query.getUnitExploreStats();
-      mlir::emitRemark(moduleOp.getLoc())
-          << "distributed-search-strategies: explored units: "
-          << stats.keysExplored << " explore keys created, " << stats.lookups
-          << " lookups served, " << stats.answeredFromUnitCache
-          << " answered from the unit cache";
-    }
-
-    if (logProgress)
-      llvm::errs() << "distributed-search-strategies: scored "
-                   << scorer.getNumScored() << " candidates\n";
-
-    // Reached with failures only when fail-on-bad-candidate is off, where a
-    // failing candidate scores -infinity; report the count once so a search
-    // that hits failures everywhere does not silently degrade.
-    if (scorer.getNumFailed() > 0)
-      moduleOp.emitRemark()
-          << "distributed-search-strategies: " << scorer.getNumFailed()
-          << " of " << scorer.getNumScored()
-          << " scored candidates failed (a part that can't be priced)";
-
-    if (auto loggingRoot =
-            moduleOp->getAttrOfType<StringAttr>("distributed.logging_root"))
-      if (failed(writeMainInfoJson(moduleOp, loggingRoot.getValue(),
-                                   axes->size(), scorer, best)))
-        return signalPassFailure();
-
-    // Dumped once the search is complete, so the lowered best candidate isn't
-    // interleaved with the in-progress ones dumpCandidates prints during the
-    // search itself. It is lowered here, as the scorer doesn't lower it.
-    if (dumpBest) {
-      if (best) {
-        bool pipelineOk;
-        OwningOpRef<ModuleOp> clonedModule = cloneAndApplyDecisions(
-            moduleOp, best->getPartialDecisions(), best, disableVerifier,
-            UnitLoweringOptions{unitPlans}, pipelineOk);
-        LeafPricing pricing = scorer.priceNode(best);
-        dumpSearchModule("Best search candidate", *clonedModule,
-                         pipelineOk && std::isfinite(best->score),
-                         best->getUid(), best->getParentUid(), best->score,
-                         describePricing(pricing));
-      } else {
-        llvm::errs() << "// Best search candidate: none found (no finalized "
-                        "candidates)\n";
-      }
-    }
-
-    // With fail-on-bad-candidate off, a failed finalized candidate still
-    // scores -infinity (see StrategyScorer::score) rather than being dropped,
-    // so it can still win when nothing else finalizes; treat that the same as
-    // no candidate at all rather than committing known-bad decisions.
-    if (!best || best->score == -std::numeric_limits<double>::infinity()) {
-      mlir::emitError(moduleOp.getLoc())
-          << "distributed-search-strategies: no viable candidate found "
-             "(every explored candidate failed)";
-      return signalPassFailure();
-    }
-
-    // Everything above only explored decisions against disposable clones;
-    // bind the winning decisions onto the real module now, in place, so no
-    // LogicalMeshAxisType this pass owns survives into later pipeline stages.
-    OpPassManager applyPm(ModuleOp::getOperationName());
-    applyPm.addPass(
-        createApplyDecisionsInPlacePass(best->getPartialDecisions(), best));
-    if (failed(runPipeline(applyPm, moduleOp)))
-      return signalPassFailure();
-    // The winner's own lowering writes its IR checkpoints under its uid; the
-    // other candidates were never lowered.
-    if (moduleOp->hasAttr("distributed.logging_root"))
-      moduleOp->setAttr("distributed.logging_candidate_uid",
-                        builder.getI64IntegerAttr(best->getUid()));
+    runLnsSearch();
   }
 };
 
