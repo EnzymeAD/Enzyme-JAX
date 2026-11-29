@@ -135,6 +135,130 @@ module @negative_fft_transform_held {
 
 // -----
 
+// A dynamic_slice whose sliced dimension a physical axis holds isn't admitted
+// by its base case, which slices each device's tile at the global start.
+module @negative_dynamic_slice_sliced_held {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %split = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %none = axis.product ()
+  %global = stablehlo.constant dense<1.0> : tensor<4x8xf32>
+  %in = distributed.CastGlobalToLocal %global axes (%split : !axis.factor_group<2>, %none : !axis.factor_group<1>) : tensor<4x8xf32> -> tensor<2x8xf32>
+  %r = distributed.DistributedKernel (%in : tensor<2x8xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], []] : unreduced_axes = []>]>
+    -> (tensor<1x8xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], []] : unreduced_axes = []>]>
+    axes (%split : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<4x8xf32>):
+    %i = stablehlo.constant {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [] : unreduced_axes = []>]>} dense<1> : tensor<i32>
+    %z = stablehlo.constant {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [] : unreduced_axes = []>]>} dense<0> : tensor<i32>
+    // expected-error@below {{this dynamic_slice holds a sliced dimension, or a full-extent dimension differently on its operand and result}}
+    %s = stablehlo.dynamic_slice %arg0, %i, %z, sizes = [2, 8] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], []] : unreduced_axes = []>, <dim_partitioning_axes = [] : unreduced_axes = []>, <dim_partitioning_axes = [] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], []] : unreduced_axes = []>]>} : (tensor<4x8xf32>, tensor<i32>, tensor<i32>) -> tensor<2x8xf32>
+    distributed.DistributedYield (%s : tensor<2x8xf32>)
+  }
+  %out = distributed.CastLocalToGlobal %r axes (%split : !axis.factor_group<2>, %none : !axis.factor_group<1>) : tensor<1x8xf32> -> tensor<2x8xf32>
+}
+
+// -----
+
+// A dynamic_slice whose operand holds a full-extent dimension that its result
+// doesn't isn't admitted: each device's result tile would need the others'.
+module @negative_dynamic_slice_full_extent_held_differently {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %split = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %none = axis.product ()
+  %global = stablehlo.constant dense<1.0> : tensor<4x8xf32>
+  %in = distributed.CastGlobalToLocal %global axes (%none : !axis.factor_group<1>, %split : !axis.factor_group<2>) : tensor<4x8xf32> -> tensor<4x4xf32>
+  %r = distributed.DistributedKernel (%in : tensor<4x4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0]] : unreduced_axes = []>]>
+    -> (tensor<1x8xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], []] : unreduced_axes = []>]>
+    axes (%split : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<4x8xf32>):
+    %i = stablehlo.constant {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [] : unreduced_axes = []>]>} dense<1> : tensor<i32>
+    %z = stablehlo.constant {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [] : unreduced_axes = []>]>} dense<0> : tensor<i32>
+    // expected-error@below {{this dynamic_slice holds a sliced dimension, or a full-extent dimension differently on its operand and result}}
+    %s = stablehlo.dynamic_slice %arg0, %i, %z, sizes = [1, 8] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0]] : unreduced_axes = []>, <dim_partitioning_axes = [] : unreduced_axes = []>, <dim_partitioning_axes = [] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], []] : unreduced_axes = []>]>} : (tensor<4x8xf32>, tensor<i32>, tensor<i32>) -> tensor<1x8xf32>
+    distributed.DistributedYield (%s : tensor<1x8xf32>)
+  }
+  %out = distributed.CastLocalToGlobal %r axes (%none : !axis.factor_group<1>, %none : !axis.factor_group<1>) : tensor<1x8xf32> -> tensor<1x8xf32>
+}
+
+// -----
+
+// The same with the result's dimension split into the same digits, one kept on
+// the device by a device-local axis: the digits match but their holding doesn't.
+module @negative_dynamic_slice_full_extent_held_by_other_digit {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %split = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %l2 = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
+  %kept = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %none = axis.product ()
+  %global = stablehlo.constant dense<1.0> : tensor<4x8xf32>
+  %in = distributed.CastGlobalToLocal %global axes (%none : !axis.factor_group<1>, %split : !axis.factor_group<2>) : tensor<4x8xf32> -> tensor<4x4xf32>
+  %r = distributed.DistributedKernel (%in : tensor<4x4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0]] : unreduced_axes = []>]>
+    -> (tensor<1x4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [1]] : unreduced_axes = []>]>
+    axes (%split : !axis.factor_group<2>, %kept : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<4x8xf32>):
+    %i = stablehlo.constant {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [] : unreduced_axes = []>]>} dense<1> : tensor<i32>
+    %z = stablehlo.constant {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [] : unreduced_axes = []>]>} dense<0> : tensor<i32>
+    // expected-error@below {{this dynamic_slice holds a sliced dimension, or a full-extent dimension differently on its operand and result}}
+    %s = stablehlo.dynamic_slice %arg0, %i, %z, sizes = [1, 8] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0]] : unreduced_axes = []>, <dim_partitioning_axes = [] : unreduced_axes = []>, <dim_partitioning_axes = [] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [1]] : unreduced_axes = []>]>} : (tensor<4x8xf32>, tensor<i32>, tensor<i32>) -> tensor<1x8xf32>
+    distributed.DistributedYield (%s : tensor<1x8xf32>)
+  }
+  %out = distributed.CastLocalToGlobal %r axes (%none : !axis.factor_group<1>, %kept : !axis.factor_group<2>) : tensor<1x4xf32> -> tensor<1x8xf32>
+}
+
+// -----
+
+// A dynamic_slice whose operand and result hold a full-extent dimension at the
+// same digit but at different strides isn't admitted: the held digits pick
+// different elements on the two sides.
+module @negative_dynamic_slice_full_extent_held_at_other_weight {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %split = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %la = distributed.DeviceLocalAxis 4 : !distributed.device_local_axis<4>
+  %la4 = axis.factor %la : !distributed.device_local_axis<4> <4, 1>
+  %k4 = axis.product (%la4 : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>)
+  %lb = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %lb2 = axis.factor %lb : !distributed.device_local_axis<2> <2, 1>
+  %k2 = axis.product (%lb2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %inAxes = axis.product (%la4 : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>, %f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %outAxes = axis.product (%lb2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %none = axis.product ()
+  %global = stablehlo.constant dense<1.0> : tensor<4x8xf32>
+  %in = distributed.CastGlobalToLocal %global axes (%none : !axis.factor_group<1>, %inAxes : !axis.factor_group<8>) : tensor<4x8xf32> -> tensor<4x1xf32>
+  %r = distributed.DistributedKernel (%in : tensor<4x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [1, 0]] : unreduced_axes = []>]>
+    -> (tensor<1x2xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [2, 0]] : unreduced_axes = []>]>
+    axes (%split : !axis.factor_group<2>, %k4 : !axis.factor_group<4>, %k2 : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<4x8xf32>):
+    %i = stablehlo.constant {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [] : unreduced_axes = []>]>} dense<1> : tensor<i32>
+    %z = stablehlo.constant {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [] : unreduced_axes = []>]>} dense<0> : tensor<i32>
+    // expected-error@below {{this dynamic_slice holds a sliced dimension, or a full-extent dimension differently on its operand and result}}
+    %s = stablehlo.dynamic_slice %arg0, %i, %z, sizes = [1, 8] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [1, 0]] : unreduced_axes = []>, <dim_partitioning_axes = [] : unreduced_axes = []>, <dim_partitioning_axes = [] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [2, 0]] : unreduced_axes = []>]>} : (tensor<4x8xf32>, tensor<i32>, tensor<i32>) -> tensor<1x8xf32>
+    distributed.DistributedYield (%s : tensor<1x8xf32>)
+  }
+  %out = distributed.CastLocalToGlobal %r axes (%none : !axis.factor_group<1>, %outAxes : !axis.factor_group<4>) : tensor<1x2xf32> -> tensor<1x8xf32>
+}
+
+// -----
+
 // A kernel with a result that is not a ranked tensor: the lowering types
 // tensors by their dimensions.
 module @negative_unranked_kernel_result {

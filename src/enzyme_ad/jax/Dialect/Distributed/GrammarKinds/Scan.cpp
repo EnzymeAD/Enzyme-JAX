@@ -221,12 +221,6 @@ bool heldAlike(const TensorAssignment &from, int64_t fromDimension,
   return true;
 }
 
-bool holdsDimension(const TensorAssignment &tensor, int64_t dimension) {
-  return llvm::any_of(tensor.layout, [&](std::optional<DigitPlace> place) {
-    return place && place->dimension == dimension;
-  });
-}
-
 // Whether `tensor`'s local tile is in natural order (getNaturalLocalOrder),
 // one local dimension per dimension, as totalLower and combineLower read it.
 bool inNaturalOrder(const TensorAssignment &tensor) {

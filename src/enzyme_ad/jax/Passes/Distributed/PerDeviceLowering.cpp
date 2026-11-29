@@ -616,11 +616,12 @@ SmallVector<int64_t> getHeldResultDimensions(const OpShardings &shardings) {
 // lowers it:
 // - An ordinary registered kind (dft) lowers its op when it is strided or
 //   directly in the kernel's body.
-// - A lowering-only entry (reshape, non-splat constant, iota) lowers an op
-//   that holds a mesh digit, unless the entry says Shardy lowers its held
-//   dimensions correctly on any mesh. Shardy's own lowering of these ops
-//   checks no alignment (reshape) and is right only on meshes numbered
-//   row-major (constant, iota).
+// - A lowering-only entry (reshape, non-splat constant, iota, dynamic_slice)
+//   lowers an op that holds a mesh digit, unless the entry says Shardy lowers
+//   its held dimensions correctly on any mesh. Shardy's own lowering of these
+//   ops checks no alignment (reshape), is right only on meshes numbered
+//   row-major (constant, iota), or keeps the global slice sizes
+//   (dynamic_slice).
 const GrammarKindEntry *
 selectBaseCase(Operation *op, const OpShardings &shardings, bool topLevel) {
   if (const GrammarKindEntry *registered = getRegisteredBaseCase(op))

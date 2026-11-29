@@ -290,6 +290,12 @@ std::optional<size_t> getHoldingMeshDigit(const TensorAssignment &tensor,
   return held - tensor.layout.begin();
 }
 
+bool holdsDimension(const TensorAssignment &tensor, int64_t dimension) {
+  return llvm::any_of(tensor.layout, [&](std::optional<DigitPlace> place) {
+    return place && place->dimension == dimension;
+  });
+}
+
 SmallVector<SmallVector<DigitPlace>>
 getNaturalLocalOrder(ArrayRef<SmallVector<int64_t>> dims,
                      ArrayRef<std::optional<DigitPlace>> layout) {

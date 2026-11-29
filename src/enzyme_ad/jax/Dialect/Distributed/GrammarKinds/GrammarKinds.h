@@ -75,6 +75,11 @@ void registerReshapeKind(GrammarRegistry &registry);
 void registerConstantKind(GrammarRegistry &registry);
 void registerIotaKind(GrammarRegistry &registry);
 
+// Registers the per-device base case of `stablehlo.dynamic_slice`
+// (DynamicSlice.cpp), which Shardy's lowering leaves at its global slice
+// sizes.
+void registerDynamicSliceKind(GrammarRegistry &registry);
+
 // Whether an iota is held along its own dimension, which needs an offset per
 // device. `heldDimensions` are the held dimensions of its result. Used by the
 // per-device lowering's choice of base case and by the check on iotas that

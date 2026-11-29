@@ -380,6 +380,9 @@ inline auto getDimensionWeights(const TensorAssignment &tensor,
 std::optional<size_t> getHoldingMeshDigit(const TensorAssignment &tensor,
                                           DigitPlace place);
 
+// Whether a mesh digit holds any digit of `dimension`.
+bool holdsDimension(const TensorAssignment &tensor, int64_t dimension);
+
 // The natural local order of a tensor with digits `dims` held at `layout`:
 // one local dimension per logical dimension, its unheld digits in digit order.
 SmallVector<SmallVector<DigitPlace>>

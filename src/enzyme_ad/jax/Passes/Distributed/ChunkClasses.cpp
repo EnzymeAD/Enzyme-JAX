@@ -659,9 +659,9 @@ kernelChunkRejection(const KernelReading &reading,
       continue;
 
     // An op with a lowering-only base case (an iota, a non-splat constant, a
-    // reshape) builds what it reads of its position from the decoded
-    // coordinates, so wherever that base case lowers it, the chunk digit is
-    // as good as any held digit, whatever the op's Shardy rule says,
+    // reshape, a dynamic_slice) builds what it reads of its position from the
+    // decoded coordinates, so wherever that base case lowers it, the chunk
+    // digit is as good as any held digit, whatever the op's Shardy rule says,
     // provided the base case admits the chunk's placement.
     if (const GrammarKindEntry *base = registry.lookupLoweringOnlyEntry(&op);
         base && (!base->needsBaseCase ||
