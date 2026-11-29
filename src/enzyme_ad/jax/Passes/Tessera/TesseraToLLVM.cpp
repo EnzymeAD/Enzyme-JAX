@@ -7,6 +7,7 @@
 
 #include "mlir/Bytecode/BytecodeOpInterface.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
+#include "mlir/Dialect/LLVMIR/FunctionCallUtils.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -455,6 +456,68 @@ public:
 };
 
 //===----------------------------------------------------------------------===//
+// Device Op Rewrites
+//===----------------------------------------------------------------------===//
+
+// Replaces `op` with a call to the Tessera runtime function `name`, declaring
+// it if the module does not yet.
+LogicalResult replaceWithRuntimeCall(PatternRewriter &rewriter, Operation *op,
+                                     StringRef name, ValueRange args,
+                                     Type resultType) {
+
+  FailureOr<LLVM::LLVMFuncOp> fn =
+      LLVM::lookupOrCreateFn(rewriter, op->getParentOfType<ModuleOp>(), name,
+                             llvm::to_vector(args.getTypes()), resultType);
+  if (failed(fn))
+    return failure();
+  rewriter.replaceOpWithNewOp<LLVM::CallOp>(op, *fn, args);
+  return success();
+}
+
+class ToDeviceOpRewrite final : public OpRewritePattern<tessera::ToDeviceOp> {
+public:
+  using OpRewritePattern<tessera::ToDeviceOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(tessera::ToDeviceOp toDeviceOp,
+                                PatternRewriter &rewriter) const override {
+
+    return replaceWithRuntimeCall(rewriter, toDeviceOp, "tessera_to_device",
+                                  {toDeviceOp.getHost(), toDeviceOp.getBytes()},
+                                  toDeviceOp.getHost().getType());
+  }
+};
+
+class FromDeviceOpRewrite final
+    : public OpRewritePattern<tessera::FromDeviceOp> {
+public:
+  using OpRewritePattern<tessera::FromDeviceOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(tessera::FromDeviceOp fromDeviceOp,
+                                PatternRewriter &rewriter) const override {
+
+    return replaceWithRuntimeCall(
+        rewriter, fromDeviceOp, "tessera_from_device",
+        {fromDeviceOp.getHost(), fromDeviceOp.getDev(),
+         fromDeviceOp.getBytes()},
+        LLVM::LLVMVoidType::get(fromDeviceOp.getContext()));
+  }
+};
+
+class FreeDeviceOpRewrite final
+    : public OpRewritePattern<tessera::FreeDeviceOp> {
+public:
+  using OpRewritePattern<tessera::FreeDeviceOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(tessera::FreeDeviceOp freeDeviceOp,
+                                PatternRewriter &rewriter) const override {
+
+    return replaceWithRuntimeCall(
+        rewriter, freeDeviceOp, "tessera_free_device", {freeDeviceOp.getDev()},
+        LLVM::LLVMVoidType::get(freeDeviceOp.getContext()));
+  }
+};
+
+//===----------------------------------------------------------------------===//
 // Pass to convert Tessera operations into Func operations
 //===----------------------------------------------------------------------===//
 
@@ -476,6 +539,8 @@ struct TesseraToLLVMPass
     RewritePatternSet definePatterns(ctx);
     definePatterns.add<DefineOpRewrite>(typeConverter, ctx);
     definePatterns.add<ReturnOpRewrite>(ctx);
+    definePatterns
+        .add<ToDeviceOpRewrite, FromDeviceOpRewrite, FreeDeviceOpRewrite>(ctx);
 
     if (failed(applyPatternsGreedily(getOperation(), std::move(callPatterns),
                                      config)) ||

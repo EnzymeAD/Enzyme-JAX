@@ -258,3 +258,21 @@ llvm.func @across_a_loop(%p: !llvm.ptr, %q: !llvm.ptr, %n: i64) {
   }
   llvm.return
 }
+
+// -----
+
+// CHECK-DAG: llvm.func @tessera_to_device(!llvm.ptr, i64) -> !llvm.ptr
+// CHECK-DAG: llvm.func @tessera_from_device(!llvm.ptr, !llvm.ptr, i64)
+// CHECK-DAG: llvm.func @tessera_free_device(!llvm.ptr)
+// CHECK-LABEL: llvm.func @lower_device_ops
+// CHECK-SAME: (%[[HOST:.*]]: !llvm.ptr, %[[BYTES:.*]]: i64)
+// CHECK: %[[DEV:.*]] = llvm.call @tessera_to_device(%[[HOST]], %[[BYTES]]) : (!llvm.ptr, i64) -> !llvm.ptr
+// CHECK: llvm.call @tessera_from_device(%[[HOST]], %[[DEV]], %[[BYTES]]) : (!llvm.ptr, !llvm.ptr, i64) -> ()
+// CHECK: llvm.call @tessera_free_device(%[[DEV]]) : (!llvm.ptr) -> ()
+// CHECK: llvm.return
+llvm.func @lower_device_ops(%host: !llvm.ptr, %bytes: i64) {
+  %dev = tessera.to_device %host, %bytes : (!llvm.ptr, i64) -> !llvm.ptr
+  tessera.from_device %host, %dev, %bytes : !llvm.ptr, !llvm.ptr, i64
+  tessera.free_device %dev : !llvm.ptr
+  llvm.return
+}
