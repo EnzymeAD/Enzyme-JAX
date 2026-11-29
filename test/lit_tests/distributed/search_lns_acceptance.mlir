@@ -13,7 +13,7 @@
 //   there are none, the start plan being the only feasible one);
 // - the rejected plan has been met and turned down, so accepted is below the
 //   moves.
-// RUN: enzymexlamlir-opt --verify-each --mlir-print-op-on-diagnostic=false --distributed-search-strategies="strategy=lns search-moves=100 patience=1000 fail-on-bad-candidate=false log-progress=true" %s -o /dev/null 2> %t.accept
+// RUN: enzymexlamlir-opt --verify-each --mlir-print-op-on-diagnostic=false --distributed-search-strategies="search-moves=100 patience=1000 fail-on-bad-candidate=false log-progress=true" %s -o /dev/null 2> %t.accept
 // RUN: FileCheck %s --check-prefix=ACCEPT < %t.accept
 // RUN: test "$(sed -n 's/.* lns: [0-9]* rollouts, \([0-9]*\) moves, .*, \([0-9]*\) new bests, \([0-9]*\) accepted,.*/\1 \2 \3/p' %t.accept | awk '{ print ($3 > $2) && ($3 < $1) }')" = 1
 // ACCEPT: distributed-search-strategies: lns: 2 rollouts, 100 moves, 99 met-plan hits, 0 restarts,

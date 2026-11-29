@@ -10,7 +10,7 @@
 // against its plan text priced afresh (check-unit-prices); a difference in
 // any of them fails the search, so its success says they all agreed.
 // RUN: rm -rf %t.sparse && mkdir -p %t.sparse
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e10, 3.0e10], axis_latencies = [1.0e-6, 2.0e-6]}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --set-distributed-logging="root=%t.sparse module-name=sparse" --verify-each --distributed-search-strategies="strategy=lns unit-plans=sparse part-cache=check atom-key=check check-unit-prices=true search-rollouts=20" %s -o /dev/null
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e10, 3.0e10], axis_latencies = [1.0e-6, 2.0e-6]}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --set-distributed-logging="root=%t.sparse module-name=sparse" --verify-each --distributed-search-strategies="unit-plans=sparse part-cache=check atom-key=check check-unit-prices=true search-rollouts=20" %s -o /dev/null
 
 // Every unit has a plan within its budget, widened where it must be, so no
 // plan is infeasible. There is no finishing phase, and the winner's one unit
@@ -41,7 +41,7 @@
 // below_tile: a budget below every unit's tile fits no layout, which refuses
 // the unit, the one refusal under the sparse deriver: every plan is
 // infeasible.
-// RUN: not enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e10, 3.0e10], axis_latencies = [1.0e-6, 2.0e-6]}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --verify-each --distributed-search-strategies="strategy=lns unit-plans=sparse unit-budget-doublings=-1 search-rollouts=10" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BELOW_TILE
+// RUN: not enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e10, 3.0e10], axis_latencies = [1.0e-6, 2.0e-6]}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --verify-each --distributed-search-strategies="unit-plans=sparse unit-budget-doublings=-1 search-rollouts=10" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BELOW_TILE
 // BELOW_TILE: error: distributed-search-strategies: no viable candidate found {{.*}}the unit's budget of 2^-1 times its unreplicated tile fits no layout
 
 func.func @main(%a: tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>> {

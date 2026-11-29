@@ -244,10 +244,6 @@ struct DistributedSearchStrategiesPass
   // module.
   LogicalResult checkStrategyOptions() {
     ModuleOp moduleOp = getOperation();
-    if (strategy != "lns")
-      return moduleOp.emitError()
-             << "distributed-search-strategies: unknown strategy '" << strategy
-             << "' (known: lns)";
     auto general = [](double value) {
       std::string text;
       llvm::raw_string_ostream(text) << llvm::format("%g", value);

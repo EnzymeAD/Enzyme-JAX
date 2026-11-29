@@ -1,5 +1,5 @@
 // RUN: rm -rf %t.dir && mkdir -p %t.dir
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=testmod commit=deadbeef" --verify-each --distributed-search-strategies="strategy=lns search-rollouts=20 log-progress=true dump-best=true" %s -o %t.out 2> %t.stderr
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=testmod commit=deadbeef" --verify-each --distributed-search-strategies="search-rollouts=20 log-progress=true dump-best=true" %s -o %t.out 2> %t.stderr
 // RUN: cat %t.dir/testmod-*/Main/info.json | FileCheck %s --check-prefix=MAIN_INFO
 // RUN: test $(ls -d %t.dir/testmod-*/Candidates/*/ | wc -l) -eq $(sed -n 's/.*"plans":\([0-9]*\).*/\1/p' %t.dir/testmod-*/Main/info.json)
 // RUN: test $(sed -n 's/.*"rollouts":\([0-9]*\).*/\1/p' %t.dir/testmod-*/Main/info.json) -ge $(sed -n 's/.*"plans":\([0-9]*\).*/\1/p' %t.dir/testmod-*/Main/info.json)
@@ -36,7 +36,7 @@
 // The winner's candidate log has every field, feasible and with its summary.
 // WINNER: {"axis_bindings":[{"logging_id":{{[0-9]+}},"physical_factors":[{{.*}}]},{"logging_id":{{[0-9]+}},"physical_factors":[{{.*}}]}],"binding":[{{[0-9,]*}}],"infeasible":null,"parent_uid":{{[0-9]+|null}},"plan":[{{.*}}],"plan_id":"[{{.*}}]","priced_ok":true,"rollouts":{{[1-9][0-9]*}},"running_best_rollout_time":{{[-+.e0-9]+}},"scored_at_ms":{{[0-9]+}},"scored_sequence":{{[0-9]+}},"start_rollout_time":{{[-+.e0-9]+}},"strategy":"lns","summary":{"communication_time":{{[-+.e0-9]+}},"compute_time":{{[-+.e0-9]+}},"rollout_time":{{[-+.e0-9]+}},"total_time":{{[-+.e0-9]+}}},"uid":{{[0-9]+}}}
 
-// dump-best and the logging root are read under strategy=lns, so no option is
+// dump-best and the logging root are read by the search, so no option is
 // reported ignored, and the best candidate is dumped with its rollout time.
 // DUMP_BEST-NOT: ignores
 // DUMP_BEST: // Best search candidate (ok):
@@ -49,7 +49,7 @@
 // The operators that estimate gains are left out: their reads are many, and
 // search_lns_repairs.mlir checks them.
 // RUN: rm -rf %t.check && mkdir -p %t.check
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.check module-name=checkmod" --verify-each --distributed-search-strategies="strategy=lns search-rollouts=20 part-cache=check lns-destroys=random,blamed,color-group,operator-neighborhood,fix lns-repairs=random" %s -o /dev/null
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.check module-name=checkmod" --verify-each --distributed-search-strategies="search-rollouts=20 part-cache=check lns-destroys=random,blamed,color-group,operator-neighborhood,fix lns-repairs=random" %s -o /dev/null
 // RUN: cat %t.check/checkmod-*/Main/info.json | FileCheck %s --check-prefix=MEDIAN_CACHE_CHECK
 // MEDIAN_CACHE_CHECK: "median_part_cache":{"hits":{{[1-9][0-9]*}},
 

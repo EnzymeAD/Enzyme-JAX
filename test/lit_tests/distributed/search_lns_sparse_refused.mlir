@@ -16,7 +16,7 @@
 // fails to price, whichever plans it met. The solve case above drives the
 // plan that shards the scanned axis.
 // RUN: rm -rf %t.search && mkdir -p %t.search
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e10, 3.0e10], axis_latencies = [1.0e-6, 2.0e-6]}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --set-distributed-logging="root=%t.search module-name=scan" --verify-each --distributed-search-strategies="strategy=lns unit-plans=sparse part-cache=check check-unit-prices=true search-rollouts=20" %s -o /dev/null
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e10, 3.0e10], axis_latencies = [1.0e-6, 2.0e-6]}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --set-distributed-logging="root=%t.search module-name=scan" --verify-each --distributed-search-strategies="unit-plans=sparse part-cache=check check-unit-prices=true search-rollouts=20" %s -o /dev/null
 // RUN: cat %t.search/scan-*/Main/info.json | FileCheck %s --check-prefix=SEARCH
 // SEARCH: "infeasible":0,
 // RUN: cat %t.search/scan-*/Candidates/*/info.json | FileCheck %s --check-prefix=PRICED --implicit-check-not='"priced_ok":false'
