@@ -20,6 +20,8 @@
 #include "src/enzyme_ad/jax/Dialect/Tessera/Dialect.h"
 #include "src/enzyme_ad/jax/Passes/Tessera/Passes.h"
 #include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/StringSwitch.h"
 
 namespace mlir {
 namespace enzyme {
@@ -289,15 +291,67 @@ public:
                              rewriter.getStringAttr(funcName));
 
     funcOp.walk([&](Operation *op) {
-    if (auto shape = op->getAttrOfType<StringAttr>("tessera_shape")) {
-        llvm::outs() << "found: " << shape.getValue() << " on " << op->getName() << "\n";
-        auto attr = shape.getValue();
-        SmallVector<StringRef> parts;
-        attr.split(parts, ',');
-        for (StringRef s : parts) {
-          llvm::outs() << "shape: " << s << "\n";
-        }
+      if (auto shape = op->getAttrOfType<StringAttr>("tessera_shape")) {
         op->removeAttr("tessera_shape");
+        StringRef annotation = shape.getValue();
+        SmallVector<StringRef> parts;
+        annotation.split(parts, ',');
+
+        std::optional<Layout> layout = symbolizeLayout(parts.front().trim());
+        if (!layout)
+          layout =
+              llvm::StringSwitch<std::optional<Layout>>(parts.front().trim())
+                  .Case("1D_Mat", Layout::_1DMatrix)
+                  .Case("2D_Mat", Layout::_2DMatrix)
+                  .Case("3D_Mat", Layout::_3DMatrix)
+                  .Default(std::nullopt);
+        if (!layout) {
+          op->emitWarning("ignoring tessera_shape annotation '" + annotation +
+                          "': unknown layout '" + parts.front().trim() + "'");
+          return;
+        }
+
+        SmallVector<int64_t> dims;
+        bool badDim = false;
+        for (StringRef part : llvm::drop_begin(parts)) {
+          int64_t dim;
+          if (part.trim().getAsInteger(10, dim)) {
+            op->emitWarning("ignoring tessera_shape annotation '" + annotation +
+                            "': dimension '" + part.trim() +
+                            "' is not an integer");
+            badDim = true;
+            break;
+          }
+          dims.push_back(dim);
+        }
+        if (badDim)
+          return;
+        size_t expectedDims = static_cast<size_t>(*layout) + 1;
+        if (dims.size() != expectedDims) {
+          op->emitWarning("ignoring tessera_shape annotation '" + annotation +
+                          "': layout expects " + Twine(expectedDims) +
+                          " dimension(s), got " + Twine(dims.size()));
+          return;
+        }
+
+        if (op->getNumResults() != 1 ||
+            !isa<LLVM::LLVMPointerType>(op->getResult(0).getType())) {
+          op->emitWarning("ignoring tessera_shape annotation '" + annotation +
+                          "': not on a pointer-producing op");
+          return;
+        }
+        Type elemType = IntegerType::get(ctx, 8);
+        if (auto alloca = dyn_cast<LLVM::AllocaOp>(op))
+          elemType = alloca.getElemType();
+        auto memrefType = MemRefType::get(
+            SmallVector<int64_t>(dims.size(), ShapedType::kDynamic), elemType);
+
+        rewriter.setInsertionPointAfter(op);
+        Value data = UnrealizedConversionCastOp::create(
+                        rewriter, op->getLoc(), memrefType, op->getResult(0))
+                        .getResult(0);
+        ShapeOp::create(rewriter, op->getLoc(), data, *layout,
+                        rewriter.getI64ArrayAttr(dims));
       }
     });
     if (!funcOp.isExternal()) {

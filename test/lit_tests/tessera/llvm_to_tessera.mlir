@@ -240,10 +240,14 @@ llvm.func @val_and_dev_args_func_caller() {
 
 llvm.func @shape_annotated() attributes {tessera_op = "tessera_shape_annotated()"} {
   %c1 = llvm.mlir.constant(1 : i32) : i32
-  %mat = llvm.alloca %c1 x i32 {tessera_shape = "2D_Mat,N,M"} : (i32) -> !llvm.ptr
+  %mat = llvm.alloca %c1 x i32 {tessera_shape = "2D_Mat,4,8"} : (i32) -> !llvm.ptr
   llvm.return
 }
 
-// CHECK: found: 2D_Mat,N,M on llvm.alloca
 // CHECK: tessera.define @tessera_shape_annotated()
+// CHECK-NEXT: %[[ONE:.*]] = llvm.mlir.constant(1 : i32) : i32
+// CHECK-NEXT: %[[MAT:.*]] = llvm.alloca %[[ONE]] x i32 : (i32) -> !llvm.ptr
+// CHECK-NEXT: %[[MEMREF:.*]] = builtin.unrealized_conversion_cast %[[MAT]] : !llvm.ptr to memref<?x?xi32>
+// CHECK-NEXT: tessera.shape %[[MEMREF]] 2DMatrix [4, 8] : memref<?x?xi32>
+// CHECK-NEXT: tessera.return
 
