@@ -1,5 +1,6 @@
-// Imports the operators a frontend tags as grammar kinds into
-// distributed.Term ops; see ImportDistributedOperatorsPass in Passes.td.
+// Imports the operators a frontend tags as grammar kinds, and the HLO ops
+// matched directly as one, into distributed.Term ops; see
+// ImportDistributedOperatorsPass in Passes.td.
 //
 // Each op is read into a TermRequest (its kind, the data and the kind's
 // dimensions on it, and params) or declined with the condition it fails.
@@ -508,6 +509,80 @@ void replaceWithTerm(Operation *op, const TermRequest &request) {
 }
 
 //===----------------------------------------------------------------------===//
+// Direct matchers
+//===----------------------------------------------------------------------===//
+
+// The compare type stablehlo.compare uses for integers of `type` when none is
+// given: unsigned for unsigned integers and booleans, signed otherwise.
+stablehlo::ComparisonType getNaturalCompareType(IntegerType type) {
+  return type.isUnsigned() || type.getWidth() == 1
+             ? stablehlo::ComparisonType::UNSIGNED
+             : stablehlo::ComparisonType::SIGNED;
+}
+
+// The direction of `op`'s comparator: true for descending (GT), false for
+// ascending (LT).
+//
+// Returns nullopt unless the comparator is exactly one LT or GT compare of
+// its two arguments in order, returned as the result, with no compare type
+// or `element`'s natural one.
+std::optional<bool> readSortDirection(stablehlo::SortOp op,
+                                      IntegerType element) {
+  Block &block = op.getComparator().front();
+  if (!llvm::hasNItems(block, 2))
+    return std::nullopt;
+  auto compare = dyn_cast<stablehlo::CompareOp>(block.front());
+  Operation *terminator = block.getTerminator();
+  if (!compare || terminator->getNumOperands() != 1 ||
+      terminator->getOperand(0) != compare.getResult())
+    return std::nullopt;
+  if (compare.getLhs() != block.getArgument(0) ||
+      compare.getRhs() != block.getArgument(1))
+    return std::nullopt;
+  if (std::optional<stablehlo::ComparisonType> type = compare.getCompareType();
+      type && *type != getNaturalCompareType(element))
+    return std::nullopt;
+  switch (compare.getComparisonDirection()) {
+  case stablehlo::ComparisonDirection::LT:
+    return false;
+  case stablehlo::ComparisonDirection::GT:
+    return true;
+  default:
+    return std::nullopt;
+  }
+}
+
+// A stablehlo.sort as the sort kind: one operand of integers, ordered by
+// readSortDirection's comparator. Every sort resembles the kind, so any other
+// is a near-miss. `is_stable` is moot for one operand.
+std::optional<Reading> matchSort(stablehlo::SortOp op) {
+  if (op.getInputs().size() != 1)
+    return decline(Twine("it sorts ") + Twine(op.getInputs().size()) +
+                   " operands, as a key/value sort does, and the sort kind "
+                   "has one");
+  if (std::optional<std::string> problem = checkTensors(op, 1))
+    return decline(*problem);
+  Value data = op.getInputs().front();
+  auto dataType = cast<RankedTensorType>(data.getType());
+  if (std::optional<std::string> problem =
+          checkSortElements(dataType.getElementType()))
+    return decline(*problem);
+  std::optional<bool> descending =
+      readSortDirection(op, cast<IntegerType>(dataType.getElementType()));
+  if (!descending)
+    return decline("its comparator is not one LT or GT compare of its two "
+                   "arguments in order");
+  int64_t dimension = op.getDimension();
+  if (dimension < 0)
+    dimension += dataType.getRank();
+  return take({"sort",
+               data,
+               Value(),
+               {dimension},
+               getSortParams(op.getContext(), *descending, /*flipCount=*/0)});
+}
+
+//===----------------------------------------------------------------------===//
 // The pass
 //===----------------------------------------------------------------------===//
 
@@ -588,6 +663,25 @@ LogicalResult importTags(ModuleOp module) {
   return success();
 }
 
+// Imports every op a direct matcher takes, and warns about each near-miss.
+// Runs after importTags, so it also sees the decompositions of declined tags
+// (inlined in place) but not those of imported tags (erased).
+void importMatches(ModuleOp module) {
+  SmallVector<stablehlo::SortOp> sorts;
+  module.walk([&](stablehlo::SortOp op) { sorts.push_back(op); });
+  for (stablehlo::SortOp op : sorts) {
+    std::optional<Reading> reading = matchSort(op);
+    if (!reading)
+      continue;
+    if (reading->request) {
+      replaceWithTerm(op, *reading->request);
+      continue;
+    }
+    op.emitWarning() << "not imported as a distributed sort: "
+                     << reading->declineReason;
+  }
+}
+
 struct ImportDistributedOperatorsPass
     : public impl::ImportDistributedOperatorsPassBase<
           ImportDistributedOperatorsPass> {
@@ -595,7 +689,8 @@ struct ImportDistributedOperatorsPass
 
   void runOnOperation() override {
     if (failed(importTags(getOperation())))
-      signalPassFailure();
+      return signalPassFailure();
+    importMatches(getOperation());
   }
 };
 

@@ -50,6 +50,17 @@ def ImportDistributedOperatorsPass
     distributed passes. The op's sdy.sharding is not carried over:
     propagation runs after.
 
+    Once the tags are done, untagged HLO ops whose form is unambiguous are
+    matched directly, in every remaining function:
+      - a stablehlo.sort of one integer operand whose comparator is one LT
+        (ascending) or GT (descending) compare of its two arguments in
+        order, with no compare type or the elements' natural one, as JAX's
+        jnp.sort of integers writes it. Float sorts are declined until the
+        sort base cases order NaNs and signed zeros as JAX does.
+    An op that resembles a kind but fails a condition (any other
+    stablehlo.sort) is warned about, naming the condition, and left as it
+    is.
+
     Rejected with a diagnostic: a declined tag whose decomposition has no
     body or more than one block, which can't be cloned in place.
   }];
