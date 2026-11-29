@@ -60,6 +60,41 @@ struct TesseraGPUOffloadingPass
             appendRegion(rewriter, guard.getElseRegion(), next.getElseRegion());
         }
 
+        static void insertDeviceOps(SmallVector<GuardOp> &guards) {
+            for (GuardOp guard : guards) {
+                // find the tessera.calls in the then regions
+                Region &thenRegion = guard.getThenRegion();
+                for (Block &b : thenRegion) {
+                    for (Operation &op : b) {
+                        if (auto call = dyn_cast<tessera::CallOp>(op)) {
+                            auto module = call->getParentOfType<ModuleOp>();
+                            auto calleeAttr = call.getCalleeAttr();
+                            if (!calleeAttr)
+                                return failure();
+
+                            auto callee = SymbolTable::lookupSymbolIn(module, calleeAttr);
+                            auto defineOp = dyn_cast_or_null<tessera::DefineOp>(callee);
+                            // TODO: finish this part
+                            for (unsigned int i = 0; i < defineOp.getNumArguments(); i++) {
+                                if (isDevArg(i)) {
+                                    unsigned callIdx = getCallOperandForArg(i);
+                                    // auto toDeviceOp = tessera::ToDeviceOp::create(
+                                    //     call->getOperand(callIdx), 
+
+                                    // )
+                                    call->setOperand(callIdx, dev)
+                                }
+                            }
+                        }
+                    }
+                }
+                // look at each of the targets/tessera.defines ops?
+
+                // collect all of the parameters that were marked (all of the parameters that need to be loaded in, and all that needs to be brought back to the host)
+            }
+        }
+
+
         void runOnOperation() override {
             SmallVector<GuardOp> guards;
             getOperation()->walk([&](GuardOp guard) { guards.push_back(guard); });
@@ -93,6 +128,9 @@ struct TesseraGPUOffloadingPass
             }
             for (Operation *op : eraseable)
                 rewriter.eraseOp(op);
+            guards.clear();
+            getOperation()->walk([&](GuardOp guard) { guards.push_back(guard); });
+            insertDeviceOps(guards);
         }
     };
 }
