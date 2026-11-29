@@ -70,7 +70,10 @@ std::string describe(const Scored &scored) {
                      formatGroups(planId(scored.plan).groups) + " ";
   if (scored.record.infeasible)
     return text + "infeasible";
-  return text + std::to_string(scored.record.time) + " ns";
+  text += std::to_string(scored.record.time) + " ns";
+  if (scored.record.overflow > 0)
+    text += " overflow " + std::to_string(scored.record.overflow) + " B";
+  return text;
 }
 
 //===----------------------------------------------------------------------===//
@@ -130,14 +133,15 @@ llvm::SmallString<128> candidateLogDir(llvm::StringRef root, unsigned uid) {
 //  - `strategy`, `plan`, `plan_id` and `binding` (the record binding);
 //  - `rollouts` (its start binding's and its walk's) and `start_rollout_time`
 //    (the start binding's, null when infeasible);
-//  - `running_best_rollout_time`, the best time among the plans met so far,
-//    this one included, null while none is feasible.
-LogicalResult writeLnsCandidateLog(ModuleOp module, llvm::StringRef root,
-                                   const Scored &scored,
-                                   const AxisDecisions &decisions,
-                                   const LeafParts *parts,
-                                   llvm::StringRef readError,
-                                   const SearchProgress &progress) {
+//  - `running_best_rollout_time`, the time of the best plan met so far, this
+//    one included, by searchBetter (less overflow first under a capacity), null
+//    while none is feasible;
+//  - under a memory account, `overflow`, null when infeasible.
+LogicalResult
+writeLnsCandidateLog(ModuleOp module, llvm::StringRef root,
+                     const Scored &scored, const AxisDecisions &decisions,
+                     const LeafParts *parts, llvm::StringRef readError,
+                     const SearchProgress &progress, bool accountsMemory) {
   llvm::SmallString<128> candidateDir = candidateLogDir(root, scored.uid);
   if (auto ec = llvm::sys::fs::create_directories(candidateDir))
     return module.emitError()
@@ -174,6 +178,11 @@ LogicalResult writeLnsCandidateLog(ModuleOp module, llvm::StringRef root,
   info["start_rollout_time"] = jsonDoubleOrNull(scored.startTime);
   info["running_best_rollout_time"] =
       jsonDoubleOrNull(runningBest->record.time);
+  if (accountsMemory)
+    info["overflow"] =
+        scored.feasible()
+            ? llvm::json::Value(static_cast<int64_t>(scored.record.overflow))
+            : llvm::json::Value(nullptr);
   if (scored.feasible())
     info["summary"] = llvm::json::Object{
         {"compute_time", scored.sumOfParts.kernels},
@@ -294,7 +303,8 @@ LogicalResult writeLnsMainInfo(
     const std::optional<std::pair<SparseQueryStats, SparseQueryStats>>
         &sparseStats,
     bool finished, const std::optional<llvm::json::Array> &winnerUnits,
-    double cpuTotal, double wallSeconds) {
+    bool accountsMemory, std::optional<uint64_t> capacity, double cpuTotal,
+    double wallSeconds) {
   auto stringOrNull = [&](llvm::StringRef name) {
     auto value = module->getAttrOfType<StringAttr>(name);
     return value ? llvm::json::Value(value.getValue())
@@ -430,6 +440,22 @@ LogicalResult writeLnsMainInfo(
   }
   if (winnerUnits)
     (*info.getObject("lns"))["winner_units"] = llvm::json::Array(*winnerUnits);
+  if (accountsMemory) {
+    llvm::json::Object &lns = *info.getObject("lns");
+    lns["memory"] = llvm::json::Object{
+        {"capacity", capacity
+                         ? llvm::json::Value(static_cast<int64_t>(*capacity))
+                         : llvm::json::Value(nullptr)},
+        {"checks", static_cast<int64_t>(counters.memory.checks)},
+        {"overflowing_rollouts",
+         static_cast<int64_t>(counters.memory.overflowingRollouts)},
+        {"held_overflow", counters.memory.heldOverflow},
+        {"answer_overflow",
+         answer.feasible()
+             ? llvm::json::Value(static_cast<int64_t>(answer.record.overflow))
+             : llvm::json::Value(nullptr)}};
+    (*lns.getObject("cpu_seconds"))["memory"] = counters.cpu.memory;
+  }
 
   llvm::SmallString<128> path(root);
   llvm::sys::path::append(path, "Main", "info.json");
@@ -721,7 +747,8 @@ LogicalResult Evaluator::checkUnitPricing(llvm::StringRef noticedAfter) {
 FailureOr<std::unique_ptr<Evaluator>>
 Evaluator::build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
                  bool failOnBadCandidate, PartCacheMode partCacheMode,
-                 const UnitPricing &units, const PartsCheck &partsCheck) {
+                 const UnitPricing &units, const PartsCheck &partsCheck,
+                 const MemoryOptions &memory) {
   FailureOr<DigitProgram> program = DigitProgram::build(module);
   if (failed(program))
     return failure();
@@ -735,12 +762,24 @@ Evaluator::build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
   if (failed(order))
     return failure();
   // DigitProgram::build has checked that the mesh is unique.
-  Machine machine = Machine::build(*findUniquePhysicalMesh(module), *program,
-                                   MachineOptions{});
-  return std::unique_ptr<Evaluator>(new Evaluator(
+  MachineOptions machineOptions;
+  machineOptions.capacity = memory.capacity;
+  Machine machine =
+      Machine::build(*findUniquePhysicalMesh(module), *program, machineOptions);
+  std::unique_ptr<Evaluator> evaluator(new Evaluator(
       module, std::move(*program), std::move(factors), std::move(*prepared),
       std::move(*order), std::move(machine), dumpKernelModulesTo,
       failOnBadCandidate, partCacheMode, units, partsCheck));
+  evaluator->memoryCheck = memory.check;
+  if (evaluator->machine.capacity || memory.check) {
+    CpuTimer timer(evaluator->memoryBuildSeconds);
+    FailureOr<MemoryAccount> account = MemoryAccount::build(
+        module, evaluator->order, evaluator->program, evaluator->axesOfSteps);
+    if (failed(account))
+      return failure();
+    evaluator->memoryAccount = std::move(*account);
+  }
+  return evaluator;
 }
 
 FailureOr<Evaluator::Priced> Evaluator::price(PartCache &cache,
@@ -839,13 +878,29 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
     scored.binding = std::move(*start);
   }
 
+  // The plan's overflow, under a capacity: the same at every binding, so
+  // computed once.
+  std::optional<uint64_t> overflow;
+  if (machine.capacity) {
+    CpuTimer timer(counters.cpu.memory);
+    overflow = memoryOverflow(memoryAccount->held(plan), *machine.capacity);
+  }
+
   // Every rollout, the start's and the walk's trials, counts toward the
   // budget.
   auto rollOut = [&](const EventList &events) -> FailureOr<CostRecord> {
     ++counters.rollouts;
-    CpuTimer timer(counters.cpu.simulation);
-    return rollout(events, machine,
-                   [&] { return mlir::emitError(module.getLoc()); });
+    FailureOr<CostRecord> record = [&] {
+      CpuTimer timer(counters.cpu.simulation);
+      return rollout(events, machine,
+                     [&] { return mlir::emitError(module.getLoc()); });
+    }();
+    if (succeeded(record) && overflow && !record->infeasible) {
+      record->overflow = *overflow;
+      if (*overflow > 0)
+        ++counters.memory.overflowingRollouts;
+    }
+    return record;
   };
 
   FailureOr<Priced> pricedStart = price(
@@ -931,6 +986,23 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
   if (record->parts)
     scored.sumOfParts = sumLeafCost(*record->parts);
 
+  if (memoryCheck && record->parts) {
+    CpuTimer timer(counters.cpu.memory);
+    ++counters.memory.checks;
+    llvm::SmallVector<std::string> mismatches =
+        describeMemoryMismatch(*memoryAccount, order, plan, *record->parts);
+    if (!mismatches.empty()) {
+      InFlightDiagnostic diagnostic = mlir::emitError(module.getLoc());
+      diagnostic << "distributed-search-strategies: memory-check: lns "
+                    "candidate "
+                 << scored.uid << " (plan " << formatGroups(id.groups)
+                 << ") at binding [";
+      llvm::interleaveComma(scored.binding, diagnostic);
+      diagnostic << "]: " << llvm::join(mismatches, "; ");
+      return failure();
+    }
+  }
+
   // Checked before the log is written, so that a mismatched plan is logged as
   // infeasible (or, under fail-on-bad-candidate, logged before the search
   // fails).
@@ -958,7 +1030,8 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
       parts = record->parts->materialize();
     if (failed(writeLnsCandidateLog(
             module, *loggingRoot, scored, record->decisions,
-            parts ? &*parts : nullptr, record->readError, progress)))
+            parts ? &*parts : nullptr, record->readError, progress,
+            memoryAccount.has_value())))
       return failure();
   }
 
@@ -1102,6 +1175,10 @@ FailureOr<const Scored *> Evaluator::finishPrice(const Scored &scored,
   });
   if (failed(record))
     return failure();
+  // Finishing re-prices units, which changes no tile, so the plan's overflow
+  // stands.
+  if (!record->infeasible)
+    record->overflow = entry.record.overflow;
   entry.finishRecord = std::move(*record);
   return &entry;
 }
@@ -1458,9 +1535,12 @@ FailureOr<const Scored *> SearchCore::finish() {
   };
   const Scored *answer = nullptr;
   for (const Scored *scored : plans) {
-    // Until some re-price is feasible, every plan is a candidate answer.
+    // Until some re-price is feasible, every plan is a candidate answer. A
+    // re-price keeps the plan's overflow, so once the plans overflow more
+    // than the answer none can overtake it.
     if (answer && !answer->finalRecord().infeasible &&
         (counters.rollouts >= settings.rollouts ||
+         scored->record.overflow > answer->finalRecord().overflow ||
          scored->record.time * (1 - settings.finishOptimism) >
              answer->finalRecord().time))
       break;
@@ -1495,6 +1575,11 @@ FailureOr<const Scored *> SearchCore::run() {
   if (failed(start))
     return failure();
   current = best = *start;
+  auto noteHeld = [&] {
+    if (current->feasible() && current->record.overflow > 0)
+      counters.memory.heldOverflow = true;
+  };
+  noteHeld();
   LLVM_DEBUG(llvm::dbgs() << "lns start: " << describe(*current) << "\n");
 
   // Moves since the last new best or restart.
@@ -1543,6 +1628,7 @@ FailureOr<const Scored *> SearchCore::run() {
     if (accepted) {
       current = *child;
       ++counters.accepted;
+      noteHeld();
     }
     LLVM_DEBUG(llvm::dbgs()
                << "lns move " << counters.moves << ": child "
@@ -1557,6 +1643,7 @@ FailureOr<const Scored *> SearchCore::run() {
       // The restart plan becomes the current plan whatever its record, and is
       // kept if it is a new best, so the search never loses it.
       current = *fresh;
+      noteHeld();
       if (searchBetter(*current, best))
         best = current;
       stale = 0;
@@ -1580,7 +1667,7 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
   auto wallStart = std::chrono::steady_clock::now();
   FailureOr<std::unique_ptr<Evaluator>> evaluator = Evaluator::build(
       module, options.dumpKernelModulesTo, options.failOnBadCandidate,
-      options.partCache, options.units, options.partsCheck);
+      options.partCache, options.units, options.partsCheck, options.memory);
   if (failed(evaluator))
     return failure();
   SearchCore core(options.settings, **evaluator);
@@ -1591,6 +1678,10 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
   // fault from any pricing outside those steps before the answer is reported.
   if (failed((*evaluator)->checkUnitPricing("the search's last move")))
     return failure();
+  Counters counters = core.getCounters();
+  counters.cpu.memory += (*evaluator)->getMemoryBuildSeconds();
+  bool accountsMemory = (*evaluator)->getMemoryAccount().has_value();
+  std::optional<uint64_t> capacity = (*evaluator)->getMachine().capacity;
   bool feasible = !(*answer)->finalRecord().infeasible;
   // The answer's units as its final record priced them: under the guide as
   // finishing did, which its re-price left in the finishing part cache; under
@@ -1617,12 +1708,12 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
         std::chrono::steady_clock::now() - wallStart;
     if (failed(writeLnsMainInfo(
             module, *root, (*evaluator)->getProgram().axes.size(), **answer,
-            options.settings, core.getCounters(), (*evaluator)->getPartCache(),
+            options.settings, counters, (*evaluator)->getPartCache(),
             (*evaluator)->getMedianPartCache(),
             (*evaluator)->getFrontierStats(), (*evaluator)->getChargeStore(),
             (*evaluator)->getUnitChargeCache(), (*evaluator)->getSparseStats(),
-            (*evaluator)->finishes(), winnerUnits, processSeconds() - cpuStart,
-            wall.count())))
+            (*evaluator)->finishes(), winnerUnits, accountsMemory, capacity,
+            processSeconds() - cpuStart, wall.count())))
       return failure();
   }
   if (!(*answer)->feasible()) {
@@ -1640,7 +1731,7 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
     return failure();
   }
   return LnsWinner{(*evaluator)->decisions(**answer),
-                   (*evaluator)->getFactors(), core.getCounters(), **answer};
+                   (*evaluator)->getFactors(), counters, **answer, capacity};
 }
 
 } // namespace mlir::enzyme::distributed::lns

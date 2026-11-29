@@ -1,0 +1,206 @@
+#ifndef ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSMEMORY_H
+#define ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSMEMORY_H
+
+#include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
+
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/Support/LLVM.h"
+
+#include "llvm/ADT/SmallVector.h"
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+// The plan search's memory account: the bytes one device holds while it runs
+// the program under a plan, and how far they exceed its capacity.
+//
+// Model
+// - Point: a moment of the program at which memory is totalled. The points are
+//   ProgramOrder's kernel steps, then `end`. Edge steps are not points.
+// - Held tensors: main's arguments are held at every point. A kernel step's
+//   results are held from their step to the last point reading them, directly
+//   or through edges. A value main returns is read by `end`.
+// - Held copies: an edge that moves data between devices outputs a copy of its
+//   own. It is held from the first point after the edge through the last point
+//   using it, even if no point between reads it. A use is:
+//   - a kernel or `end` reading it, at that point;
+//   - an edge reading it that moves data, which uses it until that edge runs;
+//   - an edge reading it that moves none, which aliases it, so uses it until
+//     that edge's own last use.
+//   An edge that moves no data holds no copy, even when its part is not an
+//   identity: regrouping device-local digits costs no memory.
+// - Tiles: a tensor's per-device size is its global bytes over the product,
+//   across the logical axes sharding it, of each prime to the power of the
+//   axis's sharded digits of that prime. Every slot reads each logical axis
+//   whole, so this holds under every binding of the plan.
+// - Frozen physical factors: factors the IR already fixes (a frozen boundary's
+//   layout) divide a tensor's bytes before the plan shards it, and take part in
+//   judging whether an edge moves data.
+//
+// Assumptions
+// - Tiles are a function of the plan alone: a binding renames groups one to
+//   one.
+// - Whether an edge moves data is too, except where the binding orders mesh
+//   digits the plan doesn't. The account then holds a copy under every binding,
+//   an upper bound that some bindings beat:
+//   - an edge between a frozen physical factor and a group moves nothing when
+//     the binding puts the group on that factor's mesh digit;
+//   - a dimension holding one axis in groups {g0,g1} against `[B{g0}, C{g1}]`,
+//     B fully sharded, is an identity only when g0's mesh digit is below g1's.
+//   memory-check accepts these over-counts and reports any other difference.
+// - A kernel result read through an edge is held to the edge's last use, as
+//   the edge may alias it, though one that moves data needs it only until it
+//   runs: an accepted over-count.
+// - The IR is read once, when the account is built.
+namespace mlir::enzyme::distributed::lns {
+
+class MemoryAccount {
+public:
+  struct Tensor {
+    // Global bytes over the extents of the frozen physical factors: its bytes
+    // before the plan shards it.
+    double bytes;
+    // The logical axes sharding it, sorted.
+    llvm::SmallVector<unsigned> axes;
+    // The first and last points holding it.
+    unsigned first;
+    unsigned last;
+  };
+
+  // One factor of an edge side's dimension, major-first, of extent above 1
+  // unless logical.
+  struct Factor {
+    enum class Kind { Logical, DeviceLocal, Physical };
+    Kind kind;
+    // Logical: the axis's index. Physical: the physical axis.
+    unsigned index = 0;
+    // Physical: the factor's stride within its physical axis.
+    int64_t stride = 1;
+    // Physical and device-local: the factor's extent.
+    int64_t extent = 1;
+
+    unsigned physicalAxis() const { return index; }
+  };
+
+  struct Copy {
+    // The edge's step, and its index in PreparedProgram::edges.
+    unsigned step;
+    unsigned edge;
+    // The output's bytes before the plan shards it, as Tensor::bytes.
+    double bytes;
+    // The logical axes sharding the output, sorted.
+    llvm::SmallVector<unsigned> axes;
+    // Per dimension of the input and output, its factors.
+    llvm::SmallVector<llvm::SmallVector<Factor>> input;
+    llvm::SmallVector<llvm::SmallVector<Factor>> output;
+    // The logical axes of its reduction groups.
+    llvm::SmallVector<unsigned> reduced;
+    // The first point after the edge's step.
+    unsigned first;
+    // The last point of a kernel or `end` step reading the output directly;
+    // -1 for none.
+    int lastReader;
+    // The indices in the account's copies of the edges reading the output,
+    // rising.
+    llvm::SmallVector<unsigned> edgeReaders;
+  };
+
+  // Where a kernel step's operand is held: a tensor or a copy, by index.
+  struct Source {
+    enum class Kind { Tensor, Copy };
+    Kind kind;
+    unsigned index;
+  };
+
+  // A kernel step's operands and results as the account holds them.
+  struct KernelReads {
+    unsigned step;
+    // Per operand of the kernel; none for a program input that is not one of
+    // main's arguments seen from main (a constant, or an argument read in a
+    // callee).
+    llvm::SmallVector<std::optional<Source>> operands;
+    // Per result, its tensor.
+    llvm::SmallVector<unsigned> results;
+  };
+
+  // `order` and `axes` (stepAxes(order, program)) are built from `module`.
+  // Fails, with an error emitted, where an edge's neighbours declare no
+  // partitioning (getCollectiveBindings) or a factor can't be classified
+  // (readFactor).
+  static FailureOr<MemoryAccount> build(ModuleOp module,
+                                        const ProgramOrder &order,
+                                        const DigitProgram &program,
+                                        llvm::ArrayRef<StepAxes> axes);
+
+  // Per point, the bytes one device holds under the legal `plan`.
+  llvm::SmallVector<double> held(const Plan &plan) const;
+
+  // The per-device bytes, under `plan`, of a tensor or copy of `bytes` global
+  // bytes sharded by `axes`.
+  double tile(const Plan &plan, double bytes,
+              llvm::ArrayRef<unsigned> axes) const;
+
+  // Whether `copy`'s edge moves data between devices under `plan`, so its
+  // output is a copy of its own:
+  //  - it reduces over a sharded logical axis; or
+  //  - some dimension's input and output hold different mesh digits, or hold
+  //    them at different strides. Each sharded axis holds the mesh digits of
+  //    its groups, so a dimension holds its axes' group sets and its fixed
+  //    physical factors in order, each placed by the product of the extents
+  //    major to and including it. A group set and a fixed physical factor never
+  //    compare equal, though a binding may put the group on that factor's mesh
+  //    digit: there the account holds a copy the bound parts may not.
+  //  An edge that only regroups device-local digits moves no data between
+  //  devices and holds no copy, though its part is not an identity.
+  bool copyHeld(const Plan &plan, const Copy &copy) const;
+
+  // Per copy, the first and last points it is held at under `plan`; none for
+  // an edge that moves no data, or when no use falls at or after its first
+  // point.
+  llvm::SmallVector<std::optional<std::pair<unsigned, unsigned>>>
+  heldCopies(const Plan &plan) const;
+
+  // The step of each point, `end` last.
+  llvm::ArrayRef<unsigned> getPointSteps() const { return pointSteps; }
+  llvm::ArrayRef<Tensor> getTensors() const { return tensors; }
+  llvm::ArrayRef<Copy> getCopies() const { return copies; }
+  llvm::ArrayRef<KernelReads> getKernelReads() const { return kernelReads; }
+  unsigned getAxisCount() const { return axisPrimes.size(); }
+
+private:
+  // Per logical axis, its prime factors, from the digit program.
+  llvm::SmallVector<llvm::SmallVector<uint64_t>> axisPrimes;
+  llvm::SmallVector<unsigned> pointSteps;
+  std::vector<Tensor> tensors;
+  std::vector<Copy> copies;
+  std::vector<KernelReads> kernelReads;
+};
+
+// Bytes past `capacity` at the fullest point: max(0, max held - capacity),
+// rounded up.
+uint64_t memoryOverflow(llvm::ArrayRef<double> held, uint64_t capacity);
+// The summed excess over points: sum of max(0, held - capacity), rounded up.
+uint64_t memoryViolation(llvm::ArrayRef<double> held, uint64_t capacity);
+
+// memory-check: what differs between `account` under the legal `plan` and the
+// plan's bound parts `parts`, one description per difference, empty when they
+// agree:
+//  - each kernel step's operand and result tiles against the local types of
+//    its part's assignment;
+//  - each edge's copy against whether its part moves data between devices:
+//    reduces over a mesh digit, or holds a mesh digit on one side only, in
+//    another dimension, or at another stride. A copy the account holds where
+//    the binding decides whether the edge moves data (the Assumptions above)
+//    is accepted when its part moves none.
+// `order` is the one the account was built from.
+llvm::SmallVector<std::string>
+describeMemoryMismatch(const MemoryAccount &account, const ProgramOrder &order,
+                       const Plan &plan, const LeafPartsView &parts);
+
+} // namespace mlir::enzyme::distributed::lns
+
+#endif // ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSMEMORY_H

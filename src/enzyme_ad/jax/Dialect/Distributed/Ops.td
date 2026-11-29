@@ -41,6 +41,8 @@ def PhysicalMeshOp
         0 sets no limit. Without it, every axis keeps two in flight.
       - device_flops: peak FLOP/s of one device.
       - device_mem_bandwidth: peak local memory bytes/s of one device.
+      - device_memory_capacity: bytes one device holds, an I64 above 0. The
+        plan search ranks plans that exceed it after those that fit.
   }];
   let arguments = (ins SymbolNameAttr : $sym_name, StrAttr : $device_target,
                      ArrayAttr : $axes, // array of physical axis types.
@@ -49,7 +51,8 @@ def PhysicalMeshOp
                      OptionalAttr<F64Attr> : $launch_latency,
                      OptionalAttr<I64ArrayAttr> : $axis_collectives_in_flight,
                      OptionalAttr<F64Attr> : $device_flops,
-                     OptionalAttr<F64Attr> : $device_mem_bandwidth
+                     OptionalAttr<F64Attr> : $device_mem_bandwidth,
+                     OptionalAttr<I64Attr> : $device_memory_capacity
   );
   let assemblyFormat =
       "$sym_name `device_target` $device_target `axes` $axes attr-dict";

@@ -8,6 +8,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEstimates.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsMemory.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMoves.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPartCache.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
@@ -39,6 +40,9 @@
 //   its start binding, then along the binding walk from there (LnsWalk.h),
 //   its record being the best binding rolled out. A plan met before is
 //   answered from the memo and never rolled out again.
+// - Memory: under a device memory capacity, a plan's record carries the bytes
+//   its account (LnsMemory.h) holds past the capacity, so plans that overflow
+//   less rank first, then by time.
 // - Acceptance: the child replaces the current plan when it is not worse.
 // - Restarts: after `patience` moves without a new best, the search restarts
 //   from a random plan.
@@ -143,6 +147,14 @@ struct Counters {
   unsigned accepted = 0;
   // Moves whose child was a new best; restarts are not counted.
   unsigned newBests = 0;
+  // Under a memory capacity or memory-check: the plans memory-check compared
+  // with their parts, the rollouts of plans that overflow, and whether the
+  // current plan ever overflowed.
+  struct {
+    unsigned checks = 0;
+    unsigned overflowingRollouts = 0;
+    bool heldOverflow = false;
+  } memory;
   // Plans whose record is infeasible, failed ones included.
   unsigned infeasible = 0;
   // Bad candidates recorded as infeasible because fail-on-bad-candidate is
@@ -234,6 +246,8 @@ struct Counters {
     // Writing the candidate logs under a logging root, the parts' JSON
     // included.
     double logging = 0;
+    // Building the memory account, each plan's overflow, and memory-check.
+    double memory = 0;
   } cpu;
 };
 
@@ -348,6 +362,16 @@ struct PartsCheck {
   PartsCheckOptions options;
 };
 
+// The device memory the search accounts for.
+struct MemoryOptions {
+  // Bytes one device holds, in place of the mesh's device_memory_capacity.
+  std::optional<uint64_t> capacity;
+  // memory-check: compare the account with every evaluated plan's parts at its
+  // record binding (describeMemoryMismatch), failing the search on a
+  // difference.
+  bool check = false;
+};
+
 // What pricing a plan needs, built once per search, and the memo of the plans
 // met so far.
 class Evaluator {
@@ -374,10 +398,15 @@ public:
   //
   // Under `partsCheck`, the first plans evaluated with a feasible record are
   // checked against their IR (checkPlanParts).
+  //
+  // The machine's capacity is `memory.capacity`, else the mesh's. Under a
+  // capacity or memory-check the memory account is built too, failing with
+  // its errors.
   static FailureOr<std::unique_ptr<Evaluator>>
   build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
         bool failOnBadCandidate, PartCacheMode partCacheMode,
-        const UnitPricing &units = {}, const PartsCheck &partsCheck = {});
+        const UnitPricing &units = {}, const PartsCheck &partsCheck = {},
+        const MemoryOptions &memory = {});
 
   // The plan's record: from the memo if the plan was met before (by planId),
   // else bound by `bind` (the start binding), priced part by part and rolled
@@ -396,6 +425,11 @@ public:
   // A binding the walk rates is classified the same way, except that a bad
   // one with fail-on-bad-candidate off only rates infinite and is counted as a
   // bad trial.
+  //
+  // Under a capacity, every feasible record the plan's rollouts give, its
+  // walk's included, has the account's overflow, which is the same at every
+  // binding. Under memory-check, the account and the record binding's parts
+  // are compared; a difference fails the evaluation with an error.
   //
   // A rollout whose simulation stops, a part-cache=check read whose cached
   // part differs from a fresh one, a frontier-check price that differs from
@@ -472,6 +506,12 @@ public:
   // stepAxes(order, program).
   llvm::ArrayRef<StepAxes> getStepAxes() const { return axesOfSteps; }
   const Machine &getMachine() const { return machine; }
+  // Built under a capacity or memory-check; none otherwise.
+  const std::optional<MemoryAccount> &getMemoryAccount() const {
+    return memoryAccount;
+  }
+  // CPU seconds spent building the memory account.
+  double getMemoryBuildSeconds() const { return memoryBuildSeconds; }
   const std::optional<std::string> &getLoggingRoot() const {
     return loggingRoot;
   }
@@ -643,6 +683,9 @@ private:
   // A std::map, so that nothing reads the memo in pointer order.
   std::map<PlanId, Scored> memo;
   std::optional<std::string> firstInfeasible;
+  std::optional<MemoryAccount> memoryAccount;
+  double memoryBuildSeconds = 0;
+  bool memoryCheck = false;
   // The setup's TermPricer, which keeps its pricing faults, and how many it
   // kept before this search; null unless units are priced under
   // UnitPlans::Guide or Sparse.
@@ -788,6 +831,8 @@ struct LnsWinner {
   Counters counters;
   // The winning plan as evaluated: its uid names its candidate log.
   Scored scored;
+  // The machine's memory capacity, if any.
+  std::optional<uint64_t> capacity;
 };
 
 struct LnsOptions {
@@ -797,6 +842,7 @@ struct LnsOptions {
   PartCacheMode partCache = PartCacheMode::On;
   UnitPricing units;
   PartsCheck partsCheck;
+  MemoryOptions memory;
 };
 
 // Searches `module`'s plans and returns the best one's decisions. Fails, with
@@ -820,6 +866,13 @@ struct LnsOptions {
 //   - the uses of every built destroy and repair kind, enabled or not
 //     (`destroys`: `used` and `unavailable`; `repairs`: `used`);
 //   - the gains estimated (`estimates`: `gains` and `unpriceable`).
+//
+// Under a memory capacity or memory-check `lns` adds `memory`: the
+// `capacity` (null under memory-check alone), the plans memory-check compared
+// (`checks`), the rollouts of overflowing plans (`overflowing_rollouts`),
+// whether the current plan ever overflowed (`held_overflow`) and the answer's
+// overflow (`answer_overflow`), with `cpu_seconds.memory`. Each candidate log
+// then has the record's `overflow`, null when infeasible.
 //
 // Under UnitPlans::Guide `lns` adds:
 // - the mask frontiers' work (`units`: `frontiers`, `frontier_solves`,

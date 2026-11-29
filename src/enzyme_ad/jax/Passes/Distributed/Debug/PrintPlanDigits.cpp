@@ -8,6 +8,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEstimates.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsMemory.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMoves.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPartCache.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
@@ -143,6 +144,14 @@ struct PrintPlanDigitsPass
       moduleOp.emitError() << "moves needs a plan";
       return signalPassFailure();
     }
+    if (memory && plan.empty()) {
+      moduleOp.emitError() << "memory needs a plan";
+      return signalPassFailure();
+    }
+    if (memoryCheck && !memory) {
+      moduleOp.emitError() << "memory-check needs memory";
+      return signalPassFailure();
+    }
     if (plan.empty() && !binding.empty()) {
       moduleOp.emitError() << "binding needs a plan";
       return signalPassFailure();
@@ -210,6 +219,14 @@ struct PrintPlanDigitsPass
       if (failed(printFixes(*program, *parsedPlan, *parsedBinding)))
         return signalPassFailure();
     }
+    if (memory) {
+      if (lns::legality(*program, *parsedPlan)) {
+        moduleOp.emitError() << "memory needs a legal plan";
+        return signalPassFailure();
+      }
+      if (failed(printMemory(*program, *parsedPlan, parsedBinding)))
+        return signalPassFailure();
+    }
     bool estimates = gains || !repair.empty();
     if (!leaf && !events && !rollout && !heuristics && !estimates)
       return;
@@ -239,9 +256,8 @@ struct PrintPlanDigitsPass
     FailureOr<lns::ProgramOrder> order = lns::ProgramOrder::build(moduleOp);
     if (failed(order))
       return signalPassFailure();
-    lns::Machine built = lns::Machine::build(
-        *findUniquePhysicalMesh(moduleOp), *program,
-        lns::MachineOptions{eventMemoryFactor, vectorWidth});
+    lns::Machine built = lns::Machine::build(*findUniquePhysicalMesh(moduleOp),
+                                             *program, machineOptions());
     lns::EventList list = lns::boundEvents(*order, priced->parts, built);
     if (events) {
       lns::assignCarries(list, *order, priced->parts, *program);
@@ -256,6 +272,15 @@ struct PrintPlanDigitsPass
         lns::rollout(list, built, [&] { return moduleOp.emitError(); });
     if (failed(record))
       return signalPassFailure();
+    // The record's overflow, as the plan search sets it.
+    if (rollout && built.capacity && !record->infeasible) {
+      FailureOr<lns::MemoryAccount> account = lns::MemoryAccount::build(
+          moduleOp, *order, *program, lns::stepAxes(*order, *program));
+      if (failed(account))
+        return signalPassFailure();
+      record->overflow =
+          lns::memoryOverflow(account->held(*parsedPlan), *built.capacity);
+    }
     if (rollout)
       printRollout(*program, *order, *parsedPlan, *parsedBinding, built, list,
                    *record, priced->parts);
@@ -656,9 +681,8 @@ struct PrintPlanDigitsPass
     FailureOr<lns::ProgramOrder> order = lns::ProgramOrder::build(moduleOp);
     if (failed(order))
       return failure();
-    lns::Machine built = lns::Machine::build(
-        *findUniquePhysicalMesh(moduleOp), program,
-        lns::MachineOptions{eventMemoryFactor, vectorWidth});
+    lns::Machine built = lns::Machine::build(*findUniquePhysicalMesh(moduleOp),
+                                             program, machineOptions());
     lns::UnboundEvents unbound =
         lns::unboundEvents(*order, priced->parts, built, given, firstFit);
     if (unbound.events.infeasible) {
@@ -749,9 +773,8 @@ struct PrintPlanDigitsPass
     FailureOr<lns::ProgramOrder> order = lns::ProgramOrder::build(moduleOp);
     if (failed(order))
       return failure();
-    lns::Machine built = lns::Machine::build(
-        *findUniquePhysicalMesh(moduleOp), program,
-        lns::MachineOptions{eventMemoryFactor, vectorWidth});
+    lns::Machine built = lns::Machine::build(*findUniquePhysicalMesh(moduleOp),
+                                             program, machineOptions());
     lns::OpAxes axes = lns::OpAxes::build(median, *order, program);
     lns::PartCache cache(median, query, program, axes, lns::PartCacheMode::Off);
     FailureOr<lns::Assignment> result =
@@ -814,6 +837,8 @@ struct PrintPlanDigitsPass
     remark << "rollout time " << nanoseconds(record.time)
            << " ns, sum of parts "
            << nanoseconds(sumLeafCost(pricedParts).total()) << " ns";
+    if (built.capacity)
+      remark << ", overflow " << record.overflow;
     lns::ModelRecord model = lns::criticalPathModel(list, built);
     remark << "\n  model time " << nanoseconds(model.time) << " ns critical ["
            << formatList(model.critical) << "]";
@@ -1245,9 +1270,8 @@ struct PrintPlanDigitsPass
     FailureOr<lns::ProgramOrder> order = lns::ProgramOrder::build(moduleOp);
     if (failed(order))
       return failure();
-    lns::Machine built = lns::Machine::build(
-        *findUniquePhysicalMesh(moduleOp), program,
-        lns::MachineOptions{eventMemoryFactor, vectorWidth});
+    lns::Machine built = lns::Machine::build(*findUniquePhysicalMesh(moduleOp),
+                                             program, machineOptions());
     return std::make_unique<EventReader>(
         moduleOp, program, std::move(*prepared), std::move(*order),
         std::move(built), guide);
@@ -1380,11 +1404,79 @@ struct PrintPlanDigitsPass
              << " term mesh index " << digit.termMeshIndex;
   }
 
+  lns::MachineOptions machineOptions() {
+    lns::MachineOptions options{eventMemoryFactor, vectorWidth};
+    if (memoryCapacity > 0)
+      options.capacity = memoryCapacity;
+    return options;
+  }
+
+  // Remarks what one device holds at each point of the legal `given`, with its
+  // overflow and violation under a capacity, and under memory-check compares
+  // the account with the plan's parts at `givenBinding` (first-fit without
+  // one).
+  LogicalResult printMemory(const lns::DigitProgram &program,
+                            const lns::Plan &given,
+                            std::optional<lns::Binding> givenBinding) {
+    ModuleOp moduleOp = getOperation();
+    FailureOr<lns::ProgramOrder> order = lns::ProgramOrder::build(moduleOp);
+    if (failed(order))
+      return failure();
+    FailureOr<lns::MemoryAccount> account = lns::MemoryAccount::build(
+        moduleOp, *order, program, lns::stepAxes(*order, program));
+    if (failed(account))
+      return failure();
+    lns::Machine built = lns::Machine::build(*findUniquePhysicalMesh(moduleOp),
+                                             program, machineOptions());
+    llvm::SmallVector<double> held = account->held(given);
+    llvm::SmallVector<std::optional<std::pair<unsigned, unsigned>>> ranges =
+        account->heldCopies(given);
+    auto bytes = [](double value) {
+      return std::to_string(std::llround(value));
+    };
+
+    InFlightDiagnostic remark = moduleOp.emitRemark();
+    remark << "memory: capacity "
+           << (built.capacity ? std::to_string(*built.capacity) : "none");
+    for (auto [point, step] : llvm::enumerate(account->getPointSteps())) {
+      remark << "\n  point " << point << " ";
+      if (order->steps[step].kind == lns::ProgramOrder::Step::Kind::End)
+        remark << "end";
+      else
+        remark << "step " << step;
+      remark << ": held " << bytes(held[point]) << " copies [";
+      llvm::SmallVector<std::string> copies;
+      for (auto [copy, range] : llvm::zip_equal(account->getCopies(), ranges))
+        if (range && range->first <= point && point <= range->second)
+          copies.push_back(std::to_string(copy.step) + ":" +
+                           bytes(account->tile(given, copy.bytes, copy.axes)));
+      remark << llvm::join(copies, " ") << "]";
+    }
+    if (built.capacity)
+      remark << "\n  overflow " << lns::memoryOverflow(held, *built.capacity)
+             << " violation " << lns::memoryViolation(held, *built.capacity);
+    remark.report();
+
+    if (!memoryCheck)
+      return success();
+    lns::Binding bound =
+        givenBinding ? *givenBinding : lns::firstFitBinding(program, given);
+    FailureOr<PricedLeaf> priced = priceLeaf(program, given, bound);
+    if (failed(priced))
+      return failure();
+    llvm::SmallVector<std::string> mismatches =
+        lns::describeMemoryMismatch(*account, *order, given, priced->parts);
+    if (!mismatches.empty())
+      return moduleOp.emitError() << "memory differs from the parts: "
+                                  << llvm::join(mismatches, "; ");
+    moduleOp.emitRemark() << "memory matches the parts";
+    return success();
+  }
+
   void printMachine(const lns::DigitProgram &program) {
     PhysicalMeshOp physicalMesh = *findUniquePhysicalMesh(getOperation());
-    lns::Machine built = lns::Machine::build(
-        physicalMesh, program,
-        lns::MachineOptions{eventMemoryFactor, vectorWidth});
+    lns::Machine built =
+        lns::Machine::build(physicalMesh, program, machineOptions());
     InFlightDiagnostic remark = physicalMesh.emitRemark();
     remark << "machine";
     for (auto [axis, link] : llvm::enumerate(built.axisLink))

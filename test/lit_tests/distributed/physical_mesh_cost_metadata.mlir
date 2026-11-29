@@ -78,3 +78,25 @@ module {
   // expected-error @+1 {{requires axis_collectives_in_flight[0] to be non-negative}}
   distributed.PhysicalMesh @m device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {axis_collectives_in_flight = [-1]}
 }
+
+// -----
+
+// The device memory capacity, in bytes, roundtrips.
+module {
+  // CHECK: distributed.PhysicalMesh @capacity device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {device_memory_capacity = 1048576 : i64}
+  distributed.PhysicalMesh @capacity device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {device_memory_capacity = 1048576}
+}
+
+// -----
+
+module {
+  // expected-error @+1 {{requires device_memory_capacity to be positive}}
+  distributed.PhysicalMesh @m device_target "gpu" axes [!distributed.physical_comm_axis<2, 1>] {device_memory_capacity = 0}
+}
+
+// -----
+
+module {
+  // expected-error @+1 {{requires device_memory_capacity to be positive}}
+  distributed.PhysicalMesh @m device_target "gpu" axes [!distributed.physical_comm_axis<2, 1>] {device_memory_capacity = -1}
+}

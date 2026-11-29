@@ -2,6 +2,8 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="machine=true vector-width=8 event-memory-factor=0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=DEFAULTS
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e10, 3.0e10], axis_latencies = [1.0e-6, 2.0e-6]}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="machine=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EVEN
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<1, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="machine=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNIT
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>] {device_memory_capacity = 1048576}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="machine=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CAPACITY
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>] {device_memory_capacity = 1048576}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="machine=true memory-capacity=4096" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CAPACITY_OPTION
 
 // The plan search's machine, read from the physical mesh, for a matmul. Each
 // RUN line is one case, named by its check prefix.
@@ -43,6 +45,15 @@
 // UNIT-NEXT: link 0: bandwidth 50 B/ns round latency 1000 ns
 // UNIT-NOT: mesh digit
 // UNIT-NOT: median link
+
+// machine_capacity: the mesh's device_memory_capacity is the machine's
+// capacity in bytes.
+// CAPACITY: remark: machine
+// CAPACITY: device: {{.*}} capacity 1048576{{$}}
+
+// machine_capacity_option: memory-capacity replaces the mesh's capacity.
+// CAPACITY_OPTION: remark: machine
+// CAPACITY_OPTION: device: {{.*}} capacity 4096{{$}}
 func.func @main(%a: tensor<2x16xf32>, %b: tensor<16x32xf32>) -> tensor<2x32xf32> {
   %0 = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0] : (tensor<2x16xf32>, tensor<16x32xf32>) -> tensor<2x32xf32>
   return %0 : tensor<2x32xf32>

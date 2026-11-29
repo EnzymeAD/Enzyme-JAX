@@ -56,6 +56,10 @@ Machine Machine::build(PhysicalMeshOp mesh, const DigitProgram &program,
   machine.flops = device.flops;
   machine.eventMemoryFactor = options.eventMemoryFactor;
   machine.vectorWidth = options.vectorWidth;
+  machine.capacity = options.capacity;
+  if (!machine.capacity)
+    if (std::optional<uint64_t> capacity = mesh.getDeviceMemoryCapacity())
+      machine.capacity = capacity;
   return machine;
 }
 

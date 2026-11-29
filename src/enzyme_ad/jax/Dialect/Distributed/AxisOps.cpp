@@ -128,6 +128,10 @@ LogicalResult PhysicalMeshOp::verify() {
                           true))) {
     return failure();
   }
+  if (IntegerAttr capacity = getDeviceMemoryCapacityAttr();
+      capacity && capacity.getInt() <= 0) {
+    return emitOpError() << "requires device_memory_capacity to be positive";
+  }
 
   return success();
 }

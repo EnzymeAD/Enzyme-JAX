@@ -55,8 +55,9 @@ struct CostRecord {
   // plan.
   double time = 0;
   // Bytes beyond the device's capacity. UINT64_MAX for an infeasible plan, so
-  // `better` (overflow, then time) ranks it after every feasible one. Always 0
-  // for a feasible plan, as the machine models no memory capacity.
+  // `better` (overflow, then time) ranks it after every feasible one. A
+  // rollout leaves a feasible record at 0; under a memory capacity the plan
+  // search sets the plan's memory overflow (LnsMemory.h).
   uint64_t overflow = 0;
   // In event order. No inline elements, so that WalkTrial and the search's
   // entries stay within SmallVector's default inline size.

@@ -1137,6 +1137,8 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"dumpBest", "dump-best", "bool", "false", "Print the lowered IR of the best search candidate, with its rollout time and sum of part prices, for debugging. Default: false">,
     Option<"disableVerifier", "disable-verifier", "bool", "true", "Disable the MLIR verifier when binding decisions onto, and running the internal lowering pipeline on, candidate clones (dump-best and check-parts), for runtime reasons. Default: true">,
     Option<"logProgress", "log-progress", "bool", "false", "Log one line of the search's counters once it ends. Default: false">,
+    Option<"memoryCapacity", "memory-capacity", "uint64_t", "0", "Bytes one device holds, in place of the physical mesh's device_memory_capacity; 0 keeps the mesh's. Under a capacity each plan's record carries its overflow: the bytes past the capacity at the fullest point of its memory account (main's arguments throughout, each kernel's results until their last reader, the output of each edge that moves data from the first point after the edge to its last use), and plans that overflow less rank first, then by time. log-progress then logs a memory line, and Main/info.json gains lns.memory. Default: 0">,
+    Option<"memoryCheck", "memory-check", "bool", "false", "Debug check of the memory account: on every evaluated plan, at its record binding, compares each kernel step's operand and result tiles and each edge's copy with the plan's parts, a difference failing the search. Builds the account without a capacity too. Default: false">,
     Option<"failOnBadCandidate", "fail-on-bad-candidate", "bool", "true", "Fail this pass outright the first time any plan the search evaluates fails (one of its kernels can't be lowered for pricing, one of its collectives can't be planned, or its parts can't be read), printing the cause and the plan's uid (its parts are available through --set-distributed-logging=root=<dir>). Setting this to false is a debugging opt-out: a failing plan is instead counted infeasible and failed, the search routes around it, and the count is shown under log-progress. A binding a plan's walk can't price fails the pass naming the plan and the binding, with no candidate log; with false it rates infinite and is counted as a bad trial, shown under log-progress and in Main/info.json's lns.bad_trials. Default: true">,
     Option<"searchRollouts", "search-rollouts", "unsigned", "2000", "The budget, in rollouts: a new plan's start binding takes one and its binding walk one per trial binding; a plan met before costs none; the last move and its restart may spend past it. Must be positive. Untuned. Default: 2000">,
     Option<"bindingWalk", "binding-walk", "bool", "true", "Walk each new plan's binding from its start binding (binding-start) on the critical-path model, rolling out each descent's end, and points halfway back when it loses. The best binding rolled out is kept. false rolls each plan out once, at its start binding. Default: true">,
@@ -2264,12 +2266,13 @@ def PrintPlanDigitsPass
       machine
         link <a>: bandwidth <B/ns> B/ns round latency <ns> ns in flight <n|unbounded>
         memory: bandwidth <B/ns> B/ns event factor <f>
-        device: flops <per ns> per ns launch latency <ns> ns vector width <n> capacity none
+        device: flops <per ns> per ns launch latency <ns> ns vector width <n> capacity <bytes>|none
         mesh digit <m>: link <a> level <a> shared []
         median link: bandwidth <B/ns> B/ns round latency <ns> ns
 
     with a link line per physical axis, giving the most collectives in flight
-    on it, and a mesh digit line per mesh digit.
+    on it, and a mesh digit line per mesh digit. The capacity is
+    `memory-capacity`, else the mesh's device_memory_capacity.
     The median link line is left out on a mesh without mesh digits. A zero
     `vector-width` or a negative or non-finite `event-memory-factor` is an
     error that fails the pass.
@@ -2358,20 +2361,44 @@ def PrintPlanDigitsPass
     doesn't carry is an error. A plan whose events are infeasible gets no
     chunk prices.
 
+    With `memory` (which needs a legal `plan`, else it is an error), one more
+    remark on the module gives what one device holds under the plan
+    (lns::MemoryAccount), at each point of the program order: each kernel
+    step, then `end`.
+
+      memory: capacity <bytes>|none
+        point <i> step <s>|end: held <bytes> copies [<edge step>:<bytes> ...]
+        overflow <bytes> violation <bytes>
+
+    Held counts main's arguments at every point, each kernel result from its
+    step to the last point reading it (directly or through edges, `end`
+    reading main's results), and the copies listed: the output of each edge
+    that moves data under the plan, from the first point after the edge
+    through its last use (a kernel or `end` reading it, or an edge reading
+    it: until that edge runs if it moves data, else through its own last
+    use). Tiles are global bytes over the primes the plan shards of each logical axis. The
+    overflow is the most held less the capacity, and the violation the sum
+    of each point's excess, both at least 0; the line is left out without a
+    capacity. With `memory-check`, the plan is bound at `binding` (first-fit
+    without one), and its parts' operand and result tiles and identity edges
+    are compared with the account, giving the remark `memory matches the
+    parts` or an error listing the differences.
+
     With `rollout` (which needs a legal `plan` and a `binding`, else it is an
     error), those events are timed on one device by the fluid simulation
     (lns::rollout), communication overlapping compute, and one more remark on
     the module gives the time beside the leaf's sum of parts and when each
     kernel event ran:
 
-      rollout time <ns> ns, sum of parts <ns> ns
+      rollout time <ns> ns, sum of parts <ns> ns[, overflow <bytes>]
         model time <ns> ns critical [<i> ...]
         op <i>: step <s>[ term <t>[ piece <p>]] start <ns> finish <ns> delay <ns> slices [<j>: <ns> ...][ delays [<a>@<g>:<ns> ...]]
         event <j>: start <ns> finish <ns> exposed <ns> owners [<a>@<g>:<fraction> ...]
         rollout critical [<i> ...]
 
     where <i> is the kernel's event (the `events` lines' index), <s> and <t>
-    as there, and the delay is what waiting and sharing cost the kernel
+    as there, the overflow (given under a capacity) is the memory account's,
+    and the delay is what waiting and sharing cost the kernel
     beyond its time alone. The slices split the delay by the communication
     event <j> responsible, and an `event` line is given per communication
     event with some exposed time (its share of the kernels' delays). An
@@ -2593,6 +2620,17 @@ def PrintPlanDigitsPass
            "Solve the matrix `<r0c0>,<r0c1>,...;<r1c0>,...` (no more rows "
            "than columns, finite entries) by lns::hungarian and report its "
            "columns and total.">,
+    Option<"memory", "memory", "bool", "false",
+           "Report what one device holds at each point of `plan` "
+           "(lns::MemoryAccount), with its overflow and violation under a "
+           "capacity.">,
+    Option<"memoryCapacity", "memory-capacity", "uint64_t", "0",
+           "Bytes one device holds, in place of the physical mesh's "
+           "device_memory_capacity, for `machine`, `memory` and `rollout`; "
+           "0 keeps the mesh's.">,
+    Option<"memoryCheck", "memory-check", "bool", "false",
+           "With `memory`, compare the account with the parts of `plan` at "
+           "`binding` (first-fit without one).">,
     Option<"vectorWidth", "vector-width", "uint64_t", "1024",
            "The machine's elements per pipelined block; untuned "
            "default. Must be positive.">,

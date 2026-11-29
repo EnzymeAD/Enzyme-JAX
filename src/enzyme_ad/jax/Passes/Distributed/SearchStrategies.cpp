@@ -437,6 +437,9 @@ struct DistributedSearchStrategiesPass
     options.units.atomKeys = {keyReduction, keyReduction, keyReduction,
                               keyReduction};
     options.partsCheck.plans = *parsePartsToCheck(checkParts);
+    if (memoryCapacity > 0)
+      options.memory.capacity = memoryCapacity;
+    options.memory.check = memoryCheck;
     // The clones' units are manifested as the winner's lowering manifests
     // them.
     options.partsCheck.options = PartsCheckOptions{
@@ -480,6 +483,9 @@ struct DistributedSearchStrategiesPass
       if (scored.finishRecord)
         llvm::raw_string_ostream(note)
             << ", finishing " << scored.finishRecord->time << " ns";
+      if (winner->capacity)
+        llvm::raw_string_ostream(note)
+            << ", overflow " << scored.record.overflow << " B";
       std::optional<uint64_t> parentUid;
       if (scored.parentUid)
         parentUid = *scored.parentUid;
@@ -509,6 +515,14 @@ struct DistributedSearchStrategiesPass
                    << " failed, " << counters.plans << " plans, "
                    << counters.walkKept << " walk trials kept, "
                    << counters.badTrials << " bad trials\n";
+      if (winner->capacity || memoryCheck)
+        llvm::errs() << "distributed-search-strategies: lns memory: capacity "
+                     << (winner->capacity ? std::to_string(*winner->capacity)
+                                          : std::string("none"))
+                     << ", answer overflow " << scored.record.overflow << " B, "
+                     << counters.memory.overflowingRollouts
+                     << " overflowing rollouts, " << counters.memory.checks
+                     << " checks\n";
     }
   }
 

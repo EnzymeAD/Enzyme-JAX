@@ -19,7 +19,7 @@
 //    digits, since the collective decomposer gives each device one port per
 //    physical axis (CollectiveCost.h, N1 and N3);
 //  - one level per physical axis and no shared channels;
-//  - no per-device capacity.
+//  - the device's memory capacity, if the mesh or the options give one.
 namespace mlir::enzyme::distributed::lns {
 
 struct Channel {
@@ -35,6 +35,9 @@ struct MachineOptions {
   double eventMemoryFactor = 2.0;
   // Elements per block of a pipelined transfer.
   uint64_t vectorWidth = 1024;
+  // Bytes one device holds, in place of the mesh's device_memory_capacity;
+  // unset keeps the mesh's.
+  std::optional<uint64_t> capacity;
 };
 
 struct Link {
@@ -74,7 +77,8 @@ struct Machine {
   unsigned memory;
   double eventMemoryFactor;
   uint64_t vectorWidth;
-  // Bytes one device holds; unset, as the mesh declares no capacity.
+  // Bytes one device holds: MachineOptions::capacity, else the mesh's
+  // device_memory_capacity; unset when neither gives one.
   std::optional<uint64_t> capacity;
 
   // `program` is DigitProgram::build's for the module holding `mesh`.
