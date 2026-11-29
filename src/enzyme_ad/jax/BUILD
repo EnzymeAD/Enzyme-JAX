@@ -152,6 +152,7 @@ cc_library(
         "@jax//jaxlib:ffi_helpers",
         "@jax//jaxlib/cuda:cuda_blas_handle_pool",
         "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cublas_headers",
         "@xla//xla/tsl/cuda:cublas",
         "@xla//xla/tsl/cuda:cudart",
     ]) + if_rocm([
@@ -1807,6 +1808,7 @@ cc_library(
         "@local_config_cuda//cuda:cuda_headers",
         "@local_config_nccl//:nccl_headers",
         "@xla//xla/tsl/cuda:cudart",
+        "@xla//xla/tsl/cuda:cublas",
     ]),
 )
 
