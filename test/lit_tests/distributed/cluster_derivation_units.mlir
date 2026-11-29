@@ -5,7 +5,9 @@
 // string is clustered alone into a kernel marked as a unit
 // (distributed.derivation_unit); its neighbours cluster normally. Without the
 // option nothing is marked. The cases are 2-D and 1-D fft probes, then an fft
-// between two other operators.
+// between two other operators. A term whose base case communicates is also
+// clustered alone, unmarked, with or without the option; other terms cluster
+// with their neighbours.
 
 // A 4x8 fft, length [8]: its kernel is a marked singleton.
 // ON-LABEL: DistributedFunction
@@ -105,10 +107,77 @@ func.func @main(%a: tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>> {
 
 // An operator without derivation rules is never a unit, with the option on.
 // ON-LABEL: DistributedFunction
+// OFF-LABEL: DistributedFunction
 // ON: stablehlo.add
 // ON-NOT: derivation_unit
 // ON-NOT: slot_conflicts
 func.func @main(%a: tensor<4x8xf32>, %b: tensor<4x8xf32>) -> tensor<4x8xf32> {
   %0 = stablehlo.add %a, %b : tensor<4x8xf32>
   return %0 : tensor<4x8xf32>
+}
+
+// -----
+
+// A stencil term between two elementwise ops: its base case communicates, so
+// its kernel holds the term alone, unmarked so that it lowers as a term kernel.
+// ON-LABEL: DistributedFunction
+// ON: DistributedKernel
+// ON: ^bb0
+// ON-NEXT: stablehlo.exponential
+// ON-NEXT: distributed.DistributedYield
+// ON: DistributedKernel
+// ON: ^bb0
+// ON-NEXT: distributed.Term "stencil"
+// ON-NEXT: distributed.DistributedYield
+// ON-NEXT: }
+// ON-NOT: derivation_unit
+// ON: DistributedKernel
+// ON: ^bb0
+// ON-NEXT: stablehlo.negate
+// ON-NEXT: distributed.DistributedYield
+// OFF-LABEL: DistributedFunction
+// OFF: DistributedKernel
+// OFF: ^bb0
+// OFF-NEXT: stablehlo.exponential
+// OFF-NEXT: distributed.DistributedYield
+// OFF: DistributedKernel
+// OFF: ^bb0
+// OFF-NEXT: distributed.Term "stencil"
+// OFF-NEXT: distributed.DistributedYield
+// OFF-NEXT: }
+// OFF-NOT: derivation_unit
+// OFF: DistributedKernel
+// OFF: ^bb0
+// OFF-NEXT: stablehlo.negate
+// OFF-NEXT: distributed.DistributedYield
+func.func @main(%a: tensor<64x32xf32>, %k: tensor<3x3xf32>) -> tensor<64x32xf32> {
+  %e = stablehlo.exponential %a : tensor<64x32xf32>
+  %0 = distributed.Term "stencil"(%e, %k) roles <([i, j], [k, l])->([i, j]) {i=64, j=32, k=3, l=3}> params {radius = 1, steps = 1} : (tensor<64x32xf32>, tensor<3x3xf32>) -> tensor<64x32xf32>
+  %n = stablehlo.negate %0 : tensor<64x32xf32>
+  return %n : tensor<64x32xf32>
+}
+
+// -----
+
+// A twiddle term's base case doesn't communicate (every axis is parallel), so
+// it shares a kernel with its neighbours.
+// ON-LABEL: DistributedFunction
+// ON: DistributedKernel
+// ON: ^bb0
+// ON-NEXT: stablehlo.negate
+// ON-NEXT: distributed.Term "twiddle"
+// ON-NEXT: stablehlo.negate
+// ON-NEXT: distributed.DistributedYield
+// OFF-LABEL: DistributedFunction
+// OFF: DistributedKernel
+// OFF: ^bb0
+// OFF-NEXT: stablehlo.negate
+// OFF-NEXT: distributed.Term "twiddle"
+// OFF-NEXT: stablehlo.negate
+// OFF-NEXT: distributed.DistributedYield
+func.func @main(%a: tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>> {
+  %e = stablehlo.negate %a : tensor<4x8xcomplex<f32>>
+  %0 = distributed.Term "twiddle"(%e) roles <([i, j])->([i, j]) {i=4, j=8}> : (tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
+  %n = stablehlo.negate %0 : tensor<4x8xcomplex<f32>>
+  return %n : tensor<4x8xcomplex<f32>>
 }

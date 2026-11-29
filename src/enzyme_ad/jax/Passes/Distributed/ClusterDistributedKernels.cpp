@@ -15,6 +15,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/MainFunctionAnalysis.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/PartialOrder.h"
@@ -45,6 +46,21 @@ enum class KernelOrder {
   // dependencies allow.
   Source,
 };
+
+// Whether `op` is a term whose base case communicates, i.e. has a
+// CustomTerminal axis. Its kind's lowering entry emits the collectives itself,
+// which the per-device lowering only does for a term kernel (isTermKernel), so
+// the term must be clustered without neighbours.
+static bool isCommunicatingTerm(Operation *op) {
+  if (!isa<TermOp>(op))
+    return false;
+  std::optional<GrammarDescription> description = recognizeRegistered(op);
+  assert(description && "a term's verifier checks that its kind is registered");
+  return llvm::any_of(
+      description->signature.axes, [](const AxisSignature &signature) {
+        return signature.getKind() == AxisSignature::Kind::CustomTerminal;
+      });
+}
 
 static void
 dumpLogicalAxesForMainBlock(Block *mainBlock,
@@ -428,9 +444,13 @@ struct ClusterDistributedKernelsPass
     //   ops stay outside kernels and act as boundaries.
     // - Candidate ops are first bucketed by partitioning-axis basis
     //   (flattened, sorted unique AxisSymbol set).
-    // - An operator derived under derive-operators (its chosen string is not
-    //   its base string) is the only member of its bucket, so it becomes a
-    //   singleton kernel marked with kDerivationUnitAttrName.
+    // - Two kinds of op are the only member of their bucket, so each becomes
+    //   a singleton kernel:
+    //   - an operator derived under derive-operators (its chosen string is
+    //     not its base string), marked with kDerivationUnitAttrName;
+    //   - otherwise, a term whose base case communicates
+    //     (isCommunicatingTerm), left unmarked so that it is lowered as a term
+    //     kernel.
     // - Each bucket is processed in block order. A color starts from the first
     //   uncolored op, then repeatedly sweeps remaining bucket members.
     // - A candidate is accepted if it does not violate topology boundaries of
@@ -448,6 +468,9 @@ struct ClusterDistributedKernelsPass
 
     // The derived operators, each of which becomes a unit kernel.
     llvm::SmallPtrSet<Operation *, 4> derivedUnits;
+    // The number of ops given a bucket of their own so far, which numbers
+    // those buckets' keys.
+    int64_t aloneBuckets = 0;
 
     struct BucketState {
       llvm::SmallVector<Operation *> pending;
@@ -574,11 +597,14 @@ struct ClusterDistributedKernelsPass
         continue;
       }
       PartitioningAxes axes = axisAnalysis.getPartitioningAxes(op);
-      // A derived operator gets a bucket of its own, so it is clustered alone.
+      // A derived operator or a communicating term gets a bucket of its own,
+      // so it is clustered alone.
       std::string key;
-      if (axisAnalysis.choosesDerivedString(op)) {
-        derivedUnits.insert(op);
-        key = "unit:" + std::to_string(derivedUnits.size());
+      bool derived = axisAnalysis.choosesDerivedString(op);
+      if (derived || isCommunicatingTerm(op)) {
+        if (derived)
+          derivedUnits.insert(op);
+        key = "alone:" + std::to_string(++aloneBuckets);
       } else {
         key = canonicalBasisKey(axes);
       }
