@@ -122,6 +122,14 @@ FailureOr<Value> buildRelayoutCollective(
 // (Common.cpp).
 llvm::BitVector getBothSidedAxes(OperatorAxesAttr roles);
 
+// Peels the axes that occur only in trailing batch dimensions: those after the
+// first ownDimensions[p] dimensions of each tensor position p (inputs, then
+// outputs; a position past the list has none of its own). An axis that also
+// occurs in an own dimension stays, so this is total on any roles
+// (Common.cpp).
+PeeledBatch peelTrailingBatch(OperatorAxesAttr roles, DictionaryAttr params,
+                              ArrayRef<int64_t> ownDimensions);
+
 // The roles and params of a base case's op.
 struct RolesAndParams {
   OperatorAxesAttr roles;

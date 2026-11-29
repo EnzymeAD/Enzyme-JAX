@@ -108,53 +108,11 @@ BaseSignature scanSignature(ScanKind kind, OperatorAxesAttr roles,
   return signature;
 }
 
-// Trailing batch dimensions after each position's own ones are peeled. An
-// axis that also occurs in an own dimension stays, so this is total.
+// Trailing batch dimensions after each position's own ones are peeled.
 PeeledBatch scanPeelBatch(ScanKind kind, OperatorAxesAttr roles,
                           DictionaryAttr params) {
-  SmallVector<int64_t> own = ownDimensions(kind, isAffine(params));
-  llvm::BitVector kept(roles.getNumAxes());
-  int64_t index = 0;
-  for (bool isOutput : {false, true})
-    for (sdy::TensorMappingAttr mapping : roles.getMappings(isOutput)) {
-      int64_t limit = index < static_cast<int64_t>(own.size()) ? own[index] : 0;
-      ++index;
-      for (auto [dimension, dim] : llvm::enumerate(mapping.getDimMappings()))
-        if (static_cast<int64_t>(dimension) < limit)
-          for (int64_t axis : dim.getFactorIndices())
-            kept.set(axis);
-    }
-  PeeledBatch peeled;
-  peeled.innerParams = params;
-  SmallVector<int64_t> innerAxisOf(roles.getNumAxes());
-  SmallVector<int64_t> innerExtents;
-  for (int64_t axis = 0; axis < roles.getNumAxes(); ++axis) {
-    if (!kept.test(axis)) {
-      peeled.batchAxes.push_back(axis);
-      continue;
-    }
-    innerAxisOf[axis] = peeled.innerAxes.size();
-    peeled.innerAxes.push_back(axis);
-    innerExtents.push_back(roles.getAxisExtent(axis));
-  }
-  auto innerDims = [&](bool isOutput) {
-    SmallVector<SmallVector<SmallVector<int64_t>>> positions;
-    for (sdy::TensorMappingAttr mapping : roles.getMappings(isOutput)) {
-      SmallVector<SmallVector<int64_t>> &dims = positions.emplace_back();
-      for (sdy::DimMappingAttr dim : mapping.getDimMappings()) {
-        SmallVector<int64_t> axes;
-        for (int64_t axis : dim.getFactorIndices())
-          if (kept.test(axis))
-            axes.push_back(innerAxisOf[axis]);
-        if (!axes.empty() || dim.getFactorIndices().empty())
-          dims.push_back(std::move(axes));
-      }
-    }
-    return positions;
-  };
-  peeled.innerRoles = OperatorAxesAttr::get(roles.getContext(), innerExtents,
-                                            innerDims(false), innerDims(true));
-  return peeled;
+  return peelTrailingBatch(roles, params,
+                           ownDimensions(kind, isAffine(params)));
 }
 
 // The element types whose identities the lowering can build (buildSplat).

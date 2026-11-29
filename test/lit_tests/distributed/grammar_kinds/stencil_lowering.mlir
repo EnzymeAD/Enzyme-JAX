@@ -119,3 +119,46 @@ func.func @lower_stencil_held_top(%arg: !distributed.tensor<f32>) -> !distribute
   %y = distributed.Tensor of %t axes(%f : !f16) : !distributed.tensor<f32>
   return %y : !distributed.tensor<f32>
 }
+
+// -----
+
+// A batched stencil, one step, with its spatial top digit held by mesh digit 0
+// and its batch digit by mesh digit 1: the batch rides along with the block,
+// so the slabs carry it, the halo gather runs over mesh digit 0 alone, and
+// the convolution's batch dimension holds the batch. The gather's map sends
+// mesh digit 0 (the physical axis of stride 2) to the gathered dimension.
+// CHECK-LABEL: func.func private @main_per_device(
+// CHECK-SAME: %[[DATA:.*]]: tensor<8x2xf32>, %[[KERNEL:.*]]: tensor<3xf32>)
+// CHECK: %[[DIGIT0:.*]] = axis.product (%{{.*}} : !axis.axis_factor<!distributed.physical_comm_axis<2, 2>, 2, 1>)
+// CHECK: %[[GATHERED:.*]] = axis.product (%{{.*}} : !axis.axis_factor<!axis.shape_axis<tensor<2x2x2xf32>, 0>, 2, 1>)
+// CHECK: %[[MAP:.*]] = axis.map %[[DIGIT0]], {{.*}} to %[[GATHERED]],
+// CHECK: distributed.Collective %{{.*}} : tensor<1x2x2xf32> on {{.*}} to tensor<2x2x2xf32> on {{.*}} maps %[[MAP]]
+// CHECK: stablehlo.convolution({{.*}}) {{.*}}pad = {{\[\[}}0, 0]]{{.*}} -> tensor<2x8x1xf32>
+!a16 = !distributed.logical_mesh_axis<16>
+!f16 = !axis.axis_factor<!a16, 16, 1>
+!a4 = !distributed.logical_mesh_axis<4>
+!f4 = !axis.axis_factor<!a4, 4, 1>
+!a3 = !distributed.logical_mesh_axis<3>
+!f3 = !axis.axis_factor<!a3, 3, 1>
+distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]
+func.func @lower_stencil_batch_held(%arg: !distributed.tensor<f32>) -> !distributed.tensor<f32> {
+  %a = distributed.LogicalMeshAxes 16 : !a16
+  %f = axis.factor %a : !distributed.logical_mesh_axis<16><16, 1>
+  %p = axis.product(%f : !f16)
+  %b = distributed.LogicalMeshAxes 4 : !a4
+  %fb = axis.factor %b : !distributed.logical_mesh_axis<4><4, 1>
+  %pb = axis.product(%fb : !f4)
+  %k = distributed.LogicalMeshAxes 3 : !a3
+  %fk = axis.factor %k : !distributed.logical_mesh_axis<3><3, 1>
+  %pk = axis.product(%fk : !f3)
+  %x = distributed.Tensor axes(%f : !f16, %fb : !f4) : !distributed.tensor<f32>
+  %kernel = distributed.Tensor axes(%fk : !f3) : !distributed.tensor<f32>
+  %t = distributed.GrammarTerm "stencil"(%x, %kernel) axes(%p : !axis.factor_group<16>, %pb : !axis.factor_group<4>, %pk : !axis.factor_group<3>) roles <([i, j], [k])->([i, j]) {i=16, j=4, k=3}> params {radius = 1, steps = 1} {distributed.term_assignment = {
+      mesh = @physical_mesh, digits = [array<i64: 0, 1, 2>, array<i64: 1, 1, 2>],
+      inputs = [{dims = [array<i64: 2, 8>, array<i64: 2, 2>], layout = [array<i64: 0, 0>, array<i64: 1, 0>]},
+                {dims = [array<i64: 3>], layout = [array<i64>, array<i64>]}],
+      outputs = [{dims = [array<i64: 2, 8>, array<i64: 2, 2>], layout = [array<i64: 0, 0>, array<i64: 1, 0>]}]}}
+      : (!distributed.tensor<f32>, !distributed.tensor<f32>) -> !distributed.term_output
+  %y = distributed.Tensor of %t axes(%f : !f16, %fb : !f4) : !distributed.tensor<f32>
+  return %y : !distributed.tensor<f32>
+}

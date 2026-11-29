@@ -11,17 +11,21 @@ namespace mlir::enzyme::distributed {
 // The `stencil` kind: `steps` applications of a stencil of `radius` to a data
 // tensor u, each a convolution with a kernel tensor k of extent 2 r + 1 in
 // every dimension, with a zero boundary. Its roles are
-// <([a], [b], ...), ([ka], [kb], ...)->([a], [b], ...)>: the data's axes the
-// same on both sides, and the kernel's own axes, which nothing else has.
-// `params` is {radius = r, steps = s}. A step is
+// <([a], [b], ..., [n]...), ([ka], [kb], ...)->([a], [b], ..., [n]...)>:
+// - the data's spatial dimensions, one per kernel dimension and in the
+//   kernel's order, the same axes on both sides;
+// - then the data's batch dimensions [n]..., the same axes on both sides,
+//   which the kernel doesn't have;
+// - the kernel's own axes, which nothing else has.
+// `params` is {radius = r, steps = s}. A step is, for each batch index n,
 //
-//   u'[x] = sum over o in [-r, r]^d of k[o + r] u[x + o],
+//   u'[x, n] = sum over o in [-r, r]^d of k[o + r] u[x + o, n],
 //
 // with u zero outside the tensor (stablehlo.convolution's cross-correlation).
 //
-// The data's axes are custom-terminal: where a mesh digit holds a dimension's
-// digits, the base case exchanges halos itself. The kernel's axes are local,
-// so every device has the whole kernel.
+// The spatial axes are custom-terminal: where a mesh digit holds a dimension's
+// digits, the base case exchanges halos itself. The batch axes are parallel.
+// The kernel's axes are local, so every device has the whole kernel.
 
 namespace {
 
@@ -43,16 +47,43 @@ DictionaryAttr getStencilParams(MLIRContext *context, int64_t radius,
        builder.getNamedAttr(kSteps, builder.getI64IntegerAttr(steps))});
 }
 
+// The number of spatial dimensions: the kernel's rank, or with no kernel
+// (roles that `verify` rejects) the data's.
+int64_t getSpatialRank(OperatorAxesAttr roles) {
+  ArrayRef<sdy::TensorMappingAttr> inputs = roles.getMappings(false);
+  if (inputs.size() > 1)
+    return inputs[1].getDimMappings().size();
+  return inputs.empty() ? 0 : inputs[0].getDimMappings().size();
+}
+
 // Total on any roles, as the term verifier asks before `verify`.
 BaseSignature stencilSignature(OperatorAxesAttr roles, DictionaryAttr) {
   BaseSignature signature{SmallVector<AxisSignature>(
       roles.getNumAxes(), AxisSignature::customTerminal())};
+  int64_t spatialRank = getSpatialRank(roles);
+  for (bool isOutput : {false, true}) {
+    ArrayRef<sdy::TensorMappingAttr> mappings = roles.getMappings(isOutput);
+    if (mappings.empty())
+      continue;
+    ArrayRef<sdy::DimMappingAttr> dims = mappings[0].getDimMappings();
+    for (sdy::DimMappingAttr dim :
+         dims.drop_front(std::min<size_t>(spatialRank, dims.size())))
+      for (int64_t axis : dim.getFactorIndices())
+        signature.axes[axis] = AxisSignature::parallel();
+  }
   ArrayRef<sdy::TensorMappingAttr> inputs = roles.getMappings(false);
   if (inputs.size() > 1)
     for (sdy::DimMappingAttr dim : inputs[1].getDimMappings())
       for (int64_t axis : dim.getFactorIndices())
         signature.axes[axis] = AxisSignature::local();
   return signature;
+}
+
+// The batch dimensions after the data's and output's spatial ones are peeled.
+PeeledBatch stencilPeelBatch(OperatorAxesAttr roles, DictionaryAttr params) {
+  int64_t spatialRank = getSpatialRank(roles);
+  return peelTrailingBatch(roles, params,
+                           {spatialRank, spatialRank, spatialRank});
 }
 
 LogicalResult stencilVerify(const GrammarVerifyInput &input) {
@@ -104,10 +135,13 @@ LogicalResult stencilVerify(const GrammarVerifyInput &input) {
       roles.getMappings(false)[0].getDimMappings();
   ArrayRef<sdy::DimMappingAttr> kernelDims =
       roles.getMappings(false)[1].getDimMappings();
-  if (kernelDims.size() != dataDims.size())
+  if (kernelDims.empty())
+    return input.emitError() << "a stencil's kernel has at least one dimension";
+  if (kernelDims.size() > dataDims.size())
     return input.emitError()
-           << "a stencil's kernel has a dimension per data dimension, "
-           << dataDims.size() << ", found " << kernelDims.size();
+           << "a stencil's data has a spatial dimension per kernel dimension, "
+              "so at least "
+           << kernelDims.size() << " dimensions, found " << dataDims.size();
   for (int64_t dimension = 0, count = kernelDims.size(); dimension < count;
        ++dimension)
     if (roles.getDimExtent(false, 1, dimension) != 2 * radius + 1)
@@ -129,7 +163,7 @@ LogicalResult stencilVerify(const GrammarVerifyInput &input) {
   return success();
 }
 
-// One dimension of a stencil's local data tile, cut where its least
+// One spatial dimension of a stencil's local data tile, cut where its least
 // significant held digit is (if any):
 // - its run, the local digits below that digit, contiguous elements of length
 //   `runLength` (the whole local dimension when none is held);
@@ -145,10 +179,12 @@ struct StencilDimension {
   int64_t blocks = 1;
 };
 
+// The first `spatialRank` dimensions of `tensor`, the spatial ones.
 SmallVector<StencilDimension>
-getStencilDimensions(const TensorAssignment &tensor) {
+getStencilDimensions(const TensorAssignment &tensor, int64_t spatialRank) {
   SmallVector<StencilDimension> dimensions;
-  for (auto [dimension, extents] : llvm::enumerate(tensor.dims)) {
+  for (auto [dimension, extents] :
+       llvm::enumerate(ArrayRef(tensor.dims).take_front(spatialRank))) {
     StencilDimension &result = dimensions.emplace_back();
     for (int64_t digit = 0, count = extents.size(); digit < count; ++digit)
       if (getHoldingMeshDigit(tensor, {static_cast<int64_t>(dimension), digit}))
@@ -180,15 +216,20 @@ bool stencilAdmits(Operation *op, const TermAssignment &assignment) {
     return false;
   DictionaryAttr params = getRolesAndParams(op).params;
   int64_t halo = getIntParam(params, kRadius) * getIntParam(params, kSteps);
-  return llvm::all_of(getStencilDimensions(assignment.inputs[0]),
+  return llvm::all_of(getStencilDimensions(assignment.inputs[0],
+                                           assignment.inputs[1].dims.size()),
                       [&](const StencilDimension &dimension) {
                         return !dimension.held || dimension.runLength >= halo;
                       });
 }
 
 // The base case of a stencil on one device. The data tile is moved to the
-// blocked form [blocks_0, ..., blocks_d-1, run_0, ..., run_d-1]: each
-// dimension's local block digits, then each dimension's run digits.
+// blocked form [batch, blocks_0, ..., blocks_d-1, run_0, ..., run_d-1]: the
+// local batch digits (a leading axis only when the stencil has batch
+// dimensions), then each spatial dimension's local block digits, then each
+// spatial dimension's run digits. Batch rides along with the blocks: its mesh
+// digits take no part in the halo exchange, and the convolutions see batch
+// and blocks as one batch dimension.
 //
 // 1. Halos, one held dimension after another: every block's first and last
 //    h = r s elements along the dimension (its slabs) are all-gathered over
@@ -198,11 +239,12 @@ bool stencilAdmits(Operation *op, const TermAssignment &assignment) {
 //    from the first slab of the block after it, zeros past the tensor's ends,
 //    and its run grows by 2 h. A later dimension's slabs include the earlier
 //    dimensions' halos, which fills the corners.
-// 2. The steps: s convolutions over [local blocks, runs..., 1], each padded by
-//    r with zeros along the dimensions no mesh digit holds and unpadded along
-//    held ones, whose halos they consume r per side. Between steps, the
-//    elements of a held dimension's halo that lie past the tensor's ends are
-//    set back to zero, which keeps the boundary zero for the next step.
+// 2. The steps: s convolutions over [batch x local blocks, runs..., 1], each
+//    padded by r with zeros along the dimensions no mesh digit holds and
+//    unpadded along held ones, whose halos they consume r per side. Between
+//    steps, the elements of a held dimension's halo that lie past the tensor's
+//    ends are set back to zero, which keeps the boundary zero for the next
+//    step.
 // 3. The tile moves back from the blocked form.
 class StencilLowering {
 public:
@@ -210,7 +252,9 @@ public:
                   const TermAssignment &assignment)
       : context(context), builder(context.builder), loc(context.loc), op(op),
         assignment(assignment), tensor(assignment.inputs[0]),
-        dimensions(getStencilDimensions(tensor)), rank(dimensions.size()) {
+        rank(assignment.inputs[1].dims.size()),
+        batchAxes(static_cast<int64_t>(tensor.dims.size()) > rank ? 1 : 0),
+        dimensions(getStencilDimensions(tensor, rank)) {
     DictionaryAttr params = getRolesAndParams(op).params;
     radius = getIntParam(params, kRadius);
     steps = getIntParam(params, kSteps);
@@ -235,11 +279,12 @@ public:
       tile.set(*extended);
     }
 
-    // [local blocks, runs..., 1], the convolutions' layout.
+    // [batch x local blocks, runs..., 1], the convolutions' layout.
     SmallVector<int64_t> blockedShape(tile.getShape());
-    SmallVector<int64_t> convolutionShape{getLocalBlockCount()};
+    SmallVector<int64_t> convolutionShape{getLocalBatch() *
+                                          getLocalBlockCount()};
     llvm::append_range(convolutionShape,
-                       ArrayRef(blockedShape).drop_front(rank));
+                       ArrayRef(blockedShape).drop_front(batchAxes + rank));
     convolutionShape.push_back(1);
     tile.reshape(convolutionShape);
     Value filter = buildFilter(kernel);
@@ -266,8 +311,12 @@ private:
   Operation *op;
   const TermAssignment &assignment;
   const TensorAssignment &tensor;
-  SmallVector<StencilDimension> dimensions;
+  // The number of spatial dimensions.
   int64_t rank;
+  // The number of batch axes leading the blocked form: 1 when the stencil has
+  // batch dimensions, else 0.
+  int64_t batchAxes;
+  SmallVector<StencilDimension> dimensions;
   int64_t radius, steps, halo;
   llvm::DenseMap<int64_t, Value> blockNumbers;
 
@@ -275,11 +324,22 @@ private:
     return place.digit < dimensions[place.dimension].blockDigits;
   }
 
-  // The local digits in blocked order: every dimension's block digits, then
-  // every dimension's run digits, each in digit order.
+  bool isBatchDimension(int64_t dimension) const { return dimension >= rank; }
+
+  // The local digits in blocked order: the batch digits, then every spatial
+  // dimension's block digits, then every spatial dimension's run digits, each
+  // in dimension and digit order.
   SmallVector<int64_t> getBlockedPermutation() const {
     SmallVector<DigitPlace> localDigits = getLocalDigits(tensor);
     SmallVector<int64_t> permutation;
+    for (int64_t dimension = rank, count = tensor.dims.size();
+         dimension < count; ++dimension)
+      for (int64_t digit = 0, digits = tensor.dims[dimension].size();
+           digit < digits; ++digit) {
+        auto found = llvm::find(localDigits, DigitPlace{dimension, digit});
+        if (found != localDigits.end())
+          permutation.push_back(found - localDigits.begin());
+      }
     for (bool blocks : {true, false})
       for (int64_t dimension = 0; dimension < rank; ++dimension)
         for (int64_t digit = 0, count = tensor.dims[dimension].size();
@@ -294,11 +354,23 @@ private:
 
   SmallVector<int64_t> getBlockedShape() const {
     SmallVector<int64_t> shape;
+    if (batchAxes)
+      shape.push_back(getLocalBatch());
     for (const StencilDimension &dimension : dimensions)
       shape.push_back(dimension.localBlocks);
     for (const StencilDimension &dimension : dimensions)
       shape.push_back(dimension.runLength);
     return shape;
+  }
+
+  // The number of batch elements a device holds: the product of its local
+  // batch digits.
+  int64_t getLocalBatch() const {
+    int64_t count = 1;
+    for (DigitPlace place : getLocalDigits(tensor))
+      if (isBatchDimension(place.dimension))
+        count *= getDigitExtent(tensor, place);
+    return count;
   }
 
   int64_t getLocalBlockCount() const {
@@ -341,25 +413,28 @@ private:
   FailureOr<Value> addHalos(Value value, int64_t dimension) {
     const StencilDimension &stencilDimension = dimensions[dimension];
     auto type = cast<RankedTensorType>(value.getType());
-    int64_t blockAxis = dimension, runAxis = rank + dimension;
+    int64_t blockedRank = type.getRank();
+    int64_t blockAxis = batchAxes + dimension;
+    int64_t runAxis = batchAxes + rank + dimension;
     int64_t runLength = type.getDimSize(runAxis);
 
-    // Each local block's two slabs, as [local blocks, 2 h, rest].
+    // Each local block's two slabs, as [local blocks, 2 h, rest], where rest
+    // holds the batch and the other spatial dimensions.
     auto sliceRun = [&](Value from, int64_t start, int64_t length) {
-      SmallVector<int64_t> starts(2 * rank, 0), limits(type.getShape());
+      SmallVector<int64_t> starts(blockedRank, 0), limits(type.getShape());
       starts[runAxis] = start;
       limits[runAxis] = start + length;
       return builder.create<stablehlo::SliceOp>(
           loc, from, builder.getDenseI64ArrayAttr(starts),
           builder.getDenseI64ArrayAttr(limits),
-          builder.getDenseI64ArrayAttr(SmallVector<int64_t>(2 * rank, 1)));
+          builder.getDenseI64ArrayAttr(SmallVector<int64_t>(blockedRank, 1)));
     };
     Value first = sliceRun(value, 0, halo);
     Value last = sliceRun(value, runLength - halo, halo);
     Value slabs = builder.create<stablehlo::ConcatenateOp>(
         loc, ValueRange{first, last}, runAxis);
     SmallVector<int64_t> slabPermutation{blockAxis, runAxis};
-    for (int64_t axis = 0; axis < 2 * rank; ++axis)
+    for (int64_t axis = 0; axis < blockedRank; ++axis)
       if (axis != blockAxis && axis != runAxis)
         slabPermutation.push_back(axis);
     LocalTile slabTile(context, slabs);
@@ -482,7 +557,7 @@ private:
     return filter.get();
   }
 
-  // One step on [local blocks, runs..., 1].
+  // One step on [batch x local blocks, runs..., 1].
   Value buildStep(Value value, Value filter) {
     auto type = cast<RankedTensorType>(value.getType());
     SmallVector<int64_t> spatialDimensions, kernelSpatial, padding;
@@ -512,11 +587,14 @@ private:
         /*precision_config=*/nullptr);
   }
 
-  // `value` [local blocks, runs..., 1], whose held runs still carry `left`
-  // halo elements per side, with the elements past the tensor's ends zeroed.
+  // `value` [batch x local blocks, runs..., 1], whose held runs still carry
+  // `left` halo elements per side, with the elements past the tensor's ends
+  // zeroed.
   Value zeroPastEnds(Value value, int64_t left) {
     auto type = cast<RankedTensorType>(value.getType());
     SmallVector<int64_t> blocked;
+    if (batchAxes)
+      blocked.push_back(getLocalBatch());
     for (const StencilDimension &dimension : dimensions)
       blocked.push_back(dimension.localBlocks);
     llvm::append_range(blocked, type.getShape().drop_front().drop_back());
@@ -529,12 +607,13 @@ private:
       // start plus its offset in the run, less the halo still on the left.
       Value numbers = builder.create<stablehlo::BroadcastInDimOp>(
           loc, indexType, getBlockNumbers(index),
-          builder.getDenseI64ArrayAttr({static_cast<int64_t>(index)}));
+          builder.getDenseI64ArrayAttr(
+              {batchAxes + static_cast<int64_t>(index)}));
       Value runLength =
           buildSplat(builder, loc, indexType, dimension.runLength);
       Value starts = builder.create<stablehlo::MulOp>(loc, numbers, runLength);
       Value offsets = builder.create<stablehlo::IotaOp>(
-          loc, indexType, builder.getI64IntegerAttr(rank + index));
+          loc, indexType, builder.getI64IntegerAttr(batchAxes + rank + index));
       Value shifted = builder.create<stablehlo::SubtractOp>(
           loc, offsets, buildSplat(builder, loc, indexType, left));
       Value global = builder.create<stablehlo::AddOp>(loc, starts, shifted);
@@ -630,8 +709,7 @@ SmallVector<SmallVector<unsigned>> tblockTies(GrammarTermOp term,
 } // namespace
 
 void registerStencilKind(GrammarRegistry &registry) {
-  GrammarKindEntry entry{stencilSignature, /*peelBatch=*/nullptr,
-                         stencilVerify};
+  GrammarKindEntry entry{stencilSignature, stencilPeelBatch, stencilVerify};
   entry.admits = stencilAdmits;
   entry.lower = stencilLower;
   registry.registerEntry("stencil", std::move(entry));

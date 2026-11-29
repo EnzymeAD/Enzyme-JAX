@@ -83,11 +83,20 @@ func.func @negative_index_elements(%a: tensor<8xindex>, %k: tensor<3xindex>) -> 
 
 // -----
 
-// The kernel has a dimension per data dimension.
-func.func @negative_kernel_rank(%a: tensor<8x4xf32>, %k: tensor<3xf32>) -> tensor<8x4xf32> {
-  // expected-error@+1 {{a stencil's kernel has a dimension per data dimension, 2, found 1}}
-  %0 = distributed.Term "stencil"(%a, %k) roles <([i, j], [k])->([i, j]) {i=8, j=4, k=3}> params {radius = 1, steps = 1} : (tensor<8x4xf32>, tensor<3xf32>) -> tensor<8x4xf32>
-  return %0 : tensor<8x4xf32>
+// The data has a spatial dimension per kernel dimension, then any batch.
+func.func @negative_kernel_rank(%a: tensor<8xf32>, %k: tensor<3x3xf32>) -> tensor<8xf32> {
+  // expected-error@+1 {{a stencil's data has a spatial dimension per kernel dimension, so at least 2 dimensions, found 1}}
+  %0 = distributed.Term "stencil"(%a, %k) roles <([i], [j, k])->([i]) {i=8, j=3, k=3}> params {radius = 1, steps = 1} : (tensor<8xf32>, tensor<3x3xf32>) -> tensor<8xf32>
+  return %0 : tensor<8xf32>
+}
+
+// -----
+
+// A stencil has at least one spatial dimension, so its kernel is not a scalar.
+func.func @negative_scalar_kernel(%a: tensor<8xf32>, %k: tensor<f32>) -> tensor<8xf32> {
+  // expected-error@+1 {{a stencil's kernel has at least one dimension}}
+  %0 = distributed.Term "stencil"(%a, %k) roles <([i], [])->([i]) {i=8}> params {radius = 1, steps = 1} : (tensor<8xf32>, tensor<f32>) -> tensor<8xf32>
+  return %0 : tensor<8xf32>
 }
 
 // -----
