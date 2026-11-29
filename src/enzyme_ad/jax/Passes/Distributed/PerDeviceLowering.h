@@ -4,6 +4,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/TermLowering.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ShardyKernelLowering.h"
 
 namespace mlir::enzyme::distributed {
@@ -41,6 +42,23 @@ const GrammarKindEntry *getRegisteredBaseCase(Operation *op);
 // buildTermKernel). The per-device lowering cuts such a kernel at the term's
 // collectives, as pricing does, instead of running Shardy on it.
 bool isTermKernel(DistributedKernelOp kernel);
+
+// The glue of term kernel `kernel` at `reading` (the reshapes and transposes
+// around its term) that the per-device lowering emits as a local kernel of
+// its own, because it doesn't fold into the term's run next to it. Pricing
+// charges each such kernel as a run of its own, since a term's cut prices
+// only folded glue, as free (KernelCostQuery::priceTermKernel).
+//
+// Returns one module per side with unfolded glue, whose @kernel is that local
+// kernel's body on `mesh`: it takes the device's tiles the glue reads and
+// returns those the rest of the kernel reads. Before the term, it holds only
+// the chains that don't fold. `cut` is the kernel's term cut without glue
+// (cutAtCollectives), whose pieces decide which chains fold. Fails, with
+// errors emitted, on whatever the lowering's reading of the kernel's ops
+// (readTermKernelOp) refuses.
+FailureOr<SmallVector<OwningOpRef<ModuleOp>, 2>>
+buildUnfoldedTermGlue(DistributedKernelOp kernel, const KernelReading &reading,
+                      PhysicalMeshOp mesh, const TermPieces &cut);
 
 // Lowers one kernel as distributed-per-device-lowering does: reads its
 // assignment and classifies its body ops, then rewrites it to the per-device

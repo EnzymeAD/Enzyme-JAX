@@ -1056,12 +1056,31 @@ std::optional<KernelCost> KernelCostQuery::priceTermKernel(
     fusedSource = std::move(run);
     return std::nullopt;
   }
+  // Glue the lowering can't fold into the term's runs is a kernel of its own
+  // there, so it is priced as one; folded glue is free, as in the term's
+  // price. The glue is read off the cut before priceCut simplifies its runs.
+  FailureOr<SmallVector<OwningOpRef<ModuleOp>, 2>> glue =
+      buildUnfoldedTermGlue(kernel, reading, mesh, cut);
+  if (failed(glue))
+    return rejected();
   FailureOr<double> latency = priceCut(cut, term, mesh,
                                        /*dumpStem=*/"term-kernel",
                                        /*kernelTextKeys=*/nullptr,
                                        /*recordedCut=*/nullptr);
   if (failed(latency))
     return rejected();
+  for (OwningOpRef<ModuleOp> &module : *glue) {
+    if (failed(simplifier(*module)))
+      return rejected();
+    if (!dumpKernelModulesTo.empty() &&
+        failed(dumpKernelModule(term, *module, dumpKernelModulesTo,
+                                "term-kernel-glue")))
+      return rejected();
+    FailureOr<double> glueLatency = annotatedLatency(*module);
+    if (failed(glueLatency))
+      return rejected();
+    *latency += *glueLatency;
+  }
   return KernelCost{*latency, "", /*cached=*/false};
 }
 

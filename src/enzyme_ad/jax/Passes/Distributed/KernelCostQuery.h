@@ -633,9 +633,10 @@ private:
   // kernel whose term communicates; none for any other kernel, which `lower`
   // lowers. The per-device lowering cuts such a kernel into several kernels
   // and collectives, which one kernel module can't hold, so the term is
-  // priced as a unit's kind term is (lowerTerm), with its glue free as there.
-  // The cost is not cached at the structural level, whose entries name one
-  // kernel module.
+  // priced as a unit's kind term is (lowerTerm). Glue that folds into the
+  // term's runs is free, as there; glue that doesn't is a kernel of its own
+  // in the lowering, priced as one (buildUnfoldedTermGlue). The cost is not
+  // cached at the structural level, whose entries name one kernel module.
   //
   // A local term kernel is one kernel module, which `lower` prices with its
   // glue op by op; `fusedTransposes` then receives its term's fused
