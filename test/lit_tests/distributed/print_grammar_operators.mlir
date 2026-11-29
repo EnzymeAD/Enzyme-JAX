@@ -260,3 +260,43 @@ func.func @ifft(%x: tensor<8xcomplex<f32>>) -> tensor<8xcomplex<f32>> {
   %0 = stablehlo.fft %x, type = IFFT, length = [8] : (tensor<8xcomplex<f32>>) -> tensor<8xcomplex<f32>>
   return %0 : tensor<8xcomplex<f32>>
 }
+
+// -----
+
+// An rng_bit_generator's output is local: each device would draw the same
+// numbers from the one replicated state.
+// CHECK: remark: grammar sdy.stablehlo.rng_bit_generator axes #distributed.operator_axes<([i])->([i], [j, k]) {i=2, j=8, k=4}> signature [local, local, local]
+func.func @rng_bit_generator_output(%state: tensor<2xui64>) -> (tensor<2xui64>, tensor<8x4xui32>) {
+  %0, %1 = stablehlo.rng_bit_generator %state, algorithm = DEFAULT : (tensor<2xui64>) -> (tensor<2xui64>, tensor<8x4xui32>)
+  return %0, %1 : tensor<2xui64>, tensor<8x4xui32>
+}
+
+// -----
+
+// An Eigh custom_call is local along its matrix dimensions and parallel along
+// its batch dimension.
+// CHECK: remark: grammar sdy.stablehlo.custom_call axes #distributed.operator_axes<([i, j, k])->([i, j, k], [i, k]) {i=3, j=4, k=4}> signature [parallel, local, local]
+func.func @eigh_matrix(%a: tensor<3x4x4xf32>) -> (tensor<3x4x4xf32>, tensor<3x4xf32>) {
+  %0:2 = stablehlo.custom_call @Eigh(%a) : (tensor<3x4x4xf32>) -> (tensor<3x4x4xf32>, tensor<3x4xf32>)
+  return %0#0, %0#1 : tensor<3x4x4xf32>, tensor<3x4xf32>
+}
+
+// -----
+
+// A Cholesky custom_call is local along its matrix dimensions and parallel
+// along its batch dimension.
+// CHECK: remark: grammar sdy.stablehlo.custom_call axes #distributed.operator_axes<([i, j, k])->([i, j, k]) {i=3, j=4, k=4}> signature [parallel, local, local]
+func.func @cholesky_matrix(%a: tensor<3x4x4xf32>) -> tensor<3x4x4xf32> {
+  %0 = stablehlo.custom_call @Cholesky(%a) : (tensor<3x4x4xf32>) -> tensor<3x4x4xf32>
+  return %0 : tensor<3x4x4xf32>
+}
+
+// -----
+
+// negative_custom_call_pointwise: another pointwise custom_call target stays
+// parallel along every dimension.
+// CHECK: remark: grammar sdy.stablehlo.custom_call axes #distributed.operator_axes<([i, j, k])->([i, j, k]) {i=3, j=4, k=4}> signature [parallel, parallel, parallel]
+func.func @negative_custom_call_pointwise(%a: tensor<3x4x4xf32>) -> tensor<3x4x4xf32> {
+  %0 = stablehlo.custom_call @mhlo.erf(%a) : (tensor<3x4x4xf32>) -> tensor<3x4x4xf32>
+  return %0 : tensor<3x4x4xf32>
+}

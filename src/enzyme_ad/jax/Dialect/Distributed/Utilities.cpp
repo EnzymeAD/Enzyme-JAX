@@ -307,6 +307,37 @@ replicateDataMovingFactors(::mlir::Operation *op,
   return replicateFactors(rule, factors);
 }
 
+// The pass-through factors of `rule` on dimensions that `op` computes over as a
+// whole, though Shardy's rule lets them be sharded:
+// - an rng_bit_generator's output, since every device would draw the same
+//   numbers from the one replicated state;
+// - the last two (matrix) dimensions of an Eigh or Cholesky custom_call, which
+//   factorizes the whole matrix. The leading batch dimensions stay shardable.
+//
+// Shardy also lists CompactWyHelper and InvertDiagBlocks{Lower,Upper}Triangular
+// as pointwise, but their operand layouts aren't documented in Shardy, XLA or
+// JAX, so their rules are left as Shardy builds them.
+static ::llvm::SmallVector<int64_t>
+getWholeTensorFactors(::mlir::Operation *op,
+                      ::mlir::sdy::OpShardingRuleAttr rule) {
+  ::llvm::ArrayRef<::mlir::sdy::DimMappingAttr> dimensions;
+  if (isa<::mlir::stablehlo::RngBitGeneratorOp>(op)) {
+    dimensions = rule.getResultMappings()[1].getDimMappings();
+  } else if (auto call = dyn_cast<::mlir::stablehlo::CustomCallOp>(op);
+             call && (call.getCallTargetName() == "Eigh" ||
+                      call.getCallTargetName() == "Cholesky")) {
+    dimensions = rule.getOperandMappings()[0].getDimMappings();
+    assert(dimensions.size() >= 2 && "Eigh and Cholesky take a matrix");
+    dimensions = dimensions.take_back(2);
+  }
+  ::llvm::SmallVector<int64_t> factors;
+  for (::mlir::sdy::DimMappingAttr dimension : dimensions)
+    for (int64_t factor : dimension.getFactorIndices())
+      if (rule.isPassThroughFactor(factor))
+        factors.push_back(factor);
+  return factors;
+}
+
 // The kind of reduction `reduceOp`'s reducer performs, restricting `rule` to
 // match. The reduction factors stay splittable only for a reducer of an
 // associative kind that classifyReduceBlockKind recognizes, which is what the
@@ -367,6 +398,11 @@ getOrSynthesizeOpShardingRule(::mlir::Operation *op) {
     // A pad or dynamic_update_slice can't run block by block along a
     // dimension it moves data along, though Shardy calls it pass-through.
     shardingRule = replicateDataMovingFactors(op, shardingRule);
+    // Nor can an rng_bit_generator's output or an Eigh or Cholesky's matrix.
+    if (::llvm::SmallVector<int64_t> whole =
+            getWholeTensorFactors(op, shardingRule);
+        !whole.empty())
+      shardingRule = replicateFactors(shardingRule, whole);
     ::mlir::stablehlo::ReduceOpKind reductionKind =
         ::mlir::stablehlo::ReduceOpKind::Add;
     std::shared_ptr<::mlir::Region> reductionBody;
