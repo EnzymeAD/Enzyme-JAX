@@ -21,7 +21,7 @@
 // kernel_cant_be_priced: a kernel reversing a dimension that three logical
 // axes of extent 2 partition, which the per-device lowering can't price when
 // a mesh digit sits under a device-local factor (see
-// search_kernel_rejection.mlir).
+// search_lns_bad_candidate.mlir).
 
 // expected-error@+2 {{can't be priced: }}
 // expected-error@+1 {{failing outright because fail-on-bad-candidate is set and lns candidate}}

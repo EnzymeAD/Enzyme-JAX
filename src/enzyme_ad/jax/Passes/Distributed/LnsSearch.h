@@ -790,45 +790,54 @@ struct LnsOptions {
 
 // Searches `module`'s plans and returns the best one's decisions. Fails, with
 // an error emitted, where Evaluator::build or SearchCore::run do, or when
-// every plan the search met was infeasible.
+// every plan the search met was infeasible. The answer is infeasible, and an
+// error, when its final record is.
 //
 // Under the module's distributed.logging_root, writes Main/info.json once the
-// search ends, also when every plan was infeasible: MCTS's fields, with each
-// plan evaluated for the first time counted as a scored candidate, and an
-// `lns` object of the counters, the budget, CPU seconds per component and for
-// the whole search, the whole search's wall-clock seconds, the part caches'
-// operator lookups (`part_cache` and `median_part_cache`: `hits` and
-// `misses`; `part_cache.hits` includes the heuristics' re-reads of record
-// bindings and of the nothing-sharded plan, and `median_part_cache` the gain
-// estimates' reads), what the start bindings' assignments did (`assignment`:
-// `solved`, `skipped`, `fallbacks` and `moved`), the uses of every built
-// destroy and repair kind, enabled or not (`destroys`: `used` and
-// `unavailable`; `repairs`: `used`), and the gains estimated (`estimates`:
-// `gains` and `unpriceable`). Under
-// UnitPlans::Guide it adds the mask frontiers' work (`units`: `frontiers`,
-// `frontier_solves`, `prices`, `memo_hits`, `checks` and `widened`, the
-// budget doublings of empty frontiers) and their build times
-// (`cpu_seconds.units`: `stores`, the guide-store requests, and `frontiers`,
-// the frontier builds less those); with key-counters, the canonical keys of
-// the dense path's misses (`keys`: `terms`, `term_signatures`,
-// `kernel_texts`, `term_latencies`, `term_conflicts`, `relayout_patterns`,
-// `relayout_forms`, `relayout_atoms`, `relayout_same_axis_patterns`,
-// `relayout_conflicts`, `frontier_keys` and `mask_keys`; see
-// DenseKeyCounters). The term and relayout counts are the setup's over the
-// context's life, every search on the mesh included; the frontier and mask
-// counts are this search's. The finishing phase's counters
-// (`finishing`: `plans`, `rollouts`, `solves`, `widened`, `skipped`, the
-// answer's `search_time` and `finish_time`, and `repriced`, per re-priced
-// plan its `uid`, `search_time` and `finish_time`) and CPU
-// (`cpu_seconds.finishing`); and per derivation unit of the answer, as
-// finishing priced it (`winner_units`: `location` (its body op's), `plan` in
-// formatPlan's form, `level` and `cost`). Under UnitPlans::Guide with
-// UnitEstimates::Charges it adds the charge store's work during the estimates
-// (`charges`: `readings`, `witnesses`, `base_cases`, `solves`, `reads`,
-// `unreadable`, and the unit charge cache's `memo_hits` and `memo_entries`) and
-// its CPU (`cpu_seconds.charges`, out of `cpu_seconds.estimates`), of which its
-// guide-store requests are also counted in `cpu_seconds.units.stores`; neither
-// is written otherwise. Under UnitPlans::Sparse it adds:
+// search ends, also when every plan was infeasible:
+// - the run's identity and counts: `num_logical_axes`, `input_module_name`,
+//   `commit_or_version`, `best_candidate_uid`, `num_candidates_scored` (plans
+//   evaluated for the first time) and `num_candidates_failed`;
+// - an `lns` object of the counters, the budget, CPU seconds per component
+//   and for the whole search, the whole search's wall-clock seconds, and:
+//   - the part caches' operator lookups (`part_cache` and
+//     `median_part_cache`: `hits` and `misses`; `part_cache.hits` includes
+//     the heuristics' re-reads of record bindings and of the nothing-sharded
+//     plan, and `median_part_cache` the gain estimates' reads);
+//   - what the start bindings' assignments did (`assignment`: `solved`,
+//     `skipped`, `fallbacks` and `moved`);
+//   - the uses of every built destroy and repair kind, enabled or not
+//     (`destroys`: `used` and `unavailable`; `repairs`: `used`);
+//   - the gains estimated (`estimates`: `gains` and `unpriceable`).
+//
+// Under UnitPlans::Guide `lns` adds:
+// - the mask frontiers' work (`units`: `frontiers`, `frontier_solves`,
+//   `prices`, `memo_hits`, `checks` and `widened`, the budget doublings of
+//   empty frontiers) and their build times (`cpu_seconds.units`: `stores`,
+//   the guide-store requests, and `frontiers`, the frontier builds less
+//   those);
+// - with key-counters, the canonical keys of the dense path's misses (`keys`:
+//   `terms`, `term_signatures`, `kernel_texts`, `term_latencies`,
+//   `term_conflicts`, `relayout_patterns`, `relayout_forms`,
+//   `relayout_atoms`, `relayout_same_axis_patterns`, `relayout_conflicts`,
+//   `frontier_keys` and `mask_keys`; see DenseKeyCounters). The term and
+//   relayout counts are the setup's over the context's life, every search on
+//   the mesh included; the frontier and mask counts are this search's;
+// - the finishing phase's counters (`finishing`: `plans`, `rollouts`,
+//   `solves`, `widened`, `skipped`, the answer's `search_time` and
+//   `finish_time`, and `repriced`, per re-priced plan its `uid`,
+//   `search_time` and `finish_time`) and CPU (`cpu_seconds.finishing`);
+// - per derivation unit of the answer, as finishing priced it
+//   (`winner_units`: `location` (its body op's), `plan` in formatPlan's form,
+//   `level` and `cost`);
+// - with UnitEstimates::Charges, the charge store's work during the estimates
+//   (`charges`: `readings`, `witnesses`, `base_cases`, `solves`, `reads`,
+//   `unreadable`, and the unit charge cache's `memo_hits` and
+//   `memo_entries`) and its CPU (`cpu_seconds.charges`, out of
+//   `cpu_seconds.estimates`), of which its guide-store requests are also
+//   counted in `cpu_seconds.units.stores`; neither is written otherwise.
+//
+// Under UnitPlans::Sparse `lns` adds:
 // - `units`: the main query's units answered (`answers`) and their budget
 //   doublings (`widened`), both per read, part-cache=check re-reads
 //   included (KernelCostQuery::SparseStats), its archive's keys
@@ -839,7 +848,6 @@ struct LnsOptions {
 // - `winner_units`: per derivation unit of the answer as the search priced
 //   it, its `location` (its body op's), `plan` in formatSegmentPlan's form,
 //   `source` (`sparse`) and `cost`.
-// The answer is infeasible, and an error, when its final record is.
 FailureOr<LnsWinner> runLnsStrategy(ModuleOp module, const LnsOptions &options);
 
 } // namespace mlir::enzyme::distributed::lns

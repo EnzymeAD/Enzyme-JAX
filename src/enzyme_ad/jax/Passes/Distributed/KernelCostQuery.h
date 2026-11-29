@@ -307,16 +307,6 @@ struct SparseUnitOptions {
 std::optional<std::string>
 sparseUnitOptionsError(const SparseUnitOptions &options);
 
-// Counters of the units priced by explore.
-struct UnitExploreStats {
-  // Keys the explore cache holds frontiers for, child keys included.
-  size_t keysExplored = 0;
-  // Units priced by a lookup in the explore cache.
-  size_t lookups = 0;
-  // Units whose price the unit level of the cost cache already held.
-  size_t answeredFromUnitCache = 0;
-};
-
 // A kernel's canonical slots: for each slot in order, its factors of extent
 // above 1, as
 // - `d<id>:<extent>` for each mesh digit a physical factor covers, where the
@@ -457,8 +447,6 @@ public:
   bool getScratchVerification() const { return verifyScratch; }
   void setScratchVerification(bool verify) { verifyScratch = verify; }
 
-  // What pricing units by explore has done; all zero under UnitPlans::Fixed.
-  UnitExploreStats getUnitExploreStats() const;
   // What solve mode has done: units priced by a solve rather than from the
   // unit level of the cache, and the budget doublings those solves took.
   struct GuideSolveStats {
@@ -790,10 +778,6 @@ private:
   KernelModuleSimplifier simplifier;
   // Built on the first explored unit.
   UnitExplorer *explorer = nullptr;
-  // The keys the explorer held when this query first used it, which it shares
-  // with every other query on the same mesh.
-  size_t keysAtFirstUse = 0;
-  UnitExploreStats stats;
   GuideSolveStats guideSolveStats;
   SparseStats sparseStats;
   size_t fusedTransposeCount = 0;

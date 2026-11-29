@@ -5,7 +5,7 @@
 // The winner applies: the output verifies and main reads no logical axis. The
 // products it replaces are erased, so no product on a logical axis is left at
 // module level. (The other unused module-level definitions are left for
-// canonicalization, as under MCTS.)
+// canonicalization.)
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="strategy=lns search-rollouts=30" %s | FileCheck %s --check-prefixes=WINNER,NODEAD
 // NODEAD-NOT: axis.product ({{.*}}logical_mesh_axis
 // WINNER: "distributed.DistributedFunction"

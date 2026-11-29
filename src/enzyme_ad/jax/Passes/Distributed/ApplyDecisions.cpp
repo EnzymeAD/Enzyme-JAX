@@ -57,9 +57,9 @@ private:
   //
   // A factor's provenance axis (getFactorProvenanceAxis) can instead be a
   // detached, search-created op with no counterpart in either target, such as
-  // a device-local serialization axis from applySerializeRemaining that only
-  // the search tree's shared_ptrs keep alive. It is cloned into the target
-  // module the first time it is needed. The clone recurses over the op's
+  // the device-local axis of a factor LeafFactors::deviceLocalFactor makes,
+  // which only the search's LeafFactors keeps alive. It is cloned into the
+  // target module the first time it is needed. The clone recurses over the op's
   // operands, although a provenance op is always a single hop: every
   // AxisFactorOp's axis operand resolves directly to its root axis (see the
   // TemporaryOpGuard comment in Dialect/Axis/Utilities.h).

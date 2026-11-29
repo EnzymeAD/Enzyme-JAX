@@ -252,8 +252,6 @@ KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
     if (pricingFaultCount() == faultsBefore)
       cache.insertUnit(*key, *entry);
   }
-  if (cached && unitPlans == UnitPlans::Explored)
-    ++stats.answeredFromUnitCache;
   // The check runs on every explored unit and every guide or sparse unit
   // priced in solve mode, cache hits included:
   // - an explored unit has an explore key;
@@ -312,10 +310,8 @@ KernelCostQuery::exploreUnit(Operation *op, const TermAssignment &contract,
   // Explore's mesh digits are prime, as the fixed plan's are.
   TermAssignment primeContract = refineToPrimeMesh(contract);
   warnNonPowerOfTwoDigits(op, contract);
-  if (!explorer) {
+  if (!explorer)
     explorer = &UnitExplorer::get(setup, dumpKernelModulesTo);
-    keysAtFirstUse = explorer->getCache().numKeys();
-  }
   // The access is held across the query and the lookup, which explore under it.
   // Nothing called from here may take another access.
   DerivationCache::Access derivation = getDerivationCache(context).use();
@@ -332,7 +328,6 @@ KernelCostQuery::exploreUnit(Operation *op, const TermAssignment &contract,
                     << query->contractText;
     return failure();
   }
-  ++stats.lookups;
 
   CostCache::UnitEntry entry;
   entry.source = CostCache::UnitEntry::Source::Explored;
@@ -346,10 +341,8 @@ LogicalResult KernelCostQuery::checkExploredUnit(
     Operation *op, const TermAssignment &contract, const KernelReading &reading,
     const CostCache::UnitEntry &entry) {
   TermAssignment primeContract = refineToPrimeMesh(contract);
-  if (!explorer) {
+  if (!explorer)
     explorer = &UnitExplorer::get(setup, dumpKernelModulesTo);
-    keysAtFirstUse = explorer->getCache().numKeys();
-  }
   DerivationCache::Access derivation =
       getDerivationCache(op->getContext()).use();
   FailureOr<UnitQuery> query =

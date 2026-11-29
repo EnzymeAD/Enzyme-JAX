@@ -3,9 +3,9 @@
 // 2-device mesh, so three plans are legal: nothing sharded, the major axis on
 // the mesh digit, and the minor one. The reverse has no sharding rule, so the
 // lowering treats the dimension as position-dependent and rejects the last
-// plan, whose mesh digit sits under a device-local factor (as in
-// search_kernel_rejection.mlir). Each move meets that plan with probability at
-// least 1/4, so 100 moves miss it with probability below 1e-12.
+// plan, whose mesh digit sits under a device-local factor. Each move meets
+// that plan with probability at least 1/4, so 100 moves miss it with
+// probability below 1e-12.
 
 // By default the bad candidate fails the search, naming it.
 // RUN: not enzymexlamlir-opt --verify-each --mlir-print-op-on-diagnostic=false --distributed-search-strategies="strategy=lns search-moves=100" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BAD_CANDIDATE

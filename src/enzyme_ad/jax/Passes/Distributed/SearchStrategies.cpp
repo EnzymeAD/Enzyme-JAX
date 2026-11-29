@@ -1,40 +1,23 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/ApplyDecisions.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/CheckParts.h"
-#include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
-#include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsSearch.h"
-#include "src/enzyme_ad/jax/Passes/Distributed/LogicalAxisOverlap.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/SearchLogging.h"
-#include "src/enzyme_ad/jax/Passes/Distributed/ShardyLogicalAxisAnalysis.h"
-#include "src/enzyme_ad/jax/Passes/Distributed/SharedOpRef.h"
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
-#include "src/enzyme_ad/jax/Dialect/Distributed/CollectiveDecomposer.h"
-#include "src/enzyme_ad/jax/Dialect/Distributed/ComputeCost.h"
-#include "src/enzyme_ad/jax/Dialect/Distributed/CostBackend.h"
-#include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 
-#include "mlir/IR/IRMapping.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/DebugStringHelper.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
-#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/Path.h"
 
-#include <atomic>
-#include <chrono>
-#include <cmath>
 #include <cstdint>
-#include <functional>
-#include <limits>
 #include <memory>
-#include <numeric>
 #include <optional>
 #include <string>
 #include <utility>
@@ -45,30 +28,12 @@ using namespace mlir::enzyme::axis;
 #define GEN_PASS_DEF_DISTRIBUTEDSEARCHSTRATEGIESPASS
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h.inc"
 
-/**
- * Plan for this pass:
- * To discover efficient distribution plans, search over mappings from logical
- * axes to either physical device axes, temporal pipelines (TODO), or
- * within-device axes (i.e. serialization, though we don't care if the device
- * chooses to internally parallelize.) The search is Monte Carlo tree search
- * over a decision tree:
- *  - Ahead of search, freeze an order of axes to decide. This deduplicates
- *    search effort, since different decision orders lead to the same result.
- *    This should attempt to place "expensive" / impactful axes earlier in the
- *    order heuristically.
- *  - For an axis being decided, make decisions for subfactors at a time rather
- *    than the whole axis at once, allowing hybrid strategies. Exception:
- *    serialization decisions should take the entire remaining axis at once.
- *  - Decide factors from outermost / least contiguous to innermost. This means
- *    that we serialize local chunks of tensors. (Not a hard invariant: reshapes
- *    can introduce strides)
- *  - TODO: figure out how we can avoid invoking the device cost model for
- *    identical / unchanged kernels. Should only need to recalculate kernels
- *    and collectives affected by the latest decision.
- *  - To avoid needing to mantain multiple modules (including IR mapping
- *    bookeeping) we maintain a single module and replay decisions onto it.
- *    during each lowering pass.
- */
+// distributed-search-strategies: chooses how each logical axis is distributed
+// by a plan search (runLnsStrategy, LnsSearch.h) and binds the winner's
+// decisions into the module in place, for the search lowering pipeline to
+// lower. Under a logging root it first writes the search-wide logs
+// (logical_axes.json, op_axis_tags.json), which the search's candidate logs
+// refer to.
 namespace {
 
 // Writes <loggingRoot>/Main/logical_axes.json: every logical/device-local
@@ -492,8 +457,8 @@ struct DistributedSearchStrategiesPass
          options.units.plans == UnitPlans::Sparse))
       options.units.forcedFault = lns::parseForcedFault(forcePricingFault);
 
-    // The same search-wide logs as MCTS writes, before the search: the
-    // candidate logs read the logging ids the logical-axes log stamps.
+    // The search-wide logs, before the search: the candidate logs read the
+    // logging ids the logical-axes log stamps.
     auto loggingRoot =
         moduleOp->getAttrOfType<StringAttr>("distributed.logging_root");
     if (loggingRoot) {
@@ -528,7 +493,7 @@ struct DistributedSearchStrategiesPass
       if (scored.parentUid)
         parentUid = *scored.parentUid;
       dumpSearchModule("Best search candidate", *clonedModule, pipelineOk,
-                       scored.uid, parentUid, std::nullopt, note);
+                       scored.uid, parentUid, note);
     }
 
     OpPassManager applyPm(ModuleOp::getOperationName());

@@ -1,7 +1,6 @@
 // A program whose every plan is infeasible ends in the no-viable-candidate
-// error, which names the first plan's reason. Its unit (as in
-// search_unit_kernel_rejection.mlir) is a negate with no derivation rules, so
-// the fixed plan refuses it whatever the plan.
+// error, which names the first plan's reason. Its unit is a negate with no
+// derivation rules, so the fixed plan refuses it whatever the plan.
 // RUN: not enzymexlamlir-opt --verify-each --mlir-print-op-on-diagnostic=false --distributed-search-strategies="strategy=lns search-rollouts=20" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=INFEASIBLE_ALL
 // INFEASIBLE_ALL: error: distributed-search-strategies: no viable candidate found (every plan the search evaluated was infeasible; the first: kernel at {{.*}} can't be priced: {{.*}}a derivation unit's operator (sdy.stablehlo.negate) has no derivation rules
 // INFEASIBLE_ALL-NOT: failing outright

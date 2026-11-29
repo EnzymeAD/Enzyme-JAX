@@ -378,13 +378,6 @@ KernelCostQuery::KernelCostQuery(CostSetup setup, MeshCostParams meshParams,
          "explored plans are priced at the mesh's own parameters");
 }
 
-UnitExploreStats KernelCostQuery::getUnitExploreStats() const {
-  UnitExploreStats result = stats;
-  if (explorer)
-    result.keysExplored = explorer->getCache().numKeys() - keysAtFirstUse;
-  return result;
-}
-
 FailureOr<std::string>
 KernelCostQuery::lower(DistributedKernelOp kernel, const KernelReading &reading,
                        PhysicalMeshOp mesh,

@@ -130,9 +130,6 @@ public:
 
   const ExploreTarget &getTarget() const { return target; }
 
-  // How many keys the cache holds frontiers for, those of child keys included.
-  size_t numKeys() const { return memo.size(); }
-
   // The frontier of `key`, whose ends must be admitted by some derivation
   // (Legality) and which is in canonical form (canonicalExploreKey), so the
   // frontier's mesh digits are the key's. Fails, with a diagnostic at `loc`,

@@ -234,9 +234,8 @@ private:
 // digits its groups are bound to, in rising mesh-digit order, then one
 // device-local factor of the remaining extent if that is above 1 or no mesh
 // digit was bound. An axis with no bound mesh digit thus always reads as one
-// device-local factor, even of extent 1, as MCTS's serialize-remaining
-// decision writes it. `plan` must be legal and `binding` give each group a
-// distinct mesh digit of its prime.
+// device-local factor, even of extent 1. `plan` must be legal and `binding`
+// give each group a distinct mesh digit of its prime.
 AxisDecisions leafBindingsOf(const DigitProgram &program, const Plan &plan,
                              llvm::ArrayRef<unsigned> binding,
                              LeafFactors &factors);

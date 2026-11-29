@@ -64,39 +64,6 @@ inline ValT sharedOpRefToUniqueValue(const SharedOpRef<OpT> &opRef) {
   return cast<ValT>(result);
 }
 
-// Lifts unique ownership for transformed space values that came from owned
-// inputs. Pass-through values reuse their existing ownership; new values get
-// fresh ownership. This prevents duplicate ownership of the same underlying op.
-template <typename ValT, typename OpT>
-std::vector<SharedOpRef<OpT>>
-liftUniqueOwnership(llvm::ArrayRef<ValT> transformedSpace,
-                    llvm::ArrayRef<SharedOpRef<OpT>> ownedInputs) {
-  // Build a map from input values to their owning refs
-  llvm::DenseMap<Value, SharedOpRef<OpT>> inputValueToRef;
-  for (const auto &opRef : ownedInputs) {
-    if (opRef) {
-      Value val = sharedOpRefToUniqueValue<ValT, OpT>(opRef);
-      inputValueToRef[val] = opRef;
-    }
-  }
-
-  std::vector<SharedOpRef<OpT>> result;
-  for (ValT resultValue : transformedSpace) {
-    auto it = inputValueToRef.find(resultValue);
-    if (it != inputValueToRef.end()) {
-      // This value came from an input - reuse its ownership
-      result.push_back(it->second);
-    } else {
-      // This is a new/transformed value - create fresh ownership
-      auto opRef = sharedOpRefFromValue<ValT, OpT>(cast<ValT>(resultValue));
-      if (opRef) {
-        result.push_back(opRef);
-      }
-    }
-  }
-  return result;
-}
-
 // A device-local factor of `extent`, with an owning ref to the axis op it
 // views. The factor is only valid while that ref is alive.
 struct DeviceLocalFactor {

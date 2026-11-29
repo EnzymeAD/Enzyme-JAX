@@ -1,12 +1,10 @@
 // RUN: enzymexlamlir-opt --distributed-search-strategies="search-rollouts=20 search-seed=1" --verify-diagnostics %s -o /dev/null
 // RUN: enzymexlamlir-opt --verify-diagnostics --set-distributed-logging="root=%t.dir module-name=testmod" --distributed-search-strategies="search-seed=1 search-rollouts=20" %s -o /dev/null
-// RUN: enzymexlamlir-opt --distributed-search-strategies="search-rollouts=20 search-seed=1" --verify-diagnostics %s -o /dev/null
-// RUN: enzymexlamlir-opt --distributed-search-strategies="search-seed=1 search-rollouts=20" --verify-diagnostics %s -o /dev/null
 
 // Reading a leaf's parts needs a call graph without cycles. The search prepares
-// the program once before scoring any candidate, for every strategy and with or
-// without logging, and a call cycle fails it there, at the call that closes the
-// cycle. Here @layer calls itself.
+// the program once before evaluating any plan, with or without logging, and a
+// call cycle fails it there, at the call that closes the cycle. Here @layer
+// calls itself.
 module {
   %0 = axis.product (%4 : !axis.axis_factor<!distributed.logical_mesh_axis<8>, 8, 1>)
   %3 = distributed.LogicalMeshAxes 8 : <8>

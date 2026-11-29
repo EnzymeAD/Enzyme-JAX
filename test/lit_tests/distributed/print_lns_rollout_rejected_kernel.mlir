@@ -1,7 +1,7 @@
 // RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --verify-each --distributed-print-plan-digits="plan=0;2 binding=0,1 rollout=true" %s -o /dev/null 2>&1 | FileCheck %s
 
 // negative_rollout_rejected_kernel: a kernel the per-device lowering rejects
-// (see search_kernel_rejection.mlir) makes the plan infeasible, so the rollout
+// (see search_lns_bad_candidate.mlir) makes the plan infeasible, so the rollout
 // simulates nothing and reports the rejection.
 // CHECK: remark: rollout infeasible: kernel at {{.*}} can't be priced: {{.*}}this operator's dimension 0 is position-dependent and holds a mesh digit
 // CHECK-NOT: remark: rollout time

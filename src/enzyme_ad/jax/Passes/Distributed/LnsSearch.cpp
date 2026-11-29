@@ -90,10 +90,9 @@ llvm::json::Array groupsToJson(llvm::ArrayRef<Group> groups) {
   return result;
 }
 
-// MCTS's axis_bindings shape: for each logical axis in DigitProgram::axes
+// A candidate log's axis_bindings: for each logical axis in DigitProgram::axes
 // order (the indices a group's `axes` use), its distributed.logging_id and its
-// factors' printed types, so readers join either strategy's candidates against
-// op_axis_tags.json alike.
+// factors' printed types, so readers join a plan against op_axis_tags.json.
 llvm::json::Array axisBindingsToJson(const AxisDecisions &decisions) {
   llvm::json::Array result;
   for (const auto &[axis, factors] : decisions) {
@@ -122,17 +121,17 @@ llvm::SmallString<128> candidateLogDir(llvm::StringRef root, unsigned uid) {
 // the first time, at its record binding. parts.json is `{"error": readError}`
 // when `parts` is null (the parts could not be read).
 //
-// info.json's fields follow MCTS's candidate log where they mean the same:
+// info.json's fields:
 //  - `uid`, `parent_uid` and `axis_bindings`;
-//  - `priced_ok`, which here means feasible;
+//  - `priced_ok`, whether the plan is feasible, and `infeasible`, why not;
 //  - `summary`, only for a feasible plan, with the rollout's time beside the
 //    sum of the parts;
-//  - the scoring order: `scored_sequence` (the uid) and `scored_at_ms`.
-// The plan's own fields are `strategy`, `plan`, `plan_id`, `binding` (the
-// record binding) and `infeasible`, with `rollouts` (its start binding's and
-// its walk's) and `start_rollout_time` (the start binding's, null when
-// infeasible); `running_best_rollout_time` is the best time among the plans
-// met so far, this one included, null while none is feasible.
+//  - the evaluation order: `scored_sequence` (the uid) and `scored_at_ms`;
+//  - `strategy`, `plan`, `plan_id` and `binding` (the record binding);
+//  - `rollouts` (its start binding's and its walk's) and `start_rollout_time`
+//    (the start binding's, null when infeasible);
+//  - `running_best_rollout_time`, the best time among the plans met so far,
+//    this one included, null while none is feasible.
 LogicalResult writeLnsCandidateLog(ModuleOp module, llvm::StringRef root,
                                    const Scored &scored,
                                    const AxisDecisions &decisions,

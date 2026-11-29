@@ -42,8 +42,9 @@ createApplyDecisionsInPlacePass(AxisDecisions decisions,
 //
 // Runs a standalone PassManager rather than Pass::runPipeline, which requires
 // its target to be nested under the operation the calling pass is processing;
-// the clone is a disconnected top-level module. MCTS scores do not come from
-// this lowering; it serves check-parts and the dumped best candidate.
+// the clone is a disconnected top-level module. The search's prices do not
+// come from this lowering; it serves check-parts and the dumped best
+// candidate.
 OwningOpRef<ModuleOp>
 cloneAndApplyDecisions(ModuleOp originalModule, const AxisDecisions &decisions,
                        std::shared_ptr<const void> keepAlive,

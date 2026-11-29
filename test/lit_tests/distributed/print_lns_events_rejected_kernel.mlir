@@ -3,7 +3,7 @@
 // RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --verify-each --distributed-print-plan-digits="plan=0;2 assignment=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FALLBACK
 
 // negative_events_rejected_kernel: a kernel the per-device lowering rejects
-// (see search_kernel_rejection.mlir) makes the plan infeasible. Its first and
+// (see search_lns_bad_candidate.mlir) makes the plan infeasible. Its first and
 // last logical axes on the two mesh digits of the 4-way physical axis put a
 // mesh digit under a device-local factor of the reversed dimension, so the
 // event list is the backend's rejection instead of events.

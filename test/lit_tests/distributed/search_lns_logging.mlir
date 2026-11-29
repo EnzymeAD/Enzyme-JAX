@@ -9,13 +9,14 @@
 // RUN: test "$(sed -n 's/.*distributed.logging_candidate_uid = \([0-9]*\) : i64.*/\1/p' %t.out)" = "$(sed -n 's/.*"best_candidate_uid":\([0-9]*\).*/\1/p' %t.dir/testmod-*/Main/info.json)"
 // RUN: FileCheck %s --check-prefix=DUMP_BEST < %t.stderr
 
-// The 2-axis fixture of search_logging_main_info.mlir, searched by the LNS with
+// The 2-axis fixture of search_candidate_summary_schedule.mlir, searched with
 // a logging root. Its mesh's physical axis 0 is the slower link, so a plan's
 // assignment has links to choose between. The checks cover the logs' structure
 // and match every search-dependent number loosely.
 
 // llvm::json sorts keys alphabetically, so this pins Main/info.json's complete
-// key set: MCTS's fields and the `lns` counters, budget, CPU and wall seconds.
+// key set: the run's identity and counts, and the `lns` counters, budget, CPU
+// and wall seconds.
 // Every built destroy but opportunity and fix is always available, so only
 // those two can count as unavailable.
 // MAIN_INFO: {"best_candidate_uid":{{[0-9]+}},"commit_or_version":"deadbeef","input_module_name":"testmod","lns":{"accepted":{{[0-9]+}},"assignment":{"fallbacks":{{[0-9]+}},"moved":{{[0-9]+}},"skipped":{{[0-9]+}},"solved":{{[0-9]+}}},"bad_trials":{{[0-9]+}},"budget":20,"cpu_seconds":{"binding":{{[-+.e0-9]+}},"estimates":{{[-+.e0-9]+}},"events":{{[-+.e0-9]+}},"fix":{{[-+.e0-9]+}},"heuristics":{{[-+.e0-9]+}},"moves":{{[-+.e0-9]+}},"parts":{{[-+.e0-9]+}},"simulation":{{[-+.e0-9]+}},"total":{{[-+.e0-9]+}},"walk":{{[-+.e0-9]+}}},"destroys":{"blamed":{"unavailable":0,"used":{{[0-9]+}}},"color-group":{"unavailable":0,"used":{{[0-9]+}}},"fix":{"unavailable":{{[0-9]+}},"used":{{[0-9]+}}},"operator-neighborhood":{"unavailable":0,"used":{{[0-9]+}}},"opportunity":{"unavailable":{{[0-9]+}},"used":{{[0-9]+}}},"random":{"unavailable":0,"used":{{[0-9]+}}}},"estimates":{"gains":{{[0-9]+}},"unpriceable":{{[0-9]+}}},"failed":{{[0-9]+}},"infeasible":{{[0-9]+}},"median_part_cache":{"hits":{{[0-9]+}},"misses":{{[0-9]+}}},"met_plan_hits":{{[0-9]+}},"moves":{{[0-9]+}},"new_bests":{{[0-9]+}},"part_cache":{"hits":{{[0-9]+}},"misses":{{[0-9]+}}},"plans":[[PLANS:[1-9][0-9]*]],"repairs":{"greedy":{"used":{{[0-9]+}}},"random":{"used":{{[0-9]+}}},"regret":{"used":{{[0-9]+}}}},"restarts":{{[0-9]+}},"rollouts":{{[1-9][0-9]*}},"walk_kept":{{[0-9]+}},"walk_ratings":{{[0-9]+}},"wall_seconds":{{[-+.e0-9]+}}},"num_candidates_failed":{{[0-9]+}},"num_candidates_scored":[[PLANS]],"num_logical_axes":2}

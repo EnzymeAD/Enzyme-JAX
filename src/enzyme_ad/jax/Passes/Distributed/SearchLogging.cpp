@@ -11,11 +11,9 @@ namespace mlir::enzyme::distributed {
 
 void dumpSearchModule(llvm::StringRef header, ModuleOp module, bool pipelineOk,
                       uint64_t uid, std::optional<uint64_t> parentUid,
-                      std::optional<double> score, llvm::StringRef note) {
-  llvm::errs() << "// " << header << " (" << (pipelineOk ? "ok" : "FAILED");
-  if (score)
-    llvm::errs() << ", score=" << *score;
-  llvm::errs() << "):\n";
+                      llvm::StringRef note) {
+  llvm::errs() << "// " << header << " (" << (pipelineOk ? "ok" : "FAILED")
+               << "):\n";
   llvm::errs() << "// uid=" << uid;
   if (parentUid)
     llvm::errs() << " parent_uid=" << *parentUid;
