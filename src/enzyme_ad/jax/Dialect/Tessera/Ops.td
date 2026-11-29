@@ -478,4 +478,15 @@ def EquivalenceOp : TesseraOp<"equivalent_to", [Pure, NoTerminator]> {
   let assemblyFormat = "$body attr-dict";
 }
 
+def ShapeOp : TesseraOp<"shape", [Pure]> {
+  let summary = "describe data shape";
+  let arguments = (ins
+    AnyMemRef:$data,
+    TesseraDataLayoutAttr:$layout,
+    I64ArrayAttr:$dimensions
+  );
+  let assemblyFormat = "$data $layout $dimensions attr-dict `:` type($data)";
+  let hasVerifier = 1;
+}
+
 #endif // ENZYME_AD_JAX_DIALECT_TESSERA_OPS_TD

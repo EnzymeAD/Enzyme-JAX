@@ -9,7 +9,8 @@
 #include "mlir/Interfaces/FunctionImplementation.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
-
+#include "mlir/IR/Attributes.h"
+#include "mlir/IR/Diagnostics.h"
 #include <optional>
 
 using namespace mlir;
@@ -604,6 +605,21 @@ LogicalResult YieldOp::verify() {
                          << ") doesn't match the enclosing tessera.guard "
                             "result type ("
                          << results[i] << ")";
+  return success();
+}
+
+LogicalResult ShapeOp::verify() {
+  auto dimensions = getDimensions();
+  Layout layout = getLayout();
+  if (!dimensions || dimensions.size() != static_cast<size_t>(layout) + 1)
+    return emitOpError("requires both matrix dimensions 'M' rows and N 'columns'");
+  int64_t rows = cast<IntegerAttr>(dimensions[0]).getInt();
+  int64_t cols = cast<IntegerAttr>(dimensions[1]).getInt();
+
+  if (rows <= 0 || cols <= 0) {
+    return emitOpError("shape dimensions must be positive");
+  }
+
   return success();
 }
 
