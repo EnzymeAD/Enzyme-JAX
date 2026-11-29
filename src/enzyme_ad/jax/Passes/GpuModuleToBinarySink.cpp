@@ -22,16 +22,10 @@
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
-#include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/CommandLine.h"
-#include "llvm/Support/raw_ostream.h"
-#if __has_include("llvm/Support/LibraryOptionsContext.h")
 #include "llvm/Support/LibraryOptionsContext.h"
-#define ENZYMEXLA_HAS_LIBRARY_OPTIONS_CONTEXT 1
-#else
-#define ENZYMEXLA_HAS_LIBRARY_OPTIONS_CONTEXT 0
-#endif
+#include "llvm/Support/raw_ostream.h"
 
 #include <mutex>
 
@@ -137,7 +131,7 @@ public:
             .Default(std::nullopt);
     if (!targetFormat) {
       getOperation()->emitError()
-          << "Invalid format specified: '" << compilationTarget << "'";
+          << "invalid format specified: '" << compilationTarget << "'";
       return signalPassFailure();
     }
 
@@ -151,6 +145,28 @@ public:
       if (entry.second->getNumOccurrences() == 0)
         unsetOptions.push_back(entry.second);
     }
+
+    llvm::cl::LibraryOptionsContext libraryOpts;
+    if (auto it = registered.find("nvptx-fma-level"); it != registered.end()) {
+      if (it->second->getNumOccurrences() == 0)
+        it->second->addOccurrence(0, "nvptx-fma-level", "1");
+    } else {
+      const char *defaultFmaArgv[] = {"enzymexla-gpu-module-to-binary",
+                                      "-nvptx-fma-level=1"};
+      (void)llvm::cl::parseCommandLineOptions(libraryOpts, defaultFmaArgv,
+                                              /*Overview=*/"", &llvm::nulls());
+    }
+
+    ArrayRef<const char *> cApiLibArgs =
+        llvm::cl::getCAPILibraryOptions().args();
+    if (!cApiLibArgs.empty()) {
+      SmallVector<const char *, 8> cApiArgv;
+      cApiArgv.reserve(cApiLibArgs.size() + 1);
+      cApiArgv.push_back("enzymexla-gpu-module-to-binary");
+      cApiArgv.append(cApiLibArgs.begin(), cApiLibArgs.end());
+      (void)llvm::cl::parseCommandLineOptions(libraryOpts, cApiArgv,
+                                              /*Overview=*/"", &llvm::nulls());
+    }
     llvm::scope_exit restoreOptions([&]() {
       for (llvm::cl::Option *opt : unsetOptions) {
         if (opt->getNumOccurrences() > 0)
@@ -158,41 +174,25 @@ public:
       }
     });
 
-    if (auto it = registered.find("nvptx-fma-level");
-        it != registered.end() && it->second->getNumOccurrences() == 0) {
-      it->second->addOccurrence(0, "nvptx-fma-level", "1");
-    }
-
-    bool hasLlvmOptions = false;
-#if ENZYMEXLA_HAS_LIBRARY_OPTIONS_CONTEXT
-    llvm::cl::LibraryOptionsContext libraryOpts;
-#endif
     if (!llvmOptions.empty()) {
       auto tokenized = gpu::TargetOptions::tokenizeCmdOptions(llvmOptions);
       if (!tokenized.second.empty()) {
-        hasLlvmOptions = true;
         SmallVector<const char *, 8> argv;
         argv.reserve(tokenized.second.size() + 1);
         argv.push_back("enzymexla-gpu-module-to-binary");
         argv.append(tokenized.second.begin(), tokenized.second.end());
         std::string errMsg;
         llvm::raw_string_ostream errStream(errMsg);
-#if ENZYMEXLA_HAS_LIBRARY_OPTIONS_CONTEXT
         bool ok = llvm::cl::parseCommandLineOptions(
             libraryOpts, argv, /*Overview=*/"", &errStream);
-#else
-        bool ok = llvm::cl::ParseCommandLineOptions(
-            static_cast<int>(argv.size()), argv.data(), /*Overview=*/"",
-            &errStream);
-#endif
         errStream.flush();
         if (!ok) {
           if (errMsg.empty())
             getOperation()->emitError()
-                << "Failed to parse LLVM options: '" << llvmOptions << "'";
+                << "failed to parse LLVM options: '" << llvmOptions << "'";
           else
             getOperation()->emitError()
-                << "Failed to parse LLVM options: " << StringRef(errMsg).trim();
+                << "failed to parse LLVM options: " << StringRef(errMsg).trim();
           return signalPassFailure();
         }
       }
@@ -212,15 +212,6 @@ public:
     for (const std::string &path : linkFiles)
       librariesToLink.push_back(StringAttr::get(&getContext(), path));
 
-    auto initialCallback = [&](llvm::Module &M) {
-#if ENZYMEXLA_HAS_LIBRARY_OPTIONS_CONTEXT
-      if (hasLlvmOptions)
-        M.getContext().getLibraryOptions().assign(libraryOpts);
-#else
-      (void)M;
-      (void)hasLlvmOptions;
-#endif
-    };
     int mode = sinkMode;
     bool dump = dumpIR;
     auto sinkCallback = [mode, dump](llvm::Module &M) {
@@ -228,9 +219,11 @@ public:
     };
     gpu::TargetOptions targetOptions(toolkitPath, librariesToLink, cmdOptions,
                                      elfSection, *targetFormat,
-                                     lazyTableBuilder, initialCallback,
+                                     lazyTableBuilder,
+                                     /*initialLlvmIRCallback=*/{},
                                      /*linkedLlvmIRCallback=*/{},
                                      /*optimizedLlvmIRCallback=*/sinkCallback);
+    targetOptions.setLibraryOptions(&libraryOpts);
 
     if (!parallel || dumpIR) {
       if (failed(gpu::transformGpuModulesToBinaries(
@@ -268,13 +261,13 @@ public:
                     target.serializeToObject(mod, targetOptions);
                 if (!serializedModule)
                   return mod.emitError(
-                      "An error happened while serializing the module.");
+                      "an error happened while serializing the module");
 
                 Attribute object =
                     target.createObject(mod, *serializedModule, targetOptions);
                 if (!object)
                   return mod.emitError(
-                      "An error happened while creating the object.");
+                      "an error happened while creating the object");
 
                 results[p.index()].push_back(object);
               }

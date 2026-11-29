@@ -45,6 +45,7 @@
 #include "mlir/Transforms/Passes.h"
 
 #include "src/enzyme_ad/jax/Passes/EnzymeHLOPatterns.h"
+#include "src/enzyme_ad/jax/Passes/JITCallOrdering.h"
 #include "src/enzyme_ad/jax/Utils.h"
 
 #include "stablehlo/dialect/ChloOps.h"
@@ -593,10 +594,28 @@ struct LowerJITPass
     if (failed(embedGPUBinaries(getOperation())))
       return signalPassFailure();
 
+    // Thread tokens through the calls marked by earlier passes.
+    SmallVector<JITCallOp> orderedCalls;
+    getOperation()->walk([&](JITCallOp op) {
+      if (!op->hasAttr(kRequireJITOrderingAttrName))
+        return;
+      op->removeAttr(kRequireJITOrderingAttrName);
+      orderedCalls.push_back(op);
+    });
+    if (failed(orderJITCalls(orderedCalls)))
+      return signalPassFailure();
+
     SymbolTableCollection symbolTable;
     symbolTable.getSymbolTable(getOperation());
 
     SetVector<FunctionOpInterface> callees;
+    // Calls to the same function share their compiled entry point: compile
+    // each callee once per invocation rather than once per call site.
+    struct CompiledCallee {
+      CallInfo info;
+      bool usesStream;
+    };
+    DenseMap<Operation *, CompiledCallee> compiledCallees;
     bool failed = false;
     getOperation()->walk([&](JITCallOp op) {
       mlir::ArrayAttr operand_layouts =
@@ -616,10 +635,15 @@ struct LowerJITPass
 
       auto *symbolOp = symbolTable.lookupNearestSymbolFrom(op, op.getFnAttr());
       auto fn = cast<FunctionOpInterface>(symbolOp);
-      if (fn.getArguments().size() != op.getInputs().size()) {
-        op->emitError() << "JITCallOp had " << op.getInputs().size()
-                        << " whereas called fn requires "
+      size_t numBufferOperands =
+          llvm::count_if(op.getInputs(), [](Value input) {
+            return !isa<stablehlo::TokenType>(input.getType());
+          });
+      if (fn.getArguments().size() != numBufferOperands) {
+        op->emitError() << "JITCallOp had " << numBufferOperands
+                        << " buffer operands whereas called fn requires "
                         << fn.getArguments().size() << "\n";
+        failed = true;
         return;
       }
 
@@ -632,9 +656,13 @@ struct LowerJITPass
         hasReturn = !fnty.getResults().empty();
       }
 
-      bool usesStream = false;
-      CallInfo cdata = CompileCall(symbolTable, op.getLoc(), fn, jit, hasReturn,
-                                   dump_final_module, usesStream);
+      auto [it, inserted] = compiledCallees.try_emplace(fn, CompiledCallee{});
+      if (inserted)
+        it->second.info =
+            CompileCall(symbolTable, op.getLoc(), fn, jit, hasReturn,
+                        dump_final_module, it->second.usesStream);
+      CallInfo cdata = it->second.info;
+      bool usesStream = it->second.usesStream;
 
       std::string backendinfo((char *)&cdata, sizeof(CallInfo));
       if (jit) {
