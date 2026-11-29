@@ -181,3 +181,45 @@ func.func @main(%a: tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>> {
   %n = stablehlo.negate %0 : tensor<4x8xcomplex<f32>>
   return %n : tensor<4x8xcomplex<f32>>
 }
+
+// -----
+
+// A stencil term between two transposes: the first is read only by the term
+// and the second reads only the term, so both are glue and share its term
+// kernel.
+// ON-LABEL: DistributedFunction
+// ON: DistributedKernel
+// ON: ^bb0
+// ON-NEXT: stablehlo.transpose
+// ON-NEXT: distributed.Term "stencil"
+// ON-NEXT: stablehlo.transpose
+// ON-NEXT: distributed.DistributedYield
+// ON-NOT: DistributedKernel
+func.func @main(%a: tensor<32x64xf32>, %k: tensor<3x3xf32>) -> tensor<32x64xf32> {
+  %t = stablehlo.transpose %a, dims = [1, 0] : (tensor<32x64xf32>) -> tensor<64x32xf32>
+  %0 = distributed.Term "stencil"(%t, %k) roles <([i, j], [k, l])->([i, j]) {i=64, j=32, k=3, l=3}> params {radius = 1, steps = 1} : (tensor<64x32xf32>, tensor<3x3xf32>) -> tensor<64x32xf32>
+  %r = stablehlo.transpose %0, dims = [1, 0] : (tensor<64x32xf32>) -> tensor<32x64xf32>
+  return %r : tensor<32x64xf32>
+}
+
+// -----
+
+// A transpose that feeds a stencil term and another op is not glue, since two
+// kernels would need its value. It stays out of the term's kernel and clusters
+// with the other op.
+// ON-LABEL: DistributedFunction
+// ON: DistributedKernel
+// ON: ^bb0
+// ON-NEXT: stablehlo.transpose
+// ON-NEXT: stablehlo.negate
+// ON-NEXT: distributed.DistributedYield
+// ON: DistributedKernel
+// ON: ^bb0
+// ON-NEXT: distributed.Term "stencil"
+// ON-NEXT: distributed.DistributedYield
+func.func @main(%a: tensor<32x64xf32>, %k: tensor<3x3xf32>) -> (tensor<64x32xf32>, tensor<64x32xf32>) {
+  %t = stablehlo.transpose %a, dims = [1, 0] : (tensor<32x64xf32>) -> tensor<64x32xf32>
+  %0 = distributed.Term "stencil"(%t, %k) roles <([i, j], [k, l])->([i, j]) {i=64, j=32, k=3, l=3}> params {radius = 1, steps = 1} : (tensor<64x32xf32>, tensor<3x3xf32>) -> tensor<64x32xf32>
+  %n = stablehlo.negate %t : tensor<64x32xf32>
+  return %0, %n : tensor<64x32xf32>, tensor<64x32xf32>
+}

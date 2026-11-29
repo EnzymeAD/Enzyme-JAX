@@ -444,13 +444,14 @@ struct ClusterDistributedKernelsPass
     //   ops stay outside kernels and act as boundaries.
     // - Candidate ops are first bucketed by partitioning-axis basis
     //   (flattened, sorted unique AxisSymbol set).
-    // - Two kinds of op are the only member of their bucket, so each becomes
-    //   a singleton kernel:
+    // - Two kinds of op get a bucket of their own:
     //   - an operator derived under derive-operators (its chosen string is
-    //     not its base string), marked with kDerivationUnitAttrName;
+    //     not its base string), which becomes a singleton kernel marked with
+    //     kDerivationUnitAttrName;
     //   - otherwise, a term whose base case communicates
-    //     (isCommunicatingTerm), left unmarked so that it is lowered as a term
-    //     kernel.
+    //     (isCommunicatingTerm), which shares its bucket only with its
+    //     adjacent glue (claimTermGlue) and is left unmarked so that it is
+    //     lowered as a term kernel.
     // - Each bucket is processed in block order. A color starts from the first
     //   uncolored op, then repeatedly sweeps remaining bucket members.
     // - A candidate is accepted if it does not violate topology boundaries of
@@ -471,6 +472,8 @@ struct ClusterDistributedKernelsPass
     // The number of ops given a bucket of their own so far, which numbers
     // those buckets' keys.
     int64_t aloneBuckets = 0;
+    // The bucket key of each communicating term and of the glue that joins it.
+    llvm::DenseMap<Operation *, std::string> termBucketKeys;
 
     struct BucketState {
       llvm::SmallVector<Operation *> pending;
@@ -515,6 +518,51 @@ struct ClusterDistributedKernelsPass
       }
       os.flush();
       return key;
+    };
+
+    // Gives the reshapes and transposes next to the communicating `term` its
+    // bucket `key`, so that they share its kernel, which then still is a term
+    // kernel (isTermKernel) and prices its glue free. Glue joins when it has
+    // the term's basis and lies on a chain that only the term's kernel reads:
+    // - on the producer side, glue whose one use is the term or joined glue;
+    // - on the consumer side, glue whose operand is the term's or joined
+    //   glue's result.
+    // Producer glue with another user stays out, since its value would be
+    // needed by two kernels. Consumer glue reads nothing else, so it adds no
+    // producer to the kernel; the cycle check still rejects any that would
+    // close a cycle through another kernel, leaving it a kernel of its own.
+    auto claimTermGlue = [&](Operation *term, const std::string &key) {
+      std::string basis =
+          canonicalBasisKey(axisAnalysis.getPartitioningAxes(term));
+      auto joins = [&](Operation *glue) {
+        return glue && glue->getBlock() == mainBlock &&
+               isa<stablehlo::ReshapeOp, stablehlo::TransposeOp>(glue) &&
+               !termBucketKeys.contains(glue) &&
+               !axisAnalysis.choosesDerivedString(glue) &&
+               canonicalBasisKey(axisAnalysis.getPartitioningAxes(glue)) ==
+                   basis;
+      };
+      SmallVector<Operation *> worklist = {term};
+      while (!worklist.empty()) {
+        Operation *member = worklist.pop_back_val();
+        for (Value operand : member->getOperands()) {
+          Operation *glue = operand.getDefiningOp();
+          if (!joins(glue) || !glue->hasOneUse())
+            continue;
+          termBucketKeys[glue] = key;
+          worklist.push_back(glue);
+        }
+      }
+      worklist = {term};
+      while (!worklist.empty()) {
+        Operation *member = worklist.pop_back_val();
+        for (Operation *glue : member->getUsers()) {
+          if (!joins(glue))
+            continue;
+          termBucketKeys[glue] = key;
+          worklist.push_back(glue);
+        }
+      }
     };
 
     KernelCycleCheck cycleCheck(mainBlock);
@@ -588,6 +636,18 @@ struct ClusterDistributedKernelsPass
     llvm::SmallVector<BucketState> buckets;
     int64_t nextColorId = 0;
 
+    // Each communicating term gets a bucket of its own, which its glue joins.
+    // The keys are fixed before phase 1, which meets producer glue before its
+    // term.
+    for (Operation &op : mainBlock->getOperations()) {
+      if (!isClusterableOp(&op) || axisAnalysis.choosesDerivedString(&op) ||
+          !isCommunicatingTerm(&op))
+        continue;
+      std::string key = "alone:" + std::to_string(++aloneBuckets);
+      termBucketKeys[&op] = key;
+      claimTermGlue(&op, key);
+    }
+
     // Phase 1: collect clusterable ops into basis buckets in block order.
     // Only valid, clusterable ops are inserted, so sweep logic can operate
     // directly on the remaining bucket list without extra candidate cleanup.
@@ -597,14 +657,14 @@ struct ClusterDistributedKernelsPass
         continue;
       }
       PartitioningAxes axes = axisAnalysis.getPartitioningAxes(op);
-      // A derived operator or a communicating term gets a bucket of its own,
-      // so it is clustered alone.
+      // A derived operator gets a bucket of its own, so it is clustered alone.
       std::string key;
-      bool derived = axisAnalysis.choosesDerivedString(op);
-      if (derived || isCommunicatingTerm(op)) {
-        if (derived)
-          derivedUnits.insert(op);
+      if (axisAnalysis.choosesDerivedString(op)) {
+        derivedUnits.insert(op);
         key = "alone:" + std::to_string(++aloneBuckets);
+      } else if (auto termKey = termBucketKeys.find(op);
+                 termKey != termBucketKeys.end()) {
+        key = termKey->second;
       } else {
         key = canonicalBasisKey(axes);
       }
