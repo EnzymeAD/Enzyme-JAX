@@ -9,6 +9,7 @@ include "mlir/Interfaces/FunctionInterfaces.td"
 include "mlir/Interfaces/InferTypeOpInterface.td"
 include "stablehlo/dialect/Base.td"
 include "shardy/dialect/sdy/ir/attrs.td"
+include "shardy/dialect/sdy/ir/op_interface.td"
 
 include "Dialect.td"
 include "Types.td"
@@ -558,7 +559,8 @@ def GrammarTermOp : DistributedOp<"GrammarTerm", [AttrSizedOperandSegments]> {
   }];
 }
 
-def TermOp : DistributedOp<"Term", [Pure]> {
+def TermOp : DistributedOp<"Term", [Pure,
+    DeclareOpInterfaceMethods<Sdy_ShardingRuleOpInterface>]> {
   let summary = "A grammar operator applied to program tensors";
   let description = [{
     One term of a derivation in program form: a grammar operator applied to
@@ -582,6 +584,10 @@ def TermOp : DistributedOp<"Term", [Pure]> {
     tensor's dimensions are its role dimensions, each of the size of its axes'
     product, and then the kind's own checks on the roles, with the batch
     dimensions following the kind's own.
+
+    Its Shardy sharding rule, built from the roles and the kind's base
+    signature, lets Shardy propagate through a term; the distributed passes
+    read the roles directly instead.
   }];
   let arguments = (ins
     Variadic<AnyStaticShapeTensor>:$inputs,

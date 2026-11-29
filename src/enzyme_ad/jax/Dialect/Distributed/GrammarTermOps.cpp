@@ -445,6 +445,47 @@ LogicalResult TermOp::verify() {
       /*hasBatchDimensions=*/true, [&] { return emitOpError(); }});
 }
 
+// A Shardy rule with one factor per operator axis, mapped to the dimensions the
+// roles give it, so that a one-sided axis is a factor of that side only. A
+// factor's type follows the axis's base signature:
+// - parallel axes are pass-through;
+// - reduce axes are reduction factors;
+// - local, custom and custom-terminal axes are need-replication, as Shardy's
+//   own sort rule makes the sort dimension, and their propagation is blocked.
+//   Need-replication alone still lets Shardy carry a sharding across them;
+//   blocking keeps a sharding of a sorted or stencilled dimension from
+//   spreading to the term's other side, since only the distributed passes
+//   know how to realize one.
+// The rule is not marked custom, so Shardy drops it from the op after
+// propagation (removeShardingRules); this interface method rebuilds it on
+// demand.
+sdy::OpShardingRuleAttr TermOp::getShardingRule() {
+  std::optional<GrammarDescription> description = recognizeRegistered(*this);
+  assert(description && "a term's verifier checks that its kind is registered");
+  OperatorAxesAttr roles = getRoles();
+  SmallVector<int64_t> reductionFactors, needReplicationFactors;
+  for (auto [axis, signature] : llvm::enumerate(description->signature.axes)) {
+    switch (signature.getKind()) {
+    case AxisSignature::Kind::Parallel:
+      break;
+    case AxisSignature::Kind::Reduce:
+      reductionFactors.push_back(axis);
+      break;
+    case AxisSignature::Kind::Local:
+    case AxisSignature::Kind::Custom:
+    case AxisSignature::Kind::CustomTerminal:
+      needReplicationFactors.push_back(axis);
+      break;
+    }
+  }
+  return sdy::OpShardingRuleAttr::get(
+      getContext(), roles.getAxisExtents(), roles.getMappings(false),
+      roles.getMappings(true), reductionFactors, needReplicationFactors,
+      /*permutationFactors=*/{},
+      /*blockedPropagationFactors=*/needReplicationFactors,
+      /*isCustomRule=*/false);
+}
+
 SmallVector<SmallVector<Value>> GrammarTermOp::getOperatorAxisFactors() {
   return llvm::map_to_vector(getAxes(), [](Value product) {
     return SmallVector<Value>(

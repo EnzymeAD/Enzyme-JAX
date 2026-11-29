@@ -334,6 +334,11 @@ getOrSynthesizeOpShardingRule(::mlir::Operation *op) {
       isReshardPoint(op)) {
     return {};
   }
+  // A term's Shardy rule (TermOp::getShardingRule) serves Shardy's own
+  // propagation only; the distributed passes read its roles through
+  // recognize(), which keeps its reduce kinds and custom-terminal axes.
+  if (isa<TermOp>(op))
+    return {};
 
   // First check the Shardy rule registry. Shardy's rule only says which
   // factors are reductions; how partial results are combined comes from the

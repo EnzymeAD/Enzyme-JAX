@@ -649,8 +649,8 @@ bool readBodyOp(Operation *op, KernelPlan &plan, DeclarationCache &cache) {
   bool strided = shardings.isStrided();
   bool topLevel = op->getBlock() == &plan.kernel.getBody().front();
 
-  // A program-form term has no Shardy rule to fall back on, so its base case
-  // lowers it wherever it sits.
+  // A program-form term's Shardy rule serves propagation only, not lowering,
+  // so its base case lowers it wherever it sits.
   const GrammarKindEntry *entry = isa<TermOp>(op)
                                       ? getRegisteredBaseCase(op)
                                       : selectBaseCase(op, shardings, topLevel);
