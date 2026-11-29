@@ -406,3 +406,87 @@ func.func @twiddle_glue_several_results(%g: tensor<4x2xcomplex<f32>>) -> (tensor
   %y2 = distributed.CastLocalToGlobal %r#2 axes (%row : !axis.factor_group<2>, %column : !axis.factor_group<4>) : tensor<1x1xcomplex<f32>> -> tensor<2x4xcomplex<f32>>
   return %y0, %y1, %y2 : tensor<4x2xcomplex<f32>>, tensor<2x4xcomplex<f32>>, tensor<2x4xcomplex<f32>>
 }
+
+// -----
+
+// A test_shift term with the top digit of its data held:
+// - the slice of the device's last element is a run kernel;
+// - the permute sits at function level with literal pairs, a channel of its
+//   own and its summary;
+// - the slice of the device's other element reads no permuted value, a run
+//   kernel of its own;
+// - the concatenation is a run kernel reading the permute and that slice.
+// CHECK-LABEL: func.func @shift_held_top_digit
+// CHECK: %[[LAST:.*]] = distributed.DistributedKernel (%[[TILE:.*]] : tensor<2xf32>)
+// CHECK: stablehlo.slice
+// CHECK: %[[RECEIVED:.*]] = "stablehlo.collective_permute"(%[[LAST]])
+// CHECK-SAME: channel_handle = #stablehlo.channel_handle<handle = {{[0-9]+}}, type = 0>
+// CHECK-SAME: source_target_pairs = dense<{{\[}}[0, 1], [1, 0]]> : tensor<2x2xi64>
+// CHECK-SAME: distributed.communication
+// CHECK: %[[REST:.*]] = distributed.DistributedKernel (%[[TILE]] : tensor<2xf32>)
+// CHECK: %[[RESULT:.*]] = distributed.DistributedKernel (%[[RECEIVED]] : tensor<1xf32>, %[[REST]] : tensor<1xf32>)
+// CHECK: stablehlo.concatenate
+// CHECK: distributed.CastLocalToGlobal %[[RESULT]]
+!p0 = !distributed.physical_comm_axis<2, 1>
+distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!p0]
+func.func @shift_held_top_digit(%g: tensor<4xf32>) -> tensor<4xf32> {
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !p0
+  %f0 = axis.factor %p0 : !p0 <2, 1>
+  %held = axis.product (%f0 : !axis.axis_factor<!p0, 2, 1>)
+  %a1 = distributed.DeviceLocalAxis 2 : <2>
+  %f1 = axis.factor %a1 : !distributed.device_local_axis<2> <2, 1>
+  %s1 = axis.product (%f1 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %whole = axis.product (%f0 : !axis.axis_factor<!p0, 2, 1>, %f1 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %x = distributed.CastGlobalToLocal %g axes (%whole : !axis.factor_group<4>) : tensor<4xf32> -> tensor<1xf32>
+  %r = distributed.DistributedKernel (%x : tensor<1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
+    -> (tensor<1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
+    axes (%held : !axis.factor_group<2>, %s1 : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<4xf32>):
+    %t = distributed.Term "test_shift"(%arg0) roles <([i])->([i]) {i=4}> {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>} : (tensor<4xf32>) -> tensor<4xf32>
+    distributed.DistributedYield (%t : tensor<4xf32>)
+  } {distributed.derivation_term = array<i64: 0, 0>}
+  %y = distributed.CastLocalToGlobal %r axes (%whole : !axis.factor_group<4>) : tensor<1xf32> -> tensor<4xf32>
+  return %y : tensor<4xf32>
+}
+
+// -----
+
+// A transpose before a test_shift term. The term reads its input in two runs,
+// the slice before the permute and the slice of the other rows after it. The
+// glue folds into the first run, which exports the transposed tile to the run
+// after the permute, so no kernel of its own holds the glue.
+// CHECK-LABEL: func.func @shift_glue_before
+// CHECK: %[[GLUED:.*]]:2 = distributed.DistributedKernel
+// CHECK: %[[TRANSPOSED:.*]] = stablehlo.transpose
+// CHECK: %[[LAST:.*]] = stablehlo.slice %[[TRANSPOSED]]
+// CHECK: distributed.DistributedYield (%[[TRANSPOSED]] : {{.*}}, %[[LAST]] :
+// CHECK: "stablehlo.collective_permute"(%[[GLUED]]#1)
+// CHECK-NEXT: distributed.DistributedKernel (%[[GLUED]]#0 : tensor<2x2xf32>)
+// CHECK-NOT: stablehlo.transpose
+// CHECK: return
+!p0 = !distributed.physical_comm_axis<2, 1>
+!l2 = !distributed.device_local_axis<2>
+distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!p0]
+func.func @shift_glue_before(%g: tensor<2x4xf32>) -> tensor<4x2xf32> {
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !p0
+  %f0 = axis.factor %p0 : !p0 <2, 1>
+  %held = axis.product (%f0 : !axis.axis_factor<!p0, 2, 1>)
+  %a1 = distributed.DeviceLocalAxis 2 : <2>
+  %f1 = axis.factor %a1 : !l2 <2, 1>
+  %s1 = axis.product (%f1 : !axis.axis_factor<!l2, 2, 1>)
+  %a2 = distributed.DeviceLocalAxis 2 : <2>
+  %f2 = axis.factor %a2 : !l2 <2, 1>
+  %s2 = axis.product (%f2 : !axis.axis_factor<!l2, 2, 1>)
+  %whole = axis.product (%f0 : !axis.axis_factor<!p0, 2, 1>, %f1 : !axis.axis_factor<!l2, 2, 1>)
+  %x = distributed.CastGlobalToLocal %g axes (%s2 : !axis.factor_group<2>, %whole : !axis.factor_group<4>) : tensor<2x4xf32> -> tensor<1x1xf32>
+  %r = distributed.DistributedKernel (%x : tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[2], [0, 1]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>
+    axes (%held : !axis.factor_group<2>, %s1 : !axis.factor_group<2>, %s2 : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<2x4xf32>):
+    %0 = stablehlo.transpose %arg0, dims = [1, 0] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[2], [0, 1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>} : (tensor<2x4xf32>) -> tensor<4x2xf32>
+    %t = distributed.Term "test_shift"(%0) roles <([i, j])->([i, j]) {i=4, j=2}> {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>} : (tensor<4x2xf32>) -> tensor<4x2xf32>
+    distributed.DistributedYield (%t : tensor<4x2xf32>)
+  } {distributed.derivation_term = array<i64: 0, 0>}
+  %y = distributed.CastLocalToGlobal %r axes (%whole : !axis.factor_group<4>, %s2 : !axis.factor_group<2>) : tensor<1x1xf32> -> tensor<4x2xf32>
+  return %y : tensor<4x2xf32>
+}

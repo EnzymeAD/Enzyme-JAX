@@ -520,7 +520,7 @@ def PerDeviceLoweringPass
     Option<"dumpShardyModules", "dump-shardy-modules", "bool", "false", "Print the Shardy module created for each distributed kernel">,
     Option<"dumpLoweredModules", "dump-lowered-modules", "bool", "false", "Print each kernel's module after Shardy lowering, for debugging">,
     Option<"checkLoweredUnits", "check-lowered-units", "bool", "false", "Debug check: fail when a manifested term is not lowered as its unit was priced, or a chunked item as its sub-events (see the description). Needs the units' entries kept by distributed-manifest-units' record-unit-entries; a unit without one is skipped and counted. Default: false">,
-    Option<"mutateLoweredUnits", "mutate-lowered-units", "std::string", "\"\"", "Test only, with check-lowered-units: deliberately break what the check compares, to see it catch it. A comma-separated list of mutations, applied to the checked terms in order, one each: `lowering` negates the first result of the term's first run kernel, and `outside` makes that kernel read its first operand through a negate outside the term; `assignment` alters the term's priced assignment, `reads` the reads of its first priced piece, `kind` that piece's kind, `pieces` drops its last priced piece, `outputs` alters the source of its first priced output, `collective` alters its first priced collective's normal form and `run` its first priced run's text key; `glued` negates the first result of the module its first run holding folded glue was spliced from; `skip` leaves the term uncompared. A term without the piece a mutation needs (a guide run has no priced pieces) passes it on to the next. On chunked items, each applied to the first item it applies to: `chunk-assignment` alters a chunked term's priced assignment, `chunk-count` forgets an item's last copy, `chunk-swap` moves a copy 0 after its copy 1, `chunk-partition` gives an ordinary kernel's copy 0 the partition id of copy 1, and `chunk-late-edge` moves an edge's copy 0 past the next kernel copy, when that copy doesn't read it. Default: empty (off)">
+    Option<"mutateLoweredUnits", "mutate-lowered-units", "std::string", "\"\"", "Test only, with check-lowered-units: deliberately break what the check compares, to see it catch it. A comma-separated list of mutations, applied to the checked terms in order, one each: `lowering` negates the first result of the term's first run kernel, and `outside` makes that kernel read its first operand through a negate outside the term; `assignment` alters the term's priced assignment, `reads` the reads of its first priced piece, `kind` that piece's kind, `pieces` drops its last priced piece, `outputs` alters the source of its first priced output, `collective` alters its first priced collective's normal form, `communication` its first priced communication op's form, and `run` its first priced run's text key; `communication-ids` retargets the first pair of the term's first communication op across a mesh axis its summary names no digit of, and `communication-channel` gives that op the channel handle of another communication op of the module; `glued` negates the first result of the module its first run holding folded glue was spliced from; `skip` leaves the term uncompared. A term without the piece a mutation needs (a guide run has no priced pieces) passes it on to the next. On chunked items, each applied to the first item it applies to: `chunk-assignment` alters a chunked term's priced assignment, `chunk-count` forgets an item's last copy, `chunk-swap` moves a copy 0 after its copy 1, `chunk-partition` gives an ordinary kernel's copy 0 the partition id of copy 1, and `chunk-late-edge` moves an edge's copy 0 past the next kernel copy, when that copy doesn't read it. Default: empty (off)">
   ];
   let statistics = [
     Statistic<"numTermsChecked", "terms-checked",
@@ -598,8 +598,10 @@ def PerDeviceLoweringPass
       per-device code, which Shardy inlines; the kernel's remaining
       partitioning axes become empty products;
     - a term kernel (one distributed.Term and its reshape and transpose
-      glue) becomes its term's pieces, cut at the term's collectives as the
-      search prices them: local run kernels and function-level collectives.
+      glue) becomes its term's pieces, cut at the term's collectives and
+      communication ops as the search prices them: local run kernels,
+      function-level collectives, and function-level communication ops (each
+      with a channel handle of its own).
       Glue next to a run folds into it, so that its transposes compose with
       the term's own; glue next to a collective gets a local kernel of its
       own;
@@ -638,20 +640,25 @@ def PerDeviceLoweringPass
     term of the priced entry its unit was manifested from, before merging and
     fusion can change it:
     - the term's assignment, read from the IR, prints as the entry's;
-    - the term's lowered pieces (its run kernels and collectives, glue
-      excluded) are, in order, of the entry's kinds and read the same term
-      inputs, earlier pieces, copied constants and partition id;
+    - the term's lowered pieces (its run kernels, collectives and
+      communication ops, glue excluded) are, in order, of the entry's kinds
+      and read the same term inputs, earlier pieces, copied constants and
+      partition id;
     - the term's outputs come from the entry's term inputs, pieces and
       copied constants;
     - each run kernel's module, built and simplified as
       distributed-annotate-kernel-latency builds it, has the entry's text
-      key, and each collective the entry's normal form. A run holding folded
-      glue is compared in two steps: its module must be the one spliced with
-      the glue, and the same run of the term emitted without glue must have
-      the entry's text key.
+      key, each collective the entry's normal form, and each communication op
+      the entry's describeCommunication. A run holding folded glue is
+      compared in two steps: its module must be the one spliced with the
+      glue, and the same run of the term emitted without glue must have the
+      entry's text key;
+    - each communication op's device ids agree with its summary on the
+      program mesh (checkCommunicationIds), and no two communication ops of
+      the module share a channel handle.
     A guide unit's entry records each run of its flat plan as local kernels,
-    with no pieces, so each term of a run is compared by its collectives
-    alone: it must have none.
+    with no pieces, so each term of a run is compared by its communication
+    alone: it must have no collective and no communication op.
 
     check-lowered-units also compares each chunked item's copies with its
     sub-events, with or without a priced entry. A sub-event is one chunk

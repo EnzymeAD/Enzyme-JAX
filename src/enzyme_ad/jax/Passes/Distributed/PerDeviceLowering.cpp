@@ -981,6 +981,26 @@ bool readModule(ModuleOp module, Readings &readings,
 // Phase 1: rewriting
 //===----------------------------------------------------------------------===//
 
+// Maps `read`, recorded off a cut whose first run holds glue folded in before
+// the term, to what the same cut without the glue records.
+//
+// The first run exports the glue's output (its result `glueOutput`) to every
+// later reader of the term's input. Without glue those readers read term input
+// 0, and the run's results after `glueOutput` sit one position earlier. A term
+// kernel whose glue folds is a chain, so its term has only that one input.
+// Other reads are unchanged, as are all reads when there is no `glueOutput`.
+RecordedRead translateGluedRead(RecordedRead read,
+                                std::optional<unsigned> glueOutput) {
+  if (!glueOutput || read.kind != RecordedRead::Kind::PieceOutput ||
+      read.index != 0)
+    return read;
+  if (read.result == *glueOutput)
+    return {RecordedRead::Kind::TermInput, 0, 0, ""};
+  if (read.result > *glueOutput)
+    --read.result;
+  return read;
+}
+
 // A term kernel the manifest tagged, as check-lowered-units reads it back
 // after the rewrite.
 struct SplicedTerm {
@@ -993,7 +1013,8 @@ struct SplicedTerm {
   Location loc;
   // The assignment the term was lowered at, printed (printTermAssignment).
   std::string assignment;
-  // Per piece of the term's cut, in order, its run kernel or its collective.
+  // Per piece of the term's cut, in order, its run kernel, its collective or
+  // its communication op.
   SmallVector<Operation *> pieces;
   // The term's per-device inputs: glue kernel results or the term kernel's
   // operands.
@@ -1012,6 +1033,9 @@ struct SplicedTerm {
     std::shared_ptr<OwningOpRef<ModuleOp>> glued, unglued;
   };
   SmallVector<GluedRun, 2> gluedRuns;
+  // When glue before the term folded into its first run, which of that run's
+  // results is the glue's output (translateGluedRead); none otherwise.
+  std::optional<unsigned> glueOutput;
   // A chunk copy's partition id, which its runs read as their last operand;
   // null for an unchunked term, whose runs read one in their bodies.
   Value partitionId;
@@ -1344,8 +1368,9 @@ private:
   // - a local kernel holding the glue before the term, unless it folds into
   //   the term's first run;
   // - the term's pieces, as cutAtCollectives returns them: each run a local
-  //   kernel whose body is the run's module, each collective at function
-  //   level, every piece reading what its `reads` name;
+  //   kernel whose body is the run's module, each collective and
+  //   communication op at function level, every piece reading what its
+  //   `reads` name;
   // - a local kernel holding the glue after the term, unless it folds into
   //   the term's last run.
   //
@@ -1354,9 +1379,13 @@ private:
   // to it when:
   // - the kernel's body is a chain (isChain) starting at a kernel argument;
   // - that piece is a run, since a transpose doesn't compose across a
-  //   collective.
+  //   collective;
+  // - before the term, that run reads the term's input, so that the glue
+  //   lands in it. A later piece reading the term's input then reads the
+  //   glue's output from that run instead.
   // The cut with the glue folded in then has the same pieces, reading the
-  // same values, as the cut without it (haveSamePieces).
+  // same values up to that change (translateGluedRead), as the cut without it
+  // (haveSamePieces).
   //
   // Every other run kernel is exactly the module the search priced; a folded
   // one is that module with the glue folded in, which check-lowered-units
@@ -1601,10 +1630,29 @@ private:
     return collective;
   }
 
+  // Splices one communication op of a term at function level, reading
+  // `reads`, with a channel handle of its own: XLA pairs the ops that share a
+  // channel as one exchange, and a chunked term splices the same op once per
+  // copy.
+  Operation *spliceCommunication(OpBuilder &builder,
+                                 TermPiece::Communication &piece,
+                                 ArrayRef<Source> reads, ValueRange inputs,
+                                 ArrayRef<SmallVector<Value>> pieceResults) {
+    IRMapping mapping;
+    for (auto [operand, source] :
+         llvm::zip_equal(piece.op->getOperands(), reads))
+      mapping.map(operand,
+                  resolveSource(builder, source, inputs, pieceResults));
+    Operation *spliced = builder.clone(*piece.op, mapping);
+    assignFreshChannel(spliced);
+    return spliced;
+  }
+
   // Splices `pieces`, lowered on `loweringMesh`, before `builder`'s insertion
   // point, in their order, reading the term's per-device `inputs`, and returns
   // the term's outputs. Runs read `partitionId` when one is given.
-  // `pieceOps` receives each piece's run kernel or collective.
+  // `pieceOps` receives each piece's run kernel, collective or communication
+  // op.
   SmallVector<Value> spliceTerm(OpBuilder &builder, Location loc,
                                 TermPieces &pieces, ValueRange inputs,
                                 PhysicalMeshOp loweringMesh,
@@ -1621,6 +1669,14 @@ private:
         pieceResults.emplace_back(kernel.getResults());
         continue;
       }
+      if (auto *communication =
+              std::get_if<TermPiece::Communication>(&piece.content)) {
+        Operation *spliced = spliceCommunication(
+            builder, *communication, piece.reads, inputs, pieceResults);
+        pieceOps.push_back(spliced);
+        pieceResults.emplace_back(spliced->getResults());
+        continue;
+      }
       assert(piece.reads.size() == 1 && "a collective reads its input");
       Value input =
           resolveSource(builder, piece.reads.front(), inputs, pieceResults);
@@ -1635,6 +1691,46 @@ private:
     });
   }
 
+  // The number of results of `piece`, a run.
+  [[maybe_unused]] static unsigned runResultCount(const TermPiece &piece) {
+    return std::get<TermPiece::Run>(piece.content)
+        .kernel.get()
+        .lookupSymbol<func::FuncOp>("kernel")
+        .getNumResults();
+  }
+
+  // Whether the first piece of `cut` reads the term's input, so that glue
+  // emitted before the term in the same function lands in that run.
+  static bool firstRunReadsInput(const TermPieces &cut) {
+    return llvm::any_of(cut.pieces.front().reads, [](const Source &source) {
+      return std::holds_alternative<TermInputSource>(source);
+    });
+  }
+
+  // Which result of `glued`'s first run is the glue's output, found where a
+  // later piece or an output of `plain`, the same term cut without the glue,
+  // reads the term's input and `glued` reads that run; none when nothing
+  // after the first run reads the term's input.
+  static std::optional<unsigned> findGlueOutput(const TermPieces &plain,
+                                                const TermPieces &glued) {
+    auto find = [](ArrayRef<Source> plainReads,
+                   ArrayRef<Source> gluedReads) -> std::optional<unsigned> {
+      for (auto [plainRead, gluedRead] : llvm::zip(plainReads, gluedReads)) {
+        auto *output = std::get_if<PieceOutputSource>(&gluedRead);
+        if (std::holds_alternative<TermInputSource>(plainRead) && output &&
+            output->piece == 0)
+          return output->result;
+      }
+      return std::nullopt;
+    };
+    for (auto [plainPiece, gluedPiece] :
+         llvm::drop_begin(llvm::zip(plain.pieces, glued.pieces)))
+      if (std::optional<unsigned> found =
+              find(plainPiece.reads, gluedPiece.reads))
+        return found;
+    return find(plain.outputs, glued.outputs);
+  }
+
   // Whether every output of `cut` is a result of its last piece, the one glue
   // after the term folds into.
   [[maybe_unused]] static bool comesFromLastPiece(const TermPieces &cut) {
@@ -1644,19 +1740,26 @@ private:
     });
   }
 
-  // Whether two cuts of a term have the same pieces, reading the same
-  // sources, and the same outputs, so that a cut with glue folded in differs
-  // from the plain one only in what its runs compute.
-  static bool haveSamePieces(const TermPieces &one, const TermPieces &other) {
+  // Whether `glued`, a cut of a term with glue folded in, has the same
+  // pieces as `plain`, the cut without it, reading the same sources and with
+  // the same outputs once its reads are translated (translateGluedRead), so
+  // that the two differ only in what their runs compute.
+  static bool haveSamePieces(const TermPieces &plain, const TermPieces &glued,
+                             std::optional<unsigned> glueOutput) {
     auto recorded = [](ArrayRef<Source> sources) {
       return llvm::map_to_vector(sources, recordSource);
     };
-    if (one.pieces.size() != other.pieces.size() ||
-        recorded(one.outputs) != recorded(other.outputs))
+    auto translated = [&](ArrayRef<Source> sources) {
+      return llvm::map_to_vector(sources, [&](const Source &source) {
+        return translateGluedRead(recordSource(source), glueOutput);
+      });
+    };
+    if (plain.pieces.size() != glued.pieces.size() ||
+        recorded(plain.outputs) != translated(glued.outputs))
       return false;
-    for (auto [piece, otherPiece] : llvm::zip_equal(one.pieces, other.pieces))
-      if (piece.content.index() != otherPiece.content.index() ||
-          recorded(piece.reads) != recorded(otherPiece.reads))
+    for (auto [piece, gluedPiece] : llvm::zip_equal(plain.pieces, glued.pieces))
+      if (piece.content.index() != gluedPiece.content.index() ||
+          recorded(piece.reads) != translated(gluedPiece.reads))
         return false;
     return true;
   }
@@ -1728,6 +1831,9 @@ private:
     TermPieces pieces;
     // The cut without the glue when some glue folds, for check-lowered-units.
     std::optional<TermPieces> unglued;
+    // When the glue before the term folds, which result of `pieces`' first
+    // run is the glue's output (translateGluedRead).
+    std::optional<unsigned> glueOutput;
   };
 
   // Lowers the term of `plan`'s term kernel on `mesh` and cuts it, with the
@@ -1760,20 +1866,29 @@ private:
     // comment), keeping the plain cut as `unglued` for check-lowered-units.
     bool chain =
         isChain(ops) && isa<BlockArgument>(ops.front().op->getOperand(0));
-    bool foldBefore = chain && !before.empty() && isRun(pieces.pieces.front());
+    bool foldBefore = chain && !before.empty() &&
+                      isRun(pieces.pieces.front()) &&
+                      firstRunReadsInput(pieces);
     bool foldAfter = chain && !after.empty() && isRun(pieces.pieces.back());
     assert((!foldAfter || comesFromLastPiece(pieces)) &&
            "every kind produces its output in its last piece");
     std::optional<TermPieces> unglued;
+    std::optional<unsigned> glueOutput;
     if (foldBefore || foldAfter) {
       FailureOr<TermPieces> glued =
           cutWithGlue(*term, foldBefore ? before : ArrayRef<RewrittenOp>(),
                       foldAfter ? after : ArrayRef<RewrittenOp>(), mesh);
       if (failed(glued))
         return failure();
-      assert(haveSamePieces(pieces, *glued) &&
-             "every kind reads a term's input only in its first run and "
-             "produces its output in its last");
+      if (foldBefore)
+        glueOutput = findGlueOutput(pieces, *glued);
+      assert((!glueOutput || runResultCount(glued->pieces.front()) ==
+                                 runResultCount(pieces.pieces.front()) + 1) &&
+             "a folded glue's output is its first run's one extra result");
+      assert(haveSamePieces(pieces, *glued, glueOutput) &&
+             "glue folds only into a first run that reads the term's input, "
+             "which exports the glue's output to its later readers, or into "
+             "a last run that produces the term's outputs");
       assert(haveSameNonViewOps(pieces, *glued) &&
              "folding glue adds and removes only reshapes and transposes");
       unglued = std::move(pieces);
@@ -1785,14 +1900,16 @@ private:
                              foldBefore,
                              foldAfter,
                              std::move(pieces),
-                             std::move(unglued)};
+                             std::move(unglued),
+                             glueOutput};
   }
 
   // What splicing a lowered term kernel built.
   struct SplicedTermKernel {
     // Per result of the kernel, its per-device value.
     SmallVector<Value> results;
-    // Per piece of the term's cut, its run kernel or collective.
+    // Per piece of the term's cut, its run kernel, collective or
+    // communication op.
     SmallVector<Operation *> pieceOps;
     // The term's per-device inputs and outputs.
     SmallVector<Value> termInputs, termOutputs;
@@ -1893,7 +2010,8 @@ private:
                        plan.rewritten.size() - 1 -
                            (lowered.foldBefore ? lowered.before.size() : 0) -
                            (lowered.foldAfter ? lowered.after.size() : 0),
-                       std::move(gluedRuns)};
+                       std::move(gluedRuns),
+                       lowered.glueOutput};
   }
 
   static void reportOperandMismatch(DistributedKernelOp kernel, Type actual,
@@ -2937,6 +3055,43 @@ public:
     return success(ok);
   }
 
+  // Fails, with an error per problem, unless every communication op of the
+  // module (each one spliced from a term) has device ids that agree with its
+  // summary on the program mesh (checkCommunicationIds) and a channel handle
+  // of its own.
+  LogicalResult checkCommunication() {
+    SmallVector<Operation *> communication;
+    module.walk([&](Operation *op) {
+      if (op->hasAttr(kCommunicationAttrName))
+        communication.push_back(op);
+    });
+    if (communication.empty())
+      return success();
+    if (failed(resolveSetup()))
+      return failure();
+    bool ok = true;
+    llvm::DenseMap<int64_t, Operation *> byChannel;
+    for (Operation *op : communication) {
+      if (std::optional<std::string> mismatch =
+              checkCommunicationIds(op, setup->mesh)) {
+        ok = false;
+        op->emitError() << "check-lowered-units: the device ids disagree "
+                           "with the communication summary: "
+                        << *mismatch;
+      }
+      // A missing channel is one of checkCommunicationIds's mismatches.
+      auto channel =
+          op->getAttrOfType<stablehlo::ChannelHandleAttr>("channel_handle");
+      if (channel && !byChannel.try_emplace(channel.getHandle(), op).second) {
+        ok = false;
+        op->emitError() << "check-lowered-units: two communication ops share "
+                           "the channel handle "
+                        << channel.getHandle();
+      }
+    }
+    return success(ok);
+  }
+
 private:
   // The partition id `copy` of `item` reads in the IR: an ordinary kernel's
   // last operand, or the value a term copy's runs read last.
@@ -3400,6 +3555,48 @@ private:
       if (llvm::none_of(priced.cut->pieces, isCollective))
         return false;
       llvm::find_if(mutatedCut()->pieces, isCollective)->form += "(mutated)\n";
+    } else if (mutation == "communication") {
+      auto isCommunication = [](const RecordedPiece &piece) {
+        return piece.kind == RecordedPiece::Kind::Communication;
+      };
+      if (llvm::none_of(priced.cut->pieces, isCommunication))
+        return false;
+      llvm::find_if(mutatedCut()->pieces, isCommunication)->form +=
+          " (mutated)";
+    } else if (mutation == "communication-ids") {
+      auto communication = firstPiece([](Operation *piece) {
+        return piece->hasAttr(kCommunicationAttrName);
+      });
+      if (communication == term.pieces.end() || failed(resolveSetup()))
+        return false;
+      // The whole physical axes the summary names no digit of, so that the
+      // retargeted pair crosses an undeclared axis.
+      CommunicationSummary summary = *readCommunicationSummary(*communication);
+      SmallVector<MeshDigit> axes;
+      for (auto [index, axis] : llvm::enumerate(getPhysicalAxes(setup->mesh)))
+        if (llvm::none_of(summary.digits, [&](const CrossedDigit &crossed) {
+              return crossed.digit.axis == index;
+            }))
+          axes.push_back(MeshDigit{index, 1, (int64_t)axis.getExtent()});
+      if (failed(
+              retargetFirstPairOffSummary(*communication, setup->mesh, axes)))
+        return false;
+    } else if (mutation == "communication-channel") {
+      auto communication = firstPiece([](Operation *piece) {
+        return piece->hasAttr(kCommunicationAttrName);
+      });
+      if (communication == term.pieces.end())
+        return false;
+      stablehlo::ChannelHandleAttr other;
+      module.walk([&](Operation *op) {
+        if (op != *communication && op->hasAttr(kCommunicationAttrName))
+          other =
+              op->getAttrOfType<stablehlo::ChannelHandleAttr>("channel_handle");
+      });
+      if (!other)
+        return false;
+      cast<stablehlo::CollectivePermuteOp>(*communication)
+          .setChannelHandleAttr(other);
     } else if (mutation == "run") {
       auto isPricedRun = [](const RecordedPiece &piece) {
         return piece.kind == RecordedPiece::Kind::Run;
@@ -3440,16 +3637,41 @@ private:
   }
 
   // What differs between `term`'s lowered pieces and a guide run, priced as
-  // local kernels: each collective among them.
+  // local kernels: each collective or communication op among them.
   FailureOr<SmallVector<std::string>>
   compareCollectives(const SplicedTerm &term) {
     SmallVector<std::string> mismatches;
     for (auto [index, piece] : llvm::enumerate(term.pieces))
-      if (isa<DistributedCollectiveOp>(piece))
-        mismatches.push_back("piece " + std::to_string(index) +
-                             " is a collective, in a run priced as local "
-                             "kernels");
+      if (RecordedPiece::Kind kind = kindOf(piece);
+          kind != RecordedPiece::Kind::Run)
+        mismatches.push_back("piece " + std::to_string(index) + " is a " +
+                             describeKind(kind) +
+                             ", in a run priced as local kernels");
     return mismatches;
+  }
+
+  // The kind of a lowered piece: a run kernel, a collective or a
+  // communication op.
+  static RecordedPiece::Kind kindOf(Operation *piece) {
+    if (isa<DistributedKernelOp>(piece))
+      return RecordedPiece::Kind::Run;
+    if (isa<DistributedCollectiveOp>(piece))
+      return RecordedPiece::Kind::Collective;
+    assert(piece->hasAttr(kCommunicationAttrName) &&
+           "a term's pieces are runs, collectives and communication ops");
+    return RecordedPiece::Kind::Communication;
+  }
+
+  static std::string describeKind(RecordedPiece::Kind kind) {
+    switch (kind) {
+    case RecordedPiece::Kind::Run:
+      return "run";
+    case RecordedPiece::Kind::Collective:
+      return "collective";
+    case RecordedPiece::Kind::Communication:
+      return "communication op";
+    }
+    llvm_unreachable("unknown piece kind");
   }
 
   // What differs between `term`'s lowered pieces and `priced`.
@@ -3472,13 +3694,16 @@ private:
          llvm::enumerate(term.pieces, pricedPieces)) {
       std::string name = "piece " + std::to_string(index);
       auto kernel = dyn_cast<DistributedKernelOp>(piece);
-      bool isRun = pricedPiece.kind == RecordedPiece::Kind::Run;
-      if (bool(kernel) != isRun) {
-        mismatches.push_back(name + " is a " + (kernel ? "run" : "collective") +
-                             ", priced a " + (isRun ? "run" : "collective"));
+      RecordedPiece::Kind kind = kindOf(piece);
+      if (kind != pricedPiece.kind) {
+        mismatches.push_back(name + " is a " + describeKind(kind) +
+                             ", priced a " + describeKind(pricedPiece.kind));
         continue;
       }
       std::optional<SmallVector<RecordedRead>> reads = readsOf(term, index);
+      if (reads)
+        for (RecordedRead &read : *reads)
+          read = translateGluedRead(read, term.glueOutput);
       if (!reads)
         mismatches.push_back(name + " reads a value from outside its term");
       else if (!llvm::equal(*reads, pricedPiece.reads))
@@ -3511,6 +3736,13 @@ private:
                                       "more than reshapes and transposes");
         continue;
       }
+      if (kind == RecordedPiece::Kind::Communication) {
+        std::string form = describeCommunication(piece);
+        if (form != pricedPiece.form)
+          mismatches.push_back(name + " is " + form + ", priced " +
+                               pricedPiece.form);
+        continue;
+      }
       FailureOr<std::string> form =
           kernel ? textKeyOf(kernel)
                  : normalFormOf(cast<DistributedCollectiveOp>(piece));
@@ -3524,6 +3756,9 @@ private:
     }
     std::optional<SmallVector<RecordedRead>> outputs =
         sourcesOf(term, term.outputs, term.pieces.size());
+    if (outputs)
+      for (RecordedRead &output : *outputs)
+        output = translateGluedRead(output, term.glueOutput);
     if (!outputs)
       mismatches.push_back("an output is a value from outside its term");
     else if (!llvm::equal(*outputs, priced.cut->outputs))
@@ -3578,11 +3813,12 @@ private:
                                                    size_t index) {
     Operation *piece = term.pieces[index];
     auto kernel = dyn_cast<DistributedKernelOp>(piece);
-    Value collectiveInput =
-        kernel ? Value()
-               : cast<DistributedCollectiveOp>(piece).getInputObject();
-    ValueRange operands = kernel ? ValueRange(kernel.getArguments())
-                                 : ValueRange(collectiveInput);
+    auto collective = dyn_cast<DistributedCollectiveOp>(piece);
+    Value collectiveInput = collective ? collective.getInputObject() : Value();
+    // A communication op reads its operands.
+    ValueRange operands = kernel       ? ValueRange(kernel.getArguments())
+                          : collective ? ValueRange(collectiveInput)
+                                       : piece->getOperands();
     std::optional<SmallVector<RecordedRead>> reads =
         sourcesOf(term, operands, index);
     if (!reads)
@@ -3694,15 +3930,18 @@ struct PerDeviceLoweringPass
     }
     for (StringRef mutation : mutations)
       if (!llvm::is_contained({"lowering", "assignment", "reads", "pieces",
-                               "outputs", "kind", "collective", "run", "glued",
-                               "outside", "skip", "chunk-assignment",
-                               "chunk-count", "chunk-swap", "chunk-partition",
-                               "chunk-late-edge"},
+                               "outputs", "kind", "collective", "communication",
+                               "communication-ids", "communication-channel",
+                               "run", "glued", "outside", "skip",
+                               "chunk-assignment", "chunk-count", "chunk-swap",
+                               "chunk-partition", "chunk-late-edge"},
                               mutation)) {
         emitError(getOperation().getLoc())
             << "distributed-per-device-lowering: mutate-lowered-units lists "
                "`lowering`, `assignment`, `reads`, `pieces`, `outputs`, "
-               "`kind`, `collective`, `run`, `glued`, `outside`, `skip`, "
+               "`kind`, `collective`, `communication`, `communication-ids`, "
+               "`communication-channel`, "
+               "`run`, `glued`, `outside`, `skip`, "
                "`chunk-assignment`, `chunk-count`, `chunk-swap`, "
                "`chunk-partition` and `chunk-late-edge`, not `"
             << mutation << "`";
@@ -3768,13 +4007,15 @@ struct PerDeviceLoweringPass
     CheckCounts counts;
     LoweredUnitsCheck check(getOperation(), mutations);
     LogicalResult checked = check.run(spliced, expanded, record, counts);
+    LogicalResult communicationChecked = check.checkCommunication();
     LogicalResult chunksChecked =
         check.runChunks(expanded, rewriter.getChunkJoins(), counts);
     numTermsChecked += counts.termsChecked;
     numTermsCollectivesOnly += counts.termsCollectivesOnly;
     numUnitsSkipped += counts.unitsSkipped;
     numChunkItemsChecked += counts.chunkItemsChecked;
-    if (failed(checked) || failed(chunksChecked))
+    if (failed(checked) || failed(communicationChecked) ||
+        failed(chunksChecked))
       return signalPassFailure();
     // distributed-report-lowered-units counts what fusion did to the spliced
     // collectives.
