@@ -128,6 +128,20 @@ describeEdgeMismatch(const std::optional<CollectivePart> &cached,
   return describeCollectiveMismatch(*cached, *fresh);
 }
 
+// describeKernelMismatch, plus the touched bytes the entry keeps for the
+// events.
+SmallVector<std::string> describeKernelEntryMismatch(const KernelPart &cached,
+                                                     const KernelPart &fresh) {
+  SmallVector<std::string> mismatches = describeKernelMismatch(cached, fresh);
+  if (cached.touchedBytes != fresh.touchedBytes)
+    mismatches.push_back(
+        "touched bytes: cached " +
+        (cached.touchedBytes ? std::to_string(*cached.touchedBytes) : "none") +
+        ", fresh " +
+        (fresh.touchedBytes ? std::to_string(*fresh.touchedBytes) : "none"));
+  return mismatches;
+}
+
 // Whether readEdgePart normalized `part`: it leaves the normal form empty only
 // for a reduction the per-device lowering can't carry, which is unplannable at
 // every link setting.
@@ -261,7 +275,7 @@ PartCache::lookupKernel(size_t index, const Placement &placement,
         return readKernelPart(kernel.op, kernel.multiplicity, resolve,
                               prepared.setup.mesh, &query, &kernel.fingerprint);
       },
-      reuse, describeKernelMismatch);
+      reuse, describeKernelEntryMismatch);
 }
 
 FailureOr<PartCache::Lookup<std::optional<CollectivePart>>>

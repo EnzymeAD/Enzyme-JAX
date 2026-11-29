@@ -79,6 +79,12 @@ struct KernelPart {
   std::string canonicalSlots;
   // Empty until priced.
   KernelCost cost;
+  // The per-device bytes of the kernel's operands and results: their local
+  // types under `assignment`, with the element types of its body's arguments
+  // and yielded values, as partsToJson reads them. Set when the kernel is
+  // priced with a latency, so that events built from a cached part don't
+  // recompute it; none when a local type isn't static.
+  std::optional<double> touchedBytes;
 };
 
 // One edge collective at a leaf that is not an identity: its layouts differ, or

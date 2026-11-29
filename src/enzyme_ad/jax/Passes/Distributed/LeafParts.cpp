@@ -7,6 +7,7 @@
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/CollectiveDecomposer.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/ComputeCost.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
@@ -186,6 +187,28 @@ FailureOr<KernelPart> partOfReading(const KernelReading &reading,
   return part;
 }
 
+// KernelPart::touchedBytes of `part`.
+std::optional<double> touchedBytesOf(const KernelPart &part) {
+  DistributedKernelOp kernel = part.kernel;
+  Block &body = kernel.getBody().front();
+  double bytes = 0;
+  auto add = [&](ArrayRef<TensorAssignment> assignments, ValueRange values) {
+    for (auto [assignment, value] : llvm::zip_equal(assignments, values)) {
+      std::optional<double> tensorBytes = staticTensorBytes(getLocalType(
+          assignment,
+          cast<RankedTensorType>(value.getType()).getElementType()));
+      if (!tensorBytes)
+        return false;
+      bytes += *tensorBytes;
+    }
+    return true;
+  };
+  if (!add(part.assignment.inputs, body.getArguments()) ||
+      !add(part.assignment.outputs, body.getTerminator()->getOperands()))
+    return std::nullopt;
+  return bytes;
+}
+
 } // namespace
 
 FailureOr<KernelPart> readKernelPart(DistributedKernelOp kernel,
@@ -198,8 +221,11 @@ FailureOr<KernelPart> readKernelPart(DistributedKernelOp kernel,
   if (failed(reading))
     return failure();
   FailureOr<KernelPart> part = partOfReading(*reading, multiplicity);
-  if (succeeded(part) && query)
-    part->cost = query->price(kernel, *reading, fingerprint);
+  if (failed(part) || !query)
+    return part;
+  part->cost = query->price(kernel, *reading, fingerprint);
+  if (part->cost.latency)
+    part->touchedBytes = touchedBytesOf(*part);
   return part;
 }
 

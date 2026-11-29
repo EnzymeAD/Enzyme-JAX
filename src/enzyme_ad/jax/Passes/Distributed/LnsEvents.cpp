@@ -1,9 +1,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
-#include "src/enzyme_ad/jax/Dialect/Distributed/ComputeCost.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
-#include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LogicalAxisOverlap.h"
@@ -455,7 +453,8 @@ private:
     if (!part.cost.latency)
       return "kernel at " + mlir::debugString(part.kernel->getLoc()) +
              " can't be priced: " + part.cost.rejection;
-    double bytes = touchedBytes(part);
+    assert(part.touchedBytes && "a kernel's local types are static and sized");
+    double bytes = *part.touchedBytes;
     if (!part.cost.unit) {
       addOutputs(step, {addEvent(index, std::nullopt,
                                  KernelEvent{*part.cost.latency, bytes,
@@ -568,27 +567,6 @@ private:
     addOutputs(step,
                addChain(index, std::nullopt, part.steps, std::move(inputs)));
     return std::nullopt;
-  }
-
-  // The per-device bytes of the kernel's operands and results: their local
-  // types under the kernel's tensor assignments, with the element types of its
-  // body's arguments and yielded values, as partsToJson reads them.
-  static double touchedBytes(const KernelPart &part) {
-    DistributedKernelOp kernel = part.kernel;
-    Block &body = kernel.getBody().front();
-    double bytes = 0;
-    auto add = [&](ArrayRef<TensorAssignment> assignments, ValueRange values) {
-      for (auto [assignment, value] : llvm::zip_equal(assignments, values)) {
-        std::optional<double> tensorBytes = staticTensorBytes(getLocalType(
-            assignment,
-            cast<RankedTensorType>(value.getType()).getElementType()));
-        assert(tensorBytes && "a kernel's local types are static and sized");
-        bytes += *tensorBytes;
-      }
-    };
-    add(part.assignment.inputs, body.getArguments());
-    add(part.assignment.outputs, body.getTerminator()->getOperands());
-    return bytes;
   }
 
   const ProgramOrder &order;
