@@ -57,9 +57,23 @@ def ImportDistributedOperatorsPass
         order, with no compare type or the elements' natural one, as JAX's
         jnp.sort of integers writes it. Float sorts are declined until the
         sort base cases order NaNs and signed zeros as JAX does.
-    An op that resembles a kind but fails a condition (any other
-    stablehlo.sort) is warned about, naming the condition, and left as it
-    is.
+      - a prefix-sum stablehlo.reduce_window, as JAX's cumsum on CPU and
+        Reactant's accumulate write it, as an add scan: one operand, an add
+        body and a zero init, a window of the whole extent N along one
+        dimension and 1 elsewhere, padding (N - 1, 0) there ((0, N - 1) for
+        a reverse scan) and 0 elsewhere, and strides and dilations of 1.
+      - a chlo.scan, as JAX's cumsum on GPU writes it, as an add scan: one
+        input and one zero init, a body returning the sum of its input and
+        carry as both, and an unused carry. `is_reverse` is a reverse scan.
+        Matching it here keeps chlo-legalize-to-stablehlo from turning it
+        into a sequential while loop.
+    An op that resembles a kind but fails a condition is warned about,
+    naming the condition, and left as it is: any other stablehlo.sort, a
+    chlo.scan of several inputs or whose body adds its input and carry, and
+    a reduce_window with an add body whose window spans a whole dimension
+    padded along it. Other ops stay silent: cumprod's, cummax's and
+    cummin's scans and reduce_windows, and a full window without padding,
+    which is a reduction such as a global pool.
 
     Rejected with a diagnostic: a declined tag whose decomposition has no
     body or more than one block, which can't be cloned in place.

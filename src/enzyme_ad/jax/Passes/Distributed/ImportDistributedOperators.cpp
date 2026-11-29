@@ -15,10 +15,12 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/SymbolTable.h"
 #include "stablehlo/dialect/ChloOps.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/MathExtras.h"
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
@@ -582,6 +584,159 @@ std::optional<Reading> matchSort(stablehlo::SortOp op) {
                getSortParams(op.getContext(), *descending, /*flipCount=*/0)});
 }
 
+// The add of `block`'s two arguments, in either order, when that add is the
+// block's only op besides its terminator.
+stablehlo::AddOp getAddOfArguments(Block &block) {
+  if (block.getNumArguments() != 2 || !llvm::hasNItems(block, 2))
+    return {};
+  auto add = dyn_cast<stablehlo::AddOp>(block.front());
+  if (!add)
+    return {};
+  Value first = block.getArgument(0), second = block.getArgument(1);
+  if ((add.getLhs() == first && add.getRhs() == second) ||
+      (add.getLhs() == second && add.getRhs() == first))
+    return add;
+  return {};
+}
+
+// Whether `value` is a splat constant equal to zero, the add identity (-0.0
+// included, as JAX's own check `val == 0` takes it), or a broadcast_in_dim of
+// one as JAX writes a reduction's init.
+bool isZeroConstant(Value value) {
+  if (auto broadcast = value.getDefiningOp<stablehlo::BroadcastInDimOp>())
+    value = broadcast.getOperand();
+  DenseElementsAttr constant;
+  if (!matchPattern(value, m_Constant(&constant)) || !constant.isSplat())
+    return false;
+  Type element = constant.getElementType();
+  if (isa<IntegerType>(element))
+    return constant.getSplatValue<APInt>().isZero();
+  if (isa<FloatType>(element))
+    return constant.getSplatValue<APFloat>().isZero();
+  auto complex = constant.getSplatValue<mlir::Complex<APFloat>>();
+  return complex.real().isZero() && complex.imag().isZero();
+}
+
+// A prefix-sum reduce_window as an add scan. Taken when it has:
+//   - one operand, an add body and a zero init;
+//   - a result of the operand's type, so no promotion of the elements;
+//   - a window of the whole extent N along one dimension d and 1 elsewhere;
+//   - padding (N - 1, 0) along d ((0, N - 1) for a reverse scan), 0 elsewhere;
+//   - strides and dilations of 1.
+// It is a near-miss when it has one operand, an add body, and a window that
+// spans a whole dimension of extent above 1 with some padding there. Any
+// other is silent: in particular a full window without padding along it is
+// a reduction, such as a global sum or average pool.
+std::optional<Reading> matchReduceWindow(stablehlo::ReduceWindowOp op) {
+  if (op.getInputs().size() != 1 || !getAddOfArguments(op.getBody().front()))
+    return std::nullopt;
+  Value data = op.getInputs().front();
+  auto dataType = cast<RankedTensorType>(data.getType());
+  if (!dataType.hasStaticShape())
+    return std::nullopt;
+  ArrayRef<int64_t> shape = dataType.getShape();
+  ArrayRef<int64_t> window = op.getWindowDimensions();
+  // The padding as (low, high) per dimension; absent, it is all 0.
+  SmallVector<int64_t> padding(2 * dataType.getRank(), 0);
+  if (std::optional<DenseIntElementsAttr> attr = op.getPadding())
+    padding = llvm::to_vector(attr->getValues<int64_t>());
+  std::optional<int64_t> scanned;
+  for (int64_t dimension = 0; dimension < dataType.getRank() && !scanned;
+       ++dimension)
+    if (shape[dimension] > 1 && window[dimension] == shape[dimension] &&
+        (padding[2 * dimension] != 0 || padding[2 * dimension + 1] != 0))
+      scanned = dimension;
+  if (!scanned)
+    return std::nullopt;
+  int64_t dimension = *scanned;
+  int64_t extent = shape[dimension];
+
+  for (int64_t other = 0; other < dataType.getRank(); ++other)
+    if (other != dimension && window[other] != 1)
+      return decline(Twine("its window spans dimension ") + Twine(dimension) +
+                     " and has extent " + Twine(window[other]) +
+                     " along dimension " + Twine(other) + ", expected 1");
+  auto allOnes = [](std::optional<ArrayRef<int64_t>> values) {
+    return !values || llvm::all_of(*values, [](int64_t v) { return v == 1; });
+  };
+  if (!allOnes(op.getWindowStrides()) || !allOnes(op.getBaseDilations()) ||
+      !allOnes(op.getWindowDilations()))
+    return decline("its strides and dilations are not all 1");
+
+  bool reverse = padding[2 * dimension] == 0;
+  for (int64_t other = 0; other < dataType.getRank(); ++other) {
+    int64_t low = padding[2 * other], high = padding[2 * other + 1];
+    bool expected = other == dimension ? (low == extent - 1 && high == 0) ||
+                                             (low == 0 && high == extent - 1)
+                                       : low == 0 && high == 0;
+    if (!expected)
+      return decline(Twine("its padding along dimension ") + Twine(other) +
+                     " is (" + Twine(low) + ", " + Twine(high) +
+                     "), expected (" + Twine(extent - 1) + ", 0) or (0, " +
+                     Twine(extent - 1) + ") along dimension " +
+                     Twine(dimension) + ", and 0 elsewhere");
+  }
+  // With the window, padding, strides and dilations above, the result has
+  // the operand's shape, so a type that differs promotes the elements.
+  if (op.getResult(0).getType() != dataType)
+    return decline("its result type differs from its operand's, so it "
+                   "promotes the elements");
+  if (!isZeroConstant(op.getInitValues().front()))
+    return decline("its init is not a zero constant");
+  if (std::optional<std::string> problem =
+          checkScanElements(dataType.getElementType()))
+    return decline(*problem);
+  TermRequest request{"scan",
+                      data,
+                      Value(),
+                      {dimension},
+                      getScanParams(op.getContext(), /*affine=*/false,
+                                    /*exclusive=*/false)};
+  request.reverse = reverse;
+  return take(std::move(request));
+}
+
+// A chlo.scan as an add scan: one input and one zero init, a body that
+// returns the sum of its input and carry as both its output and its carry,
+// and an unused carry result. `is_reverse` is a reverse scan. A scan of
+// several inputs or whose body adds its input and carry is a near-miss; one
+// of one input with any other body (a cumprod, cummax or cummin) is silent.
+std::optional<Reading> matchChloScan(chlo::ScanOp op) {
+  if (op.getInputs().size() != 1)
+    return decline(Twine("it scans ") + Twine(op.getInputs().size()) +
+                   " inputs, and the scan kind has one");
+  Block &body = op.getBody().front();
+  stablehlo::AddOp add = getAddOfArguments(body);
+  if (!add)
+    return std::nullopt;
+  Operation *terminator = body.getTerminator();
+  if (terminator->getNumOperands() != 2 || terminator->getOperand(0) != add ||
+      terminator->getOperand(1) != add)
+    return decline("its body doesn't return the sum of its input and carry "
+                   "as both output and carry");
+  if (!op.getCarries().front().use_empty())
+    return decline("its carry result is used");
+  if (!isZeroConstant(op.getInits().front()))
+    return decline("its init is not a zero constant");
+  Value data = op.getInputs().front();
+  auto dataType = cast<RankedTensorType>(data.getType());
+  if (!dataType.hasStaticShape() ||
+      data.getType() != op.getOutputs().front().getType())
+    return decline("its input and output are one statically shaped tensor "
+                   "type");
+  if (std::optional<std::string> problem =
+          checkScanElements(dataType.getElementType()))
+    return decline(*problem);
+  TermRequest request{"scan",
+                      data,
+                      Value(),
+                      {static_cast<int64_t>(op.getDimension())},
+                      getScanParams(op.getContext(), /*affine=*/false,
+                                    /*exclusive=*/false)};
+  request.reverse = op.getIsReverse();
+  return take(std::move(request));
+}
+
 //===----------------------------------------------------------------------===//
 // The pass
 //===----------------------------------------------------------------------===//
@@ -667,18 +822,28 @@ LogicalResult importTags(ModuleOp module) {
 // Runs after importTags, so it also sees the decompositions of declined tags
 // (inlined in place) but not those of imported tags (erased).
 void importMatches(ModuleOp module) {
-  SmallVector<stablehlo::SortOp> sorts;
-  module.walk([&](stablehlo::SortOp op) { sorts.push_back(op); });
-  for (stablehlo::SortOp op : sorts) {
-    std::optional<Reading> reading = matchSort(op);
+  SmallVector<Operation *> candidates;
+  module.walk([&](Operation *op) {
+    if (isa<stablehlo::SortOp, stablehlo::ReduceWindowOp, chlo::ScanOp>(op))
+      candidates.push_back(op);
+  });
+  for (Operation *op : candidates) {
+    std::optional<Reading> reading =
+        llvm::TypeSwitch<Operation *, std::optional<Reading>>(op)
+            .Case([](stablehlo::SortOp sort) { return matchSort(sort); })
+            .Case([](stablehlo::ReduceWindowOp window) {
+              return matchReduceWindow(window);
+            })
+            .Case([](chlo::ScanOp scan) { return matchChloScan(scan); });
     if (!reading)
       continue;
     if (reading->request) {
       replaceWithTerm(op, *reading->request);
       continue;
     }
-    op.emitWarning() << "not imported as a distributed sort: "
-                     << reading->declineReason;
+    StringRef kind = isa<stablehlo::SortOp>(op) ? "sort" : "scan";
+    op->emitWarning() << "not imported as a distributed " << kind << ": "
+                      << reading->declineReason;
   }
 }
 

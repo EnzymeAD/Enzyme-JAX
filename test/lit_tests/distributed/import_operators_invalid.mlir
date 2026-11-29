@@ -127,3 +127,264 @@ func.func @negative_sort_composed_comparator(%arg0: tensor<16xi32>) -> tensor<16
   }) : (tensor<16xi32>) -> tensor<16xi32>
   return %0 : tensor<16xi32>
 }
+
+// -----
+
+// A full window whose padding is neither a prefix's nor a suffix's.
+// CHECK-LABEL: func.func @negative_cumsum_padding
+// CHECK: stablehlo.reduce_window
+// CHECK-NOT: distributed.Term
+func.func @negative_cumsum_padding(%arg0: tensor<16xf32>) -> tensor<16xf32> {
+  %cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  %init = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<f32>
+  // expected-warning @+1 {{not imported as a distributed scan: its padding along dimension 0 is (14, 1), expected (15, 0) or (0, 15) along dimension 0, and 0 elsewhere}}
+  %0 = "stablehlo.reduce_window"(%arg0, %init) <{base_dilations = array<i64: 1>, padding = dense<[[14, 1]]> : tensor<1x2xi64>, window_dilations = array<i64: 1>, window_dimensions = array<i64: 16>, window_strides = array<i64: 1>}> ({
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<16xf32>, tensor<f32>) -> tensor<16xf32>
+  return %0 : tensor<16xf32>
+}
+
+// -----
+
+// A full window with a stride of 2.
+// CHECK-LABEL: func.func @negative_cumsum_stride
+// CHECK: stablehlo.reduce_window
+// CHECK-NOT: distributed.Term
+func.func @negative_cumsum_stride(%arg0: tensor<16xf32>) -> tensor<8xf32> {
+  %cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  %init = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<f32>
+  // expected-warning @+1 {{its strides and dilations are not all 1}}
+  %0 = "stablehlo.reduce_window"(%arg0, %init) <{base_dilations = array<i64: 1>, padding = dense<[[15, 0]]> : tensor<1x2xi64>, window_dilations = array<i64: 1>, window_dimensions = array<i64: 16>, window_strides = array<i64: 2>}> ({
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<16xf32>, tensor<f32>) -> tensor<8xf32>
+  return %0 : tensor<8xf32>
+}
+
+// -----
+
+// A full window along one dimension that also spans two elements of another.
+// CHECK-LABEL: func.func @negative_cumsum_box
+// CHECK: stablehlo.reduce_window
+// CHECK-NOT: distributed.Term
+func.func @negative_cumsum_box(%arg0: tensor<4x16xf32>) -> tensor<4x16xf32> {
+  %cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  %init = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<f32>
+  // expected-warning @+1 {{its window spans dimension 1 and has extent 2 along dimension 0, expected 1}}
+  %0 = "stablehlo.reduce_window"(%arg0, %init) <{base_dilations = array<i64: 1, 1>, padding = dense<[[1, 0], [15, 0]]> : tensor<2x2xi64>, window_dilations = array<i64: 1, 1>, window_dimensions = array<i64: 2, 16>, window_strides = array<i64: 1, 1>}> ({
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<4x16xf32>, tensor<f32>) -> tensor<4x16xf32>
+  return %0 : tensor<4x16xf32>
+}
+
+// -----
+
+// A prefix sum from a nonzero init.
+// CHECK-LABEL: func.func @negative_cumsum_init
+// CHECK: stablehlo.reduce_window
+// CHECK-NOT: distributed.Term
+func.func @negative_cumsum_init(%arg0: tensor<16xf32>) -> tensor<16xf32> {
+  %init = stablehlo.constant dense<1.000000e+00> : tensor<f32>
+  // expected-warning @+1 {{its init is not a zero constant}}
+  %0 = "stablehlo.reduce_window"(%arg0, %init) <{base_dilations = array<i64: 1>, padding = dense<[[15, 0]]> : tensor<1x2xi64>, window_dilations = array<i64: 1>, window_dimensions = array<i64: 16>, window_strides = array<i64: 1>}> ({
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<16xf32>, tensor<f32>) -> tensor<16xf32>
+  return %0 : tensor<16xf32>
+}
+
+// -----
+
+// JAX's cumprod, a mul reduce_window, doesn't resemble a scan: no warning.
+// CHECK-LABEL: func.func @negative_cumprod_silent
+// CHECK: stablehlo.reduce_window
+// CHECK-NOT: distributed.Term
+func.func @negative_cumprod_silent(%arg0: tensor<16xf32>) -> tensor<16xf32> {
+  %init = stablehlo.constant dense<1.000000e+00> : tensor<f32>
+  %0 = "stablehlo.reduce_window"(%arg0, %init) <{base_dilations = array<i64: 1>, padding = dense<[[15, 0]]> : tensor<1x2xi64>, window_dilations = array<i64: 1>, window_dimensions = array<i64: 16>, window_strides = array<i64: 1>}> ({
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.multiply %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<16xf32>, tensor<f32>) -> tensor<16xf32>
+  return %0 : tensor<16xf32>
+}
+
+// -----
+
+// JAX's cummax, a max reduce_window, doesn't resemble a scan: no warning.
+// CHECK-LABEL: func.func @negative_cummax_silent
+// CHECK: stablehlo.reduce_window
+// CHECK-NOT: distributed.Term
+func.func @negative_cummax_silent(%arg0: tensor<16xf32>) -> tensor<16xf32> {
+  %cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  %init = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<f32>
+  %0 = "stablehlo.reduce_window"(%arg0, %init) <{base_dilations = array<i64: 1>, padding = dense<[[15, 0]]> : tensor<1x2xi64>, window_dilations = array<i64: 1>, window_dimensions = array<i64: 16>, window_strides = array<i64: 1>}> ({
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.maximum %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<16xf32>, tensor<f32>) -> tensor<16xf32>
+  return %0 : tensor<16xf32>
+}
+
+// -----
+
+// A sliding-window sum whose window spans no whole dimension: no warning.
+// CHECK-LABEL: func.func @negative_window_sum_silent
+// CHECK: stablehlo.reduce_window
+// CHECK-NOT: distributed.Term
+func.func @negative_window_sum_silent(%arg0: tensor<16xf32>) -> tensor<16xf32> {
+  %cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  %init = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<f32>
+  %0 = "stablehlo.reduce_window"(%arg0, %init) <{base_dilations = array<i64: 1>, padding = dense<[[1, 1]]> : tensor<1x2xi64>, window_dilations = array<i64: 1>, window_dimensions = array<i64: 3>, window_strides = array<i64: 1>}> ({
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<16xf32>, tensor<f32>) -> tensor<16xf32>
+  return %0 : tensor<16xf32>
+}
+
+// -----
+
+// A chlo.scan whose carry, the total, is used.
+// CHECK-LABEL: func.func @negative_chlo_scan_carry_used
+// CHECK: chlo.scan
+// CHECK-NOT: distributed.Term
+func.func @negative_chlo_scan_carry_used(%arg0: tensor<16xf32>) -> (tensor<16xf32>, tensor<f32>) {
+  %cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  %0 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<f32>
+  // expected-warning @+1 {{not imported as a distributed scan: its carry result is used}}
+  %1:2 = chlo.scan(%arg0) inits (%0) dimension=0 attributes {is_associative = true, is_reverse = false} {
+  ^bb0(%input: tensor<f32>, %carry: tensor<f32>):
+    %2 = stablehlo.add %input, %carry : tensor<f32>
+    stablehlo.return %2, %2 : tensor<f32>, tensor<f32>
+  } : (tensor<16xf32>, tensor<f32>) -> (tensor<16xf32>, tensor<f32>)
+  return %1#0, %1#1 : tensor<16xf32>, tensor<f32>
+}
+
+// -----
+
+// A chlo.scan from a nonzero init.
+// CHECK-LABEL: func.func @negative_chlo_scan_init
+// CHECK: chlo.scan
+// CHECK-NOT: distributed.Term
+func.func @negative_chlo_scan_init(%arg0: tensor<16xf32>) -> tensor<16xf32> {
+  %cst = stablehlo.constant dense<1.000000e+00> : tensor<f32>
+  %0 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<f32>
+  // expected-warning @+1 {{its init is not a zero constant}}
+  %1:2 = chlo.scan(%arg0) inits (%0) dimension=0 attributes {is_associative = true, is_reverse = false} {
+  ^bb0(%input: tensor<f32>, %carry: tensor<f32>):
+    %2 = stablehlo.add %input, %carry : tensor<f32>
+    stablehlo.return %2, %2 : tensor<f32>, tensor<f32>
+  } : (tensor<16xf32>, tensor<f32>) -> (tensor<16xf32>, tensor<f32>)
+  return %1#0 : tensor<16xf32>
+}
+
+// -----
+
+// A chlo.scan whose body returns its input as the carry.
+// CHECK-LABEL: func.func @negative_chlo_scan_body
+// CHECK: chlo.scan
+// CHECK-NOT: distributed.Term
+func.func @negative_chlo_scan_body(%arg0: tensor<16xf32>) -> tensor<16xf32> {
+  %cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  %0 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<f32>
+  // expected-warning @+1 {{its body doesn't return the sum of its input and carry as both output and carry}}
+  %1:2 = chlo.scan(%arg0) inits (%0) dimension=0 attributes {is_associative = true, is_reverse = false} {
+  ^bb0(%input: tensor<f32>, %carry: tensor<f32>):
+    %2 = stablehlo.add %input, %carry : tensor<f32>
+    stablehlo.return %2, %input : tensor<f32>, tensor<f32>
+  } : (tensor<16xf32>, tensor<f32>) -> (tensor<16xf32>, tensor<f32>)
+  return %1#0 : tensor<16xf32>
+}
+
+// -----
+
+// A chlo.scan of two inputs.
+// CHECK-LABEL: func.func @negative_chlo_scan_two_inputs
+// CHECK: chlo.scan
+// CHECK-NOT: distributed.Term
+func.func @negative_chlo_scan_two_inputs(%arg0: tensor<16xf32>, %arg1: tensor<16xf32>) -> tensor<16xf32> {
+  %cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  // expected-warning @+1 {{not imported as a distributed scan: it scans 2 inputs, and the scan kind has one}}
+  %1:4 = chlo.scan(%arg0, %arg1) inits (%cst, %cst) dimension=0 attributes {is_associative = true, is_reverse = false} {
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>, %c: tensor<f32>, %d: tensor<f32>):
+    %2 = stablehlo.add %a, %c : tensor<f32>
+    %3 = stablehlo.add %b, %d : tensor<f32>
+    stablehlo.return %2, %3, %2, %3 : tensor<f32>, tensor<f32>, tensor<f32>, tensor<f32>
+  } : (tensor<16xf32>, tensor<16xf32>, tensor<f32>, tensor<f32>) -> (tensor<16xf32>, tensor<16xf32>, tensor<f32>, tensor<f32>)
+  return %1#0 : tensor<16xf32>
+}
+
+// -----
+
+// A chlo.scan of a dynamically shaped tensor.
+// CHECK-LABEL: func.func @negative_chlo_scan_dynamic
+// CHECK: chlo.scan
+// CHECK-NOT: distributed.Term
+func.func @negative_chlo_scan_dynamic(%arg0: tensor<?xf32>) -> tensor<?xf32> {
+  %cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  // expected-warning @+1 {{its input and output are one statically shaped tensor type}}
+  %1:2 = chlo.scan(%arg0) inits (%cst) dimension=0 attributes {is_associative = true, is_reverse = false} {
+  ^bb0(%input: tensor<f32>, %carry: tensor<f32>):
+    %2 = stablehlo.add %input, %carry : tensor<f32>
+    stablehlo.return %2, %2 : tensor<f32>, tensor<f32>
+  } : (tensor<?xf32>, tensor<f32>) -> (tensor<?xf32>, tensor<f32>)
+  return %1#0 : tensor<?xf32>
+}
+
+// -----
+
+// A cumsum that promotes bf16 data through an f32 init and body: the term
+// would change the element type, so it is a near-miss.
+// CHECK-LABEL: func.func @negative_cumsum_promoting
+// CHECK: stablehlo.reduce_window
+// CHECK-NOT: distributed.Term
+func.func @negative_cumsum_promoting(%arg0: tensor<16xbf16>) -> tensor<16xf32> {
+  %init = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  // expected-warning @+1 {{not imported as a distributed scan: its result type differs from its operand's, so it promotes the elements}}
+  %0 = "stablehlo.reduce_window"(%arg0, %init) <{padding = dense<[[15, 0]]> : tensor<1x2xi64>, window_dimensions = array<i64: 16>}> ({
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<16xbf16>, tensor<f32>) -> tensor<16xf32>
+  return %0 : tensor<16xf32>
+}
+
+// -----
+
+// A global sum pool, a full window without padding, is a reduction and stays
+// silent.
+// CHECK-LABEL: func.func @negative_global_pool_silent
+// CHECK: stablehlo.reduce_window
+// CHECK-NOT: distributed.Term
+func.func @negative_global_pool_silent(%arg0: tensor<8x7x7x4xf32>) -> tensor<8x1x1x4xf32> {
+  %init = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  %0 = "stablehlo.reduce_window"(%arg0, %init) <{window_dimensions = array<i64: 1, 7, 7, 1>}> ({
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<8x7x7x4xf32>, tensor<f32>) -> tensor<8x1x1x4xf32>
+  return %0 : tensor<8x1x1x4xf32>
+}
+
+// -----
+
+// A chlo.scan whose body multiplies, a cumprod, stays silent.
+// CHECK-LABEL: func.func @negative_chlo_scan_cumprod_silent
+// CHECK: chlo.scan
+// CHECK-NOT: distributed.Term
+func.func @negative_chlo_scan_cumprod_silent(%arg0: tensor<16xf32>) -> tensor<16xf32> {
+  %one = stablehlo.constant dense<1.000000e+00> : tensor<f32>
+  %1:2 = chlo.scan(%arg0) inits (%one) dimension=0 attributes {is_associative = true, is_reverse = false} {
+  ^bb0(%input: tensor<f32>, %carry: tensor<f32>):
+    %2 = stablehlo.multiply %input, %carry : tensor<f32>
+    stablehlo.return %2, %2 : tensor<f32>, tensor<f32>
+  } : (tensor<16xf32>, tensor<f32>) -> (tensor<16xf32>, tensor<f32>)
+  return %1#0 : tensor<16xf32>
+}
