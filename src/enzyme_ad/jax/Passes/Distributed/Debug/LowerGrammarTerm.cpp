@@ -558,7 +558,7 @@ struct LowerGrammarTermPass
     for (Operation &op : loweredTerm->getEmittedOps())
       if (op.hasAttr(kCommunicationAttrName))
         assignFreshChannel(&op);
-    if (failed(checkCommunication(*loweredTerm, mesh, lowered.mesh.digits)))
+    if (failed(checkCommunication(*loweredTerm, mesh, assignment->mesh.digits)))
       return failure();
     func::FuncOp perDevice = loweredTerm->function;
     perDevice->remove();

@@ -99,8 +99,9 @@ void assignFreshChannel(Operation *op);
 // `group`, major first: the device at group coordinate c receives the value of
 // the device at c - offset (mod the group's size), its other digits unchanged.
 // Every device crosses the minor digit; a more major digit only on a carry.
-// With context.emitDeviceIds the op has literal pairs, and otherwise an empty
-// table. Either way it has no channel (assignFreshChannel).
+// With context.emitDeviceIds the op has literal pairs, numbered on the real
+// mesh (getRealAxes) also when context.mesh is a chunk mesh, and otherwise an
+// empty table. Either way it has no channel (assignFreshChannel).
 Value buildShiftPermute(LoweringContext &context, Value value,
                         ArrayRef<MeshDigit> group, int64_t offset);
 

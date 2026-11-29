@@ -397,9 +397,11 @@ Value buildShiftPermute(LoweringContext &context, Value value,
                         ArrayRef<MeshDigit> group, int64_t offset) {
   assert(std::abs(offset) == 1 && "only shifts by one are built");
   assert(!group.empty() && "a shift crosses at least one digit");
-  // TODO: number the devices of a chunk mesh on its real axes.
-  assert(!getChunkAxis(context.mesh) &&
-         "a shift on a chunk mesh is not implemented yet");
+  [[maybe_unused]] std::optional<size_t> chunkAxis = getChunkAxis(context.mesh);
+  assert(llvm::none_of(
+             group,
+             [&](const MeshDigit &digit) { return digit.axis == chunkAxis; }) &&
+         "a term doesn't communicate over its chunk digit");
   MLIRContext *mlirContext = context.builder.getContext();
   int64_t bytes = getStaticBytes(value.getType());
 
@@ -415,7 +417,7 @@ Value buildShiftPermute(LoweringContext &context, Value value,
 
   SmallVector<int64_t> pairs;
   if (context.emitDeviceIds)
-    pairs = buildShiftPairs(group, offset, getPhysicalAxes(context.mesh));
+    pairs = buildShiftPairs(group, offset, getRealAxes(context.mesh));
   auto permute = context.builder.create<stablehlo::CollectivePermuteOp>(
       context.loc, value.getType(), value, makePairs(mlirContext, pairs),
       stablehlo::ChannelHandleAttr());

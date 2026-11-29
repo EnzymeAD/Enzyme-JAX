@@ -23,6 +23,9 @@
 //   reads a held digit it doesn't communicate over only through its decoded
 //   coordinate. So a collective a base case builds may name the chunk axis,
 //   but each of its chunk-axis atoms is a no-op.
+// - A StableHLO communication op holds literal device ids, which its helper
+//   numbers on the real mesh (getRealAxes), so every chunk's copy is the same
+//   op; only its channel, given where each copy is placed, tells them apart.
 //
 // The program's mesh never has the axis: collective planning, the memory
 // account and the search see only real axes.
@@ -54,6 +57,14 @@ FailureOr<OwningOpRef<PhysicalMeshOp>> withChunkAxis(PhysicalMeshOp mesh,
 
 // The index of `mesh`'s chunk axis (its last), or none for a mesh without one.
 std::optional<size_t> getChunkAxis(PhysicalMeshOp mesh);
+
+// The axes of the real mesh behind `mesh`. Device ids that a lowering writes
+// into the program (a permute's pairs) are numbered on these, so each chunk's
+// copy of the op is the same op.
+// - For a chunk mesh (from withChunkAxis): its axes without the chunk axis,
+//   each id stride divided by the chunk axis's extent.
+// - For any other mesh: its own axes.
+SmallVector<PhysicalCommAxisType> getRealAxes(PhysicalMeshOp mesh);
 
 // The digit a term's chunk holds: per tensor position, the place of the chunk
 // digit, or none for a tensor that doesn't carry it (it is read whole by every

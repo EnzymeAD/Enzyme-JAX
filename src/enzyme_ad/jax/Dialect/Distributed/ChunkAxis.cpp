@@ -67,6 +67,24 @@ std::optional<size_t> getChunkAxis(PhysicalMeshOp mesh) {
   return mesh.getAxesAttr().size() - 1;
 }
 
+SmallVector<PhysicalCommAxisType> getRealAxes(PhysicalMeshOp mesh) {
+  SmallVector<PhysicalCommAxisType> axes = getPhysicalAxes(mesh);
+  std::optional<size_t> chunkAxis = getChunkAxis(mesh);
+  if (!chunkAxis)
+    return axes;
+  int64_t extent = axes[*chunkAxis].getExtent();
+  assert(axes[*chunkAxis].getIdStride() == 1 &&
+         "withChunkAxis appends the chunk axis at id stride 1");
+  axes.pop_back();
+  for (PhysicalCommAxisType &axis : axes) {
+    assert(axis.getIdStride() % extent == 0 &&
+           "withChunkAxis multiplies the real axes' id strides by its extent");
+    axis = PhysicalCommAxisType::get(mesh.getContext(), axis.getExtent(),
+                                     axis.getIdStride() / extent);
+  }
+  return axes;
+}
+
 TermAssignment chunkTermAssignment(const TermAssignment &assignment,
                                    const TermChunk &chunk, size_t chunkAxis) {
   TermAssignment chunked = assignment;

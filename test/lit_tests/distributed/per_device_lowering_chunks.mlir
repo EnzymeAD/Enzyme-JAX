@@ -14,7 +14,7 @@
 //   after what it reads.
 // No chunk attribute is left. check-lowered-units (the CHECKED run) finds
 // every case's copies lowered as its sub-events.
-// CHECKED-COUNT-16: (S) {{[1-9][0-9]*}} chunk-items-checked
+// CHECKED-COUNT-18: (S) {{[1-9][0-9]*}} chunk-items-checked
 //
 // Every case is on a mesh of 2 devices. Most chain kernels adding or
 // multiplying a tensor by itself and an all-gather edge. The tensor is 2x8;
@@ -821,4 +821,85 @@ module @chained_edges {
   %h_f = distributed.Collective %ea : tensor<1x1xf32> on %mesh_out : <16> to tensor<1x1xf32> on %mesh_in : <16> reduces () maps %map_back : !axis.map
   %f = distributed.Await %h_f {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 2>, stage = 0, position = 1}} : <tensor<1x1xf32>> -> tensor<1x1xf32>
   %r = distributed.CastLocalToGlobal %f axes (%held : !axis.factor_group<2>, %local8 : !axis.factor_group<8>) : tensor<1x1xf32> -> tensor<2x8xf32>
+}
+
+// -----
+
+// A test_shift term kernel chunked along its local dimension 1. The chunk
+// mesh numbers devices 0 to 3, but each copy's permute names the real mesh's
+// two devices, so the two copies are the same op on channels of their own.
+// CHECK-LABEL: module @shift_chunked
+// CHECK: "stablehlo.collective_permute"{{.*}}handle = [[FIRST:[0-9]+]],
+// CHECK-SAME: source_target_pairs = dense<{{\[}}[0, 1], [1, 0]]> : tensor<2x2xi64>
+// CHECK: "stablehlo.collective_permute"
+// CHECK-NOT: handle = [[FIRST]],
+// CHECK-SAME: source_target_pairs = dense<{{\[}}[0, 1], [1, 0]]> : tensor<2x2xi64>
+// CHECK-NOT: "stablehlo.collective_permute"
+// CHECK: stablehlo.concatenate {{.*}} dim = 1
+module @shift_chunked {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f0 = axis.factor %p : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %s0 = axis.product (%f0 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %a1 = distributed.DeviceLocalAxis 2 : <2>
+  %f1 = axis.factor %a1 : !distributed.device_local_axis<2><2, 1>
+  %s1 = axis.product (%f1 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %a2 = distributed.DeviceLocalAxis 2 : <2>
+  %f2 = axis.factor %a2 : !distributed.device_local_axis<2><2, 1>
+  %s2 = axis.product (%f2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %rows = axis.product (%f0 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %f1 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %g = stablehlo.constant dense<1.0> : tensor<4x2xf32>
+  %x = distributed.CastGlobalToLocal %g axes (%rows : !axis.factor_group<4>, %s2 : !axis.factor_group<2>) : tensor<4x2xf32> -> tensor<1x1xf32>
+  %y = distributed.DistributedKernel (%x : tensor<1x1xf32>) <[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>
+    axes (%s0 : !axis.factor_group<2>, %s1 : !axis.factor_group<2>, %s2 : !axis.factor_group<2>) {
+  ^bb0(%arg1: tensor<4x2xf32>):
+    %1 = distributed.Term "test_shift"(%arg1) roles <([i, j])->([i, j]) {i=4, j=2}> {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>} : (tensor<4x2xf32>) -> tensor<4x2xf32>
+    distributed.DistributedYield (%1 : tensor<4x2xf32>)
+  } {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 2>, stage = 0, position = 0}}
+  %r = distributed.CastLocalToGlobal %y axes (%rows : !axis.factor_group<4>, %s2 : !axis.factor_group<2>) : tensor<1x1xf32> -> tensor<4x2xf32>
+}
+
+// -----
+
+// The transpose before a chunked test_shift folds into each copy's first run,
+// which exports the transposed tile to the run after the permute. A chunk's
+// tile is one column wide, so the transpose is a reshape there.
+// check-lowered-units compares each copy with its sub-event, priced without
+// the glue, through the run's translated reads.
+// CHECK-LABEL: module @shift_glue_chunked
+// CHECK: %[[GLUED:.*]]:2 = distributed.DistributedKernel
+// CHECK: stablehlo.reshape
+// CHECK: "stablehlo.collective_permute"(%[[GLUED]]#1)
+// CHECK-NEXT: distributed.DistributedKernel (%[[GLUED]]#0 : tensor<2x1xf32>)
+// CHECK-NOT: stablehlo.transpose
+module @shift_glue_chunked {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %f0 = axis.factor %p : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %s0 = axis.product (%f0 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %a1 = distributed.DeviceLocalAxis 2 : <2>
+  %f1 = axis.factor %a1 : !distributed.device_local_axis<2><2, 1>
+  %s1 = axis.product (%f1 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %a2 = distributed.DeviceLocalAxis 2 : <2>
+  %f2 = axis.factor %a2 : !distributed.device_local_axis<2><2, 1>
+  %s2 = axis.product (%f2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %rows = axis.product (%f0 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %f1 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %g = stablehlo.constant dense<1.0> : tensor<2x4xf32>
+  %x = distributed.CastGlobalToLocal %g axes (%s2 : !axis.factor_group<2>, %rows : !axis.factor_group<4>) : tensor<2x4xf32> -> tensor<1x1xf32>
+  %y = distributed.DistributedKernel (%x : tensor<1x1xf32>) <[<dim_partitioning_axes = [[2], [0, 1]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>
+    axes (%s0 : !axis.factor_group<2>, %s1 : !axis.factor_group<2>, %s2 : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<2x4xf32>):
+    %0 = stablehlo.transpose %arg0, dims = [1, 0] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[2], [0, 1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>} : (tensor<2x4xf32>) -> tensor<4x2xf32>
+    %1 = distributed.Term "test_shift"(%0) roles <([i, j])->([i, j]) {i=4, j=2}> {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>} : (tensor<4x2xf32>) -> tensor<4x2xf32>
+    distributed.DistributedYield (%1 : tensor<4x2xf32>)
+  } {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 2>, stage = 0, position = 0}}
+  %r = distributed.CastLocalToGlobal %y axes (%rows : !axis.factor_group<4>, %s2 : !axis.factor_group<2>) : tensor<1x1xf32> -> tensor<4x2xf32>
 }
