@@ -231,6 +231,9 @@ struct Counters {
     double walk = 0;
     // The finishing phase, its rollouts' simulation included.
     double finishing = 0;
+    // Writing the candidate logs under a logging root, the parts' JSON
+    // included.
+    double logging = 0;
   } cpu;
 };
 

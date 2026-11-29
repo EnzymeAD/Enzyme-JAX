@@ -347,6 +347,7 @@ LogicalResult writeLnsMainInfo(
                           {"events", counters.cpu.events},
                           {"simulation", counters.cpu.simulation},
                           {"walk", counters.cpu.walk},
+                          {"logging", counters.cpu.logging},
                           {"total", cpuTotal},
                       }}};
   if (frontierStats) {
@@ -948,11 +949,14 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
     }
   }
 
-  if (loggingRoot && failed(writeLnsCandidateLog(
-                         module, *loggingRoot, scored, record->decisions,
-                         record->parts ? &*record->parts : nullptr,
-                         record->readError, progress)))
-    return failure();
+  if (loggingRoot) {
+    CpuTimer timer(counters.cpu.logging);
+    if (failed(writeLnsCandidateLog(module, *loggingRoot, scored,
+                                    record->decisions,
+                                    record->parts ? &*record->parts : nullptr,
+                                    record->readError, progress)))
+      return failure();
+  }
 
   // Under fail-on-bad-candidate, a bad candidate's first error says why; this
   // second one fails the search and says where its parts are.
