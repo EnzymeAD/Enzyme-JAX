@@ -60,6 +60,10 @@ struct ProgramOrder {
     llvm::SmallVector<Producer> inputs;
     // Per operand, the index of its producer in `inputs`.
     llvm::SmallVector<unsigned> operandInputs;
+    // A kernel's index in PreparedProgram::kernels, or an edge's in
+    // PreparedProgram::edges, of the module the order was built from; 0 for
+    // the `end` step.
+    unsigned part = 0;
   };
 
   // In device order. The last step is `end`, which reads main's returned
@@ -207,10 +211,10 @@ double aloneSeconds(const Machine &machine, const Event &event);
 double roundsOnAxis(const Machine &machine, const CommEvent &comm,
                     unsigned axis, double roundLatency);
 
-// The events `parts` force when run in `order`. `parts` is leafParts' of the
-// program `order` was built from, with units priced under a fixed, guide or
-// sparse plan, and `machine` is built from the same module. Each kernel and
-// edge step expands as follows:
+// The events `parts` force when run in `order`. `parts` are the parts of the
+// program `order` was built from, read as leafParts reads them, with units
+// priced under a fixed, guide or sparse plan, and `machine` is built from the
+// same module. Each kernel and edge step expands as follows:
 //  - a kernel: one kernel event;
 //  - a unit: its plan's terms in order, kind terms (a guide plan's runs) as
 //    kernel events except as below, and relayout terms as their plans' steps.
@@ -234,7 +238,7 @@ double roundsOnAxis(const Machine &machine, const CommEvent &comm,
 // Since every kernel and edge occurs its multiplicity times, the events'
 // times alone add up to sumLeafCost(parts), up to each step's rounding of its
 // transfer time and to memory binding a communication event.
-EventList boundEvents(const ProgramOrder &order, const LeafParts &parts,
+EventList boundEvents(const ProgramOrder &order, const LeafPartsView &parts,
                       const Machine &machine);
 
 // The part of a communication event one plan group carries before the plan has
@@ -289,7 +293,7 @@ double medianRoundLatency(const Machine &machine);
 // one its parts were priced at. The launch, which no binding changes, stays on
 // the event.
 UnboundEvents unboundEvents(const ProgramOrder &order,
-                            const LeafParts &partsAtMedian,
+                            const LeafPartsView &partsAtMedian,
                             const Machine &machine, const Plan &plan,
                             const Binding &firstFit);
 

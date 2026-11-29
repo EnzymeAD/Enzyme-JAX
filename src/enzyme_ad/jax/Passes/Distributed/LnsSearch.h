@@ -558,8 +558,9 @@ private:
   // A binding priced part by part.
   struct Priced {
     AxisDecisions decisions;
-    // None when the parts can't be read; `readError` then says why.
-    std::optional<LeafParts> parts;
+    // None when the parts can't be read; `readError` then says why. Borrows
+    // the read cache's entries, except in off mode (PartCache::read).
+    std::optional<LeafPartsView> parts;
     std::string readError;
     // A part that can't be priced for a reason other than a refusal.
     std::optional<std::string> badReason;

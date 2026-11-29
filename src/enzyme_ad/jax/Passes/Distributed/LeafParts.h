@@ -112,6 +112,59 @@ struct LeafParts {
   SmallVector<size_t> manifestedEdges;
 };
 
+// A leaf's parts read in place: per kernel and per edge of the
+// PreparedProgram they were read from, in its order, a pointer to the part and
+// whether it was a hit in the plan search's part cache. A view either borrows
+// parts stored elsewhere (a part cache's entries, or a LeafParts), which must
+// outlive it, or owns them.
+//
+// Pricing and event readers read views, so that a cached read copies no part.
+// Readers that keep or write whole parts (the candidate log, check-parts, the
+// answer's parts) take materialize()'s copy.
+class LeafPartsView {
+public:
+  struct Kernel {
+    const KernelPart *part = nullptr;
+    // Whether the part came from a part cache, and so its price did.
+    bool hit = false;
+  };
+  struct Edge {
+    // Null for an identity edge, which has no part.
+    const CollectivePart *part = nullptr;
+    bool hit = false;
+  };
+
+  // A view of parts stored elsewhere, which must outlive it. `kernels` and
+  // `edges` are per PreparedProgram kernel and edge.
+  LeafPartsView(std::vector<Kernel> kernels, std::vector<Edge> edges,
+                ArrayRef<size_t> manifestedEdges);
+  // A view of `parts`, as leafParts orders them, which must outlive it; no
+  // part is a hit. Implicit, as ArrayRef's conversion from a vector is.
+  LeafPartsView(const LeafParts &parts);
+  // A temporary LeafParts would be destroyed while the view points into it.
+  LeafPartsView(LeafParts &&) = delete;
+  LeafPartsView(const LeafParts &&) = delete;
+  // A view that owns `parts`, as leafParts orders them.
+  static LeafPartsView owning(LeafParts parts);
+
+  ArrayRef<Kernel> kernels() const { return kernelParts; }
+  ArrayRef<Edge> edges() const { return edgeParts; }
+  // Indices into PreparedProgram::edges, as LeafParts::manifestedEdges.
+  ArrayRef<size_t> manifestedEdges() const { return manifested; }
+
+  // The parts copied into a LeafParts, with each hit's `cached` flag set,
+  // since its price came from a cache.
+  LeafParts materialize() const;
+
+private:
+  std::vector<Kernel> kernelParts;
+  std::vector<Edge> edgeParts;
+  ArrayRef<size_t> manifested;
+  // The parts an owning view points into. Held on the heap, so that moving
+  // the view keeps its pointers valid.
+  std::unique_ptr<const LeafParts> owned;
+};
+
 // Reads `kernel`'s slots through `resolve`, and prices it through `query`
 // unless that is null, with `fingerprint` if given (KernelCostQuery::price).
 // `programMesh` is as for meshFromKernel: a PreparedProgram's setup.mesh.
@@ -167,7 +220,7 @@ struct LeafCost {
   double total() const { return kernels + collectives; }
 };
 
-LeafCost sumLeafCost(const LeafParts &parts);
+LeafCost sumLeafCost(const LeafPartsView &parts);
 
 // What differs between the parts of the same program read two ways (the leaf's
 // resolver against the factors in IR the decisions were applied to), one

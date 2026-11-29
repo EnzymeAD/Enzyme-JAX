@@ -13,6 +13,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/PathSolver.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/PerDeviceLowering.h"
 
+#include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/StringExtras.h"
 
 #include <map>
@@ -363,13 +364,69 @@ FailureOr<LeafParts> leafParts(const PreparedProgram &program,
   return parts;
 }
 
+LeafPartsView::LeafPartsView(std::vector<Kernel> kernels,
+                             std::vector<Edge> edges,
+                             ArrayRef<size_t> manifestedEdges)
+    : kernelParts(std::move(kernels)), edgeParts(std::move(edges)),
+      manifested(manifestedEdges) {}
+
+LeafPartsView::LeafPartsView(const LeafParts &parts)
+    : manifested(parts.manifestedEdges) {
+  assert(llvm::is_sorted(parts.identityEdges) &&
+         "leafParts lists identity edges in edge order");
+  kernelParts.reserve(parts.kernels.size());
+  for (const KernelPart &part : parts.kernels)
+    kernelParts.push_back({&part});
+  size_t numEdges = parts.collectives.size() + parts.identityEdges.size();
+  edgeParts.reserve(numEdges);
+  const CollectivePart *nextCollective = parts.collectives.data();
+  const size_t *nextIdentity = parts.identityEdges.begin();
+  for (size_t index : llvm::seq(numEdges)) {
+    if (nextIdentity != parts.identityEdges.end() && *nextIdentity == index) {
+      edgeParts.push_back({nullptr});
+      ++nextIdentity;
+    } else {
+      edgeParts.push_back({nextCollective++});
+    }
+  }
+}
+
+LeafPartsView LeafPartsView::owning(LeafParts parts) {
+  auto owned = std::make_unique<const LeafParts>(std::move(parts));
+  LeafPartsView view(*owned);
+  view.owned = std::move(owned);
+  return view;
+}
+
+LeafParts LeafPartsView::materialize() const {
+  LeafParts parts;
+  parts.kernels.reserve(kernelParts.size());
+  for (const Kernel &kernel : kernelParts) {
+    parts.kernels.push_back(*kernel.part);
+    if (kernel.hit)
+      parts.kernels.back().cost.cached = true;
+  }
+  for (auto [index, edge] : llvm::enumerate(edgeParts)) {
+    if (!edge.part) {
+      parts.identityEdges.push_back(index);
+      continue;
+    }
+    parts.collectives.push_back(*edge.part);
+    if (edge.hit)
+      parts.collectives.back().cached = true;
+  }
+  llvm::append_range(parts.manifestedEdges, manifested);
+  return parts;
+}
+
 // A derivation unit's price is a kernel latency that includes its relayout
 // terms' collective costs, so those land in `kernels` here, not in
 // `collectives`; the lowered program has them as edge collectives, so the
 // breakdown of check-parts' lowered sums differs.
-LeafCost sumLeafCost(const LeafParts &parts) {
+LeafCost sumLeafCost(const LeafPartsView &parts) {
   LeafCost cost;
-  for (const KernelPart &part : parts.kernels) {
+  for (const LeafPartsView::Kernel &kernel : parts.kernels()) {
+    const KernelPart &part = *kernel.part;
     if (!part.cost.latency) {
       if (cost.unpriceable.empty())
         cost.unpriceable = "kernel at " +
@@ -379,7 +436,10 @@ LeafCost sumLeafCost(const LeafParts &parts) {
     }
     cost.kernels += part.multiplicity * *part.cost.latency;
   }
-  for (const CollectivePart &part : parts.collectives) {
+  for (const LeafPartsView::Edge &edge : parts.edges()) {
+    if (!edge.part)
+      continue;
+    const CollectivePart &part = *edge.part;
     if (!part.cost) {
       if (cost.unpriceable.empty())
         cost.unpriceable = "collective at " +

@@ -130,14 +130,19 @@ public:
   void reuseLinkFreePartsOf(PartCache &other);
 
   // The parts of `plan` at `binding`, whose factors `view` holds
-  // (leafBindingsView of leafBindingsOf). Equal to leafParts' read of the
-  // same leaf field for field, order included, except that a hit has its
-  // `cached` flag set, since its price came from a cache. Fails where
+  // (leafBindingsView of leafBindingsOf). Its materialize() equals leafParts'
+  // read of the same leaf field for field, order included, except that a hit
+  // has its `cached` flag set, since its price came from a cache. Fails where
   // leafParts does, with errors emitted. In check mode it also fails when a
   // hit differs from a fresh read, emitting nothing; checkFailure() then says
   // how, naming the plan and binding.
-  FailureOr<LeafParts> read(const Plan &plan, llvm::ArrayRef<unsigned> binding,
-                            const LeafBindings &view);
+  //
+  // In on and check mode the view points into the cache's entries, which live
+  // as long as the cache; in off mode it owns its parts. Either way a caller
+  // may hold one binding's view while it reads others.
+  FailureOr<LeafPartsView> read(const Plan &plan,
+                                llvm::ArrayRef<unsigned> binding,
+                                const LeafBindings &view);
 
   // A getter of the leaf's bindings, called only when a lookup reads the op:
   // in off mode, on a miss the partner can't answer, and for check mode's

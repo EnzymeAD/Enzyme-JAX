@@ -183,7 +183,7 @@ FailureOr<Assignment> assign(const DigitProgram &program, LeafFactors &factors,
   AxisDecisions decisions =
       leafBindingsOf(program, plan, assignment.firstFit, factors);
   LeafBindings view = leafBindingsView(decisions);
-  FailureOr<LeafParts> parts = failure();
+  FailureOr<LeafPartsView> parts = failure();
   std::string readError;
   {
     // The `end` step's op is main's terminator, so the order has an op.

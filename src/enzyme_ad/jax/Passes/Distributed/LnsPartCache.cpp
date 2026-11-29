@@ -316,15 +316,21 @@ PartCache::edge(size_t index, const Placement &placement, ViewGetter view) {
   return found->part;
 }
 
-FailureOr<LeafParts> PartCache::read(const Plan &plan,
-                                     llvm::ArrayRef<unsigned> binding,
-                                     const LeafBindings &view) {
+FailureOr<LeafPartsView> PartCache::read(const Plan &plan,
+                                         llvm::ArrayRef<unsigned> binding,
+                                         const LeafBindings &view) {
   lastCheckFailure.reset();
-  if (mode == PartCacheMode::Off)
-    return leafParts(prepared, query, leafResolver(view));
+  if (mode == PartCacheMode::Off) {
+    // Off mode keeps no entries to borrow: kernel() and edge() hand out per-op
+    // scratch that the next read of the op overwrites.
+    FailureOr<LeafParts> parts = leafParts(prepared, query, leafResolver(view));
+    if (failed(parts))
+      return failure();
+    return LeafPartsView::owning(std::move(*parts));
+  }
 
   // Names the leaf in a check failure.
-  auto failRead = [&]() -> FailureOr<LeafParts> {
+  auto failRead = [&]() -> FailureOr<LeafPartsView> {
     if (lastCheckFailure) {
       std::string bound;
       llvm::raw_string_ostream os(bound);
@@ -338,35 +344,26 @@ FailureOr<LeafParts> PartCache::read(const Plan &plan,
 
   Placement placement = placementOf(program, plan, binding);
   auto getView = [&]() -> const LeafBindings & { return view; };
-  LeafParts parts;
-  // Every kernel gives a part and every edge at most one, so neither vector
-  // grows past its reserve: a regrowth would copy every KernelPart so far.
-  parts.kernels.reserve(prepared.kernels.size());
-  parts.collectives.reserve(prepared.edges.size());
+  std::vector<LeafPartsView::Kernel> kernels;
+  std::vector<LeafPartsView::Edge> edges;
+  kernels.reserve(prepared.kernels.size());
+  edges.reserve(prepared.edges.size());
   for (size_t index : llvm::seq(prepared.kernels.size())) {
     FailureOr<Lookup<KernelPart>> found =
         lookupKernel(index, placement, getView);
     if (failed(found))
       return failRead();
-    parts.kernels.push_back(*found->part);
-    if (found->hit)
-      parts.kernels.back().cost.cached = true;
+    kernels.push_back({found->part, found->hit});
   }
   for (size_t index : llvm::seq(prepared.edges.size())) {
     FailureOr<Lookup<std::optional<CollectivePart>>> found =
         lookupEdge(index, placement, getView);
     if (failed(found))
       return failRead();
-    if (!*found->part) {
-      parts.identityEdges.push_back(index);
-      continue;
-    }
-    parts.collectives.push_back(**found->part);
-    if (found->hit)
-      parts.collectives.back().cached = true;
+    const std::optional<CollectivePart> &part = *found->part;
+    edges.push_back({part ? &*part : nullptr, found->hit});
   }
-  parts.manifestedEdges = manifestedEdges;
-  return parts;
+  return LeafPartsView(std::move(kernels), std::move(edges), manifestedEdges);
 }
 
 } // namespace mlir::enzyme::distributed::lns

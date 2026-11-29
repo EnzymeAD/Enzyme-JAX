@@ -53,6 +53,22 @@
 // RUN: cat %t.check/checkmod-*/Main/info.json | FileCheck %s --check-prefix=MEDIAN_CACHE_CHECK
 // MEDIAN_CACHE_CHECK: "median_part_cache":{"hits":{{[1-9][0-9]*}},
 
+// The candidate logs under part-cache=off equal those under on, except for
+// the cache field of each priced part and the wall-clock time. When the walk
+// keeps a plan's start binding, the plan's log is written from parts read
+// before the walk rated other bindings, so this fails if an off-mode read
+// overwrites the parts of an earlier one.
+// RUN: rm -rf %t.modes && mkdir -p %t.modes/off %t.modes/on
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.modes/off module-name=modesmod" --distributed-search-strategies="search-rollouts=20 part-cache=off" %s -o /dev/null
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.modes/on module-name=modesmod" --distributed-search-strategies="search-rollouts=20 part-cache=on" %s -o /dev/null
+// RUN: cat %t.modes/off/modesmod-*/Candidates/*/*.json | sed -e 's/"scored_at_ms":[0-9]*,//g' -e 's/"cache":"[a-z]*",\{0,1\}//g' > %t.modes/off.txt
+// RUN: cat %t.modes/on/modesmod-*/Candidates/*/*.json | sed -e 's/"scored_at_ms":[0-9]*,//g' -e 's/"cache":"[a-z]*",\{0,1\}//g' > %t.modes/on.txt
+// RUN: diff %t.modes/off.txt %t.modes/on.txt
+// The walk rated at least one binding, without which the diff has nothing to
+// catch.
+// RUN: cat %t.modes/off/modesmod-*/Main/info.json | FileCheck %s --check-prefix=MODES_RATED
+// MODES_RATED: "walk_ratings":{{[1-9][0-9]*}}
+
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>
   func.func @main(

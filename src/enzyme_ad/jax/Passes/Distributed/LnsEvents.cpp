@@ -12,7 +12,6 @@
 
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
 
@@ -168,6 +167,14 @@ FailureOr<ProgramOrder> ProgramOrder::build(ModuleOp module) {
   OrderBuilder builder(main);
   assert(countsMatch(builder.order, *prepared) &&
          "each kernel and edge occurs its multiplicity times");
+  llvm::DenseMap<Operation *, unsigned> partIndex;
+  for (auto [index, kernel] : llvm::enumerate(prepared->kernels))
+    partIndex[kernel.op] = index;
+  for (auto [index, edge] : llvm::enumerate(prepared->edges))
+    partIndex[edge.op] = index;
+  for (Step &step : builder.order.steps)
+    if (step.kind != Step::Kind::End)
+      step.part = partIndex.at(step.op);
   return std::move(builder.order);
 }
 
@@ -254,21 +261,20 @@ namespace {
 // is read after its last step, and an identity edge's after what it reads.
 class EventBuilder {
 public:
-  EventBuilder(const ProgramOrder &order, const LeafParts &parts,
+  EventBuilder(const ProgramOrder &order, const LeafPartsView &parts,
                const Machine &machine)
-      : order(order), machine(machine) {
-    for (const KernelPart &part : parts.kernels)
-      kernels[part.kernel] = &part;
-    for (const CollectivePart &part : parts.collectives)
-      collectives[part.collective] = &part;
+      : order(order), machine(machine), parts(parts) {
 #ifndef NDEBUG
-    llvm::DenseSet<Operation *> edges;
-    for (const ProgramOrder::Step &step : order.steps)
-      if (step.kind == ProgramOrder::Step::Kind::Edge)
-        edges.insert(step.op);
-    assert(edges.size() ==
-               parts.collectives.size() + parts.identityEdges.size() &&
-           "every edge of the order has a part or is an identity");
+    for (const ProgramOrder::Step &step : order.steps) {
+      Operation *partOp = nullptr;
+      if (step.kind == ProgramOrder::Step::Kind::Kernel)
+        partOp = parts.kernels()[step.part].part->kernel;
+      else if (step.kind == ProgramOrder::Step::Kind::Edge)
+        if (const CollectivePart *part = parts.edges()[step.part].part)
+          partOp = part->collective;
+      assert((!partOp || partOp == step.op) &&
+             "the parts are of the order's program, in PreparedProgram order");
+    }
 #endif
   }
 
@@ -445,7 +451,7 @@ private:
   std::optional<std::string> addKernel(unsigned index,
                                        const ProgramOrder::Step &step,
                                        SmallVector<unsigned> inputs) {
-    const KernelPart &part = *kernels.at(step.op);
+    const KernelPart &part = *parts.kernels()[step.part].part;
     if (!part.cost.latency)
       return "kernel at " + mlir::debugString(part.kernel->getLoc()) +
              " can't be priced: " + part.cost.rejection;
@@ -550,12 +556,12 @@ private:
                                      SmallVector<unsigned> inputs) {
     // leafParts gives every edge that is not an identity a part, an
     // unplannable one included, so an edge without one moves nothing.
-    auto found = collectives.find(step.op);
-    if (found == collectives.end()) {
+    const CollectivePart *found = parts.edges()[step.part].part;
+    if (!found) {
       addOutputs(step, std::move(inputs));
       return std::nullopt;
     }
-    const CollectivePart &part = *found->second;
+    const CollectivePart &part = *found;
     if (!part.cost)
       return "collective at " + mlir::debugString(part.collective->getLoc()) +
              " can't be planned: " + part.unplannable;
@@ -587,8 +593,7 @@ private:
 
   const ProgramOrder &order;
   const Machine &machine;
-  llvm::DenseMap<Operation *, const KernelPart *> kernels;
-  llvm::DenseMap<Operation *, const CollectivePart *> collectives;
+  const LeafPartsView &parts;
   // Per step built so far, per result, the events a reader of that result
   // waits on.
   SmallVector<SmallVector<SmallVector<unsigned>>> outputs;
@@ -630,7 +635,7 @@ double roundsOnAxis(const Machine &machine, const CommEvent &comm,
   return double(comm.latency - machine.launchLatency) / roundLatency;
 }
 
-EventList boundEvents(const ProgramOrder &order, const LeafParts &parts,
+EventList boundEvents(const ProgramOrder &order, const LeafPartsView &parts,
                       const Machine &machine) {
   return EventBuilder(order, parts, machine).build();
 }
@@ -645,7 +650,7 @@ double medianRoundLatency(const Machine &machine) {
 }
 
 UnboundEvents unboundEvents(const ProgramOrder &order,
-                            const LeafParts &partsAtMedian,
+                            const LeafPartsView &partsAtMedian,
                             const Machine &machine, const Plan &plan,
                             const Binding &firstFit) {
   assert(firstFit.size() == plan.groups.size() &&
