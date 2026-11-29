@@ -46,7 +46,8 @@ enum class DestroyKind {
 enum class RepairKind { Random, Greedy, Regret };
 
 // Every built kind, in the order the options and logs list them. The
-// `lns-destroys` and `lns-repairs` defaults in Passes.td must list every kind.
+// `lns-repairs` default in Passes.td lists every kind, and the `lns-destroys`
+// default every kind but fix (kDefaultDestroyKinds).
 inline constexpr DestroyKind kDestroyKinds[] = {
     DestroyKind::Random,
     DestroyKind::Blamed,
@@ -54,6 +55,11 @@ inline constexpr DestroyKind kDestroyKinds[] = {
     DestroyKind::ColorGroup,
     DestroyKind::OperatorNeighborhood,
     DestroyKind::Fix};
+// The `lns-destroys` default: every kind but fix, whose exchanges cost much of
+// a search's CPU and rarely gain. It stays available by name.
+inline constexpr DestroyKind kDefaultDestroyKinds[] = {
+    DestroyKind::Random, DestroyKind::Blamed, DestroyKind::Opportunity,
+    DestroyKind::ColorGroup, DestroyKind::OperatorNeighborhood};
 inline constexpr RepairKind kRepairKinds[] = {
     RepairKind::Random, RepairKind::Greedy, RepairKind::Regret};
 

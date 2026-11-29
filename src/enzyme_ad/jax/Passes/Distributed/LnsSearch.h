@@ -86,8 +86,8 @@ struct Settings {
   StartBinding start = StartBinding::Assignment;
   // The destroys and repairs a move draws among, uniformly; neither is empty
   // or repeats a kind.
-  llvm::SmallVector<DestroyKind> destroys{std::begin(kDestroyKinds),
-                                          std::end(kDestroyKinds)};
+  llvm::SmallVector<DestroyKind> destroys{std::begin(kDefaultDestroyKinds),
+                                          std::end(kDefaultDestroyKinds)};
   llvm::SmallVector<RepairKind> repairs{std::begin(kRepairKinds),
                                         std::end(kRepairKinds)};
   // The biasedPick power of the blamed, opportunity and fix destroys.
