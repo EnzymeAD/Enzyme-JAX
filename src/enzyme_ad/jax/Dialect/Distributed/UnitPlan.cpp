@@ -503,21 +503,10 @@ TensorAssignment layOutTensor(const PlanDigits &digits,
   return tensor;
 }
 
-OpBuilder startBatchedTerms(Operation *op, MaterializedPlan &materialized) {
-  OpBuilder builder(op->getContext());
-  // Detached: the builder has no insertion point yet.
-  materialized.batchedTerms = builder.create<func::FuncOp>(
-      op->getLoc(), "batched_terms", builder.getFunctionType({}, {}));
-  builder.setInsertionPointToStart(materialized.batchedTerms->addEntryBlock());
-  return builder;
-}
-
 LogicalResult assignTerm(Operation *op, MaterializedPlan &materialized,
                          const PlanDigits &digits, GrammarTermOp term,
                          const Holding &inputHolding,
-                         const Holding &outputHolding, const TermMesh &mesh,
-                         OpBuilder &batchedBuilder,
-                         BatchedTermMemo *batchedCopies) {
+                         const Holding &outputHolding, const TermMesh &mesh) {
   DerivationTensorOp input = term.getTensor(/*isOutput=*/false, 0);
   // Batch atoms in the input's order, so that paired dimensions line up.
   const auto &roleDims = digits.roleDims.find(term)->second;
@@ -547,15 +536,11 @@ LogicalResult assignTerm(Operation *op, MaterializedPlan &materialized,
       extent *= digits.extents[digit];
     batchExtents.push_back(extent);
   }
-  FailureOr<Operation *> loweringOp =
-      prepareLoweringOp(batchedBuilder, term, batchExtents, assignment,
-                        op->getLoc(), batchedCopies);
-  if (failed(loweringOp))
+  if (failed(checkTermAdmits(term, assignment, op->getLoc())))
     return failure();
 
   materialized.plan.kinds.push_back(term.getKind().str());
   materialized.plan.assignments.push_back(std::move(assignment));
-  materialized.loweringOps.push_back(*loweringOp);
   materialized.terms.push_back(term);
   materialized.termViews.push_back(std::move(views));
   materialized.batchExtents.push_back(std::move(batchExtents));
@@ -607,7 +592,6 @@ LogicalResult placeTermsOnce(Operation *op, MaterializedPlan &materialized,
                              const TermAssignment &contract) {
   materialized.plan.kinds.clear();
   materialized.plan.assignments.clear();
-  materialized.loweringOps.clear();
   materialized.terms.clear();
   materialized.termViews.clear();
   materialized.batchExtents.clear();
@@ -623,8 +607,6 @@ LogicalResult placeTermsOnce(Operation *op, MaterializedPlan &materialized,
 
   DenseMap<Operation *, Holding> holdings;
   holdings[chain.input] = *inputHolding;
-
-  OpBuilder batchedBuilder = startBatchedTerms(op, materialized);
 
   for (size_t index = 0; index < chain.terms.size(); ++index) {
     GrammarTermOp term = chain.terms[index];
@@ -664,7 +646,7 @@ LogicalResult placeTermsOnce(Operation *op, MaterializedPlan &materialized,
     }
 
     if (failed(assignTerm(op, materialized, digits, term, inputSide, outputSide,
-                          mesh, batchedBuilder)))
+                          mesh)))
       return failure();
     holdings[output] = std::move(outputSide);
   }
@@ -1043,71 +1025,18 @@ OperatorAxesAttr getBatchedRoles(OperatorAxesAttr roles,
                                {outputDims});
 }
 
-GrammarTermOp buildBatchedTerm(OpBuilder &builder, GrammarTermOp term,
-                               ArrayRef<int64_t> batchExtents) {
-  auto [inputTypes, outputTypes] = getElementTypes(term);
-  assert(inputTypes.size() == 1 && outputTypes.size() == 1 &&
-         "a batchInRoles kind's term has one input and one output");
-  OperatorAxesAttr batchedRoles =
-      getBatchedRoles(term.getRoles(), batchExtents);
-  DerivationBuilder derivation(builder, term.getLoc());
-  SmallVector<AxisFactor> factors;
-  SmallVector<OperatorAxis> operatorAxes;
-  for (int64_t extent : batchedRoles.getAxisExtents()) {
-    factors.push_back(derivation.newAxis(extent));
-    operatorAxes.push_back(derivation.product({factors.back()}));
-  }
-  SmallVector<AxisFactor> inputFactors;
-  for (sdy::DimMappingAttr dimension :
-       batchedRoles.getMappings(/*isResult=*/false)[0].getDimMappings())
-    for (int64_t axis : dimension.getFactorIndices())
-      inputFactors.push_back(factors[axis]);
-  Type elementType = inputTypes.front();
-  DerivationTensor input = derivation.input(elementType, inputFactors);
-  DerivationTensor output =
-      derivation.term(term.getKind(), {input}, operatorAxes, batchedRoles,
-                      term.getParams().value_or(nullptr), {elementType})[0];
-  return cast<GrammarTermOp>(cast<DerivationTensorOp>(output.getDefiningOp())
-                                 .getDefinition()
-                                 .getDefiningOp());
-}
-
-GrammarTermOp BatchedTermMemo::get(GrammarTermOp term,
-                                   ArrayRef<int64_t> batchExtents) {
-  auto [it, inserted] = copies.try_emplace(
-      {term.getOperation(), SmallVector<int64_t>(batchExtents)});
-  if (!inserted)
-    return it->second;
-  OpBuilder builder(term.getContext());
-  if (!scratch) {
-    // Detached, as MaterializedPlan's batchedTerms.
-    scratch = builder.create<func::FuncOp>(term.getLoc(), "batched_terms",
-                                           builder.getFunctionType({}, {}));
-    scratch->addEntryBlock();
-  }
-  builder.setInsertionPointToEnd(&scratch->front());
-  it->second = buildBatchedTerm(builder, term, batchExtents);
-  return it->second;
-}
-
-FailureOr<Operation *> prepareLoweringOp(OpBuilder &builder, GrammarTermOp term,
-                                         ArrayRef<int64_t> batchExtents,
-                                         const TermAssignment &assignment,
-                                         Location errorLocation,
-                                         BatchedTermMemo *batchedCopies) {
+LogicalResult checkTermAdmits(GrammarTermOp term,
+                              const TermAssignment &assignment,
+                              Location errorLocation) {
   const GrammarKindEntry *entry =
       getGrammarRegistry(term.getContext()).lookup(term.getKind());
   assert(entry && "a derivation's terms are of registered kinds");
-  Operation *loweringOp = term;
-  if (entry->batchInRoles)
-    loweringOp = batchedCopies ? batchedCopies->get(term, batchExtents)
-                               : buildBatchedTerm(builder, term, batchExtents);
-  if (entry->admits && !entry->admits(loweringOp, assignment))
+  if (entry->admits && !entry->admits(term, assignment))
     return emitError(errorLocation)
            << "the " << term.getKind() << " term doesn't admit its assignment: "
            << describeTensorPlacement(assignment.inputs.front()) << " -> "
            << describeTensorPlacement(assignment.outputs.front());
-  return loweringOp;
+  return success();
 }
 
 std::string describeTensorPlacement(const TensorAssignment &tensor) {

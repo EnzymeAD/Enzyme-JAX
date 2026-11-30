@@ -203,7 +203,7 @@ struct PrintAtomKeysPass
             ? ledger.priceRelayout(assignment.inputs.front(),
                                    assignment.outputs.front(), assignment.mesh,
                                    getElementTypes(term).first.front(), term)
-            : ledger.priceTerm(*keyed.entry, term, term, keyed.id, assignment);
+            : ledger.priceTerm(*keyed.entry, term, keyed.id, assignment);
     if (succeeded(priced))
       return success();
     // A check difference means a canonical key merged atoms that price

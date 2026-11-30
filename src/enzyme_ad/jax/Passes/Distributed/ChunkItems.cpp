@@ -215,13 +215,11 @@ LogicalResult verifyUnitChunkItem(DistributedKernelOp unit,
     rejection = collectiveRejection(assignment.inputs.front(),
                                     assignment.outputs.front(), item.place);
   } else {
-    // A kind may read its batch from its roles, so the term is judged
-    // as the op its base case lowers (MaterializedPlan::loweringOps).
-    auto lowered = cast<GrammarTermOp>(plan.loweringOps[term]);
-    std::variant<TermChunk, std::string> chunk =
-        lns::termChunkAt(*getGrammarRegistry(unit.getContext()).lookup(kind),
-                         lowered, lowered.getRoles(), lowered.getParamsAttr(),
-                         assignment, *mesh, item.place);
+    GrammarTermOp planTerm = plan.terms[term];
+    std::variant<TermChunk, std::string> chunk = lns::termChunkAt(
+        *getGrammarRegistry(unit.getContext()).lookup(kind), planTerm,
+        planTerm.getRoles(), planTerm.getParamsAttr(), assignment, *mesh,
+        item.place);
     if (auto *reason = std::get_if<std::string>(&chunk))
       rejection = *reason;
   }

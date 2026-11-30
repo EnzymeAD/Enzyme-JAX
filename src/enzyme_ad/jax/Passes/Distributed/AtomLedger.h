@@ -44,12 +44,11 @@ public:
   AtomLedger(KernelCostQuery &query, AtomKeyOptions options = {});
 
   // The exact price of the non-relayout `term`, of kind `entry` and interned
-  // as `key`, at `assignment`, its base case lowered on `loweringOp` on a
-  // miss (priceKindTerm). Fails, with errors emitted, when it can't be
-  // priced, or under Check, emitting nothing, on a difference.
+  // as `key`, at `assignment`, its base case lowered on a miss
+  // (priceKindTerm). Fails, with errors emitted, when it can't be priced, or
+  // under Check, emitting nothing, on a difference.
   FailureOr<double> priceTerm(const GrammarKindEntry &entry, GrammarTermOp term,
-                              Operation *loweringOp, KeyId key,
-                              const TermAssignment &assignment);
+                              KeyId key, const TermAssignment &assignment);
 
   // The exact price of relaying a tensor of `elementType` from `from` to `to`
   // on `termMesh`; 0 when nothing moves. A non-null `steps` receives the
@@ -91,7 +90,7 @@ private:
   // Compares `price`, the atom's canonical-key price, with its price by its
   // positional key (priced on first request). A difference fails and is kept
   // in checkFailure.
-  LogicalResult checkTerm(const GrammarKindEntry &entry, Operation *loweringOp,
+  LogicalResult checkTerm(const GrammarKindEntry &entry, GrammarTermOp term,
                           const AtomKey &positionalKey,
                           const TermAssignment &assignment, double price);
   LogicalResult checkRelayout(const TensorAssignment &from,

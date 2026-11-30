@@ -915,12 +915,11 @@ FailureOr<PlacedSegmentPlan> placeSegmentPlan(const DerivationUnit &unit,
   auto heldAs = [&](DerivationTensorOp tensor) {
     return holdingOf(unit, skeleton, tensorIndex.lookup(tensor), plan.layouts);
   };
-  OpBuilder batchedBuilder = startBatchedTerms(unit.op, materialized);
   for (GrammarTermOp term : general.terms)
     if (failed(assignTerm(unit.op, materialized, general.digits, term,
                           heldAs(term.getTensor(/*isOutput=*/false, 0)),
                           heldAs(term.getTensor(/*isOutput=*/true, 0)),
-                          general.mesh, batchedBuilder)))
+                          general.mesh)))
       return failure();
 
   materialized.digitExtents.assign(general.digits.extents.begin(),

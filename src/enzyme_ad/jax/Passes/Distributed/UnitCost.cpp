@@ -456,9 +456,9 @@ KernelCostQuery::priceTerms(Operation *op, const MaterializedPlan &materialized,
                             llvm::StringRef unitKey) {
   const GrammarRegistry &registry = getGrammarRegistry(op->getContext());
   std::vector<CostCache::UnitEntry::Term> terms;
-  for (auto [index, kind, assignment, loweringOp] :
+  for (auto [index, kind, assignment, planTerm] :
        llvm::enumerate(materialized.plan.kinds, materialized.plan.assignments,
-                       materialized.loweringOps)) {
+                       materialized.terms)) {
     CostCache::UnitEntry::Term term{
         kind,
         mlir::debugString(printTermAssignment(op->getContext(), assignment)),
@@ -466,7 +466,7 @@ KernelCostQuery::priceTerms(Operation *op, const MaterializedPlan &materialized,
             describeTensorPlacement(assignment.outputs.front()),
         0};
     if (isRelayout(kind)) {
-      Type elementType = getElementTypes(loweringOp).first.front();
+      Type elementType = getElementTypes(planTerm).first.front();
       FailureOr<double> latency =
           priceRelayout(assignment.inputs.front(), assignment.outputs.front(),
                         assignment.mesh, elementType, op, &term.steps);
@@ -479,7 +479,7 @@ KernelCostQuery::priceTerms(Operation *op, const MaterializedPlan &materialized,
       std::string dumpStem = "unit-" + unitKey.substr(0, 12).str() + "-term" +
                              std::to_string(index);
       FailureOr<double> latency =
-          lowerTerm(*kindEntry, loweringOp, assignment, dumpStem,
+          lowerTerm(*kindEntry, planTerm, assignment, dumpStem,
                     /*parts=*/nullptr, &term.cut);
       if (failed(latency))
         return failure();

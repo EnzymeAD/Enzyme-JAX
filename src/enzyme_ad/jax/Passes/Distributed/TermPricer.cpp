@@ -1,6 +1,5 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/TermPricer.h"
 
-#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Support/DebugStringHelper.h"
 
 #include <cmath>
@@ -224,25 +223,10 @@ CostCache::TermEntry TermPricer::priceOwn(const PropagationKey &key, KeyId id,
              << "kind " << key.getKind() << " is not registered";
 
     Instance instance = buildInstance(key.getSpec());
-    // A dft's base case reads its batch from its roles, so it is lowered on
-    // a copy with the batched roles.
-    size_t roleDimensions =
-        key.getRoles().getMappings(false)[0].getDimMappings().size();
-    SmallVector<int64_t> batchExtents;
-    for (ArrayRef<int64_t> digits :
-         ArrayRef(assignment.inputs.front().dims).drop_front(roleDimensions))
-      batchExtents.push_back(getDimensionSize(digits));
-    OpBuilder builder(context);
-    OwningOpRef<func::FuncOp> scratch =
-        builder.create<func::FuncOp>(UnknownLoc::get(context), "scratch_term",
-                                     builder.getFunctionType({}, {}));
-    builder.setInsertionPointToStart(scratch->addEntryBlock());
-    FailureOr<Operation *> op =
-        prepareLoweringOp(builder, instance.term, batchExtents, assignment,
-                          UnknownLoc::get(context));
-    if (failed(op))
+    if (failed(checkTermAdmits(instance.term, assignment,
+                               UnknownLoc::get(context))))
       return failure();
-    return query.priceKindTerm(*kind, *op, assignment,
+    return query.priceKindTerm(*kind, instance.term, assignment,
                                /*dumpStem=*/"term-" + std::to_string(id));
   }();
   if (succeeded(latency))

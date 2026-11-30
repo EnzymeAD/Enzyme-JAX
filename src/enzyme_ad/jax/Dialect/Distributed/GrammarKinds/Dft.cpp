@@ -185,9 +185,16 @@ struct DftDimensions {
   }
 };
 
-// Nullopt when a batch dimension of one side has no counterpart on the other
-// with the same axes.
-std::optional<DftDimensions> getDftDimensions(OperatorAxesAttr roles) {
+// The dimensions of a dft term at `assignment`. Its batch dimensions are
+// - those of its roles: the both-sided axes, paired by axis; and
+// - every dimension of `assignment` beyond the roles' own. A derivation term's
+//   roles leave its batch out, and its assignment lists it after the role
+//   dimensions, the same batch on both sides in the same order
+//   (assignGeneralTerm, assignTerm), so these pair up in order.
+// Nullopt when a role batch dimension of one side has no counterpart on the
+// other.
+std::optional<DftDimensions>
+getDftDimensions(OperatorAxesAttr roles, const TermAssignment &assignment) {
   llvm::BitVector bothSided = getBothSidedAxes(roles);
   SmallVector<int64_t> batch[2];
   DftDimensions dimensions;
@@ -220,6 +227,21 @@ std::optional<DftDimensions> getDftDimensions(OperatorAxesAttr roles) {
       return std::nullopt;
     dimensions.batch.emplace_back(input, *output);
   }
+  int64_t ranks[2];
+  int64_t extra[2];
+  for (bool isResult : {false, true}) {
+    ranks[isResult] = roles.getMappings(isResult)[0].getDimMappings().size();
+    const TensorAssignment &tensor =
+        isResult ? assignment.outputs[0] : assignment.inputs[0];
+    extra[isResult] =
+        static_cast<int64_t>(tensor.dims.size()) - ranks[isResult];
+    assert(extra[isResult] >= 0 &&
+           "an assignment has at least its term's role dimensions");
+  }
+  assert(extra[0] == extra[1] &&
+         "an assignment lists the same batch after the roles on both sides");
+  for (int64_t index = 0; index < extra[0]; ++index)
+    dimensions.batch.emplace_back(ranks[0] + index, ranks[1] + index);
   return dimensions;
 }
 
@@ -253,7 +275,7 @@ struct DftPlan {
 
 DftPlan planDft(Operation *op, const TermAssignment &assignment) {
   auto [roles, params] = getRolesAndParams(op);
-  std::optional<DftDimensions> dimensions = getDftDimensions(roles);
+  std::optional<DftDimensions> dimensions = getDftDimensions(roles, assignment);
   assert(dimensions && "admits checks the batch dimensions pair up");
   const TensorAssignment &input = assignment.inputs[0];
   const TensorAssignment &output = assignment.outputs[0];
@@ -370,7 +392,7 @@ bool dftAdmits(Operation *op, const TermAssignment &assignment) {
   if (!isa<ComplexType>(inputTypes.front()) ||
       inputTypes.front() != outputTypes.front())
     return false;
-  std::optional<DftDimensions> dimensions = getDftDimensions(roles);
+  std::optional<DftDimensions> dimensions = getDftDimensions(roles, assignment);
   if (!dimensions || dimensions->inputTransformed.empty() ||
       dimensions->inputTransformed.size() > 3)
     return false;
@@ -482,7 +504,6 @@ void registerDftKind(GrammarRegistry &registry) {
   entry.lower = dftLower;
   entry.parts = dftParts;
   entry.alignedDimensions = dftAlignedDimensions;
-  entry.batchInRoles = true;
   registry.registerEntry("dft", std::move(entry));
   registry.registerRecognizer(recognizeComplexFft);
   registerDftRules(registry);

@@ -63,8 +63,7 @@ LogicalResult AtomLedger::fail(std::string message) {
 }
 
 FailureOr<double> AtomLedger::priceTerm(const GrammarKindEntry &entry,
-                                        GrammarTermOp term,
-                                        Operation *loweringOp, KeyId key,
+                                        GrammarTermOp term, KeyId key,
                                         const TermAssignment &assignment) {
   firstCheckFailure.reset();
   LinkClasses linkClasses =
@@ -74,7 +73,7 @@ FailureOr<double> AtomLedger::priceTerm(const GrammarKindEntry &entry,
       termAtomKey(key, digitRoles, assignment, linkClasses, options);
   if (auto found = termPrices.find(atomKey); found != termPrices.end()) {
     ++stats.hits;
-    if (checking && failed(checkTerm(entry, loweringOp,
+    if (checking && failed(checkTerm(entry, term,
                                      termAtomKey(key, digitRoles, assignment,
                                                  linkClasses, positional),
                                      assignment, found->second)))
@@ -83,7 +82,7 @@ FailureOr<double> AtomLedger::priceTerm(const GrammarKindEntry &entry,
   }
   ++stats.termMisses;
   FailureOr<double> price =
-      query.priceKindTerm(entry, loweringOp, assignment,
+      query.priceKindTerm(entry, term, assignment,
                           /*dumpStem=*/"atom-term-" + std::to_string(key));
   if (failed(price))
     return failure();
@@ -96,7 +95,7 @@ FailureOr<double> AtomLedger::priceTerm(const GrammarKindEntry &entry,
 }
 
 LogicalResult AtomLedger::checkTerm(const GrammarKindEntry &entry,
-                                    Operation *loweringOp,
+                                    GrammarTermOp term,
                                     const AtomKey &positionalKey,
                                     const TermAssignment &assignment,
                                     double price) {
@@ -107,7 +106,7 @@ LogicalResult AtomLedger::checkTerm(const GrammarKindEntry &entry,
     own = found->second;
   } else {
     FailureOr<double> priced =
-        query.priceKindTerm(entry, loweringOp, assignment,
+        query.priceKindTerm(entry, term, assignment,
                             /*dumpStem=*/"atom-term-check");
     if (failed(priced))
       return failure();

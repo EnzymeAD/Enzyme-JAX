@@ -583,13 +583,6 @@ struct GrammarKindEntry {
   std::function<SmallVector<std::pair<int64_t, int64_t>>(
       OperatorAxesAttr roles)>
       alignedDimensions;
-  // Whether the base case's `admits` and `lower` read a term's batch from its
-  // roles rather than from its assignment. A derivation term of such a kind
-  // is then lowered on a copy whose roles list the batch dimensions after
-  // its own (buildBatchedTerm). The copy is built for a kind whose terms
-  // have one input and one output of the same element type, and whose base
-  // case takes the batch as the last dimensions of both.
-  bool batchInRoles = false;
   // Sharding types per operator axis, from the roles and params. Null means
   // deriveShardingTypes of the kind's base signature (see shardingTypesOf).
   std::function<SmallVector<AxisShardingType>(OperatorAxesAttr roles,

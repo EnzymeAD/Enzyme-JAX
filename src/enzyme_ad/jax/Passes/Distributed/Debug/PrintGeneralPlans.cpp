@@ -349,16 +349,13 @@ struct PrintGeneralPlansPass
                            ArrayRef<DenseMap<Operation *, Holding>> plans,
                            const CostSetup &setup) {
     KernelCostQuery query(setup, dumpKernelModulesTo);
-    // A term's batched copy depends only on the plan digits, which every
-    // plan shares, so one copy per term serves them all.
-    BatchedTermMemo batchedCopies;
     std::string text;
     llvm::raw_string_ostream remark(text);
     remark << "general plan: derivation " << plan.derivationText;
     for (auto [index, held] : llvm::enumerate(plans)) {
       if (plans.size() > 1)
         remark << "\n  plan " << index;
-      if (failed(pricePlan(remark, plan, held, setup, query, batchedCopies)))
+      if (failed(pricePlan(remark, plan, held, setup, query)))
         return failure();
     }
     op->emitRemark() << text;
@@ -367,8 +364,7 @@ struct PrintGeneralPlansPass
 
   LogicalResult pricePlan(llvm::raw_ostream &remark, const GeneralPlan &plan,
                           const DenseMap<Operation *, Holding> &held,
-                          const CostSetup &setup, KernelCostQuery &query,
-                          BatchedTermMemo &batchedCopies) {
+                          const CostSetup &setup, KernelCostQuery &query) {
     PhysicalMeshOp mesh = setup.mesh;
     const GrammarRegistry &registry = getGrammarRegistry(mesh->getContext());
     double total = 0;
@@ -382,14 +378,7 @@ struct PrintGeneralPlansPass
       remark << "\n  term " << index << " " << term.getKind();
       const GrammarKindEntry *entry = registry.lookup(term.getKind());
       assert(entry && "a derivation's terms are of registered kinds");
-      Operation *loweringOp = term;
-      if (entry->batchInRoles) {
-        SmallVector<int64_t> batchExtents;
-        for (PlanDigit digit : getInputBatchDigits(plan, term, 0))
-          batchExtents.push_back(plan.digits.extents[digit]);
-        loweringOp = batchedCopies.get(term, batchExtents);
-      }
-      if (entry->admits && !entry->admits(loweringOp, assignment)) {
+      if (entry->admits && !entry->admits(term, assignment)) {
         ++refused;
         remark << " refused: its base case does not admit ";
         llvm::interleaveComma(assignment.inputs, remark,
@@ -404,7 +393,7 @@ struct PrintGeneralPlansPass
         continue;
       }
       FailureOr<std::pair<double, SmallVector<Part, 4>>> priced =
-          priceTerm(query, *entry, term, loweringOp, assignment, index);
+          priceTerm(query, *entry, term, assignment, index);
       if (failed(priced))
         return failure();
       total += priced->first;
@@ -425,8 +414,8 @@ struct PrintGeneralPlansPass
   // the parts listed being the kind's own when it has them.
   FailureOr<std::pair<double, SmallVector<Part, 4>>>
   priceTerm(KernelCostQuery &query, const GrammarKindEntry &entry,
-            GrammarTermOp term, Operation *loweringOp,
-            const TermAssignment &assignment, size_t index) {
+            GrammarTermOp term, const TermAssignment &assignment,
+            size_t index) {
     std::pair<double, SmallVector<Part, 4>> priced{0.0, {}};
     if (isRelayout(term)) {
       Type elementType = getElementTypes(term).first.front();
@@ -446,8 +435,8 @@ struct PrintGeneralPlansPass
       return priced;
     }
     FailureOr<double> latency = query.priceKindTerm(
-        entry, loweringOp, assignment,
-        "general-plan-term" + std::to_string(index), &priced.second);
+        entry, term, assignment, "general-plan-term" + std::to_string(index),
+        &priced.second);
     if (failed(latency))
       return failure();
     priced.first = *latency;

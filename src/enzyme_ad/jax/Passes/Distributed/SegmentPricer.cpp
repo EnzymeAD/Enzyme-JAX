@@ -139,8 +139,6 @@ struct SegmentPricer::SkeletonState {
     // Null for a relayout.
     const GrammarKindEntry *entry = nullptr;
     KeyId key = 0;
-    // The op its base case lowers on: the term, or its batched copy.
-    Operation *loweringOp = nullptr;
     // The element type of its first input.
     Type elementType;
     // The price of its assignment holding nothing, once asked (closedForm).
@@ -153,7 +151,6 @@ struct SegmentPricer::SkeletonState {
   };
   SmallVector<TermInfo> terms;
   DenseMap<Operation *, unsigned> tensorIndex;
-  BatchedTermMemo batchedCopies;
   // Per segment, per joint layout asked about.
   SmallVector<std::map<JointLayout, SegmentFacts>> facts;
 };
@@ -212,7 +209,6 @@ SegmentPricer::SkeletonState &SegmentPricer::stateOf(const Skeleton &skeleton) {
     SkeletonState::TermInfo &info = state->terms.emplace_back();
     info.term = term;
     info.elementType = getElementTypes(term).first.front();
-    info.loweringOp = term;
     if (isRelayout(term))
       continue;
     info.entry = registry.lookup(term.getKind());
@@ -220,12 +216,6 @@ SegmentPricer::SkeletonState &SegmentPricer::stateOf(const Skeleton &skeleton) {
     FailureOr<KeyId> key = derivation.expander.intern(term);
     assert(succeeded(key) && "a materialized derivation's terms intern");
     info.key = *key;
-    if (info.entry->batchInRoles) {
-      SmallVector<int64_t> batchExtents;
-      for (PlanDigit digit : getInputBatchDigits(plan, term, 0))
-        batchExtents.push_back(plan.digits.extents[digit]);
-      info.loweringOp = state->batchedCopies.get(term, batchExtents);
-    }
   }
   state->facts.resize(skeleton.graph.segments.size());
   return *state;
@@ -299,8 +289,7 @@ SegmentPricer::factsOf(const DerivationUnit &unit, const Skeleton &skeleton,
         plan, info.term, [&](DerivationTensorOp tensor) -> const Holding & {
           return holdings.of(state.tensorIndex.lookup(tensor));
         });
-    if (info.entry->admits &&
-        !info.entry->admits(info.loweringOp, assignment)) {
+    if (info.entry->admits && !info.entry->admits(info.term, assignment)) {
       facts.refusal = "segment " + std::to_string(segment) + ": term " +
                       std::to_string(term) + " (" +
                       GrammarTermOp(info.term).getKind().str() +
@@ -530,8 +519,8 @@ FailureOr<double> SegmentPricer::priceAtom(
           ? ledger.priceRelayout(assignment.inputs.front(),
                                  assignment.outputs.front(), assignment.mesh,
                                  atom.elementType, atom.op, steps)
-          : ledger.priceTerm(*atom.info->entry, atom.info->term,
-                             atom.info->loweringOp, atom.info->key, assignment);
+          : ledger.priceTerm(*atom.info->entry, atom.info->term, atom.info->key,
+                             assignment);
   if (failed(price) && ledger.checkFailure())
     return atom.op->emitError() << *ledger.checkFailure();
   return price;
@@ -541,8 +530,8 @@ FailureOr<std::shared_ptr<const CostCache::UnitEntry::Cut>>
 SegmentPricer::cutOf(const Atom &atom, const std::string &assignment) {
   auto &cut = atom.info->cuts[assignment];
   if (!cut) {
-    auto emitted = query.termCut(*atom.info->entry, atom.info->loweringOp,
-                                 atom.assignment);
+    auto emitted =
+        query.termCut(*atom.info->entry, atom.info->term, atom.assignment);
     if (failed(emitted))
       return failure();
     cut = std::move(*emitted);

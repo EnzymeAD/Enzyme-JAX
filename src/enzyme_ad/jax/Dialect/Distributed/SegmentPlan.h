@@ -190,11 +190,10 @@ parseSegmentPlan(StringRef text, const Skeleton *skeleton,
 // A segment plan placed for the manifest: its terms laid out as lowerPlan
 // reads them, and its end relayouts as (from, to) pairs.
 //
-// The terms, and the lowering ops of all but the dfts, are ops of the
-// skeleton's derivation IR, which `materialized.derivationIR` does not own
-// (it is null). The placed plan is therefore valid only while its skeleton
-// lives. The plan's key and derivation are unset; no reader of a placed
-// segment plan needs them.
+// The terms are ops of the skeleton's derivation IR, which
+// `materialized.derivationIR` does not own (it is null). The placed plan is
+// therefore valid only while its skeleton lives. The plan's key and derivation
+// are unset; no reader of a placed segment plan needs them.
 struct PlacedSegmentPlan {
   // The unit's op, where errors about the plan are emitted.
   Operation *op = nullptr;

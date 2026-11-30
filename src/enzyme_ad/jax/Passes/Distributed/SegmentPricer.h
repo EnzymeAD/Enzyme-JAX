@@ -66,8 +66,7 @@ inline constexpr double kSoftBudgetPenalty = 1e12;
 // The atoms of a plan are its non-relayout terms at the assignments
 // assignGeneralTerm gives at the plan's holdings (holdingOf), its handoffs'
 // relayouts between the holdings of their two sides, and its ends' relayouts
-// (endAssignments). A term whose kind reads its batch from its roles lowers
-// on its batched copy (buildBatchedTerm).
+// (endAssignments).
 //
 // The estimate of an atom the ledger knows is its price. Otherwise:
 // - a term costs its all-local price (the same assignment holding nothing,
@@ -87,12 +86,11 @@ inline constexpr double kSoftBudgetPenalty = 1e12;
 // of a search relies on estimates being lower bounds, which is not proven;
 // `stats.estimateViolations` counts the atoms price() found cheaper.
 //
-// The pricer keeps per-skeleton state (term keys, batched lowering ops,
-// legality facts) under the skeleton's address, so every skeleton passed in
-// must outlive the pricer and not move. The legality facts grow by one entry
-// per (segment, joint layout) asked about and are never dropped. Interning a
-// skeleton's term keys takes the context's DerivationCache, so callers must
-// not hold it.
+// The pricer keeps per-skeleton state (term keys, legality facts) under the
+// skeleton's address, so every skeleton passed in must outlive the pricer and
+// not move. The legality facts grow by one entry per (segment, joint layout)
+// asked about and are never dropped. Interning a skeleton's term keys takes the
+// context's DerivationCache, so callers must not hold it.
 //
 // Not thread-safe; valid while the query and the ledger live.
 class SegmentPricer {

@@ -105,7 +105,8 @@ assignGeneralTerm(const GeneralPlan &plan, GrammarTermOp term,
                   function_ref<const Holding &(DerivationTensorOp)> holdingOf);
 
 // The batch digits of `term`'s input `position`, in the input's digit order:
-// what a term's batched copy (buildBatchedTerm) lists as its batch.
+// the dimensions its assignment lists after its role dimensions
+// (assignGeneralTerm).
 SmallVector<PlanDigit> getInputBatchDigits(const GeneralPlan &plan,
                                            GrammarTermOp term,
                                            int64_t position);

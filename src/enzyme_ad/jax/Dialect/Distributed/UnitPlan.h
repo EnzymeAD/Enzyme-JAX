@@ -4,7 +4,6 @@
 #include "DerivationCache.h"
 
 #include <array>
-#include <map>
 #include <string>
 #include <vector>
 
@@ -74,18 +73,14 @@ struct MaterializedPlan {
   std::string derivationText;
   // The instance the derivation was materialized into, holding the terms.
   OwningOpRef<func::FuncOp> derivationIR;
-  // Per term, in IR order, the op its kind's base case lowers at the term's
-  // assignment: the term itself, or for a kind whose base case reads its
-  // batch from its roles (GrammarKindEntry::batchInRoles) a copy whose roles
-  // also list the batch dimensions, held in `batchedTerms`.
-  SmallVector<Operation *> loweringOps;
-  OwningOpRef<func::FuncOp> batchedTerms;
 
-  // How the manifest lays the plan out as program tensors (ManifestUnits.cpp).
-  // - Per term, in IR order: the term in the derivation IR, the views of its
-  //   input and output (the dimensions of its assignment's tensors), and the
-  //   extents of its batch dimensions, which follow its role dimensions
-  //   (getBatchedRoles).
+  // How the plan is lowered and priced, and how the manifest lays it out as
+  // program tensors (ManifestUnits.cpp).
+  // - Per term, in IR order, alongside `plan`'s kinds and assignments: the
+  //   term in the derivation IR, which its kind's base case lowers at its
+  //   assignment; the views of its input and output (the dimensions of its
+  //   assignment's tensors); and the extents of its batch dimensions, which
+  //   follow its role dimensions (getBatchedRoles).
   // - The views of the contract's input and output: each contract digit is
   //   the plan digits it stands for, none for a digit of extent 1.
   SmallVector<GrammarTermOp> terms;
@@ -98,42 +93,16 @@ struct MaterializedPlan {
 // `roles`, the roles of a one-input, one-output term, with one both-sided axis
 // of each of `batchExtents` appended to its axes and, in order, as dimensions
 // after its own on both sides: the roles of the term applied to tensors that
-// carry a batch.
+// carry a batch. A derivation term lists its batch in its assignment, after
+// its role dimensions; a program term (ManifestUnits) lists it in its roles.
 OperatorAxesAttr getBatchedRoles(OperatorAxesAttr roles,
                                  ArrayRef<int64_t> batchExtents);
 
-// A copy of the single-input `term` with the batched roles of `batchExtents`
-// (getBatchedRoles), built at `builder`, for a kind whose base case reads its
-// batch from its roles (GrammarKindEntry::batchInRoles).
-GrammarTermOp buildBatchedTerm(OpBuilder &builder, GrammarTermOp term,
-                               ArrayRef<int64_t> batchExtents);
-
-// Batched copies of terms (buildBatchedTerm), one per term and batch
-// extents, built into a scratch function the memo owns. A copy depends on
-// nothing else, so callers that only ask whether a term admits an assignment
-// and drop the lowering op can share one copy across placements instead of
-// building one each time. The terms must outlive the memo, which is keyed by
-// their addresses.
-class BatchedTermMemo {
-public:
-  GrammarTermOp get(GrammarTermOp term, ArrayRef<int64_t> batchExtents);
-
-private:
-  OwningOpRef<func::FuncOp> scratch;
-  std::map<std::pair<Operation *, SmallVector<int64_t>>, GrammarTermOp> copies;
-};
-
-// The operation to lower `term`'s base case on at `assignment`: the term, or
-// its batched copy when its kind reads its batch from its roles
-// (GrammarKindEntry::batchInRoles), from `batchedCopies` when given and
-// otherwise built at `builder` (buildBatchedTerm). Fails, with an error at
-// `errorLocation`, when the kind's base case doesn't admit the assignment.
-// `term` must be of a registered kind.
-FailureOr<Operation *>
-prepareLoweringOp(OpBuilder &builder, GrammarTermOp term,
-                  ArrayRef<int64_t> batchExtents,
-                  const TermAssignment &assignment, Location errorLocation,
-                  BatchedTermMemo *batchedCopies = nullptr);
+// Fails, with an error at `errorLocation`, when the base case of `term`'s kind
+// doesn't admit `assignment`. `term` must be of a registered kind.
+LogicalResult checkTermAdmits(GrammarTermOp term,
+                              const TermAssignment &assignment,
+                              Location errorLocation);
 
 // The string of `contract` on the axes of the key that `refined`'s axes went
 // to through `axisMap` (as internKey returns it); `keyExtents` are the key

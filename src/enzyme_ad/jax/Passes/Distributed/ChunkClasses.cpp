@@ -777,9 +777,8 @@ fixedPlanCarries(const MaterializedPlan &plan, const TermAssignment &contract,
   const GrammarRegistry &registry =
       getGrammarRegistry(plan.terms.front()->getContext());
   std::vector<std::vector<UnitChunkDigit>> carries;
-  for (auto [planTerm, termViews, assignment, loweringOp] :
-       llvm::zip_equal(plan.terms, plan.termViews, plan.plan.assignments,
-                       plan.loweringOps)) {
+  for (auto [planTerm, termViews, assignment] :
+       llvm::zip_equal(plan.terms, plan.termViews, plan.plan.assignments)) {
     GrammarTermOp term = planTerm;
     const std::array<PlanView, 2> &views = termViews;
     std::vector<UnitChunkDigit> &termCarries = carries.emplace_back();
@@ -795,8 +794,8 @@ fixedPlanCarries(const MaterializedPlan &plan, const TermAssignment &contract,
       continue;
     }
     const GrammarKindEntry *entry = registry.lookup(term.getKind());
-    for (const TermChunk &chunk : independentTermChunks(
-             *entry, cast<GrammarTermOp>(loweringOp), assignment, mesh)) {
+    for (const TermChunk &chunk :
+         independentTermChunks(*entry, term, assignment, mesh)) {
       // A fixed plan's terms have one input and one output, and an
       // independent chunk is carried by one of them.
       bool isOutput = !chunk.inputs.front();
@@ -1273,7 +1272,7 @@ FailureOr<KernelCost> ChunkPricer::queryKernelChunk(const Event &event,
       *getChunkAxis(**chunkMesh));
   ErrorCollector errors(context, "the term's chunk can't be lowered");
   FailureOr<double> latency = query.lowerTerm(
-      *entry, plan.loweringOps[term], chunked, /*dumpStem=*/"chunk-term",
+      *entry, plan.terms[term], chunked, /*dumpStem=*/"chunk-term",
       /*parts=*/nullptr, /*recordedCut=*/nullptr, **chunkMesh);
   if (failed(latency))
     return KernelCost{std::nullopt, errors.str(), /*cached=*/false};
@@ -1296,7 +1295,7 @@ ChunkPricer::replanCollectiveChunk(const Event &event,
     const MaterializedPlan &plan =
         *reader->unitPlan(reader->kernelPart(op)).plan;
     whole = plan.plan.assignments[*event.term];
-    elementType = getElementTypes(plan.loweringOps[*event.term]).first.front();
+    elementType = getElementTypes(plan.terms[*event.term]).first.front();
   } else {
     const CollectivePart &part = reader->collectivePart(op);
     params = &edgeParams;
