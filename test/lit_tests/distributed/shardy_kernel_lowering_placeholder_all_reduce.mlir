@@ -2,23 +2,23 @@
 // RUN: enzymexlamlir-opt --split-input-file --distributed-per-device-lowering %s | FileCheck %s
 
 // The placeholder sdy.all_reduce that Shardy kernel lowering puts after an op
-// that reduces over mesh axes lists them in the order Shardy's
-// ConvertGlobalToLocal requires of that op kind; it compares exactly and aborts
-// on a mismatch. Each case checks the placeholder in the dumped Shardy module
-// (SHARDY), then that the kernel lowered (CHECK). The dump prints the module in
-// generic form when Shardy's verifier rejects it, which the kernel lowering
-// doesn't run, so the placeholder checks match either form.
+// that reduces over mesh axes lists them in mesh order, whatever order the
+// op's reduced dimensions hold them in: Shardy's ConvertGlobalToLocal compares
+// reduction axes as sets. Each case checks the placeholder in the dumped
+// Shardy module (SHARDY), then that the kernel lowered with the placeholder
+// stripped (CHECK).
 //
 // Every case uses a 2x2x2 mesh. The kernel mesh splits physical axis i into
 // one Shardy axis "pi_0", so the slot a case puts on physical axis i shows up
 // as "pi_0".
 
-// dot_general: the axes follow the order of the LHS contracting dimensions.
+// dot_general: contracting dimensions whose slots are out of mesh order.
 // SHARDY-LABEL: Dumping Shardy module:
 // SHARDY: stablehlo.dot_general
-// SHARDY-NEXT: sdy.all_reduce{{.*}}{"p1_0", "p2_0"}
+// SHARDY-NEXT: sdy.all_reduce {"p1_0", "p2_0"}
 // CHECK-LABEL: module @dot_general_contracting_out_of_order
 // CHECK: stablehlo.dot_general {{.*}} : (tensor<2x2x1xf32>, tensor<1x2x2xf32>) -> tensor<1xf32>
+// CHECK-NOT: all_reduce
 module @dot_general_contracting_out_of_order {
   func.func @main() {
     return
@@ -46,12 +46,13 @@ module @dot_general_contracting_out_of_order {
 
 // -----
 
-// dot_general: reversed contracting dims, one unsharded (skipped), one holding two slots (in sharding order).
+// dot_general: reversed contracting dims, one unsharded, one holding two slots.
 // SHARDY-LABEL: Dumping Shardy module:
 // SHARDY: stablehlo.dot_general
-// SHARDY-NEXT: sdy.all_reduce{{.*}}{"p1_0", "p2_0", "p0_0"}
+// SHARDY-NEXT: sdy.all_reduce {"p0_0", "p1_0", "p2_0"}
 // CHECK-LABEL: module @dot_general_contracting_reversed
 // CHECK: stablehlo.dot_general {{.*}} : (tensor<2x1x1xf32>, tensor<1x1x2xf32>) -> tensor<f32>
+// CHECK-NOT: all_reduce
 module @dot_general_contracting_reversed {
   func.func @main() {
     return
@@ -84,9 +85,10 @@ module @dot_general_contracting_reversed {
 // dot_general: contracting dims whose slots are already in ascending order.
 // SHARDY-LABEL: Dumping Shardy module:
 // SHARDY: stablehlo.dot_general
-// SHARDY-NEXT: sdy.all_reduce{{.*}}{"p1_0", "p2_0"}
+// SHARDY-NEXT: sdy.all_reduce {"p1_0", "p2_0"}
 // CHECK-LABEL: module @dot_general_contracting_in_order
 // CHECK: stablehlo.dot_general {{.*}} : (tensor<1x1x1xf32>, tensor<1x1x1xf32>) -> tensor<1xf32>
+// CHECK-NOT: all_reduce
 module @dot_general_contracting_in_order {
   func.func @main() {
     return
@@ -114,12 +116,13 @@ module @dot_general_contracting_in_order {
 
 // -----
 
-// dot: the axes follow the contracting dimension's own slot order (2 then 1).
+// dot: a contracting dimension whose own slots are out of mesh order (2 then 1).
 // SHARDY-LABEL: Dumping Shardy module:
 // SHARDY: stablehlo.dot
-// SHARDY-NEXT: sdy.all_reduce{{.*}}{"p1_0", "p2_0"}
+// SHARDY-NEXT: sdy.all_reduce {"p1_0", "p2_0"}
 // CHECK-LABEL: module @dot_contracting_slots_out_of_order
 // CHECK: stablehlo.dot {{.*}} : (tensor<1x1xf32>, tensor<1xf32>) -> tensor<1xf32>
+// CHECK-NOT: all_reduce
 module @dot_contracting_slots_out_of_order {
   func.func @main() {
     return
@@ -148,13 +151,14 @@ module @dot_contracting_slots_out_of_order {
 
 // -----
 
-// convolution: the axes are sorted by mesh position.
+// convolution: feature slots out of mesh order.
 // SHARDY-LABEL: Dumping Shardy module:
 // SHARDY: stablehlo.convolution
-// SHARDY-NEXT: sdy.all_reduce{{.*}}{"p0_0", "p1_0"}
+// SHARDY-NEXT: sdy.all_reduce {"p0_0", "p1_0"}
 // CHECK-LABEL: module @convolution_feature_slots_against_mesh_order
 // CHECK: stablehlo.convolution
 // CHECK-SAME: (tensor<1x1x1xf32>, tensor<1x1x1xf32>) -> tensor<1x1x1xf32>
+// CHECK-NOT: all_reduce
 module @convolution_feature_slots_against_mesh_order {
   func.func @main() {
     return

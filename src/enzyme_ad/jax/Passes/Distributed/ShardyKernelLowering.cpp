@@ -302,10 +302,11 @@ collectAxisIndices(IndexedTensorShardingPerValueAttr perValue,
 }
 
 // Partitioning axes that shard an op's operands but never reach its results
-// (e.g. a matmul's contracting dimension): the op reduces these away locally,
-// but Shardy's ConvertGlobalToLocal only accepts a sharded contracting dim if
-// the op has an explicit sdy.all_reduce consumer over exactly those axes. See
-// insertPlaceholderAllReduces, which satisfies that and is undone afterward.
+// (e.g. a matmul's contracting dimension): the op reduces these away locally.
+// Shardy's ConvertGlobalToLocal patterns for reducing ops (reduce, dot,
+// dot_general, convolution, gather, scatter) insert their own all_reduce over
+// such axes unless the op's result is marked unreduced over all of them. See
+// insertPlaceholderAllReduces, which marks it and is undone afterward.
 //
 // Only shardable axes are considered: a non-shardable slot "vanishing"
 // between the argument and output sides (e.g. a local axis that has digits on
@@ -330,165 +331,72 @@ computeReductionAxes(IndexedTensorShardingPerValueAttr argumentShardings,
   return reductionAxes;
 }
 
-// The dimensions of `op`'s first operand whose axes Shardy's
-// ConvertGlobalToLocal concatenates, in this order, into the reduction axes it
-// requires of the op's sdy.all_reduce user, or std::nullopt for an op it
-// doesn't check this way. `operandSharding` is that operand's sharding. Per op
-// kind (and the Shardy pattern it mirrors):
-// - dot_general (StablehloDotGeneralOpPattern): the LHS contracting dimensions,
-//   in the order the dimension numbers list them;
-// - dot (StablehloDotOpPattern): the LHS's last dimension;
-// - gather (StablehloGatherOpPattern): in ascending order, the operand's
-//   trivial-slice dimensions: sharded over axes of total size > 1, slice size
-//   1, and not a batching dimension.
-static std::optional<llvm::SmallVector<int64_t>>
-getShardyReductionDimensionOrder(Operation *op,
-                                 IndexedTensorShardingAttr operandSharding,
-                                 const KernelMesh &mesh) {
-  if (!isa<stablehlo::DotGeneralOp, stablehlo::DotOp, stablehlo::GatherOp>(
-          op)) {
-    return std::nullopt;
-  }
-  // Earlier passes build each sharding from its value's type.
-  assert(
-      operandSharding.getDimPartitioningAxes().size() ==
-          static_cast<size_t>(
-              cast<RankedTensorType>(op->getOperand(0).getType()).getRank()) &&
-      "first operand's sharding must have one entry per dimension");
-  if (auto dotGeneral = dyn_cast<stablehlo::DotGeneralOp>(op)) {
-    return llvm::to_vector(
-        dotGeneral.getDotDimensionNumbers().getLhsContractingDimensions());
-  }
-  if (auto gather = dyn_cast<stablehlo::GatherOp>(op)) {
-    auto meshAttr = mlir::sdy::MeshAttr::get(op->getContext(), mesh.axes);
-    llvm::ArrayRef<int64_t> batchingDimensions =
-        gather.getDimensionNumbers().getOperandBatchingDims();
-    llvm::ArrayRef<int64_t> sliceSizes = gather.getSliceSizes();
-    llvm::SmallVector<int64_t> trivialSliceDimensions;
-    for (int64_t dimension : llvm::seq<int64_t>(0, sliceSizes.size())) {
-      auto axes = shardyAxisRefsForIndices(
-          operandSharding.getDimPartitioningAxes()[dimension].asArrayRef(),
-          mesh);
-      if (!axes.empty() && mlir::sdy::getTotalAxesSize(axes, meshAttr) > 1 &&
-          sliceSizes[dimension] == 1 &&
-          !llvm::is_contained(batchingDimensions, dimension)) {
-        trivialSliceDimensions.push_back(dimension);
-      }
-    }
-    return trivialSliceDimensions;
-  }
-  auto dot = cast<stablehlo::DotOp>(op);
-  return llvm::SmallVector<int64_t>{dot.getLhs().getType().getRank() - 1};
-}
-
-// The reduction axes of `op`'s placeholder sdy.all_reduce, in the order
-// ConvertGlobalToLocal compares them against. The comparison is an exact-match
-// CHECK, so a different order aborts the compiler even when the set of axes is
-// right. Each rule mirrors the Shardy pattern named for that op kind.
-// - dot_general, dot, gather: the reduction slots found along the dimensions
-//   getShardyReductionDimensionOrder gives, each dimension's slots in the order
-//   its sharding lists them, which is how Shardy reads that dimension's axes.
-// - convolution (StablehloConvolutionOpPattern): sorted by position in the
-//   mesh, as Shardy sorts them.
-// - anything else: ascending slot order, which nothing in Shardy checks.
-// A reduction slot the dimension walk doesn't reach goes last, in ascending
-// order. Shardy then either skips its check (every contracting dimension of a
-// dot_general is unsharded, or a gather has no trivial-slice dimension) or
-// fails it because the slot is missing from the axes it expects; the order of
-// such slots never decides whether the check passes.
-static llvm::SmallVector<mlir::sdy::AxisRefAttr> orderPlaceholderReductionAxes(
-    Operation *op, IndexedTensorShardingPerValueAttr argumentShardings,
-    llvm::ArrayRef<int64_t> reductionAxes, const KernelMesh &mesh) {
-  // An op without argument shardings has no reduction axes.
-  if (reductionAxes.empty()) {
-    return {};
-  }
-  if (isa<stablehlo::ConvolutionOp>(op)) {
-    auto axisRefs = shardyAxisRefsForIndices(reductionAxes, mesh);
-    mlir::sdy::sortAndMergeAxes(
-        axisRefs, mlir::sdy::MeshAttr::get(op->getContext(), mesh.axes));
-    return axisRefs;
-  }
-
-  llvm::SmallVector<int64_t> orderedSlots;
-  if (auto dimensions = getShardyReductionDimensionOrder(
-          op, argumentShardings.getShardings()[0], mesh)) {
-    IndexedTensorShardingAttr lhsSharding = argumentShardings.getShardings()[0];
-    for (int64_t dimension : *dimensions) {
-      for (int64_t slot :
-           lhsSharding.getDimPartitioningAxes()[dimension].asArrayRef()) {
-        if (llvm::is_contained(reductionAxes, slot) &&
-            !llvm::is_contained(orderedSlots, slot)) {
-          orderedSlots.push_back(slot);
-        }
-      }
-    }
-  }
-  for (int64_t slot : reductionAxes) {
-    if (!llvm::is_contained(orderedSlots, slot)) {
-      orderedSlots.push_back(slot);
-    }
-  }
-  return shardyAxisRefsForIndices(orderedSlots, mesh);
-}
-
-// Adds `extraAxisIndices` to `sharding`'s unreduced axes (no-op if empty),
-// reduced by sum like the placeholder all_reduce insertPlaceholderAllReduces
-// builds over them.
-static mlir::sdy::TensorShardingAttr withAdditionalUnreducedAxes(
-    MLIRContext *ctx, mlir::sdy::TensorShardingAttr sharding,
-    llvm::ArrayRef<int64_t> extraAxisIndices, const KernelMesh &mesh) {
-  if (extraAxisIndices.empty()) {
-    return sharding;
-  }
+// Adds `extraAxes` to `sharding`'s unreduced axes, kept in mesh order as the
+// sharding verifier wants, reduced by sum like the placeholder all_reduce
+// insertPlaceholderAllReduces builds over them.
+static mlir::sdy::TensorShardingAttr
+withAdditionalUnreducedAxes(mlir::sdy::TensorShardingAttr sharding,
+                            llvm::ArrayRef<mlir::sdy::AxisRefAttr> extraAxes,
+                            mlir::sdy::MeshAttr meshAttr) {
   llvm::SmallVector<mlir::sdy::AxisRefAttr> unreduced(
       sharding.getUnreducedAxes().begin(), sharding.getUnreducedAxes().end());
-  llvm::append_range(unreduced,
-                     shardyAxisRefsForIndices(extraAxisIndices, mesh));
+  llvm::append_range(unreduced, extraAxes);
+  mlir::sdy::sortAndMergeAxes(unreduced, meshAttr);
   return sharding.replaceUnreducedAxes(unreduced, mlir::sdy::ReductionOp::SUM);
 }
 
-// Marks `op`'s own result sharding as unreduced along `reductionAxes` (so its
-// operand-side sharded contracting dims are accepted by ConvertGlobalToLocal),
-// then inserts a placeholder sdy.all_reduce consumer over `allReduceAxes`
-// (the same axes as `reductionAxes`, in the order orderPlaceholderReductionAxes
-// gives). This is the sole structural requirement Shardy imposes on a
-// sharded-contracting op.
-// This all_reduce is never meant to survive: it gets materialized into a real
-// collective by ConvertGlobalToLocal, which stripPlaceholderAllReduces then
-// removes, since the actual cross-device reduction is handled outside the
-// kernel (by a distributed.Collective), not by Shardy.
+// Location name that marks a placeholder all_reduce. ConvertGlobalToLocal gives
+// the stablehlo.all_reduce it lowers an sdy.all_reduce to the same location, so
+// the mark survives into the lowered module, where discardable attributes
+// don't.
+constexpr llvm::StringLiteral kPlaceholderAllReduceName =
+    "distributed.placeholder_all_reduce";
+
+// Marks `op`'s own result sharding as unreduced along `reductionAxes`, so
+// ConvertGlobalToLocal accepts its sharded reduced dimensions without adding an
+// all_reduce of its own, then inserts a placeholder sdy.all_reduce consumer
+// over the same axes, so the op's users see a reduced value.
+//
+// The placeholder is never meant to survive: ConvertGlobalToLocal lowers it to
+// a stablehlo.all_reduce, which stripPlaceholderAllReduces then removes, since
+// the actual cross-device reduction is handled outside the kernel (by a
+// distributed.Collective), not by Shardy. Its location carries
+// kPlaceholderAllReduceName so the strip can tell it from any other all_reduce.
 static void insertPlaceholderAllReduces(
     MLIRContext *ctx, StringRef meshName, Operation *op,
     mlir::sdy::TensorShardingPerValueAttr baseResultShardings,
-    llvm::ArrayRef<int64_t> reductionAxes,
-    llvm::ArrayRef<mlir::sdy::AxisRefAttr> allReduceAxes,
-    const KernelMesh &mesh) {
+    llvm::ArrayRef<int64_t> reductionAxes, const KernelMesh &mesh) {
   if (reductionAxes.empty()) {
     op->setAttr("sdy.sharding", baseResultShardings);
     return;
   }
 
+  // The verifiers want axes in mesh order. Shardy compares the result's
+  // unreduced axes with the reduction axes it computes as sets, so their order
+  // doesn't matter there.
+  auto meshAttr = mlir::sdy::MeshAttr::get(ctx, mesh.axes);
+  auto allReduceAxes = shardyAxisRefsForIndices(reductionAxes, mesh);
+  mlir::sdy::sortAndMergeAxes(allReduceAxes, meshAttr);
+
   llvm::SmallVector<mlir::sdy::TensorShardingAttr> opShardings;
   opShardings.reserve(baseResultShardings.getShardings().size());
   for (auto sharding : baseResultShardings.getShardings()) {
     opShardings.push_back(
-        withAdditionalUnreducedAxes(ctx, sharding, reductionAxes, mesh));
+        withAdditionalUnreducedAxes(sharding, allReduceAxes, meshAttr));
   }
   op->setAttr("sdy.sharding",
               mlir::sdy::TensorShardingPerValueAttr::get(ctx, opShardings));
 
+  Location placeholderLoc = NameLoc::get(
+      StringAttr::get(ctx, kPlaceholderAllReduceName), op->getLoc());
   OpBuilder builder(op);
   builder.setInsertionPointAfter(op);
   for (auto [result, outSharding] :
        llvm::zip_equal(op->getResults(), baseResultShardings.getShardings())) {
     // TODO: assumes SUM reduction (Shardy's default); revisit if
     // IndexedTensorShardingAttr ever gains a reduction-kind field.
-    // `allReduceAxes` may be out of mesh order on purpose, to match the order
-    // ConvertGlobalToLocal checks; the sdy.all_reduce verifier would reject
-    // that, but the Shardy module is not verified on the default path.
     auto allReduce = builder.create<mlir::sdy::AllReduceOp>(
-        op->getLoc(), result.getType(), result, allReduceAxes,
+        placeholderLoc, result.getType(), result, allReduceAxes,
         mlir::sdy::ReductionOp::SUM, outSharding);
     result.replaceAllUsesExcept(allReduce.getResult(), allReduce);
   }
@@ -549,16 +457,23 @@ static void convertManualComputationsToShardy(ModuleOp shardyModule,
   }
 }
 
-// Placeholder all_reduce ops (see insertPlaceholderAllReduces) get lowered by
-// ConvertGlobalToLocal into real stablehlo.all_reduce collectives; strip
-// those back out since a distributed kernel body must never itself contain a
-// collective -- the actual cross-device reduction happens outside the kernel.
+// Removes the stablehlo.all_reduce ops ConvertGlobalToLocal lowers the
+// placeholder all_reduces to (see insertPlaceholderAllReduces). A kernel body
+// must not itself contain a collective: the cross-device reduction happens
+// outside the kernel.
+//
+// Every all_reduce here must be a placeholder. Any other one was inserted by a
+// Shardy pattern for reduction axes computeReductionAxes missed; stripping it
+// would silently drop a reduction the kernel's caller doesn't perform.
 static void stripPlaceholderAllReduces(ModuleOp shardyModule) {
   llvm::SmallVector<stablehlo::AllReduceOp> allReduces;
   shardyModule.walk([&](stablehlo::AllReduceOp allReduce) {
     allReduces.push_back(allReduce);
   });
   for (auto allReduce : allReduces) {
+    [[maybe_unused]] auto name = dyn_cast<NameLoc>(allReduce.getLoc());
+    assert(name && name.getName() == kPlaceholderAllReduceName &&
+           "only placeholder all_reduces may be stripped from a kernel body");
     allReduce.getResult(0).replaceAllUsesWith(allReduce.getOperand(0));
     allReduce.erase();
   }
@@ -775,10 +690,8 @@ static void constructShardyAttributes(DistributedKernelOp originalKernel,
           ctx, kMeshName, outputShardings, mesh);
       auto reductionAxes =
           computeReductionAxes(argumentShardings, outputShardings, mesh);
-      auto allReduceAxes = orderPlaceholderReductionAxes(op, argumentShardings,
-                                                         reductionAxes, mesh);
       insertPlaceholderAllReduces(ctx, kMeshName, op, baseResultShardings,
-                                  reductionAxes, allReduceAxes, mesh);
+                                  reductionAxes, mesh);
     }
 
     if (!argumentShardings) {
