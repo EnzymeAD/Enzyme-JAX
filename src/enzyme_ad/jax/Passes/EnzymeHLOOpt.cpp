@@ -18617,7 +18617,8 @@ struct DUSSliceSimplify final
         });
 
     LLVM_DEBUG(
-        for (auto [idx, operandSize, updateSize] : llvm::zip_equal(
+        for (auto [idx, operandSize, updateSize]
+             : llvm::zip_equal(
                  newDusIndices,
                  cast<RankedTensorType>(preSliceOperand.getType()).getShape(),
                  cast<RankedTensorType>(preSliceUpdate.getType()).getShape())) {
@@ -28873,8 +28874,8 @@ struct NotSelectSimplify
 };
 
 struct NotCompare
-    : public CheckedOpRewritePattern<stablehlo::NotOp, NotCompare> {
-  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+    : public NoNanCheckedOpRewritePattern<stablehlo::NotOp, NotCompare> {
+  using NoNanCheckedOpRewritePattern::NoNanCheckedOpRewritePattern;
 
   LogicalResult matchAndRewriteImpl(stablehlo::NotOp op,
                                     PatternRewriter &rewriter) const {
@@ -28891,8 +28892,14 @@ struct NotCompare
       auto cmpType = cmp.getCompareType();
       bool totalOrder =
           cmpType && *cmpType == stablehlo::ComparisonType::TOTALORDER;
-      if (!totalOrder && dir != stablehlo::ComparisonDirection::EQ &&
-          dir != stablehlo::ComparisonDirection::NE)
+      bool weakOrder =
+          cmpType && *cmpType == stablehlo::ComparisonType::WEAKORDER;
+      if (!totalOrder && !weakOrder &&
+          dir != stablehlo::ComparisonDirection::EQ &&
+          dir != stablehlo::ComparisonDirection::NE &&
+          !allowOnFloatingPointMath &&
+          !(guaranteedNoNanResult(cmp.getLhs(), rewriter) &&
+            guaranteedNoNanResult(cmp.getRhs(), rewriter)))
         return failure();
     }
 
@@ -28908,18 +28915,39 @@ struct NotCompare
 };
 
 struct CommonCompareExpressionRewrite
-    : public CheckedOpRewritePattern<stablehlo::CompareOp,
-                                     CommonCompareExpressionRewrite> {
-  using CheckedOpRewritePattern<
+    : public NoNanCheckedOpRewritePattern<stablehlo::CompareOp,
+                                          CommonCompareExpressionRewrite> {
+  using NoNanCheckedOpRewritePattern<
       stablehlo::CompareOp,
-      CommonCompareExpressionRewrite>::CheckedOpRewritePattern;
+      CommonCompareExpressionRewrite>::NoNanCheckedOpRewritePattern;
 
   LogicalResult matchAndRewriteImpl(stablehlo::CompareOp op,
                                     PatternRewriter &rewriter) const {
     auto lhs = op.getLhs();
     auto rhs = op.getRhs();
 
-    auto negDir = negatedComparisonDirection(op.getComparisonDirection());
+    auto floatCmpType = [](stablehlo::CompareOp cmp) {
+      auto t = cmp.getCompareType();
+      return (!t || *t == stablehlo::ComparisonType::NOTYPE)
+                 ? stablehlo::ComparisonType::FLOAT
+                 : *t;
+    };
+
+    auto dir = op.getComparisonDirection();
+    bool isFloat = isa<FloatType>(getElementTypeOrSelf(lhs.getType()));
+    auto opCmpType = floatCmpType(op);
+    if (isFloat) {
+      if (opCmpType != stablehlo::ComparisonType::TOTALORDER &&
+          opCmpType != stablehlo::ComparisonType::WEAKORDER &&
+          dir != stablehlo::ComparisonDirection::EQ &&
+          dir != stablehlo::ComparisonDirection::NE &&
+          !allowOnFloatingPointMath &&
+          !(guaranteedNoNanResult(lhs, rewriter) &&
+            guaranteedNoNanResult(rhs, rewriter)))
+        return failure();
+    }
+
+    auto negDir = negatedComparisonDirection(dir);
 
     // Check for equivalent users for the value with the fewest other users to
     // check. For ease here we simplify just checking if not constant (since
@@ -28934,6 +28962,9 @@ struct CommonCompareExpressionRewrite
         continue;
 
       if (user->getBlock() != op->getBlock())
+        continue;
+
+      if (isFloat && opCmpType != floatCmpType(userCompareOp))
         continue;
 
       if (userCompareOp.getLhs() == lhs && userCompareOp.getRhs() == rhs) {
@@ -46074,6 +46105,20 @@ void mlir::transform::addDotGeneralSimplify(RewritePatternSet &patterns,
                                       benefit);
 }
 
+void mlir::transform::addNotCompare(RewritePatternSet &patterns,
+                                    bool allowOnFloatingPointMath,
+                                    MLIRContext &context,
+                                    PatternBenefit benefit) {
+  patterns.insert<NotCompare>(allowOnFloatingPointMath, &context, benefit);
+}
+
+void mlir::transform::addCommonCompareExpressionRewrite(
+    RewritePatternSet &patterns, bool allowOnFloatingPointMath,
+    MLIRContext &context, PatternBenefit benefit) {
+  patterns.insert<CommonCompareExpressionRewrite>(allowOnFloatingPointMath,
+                                                  &context, benefit);
+}
+
 void mlir::transform::addNoNanSelfSubSimplify(RewritePatternSet &patterns,
                                               bool allowOnFloatingPointMath,
                                               MLIRContext &context,
@@ -46548,10 +46593,11 @@ struct EnzymeHLOOptPass
       patterns.add<AllFiniteIsFinite, AllFiniteIsInf, AllFiniteIsPosInf,
                    AllFiniteIsNegInf>(context);
 
-    patterns.add<NoNanCompareSimplify, NoNanSelfSubSimplify,
-                 NoNanAddSubSimplify, NoNanMulSimplify, NoNanDivSimplify,
-                 NoNanCompareAbs, AbsOfExpSimplify>((no_nan || all_finite),
-                                                    context);
+    patterns
+        .add<NoNanCompareSimplify, NoNanSelfSubSimplify, NoNanAddSubSimplify,
+             NoNanMulSimplify, NoNanDivSimplify, NoNanCompareAbs,
+             AbsOfExpSimplify, NotCompare, CommonCompareExpressionRewrite>(
+            (no_nan || all_finite), context);
     patterns.add<DotGeneralSimplify>((no_nan || all_finite), context,
                                      PatternBenefit(65000));
 
@@ -46634,7 +46680,6 @@ struct EnzymeHLOOptPass
         ZeroExtentTensorCanon,
         CompareSelectSimplify,
         NotSelectSimplify,
-        CommonCompareExpressionRewrite,
         ScatterUpdateComputationConstProp,
         ScatterIndicesAreUnique, ScatterOutOfBoundsNoop,
         GatherOfMaskedScatter, GatherOfBroadcastBatchingDims,
@@ -46644,7 +46689,6 @@ struct EnzymeHLOOptPass
         BroadcastIotaSimplify,
         BroadcastIota,
         BroadcastCompare,
-        NotCompare,
         SliceInternal,
         SquareAbsSimplify,
         DivideDivideSimplify,

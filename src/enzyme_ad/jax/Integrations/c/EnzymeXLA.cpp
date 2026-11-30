@@ -565,7 +565,6 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("binop_const_simplify");
   list.push_back("bitcast_convert_cancellation");
   list.push_back("not_select_simplify");
-  list.push_back("common_compare_expression_rewrite");
   list.push_back("compare_select_simplify");
   list.push_back("while_simplify<1>(1)");
   list.push_back("if_remove_unused");
@@ -617,7 +616,6 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("select_comp_iota_to_dus");
   list.push_back("compare_cleanup");
   list.push_back("broadcast_compare");
-  list.push_back("not_compare");
   list.push_back("broadcast_iota");
   list.push_back("cse_iota");
   list.push_back("compare_iota_const_simplify");
@@ -1091,6 +1089,8 @@ static void addNoNanPasses(std::vector<std::string> &list, bool noNan) {
   list.push_back(passWithArg("no_nan_compare_abs", noNan));
   list.push_back(passWithArg("abs_of_exp_simplify", noNan));
   list.push_back(passWithBenefitAndArg("dot_general_simplify", 16, noNan));
+  list.push_back(passWithArg("not_compare", noNan));
+  list.push_back(passWithArg("common_compare_expression_rewrite", noNan));
 }
 
 static void addAllFinitePasses(std::vector<std::string> &list) {

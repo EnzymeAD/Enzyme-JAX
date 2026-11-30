@@ -35,9 +35,9 @@ module {
 // CHECK-DAG:    %c_1 = stablehlo.constant dense<false> : tensor<84x20x180xi1>
 // CHECK-DAG:    %c_2 = stablehlo.constant dense<true> : tensor<i1>
 // CHECK-DAG:    %c_3 = stablehlo.constant dense<7> : tensor<i64>
-// CHECK-NEXT:    %0 = stablehlo.slice %arg1 [7:27] : (tensor<34xf64>) -> tensor<20xf64>
+// CHECK-NEXT:    %0 = stablehlo.slice %arg1 [7:27] {enzymexla.no_nan = [#enzymexla.guaranteed<NOTGUARANTEED>]} : (tensor<34xf64>) -> tensor<20xf64>
 // CHECK-NEXT:    %1 = stablehlo.slice %arg2 [0:1, 7:92, 7:187] : (tensor<1x99x194xf64>) -> tensor<1x85x180xf64>
-// CHECK-NEXT:    %[[a3:.+]] = stablehlo.broadcast_in_dim %0, dims = [0] : (tensor<20xf64>) -> tensor<20x85x180xf64>
+// CHECK-NEXT:    %[[a3:.+]] = stablehlo.broadcast_in_dim %0, dims = [0] {enzymexla.no_nan = [#enzymexla.guaranteed<NOTGUARANTEED>]} : (tensor<20xf64>) -> tensor<20x85x180xf64>
 // CHECK-NEXT:    %[[a4:.+]] = stablehlo.broadcast_in_dim %1, dims = [0, 1, 2] : (tensor<1x85x180xf64>) -> tensor<20x85x180xf64>
 // CHECK-NEXT:    %[[a5:.+]] = stablehlo.compare  LE, %[[a3]], %[[a4]],  FLOAT : (tensor<20x85x180xf64>, tensor<20x85x180xf64>) -> tensor<20x85x180xi1>
 // CHECK-NEXT:    %[[a6:.+]] = stablehlo.slice %arg2 [0:1, 6:91, 7:187] : (tensor<1x99x194xf64>) -> tensor<1x85x180xf64>

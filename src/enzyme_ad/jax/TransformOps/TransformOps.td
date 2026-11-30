@@ -2004,9 +2004,19 @@ def NotSelectSimplifyPatterns : EnzymeHLOPatternOp<
   let patterns = ["NotSelectSimplify"];
 }
 
-def CommonCompareExpressionRewritePatterns : EnzymeHLOPatternOp<
+def ApplyCommonCompareExpressionRewrite : EnzymeHLOParameterizedPatternOp<
     "common_compare_expression_rewrite"> {
-  let patterns = ["CommonCompareExpressionRewrite"];
+  let arguments = (ins OptionalAttr<I64Attr>:$benefit, BoolAttr:$parameter);
+  let assemblyFormat = "prop-dict attr-dict";
+  // TODO: this should be made better searchable.
+  let extraClassDeclaration = [{
+    ::llvm::SmallVector<::mlir::DictionaryAttr>
+    static getPossibleAttrCombinations(::mlir::Builder &builder) {
+      return {builder.getDictionaryAttr(
+                  builder.getNamedAttr("parameter",
+                                       builder.getBoolAttr(true)))};
+    }
+  }];
 }
 
 def ApplyScatterUpdateComputationConstPropPatterns : EnzymeHLOPatternOp<
@@ -2916,9 +2926,19 @@ def BroadcastCompare : EnzymeHLOPatternOp<
   let patterns = ["BroadcastCompare"];
 }
 
-def NotCompare : EnzymeHLOPatternOp<
+def ApplyNotCompare : EnzymeHLOParameterizedPatternOp<
     "not_compare"> {
-  let patterns = ["NotCompare"];
+  let arguments = (ins OptionalAttr<I64Attr>:$benefit, BoolAttr:$parameter);
+  let assemblyFormat = "prop-dict attr-dict";
+  // TODO: this should be made better searchable.
+  let extraClassDeclaration = [{
+    ::llvm::SmallVector<::mlir::DictionaryAttr>
+    static getPossibleAttrCombinations(::mlir::Builder &builder) {
+      return {builder.getDictionaryAttr(
+                  builder.getNamedAttr("parameter",
+                                       builder.getBoolAttr(true)))};
+    }
+  }];
 }
 
 def ReshuffleAndsCompares : EnzymeHLOPatternOp<
