@@ -2,6 +2,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/LocalTile.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/RuleBuilding.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweredCommunication.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/OperatorImport.h"
 
 #include "mlir/Dialect/Utils/IndexingUtils.h"
 #include "stablehlo/dialect/StablehloOps.h"
@@ -907,6 +908,68 @@ SmallVector<SmallVector<unsigned>> tblockTies(GrammarTermOp term,
   return {llvm::to_vector(llvm::seq<unsigned>(0, steps / block))};
 }
 
+//===----------------------------------------------------------------------===//
+// Import: the stencil tag
+//===----------------------------------------------------------------------===//
+
+Reading readStencilTag(stablehlo::CompositeOp op) {
+  if (std::optional<std::string> problem = checkTensors(op, 2))
+    return decline(*problem);
+  TagAttributes attributes{op.getCompositeAttributes()};
+  attributes.rejectOthers("stencil", {"dimensions", "steps"});
+  std::optional<SmallVector<int64_t>> dimensions =
+      attributes.readIntegers("dimensions");
+  std::optional<int64_t> steps =
+      attributes.readInteger("steps", /*required=*/true);
+  if (attributes.problem)
+    return decline(*attributes.problem);
+
+  Value data = op.getOperand(0);
+  Value kernel = op.getOperand(1);
+  auto dataType = cast<RankedTensorType>(data.getType());
+  auto kernelType = cast<RankedTensorType>(kernel.getType());
+  if (dimensions->empty())
+    return decline("`dimensions` names at least one dimension");
+  if (std::optional<std::string> problem =
+          checkDimensions(*dimensions, dataType.getRank(), "dimensions"))
+    return decline(*problem);
+  if (kernelType.getRank() != static_cast<int64_t>(dimensions->size()))
+    return decline(Twine("the kernel has rank ") + Twine(kernelType.getRank()) +
+                   ", expected one dimension per spatial dimension, " +
+                   Twine(dimensions->size()));
+  int64_t extent = kernelType.getDimSize(0);
+  if (extent < 3 || extent % 2 == 0 ||
+      llvm::any_of(kernelType.getShape(),
+                   [&](int64_t size) { return size != extent; })) {
+    std::string shape;
+    llvm::raw_string_ostream os(shape);
+    llvm::interleave(kernelType.getShape(), os, "x");
+    return decline(Twine("the kernel has extent 2 r + 1, for a radius r of at "
+                         "least 1, in every dimension, found ") +
+                   shape);
+  }
+  if (!isStencilElementType(dataType.getElementType()))
+    return decline(Twine("its elements are integers, floats or complex "
+                         "floats, found ") +
+                   printType(dataType.getElementType()));
+  int64_t radius = (extent - 1) / 2;
+  if (*steps < 1)
+    return decline(Twine("`steps` is ") + Twine(*steps) +
+                   ", expected at least 1");
+  // The halo of all the steps, 2 * radius * steps + 1 elements, must fit in
+  // an int64.
+  int64_t reach;
+  if (llvm::MulOverflow(radius, *steps, reach) || reach > INT64_MAX / 2)
+    return decline("the halo of all the steps, 2 * radius * steps + 1 "
+                   "elements, overflows int64");
+  if (std::optional<std::string> problem = checkSameShape(
+          dataType, cast<RankedTensorType>(op.getResult(0).getType()),
+          *dimensions))
+    return decline(*problem);
+  return take({"stencil", data, kernel, *dimensions,
+               getStencilParams(op.getContext(), radius, *steps)});
+}
+
 } // namespace
 
 // The element types a convolution takes: integers, floats and complex
@@ -929,6 +992,7 @@ void registerStencilKind(GrammarRegistry &registry) {
   GrammarKindEntry entry{stencilSignature, stencilPeelBatch, stencilVerify};
   entry.admits = stencilAdmits;
   entry.lower = stencilLower;
+  entry.readTag = readStencilTag;
   registry.registerEntry("stencil", std::move(entry));
   registry.registerRule("stencil",
                         {"tblock", tblockSplits, applyTblock, tblockTies});

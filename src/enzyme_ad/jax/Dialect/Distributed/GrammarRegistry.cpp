@@ -312,6 +312,12 @@ const GrammarKindEntry *GrammarRegistry::lookup(StringRef kind) const {
   return it == entries.end() ? nullptr : &it->second;
 }
 
+SmallVector<StringRef> GrammarRegistry::getKinds() const {
+  SmallVector<StringRef> kinds = llvm::to_vector(entries.keys());
+  llvm::sort(kinds);
+  return kinds;
+}
+
 void GrammarRegistry::registerRecognizer(GrammarRecognizer recognizer) {
   recognizers.push_back(std::move(recognizer));
 }

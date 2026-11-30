@@ -4,14 +4,32 @@
 // condition it fails and replaced by its decomposition's body, after which
 // the decomposition is erased.
 
-// A kind the tags don't name.
+// A kind the tags don't name; the warning lists the kinds that have a tag
+// reader.
 // CHECK-LABEL: func.func @negative_unknown_kind
 // CHECK-NOT: stablehlo.composite
 // CHECK: stablehlo.negate
 // CHECK-NOT: @reference
 func.func @negative_unknown_kind(%x: tensor<4x16xi32>) -> tensor<4x16xi32> {
-  // expected-warning @+1 {{unknown kind 'fft'}}
+  // expected-warning @+1 {{unknown kind 'fft'; the tagged kinds are scan, sort and stencil}}
   %0 = stablehlo.composite "enzyme.distributed.fft" %x {composite_attributes = {dimension = 1 : i64}, decomposition = @reference} : (tensor<4x16xi32>) -> tensor<4x16xi32>
+  return %0 : tensor<4x16xi32>
+}
+func.func private @reference(%x: tensor<4x16xi32>) -> tensor<4x16xi32> {
+  %0 = stablehlo.negate %x : tensor<4x16xi32>
+  return %0 : tensor<4x16xi32>
+}
+
+// -----
+
+// A registered kind that has no tag reader is declined as unknown.
+// CHECK-LABEL: func.func @negative_untagged_registered_kind
+// CHECK-NOT: stablehlo.composite
+// CHECK: stablehlo.negate
+// CHECK-NOT: @reference
+func.func @negative_untagged_registered_kind(%x: tensor<4x16xi32>) -> tensor<4x16xi32> {
+  // expected-warning @+1 {{unknown kind 'merge_bitonic'}}
+  %0 = stablehlo.composite "enzyme.distributed.merge_bitonic" %x {composite_attributes = {dimension = 1 : i64}, decomposition = @reference} : (tensor<4x16xi32>) -> tensor<4x16xi32>
   return %0 : tensor<4x16xi32>
 }
 func.func private @reference(%x: tensor<4x16xi32>) -> tensor<4x16xi32> {

@@ -1,5 +1,6 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/LocalTile.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/OperatorImport.h"
 
 #include "mlir/Dialect/Utils/IndexingUtils.h"
 
@@ -401,8 +402,7 @@ FailureOr<SmallVector<Value>> swapLower(LoweringContext &context, Operation *op,
   return SmallVector<Value>{exchange(tensor, halves[0], halves[1])};
 }
 
-void registerSortFamilyKind(GrammarRegistry &registry, StringRef kind,
-                            bool isSwap) {
+GrammarKindEntry makeSortFamilyEntry(StringRef kind, bool isSwap) {
   AxisSignature ordered =
       isSwap ? AxisSignature::customTerminal() : AxisSignature::local();
   GrammarKindEntry entry{
@@ -415,7 +415,127 @@ void registerSortFamilyKind(GrammarRegistry &registry, StringRef kind,
       }};
   entry.admits = isSwap ? swapAdmits : localSortAdmits;
   entry.lower = isSwap ? swapLower : localSortLower;
-  registry.registerEntry(kind, std::move(entry));
+  return entry;
+}
+
+//===----------------------------------------------------------------------===//
+// Import: the sort tag, and stablehlo.sort matched as `sort`
+//===----------------------------------------------------------------------===//
+
+// Why a sort's elements of `element` type aren't imported, or none.
+std::optional<std::string> checkSortElements(Type element) {
+  if (isa<IntegerType>(element))
+    return std::nullopt;
+  if (isa<FloatType>(element))
+    return std::string("float sorts are not imported until the sort base "
+                       "cases order NaNs and signed zeros as JAX does");
+  return "the sort kind orders integers, found " + printType(element);
+}
+
+Reading readSortTag(stablehlo::CompositeOp op) {
+  if (std::optional<std::string> problem = checkTensors(op, 1))
+    return decline(*problem);
+  TagAttributes attributes{op.getCompositeAttributes()};
+  attributes.rejectOthers("sort", {"dimension", "descending"});
+  std::optional<int64_t> dimension =
+      attributes.readInteger("dimension", /*required=*/true);
+  bool descending = attributes.readBool("descending");
+  if (attributes.problem)
+    return decline(*attributes.problem);
+
+  Value data = op.getOperand(0);
+  auto dataType = cast<RankedTensorType>(data.getType());
+  if (std::optional<std::string> problem =
+          checkDimensions(*dimension, dataType.getRank(), "dimension"))
+    return decline(*problem);
+  if (std::optional<std::string> problem =
+          checkSortElements(dataType.getElementType()))
+    return decline(*problem);
+  if (std::optional<std::string> problem = checkSameShape(
+          dataType, cast<RankedTensorType>(op.getResult(0).getType()),
+          *dimension))
+    return decline(*problem);
+  return take({"sort",
+               data,
+               Value(),
+               {*dimension},
+               getSortParams(op.getContext(), descending, /*flipCount=*/0)});
+}
+
+// The compare type stablehlo.compare uses for integers of `type` when none is
+// given: unsigned for unsigned integers and booleans, signed otherwise.
+stablehlo::ComparisonType getNaturalCompareType(IntegerType type) {
+  return type.isUnsigned() || type.getWidth() == 1
+             ? stablehlo::ComparisonType::UNSIGNED
+             : stablehlo::ComparisonType::SIGNED;
+}
+
+// The direction of `op`'s comparator: true for descending (GT), false for
+// ascending (LT).
+//
+// Returns nullopt unless the comparator is exactly one LT or GT compare of
+// its two arguments in order, returned as the result, with no compare type
+// or `element`'s natural one.
+std::optional<bool> readSortDirection(stablehlo::SortOp op,
+                                      IntegerType element) {
+  Block &block = op.getComparator().front();
+  if (!llvm::hasNItems(block, 2))
+    return std::nullopt;
+  auto compare = dyn_cast<stablehlo::CompareOp>(block.front());
+  Operation *terminator = block.getTerminator();
+  if (!compare || terminator->getNumOperands() != 1 ||
+      terminator->getOperand(0) != compare.getResult())
+    return std::nullopt;
+  if (compare.getLhs() != block.getArgument(0) ||
+      compare.getRhs() != block.getArgument(1))
+    return std::nullopt;
+  if (std::optional<stablehlo::ComparisonType> type = compare.getCompareType();
+      type && *type != getNaturalCompareType(element))
+    return std::nullopt;
+  switch (compare.getComparisonDirection()) {
+  case stablehlo::ComparisonDirection::LT:
+    return false;
+  case stablehlo::ComparisonDirection::GT:
+    return true;
+  default:
+    return std::nullopt;
+  }
+}
+
+// A stablehlo.sort as the sort kind: one operand of integers, ordered by
+// readSortDirection's comparator. Every sort resembles the kind, so any other
+// is a near-miss. `is_stable` is moot for one operand.
+std::optional<Reading> matchSort(stablehlo::SortOp op) {
+  if (op.getInputs().size() != 1)
+    return decline(Twine("it sorts ") + Twine(op.getInputs().size()) +
+                   " operands, as a key/value sort does, and the sort kind "
+                   "has one");
+  if (std::optional<std::string> problem = checkTensors(op, 1))
+    return decline(*problem);
+  Value data = op.getInputs().front();
+  auto dataType = cast<RankedTensorType>(data.getType());
+  if (std::optional<std::string> problem =
+          checkSortElements(dataType.getElementType()))
+    return decline(*problem);
+  std::optional<bool> descending =
+      readSortDirection(op, cast<IntegerType>(dataType.getElementType()));
+  if (!descending)
+    return decline("its comparator is not one LT or GT compare of its two "
+                   "arguments in order");
+  int64_t dimension = op.getDimension();
+  if (dimension < 0)
+    dimension += dataType.getRank();
+  return take({"sort",
+               data,
+               Value(),
+               {dimension},
+               getSortParams(op.getContext(), *descending, /*flipCount=*/0)});
+}
+
+std::optional<Reading> matchSortOperation(Operation *op) {
+  if (auto sort = dyn_cast<stablehlo::SortOp>(op))
+    return matchSort(sort);
+  return std::nullopt;
 }
 
 } // namespace
@@ -450,9 +570,14 @@ DictionaryAttr getSortParams(MLIRContext *context, bool descending,
 }
 
 void registerSortKinds(GrammarRegistry &registry) {
-  registerSortFamilyKind(registry, "sort", /*isSwap=*/false);
-  registerSortFamilyKind(registry, "merge_bitonic", /*isSwap=*/false);
-  registerSortFamilyKind(registry, "srt_swap", /*isSwap=*/true);
+  GrammarKindEntry sort = makeSortFamilyEntry("sort", /*isSwap=*/false);
+  sort.readTag = readSortTag;
+  sort.matchOperation = matchSortOperation;
+  registry.registerEntry("sort", std::move(sort));
+  registry.registerEntry(
+      "merge_bitonic", makeSortFamilyEntry("merge_bitonic", /*isSwap=*/false));
+  registry.registerEntry("srt_swap",
+                         makeSortFamilyEntry("srt_swap", /*isSwap=*/true));
   registerSortRules(registry);
 }
 

@@ -5,7 +5,9 @@
 #include "DerivationIR.h"
 #include "Dialect.h"
 #include "NormalizedCollective.h"
+#include "OperatorImport.h"
 #include "src/enzyme_ad/jax/Utils.h"
+#include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/StringMap.h"
 
 #include <deque>
@@ -632,6 +634,20 @@ struct GrammarKindEntry {
   // Ops that don't need it are left to Shardy.
   std::function<bool(Operation *op, ArrayRef<int64_t> heldDimensions)>
       needsBaseCase;
+  // Reads a frontend's tag of this kind, a `stablehlo.composite` named
+  // `enzyme.distributed.<kind>` whose version distributed-import-operators
+  // has checked, into the term it imports as, or declines it with the
+  // condition it fails; the pass then inlines the tag's decomposition. The
+  // tag is parsed IR, so it checks everything the term's verifier would. Null
+  // for a kind no frontend tags.
+  std::function<Reading(stablehlo::CompositeOp tag)> readTag;
+  // Matches a plain HLO op as a term of this kind for
+  // distributed-import-operators, which asks every kind's matcher about every
+  // op. Returns nullopt for an op that doesn't resemble the kind (left alone
+  // silently), or a reading: taken, or declined as a near-miss the pass warns
+  // about. At most one kind's matcher may answer for an op. Null for a kind
+  // matched on no HLO op.
+  std::function<std::optional<Reading>(Operation *op)> matchOperation;
 };
 
 // Whether two assignments of one tensor are identical: digits, held places and
@@ -750,6 +766,9 @@ public:
 
   // The entry for `kind`, or null if no such kind is registered.
   const GrammarKindEntry *lookup(StringRef kind) const;
+
+  // The registered kinds, sorted.
+  SmallVector<StringRef> getKinds() const;
 
   // Recognizers are tried in registration order; the first match wins.
   void registerRecognizer(GrammarRecognizer recognizer);
