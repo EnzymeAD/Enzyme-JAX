@@ -63,6 +63,12 @@ Machine Machine::build(PhysicalMeshOp mesh, const DigitProgram &program,
   return machine;
 }
 
+Machine Machine::build(PhysicalMeshOp mesh, const MachineOptions &options) {
+  DigitProgram program;
+  program.meshDigits = primeMeshDigits(mesh);
+  return build(mesh, program, options);
+}
+
 Link Machine::medianLink() const {
   if (digitLevel.empty())
     return {channels[axisLink[0]].capacity,

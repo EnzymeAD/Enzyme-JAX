@@ -97,9 +97,14 @@ FailureOr<DigitProgram> DigitProgram::build(ModuleOp moduleOp) {
     conflicts.erase(llvm::unique(conflicts), conflicts.end());
   }
 
+  program.meshDigits = primeMeshDigits(*physicalMesh);
+  return program;
+}
+
+llvm::SmallVector<MeshDigit> primeMeshDigits(PhysicalMeshOp mesh) {
+  llvm::SmallVector<MeshDigit> digits;
   unsigned termMeshIndex = 0;
-  for (auto [physicalAxis, axisAttr] :
-       llvm::enumerate(physicalMesh->getAxesAttr())) {
+  for (auto [physicalAxis, axisAttr] : llvm::enumerate(mesh.getAxesAttr())) {
     uint64_t extent =
         cast<PhysicalCommAxisType>(cast<TypeAttr>(axisAttr).getValue())
             .getExtent();
@@ -109,11 +114,11 @@ FailureOr<DigitProgram> DigitProgram::build(ModuleOp moduleOp) {
       ++termMeshIndex;
     llvm::SmallVector<uint64_t> strides = axis::digitStrides(primes);
     for (auto [prime, stride] : llvm::zip_equal(primes, strides))
-      program.meshDigits.push_back(
-          {static_cast<unsigned>(physicalAxis), stride, prime,
-           /*linkClass=*/static_cast<unsigned>(physicalAxis), termMeshIndex++});
+      digits.push_back({static_cast<unsigned>(physicalAxis), stride, prime,
+                        /*linkClass=*/static_cast<unsigned>(physicalAxis),
+                        termMeshIndex++});
   }
-  return program;
+  return digits;
 }
 
 unsigned DigitProgram::digitCount(unsigned axis, uint64_t prime) const {

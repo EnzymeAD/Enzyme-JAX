@@ -82,6 +82,10 @@ struct DigitProgram {
   bool conflict(unsigned axis, unsigned other) const;
 };
 
+// The prime digits of `mesh`'s physical axes, physical axes in mesh order and
+// major first within one: DigitProgram::meshDigits, which needs only the mesh.
+llvm::SmallVector<MeshDigit> primeMeshDigits(PhysicalMeshOp mesh);
+
 // A colour group: the axes it shards one digit of `prime` of, sorted and
 // distinct.
 struct Group {

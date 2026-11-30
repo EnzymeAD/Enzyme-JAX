@@ -84,6 +84,10 @@ struct Machine {
   // `program` is DigitProgram::build's for the module holding `mesh`.
   static Machine build(PhysicalMeshOp mesh, const DigitProgram &program,
                        const MachineOptions &options);
+  // The machine of `mesh` alone, for a program with no logical axes (an
+  // exported per-device program). The machine depends on the program only
+  // through its mesh digits, which primeMeshDigits reads from the mesh.
+  static Machine build(PhysicalMeshOp mesh, const MachineOptions &options);
 
   // The link channel of a mesh digit: its level's, as each level is one
   // physical axis.

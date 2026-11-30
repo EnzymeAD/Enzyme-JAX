@@ -10,6 +10,9 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/ExportedRegions.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/HloCollectiveDecoding.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 
 #include "mlir/Analysis/SliceAnalysis.h"
@@ -18,6 +21,7 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/Passes.h"
 #include "stablehlo/dialect/StablehloOps.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/Support/FormatVariadic.h"
@@ -127,6 +131,183 @@ struct Score {
   size_t skippedOps = 0;
 };
 
+// The rollout of a score's timeline. Times are nanoseconds.
+struct Overlap {
+  double makespan = 0;
+  // The kernel events' times alone, and the communication events'.
+  double compute = 0;
+  double communicationAlone = 0;
+  // The kernel events' delay given to communication (SimResult::exposed).
+  double exposed = 0;
+  // Per collective of the score, its events' exposure.
+  std::vector<double> exposedByCollective;
+};
+
+// The overlap timeline: the score's regions and collective steps as the
+// rollout's events, in canonical order.
+//
+// - Each region is a kernel event of its latency and boundary bytes, reading
+//   the events that produce its inputs.
+// - Each collective's chain steps follow, as communication events, once every
+//   event producing its operands is placed. Each later step's supplier is the
+//   step before it. A communication event has one supplier, so the first
+//   step's is the operand event that finishes last in `finish` (an earlier
+//   rollout's finish times), else the last placed. A collective that moves
+//   nothing places no event, and its readers read its operand's.
+// Regions run on the operator stream in canonical order (depth, then program
+// order), and communication runs in the background from its supplier's
+// finish, so every program is scheduled by one rule whatever order its
+// exporter wrote it in.
+struct Timeline {
+  lns::EventList events;
+  // Per collective of the score, the indices of its events.
+  std::vector<SmallVector<unsigned>> collectiveEvents;
+  // Per collective of the score, its first step's supplier, if any.
+  std::vector<std::optional<unsigned>> firstSuppliers;
+};
+
+Timeline buildTimeline(const Score &score, const lns::Machine &machine,
+                       ArrayRef<double> finish) {
+  Timeline timeline;
+  timeline.collectiveEvents.resize(score.collectives.size());
+  timeline.firstSuppliers.resize(score.collectives.size());
+  DenseMap<Value, unsigned> producer;
+  auto eventsOf = [&](ValueRange values) {
+    SmallVector<unsigned> events;
+    for (Value value : values)
+      if (auto it = producer.find(value); it != producer.end())
+        events.push_back(it->second);
+    llvm::sort(events);
+    events.erase(llvm::unique(events), events.end());
+    return events;
+  };
+  // A collective is ready once no region it reads from is still unplaced.
+  SmallVector<unsigned> pending;
+  for (unsigned index = 0; index < score.collectives.size(); ++index)
+    pending.push_back(index);
+  DenseSet<unsigned> placedRegions;
+  DenseSet<Operation *> placedCollectives;
+  auto ready = [&](const ScoredCollective &collective) {
+    for (Value operand : collective.op->getOperands()) {
+      Operation *def = operand.getDefiningOp();
+      if (!def)
+        continue;
+      if (auto it = score.cut.regionOf.find(def);
+          it != score.cut.regionOf.end() && !placedRegions.contains(it->second))
+        return false;
+      if (isRegionBoundary(def) && !placedCollectives.contains(def))
+        return false;
+    }
+    return true;
+  };
+  auto placeCollective = [&](unsigned index) {
+    const ScoredCollective &collective = score.collectives[index];
+    SmallVector<unsigned> suppliers = eventsOf(collective.op->getOperands());
+    std::optional<unsigned> supplier;
+    if (!suppliers.empty())
+      supplier =
+          finish.empty()
+              ? suppliers.back()
+              : *llvm::max_element(suppliers, [&](unsigned a, unsigned b) {
+                  return finish[a] < finish[b];
+                });
+    timeline.firstSuppliers[index] = supplier;
+    for (auto [chainIndex, step] : llvm::enumerate(collective.decoded.steps)) {
+      lns::CommEvent comm = lns::commEventOf(machine, step, chainIndex);
+      comm.supplier = supplier;
+      supplier = timeline.events.events.size();
+      timeline.collectiveEvents[index].push_back(*supplier);
+      timeline.events.events.push_back(
+          {static_cast<unsigned>(score.cut.regions.size() + index),
+           std::nullopt, std::move(comm)});
+    }
+    if (supplier)
+      for (Value result : collective.op->getResults())
+        producer[result] = *supplier;
+    placedCollectives.insert(collective.op);
+  };
+  auto placeReady = [&] {
+    bool placed = true;
+    while (placed) {
+      placed = false;
+      for (unsigned *it = pending.begin(); it != pending.end();) {
+        if (!ready(score.collectives[*it])) {
+          ++it;
+          continue;
+        }
+        placeCollective(*it);
+        it = pending.erase(it);
+        placed = true;
+      }
+    }
+  };
+
+  placeReady();
+  for (auto [index, region] : llvm::enumerate(score.cut.regions)) {
+    lns::KernelEvent kernel{region.latency, region.bytesIn + region.bytesOut,
+                            eventsOf(region.inputs)};
+    unsigned event = timeline.events.events.size();
+    timeline.events.events.push_back(
+        {static_cast<unsigned>(index), std::nullopt, std::move(kernel)});
+    for (Value output : region.outputs)
+      producer[output] = event;
+    placedRegions.insert(index);
+    placeReady();
+  }
+  assert(pending.empty() && "every collective reads only placed events");
+  return timeline;
+}
+
+// How many times rollOut rebuilds the timeline to settle the suppliers of
+// collectives with several operand events. One rebuild settles every program
+// whose late operands don't depend on another such choice.
+constexpr unsigned kSupplierRounds = 8;
+
+// Times the score's timeline with the rollout on `machine`. A collective
+// reading several events must wait for all of them, but a communication event
+// waits on one supplier, so the timeline is rebuilt with each such
+// collective's latest-finishing operand event as its supplier until the
+// choice no longer changes.
+FailureOr<Overlap> rollOut(const Score &score, const lns::Machine &machine,
+                           Operation *errorAt) {
+  Timeline timeline;
+  FailureOr<lns::CostRecord> record = failure();
+  std::vector<double> finish;
+  for (unsigned round = 0; round < kSupplierRounds; ++round) {
+    Timeline next = buildTimeline(score, machine, finish);
+    if (round > 0 && next.firstSuppliers == timeline.firstSuppliers)
+      break;
+    timeline = std::move(next);
+    record = lns::rollout(timeline.events, machine,
+                          [&] { return errorAt->emitError(); });
+    if (failed(record))
+      return failure();
+    finish.assign(timeline.events.events.size(), 0);
+    for (const lns::OpRecord &op : record->ops)
+      finish[op.event] = op.finish;
+    for (const lns::EventRecord &event : record->events)
+      finish[event.event] = event.finish;
+  }
+  Overlap overlap;
+  overlap.makespan = record->time;
+  DenseMap<unsigned, double> exposedOf;
+  for (const lns::EventRecord &event : record->events) {
+    exposedOf[event.event] = event.exposed;
+    overlap.exposed += event.exposed;
+    overlap.communicationAlone +=
+        lns::aloneSeconds(machine, timeline.events.events[event.event]);
+  }
+  for (const lns::OpRecord &op : record->ops)
+    overlap.compute += op.alone;
+  for (ArrayRef<unsigned> events : timeline.collectiveEvents) {
+    double exposed = 0;
+    for (unsigned event : events)
+      exposed += exposedOf.lookup(event);
+    overlap.exposedByCollective.push_back(exposed);
+  }
+  return overlap;
+}
+
 std::string locationText(Location loc) {
   std::string text;
   llvm::raw_string_ostream os(text);
@@ -166,15 +347,16 @@ llvm::json::Object computeByClass(const Score &score) {
 }
 
 // The collectives grouped by kind, digits and bytes, in first-met order.
-llvm::json::Array collectivesJson(const Score &score) {
+llvm::json::Array collectivesJson(const Score &score, const Overlap &overlap) {
   struct Group {
     const DecodedCommunication *first;
     size_t count = 0;
     double serial = 0;
+    double exposed = 0;
   };
   std::vector<Group> groups;
   llvm::StringMap<size_t> index;
-  for (const ScoredCollective &collective : score.collectives) {
+  for (auto [position, collective] : llvm::enumerate(score.collectives)) {
     const DecodedCommunication &decoded = collective.decoded;
     std::string key;
     llvm::raw_string_ostream os(key);
@@ -190,6 +372,7 @@ llvm::json::Array collectivesJson(const Score &score) {
       groups.push_back({&decoded});
     ++groups[it->second].count;
     groups[it->second].serial += decoded.latency;
+    groups[it->second].exposed += overlap.exposedByCollective[position];
   }
   llvm::json::Array array;
   for (const Group &group : groups) {
@@ -216,6 +399,7 @@ llvm::json::Array collectivesJson(const Score &score) {
         {"count", (int64_t)group.count},
         {"bytes", decoded.bytes},
         {"serial_seconds", seconds(group.serial)},
+        {"exposed_seconds", seconds(group.exposed)},
         {"irregular", decoded.irregular}});
   }
   return array;
@@ -341,7 +525,12 @@ struct ScoreExportedProgramPass
     FailureOr<Score> score = scoreEntry(copied, *setup, devices);
     if (failed(score))
       return signalPassFailure();
-    if (failed(writeReport(reportJson(*score, copied), this->report, module)))
+    FailureOr<Overlap> overlap =
+        rollOut(*score, lns::Machine::build(setup->mesh, {}), module);
+    if (failed(overlap))
+      return signalPassFailure();
+    if (failed(writeReport(reportJson(*score, *overlap, copied), this->report,
+                           module)))
       signalPassFailure();
   }
 
@@ -389,7 +578,8 @@ private:
     return score;
   }
 
-  llvm::json::Value reportJson(const Score &score, func::FuncOp copied) {
+  llvm::json::Value reportJson(const Score &score, const Overlap &overlap,
+                               func::FuncOp copied) {
     size_t irregular =
         llvm::count_if(score.collectives, [](const ScoredCollective &c) {
           return c.decoded.irregular;
@@ -407,13 +597,21 @@ private:
              {"mesh", PhysicalMeshOp(score.setup.mesh).getSymName()},
              {"backend", score.setup.backend->name()},
              {"device_classes", 1}}},
-        {"headline", "serial"},
-        {"time", llvm::json::Object{{"serial", seconds(serial)}}},
+        {"headline", "overlap"},
+        {"time", llvm::json::Object{{"overlap", seconds(overlap.makespan)},
+                                    {"serial", seconds(serial)}}},
         {"serial",
          llvm::json::Object{{"compute", seconds(score.compute)},
                             {"communication", seconds(score.communication)}}},
         {"compute_by_class", computeByClass(score)},
-        {"collectives", collectivesJson(score)},
+        // The tail after the last region is idle but given to no event.
+        {"overlap",
+         llvm::json::Object{
+             {"compute", seconds(overlap.compute)},
+             {"communication_alone", seconds(overlap.communicationAlone)},
+             {"exposed_communication", seconds(overlap.exposed)},
+             {"idle", seconds(overlap.makespan - overlap.compute)}}},
+        {"collectives", collectivesJson(score, overlap)},
         {"top", topJson(score, top)},
         {"backend",
          llvm::json::Object{

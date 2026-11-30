@@ -51,7 +51,12 @@
 // CHECK-NEXT: "serial": {
 // CHECK-NEXT:   "communication": {{6.016(0*[1-9]?)e-06}},
 // CHECK-NEXT:   "compute": {{6.4(0*[1-9]?)e-08}}
+// The overlap has nothing to hide the all-reduce under. It is 16 ns above
+// the serial sum because the rollout also moves the all-reduce's memory
+// traffic, twice its 16 bytes, through this mesh's 1 byte/ns memory, which
+// outlasts its 16 ns on the link.
 // CHECK:      "time": {
+// CHECK-NEXT:   "overlap": {{6.096(0*[1-9]?)e-06}},
 // CHECK-NEXT:   "serial": {{6.08(0*[1-9]?)e-06}}
 // HEAVY-LABEL: {{^[{]$}}
 // LIGHT-LABEL: {{^[{]$}}

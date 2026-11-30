@@ -1293,10 +1293,17 @@ def ScoreExportedProgramPass
     partitioner's layout, as the executors time them.
 
     The report (schema "enzymexla.exported-score/1", times in seconds, bytes
-    per device) gives the serial sum (regions and collectives in program
-    order, nothing overlapped), compute by op class, collectives grouped by
-    kind, digits and bytes, the top regions by time times multiplicity, and
-    the backend's invocations and cache hits. With reference-seconds it also
+    per device) gives:
+      - the headline, the overlap makespan: the rollout's simulation of the
+        regions on the device's stream in canonical order (depth, then
+        program order), each collective's chain running in the background
+        from its supplier's finish, as an asynchronous-collective scheduler
+        would run it;
+      - the serial sum, regions and collectives with nothing overlapped;
+      - compute by op class, and collectives grouped by kind, digits and
+        bytes with their serial and exposed time;
+      - the top regions by time times multiplicity, and the backend's
+        invocations and cache hits. With reference-seconds it also
     gives the heavy tier the regions would take: a region is big-ticket when
     its latency times the number of regions sharing its price reaches
     heavy-share times the reference, and each big-ticket price is one heavy
