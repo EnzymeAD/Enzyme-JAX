@@ -19,7 +19,8 @@ enum class Kind { Arithmetic, Transcendental, Movement, Free, Collective };
 // not listed here:
 // - dot_general, dot, convolution, fft, sort, reduce and reduce_window,
 //   whose flops are not a function of the result size;
-// - slice and dynamic_slice, whose bytes are not their operands' (R3).
+// - slice, dynamic_slice, real_dynamic_slice, gather and
+//   dynamic_update_slice, whose bytes are not their operands' (R3).
 const llvm::StringMap<Kind> &kindTable() {
   static const llvm::StringMap<Kind> table = [] {
     llvm::StringMap<Kind> t;
@@ -58,9 +59,8 @@ const llvm::StringMap<Kind> &kindTable() {
           "logistic", "sqrt", "rsqrt", "cbrt", "power", "sine", "cosine", "tan",
           "atan2"})
       t[name] = Kind::Transcendental;
-    for (const char *name : {"transpose", "broadcast_in_dim",
-                             "dynamic_update_slice", "concatenate", "pad",
-                             "gather", "scatter", "convert", "reverse", "copy"})
+    for (const char *name : {"transpose", "broadcast_in_dim", "concatenate",
+                             "pad", "scatter", "convert", "reverse", "copy"})
       t[name] = Kind::Movement;
     for (const char *name :
          {"reshape", "bitcast_convert", "constant", "iota", "tuple",
@@ -73,6 +73,34 @@ const llvm::StringMap<Kind> &kindTable() {
     return t;
   }();
   return table;
+}
+
+// Whether `update` can write its operand's buffer in place: an op in the same
+// block materializes the buffer and nothing else reads it.
+// - A kernel argument or a value captured from outside the block can't be
+//   overwritten without donation.
+// - Free ops with one operand (reshape, bitcast_convert, ...) alias their
+//   operand's buffer, so the walk looks through them, and every value on the
+//   way must have no other reader.
+// - A free op that makes a buffer (constant, iota) is never charged for
+//   writing it, so updating it in place would leave that write unpaid.
+bool updatesInPlace(stablehlo::DynamicUpdateSliceOp update) {
+  Value buffer = update.getOperand();
+  while (true) {
+    Operation *producer = buffer.getDefiningOp();
+    if (!producer || producer->getBlock() != update->getBlock() ||
+        !buffer.hasOneUse())
+      return false;
+    StringRef name = producer->getName().getStringRef();
+    if (!name.consume_front("stablehlo."))
+      return true;
+    auto it = kindTable().find(name);
+    if (it == kindTable().end() || it->second != Kind::Free)
+      return true;
+    if (producer->getNumOperands() != 1)
+      return false;
+    buffer = producer->getOperand(0);
+  }
 }
 
 double numelOf(Type type) {
@@ -198,10 +226,24 @@ std::optional<OpCost> costOp(Operation *op) {
       cost.flops = numelOf(type) * std::log2(length);
     return cost;
   }
-  if (isa<stablehlo::SliceOp, stablehlo::DynamicSliceOp>(op)) {
+  if (isa<stablehlo::SliceOp, stablehlo::DynamicSliceOp,
+          stablehlo::RealDynamicSliceOp>(op)) {
     // A slice reads only the elements it keeps, so it is charged a read and a
     // write of its result rather than its whole operand (R3's exception).
     cost.bytes = 2 * *staticTensorBytes(op->getResult(0).getType());
+    return cost;
+  }
+  if (auto gather = dyn_cast<stablehlo::GatherOp>(op)) {
+    // A gather reads at most what it returns, plus its indices.
+    cost.bytes = 2 * *staticTensorBytes(gather.getType()) +
+                 *staticTensorBytes(gather.getStartIndices().getType());
+    return cost;
+  }
+  if (auto update = dyn_cast<stablehlo::DynamicUpdateSliceOp>(op)) {
+    // In place, only the update is read and written; otherwise the operand is
+    // copied too, so every operand and the result count.
+    if (updatesInPlace(update))
+      cost.bytes = 2 * *staticTensorBytes(update.getUpdate().getType());
     return cost;
   }
   if (isa<stablehlo::ReduceOp, stablehlo::ReduceWindowOp>(op)) {

@@ -98,8 +98,8 @@ ComputeClass classOf(Operation *op, const OpCost &cost) {
       .Case("fft", ComputeClass::Fft)
       .Cases({"reduce", "reduce_window", "sort"}, ComputeClass::Reduce)
       .Cases({"transpose", "broadcast_in_dim", "slice", "dynamic_slice",
-              "dynamic_update_slice", "concatenate", "pad", "convert",
-              "reverse", "copy"},
+              "real_dynamic_slice", "dynamic_update_slice", "concatenate",
+              "pad", "convert", "reverse", "copy"},
              ComputeClass::Movement)
       .Cases({"gather", "scatter"}, ComputeClass::GatherScatter)
       .Default(cost.flops > 0 ? ComputeClass::Elementwise

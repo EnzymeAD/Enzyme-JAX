@@ -26,9 +26,16 @@ namespace mlir::enzyme::distributed {
 //       kernel runs once.
 //   R3  bytes = bytes of all operands + bytes of all results of the op. Each
 //       value is read once per use and written once; intermediate values are
-//       never assumed to stay on chip. The exception is slice and
-//       dynamic_slice, which read only the elements they keep: bytes = twice
-//       the result's bytes.
+//       never assumed to stay on chip. The exceptions read or write only part
+//       of a buffer:
+//         - slice, dynamic_slice and real_dynamic_slice read only the
+//           elements they keep: bytes = 2 * result;
+//         - gather reads at most what it returns: 2 * result + indices;
+//         - dynamic_update_slice writes in place when an op in the kernel
+//           materializes its operand (looking through free reshapes and
+//           the like) and nothing else reads it: 2 * update. Otherwise, on
+//           a kernel argument, a constant or a shared value, it copies the
+//           operand and pays the default.
 //   R4  No fusion: every op is costed alone, so a chain of elementwise ops
 //       pays for each intermediate's memory traffic. Only the pricing of terms
 //       and term kernels takes a term's fused transposes off this sum
@@ -68,7 +75,8 @@ namespace mlir::enzyme::distributed {
 //                             logistic, sqrt, rsqrt, cbrt, power, sine, cosine,
 //                             tan, atan2
 //   data movement, 0 flops    transpose, broadcast_in_dim, slice,
-//                             dynamic_slice, dynamic_update_slice,
+//                             dynamic_slice, real_dynamic_slice,
+//                             dynamic_update_slice,
 //                             concatenate, pad, gather, scatter, convert,
 //                             reverse, copy
 //   free (0 flops, 0 bytes)   reshape, bitcast_convert, constant, iota, tuple,
