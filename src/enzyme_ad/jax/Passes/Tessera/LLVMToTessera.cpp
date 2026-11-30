@@ -348,8 +348,8 @@ public:
 
         rewriter.setInsertionPointAfter(op);
         Value data = UnrealizedConversionCastOp::create(
-                        rewriter, op->getLoc(), memrefType, op->getResult(0))
-                        .getResult(0);
+                         rewriter, op->getLoc(), memrefType, op->getResult(0))
+                         .getResult(0);
         ShapeOp::create(rewriter, op->getLoc(), data, *layout,
                         rewriter.getI64ArrayAttr(dims));
       }
