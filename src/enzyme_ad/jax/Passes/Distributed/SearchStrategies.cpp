@@ -297,11 +297,6 @@ struct DistributedSearchStrategiesPass
              << "distributed-search-strategies: destroy-fraction must be in "
                 "(0, 1], got "
              << general(destroyFraction);
-    if (!(finishFraction >= 0 && finishFraction < 1))
-      return moduleOp.emitError()
-             << "distributed-search-strategies: finish-fraction must be in "
-                "[0, 1), got "
-             << general(finishFraction);
     std::string error;
     if (!lns::parseDestroyKinds(lnsDestroys, error))
       return moduleOp.emitError()
@@ -362,7 +357,6 @@ struct DistributedSearchStrategiesPass
     options.settings.seed = searchSeed;
     options.settings.destroyFraction = destroyFraction;
     options.settings.patience = patience;
-    options.settings.finishFraction = finishFraction;
     options.settings.walk = bindingWalk;
     options.dumpKernelModulesTo = dumpKernelModulesTo;
     options.failOnBadCandidate = failOnBadCandidate;

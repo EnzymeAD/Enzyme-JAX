@@ -47,9 +47,9 @@
 // - Acceptance: the child replaces the current plan when it is not worse.
 // - Restarts: after `patience` moves without a new best, the search restarts
 //   from a random plan.
-// - Budget: the search stops after `rollouts` rollouts, less the share
-//   `finishFraction` holds back, or `moves` moves. The best plan is the
-//   answer: the search's prices are already at the mesh's own links.
+// - Budget: the search stops after `rollouts` rollouts or `moves` moves. The
+//   best plan is the answer: the search's prices are already at the mesh's
+//   own links.
 namespace mlir::enzyme::distributed::lns {
 
 // Where a new plan's binding starts.
@@ -75,7 +75,7 @@ enum class MemoryScreen {
 std::optional<MemoryScreen> parseMemoryScreen(llvm::StringRef text);
 
 // The search's budget and move parameters. The numeric defaults (rollouts,
-// moves, destroyFraction, patience, finishFraction) are untuned.
+// moves, destroyFraction, patience) are untuned.
 struct Settings {
   // Rollouts, a plan's walk taking several; a plan met before costs none.
   unsigned rollouts = 2000;
@@ -88,9 +88,6 @@ struct Settings {
   double destroyFraction = 0.3;
   // Moves without a new best before a restart.
   unsigned patience = 30;
-  // The share of the rollouts held back, which the search doesn't spend. In
-  // [0, 1).
-  double finishFraction = 0.15;
   // Whether a new plan's binding is walked from its start binding; off, a
   // plan is rolled out once, under its start binding.
   bool walk = true;

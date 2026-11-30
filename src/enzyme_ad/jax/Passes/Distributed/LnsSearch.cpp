@@ -1340,8 +1340,7 @@ FailureOr<const Scored *> SearchCore::run() {
 
   // Moves since the last new best or restart.
   unsigned stale = 0;
-  double searchRollouts = (1 - settings.finishFraction) * settings.rollouts;
-  while (counters.rollouts < searchRollouts &&
+  while (counters.rollouts < settings.rollouts &&
          counters.moves < settings.moves) {
     ++counters.moves;
     Plan childPlan;

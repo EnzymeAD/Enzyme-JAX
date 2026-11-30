@@ -67,10 +67,6 @@
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="destroy-fraction=1.5" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=DESTROY_ABOVE_ONE
 // DESTROY_ABOVE_ONE: error: distributed-search-strategies: destroy-fraction must be in (0, 1], got 1.5
 
-// A finish fraction of 1 leaves the search no rollouts.
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="finish-fraction=1" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FINISH_ONE
-// FINISH_ONE: error: distributed-search-strategies: finish-fraction must be in [0, 1), got 1
-
 // Operator lists naming an unknown kind, none, an empty name, or one kind
 // twice.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="lns-destroys=random,greedy" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_DESTROY
