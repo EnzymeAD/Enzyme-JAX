@@ -58,6 +58,19 @@ FailureOr<CollectiveCosts> priceCollectives(llvm::ArrayRef<Operation *> ops,
 std::vector<double> perOpPrices(llvm::ArrayRef<Operation *> ops,
                                 const CostSetup &setup);
 
+// Per tagged op of `entry` (a prepared entry), its share of its region's
+// price on the mesh's backend once the entry is ordered by `sequence`. The
+// order is written back on a copy of the module, cut into the regions the
+// scorer would read (cutRegions) and priced as the scorer prices them
+// (priceRegions, offsets normalized); each region's latency is then spread
+// over its ops in proportion to their per-op `prices`, evenly where those
+// are all 0. Collectives, constants and partition_id are in no region and
+// keep 0. Fails with the backend's diagnostic.
+FailureOr<std::vector<double>>
+spreadRegionPrices(func::FuncOp entry,
+                   llvm::ArrayRef<xla::HloInstruction *> sequence,
+                   llvm::ArrayRef<double> prices, const CostSetup &setup);
+
 // The costs the scheduler reads, per instruction of the entry computation.
 struct InstructionCosts {
   llvm::DenseMap<const xla::HloInstruction *, double> node;

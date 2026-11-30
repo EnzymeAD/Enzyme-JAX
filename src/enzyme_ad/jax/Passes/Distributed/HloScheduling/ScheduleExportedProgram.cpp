@@ -153,14 +153,13 @@ struct ScheduleExportedProgramPass
 
     std::vector<xla::HloInstruction *> sequence = base;
     if (*mode == ScheduleMode::LatencyHiding) {
-      FailureOr<SchedulerRun> run = scheduleEntry(ops, *setup, **hlo, base);
-      if (failed(run))
+      FailureOr<std::vector<xla::HloInstruction *>> scheduled =
+          scheduleEntry(prepared, ops, *setup, **hlo, base, reportJson, clock);
+      if (failed(scheduled))
         return signalPassFailure();
-      sequence = run->sequence;
-      reportJson["scheduler"] = schedulerJson(*run);
+      sequence = std::move(*scheduled);
       reportJson["moved_collectives"] =
           (int64_t)movedCollectives(ops, base, sequence);
-      clock.lap("schedule");
     }
 
     FailureOr<unsigned> barriers = writeBackOrder(ops, sequence);
@@ -174,22 +173,47 @@ struct ScheduleExportedProgramPass
   }
 
 private:
-  // Schedules the entry from `base` under the scorer's cost model, with the
-  // mesh's per-axis overlap limits and device memory capacity.
-  FailureOr<SchedulerRun> scheduleEntry(ArrayRef<Operation *> ops,
-                                        const CostSetup &setup,
-                                        xla::HloModule &hlo,
-                                        ArrayRef<xla::HloInstruction *> base) {
+  // Schedules `entry` from `base` under the scorer's cost model, with the
+  // mesh's per-axis overlap limits and device memory capacity, and returns the
+  // entry computation's sequence. Round 0 prices compute op by op; each
+  // refinement round spreads the region prices of the previous round's order
+  // over its ops (spreadRegionPrices) and schedules again from `base`. Each
+  // round's statistics go to the report's "rounds".
+  FailureOr<std::vector<xla::HloInstruction *>>
+  scheduleEntry(func::FuncOp entry, ArrayRef<Operation *> ops,
+                const CostSetup &setup, xla::HloModule &hlo,
+                ArrayRef<xla::HloInstruction *> base,
+                llvm::json::Object &reportJson, StepClock &clock) {
     lns::Machine machine = lns::Machine::build(setup.mesh, {});
     FailureOr<CollectiveCosts> collectives =
         priceCollectives(ops, setup, machine);
     if (failed(collectives))
       return failure();
-    auto costs = std::make_shared<const InstructionCosts>(
-        instructionCosts(base, perOpPrices(ops, setup), *collectives));
-    return runLatencyHidingScheduler(hlo, base, costs,
-                                     axisOverlapLimits(setup.mesh),
-                                     machine.capacity, getOperation());
+    std::vector<double> perOp = perOpPrices(ops, setup);
+    llvm::json::Array rounds;
+    std::vector<xla::HloInstruction *> sequence;
+    for (unsigned round = 0; round <= refineRounds; ++round) {
+      std::vector<double> prices = perOp;
+      if (round > 0) {
+        FailureOr<std::vector<double>> spread =
+            spreadRegionPrices(entry, sequence, perOp, setup);
+        if (failed(spread))
+          return failure();
+        prices = std::move(*spread);
+      }
+      auto costs = std::make_shared<const InstructionCosts>(
+          instructionCosts(base, prices, *collectives));
+      FailureOr<SchedulerRun> run = runLatencyHidingScheduler(
+          hlo, base, costs, axisOverlapLimits(setup.mesh), machine.capacity,
+          getOperation());
+      if (failed(run))
+        return failure();
+      sequence = std::move(run->sequence);
+      rounds.push_back(schedulerJson(*run));
+      clock.lap(round == 0 ? "schedule" : "refine_" + std::to_string(round));
+    }
+    reportJson["rounds"] = std::move(rounds);
+    return sequence;
   }
 
   static llvm::json::Object schedulerJson(const SchedulerRun &run) {

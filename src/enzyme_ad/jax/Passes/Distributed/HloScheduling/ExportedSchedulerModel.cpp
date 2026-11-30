@@ -3,10 +3,12 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/ComputeCost.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweredCommunication.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/ExportedRegions.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/HloCollectiveDecoding.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/HloScheduling/HloRoundTrip.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
 
+#include "mlir/IR/SymbolTable.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/DenseSet.h"
 
@@ -63,6 +65,38 @@ std::vector<double> perOpPrices(ArrayRef<Operation *> ops,
       prices[tag] = cost->time(setup.target.device);
   }
   return prices;
+}
+
+FailureOr<std::vector<double>>
+spreadRegionPrices(func::FuncOp entry, ArrayRef<xla::HloInstruction *> sequence,
+                   ArrayRef<double> prices, const CostSetup &setup) {
+  OwningOpRef<ModuleOp> copy = entry->getParentOfType<ModuleOp>().clone();
+  auto copied = SymbolTable(*copy).lookup<func::FuncOp>(entry.getSymName());
+  SmallVector<Operation *> ops = taggedOps(copied);
+  DenseMap<Operation *, unsigned> tagOfOp;
+  for (auto [tag, op] : llvm::enumerate(ops))
+    tagOfOp[op] = tag;
+  if (failed(writeBackOrder(ops, sequence)))
+    return failure();
+  RegionCut cut = cutRegions(copied);
+  if (failed(priceRegions(cut, setup, /*normalizeOffsets=*/true)))
+    return failure();
+
+  std::vector<double> spread(ops.size(), 0);
+  for (const ExportedRegion &region : cut.regions) {
+    // Barriers the write-back added are members without a tag.
+    SmallVector<unsigned> members;
+    double total = 0;
+    for (Operation *op : region.ops)
+      if (auto it = tagOfOp.find(op); it != tagOfOp.end()) {
+        members.push_back(it->second);
+        total += prices[it->second];
+      }
+    for (unsigned tag : members)
+      spread[tag] = total > 0 ? region.latency * prices[tag] / total
+                              : region.latency / members.size();
+  }
+  return spread;
 }
 
 InstructionCosts instructionCosts(ArrayRef<xla::HloInstruction *> sequence,

@@ -42,7 +42,13 @@ def ScheduleExportedProgramPass
       - latency-hiding (default): XLA's LatencyHidingScheduler, with the
         configuration XLA:GPU uses (aggressive scheduling policies), under the
         scorer's cost model:
-          - each compute op costs its per-op roofline price;
+          - each compute op costs its per-op roofline price in the first
+            round. Each of the refine-rounds rounds after it:
+              - cuts the previous round's order into the scorer's regions
+                and prices them on the mesh's cost backend as the scorer does;
+              - spreads each region's price over its ops in proportion to
+                their per-op prices;
+              - schedules again from the program's own order;
           - a collective's start-to-done latency is its chain's time alone on
             the scorer's timeline, memory traffic included;
           - each physical axis is one resource, with as many collectives in
@@ -55,10 +61,10 @@ def ScheduleExportedProgramPass
       - sync: each done right after its start, so every collective is waited
         for where it is issued.
 
-    report=<path> writes a JSON report: the scheduler's own estimates of the
-    entry's time and memory peak before and after, the memory limit and its
-    source, the collectives whose issue point moved, the barriers written,
-    and the seconds each step took.
+    report=<path> writes a JSON report: per round, the scheduler's own
+    estimates of the entry's time and memory peak before and after, and the
+    memory limit and its source; then the collectives whose issue point
+    moved, the barriers written, and the seconds each step took.
   }];
   let dependentDialects = [
     "enzyme::distributed::DistributedDialect", "mlir::func::FuncDialect",
@@ -69,6 +75,9 @@ def ScheduleExportedProgramPass
            "The per-device entry; empty takes @main_per_device, else @main">,
     Option<"schedule", "schedule", "std::string", "\"latency-hiding\"",
            "latency-hiding, identity or sync">,
+    Option<"refineRounds", "refine-rounds", "unsigned", "1",
+           "schedule=latency-hiding: rounds under region prices after the "
+           "first, per-op round">,
     Option<"report", "report", "std::string", "\"\"",
            "Path of a JSON report; empty writes none">,
   ];
