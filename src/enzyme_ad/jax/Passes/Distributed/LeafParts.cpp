@@ -837,7 +837,9 @@ describeSparseUnitMismatch(const KernelPart &leaf,
     multiplicityOf(&edge, name);
     if (!edge.layouts.reducedDigits.empty())
       mismatches.push_back(name + "'s edge reduces");
-    if (!edge.cost || static_cast<double>(*edge.cost) != term.latency)
+    // Under atom keys a relayout's price may come from another placement's
+    // collective (relayoutAtomKey), so the costs agree up to pricesAgree.
+    if (!edge.cost || !lns::pricesAgree(*edge.cost, term.latency))
       mismatches.push_back(
           name + "'s edge costs " +
           (edge.cost ? std::to_string(*edge.cost) : edge.unplannable) +
@@ -951,7 +953,7 @@ SmallVector<std::string> describeUnitMismatch(const KernelPart &leaf,
     if (!edge.layouts.reducedDigits.empty())
       mismatches.push_back(name + "'s edge reduces");
     if (index - first == 1 &&
-        (!edge.cost || static_cast<double>(*edge.cost) != term.latency))
+        (!edge.cost || !lns::pricesAgree(*edge.cost, term.latency)))
       mismatches.push_back(
           name + "'s edge costs " +
           (edge.cost ? std::to_string(*edge.cost) : edge.unplannable) +
