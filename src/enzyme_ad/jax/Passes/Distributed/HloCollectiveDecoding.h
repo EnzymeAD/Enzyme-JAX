@@ -97,7 +97,7 @@ DecodedGroup decodeGroup(llvm::ArrayRef<int64_t> group,
 // `op`, for a kind without a normal form here (collective_broadcast, send,
 // recv), for a module of more than one replica or of a partition count other
 // than the mesh's device count, for a device id outside the mesh, or for mesh
-// axes whose mesh isn't found or that name a sub-axis.
+// axes whose mesh isn't found or that StableHLO can't expand.
 FailureOr<DecodedCommunication>
 decodeHloCommunication(Operation *op, PhysicalMeshOp mesh,
                        const MeshCostParams &params);

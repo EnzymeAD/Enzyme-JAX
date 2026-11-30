@@ -60,3 +60,23 @@ func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
   }) : (tensor<4xf32>) -> tensor<4xf32>
   return %r : tensor<4xf32>
 }
+
+// -----
+
+// A sub-axis: "x":(1)2 is the major half of x, so each group pairs devices
+// two apart.
+// CHECK-LABEL: "schema": "enzymexla.exported-graph/1",
+// CHECK:       "group_sets": [
+// CHECK-NEXT:  {"axes":[0],"groups":[{"axes":[0],"devices":[0,2],{{.*}}},{"axes":[0],"devices":[1,3],{{.*}}}],"whole_axes":false}
+// CHECK-NEXT:  ],
+sdy.mesh @logical = <["x"=4]>
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>] {axis_bandwidths = [1.0e9], axis_latencies = [1.0e-6], launch_latency = 5.0e-6, device_flops = 1.0e9, device_mem_bandwidth = 1.0e9}
+
+func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+  %r = "stablehlo.all_reduce"(%x) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 0>, replica_groups = #stablehlo.replica_group_mesh_axes<mesh = @logical, axes = [#stablehlo.axis_ref<name = "x", sub_axis_info = (1)2>]>, use_global_device_ids}> ({
+  ^bb0(%l: tensor<f32>, %m: tensor<f32>):
+    %s = stablehlo.add %l, %m : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<4xf32>) -> tensor<4xf32>
+  return %r : tensor<4xf32>
+}

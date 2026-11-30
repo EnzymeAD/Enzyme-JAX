@@ -159,20 +159,3 @@ func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
   }) : (tensor<4xf32>) -> tensor<4xf32>
   return %r : tensor<4xf32>
 }
-
-// -----
-
-// Mesh-axes replica groups over a sub-axis, which StableHLO's expansion
-// doesn't define.
-sdy.mesh @logical = <["x"=4]>
-distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>]
-
-func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
-  // expected-error @below {{Subaxes are not supported in flattenReplicaGroupMeshAxes}}
-  %r = "stablehlo.all_reduce"(%x) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 0>, replica_groups = #stablehlo.replica_group_mesh_axes<mesh = @logical, axes = [#stablehlo.axis_ref<name = "x", sub_axis_info = (1)2>]>, use_global_device_ids}> ({
-  ^bb0(%l: tensor<f32>, %m: tensor<f32>):
-    %s = stablehlo.add %l, %m : tensor<f32>
-    stablehlo.return %s : tensor<f32>
-  }) : (tensor<4xf32>) -> tensor<4xf32>
-  return %r : tensor<4xf32>
-}

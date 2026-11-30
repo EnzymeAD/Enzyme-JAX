@@ -26,10 +26,10 @@
 // CHECK-NEXT:  "group_sets": [
 // CHECK-NEXT:  ],
 // CHECK-NEXT:  "modules": [
-// CHECK-NEXT:  {"id":"[[ONLY:[0-9a-f]{16}]]","key":"pricing","price_ns":[[PRICE:[0-9]+]],"regions":1,"representative":0,"text_hash":"{{[0-9a-f]+}}"}
+// CHECK-NEXT:  {"id":"[[$ONLY:[0-9a-f]{16}]]","key":"pricing","price_ns":[[PRICE:[0-9]+]],"regions":1,"representative":0,"text_hash":"{{[0-9a-f]+}}"}
 // CHECK-NEXT:  ],
 // CHECK-NEXT:  "nodes": [
-// CHECK-NEXT:  {"bytes":32,"bytes_in":16,"bytes_out":16,"duration_ns":[[PRICE]],"flops":4,"id":0,"kind":"compute",{{.*}}"module":"[[ONLY]]","reads":[],"region":0}
+// CHECK-NEXT:  {"bytes":32,"bytes_in":16,"bytes_out":16,"duration_ns":[[PRICE]],"flops":4,"id":0,"kind":"compute",{{.*}}"module":"[[$ONLY]]","reads":[],"region":0}
 // CHECK-NEXT:  ]
 distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9], axis_latencies = [1.0e-6], launch_latency = 5.0e-6, device_flops = 1.0e9, device_mem_bandwidth = 1.0e9}
 
@@ -243,7 +243,7 @@ func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
 // only the mesh and the module, not where the module comes from.
 // CHECK-LABEL: "schema": "enzymexla.exported-graph/1",
 // CHECK:       "modules": [
-// CHECK-NEXT:  {"id":"[[ONLY]]",
+// CHECK-NEXT:  {"id":"[[$ONLY]]",
 distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9], axis_latencies = [1.0e-6], launch_latency = 5.0e-6, device_flops = 1.0e9, device_mem_bandwidth = 1.0e9}
 
 func.func @other(%x: tensor<4xf32>) -> tensor<4xf32> {

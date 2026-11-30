@@ -76,7 +76,7 @@ func.func @negative_manual_computation(%x: tensor<8xf32>) -> tensor<8xf32> {
 // the callee's own; other per-value attributes stay, and an array left with
 // only empty dictionaries goes.
 // CHECK-LABEL: func.func @strip_call_to_defined_function
-// CHECK: call @defined(%{{.*}}) {arg_attrs = [{foo.keep}]} :
+// CHECK: call @defined(%{{.*}}) <arg_attrs = [{foo.keep}]> :
 sdy.mesh @mesh = <["a"=2]>
 func.func private @defined(%h: tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}]>}) -> tensor<8xf32> {
   return %h : tensor<8xf32>

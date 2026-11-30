@@ -142,14 +142,13 @@ func.func @negative_dynamic_update_slice_full(%a: tensor<8x4xf32>, %update: tens
 
 // -----
 
-// A padded 2-D convolution whose output is as wide as its input: the output's
-// factors (j, k) take up each input window dimension whole, so Shardy drops
-// the window factors and gives each kernel window dimension a size-1 factor of
-// its own. Each such factor (m, n) is resized to the window and is local.
-// CHECK: remark: grammar sdy.stablehlo.convolution axes #distributed.operator_axes<([i, l, k, j], [m, n, l, o])->([j, k, p, i]) {i=8, j=32, k=32, l=1, m=3, n=3, o=1, p=1}> signature [parallel, local, local, reduce(add), local, local, parallel, parallel]
+// A padded 2-D convolution whose output is as wide as its input: the input
+// and output share the spatial factors (j, l), and each kernel window
+// dimension has a factor of its own (k, m), which is local.
+// CHECK: remark: grammar sdy.stablehlo.convolution axes #distributed.operator_axes<([i, n, l, j], [k, m, n, o])->([j, l, p, i]) {i=8, j=32, k=3, l=32, m=3, n=1, o=1, p=1}> signature [parallel, local, local, local, local, reduce(add), parallel, parallel]
 // CANON: remark: grammar sdy.stablehlo.convolution
 // CANON-NEXT: canonical: axes #distributed.operator_axes<([i, j, k, l], [m, n, j, o])->([l, k, p, i]) {i=8, j=1, k=32, l=32, m=3, n=3, o=1, p=1}> signature [parallel, reduce(add), local, local, local, local, parallel, parallel]
-func.func @convolution_window_factors_dropped(%a: tensor<8x1x32x32xf64>, %k: tensor<3x3x1x1xf64>) -> tensor<32x32x1x8xf64> {
+func.func @convolution_kernel_window_factors(%a: tensor<8x1x32x32xf64>, %k: tensor<3x3x1x1xf64>) -> tensor<32x32x1x8xf64> {
   %0 = stablehlo.convolution(%a, %k) dim_numbers = [b, f, 1, 0]x[0, 1, i, o]->[0, 1, f, b], window = {pad = [[1, 1], [1, 1]]} {batch_group_count = 1 : i64, feature_group_count = 1 : i64} : (tensor<8x1x32x32xf64>, tensor<3x3x1x1xf64>) -> tensor<32x32x1x8xf64>
   return %0 : tensor<32x32x1x8xf64>
 }
@@ -157,8 +156,8 @@ func.func @convolution_window_factors_dropped(%a: tensor<8x1x32x32xf64>, %k: ten
 // -----
 
 // A 1-D "same"-padded convolution in the default dimension order likewise
-// gets its kernel window factor (l) resized and local.
-// CHECK: remark: grammar sdy.stablehlo.convolution axes #distributed.operator_axes<([i, j, k], [l, k, m])->([i, j, n]) {i=1, j=8, k=1, l=3, m=1, n=1}> signature [parallel, local, reduce(add), local, parallel, parallel]
+// gives its kernel window a local factor of its own (k).
+// CHECK: remark: grammar sdy.stablehlo.convolution axes #distributed.operator_axes<([i, j, l], [k, l, m])->([i, j, n]) {i=1, j=8, k=3, l=1, m=1, n=1}> signature [parallel, local, local, reduce(add), parallel, parallel]
 func.func @convolution_same_padding(%a: tensor<1x8x1xf32>, %k: tensor<3x1x1xf32>) -> tensor<1x8x1xf32> {
   %0 = stablehlo.convolution(%a, %k) dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f], window = {pad = [[1, 1]]} {batch_group_count = 1 : i64, feature_group_count = 1 : i64} : (tensor<1x8x1xf32>, tensor<3x1x1xf32>) -> tensor<1x8x1xf32>
   return %0 : tensor<1x8x1xf32>
@@ -168,8 +167,8 @@ func.func @convolution_same_padding(%a: tensor<1x8x1xf32>, %k: tensor<3x1x1xf32>
 
 // Without padding, the input's window dimension (5) is wider than its
 // factor j, which the output shares, so it gets an appended local axis (o);
-// the kernel's own factor l is resized as above.
-// CHECK: remark: grammar sdy.stablehlo.convolution axes #distributed.operator_axes<([i, o, k], [l, k, m])->([i, j, n]) {i=1, j=3, k=1, l=3, m=1, n=1, o=5}> signature [parallel, local, reduce(add), local, parallel, parallel, local]
+// the kernel window has its own local factor k as above.
+// CHECK: remark: grammar sdy.stablehlo.convolution axes #distributed.operator_axes<([i, o, l], [k, l, m])->([i, j, n]) {i=1, j=3, k=3, l=1, m=1, n=1, o=5}> signature [parallel, local, local, reduce(add), parallel, parallel, local]
 func.func @convolution_valid_padding(%a: tensor<1x5x1xf32>, %k: tensor<3x1x1xf32>) -> tensor<1x3x1xf32> {
   %0 = stablehlo.convolution(%a, %k) dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f], window = {} {batch_group_count = 1 : i64, feature_group_count = 1 : i64} : (tensor<1x5x1xf32>, tensor<3x1x1xf32>) -> tensor<1x3x1xf32>
   return %0 : tensor<1x3x1xf32>
@@ -205,7 +204,7 @@ func.func @convolution_clamped_window_2d(%a: tensor<1x7x7x4xf32>, %k: tensor<3x3
 // kernel but not the input, which gets an appended axis (o). j still maps the
 // kernel and is local, because sharding it would split the kernel while the
 // input stays whole.
-// CHECK: remark: grammar sdy.stablehlo.convolution axes #distributed.operator_axes<([i, o, k], [j, k, l])->([i, m, n]) {i=1, j=4, k=1, l=1, m=3, n=1, o=6}> signature [parallel, local, reduce(add), parallel, local, parallel, local]
+// CHECK: remark: grammar sdy.stablehlo.convolution axes #distributed.operator_axes<([i, o, l], [j, l, m])->([i, k, n]) {i=1, j=4, k=3, l=1, m=1, n=1, o=6}> signature [parallel, local, local, reduce(add), parallel, parallel, local]
 func.func @convolution_window_wider_than_count(%a: tensor<1x6x1xf32>, %k: tensor<4x1x1xf32>) -> tensor<1x3x1xf32> {
   %0 = stablehlo.convolution(%a, %k) dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f], window = {} {batch_group_count = 1 : i64, feature_group_count = 1 : i64} : (tensor<1x6x1xf32>, tensor<4x1x1xf32>) -> tensor<1x3x1xf32>
   return %0 : tensor<1x3x1xf32>
@@ -225,7 +224,7 @@ func.func @custom_rule_single_use_resized(%a: tensor<8x4xf32>) -> tensor<8xf32> 
 
 // negative_convolution_unit_window: a size-1 kernel window dimension already
 // matches its size-1 factor (m), which keeps its place and signature.
-// CHECK: remark: grammar sdy.stablehlo.convolution axes #distributed.operator_axes<([i, j, k], [m, k, l])->([i, j, l]) {i=1, j=8, k=4, l=2, m=1}> signature [parallel, local, reduce(add), parallel, parallel]
+// CHECK: remark: grammar sdy.stablehlo.convolution axes #distributed.operator_axes<([i, j, k], [m, k, l])->([i, j, l]) {i=1, j=8, k=4, l=2, m=1}> signature [parallel, parallel, reduce(add), parallel, parallel]
 func.func @negative_convolution_unit_window(%a: tensor<1x8x4xf32>, %k: tensor<1x4x2xf32>) -> tensor<1x8x2xf32> {
   %0 = stablehlo.convolution(%a, %k) dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f], window = {} {batch_group_count = 1 : i64, feature_group_count = 1 : i64} : (tensor<1x8x4xf32>, tensor<1x4x2xf32>) -> tensor<1x8x2xf32>
   return %0 : tensor<1x8x2xf32>

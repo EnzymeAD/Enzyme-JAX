@@ -47,8 +47,9 @@ int64_t commonElementBytes(TypeRange types) {
 // The groups `attr` lists, as written: rows of a dense table with -1 padding
 // dropped, or the groups a #stablehlo.replica_group_mesh_axes names. The
 // latter's mesh is inline or, as Shardy exports it, an sdy.mesh symbol; it is
-// expanded as StableHLO defines it (flattenReplicaGroupMeshAxes), which
-// fails with an error on `op` for a sub-axis. Empty for an empty table.
+// expanded as StableHLO defines it (flattenReplicaGroupMeshAxes), sub-axes
+// included; an expansion it rejects is an error on `op`. Empty for an empty
+// table.
 FailureOr<SmallVector<SmallVector<int64_t>>> listedGroups(Attribute attr,
                                                           Operation *op) {
   if (auto meshAxes = dyn_cast<stablehlo::ReplicaGroupMeshAxesAttr>(attr)) {
