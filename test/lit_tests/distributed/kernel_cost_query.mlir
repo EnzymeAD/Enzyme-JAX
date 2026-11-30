@@ -33,9 +33,9 @@ func.func @main() {
 // LATENCY-NOT: distributed.latency = {{[1-9]}}
 // LATENCY: stablehlo.remainder {{.*}}distributed.latency = 2.400000e+00
 // LATENCY-NOT: distributed.latency = {{[1-9]}}
-// LATENCY: stablehlo.dynamic_slice {{.*}}distributed.latency = 7.200000e+00
+// LATENCY: stablehlo.dynamic_slice {{.*}}distributed.latency = 3.200000e+00
 // LATENCY-NOT: distributed.latency = {{[1-9]}}
-// COST: remark: kernel cost 13.200 slots [L2 d0:2]{{$}}
+// COST: remark: kernel cost 9.200 slots [L2 d0:2]{{$}}
 %strided_axis0 = distributed.DistributedKernel () #distributed.indexed_tensor_sharding_per_value<[]>
   -> (tensor<2xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
   axes (%slot_strided : !axis.factor_group<4>) {
@@ -56,9 +56,9 @@ func.func @main() {
 // LATENCY-NOT: distributed.latency = {{[1-9]}}
 // LATENCY: stablehlo.remainder {{.*}}distributed.latency = 2.400000e+00
 // LATENCY-NOT: distributed.latency = {{[1-9]}}
-// LATENCY: stablehlo.dynamic_slice {{.*}}distributed.latency = 7.200000e+00
+// LATENCY: stablehlo.dynamic_slice {{.*}}distributed.latency = 3.200000e+00
 // LATENCY-NOT: distributed.latency = {{[1-9]}}
-// COST: remark: kernel cost 13.200 slots [L2 d0:2] cached
+// COST: remark: kernel cost 9.200 slots [L2 d0:2] cached
 %strided_axis1 = distributed.DistributedKernel () #distributed.indexed_tensor_sharding_per_value<[]>
   -> (tensor<2xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
   axes (%slot_moved : !axis.factor_group<4>) {
@@ -80,9 +80,9 @@ func.func @main() {
 // LATENCY-NOT: distributed.latency = {{[1-9]}}
 // LATENCY: stablehlo.remainder {{.*}}distributed.latency = 2.400000e+00
 // LATENCY-NOT: distributed.latency = {{[1-9]}}
-// LATENCY: stablehlo.dynamic_slice {{.*}}distributed.latency = 7.200000e+00
+// LATENCY: stablehlo.dynamic_slice {{.*}}distributed.latency = 3.200000e+00
 // LATENCY-NOT: distributed.latency = {{[1-9]}}
-// COST: remark: kernel cost 13.200 slots [d0:2 L2]{{$}}
+// COST: remark: kernel cost 9.200 slots [d0:2 L2]{{$}}
 %contiguous_axis0 = distributed.DistributedKernel () #distributed.indexed_tensor_sharding_per_value<[]>
   -> (tensor<2xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
   axes (%slot_contiguous : !axis.factor_group<4>) {

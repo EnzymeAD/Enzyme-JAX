@@ -15,9 +15,11 @@ namespace {
 enum class Kind { Arithmetic, Transcendental, Movement, Free, Collective };
 
 // The op kinds of the table in ComputeCost.h, by name without the dialect
-// prefix. costOp prices dot_general, dot, convolution, fft, sort, reduce and
-// reduce_window before consulting this table, because their flops are not a
-// function of the result size; they are not listed here.
+// prefix. costOp prices some ops before consulting this table, and they are
+// not listed here:
+// - dot_general, dot, convolution, fft, sort, reduce and reduce_window,
+//   whose flops are not a function of the result size;
+// - slice and dynamic_slice, whose bytes are not their operands' (R3).
 const llvm::StringMap<Kind> &kindTable() {
   static const llvm::StringMap<Kind> table = [] {
     llvm::StringMap<Kind> t;
@@ -56,10 +58,9 @@ const llvm::StringMap<Kind> &kindTable() {
           "logistic", "sqrt", "rsqrt", "cbrt", "power", "sine", "cosine", "tan",
           "atan2"})
       t[name] = Kind::Transcendental;
-    for (const char *name :
-         {"transpose", "broadcast_in_dim", "slice", "dynamic_slice",
-          "dynamic_update_slice", "concatenate", "pad", "gather", "scatter",
-          "convert", "reverse", "copy"})
+    for (const char *name : {"transpose", "broadcast_in_dim",
+                             "dynamic_update_slice", "concatenate", "pad",
+                             "gather", "scatter", "convert", "reverse", "copy"})
       t[name] = Kind::Movement;
     for (const char *name :
          {"reshape", "bitcast_convert", "constant", "iota", "tuple",
@@ -171,6 +172,12 @@ std::optional<OpCost> costOp(Operation *op) {
     double length = type.getDimSize(dimension);
     if (length > 1)
       cost.flops = numelOf(type) * std::log2(length);
+    return cost;
+  }
+  if (isa<stablehlo::SliceOp, stablehlo::DynamicSliceOp>(op)) {
+    // A slice reads only the elements it keeps, so it is charged a read and a
+    // write of its result rather than its whole operand (R3's exception).
+    cost.bytes = 2 * *staticTensorBytes(op->getResult(0).getType());
     return cost;
   }
   if (isa<stablehlo::ReduceOp, stablehlo::ReduceWindowOp>(op)) {

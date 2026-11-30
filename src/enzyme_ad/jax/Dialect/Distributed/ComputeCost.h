@@ -26,7 +26,9 @@ namespace mlir::enzyme::distributed {
 //       kernel runs once.
 //   R3  bytes = bytes of all operands + bytes of all results of the op. Each
 //       value is read once per use and written once; intermediate values are
-//       never assumed to stay on chip.
+//       never assumed to stay on chip. The exception is slice and
+//       dynamic_slice, which read only the elements they keep: bytes = twice
+//       the result's bytes.
 //   R4  No fusion: every op is costed alone, so a chain of elementwise ops
 //       pays for each intermediate's memory traffic. Only the pricing of terms
 //       and term kernels takes a term's fused transposes off this sum

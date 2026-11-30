@@ -36,12 +36,18 @@
 //   dot 16 . 16 -> scalar, f32:
 //     flops = 2 * 1 * 16 = 32, bytes = (16 + 16 + 1) * 4 = 132, time = 1.32
 //
-// Total = 10.24 + 3.84 + 2.88 + 2.56 + 0 + 0.32 + 6.08 + 3.36 + 1.32 = 30.6
-// over 9 ops. With the flops and mem-bandwidth options set to 1e6, which
-// override the mesh, every time shrinks by 1e4 (0.00306 in total).
-// FAST: compute cost: total=0.00306{{$}}
+// A third kernel holds slices, which read only what they keep and so are
+// charged twice their result's bytes, not their operand's:
+//   slice 8x16 -> 2x16, f32: bytes = 2 * 128 = 256, time = 2.56
+//   dynamic_slice 8x16 -> 2x16, f32, with two i32 start indices:
+//     bytes = 256 likewise, time = 2.56
+//
+// Total = 10.24 + 3.84 + 2.88 + 2.56 + 0 + 0.32 + 6.08 + 3.36 + 1.32 + 2.56 +
+// 2.56 = 35.72 over 11 ops. With the flops and mem-bandwidth options set to
+// 1e6, which override the mesh, every time shrinks by 1e4 (0.003572 in total).
+// FAST: compute cost: total=0.003572
 
-// expected-remark @below {{compute cost: total=30.6 over 2 kernels, 9 ops (unknown: 1, collective: 0, skipped: 0)}}
+// expected-remark @below {{compute cost: total=35.72 over 3 kernels, 11 ops (unknown: 1, collective: 0, skipped: 0)}}
 module {
   distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e11, device_mem_bandwidth = 1.0e11}
 
@@ -81,5 +87,19 @@ module {
       distributed.DistributedYield (%d : tensor<8xf32>, %e : tensor<4xf32>, %s : tensor<f32>)
     }
     return %r#0, %r#1, %r#2 : tensor<8xf32>, tensor<4xf32>, tensor<f32>
+  }
+
+  func.func @slices(%a: tensor<8x16xf32>, %i: tensor<i32>) -> (tensor<2x16xf32>, tensor<2x16xf32>) {
+    %r:2 = distributed.DistributedKernel (%a : tensor<8x16xf32>, %i : tensor<i32>) <[<dim_partitioning_axes = [[], []] : unreduced_axes = []>, <dim_partitioning_axes = [] : unreduced_axes = []>]>
+      -> (tensor<2x16xf32>, tensor<2x16xf32>) <[<dim_partitioning_axes = [[], []] : unreduced_axes = []>, <dim_partitioning_axes = [[], []] : unreduced_axes = []>]>
+      axes () {
+    ^bb0(%x: tensor<8x16xf32>, %j: tensor<i32>):
+      // expected-remark @below {{flops=0 bytes=256 time=2.56}}
+      %s = stablehlo.slice %x [2:4, 0:16] : (tensor<8x16xf32>) -> tensor<2x16xf32>
+      // expected-remark @below {{flops=0 bytes=256 time=2.56}}
+      %d = stablehlo.dynamic_slice %x, %j, %j, sizes = [2, 16] : (tensor<8x16xf32>, tensor<i32>, tensor<i32>) -> tensor<2x16xf32>
+      distributed.DistributedYield (%s : tensor<2x16xf32>, %d : tensor<2x16xf32>)
+    }
+    return %r#0, %r#1 : tensor<2x16xf32>, tensor<2x16xf32>
   }
 }
