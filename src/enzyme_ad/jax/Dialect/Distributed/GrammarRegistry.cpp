@@ -281,6 +281,15 @@ deriveShardingTypes(const BaseSignature &signature) {
       });
 }
 
+SmallVector<std::pair<int64_t, int64_t>>
+alignedDimensionsOf(const GrammarKindEntry &entry, OperatorAxesAttr roles) {
+  if (entry.alignedDimensions)
+    return entry.alignedDimensions(roles);
+  if (entry.pairedDimensions)
+    return entry.pairedDimensions(roles);
+  return {};
+}
+
 SmallVector<AxisShardingType> shardingTypesOf(const GrammarKindEntry &entry,
                                               OperatorAxesAttr roles,
                                               DictionaryAttr params) {

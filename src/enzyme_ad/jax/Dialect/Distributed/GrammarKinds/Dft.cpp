@@ -464,6 +464,16 @@ FailureOr<SmallVector<Part, 4>> dftParts(Operation *op,
   return parts;
 }
 
+// A dft's input dimension i and output dimension i hold the same digits,
+// batch or transformed in place.
+SmallVector<std::pair<int64_t, int64_t>>
+dftAlignedDimensions(OperatorAxesAttr roles) {
+  int64_t rank = roles.getMappings(false).front().getDimMappings().size();
+  return llvm::map_to_vector(llvm::seq<int64_t>(0, rank), [](int64_t dim) {
+    return std::pair<int64_t, int64_t>(dim, dim);
+  });
+}
+
 } // namespace
 
 void registerDftKind(GrammarRegistry &registry) {
@@ -471,6 +481,7 @@ void registerDftKind(GrammarRegistry &registry) {
   entry.admits = dftAdmits;
   entry.lower = dftLower;
   entry.parts = dftParts;
+  entry.alignedDimensions = dftAlignedDimensions;
   registry.registerEntry("dft", std::move(entry));
   registry.registerRecognizer(recognizeComplexFft);
   registerDftRules(registry);

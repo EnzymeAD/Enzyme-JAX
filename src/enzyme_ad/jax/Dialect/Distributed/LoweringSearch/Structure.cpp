@@ -2,6 +2,7 @@
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 
 #include "llvm/ADT/IntEqClasses.h"
@@ -19,19 +20,9 @@ namespace {
 // output digit on the middle axis, and the output digit it becomes after the
 // relayout. A star that holds a digit of the step's external axes is a root
 // star; it stands for the key's digits it holds. Digits that two tensors or
-// occurrences share are one node already, so only the kind pairings below
-// join them. Stars are never compressed, so findLeader() is always valid.
+// occurrences share are one node already, so only the aligned dimensions
+// below join them. Stars are never compressed, so findLeader() is always valid.
 using DigitStars = llvm::IntEqClasses;
-
-// Kind names the structure treats specially.
-constexpr StringLiteral kDftKind = "dft";
-
-// Whether the kind's roles pair input dimension i with output dimension i,
-// digit for digit: a dft's transformed dimensions, and a relayout's, which
-// moves each dimension's digits to the same dimension of another layout.
-bool pairsDimensions(StringRef kind) {
-  return kind == kDftKind || kind == kRelayoutKind;
-}
 
 // The digits of `occurrence`'s axes in `dimension`, major-first.
 SmallVector<DigitId> digitsOfDimension(const StepGraph::Occurrence &occurrence,
@@ -42,27 +33,32 @@ SmallVector<DigitId> digitsOfDimension(const StepGraph::Occurrence &occurrence,
   return digits;
 }
 
-// Joins the digits the occurrence's kind pairs, by aligning each input
-// dimension's digits with its output dimension's.
+// Joins the digits the occurrence's kind aligns (alignedDimensionsOf), by
+// aligning each such input dimension's digits with its output dimension's.
 void joinPairedDigits(DigitStars &stars, const StepGraph &graph,
                       const StepGraph::Occurrence &occurrence,
                       const PropagationKey &key) {
-  if (!pairsDimensions(key.getKind().getValue()))
-    return;
+  const GrammarKindEntry *entry = getGrammarRegistry(key.getKind().getContext())
+                                      .lookup(key.getKind().getValue());
+  assert(entry && "a step's keys are of registered kinds");
   OperatorAxesAttr roles = key.getRoles();
+  SmallVector<std::pair<int64_t, int64_t>> aligned =
+      alignedDimensionsOf(*entry, roles);
+  if (aligned.empty())
+    return;
   ArrayRef<sdy::DimMappingAttr> inputDims =
       roles.getMappings(/*isResult=*/false).front().getDimMappings();
   ArrayRef<sdy::DimMappingAttr> outputDims =
       roles.getMappings(/*isResult=*/true).front().getDimMappings();
-  assert(inputDims.size() == outputDims.size() &&
-         "a paired kind has the same number of input and output dimensions");
   auto extentsOf = [&](ArrayRef<DigitId> digits) {
     return llvm::map_to_vector(
         digits, [&](DigitId digit) { return graph.digitExtents[digit]; });
   };
-  for (auto [inputDim, outputDim] : llvm::zip_equal(inputDims, outputDims)) {
-    SmallVector<DigitId> input = digitsOfDimension(occurrence, inputDim);
-    SmallVector<DigitId> output = digitsOfDimension(occurrence, outputDim);
+  for (auto [inputDim, outputDim] : aligned) {
+    SmallVector<DigitId> input =
+        digitsOfDimension(occurrence, inputDims[inputDim]);
+    SmallVector<DigitId> output =
+        digitsOfDimension(occurrence, outputDims[outputDim]);
     for (const axis::ExtentPiece &piece :
          axis::alignExtents(extentsOf(input), extentsOf(output))) {
       DigitId anchor = input[piece.lhs.front().extentIdx];

@@ -564,6 +564,15 @@ struct GrammarKindEntry {
   std::function<SmallVector<std::pair<int64_t, int64_t>>(
       OperatorAxesAttr roles)>
       pairedDimensions;
+  // Pairs (input dimension, output dimension) of the kind's one input and one
+  // output tensor whose digits correspond one for one, the input's digit i
+  // becoming the output's digit i, whether or not their elements coincide: a
+  // dft's transformed dimension takes its digits through the transform in
+  // place. Each dimension is in at most one pair, and paired dimensions have
+  // equal extent. Null means pairedDimensions, which these extend.
+  std::function<SmallVector<std::pair<int64_t, int64_t>>(
+      OperatorAxesAttr roles)>
+      alignedDimensions;
   // Sharding types per operator axis, from the roles and params. Null means
   // deriveShardingTypes of the kind's base signature (see shardingTypesOf).
   std::function<SmallVector<AxisShardingType>(OperatorAxesAttr roles,
@@ -663,6 +672,11 @@ LogicalResult verifyGrammarKind(GrammarTermOp term,
 SmallVector<AxisShardingType> shardingTypesOf(const GrammarKindEntry &entry,
                                               OperatorAxesAttr roles,
                                               DictionaryAttr params);
+
+// The entry's aligned dimensions for `roles`: its alignedDimensions hook, or
+// else its pairedDimensions, or none.
+SmallVector<std::pair<int64_t, int64_t>>
+alignedDimensionsOf(const GrammarKindEntry &entry, OperatorAxesAttr roles);
 
 // Reads parts off lowering. Lowers `op` (a program op or a GrammarTermOp) with
 // `entry.lower` into scratch IR on local-typed inputs, in a module holding a
