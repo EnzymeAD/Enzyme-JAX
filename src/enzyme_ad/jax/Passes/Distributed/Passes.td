@@ -1295,6 +1295,17 @@ def ScoreExportedProgramPass
     With reference-only the pass reports only the reference: the roofline
     time of the entry's ops (the frontend program, unsharded) over the mesh's
     device count, the number the pipeline passes back as reference-seconds.
+
+    With graph, the same run also writes the program it priced as a
+    dependency graph (schema "enzymexla.exported-graph/1", ExportedGraph.h):
+    its regions with their prices and modules, its collectives with their
+    decoded groups and the planner's chains, and the edges the overlap
+    timeline reads. A simulator trace writer reads it. The report is the
+    same with or without it.
+
+    Output paths: an empty report, or report=-, prints the report to stdout;
+    graph=- prints the graph to stdout, so the report then needs a path, and
+    the graph and report can't name the same file.
   }];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
@@ -1302,7 +1313,7 @@ def ScoreExportedProgramPass
   ];
   let options = [
     Option<"report", "report", "std::string", "\"\"",
-           "Path of the JSON report; empty prints it to stdout">,
+           "Path of the JSON report; empty or '-' prints it to stdout">,
     Option<"top", "top", "unsigned", "20",
            "How many regions the report's top list holds">,
     Option<"entry", "entry", "std::string", "\"\"",
@@ -1318,7 +1329,10 @@ def ScoreExportedProgramPass
            "Share prices among regions equal up to the values the cost "
            "backend's prices don't depend on (CostBackend::"
            "normalizeForPricing; for the roofline, slice and pad offsets and "
-           "constant values); false shares them only among equal texts">
+           "constant values); false shares them only among equal texts">,
+    Option<"graph", "graph", "std::string", "\"\"",
+           "Path of the program's dependency graph (JSON); '-' prints it to "
+           "stdout, and empty writes none">
   ];
 }
 
