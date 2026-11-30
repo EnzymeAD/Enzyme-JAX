@@ -79,6 +79,26 @@ double numelOf(Type type) {
   return static_cast<double>(cast<RankedTensorType>(type).getNumElements());
 }
 
+bool hasComplexElement(Operation *op) {
+  return llvm::any_of(
+      llvm::concat<const Type>(op->getOperandTypes(), op->getResultTypes()),
+      [](Type type) {
+        return isa<ComplexType>(cast<RankedTensorType>(type).getElementType());
+      });
+}
+
+// Real flops per complex element of an elementwise arithmetic op:
+// (a+bi)(c+di) takes 4 multiplies and 2 adds, a division also needs |c+di|^2
+// and 2 more divides, and the rest (add, subtract, negate, ...) act on both
+// components.
+double complexArithmeticFlops(StringRef name) {
+  if (name == "multiply")
+    return 6;
+  if (name == "divide")
+    return 11;
+  return 2;
+}
+
 } // namespace
 
 std::optional<double> staticTensorBytes(Type type) {
@@ -120,6 +140,9 @@ std::optional<OpCost> costOp(Operation *op) {
 
   double resultNumel =
       op->getNumResults() ? numelOf(op->getResult(0).getType()) : 0;
+  bool complex = hasComplexElement(op);
+  // A complex multiply-add is 8 real flops, against a real one's 2.
+  double contractionFactor = complex ? 4 : 1;
 
   if (auto dot = dyn_cast<stablehlo::DotGeneralOp>(op)) {
     auto lhs = cast<RankedTensorType>(dot.getLhs().getType());
@@ -127,22 +150,23 @@ std::optional<OpCost> costOp(Operation *op) {
     for (int64_t dim :
          dot.getDotDimensionNumbers().getLhsContractingDimensions())
       contracting *= lhs.getDimSize(dim);
-    cost.flops = 2 * resultNumel * contracting;
+    cost.flops = contractionFactor * 2 * resultNumel * contracting;
     return cost;
   }
   if (auto dot = dyn_cast<stablehlo::DotOp>(op)) {
     // Legacy dot (vector or matrix operands) contracts the lhs's last
     // dimension with the rhs's first.
     auto lhs = cast<RankedTensorType>(dot.getLhs().getType());
-    cost.flops = 2 * resultNumel * lhs.getDimSize(lhs.getRank() - 1);
+    cost.flops =
+        contractionFactor * 2 * resultNumel * lhs.getDimSize(lhs.getRank() - 1);
     return cost;
   }
   if (auto conv = dyn_cast<stablehlo::ConvolutionOp>(op)) {
     auto kernel = cast<RankedTensorType>(conv.getRhs().getType());
     int64_t outFeatures = kernel.getDimSize(
         conv.getDimensionNumbers().getKernelOutputFeatureDimension());
-    cost.flops =
-        2 * resultNumel * (numelOf(kernel) / static_cast<double>(outFeatures));
+    cost.flops = contractionFactor * 2 * resultNumel *
+                 (numelOf(kernel) / static_cast<double>(outFeatures));
     return cost;
   }
   if (auto fft = dyn_cast<stablehlo::FftOp>(op)) {
@@ -182,7 +206,7 @@ std::optional<OpCost> costOp(Operation *op) {
   }
   if (isa<stablehlo::ReduceOp, stablehlo::ReduceWindowOp>(op)) {
     for (Type type : op->getOperandTypes())
-      cost.flops += numelOf(type);
+      cost.flops += (complex ? 2 : 1) * numelOf(type);
     return cost;
   }
 
@@ -193,10 +217,10 @@ std::optional<OpCost> costOp(Operation *op) {
   }
   switch (it->second) {
   case Kind::Arithmetic:
-    cost.flops = resultNumel;
+    cost.flops = (complex ? complexArithmeticFlops(name) : 1) * resultNumel;
     break;
   case Kind::Transcendental:
-    cost.flops = kTranscendentalWeight * resultNumel;
+    cost.flops = (complex ? 4 : 1) * kTranscendentalWeight * resultNumel;
     break;
   case Kind::Movement:
     break;

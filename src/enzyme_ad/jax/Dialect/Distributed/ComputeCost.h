@@ -80,6 +80,19 @@ namespace mlir::enzyme::distributed {
 //                             unknown op and counted separately.
 //   anything else             unknown: bytes only, and counted.
 //
+// Flops count real operations. An op with a complex operand or result costs
+// more per element than the table says:
+//   dot_general, dot, convolution   4x (a complex multiply-add is 8 flops)
+//   multiply, divide                6 and 11 per element
+//   other elementwise arithmetic    2 per element, also for ops that only
+//                                   move or compare components (real, imag,
+//                                   select, compare) and for abs
+//   transcendental                  4x
+//   reduce, reduce_window           2 per input element
+//   fft                             unchanged: 5 n log2(n) already counts the
+//                                   real flops of a complex transform
+// Only flops change, so a memory-bound complex op keeps its time.
+//
 // The weights are meant to be coarse. Only the relative size of compute,
 // memory traffic and communication is meaningful.
 
