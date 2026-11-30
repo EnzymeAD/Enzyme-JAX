@@ -185,7 +185,8 @@ writeLnsCandidateLog(ModuleOp module, llvm::StringRef root,
 llvm::json::Object cacheLookupsToJson(const PartCache &cache) {
   return llvm::json::Object{
       {"hits", static_cast<int64_t>(cache.getHits())},
-      {"misses", static_cast<int64_t>(cache.getMisses())}};
+      {"misses", static_cast<int64_t>(cache.getMisses())},
+      {"detail_reads", static_cast<int64_t>(cache.getDetailReads())}};
 }
 
 llvm::json::Object destroyUsesToJson(const Counters &counters) {
@@ -667,7 +668,7 @@ FailureOr<Evaluator::Priced> Evaluator::price(PartCache &cache,
   bool fixedUnits = query.getUnitPlans() == UnitPlans::Fixed;
   if (priced.parts) {
     for (const LeafPartsView::Kernel &kernel : priced.parts->kernels()) {
-      const KernelPart &part = *kernel.part;
+      const KernelCore &part = *kernel.core;
       if (part.cost.latency)
         continue;
       std::string reason = "kernel at " + debugString(part.kernel->getLoc()) +
@@ -680,10 +681,10 @@ FailureOr<Evaluator::Priced> Evaluator::price(PartCache &cache,
       }
     }
     for (const LeafPartsView::Edge &edge : priced.parts->edges())
-      if (edge.part && !edge.part->cost && !priced.badReason)
+      if (edge.core && !edge.core->cost && !priced.badReason)
         priced.badReason = "collective at " +
-                           debugString(edge.part->collective->getLoc()) +
-                           " can't be planned: " + edge.part->unplannable;
+                           debugString(edge.core->collective->getLoc()) +
+                           " can't be planned: " + edge.core->unplannable;
   }
 
   // A binding that can't run gets an empty, infeasible event list, whose
@@ -697,6 +698,18 @@ FailureOr<Evaluator::Priced> Evaluator::price(PartCache &cache,
     priced.events = boundEvents(order, *priced.parts, machine);
   }
   return priced;
+}
+
+FailureOr<LeafParts> Evaluator::detail(PartCache &cache, const Plan &plan,
+                                       llvm::ArrayRef<unsigned> binding,
+                                       const Priced &priced) {
+  assert(priced.parts && "only read parts have detail");
+  FailureOr<LeafParts> parts = cache.detail(
+      plan, binding, leafBindingsView(priced.decisions), *priced.parts);
+  if (failed(parts))
+    return mlir::emitError(module.getLoc())
+           << "distributed-search-strategies: " << *cache.checkFailure();
+  return parts;
 }
 
 FailureOr<const Scored *>
@@ -831,11 +844,24 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
   if (record->parts)
     scored.sumOfParts = sumLeafCost(*record->parts);
 
-  if (memoryCheck && record->parts) {
+  // The record's full parts, which memory-check, check-parts and the candidate
+  // log read. Their CPU time is counted as logging.
+  bool checksParts = partsCheck.plans > 0 && scored.feasible();
+  std::optional<LeafParts> recordParts;
+  if (record->parts && (memoryCheck || checksParts || loggingRoot)) {
+    CpuTimer timer(counters.cpu.logging);
+    FailureOr<LeafParts> parts =
+        detail(partCache, plan, scored.binding, *record);
+    if (failed(parts))
+      return failure();
+    recordParts = std::move(*parts);
+  }
+
+  if (memoryCheck && recordParts) {
     CpuTimer timer(counters.cpu.memory);
     ++counters.memory.checks;
     llvm::SmallVector<std::string> mismatches =
-        describeMemoryMismatch(*memoryAccount, order, plan, *record->parts);
+        describeMemoryMismatch(*memoryAccount, order, plan, *recordParts);
     if (!mismatches.empty()) {
       InFlightDiagnostic diagnostic = mlir::emitError(module.getLoc());
       diagnostic << "distributed-search-strategies: memory-check: lns "
@@ -852,11 +878,10 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
   // infeasible (or, under fail-on-bad-candidate, logged before the search
   // fails).
   std::string partsMismatch;
-  if (partsCheck.plans > 0 && scored.feasible()) {
-    assert(record->parts && "a feasible record's parts were read");
+  if (checksParts) {
+    assert(recordParts && "a feasible record's parts were read");
     --partsCheck.plans;
-    partsMismatch =
-        checkPlanParts(scored, record->parts->materialize(), record->decisions);
+    partsMismatch = checkPlanParts(scored, *recordParts, record->decisions);
     // Given the record a rollout gives an infeasible plan, so it ranks after
     // every feasible one.
     if (!partsMismatch.empty() && !failOnBadCandidate) {
@@ -870,12 +895,9 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
 
   if (loggingRoot) {
     CpuTimer timer(counters.cpu.logging);
-    std::optional<LeafParts> parts;
-    if (record->parts)
-      parts = record->parts->materialize();
     if (failed(writeLnsCandidateLog(
             module, *loggingRoot, scored, record->decisions,
-            parts ? &*parts : nullptr, record->readError, progress,
+            recordParts ? &*recordParts : nullptr, record->readError, progress,
             memoryAccount.has_value())))
       return failure();
   }
@@ -994,20 +1016,25 @@ FailureOr<EventList> Evaluator::events(const Plan &plan,
 FailureOr<LeafParts> Evaluator::answerParts(const Scored &scored) {
   AxisDecisions decisions =
       leafBindingsOf(program, scored.plan, scored.binding, *factors);
-  FailureOr<LeafPartsView> parts = [&] {
+  LeafBindings view = leafBindingsView(decisions);
+  FailureOr<LeafPartsView> cores = [&] {
     PhaseScope reading(*this, PricingPhase::Candidate);
-    return partCache.read(scored.plan, scored.binding,
-                          leafBindingsView(decisions));
+    return partCache.read(scored.plan, scored.binding, view);
   }();
   if (failed(checkUnitPricing("reading the answer's parts")))
     return failure();
-  if (failed(parts)) {
+  if (failed(cores)) {
     if (partCache.checkFailure())
       return mlir::emitError(module.getLoc())
              << "distributed-search-strategies: " << *partCache.checkFailure();
     return failure();
   }
-  return parts->materialize();
+  FailureOr<LeafParts> parts =
+      partCache.detail(scored.plan, scored.binding, view, *cores);
+  if (failed(parts))
+    return mlir::emitError(module.getLoc())
+           << "distributed-search-strategies: " << *partCache.checkFailure();
+  return parts;
 }
 
 std::string Evaluator::checkPlanParts(const Scored &scored,

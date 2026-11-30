@@ -67,32 +67,37 @@ struct PreparedProgram {
   static FailureOr<PreparedProgram> build(ModuleOp module);
 };
 
-// One kernel at a leaf.
-struct KernelPart {
+// What a kernel's price and events read at a leaf: everything of its part but
+// the slots it was read at. The plan search caches cores, and readers that
+// price or build events read only these fields.
+struct KernelCore {
   DistributedKernelOp kernel;
   int64_t multiplicity = 1;
-  // The factors of each of the kernel's slots, and the assignment of its
-  // operands and results they give.
-  SmallVector<SlotFactors> slots;
-  TermAssignment assignment;
   // The part of the slots the kernel's lowering depends on (canonicalSlots).
   std::string canonicalSlots;
   // Empty until priced.
   KernelCost cost;
   // The per-device bytes of the kernel's operands and results: their local
-  // types under `assignment`, with the element types of its body's arguments
-  // and yielded values, as partsToJson reads them. Set when the kernel is
-  // priced with a latency, so that events built from a cached part don't
-  // recompute it; none when a local type isn't static.
+  // types under the part's assignment, with the element types of its body's
+  // arguments and yielded values, as partsToJson reads them. Set when the
+  // kernel is priced with a latency, so that events built from a cached core
+  // don't recompute it; none when a local type isn't static.
   std::optional<double> touchedBytes;
 };
 
-// One edge collective at a leaf that is not an identity: its layouts differ, or
-// it reduces over a mesh digit.
-struct CollectivePart {
+// One kernel at a leaf.
+struct KernelPart : KernelCore {
+  // The factors of each of the kernel's slots, and the assignment of its
+  // operands and results they give.
+  SmallVector<SlotFactors> slots;
+  TermAssignment assignment;
+};
+
+// What an edge collective's price and events read at a leaf: everything of
+// its part but its layouts.
+struct EdgeCore {
   DistributedCollectiveOp collective;
   int64_t multiplicity = 1;
-  CollectiveLayouts layouts;
   NormalizedCollective normalized;
   // The sum of the plan's step durations in nanoseconds, or why the collective
   // can't be planned.
@@ -104,6 +109,12 @@ struct CollectivePart {
   // Whether the price came from a cache: the CostCache, or the plan search's
   // part cache.
   bool cached = false;
+};
+
+// One edge collective at a leaf that is not an identity: its layouts differ, or
+// it reduces over a mesh digit.
+struct CollectivePart : EdgeCore {
+  CollectiveLayouts layouts;
 };
 
 struct LeafParts {
@@ -118,29 +129,33 @@ struct LeafParts {
   SmallVector<size_t> manifestedEdges;
 };
 
-// A leaf's parts read in place: per kernel and per edge of the
-// PreparedProgram they were read from, in its order, a pointer to the part and
-// whether it was a hit in the plan search's part cache. A view either borrows
-// parts stored elsewhere (a part cache's entries, or a LeafParts), which must
+// Per PreparedProgram edge, its part in `parts`, or null for an identity
+// edge.
+std::vector<const CollectivePart *> collectivesByEdge(const LeafParts &parts);
+
+// A leaf's cores read in place: per kernel and per edge of the PreparedProgram
+// they were read from, in its order, a pointer to the core and whether it was
+// a hit in the plan search's part cache. A view either borrows cores stored
+// elsewhere (a part cache's entries, or a LeafParts' parts), which must
 // outlive it, or owns them.
 //
-// Pricing and event readers read views, so that a cached read copies no part.
-// Readers that keep or write whole parts (the candidate log, check-parts, the
-// answer's parts) take materialize()'s copy.
+// Pricing and event readers read views, so that a cached read copies nothing.
+// Readers that keep or write whole parts (the candidate log, check-parts,
+// memory-check, the answer's parts) read them through PartCache::detail.
 class LeafPartsView {
 public:
   struct Kernel {
-    const KernelPart *part = nullptr;
-    // Whether the part came from a part cache, and so its price did.
+    const KernelCore *core = nullptr;
+    // Whether the core came from a part cache, and so its price did.
     bool hit = false;
   };
   struct Edge {
-    // Null for an identity edge, which has no part.
-    const CollectivePart *part = nullptr;
+    // Null for an identity edge, which has no collective.
+    const EdgeCore *core = nullptr;
     bool hit = false;
   };
 
-  // A view of parts stored elsewhere, which must outlive it. `kernels` and
+  // A view of cores stored elsewhere, which must outlive it. `kernels` and
   // `edges` are per PreparedProgram kernel and edge.
   LeafPartsView(std::vector<Kernel> kernels, std::vector<Edge> edges,
                 ArrayRef<size_t> manifestedEdges);
@@ -153,18 +168,14 @@ public:
   // A view that owns `parts`, as leafParts orders them.
   static LeafPartsView owning(LeafParts parts);
 
-  ArrayRef<Kernel> kernels() const { return kernelParts; }
-  ArrayRef<Edge> edges() const { return edgeParts; }
+  ArrayRef<Kernel> kernels() const { return kernelCores; }
+  ArrayRef<Edge> edges() const { return edgeCores; }
   // Indices into PreparedProgram::edges, as LeafParts::manifestedEdges.
   ArrayRef<size_t> manifestedEdges() const { return manifested; }
 
-  // The parts copied into a LeafParts, with each hit's `cached` flag set,
-  // since its price came from a cache.
-  LeafParts materialize() const;
-
 private:
-  std::vector<Kernel> kernelParts;
-  std::vector<Edge> edgeParts;
+  std::vector<Kernel> kernelCores;
+  std::vector<Edge> edgeCores;
   ArrayRef<size_t> manifested;
   // The parts an owning view points into. Held on the heap, so that moving
   // the view keeps its pointers valid.
@@ -245,6 +256,18 @@ SmallVector<std::string> describeKernelMismatch(const KernelPart &leaf,
 SmallVector<std::string>
 describeCollectiveMismatch(const CollectivePart &leaf,
                            const CollectivePart &bound);
+// A collective's steps as text: per step its kind, its atoms as (physical
+// axis, stride, extent), payloads, latency, per-axis volume and demand and
+// transfer time. An atom's index in its normal form is left out, since it
+// only names the atom. "none" for null steps.
+std::string describeSteps(const std::vector<PrimitiveStep> *steps);
+
+// Differences between two reads of one core: the fields its price and events
+// read, and for a kernel also its touched bytes.
+SmallVector<std::string> describeKernelCoreMismatch(const KernelCore &leaf,
+                                                    const KernelCore &bound);
+SmallVector<std::string> describeEdgeCoreMismatch(const EdgeCore &leaf,
+                                                  const EdgeCore &bound);
 
 // The parts as the JSON of a candidate's parts.json.
 llvm::json::Value partsToJson(const LeafParts &parts);

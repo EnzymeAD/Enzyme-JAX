@@ -274,7 +274,7 @@ struct DistributedSearchStrategiesPass
     if (!lns::parsePartCacheMode(partCache))
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown part-cache '"
-             << partCache << "' (known: on, off, check)";
+             << partCache << "' (known: on, positional, off, check)";
     if (!lns::parseStartBinding(bindingStart))
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown binding-start '"

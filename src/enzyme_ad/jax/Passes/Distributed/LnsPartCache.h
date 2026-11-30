@@ -34,8 +34,8 @@ namespace mlir::enzyme::distributed::lns {
 // leafResolver reads only slots; collectiveLayouts reads an edge's producer
 // and consumer bindings, assumed to use only its input and output meshes'
 // logical axes, and its reduction groups, which are all
-// getCarriedReductionBody reads. PartCache checks this on every miss in on
-// mode in builds with assertions.
+// getCarriedReductionBody reads. PartCache checks this on every miss in on and
+// positional mode in builds with assertions.
 struct OpAxes {
   // Per PreparedProgram kernel and edge, sorted DigitProgram axis indices.
   std::vector<llvm::SmallVector<unsigned>> kernels;
@@ -79,8 +79,10 @@ PlacementKey placementKey(llvm::ArrayRef<unsigned> keyAxes,
 
 // The `part-cache` option of distributed-search-strategies.
 enum class PartCacheMode {
-  // Parts are cached by placement.
+  // Cores are cached under the keys of what their prices read.
   On,
+  // Cores are cached by placement.
+  Positional,
   // Every read is leafParts.
   Off,
   // As On, and every hit is also read fresh and compared; a difference fails
@@ -88,18 +90,19 @@ enum class PartCacheMode {
   Check,
 };
 
-// "on", "off" or "check"; nullopt for any other text.
+// "on", "positional", "off" or "check"; nullopt for any other text.
 std::optional<PartCacheMode> parsePartCacheMode(llvm::StringRef text);
 
-// Each op's part per placement of its key axes, priced through one
+// Each op's core per placement of its key axes, priced through one
 // KernelCostQuery, for the life of one search. Nothing an entry depends on
 // changes within a search (the module, the prepared program, the query and the
 // factors bound plans are written with), so entries are never invalidated or
 // evicted.
 //
 // A miss reads the op as leafParts would, through a view of the leaf's
-// bindings. In on mode, in builds with assertions, the view holds only the
-// op's key axes, so leafResolver's assertion fires on an axis the key omits.
+// bindings. In on and positional mode, in builds with assertions, the view
+// holds only the op's key axes, so leafResolver's assertion fires on an axis
+// the key omits.
 // A read that fails is not stored.
 //
 // Two caches of one program at different link parameters can share the work
@@ -132,17 +135,16 @@ public:
   // and `other` keeps the partner it had. A cache has at most one partner.
   void reuseLinkFreePartsOf(PartCache &other);
 
-  // The parts of `plan` at `binding`, whose factors `view` holds
-  // (leafBindingsView of leafBindingsOf). Its materialize() equals leafParts'
-  // read of the same leaf field for field, order included, except that a hit
-  // has its `cached` flag set, since its price came from a cache. Fails where
-  // leafParts does, with errors emitted. In check mode it also fails when a
-  // hit differs from a fresh read, emitting nothing; checkFailure() then says
-  // how, naming the plan and binding.
+  // The cores of `plan` at `binding`, whose factors `view` holds
+  // (leafBindingsView of leafBindingsOf). Each core equals the core of
+  // leafParts' read of the same leaf, order included. Fails where leafParts
+  // does, with errors emitted. In check mode it also fails when a hit differs
+  // from a fresh read, emitting nothing; checkFailure() then says how, naming
+  // the plan and binding.
   //
-  // In on and check mode the view points into the cache's entries, which live
-  // as long as the cache; in off mode it owns its parts. Either way a caller
-  // may hold one binding's view while it reads others.
+  // In on, positional and check mode the view points into the cache's
+  // entries, which live as long as the cache; in off mode it owns its cores.
+  // Either way a caller may hold one binding's view while it reads others.
   FailureOr<LeafPartsView> read(const Plan &plan,
                                 llvm::ArrayRef<unsigned> binding,
                                 const LeafBindings &view);
@@ -153,20 +155,37 @@ public:
   // needs it.
   using ViewGetter = function_ref<const LeafBindings &()>;
 
-  // One op's part at `placement`, for per-op readers; `view` gives the
+  // One op's core at `placement`, for per-op readers; `view` gives the
   // bindings read() takes. Failures are read()'s. The result lives as long as
   // the cache, or, in off mode, until the next read of the same op. A hit's
   // cached flag is its first read's.
-  FailureOr<const KernelPart *> kernel(size_t index, const Placement &placement,
+  FailureOr<const KernelCore *> kernel(size_t index, const Placement &placement,
                                        ViewGetter view);
   // None for an identity edge.
-  FailureOr<const std::optional<CollectivePart> *>
+  FailureOr<const std::optional<EdgeCore> *>
   edge(size_t index, const Placement &placement, ViewGetter view);
+
+  // The full parts of `plan` at `binding`, for the readers that keep or write
+  // them; `cores` is read()'s view at the same binding and `view` its
+  // bindings. Each part's core fields are its core's in `cores`, with the
+  // `cached` flag set where the core was a hit, so the parts are what
+  // leafParts reads with the part cache's prices. Slots, assignments, layouts
+  // and normal forms are read fresh and kept under the placement of the op's
+  // key axes. Fails, emitting nothing, when a fresh read disagrees with its
+  // core (checkFailure() says how); a read that fails here has failed in
+  // read() already.
+  FailureOr<LeafParts> detail(const Plan &plan,
+                              llvm::ArrayRef<unsigned> binding,
+                              const LeafBindings &view,
+                              const LeafPartsView &cores);
 
   // Operator lookups answered from the cache, and those that missed it (read
   // fresh, or reused from the partner); both 0 in off mode.
   uint64_t getHits() const { return hits; }
   uint64_t getMisses() const { return misses; }
+  // Ops detail() read fresh, which a later detail() at the same placement
+  // reuses.
+  uint64_t getDetailReads() const { return detailReads; }
   // Why the last failed read failed, when a check-mode hit differed from its
   // fresh read; such a failure is a fault of the cache, not of the plan.
   const std::optional<std::string> &checkFailure() const {
@@ -192,10 +211,14 @@ private:
                                  Operation *op, ReadPart readPart, Reuse reuse,
                                  DescribeMismatch describeMismatch);
 
-  FailureOr<Lookup<KernelPart>>
+  FailureOr<Lookup<KernelCore>>
   lookupKernel(size_t index, const Placement &placement, ViewGetter view);
-  FailureOr<Lookup<std::optional<CollectivePart>>>
+  FailureOr<Lookup<std::optional<EdgeCore>>>
   lookupEdge(size_t index, const Placement &placement, ViewGetter view);
+
+  // `plan` and `binding` appended to the last check failure, if any.
+  void nameLeafInCheckFailure(const Plan &plan,
+                              llvm::ArrayRef<unsigned> binding);
 
   const PreparedProgram &prepared;
   KernelCostQuery &query;
@@ -206,15 +229,22 @@ private:
   PartCache *partner = nullptr;
   // Indices of the edges distributed-manifest-units built, fixed by the IR.
   llvm::SmallVector<size_t> manifestedEdges;
-  // Per PreparedProgram kernel and edge. A std::map, so stored parts never
+  // Per PreparedProgram kernel and edge. A std::map, so stored cores never
   // move.
-  std::vector<std::map<Key, KernelPart>> kernelEntries;
-  std::vector<std::map<Key, std::optional<CollectivePart>>> edgeEntries;
+  std::vector<std::map<Key, KernelCore>> kernelEntries;
+  std::vector<std::map<Key, std::optional<EdgeCore>>> edgeEntries;
   // Per op, its last off-mode read.
-  std::vector<KernelPart> kernelScratch;
-  std::vector<std::optional<CollectivePart>> edgeScratch;
+  std::vector<KernelCore> kernelScratch;
+  std::vector<std::optional<EdgeCore>> edgeScratch;
+  // detail()'s level: per PreparedProgram kernel and edge, its part read
+  // fresh, under the placement of its key axes. A kernel's stored part has no
+  // price; detail() takes the price from the core.
+  std::vector<std::map<PlacementKey, KernelPart>> kernelDetails;
+  std::vector<std::map<PlacementKey, std::optional<CollectivePart>>>
+      edgeDetails;
   uint64_t hits = 0;
   uint64_t misses = 0;
+  uint64_t detailReads = 0;
   std::optional<std::string> lastCheckFailure;
 };
 

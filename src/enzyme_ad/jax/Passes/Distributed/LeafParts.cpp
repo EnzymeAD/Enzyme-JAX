@@ -387,31 +387,38 @@ FailureOr<LeafParts> leafParts(const PreparedProgram &program,
   return parts;
 }
 
-LeafPartsView::LeafPartsView(std::vector<Kernel> kernels,
-                             std::vector<Edge> edges,
-                             ArrayRef<size_t> manifestedEdges)
-    : kernelParts(std::move(kernels)), edgeParts(std::move(edges)),
-      manifested(manifestedEdges) {}
-
-LeafPartsView::LeafPartsView(const LeafParts &parts)
-    : manifested(parts.manifestedEdges) {
+std::vector<const CollectivePart *> collectivesByEdge(const LeafParts &parts) {
   assert(llvm::is_sorted(parts.identityEdges) &&
          "leafParts lists identity edges in edge order");
-  kernelParts.reserve(parts.kernels.size());
-  for (const KernelPart &part : parts.kernels)
-    kernelParts.push_back({&part});
   size_t numEdges = parts.collectives.size() + parts.identityEdges.size();
-  edgeParts.reserve(numEdges);
+  std::vector<const CollectivePart *> byEdge;
+  byEdge.reserve(numEdges);
   const CollectivePart *nextCollective = parts.collectives.data();
   const size_t *nextIdentity = parts.identityEdges.begin();
   for (size_t index : llvm::seq(numEdges)) {
     if (nextIdentity != parts.identityEdges.end() && *nextIdentity == index) {
-      edgeParts.push_back({nullptr});
+      byEdge.push_back(nullptr);
       ++nextIdentity;
     } else {
-      edgeParts.push_back({nextCollective++});
+      byEdge.push_back(nextCollective++);
     }
   }
+  return byEdge;
+}
+
+LeafPartsView::LeafPartsView(std::vector<Kernel> kernels,
+                             std::vector<Edge> edges,
+                             ArrayRef<size_t> manifestedEdges)
+    : kernelCores(std::move(kernels)), edgeCores(std::move(edges)),
+      manifested(manifestedEdges) {}
+
+LeafPartsView::LeafPartsView(const LeafParts &parts)
+    : manifested(parts.manifestedEdges) {
+  kernelCores.reserve(parts.kernels.size());
+  for (const KernelPart &part : parts.kernels)
+    kernelCores.push_back({&part});
+  for (const CollectivePart *part : collectivesByEdge(parts))
+    edgeCores.push_back({part});
 }
 
 LeafPartsView LeafPartsView::owning(LeafParts parts) {
@@ -421,27 +428,6 @@ LeafPartsView LeafPartsView::owning(LeafParts parts) {
   return view;
 }
 
-LeafParts LeafPartsView::materialize() const {
-  LeafParts parts;
-  parts.kernels.reserve(kernelParts.size());
-  for (const Kernel &kernel : kernelParts) {
-    parts.kernels.push_back(*kernel.part);
-    if (kernel.hit)
-      parts.kernels.back().cost.cached = true;
-  }
-  for (auto [index, edge] : llvm::enumerate(edgeParts)) {
-    if (!edge.part) {
-      parts.identityEdges.push_back(index);
-      continue;
-    }
-    parts.collectives.push_back(*edge.part);
-    if (edge.hit)
-      parts.collectives.back().cached = true;
-  }
-  llvm::append_range(parts.manifestedEdges, manifested);
-  return parts;
-}
-
 // A derivation unit's price is a kernel latency that includes its relayout
 // terms' collective costs, so those land in `kernels` here, not in
 // `collectives`; the lowered program has them as edge collectives, so the
@@ -449,7 +435,7 @@ LeafParts LeafPartsView::materialize() const {
 LeafCost sumLeafCost(const LeafPartsView &parts) {
   LeafCost cost;
   for (const LeafPartsView::Kernel &kernel : parts.kernels()) {
-    const KernelPart &part = *kernel.part;
+    const KernelCore &part = *kernel.core;
     if (!part.cost.latency) {
       if (cost.unpriceable.empty())
         cost.unpriceable = "kernel at " +
@@ -460,9 +446,9 @@ LeafCost sumLeafCost(const LeafPartsView &parts) {
     cost.kernels += part.multiplicity * *part.cost.latency;
   }
   for (const LeafPartsView::Edge &edge : parts.edges()) {
-    if (!edge.part)
+    if (!edge.core)
       continue;
-    const CollectivePart &part = *edge.part;
+    const EdgeCore &part = *edge.core;
     if (!part.cost) {
       if (cost.unpriceable.empty())
         cost.unpriceable = "collective at " +
@@ -569,14 +555,40 @@ std::string describeCut(const CostCache::UnitEntry::Cut &cut) {
 
 } // namespace
 
-SmallVector<std::string> describeKernelMismatch(const KernelPart &leaf,
-                                                const KernelPart &bound) {
-  SmallVector<std::string> mismatches;
-  if (leaf.slots != bound.slots)
-    mismatches.push_back("slot factors: leaf " + describeSlots(leaf.slots) +
-                         ", bound " + describeSlots(bound.slots));
-  if (!sameTermAssignment(leaf.assignment, bound.assignment))
-    mismatches.push_back("kernel assignment differs");
+std::string describeSteps(const std::vector<PrimitiveStep> *steps) {
+  if (!steps)
+    return "none";
+  std::string text;
+  llvm::raw_string_ostream os(text);
+  auto printNumbers = [&](ArrayRef<double> numbers) {
+    os << "[";
+    llvm::interleaveComma(numbers, os, [&](double number) {
+      os << llvm::format("%.17g", number);
+    });
+    os << "]";
+  };
+  for (const PrimitiveStep &step : *steps) {
+    os << toString(step.kind) << " atoms";
+    for (const StepAtom &atom : step.atoms)
+      os << " (" << atom.axis << ", " << atom.stride << ", " << atom.extent
+         << ")";
+    os << " payload " << step.payloadIn << " -> " << step.payloadOut
+       << " latency " << step.latency << " volume ";
+    printNumbers(step.volume);
+    os << " rho ";
+    printNumbers(step.rho);
+    os << " transfer " << llvm::format("%.17g", step.transferTime) << "; ";
+  }
+  return text;
+}
+
+namespace {
+
+// Appends the differences between two kernel cores: everything a core holds
+// except the touched bytes, which describeKernelCoreMismatch adds.
+void describeKernelPriceMismatch(SmallVectorImpl<std::string> &mismatches,
+                                 const KernelCore &leaf,
+                                 const KernelCore &bound) {
   expectEqual(mismatches, "canonical slots", leaf.canonicalSlots,
               bound.canonicalSlots);
   expectEqual(mismatches, "multiplicity", leaf.multiplicity,
@@ -620,6 +632,44 @@ SmallVector<std::string> describeKernelMismatch(const KernelPart &leaf,
     expectEqual(mismatches, "unit terms", termsText(leafUnit),
                 termsText(boundUnit));
   }
+}
+
+void describeEdgePriceMismatch(SmallVectorImpl<std::string> &mismatches,
+                               const EdgeCore &leaf, const EdgeCore &bound) {
+  expectEqual(mismatches, "normal form",
+              describeNormalizedCollective(leaf.normalized),
+              describeNormalizedCollective(bound.normalized));
+  expectEqual(mismatches, "multiplicity", leaf.multiplicity,
+              bound.multiplicity);
+  expectEqual(mismatches, "cost", leaf.cost.value_or(-1),
+              bound.cost.value_or(-1));
+  expectEqual(mismatches, "unplannable", leaf.unplannable, bound.unplannable);
+}
+
+} // namespace
+
+SmallVector<std::string> describeKernelMismatch(const KernelPart &leaf,
+                                                const KernelPart &bound) {
+  SmallVector<std::string> mismatches;
+  if (leaf.slots != bound.slots)
+    mismatches.push_back("slot factors: leaf " + describeSlots(leaf.slots) +
+                         ", bound " + describeSlots(bound.slots));
+  if (!sameTermAssignment(leaf.assignment, bound.assignment))
+    mismatches.push_back("kernel assignment differs");
+  describeKernelPriceMismatch(mismatches, leaf, bound);
+  return mismatches;
+}
+
+SmallVector<std::string> describeKernelCoreMismatch(const KernelCore &leaf,
+                                                    const KernelCore &bound) {
+  SmallVector<std::string> mismatches;
+  describeKernelPriceMismatch(mismatches, leaf, bound);
+  if (leaf.touchedBytes != bound.touchedBytes)
+    mismatches.push_back(
+        "touched bytes: " +
+        (leaf.touchedBytes ? std::to_string(*leaf.touchedBytes) : "none") +
+        " against " +
+        (bound.touchedBytes ? std::to_string(*bound.touchedBytes) : "none"));
   return mismatches;
 }
 
@@ -635,14 +685,14 @@ describeCollectiveMismatch(const CollectivePart &leaf,
     mismatches.push_back("layouts differ");
   if (leaf.layouts.reducedDigits != bound.layouts.reducedDigits)
     mismatches.push_back("reduced digits differ");
-  expectEqual(mismatches, "normal form",
-              describeNormalizedCollective(leaf.normalized),
-              describeNormalizedCollective(bound.normalized));
-  expectEqual(mismatches, "multiplicity", leaf.multiplicity,
-              bound.multiplicity);
-  expectEqual(mismatches, "cost", leaf.cost.value_or(-1),
-              bound.cost.value_or(-1));
-  expectEqual(mismatches, "unplannable", leaf.unplannable, bound.unplannable);
+  describeEdgePriceMismatch(mismatches, leaf, bound);
+  return mismatches;
+}
+
+SmallVector<std::string> describeEdgeCoreMismatch(const EdgeCore &leaf,
+                                                  const EdgeCore &bound) {
+  SmallVector<std::string> mismatches;
+  describeEdgePriceMismatch(mismatches, leaf, bound);
   return mismatches;
 }
 

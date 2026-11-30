@@ -31,7 +31,7 @@
 
 // An unknown part-cache mode.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="part-cache=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_PART_CACHE
-// UNKNOWN_PART_CACHE: error: distributed-search-strategies: unknown part-cache 'sometimes' (known: on, off, check)
+// UNKNOWN_PART_CACHE: error: distributed-search-strategies: unknown part-cache 'sometimes' (known: on, positional, off, check)
 
 // An unknown start binding.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="binding-start=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_BINDING_START

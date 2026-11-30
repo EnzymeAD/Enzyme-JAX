@@ -597,6 +597,12 @@ private:
   FailureOr<Priced> price(PartCache &cache, const Plan &plan,
                           llvm::ArrayRef<unsigned> binding, double &partsCpu,
                           double &eventsCpu);
+  // The full parts of `priced`, read through `cache` at `binding`
+  // (PartCache::detail). Fails, with an error emitted, when a part differs
+  // from its core.
+  FailureOr<LeafParts> detail(PartCache &cache, const Plan &plan,
+                              llvm::ArrayRef<unsigned> binding,
+                              const Priced &priced);
 
   Evaluator(ModuleOp module, DigitProgram program,
             std::shared_ptr<LeafFactors> factors, PreparedProgram prepared,
@@ -875,7 +881,7 @@ struct LnsOptions {
   Settings settings;
   std::string dumpKernelModulesTo;
   bool failOnBadCandidate = true;
-  PartCacheMode partCache = PartCacheMode::On;
+  PartCacheMode partCache = PartCacheMode::Positional;
   UnitPricing units;
   PartsCheck partsCheck;
   MemoryOptions memory;

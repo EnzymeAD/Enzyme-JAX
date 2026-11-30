@@ -31,14 +31,16 @@
 // RUN: diff %t.first %t.second
 // SAME_SEED: distributed-search-strategies: lns: {{[0-9]+}} rollouts,
 
-// Reading parts through the part cache changes no decision: the output and
-// the counters are the same with the cache off. The program has five plans, so
-// the search runs to its move cap; a lower cap keeps the uncached estimates
-// cheap.
+// Reading cores through the part cache changes no decision: the output and
+// the counters are the same with the cache off, and in positional mode. The
+// program has five plans, so the search runs to its move cap; a lower cap
+// keeps the uncached estimates cheap.
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=40 search-moves=1000 log-progress=true part-cache=off" %s > %t.cache_off 2>&1
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=40 search-moves=1000 log-progress=true part-cache=on" %s > %t.cache_on 2>&1
 // RUN: FileCheck %s --check-prefix=PART_CACHE_SAME < %t.cache_on
 // RUN: diff %t.cache_off %t.cache_on
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=40 search-moves=1000 log-progress=true part-cache=positional" %s > %t.cache_positional 2>&1
+// RUN: diff %t.cache_off %t.cache_positional
 // PART_CACHE_SAME: distributed-search-strategies: lns: {{[0-9]+}} rollouts,
 
 // Every cache hit agrees with a fresh read of the same part.
@@ -57,15 +59,15 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.counts/off module-name=countsmod" --verify-each --distributed-search-strategies="search-rollouts=40 search-moves=1000 part-cache=off" %s -o /dev/null
 // RUN: cat %t.counts/on/countsmod-*/Main/info.json | FileCheck %s --check-prefix=PART_CACHE_COUNTS
 // RUN: cat %t.counts/off/countsmod-*/Main/info.json | FileCheck %s --check-prefix=PART_CACHE_COUNTS_OFF
-// PART_CACHE_COUNTS: "part_cache":{"hits":{{[1-9][0-9]*}},"misses":{{[1-9][0-9]*}}}
-// PART_CACHE_COUNTS_OFF: "part_cache":{"hits":0,"misses":0}
+// PART_CACHE_COUNTS: "part_cache":{"detail_reads":{{[0-9]+}},"hits":{{[1-9][0-9]*}},"misses":{{[1-9][0-9]*}}}
+// PART_CACHE_COUNTS_OFF: "part_cache":{"detail_reads":{{[0-9]+}},"hits":0,"misses":0}
 
 // This fixture's links are equal, so every plan's assignment is skipped: its
 // start stays first-fit and, with no operator that estimates gains (the `on`
 // run above), the median part cache reads nothing.
 // RUN: cat %t.counts/on/countsmod-*/Main/info.json | FileCheck %s --check-prefix=UNIFORM_MEDIAN
 // RUN: test "$(sed -n 's/.*"assignment":{"fallbacks":\([0-9]*\),"moved":\([0-9]*\),"skipped":\([0-9]*\),"solved":\([0-9]*\)}.*"plans":\([0-9]*\),.*/\1 \2 \3 \4 \5/p' %t.counts/on/countsmod-*/Main/info.json | awk '{ print ($1 == 0) && ($4 == 0) && ($3 == $5) }')" = 1
-// UNIFORM_MEDIAN: "median_part_cache":{"hits":0,"misses":0}
+// UNIFORM_MEDIAN: "median_part_cache":{"detail_reads":0,"hits":0,"misses":0}
 
 // The fix destroy is available only where an exchange scores. On this
 // fixture's equal links no exchange changes the model's time, so every fix

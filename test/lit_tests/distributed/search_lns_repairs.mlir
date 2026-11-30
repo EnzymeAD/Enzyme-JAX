@@ -43,7 +43,7 @@
 // or the search fails. The estimates computed gains and hit the median cache,
 // so the check had reads to compare.
 // CHECK_READS: "estimates":{"gains":{{[1-9][0-9]*}},
-// CHECK_READS-SAME: "median_part_cache":{"hits":{{[1-9][0-9]*}},
+// CHECK_READS-SAME: "median_part_cache":{"detail_reads":{{[0-9]+}},"hits":{{[1-9][0-9]*}},
 
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>

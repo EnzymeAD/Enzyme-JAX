@@ -95,7 +95,7 @@ FailureOr<GainEstimator::Estimate>
 GainEstimator::kernelEstimate(size_t index, PlanRead &read) {
   if (sources.prepared.kernels[index].op->hasAttr(kDerivationUnitAttrName))
     return unitEstimate(index, read);
-  FailureOr<const KernelPart *> part;
+  FailureOr<const KernelCore *> part;
   {
     ErrorCollector errors(sources.order.steps.back().op->getContext(),
                           "the kernel can't be read");
@@ -115,7 +115,7 @@ GainEstimator::kernelEstimate(size_t index, PlanRead &read) {
 
 FailureOr<GainEstimator::Estimate> GainEstimator::unitEstimate(size_t index,
                                                                PlanRead &read) {
-  FailureOr<const KernelPart *> part;
+  FailureOr<const KernelCore *> part;
   {
     ErrorCollector errors(sources.order.steps.back().op->getContext(),
                           "the unit can't be read");
@@ -148,7 +148,7 @@ FailureOr<GainEstimator::Estimate> GainEstimator::unitEstimate(size_t index,
 
 FailureOr<GainEstimator::Estimate> GainEstimator::edgeEstimate(size_t index,
                                                                PlanRead &read) {
-  FailureOr<const std::optional<CollectivePart> *> part;
+  FailureOr<const std::optional<EdgeCore> *> part;
   {
     ErrorCollector errors(sources.order.steps.back().op->getContext(),
                           "the edge can't be read");
@@ -161,7 +161,7 @@ FailureOr<GainEstimator::Estimate> GainEstimator::edgeEstimate(size_t index,
       return failure();
     return Estimate{};
   }
-  const std::optional<CollectivePart> &collective = **part;
+  const std::optional<EdgeCore> &collective = **part;
   // An identity moves nothing.
   if (!collective)
     return Estimate{OpEstimate{0, 0}};
