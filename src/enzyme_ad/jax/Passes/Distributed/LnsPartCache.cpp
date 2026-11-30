@@ -67,6 +67,13 @@ OpAxes OpAxes::build(const PreparedProgram &prepared, const ProgramOrder &order,
     }
   }
 
+  result.kernelKeys.reserve(prepared.kernels.size());
+  for (const PreparedProgram::Kernel &kernel : prepared.kernels)
+    result.kernelKeys.push_back(kernel.op->hasAttr(kDerivationUnitAttrName) ||
+                                        isTermKernel(kernel.op)
+                                    ? KeyKind::Positional
+                                    : KeyKind::Ordinary);
+
   result.kernelsTouching.resize(program.axes.size());
   result.edgesTouching.resize(program.axes.size());
   for (auto [index, axes] : llvm::enumerate(result.kernels))
@@ -101,6 +108,30 @@ PlacementKey placementKey(llvm::ArrayRef<unsigned> keyAxes,
     llvm::append_range(key, placement[axis]);
   }
   return key;
+}
+
+PartKey kernelKey(const DigitProgram &program, llvm::ArrayRef<unsigned> keyAxes,
+                  const Placement &placement) {
+  PartKey key;
+  llvm::SmallDenseMap<unsigned, unsigned> ids;
+  for (unsigned axis : keyAxes) {
+    key.push_back(placement[axis].size());
+    for (unsigned meshDigit : placement[axis]) {
+      key.push_back(ids.try_emplace(meshDigit, ids.size()).first->second);
+      key.push_back(program.meshDigits[meshDigit].prime);
+    }
+  }
+  return key;
+}
+
+std::optional<PartKeyFault> parsePartKeyFault(llvm::StringRef text) {
+  if (text.empty())
+    return PartKeyFault::None;
+  if (text == "kernel")
+    return PartKeyFault::Kernel;
+  if (text == "edge")
+    return PartKeyFault::Edge;
+  return std::nullopt;
 }
 
 std::optional<PartCacheMode> parsePartCacheMode(llvm::StringRef text) {
@@ -170,9 +201,9 @@ bool hasNormalForm(const EdgeCore &part) {
 
 PartCache::PartCache(const PreparedProgram &prepared, KernelCostQuery &query,
                      const DigitProgram &program, const OpAxes &axes,
-                     PartCacheMode mode)
+                     PartCacheMode mode, PartKeyFault fault)
     : prepared(prepared), query(query), program(program), axes(axes),
-      mode(mode), kernelEntries(prepared.kernels.size()),
+      mode(mode), fault(fault), kernelEntries(prepared.kernels.size()),
       edgeEntries(prepared.edges.size()),
       kernelScratch(prepared.kernels.size()),
       edgeScratch(prepared.edges.size()),
@@ -198,10 +229,10 @@ void PartCache::reuseLinkFreePartsOf(PartCache &other) {
 template <typename Part, typename ReadPart, typename Reuse,
           typename DescribeMismatch>
 FailureOr<PartCache::Lookup<Part>>
-PartCache::lookup(std::map<Key, Part> &entries, Part &scratch,
-                  llvm::ArrayRef<unsigned> keyAxes, const Placement &placement,
-                  ViewGetter view, Operation *op, ReadPart readPart,
-                  Reuse reuse, DescribeMismatch describeMismatch) {
+PartCache::lookup(std::map<Key, Part> &entries, Part &scratch, Lookups &lookups,
+                  Key key, llvm::ArrayRef<unsigned> keyAxes, ViewGetter view,
+                  Operation *op, ReadPart readPart, Reuse reuse,
+                  DescribeMismatch describeMismatch) {
   if (mode == PartCacheMode::Off) {
     FailureOr<Part> part = readPart(leafResolver(view()));
     if (failed(part))
@@ -228,16 +259,15 @@ PartCache::lookup(std::map<Key, Part> &entries, Part &scratch,
     return false;
   };
 
-  Key key = placementKey(keyAxes, placement);
   if (auto found = entries.find(key); found != entries.end()) {
-    ++hits;
+    ++lookups.hits;
     if (mode == PartCacheMode::Check &&
         !agreesWithFresh(found->second, "cached"))
       return failure();
     return Lookup<Part>{&found->second, true};
   }
 
-  ++misses;
+  ++lookups.misses;
   if (std::optional<Part> reused = reuse(key)) {
     if (mode == PartCacheMode::Check && !agreesWithFresh(*reused, "reused"))
       return failure();
@@ -268,6 +298,24 @@ PartCache::lookup(std::map<Key, Part> &entries, Part &scratch,
       &entries.emplace(std::move(key), std::move(*part)).first->second, false};
 }
 
+PartKey PartCache::kernelCoreKey(size_t index,
+                                 const Placement &placement) const {
+  llvm::ArrayRef<unsigned> keyAxes = axes.kernels[index];
+  if (fault == PartKeyFault::Kernel && !keyAxes.empty())
+    keyAxes = keyAxes.drop_back();
+  if (mode == PartCacheMode::Positional ||
+      axes.kernelKeys[index] == OpAxes::KeyKind::Positional)
+    return placementKey(keyAxes, placement);
+  return kernelKey(program, keyAxes, placement);
+}
+
+PartKey PartCache::edgeCoreKey(size_t index, const Placement &placement) const {
+  llvm::ArrayRef<unsigned> keyAxes = axes.edges[index];
+  if (fault == PartKeyFault::Edge && !keyAxes.empty())
+    keyAxes = keyAxes.drop_back();
+  return placementKey(keyAxes, placement);
+}
+
 FailureOr<PartCache::Lookup<KernelCore>>
 PartCache::lookupKernel(size_t index, const Placement &placement,
                         ViewGetter view) {
@@ -295,8 +343,8 @@ PartCache::lookupKernel(size_t index, const Placement &placement,
     return part;
   };
   return lookup(
-      kernelEntries[index], kernelScratch[index], axes.kernels[index],
-      placement, view, kernel.op,
+      kernelEntries[index], kernelScratch[index], kernelLookups,
+      kernelCoreKey(index, placement), axes.kernels[index], view, kernel.op,
       [&](SlotResolver resolve) -> FailureOr<KernelCore> {
         FailureOr<KernelPart> part =
             readKernelPart(kernel.op, kernel.multiplicity, resolve,
@@ -332,8 +380,8 @@ PartCache::lookupEdge(size_t index, const Placement &placement,
     return part;
   };
   return lookup(
-      edgeEntries[index], edgeScratch[index], axes.edges[index], placement,
-      view, op,
+      edgeEntries[index], edgeScratch[index], edgeLookups,
+      edgeCoreKey(index, placement), axes.edges[index], view, op,
       [&](SlotResolver resolve) -> FailureOr<std::optional<EdgeCore>> {
         FailureOr<std::optional<CollectivePart>> part =
             readEdgePart(prepared, index, resolve);
@@ -446,7 +494,11 @@ FailureOr<LeafParts> PartCache::detail(const Plan &plan,
     if (found == details.end()) {
       FailureOr<KernelPart> part = readKernelPart(
           kernel.op, kernel.multiplicity, resolve, prepared.setup.mesh);
-      assert(succeeded(part) && "read() has read the same slots");
+      // meshFromKernel's and assignmentFromIR's failures don't depend on the
+      // placement, since every placement binds whole mesh digits of the one
+      // program mesh, and read() has read this kernel's core.
+      assert(succeeded(part) &&
+             "a kernel's read fails at every placement or none");
       ++detailReads;
       // A kernel's price is a function of its canonical slots.
       if (part->canonicalSlots != read.core->canonicalSlots)

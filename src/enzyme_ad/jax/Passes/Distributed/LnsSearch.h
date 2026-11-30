@@ -417,11 +417,14 @@ public:
   // The machine's capacity is `memory.capacity`, else the mesh's. Under a
   // capacity or memory-check the memory account is built too, failing with
   // its errors.
+  //
+  // `partKeyFault` is the part caches' debug-only key fault.
   static FailureOr<std::unique_ptr<Evaluator>>
   build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
         bool failOnBadCandidate, PartCacheMode partCacheMode,
         const UnitPricing &units = {}, const PartsCheck &partsCheck = {},
-        const MemoryOptions &memory = {});
+        const MemoryOptions &memory = {},
+        PartKeyFault partKeyFault = PartKeyFault::None);
 
   // The plan's record: from the memo if the plan was met before (by planId),
   // else bound by `bind` (the start binding), priced part by part and rolled
@@ -609,7 +612,7 @@ private:
             ProgramOrder order, Machine machine,
             llvm::StringRef dumpKernelModulesTo, bool failOnBadCandidate,
             PartCacheMode partCacheMode, const UnitPricing &units,
-            const PartsCheck &partsCheck);
+            const PartsCheck &partsCheck, PartKeyFault partKeyFault);
 
   // What differs between `parts`, the feasible `scored`'s parts as read at its
   // record binding under `decisions`, and its IR (checkCandidateParts), empty
@@ -881,7 +884,8 @@ struct LnsOptions {
   Settings settings;
   std::string dumpKernelModulesTo;
   bool failOnBadCandidate = true;
-  PartCacheMode partCache = PartCacheMode::Positional;
+  PartCacheMode partCache = PartCacheMode::On;
+  PartKeyFault partKeyFault = PartKeyFault::None;
   UnitPricing units;
   PartsCheck partsCheck;
   MemoryOptions memory;

@@ -7,6 +7,22 @@
 // CHECK-NOT: mismatch
 // CHECK: check-parts lowered sums for search candidate uid={{[0-9]+}}
 // CHECK-NOT: mismatch
+
+// Part cache modes (units): part-cache=check finds every hit equal to a fresh
+// read, with both kernel and edge hits. The on, positional and off modes give
+// the same progress line and the same plan id and binding for each candidate.
+// One candidate's parts.json is the same under on and off except for the cache
+// flags.
+// RUN: rm -rf %t.modes && mkdir -p %t.modes
+// RUN: for mode in on positional off check; do enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @physical_mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>]"' --verify-each --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --set-distributed-logging="root=%t.modes/$mode module-name=m" --distributed-search-strategies="search-rollouts=20 search-seed=1 log-progress=true part-cache=$mode" %s -o /dev/null 2> %t.modes/$mode.err || exit 1; done
+// RUN: cat %t.modes/check/m-*/Main/info.json | FileCheck %s --check-prefix=MODES_CHECK
+// RUN: for mode in on positional off; do sed -n 's/.* lns: /lns: /p' %t.modes/$mode.err > %t.modes/$mode.line; cat %t.modes/$mode/m-*/Candidates/*/info.json | sed -n 's/.*"binding":\(\[[^]]*\]\).*"plan_id":\("[^"]*"\).*"uid":\([0-9]*\).*/\3 \1 \2/p' | sort -n > %t.modes/$mode.candidates; done
+// RUN: diff %t.modes/on.line %t.modes/off.line && diff %t.modes/positional.line %t.modes/off.line
+// RUN: diff %t.modes/on.candidates %t.modes/off.candidates && diff %t.modes/positional.candidates %t.modes/off.candidates
+// RUN: test -s %t.modes/on.candidates
+// RUN: uid=$(ls %t.modes/on/m-*/Candidates | sort -n | tail -1) && diff <(sed 's/"cache":[a-z]*//g' %t.modes/on/m-*/Candidates/$uid/parts.json) <(sed 's/"cache":[a-z]*//g' %t.modes/off/m-*/Candidates/$uid/parts.json)
+// MODES_CHECK: "part_cache":{"detail_reads":{{[0-9]+}},"edges":{"hits":{{[1-9][0-9]*}},"misses":{{[0-9]+}}},"hits":{{[0-9]+}},"kernels":{"hits":{{[1-9][0-9]*}},
+
 func.func @main(%a: tensor<64xcomplex<f32>>) -> tensor<64xcomplex<f32>> {
   %0 = stablehlo.fft %a, type = FFT, length = [64] : (tensor<64xcomplex<f32>>) -> tensor<64xcomplex<f32>>
   return %0 : tensor<64xcomplex<f32>>

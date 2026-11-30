@@ -59,15 +59,15 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.counts/off module-name=countsmod" --verify-each --distributed-search-strategies="search-rollouts=40 search-moves=1000 part-cache=off" %s -o /dev/null
 // RUN: cat %t.counts/on/countsmod-*/Main/info.json | FileCheck %s --check-prefix=PART_CACHE_COUNTS
 // RUN: cat %t.counts/off/countsmod-*/Main/info.json | FileCheck %s --check-prefix=PART_CACHE_COUNTS_OFF
-// PART_CACHE_COUNTS: "part_cache":{"detail_reads":{{[0-9]+}},"hits":{{[1-9][0-9]*}},"misses":{{[1-9][0-9]*}}}
-// PART_CACHE_COUNTS_OFF: "part_cache":{"detail_reads":{{[0-9]+}},"hits":0,"misses":0}
+// PART_CACHE_COUNTS: "part_cache":{"detail_reads":{{[0-9]+}},"edges":{"hits":{{[1-9][0-9]*}},"misses":{{[1-9][0-9]*}}},"hits":{{[1-9][0-9]*}},"kernels":{"hits":{{[1-9][0-9]*}},"misses":{{[1-9][0-9]*}}},"misses":{{[1-9][0-9]*}}}
+// PART_CACHE_COUNTS_OFF: "part_cache":{"detail_reads":{{[0-9]+}},"edges":{"hits":0,"misses":0},"hits":0,"kernels":{"hits":0,"misses":0},"misses":0}
 
 // This fixture's links are equal, so every plan's assignment is skipped: its
 // start stays first-fit and, with no operator that estimates gains (the `on`
 // run above), the median part cache reads nothing.
 // RUN: cat %t.counts/on/countsmod-*/Main/info.json | FileCheck %s --check-prefix=UNIFORM_MEDIAN
 // RUN: test "$(sed -n 's/.*"assignment":{"fallbacks":\([0-9]*\),"moved":\([0-9]*\),"skipped":\([0-9]*\),"solved":\([0-9]*\)}.*"plans":\([0-9]*\),.*/\1 \2 \3 \4 \5/p' %t.counts/on/countsmod-*/Main/info.json | awk '{ print ($1 == 0) && ($4 == 0) && ($3 == $5) }')" = 1
-// UNIFORM_MEDIAN: "median_part_cache":{"detail_reads":0,"hits":0,"misses":0}
+// UNIFORM_MEDIAN: "median_part_cache":{"detail_reads":0,"edges":{"hits":0,"misses":0},"hits":0,"kernels":{"hits":0,"misses":0},"misses":0}
 
 // The fix destroy is available only where an exchange scores. On this
 // fixture's equal links no exchange changes the model's time, so every fix

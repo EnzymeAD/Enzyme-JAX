@@ -33,6 +33,20 @@
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="part-cache=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_PART_CACHE
 // UNKNOWN_PART_CACHE: error: distributed-search-strategies: unknown part-cache 'sometimes' (known: on, positional, off, check)
 
+// An unknown forced part key fault.
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="part-cache=check force-part-key-fault=slot" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_PART_KEY_FAULT
+// UNKNOWN_PART_KEY_FAULT: error: distributed-search-strategies: unknown force-part-key-fault 'slot' (known: kernel, edge)
+
+// A forced part key fault that nothing compares with a fresh read is an
+// error: under part-cache=on or positional with no candidate log,
+// memory-check or check-parts, and under part-cache=off, which keeps no keys.
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="force-part-key-fault=kernel" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=PART_KEY_FAULT_UNCHECKED
+// PART_KEY_FAULT_UNCHECKED: error: distributed-search-strategies: force-part-key-fault=kernel is unchecked: it needs part-cache=check, or part-cache=on or positional with a candidate log, memory-check or check-parts
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="part-cache=positional force-part-key-fault=kernel" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=PART_KEY_FAULT_POSITIONAL
+// PART_KEY_FAULT_POSITIONAL: error: distributed-search-strategies: force-part-key-fault=kernel is unchecked
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="part-cache=off memory-check=true force-part-key-fault=edge" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=PART_KEY_FAULT_CACHE_OFF
+// PART_KEY_FAULT_CACHE_OFF: error: distributed-search-strategies: force-part-key-fault=edge is unchecked
+
 // An unknown start binding.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="binding-start=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_BINDING_START
 // UNKNOWN_BINDING_START: error: distributed-search-strategies: unknown binding-start 'sometimes' (known: assignment, first-fit)

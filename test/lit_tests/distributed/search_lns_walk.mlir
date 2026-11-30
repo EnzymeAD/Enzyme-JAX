@@ -63,6 +63,21 @@
 // ASSIGNED: distributed-search-strategies: lns: {{[0-9]+}} rollouts, 20 moves,
 // ASSIGNED_LOG: "binding":[1],{{.*}}"rollouts":1,
 
+// Part cache modes (the walk): part-cache=check finds every hit equal to a
+// fresh read, with both kernel and edge hits. The on, positional and off modes
+// give the same progress line and the same plan id and binding for each
+// candidate. One candidate's parts.json is the same under on and off except for
+// the cache flags.
+// RUN: rm -rf %t.modes && mkdir -p %t.modes
+// RUN: for mode in on positional off check; do enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --set-distributed-logging="root=%t.modes/$mode module-name=m" --distributed-search-strategies="search-moves=20 binding-start=first-fit log-progress=true part-cache=$mode" %s -o /dev/null 2> %t.modes/$mode.err || exit 1; done
+// RUN: cat %t.modes/check/m-*/Main/info.json | FileCheck %s --check-prefix=MODES_CHECK
+// RUN: for mode in on positional off; do sed -n 's/.* lns: /lns: /p' %t.modes/$mode.err > %t.modes/$mode.line; cat %t.modes/$mode/m-*/Candidates/*/info.json | sed -n 's/.*"binding":\(\[[^]]*\]\).*"plan_id":\("[^"]*"\).*"uid":\([0-9]*\).*/\3 \1 \2/p' | sort -n > %t.modes/$mode.candidates; done
+// RUN: diff %t.modes/on.line %t.modes/off.line && diff %t.modes/positional.line %t.modes/off.line
+// RUN: diff %t.modes/on.candidates %t.modes/off.candidates && diff %t.modes/positional.candidates %t.modes/off.candidates
+// RUN: test -s %t.modes/on.candidates
+// RUN: uid=$(ls %t.modes/on/m-*/Candidates | sort -n | tail -1) && diff <(sed 's/"cache":[a-z]*//g' %t.modes/on/m-*/Candidates/$uid/parts.json) <(sed 's/"cache":[a-z]*//g' %t.modes/off/m-*/Candidates/$uid/parts.json)
+// MODES_CHECK: "part_cache":{"detail_reads":{{[0-9]+}},"edges":{"hits":{{[1-9][0-9]*}},"misses":{{[0-9]+}}},"hits":{{[0-9]+}},"kernels":{"hits":{{[1-9][0-9]*}},
+
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>
   func.func @main(

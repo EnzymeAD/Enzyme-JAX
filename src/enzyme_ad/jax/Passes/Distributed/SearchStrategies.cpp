@@ -275,6 +275,32 @@ struct DistributedSearchStrategiesPass
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown part-cache '"
              << partCache << "' (known: on, positional, off, check)";
+    if (!lns::parsePartKeyFault(forcePartKeyFault))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: unknown force-part-key-fault '"
+             << forcePartKeyFault << "' (known: kernel, edge)";
+    // A key fault shows only where a hit is compared with a fresh read: on
+    // every hit in check mode, and in on and positional mode at each record
+    // binding detail() reads for the candidate log, memory-check or
+    // check-parts. Without those, only the answer's binding is compared, and
+    // off mode keeps no keys, so the fault would mostly give stale prices.
+    // detail() compares a kernel's canonical slots, not its price, so there it
+    // catches a stale derivation unit or term kernel only where the dropped
+    // axis changes the canonical slots.
+    if (*lns::parsePartKeyFault(forcePartKeyFault) != lns::PartKeyFault::None) {
+      lns::PartCacheMode mode = *lns::parsePartCacheMode(partCache);
+      bool readsDetail =
+          moduleOp->getAttrOfType<StringAttr>("distributed.logging_root") ||
+          memoryCheck || *partsToCheck > 0;
+      if (mode != lns::PartCacheMode::Check &&
+          (mode == lns::PartCacheMode::Off || !readsDetail))
+        return moduleOp.emitError()
+               << "distributed-search-strategies: force-part-key-fault="
+               << forcePartKeyFault
+               << " is unchecked: it needs part-cache=check, or "
+                  "part-cache=on or positional with a candidate log, "
+                  "memory-check or check-parts";
+    }
     if (!lns::parseStartBinding(bindingStart))
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown binding-start '"
@@ -383,6 +409,7 @@ struct DistributedSearchStrategiesPass
     options.failOnBadCandidate = failOnBadCandidate;
     // checkStrategyOptions has parsed these.
     options.partCache = *lns::parsePartCacheMode(partCache);
+    options.partKeyFault = *lns::parsePartKeyFault(forcePartKeyFault);
     options.settings.start = *lns::parseStartBinding(bindingStart);
     std::string error;
     options.settings.destroys = *lns::parseDestroyKinds(lnsDestroys, error);

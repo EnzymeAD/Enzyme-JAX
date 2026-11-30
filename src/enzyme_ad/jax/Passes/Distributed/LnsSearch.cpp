@@ -183,9 +183,15 @@ writeLnsCandidateLog(ModuleOp module, llvm::StringRef root,
 }
 
 llvm::json::Object cacheLookupsToJson(const PartCache &cache) {
+  auto lookups = [](const PartCache::Lookups &counts) {
+    return llvm::json::Object{{"hits", static_cast<int64_t>(counts.hits)},
+                              {"misses", static_cast<int64_t>(counts.misses)}};
+  };
   return llvm::json::Object{
       {"hits", static_cast<int64_t>(cache.getHits())},
       {"misses", static_cast<int64_t>(cache.getMisses())},
+      {"kernels", lookups(cache.getKernelLookups())},
+      {"edges", lookups(cache.getEdgeLookups())},
       {"detail_reads", static_cast<int64_t>(cache.getDetailReads())}};
 }
 
@@ -508,7 +514,8 @@ Evaluator::Evaluator(ModuleOp module, DigitProgram program,
                      PreparedProgram prepared, ProgramOrder order,
                      Machine machine, llvm::StringRef dumpKernelModulesTo,
                      bool failOnBadCandidate, PartCacheMode partCacheMode,
-                     const UnitPricing &units, const PartsCheck &partsCheck)
+                     const UnitPricing &units, const PartsCheck &partsCheck,
+                     PartKeyFault partKeyFault)
     : module(module), program(std::move(program)), factors(std::move(factors)),
       prepared(std::move(prepared)),
       query(this->prepared.setup, dumpKernelModulesTo, units.plans,
@@ -523,9 +530,10 @@ Evaluator::Evaluator(ModuleOp module, DigitProgram program,
       axesOfSteps(stepAxes(this->order, this->program)),
       machine(std::move(machine)),
       opAxes(OpAxes::build(this->prepared, this->order, this->program)),
-      partCache(this->prepared, query, this->program, opAxes, partCacheMode),
+      partCache(this->prepared, query, this->program, opAxes, partCacheMode,
+                partKeyFault),
       medianPartCache(medianPrepared, medianQuery, this->program, opAxes,
-                      partCacheMode),
+                      partCacheMode, partKeyFault),
       unitPlans(units.plans), failOnBadCandidate(failOnBadCandidate),
       partsCheck(partsCheck), forcedFault(units.forcedFault) {
   partCache.shareLinkFreeParts(medianPartCache);
@@ -595,7 +603,7 @@ FailureOr<std::unique_ptr<Evaluator>>
 Evaluator::build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
                  bool failOnBadCandidate, PartCacheMode partCacheMode,
                  const UnitPricing &units, const PartsCheck &partsCheck,
-                 const MemoryOptions &memory) {
+                 const MemoryOptions &memory, PartKeyFault partKeyFault) {
   FailureOr<DigitProgram> program = DigitProgram::build(module);
   if (failed(program))
     return failure();
@@ -616,7 +624,7 @@ Evaluator::build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
   std::unique_ptr<Evaluator> evaluator(new Evaluator(
       module, std::move(*program), std::move(factors), std::move(*prepared),
       std::move(*order), std::move(machine), dumpKernelModulesTo,
-      failOnBadCandidate, partCacheMode, units, partsCheck));
+      failOnBadCandidate, partCacheMode, units, partsCheck, partKeyFault));
   evaluator->memoryCheck = memory.check;
   if (evaluator->machine.capacity || memory.check) {
     CpuTimer timer(evaluator->memoryBuildSeconds);
@@ -1676,7 +1684,8 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
   auto wallStart = std::chrono::steady_clock::now();
   FailureOr<std::unique_ptr<Evaluator>> evaluator = Evaluator::build(
       module, options.dumpKernelModulesTo, options.failOnBadCandidate,
-      options.partCache, options.units, options.partsCheck, options.memory);
+      options.partCache, options.units, options.partsCheck, options.memory,
+      options.partKeyFault);
   if (failed(evaluator))
     return failure();
   SearchCore core(options.settings, **evaluator);
