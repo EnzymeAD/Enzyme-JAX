@@ -64,15 +64,15 @@ module {
     %c = stablehlo.constant dense<[1.000000e+00, -2.000000e+00, 3.000000e+00, 5.000000e-01, -1.500000e+00, 7.000000e-01, 2.500000e+00, -3.000000e-01, 1.200000e+00, -8.000000e-01, 4.000000e-01, 2.000000e+00]> : tensor<12xf64>
     %diffe = stablehlo.constant dense<1.000000e+00> : tensor<f64>
 
-    %ckpt:2 = enzyme.autodiff @with_checkpointing(%a, %c, %diffe) {
-      activity=[#enzyme<activity enzyme_active>, #enzyme<activity enzyme_const>],
-      ret_activity=[#enzyme<activity enzyme_active>]
-    } : (tensor<f64>, tensor<12xf64>, tensor<f64>) -> (tensor<f64>, tensor<f64>)
+    %ckpt:2 = enzyme.autodiff @with_checkpointing(%a, %c, %diffe) <{
+      activity=[#enzyme.activity<enzyme_active>, #enzyme.activity<enzyme_const>],
+      ret_activity=[#enzyme.activity<enzyme_active>]
+    }> : (tensor<f64>, tensor<12xf64>, tensor<f64>) -> (tensor<f64>, tensor<f64>)
 
-    %plain:2 = enzyme.autodiff @without_checkpointing(%a, %c, %diffe) {
-      activity=[#enzyme<activity enzyme_active>, #enzyme<activity enzyme_const>],
-      ret_activity=[#enzyme<activity enzyme_active>]
-    } : (tensor<f64>, tensor<12xf64>, tensor<f64>) -> (tensor<f64>, tensor<f64>)
+    %plain:2 = enzyme.autodiff @without_checkpointing(%a, %c, %diffe) <{
+      activity=[#enzyme.activity<enzyme_active>, #enzyme.activity<enzyme_const>],
+      ret_activity=[#enzyme.activity<enzyme_active>]
+    }> : (tensor<f64>, tensor<12xf64>, tensor<f64>) -> (tensor<f64>, tensor<f64>)
 
     check.expect_almost_eq %ckpt#0, %plain#0 : tensor<f64>
     check.expect_almost_eq %ckpt#1, %plain#1 : tensor<f64>
@@ -90,7 +90,7 @@ module {
 // CHECK-NEXT:   %[[outerStart:.+]] = stablehlo.multiply %{{.+}}, %[[outerStep]] : tensor<i64>
 // Within the block, the recompute sweep must count forward from outerStart.
 // CHECK:        } do {
-// CHECK-NEXT:     %[[iv:.+]] = stablehlo.add %[[outerStart]], %iterArg_18 : tensor<i64>
+// CHECK-NEXT:     %[[iv:.+]] = stablehlo.add %[[outerStart]], %iterArg_{{[0-9]+}} : tensor<i64>
 // and that forward-counting index is what the iv-dependent read is given
 // (the loop starts at 0 and steps by 1, so the index is the iv itself).
 // CHECK:          %[[ivi32:.+]] = stablehlo.convert %[[iv]] : (tensor<i64>) -> tensor<i32>

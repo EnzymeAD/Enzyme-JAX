@@ -184,7 +184,6 @@ struct MPICommRankOpLowering
           mlir::FlatSymbolRefAttr::get(context, wrapperFunctionName),
           ValueRange{constantTensor}, rewriter.getStringAttr(""),
           /*operand_layouts=*/nullptr,
-          /*result_layouts=*/nullptr,
           /*arg_attrs=*/nullptr,
           /*res_attrs=*/nullptr,
           /*output_operand_aliases=*/rewriter.getArrayAttr({aliasAttr}),
@@ -320,7 +319,6 @@ struct MPICommSizeOpLowering
           mlir::FlatSymbolRefAttr::get(context, wrapperFunctionName),
           ValueRange{constantTensor}, rewriter.getStringAttr(""),
           /*operand_layouts=*/nullptr,
-          /*result_layouts=*/nullptr,
           /*arg_attrs=*/nullptr,
           /*res_attrs=*/nullptr,
           /*output_operand_aliases=*/rewriter.getArrayAttr(aliases),
@@ -431,7 +429,6 @@ struct MPIBarrierOpLowering : public OpRewritePattern<enzymexla::MPIBarrierOp> {
           mlir::FlatSymbolRefAttr::get(context, wrapperFunctionName),
           ValueRange{}, rewriter.getStringAttr(""),
           /*operand_layouts=*/nullptr,
-          /*result_layouts=*/nullptr,
           /*arg_attrs=*/nullptr,
           /*res_attrs=*/nullptr,
           /*output_operand_aliases=*/nullptr,
@@ -596,7 +593,6 @@ struct MPISendOpLowering : public OpRewritePattern<enzymexla::MPISendOp> {
           mlir::FlatSymbolRefAttr::get(context, wrapperFunctionName),
           ValueRange{operands}, rewriter.getStringAttr(""),
           /*operand_layouts=*/nullptr,
-          /*result_layouts=*/nullptr,
           /*arg_attrs=*/nullptr,
           /*res_attrs=*/nullptr,
           /*output_operand_aliases=*/nullptr,
@@ -788,7 +784,6 @@ struct MPIRecvOpLowering : public OpRewritePattern<enzymexla::MPIRecvOp> {
           mlir::FlatSymbolRefAttr::get(context, wrapperFunctionName),
           ValueRange{operands}, rewriter.getStringAttr(""),
           /*operand_layouts=*/nullptr,
-          /*result_layouts=*/nullptr,
           /*arg_attrs=*/nullptr,
           /*res_attrs=*/nullptr,
           /*output_operand_aliases=*/rewriter.getArrayAttr(aliases),
@@ -974,7 +969,6 @@ struct MPIIsendOpLowering : public OpRewritePattern<enzymexla::MPIIsendOp> {
           mlir::FlatSymbolRefAttr::get(context, wrapperFunctionName),
           jitCallOperands, rewriter.getStringAttr(""),
           /*operand_layouts=*/nullptr,
-          /*result_layouts=*/nullptr,
           /*arg_attrs=*/nullptr,
           /*res_attrs=*/nullptr,
           /*output_operand_aliases=*/rewriter.getArrayAttr(aliases),
@@ -1168,7 +1162,6 @@ struct MPIIrecvOpLowering : public OpRewritePattern<enzymexla::MPIIrecvOp> {
           mlir::FlatSymbolRefAttr::get(context, wrapperFunctionName),
           ValueRange{jitCallOperands}, rewriter.getStringAttr(""),
           /*operand_layouts=*/nullptr,
-          /*result_layouts=*/nullptr,
           /*arg_attrs=*/nullptr,
           /*res_attrs=*/nullptr,
           /*output_operand_aliases=*/rewriter.getArrayAttr(aliases),
@@ -1278,7 +1271,6 @@ struct MPIWaitOpLowering : public OpRewritePattern<enzymexla::MPIWaitOp> {
           mlir::FlatSymbolRefAttr::get(context, wrapperFunctionName),
           ValueRange{request}, rewriter.getStringAttr(""),
           /*operand_layouts=*/nullptr,
-          /*result_layouts=*/nullptr,
           /*arg_attrs=*/nullptr,
           /*res_attrs=*/nullptr,
           /*output_operand_aliases=*/nullptr,
@@ -1393,7 +1385,6 @@ struct MPIWaitallOpLowering : public OpRewritePattern<enzymexla::MPIWaitallOp> {
           mlir::FlatSymbolRefAttr::get(context, wrapperFunctionName),
           ValueRange{opOperands}, rewriter.getStringAttr(""),
           /*operand_layouts=*/nullptr,
-          /*result_layouts=*/nullptr,
           /*arg_attrs=*/nullptr,
           /*res_attrs=*/nullptr,
           /*output_operand_aliases=*/nullptr,
@@ -1583,7 +1574,6 @@ struct MPIAllreduceOpLowering
           mlir::FlatSymbolRefAttr::get(context, wrapperFunctionName),
           ValueRange{operands}, rewriter.getStringAttr(""),
           /*operand_layouts=*/nullptr,
-          /*result_layouts=*/nullptr,
           /*arg_attrs=*/nullptr,
           /*res_attrs=*/nullptr,
           /*output_operand_aliases=*/rewriter.getArrayAttr(aliases),
@@ -1634,8 +1624,6 @@ struct MPIAllreduceOpLowering
              rewriter.getStringAttr("allocate"),
              rewriter.getStringAttr("free")});
         wrapperFunc->setAttr("enzymexla.memory_effects", memoryEffectsAttr);
-        wrapperFunc->setAttr("enzymexla.device_abi",
-                             rewriter.getStringAttr("cuda"));
 
         Block *entryBlock = wrapperFunc.addEntryBlock(rewriter);
         rewriter.setInsertionPointToStart(entryBlock);
@@ -1669,17 +1657,12 @@ struct MPIAllreduceOpLowering
         Value stream =
             enzymexla::GetStreamOp::create(rewriter, op.getLoc(), llvmPtrType);
 
-        Value sendDataPtr =
-            rewriter.create<LLVM::LoadOp>(op.getLoc(), llvmPtrType, sendbufPtr);
-        Value recvDataPtr =
-            rewriter.create<LLVM::LoadOp>(op.getLoc(), llvmPtrType, recvbufPtr);
-
         // Call ncclAllReduce
         // TODO error handling
         rewriter.create<LLVM::CallOp>(
             op.getLoc(), TypeRange{i32Type},
             SymbolRefAttr::get(context, ncclFunctionName),
-            ValueRange{sendDataPtr, recvDataPtr, count, dtype, redOp, ncclComm,
+            ValueRange{sendbufPtr, recvbufPtr, count, dtype, redOp, ncclComm,
                        stream});
 
         rewriter.create<LLVM::ReturnOp>(op.getLoc(), ValueRange{});
@@ -1715,7 +1698,6 @@ struct MPIAllreduceOpLowering
           mlir::FlatSymbolRefAttr::get(context, wrapperFunctionName),
           ValueRange{operands}, rewriter.getStringAttr(""),
           /*operand_layouts=*/nullptr,
-          /*result_layouts=*/nullptr,
           /*arg_attrs=*/nullptr,
           /*res_attrs=*/nullptr,
           /*output_operand_aliases=*/rewriter.getArrayAttr(aliases),
@@ -1882,7 +1864,6 @@ struct MPIBcastOpLowering : public OpRewritePattern<enzymexla::MPIBcastOp> {
           mlir::FlatSymbolRefAttr::get(context, wrapperFunctionName),
           ValueRange{operands}, rewriter.getStringAttr(""),
           /*operand_layouts=*/nullptr,
-          /*result_layouts=*/nullptr,
           /*arg_attrs=*/nullptr,
           /*res_attrs=*/nullptr,
           /*output_operand_aliases=*/rewriter.getArrayAttr(aliases),

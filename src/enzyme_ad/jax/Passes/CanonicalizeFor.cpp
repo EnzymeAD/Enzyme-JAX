@@ -9,6 +9,7 @@
 // This file implements a pass to print the MLIR module
 //===----------------------------------------------------------------------===//
 
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -292,6 +293,46 @@ static Value castValue(PatternRewriter &rewriter, Value value, Value target,
   }
 };
 
+// Whether this op can be cloned to recompute a value: nothing it does may be
+// observable, and it must sit directly in the loop's body.
+static bool isRecomputableInLoop(scf::ForOp forOp, Operation *def) {
+  return def && def->getParentRegion() == &forOp.getRegion() &&
+         isMemoryEffectFree(def) && def->getNumRegions() == 0;
+}
+
+// The ops needed to recompute `v` where the loop's own operands are available,
+// in block order. A value the loop does not vary can still be computed inside
+// it, so being defined outside is sufficient but not necessary.
+//
+// With `allowInductionVar` the slice may also vary with the induction
+// variable, and so is no longer invariant: it can hold values like `i + 1`,
+// and means what the caller wants only once the clone substitutes for the
+// induction variable.
+static bool collectLoopInvariantSlice(scf::ForOp forOp, Value v,
+                                      SmallVectorImpl<Operation *> &ops,
+                                      bool allowInductionVar = false) {
+  SmallVector<Value> todo{v};
+  SmallPtrSet<Operation *, 8> seen;
+  while (!todo.empty()) {
+    Value cur = todo.pop_back_val();
+    if ((allowInductionVar && cur == forOp.getInductionVar()) ||
+        forOp.isDefinedOutsideOfLoop(cur))
+      continue;
+    Operation *def = cur.getDefiningOp();
+    if (!isRecomputableInLoop(forOp, def))
+      return false;
+    if (!seen.insert(def).second)
+      continue;
+    if (ops.size() >= 8)
+      return false;
+    ops.push_back(def);
+    llvm::append_range(todo, def->getOperands());
+  }
+  llvm::sort(ops,
+             [](Operation *a, Operation *b) { return a->isBeforeInBlock(b); });
+  return true;
+}
+
 struct ForOpInductionReplacement : public OpRewritePattern<scf::ForOp> {
   using OpRewritePattern<scf::ForOp>::OpRewritePattern;
 
@@ -366,6 +407,120 @@ struct ForOpInductionReplacement : public OpRewritePattern<scf::ForOp> {
             Value init = castValue(rewriter, outiter, yld, loc);
             replacement = SelectOp::create(rewriter, loc, ran, last, init);
           }
+          Value resCopy = res;
+          rewriter.modifyOpInPlace(
+              forOp, [&] { resCopy.replaceAllUsesWith(replacement); });
+          canonicalize = true;
+        }
+        continue;
+      }
+
+      // A pointer advanced by a fixed distance each iteration is an induction
+      // variable like any other: on iteration n it is the init advanced by n
+      // times that distance. The advance can be a chain of geps, and each
+      // step of it can be a value as long as the loop does not vary it. The
+      // arithmetic is the same as the integer case, done in the gep's index.
+      if (isa<LLVM::LLVMPointerType>(iterarg.getType())) {
+        SmallVector<LLVM::GEPOp> chain;
+        Value cur = yld;
+        while (cur != iterarg) {
+          auto g = cur.getDefiningOp<LLVM::GEPOp>();
+          if (!g || g.getIndices().size() != 1)
+            break;
+          chain.push_back(g);
+          cur = g.getBase();
+        }
+        if (cur != iterarg || chain.empty())
+          continue;
+        // Offsets only add up when they are in the same units.
+        Type elemTy = chain.front().getElemType();
+        if (llvm::any_of(chain, [&](LLVM::GEPOp g) {
+              return g.getElemType() != elemTy;
+            }))
+          continue;
+        int64_t constStride = 0;
+        SmallVector<Value> dynStrides;
+        SmallVector<Operation *> strideSlice;
+        bool ok = true;
+        for (auto g : chain) {
+          auto idx = g.getIndices()[0];
+          if (auto attr = dyn_cast<IntegerAttr>(idx)) {
+            constStride += attr.getInt();
+            continue;
+          }
+          Value v = cast<Value>(idx);
+          if (!collectLoopInvariantSlice(forOp, v, strideSlice)) {
+            ok = false;
+            break;
+          }
+          dynStrides.push_back(v);
+        }
+        if (!ok)
+          continue;
+        Location loc = forOp.getLoc();
+
+        auto advancedBy = [&](Value count) {
+          // The stride may be computed in the body, after the point this is
+          // inserted at, so recompute it here.
+          IRMapping map;
+          for (Operation *op : strideSlice)
+            rewriter.clone(*op, map);
+          Value stride = nullptr;
+          for (Value orig : dynStrides) {
+            Value v = map.lookupOrDefault(orig);
+            Value c = castValue(rewriter, v, count, loc);
+            stride = stride
+                         ? AddIOp::create(rewriter, loc, stride, c).getResult()
+                         : c;
+          }
+          if (constStride || !stride) {
+            Value c = arith::ConstantOp::create(
+                rewriter, loc,
+                rewriter.getIntegerAttr(count.getType(), constStride));
+            stride = stride
+                         ? AddIOp::create(rewriter, loc, stride, c).getResult()
+                         : c.getDefiningOp()->getResult(0);
+          }
+          Value offset = MulIOp::create(rewriter, loc, count, stride);
+          // A gep index is a signless integer; loop arithmetic is often index.
+          if (isa<IndexType>(offset.getType()))
+            offset = IndexCastOp::create(rewriter, loc, rewriter.getI64Type(),
+                                         offset);
+          return LLVM::GEPOp::create(rewriter, loc, chain.back().getType(),
+                                     elemTy, outiter, ValueRange{offset},
+                                     chain.back().getNoWrapFlags())
+              .getResult();
+        };
+
+        if (!iterarg.use_empty()) {
+          rewriter.setInsertionPointToStart(&forOp.getRegion().front());
+          Value count = SubIOp::create(rewriter, loc, forOp.getInductionVar(),
+                                       forOp.getLowerBound());
+          count = DivUIOp::create(rewriter, loc, count, forOp.getStep());
+          Value replacement = advancedBy(count);
+          Value iterargCopy = iterarg;
+          rewriter.modifyOpInPlace(
+              forOp, [&] { iterargCopy.replaceAllUsesWith(replacement); });
+          canonicalize = true;
+        }
+
+        if (!res.use_empty()) {
+          rewriter.setInsertionPoint(forOp);
+          // The trip count is a ceiling division: a range the step does not
+          // divide evenly still runs the iteration that starts inside it. A
+          // range the loop never enters runs none.
+          Value span = SubIOp::create(rewriter, loc, forOp.getUpperBound(),
+                                      forOp.getLowerBound());
+          Value zero = arith::ConstantOp::create(
+              rewriter, loc, rewriter.getIntegerAttr(span.getType(), 0));
+          span = MaxSIOp::create(rewriter, loc, span, zero);
+          Value one = arith::ConstantOp::create(
+              rewriter, loc, rewriter.getIntegerAttr(span.getType(), 1));
+          Value bump = SubIOp::create(rewriter, loc, forOp.getStep(), one);
+          Value count = DivUIOp::create(
+              rewriter, loc, AddIOp::create(rewriter, loc, span, bump),
+              forOp.getStep());
+          Value replacement = advancedBy(count);
           Value resCopy = res;
           rewriter.modifyOpInPlace(
               forOp, [&] { resCopy.replaceAllUsesWith(replacement); });
@@ -476,6 +631,69 @@ struct ForOpInductionReplacement : public OpRewritePattern<scf::ForOp> {
     }
 
     return success(canonicalize);
+  }
+};
+
+// A result whose iter arg the body never reads does not accumulate anything:
+// it is just the yielded value of the last iteration. When that value varies
+// with the loop only through the induction variable, the last one can be
+// computed outside, at the last induction variable the loop reaches -- or the
+// init, when the loop never runs.
+//
+// mfem walks a pointer this way: `TC *c = Cdata;` advanced with `c++` in an
+// inner loop, so the enclosing loop carries it while the inner loop's own copy
+// is dead. Nothing recognizes the enclosing loop as an induction until this
+// inner result is out of the way.
+struct ForOpFinalValueOfDeadIterArg : public OpRewritePattern<scf::ForOp> {
+  using OpRewritePattern<scf::ForOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(scf::ForOp forOp,
+                                PatternRewriter &rewriter) const override {
+    auto yieldOp = cast<scf::YieldOp>(forOp.getBody()->getTerminator());
+    Location loc = forOp.getLoc();
+    bool changed = false;
+
+    for (auto [init, iterarg, res, yld] :
+         llvm::zip(forOp.getInits(), forOp.getRegionIterArgs(),
+                   forOp.getResults(), yieldOp.getOperands())) {
+      if (!iterarg.use_empty() || res.use_empty())
+        continue;
+      SmallVector<Operation *> slice;
+      if (!collectLoopInvariantSlice(forOp, yld, slice,
+                                     /*allowInductionVar=*/true))
+        continue;
+
+      rewriter.setInsertionPoint(forOp);
+      Value lb = forOp.getLowerBound(), ub = forOp.getUpperBound(),
+            step = forOp.getStep();
+      // The last induction variable the loop reaches: lb +
+      // ((ub-lb-1)/step)*step.
+      Value one = arith::ConstantOp::create(
+          rewriter, loc, rewriter.getIntegerAttr(lb.getType(), 1));
+      Value span = SubIOp::create(rewriter, loc, ub, lb);
+      Value zero = arith::ConstantOp::create(
+          rewriter, loc, rewriter.getIntegerAttr(lb.getType(), 0));
+      Value clamped = MaxSIOp::create(rewriter, loc, span, zero);
+      Value back = SubIOp::create(rewriter, loc, clamped, one);
+      Value whole = MulIOp::create(
+          rewriter, loc, DivUIOp::create(rewriter, loc, back, step), step);
+      Value lastIV = AddIOp::create(rewriter, loc, lb, whole);
+
+      IRMapping map;
+      map.map(forOp.getInductionVar(), lastIV);
+      for (Operation *op : slice)
+        rewriter.clone(*op, map);
+      Value last = map.lookupOrDefault(yld);
+
+      Value ran = CmpIOp::create(rewriter, loc, CmpIPredicate::sgt, ub, lb);
+      Value replacement = SelectOp::create(rewriter, loc, ran, last, init);
+
+      Value resCopy = res;
+      rewriter.modifyOpInPlace(
+          forOp, [&] { resCopy.replaceAllUsesWith(replacement); });
+      changed = true;
+    }
+    return success(changed);
   }
 };
 
@@ -2553,6 +2771,131 @@ struct RemoveWhileSelect : public OpRewritePattern<WhileOp> {
   }
 };
 
+// Whether `v`, a value an iteration of `loop` carries into before-region
+// argument `i`, can only be that argument's initial value: the value itself,
+// a before-region argument in `invariant` that starts from the same value
+// (the arguments of `invariant` are shown unchanging together), an
+// after-region argument whose condition operand is one, or a select, an
+// scf.if or an affine.if choosing between such values.
+static bool isInitOrSelf(Value v, WhileOp loop, unsigned i,
+                         const BitVector &invariant) {
+  if (v == loop.getInits()[i])
+    return true;
+  if (auto arg = dyn_cast<BlockArgument>(v)) {
+    if (arg.getOwner() == loop.getBeforeBody())
+      return invariant[arg.getArgNumber()] &&
+             loop.getInits()[arg.getArgNumber()] == loop.getInits()[i];
+    if (arg.getOwner() == loop.getAfterBody())
+      return isInitOrSelf(loop.getConditionOp().getArgs()[arg.getArgNumber()],
+                          loop, i, invariant);
+    return false;
+  }
+  if (auto sel = v.getDefiningOp<arith::SelectOp>())
+    return isInitOrSelf(sel.getTrueValue(), loop, i, invariant) &&
+           isInitOrSelf(sel.getFalseValue(), loop, i, invariant);
+  if (auto ifOp = v.getDefiningOp<scf::IfOp>()) {
+    unsigned idx = cast<OpResult>(v).getResultNumber();
+    return isInitOrSelf(ifOp.thenYield().getOperand(idx), loop, i, invariant) &&
+           isInitOrSelf(ifOp.elseYield().getOperand(idx), loop, i, invariant);
+  }
+  if (auto ifOp = v.getDefiningOp<affine::AffineIfOp>()) {
+    unsigned idx = cast<OpResult>(v).getResultNumber();
+    return isInitOrSelf(ifOp.getThenBlock()->getTerminator()->getOperand(idx),
+                        loop, i, invariant) &&
+           isInitOrSelf(ifOp.getElseBlock()->getTerminator()->getOperand(idx),
+                        loop, i, invariant);
+  }
+  return false;
+}
+
+/// A result both branches of an affine.if yield the same value for is that
+/// value: the branch chosen does not matter to it. (The scf.if canonicalizers
+/// fold such a result; affine's do not.) What is left of the loop-invariance
+/// above once mem2reg has made the re-read bound the init goes through one.
+struct AffineIfSameYield : public OpRewritePattern<affine::AffineIfOp> {
+  using OpRewritePattern<affine::AffineIfOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(affine::AffineIfOp ifOp,
+                                PatternRewriter &rewriter) const override {
+    if (ifOp.getNumResults() == 0 || !ifOp.hasElse())
+      return failure();
+    Operation *thenYield = ifOp.getThenBlock()->getTerminator();
+    Operation *elseYield = ifOp.getElseBlock()->getTerminator();
+    SmallVector<unsigned> keep;
+    for (OpResult res : ifOp.getResults()) {
+      unsigned i = res.getResultNumber();
+      if (thenYield->getOperand(i) != elseYield->getOperand(i))
+        keep.push_back(i);
+    }
+    if (keep.size() == ifOp.getNumResults())
+      return failure();
+    SmallVector<Type> newTypes;
+    for (unsigned i : keep)
+      newTypes.push_back(ifOp.getResult(i).getType());
+    auto newIf =
+        affine::AffineIfOp::create(rewriter, ifOp.getLoc(), newTypes,
+                                   ifOp.getIntegerSet(), ifOp.getOperands(),
+                                   /*withElseRegion=*/true);
+    unsigned next = 0;
+    for (OpResult res : ifOp.getResults()) {
+      unsigned i = res.getResultNumber();
+      if (next < keep.size() && keep[next] == i)
+        rewriter.replaceAllUsesWith(res, newIf.getResult(next++));
+      else
+        rewriter.replaceAllUsesWith(res, thenYield->getOperand(i));
+    }
+    for (unsigned r = 0; r < 2; ++r) {
+      Region &oldRegion = r ? ifOp.getElseRegion() : ifOp.getThenRegion();
+      Region &newRegion = r ? newIf.getElseRegion() : newIf.getThenRegion();
+      rewriter.inlineRegionBefore(oldRegion, newRegion, newRegion.begin());
+      rewriter.eraseBlock(&newRegion.back());
+      Operation *yield = newRegion.front().getTerminator();
+      SmallVector<Value> ops;
+      for (unsigned i : keep)
+        ops.push_back(yield->getOperand(i));
+      rewriter.modifyOpInPlace(yield, [&] { yield->setOperands(ops); });
+    }
+    rewriter.eraseOp(ifOp);
+    return success();
+  }
+};
+
+/// A loop-carried value that every iteration either keeps or resets to its
+/// initial value never changes: it is the initial value throughout. Clang
+/// leaves one such behind when it hoists a loop guard that re-reads a bound,
+/// e.g. MFEM's `for (qz < Q1D)` around MFEM_FOREACH_THREAD_DIRECT, and the
+/// loop it controls is then not recognized as counted. Two such values that
+/// start the same may also be reset to each other, so the set of them is
+/// found together: whatever is reset to anything else drops out until the
+/// rest holds.
+struct WhileInitOrSelfArg : public OpRewritePattern<WhileOp> {
+  using OpRewritePattern<WhileOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(WhileOp loop,
+                                PatternRewriter &rewriter) const override {
+    BitVector invariant(loop.getInits().size(), true);
+    bool narrowed = true;
+    while (narrowed) {
+      narrowed = false;
+      for (unsigned i : invariant.set_bits())
+        if (!isInitOrSelf(loop.getYieldOp().getOperand(i), loop, i,
+                          invariant)) {
+          invariant.reset(i);
+          narrowed = true;
+        }
+    }
+    bool changed = false;
+    for (unsigned i : invariant.set_bits()) {
+      BlockArgument arg = loop.getBeforeArguments()[i];
+      if (arg.use_empty())
+        continue;
+      rewriter.replaceAllUsesWith(arg, loop.getInits()[i]);
+      changed = true;
+    }
+    return success(changed);
+  }
+};
+
 struct MoveWhileDown3 : public OpRewritePattern<WhileOp> {
   using OpRewritePattern<WhileOp>::OpRewritePattern;
 
@@ -3094,6 +3437,7 @@ struct DoWhileShiftToFor : public OpRewritePattern<WhileOp> {
         inits.push_back(init);
 
     auto forOp = ForOp::create(rewriter, loc, lb, ub, step, inits);
+    forOp->setAttrs(loop->getAttrs());
     // The builder only adds an implicit yield when there are no iter args;
     // drop it so the cloned body can yield the carried values.
     if (!forOp.getBody()->empty())
@@ -3704,9 +4048,11 @@ struct ForLoopApplyEnzymeAttributes
     auto name = func.getSymName();
 
     bool isCheckpointingAttr = name.contains("__enzyme_set_checkpointing"),
-         isMincutAttr = name.contains("__enzyme_set_mincut");
+         isMincutAttr = name.contains("__enzyme_set_mincut"),
+         isLoopInvariantCacheAttr =
+             name.contains("__enzyme_set_loop_invariant_cache");
 
-    if (!isCheckpointingAttr && !isMincutAttr)
+    if (!isCheckpointingAttr && !isMincutAttr && !isLoopInvariantCacheAttr)
       return failure();
 
     auto modOp = func->getParentOfType<ModuleOp>();
@@ -3750,6 +4096,10 @@ struct ForLoopApplyEnzymeAttributes
         if (isMincutAttr) {
           if (!enable)
             loop->setAttr("enzyme.disable_mincut", rewriter.getUnitAttr());
+        } else if (isLoopInvariantCacheAttr) {
+          if (!enable)
+            loop->setAttr("enzyme.disable_loop_invariant_cache",
+                          rewriter.getUnitAttr());
         } else {
           assert(isCheckpointingAttr);
           loop->setAttr("enzyme.enable_checkpointing",
@@ -3784,18 +4134,50 @@ struct ForLoopApplyEnzymeAttributes
     return success();
   }
 };
+
+// An scf.while whose condition is false never enters its after region: it is
+// one execution of its before region, whose condition args are its results.
+struct InlineNeverLoopingWhile : public OpRewritePattern<WhileOp> {
+  using OpRewritePattern<WhileOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(WhileOp op,
+                                PatternRewriter &rewriter) const override {
+    scf::ConditionOp condOp = op.getConditionOp();
+    if (!matchPattern(condOp.getCondition(), m_Zero()))
+      return failure();
+    Block *before = op.getBeforeBody();
+    SmallVector<Value> results;
+    for (Value arg : condOp.getArgs()) {
+      if (auto blockArg = dyn_cast<BlockArgument>(arg);
+          blockArg && blockArg.getOwner() == before)
+        arg = op.getInits()[blockArg.getArgNumber()];
+      results.push_back(arg);
+    }
+    rewriter.eraseOp(condOp);
+    rewriter.inlineBlockBefore(before, op, op.getInits());
+    rewriter.replaceOp(op, results);
+    return success();
+  }
+};
 } // namespace
 } // namespace enzyme
 } // namespace mlir
+
+void mlir::enzyme::populateInlineNeverLoopingWhilePattern(
+    RewritePatternSet &patterns) {
+  patterns.add<InlineNeverLoopingWhile>(patterns.getContext());
+}
 
 void CanonicalizeFor::runOnOperation() {
   mlir::RewritePatternSet rpl(getOperation()->getContext());
   populateSelectExtractPatterns(rpl);
   rpl.add<IfYieldMovementPattern, truncProp, ForOpInductionReplacement,
           RemoveUnusedForResults, RemoveUnusedArgs, MoveWhileToFor,
-          RemoveWhileSelect, SelectTruncToTruncSelect, MaxSimplify,
-          ForBoundUnSwitch, SelectI1Simplify, RemoveInductionVarRelated,
-          RotateWhileAnd, MoveWhileDown, MoveWhileDown2,
+          RemoveWhileSelect, WhileInitOrSelfArg, AffineIfSameYield,
+          SelectTruncToTruncSelect, MaxSimplify, ForBoundUnSwitch,
+          SelectI1Simplify, RemoveInductionVarRelated,
+          ForOpFinalValueOfDeadIterArg, RotateWhileAnd, MoveWhileDown,
+          MoveWhileDown2,
 
           ReplaceRedundantArgs,
 
@@ -3809,7 +4191,8 @@ void CanonicalizeFor::runOnOperation() {
           // [and should fix] MoveWhileDown3,
           MoveWhileInvariantIfResult, WhileLogicalNegation, SubToAdd,
           WhileCmpOffset, RemoveUnusedCondVar, ReturnSq,
-          MoveSideEffectFreeWhile>(getOperation()->getContext());
+          MoveSideEffectFreeWhile, InlineNeverLoopingWhile>(
+      getOperation()->getContext());
   //    WhileLICM,
   GreedyRewriteConfig config;
   config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Normal);

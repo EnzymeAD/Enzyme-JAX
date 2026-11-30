@@ -12,7 +12,7 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<!llvm.ptr<270> = dense<32> : vec
     %0 = "enzymexla.gpu_error"() ({
       gpu.launch_func @main_kernel::@main_kernel blocks in (%c4, %c1, %c1) threads in (%c32, %c1, %c1) args(%memref : memref<100xf64, 1>, %memref_6 : memref<100xf64, 1>)
       "enzymexla.polygeist_yield"() : () -> ()
-    }) : () -> index
+    }) {target_cpu = "sm_80"} : () -> index
     llvm.return %c0_i32 : i32
   }
 
@@ -28,7 +28,7 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<!llvm.ptr<270> = dense<32> : vec
       scf.if %2 {
         %3 = memref.load %arg0[%1] : memref<100xf64, 1>
         %4 = memref.load %arg1[%1] : memref<100xf64, 1>
-        %5 = arith.addf %3, %4 {fastmathFlags = #llvm.fastmath<contract>} : f64
+        %5 = arith.addf %3, %4 fastmath<contract> : f64
         memref.store %5, %arg1[%1] : memref<100xf64, 1>
       }
       gpu.return

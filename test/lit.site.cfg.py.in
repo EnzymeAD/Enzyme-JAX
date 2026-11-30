@@ -11,6 +11,8 @@ config.enzymexla_tools_dir = "@ENZYMEXLA_BINARY_DIR@"
 if len(config.enzymexla_tools_dir) == 0:
   config.enzymexla_tools_dir = os.getcwd()
 
+config.stablehlo_tools_dir = "@STABLEHLO_TOOLS_DIR@"
+
 config.enable_triton = "@ENABLE_TRITON@" == "1"
 config.cost_backend_echo = "@COST_BACKEND_ECHO@" == "1"
 

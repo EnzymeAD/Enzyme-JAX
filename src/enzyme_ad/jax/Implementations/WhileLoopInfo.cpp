@@ -96,16 +96,13 @@ LogicalResult WhileLoopInfo::computeInfo() {
     }
   }
 
-  propagateAffineIndexInfo();
-  auto affineIndexInfoMap = getAffineIndexInfo();
-
   auto incV = bodyTerm->getOperand(induct.getArgNumber());
 
-  // if part of the index map then exit early
-  if (affineIndexInfoMap.contains(incV)) {
-    auto indexInfo = affineIndexInfoMap[incV];
-    if (indexInfo.scale.isOne()) {
-      stepInt = indexInfo.offset;
+  // Only the chain from the induction variable to its next value matters
+  // here, not the affine form of every value of the body.
+  if (auto indexInfo = traceAffineIndexInfo(incV)) {
+    if (indexInfo->scale.isOne()) {
+      stepInt = indexInfo->offset;
       foundStep = true;
       computeConstantValues();
       return success();
@@ -245,32 +242,197 @@ bool WhileLoopInfo::isConstantValue(Value v, llvm::APInt &constVal) {
   }
 
   Value outerValue;
-  SmallVector<Operation *> canBeHoisted;
-  if (isConstantAcrossIterations(v, outerValue, canBeHoisted, false) &&
+  if (isDirectlyInvariant(op, v, outerValue) &&
       matchPattern(outerValue, m_ConstantInt(&constVal))) {
     return true;
   }
   return false;
 }
 
-void WhileLoopInfo::propagateAffineIndexInfo() {
-  auto inductionVar = getInductionVariable();
-
-  auto inductionType = inductionVar.getType();
+WhileLoopInfo::AffineIndexInfo WhileLoopInfo::getInductionVariableInfo() {
   unsigned bitWidth = 64;
-  if (auto tensorType = dyn_cast<RankedTensorType>(inductionType)) {
+  if (auto tensorType =
+          dyn_cast<RankedTensorType>(getInductionVariable().getType())) {
     if (auto intType = dyn_cast<IntegerType>(tensorType.getElementType())) {
       bitWidth = intType.getWidth();
     }
   }
+  return AffineIndexInfo{APInt(bitWidth, 1, true), APInt(bitWidth, 0, true)};
+}
 
+// The affine form of the result of `user`, given `curInfo` the affine form of
+// its one operand that is not constant, or nullopt if `user` is not affine in
+// that operand.
+std::optional<WhileLoopInfo::AffineIndexInfo>
+WhileLoopInfo::getUserAffineIndexInfo(Operation *user,
+                                      AffineIndexInfo curInfo) {
+  auto bitWidth = curInfo.scale.getBitWidth();
   APInt baseScaling(bitWidth, 1, true);
   APInt baseOffset(bitWidth, 0, true);
-  SmallVector<Value> newPropagated;
+  APInt constVal(bitWidth, 0, true);
 
-  propagateAffineIndexInfo(
-      inductionVar, AffineIndexInfo{baseScaling, baseOffset}, newPropagated);
-  return;
+  if (auto addOp = dyn_cast<stablehlo::AddOp>(user)) {
+    if (isConstantValue(addOp.getLhs(), constVal) ||
+        isConstantValue(addOp.getRhs(), constVal))
+      return updateAffineIndexInfo(curInfo, baseScaling, constVal);
+  } else if (auto subOp = dyn_cast<stablehlo::SubtractOp>(user)) {
+    if (isConstantValue(subOp.getRhs(), constVal))
+      return updateAffineIndexInfo(curInfo, baseScaling, -constVal);
+    if (isConstantValue(subOp.getLhs(), constVal))
+      return updateAffineIndexInfo(curInfo, -baseScaling, constVal);
+  } else if (isa<stablehlo::ConvertOp>(user)) {
+    return curInfo;
+  } else if (auto mulOp = dyn_cast<stablehlo::MulOp>(user)) {
+    if (isConstantValue(mulOp.getRhs(), constVal) ||
+        isConstantValue(mulOp.getLhs(), constVal))
+      return updateAffineIndexInfo(curInfo, constVal, baseOffset);
+  } else if (isa<stablehlo::NegOp>(user)) {
+    return updateAffineIndexInfo(curInfo, -baseScaling, baseOffset);
+  } else if (auto reshapeOp = dyn_cast<stablehlo::ReshapeOp>(user)) {
+    if (cast<ShapedType>(reshapeOp.getType()).getNumElements() == 1)
+      return updateAffineIndexInfo(curInfo, baseScaling, baseOffset);
+  }
+  return std::nullopt;
+}
+
+namespace {
+// A dynamic_slice reading one integer element of an iota-like tensor, along
+// the one dimension whose start index is not zero.
+struct IotaSlice {
+  Value index;
+  int64_t iotaStart;
+  int64_t iotaScale;
+};
+} // namespace
+
+static std::optional<IotaSlice> matchIotaSlice(DynamicSliceOp sliceOp) {
+  auto sliceOutTy = cast<RankedTensorType>(sliceOp.getType());
+  if (sliceOutTy.getNumElements() != 1 ||
+      !sliceOutTy.getElementType().isInteger() ||
+      // skip over boolean types
+      sliceOutTy.getElementType().isInteger(1))
+    return std::nullopt;
+
+  int64_t sliceDim = -1;
+  for (int64_t i = 0; i < sliceOp.getSliceSizes().size(); i++) {
+    if (matchPattern(sliceOp.getStartIndices()[i], m_Zero()))
+      continue;
+    if (sliceDim != -1)
+      return std::nullopt;
+    sliceDim = i;
+  }
+
+  auto iotaDetection = detectIotaLikeTensor(sliceOp.getOperand());
+  if (!iotaDetection || sliceDim != iotaDetection->dimension ||
+      !isa<mlir::IntegerType>(iotaDetection->tensorType.getElementType()))
+    return std::nullopt;
+
+  auto startAttr = dyn_cast<IntegerAttr>(iotaDetection->start);
+  auto scaleAttr = dyn_cast<IntegerAttr>(iotaDetection->scale);
+  if (!startAttr || !scaleAttr)
+    return std::nullopt;
+
+  return IotaSlice{sliceOp.getStartIndices()[sliceDim],
+                   startAttr.getValue().getSExtValue(),
+                   scaleAttr.getValue().getSExtValue()};
+}
+
+// The slice result is: iotaScale * (indexInfo.scale * i + indexInfo.offset) +
+// iotaStart = (iotaScale * indexInfo.scale) * i +
+// (iotaScale * indexInfo.offset + iotaStart)
+static WhileLoopInfo::AffineIndexInfo
+composeIotaSlice(const IotaSlice &slice,
+                 const WhileLoopInfo::AffineIndexInfo &indexInfo) {
+  auto newScale = indexInfo.scale * slice.iotaScale;
+  auto newOffset =
+      slice.iotaScale * indexInfo.offset.getSExtValue() + slice.iotaStart;
+  return WhileLoopInfo::AffineIndexInfo{
+      newScale, llvm::APInt(indexInfo.offset.getBitWidth(), newOffset, true)};
+}
+
+// The affine form of `v` in the induction variable, found by walking the
+// use-def chain of `v` back to it rather than propagating through the whole
+// body.
+std::optional<WhileLoopInfo::AffineIndexInfo>
+WhileLoopInfo::traceAffineIndexInfo(Value v) {
+  Value inductionVar = getInductionVariable();
+  SmallVector<std::pair<Operation *, std::optional<IotaSlice>>> chain;
+  while (v != inductionVar) {
+    Operation *def = v.getDefiningOp();
+    if (!def)
+      return std::nullopt;
+
+    if (auto sliceOp = dyn_cast<DynamicSliceOp>(def)) {
+      auto slice = matchIotaSlice(sliceOp);
+      if (!slice)
+        return std::nullopt;
+      v = slice->index;
+      chain.emplace_back(def, slice);
+      continue;
+    }
+
+    Value in;
+    for (Value operand : def->getOperands()) {
+      APInt constVal;
+      if (isConstantValue(operand, constVal))
+        continue;
+      if (in)
+        return std::nullopt;
+      in = operand;
+    }
+    if (!in)
+      return std::nullopt;
+    v = in;
+    chain.emplace_back(def, std::nullopt);
+  }
+
+  AffineIndexInfo info = getInductionVariableInfo();
+  for (auto &[def, slice] : llvm::reverse(chain)) {
+    if (slice) {
+      info = composeIotaSlice(*slice, info);
+      continue;
+    }
+    auto next = getUserAffineIndexInfo(def, info);
+    if (!next)
+      return std::nullopt;
+    info = *next;
+  }
+  return info;
+}
+
+void WhileLoopInfo::propagateAffineIndexInfo() {
+  if (affineIndexInfoPropagated)
+    return;
+  affineIndexInfoPropagated = true;
+
+  SmallVector<Value> newPropagated;
+  propagateAffineIndexInfo(getInductionVariable(), getInductionVariableInfo(),
+                           newPropagated);
+
+  // A slice of an iota at an affine index is itself affine. Find the
+  // candidates in one walk of the body, then revisit only them until no new
+  // slice resolves: a resolved slice can feed the index of another.
+  SmallVector<std::pair<DynamicSliceOp, IotaSlice>> iotaSlices;
+  op.getBody().front().walk([&](DynamicSliceOp sliceOp) {
+    if (auto slice = matchIotaSlice(sliceOp))
+      iotaSlices.emplace_back(sliceOp, *slice);
+  });
+
+  bool anyNewPropagated;
+  do {
+    anyNewPropagated = false;
+    for (auto &[sliceOp, slice] : iotaSlices) {
+      if (affineIndexInfo.contains(sliceOp.getResult()))
+        continue;
+      auto indexIt = affineIndexInfo.find(slice.index);
+      if (indexIt == affineIndexInfo.end())
+        continue;
+      anyNewPropagated = true;
+      propagateAffineIndexInfo(sliceOp.getResult(),
+                               composeIotaSlice(slice, indexIt->second),
+                               newPropagated);
+    }
+  } while (anyNewPropagated);
 }
 
 void WhileLoopInfo::propagateAffineIndexInfo(
@@ -278,10 +440,6 @@ void WhileLoopInfo::propagateAffineIndexInfo(
   SmallVector<Value> worklist;
   worklist.push_back(v);
   affineIndexInfo[v] = vInfo;
-
-  auto bitWidth = vInfo.scale.getBitWidth();
-  APInt baseScaling(vInfo.scale.getBitWidth(), 1, true);
-  APInt baseOffset(vInfo.offset.getBitWidth(), 0, true);
 
   while (!worklist.empty()) {
     auto cur = worklist.pop_back_val();
@@ -293,177 +451,158 @@ void WhileLoopInfo::propagateAffineIndexInfo(
     AffineIndexInfo curInfo = affineIndexInfo[cur];
 
     for (auto user : cur.getUsers()) {
-      AffineIndexInfo newInfo;
-      Value result;
-
-      APInt constVal(bitWidth, 0, true);
-      if (auto addOp = dyn_cast<stablehlo::AddOp>(user)) {
-        if (isConstantValue(addOp.getLhs(), constVal)) {
-          newInfo = updateAffineIndexInfo(curInfo, baseScaling, constVal);
-          result = addOp.getResult();
-        } else if (isConstantValue(addOp.getRhs(), constVal)) {
-          newInfo = updateAffineIndexInfo(curInfo, baseScaling, constVal);
-          result = addOp.getResult();
-        }
-      } else if (auto subOp = dyn_cast<stablehlo::SubtractOp>(user)) {
-        if (isConstantValue(subOp.getRhs(), constVal)) {
-          newInfo = updateAffineIndexInfo(curInfo, baseScaling, -constVal);
-          result = subOp.getResult();
-        } else if (isConstantValue(subOp.getLhs(), constVal)) {
-          newInfo = updateAffineIndexInfo(curInfo, -baseScaling, constVal);
-          result = subOp.getResult();
-        }
-      } else if (auto convertOp = dyn_cast<stablehlo::ConvertOp>(user)) {
-        newInfo = curInfo;
-        result = convertOp.getResult();
-      } else if (auto mulOp = dyn_cast<stablehlo::MulOp>(user)) {
-        if (isConstantValue(mulOp.getRhs(), constVal)) {
-          newInfo = updateAffineIndexInfo(curInfo, constVal, baseOffset);
-          result = mulOp.getResult();
-        } else if (isConstantValue(mulOp.getLhs(), constVal)) {
-          newInfo = updateAffineIndexInfo(curInfo, constVal, baseOffset);
-          result = mulOp.getResult();
-        }
-      } else if (auto negOp = dyn_cast<stablehlo::NegOp>(user)) {
-        newInfo = updateAffineIndexInfo(curInfo, -baseScaling, baseOffset);
-        result = negOp.getResult();
-      } else if (auto reshapeOp = dyn_cast<stablehlo::ReshapeOp>(user)) {
-        if (cast<ShapedType>(reshapeOp.getType()).getNumElements() == 1) {
-          newInfo = updateAffineIndexInfo(curInfo, baseScaling, baseOffset);
-          result = reshapeOp.getResult();
-        }
-      }
-
-      if (result && !affineIndexInfo.contains(result)) {
-        affineIndexInfo[result] = newInfo;
+      auto newInfo = getUserAffineIndexInfo(user, curInfo);
+      if (!newInfo)
+        continue;
+      Value result = user->getResult(0);
+      if (!affineIndexInfo.contains(result)) {
+        affineIndexInfo[result] = *newInfo;
         newPropagated.push_back(result);
         worklist.push_back(result);
       }
     }
   }
-
-  int64_t totalIterations = 0;
-  bool anyNewPropagated;
-  do {
-    anyNewPropagated = false;
-    // if any slice operand is an iota, then we can try to infer the offset
-    // and scale
-    op.getBody().front().walk([&](stablehlo::DynamicSliceOp sliceOp) {
-      // Skip if we've already processed this slice's result
-      if (affineIndexInfo.contains(sliceOp.getResult())) {
-        return WalkResult::advance();
-      }
-
-      auto sliceOutTy = cast<RankedTensorType>(sliceOp.getType());
-      if (sliceOutTy.getNumElements() != 1 ||
-          !sliceOutTy.getElementType().isInteger() ||
-          // skip over boolean types
-          sliceOutTy.getElementType().isInteger(1)) {
-        return WalkResult::advance();
-      }
-
-      int64_t sliceDim = -1;
-      for (int64_t i = 0; i < sliceOp.getSliceSizes().size(); i++) {
-        if (matchPattern(sliceOp.getStartIndices()[i], m_Zero())) {
-          continue;
-        }
-        if (sliceDim != -1) {
-          return WalkResult::advance(); // can't do anything here
-        }
-        sliceDim = i;
-      }
-
-      auto iotaDetection = detectIotaLikeTensor(sliceOp.getOperand());
-
-      if (iotaDetection && sliceDim == iotaDetection.value().dimension &&
-          isa<mlir::IntegerType>(
-              iotaDetection.value().tensorType.getElementType())) {
-        // Extract integer values from TypedAttr
-        auto startAttr = dyn_cast<IntegerAttr>(iotaDetection.value().start);
-        auto scaleAttr = dyn_cast<IntegerAttr>(iotaDetection.value().scale);
-        if (!startAttr || !scaleAttr) {
-          return WalkResult::advance();
-        }
-
-        anyNewPropagated = true;
-        auto indexInfo = affineIndexInfo[sliceOp.getStartIndices()[sliceDim]];
-        auto offset = indexInfo.offset.getSExtValue();
-        auto iotaStart = startAttr.getValue().getSExtValue();
-        auto iotaScale = scaleAttr.getValue().getSExtValue();
-        // The slice result is: iotaScale * (indexInfo.scale * i +
-        //                       indexInfo.offset) + iotaStart
-        //                    = (iotaScale * indexInfo.scale) * i + (iotaScale *
-        //                    indexInfo.offset + iotaStart)
-        auto newScale = indexInfo.scale * iotaScale;
-        auto newOffset = iotaScale * offset + iotaStart;
-
-        propagateAffineIndexInfo(
-            sliceOp.getResult(),
-            WhileLoopInfo::AffineIndexInfo{
-                newScale,
-                llvm::APInt(indexInfo.offset.getBitWidth(), newOffset, true)},
-            newPropagated);
-      }
-
-      return WalkResult::advance();
-    });
-    totalIterations++;
-  } while (anyNewPropagated && totalIterations < 4);
 }
 
-bool WhileLoopInfo::isConstantAcrossIterations(Value v, bool checkOperands) {
-  Value outerValue;
-  SmallVector<Operation *> canBeHoisted;
-  return isConstantAcrossIterations(v, outerValue, canBeHoisted, checkOperands);
-}
-
-bool WhileLoopInfo::isConstantAcrossIterations(
-    Value v, Value &outerValue, SmallVector<Operation *> &canBeHoisted,
-    bool checkOperands) {
+bool enzyme::isDirectlyInvariant(stablehlo::WhileOp op, Value v,
+                                 Value &outerValue) {
   if (definedOutside(v, op)) {
     outerValue = v;
     return true;
   }
-
   auto &body = op.getBody().front();
   auto blockArg = dyn_cast<BlockArgument>(v);
-  if (v.getParentBlock() == &body && blockArg) {
-    int64_t blockArgIndex = blockArg.getArgNumber();
-    auto terminator = body.getTerminator();
-    if (terminator && blockArgIndex < terminator->getNumOperands() &&
-        terminator->getOperand(blockArgIndex) ==
-            body.getArgument(blockArgIndex)) {
-      outerValue = op->getOperand(blockArgIndex);
-      return true;
-    }
-  }
-
-  if (!checkOperands)
+  if (!blockArg || v.getParentBlock() != &body)
     return false;
-
-  auto defOp = v.getDefiningOp();
-  if (!defOp)
-    return false;
-
-  // bail out if the operation is not isolated from above. we need to analyze
-  // all the operations in the regions to ensure that this is constant across
-  // iterations
-  if (defOp->getNumRegions() != 0 &&
-      !defOp->hasTrait<mlir::OpTrait::IsIsolatedFromAbove>()) {
-    return false;
-  }
-
-  // all operands of the defining op are constant across iterations
-  // don't populate the outerValue in this case
-  if (llvm::all_of(defOp->getOperands(), [&](Value operand) {
-        return isConstantAcrossIterations(operand, outerValue, canBeHoisted,
-                                          true);
-      })) {
-    outerValue = nullptr;
-    canBeHoisted.push_back(defOp);
+  int64_t blockArgIndex = blockArg.getArgNumber();
+  auto terminator = body.getTerminator();
+  if (terminator && blockArgIndex < terminator->getNumOperands() &&
+      terminator->getOperand(blockArgIndex) ==
+          body.getArgument(blockArgIndex)) {
+    outerValue = op->getOperand(blockArgIndex);
     return true;
   }
   return false;
+}
+
+bool enzyme::isDirectlyInvariant(stablehlo::WhileOp op, Value v) {
+  Value outerValue;
+  return isDirectlyInvariant(op, v, outerValue);
+}
+
+bool WhileLoopInvariance::isConstantAcrossIterations(Value v) {
+  return isDirectlyInvariant(op, v) || computeInvariance(v);
+}
+
+bool WhileLoopInvariance::isConstantAcrossIterations(
+    Value v, Value &outerValue, SmallVector<Operation *> &canBeHoisted) {
+  if (isDirectlyInvariant(op, v, outerValue))
+    return true;
+
+  if (!computeInvariance(v))
+    return false;
+
+  // Invariant, but computed in the body: the caller recomputes it outside.
+  outerValue = nullptr;
+  collectHoistableChain(v, canBeHoisted);
+  return true;
+}
+
+bool WhileLoopInvariance::computeInvariance(Value root) {
+  if (auto it = invarianceCache.find(root); it != invarianceCache.end())
+    return it->second;
+
+  // Iterative so that a long chain of ops does not become a long chain of
+  // frames: a loop body a few thousand ops deep is not unusual after AD. A
+  // frame is a value whose operands are being decided, and how far along it
+  // is.
+  struct Frame {
+    Value v;
+    Operation *defOp;
+    unsigned nextOperand;
+  };
+  SmallVector<Frame> stack;
+
+  // Start deciding `v`: either it is varying outright, or a frame is opened
+  // for its operands. Returns whether a frame was opened.
+  auto open = [&](Value v) {
+    auto defOp = v.getDefiningOp();
+    // A block argument not passed straight through varies with the
+    // iteration. So, as far as this analysis goes, does an op whose regions
+    // can read the body: its nested ops are not analyzed.
+    if (!defOp || (defOp->getNumRegions() != 0 &&
+                   !defOp->hasTrait<mlir::OpTrait::IsIsolatedFromAbove>())) {
+      invarianceCache[v] = false;
+      return false;
+    }
+    // Provisionally varying while its operands are decided; flipped once
+    // they all turn out invariant.
+    invarianceCache[v] = false;
+    stack.push_back(Frame{v, defOp, 0});
+    return true;
+  };
+
+  open(root);
+  while (!stack.empty()) {
+    Frame &frame = stack.back();
+    bool varies = false, descended = false;
+    while (frame.nextOperand < frame.defOp->getNumOperands()) {
+      Value operand = frame.defOp->getOperand(frame.nextOperand);
+      Value outerValue;
+      if (isDirectlyInvariant(op, operand, outerValue)) {
+        ++frame.nextOperand;
+        continue;
+      }
+      auto it = invarianceCache.find(operand);
+      if (it != invarianceCache.end()) {
+        if (it->second) {
+          ++frame.nextOperand;
+          continue;
+        }
+        varies = true;
+        break;
+      }
+      // Undecided: decide the operand first. This frame resumes afterwards
+      // at the same operand, whose verdict is then in the memo. (`open` may
+      // grow the stack, which invalidates `frame`; it is not touched again
+      // in this round.)
+      if (open(operand)) {
+        descended = true;
+      } else {
+        varies = true;
+      }
+      break;
+    }
+    if (descended)
+      continue;
+    // The memo already says "varies" from `open`; only the other outcome
+    // needs recording.
+    if (!varies)
+      invarianceCache[frame.v] = true;
+    stack.pop_back();
+  }
+
+  return invarianceCache[root];
+}
+
+void WhileLoopInvariance::collectHoistableChain(
+    Value v, SmallVectorImpl<Operation *> &chain) {
+  SmallPtrSet<Operation *, 8> seen;
+  SmallVector<Value> worklist{v};
+  while (!worklist.empty()) {
+    Value cur = worklist.pop_back_val();
+    Value outerValue;
+    if (isDirectlyInvariant(op, cur, outerValue))
+      continue;
+    // Every value below an invariant one is in the memo, and invariant.
+    assert(invarianceCache.lookup(cur) && "operand of an invariant value");
+    Operation *defOp = cur.getDefiningOp();
+    if (!seen.insert(defOp).second)
+      continue;
+    chain.push_back(defOp);
+    for (Value operand : defOp->getOperands())
+      worklist.push_back(operand);
+  }
 }
 
 namespace mlir {
@@ -478,6 +617,7 @@ void hoistStartIndicesOutsideLoop(OpTy op, OpBuilder &builder,
 
   DenseMap<Value, SmallVector<Operation *>> hoistMap;
   SmallVector<int64_t> needToHoist;
+  auto &invariance = whileLoopInfo.getInvariance();
   for (size_t i = 0; i < op.getStartIndices().size(); i++) {
     auto startIndex = op.getStartIndices()[i];
 
@@ -488,8 +628,8 @@ void hoistStartIndicesOutsideLoop(OpTy op, OpBuilder &builder,
 
     SmallVector<Operation *> canBeHoisted;
     Value outerValue;
-    auto isConst = whileLoopInfo.isConstantAcrossIterations(
-        startIndex, outerValue, canBeHoisted, true);
+    auto isConst = invariance.isConstantAcrossIterations(startIndex, outerValue,
+                                                         canBeHoisted);
     assert(isConst);
     (void)isConst;
     if (outerValue) {
@@ -523,7 +663,7 @@ void constructScatterGatherIndices(OpTy op, Value &result, OpBuilder &builder,
   auto indexTy = startIndices[0].getType();
   auto indexElemTy = cast<ShapedType>(indexTy).getElementType();
   Location loc = op.getLoc();
-  auto affineIndexInfo = whileLoopInfo.getAffineIndexInfo();
+  auto &affineIndexInfo = whileLoopInfo.getAffineIndexInfo();
 
   SmallVector<int64_t> indexVectorShape = {whileLoopInfo.getConstantNumIters(),
                                            1};
@@ -549,7 +689,7 @@ void constructScatterGatherIndices(OpTy op, Value &result, OpBuilder &builder,
     }
 
     auto depIndex = startIndices[i];
-    auto indexInfo = affineIndexInfo[depIndex];
+    auto indexInfo = affineIndexInfo.lookup(depIndex);
     auto scale = indexInfo.scale.getSExtValue();
     auto offset = indexInfo.offset.getSExtValue();
 
@@ -589,12 +729,80 @@ bool WhileLoopInfo::canHoistOperationFromLoop(
   if (!isConstant())
     return false;
 
+  propagateAffineIndexInfo();
   for (auto dim : dimensions) {
-    if (!affineIndexInfo.contains(sliceOp.getStartIndices()[dim]))
+    auto depIndex = sliceOp.getStartIndices()[dim];
+    // The same window every iteration is not swept (a slice of stride 0).
+    if (!affineIndexInfo.contains(depIndex) ||
+        affineIndexInfo[depIndex].scale.isZero())
+      return false;
+    // A window of several elements is only hoisted alone, and when the windows
+    // of the iterations are apart and in order (see slicedRegion); a gather
+    // takes one element per index.
+    int64_t window = sliceOp.getSliceSizes()[dim];
+    if (window != 1 && (dimensions.size() != 1 ||
+                        affineIndexInfo[depIndex].scale.getSExtValue() *
+                                getConstantStep().value() <
+                            window))
       return false;
   }
 
   return true;
+}
+
+// The region of the sliced dimension that the windows of all iterations
+// sweep, as {start, size}. With a window of one element, for i in [lb, ub):
+// idx_min = scale * lb + offset
+// idx_max = scale * (ub - 1) + offset
+// size = idx_max - idx_min + 1 = (N - 1) * scale + 1 where N = ub - lb
+// A wider window (canHoistOperationFromLoop: apart and in order) makes a
+// region of one stride of scale * step per iteration, each starting with the
+// window of that iteration.
+static std::pair<int64_t, int64_t>
+slicedRegion(const WhileLoopInfo::AffineIndexInfo &indexInfo, int64_t lb,
+             int64_t ub, int64_t step, int64_t numIters, int64_t window) {
+  auto scale = indexInfo.scale.getSExtValue();
+  auto offset = indexInfo.offset.getSExtValue();
+  if (window != 1)
+    return {scale * lb + offset, numIters * scale * step};
+  auto rawMin = scale * lb + offset;
+  auto rawMax = scale * (ub - 1) + offset;
+  // flip if negative scale
+  auto actualMin = std::min(rawMin, rawMax);
+  auto actualMax = std::max(rawMin, rawMax);
+  return {actualMin, actualMax - actualMin + 1};
+}
+
+bool WhileLoopInfo::slicedRegionFitsOperand(
+    Value operand, mlir::stablehlo::DynamicSliceOp sliceOp,
+    int64_t sliceIndex) {
+  propagateAffineIndexInfo();
+  auto [start, size] =
+      slicedRegion(affineIndexInfo[sliceOp.getStartIndices()[sliceIndex]],
+                   getConstantStart().value(), getConstantLimit().value(),
+                   getConstantStep().value(), getConstantNumIters(),
+                   sliceOp.getSliceSizes()[sliceIndex]);
+  auto operandTy = cast<RankedTensorType>(operand.getType());
+  // The dynamic_slice of every iteration clamps its own window, the hoisted
+  // one would clamp the whole region instead: it has to be in bounds.
+  if (start < 0 || start + size > operandTy.getDimSize(sliceIndex))
+    return false;
+  for (auto [i, sliceSize] : llvm::enumerate(sliceOp.getSliceSizes())) {
+    if ((int64_t)i != sliceIndex && sliceSize > operandTy.getDimSize(i))
+      return false;
+  }
+  return true;
+}
+
+bool WhileLoopInfo::canHoistOperationFromLoop(
+    Value operand, mlir::stablehlo::DynamicSliceOp sliceOp,
+    SmallVectorImpl<int64_t> &dimensions) {
+  if (!canHoistOperationFromLoop(sliceOp, dimensions))
+    return false;
+  // A single hoisted dimension becomes one slice of the operand, which must
+  // exist; several become a gather, which clamps.
+  return dimensions.size() != 1 ||
+         slicedRegionFitsOperand(operand, sliceOp, dimensions[0]);
 }
 
 bool WhileLoopInfo::hoistOperationFromLoop(
@@ -604,6 +812,15 @@ bool WhileLoopInfo::hoistOperationFromLoop(
   if (!canHoistOperationFromLoop(sliceOp, dimensions))
     return false;
 
+  // Decide before creating any op: a pattern that modifies the IR and then
+  // fails leaves the greedy driver revisiting the loop forever.
+  if (!slicedRegionFitsOperand(operand, sliceOp, sliceIndex)) {
+    sliceOp->emitError("Out of bounds access detected in the array. Bailing "
+                       "out of automatic hoisting of the code from the loop. "
+                       "This typically indicates a bug in the user code.");
+    return false;
+  }
+
   auto depIndex = sliceOp.getStartIndices()[sliceIndex];
   auto indexTy = depIndex.getType();
 
@@ -611,55 +828,58 @@ bool WhileLoopInfo::hoistOperationFromLoop(
   // might be converted into a Slice Op if the starts are static.
   // Next we do a strided slice of this DS op. If starts are static,
   // these will get fused into a single slice op.
-  auto indexInfo = affineIndexInfo[depIndex];
-  auto scale = indexInfo.scale.getSExtValue();
-  auto offset = indexInfo.offset.getSExtValue();
-
+  auto scale = affineIndexInfo[depIndex].scale.getSExtValue();
   auto step = getConstantStep().value();
-  auto lb = getConstantStart().value();
-  auto ub = getConstantLimit().value();
-
-  auto rawMin = scale * lb + offset;
-  auto rawMax = scale * (ub - 1) + offset;
-
-  // flip if negative scale
-  auto actualMin = std::min(rawMin, rawMax);
-  auto actualMax = std::max(rawMin, rawMax);
-  auto actualSize = actualMax - actualMin + 1;
+  int64_t numIters = getConstantNumIters();
+  int64_t window = sliceOp.getSliceSizes()[sliceIndex];
+  auto [actualMin, actualSize] =
+      slicedRegion(affineIndexInfo[depIndex], getConstantStart().value(),
+                   getConstantLimit().value(), step, numIters, window);
 
   SmallVector<Value> dSliceStarts;
   mlir::enzyme::hoistStartIndicesOutsideLoop(sliceOp, builder, dSliceStarts,
                                              dimensions, *this);
   SmallVector<int64_t> dSliceSizes(sliceOp.getSliceSizes().begin(),
                                    sliceOp.getSliceSizes().end());
-
-  // i in [lb, ub)
-  // idx_min = scale * lb + offset
-  // idx_max = scale * (ub - 1) + offset
-  // size = idx_max - idx_min + 1 = (N - 1) * scale + 1 where N = ub - lb
   auto idxMinConst = stablehlo::ConstantOp::create(
       builder, sliceOp.getLoc(), indexTy,
       cast<ElementsAttr>(makeAttr(indexTy, actualMin)));
   dSliceStarts[sliceIndex] = idxMinConst;
   dSliceSizes[sliceIndex] = actualSize;
 
-  // avoid crashing by doing a size check here. This typically means the user
-  // code was incorrect and they were doing a out of bounds access.
-  auto operandTy = dyn_cast<RankedTensorType>(operand.getType());
-  assert(operandTy);
-  for (size_t i = 0; i < operandTy.getRank(); i++) {
-    if (dSliceSizes[i] > operandTy.getShape()[i]) {
-      sliceOp->emitError("Out of bounds access detected in the array. Bailing "
-                         "out of automatic hoisting of the code from the loop. "
-                         "This typically indicates a bug in the user code.");
-      return false;
-    }
-  }
-
   auto dSlice = stablehlo::DynamicSliceOpCreate(
       builder, sliceOp.getLoc(), operand, dSliceStarts, dSliceSizes);
   auto dType = dyn_cast<RankedTensorType>(dSlice.getType());
   assert(dType);
+
+  if (window != 1) {
+    // Cut the region into one stride per iteration and keep the window at
+    // the start of each: the windows of the iterations, one after the other.
+    int64_t stride = scale * step;
+    SmallVector<int64_t> split;
+    for (auto [i, size] : llvm::enumerate(dType.getShape())) {
+      if ((int64_t)i != sliceIndex) {
+        split.push_back(size);
+        continue;
+      }
+      split.push_back(numIters);
+      split.push_back(stride);
+    }
+    result =
+        stablehlo::ReshapeOpCreate(builder, sliceOp.getLoc(), dSlice, split);
+    if (stride != window) {
+      SmallVector<int64_t> starts(split.size(), 0), limits(split),
+          strides(split.size(), 1);
+      limits[sliceIndex + 1] = window;
+      result = stablehlo::SliceOpCreate(builder, sliceOp.getLoc(), result,
+                                        starts, limits, strides);
+    }
+    SmallVector<int64_t> merged(dType.getShape());
+    merged[sliceIndex] = numIters * window;
+    result =
+        stablehlo::ReshapeOpCreate(builder, sliceOp.getLoc(), result, merged);
+    return true;
+  }
 
   // j(i) = (scale * i + offset) - idx_min = scale * (i - lb)
   SmallVector<int64_t> sliceStarts(dSliceStarts.size(), 0);
@@ -733,6 +953,7 @@ bool WhileLoopInfo::hoistOperationFromLoop(
 bool WhileLoopInfo::canHoistOperationFromLoop(
     mlir::stablehlo::DynamicUpdateSliceOp dusOp,
     SmallVectorImpl<int64_t> &dimensions) {
+  propagateAffineIndexInfo();
   for (auto dim : dimensions) {
     if (!affineIndexInfo.contains(dusOp.getStartIndices()[dim]))
       return false;
@@ -1099,9 +1320,7 @@ void hoistChainOfOps(DenseMap<Value, SmallVector<Operation *>> &hoistMap,
 
         if (!definedOutside(operand, whileOp)) {
           Value outerValue;
-          SmallVector<Operation *> canBeHoisted;
-          if (info.isConstantAcrossIterations(operand, outerValue, canBeHoisted,
-                                              false)) {
+          if (isDirectlyInvariant(whileOp, operand, outerValue)) {
             mapper.map(operand, outerValue);
           }
         }

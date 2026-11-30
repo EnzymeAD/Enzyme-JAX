@@ -10,6 +10,7 @@
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/LLVMIR/LLVMTerminatorOps.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -55,8 +56,10 @@ struct AlwaysInlinerInterface : public mlir::InlinerInterface {
   /// Handle the given inlined terminator by replacing it with a new operation
   /// as necessary.
   void handleTerminator(mlir::Operation *op, mlir::Block *newDest) const final {
-    // Only "std.return" needs to be handled here.
-    if (!isa<mlir::func::ReturnOp, mlir::LLVM::ReturnOp>(op))
+    // Only returns need to be handled here; a GPU kernel inlined into its
+    // launch ends in gpu.return.
+    if (!isa<mlir::func::ReturnOp, mlir::LLVM::ReturnOp, mlir::gpu::ReturnOp>(
+            op))
       return;
 
     // Replace the return with a branch to the dest.
