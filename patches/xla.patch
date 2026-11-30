@@ -2,8 +2,8 @@ diff --git a/third_party/gpus/rocm/BUILD.tpl b/third_party/gpus/rocm/BUILD.tpl
 index 8f48454..baae9b9 100644
 --- a/third_party/gpus/rocm/BUILD.tpl
 +++ b/third_party/gpus/rocm/BUILD.tpl
-@@ -608,6 +608,36 @@ cc_library(
-     deps = [":system_libs"],
+@@ -722,6 +722,36 @@ cc_library(
+     ],
  )
  
 +sh_binary(
@@ -117,3 +117,30 @@ index d295892..cef1728 100644
 -    },
 +    actual = "@local_config_rocm//rocm:ocml"
  )
+diff --git a/xla/tsl/concurrency/future.h b/xla/tsl/concurrency/future.h
+--- a/xla/tsl/concurrency/future.h
++++ b/xla/tsl/concurrency/future.h
+@@ -806,8 +806,9 @@ class [[nodiscard]] Future : public internal::FutureBase<absl::StatusOr<T>> {
+   }
+ 
+   // Flattens a `Future<Future<T>>` to `Future<T>`
+-  template <typename U = T, std::enable_if_t<internal::IsFuture<U>::value &&
+-                                             !is_move_only>* = nullptr>
++  template <typename U = T, bool MoveOnly = is_move_only,
++            std::enable_if_t<internal::IsFuture<U>::value && !MoveOnly>* =
++                nullptr>
+   [[nodiscard]] Future<internal::future_type_t<typename U::value_type>>
+   Flatten() const&;
+ 
+@@ -1438,8 +1439,8 @@ Future<R> Future<T>::Map(Executor& executor, F&& f) && {
+ }
+ 
+ template <typename T>
+-template <typename U, std::enable_if_t<internal::IsFuture<U>::value &&
+-                                       !Future<T>::is_move_only>*>
++template <typename U, bool MoveOnly,
++          std::enable_if_t<internal::IsFuture<U>::value && !MoveOnly>*>
+ Future<internal::future_type_t<typename U::value_type>> Future<T>::Flatten()
+     const& {
+   using R = internal::future_type_t<typename U::value_type>;
+

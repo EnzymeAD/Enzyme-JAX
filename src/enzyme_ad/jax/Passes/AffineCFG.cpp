@@ -8102,12 +8102,14 @@ struct ExtremumInAffineLoop : public OpRewritePattern<LoopOp> {
 // without results or else of such ops, or a pure op.
 static bool noOpUnless(Operation *op, IntegerSet cond, ValueRange operands) {
   SmallVector<Value> runsOperands;
-  if (auto forOp = dyn_cast<AffineForOp>(op))
-    return setImplies(runsOnceSet(forOp, runsOperands), runsOperands, cond,
-                      operands);
-  if (auto par = dyn_cast<AffineParallelOp>(op))
-    return setImplies(runsOnceSet(par, runsOperands), runsOperands, cond,
-                      operands);
+  if (auto forOp = dyn_cast<AffineForOp>(op)) {
+    IntegerSet runs = runsOnceSet(forOp, runsOperands);
+    return setImplies(runs, runsOperands, cond, operands);
+  }
+  if (auto par = dyn_cast<AffineParallelOp>(op)) {
+    IntegerSet runs = runsOnceSet(par, runsOperands);
+    return setImplies(runs, runsOperands, cond, operands);
+  }
   if (auto ifOp = dyn_cast<AffineIfOp>(op))
     return !ifOp.hasElse() && ifOp.getNumResults() == 0 &&
            llvm::all_of(ifOp.getThenBlock()->without_terminator(),
