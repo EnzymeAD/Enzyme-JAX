@@ -82,3 +82,40 @@ func.func @may_wrap() -> tensor<64xi1> {
 // CHECK-NEXT: %2 = stablehlo.compare GE, %1, %c_0 : (tensor<64xi8>, tensor<64xi8>) -> tensor<64xi1>
 // CHECK-NEXT: return %2 : tensor<64xi1>
 // CHECK-NEXT: }
+
+// A boolean converts to 0 or 1, so comparing it against 1 or 0 decides
+// nothing (EnzymeAD/Reactant.jl#3859).
+func.func @bool_ge_one(%x: tensor<2xi1>) -> tensor<2xi1> {
+  %one = stablehlo.constant dense<1> : tensor<2xi64>
+  %c = stablehlo.convert %x : (tensor<2xi1>) -> tensor<2xi64>
+  %e = stablehlo.compare GE, %c, %one : (tensor<2xi64>, tensor<2xi64>) -> tensor<2xi1>
+  return %e : tensor<2xi1>
+}
+
+// CHECK-LABEL: func.func @bool_ge_one(%arg0: tensor<2xi1>) -> tensor<2xi1> {
+// CHECK: %[[C:.+]] = stablehlo.convert %arg0
+// CHECK: stablehlo.compare GE, %[[C]]
+
+func.func @bool_gt_zero(%x: tensor<2xi1>) -> tensor<2xi1> {
+  %zero = stablehlo.constant dense<0> : tensor<2xi64>
+  %c = stablehlo.convert %x : (tensor<2xi1>) -> tensor<2xi64>
+  %e = stablehlo.compare GT, %c, %zero : (tensor<2xi64>, tensor<2xi64>) -> tensor<2xi1>
+  return %e : tensor<2xi1>
+}
+
+// CHECK-LABEL: func.func @bool_gt_zero(%arg0: tensor<2xi1>) -> tensor<2xi1> {
+// CHECK: %[[C:.+]] = stablehlo.convert %arg0
+// CHECK: stablehlo.compare GT, %[[C]]
+
+// The range [0, 1] still decides comparisons outside it.
+func.func @bool_le_one(%x: tensor<2xi1>) -> tensor<2xi1> {
+  %one = stablehlo.constant dense<1> : tensor<2xi64>
+  %c = stablehlo.convert %x : (tensor<2xi1>) -> tensor<2xi64>
+  %e = stablehlo.compare LE, %c, %one : (tensor<2xi64>, tensor<2xi64>) -> tensor<2xi1>
+  return %e : tensor<2xi1>
+}
+
+// CHECK-LABEL: func.func @bool_le_one(%arg0: tensor<2xi1>) -> tensor<2xi1> {
+// CHECK-NEXT: %c = stablehlo.constant dense<true> : tensor<2xi1>
+// CHECK-NEXT: return %c : tensor<2xi1>
+// CHECK-NEXT: }
