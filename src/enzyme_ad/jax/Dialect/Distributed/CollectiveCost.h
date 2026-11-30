@@ -124,6 +124,29 @@ enum class PrimitiveKind {
 
 const char *toString(PrimitiveKind kind);
 
+// The algorithm a footprint prices its step with. Kinds that choose between
+// algorithms (N9) record the one chosen; the others have a fixed algorithm.
+enum class FootprintAlgorithm {
+  // All-reduce as recursive-halving reduce-scatter then recursive-doubling
+  // all-gather.
+  HalvingDoubling,
+  // Used by all-reduce, which exchanges the whole payload each round, and by
+  // all-gather.
+  RecursiveDoubling,
+  // Used by reduce-scatter.
+  RecursiveHalving,
+  // All-to-all, one peer per round.
+  PairwiseExchange,
+  // All-to-all in log rounds.
+  Bruck,
+  // Permute: one round of direct sends.
+  DirectSend,
+  // Local slice: nothing moves.
+  Local,
+};
+
+const char *toString(FootprintAlgorithm algorithm);
+
 // A mesh atom a step communicates over. `atom` indexes the axis's atoms as in
 // AtomLabel, so consumers can relate a step to a NormalizedCollective.
 //
@@ -146,6 +169,7 @@ struct StepAtom {
 // One primitive collective with its footprint.
 struct PrimitiveStep {
   PrimitiveKind kind;
+  FootprintAlgorithm algorithm = FootprintAlgorithm::Local;
   // The atoms the step communicates over. Atoms sharing a physical axis
   // count once toward that axis's volume.
   std::vector<StepAtom> atoms;

@@ -35,6 +35,7 @@
 // ALL_REDUCE_HALVING_DOUBLING-NEXT: V: [450000]
 // ALL_REDUCE_HALVING_DOUBLING-NEXT: rho: [1]
 // ALL_REDUCE_HALVING_DOUBLING-NEXT: duration: 18000
+// ALL_REDUCE_HALVING_DOUBLING-NEXT: algorithm: halving-doubling
 
 // n=8, k=3, S=800, small payload so latency dominates (N2, N6, N7).
 // halving+doubling: 6 rounds, V=2*800*7/8=1400, L=5000+6000=11000, duration 11000+1400/50 = 11028
@@ -47,6 +48,7 @@
 // ALL_REDUCE_RECURSIVE_DOUBLING-NEXT: V: [2400]
 // ALL_REDUCE_RECURSIVE_DOUBLING-NEXT: rho: [1]
 // ALL_REDUCE_RECURSIVE_DOUBLING-NEXT: duration: 8048
+// ALL_REDUCE_RECURSIVE_DOUBLING-NEXT: algorithm: recursive-doubling
 
 // n=8, k=3, S=500000, large payload so volume dominates.
 // halving+doubling: 6 rounds, V=2*500000*7/8=875000, L=11000, duration 11000+875000/50 = 28500
@@ -59,6 +61,7 @@
 // ALL_REDUCE_HALVING_DOUBLING_LARGE-NEXT: V: [875000]
 // ALL_REDUCE_HALVING_DOUBLING_LARGE-NEXT: rho: [1]
 // ALL_REDUCE_HALVING_DOUBLING_LARGE-NEXT: duration: 28500
+// ALL_REDUCE_HALVING_DOUBLING_LARGE-NEXT: algorithm: halving-doubling
 
 // Two atoms on the same axis form one group of n=4 (N1: strides do not matter); same numbers as the first all-reduce case: V=450000, L=9000, duration 18000.
 // ALL_REDUCE_TWO_ATOMS_ONE_AXIS: all-reduce
@@ -68,6 +71,7 @@
 // ALL_REDUCE_TWO_ATOMS_ONE_AXIS-NEXT: V: [450000]
 // ALL_REDUCE_TWO_ATOMS_ONE_AXIS-NEXT: rho: [1]
 // ALL_REDUCE_TWO_ATOMS_ONE_AXIS-NEXT: duration: 18000
+// ALL_REDUCE_TWO_ATOMS_ONE_AXIS-NEXT: algorithm: halving-doubling
 
 // n=4, k=2, S=10000 (input), bandwidth 1 on every axis (an explicit slow-link
 // override, independent of the default): V=S*(n-1)/n=7500, payloadOut=S/n=2500,
@@ -80,6 +84,7 @@
 // REDUCE_SCATTER-NEXT: V: [7500, 0]
 // REDUCE_SCATTER-NEXT: rho: [1, 0]
 // REDUCE_SCATTER-NEXT: duration: 14500
+// REDUCE_SCATTER-NEXT: algorithm: recursive-halving
 
 // n=4, k=2, input shard 120000: V=payloadIn*(n-1)=360000 (= payloadOut*(n-1)/n), payloadOut=n*120000=480000, L=5000+2000=7000, duration 7000+360000/50 = 14200 (N1, N2, N3)
 // ALL_GATHER: all-gather
@@ -89,6 +94,7 @@
 // ALL_GATHER-NEXT: V: [360000]
 // ALL_GATHER-NEXT: rho: [1]
 // ALL_GATHER-NEXT: duration: 14200
+// ALL_GATHER-NEXT: algorithm: recursive-doubling
 
 // n=8, k=3, S=100, small payload so latency dominates (N2, N6, N7).
 // pairwise: n-1=7 rounds, V=S*(n-1)/n=87.5, L=5000+7000=12000, duration 12000+87.5/50 = 12002 (rounds to 12002)
@@ -101,6 +107,7 @@
 // ALL_TO_ALL_BRUCK-NEXT: V: [150]
 // ALL_TO_ALL_BRUCK-NEXT: rho: [1]
 // ALL_TO_ALL_BRUCK-NEXT: duration: 8003
+// ALL_TO_ALL_BRUCK-NEXT: algorithm: bruck
 
 // n=8, k=3, S=500000, large payload.
 // pairwise: 7 rounds, V=500000*7/8=437500, L=12000, duration 12000+437500/50 = 20750
@@ -113,6 +120,7 @@
 // ALL_TO_ALL_PAIRWISE-NEXT: V: [437500]
 // ALL_TO_ALL_PAIRWISE-NEXT: rho: [1]
 // ALL_TO_ALL_PAIRWISE-NEXT: duration: 20750
+// ALL_TO_ALL_PAIRWISE-NEXT: algorithm: pairwise-exchange
 
 // n=3, k=ceil(log2 3)=2 (N2), S=200000: both variants take the same 2 rounds
 // (L=5000+2000=7000 either way), so the tie goes entirely to volume.
@@ -125,6 +133,7 @@
 // ALL_TO_ALL_NON_POWER_OF_TWO-NEXT: V: [133333]
 // ALL_TO_ALL_NON_POWER_OF_TWO-NEXT: rho: [1]
 // ALL_TO_ALL_NON_POWER_OF_TWO-NEXT: duration: 9667
+// ALL_TO_ALL_NON_POWER_OF_TWO-NEXT: algorithm: pairwise-exchange
 
 // S=10000, half the devices change digit on each atom, so each axis has a
 // nonzero change fraction: V=[10000, 10000] (N3, a moving device sends its
@@ -138,6 +147,7 @@
 // PERMUTE_TWO_AXES-NEXT: V: [10000, 10000]
 // PERMUTE_TWO_AXES-NEXT: rho: [1, 0.5]
 // PERMUTE_TWO_AXES-NEXT: duration: 17000
+// PERMUTE_TWO_AXES-NEXT: algorithm: direct-send
 
 // n=1, k=0: nothing moves and nothing launches: V=0, L=0, rho=0, duration 0 (both all-reduce candidates tie at 0)
 // GROUP_OF_ONE: all-reduce
@@ -147,6 +157,7 @@
 // GROUP_OF_ONE-NEXT: V: [0]
 // GROUP_OF_ONE-NEXT: rho: [0]
 // GROUP_OF_ONE-NEXT: duration: 0
+// GROUP_OF_ONE-NEXT: algorithm: halving-doubling
 
 // A local slice is free: no volume, no latency, rho=0 (the option pass reports payloadOut = payloadIn)
 // LOCAL_SLICE: local-slice
@@ -156,6 +167,7 @@
 // LOCAL_SLICE-NEXT: V: [0]
 // LOCAL_SLICE-NEXT: rho: [0]
 // LOCAL_SLICE-NEXT: duration: 0
+// LOCAL_SLICE-NEXT: algorithm: local
 
 // A multi-axis all-reduce is not a single step (N1, N4): the collective is a
 // chain of single-axis steps composed elsewhere, so atoms on two axes are

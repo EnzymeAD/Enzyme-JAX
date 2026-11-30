@@ -42,6 +42,26 @@ const char *toString(PrimitiveKind kind) {
   llvm_unreachable("unknown PrimitiveKind");
 }
 
+const char *toString(FootprintAlgorithm algorithm) {
+  switch (algorithm) {
+  case FootprintAlgorithm::HalvingDoubling:
+    return "halving-doubling";
+  case FootprintAlgorithm::RecursiveDoubling:
+    return "recursive-doubling";
+  case FootprintAlgorithm::RecursiveHalving:
+    return "recursive-halving";
+  case FootprintAlgorithm::PairwiseExchange:
+    return "pairwise-exchange";
+  case FootprintAlgorithm::Bruck:
+    return "bruck";
+  case FootprintAlgorithm::DirectSend:
+    return "direct-send";
+  case FootprintAlgorithm::Local:
+    return "local";
+  }
+  llvm_unreachable("unknown FootprintAlgorithm");
+}
+
 namespace {
 
 uint64_t groupSize(const std::vector<StepAtom> &atoms) {
@@ -75,7 +95,7 @@ uint64_t ceilLog2(uint64_t n) {
 // A step over one physical axis moving `volume` bytes per port (N3) in
 // `rounds` rounds (N6). A step that moves nothing (rounds == 0) has no
 // latency.
-PrimitiveStep singleAxisStep(PrimitiveKind kind,
+PrimitiveStep singleAxisStep(PrimitiveKind kind, FootprintAlgorithm algorithm,
                              const std::vector<StepAtom> &atoms,
                              int64_t payloadIn, int64_t payloadOut,
                              double volume, uint64_t rounds,
@@ -89,6 +109,7 @@ PrimitiveStep singleAxisStep(PrimitiveKind kind,
   }
   PrimitiveStep step;
   step.kind = kind;
+  step.algorithm = algorithm;
   step.atoms = atoms;
   step.payloadIn = payloadIn;
   step.payloadOut = payloadOut;
@@ -118,12 +139,12 @@ PrimitiveStep allReduceFootprint(const std::vector<StepAtom> &atoms,
                                  const MeshCostParams &params) {
   uint64_t n = groupSize(atoms);
   uint64_t k = ceilLog2(n);
-  PrimitiveStep halvingDoubling =
-      singleAxisStep(PrimitiveKind::AllReduce, atoms, payload, payload,
-                     2.0 * payload * (n - 1) / n, 2 * k, params);
-  PrimitiveStep recursiveDoubling =
-      singleAxisStep(PrimitiveKind::AllReduce, atoms, payload, payload,
-                     1.0 * payload * k, k, params);
+  PrimitiveStep halvingDoubling = singleAxisStep(
+      PrimitiveKind::AllReduce, FootprintAlgorithm::HalvingDoubling, atoms,
+      payload, payload, 2.0 * payload * (n - 1) / n, 2 * k, params);
+  PrimitiveStep recursiveDoubling = singleAxisStep(
+      PrimitiveKind::AllReduce, FootprintAlgorithm::RecursiveDoubling, atoms,
+      payload, payload, 1.0 * payload * k, k, params);
   return cheaper(halvingDoubling, recursiveDoubling);
 }
 
@@ -132,28 +153,30 @@ PrimitiveStep reduceScatterFootprint(const std::vector<StepAtom> &atoms,
                                      const MeshCostParams &params) {
   uint64_t n = groupSize(atoms);
   assert(payload % n == 0 && "reduce-scatter payload must divide by n");
-  return singleAxisStep(PrimitiveKind::ReduceScatter, atoms, payload,
-                        payload / n, 1.0 * payload * (n - 1) / n, ceilLog2(n),
-                        params);
+  return singleAxisStep(
+      PrimitiveKind::ReduceScatter, FootprintAlgorithm::RecursiveHalving, atoms,
+      payload, payload / n, 1.0 * payload * (n - 1) / n, ceilLog2(n), params);
 }
 
 PrimitiveStep allGatherFootprint(const std::vector<StepAtom> &atoms,
                                  int64_t payload,
                                  const MeshCostParams &params) {
   uint64_t n = groupSize(atoms);
-  return singleAxisStep(PrimitiveKind::AllGather, atoms, payload, payload * n,
-                        1.0 * payload * (n - 1), ceilLog2(n), params);
+  return singleAxisStep(
+      PrimitiveKind::AllGather, FootprintAlgorithm::RecursiveDoubling, atoms,
+      payload, payload * n, 1.0 * payload * (n - 1), ceilLog2(n), params);
 }
 
 PrimitiveStep allToAllFootprint(const std::vector<StepAtom> &atoms,
                                 int64_t payload, const MeshCostParams &params) {
   uint64_t n = groupSize(atoms);
   uint64_t k = ceilLog2(n);
-  PrimitiveStep pairwise =
-      singleAxisStep(PrimitiveKind::AllToAll, atoms, payload, payload,
-                     1.0 * payload * (n - 1) / n, n - 1, params);
-  PrimitiveStep bruck = singleAxisStep(PrimitiveKind::AllToAll, atoms, payload,
-                                       payload, 0.5 * payload * k, k, params);
+  PrimitiveStep pairwise = singleAxisStep(
+      PrimitiveKind::AllToAll, FootprintAlgorithm::PairwiseExchange, atoms,
+      payload, payload, 1.0 * payload * (n - 1) / n, n - 1, params);
+  PrimitiveStep bruck =
+      singleAxisStep(PrimitiveKind::AllToAll, FootprintAlgorithm::Bruck, atoms,
+                     payload, payload, 0.5 * payload * k, k, params);
   return cheaper(pairwise, bruck);
 }
 
@@ -163,6 +186,7 @@ PrimitiveStep permuteFootprint(const std::vector<StepAtom> &atoms,
   assert(changeFraction.size() == atoms.size());
   PrimitiveStep step;
   step.kind = PrimitiveKind::Permute;
+  step.algorithm = FootprintAlgorithm::DirectSend;
   step.atoms = atoms;
   step.payloadIn = payload;
   step.payloadOut = payload;
@@ -201,6 +225,7 @@ PrimitiveStep localSliceFootprint(const std::vector<StepAtom> &atoms,
                                   const MeshCostParams &params) {
   PrimitiveStep step;
   step.kind = PrimitiveKind::LocalSlice;
+  step.algorithm = FootprintAlgorithm::Local;
   step.atoms = atoms;
   step.payloadIn = payloadIn;
   step.payloadOut = payloadOut;

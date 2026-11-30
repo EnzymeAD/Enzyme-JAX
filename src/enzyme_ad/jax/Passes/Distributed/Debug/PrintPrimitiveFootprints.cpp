@@ -91,7 +91,8 @@ struct PrintPrimitiveFootprintsPass
       module.emitError("unknown primitive kind '") << kind << "'";
       return signalPassFailure();
     }
-    module.emitRemark() << describeStep(step);
+    module.emitRemark() << describeStep(step)
+                        << "algorithm: " << toString(step.algorithm);
     markAllAnalysesPreserved();
   }
 };
