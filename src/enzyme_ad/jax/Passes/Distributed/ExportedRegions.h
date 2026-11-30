@@ -170,9 +170,7 @@ bool isBigTicket(const ExportedRegion &region, double threshold);
 //    `module`;
 //  - addScoringPreparationPasses adds the passes that inline every call into
 //    it and simplify the module as a kernel module is simplified (CSE, then
-//    canonicalization with region simplification off). The inliner then drops
-//    the functions nothing calls any more, our export's global wrapper around
-//    the entry among them.
+//    canonicalization with region simplification off).
 // prepareForScoring does both on `copy`, a module no pass is running on.
 void makeScoringEntryPublic(ModuleOp module, func::FuncOp entry);
 void addScoringPreparationPasses(OpPassManager &pipeline);

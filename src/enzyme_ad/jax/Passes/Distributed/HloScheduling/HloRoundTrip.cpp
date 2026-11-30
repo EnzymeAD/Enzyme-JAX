@@ -2,10 +2,13 @@
 
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/SymbolTable.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/ErrorHandling.h"
 
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -27,6 +30,14 @@ constexpr llvm::StringLiteral kTagPrefix = "enzymexla.sched.";
 
 bool isAsyncDone(const xla::HloInstruction *instruction) {
   return instruction->opcode() == xla::HloOpcode::kAsyncDone;
+}
+
+// Stops on a failed XLA call whose input this library built itself, so a
+// failure is a bug here rather than in the program.
+void checkInternal(const absl::Status &status, const Twine &step) {
+  if (!status.ok())
+    llvm::report_fatal_error("can't " + step + ": " +
+                             std::string(status.message()));
 }
 
 } // namespace
@@ -51,21 +62,55 @@ std::optional<unsigned> tagOf(const xla::HloInstruction *instruction) {
   return tag;
 }
 
+bool isPlumbing(const xla::HloInstruction *instruction) {
+  return instruction->opcode() == xla::HloOpcode::kTuple ||
+         instruction->opcode() == xla::HloOpcode::kGetTupleElement;
+}
+
+std::vector<std::optional<size_t>>
+representativeInstructions(size_t tagCount,
+                           ArrayRef<xla::HloInstruction *> sequence) {
+  std::vector<std::optional<size_t>> start(tagCount), result(tagCount),
+      last(tagCount);
+  for (auto [index, instruction] : llvm::enumerate(sequence)) {
+    std::optional<unsigned> tag = tagOf(instruction);
+    if (!tag || isAsyncDone(instruction))
+      continue;
+    assert(*tag < tagCount && "tags index the entry's ops");
+    if (instruction->opcode() == xla::HloOpcode::kAsyncStart)
+      start[*tag] = index;
+    if (!isPlumbing(instruction))
+      result[*tag] = index;
+    last[*tag] = index;
+  }
+  for (size_t tag = 0; tag < tagCount; ++tag)
+    if (!start[tag])
+      start[tag] = result[tag] ? result[tag] : last[tag];
+  return start;
+}
+
 FailureOr<std::unique_ptr<xla::HloModule>> convertToAsyncHlo(func::FuncOp entry,
                                                              unsigned devices) {
   MLIRContext *context = entry.getContext();
-  auto fail = [&](const Twine &step, const absl::Status &status) {
-    return entry.emitError()
-           << "can't " << step << ": " << std::string(status.message());
-  };
 
-  // A module of the entry alone, named main as the exporter's entry, with the
-  // source module's mhlo attributes.
+  // A module of the entry alone, named main (the exporter's entry name), with
+  // the source module's mhlo attributes and the symbols the entry names other
+  // than functions, such as the sdy.mesh a collective's replica groups name.
   ModuleOp source = entry->getParentOfType<ModuleOp>();
   OwningOpRef<ModuleOp> copy = ModuleOp::create(entry.getLoc());
   for (NamedAttribute attribute : source->getAttrs())
     if (attribute.getName().strref().starts_with("mhlo."))
       (*copy)->setAttr(attribute.getName(), attribute.getValue());
+  SymbolTable sourceSymbols(source);
+  llvm::SmallPtrSet<Operation *, 4> copied;
+  if (std::optional<SymbolTable::UseRange> uses =
+          SymbolTable::getSymbolUses(entry.getOperation()))
+    for (const SymbolTable::SymbolUse &use : *uses) {
+      Operation *symbol =
+          sourceSymbols.lookup(use.getSymbolRef().getRootReference());
+      if (symbol && !isa<func::FuncOp>(symbol) && copied.insert(symbol).second)
+        copy->push_back(symbol->clone());
+    }
   func::FuncOp main = entry.clone();
   main.setSymName("main");
   main.setPublic();
@@ -83,21 +128,20 @@ FailureOr<std::unique_ptr<xla::HloModule>> convertToAsyncHlo(func::FuncOp entry,
   options.return_tuple = false;
   if (absl::Status status = mlir::ConvertMlirHloToHlo(*copy, &proto, options);
       !status.ok())
-    return fail("convert the program to HLO", status);
+    return entry.emitError() << "can't convert the program to HLO: "
+                             << std::string(status.message());
   absl::StatusOr<xla::HloModuleConfig> config =
       xla::HloModule::CreateModuleConfigFromProto(proto.hlo_module(),
                                                   xla::DebugOptions());
-  if (!config.ok())
-    return fail("configure the HLO module", config.status());
+  checkInternal(config.status(), "configure the HLO module");
   config->set_replica_count(1);
   config->set_num_partitions(devices);
   absl::StatusOr<std::unique_ptr<xla::HloModule>> module =
       xla::HloModule::CreateFromProto(proto.hlo_module(), *config);
-  if (!module.ok())
-    return fail("build the HLO module", module.status());
+  checkInternal(module.status(), "build the HLO module");
 
-  // As XLA:GPU makes collectives asynchronous: every kind, as generic
-  // async-start/async-done pairs.
+  // Makes every kind of collective an async-start/async-done pair, as XLA:GPU
+  // does.
   xla::AsyncCollectiveCreator::CollectiveCreatorConfig async;
   async.convert_all_reduce = xla::HloPredicateTrue;
   async.convert_all_gather = xla::HloPredicateTrue;
@@ -107,10 +151,9 @@ FailureOr<std::unique_ptr<xla::HloModule>> convertToAsyncHlo(func::FuncOp entry,
   async.convert_reduce_scatter = xla::HloPredicateTrue;
   async.convert_ragged_all_to_all = xla::HloPredicateTrue;
   async.use_generic_async_start_done = true;
-  if (absl::StatusOr<bool> changed =
-          xla::AsyncCollectiveCreator(std::move(async)).Run(module->get());
-      !changed.ok())
-    return fail("make the collectives asynchronous", changed.status());
+  checkInternal(
+      xla::AsyncCollectiveCreator(std::move(async)).Run(module->get()).status(),
+      "make the collectives asynchronous");
   return std::move(*module);
 }
 
@@ -168,7 +211,9 @@ std::vector<xla::HloInstruction *> baseSequence(const xla::HloModule &module,
     key[instruction] = latest;
   }
 
-  // Takes the ready instruction of least key, ties in post order.
+  // Takes the ready instruction of least key, ties in post order. Every
+  // instruction is taken as soon as its operands allow, so exactly the
+  // program's order comes out.
   DenseMap<const xla::HloInstruction *, unsigned> postIndex, waiting;
   for (auto [index, instruction] : llvm::enumerate(postOrder)) {
     postIndex[instruction] = index;
@@ -204,9 +249,8 @@ std::vector<xla::HloInstruction *> baseSequence(const xla::HloModule &module,
   return sequence;
 }
 
-LogicalResult setSchedule(xla::HloModule &module,
-                          ArrayRef<xla::HloInstruction *> entrySequence,
-                          Operation *errorAt) {
+void setSchedule(xla::HloModule &module,
+                 ArrayRef<xla::HloInstruction *> entrySequence) {
   xla::HloSchedule schedule(&module);
   for (xla::HloComputation *computation : module.MakeNonfusionComputations())
     schedule.set_sequence(computation,
@@ -214,49 +258,53 @@ LogicalResult setSchedule(xla::HloModule &module,
                               ? std::vector<xla::HloInstruction *>(
                                     entrySequence.begin(), entrySequence.end())
                               : computation->MakeInstructionPostOrder());
-  if (absl::Status status = module.set_schedule(std::move(schedule));
-      !status.ok())
-    return errorAt->emitError() << "can't schedule the HLO module: "
-                                << std::string(status.message());
-  return success();
+  checkInternal(module.set_schedule(std::move(schedule)),
+                "schedule the HLO module");
 }
 
-FailureOr<unsigned> writeBackOrder(ArrayRef<Operation *> ops,
-                                   ArrayRef<xla::HloInstruction *> sequence) {
+unsigned writeBackOrder(ArrayRef<Operation *> ops,
+                        ArrayRef<xla::HloInstruction *> sequence) {
   assert(!ops.empty() && "an entry with no ops has nothing to order");
   Block &body = *ops.front()->getBlock();
 
-  // Each op's position: its first instruction's, constants before all. The
-  // exporter doesn't tag constants, so they are placed without one.
+  // Each op's position: its representative instruction's, constants before
+  // all. The exporter doesn't tag constants, so they are placed without one.
   constexpr long kFirst = -1;
-  SmallVector<std::optional<long>> position(ops.size());
+  std::vector<std::optional<size_t>> representative =
+      representativeInstructions(ops.size(), sequence);
+  DenseMap<Operation *, unsigned> tagOfOp;
   for (auto [tag, op] : llvm::enumerate(ops))
-    if (op->hasTrait<OpTrait::ConstantLike>())
-      position[tag] = kFirst;
-  DenseMap<unsigned, long> doneAt;
-  for (auto [index, instruction] : llvm::enumerate(sequence)) {
-    std::optional<unsigned> tag = tagOf(instruction);
-    if (!tag)
-      continue;
-    assert(*tag < ops.size() && "tags index the entry's ops");
-    if (!position[*tag])
-      position[*tag] = index;
-    if (isAsyncDone(instruction))
-      doneAt[*tag] = index;
+    tagOfOp[op] = tag;
+  SmallVector<long> position(ops.size());
+  for (auto [tag, op] : llvm::enumerate(ops)) {
+    bool constant = op->hasTrait<OpTrait::ConstantLike>();
+    if (!constant && !representative[tag])
+      llvm::report_fatal_error("the exporter emitted no instruction for " +
+                               op->getName().getStringRef());
+    position[tag] = constant ? kFirst : long(*representative[tag]);
+    // An op that exports as instructions independent of each other may stand
+    // before what its in-block operands' ops stand at; it then takes their
+    // position, and the stable sort below keeps it after them.
+    for (Value operand : op->getOperands())
+      if (Operation *producer = operand.getDefiningOp();
+          producer && producer->getBlock() == &body)
+        position[tag] = std::max(position[tag], position[tagOfOp[producer]]);
   }
-  for (auto [tag, op] : llvm::enumerate(ops))
-    if (!position[tag])
-      return op->emitError() << "the op has no instruction in the program's "
-                                "HLO, so its schedule can't be written back";
+  DenseMap<unsigned, long> doneAt;
+  for (auto [index, instruction] : llvm::enumerate(sequence))
+    if (isAsyncDone(instruction))
+      doneAt[*tagOf(instruction)] = index;
 
   // The collectives whose done the next op doesn't read, by done position.
+  // The next op skips dones, constants, partition_id, other instructions of
+  // the collective itself and instructions that don't stand for their op.
   SmallVector<std::pair<long, unsigned>> barriers;
   for (auto [collective, done] : doneAt) {
     Operation *issued = ops[collective];
     for (size_t index = done + 1; index < sequence.size(); ++index) {
       std::optional<unsigned> tag = tagOf(sequence[index]);
       if (!tag || *tag == unsigned(collective) ||
-          *position[*tag] != long(index) || isProgramLeaf(ops[*tag]))
+          position[*tag] != long(index) || isProgramLeaf(ops[*tag]))
         continue;
       bool reads = llvm::any_of(issued->getUsers(), [&](Operation *user) {
         return body.findAncestorOpInBlock(*user) == ops[*tag];
@@ -275,7 +323,7 @@ FailureOr<unsigned> writeBackOrder(ArrayRef<Operation *> ops,
   };
   SmallVector<Slot> slots;
   for (auto [tag, op] : llvm::enumerate(ops))
-    slots.push_back({*position[tag], op, std::nullopt});
+    slots.push_back({position[tag], op, std::nullopt});
   for (auto [done, collective] : barriers)
     slots.push_back({done, nullptr, collective});
   llvm::stable_sort(slots, [](const Slot &a, const Slot &b) {

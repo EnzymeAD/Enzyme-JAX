@@ -1,8 +1,14 @@
 // RUN: enzymexlamlir-opt --split-input-file --verify-diagnostics --distributed-schedule-exported-program=schedule=identity %s
 // RUN: not enzymexlamlir-opt --split-input-file --distributed-schedule-exported-program=schedule=bogus %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=MODE
+// RUN: not enzymexlamlir-opt --split-input-file --distributed-schedule-exported-program="schedule=identity refine-rounds=0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=REFINE
+// RUN: not enzymexlamlir-opt --split-input-file --distributed-schedule-exported-program="schedule=sync depth-memory-reduction=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=DEPTH
 
 // An unknown schedule is rejected before anything else.
 // MODE: error: unknown schedule 'bogus'
+
+// Options of the latency-hiding scheduler are rejected with another schedule.
+// REFINE: error: refine-rounds applies only to schedule=latency-hiding, not identity
+// DEPTH: error: depth-memory-reduction applies only to schedule=latency-hiding, not sync
 
 // A module without a physical mesh can't be priced, so it isn't scheduled.
 // expected-error @below {{expected exactly one distributed physical mesh in module, found 0}}
@@ -40,4 +46,18 @@ distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_c
 func.func @main(%x: tensor<4096xf32>) -> tensor<4096xf32> {
   %a = arith.addf %x, %x : tensor<4096xf32>
   return %a : tensor<4096xf32>
+}
+
+// -----
+
+// Send and recv are not scheduled.
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9], axis_latencies = [1.0e-6], launch_latency = 5.0e-6, device_flops = 1.0e9, device_mem_bandwidth = 1.0e12}
+
+func.func @main(%x: tensor<4096xf32>) -> tensor<4096xf32> {
+  %t = stablehlo.after_all : !stablehlo.token
+  // expected-error @below {{distributed-schedule-exported-program doesn't support stablehlo.send}}
+  %s = "stablehlo.send"(%x, %t) {channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>, is_host_transfer = false} : (tensor<4096xf32>, !stablehlo.token) -> !stablehlo.token
+  // expected-error @below {{distributed-schedule-exported-program doesn't support stablehlo.recv}}
+  %r:2 = "stablehlo.recv"(%s) {channel_handle = #stablehlo.channel_handle<handle = 2, type = 1>, is_host_transfer = false} : (!stablehlo.token) -> (tensor<4096xf32>, !stablehlo.token)
+  return %r#0 : tensor<4096xf32>
 }

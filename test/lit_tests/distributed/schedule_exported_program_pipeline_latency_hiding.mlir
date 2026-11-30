@@ -3,8 +3,8 @@
 // The scorer before and after the latency-hiding schedule, on a miniature of
 // the pattern Alpa exports: each all-reduce written right before its reader,
 // so as given nothing overlaps. Scheduled, the second exponential runs under
-// the first all-reduce: the overlap drops below the serial time, which the
-// order doesn't change.
+// the first all-reduce: the overlap drops below the serial time, which
+// stays the same.
 
 // CHECK:      "time": {
 // CHECK-NEXT:   "overlap": [[SERIAL:[0-9.e-]+]],

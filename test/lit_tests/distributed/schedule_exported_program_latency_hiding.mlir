@@ -157,15 +157,39 @@ func.func @main(%x: tensor<4096xf32>, %y: tensor<4096xf32>) -> tensor<4096xf32> 
 
 // -----
 
-// The same program within a capacity just above its own peak: the all-reduce
-// is issued only after most of the chain, so the extra buffers are not held.
+// The same program on a device whose capacity barely exceeds the entry's
+// parameters and result (48 KiB): the limit is the program's own peak as
+// given, so the all-reduce is issued only after the chain's add and the extra
+// buffers are not held.
 // CHECK-LABEL: func.func @main
-// CHECK-NEXT:    stablehlo.exponential %arg1
-// CHECK-NEXT:    stablehlo.exponential
-// CHECK-NEXT:    stablehlo.add
-// CHECK-NEXT:    stablehlo.negate %arg0
+// CHECK:         stablehlo.add
+// CHECK:         stablehlo.negate %arg0
 // CHECK-NEXT:    "stablehlo.all_reduce"
 distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9], axis_latencies = [1.0e-6], launch_latency = 5.0e-6, device_flops = 1.0e9, device_mem_bandwidth = 1.0e12, device_memory_capacity = 50000}
+
+func.func @main(%x: tensor<4096xf32>, %y: tensor<4096xf32>) -> tensor<4096xf32> {
+  %e1 = stablehlo.exponential %y : tensor<4096xf32>
+  %e2 = stablehlo.exponential %e1 : tensor<4096xf32>
+  %e3 = stablehlo.add %e1, %e2 : tensor<4096xf32>
+  %e4 = stablehlo.exponential %e3 : tensor<4096xf32>
+  %a = stablehlo.negate %x : tensor<4096xf32>
+  %r = "stablehlo.all_reduce"(%a) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 0>, replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>, use_global_device_ids}> ({
+  ^bb0(%l: tensor<f32>, %m: tensor<f32>):
+    %s = stablehlo.add %l, %m : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<4096xf32>) -> tensor<4096xf32>
+  %c = stablehlo.add %r, %e4 : tensor<4096xf32>
+  return %c : tensor<4096xf32>
+}
+
+// -----
+
+// With room beyond the parameters and result for the early issue's 64 KiB
+// peak, the all-reduce is issued first, as without a capacity.
+// CHECK-LABEL: func.func @main
+// CHECK-NEXT:    stablehlo.negate %arg0
+// CHECK-NEXT:    "stablehlo.all_reduce"
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9], axis_latencies = [1.0e-6], launch_latency = 5.0e-6, device_flops = 1.0e9, device_mem_bandwidth = 1.0e12, device_memory_capacity = 120000}
 
 func.func @main(%x: tensor<4096xf32>, %y: tensor<4096xf32>) -> tensor<4096xf32> {
   %e1 = stablehlo.exponential %y : tensor<4096xf32>

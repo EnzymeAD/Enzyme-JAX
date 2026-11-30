@@ -1299,13 +1299,20 @@ gentbl_cc_library(
 )
 
 # Passes that run XLA's HLO passes on exported programs. Linked into
-# enzymexlamlir-opt only, so that XLADerivatives, and with it the Python
-# extension, doesn't take their XLA dependencies; each pass registers itself.
+# enzymexlamlir-opt only, so that the Python extension (which XLADerivatives
+# feeds) does not pick up their XLA dependencies. Each pass registers itself.
 cc_library(
     name = "HloScheduling",
     srcs = glob(["Passes/Distributed/HloScheduling/*.cpp"]),
     hdrs = glob(["Passes/Distributed/HloScheduling/*.h"]),
-    copts = triton_copts,
+    copts = [
+        "-Werror=implicit-fallthrough",
+        "-Werror=switch",
+        "-Werror=unused-variable",
+        "-Werror=unused-result",
+        "-Werror=unused-but-set-variable",
+        "-Werror=return-type",
+    ],
     deps = [
         ":HloSchedulingPassesIncGen",
         ":XLADerivatives",
@@ -1316,6 +1323,7 @@ cc_library(
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Pass",
         "@stablehlo//:stablehlo_ops",
+        "@xla//xla:shape_util",
         "@xla//xla:xla_proto_cc",
         "@xla//xla/hlo/analysis:alias_info",
         "@xla//xla/hlo/ir:hlo",

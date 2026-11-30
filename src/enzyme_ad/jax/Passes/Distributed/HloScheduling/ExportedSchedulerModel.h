@@ -24,25 +24,26 @@
 //
 //  - Time is in nanoseconds, given to the scheduler as cycles at 1000 per
 //    microsecond.
-//  - Each compute op costs its price on one of its instructions; plumbing,
-//    constants and async starts and dones cost nothing.
+//  - Each compute op costs its price on its representative instruction
+//    (HloRoundTrip.h); its other instructions, plumbing, constants and async
+//    starts and dones cost nothing.
 //  - A collective's start-to-done latency is its chain's time alone on the
 //    scorer's timeline (lns::aloneSeconds per step), and every other edge
 //    has none, as the timeline has no latency between ops.
 //  - Overlap is limited per physical axis: each axis is one scheduler
 //    resource, held from start to done by every collective whose chain moves
-//    data on it, with as many in flight at once as the scorer's timeline
+//    bytes on it, with as many in flight at once as the scorer's timeline
 //    allows on that axis (collectivesInFlightFromPhysicalMesh). A chain on
 //    several axes holds them all, which is cruder than the timeline's
 //    per-step links. XLA's per-kind resources are unused.
 namespace mlir::enzyme::distributed {
 
 // Per tagged op of the entry (HloRoundTrip.h's taggedOps), what its
-// collective costs. Compute ops and leaves have no entry.
+// collective costs. Compute ops and leaves hold 0 and no axes.
 struct CollectiveCosts {
   // Nanoseconds: the chain's time alone.
   std::vector<double> latency;
-  // The physical axes the chain moves data on, rising.
+  // The physical axes the chain moves bytes on, rising.
   std::vector<llvm::SmallVector<unsigned>> axes;
 };
 
@@ -59,13 +60,11 @@ std::vector<double> perOpPrices(llvm::ArrayRef<Operation *> ops,
                                 const CostSetup &setup);
 
 // Per tagged op of `entry` (a prepared entry), its share of its region's
-// price on the mesh's backend once the entry is ordered by `sequence`. The
-// order is written back on a copy of the module, cut into the regions the
-// scorer would read (cutRegions) and priced as the scorer prices them
-// (priceRegions, offsets normalized); each region's latency is then spread
-// over its ops in proportion to their per-op `prices`, evenly where those
-// are all 0. Collectives, constants and partition_id are in no region and
-// keep 0. Fails with the backend's diagnostic.
+// price on the mesh's backend once the entry is ordered by `sequence`,
+// split in proportion to the ops' per-op `prices` (evenly where those are
+// all 0). A region whose price is the sum of its ops' prices keeps them.
+// Collectives, constants and partition_id are in no region and keep 0. Fails
+// with the backend's diagnostic.
 FailureOr<std::vector<double>>
 spreadRegionPrices(func::FuncOp entry,
                    llvm::ArrayRef<xla::HloInstruction *> sequence,
@@ -81,9 +80,9 @@ struct InstructionCosts {
 };
 
 // Spreads per-op `prices` and `collectives` over the entry instructions of
-// `sequence`: each op's price on its first instruction in `sequence` that
-// is not plumbing (a tuple or its element), each collective's latency on its
-// start and its axes on its start and done.
+// `sequence`: each op's price on its representative instruction
+// (representativeInstructions), each collective's latency on its start and
+// its axes on its start and done.
 InstructionCosts
 instructionCosts(llvm::ArrayRef<xla::HloInstruction *> sequence,
                  llvm::ArrayRef<double> prices,
@@ -125,6 +124,13 @@ private:
 // Per physical axis of `mesh`, how many collectives may be in flight on it.
 std::vector<int64_t> axisOverlapLimits(PhysicalMeshOp mesh);
 
+// The bytes of `module`'s entry parameters and result, an aliased result
+// counted once, as XLA:GPU's GetSchedulerMemoryLimit counts them: they are
+// live throughout, and the scheduler's memory peak leaves the parameters out.
+uint64_t
+entryInputOutputBytes(const xla::HloModule &module,
+                      const xla::HloCostAnalysis::ShapeSizeFunction &shapeSize);
+
 // What one run of the scheduler did to the entry computation.
 struct SchedulerRun {
   std::vector<xla::HloInstruction *> sequence;
@@ -134,23 +140,29 @@ struct SchedulerRun {
   double timeAfter = 0;
   int64_t peakBefore = 0;
   int64_t peakAfter = 0;
-  // The memory limit used, and why: "capacity", "as-given peak" (the base
-  // sequence's peak, when above the capacity) or "none" (no capacity).
+  // entryInputOutputBytes of the module.
+  uint64_t inputOutputBytes = 0;
+  // The memory limit used, and why: "capacity" (the capacity less
+  // inputOutputBytes), "as-given peak" (the base sequence's peak, when above
+  // that) or "none" (no capacity).
   std::optional<uint64_t> memoryLimit;
   std::string limitSource;
 };
 
 // Schedules `module`'s entry computation from `base` with the latency-hiding
-// scheduler under `costs`, the per-axis `axisLimits` and, when given, the
-// device's `capacity` raised to the base sequence's own peak. The config is
-// the same for every program: XLA:GPU's aggressive scheduling policies, all
-// else at XLA's defaults. Emits an error on `errorAt` and fails when XLA does.
-FailureOr<SchedulerRun>
-runLatencyHidingScheduler(xla::HloModule &module,
-                          llvm::ArrayRef<xla::HloInstruction *> base,
-                          std::shared_ptr<const InstructionCosts> costs,
-                          std::vector<int64_t> axisLimits,
-                          std::optional<uint64_t> capacity, Operation *errorAt);
+// scheduler under `costs` and the per-axis `axisLimits`. When `capacity` is
+// given, the memory limit is it less the entry's parameters and result
+// (entryInputOutputBytes), raised to the base sequence's own peak. With
+// `depthBasedMemoryReduction`, the scheduler, once over the limit, takes an
+// op that adds no memory, else the deepest op, which tends to unlock the ops
+// that free memory, rather than the op that adds the least
+// (SchedulerConfig::depth_based_memory_pressure_reduction). It may still end
+// above the limit. XLA failing is an internal error.
+SchedulerRun runLatencyHidingScheduler(
+    xla::HloModule &module, llvm::ArrayRef<xla::HloInstruction *> base,
+    std::shared_ptr<const InstructionCosts> costs,
+    std::vector<int64_t> axisLimits, std::optional<uint64_t> capacity,
+    bool depthBasedMemoryReduction);
 
 } // namespace mlir::enzyme::distributed
 

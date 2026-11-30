@@ -3,9 +3,8 @@
 
 include "mlir/Pass/PassBase.td"
 
-// Passes that run XLA's HLO passes on exported programs. They live in their
-// own library, linked into enzymexlamlir-opt only, so that the XLA libraries
-// they need stay out of the Python extension.
+// Passes that run XLA's HLO passes on exported programs (see the
+// HloScheduling library in BUILD for why they live apart).
 
 def ScheduleExportedProgramPass
     : Pass<"distributed-schedule-exported-program", "::mlir::ModuleOp"> {
@@ -23,7 +22,9 @@ def ScheduleExportedProgramPass
     The pass:
       1. prepares the module as the scorer prepares its copy (entry public,
          calls inlined, CSE, canonicalization) and diagnoses what the scorer
-         can't price;
+         can't price, and send and recv, which it can't schedule. Every other
+         function is made private, and the inliner drops those nothing
+         references, so the output holds the entry alone;
       2. converts the entry to HLO, each op tagged so that its instructions
          can be traced back to it, and makes every collective an async
          start/done pair;
@@ -31,40 +32,48 @@ def ScheduleExportedProgramPass
          its collective is, each done just before the collective's first
          reader;
       4. schedules the entry (see schedule below);
-      5. reorders the entry's ops by the schedule, each op at its first
-         instruction and each collective at its start, constants first. Where
-         a done is not directly followed by a reader of its collective, a
-         stablehlo.optimization_barrier on the collective's results is placed
-         at the done and every later use reads the barrier, so the scorer
-         takes the barrier as the first receive.
+      5. reorders the entry's ops by the schedule, each op at the instruction
+         producing its result and each collective at its start, constants
+         first. Where a done is not directly followed by a reader of its
+         collective, a stablehlo.optimization_barrier on the collective's
+         results is placed at the done and every later use reads the
+         barrier, so the scorer takes the barrier as the first receive.
 
     schedule:
       - latency-hiding (default): XLA's LatencyHidingScheduler, with the
         configuration XLA:GPU uses (aggressive scheduling policies), under the
         scorer's cost model:
-          - each compute op costs its per-op roofline price in the first
-            round. Each of the refine-rounds rounds after it:
-              - cuts the previous round's order into the scorer's regions
-                and prices them on the mesh's cost backend as the scorer does;
-              - spreads each region's price over its ops in proportion to
-                their per-op prices;
-              - schedules again from the program's own order;
+          - compute op costs:
+              - round 0: each op's per-op roofline price;
+              - each of the refine-rounds rounds after it: the previous
+                round's order is cut into the scorer's regions, which are
+                priced on the mesh's cost backend as the scorer does, and
+                each region's price is spread over its ops in proportion to
+                their per-op prices. The entry is then scheduled again from
+                the program's own order;
           - a collective's start-to-done latency is its chain's time alone on
             the scorer's timeline, memory traffic included;
-          - each physical axis is one resource, with as many collectives in
-            flight as the timeline allows on it (axis_collectives_in_flight,
-            else the timeline's default);
-          - the memory limit is the mesh's device_memory_capacity, raised to
-            the program's own peak in its given order when that is higher;
-            no limit without a capacity.
+          - each physical axis is one resource, held by the collectives that
+            move bytes on it, with as many in flight as the timeline allows
+            on it (axis_collectives_in_flight, else the timeline's default);
+          - the memory limit is the mesh's device_memory_capacity less the
+            entry's parameters and results (an aliased result once), as
+            XLA:GPU sets it, raised to the program's own peak in its given
+            order when that is higher; no limit without a capacity. The
+            schedule may still exceed the limit, which the report shows.
+            With depth-memory-reduction (off by default), once over the
+            limit the scheduler takes an op that adds no memory, else the
+            deepest op, rather than the op that adds the least (XLA's
+            depth_based_memory_pressure_reduction).
       - identity: no scheduling. The output is the prepared input, op for op.
       - sync: each done right after its start, so every collective is waited
         for where it is issued.
 
     report=<path> writes a JSON report: per round, the scheduler's own
-    estimates of the entry's time and memory peak before and after, and the
-    memory limit and its source; then the collectives whose issue point
-    moved, the barriers written, and the seconds each step took.
+    estimates of the entry's time and memory peak before and after, the
+    entry's parameter and result bytes, the memory limit, its source and
+    whether the schedule's peak exceeds it; then the collectives whose issue
+    point moved, the barriers written, and the seconds each step took.
   }];
   let dependentDialects = [
     "enzyme::distributed::DistributedDialect", "mlir::func::FuncDialect",
@@ -76,8 +85,12 @@ def ScheduleExportedProgramPass
     Option<"schedule", "schedule", "std::string", "\"latency-hiding\"",
            "latency-hiding, identity or sync">,
     Option<"refineRounds", "refine-rounds", "unsigned", "1",
-           "schedule=latency-hiding: rounds under region prices after the "
-           "first, per-op round">,
+           "Extra scheduling rounds after the first, each priced by region "
+           "instead of per op (schedule=latency-hiding only)">,
+    Option<"depthMemoryReduction", "depth-memory-reduction", "bool", "false",
+           "Over the memory limit, take an op adding no memory, else the "
+           "deepest (XLA's depth_based_memory_pressure_reduction; "
+           "schedule=latency-hiding only)">,
     Option<"report", "report", "std::string", "\"\"",
            "Path of a JSON report; empty writes none">,
   ];

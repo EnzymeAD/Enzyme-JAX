@@ -190,3 +190,27 @@ func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
   %b = stablehlo.add %r, %k : tensor<4xf32>
   return %b : tensor<4xf32>
 }
+
+// -----
+
+// Replica groups naming an sdy.mesh by its axes: the mesh goes into the HLO
+// export with the entry.
+// CHECK-LABEL: func.func @main
+// CHECK-NEXT:    %[[A:.*]] = stablehlo.negate %arg0
+// CHECK-NEXT:    %[[R:.*]] = "stablehlo.all_reduce"(%[[A]]) {{.*}}#stablehlo.replica_group_mesh_axes<mesh = @mesh
+// CHECK:         %[[B:.*]] = stablehlo.negate %arg1
+// CHECK-NEXT:    %[[C:.*]] = stablehlo.add %[[R]], %[[B]]
+sdy.mesh @mesh = <["t"=2]>
+distributed.PhysicalMesh @physical device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9], axis_latencies = [1.0e-6], launch_latency = 5.0e-6, device_flops = 1.0e9, device_mem_bandwidth = 1.0e12}
+
+func.func @main(%x: tensor<4096xf32>, %y: tensor<4096xf32>) -> tensor<4096xf32> {
+  %a = stablehlo.negate %x : tensor<4096xf32>
+  %r = "stablehlo.all_reduce"(%a) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 0>, replica_groups = #stablehlo.replica_group_mesh_axes<mesh = @mesh, axes = [#stablehlo.axis_ref<name = "t">]>, use_global_device_ids}> ({
+  ^bb0(%l: tensor<f32>, %m: tensor<f32>):
+    %s = stablehlo.add %l, %m : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<4096xf32>) -> tensor<4096xf32>
+  %b = stablehlo.negate %y : tensor<4096xf32>
+  %c = stablehlo.add %r, %b : tensor<4096xf32>
+  return %c : tensor<4096xf32>
+}

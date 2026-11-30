@@ -3,10 +3,10 @@
 // distributed-score-exported-program prices it in program order. See the
 // pass's description in Passes.td.
 //
-// The pass's steps are those of the description: prepare the entry
-// (ExportedRegions.h), convert it to HLO with async collectives and set its
-// own order as the base schedule (HloRoundTrip.h), schedule it under the
-// scorer's cost model (ExportedSchedulerModel.h), and write the order back.
+// The steps are those of the pass's description, each implemented in the
+// header named there: ExportedRegions.h (prepare), HloRoundTrip.h (HLO
+// conversion, base order, write-back) and ExportedSchedulerModel.h (cost
+// model and scheduler).
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweredCommunication.h"
@@ -20,7 +20,6 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Pass/Pass.h"
 #include "stablehlo/dialect/StablehloOps.h"
-#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
@@ -60,19 +59,22 @@ private:
 };
 
 // The number of collectives `scheduled` issues after a different number of
-// other ops than `base` does.
+// other ops than `base` does, each op placed as writeBackOrder places it.
 size_t movedCollectives(ArrayRef<Operation *> ops,
                         ArrayRef<xla::HloInstruction *> base,
                         ArrayRef<xla::HloInstruction *> scheduled) {
   auto issuePoints = [&](ArrayRef<xla::HloInstruction *> sequence) {
+    std::vector<std::optional<size_t>> representative =
+        representativeInstructions(ops.size(), sequence);
     DenseMap<unsigned, unsigned> issuedAfter;
-    DenseSet<unsigned> placed;
-    for (const xla::HloInstruction *instruction : sequence) {
+    unsigned placed = 0;
+    for (auto [index, instruction] : llvm::enumerate(sequence)) {
       std::optional<unsigned> tag = tagOf(instruction);
-      if (!tag || isProgramLeaf(ops[*tag]) || !placed.insert(*tag).second)
+      if (!tag || representative[*tag] != index || isProgramLeaf(ops[*tag]))
         continue;
       if (isHloCommunication(ops[*tag]))
-        issuedAfter[*tag] = placed.size() - 1;
+        issuedAfter[*tag] = placed;
+      ++placed;
     }
     return issuedAfter;
   };
@@ -97,6 +99,21 @@ LogicalResult writeReport(const llvm::json::Value &report, StringRef path,
   return success();
 }
 
+// Emits an error at each op of `entry` this pass can't schedule: send and
+// recv, which XLA's exporter already makes asynchronous, so they would not
+// get the start and done this pass's cost model and write-back expect.
+LogicalResult diagnoseUnschedulable(func::FuncOp entry) {
+  bool failed = false;
+  entry.walk([&](Operation *op) {
+    if (!isa<stablehlo::SendOp, stablehlo::RecvOp>(op))
+      return;
+    op->emitError() << "distributed-schedule-exported-program doesn't support "
+                    << op->getName();
+    failed = true;
+  });
+  return success(!failed);
+}
+
 struct ScheduleExportedProgramPass
     : public impl::ScheduleExportedProgramPassBase<
           ScheduleExportedProgramPass> {
@@ -115,6 +132,15 @@ struct ScheduleExportedProgramPass
                          << "': expected latency-hiding, identity or sync";
       return signalPassFailure();
     }
+    for (llvm::StringRef option :
+         {refineRounds != 1 ? "refine-rounds" : "",
+          depthMemoryReduction ? "depth-memory-reduction" : ""})
+      if (!option.empty() && *mode != ScheduleMode::LatencyHiding) {
+        module.emitError() << option
+                           << " applies only to schedule=latency-hiding, not "
+                           << schedule;
+        return signalPassFailure();
+      }
     StepClock clock;
     FailureOr<CostSetup> setup = resolveCostSetup(module);
     if (failed(setup))
@@ -127,10 +153,13 @@ struct ScheduleExportedProgramPass
     OpPassManager preparation(ModuleOp::getOperationName());
     addScoringPreparationPasses(preparation);
     if (failed(runPipeline(preparation, module)) ||
-        failed(diagnoseUnpriceable(prepared)))
+        failed(diagnoseUnpriceable(prepared)) ||
+        failed(diagnoseUnschedulable(prepared)))
       return signalPassFailure();
     SmallVector<Operation *> ops = taggedOps(prepared);
     llvm::json::Object reportJson{{"schema", kSchema}, {"schedule", schedule}};
+    // writeBackOrder needs at least one op; an empty entry has nothing to
+    // order.
     if (ops.empty()) {
       if (failed(writeReport(std::move(reportJson), report, module)))
         signalPassFailure();
@@ -147,8 +176,7 @@ struct ScheduleExportedProgramPass
         **hlo, *mode == ScheduleMode::Sync ? DonePlacement::AfterStart
                                            : DonePlacement::BeforeFirstReader);
     // Setting the base as the module's schedule checks that it is one.
-    if (failed(setSchedule(**hlo, base, prepared)))
-      return signalPassFailure();
+    setSchedule(**hlo, base);
     clock.lap("convert");
 
     std::vector<xla::HloInstruction *> sequence = base;
@@ -162,11 +190,9 @@ struct ScheduleExportedProgramPass
           (int64_t)movedCollectives(ops, base, sequence);
     }
 
-    FailureOr<unsigned> barriers = writeBackOrder(ops, sequence);
-    if (failed(barriers))
-      return signalPassFailure();
+    unsigned barriers = writeBackOrder(ops, sequence);
     clock.lap("write_back");
-    reportJson["barriers"] = (int64_t)*barriers;
+    reportJson["barriers"] = (int64_t)barriers;
     reportJson["seconds"] = clock.json();
     if (failed(writeReport(std::move(reportJson), report, module)))
       signalPassFailure();
@@ -192,7 +218,7 @@ private:
     std::vector<double> perOp = perOpPrices(ops, setup);
     llvm::json::Array rounds;
     std::vector<xla::HloInstruction *> sequence;
-    for (unsigned round = 0; round <= refineRounds; ++round) {
+    for (uint64_t round = 0; round <= uint64_t(refineRounds); ++round) {
       std::vector<double> prices = perOp;
       if (round > 0) {
         FailureOr<std::vector<double>> spread =
@@ -203,13 +229,11 @@ private:
       }
       auto costs = std::make_shared<const InstructionCosts>(
           instructionCosts(base, prices, *collectives));
-      FailureOr<SchedulerRun> run = runLatencyHidingScheduler(
+      SchedulerRun run = runLatencyHidingScheduler(
           hlo, base, costs, axisOverlapLimits(setup.mesh), machine.capacity,
-          getOperation());
-      if (failed(run))
-        return failure();
-      sequence = std::move(run->sequence);
-      rounds.push_back(schedulerJson(*run));
+          depthMemoryReduction);
+      sequence = std::move(run.sequence);
+      rounds.push_back(schedulerJson(run));
       clock.lap(round == 0 ? "schedule" : "refine_" + std::to_string(round));
     }
     reportJson["rounds"] = std::move(rounds);
@@ -226,7 +250,10 @@ private:
         {"memory_limit", run.memoryLimit
                              ? llvm::json::Value((int64_t)*run.memoryLimit)
                              : llvm::json::Value(nullptr)},
-        {"memory_limit_source", run.limitSource}};
+        {"memory_limit_source", run.limitSource},
+        {"memory_limit_exceeded",
+         run.memoryLimit && uint64_t(run.peakAfter) > *run.memoryLimit},
+        {"memory_input_output", (int64_t)run.inputOutputBytes}};
   }
 };
 

@@ -335,6 +335,8 @@ void makeScoringEntryPublic(ModuleOp module, func::FuncOp entry) {
                                : SymbolTable::Visibility::Private);
 }
 
+// The inliner also drops the functions nothing calls, our export's global
+// wrapper around the entry among them.
 void addScoringPreparationPasses(OpPassManager &pipeline) {
   pipeline.addPass(createInlinerPass(
       /*opPipelines=*/{}, /*defaultPipelineBuilder=*/[](OpPassManager &) {}));
