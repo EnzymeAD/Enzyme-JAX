@@ -190,7 +190,7 @@ struct CarriedChunk {
 // - the `end` event and a unit's closing event of no time: nothing.
 //
 // Known limits:
-// - terms of guide and sparse plans carry nothing;
+// - terms of sparse plans carry nothing;
 // - lineage breaks at a relayout that cuts digits differently on its two
 //   sides (fixedPlanCarries), so a digit can lose its logical axis inside a
 //   unit and be carried there as private.

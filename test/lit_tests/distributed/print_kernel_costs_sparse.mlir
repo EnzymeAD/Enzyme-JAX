@@ -21,15 +21,15 @@
 
 // key: a first answer is cached under its budget doublings and its source,
 // so a price at two doublings after one at one, and a sparse price after a
-// guide one, are derived again rather than read.
+// fixed one, are derived again rather than read.
 // RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --distributed-print-kernel-costs="unit-plans=sparse unit-budget-doublings=1" --distributed-print-kernel-costs="unit-plans=sparse unit-budget-doublings=2" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=KEY_DOUBLINGS
 // KEY_DOUBLINGS: remark: kernel cost {{[0-9.]+}} slots {{.*}} plan sparse {{[^ ]+}}{{$}}
 // KEY_DOUBLINGS: remark: kernel cost {{[0-9.]+}} slots {{.*}} plan sparse {{[^ ]+}}{{$}}
-// RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --distributed-print-kernel-costs="unit-plans=guide" --distributed-print-kernel-costs="unit-plans=sparse" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=KEY_SOURCE
-// KEY_SOURCE: remark: kernel cost {{[0-9.]+}} slots {{.*}} plan guide level 1
+// RUN: enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --distributed-print-kernel-costs="unit-plans=fixed" --distributed-print-kernel-costs="unit-plans=sparse" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=KEY_SOURCE
+// KEY_SOURCE: remark: kernel cost {{[0-9.]+}} slots {{.*}} plan fixed{{$}}
 // KEY_SOURCE: remark: kernel cost {{[0-9.]+}} slots {{.*}} plan sparse {{[^ ]+}}{{$}}
 
-// below_tile: negative budget doublings refuse the unit, as under guide.
+// below_tile: negative budget doublings refuse the unit.
 // RUN: not enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --distributed-print-kernel-costs="unit-plans=sparse unit-budget-doublings=-1" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BELOW_TILE
 // BELOW_TILE: error: kernel can't be priced: the unit's budget of 2^-1 times its unreplicated tile fits no layout
 

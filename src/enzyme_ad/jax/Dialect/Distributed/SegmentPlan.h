@@ -1,7 +1,6 @@
 #ifndef ENZYME_AD_JAX_DIALECT_DISTRIBUTED_SEGMENT_PLAN_H
 #define ENZYME_AD_JAX_DIALECT_DISTRIBUTED_SEGMENT_PLAN_H
 
-#include "FlatPlan.h"
 #include "GeneralPlan.h"
 
 #include <string>
@@ -189,8 +188,7 @@ parseSegmentPlan(StringRef text, const Skeleton *skeleton,
                  function_ref<InFlightDiagnostic()> emitError);
 
 // A segment plan placed for the manifest: its terms laid out as lowerPlan
-// reads them, and its end relayouts as (from, to) pairs, as PlacedFlatPlan has
-// them.
+// reads them, and its end relayouts as (from, to) pairs.
 //
 // The terms, and the lowering ops of all but the dfts, are ops of the
 // skeleton's derivation IR, which `materialized.derivationIR` does not own
@@ -216,42 +214,6 @@ struct PlacedSegmentPlan {
 FailureOr<PlacedSegmentPlan> placeSegmentPlan(const DerivationUnit &unit,
                                               const Skeleton &skeleton,
                                               const SegmentPlan &plan);
-
-// A flat plan as a segment plan.
-struct FlatPlanConversion {
-  DerivationUnit unit;
-  Skeleton skeleton;
-  SegmentPlan plan;
-  // The flat plan's position each plan digit is on, where it is one
-  // (FlatPlanShape::positionAtoms).
-  DenseMap<PlanDigit, Position> positionOf;
-  // Per tensor node, how the flat plan holds it (holdingAt), on the general
-  // plan's digits.
-  SmallVector<Holding> flatHoldings;
-};
-
-// `plan`, which materializeFlatPlan accepts, as a segment plan of the general
-// unit of `flatUnit`'s op: the block derivation of its run ends, as
-// buildFlatPlanShape nests it, with each run's segment holding the stars of
-// the run's layout positions. Fails, with an error at the unit's op, when
-// the general unit or skeleton does (getDerivationUnit, buildSkeleton).
-//
-// Takes the context's DerivationCache, so the caller must not hold it.
-FailureOr<FlatPlanConversion> fromFlatPlan(const FlatPlanUnit &flatUnit,
-                                           const FlatPlan &plan);
-
-// Checks `converted` against `placed`, the flat plan it was converted from
-// as materializeFlatPlan places it: every tensor node's holding, plan digit by
-// plan digit, and both ends. Fails, with an error at the unit's op naming the
-// first difference.
-//
-// Holdings are compared instead of term assignments because the two layouts of
-// a term's tensor differ in batch order: a flat plan puts the unit's batch
-// after the term's own batch, one dimension per batch dimension, while
-// assignGeneralTerm gives each batch digit its own dimension in the tensor's
-// digit order.
-LogicalResult checkFlatPlanAgreement(const FlatPlanConversion &converted,
-                                     const PlacedFlatPlan &placed);
 
 } // namespace mlir::enzyme::distributed
 

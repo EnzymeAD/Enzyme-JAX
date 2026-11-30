@@ -1,5 +1,5 @@
-// RUN: enzymexlamlir-opt --split-input-file "--distributed-print-sparse-derivation=check=true atom-key=check reference=solve" %s 2>&1 >/dev/null | FileCheck %s
-// RUN: enzymexlamlir-opt --split-input-file "--distributed-print-sparse-derivation=tile-doublings=0 check=true atom-key=check reference=solve" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=TILE
+// RUN: enzymexlamlir-opt --split-input-file "--distributed-print-sparse-derivation=check=true atom-key=check" %s 2>&1 >/dev/null | FileCheck %s
+// RUN: enzymexlamlir-opt --split-input-file "--distributed-print-sparse-derivation=tile-doublings=0 check=true atom-key=check" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=TILE
 // RUN: enzymexlamlir-opt --split-input-file "--distributed-print-sparse-derivation=max-bytes=2048 check=true" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=BYTES
 // RUN: enzymexlamlir-opt --split-input-file "--distributed-print-sparse-derivation=max-bytes=1" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=REFUSED
 // RUN: enzymexlamlir-opt --split-input-file "--distributed-print-sparse-derivation=max-table=1 tile-doublings=1" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=GUARD
@@ -10,10 +10,8 @@
 // errors unless each answer re-prices from its text on a fresh ledger to its
 // price within the budget (`re-price agrees`), and each descended skeleton's
 // price is at most its default plan's. Under check=true every min-sum below
-// 50,000 labelings must match enumeration; under reference=solve a dft
-// answer of a flat plan's shape may not be below the exact flat-plan
-// optimum at the same budget. A budget no plan fits (max-bytes=1) refuses
-// every unit.
+// 50,000 labelings must match enumeration. A budget no plan fits
+// (max-bytes=1) refuses every unit.
 
 // A 64-point fft unit on a 2x2 mesh with two links, unbudgeted and at its
 // unreplicated tile.
@@ -23,12 +21,10 @@
 // CHECK-SAME: source first
 // CHECK: min-sum checks {{[1-9]}}
 // CHECK-NEXT: re-price agrees
-// CHECK-NEXT: {{at or above the exact optimum|outside the flat plans}}
 // TILE-LABEL: sparse derivation: unit 0
 // TILE: budget: max bytes
 // TILE: answer: {{.*}} price
 // TILE: re-price agrees
-// TILE-NEXT: {{at or above the exact optimum|outside the flat plans}}
 // BYTES: re-price agrees
 // REFUSED: answer: refused
 
@@ -91,7 +87,6 @@ func.func @dft_answer_repriced(%x: tensor<1xcomplex<f32>>) -> tensor<1xcomplex<f
 // CHECK-NEXT: memoized
 // CHECK: work: plans priced 0 term lowerings 0
 // CHECK-NEXT: re-price agrees
-// CHECK-NEXT: {{at or above the exact optimum|outside the flat plans}}
 // TILE: sparse derivation: unit 1
 // TILE-NEXT: budget
 // TILE-NEXT: memoized
@@ -164,7 +159,6 @@ func.func @swap_minor_digit_first(%x: tensor<1xcomplex<f32>>) -> tensor<1xcomple
 // CHECK: sparse derivation: unit 0
 // CHECK: skeleton {{[0-9]+}}: b1-break(
 // CHECK: re-price agrees
-// CHECK-NEXT: no exact reference
 // BYTES: re-price agrees
 // REFUSED: answer: refused
 

@@ -101,8 +101,8 @@ struct KernelEvent {
   // throughout.
   double seconds;
   // The kernel's per-device operand and result bytes. A unit's dft and
-  // twiddle terms, or a guide plan's runs, are each charged the whole unit
-  // kernel's; a piece of a communicating term or term kernel its own run's.
+  // twiddle terms are each charged the whole unit kernel's; a piece of a
+  // communicating term or term kernel its own run's.
   double touchedBytes;
   // The events whose outputs it reads, in its step's input order; none for
   // program inputs.
@@ -214,18 +214,18 @@ double roundsOnAxis(const Machine &machine, const CommEvent &comm,
 
 // The events `parts` force when run in `order`. `parts` are the parts of the
 // program `order` was built from, read as leafParts reads them, with units
-// priced under a fixed, guide or sparse plan, and `machine` is built from the
-// same module. Each kernel and edge step expands as follows:
+// priced under a fixed or sparse plan, and `machine` is built from the same
+// module. Each kernel and edge step expands as follows:
 //  - a kernel: one kernel event, except a term kernel whose term communicates
 //    (KernelCost::pieces): its pieces as a unit's kind term's below, with no
 //    term. Each piece waits only on the operands it reads, and each result
 //    is read after its own output's events;
-//  - a unit: its plan's terms in order, kind terms (a guide plan's runs) as
-//    kernel events except as below, and relayout terms as their plans' steps.
-//    Under a fixed or guide plan each term reads the one before; under a sparse
-//    plan each reads the operands and earlier terms it names
-//    (CostCache::UnitEntry::Term::reads), and a unit with several unread
-//    terms ends in a kernel event of no time reading them;
+//  - a unit: its plan's terms in order, kind terms as kernel events except as
+//    below, and relayout terms as their plans' steps. Under a fixed plan each
+//    term reads the one before; under a sparse plan each reads the operands
+//    and earlier terms it names (CostCache::UnitEntry::Term::reads), and a
+//    unit with several unread terms ends in a kernel event of no time reading
+//    them;
 //  - within a unit, a kind term whose recorded cut
 //    (CostCache::UnitEntry::Term::cut) holds a collective: its pieces in
 //    emission order, runs as kernel events and collectives as their plans'
@@ -234,7 +234,7 @@ double roundsOnAxis(const Machine &machine, const CommEvent &comm,
 //    A piece waits on what it reads: the term's inputs for a term input, an
 //    earlier piece's events for its result, nothing for the partition id or
 //    a copied op. Alone, the term's events take its price up to each step's
-//    rounding. The search's estimates (OpEstimate) and charges see the term
+//    rounding. The search's estimates (OpEstimate) see the term
 //    as one term at the sum of its pieces' prices;
 //  - an edge with a collective part: its plan's steps in chain order;
 //  - an edge without one, an identity: nothing; its readers read its input;

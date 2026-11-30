@@ -160,6 +160,10 @@ FailureOr<CanonicalString> contractString(Operation *op,
 // plan on this, so a held digit rides atoms of any prime extent.
 TermAssignment refineToPrimeMesh(const TermAssignment &contract);
 
+// `contract`, whose mesh is prime (refineToPrimeMesh), with every digit cut
+// into its primes, major-first. Held digits stay whole.
+TermAssignment refineToPrimeDigits(const TermAssignment &contract);
+
 // Warns, once per unit and digit, that `contract` has a mesh digit whose extent
 // is not a power of two: plans split it into nondecreasing primes (a mixed
 // radix is not supported). Every plan source that reads a unit's contract warns

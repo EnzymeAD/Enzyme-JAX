@@ -1274,8 +1274,7 @@ FailureOr<KernelCost> ChunkPricer::queryKernelChunk(const Event &event,
   ErrorCollector errors(context, "the term's chunk can't be lowered");
   FailureOr<double> latency = query.lowerTerm(
       *entry, plan.loweringOps[term], chunked, /*dumpStem=*/"chunk-term",
-      /*parts=*/nullptr, /*kernelTextKeys=*/nullptr, /*recordedCut=*/nullptr,
-      **chunkMesh);
+      /*parts=*/nullptr, /*recordedCut=*/nullptr, **chunkMesh);
   if (failed(latency))
     return KernelCost{std::nullopt, errors.str(), /*cached=*/false};
   return KernelCost{*latency, "", /*cached=*/false};
@@ -1321,10 +1320,9 @@ ChunkPricer::replanCollectiveChunk(const Event &event,
   // digit indices stay valid.
   TermAssignment chunked =
       chunkTermAssignment(whole, std::get<TermChunk>(chunk.source), chunkAxis);
-  FailureOr<std::optional<NormalizedCollective>> form =
-      collectiveFromLayouts(**chunkMesh, chunked.mesh, chunked.inputs.front(),
-                            chunked.outputs.front(), elementType, op->getLoc(),
-                            reduction, query.getScratchVerification());
+  FailureOr<std::optional<NormalizedCollective>> form = collectiveFromLayouts(
+      **chunkMesh, chunked.mesh, chunked.inputs.front(),
+      chunked.outputs.front(), elementType, op->getLoc(), reduction);
   if (failed(form))
     return failure();
   assert(*form && "a collective that moves data moves it at a chunk too");

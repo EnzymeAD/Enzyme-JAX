@@ -3,7 +3,6 @@
 
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
-#include "src/enzyme_ad/jax/Passes/Distributed/LnsCharges.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMoves.h"
@@ -14,11 +13,9 @@
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/ADT/StringRef.h"
 
 #include <cstdint>
 #include <limits>
-#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -39,16 +36,10 @@
 //   time saved counts only on the parent's critical steps, and the
 //   communication they add counts on every step, each event timed alone (no
 //   pipelining hides any of it).
-// - Units under UnitPlans::Guide. A derivation unit is read from the charge
-//   store (LnsCharges.h) at the plan's first-fit binding: its kernel, and each
-//   mask digit's charge on the link of the group bound to that digit's mesh
-//   digit, or on the mesh digit's own link when no group is. A unit the store
-//   finds unreadable before or after the addition contributes nothing, as
-//   every unit does under UnitEstimates::None: the rollout judges it.
-// - Units under UnitPlans::Fixed or Sparse. A derivation unit is read through
-//   the median part cache as any kernel is: under Sparse, the median query's
-//   archive answers each mask it meets once, its first answer computed on a
-//   miss, and the part cache keeps it per placement.
+// - Units. A derivation unit is read through the median part cache as any
+//   kernel is: under UnitPlans::Sparse, the median query's archive answers
+//   each mask it meets once, its first answer computed on a miss, and the part
+//   cache keeps it per placement.
 // - Unpriceable. An op whose part can't be priced (a rejected kernel, a unit
 //   its fixed plan refuses or whose read fails, an unplannable
 //   collective) makes the gain -inf, so a repair never picks it, without
@@ -56,8 +47,7 @@
 //
 // The median part cache is the only memo of parts: a part per op and
 // placement is already its entry, and turning one into nanoseconds costs about
-// as much as hashing a key would. Units under the guide have a memo of their
-// own, UnitChargeCache, which holds link-free charges rather than seconds.
+// as much as hashing a key would.
 namespace mlir::enzyme::distributed::lns {
 
 // How many gains the estimators computed, and how many of those were
@@ -65,78 +55,6 @@ namespace mlir::enzyme::distributed::lns {
 struct EstimateCounts {
   unsigned gains = 0;
   unsigned unpriceable = 0;
-};
-
-// How the gain estimate prices derivation units under UnitPlans::Guide.
-enum class UnitEstimates {
-  // From the charge store, at the plan's first-fit binding and the links its
-  // groups are assumed to get.
-  Charges,
-  // Not at all: a unit contributes nothing to a gain.
-  None,
-};
-
-// "charges" or "none"; nullopt for any other text.
-std::optional<UnitEstimates> parseUnitEstimates(llvm::StringRef text);
-
-// Each derivation unit's charges (ChargeStore::read) per placement of its key
-// axes (OpAxes::kernels), for the life of one search or print.
-//
-// A unit's contract is read from its slots alone, which are a function of the
-// placement of its key axes (the part cache's key rule), so an entry is exact.
-// A miss reads the contract as KernelCostQuery::priceUnit does, refines it to a
-// flat-plan unit and reads that from the store. The store's answer is stored,
-// an unreadable unit's included; a read that fails is not. In on mode, in
-// builds with assertions, a miss reads a view holding only the kernel's key
-// axes. Under PartCacheMode::Check every hit is also read fresh and compared
-// field by field; under PartCacheMode::Off nothing is stored.
-class UnitChargeCache {
-public:
-  // `prepared`, `program` and `axes` must outlive the cache.
-  UnitChargeCache(const PreparedProgram &prepared, const DigitProgram &program,
-                  const OpAxes &axes, PartCacheMode mode);
-
-  // The charges of unit kernel `index` at `placement`, read through `store`.
-  // `view` gives the leaf bindings and is called only on a miss, in off mode
-  // and for check mode's fresh read. Points to none when the store finds the
-  // unit unreadable (ChargeStore::read). Null when the unit can't be read,
-  // with its errors emitted: its slots or contract can't be read,
-  // getFlatPlanUnit refuses the contract, or the store can't read the unit.
-  // Fails, emitting nothing, only on a check-mode difference, which
-  // checkFailure() then names. The result lives as long as the cache, or, in
-  // off mode, until the next read.
-  FailureOr<const std::optional<UnitCharges> *>
-  read(size_t index, const Placement &placement, ChargeStore &store,
-       PartCache::ViewGetter view);
-
-  // Reads answered from the cache.
-  uint64_t getHits() const { return hits; }
-  // Answers stored, one per unit and placement the store has read, an
-  // unreadable unit's included.
-  uint64_t getEntries() const {
-    uint64_t stored = 0;
-    for (const auto &unitEntries : entries)
-      stored += unitEntries.size();
-    return stored;
-  }
-  // Why the last read failed, when a check-mode hit differed from its fresh
-  // read.
-  const std::optional<std::string> &checkFailure() const {
-    return lastCheckFailure;
-  }
-
-private:
-  const PreparedProgram &prepared;
-  const DigitProgram &program;
-  const OpAxes &axes;
-  PartCacheMode mode;
-  // Per PreparedProgram kernel; empty for a kernel that isn't a unit. A
-  // std::map, so stored charges never move.
-  std::vector<std::map<PlacementKey, std::optional<UnitCharges>>> entries;
-  // The last off-mode read.
-  std::optional<UnitCharges> scratch;
-  uint64_t hits = 0;
-  std::optional<std::string> lastCheckFailure;
 };
 
 // What an estimate reads, all alive for as long as the estimators reading it.
@@ -151,32 +69,19 @@ struct EstimateSources {
   PartCache &median;
   // The factors leaf bindings are written with.
   LeafFactors &factors;
-  // How the search prices units: under UnitPlans::Fixed or Sparse a unit is
-  // read through `median`, under UnitPlans::Guide through `unitCharges`, or
-  // not at all without one.
-  UnitPlans units;
   // Where every gain computed (GainEstimator::terms) is counted; null counts
   // nothing.
   EstimateCounts *counts = nullptr;
-  // Under UnitPlans::Guide with UnitEstimates::Charges, the store units are
-  // read from and the memo of its reads; both null otherwise, and then a
-  // unit contributes nothing.
-  ChargeStore *charges = nullptr;
-  UnitChargeCache *unitCharges = nullptr;
 };
 
 // One op's estimated time per occurrence, in nanoseconds.
 struct OpEstimate {
-  // The kernel's time; a fixed or sparse plan's non-relayout terms, a guide
-  // unit's charge-store kernel. 0 for an edge.
+  // The kernel's time; a fixed or sparse plan's non-relayout terms. 0 for an
+  // edge.
   double kernel;
   // The communication events the op's part expands to (an edge's steps, a
-  // fixed or sparse plan's relayout terms' steps), each timed alone; a guide
-  // unit's charges (ChargeStore::exposed).
+  // fixed or sparse plan's relayout terms' steps), each timed alone.
   double exposed;
-  // False for a guide unit the charge store finds unreadable, which has no
-  // estimate and so no part in a gain.
-  bool known = true;
 };
 
 // The parts of one gain.
@@ -196,9 +101,9 @@ struct GainTerms {
 
 // The gain of adding one digit to one group of a draft.
 //
-// Failure means only a part-cache=check difference, in the median part cache
-// or the unit charge cache, which checkFailure() then names; nothing is
-// emitted. Read errors are collected, and make an op unpriceable.
+// Failure means only a part-cache=check difference in the median part cache,
+// which checkFailure() then names; nothing is emitted. Read errors are
+// collected, and make an op unpriceable.
 class GainEstimator {
 public:
   // `criticalSteps` holds one entry per ProgramOrder step
@@ -233,8 +138,6 @@ public:
   const Draft &getDraft() const { return draft; }
   // Why the last failed estimate failed.
   const std::optional<std::string> &checkFailure() const {
-    if (sources.unitCharges && sources.unitCharges->checkFailure())
-      return sources.unitCharges->checkFailure();
     return sources.median.checkFailure();
   }
 
@@ -248,15 +151,9 @@ private:
   // terms() without counting it.
   FailureOr<GainTerms> uncountedTerms(Digit digit, unsigned group);
   FailureOr<Estimate> kernelEstimate(size_t index, PlanRead &read);
-  // A derivation unit's estimate. Under UnitPlans::Fixed or Sparse it is read
-  // as any kernel is, its terms and relayouts summed. Under UnitPlans::Guide
-  // it is read from the charge store (guideUnitEstimate), or is {0, 0}
-  // without one: reading it through the median part cache would build a mask
-  // frontier per hypothetical mask.
+  // A derivation unit's estimate: read as any kernel is, its terms and
+  // relayouts summed.
   FailureOr<Estimate> unitEstimate(size_t index, PlanRead &read);
-  // The charge store's kernel and exposed time of the unit at the plan's
-  // first-fit binding, each mask digit on meshDigitLink.
-  FailureOr<Estimate> guideUnitEstimate(size_t index, PlanRead &read);
   FailureOr<Estimate> edgeEstimate(size_t index, PlanRead &read);
   // The draft's estimate of an op, read once.
   FailureOr<Estimate> kernelBefore(size_t index);
@@ -272,10 +169,6 @@ private:
   // a step moving on one physical axis; a step moving on several sums its
   // axes' transfers where aloneSeconds takes the longest.
   double commSeconds(const CommEvent &comm,
-                     llvm::ArrayRef<unsigned> binding) const;
-  // The link assumed for mesh digit `meshDigit` under `binding`: linkOf the
-  // group bound to it, else the mesh digit's own link.
-  Link meshDigitLink(unsigned meshDigit,
                      llvm::ArrayRef<unsigned> binding) const;
   // How many of kernel `index`'s steps are critical.
   unsigned criticalCount(size_t index) const;

@@ -7,7 +7,6 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ChunkClasses.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
-#include "src/enzyme_ad/jax/Passes/Distributed/PathSolver.h"
 
 namespace mlir::enzyme::distributed {
 
@@ -70,9 +69,6 @@ std::string planText(const CostCache::UnitEntry &unit) {
     return " plan fixed";
   case CostCache::UnitEntry::Source::Explored:
     return " plan explored";
-  case CostCache::UnitEntry::Source::Guide:
-    return " plan guide level " + std::to_string(*unit.level) + " " +
-           lns::formatPlan(*unit.flatPlan);
   case CostCache::UnitEntry::Source::Sparse:
     return " plan sparse " + *unit.segmentPlan;
   }
@@ -87,16 +83,14 @@ struct PrintKernelCostsPass
     std::optional<UnitPlans> source = parseUnitPlans(unitPlans);
     if (!source) {
       getOperation().emitError() << "unknown unit-plans '" << unitPlans
-                                 << "' (known: fixed, explored, guide, sparse)";
+                                 << "' (known: fixed, explored, sparse)";
       return signalPassFailure();
     }
-    // Solve mode: no frontiers, no archive.
-    GuideUnitOptions guide{unitBudgetDoublings, finishLevel};
+    // Solve mode: no archive.
     SparseUnitOptions sparse{unitBudgetDoublings};
     std::optional<std::string> optionsError =
-        *source == UnitPlans::Guide    ? guideUnitOptionsError(guide)
-        : *source == UnitPlans::Sparse ? sparseUnitOptionsError(sparse)
-                                       : std::nullopt;
+        *source == UnitPlans::Sparse ? sparseUnitOptionsError(sparse)
+                                     : std::nullopt;
     if (optionsError) {
       getOperation().emitError() << *optionsError;
       return signalPassFailure();
@@ -111,7 +105,7 @@ struct PrintKernelCostsPass
       return signalPassFailure();
 
     KernelCostQuery query(*setup, dumpKernelModulesTo, *source, checkUnitPrices,
-                          guide, sparse);
+                          sparse);
     bool ok = true;
     for (DistributedKernelOp kernel : kernels) {
       FailureOr<KernelReading> reading = meshFromKernel(kernel);

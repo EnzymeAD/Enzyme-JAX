@@ -2,7 +2,6 @@
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/NormalizedCollective.h"
-#include "src/enzyme_ad/jax/Passes/Distributed/PathSolver.h"
 
 #include "llvm/ADT/DenseMap.h"
 
@@ -426,14 +425,12 @@ AtomKey relayoutAtomKey(const TensorAssignment &from,
 }
 
 MaskKey maskKey(StringRef operatorShape, const TermMesh &termMesh,
-                ArrayRef<MaskDigitCell> cells, ArrayRef<FrozenBatchDigit> batch,
-                const LinkClasses &linkClasses, const AtomKeyOptions &options) {
-  // Per mesh digit, its mask cell or batch place, by index.
-  llvm::DenseMap<size_t, size_t> cellOf, batchOf;
+                ArrayRef<MaskDigitCell> cells, const LinkClasses &linkClasses,
+                const AtomKeyOptions &options) {
+  // Per mesh digit, its mask cell, by index.
+  llvm::DenseMap<size_t, size_t> cellOf;
   for (auto [index, cell] : llvm::enumerate(cells))
     cellOf[cell.meshDigit] = index;
-  for (auto [index, frozen] : llvm::enumerate(batch))
-    batchOf[frozen.meshDigit] = index;
 
   auto encode = [&](ArrayRef<size_t> order, std::vector<int64_t> &records) {
     for (size_t meshDigit : order) {
@@ -443,11 +440,6 @@ MaskKey maskKey(StringRef operatorShape, const TermMesh &termMesh,
         llvm::append_range(records,
                            ArrayRef<int64_t>{1, mask.input.value_or(-1),
                                              mask.output.value_or(-1)});
-      } else if (auto frozen = batchOf.find(meshDigit);
-                 frozen != batchOf.end()) {
-        DigitPlace place = batch[frozen->second].place;
-        llvm::append_range(records,
-                           ArrayRef<int64_t>{2, place.dimension, place.digit});
       } else {
         records.push_back(0);
       }
@@ -467,30 +459,6 @@ MaskKey maskKey(StringRef operatorShape, const TermMesh &termMesh,
   assert(key.slotOf.size() == cells.size() &&
          "every mask digit has extent 2 or more");
   return key;
-}
-
-void DenseKeyCounters::termPriced(AtomKey signature, double latency) {
-  auto [kept, inserted] =
-      termSignatures.try_emplace(std::move(signature), latency);
-  if (!inserted && !pricesAgree(kept->second, latency))
-    ++termConflicts;
-}
-
-void DenseKeyCounters::relayoutPriced(size_t setting, AtomKey key,
-                                      double price) {
-  relayoutForms.emplace(setting, key.form);
-  auto [kept, inserted] =
-      relayoutAtoms.try_emplace({setting, std::move(key)}, price);
-  if (!inserted && !pricesAgree(kept->second, price))
-    ++relayoutConflicts;
-}
-
-size_t DenseKeyCounters::settingIndex(const std::string &paramsKey) {
-  auto found = llvm::find(settings, paramsKey);
-  if (found != settings.end())
-    return found - settings.begin();
-  settings.push_back(paramsKey);
-  return settings.size() - 1;
 }
 
 } // namespace mlir::enzyme::distributed::lns

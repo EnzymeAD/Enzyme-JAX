@@ -16,12 +16,13 @@
 // DERIVE-NOT: error
 
 // below_tile: a budget below the unit's tile refuses it, an error at the
-// unit, as under guide.
+// unit, also through distributed-search-lowering-pipeline, which forwards
+// unit-budget-doublings.
 // RUN: not enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --distributed-manifest-units="unit-plans=sparse unit-budget-doublings=-1" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BELOW_TILE
+// RUN: not enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --distributed-search-lowering-pipeline="unit-plans=sparse unit-budget-doublings=-1" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BELOW_TILE
 // BELOW_TILE: error: distributed-manifest-units: the unit's budget of 2^-1 times its unreplicated tile fits no layout (unit-budget-doublings=-1)
 
-// Out-of-range budget doublings are an error before any unit is looked at,
-// as under guide.
+// Out-of-range budget doublings are an error before any unit is looked at.
 // RUN: not enzymexlamlir-opt --split-input-file --distributed-manifest-units="unit-plans=sparse unit-budget-doublings=63" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=DOUBLINGS
 // DOUBLINGS: error: distributed-manifest-units: unit-budget-doublings 63 is outside -62 to 62
 

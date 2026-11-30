@@ -1,23 +1,13 @@
-// RUN: enzymexlamlir-opt --verify-each --distributed-manifest-units="flat-plan=6:-,-,-,-" --distributed-search-lowering-pipeline %s > %t.decline.flat
 // RUN: enzymexlamlir-opt --verify-each "--distributed-manifest-units=segment-plan=base|-,-,-,-" --distributed-search-lowering-pipeline %s > %t.decline.segment
-// RUN: diff %t.decline.flat %t.decline.segment
 // RUN: FileCheck %s --check-prefix=DECLINE --implicit-check-not=distributed.Term --implicit-check-not=distributed.DistributedKernel --implicit-check-not=distributed.Collective < %t.decline.segment
-// RUN: enzymexlamlir-opt --verify-each --distributed-manifest-units="flat-plan=2:2,3,4,5;6:-,-,-,-" %s > %t.gather.manifest.flat
-// RUN: enzymexlamlir-opt --verify-each "--distributed-manifest-units=segment-plan=block:1,base,base,base,base|1,7,12,15;-,-,-,-" %s > %t.gather.manifest.segment
-// RUN: diff %t.gather.manifest.flat %t.gather.manifest.segment
 // RUN: enzymexlamlir-opt --verify-each "--distributed-manifest-units=segment-plan=block:1,base,base,base,base|1,7,12,15;-,-,-,-" --distributed-search-lowering-pipeline %s | FileCheck %s --check-prefix=GATHER --implicit-check-not=distributed.Term --implicit-check-not=distributed.DistributedKernel --implicit-check-not=distributed.Collective
 
-// Segment plans converted from the flat plans of
-// manifest_units_flat_plans_lowering.mlir, lowered per device by the search's
-// lowering pipeline: a 64-point fft on the 16-device mesh (4 two-way mask
-// digits) with its input local and its output held by both mesh axes. The
-// diffs compare whole outputs deliberately: the property is that a segment
-// plan lowers exactly as the flat plan it came from.
+// Segment plans lowered per device by the search's lowering pipeline: a
+// 64-point fft on the 16-device mesh (4 two-way mask digits) with its input
+// local and its output held by both mesh axes.
 
 // Decline: the base derivation at the all-replicated layout. Its one term is
-// the operator itself, whose roles differ from the flat plan's prime-refined
-// key, so the two manifests differ in that term's roles only; per device they
-// lower alike. The fft runs over the full 64 points and the leave edge slices
+// the operator itself. The fft runs over the full 64 points and the leave edge slices
 // the replicated result.
 // DECLINE-LABEL: func.func @fft64_held_output_4x4
 // DECLINE-NOT: stablehlo.{{(dynamic_slice|all_gather|all_to_all|collective_permute)}}
@@ -26,7 +16,7 @@
 // DECLINE-NOT: stablehlo.{{(all_gather|all_to_all|collective_permute)}}
 // DECLINE: return
 
-// Two runs: the manifests are equal. Per device the enter edge slices the
+// Two runs. Per device the enter edge slices the
 // local input to the first run's held layout, the change gathers to the
 // all-replicated layout, and the leave edge slices the result to the output's
 // layout.

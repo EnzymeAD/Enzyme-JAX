@@ -118,8 +118,8 @@ def search_pipeline_prefix(
       search's logs (one run directory per pipeline invocation).
     - DISTRIBUTED_LOWERING_OPTIONS: space-separated `key=value` options of
       --distributed-search-lowering-pipeline, which build_export_pipeline_argv
-      runs after this prefix (e.g. "unit-plans=guide", to lower the units a
-      search under unit-plans=guide priced)."""
+      runs after this prefix (e.g. "unit-plans=sparse", to lower the units a
+      search under unit-plans=sparse priced)."""
     conversion = "--shardy-to-distributed-pipeline"
     if whole_program:
         conversion += "=whole-program=true"

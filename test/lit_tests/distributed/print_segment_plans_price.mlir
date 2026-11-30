@@ -1,7 +1,7 @@
-// RUN: enzymexlamlir-opt "--distributed-print-flat-plans=plan=1:1,2;3:0,3;6:1,2" "--distributed-print-segment-plans=mode=price flat-plan=1:1,2;3:0,3;6:1,2" %s 2>&1 >/dev/null | FileCheck %s --check-prefixes=STILL,KNOWN
-// RUN: enzymexlamlir-opt "--distributed-print-flat-plans=plan=1:1,2;3:0,3;6:1,2" "--distributed-print-segment-plans=mode=price flat-plan=1:1,2;3:0,3;6:1,2 atom-key=check" %s 2>&1 >/dev/null | FileCheck %s --check-prefixes=STILL,KNOWN
-// RUN: enzymexlamlir-opt "--distributed-print-flat-plans=plan=1:2,3;3:0,4;6:-,2" "--distributed-print-segment-plans=mode=price flat-plan=1:2,3;3:0,4;6:-,2" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=MOVING
-// RUN: enzymexlamlir-opt "--distributed-print-flat-plans=plan=1:2,3;3:0,4;6:-,2" "--distributed-print-segment-plans=mode=price flat-plan=1:2,3;3:0,4;6:-,2 atom-key=check" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=MOVING
+// RUN: enzymexlamlir-opt "--distributed-print-segment-plans=mode=price plan=block:3,base,base,base,block,base,base,base,base|1,10;4,7;12,3" %s 2>&1 >/dev/null | FileCheck %s --check-prefixes=STILL,KNOWN
+// RUN: enzymexlamlir-opt "--distributed-print-segment-plans=mode=price plan=block:3,base,base,base,block,base,base,base,base|1,10;4,7;12,3 atom-key=check" %s 2>&1 >/dev/null | FileCheck %s --check-prefixes=STILL,KNOWN
+// RUN: enzymexlamlir-opt "--distributed-print-segment-plans=mode=price plan=block:3,base,base,base,block,base,base,base,base|10,17;4,14;-,3" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=MOVING
+// RUN: enzymexlamlir-opt "--distributed-print-segment-plans=mode=price plan=block:3,base,base,base,block,base,base,base,base|10,17;4,14;-,3 atom-key=check" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=MOVING
 // RUN: enzymexlamlir-opt "--distributed-print-segment-plans=mode=price plan=block:3,base,base,base,block,base,base,base,base|1,10;4,7;12,3 max-bytes=64" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=BYTES
 // RUN: enzymexlamlir-opt "--distributed-print-segment-plans=mode=price plan=block:3,base,base,base,block,base,base,base,base|1,10;4,7;12,3 max-bytes=64 atom-key=check" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=BYTES
 // RUN: enzymexlamlir-opt "--distributed-print-segment-plans=mode=price plan=block:3,base,base,base,block,base,base,base,base|1,10;4,-;12,3 max-replicated=0" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=REPLICATED
@@ -16,11 +16,8 @@
 // ledger's canonical keys and again under atom-key=check, which prices every
 // ledger hit by its positional key too and fails on a difference.
 
-// A flat plan and its segment plan price alike, term by term through the
-// same assignments, when the ends move nothing: the flat print's total is the
-// segment print's.
-// STILL: remark: flat plan: runs 3 cost [[TOTAL:[0-9.]+]]
-// STILL: segment price: total [[TOTAL]] terms [[TOTAL]] ends 0.000
+// A plan whose ends move nothing costs its terms alone.
+// STILL: segment price: total [[TOTAL:[0-9.]+]] terms [[TOTAL]] ends 0.000
 
 // Once a plan is priced, the ledger knows every atom, so the estimate is the
 // price, min-sum tables read at the plan's labels agree with it, and pricing
@@ -32,18 +29,15 @@
 // KNOWN-NEXT: min-sum [[MINIMUM:[0-9.]+]] enumeration [[MINIMUM]]
 // KNOWN-NEXT: again: total [[TOTAL]] first-time atoms 0
 
-// A flat plan whose first layout differs from the contract's input and whose
-// last replicates a mask digit the output holds prices alike too, ends
-// included: each end costs what the flat print's enter and leave cost.
-// MOVING: remark: flat plan: runs 3 cost [[TOTAL:[0-9.]+]]
-// MOVING: enter [1 2] -> [2 3] cost [[ENTER:[0-9.]+]]
-// MOVING: leave [- 2] -> [1 2] cost [[LEAVE:[0-9.]+]]
-// MOVING: segment price: total [[TOTAL]]
-// MOVING-NEXT: end input 0 cost [[ENTER]]
-// MOVING: end output 0 cost [[LEAVE]]
+// A plan whose first layout differs from the contract's input pays for that
+// end. Its last replicates a mask digit the output holds, which the output end
+// takes by a local slice, free.
+// MOVING: segment price: total
+// MOVING-NEXT: end input 0 cost {{[1-9][0-9.]*}}
+// MOVING: end output 0 cost 0.000
 
-// Every tensor node of this plan holds 128 bytes per device (its peak, as the
-// flat print reports for the same plan), so 64 bytes refuses it.
+// Every tensor node of this plan holds 128 bytes per device (its peak), so 64
+// bytes refuses it.
 // BYTES: segment price: refused: segment 0 holds 128 bytes of a tensor per device, over the budget's 64
 
 // Leaving the second mask digit unheld in segment 1 is over a budget that
@@ -66,7 +60,7 @@
 !p1 = !distributed.physical_comm_axis<2, 1>
 module {
 distributed.PhysicalMesh @mesh device_target "cpu" axes [!p0, !p1]
-func.func @dft_prices_as_flat_plan_three_runs(%x: tensor<1xcomplex<f32>>) -> tensor<1xcomplex<f32>> {
+func.func @dft_prices_three_runs(%x: tensor<1xcomplex<f32>>) -> tensor<1xcomplex<f32>> {
   %mesh:2 = distributed.GetPhysicalMeshAxes @mesh : !p0, !p1
   %l0 = distributed.DeviceLocalAxis 2 : <2>
   %f0 = axis.factor %l0 : !distributed.device_local_axis<2><2, 1>

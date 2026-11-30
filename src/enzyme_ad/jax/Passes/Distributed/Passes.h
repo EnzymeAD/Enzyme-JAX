@@ -45,9 +45,9 @@ void hoistPartitionId(DistributedKernelOp kernelOp, Value partitionId = {});
 
 // ManifestUnits' plan source in the distributed search lowering pipeline,
 // forwarded to ManifestUnits' options:
-//  - unitPlans and, under "guide", the finishLevel and budgetDoublings of each
-//    unit's solve. Only with the plan search's own values does the lowering
-//    read the plans the search priced; with others it solves the units at
+//  - unitPlans and, under "sparse", the budgetDoublings of each unit's
+//    answer. Only with the plan search's own values does the lowering read
+//    the plans the search priced; with others it derives the units at
 //    those, and may lower plans the search never priced.
 //  - segmentPlan (debug): when set, every unit is lowered from this one
 //    segment plan instead.
@@ -57,7 +57,6 @@ void hoistPartitionId(DistributedKernelOp kernelOp, Value partitionId = {});
 //    term collectives were fused or dropped.
 struct UnitLoweringOptions {
   std::string unitPlans = "fixed";
-  unsigned finishLevel = 1;
   int budgetDoublings = 1;
   std::string segmentPlan;
   bool checkLoweredUnits = false;

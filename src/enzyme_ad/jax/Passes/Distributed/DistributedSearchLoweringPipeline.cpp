@@ -9,7 +9,6 @@ namespace mlir::enzyme::distributed {
 void addManifestUnitsPass(OpPassManager &pm, const UnitLoweringOptions &units) {
   ManifestUnitsPassOptions manifestOptions;
   manifestOptions.unitPlans = units.unitPlans;
-  manifestOptions.finishLevel = units.finishLevel;
   manifestOptions.unitBudgetDoublings = units.budgetDoublings;
   manifestOptions.segmentPlan = units.segmentPlan;
   manifestOptions.recordUnitEntries = units.checkLoweredUnits;
@@ -148,15 +147,10 @@ struct DistributedSearchLoweringPipelineOptions
       *this, "unit-plans",
       llvm::cl::desc("Forwarded to distributed-manifest-units."),
       llvm::cl::init("fixed")};
-  Option<unsigned> finishLevel{
-      *this, "finish-level",
-      llvm::cl::desc("Forwarded to distributed-manifest-units, which reads it "
-                     "under unit-plans=guide."),
-      llvm::cl::init(1)};
   Option<int> budgetDoublings{
       *this, "unit-budget-doublings",
       llvm::cl::desc("Forwarded to distributed-manifest-units, which reads it "
-                     "under unit-plans=guide or sparse."),
+                     "under unit-plans=sparse."),
       llvm::cl::init(1)};
   Option<std::string> segmentPlan{
       *this, "segment-plan",
@@ -183,8 +177,8 @@ void registerDistributedSearchLoweringPipeline() {
          const DistributedSearchLoweringPipelineOptions &options) {
         buildDistributedSearchLoweringPipeline(
             pm, options.dumpKernelModulesTo,
-            UnitLoweringOptions{options.unitPlans, options.finishLevel,
-                                options.budgetDoublings, options.segmentPlan,
+            UnitLoweringOptions{options.unitPlans, options.budgetDoublings,
+                                options.segmentPlan,
                                 options.checkLoweredUnits});
       });
 }

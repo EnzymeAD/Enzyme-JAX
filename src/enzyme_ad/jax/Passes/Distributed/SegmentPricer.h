@@ -3,7 +3,6 @@
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/SegmentPlan.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/AtomLedger.h"
-#include "src/enzyme_ad/jax/Passes/Distributed/PathSolver.h"
 
 #include <map>
 #include <memory>
@@ -11,6 +10,15 @@
 #include <vector>
 
 namespace mlir::enzyme::distributed::lns {
+
+// The memory a unit's plan may use, as limits on the tensor nodes between its
+// ends; unset is no limit. The ends are the contract's and never limited.
+struct PathBudget {
+  // Bytes one device holds of a tensor node.
+  std::optional<int64_t> maxBytes;
+  // Mask digits a tensor node leaves unheld.
+  std::optional<size_t> maxReplicated;
+};
 
 // A segment plan priced exactly. Nanoseconds.
 struct PricedPlan {
@@ -207,9 +215,7 @@ private:
   std::map<const Skeleton *, std::unique_ptr<SkeletonState>> skeletons;
 };
 
-// The byte budget `doublings` doublings above a unit's unreplicated tile,
-// matching the budget the dense path's guide units are priced within
-// (tileBudget floored as guideBudget floors it):
+// The byte budget `doublings` doublings above a unit's unreplicated tile:
 // - per boundary tensor, its tile at the frozen holding with the most mask
 //   digits held that its digits allow (matched by extent);
 // - the largest of these times 2^doublings;

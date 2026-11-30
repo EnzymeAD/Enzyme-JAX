@@ -13,6 +13,7 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/SHA256.h"
+#include "llvm/Support/Timer.h"
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/ChunkAxis.h"
@@ -21,6 +22,9 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/PerDeviceLowering.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/UnitExplorer.h"
+
+#include <algorithm>
+#include <cmath>
 
 namespace mlir::enzyme::distributed {
 
@@ -303,76 +307,44 @@ lowerKernelOnScratch(PhysicalMeshOp mesh, DistributedKernelOp kernel,
   return scratch;
 }
 
+bool lns::pricesAgree(double first, double second) {
+  if (first == second)
+    return true;
+  if (std::isinf(first) || std::isinf(second))
+    return false;
+  return std::abs(first - second) <= 1e-6 * std::max(1.0, std::abs(first));
+}
+
+double lns::processSeconds() {
+  return llvm::TimeRecord::getCurrentTime(/*Start=*/false).getProcessTime();
+}
+
 std::optional<UnitPlans> parseUnitPlans(llvm::StringRef text) {
   if (text == "fixed")
     return UnitPlans::Fixed;
   if (text == "explored")
     return UnitPlans::Explored;
-  if (text == "guide")
-    return UnitPlans::Guide;
   if (text == "sparse")
     return UnitPlans::Sparse;
-  return std::nullopt;
-}
-
-std::optional<PathPrune> parsePathPrune(llvm::StringRef text) {
-  if (text == "on")
-    return PathPrune::On;
-  if (text == "off")
-    return PathPrune::Off;
-  if (text == "check")
-    return PathPrune::Check;
-  return std::nullopt;
-}
-
-std::optional<RelayoutKey> parseRelayoutKey(llvm::StringRef text) {
-  if (text == "on")
-    return RelayoutKey::On;
-  if (text == "off")
-    return RelayoutKey::Off;
-  if (text == "check")
-    return RelayoutKey::Check;
-  return std::nullopt;
-}
-
-std::optional<TermKey> parseTermKey(llvm::StringRef text) {
-  if (text == "on")
-    return TermKey::On;
-  if (text == "off")
-    return TermKey::Off;
-  if (text == "check")
-    return TermKey::Check;
-  return std::nullopt;
-}
-
-std::optional<TableReuse> parseTableReuse(llvm::StringRef text) {
-  if (text == "on")
-    return TableReuse::On;
-  if (text == "off")
-    return TableReuse::Off;
-  if (text == "check")
-    return TableReuse::Check;
   return std::nullopt;
 }
 
 KernelCostQuery::KernelCostQuery(CostSetup setup,
                                  llvm::StringRef dumpKernelModulesTo,
                                  UnitPlans unitPlans, bool checkUnitPrices,
-                                 GuideUnitOptions guide,
                                  SparseUnitOptions sparse)
     : setup(std::move(setup)),
       meshParams(meshCostParamsFromPhysicalMesh(this->setup.mesh)),
       dumpKernelModulesTo(dumpKernelModulesTo.str()), unitPlans(unitPlans),
-      checkUnitPrices(checkUnitPrices), guide(guide), sparse(sparse),
+      checkUnitPrices(checkUnitPrices), sparse(sparse),
       simplifier(this->setup.mesh.getContext()) {}
 
 KernelCostQuery::KernelCostQuery(CostSetup setup, MeshCostParams meshParams,
                                  llvm::StringRef dumpKernelModulesTo,
-                                 UnitPlans unitPlans, GuideUnitOptions guide,
-                                 SparseUnitOptions sparse)
+                                 UnitPlans unitPlans, SparseUnitOptions sparse)
     : setup(std::move(setup)), meshParams(std::move(meshParams)),
       dumpKernelModulesTo(dumpKernelModulesTo.str()), unitPlans(unitPlans),
-      checkUnitPrices(false), guide(guide), sparse(sparse),
+      checkUnitPrices(false), sparse(sparse),
       simplifier(this->setup.mesh.getContext()) {
   assert(unitPlans != UnitPlans::Explored &&
          "explored plans are priced at the mesh's own parameters");

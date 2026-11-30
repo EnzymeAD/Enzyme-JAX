@@ -1,21 +1,12 @@
-// RUN: enzymexlamlir-opt --verify-each --distributed-manifest-units="flat-plan=3:4,5;6:1,0" %s > %t.ends.flat
 // RUN: enzymexlamlir-opt --verify-each "--distributed-manifest-units=segment-plan=block,base,base,base,base|7,13;9,15" %s > %t.ends.segment
-// RUN: diff %t.ends.flat %t.ends.segment
 // RUN: FileCheck %s --check-prefix=ENDS --implicit-check-not=distributed.derivation_unit --implicit-check-not=distributed.Collective --implicit-check-not=distributed.DistributedKernel < %t.ends.segment
 // RUN: enzymexlamlir-opt --verify-each "--distributed-manifest-units=segment-plan=block,base,base,base,base|7,13 impose-ties=0,3" %s > %t.tied.segment
-// RUN: diff %t.ends.flat %t.tied.segment
-// RUN: enzymexlamlir-opt --verify-each --distributed-manifest-units="flat-plan=2:4,5;4:-,5;6:-,-" %s > %t.replicated.flat
+// RUN: diff %t.ends.segment %t.tied.segment
 // RUN: enzymexlamlir-opt --verify-each "--distributed-manifest-units=segment-plan=block:1,base,base,base,block,base,base,base,base|20,21;-,17;-,-" %s > %t.replicated.segment
-// RUN: diff %t.replicated.flat %t.replicated.segment
 // RUN: FileCheck %s --check-prefix=REPLICATED --implicit-check-not=distributed.derivation_unit --implicit-check-not=distributed.Collective --implicit-check-not=distributed.DistributedKernel < %t.replicated.segment
 
-// A segment plan converted from a flat plan (the text
-// distributed-print-segment-plans prints for `flat-plan=P`) lowers to the
-// same IR as the flat plan P, on a 64-point fft whose input (2@0)(2)(2)(2)
-// (2)(2@1) holds [0 5] and whose output is local. Each pair of RUN lines
-// lowers one plan both ways and diffs the whole outputs, deliberately: the
-// property is that the two lower exactly alike. The checks then say what the
-// lowering is.
+// Segment plans lowered by distributed-manifest-units, on a 64-point fft
+// whose input (2@0)(2)(2)(2)(2)(2@1) holds [0 5] and whose output is local.
 
 // Two runs at [4 5] and [1 0]: the enter edge into the first kernel, the
 // change's relayout (term 2) between the runs, and the leave edge to the
@@ -37,7 +28,8 @@
 // print_segment_plans_ties.mlir imposes it) makes one segment, whose stars
 // pair d7 with d9 and d13 with d15. The plan holding the stars of d7 and d13
 // then places every tensor as the two-run plan above does, and lowers to the
-// same IR: impose-ties reads a plan's stars as the print pass printed them.
+// same IR, which the diff compares whole: impose-ties reads a plan's stars as
+// the print pass printed them.
 
 // Three runs whose later layouts replicate mask digits (`-`), ending
 // all-replicated, which the local output already is: an enter edge, a change

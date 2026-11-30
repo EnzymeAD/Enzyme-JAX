@@ -1,6 +1,5 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/AtomLedger.h"
 
-#include "src/enzyme_ad/jax/Passes/Distributed/PathSolver.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/TermPricer.h"
 
 #include "llvm/Support/FormatVariadic.h"

@@ -11,7 +11,6 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
-#include "src/enzyme_ad/jax/Passes/Distributed/PathSolver.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/PerDeviceLowering.h"
 
 #include "llvm/ADT/Sequence.h"
@@ -264,8 +263,6 @@ priceNormalized(const NormalizedCollective &normalized,
   cached = false;
   CostCache::CollectiveEntry entry;
   std::string reason;
-  // Canonical relayout patterns rely on this planning without a PlanBudget
-  // (UnitChangePatterns::of).
   std::optional<std::vector<PrimitiveStep>> chain =
       plan(normalized, params, reason);
   if (chain) {
@@ -596,15 +593,10 @@ SmallVector<std::string> describeKernelMismatch(const KernelPart &leaf,
     const CostCache::UnitEntry &leafUnit = *leaf.cost.unit;
     const CostCache::UnitEntry &boundUnit = *bound.cost.unit;
     auto planText = [](const CostCache::UnitEntry &unit) -> std::string {
-      if (unit.flatPlan)
-        return lns::formatPlan(*unit.flatPlan);
       return unit.segmentPlan ? *unit.segmentPlan : "none";
     };
     expectEqual(mismatches, "unit plan", planText(leafUnit),
                 planText(boundUnit));
-    expectEqual(mismatches, "unit member",
-                leafUnit.member ? int64_t(*leafUnit.member) : int64_t(-1),
-                boundUnit.member ? int64_t(*boundUnit.member) : int64_t(-1));
     // Per term, its kind, latency, the physical axes of its steps' atoms,
     // what it reads and its cut.
     auto termsText = [](const CostCache::UnitEntry &unit) {
@@ -1045,18 +1037,7 @@ llvm::json::Value partsToJson(const LeafParts &parts) {
       using Source = CostCache::UnitEntry::Source;
       entry["source"] = unit.source == Source::Fixed      ? "fixed"
                         : unit.source == Source::Explored ? "explored"
-                        : unit.source == Source::Guide    ? "guide"
                                                           : "sparse";
-      if (unit.flatPlan) {
-        entry["plan"] = lns::formatPlan(*unit.flatPlan);
-        // A frontier answer names its member; a solve, its level.
-        if (unit.member)
-          entry["member"] = static_cast<int64_t>(*unit.member);
-        if (unit.level)
-          entry["level"] = static_cast<int64_t>(*unit.level);
-        entry["peak_replication"] = static_cast<int64_t>(unit.peakReplication);
-        entry["peak_bytes"] = unit.peakBytes;
-      }
       if (unit.segmentPlan) {
         entry["plan"] = *unit.segmentPlan;
         entry["peak_replication"] = static_cast<int64_t>(unit.peakReplication);

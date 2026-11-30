@@ -510,8 +510,7 @@ private:
 
     const CostCache::UnitEntry &unit = *part.cost.unit;
     assert(!unit.terms.empty() &&
-           "events read a unit's terms, which fixed, guide and sparse plans "
-           "have");
+           "events read a unit's terms, which fixed and sparse plans have");
     if (unit.terms.front().reads) {
       outputs.push_back(addUnitTerms(index, step, unit, bytes));
       return std::nullopt;

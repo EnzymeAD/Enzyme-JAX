@@ -9,15 +9,14 @@ namespace mlir::enzyme::distributed {
 
 // General plans: a derivation of any registered operator, chosen step by
 // step, with every tensor node of its derivation IR held explicitly. Unlike
-// choosePlan and flat plans, nothing is derived from a contract, and terms
-// may have several inputs and outputs.
+// choosePlan, nothing is derived from a contract, and terms may have several
+// inputs and outputs.
 //
 // - The derivation is materialized into an instance of the operator's own
 //   description, batch included: its key's derivation is spliced into the
 //   instance's term, and the batch reaches the spliced terms by dependence.
-// - Plan digits are the atoms of the derivation IR, each cut into its primes
-//   (as flat plans cut theirs), so a mesh digit of a prime extent holds one
-//   plan digit.
+// - Plan digits are the atoms of the derivation IR, each cut into its primes,
+//   so a mesh digit of a prime extent holds one plan digit.
 // - The mesh digits are each physical axis's primes, nondecreasing
 //   major-first; the mask digits are those of extent at least 2.
 

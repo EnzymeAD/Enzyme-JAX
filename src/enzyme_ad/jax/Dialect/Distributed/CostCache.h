@@ -22,10 +22,8 @@ class Operation;
 
 namespace mlir::enzyme::distributed {
 
-// Defined in LoweringSearch/ExploreKey.h and FlatPlan.h, which this header
-// doesn't include (FlatPlan.h reaches Dialect.h, which includes this header).
+// Defined in LoweringSearch/ExploreKey.h, which this header doesn't include.
 struct ExploreKey;
-struct FlatPlan;
 
 // Exact, context-wide memo of what a cost backend and the collective cost model
 // returned, so the search and the annotate pass price an identical kernel or
@@ -71,8 +69,7 @@ public:
   };
 
   // A derivation unit's plan and its price, or why it has none (a fixed plan
-  // from choosePlan in UnitPlan.h, a guide plan from its mask frontier or
-  // its guide store's solve, a sparse plan from the sparse deriver).
+  // from choosePlan in UnitPlan.h, a sparse plan from the sparse deriver).
   struct UnitEntry {
     // What a term reads: an operand of the unit's op, by position, or an
     // earlier term of the plan, by index into `terms`.
@@ -135,19 +132,17 @@ public:
     };
     // One term of the plan, in IR order.
     struct Term {
-      // A fixed or sparse plan's term kind, or for a guide plan `run` (one
-      // run's dft and twiddles) or `relayout`.
+      // The plan's term kind.
       std::string kind;
-      // Its TermAssignment, printed (printTermAssignment); empty for a guide
-      // plan's term and a sparse plan's relayout.
+      // Its TermAssignment, printed (printTermAssignment); empty for a sparse
+      // plan's relayout.
       std::string assignment;
       // Its input and output tensors in the short form of
-      // describeTensorPlacement, `<input> -> <output>`; for a guide plan's
-      // term, its two layouts (formatLayout); for a sparse plan's term, every
-      // input and output.
+      // describeTensorPlacement, `<input> -> <output>`; for a sparse plan's
+      // term, every input and output.
       std::string placement;
-      // Nanoseconds: a dft's or twiddle's annotated latency, a guide run's
-      // kernel time, or a relayout's collective cost.
+      // Nanoseconds: a dft's or twiddle's annotated latency, or a relayout's
+      // collective cost.
       double latency = 0;
       // A relayout's collective plan (CollectiveEntry::steps); null for
       // other terms and for a relayout that moves nothing.
@@ -171,12 +166,10 @@ public:
     };
     // Where the plan came from. An explored unit has no terms and no refined
     // key: its plan is entry `exploreEntry` of the frontier of `exploreKey`,
-    // and `latency` is that entry's price at the unit's binding. A guide unit
-    // has no refined key either: its plan is `flatPlan`, and its terms are
-    // the plan's runs and relayouts. Nor has a sparse unit: its plan is
-    // `segmentPlan`, and its terms are the plan's ends, terms and handoffs
-    // (lns::PricedPlan).
-    enum class Source { Fixed, Explored, Guide, Sparse };
+    // and `latency` is that entry's price at the unit's binding. A sparse
+    // unit has no refined key either: its plan is `segmentPlan`, and its
+    // terms are the plan's ends, terms and handoffs (lns::PricedPlan).
+    enum class Source { Fixed, Explored, Sparse };
     Source source = Source::Fixed;
     // The canonical explore key of an explored unit, in the context's
     // DerivationCache.
@@ -190,30 +183,22 @@ public:
     unsigned key = 0;
     std::optional<unsigned> frontierIndex;
     std::vector<Term> terms;
-    // A guide unit's flat plan over its mask digits; for a frontier answer,
-    // the index of the frontier member it is.
-    std::shared_ptr<const FlatPlan> flatPlan;
-    std::optional<size_t> member;
-    // The guide store's level a solve-mode guide unit was solved at; none
-    // for a frontier answer.
-    std::optional<unsigned> level;
     // A sparse unit's segment plan, in formatSegmentPlan's form.
     std::shared_ptr<const std::string> segmentPlan;
     // Set on a plan search's answer kept for the unit (keepSearchAnswer).
     bool keptBySearch = false;
-    // A guide or sparse unit's most mask digits replicated and most bytes
-    // held per device, on a tensor of its plan other than its ends (PlanPeak,
-    // lns::PricedPlan).
+    // A sparse unit's most mask digits replicated and most bytes held per
+    // device, on a tensor of its plan other than its ends (lns::PricedPlan).
     size_t peakReplication = 0;
     int64_t peakBytes = 0;
-    // The plan's price: the sum of the terms' latencies for a fixed, guide or
-    // sparse plan, the frontier entry's price for an explored one. Empty when
+    // The plan's price: the sum of the terms' latencies for a fixed or sparse
+    // plan, the frontier entry's price for an explored one. Empty when
     // the unit was rejected.
     std::optional<double> latency;
     // Why the unit has no plan or no price; set exactly when `latency` is
     // empty.
     std::string rejection;
-    // Set on a rejected guide or sparse unit whose budget is below its
+    // Set on a rejected sparse unit whose budget is below its
     // unreplicated tile, so no layout fits. This is a refusal, distinct from a
     // price that failed.
     bool refused = false;
@@ -298,8 +283,7 @@ public:
       // With an entry: per term of the manifested plan other than a relayout
       // (the second element of the tag), the index in `entry->terms` of the
       // term it was priced as. That is the term itself for a fixed plan, the
-      // term after the plan's input ends for a segment plan, and the run
-      // holding it for a guide plan.
+      // term after the plan's input ends for a segment plan.
       std::map<int64_t, unsigned> pricedTerms;
     };
     std::vector<Unit> units;

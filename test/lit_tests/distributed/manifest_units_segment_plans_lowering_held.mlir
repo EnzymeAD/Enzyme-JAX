@@ -1,28 +1,21 @@
-// RUN: enzymexlamlir-opt --verify-each --distributed-print-flat-plans="plan=3:4,5;6:1,0" %s 2>&1 >/dev/null | FileCheck --check-prefix=TWO-RUNS %s
+// RUN: enzymexlamlir-opt --verify-each "--distributed-manifest-units=segment-plan=base|-,-" --distributed-search-lowering-pipeline %s | FileCheck %s --implicit-check-not=distributed.Term --implicit-check-not=distributed.DistributedKernel --implicit-check-not=distributed.Collective
 
-// A 64-point fft on a 2x2 mesh whose input and output both hold their two
-// minor digits, (2)(2)(2)(2)(2@0)(2@1). Positions are the input's digits
-// major-first, so the contract's input holds positions 4 and 5; its output
-// digits 4 and 5 are the mirrors of positions 1 and 0. The plan runs positions
-// 0-2 at the input's layout and 3-5 at the output's, so its only relayout is
-// the change between the runs, and its ends move nothing. The derivation is one
-// block step splitting off the first run's 8 points, whose four children are
-// base steps.
-// TWO-RUNS: remark: flat plan: runs 2 cost {{[0-9.]+}}
-// TWO-RUNS-NEXT: mask digits [0 1] in [4 5] out [1 0]
-// TWO-RUNS-NEXT: enter [4 5] -> [4 5] cost 0.000
-// TWO-RUNS-NEXT: run 0 to 3 at [4 5] cost {{[0-9.]+}}
-// TWO-RUNS-NEXT: change [4 5] -> [1 0] cost {{[0-9.]+}}
-// TWO-RUNS-NEXT: run 1 to 6 at [1 0] cost {{[0-9.]+}}
-// TWO-RUNS-NEXT: leave [1 0] -> [1 0] cost 0.000
-// TWO-RUNS-NEXT: derivation block(array<i64: 8>)[base, base, base, base]
-// TWO-RUNS-NEXT: peak: replication 0 bytes 128
+// A decline segment plan lowered per device by the search's lowering pipeline,
+// on a 64-point fft on a 2x2 mesh whose input [4 5] and output [1 0] are held
+// by both mesh digits, inside a DistributedFunction with its axis ops at
+// module scope. The enter edge gathers the held input to the all-replicated
+// layout, the fft runs over the full 64 points, and the leave edge slices the
+// result to the output's layout.
+// CHECK: distributed.DistributedFunction
+// CHECK: stablehlo.all_gather
+// CHECK: stablehlo.fft %{{.*}}, type = FFT, length = [64] {{.*}} : (tensor<64xcomplex<f32>>)
+// CHECK: stablehlo.dynamic_slice
+// CHECK: distributed.DistributedYield
 
 !p0 = !distributed.physical_comm_axis<2, 2>
 !p1 = !distributed.physical_comm_axis<2, 1>
 module {
 distributed.PhysicalMesh @mesh device_target "cpu" axes [!p0, !p1]
-func.func @e3(%x: tensor<1xcomplex<f32>>) -> tensor<1xcomplex<f32>> {
   %mesh:2 = distributed.GetPhysicalMeshAxes @mesh : !p0, !p1
   %l0 = distributed.DeviceLocalAxis 2 : <2>
   %f0 = axis.factor %l0 : !distributed.device_local_axis<2><2, 1>
@@ -52,6 +45,11 @@ func.func @e3(%x: tensor<1xcomplex<f32>>) -> tensor<1xcomplex<f32>> {
   %l9 = distributed.DeviceLocalAxis 2 : <2>
   %f9 = axis.factor %l9 : !distributed.device_local_axis<2><2, 1>
   %s9 = axis.product (%f9 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %in = axis.product (%f0 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f1 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f3 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f4 : !axis.axis_factor<!p0, 2, 1>, %f5 : !axis.axis_factor<!p1, 2, 1>)
+  %out = axis.product (%f6 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f7 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f8 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f9 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f4 : !axis.axis_factor<!p0, 2, 1>, %f5 : !axis.axis_factor<!p1, 2, 1>)
+"distributed.DistributedFunction"(%in, %out) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, function_type = (tensor<64xcomplex<f32>>) -> tensor<64xcomplex<f32>>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1]] : unreduced_axes = []>]>, sym_name = "e3"}> ({
+^bb0(%g: tensor<64xcomplex<f32>>):
+  %x = distributed.CastGlobalToLocal %g axes (%in : !axis.factor_group<64>) : tensor<64xcomplex<f32>> -> tensor<1xcomplex<f32>>
   %y = distributed.DistributedKernel (%x : tensor<1xcomplex<f32>>) <[<dim_partitioning_axes = [[0, 1, 2, 3, 4, 5]] : unreduced_axes = []>]>
     -> (tensor<1xcomplex<f32>>) <[<dim_partitioning_axes = [[6, 7, 8, 9, 4, 5]] : unreduced_axes = []>]>
     axes (%s0 : !axis.factor_group<2>, %s1 : !axis.factor_group<2>, %s2 : !axis.factor_group<2>, %s3 : !axis.factor_group<2>, %s4 : !axis.factor_group<2>, %s5 : !axis.factor_group<2>, %s6 : !axis.factor_group<2>, %s7 : !axis.factor_group<2>, %s8 : !axis.factor_group<2>, %s9 : !axis.factor_group<2>) {
@@ -59,6 +57,8 @@ func.func @e3(%x: tensor<1xcomplex<f32>>) -> tensor<1xcomplex<f32>> {
     %f = stablehlo.fft %arg, type = FFT, length = [64] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2, 3, 4, 5]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[6, 7, 8, 9, 4, 5]] : unreduced_axes = []>]>} : (tensor<64xcomplex<f32>>) -> tensor<64xcomplex<f32>>
     distributed.DistributedYield (%f : tensor<64xcomplex<f32>>)
   } {distributed.derivation_unit}
-  return %y : tensor<1xcomplex<f32>>
-}
+  %r = distributed.CastLocalToGlobal %y axes (%out : !axis.factor_group<64>) : tensor<1xcomplex<f32>> -> tensor<64xcomplex<f32>>
+
+  distributed.DistributedYield (%r : tensor<64xcomplex<f32>>)
+}) : (!axis.factor_group<64>, !axis.factor_group<64>) -> ()
 }

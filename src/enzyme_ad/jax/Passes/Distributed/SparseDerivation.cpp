@@ -794,8 +794,7 @@ DeriverWork SparseDeriver::work() const {
 
 namespace {
 
-// The unit's operator key (the one choosePlan's flat counterparts and
-// buildSkeleton derive on).
+// The unit's operator key (the one buildSkeleton derives on).
 KeyId operatorKeyOf(const DerivationUnit &unit) {
   FailureOr<TypedDescription> described = describe(unit.op);
   assert(succeeded(described) && "a derivation unit's op is described");
@@ -948,10 +947,9 @@ MaskKey SparseDeriver::maskKeyOf(const DerivationUnit &unit) {
     cells.push_back({meshDigit, packCell(unit, index, 0, numInputs),
                      packCell(unit, index, numInputs, numOutputs)});
   // Frozen batch digits are in the shape text, so the key needs none.
-  return maskKey(shapeTextOf(unit, operatorKeyOf(unit)), unit.contract.mesh,
-                 cells, /*batch=*/{},
-                 linkClassesOf(query.getMeshParams(), unit.contract.mesh),
-                 options.keys);
+  return maskKey(
+      shapeTextOf(unit, operatorKeyOf(unit)), unit.contract.mesh, cells,
+      linkClassesOf(query.getMeshParams(), unit.contract.mesh), options.keys);
 }
 
 std::optional<unsigned> SparseDeriver::addSkeleton(Shape &shape,

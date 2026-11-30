@@ -1,25 +1,21 @@
-// RUN: enzymexlamlir-opt "--distributed-print-segment-plans=flat-plan=4:-,-" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=SINGLE
-// RUN: enzymexlamlir-opt "--distributed-print-segment-plans=flat-plan=2:2,3;4:0,1" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=TWO-RUNS
+// RUN: enzymexlamlir-opt "--distributed-print-segment-plans=plan=base|-,-" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=SINGLE
+// RUN: enzymexlamlir-opt "--distributed-print-segment-plans=plan=block,base,base,base,base|3,9;11,5" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=TWO-RUNS
 
 // A 16-point fft batched 2x2 on a mesh of three axes of 2. Mesh digit 0
 // holds batch dimension 0 at both ends, so it is frozen and mask digits 1 and
-// 2 are the ones a layout names. A flat plan lays the unit's batch out after
-// a term's own batch, the general plan in the tensor's digit order; the
-// conversion still agrees with it digit by digit.
+// 2 are the ones a layout names.
 
 // One run, replicated: the ends relay every held position away and back,
 // and the frozen batch digit stays held on both sides.
 // SINGLE: mask digits [1 2] frozen [0]
 // SINGLE: end input 0: contract (2@0)(2)(2@1 2@2 2 2) tensor (2@0)(2)(2 2 2 2)
 // SINGLE-NEXT: end output 0: contract (2@0)(2)(2 2 2@1 2@2) tensor (2@0)(2)(2 2 2 2)
-// SINGLE: segment plan agrees with flat plan
 
 // Two runs, each holding the other run's positions.
 // TWO-RUNS: segment 0: terms [0 1] tensors [0 1 2]
 // TWO-RUNS-NEXT: segment 1: terms [3] tensors [3 4]
 // TWO-RUNS: end input 0: contract (2@0)(2)(2@1 2@2 2 2) tensor (2@0)(2)(2 2 2@1 2@2)
 // TWO-RUNS-NEXT: end output 0: contract (2@0)(2)(2 2 2@1 2@2) tensor (2@0)(2)(2 2 2@2 2@1)
-// TWO-RUNS: segment plan agrees with flat plan
 
 
 !p0 = !distributed.physical_comm_axis<2, 4>
@@ -27,7 +23,7 @@
 !p2 = !distributed.physical_comm_axis<2, 1>
 module {
 distributed.PhysicalMesh @mesh device_target "cpu" axes [!p0, !p1, !p2]
-func.func @flat_plan_agreement_batch_major(%x: tensor<1x1x1xcomplex<f32>>) -> tensor<1x1x1xcomplex<f32>> {
+func.func @segment_plan_batch_major(%x: tensor<1x1x1xcomplex<f32>>) -> tensor<1x1x1xcomplex<f32>> {
   %mesh:3 = distributed.GetPhysicalMeshAxes @mesh : !p0, !p1, !p2
   %f0 = axis.factor %mesh#0 : !distributed.physical_comm_axis<2, 4><2, 1>
   %s0 = axis.product (%f0 : !axis.axis_factor<!distributed.physical_comm_axis<2, 4>, 2, 1>)

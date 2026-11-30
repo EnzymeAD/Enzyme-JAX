@@ -13,7 +13,6 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPartCache.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
-#include "src/enzyme_ad/jax/Passes/Distributed/MaskFrontier.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/SparseDerivation.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/TermPricer.h"
 
@@ -48,12 +47,9 @@
 // - Acceptance: the child replaces the current plan when it is not worse.
 // - Restarts: after `patience` moves without a new best, the search restarts
 //   from a random plan.
-// - Budget: the search stops after `rollouts` rollouts or `moves` moves.
-// - Finishing: under UnitPlans::Guide, the rollouts held back re-price the
-//   best plans with every derivation unit solved at the plan's own links
-//   (SearchCore::finish), and the best re-priced plan is the answer. Under
-//   UnitPlans::Sparse the search's prices are already at the mesh's own
-//   links, so the best plan is the answer, as under fixed plans.
+// - Budget: the search stops after `rollouts` rollouts, less the share
+//   `finishFraction` holds back, or `moves` moves. The best plan is the
+//   answer: the search's prices are already at the mesh's own links.
 namespace mlir::enzyme::distributed::lns {
 
 // Where a new plan's binding starts.
@@ -92,11 +88,9 @@ struct Settings {
   double destroyFraction = 0.3;
   // Moves without a new best before a restart.
   unsigned patience = 30;
-  // The share of the rollouts held back for the finishing phase. In [0, 1).
+  // The share of the rollouts held back, which the search doesn't spend. In
+  // [0, 1).
   double finishFraction = 0.15;
-  // Finishing stops before a plan whose search record, less this share,
-  // exceeds the best re-priced time: a plan that can't overtake. Untuned.
-  double finishOptimism = 0.05;
   // Whether a new plan's binding is walked from its start binding; off, a
   // plan is rolled out once, under its start binding.
   bool walk = true;
@@ -138,20 +132,12 @@ struct Scored {
   unsigned rollouts = 1;
   // The start binding's rollout time.
   double startTime = 0;
-  // Under UnitPlans::Guide, once the finishing phase has re-priced the plan:
-  // its record binding rolled out with every unit solved at the plan's own
-  // links.
-  std::optional<CostRecord> finishRecord;
   // A stand-in for a plan screened without a rollout (SearchCore::screen):
   // no binding or parts, and a record holding only its account's overflow.
   // It is neither feasible nor infeasible, and loses to both.
   bool screened = false;
 
   bool feasible() const { return !screened && !record.infeasible; }
-  // The finishing phase's record where there is one, else the search's.
-  const CostRecord &finalRecord() const {
-    return finishRecord ? *finishRecord : record;
-  }
 };
 
 // What a search did. CPU times are process seconds.
@@ -202,25 +188,6 @@ struct Counters {
     unsigned fallbacks = 0;
     unsigned moved = 0;
   } assignment;
-  // What the finishing phase did under UnitPlans::Guide: the plans it
-  // re-priced, their rollouts, the unit solves the re-prices ran (the rest
-  // came from the unit level of the CostCache) and the budget doublings
-  // those solves took, the plans kept at their search record because the
-  // program has no derivation unit, and per re-priced plan its uid and both
-  // records' times, in the order re-priced.
-  struct Repriced {
-    unsigned uid;
-    double searchTime;
-    double finishTime;
-  };
-  struct {
-    unsigned plans = 0;
-    unsigned rollouts = 0;
-    unsigned solves = 0;
-    unsigned widened = 0;
-    unsigned skipped = 0;
-    std::vector<Repriced> repriced;
-  } finishing;
   // Per kind, the moves that used it and, for a destroy, the draws that found
   // it unavailable and drew again. Restarts use no counted repair.
   struct DestroyUse {
@@ -245,16 +212,9 @@ struct Counters {
     // inherited binding.
     double fix = 0;
     // The greedy and regret repairs after placeWanted, and the opportunity
-    // destroy's opportunity costs, less `charges`: mostly their gain
-    // estimates' reads through the median part cache.
+    // destroy's opportunity costs: mostly their gain estimates' reads through
+    // the median part cache.
     double estimates = 0;
-    // Under UnitPlans::Guide with UnitEstimates::Charges, the charge store's
-    // work during the estimates: its witness builds and its guide-store
-    // requests (ChargeStats::buildSeconds and storeSeconds).
-    double charges = 0;
-    // Of `charges`, the guide-store requests, which Main/info.json also
-    // reports under cpu_seconds.units.stores.
-    double chargeStores = 0;
     // Choosing start bindings: under the assignment, the median parts reads
     // (which lower the kernels they meet first, for the bound reads to
     // share), the unbound events, the charges and the solves.
@@ -267,8 +227,6 @@ struct Counters {
     // The walks less their rollouts' simulation: rating reads (parts and
     // events), model passes, and listing and filtering single moves.
     double walk = 0;
-    // The finishing phase, its rollouts' simulation included.
-    double finishing = 0;
     // Writing the candidate logs under a logging root, the parts' JSON
     // included.
     double logging = 0;
@@ -295,15 +253,12 @@ struct SearchProgress {
 enum class PricingPhase {
   // The start binding's assignment, at the median link.
   Start,
-  // Every read through the main part cache outside the finishing phase: a
-  // candidate's parts at its start binding and its walk's, the heuristics'
-  // and fix rankings' reads, and the answer's parts in a search that doesn't
-  // finish.
+  // Every read through the main part cache: a candidate's parts at its start
+  // binding and its walk's, the heuristics' and fix rankings' reads, and the
+  // answer's parts.
   Candidate,
   // The gain estimates of the repairs and the opportunity destroy.
   Estimate,
-  // The finishing phase's re-prices.
-  Finish,
 };
 
 // Debug only: a pricing check forced to disagree (TermPricer::setForcedFault)
@@ -315,38 +270,17 @@ struct ForcedFault {
   std::optional<PricingPhase> phase;
 };
 
-// `force-pricing-fault` option values: a check, "term-key", "relayout-key",
-// "tables", "atom-key", "solve-summary", "frontier-summary" or
+// `force-pricing-fault` option values: a check, "atom-key" or
 // "sparse-reprice", optionally followed by "@" and a phase, "start",
-// "candidate", "estimate" or "finish". Returns nullopt for any other text.
+// "candidate" or "estimate". Returns nullopt for any other text.
 std::optional<ForcedFault> parseForcedFault(llvm::StringRef text);
 
-// How the search prices derivation units: under their fixed plans; under
-// UnitPlans::Guide from their mask frontiers within budgetDoublings
-// (GuideUnitOptions), and in the finishing phase by solves at finishLevel; or
-// under UnitPlans::Sparse from archives of sparse plans within
-// budgetDoublings (SparseUnitOptions). The defaults are untuned.
+// How the search prices derivation units: under their fixed plans, or under
+// UnitPlans::Sparse from archives of sparse plans within budgetDoublings
+// (SparseUnitOptions). The defaults are untuned.
 struct UnitPricing {
   UnitPlans plans = UnitPlans::Fixed;
   int budgetDoublings = 1;
-  unsigned finishLevel = 1;
-  // keepUnitKeys is ignored: the search reads one unit op under many
-  // contracts.
-  FrontierOptions frontier;
-  // How the path solves of the guide stores, the frontiers, the charge store
-  // and the finishing phase visit previous layouts (StoreOptions::prune).
-  PathPrune prune = PathPrune::On;
-  // How those solves key the relayouts they price
-  // (StoreOptions::relayoutKey).
-  RelayoutKey relayoutKey = RelayoutKey::On;
-  // Where those solves' tables and rankings take run prices from
-  // (StoreOptions::tables).
-  TableReuse tables = TableReuse::On;
-  // How those run prices find a term priced at another assignment
-  // (StoreOptions::termKey).
-  TermKey termKey = TermKey::On;
-  // How the repairs' gain estimates price units under UnitPlans::Guide.
-  UnitEstimates estimates = UnitEstimates::Charges;
   // Under UnitPlans::Sparse: whether each unit the search prices at the
   // mesh's own links is checked against its plan text priced afresh
   // (KernelCostQuery's checkUnitPrices), and the reductions of the derivers'
@@ -354,7 +288,7 @@ struct UnitPricing {
   // positional one.
   bool checkUnitPrices = false;
   AtomKeyOptions atomKeys;
-  // Debug only: a check forced to disagree, under UnitPlans::Guide or Sparse.
+  // Debug only: a check forced to disagree, under UnitPlans::Sparse.
   std::optional<ForcedFault> forcedFault;
 };
 
@@ -407,18 +341,10 @@ public:
   // prepared program and its cost query (units priced by `units`), the
   // device order, the machine (default MachineOptions), an empty part cache
   // in `partCacheMode`, and the same at the median link for the assignment.
-  // Under UnitPlans::Guide both queries share one MaskFrontiers (default
-  // StoreOptions but for `units.prune`, `relayoutKey`, `tables` and
-  // `termKey`), and a third, finishing part cache prices units in solve mode
-  // at the mesh's own links (its query checks each solved plan term by term
-  // under frontier-check), reusing the main cache's link-free parts. Under
-  // UnitPlans::Guide with UnitEstimates::Charges, the gain estimates read units
-  // through a UnitChargeCache in `partCacheMode` from a ChargeStore that asks
-  // for guide stores with the frontiers' options. Under UnitPlans::Sparse each
-  // query reads units from an archive of its own (SparseArchive) over a
-  // deriver pricing through it (`units.atomKeys`), so the main archive holds
-  // plans priced at the mesh's own links and the median archive at the
-  // median link; there is no finishing phase. Fails with the builders'
+  // Under UnitPlans::Sparse each query reads units from an archive of its own
+  // (SparseArchive) over a deriver pricing through it (`units.atomKeys`), so
+  // the main archive holds plans priced at the mesh's own links and the
+  // median archive at the median link. Fails with the builders'
   // errors. Under the module's distributed.logging_root, every plan evaluated
   // for the first time is logged there, which needs the module's logical axes
   // to carry the distributed.logging_id the logical-axes log stamps.
@@ -441,9 +367,9 @@ public:
   // legal.
   //
   // A plan is infeasible when a unit its fixed plan refuses is part of it, or
-  // under UnitPlans::Guide or Sparse a unit whose budget is below its tile.
-  // Any other part that can't be priced, a guide unit's or a sparse unit
-  // without a derivation unit included, makes a bad candidate:
+  // under UnitPlans::Sparse a unit whose budget is below its tile. Any other
+  // part that can't be priced, a sparse unit without a derivation unit
+  // included, makes a bad candidate:
   // with fail-on-bad-candidate it fails the evaluation with an error, otherwise
   // the plan is infeasible and counted as failed. A plan whose parts
   // check-parts finds differ from its IR (checkPlanParts) is a bad candidate
@@ -462,8 +388,7 @@ public:
   // with an error.
   //
   // A rollout whose simulation stops, a part-cache=check read whose cached
-  // part differs from a fresh one, a frontier-check price that differs from
-  // its unit's term-by-term price, or a pricing fault (checkUnitPricing),
+  // part differs from a fresh one, or a pricing fault (checkUnitPricing),
   // fails the evaluation with an error.
   //
   // Under a logging root, a plan evaluated for the first time gets
@@ -500,26 +425,8 @@ public:
   // The factors `scored` decides for each logical axis, to apply the winner.
   AxisDecisions decisions(const Scored &scored);
 
-  // Whether the search has a finishing phase: units priced under
-  // UnitPlans::Guide.
-  bool finishes() const { return finishPartCache != nullptr; }
-  // Whether the program has a derivation unit, which finishing re-prices.
-  bool hasUnits() const { return programHasUnits; }
-  // The feasible plans of the memo, in planId order.
-  std::vector<const Scored *> feasiblePlans() const;
-  // Re-prices the evaluated `scored` for the finishing phase: its parts at
-  // its record binding through the finishing part cache, classified as
-  // evaluate classifies them, and rolled out once, which counts toward
-  // `counters.rollouts`. Sets the memo entry's finishRecord and returns it. A
-  // bad re-price fails with an error under fail-on-bad-candidate, and is
-  // otherwise an infeasible finish record counted as failed. Fails, with an
-  // error emitted, as evaluate does on a check difference or a stopped
-  // simulation. Needs finishes().
-  FailureOr<const Scored *> finishPrice(const Scored &scored,
-                                        Counters &counters);
-  // The parts of the answer `scored` at its record binding as its final
-  // record read them: through the finishing part cache under finishes(), else
-  // through the main one. Fails, with an error emitted, only on a
+  // The parts of the answer `scored` at its record binding, read through the
+  // main part cache. Fails, with an error emitted, only on a
   // part-cache=check difference or a pricing fault (checkUnitPricing).
   FailureOr<LeafParts> answerParts(const Scored &scored);
   // Under UnitPlans::Sparse: keeps each unit entry of `parts`, the answer
@@ -528,13 +435,6 @@ public:
   // distributed-manifest-units in the same context lowers the plans the
   // search priced.
   void keepSparseAnswers(const Scored &scored, const LeafParts &parts);
-  // What the finishing query's solves have done; all zero without
-  // finishing.
-  KernelCostQuery::GuideSolveStats finishSolves() const {
-    return finishQuery ? finishQuery->getGuideSolveStats()
-                       : KernelCostQuery::GuideSolveStats{};
-  }
-
   // The events of the legal `plan` at `binding`, read as evaluate reads them
   // (infeasible for a refused unit or a bad part). Fails, with an error
   // emitted, only on a part-cache=check difference.
@@ -564,39 +464,23 @@ public:
   const PartCache &getPartCache() const { return partCache; }
   // What a gain estimate reads: the median part cache and its program, so
   // that a plan the estimate read has its median parts read for its
-  // assignment, and under UnitPlans::Guide with UnitEstimates::Charges the
-  // charge store and its memo.
+  // assignment.
   EstimateSources estimateSources() {
-    EstimateSources sources{program,  order,          machine,
-                            opAxes,   medianPrepared, medianPartCache,
-                            *factors, unitPlans};
-    sources.charges = chargeStore.get();
-    sources.unitCharges = unitChargeCache.get();
-    return sources;
+    return EstimateSources{program,        order,           machine, opAxes,
+                           medianPrepared, medianPartCache, *factors};
   }
   const PartCache &getMedianPartCache() const { return medianPartCache; }
-  // The charge store and its memo under UnitPlans::Guide with
-  // UnitEstimates::Charges; null otherwise.
-  const ChargeStore *getChargeStore() const { return chargeStore.get(); }
-  const UnitChargeCache *getUnitChargeCache() const {
-    return unitChargeCache.get();
-  }
   // Emits the check difference an estimate or an assignment failed on: a
-  // pricing fault (checkUnitPricing), else the unit charge cache's, else the
-  // median part cache's.
+  // pricing fault (checkUnitPricing), else the median part cache's.
   LogicalResult emitEstimateCheckFailure();
 
   // Fails, with an error naming the first fault and `noticedAfter`, the step
   // the search had just taken, once the search's pricing has met a fault:
   // - a fault of the setup's pricing (TermPricer::pricingFaults) found since
-  //   the evaluator was built, by either query, the charge store, a frontier
-  //   or the finishing solves;
+  //   the evaluator was built, by either query;
   // - else, under UnitPlans::Sparse with checkUnitPrices, a failed check of a
   //   unit the main query priced (KernelCostQuery::checkFailure); the median
-  //   query doesn't check its units;
-  // - else, under frontier-check, a frontier price or a finishing solve that
-  //   differs from its term-by-term price (MaskFrontiers::checkFailure, the
-  //   finishing query's checkFailure).
+  //   query doesn't check its units.
   // A fault says the pricing is wrong, so it fails the search outright
   // whatever fail-on-bad-candidate says, wherever it was found: the pricers
   // that meet one may swallow its failure as a rejection or an absent
@@ -619,12 +503,6 @@ public:
   };
 
   ~Evaluator();
-  // The mask frontiers' work under UnitPlans::Guide; null otherwise.
-  std::optional<FrontierStats> getFrontierStats() const {
-    if (!frontiers)
-      return std::nullopt;
-    return frontiers->stats();
-  }
   // Under UnitPlans::Sparse, the work of the main query's archive and of the
   // median query's; none otherwise.
   std::optional<std::pair<SparseQueryStats, SparseQueryStats>>
@@ -648,13 +526,12 @@ private:
     EventList events;
   };
 
-  // Reads `plan`'s parts at `binding` through `cache` (the main or the
-  // finishing part cache) and binds their events, charging the read to
-  // `partsCpu` and the events to `eventsCpu`. A bad reason takes precedence
-  // over a refusal in `events.infeasible`. Fails, with an error emitted, only
-  // on:
+  // Reads `plan`'s parts at `binding` through `cache` and binds their events,
+  // charging the read to `partsCpu` and the events to `eventsCpu`. A bad reason
+  // takes precedence over a refusal in `events.infeasible`. Fails, with an
+  // error emitted, only on:
   // - a part-cache=check difference;
-  // - a pricing fault or a frontier-check difference (checkUnitPricing).
+  // - a pricing fault (checkUnitPricing).
   FailureOr<Priced> price(PartCache &cache, const Plan &plan,
                           llvm::ArrayRef<unsigned> binding, double &partsCpu,
                           double &eventsCpu);
@@ -668,7 +545,7 @@ private:
 
   // What differs between `parts`, the feasible `scored`'s parts as read at its
   // record binding under `decisions`, and its IR (checkCandidateParts), empty
-  // when nothing does. Not under UnitPlans::Guide. A plan whose units the
+  // when nothing does. A plan whose units the
   // manifest doesn't lower yet is warned about and counts as agreeing.
   //
   // Under UnitPlans::Sparse the parts' unit plans are first kept for
@@ -683,10 +560,8 @@ private:
   std::optional<std::string> loggingRoot;
   DigitProgram program;
   std::shared_ptr<LeafFactors> factors;
-  // `query` is built from `prepared`'s setup, and reads `frontiers`, so it is
-  // declared after them.
+  // `query` is built from `prepared`'s setup, so it is declared after it.
   PreparedProgram prepared;
-  std::unique_ptr<MaskFrontiers> frontiers;
   KernelCostQuery query;
   // The assignment's program and query, at the median link. The median cache
   // needs a program of its own because PartCache hands its program to
@@ -702,20 +577,11 @@ private:
   OpAxes opAxes;
   PartCache partCache;
   PartCache medianPartCache;
-  // The finishing phase's solve-mode query and part cache over `prepared`;
-  // null unless units are priced under UnitPlans::Guide.
-  std::unique_ptr<KernelCostQuery> finishQuery;
-  std::unique_ptr<PartCache> finishPartCache;
-  // The gain estimates' unit readings; null unless units are priced under
-  // UnitPlans::Guide with UnitEstimates::Charges.
-  std::unique_ptr<ChargeStore> chargeStore;
-  std::unique_ptr<UnitChargeCache> unitChargeCache;
   // Under UnitPlans::Sparse, the derivers and archives the main and median
   // queries read units from; null otherwise. Each archive refers to its
   // deriver, so it is declared after it and destroyed first.
   std::unique_ptr<SparseDeriver> deriver, medianDeriver;
   std::unique_ptr<SparseArchive> archive, medianArchive;
-  bool programHasUnits = false;
   UnitPlans unitPlans;
   bool failOnBadCandidate;
   // `plans` counts the plans still to check.
@@ -730,7 +596,7 @@ private:
   bool memoryCheck = false;
   // The setup's TermPricer, which keeps its pricing faults, and how many it
   // kept before this search; null unless units are priced under
-  // UnitPlans::Guide or Sparse.
+  // UnitPlans::Sparse.
   std::shared_ptr<TermPricer> faultSource;
   size_t faultsBefore = 0;
   std::optional<ForcedFault> forcedFault;
@@ -781,8 +647,8 @@ private:
   //    lose to both;
   //  - the moves are therefore those of a search that screens nothing, for as
   //    long as both run, and a screened plan keeps the uid it would have had;
-  //  - under UnitPlans::Guide, finishing rolls out a screened plan once it
-  //    could be reached (finish), so the answer is the same too.
+  //  - the answer is the best plan, and a screened child's record would lose
+  //    to it, so the answer is the same too.
   FailureOr<const Scored *> screen(const Plan &child, const Scored &parent);
   // The legal plan the search starts from. Currently nothing sharded.
   Plan startPlan();
@@ -804,22 +670,6 @@ private:
   // parent's critical steps (every step for an infeasible parent); the random
   // repair ignores the parent.
   FailureOr<Plan> repair(const Draft &draft, const Scored &parent);
-  // Picks the search's answer once the search phase ends; it must be a plan
-  // already evaluated. Under fixed unit plans, the best plan. Under the
-  // guide, the finishing phase:
-  //  - takes the feasible plans best first by search record (ties by uid);
-  //  - re-prices each at its record binding with every unit solved at the
-  //    plan's own links (Evaluator::finishPrice), one rollout each; a
-  //    program without units keeps each record, counted as skipped;
-  //  - once some re-price is feasible, stops when the rollouts reach the
-  //    budget or before a plan that can't overtake (Settings::finishOptimism);
-  //  - rolls out a screened plan once it could come next or overtake, so that
-  //    it visits the plans a search that screens nothing would;
-  //  - answers the best re-priced plan.
-  // A last re-price may run past the budget, as the last move may. Fails, its
-  // error emitted, where finishPrice does.
-  FailureOr<const Scored *> finish();
-
   // Whether `kind` can destroy part of `current`. The fix destroy can when
   // some exchange of `current` scores (fixesOf), which is ranked only once fix
   // is drawn, and never for an infeasible `current`. The opportunity destroy
@@ -901,8 +751,6 @@ private:
 };
 
 // The winner of a search, ready for createApplyDecisionsInPlacePass.
-// `scored` holds both its search record and, after finishing, its
-// re-priced record.
 struct LnsWinner {
   AxisDecisions decisions;
   // Owns the detached factors `decisions` read.
@@ -926,8 +774,7 @@ struct LnsOptions {
 
 // Searches `module`'s plans and returns the best one's decisions. Fails, with
 // an error emitted, where Evaluator::build or SearchCore::run do, or when
-// every plan the search met was infeasible. The answer is infeasible, and an
-// error, when its final record is.
+// every plan the search met was infeasible.
 //
 // Under the module's distributed.logging_root, writes Main/info.json once the
 // search ends, also when every plan was infeasible:
@@ -954,33 +801,6 @@ struct LnsOptions {
 // (`screened`, `screened_again`, `rolled_out_after_screening`), with
 // `cpu_seconds.memory`. Each candidate log
 // then has the record's `overflow`, null when infeasible.
-//
-// Under UnitPlans::Guide `lns` adds:
-// - the mask frontiers' work (`units`: `frontiers`, `frontier_solves`,
-//   `prices`, `memo_hits`, `checks` and `widened`, the budget doublings of
-//   empty frontiers) and their build times (`cpu_seconds.units`: `stores`,
-//   the guide-store requests, and `frontiers`, the frontier builds less
-//   those);
-// - with key-counters, the canonical keys of the dense path's misses (`keys`:
-//   `terms`, `term_signatures`, `kernel_texts`, `term_latencies`,
-//   `term_conflicts`, `relayout_patterns`, `relayout_forms`,
-//   `relayout_atoms`, `relayout_same_axis_patterns`, `relayout_conflicts`,
-//   `frontier_keys` and `mask_keys`; see DenseKeyCounters). The term and
-//   relayout counts are the setup's over the context's life, every search on
-//   the mesh included; the frontier and mask counts are this search's;
-// - the finishing phase's counters (`finishing`: `plans`, `rollouts`,
-//   `solves`, `widened`, `skipped`, the answer's `search_time` and
-//   `finish_time`, and `repriced`, per re-priced plan its `uid`,
-//   `search_time` and `finish_time`) and CPU (`cpu_seconds.finishing`);
-// - per derivation unit of the answer, as finishing priced it
-//   (`winner_units`: `location` (its body op's), `plan` in formatPlan's form,
-//   `level` and `cost`);
-// - with UnitEstimates::Charges, the charge store's work during the estimates
-//   (`charges`: `readings`, `witnesses`, `base_cases`, `solves`, `reads`,
-//   `unreadable`, and the unit charge cache's `memo_hits` and
-//   `memo_entries`) and its CPU (`cpu_seconds.charges`, out of
-//   `cpu_seconds.estimates`), of which its guide-store requests are also
-//   counted in `cpu_seconds.units.stores`; neither is written otherwise.
 //
 // Under UnitPlans::Sparse `lns` adds:
 // - `units`: the main query's units answered (`answers`) and their budget

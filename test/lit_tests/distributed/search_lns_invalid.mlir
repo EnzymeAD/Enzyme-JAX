@@ -1,33 +1,24 @@
 // Malformed search options are errors, and options the chosen unit plans
 // ignore draw one warning listing them.
 
-// The search prices units under their fixed plans, their guide or the sparse
-// deriver only.
+// The search prices units under their fixed plans or the sparse deriver only.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=explored" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EXPLORED_UNITS
-// EXPLORED_UNITS: error: distributed-search-strategies: unknown unit-plans 'explored' (known: fixed, guide, sparse)
+// EXPLORED_UNITS: error: distributed-search-strategies: unknown unit-plans 'explored' (known: fixed, sparse)
 
 // An unknown unit-plans source.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=cheapest" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_UNIT_PLANS
-// UNKNOWN_UNIT_PLANS: error: distributed-search-strategies: unknown unit-plans 'cheapest' (known: fixed, guide, sparse)
+// UNKNOWN_UNIT_PLANS: error: distributed-search-strategies: unknown unit-plans 'cheapest' (known: fixed, sparse)
 
 // A unit budget whose tile shift would leave int64.
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=guide unit-budget-doublings=63" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BUDGET_ABOVE
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=sparse unit-budget-doublings=63" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BUDGET_ABOVE
 // BUDGET_ABOVE: error: distributed-search-strategies: unit-budget-doublings 63 is outside -62 to 62
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=guide unit-budget-doublings=-63" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BUDGET_BELOW
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=sparse unit-budget-doublings=-63" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BUDGET_BELOW
 // BUDGET_BELOW: error: distributed-search-strategies: unit-budget-doublings -63 is outside -62 to 62
 
-// The finishing phase solves units at the guide store's level 1 or 2 only.
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=guide finish-level=3" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FINISH_LEVEL
-// FINISH_LEVEL: error: distributed-search-strategies: finish-level 3 is neither 1 nor 2
-
-// The sparse path checks its budget doublings as the guide does.
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=sparse unit-budget-doublings=63" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SPARSE_BUDGET
-// SPARSE_BUDGET: error: distributed-search-strategies: unit-budget-doublings 63 is outside -62 to 62
-
-// Under the sparse path the guide's own options are ignored, with a warning,
-// and the budget doublings, the unit price check and the atom keys are not.
-// RUN: enzymexlamlir-opt --distributed-search-strategies="unit-plans=sparse unit-budget-doublings=2 finish-level=2 path-prune=off check-unit-prices=true atom-key=check" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SPARSE_LNS
-// SPARSE_LNS: warning: distributed-search-strategies: unit-plans=sparse ignores finish-level, path-prune{{$}}
+// Under the sparse path the budget doublings, the unit price check and the
+// atom keys draw no warning.
+// RUN: enzymexlamlir-opt --distributed-search-strategies="unit-plans=sparse unit-budget-doublings=2 check-unit-prices=true atom-key=check" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SPARSE_LNS --allow-empty
+// SPARSE_LNS-NOT: warning
 
 // Outside the sparse path the unit price check and the atom keys are
 // ignored, with a warning.
@@ -42,26 +33,6 @@
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="part-cache=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_PART_CACHE
 // UNKNOWN_PART_CACHE: error: distributed-search-strategies: unknown part-cache 'sometimes' (known: on, off, check)
 
-// An unknown path-prune mode.
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="path-prune=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_PATH_PRUNE
-// UNKNOWN_PATH_PRUNE: error: distributed-search-strategies: unknown path-prune 'sometimes' (known: on, off, check)
-
-// An unknown path-relayout-key mode.
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="path-relayout-key=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_PATH_RELAYOUT_KEY
-// UNKNOWN_PATH_RELAYOUT_KEY: error: distributed-search-strategies: unknown path-relayout-key 'sometimes' (known: on, off, check)
-
-// An unknown path-tables mode.
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="path-tables=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_PATH_TABLES
-// UNKNOWN_PATH_TABLES: error: distributed-search-strategies: unknown path-tables 'sometimes' (known: on, off, check)
-
-// An unknown path-term-key mode.
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="path-term-key=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_PATH_TERM_KEY
-// UNKNOWN_PATH_TERM_KEY: error: distributed-search-strategies: unknown path-term-key 'sometimes' (known: on, off, check)
-
-// An unknown unit-estimates mode.
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-estimates=bogus" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_UNIT_ESTIMATES
-// UNKNOWN_UNIT_ESTIMATES: error: distributed-search-strategies: unknown unit-estimates 'bogus' (known: charges, none)
-
 // An unknown start binding.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="binding-start=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_BINDING_START
 // UNKNOWN_BINDING_START: error: distributed-search-strategies: unknown binding-start 'sometimes' (known: assignment, first-fit)
@@ -71,43 +42,20 @@
 // UNKNOWN_MEMORY_SCREEN: error: distributed-search-strategies: unknown memory-screen 'sometimes' (known: dominance, off)
 
 // A forced pricing fault names a known check, and a known phase after '@'.
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=guide force-pricing-fault=cost" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_FORCED_CHECK
-// UNKNOWN_FORCED_CHECK: error: distributed-search-strategies: unknown force-pricing-fault 'cost' (known: term-key, relayout-key, tables, atom-key, solve-summary, frontier-summary, sparse-reprice, each optionally followed by @start, @candidate, @estimate or @finish)
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=guide force-pricing-fault=tables@walk" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_FORCED_PHASE
-// UNKNOWN_FORCED_PHASE: error: distributed-search-strategies: unknown force-pricing-fault 'tables@walk'
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=sparse force-pricing-fault=cost" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_FORCED_CHECK
+// UNKNOWN_FORCED_CHECK: error: distributed-search-strategies: unknown force-pricing-fault 'cost' (known: atom-key, sparse-reprice, each optionally followed by @start, @candidate or @estimate)
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=sparse force-pricing-fault=atom-key@walk" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_FORCED_PHASE
+// UNKNOWN_FORCED_PHASE: error: distributed-search-strategies: unknown force-pricing-fault 'atom-key@walk'
 
-// A forced pricing fault that can never fire is an error: its check is of
-// other unit plans or not in its check mode, the search's other options leave
-// its phase without unit prices, or its phase never makes the check's
-// comparisons.
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=guide force-pricing-fault=term-key" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FORCED_TERM_KEY_OFF
-// FORCED_TERM_KEY_OFF: error: distributed-search-strategies: force-pricing-fault=term-key can never fire: the check needs unit-plans=guide with path-term-key=check
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=sparse path-relayout-key=check force-pricing-fault=relayout-key" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FORCED_RELAYOUT_KEY_SPARSE
-// FORCED_RELAYOUT_KEY_SPARSE: error: distributed-search-strategies: force-pricing-fault=relayout-key can never fire: the check needs unit-plans=guide with path-relayout-key=check
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=guide force-pricing-fault=tables" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FORCED_TABLES_OFF
-// FORCED_TABLES_OFF: error: distributed-search-strategies: force-pricing-fault=tables can never fire: the check needs unit-plans=guide with path-tables=check
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=sparse force-pricing-fault=solve-summary" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FORCED_SOLVE_SUMMARY_SPARSE
-// FORCED_SOLVE_SUMMARY_SPARSE: error: distributed-search-strategies: force-pricing-fault=solve-summary can never fire: the check needs unit-plans=guide
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=guide force-pricing-fault=solve-summary@candidate" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FORCED_SOLVE_SUMMARY_CANDIDATE
-// FORCED_SOLVE_SUMMARY_CANDIDATE: error: distributed-search-strategies: force-pricing-fault=solve-summary@candidate can never fire: the check is met only in the finishing phase, the only one that solves units
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=guide force-pricing-fault=frontier-summary@finish" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FORCED_FRONTIER_SUMMARY_FINISH
-// FORCED_FRONTIER_SUMMARY_FINISH: error: distributed-search-strategies: force-pricing-fault=frontier-summary@finish can never fire: the check is met only where frontiers are built, by the start bindings and the candidates
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=guide force-pricing-fault=frontier-summary@estimate" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FORCED_FRONTIER_SUMMARY_ESTIMATE
-// FORCED_FRONTIER_SUMMARY_ESTIMATE: error: distributed-search-strategies: force-pricing-fault=frontier-summary@estimate can never fire: the check is met only where frontiers are built, by the start bindings and the candidates
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=guide path-relayout-key=check binding-start=first-fit force-pricing-fault=relayout-key@start" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FORCED_START_FIRST_FIT
-// FORCED_START_FIRST_FIT: error: distributed-search-strategies: force-pricing-fault=relayout-key@start can never fire: the check is confined to the start bindings' assignments, which binding-start=first-fit doesn't make
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=guide path-relayout-key=check unit-estimates=none force-pricing-fault=relayout-key@estimate" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FORCED_ESTIMATE_NONE
-// FORCED_ESTIMATE_NONE: error: distributed-search-strategies: force-pricing-fault=relayout-key@estimate can never fire: the check is confined to the gain estimates, which price no unit under unit-estimates=none
+// A forced pricing fault that can never fire is an error: its check is not
+// in its check mode, or the search's other options leave its phase without
+// unit prices.
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=sparse binding-start=first-fit force-pricing-fault=sparse-reprice@start" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FORCED_START_FIRST_FIT
+// FORCED_START_FIRST_FIT: error: distributed-search-strategies: force-pricing-fault=sparse-reprice@start can never fire: the check is confined to the start bindings' assignments, which binding-start=first-fit doesn't make
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=sparse lns-destroys=random,blamed lns-repairs=random force-pricing-fault=sparse-reprice@estimate" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FORCED_ESTIMATE_NO_MOVES
 // FORCED_ESTIMATE_NO_MOVES: error: distributed-search-strategies: force-pricing-fault=sparse-reprice@estimate can never fire: the check is confined to the gain estimates, which no destroy or repair of lns-destroys and lns-repairs makes
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=guide atom-key=check force-pricing-fault=atom-key" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FORCED_ATOM_KEY_GUIDE
-// FORCED_ATOM_KEY_GUIDE: error: distributed-search-strategies: force-pricing-fault=atom-key can never fire: the check needs unit-plans=sparse with atom-key=check
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=sparse force-pricing-fault=atom-key" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FORCED_ATOM_KEY_OFF
 // FORCED_ATOM_KEY_OFF: error: distributed-search-strategies: force-pricing-fault=atom-key can never fire: the check needs unit-plans=sparse with atom-key=check
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=guide force-pricing-fault=sparse-reprice" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FORCED_SPARSE_REPRICE_GUIDE
-// FORCED_SPARSE_REPRICE_GUIDE: error: distributed-search-strategies: force-pricing-fault=sparse-reprice can never fire: the check needs unit-plans=sparse
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=sparse force-pricing-fault=sparse-reprice@finish" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FORCED_SPARSE_FINISH
-// FORCED_SPARSE_FINISH: error: distributed-search-strategies: force-pricing-fault=sparse-reprice@finish can never fire: the check is confined to the finishing phase, which only unit-plans=guide has
 
 // A budget of no rollouts.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="search-rollouts=0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=ZERO_ROLLOUTS
@@ -149,9 +97,10 @@
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="lns-repairs=greedy,greedy" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=REPEATED_REPAIR
 // REPEATED_REPAIR: error: distributed-search-strategies: lns-repairs 'greedy,greedy': 'greedy' given twice
 
-// The guide's options are ignored under the fixed plans, with a warning.
-// RUN: enzymexlamlir-opt --distributed-search-strategies="search-rollouts=2 unit-budget-doublings=2 finish-level=2 frontier-samples=1 frontier-check=true unit-estimates=none force-pricing-fault=tables" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=GUIDE_IGNORED
-// GUIDE_IGNORED: warning: distributed-search-strategies: unit-plans=fixed ignores unit-budget-doublings, finish-level, frontier-samples, frontier-check, unit-estimates, force-pricing-fault
+// The sparse path's budget doublings and forced faults are ignored under the
+// fixed plans, with a warning.
+// RUN: enzymexlamlir-opt --distributed-search-strategies="search-rollouts=2 unit-budget-doublings=2 force-pricing-fault=atom-key" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FIXED_IGNORED
+// FIXED_IGNORED: warning: distributed-search-strategies: unit-plans=fixed ignores unit-budget-doublings, force-pricing-fault{{$}}
 
 // A module without a function @main is reported.
 // RUN: echo 'distributed.PhysicalMesh @mesh2 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]' | not enzymexlamlir-opt --distributed-search-strategies="search-rollouts=2" -o /dev/null 2>&1 | FileCheck %s --check-prefix=NO_MAIN

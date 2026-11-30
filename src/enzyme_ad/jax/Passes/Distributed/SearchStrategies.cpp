@@ -261,18 +261,7 @@ struct DistributedSearchStrategiesPass
     if (!unitPlansSource || *unitPlansSource == UnitPlans::Explored)
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown unit-plans '"
-             << unitPlans << "' (known: fixed, guide, sparse)";
-    if (*unitPlansSource == UnitPlans::Guide && *partsToCheck > 0)
-      return moduleOp.emitError()
-             << "distributed-search-strategies: check-parts can't check "
-                "unit-plans=guide: its candidates price units from their "
-                "mask frontiers, while the lowering manifests the plans the "
-                "finishing phase solves";
-    if (*unitPlansSource == UnitPlans::Guide)
-      if (std::optional<std::string> error = guideUnitOptionsError(
-              GuideUnitOptions{unitBudgetDoublings, finishLevel}))
-        return moduleOp.emitError()
-               << "distributed-search-strategies: " << *error;
+             << unitPlans << "' (known: fixed, sparse)";
     if (*unitPlansSource == UnitPlans::Sparse)
       if (std::optional<std::string> error =
               sparseUnitOptionsError(SparseUnitOptions{unitBudgetDoublings}))
@@ -282,26 +271,6 @@ struct DistributedSearchStrategiesPass
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown atom-key '" << atomKey
              << "' (known: on, off, check)";
-    if (!parsePathPrune(pathPrune))
-      return moduleOp.emitError()
-             << "distributed-search-strategies: unknown path-prune '"
-             << pathPrune << "' (known: on, off, check)";
-    if (!parseRelayoutKey(pathRelayoutKey))
-      return moduleOp.emitError()
-             << "distributed-search-strategies: unknown path-relayout-key '"
-             << pathRelayoutKey << "' (known: on, off, check)";
-    if (!parseTableReuse(pathTables))
-      return moduleOp.emitError()
-             << "distributed-search-strategies: unknown path-tables '"
-             << pathTables << "' (known: on, off, check)";
-    if (!parseTermKey(pathTermKey))
-      return moduleOp.emitError()
-             << "distributed-search-strategies: unknown path-term-key '"
-             << pathTermKey << "' (known: on, off, check)";
-    if (!lns::parseUnitEstimates(unitEstimates))
-      return moduleOp.emitError()
-             << "distributed-search-strategies: unknown unit-estimates '"
-             << unitEstimates << "' (known: charges, none)";
     if (!lns::parsePartCacheMode(partCache))
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown part-cache '"
@@ -318,10 +287,8 @@ struct DistributedSearchStrategiesPass
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown force-pricing-fault '"
              << forcePricingFault
-             << "' (known: term-key, relayout-key, tables, atom-key, "
-                "solve-summary, frontier-summary, sparse-reprice, each "
-                "optionally followed by @start, @candidate, @estimate or "
-                "@finish)";
+             << "' (known: atom-key, sparse-reprice, each optionally "
+                "followed by @start, @candidate or @estimate)";
     if (searchRollouts == 0)
       return moduleOp.emitError() << "distributed-search-strategies: "
                                      "search-rollouts must be positive";
@@ -346,14 +313,9 @@ struct DistributedSearchStrategiesPass
              << "': " << error;
     if (std::optional<lns::ForcedFault> fault =
             lns::parseForcedFault(forcePricingFault);
-        fault && (*unitPlansSource == UnitPlans::Guide ||
-                  *unitPlansSource == UnitPlans::Sparse)) {
+        fault && *unitPlansSource == UnitPlans::Sparse) {
       lns::UnitPricing units;
       units.plans = *unitPlansSource;
-      units.relayoutKey = *parseRelayoutKey(pathRelayoutKey);
-      units.tables = *parseTableReuse(pathTables);
-      units.termKey = *parseTermKey(pathTermKey);
-      units.estimates = *lns::parseUnitEstimates(unitEstimates);
       lns::KeyReduction keyReduction = *lns::parseKeyReduction(atomKey);
       units.atomKeys = {keyReduction, keyReduction, keyReduction, keyReduction};
       llvm::SmallVector<lns::DestroyKind> destroys =
@@ -381,24 +343,9 @@ struct DistributedSearchStrategiesPass
     if (unitPlansSource != UnitPlans::Sparse) {
       noteIgnored(checkUnitPrices);
       noteIgnored(atomKey);
-    }
-    if (unitPlansSource != UnitPlans::Guide &&
-        unitPlansSource != UnitPlans::Sparse)
       noteIgnored(unitBudgetDoublings);
-    if (unitPlansSource != UnitPlans::Guide) {
-      noteIgnored(finishLevel);
-      noteIgnored(frontierSamples);
-      noteIgnored(frontierCheck);
-      noteIgnored(keyCounters);
-      noteIgnored(pathPrune);
-      noteIgnored(pathRelayoutKey);
-      noteIgnored(pathTables);
-      noteIgnored(pathTermKey);
-      noteIgnored(unitEstimates);
-    }
-    if (unitPlansSource != UnitPlans::Guide &&
-        unitPlansSource != UnitPlans::Sparse)
       noteIgnored(forcePricingFault);
+    }
     if (!ignored.empty())
       moduleOp.emitWarning()
           << "distributed-search-strategies: unit-plans=" << unitPlans
@@ -427,15 +374,6 @@ struct DistributedSearchStrategiesPass
     options.settings.repairs = *lns::parseRepairKinds(lnsRepairs, error);
     options.units.plans = *parseUnitPlans(unitPlans);
     options.units.budgetDoublings = unitBudgetDoublings;
-    options.units.finishLevel = finishLevel;
-    options.units.frontier.samples = frontierSamples;
-    options.units.frontier.check = frontierCheck;
-    options.units.frontier.keyCounters = keyCounters || frontierCheck;
-    options.units.prune = *parsePathPrune(pathPrune);
-    options.units.relayoutKey = *parseRelayoutKey(pathRelayoutKey);
-    options.units.tables = *parseTableReuse(pathTables);
-    options.units.termKey = *parseTermKey(pathTermKey);
-    options.units.estimates = *lns::parseUnitEstimates(unitEstimates);
     options.units.checkUnitPrices = checkUnitPrices;
     lns::KeyReduction keyReduction = *lns::parseKeyReduction(atomKey);
     options.units.atomKeys = {keyReduction, keyReduction, keyReduction,
@@ -448,12 +386,9 @@ struct DistributedSearchStrategiesPass
     // The clones' units are manifested as the winner's lowering manifests
     // them.
     options.partsCheck.options = PartsCheckOptions{
-        disableVerifier,
-        UnitLoweringOptions{unitPlans, finishLevel, unitBudgetDoublings}};
+        disableVerifier, UnitLoweringOptions{unitPlans, unitBudgetDoublings}};
     // checkStrategyOptions warns that it is ignored under the fixed plans.
-    if (!forcePricingFault.empty() &&
-        (options.units.plans == UnitPlans::Guide ||
-         options.units.plans == UnitPlans::Sparse))
+    if (!forcePricingFault.empty() && options.units.plans == UnitPlans::Sparse)
       options.units.forcedFault = lns::parseForcedFault(forcePricingFault);
 
     // The search-wide logs, before the search: the candidate logs read the
@@ -473,10 +408,9 @@ struct DistributedSearchStrategiesPass
     const lns::Scored &scored = winner->scored;
 
     if (dumpBest) {
-      // Under unit-plans=guide, the search's solve options let the lowering
-      // read the plans the finishing phase solved; under sparse, the plans
-      // the search kept for its answer.
-      UnitLoweringOptions units{unitPlans, finishLevel, unitBudgetDoublings};
+      // Under unit-plans=sparse, the lowering reads the plans the search kept
+      // for its answer.
+      UnitLoweringOptions units{unitPlans, unitBudgetDoublings};
       bool pipelineOk;
       OwningOpRef<ModuleOp> clonedModule =
           cloneAndApplyDecisions(moduleOp, winner->decisions, winner->keepAlive,
@@ -485,9 +419,6 @@ struct DistributedSearchStrategiesPass
       llvm::raw_string_ostream(note)
           << "rollout " << scored.record.time << " ns, sum of parts "
           << scored.sumOfParts.total() << " ns";
-      if (scored.finishRecord)
-        llvm::raw_string_ostream(note)
-            << ", finishing " << scored.finishRecord->time << " ns";
       if (winner->capacity)
         llvm::raw_string_ostream(note)
             << ", overflow " << scored.record.overflow << " B";

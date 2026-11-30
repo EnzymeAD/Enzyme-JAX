@@ -365,14 +365,12 @@ FailureOr<SmallVector<Part, 4>> partsOfScratchEmission(
     PhysicalMeshOp mesh, ArrayRef<MeshDigit> digits, TypeRange localInputTypes,
     Location loc,
     function_ref<FailureOr<SmallVector<Value>>(LoweringContext &, ValueRange)>
-        emit,
-    bool verifyScratch) {
+        emit) {
   FailureOr<LoweredTerm> scratch =
       emitOnScratch(mesh, digits, localInputTypes, loc, emit);
   if (failed(scratch))
     return failure();
-  assert((!verifyScratch || succeeded(verify(*scratch->module))) &&
-         "scratch IR must verify");
+  assert(succeeded(verify(*scratch->module)) && "scratch IR must verify");
   return readParts(scratch->getEmittedOps(), getPhysicalAxes(mesh), loc);
 }
 

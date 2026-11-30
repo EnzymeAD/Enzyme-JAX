@@ -5,9 +5,8 @@
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-manifest-units=segment-plan=block,base,base,base,base|7,13" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SEGMENTS
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-manifest-units=segment-plan=block,base,base,base,base|0,13;9,15" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=DFT-ADMITS
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-manifest-units=segment-plan=block:x,base|-" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=MALFORMED
-// RUN: not enzymexlamlir-opt --split-input-file "--distributed-manifest-units=flat-plan=6:-,- segment-plan=base|-,-" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BOTH
-// RUN: not enzymexlamlir-opt --split-input-file "--distributed-manifest-units=segment-plan=base|-,- unit-plans=guide" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=WITH-GUIDE
-// RUN: not enzymexlamlir-opt --split-input-file "--distributed-search-lowering-pipeline=segment-plan=base|-,- unit-plans=guide" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=WITH-GUIDE
+// RUN: not enzymexlamlir-opt --split-input-file "--distributed-manifest-units=segment-plan=base|-,- unit-plans=sparse" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=WITH-SOURCE
+// RUN: not enzymexlamlir-opt --split-input-file "--distributed-search-lowering-pipeline=segment-plan=base|-,- unit-plans=sparse" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=WITH-SOURCE
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-manifest-units=impose-ties=0,3" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=TIES-ALONE
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-manifest-units=segment-plan=base|-,- impose-ties=0,a" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=TIES-MALFORMED
 
@@ -19,7 +18,7 @@
 // print_segment_plans_invalid.mlir does). The comment above each function names
 // the prefix of its case; what a plan does on the other splits isn't checked.
 // The option errors come before any unit.
-// WITH-GUIDE runs twice: on the pass, and through
+// WITH-SOURCE runs twice: on the pass, and through
 // distributed-search-lowering-pipeline, which forwards segment-plan to it.
 
 // SCAN: error: not yet implemented: lowering a segment plan whose derivation block(4 : i64)[base, base, base, base, base, base] isn't a chain of one-input, one-output terms: term 5 (scan_combine) has 2 inputs and 1 outputs
@@ -35,8 +34,7 @@
 // DFT-ADMITS: error: the dft term doesn't admit its assignment: (2@0 2 2)(2)(2)(2@1) -> (2 2 2)(2)(2)(2@1)
 // DFT-ADMITS-NEXT: stablehlo.fft
 // MALFORMED: error: distributed-manifest-units: malformed segment-plan 'block:x,base|-': the derivation step 'block:x' has a choice that isn't a number
-// BOTH: error: distributed-manifest-units: flat-plan and segment-plan each give the units' plan: give at most one
-// WITH-GUIDE: error: distributed-manifest-units: segment-plan replaces the units' plan source, so it doesn't go with unit-plans=guide
+// WITH-SOURCE: error: distributed-manifest-units: segment-plan replaces the units' plan source, so it doesn't go with unit-plans=sparse
 // TIES-ALONE: error: distributed-manifest-units: impose-ties goes only with segment-plan, whose skeleton it ties
 // TIES-MALFORMED: error: distributed-manifest-units: malformed impose-ties '0,a': expected classes separated by `;`, each term indices separated by `,`
 

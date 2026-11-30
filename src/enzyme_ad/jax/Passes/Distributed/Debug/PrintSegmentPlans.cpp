@@ -3,7 +3,6 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/MinSum.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
-#include "src/enzyme_ad/jax/Passes/Distributed/PathSolver.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/SegmentPricer.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -75,9 +74,9 @@ struct PrintSegmentPlansPass
 
   void runOnOperation() override {
     ModuleOp module = getOperation();
-    if (!plan.empty() + !flatPlan.empty() + derivation.hasValue() > 1) {
-      module.emitError() << "`derivation`, `plan` and `flat-plan` each give "
-                            "the derivation: give at most one";
+    if (!plan.empty() && derivation.hasValue()) {
+      module.emitError() << "`derivation` and `plan` each give the "
+                            "derivation: give at most one";
       return signalPassFailure();
     }
     if (mode != "describe" && mode != "price") {
@@ -112,9 +111,8 @@ struct PrintSegmentPlansPass
                          << ": give at most 62 doublings either way";
       return signalPassFailure();
     }
-    if (mode == "price" && plan.empty() && flatPlan.empty()) {
-      module.emitError() << "`mode=price` prices a plan: give `plan` or "
-                            "`flat-plan`";
+    if (mode == "price" && plan.empty()) {
+      module.emitError() << "`mode=price` prices a plan: give `plan`";
       return signalPassFailure();
     }
     FailureOr<PhysicalMeshOp> mesh = findUniquePhysicalMesh(module);
@@ -127,17 +125,6 @@ struct PrintSegmentPlansPass
     FailureOr<SmallVector<SmallVector<unsigned>>> ties = parseTies(op);
     if (failed(ties))
       return signalPassFailure();
-    if (!flatPlan.empty()) {
-      if (!ties->empty()) {
-        op->emitError() << "`impose-ties` doesn't go with `flat-plan`, whose "
-                           "conversion has no ties";
-        return signalPassFailure();
-      }
-      if (failed(printFlatPlan(*printed)))
-        return signalPassFailure();
-      return;
-    }
-
     FailureOr<DerivationUnit> unit = getDerivationUnit(op, printed->contract);
     if (failed(unit))
       return signalPassFailure();
@@ -489,46 +476,6 @@ struct PrintSegmentPlansPass
                                   << formatLatency(eliminated->value)
                                   << " but the tables at its labels sum to "
                                   << formatLatency(atLabels);
-    return success();
-  }
-
-  // Converts `flat-plan` on the unit's flat-plan view, describes the result
-  // as a segment plan with each digit's position, and checks it against the
-  // flat plan as materializeFlatPlan places it.
-  LogicalResult printFlatPlan(const PrintedOperator &printed) {
-    Operation *op = printed.op;
-    FailureOr<FlatPlan> parsed = lns::parsePlan(StringRef(flatPlan));
-    if (failed(parsed))
-      return op->emitError() << "malformed `flat-plan` '" << flatPlan
-                             << "': expected " << lns::kPlanFormHint;
-    FailureOr<FlatPlanUnit> flatUnit = getFlatPlanUnit(op, printed.contract);
-    if (failed(flatUnit))
-      return failure();
-    FailureOr<PlacedFlatPlan> placed = materializeFlatPlan(*flatUnit, *parsed);
-    if (failed(placed))
-      return failure();
-    FailureOr<FlatPlanConversion> converted = fromFlatPlan(*flatUnit, *parsed);
-    if (failed(converted))
-      return failure();
-    std::string text;
-    llvm::raw_string_ostream remark(text);
-    describeGraph(remark, converted->unit, converted->skeleton);
-    describePlan(remark, converted->unit, converted->skeleton, converted->plan);
-    remark << "\n  positions:";
-    for (PlanDigit digit = 0;
-         digit < converted->skeleton.plan.digits.extents.size(); ++digit) {
-      auto found = converted->positionOf.find(digit);
-      if (found != converted->positionOf.end())
-        remark << " d" << digit << "=" << found->second;
-    }
-    if (failed(checkFlatPlanAgreement(*converted, *placed)))
-      return failure();
-    remark << "\nsegment plan agrees with flat plan";
-    if (mode == "price" &&
-        failed(pricePlan(remark, converted->unit, converted->skeleton,
-                         converted->plan.layouts)))
-      return failure();
-    op->emitRemark() << text;
     return success();
   }
 };

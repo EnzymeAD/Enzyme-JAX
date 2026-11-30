@@ -14,7 +14,6 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsWalk.h"
-#include "src/enzyme_ad/jax/Passes/Distributed/MaskFrontier.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/SectionSchedule.h"
 
@@ -60,21 +59,9 @@ struct PrintPlanDigitsPass
       return signalPassFailure();
     }
     std::optional<UnitPlans> source = parseUnitPlans(unitPlans);
-    if (source != UnitPlans::Fixed && source != UnitPlans::Guide &&
-        source != UnitPlans::Sparse) {
+    if (source != UnitPlans::Fixed && source != UnitPlans::Sparse) {
       moduleOp.emitError() << "unknown unit-plans '" << unitPlans
-                           << "' (known: fixed, guide, sparse)";
-      return signalPassFailure();
-    }
-    if (!lns::parseUnitEstimates(unitEstimates)) {
-      moduleOp.emitError() << "unknown unit-estimates '" << unitEstimates
-                           << "' (known: charges, none)";
-      return signalPassFailure();
-    }
-    if (source == UnitPlans::Guide &&
-        (leaf || walk || unboundEvents || assignment)) {
-      moduleOp.emitError() << "unit-plans=guide prices only events, rollout, "
-                              "heuristics and gains";
+                           << "' (known: fixed, sparse)";
       return signalPassFailure();
     }
     if (source == UnitPlans::Sparse &&
@@ -244,11 +231,6 @@ struct PrintPlanDigitsPass
         priceLeaf(*program, *parsedPlan, *parsedBinding);
     if (failed(priced))
       return signalPassFailure();
-    if (priced->frontiers) {
-      const lns::FrontierStats &stats = priced->frontiers->stats();
-      moduleOp.emitRemark() << "guide units: prices " << stats.prices
-                            << " widened " << stats.widened;
-    }
     if (leaf && failed(printLeaf(*priced)))
       return signalPassFailure();
     if (!events && !rollout && !heuristics && !estimates)
@@ -299,13 +281,6 @@ struct PrintPlanDigitsPass
       return signalPassFailure();
     if (!repair.empty() && failed(printRepair(**setup)))
       return signalPassFailure();
-    if ((*setup)->charges) {
-      const lns::ChargeStats &stats = (*setup)->charges->stats();
-      moduleOp.emitRemark()
-          << "unit charges: reads " << stats.reads << " unreadable "
-          << stats.unreadable << " memo hits "
-          << (*setup)->unitCharges->getHits();
-    }
   }
 
   // A bound plan written as the factors of each logical axis and priced as a
@@ -314,8 +289,6 @@ struct PrintPlanDigitsPass
     // Alive for as long as the decisions that read them.
     std::shared_ptr<lns::LeafFactors> factors;
     AxisDecisions decisions;
-    // Under unit-plans=guide; `query` reads it, so it is declared first.
-    std::unique_ptr<lns::MaskFrontiers> frontiers;
     std::unique_ptr<KernelCostQuery> query;
     LeafParts parts;
     // The link parameters `parts`' edges were priced at
@@ -325,31 +298,14 @@ struct PrintPlanDigitsPass
 
   // The query at the mesh's own links that prices units:
   // - by default, by their fixed plans;
-  // - under UnitPlans::Guide, from mask frontiers it builds in `frontiers`,
-  //   each price checked term by term on its unit. A query reading several
-  //   plans keeps no unit keys, as the plan search's doesn't: one unit op then
-  //   carries a contract per plan;
   // - under UnitPlans::Sparse, by first answers in solve mode, each price
   //   checked afresh from its plan text (check-unit-prices).
   static std::unique_ptr<KernelCostQuery>
-  buildQuery(const PreparedProgram &prepared, UnitPlans units,
-             std::unique_ptr<lns::MaskFrontiers> &frontiers,
-             bool severalPlans = false) {
+  buildQuery(const PreparedProgram &prepared, UnitPlans units) {
     if (units == UnitPlans::Sparse)
       return std::make_unique<KernelCostQuery>(
           prepared.setup, "", UnitPlans::Sparse, /*checkUnitPrices=*/true);
-    if (units != UnitPlans::Guide)
-      return std::make_unique<KernelCostQuery>(prepared.setup);
-    lns::FrontierOptions options;
-    options.check = true;
-    options.keepUnitKeys = !severalPlans;
-    frontiers = std::make_unique<lns::MaskFrontiers>(
-        prepared.setup, lns::StoreOptions{}, options);
-    GuideUnitOptions guideOptions;
-    guideOptions.frontiers = frontiers.get();
-    return std::make_unique<KernelCostQuery>(
-        prepared.setup, "", UnitPlans::Guide,
-        /*checkUnitPrices=*/false, guideOptions);
+    return std::make_unique<KernelCostQuery>(prepared.setup);
   }
 
   // With `atMedianLink`, edges and units' relayout terms are priced with every
@@ -371,8 +327,7 @@ struct PrintPlanDigitsPass
       priced.query = std::make_unique<KernelCostQuery>(prepared->setup,
                                                        prepared->meshParams);
     } else {
-      priced.query =
-          buildQuery(*prepared, *parseUnitPlans(unitPlans), priced.frontiers);
+      priced.query = buildQuery(*prepared, *parseUnitPlans(unitPlans));
     }
     LeafBindings view = lns::leafBindingsView(priced.decisions);
     FailureOr<LeafParts> parts =
@@ -964,34 +919,20 @@ struct PrintPlanDigitsPass
   }
 
   // What `gains` and `repair` read: the draft of the bound plan less
-  // `remove`, the parent's critical steps and net scores, a median part
-  // cache of their own, as `assignment` builds one, and under
-  // UnitEstimates::Charges with UnitPlans::Guide a charge store (default
-  // StoreOptions) and its memo. Its members refer to one another, so it stays
-  // where it is built.
+  // `remove`, the parent's critical steps and net scores, and a median part
+  // cache of their own, as `assignment` builds one. Its members refer to one
+  // another, so it stays where it is built.
   struct EstimateSetup {
     EstimateSetup(ModuleOp moduleOp, const lns::DigitProgram &program,
                   const lns::ProgramOrder &order, const lns::Machine &built,
-                  PreparedProgram prepared, UnitPlans units,
-                  lns::UnitEstimates unitEstimates, lns::Draft draft)
+                  PreparedProgram prepared, lns::Draft draft)
         : draft(std::move(draft)),
           median(lns::preparedAtMedianLink(std::move(prepared))),
           query(median.setup, median.meshParams),
           axes(lns::OpAxes::build(median, order, program)),
           cache(median, query, program, axes, lns::PartCacheMode::On),
           factors(moduleOp, program),
-          sources{program, order, built, axes, median, cache, factors, units} {
-      if (units != UnitPlans::Guide ||
-          unitEstimates != lns::UnitEstimates::Charges)
-        return;
-      charges = std::make_unique<lns::ChargeStore>(
-          median.setup, built, lns::StoreOptions{},
-          GuideUnitOptions{}.budgetDoublings);
-      unitCharges = std::make_unique<lns::UnitChargeCache>(
-          median, program, axes, lns::PartCacheMode::On);
-      sources.charges = charges.get();
-      sources.unitCharges = unitCharges.get();
-    }
+          sources{program, order, built, axes, median, cache, factors} {}
 
     lns::Draft draft;
     // An infeasible parent has neither: every step counts as critical.
@@ -1003,8 +944,6 @@ struct PrintPlanDigitsPass
     lns::PartCache cache;
     lns::LeafFactors factors;
     lns::EstimateSources sources;
-    std::unique_ptr<lns::ChargeStore> charges;
-    std::unique_ptr<lns::UnitChargeCache> unitCharges;
   };
 
   FailureOr<std::unique_ptr<EstimateSetup>>
@@ -1023,7 +962,6 @@ struct PrintPlanDigitsPass
       return failure();
     auto setup = std::make_unique<EstimateSetup>(
         moduleOp, program, order, built, std::move(*prepared),
-        *parseUnitPlans(unitPlans), *lns::parseUnitEstimates(unitEstimates),
         lns::takeOut(given, givenBinding, *removed));
     if (!record.infeasible) {
       FailureOr<std::vector<double>> unsharded =
@@ -1039,14 +977,11 @@ struct PrintPlanDigitsPass
     return setup;
   }
 
-  // The error of an estimate that failed on a check difference, of the unit
-  // charge cache or the median part cache.
+  // The error of an estimate that failed on a check difference of the median
+  // part cache.
   InFlightDiagnostic emitEstimateFailure(llvm::StringRef option,
                                          const EstimateSetup &setup) {
-    const std::optional<std::string> &failure =
-        setup.unitCharges && setup.unitCharges->checkFailure()
-            ? setup.unitCharges->checkFailure()
-            : setup.cache.checkFailure();
+    const std::optional<std::string> &failure = setup.cache.checkFailure();
     return getOperation().emitError()
            << option << ": " << failure.value_or("estimate failed");
   }
@@ -1061,9 +996,7 @@ struct PrintPlanDigitsPass
                            bool infeasibleParent) {
     ModuleOp moduleOp = getOperation();
     const lns::DigitProgram &program = setup.sources.program;
-    std::optional<UnitPlans> units = parseUnitPlans(unitPlans);
-    FailureOr<std::unique_ptr<EventReader>> reader =
-        buildEventReader(program, *units == UnitPlans::Guide);
+    FailureOr<std::unique_ptr<EventReader>> reader = buildEventReader(program);
     if (failed(reader))
       return failure();
     auto modelOf = [&](const lns::Plan &plan) {
@@ -1221,15 +1154,12 @@ struct PrintPlanDigitsPass
   // the prints that price many bindings. Parts are read as `rollout` reads
   // them, except that a part that can't be read makes the binding infeasible.
   struct EventReader {
-    // With `guide`, units are priced from mask frontiers (buildQuery).
     EventReader(ModuleOp moduleOp, const lns::DigitProgram &program,
                 PreparedProgram preparedProgram, lns::ProgramOrder order,
-                lns::Machine machine, bool guide)
+                lns::Machine machine)
         : moduleOp(moduleOp), program(program), factors(moduleOp, program),
           prepared(std::move(preparedProgram)),
-          query(buildQuery(prepared,
-                           guide ? UnitPlans::Guide : UnitPlans::Fixed,
-                           frontiers, /*severalPlans=*/true)),
+          query(buildQuery(prepared, UnitPlans::Fixed)),
           order(std::move(order)), machine(std::move(machine)) {}
 
     lns::EventList read(const lns::Plan &given,
@@ -1252,17 +1182,15 @@ struct PrintPlanDigitsPass
     ModuleOp moduleOp;
     const lns::DigitProgram &program;
     lns::LeafFactors factors;
-    // `query` is built from `prepared`'s setup and reads `frontiers`, so it
-    // is declared after them.
+    // `query` is built from `prepared`'s setup, so it is declared after it.
     PreparedProgram prepared;
-    std::unique_ptr<lns::MaskFrontiers> frontiers;
     std::unique_ptr<KernelCostQuery> query;
     lns::ProgramOrder order;
     lns::Machine machine;
   };
 
   FailureOr<std::unique_ptr<EventReader>>
-  buildEventReader(const lns::DigitProgram &program, bool guide = false) {
+  buildEventReader(const lns::DigitProgram &program) {
     ModuleOp moduleOp = getOperation();
     FailureOr<PreparedProgram> prepared = PreparedProgram::build(moduleOp);
     if (failed(prepared))
@@ -1272,9 +1200,9 @@ struct PrintPlanDigitsPass
       return failure();
     lns::Machine built = lns::Machine::build(*findUniquePhysicalMesh(moduleOp),
                                              program, machineOptions());
-    return std::make_unique<EventReader>(
-        moduleOp, program, std::move(*prepared), std::move(*order),
-        std::move(built), guide);
+    return std::make_unique<EventReader>(moduleOp, program,
+                                         std::move(*prepared),
+                                         std::move(*order), std::move(built));
   }
 
   // Remarks the ranked Kempe exchanges of the bound plan (lns::rankFixes),

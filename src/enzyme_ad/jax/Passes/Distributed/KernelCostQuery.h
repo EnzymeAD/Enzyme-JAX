@@ -25,8 +25,14 @@ class TermPricer;
 struct TermPieces;
 struct MaterializedPlan;
 namespace lns {
-class MaskFrontiers;
 class SparseArchive;
+
+// Whether two prices of one plan agree: within 1e-6 relative, absolute below
+// 1 ns. Two infinite prices agree.
+bool pricesAgree(double first, double second);
+
+// The process's CPU seconds so far (llvm::TimeRecord).
+double processSeconds();
 } // namespace lns
 
 // The mesh a module's kernels are costed on, and the backend and target that
@@ -167,133 +173,21 @@ enum class UnitPlans {
   // The cheapest plan of the unit's explore key at the contract's binding
   // (lookup). distributed-manifest-units cannot lower such a plan.
   Explored,
-  // The unit's mask priced from its guide (GuideUnitOptions): from its mask
-  // frontier, or by a path solve. distributed-manifest-units lowers the
-  // solve's plan.
-  Guide,
   // The unit's mask priced by the sparse deriver over segment plans
   // (SparseUnitOptions, SparseDerivation.h): from a search's archive, or as a
   // first answer of a deriver of its own.
   Sparse,
 };
 
-// `unit-plans` option values: "fixed", "explored", "guide" and "sparse".
+// `unit-plans` option values: "fixed", "explored" and "sparse".
 // Returns nullopt for any other text.
 std::optional<UnitPlans> parseUnitPlans(llvm::StringRef text);
 
-// How a path solve's DP visits the previous layouts of a change
-// (lns::solvePath). Every mode gives the same plan and cost while
-// minimumMovePrice is a floor under every change that moves data, which
-// assertion builds check on each priced change. A change that can't be priced
-// fails a solve only where that solve visits it.
-enum class PathPrune {
-  // Skips the previous layouts that minimumMovePrice shows can't win.
-  On,
-  // Prices every previous layout whose consumed price alone could win.
-  Off,
-  // Both at every relaid state, failing at the unit where their cost or
-  // previous layout differ.
-  Check,
-};
-
-// `prune` and `path-prune` option values: "on", "off" and "check". Returns
-// nullopt for any other text.
-std::optional<PathPrune> parsePathPrune(llvm::StringRef text);
-
-// How a path solve's pricing keys the relayouts it prices (lns::PathPricing).
-// Every mode gives the same prices and steps while a relayout's price doesn't
-// depend on which positions its mask digits hold, or on which digits of an
-// axis hold them (see ChangePattern).
-enum class RelayoutKey {
-  // By the relayout's ChangePattern: one form and one price per pattern.
-  On,
-  // By both full tensors: one form and one price per pair of tensors.
-  Off,
-  // On, and also by its full key for every relayout whose tensors differ
-  // from those its pattern's form was built from, once per pattern, full key
-  // and setting, failing at the unit where the two forms' prices differ,
-  // their steps differ though the two relayouts differ only in positions, or
-  // only one of them moves nothing.
-  Check,
-};
-
-// `relayout-key` and `path-relayout-key` option values: "on", "off" and
-// "check". Returns nullopt for any other text.
-std::optional<RelayoutKey> parseRelayoutKey(llvm::StringRef text);
-
-// How a TermPricer finds a term's price when its own assignment hasn't been
-// priced (TermPricer::price). Every mode gives the same prices as long as a
-// term's price depends only on its local tile and the link classes its
-// communicating digits use (lns::termAtomKey).
-enum class TermKey {
-  // From the term priced first under its canonical key (lns::termAtomKey):
-  // one lowering per canonical key.
-  On,
-  // By lowering the term at its own assignment: one lowering per assignment.
-  Off,
-  // On, and also priced at its own assignment wherever the canonical key
-  // supplied the price, failing at the asking term where the two prices
-  // disagree (lns::pricesAgree) or only one is a rejection.
-  Check,
-};
-
-// `term-key` and `path-term-key` option values: "on", "off" and "check".
-// Returns nullopt for any other text.
-std::optional<TermKey> parseTermKey(llvm::StringRef text);
-
-// Where a path solve's tables and an alphabet ranking's FlatPlanPricer take
-// run prices from. Every mode gives the same prices while a run's price
-// doesn't depend on the contract's ends (see lns::RunColumns).
-enum class TableReuse {
-  // From the setup's RunColumns, shared by every unit of a run key.
-  On,
-  // Priced for each table and each pricer afresh.
-  Off,
-  // On, and also afresh, failing at the unit where a table's alphabet, slice
-  // sources or any run price, or a ranked run's price, differ, or where a run
-  // lays out its terms otherwise.
-  Check,
-};
-
-// `tables` and `path-tables` option values: "on", "off" and "check". Returns
-// nullopt for any other text.
-std::optional<TableReuse> parseTableReuse(llvm::StringRef text);
-
-// How UnitPlans::Guide prices a unit. The defaults are untuned.
-struct GuideUnitOptions {
-  // The byte budget is the unit's unreplicated tile times 2^budgetDoublings
-  // (tileBudget), a stand-in for a device's capacity, floored at the
-  // contract's ends and widened while no plan fits (guideBudget,
-  // widenUntilPlanned). Within -62 to 62.
-  int budgetDoublings = 1;
-  // Solve mode's effort (GuideStore::price): 1, or 2 to widen level 1's
-  // solve.
-  unsigned level = 1;
-  // Set: frontier mode, each unit priced from its mask's frontier at the
-  // query's links (MaskFrontiers::price), never solved there. Must outlive
-  // the query. Null: solve mode, each unit priced by its guide store's path
-  // solve at the query's links, cached in the unit level of the CostCache.
-  lns::MaskFrontiers *frontiers = nullptr;
-  // Solve mode's path solves (lns::StoreOptions::prune).
-  PathPrune prune = PathPrune::On;
-  // Solve mode's relayout pricing (lns::StoreOptions::relayoutKey).
-  RelayoutKey relayoutKey = RelayoutKey::On;
-  // Solve mode's run prices (lns::StoreOptions::tables).
-  TableReuse tables = TableReuse::On;
-  // Solve mode's term prices (lns::StoreOptions::termKey).
-  TermKey termKey = TermKey::On;
-};
-
-// Why `options` are out of range for an option the user gave
-// (unit-budget-doublings, finish-level), or none when they are in range.
-std::optional<std::string>
-guideUnitOptionsError(const GuideUnitOptions &options);
-
 // How UnitPlans::Sparse prices a unit. The default is untuned.
 struct SparseUnitOptions {
-  // The byte budget, as GuideUnitOptions::budgetDoublings: the unit's tile
-  // (lns::tileBudget) times 2^budgetDoublings, widened while no plan fits.
-  // Within -62 to 62.
+  // The byte budget: the unit's tile (lns::tileBudget) times
+  // 2^budgetDoublings, a stand-in for a device's capacity, widened while no
+  // plan fits. Within -62 to 62.
   int budgetDoublings = 1;
   // - Set: search mode, each unit's answer read from the search's archive at
   //   its links (set through KernelCostQuery::setSparseArchive, since the
@@ -349,15 +243,13 @@ std::string sha256Hex(llvm::StringRef text);
 // The key of the derivation unit `unit` in the unit level of the CostCache,
 // at `contract` (assignmentFromIR of its body op), on the mesh, backend and
 // target of `setup` with `meshParams`, for plans from `unitPlans`; under
-// UnitPlans::Guide also by `guide`'s level and budget doublings, and under
-// UnitPlans::Sparse by `sparse`'s budget doublings, which determine a
+// UnitPlans::Sparse also by `sparse`'s budget doublings, which determine a
 // solve-mode plan. A null `fingerprint` (the unit's kernelFingerprint digest)
 // is built here; fails with an error on the unit when it can't be.
 FailureOr<std::string>
 unitCacheKey(DistributedKernelOp unit, const TermAssignment &contract,
              const CostSetup &setup, const MeshCostParams &meshParams,
-             UnitPlans unitPlans, const GuideUnitOptions &guide = {},
-             const SparseUnitOptions &sparse = {},
+             UnitPlans unitPlans, const SparseUnitOptions &sparse = {},
              const std::string *fingerprint = nullptr);
 
 // The part of a cache key that tells meshes of the same shape apart by device
@@ -375,8 +267,8 @@ priceForm(const NormalizedCollective &form, const MeshCostParams &params,
 
 // A floor under priceForm's price, at `params`, of any relayout that moves
 // data: every step that moves data pays one launch (CollectiveCost.cpp). The
-// path solver's DP skips previous layouts by it (PathPrune::On), so a price
-// model that charges a data-moving collective less must lower it here.
+// segment pricer's communication estimates start from it, so a price model
+// that charges a data-moving collective less must lower it here.
 double minimumMovePrice(const MeshCostParams &params);
 
 // Prices a kernel's lowered single-device program through the shared
@@ -406,56 +298,39 @@ double minimumMovePrice(const MeshCostParams &params);
 // (priceUnit):
 // - Fixed: its fixed plan;
 // - Explored: the cheapest explored plan at the unit's binding;
-// - Guide, solve mode: its guide store's solve at the query's links;
-// - Guide, frontier mode: its mask frontier's price at the query's links;
 // - Sparse, solve mode: the plan a search in the same context kept under its
 //   key (keepSparseAnswer), else its first answer from a deriver of its own;
 // - Sparse, search mode: its answer from the search's archive.
-// All but frontier and search mode go through the unit level of the cache.
+// All but search mode go through the unit level of the cache.
 //
 // Needs the func, axis, distributed, stablehlo and Shardy dialects loaded.
 class KernelCostQuery {
 public:
   // A non-empty `dumpKernelModulesTo` has each kernel lowered on a cache miss
   // written there (dumpKernelModule). `checkUnitPrices` has each explored
-  // unit's price, each guide unit's in solve mode and each sparse unit's,
-  // checked against its plan priced part by part, which fails the unit's
-  // pricing on a difference. Collectives are priced at the mesh's own cost
-  // parameters (meshCostParamsFromPhysicalMesh). `guide` is read under
-  // UnitPlans::Guide, `sparse` under UnitPlans::Sparse.
+  // unit's price and each sparse unit's checked against its plan priced part
+  // by part, which fails the unit's pricing on a difference. Collectives are
+  // priced at the mesh's own cost parameters (meshCostParamsFromPhysicalMesh).
+  // `sparse` is read under UnitPlans::Sparse.
   explicit KernelCostQuery(CostSetup setup,
                            llvm::StringRef dumpKernelModulesTo = "",
                            UnitPlans unitPlans = UnitPlans::Fixed,
                            bool checkUnitPrices = false,
-                           GuideUnitOptions guide = {},
                            SparseUnitOptions sparse = {});
   // As above, with collectives priced at `meshParams` instead, which has one
   // entry per physical axis of the setup's mesh. Fixed unit cache keys carry
   // the parameters, so units priced at different ones never share an entry;
-  // guide units are priced from their frontiers at them, sparse units by a
-  // deriver at them. Explored plans aren't offered: exploring a unit prices it
-  // at the mesh's own parameters whatever the query's, so its entry would be
-  // keyed by parameters it wasn't priced at.
+  // sparse units are priced by a deriver at them. Explored plans aren't
+  // offered: exploring a unit prices it at the mesh's own parameters whatever
+  // the query's, so its entry would be keyed by parameters it wasn't priced at.
   KernelCostQuery(CostSetup setup, MeshCostParams meshParams,
                   llvm::StringRef dumpKernelModulesTo = "",
                   UnitPlans unitPlans = UnitPlans::Fixed,
-                  GuideUnitOptions guide = {}, SparseUnitOptions sparse = {});
+                  SparseUnitOptions sparse = {});
 
   const CostSetup &getSetup() const { return setup; }
   UnitPlans getUnitPlans() const { return unitPlans; }
 
-  // Whether priceRelayout verifies the scratch IR it builds each collective
-  // in (collectiveFromLayouts), in builds with assertions; on by default.
-  bool getScratchVerification() const { return verifyScratch; }
-  void setScratchVerification(bool verify) { verifyScratch = verify; }
-
-  // What solve mode has done: units priced by a solve rather than from the
-  // unit level of the cache, and the budget doublings those solves took.
-  struct GuideSolveStats {
-    size_t solves = 0;
-    size_t widenings = 0;
-  };
-  const GuideSolveStats &getGuideSolveStats() const { return guideSolveStats; }
   // What the sparse deriver has done for this query: units it answered (in
   // search mode, every read, so a unit read again, as a part-cache=check
   // re-read does, counts again; in solve mode, every unit cache miss), the
@@ -482,8 +357,8 @@ public:
   void keepSparseAnswer(DistributedKernelOp kernel,
                         const KernelReading &reading,
                         const CostCache::UnitEntry &entry);
-  // The first failure, if any, of the check of a guide unit solved in solve
-  // mode or of a sparse unit (`checkUnitPrices`). Such a failure is a fault of
+  // The first failure, if any, of the check of a sparse unit
+  // (`checkUnitPrices`). Such a failure is a fault of
   // the pricing itself rather than of the unit.
   const std::optional<std::string> &checkFailure() const {
     return firstCheckFailure;
@@ -514,9 +389,8 @@ public:
   // A local lowering is priced as one kernel module. A lowering that
   // communicates is cut at its collectives: each collective is priced through
   // its normal form, and each run of local ops between them as a kernel module
-  // of its own. A non-null `parts` receives the parts read off the lowering,
-  // and a non-null `kernelTextKeys` the text key (kernelTextKey) of each
-  // kernel module priced, in order. A non-empty `dumpKernelModulesTo` writes
+  // of its own. A non-null `parts` receives the parts read off the lowering.
+  // A non-empty `dumpKernelModulesTo` writes
   // each simplified module as `<dumpStem>-<unique>.mlir`. A non-null
   // `recordedCut` receives the record of the cut: each piece's reads, text key
   // or normal form, price, and a run's bytes or a collective's steps, then the
@@ -531,7 +405,6 @@ public:
       const GrammarKindEntry &entry, Operation *op,
       const TermAssignment &assignment, llvm::StringRef dumpStem,
       SmallVector<Part, 4> *parts = nullptr,
-      SmallVectorImpl<std::string> *kernelTextKeys = nullptr,
       std::shared_ptr<const CostCache::UnitEntry::Cut> *recordedCut = nullptr,
       PhysicalMeshOp loweringMesh = {});
 
@@ -545,13 +418,11 @@ public:
   // The latency of a term of the non-relayout kind `entry` on `op` at
   // `assignment`, through its lowering (lowerTerm). A non-null `parts`
   // receives the kind's parts (partsOf): its hand-written ones, or those of
-  // the same lowering, and a non-null `kernelTextKeys` the text keys of the
-  // kernel modules lowerTerm prices. Fails with errors emitted.
-  FailureOr<double>
-  priceKindTerm(const GrammarKindEntry &entry, Operation *op,
-                const TermAssignment &assignment, llvm::StringRef dumpStem,
-                SmallVector<Part, 4> *parts = nullptr,
-                SmallVectorImpl<std::string> *kernelTextKeys = nullptr);
+  // the same lowering. Fails with errors emitted.
+  FailureOr<double> priceKindTerm(const GrammarKindEntry &entry, Operation *op,
+                                  const TermAssignment &assignment,
+                                  llvm::StringRef dumpStem,
+                                  SmallVector<Part, 4> *parts = nullptr);
 
   // The prices of `materialized`'s terms, the plan of the unit whose body op is
   // `op`, in IR order: a relayout through priceRelayout with its steps, any
@@ -573,10 +444,9 @@ public:
       std::shared_ptr<const std::vector<PrimitiveStep>> *steps = nullptr);
 
   // The normal form of the collective relaying `from` to `to`, the one
-  // priceRelayout prices, built in scratch IR under the query's scratch
-  // verification; none when nothing moves. It reads no link parameters, so
-  // one form serves every link setting. Fails, with errors at `op`, when it
-  // can't be built.
+  // priceRelayout prices, built in scratch IR; none when nothing moves. It
+  // reads no link parameters, so one form serves every link setting. Fails,
+  // with errors at `op`, when it can't be built.
   FailureOr<std::optional<NormalizedCollective>>
   relayoutForm(const TensorAssignment &from, const TensorAssignment &to,
                const TermMesh &termMesh, Type elementType, Operation *op);
@@ -608,14 +478,13 @@ private:
                                PhysicalMeshOp mesh);
 
   // lowerTerm's price of `cut`, the cut of the term `op` lowered on `mesh`,
-  // with its `kernelTextKeys` and `recordedCut`. An empty `dumpStem` dumps no
+  // with its `recordedCut`. An empty `dumpStem` dumps no
   // kernel module. Each communication op is priced from its summary
   // (priceCommunication). On a chunk mesh each collective is priced without
   // its chunk-axis atoms (withoutChunkAxis).
   FailureOr<double>
   priceCut(TermPieces &cut, Operation *op, PhysicalMeshOp mesh,
            llvm::StringRef dumpStem,
-           SmallVectorImpl<std::string> *kernelTextKeys,
            std::shared_ptr<const CostCache::UnitEntry::Cut> *recordedCut);
 
   // The cost of `kernel` at `reading`, lowered on `mesh`, when it is a term
@@ -638,10 +507,8 @@ private:
   // The cost of the derivation unit `kernel`: its plan at the contract its
   // body op reads at `reading` (choosePlan), each term priced like a kernel,
   // summed. Under UnitPlans::Explored, exploreUnit prices the unit instead;
-  // under UnitPlans::Guide, solveGuideUnit does in solve mode, and guideUnit
-  // in frontier mode, which bypasses the unit level of the cache; under
-  // UnitPlans::Sparse, sparseUnit does, in search mode bypassing the unit
-  // level too.
+  // under UnitPlans::Sparse, sparseUnit does, in search mode bypassing the
+  // unit level of the cache.
   //
   // A term of a kind with a lowering, such as a dft or twiddle, is lowered
   // alone through its kind's base case in a scratch kernel module that the
@@ -665,34 +532,6 @@ private:
   LogicalResult checkExploredUnit(Operation *op, const TermAssignment &contract,
                                   const KernelReading &reading,
                                   const CostCache::UnitEntry &entry);
-  // The unit whose body op is `op` priced from its guide at `contract`: its
-  // flat-plan view (getFlatPlanUnit) priced by the frontiers at the query's
-  // links, with the frontier's terms.
-  // - Budget: its tileBudget, floored at the bytes of its contract's ends,
-  //   since a unit may always hold what it is handed. With no capacity model,
-  //   the budget steers quality and never makes a plan infeasible.
-  // - Widening: a frontier with no member at that budget is asked again at
-  //   doubled budgets (MaskFrontiers::priceWidened).
-  // - Refusal: only with negative budget doublings, a budget below the unit's
-  //   tile, which no layout fits; the entry is rejected and refused.
-  // Fails, with errors emitted, when the unit has no flat-plan view (an odd
-  // prime), a frontier can't be built or checked, or widening finds nothing.
-  // The query must have frontiers.
-  FailureOr<CostCache::UnitEntry> guideUnit(Operation *op,
-                                            const TermAssignment &contract);
-  // The unit whose body op is `op` priced in solve mode at `contract`: its
-  // guide store's price (GuideStore::price) at the query's links at `level`,
-  // within the budget guideUnit uses, widened alike, with its terms from the
-  // plan's summary (planSummary, summaryTerms). Fails, with errors emitted, as
-  // guideUnit does, or when the store's build or solve does.
-  FailureOr<CostCache::UnitEntry>
-  solveGuideUnit(Operation *op, const TermAssignment &contract);
-  // The debug check of a guide unit priced in solve mode (`checkUnitPrices`):
-  // its plan materialized and priced term by term (priceFlatPlan) at the
-  // query's links agrees with its price. Emits an error on failure.
-  LogicalResult checkSolvedGuideUnit(Operation *op,
-                                     const TermAssignment &contract,
-                                     const CostCache::UnitEntry &entry);
   // The unit `unit`, whose body op is `op`, priced by the sparse deriver:
   // `archive`'s answer for it, or in solve mode (null `archive`) the first
   // answer of a deriver and archive built for it alone.
@@ -700,7 +539,8 @@ private:
   //   at the largest boundary tensor's tile at the contract.
   // - Widening: while no plan fits, the byte budget doubles, up to its
   //   largest value, where finding none is a fault.
-  // - Refusal: with negative budget doublings, as guideUnit's.
+  // - Refusal: only with negative budget doublings, a budget below the unit's
+  //   tile, which no layout fits; the entry is rejected and refused.
   // The entry's terms are the answer's plan priced again with its relayouts'
   // steps. Fails, with errors emitted, when the deriver fails, no plan fits
   // even the largest budget, or the terms' price disagrees with the archived
@@ -730,8 +570,8 @@ private:
   // The setup's TermPricer, which keeps the pricing faults of every query
   // on the setup; fetched on first use.
   TermPricer &getFaultSource();
-  // Whether the query's unit plans, UnitPlans::Guide or Sparse, price with
-  // the checks that find pricing faults.
+  // Whether the query's unit plans, UnitPlans::Sparse, price with the checks
+  // that find pricing faults.
   bool pricingChecked() const;
   // How many pricing faults the setup has met (TermPricer::pricingFaults)
   // when pricingChecked(); 0 otherwise.
@@ -748,13 +588,10 @@ private:
   std::string dumpKernelModulesTo;
   UnitPlans unitPlans;
   bool checkUnitPrices;
-  GuideUnitOptions guide;
   SparseUnitOptions sparse;
-  bool verifyScratch = true;
   KernelModuleSimplifier simplifier;
   // Built on the first explored unit.
   UnitExplorer *explorer = nullptr;
-  GuideSolveStats guideSolveStats;
   SparseStats sparseStats;
   std::optional<std::string> firstCheckFailure;
   // getFaultSource's TermPricer.

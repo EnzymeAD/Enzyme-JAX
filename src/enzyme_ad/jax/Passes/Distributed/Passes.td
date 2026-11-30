@@ -504,18 +504,6 @@ def ManifestUnitsPass
     - fixed (the default): choosePlan in UnitPlan.h. Its derivation starts
       and ends at the contract, so it has no end edges. When the search
       priced the unit, the plan must be the one it cached (asserted).
-    - guide (unit-plans=guide): each unit's flat plan as its guide store
-      solves it at the mesh's own links, at finish-level within
-      unit-budget-doublings (KernelCostQuery in solve mode). The solve is a
-      function of its key in the unit level of the cost cache, where the plan
-      search's finishing phase leaves its solves. A unit whose key the cache
-      already holds is read from it (units-cached): after a search in the
-      same context with the same finish-level and unit-budget-doublings, that
-      is the plan the search priced. Any other unit is solved here
-      (units-solved). The plan is lowered as a given flat plan is. A unit
-      that can't be priced is an error at the unit carrying the pricing's
-      errors, and so is one whose budget is below its tile
-      (unit-budget-doublings below 0).
     - sparse (unit-plans=sparse): each unit's segment plan as KernelCostQuery
       prices it in solve mode within unit-budget-doublings, read from the
       unit level of the cost cache. After a plan search in the same context
@@ -529,22 +517,19 @@ def ManifestUnitsPass
       is, so a derivation that isn't a chain is an error at the unit's body
       op; so is, under record-unit-entries, a price, term or assignment of
       the plan priced again here that differs from its entry's. A unit that
-      can't be priced, or whose budget is below its tile, is an error at the
-      unit, as under guide.
-    - flat-plan (debug): every unit is lowered from the given flat plan
-      (materializeFlatPlan in FlatPlan.h), and no cache entry is read. A
-      plan that doesn't fit a unit is an error at the unit's body op, and the
-      option is an error with any unit-plans other than fixed.
+      can't be priced is an error at the unit carrying the pricing's errors,
+      and so is one whose budget is below its tile (unit-budget-doublings
+      below 0).
     - segment-plan (debug): every unit is lowered from the given segment plan
       (`<derivation>|<layout>;...`, as distributed-print-segment-plans reads
       `plan`), placed on the unit's own skeleton (placeSegmentPlan in
       SegmentPlan.h), and no cache entry is read. Only a derivation that is a
       chain of one-input, one-output terms lowers: any other is an error at
       the unit's body op, and so is a plan that doesn't fit the unit. The
-      option is an error beside flat-plan and with any unit-plans other than
-      fixed. `impose-ties` (test only) builds the skeleton with the same extra
-      tie classes as distributed-print-segment-plans, so a plan it prints
-      under them reads the same stars here.
+      option is an error with any unit-plans other than fixed. `impose-ties`
+      (test only) builds the skeleton with the same extra tie classes as
+      distributed-print-segment-plans, so a plan it prints under them reads
+      the same stars here.
 
     Manifested kernels and edges carry distributed.derivation_term =
     array<i64: unit, term>: a change edge's term is its first relayout's, the
@@ -571,20 +556,18 @@ def ManifestUnitsPass
     "mlir::sdy::SdyDialect"
   ];
   let options = [
-    Option<"unitPlans", "unit-plans", "std::string", "\"fixed\"", "Where the units' plans come from: 'fixed' (choosePlan), 'explored' (explore frontiers, which this pass cannot lower), 'guide' (each unit's guide store's solve, as the plan search's finishing phase priced it) or 'sparse' (each unit's segment plan: the plan search's answer when it ran in this context, else the unit's first answer). Default: fixed">,
-    Option<"finishLevel", "finish-level", "unsigned", "1", "Under unit-plans=guide: the guide store's effort, 1 or 2 (see distributed-search-strategies). Default: 1">,
-    Option<"unitBudgetDoublings", "unit-budget-doublings", "int", "1", "Under unit-plans=guide or sparse: a unit's byte budget is its unreplicated tile times 2^r, floored and widened as in distributed-search-strategies; below 0 every unit refuses, an error. Within -62 to 62. Default: 1">,
-    Option<"flatPlan", "flat-plan", "std::string", "\"\"", "Debug: lower every unit from this flat plan, in formatPlan's form (e.g. '3:4,5;6:1,0'), instead of its plan source. Needs unit-plans=fixed. Default: empty (off)">,
-    Option<"segmentPlan", "segment-plan", "std::string", "\"\"", "Debug: lower every unit from this segment plan, in formatSegmentPlan's form (e.g. 'block,base,base,base,base|7,13;9,15'), instead of its plan source. Needs unit-plans=fixed and no flat-plan. Default: empty (off)">,
+    Option<"unitPlans", "unit-plans", "std::string", "\"fixed\"", "Where the units' plans come from: 'fixed' (choosePlan), 'explored' (explore frontiers, which this pass cannot lower) or 'sparse' (each unit's segment plan: the plan search's answer when it ran in this context, else the unit's first answer). Default: fixed">,
+    Option<"unitBudgetDoublings", "unit-budget-doublings", "int", "1", "Under unit-plans=sparse: a unit's byte budget is its unreplicated tile times 2^r, floored and widened as in distributed-search-strategies; below 0 every unit refuses, an error. Within -62 to 62. Default: 1">,
+    Option<"segmentPlan", "segment-plan", "std::string", "\"\"", "Debug: lower every unit from this segment plan, in formatSegmentPlan's form (e.g. 'block,base,base,base,base|7,13;9,15'), instead of its plan source. Needs unit-plans=fixed. Default: empty (off)">,
     Option<"imposeTies", "impose-ties", "std::string", "\"\"", "Test only, with segment-plan: tie classes beside the rules' for the plan's skeleton, as distributed-print-segment-plans takes them (classes separated by `;`, each term indices separated by `,`), so that a plan it prints under them lowers as printed. Default: empty (none)">,
-    Option<"recordUnitEntries", "record-unit-entries", "bool", "false", "Keep, in the cost cache, the priced entry each unit is manifested from, for distributed-per-device-lowering's check-lowered-units: the fixed plan's, when the search or another pricing in this context priced the unit; the guide solve's; the sparse source's, whose terms take their pieces from pricing its plan again here; a given segment plan's, which this pass prices with its pieces. A unit lowered from a given flat plan has none. Default: false">
+    Option<"recordUnitEntries", "record-unit-entries", "bool", "false", "Keep, in the cost cache, the priced entry each unit is manifested from, for distributed-per-device-lowering's check-lowered-units: the fixed plan's, when the search or another pricing in this context priced the unit; the sparse source's, whose terms take their pieces from pricing its plan again here; a given segment plan's, which this pass prices with its pieces. Default: false">
   ];
   let statistics = [
     Statistic<"numUnitsCached", "units-cached",
-              "Units under unit-plans=guide or sparse whose plan the unit "
-              "level of the cost cache already held">,
+              "Units under unit-plans=sparse whose plan the unit level of the "
+              "cost cache already held">,
     Statistic<"numUnitsSolved", "units-solved",
-              "Units under unit-plans=guide or sparse solved by this pass">
+              "Units under unit-plans=sparse solved by this pass">
   ];
 }
 
@@ -602,13 +585,11 @@ def PerDeviceLoweringPass
     Option<"dumpShardyModules", "dump-shardy-modules", "bool", "false", "Print the Shardy module created for each distributed kernel">,
     Option<"dumpLoweredModules", "dump-lowered-modules", "bool", "false", "Print each kernel's module after Shardy lowering, for debugging">,
     Option<"checkLoweredUnits", "check-lowered-units", "bool", "false", "Debug check: fail when a manifested term is not lowered as its unit was priced, or a chunked item as its sub-events (see the description). Needs the units' entries kept by distributed-manifest-units' record-unit-entries; a unit without one is skipped and counted. Default: false">,
-    Option<"mutateLoweredUnits", "mutate-lowered-units", "std::string", "\"\"", "Test only, with check-lowered-units: deliberately break what the check compares, to see it catch it. A comma-separated list of mutations, applied to the checked terms in order, one each: `lowering` negates the first result of the term's first run kernel, and `outside` makes that kernel read its first operand through a negate outside the term; `assignment` alters the term's priced assignment, `reads` the reads of its first priced piece, `kind` that piece's kind, `pieces` drops its last priced piece, `outputs` alters the source of its first priced output, `collective` alters its first priced collective's normal form, `communication` its first priced communication op's form, and `run` its first priced run's text key; `communication-ids` retargets the first pair of the term's first communication op across a mesh axis its summary names no digit of, and `communication-channel` gives that op the channel handle of another communication op of the module; `glued` negates the first result of the module its first run holding folded glue was spliced from; `skip` leaves the term uncompared. A term without the piece a mutation needs (a guide run has no priced pieces) passes it on to the next. On chunked items, each applied to the first item it applies to: `chunk-assignment` alters a chunked term's priced assignment, `chunk-count` forgets an item's last copy, `chunk-swap` moves a copy 0 after its copy 1, `chunk-partition` gives an ordinary kernel's copy 0 the partition id of copy 1, and `chunk-late-edge` moves an edge's copy 0 past the next kernel copy, when that copy doesn't read it. Default: empty (off)">
+    Option<"mutateLoweredUnits", "mutate-lowered-units", "std::string", "\"\"", "Test only, with check-lowered-units: deliberately break what the check compares, to see it catch it. A comma-separated list of mutations, applied to the checked terms in order, one each: `lowering` negates the first result of the term's first run kernel, and `outside` makes that kernel read its first operand through a negate outside the term; `assignment` alters the term's priced assignment, `reads` the reads of its first priced piece, `kind` that piece's kind, `pieces` drops its last priced piece, `outputs` alters the source of its first priced output, `collective` alters its first priced collective's normal form, `communication` its first priced communication op's form, and `run` its first priced run's text key; `communication-ids` retargets the first pair of the term's first communication op across a mesh axis its summary names no digit of, and `communication-channel` gives that op the channel handle of another communication op of the module; `glued` negates the first result of the module its first run holding folded glue was spliced from; `skip` leaves the term uncompared. A term without the piece a mutation needs passes it on to the next. On chunked items, each applied to the first item it applies to: `chunk-assignment` alters a chunked term's priced assignment, `chunk-count` forgets an item's last copy, `chunk-swap` moves a copy 0 after its copy 1, `chunk-partition` gives an ordinary kernel's copy 0 the partition id of copy 1, and `chunk-late-edge` moves an edge's copy 0 past the next kernel copy, when that copy doesn't read it. Default: empty (off)">
   ];
   let statistics = [
     Statistic<"numTermsChecked", "terms-checked",
               "Manifested terms check-lowered-units compared with their priced plan">,
-    Statistic<"numTermsCollectivesOnly", "terms-collectives-only",
-              "Terms check-lowered-units compared by their collectives alone: a guide unit's, whose entry records each run as local kernels without pieces">,
     Statistic<"numUnitsSkipped", "units-skipped",
               "Units check-lowered-units skipped because no priced entry was kept for them">,
     Statistic<"numChunkItemsChecked", "chunk-items-checked",
@@ -738,9 +719,6 @@ def PerDeviceLoweringPass
     - each communication op's device ids agree with its summary on the
       program mesh (checkCommunicationIds), and no two communication ops of
       the module share a channel handle.
-    A guide unit's entry records each run of its flat plan as local kernels,
-    with no pieces, so each term of a run is compared by its communication
-    alone: it must have no collective and no communication op.
 
     check-lowered-units also compares each chunked item's copies with its
     sub-events, with or without a priced entry. A sub-event is one chunk
@@ -784,9 +762,9 @@ def PerDeviceLoweringPass
     and each comparison that failed. So is a priced term other than a
     relayout that no lowered term was compared with, as an error at the
     module. A remark per unit reports what was compared and the glue ops left
-    out. Units without a priced entry (a given flat plan, a unit priced in
-    another context) are skipped and counted. Relayouts, which the manifest
-    turns into edges, are not compared.
+    out. Units without a priced entry (a unit priced in another context) are
+    skipped and counted. Relayouts, which the manifest turns into edges, are
+    not compared.
   }];
 }
 
@@ -1152,23 +1130,14 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"patience", "patience", "unsigned", "30", "Moves without a new best before the search restarts from a random plan. Untuned. Default: 30">,
     Option<"lnsDestroys", "lns-destroys", "std::string", "\"random,blamed,opportunity,color-group,operator-neighborhood\"", "The destroys a move draws among, uniformly, as a comma list. random: a uniform sample of the current plan's sharded digits. blamed: a sample biased toward digits of low net score: the compute a digit saves on the critical path less the delay its communication causes critical kernels; an infeasible current plan, which has no scores, gets random's sample. opportunity: for an unsharded digit with no legal group, the members of one group of its prime that conflict with it (the group whose conflicting members' net scores sum least), removed so that the repair first places the digit there; the digit is drawn biased toward high estimated gain less the net scores given up; it is available only when some digit is blocked with such a group, and an infeasible current plan gets random's sample; its opportunity costs count in Main/info.json's lns.estimates. color-group: every digit of a uniformly drawn group. operator-neighborhood: every sharded digit a uniformly drawn kernel's slots read. fix: a Kempe exchange between two groups of one prime that the critical-path model expects to gain from under the inherited binding, taken apart so that the repair first places each moved digit where the exchange sends it; it is available only when some exchange gains more than 1e-9 of the current plan's model time, and its exchanges are ranked only when it is drawn. An unavailable draw is counted (lns.destroys.<kind>.unavailable) and another destroy drawn, spending no move. An unknown, empty or repeated name is an error, and so is a list of destroys that can be unavailable (opportunity, fix) only. Main/info.json's lns.destroys counts each kind's uses. Default: every destroy but fix">,
     Option<"lnsRepairs", "lns-repairs", "std::string", "\"random,greedy,regret\"", "The repairs a move draws among, uniformly, as a comma list. random: a uniform number of uniformly drawn digits added at uniformly drawn legal groups. greedy: the digit and group of highest estimated gain, one at a time while it is positive, now and then (5%) the second best instead, when it also gains. regret: one at a time, among the digits whose best estimated gain is positive, the one whose best group gains most over its second best, into its best group. The estimates count kernel time saved on the current plan's critical steps and communication added on every step, each event timed alone; Main/info.json's lns.estimates counts the gains and cpu_seconds.estimates their CPU. An unknown, empty or repeated name is an error. Main/info.json's lns.repairs counts each kind's uses. Default: every repair">,
-    Option<"finishFraction", "finish-fraction", "double", "0.15", "The share of search-rollouts held back for the finishing phase. Under unit-plans=fixed it returns the best plan. Under unit-plans=guide it re-prices the best plans, best first, at their record bindings with every unit solved at the plan's own links (finish-level), one rollout each, until the rollouts reach search-rollouts (always after the best plan) or the next plan's record less 5% exceeds the best re-priced time, and returns the best re-priced plan; Main/info.json's lns.finishing counts its plans, rollouts, unit solves and skipped plans, and lns.winner_units gives each unit of the answer as finishing priced it. In [0, 1). Untuned. Default: 0.15">,
+    Option<"finishFraction", "finish-fraction", "double", "0.15", "The share of search-rollouts held back: the search spends at most the rest, and its best plan is the answer. In [0, 1). Untuned. Default: 0.15">,
     Option<"searchSeed", "search-seed", "unsigned", "0", "Random seed of the search, so a run is reproducible from its command line. Default: 0">,
-    Option<"unitPlans", "unit-plans", "std::string", "\"fixed\"", "Where a derivation unit's plan, and so its price, comes from: 'fixed' (the first string of its operator that dominates its contract, priced term by term), 'guide' (the unit's mask priced from its mask frontier at the candidate's links within its byte budget, never solved per binding; the finishing phase solves the best plans' units at the mesh's own links (finish-level); a plan is infeasible only where a budget is below a unit's tile (unit-budget-doublings below 0), and a unit that can't be priced otherwise is a bad candidate; the repairs' gain estimates read units as unit-estimates says) or 'sparse' (each unit priced by a sparse deriver over segment plans within unit-budget-doublings, read from an archive of first answers per mask, one at the mesh's own links and one at the median link; a plan is infeasible only where a budget is below a unit's tile, a unit with no derivation unit is a bad candidate, and any other failure to price a unit (the deriver's, a budget that never fits, an archived price its terms disagree with) fails the search as a fault of the pricing, at either link; the best plan is the answer, with no finishing phase; the repairs' gain estimates read units through the median archive; lns.units counts each archive's answers and their widenings per read of a unit (part-cache=check re-reads included, and a unit read again widens again), its keys and its deriver's work, lns.cpu_seconds.units.sparse their CPU, and lns.winner_units gives each unit of the answer with its plan text; the answer's unit plans are kept in the cost cache, where distributed-manifest-units with unit-plans=sparse and the same unit-budget-doublings reads them in the same context). Under guide, dump-best lowers the winner's units as the finishing phase solved them (finish-level, unit-budget-doublings), and under sparse as the search priced them. Under guide, Main/info.json's lns.units counts the frontiers built, their solves, the prices, their memo hits and checks, and lns.cpu_seconds.units their guide stores' and own build times. Default: fixed">,
+    Option<"unitPlans", "unit-plans", "std::string", "\"fixed\"", "Where a derivation unit's plan, and so its price, comes from: 'fixed' (the first string of its operator that dominates its contract, priced term by term) or 'sparse' (each unit priced by a sparse deriver over segment plans within unit-budget-doublings, read from an archive of first answers per mask, one at the mesh's own links and one at the median link; a plan is infeasible only where a budget is below a unit's tile, a unit with no derivation unit is a bad candidate, and any other failure to price a unit (the deriver's, a budget that never fits, an archived price its terms disagree with) fails the search as a fault of the pricing, at either link; the best plan is the answer; the repairs' gain estimates read units through the median archive; lns.units counts each archive's answers and their widenings per read of a unit (part-cache=check re-reads included, and a unit read again widens again), its keys and its deriver's work, lns.cpu_seconds.units.sparse their CPU, and lns.winner_units gives each unit of the answer with its plan text; the answer's unit plans are kept in the cost cache, where distributed-manifest-units with unit-plans=sparse and the same unit-budget-doublings reads them in the same context). Under sparse, dump-best lowers the winner's units as the search priced them. Default: fixed">,
     Option<"checkUnitPrices", "check-unit-prices", "bool", "false", "Debug check under unit-plans=sparse: each unit the search prices at the mesh's own links is compared with its plan text priced afresh with positional atom keys, and a difference fails the search. Default: false">,
     Option<"atomKey", "atom-key", "std::string", "\"on\"", "unit-plans=sparse: how the sparse derivers' atom ledgers key the terms and relayouts they price (lns::AtomKeyOptions): 'on' shares one price per canonical key, 'off' keys atoms by position, and 'check' also prices every atom a canonical key answered by its positional key and fails the search on any difference. 'check' changes only the search's time; 'off' can also change which first answers the derivers find (it keys the archives' answers and the estimates the derivers choose layouts by), and so the result. Default: on">,
-    Option<"unitBudgetDoublings", "unit-budget-doublings", "int", "1", "unit-plans=guide or sparse: a unit's byte budget per device is its unreplicated tile times 2^r, a stand-in for a device's capacity, floored at what the unit is handed and widened until its mask frontier (under sparse, its deriver) has a plan (Main/info.json's lns.units.widened counts the doublings); below 0 every unit refuses and the plan is infeasible. Within -62 to 62. Untuned. Default: 1">,
-    Option<"finishLevel", "finish-level", "unsigned", "1", "unit-plans=guide: the guide store's effort for the units the finishing phase solves: 1 (a path solve over the unit's guide alphabet) or 2 (level 1 widened). Untuned. Default: 1">,
-    Option<"frontierSamples", "frontier-samples", "unsigned", "2", "unit-plans=guide: the key-seeded link draws a mask frontier is solved at besides the median link. Untuned. Default: 2">,
-    Option<"frontierCheck", "frontier-check", "bool", "false", "unit-plans=guide debug check: every unit price from a frontier is priced again term by term on the asking unit, and a difference fails the search; every unit the finishing phase solves is priced again term by term, and a difference fails the search. Default: false">,
-    Option<"keyCounters", "key-counters", "bool", "false", "unit-plans=guide: count the canonical atom keys (AtomKeys.h) met at the dense path's term, relayout and frontier misses, with the price conflicts among them, in Main/info.json's lns.keys. Changes no price or plan, but costs CPU on every miss, so it is off unless asked for or under frontier-check. Default: false">,
-    Option<"unitEstimates", "unit-estimates", "std::string", "\"charges\"", "unit-plans=guide: how the greedy and regret repairs' and the opportunity destroy's gain estimates price derivation units. 'charges' reads each unit from a charge store (per-digit charges read from the guide stores' plans of a few seed masks) at the plan's first-fit binding, each mask digit on the link assumed for the group bound to its mesh digit, or on that mesh digit's own link; its readings are memoized per unit and placement of its key axes, under part-cache=check every memo hit is read again and compared, and part-cache=off turns the memo off. A unit the store can't estimate (a cell whose base case has no plan even within unit-budget-doublings) has no part in a gain. 'none' gives every unit no part in a gain. Main/info.json's lns.charges counts the store's readings, witnesses, base cases, solves, reads and unreadable units and the memo's hits, and lns.cpu_seconds.charges its CPU, out of cpu_seconds.estimates. Default: charges">,
-    Option<"pathPrune", "path-prune", "std::string", "\"on\"", "unit-plans=guide: how the path solves of the guide stores, the mask frontiers and the finishing phase visit previous layouts (lns::solvePath): 'on' skips those a floor of one collective launch shows can't win, 'off' prices every one that could, and 'check' does both and fails the search on any difference. Changes the search's time, never its result. Default: on">,
-    Option<"pathRelayoutKey", "path-relayout-key", "std::string", "\"on\"", "unit-plans=guide: how the path solves of the guide stores, the mask frontiers and the finishing phase key the relayouts they price (lns::PathPricing): 'on' prices one relayout per pattern of mask-digit changes, whatever positions they hold and whichever digits of an axis hold them, 'off' one per pair of tensors, and 'check' compares each pattern's price with every relayout's own, and its steps too where the two differ only in positions, and fails the search on any difference. Changes the search's time, never its result. Default: on">,
-    Option<"pathTermKey", "path-term-key", "std::string", "\"on\"", "unit-plans=guide: how the run prices of the guide stores, the mask frontiers and the finishing phase find a term whose own assignment hasn't been priced (TermPricer::price): 'on' takes the price of the first term met with the same canonical key (lns::termAtomKey: the same local tiles, held by any mesh digits), 'off' lowers every assignment, and 'check' also prices each term the canonical key answered at its own assignment and fails the search on any difference. Changes the search's time, never its result. Default: on">,
-    Option<"pathTables", "path-tables", "std::string", "\"on\"", "unit-plans=guide: where the path solves' run tables and the alphabet rankings of the guide stores, the mask frontiers and the finishing phase take run prices from (lns::RunColumns): 'on' prices each run at each layout once for the life of the context (the cost setup's run columns, shared by every contract that differs only in its ends), 'off' once per table or ranking, and 'check' does both and fails the search on any difference in a price or a run's term layout. Main/info.json's lns.units counts the run keys (run_keys) and the requests for a column or one of its entries that priced an entry (columns_priced) or were answered from earlier prices alone (columns_reused), since the context was made, earlier searches in it included. Changes the search's time, never its result. Default: on">,
-    Option<"forcePricingFault", "force-pricing-fault", "std::string", "\"\"", "Debug only, for tests of how a pricing fault fails the search. Under unit-plans=guide or sparse: forces every comparison of one pricing check to disagree, as if the pricing were wrong. Under guide: 'term-key', 'relayout-key' or 'tables' (path-term-key, path-relayout-key or path-tables set to 'check', which must also be given), 'solve-summary' (a finishing solve's plan against its summary) or 'frontier-summary' (a frontier member against its summary). Under sparse: 'atom-key' (the derivers' atom ledgers, with atom-key=check also given) or 'sparse-reprice' (a unit's archived plan priced again against its archived price). A suffix '@start', '@candidate', '@estimate' or '@finish' confines it to the start bindings' assignments, the candidates' parts, the gain estimates or the finishing re-prices; a comparison made and memoized in an earlier phase is not made again, so a confined check reaches only the comparisons first made in its phase. A check that can never fire is an error: its plans or mode not given, a phase the search's other options leave without unit prices ('@start' under binding-start=first-fit, '@estimate' without an opportunity destroy, a greedy or regret repair, or under unit-estimates=none, '@finish' under sparse), or a phase whose pricers never make the check's comparisons (solve-summary is met only in the finishing phase, frontier-summary only in the start bindings and the candidates). Any fault fails the search, whatever fail-on-bad-candidate says. Default: empty (none)">,
-    Option<"checkParts", "check-parts", "std::string", "\"\"", "Debug check of the search's pricing: for the first N plans evaluated with a feasible record ('all' for every one; empty for none), at each one's record binding, compares the parts the plan was priced from (each kernel's slots and assignment, each edge collective's layouts and normal form) with the same parts read from the plan's IR with its decisions applied and its units manifested. The two readings price through the same cache, so prices are not checked independently. A unit's term kernel that holds only its term must also cost the term's price, within 1e-6 relative (lns::pricesAgree), since under atom keys that price may come from another placement's kernel. A difference fails the search, or with fail-on-bad-candidate off is warned about, counted as failed and makes the plan infeasible. Units are manifested as the winner's lowering manifests them (unit-plans, unit-budget-doublings); under unit-plans=sparse each checked plan's unit plans are kept in the cost cache for this, as the answer's are, and a unit's relayouts are compared by whether they move something and their cost, not their layouts. A plan whose units the manifest doesn't lower yet (it reports 'not yet implemented', as for a sparse plan that isn't a chain) can't be checked: it draws a warning and stays a candidate. Under unit-plans=guide it is an error, since the candidates price units from their mask frontiers while the lowering manifests the plans the finishing phase solves. The readings comparison is the hard check; the check also lowers the plan up to and including kernel inlining, sums its kernels' distributed.latency and its collectives' planCollective durations, and remarks the leaf's sums against them with their deltas. The sum delta is only remarked, since the lowering can legitimately change the program the leaf prices: FuseCollectives (which can merge chains), MergeAdjacentTrivialKernels and a boundary chain sunk into its consumer (which can duplicate it). Default: empty">
+    Option<"unitBudgetDoublings", "unit-budget-doublings", "int", "1", "unit-plans=sparse: a unit's byte budget per device is its unreplicated tile times 2^r, a stand-in for a device's capacity, floored at what the unit is handed and widened until its deriver has a plan (Main/info.json's lns.units.widened counts the doublings); below 0 every unit refuses and the plan is infeasible. Within -62 to 62. Untuned. Default: 1">,
+    Option<"forcePricingFault", "force-pricing-fault", "std::string", "\"\"", "Debug only, for tests of how a pricing fault fails the search. Under unit-plans=sparse: forces every comparison of one pricing check to disagree, as if the pricing were wrong: 'atom-key' (the derivers' atom ledgers, with atom-key=check also given) or 'sparse-reprice' (a unit's archived plan priced again against its archived price). A suffix '@start', '@candidate' or '@estimate' confines it to the start bindings' assignments, the candidates' parts or the gain estimates; a comparison made and memoized in an earlier phase is not made again, so a confined check reaches only the comparisons first made in its phase. A check that can never fire is an error: its plans or mode not given, or a phase the search's other options leave without unit prices ('@start' under binding-start=first-fit, '@estimate' without an opportunity destroy, a greedy or regret repair). Any fault fails the search, whatever fail-on-bad-candidate says. Default: empty (none)">,
+    Option<"checkParts", "check-parts", "std::string", "\"\"", "Debug check of the search's pricing: for the first N plans evaluated with a feasible record ('all' for every one; empty for none), at each one's record binding, compares the parts the plan was priced from (each kernel's slots and assignment, each edge collective's layouts and normal form) with the same parts read from the plan's IR with its decisions applied and its units manifested. The two readings price through the same cache, so prices are not checked independently. A unit's term kernel that holds only its term must also cost the term's price, within 1e-6 relative (lns::pricesAgree), since under atom keys that price may come from another placement's kernel. A difference fails the search, or with fail-on-bad-candidate off is warned about, counted as failed and makes the plan infeasible. Units are manifested as the winner's lowering manifests them (unit-plans, unit-budget-doublings); under unit-plans=sparse each checked plan's unit plans are kept in the cost cache for this, as the answer's are, and a unit's relayouts are compared by whether they move something and their cost, not their layouts. A plan whose units the manifest doesn't lower yet (it reports 'not yet implemented', as for a sparse plan that isn't a chain) can't be checked: it draws a warning and stays a candidate. The readings comparison is the hard check; the check also lowers the plan up to and including kernel inlining, sums its kernels' distributed.latency and its collectives' planCollective durations, and remarks the leaf's sums against them with their deltas. The sum delta is only remarked, since the lowering can legitimately change the program the leaf prices: FuseCollectives (which can merge chains), MergeAdjacentTrivialKernels and a boundary chain sunk into its consumer (which can duplicate it). Default: empty">
   ];
 }
 
@@ -1552,11 +1521,12 @@ def PrintKernelCostsPass
     lowers the kernel alone, as distributed-per-device-lowering would, and
     sums the cost backend's latencies of its ops. One remark per kernel:
     `kernel cost <nanoseconds> slots <canonical slots>` (with ` plan fixed`,
-    ` plan explored` or ` plan guide level <l> <plan>` after the slots for a
-    derivation unit, the guide plan in formatPlan's form), where the canonical
-    slots are the part of the kernel's slots that its lowering depends on (see
-    canonicalSlots in KernelCostQuery.h). A kernel that can't be lowered is an
-    error carrying the lowering's own diagnostics, and fails the pass.
+    ` plan explored` or ` plan sparse <plan>` after the slots for a
+    derivation unit, the sparse plan in formatSegmentPlan's form), where the
+    canonical slots are the part of the kernel's slots that its lowering
+    depends on (see canonicalSlots in KernelCostQuery.h). A kernel that can't
+    be lowered is an error carrying the lowering's own diagnostics, and fails
+    the pass.
 
     The IR must be bound (every factor physical or device-local) and not yet
     lowered. It is left unchanged. Kernels share the context's CostCache, so a
@@ -1578,10 +1548,9 @@ def PrintKernelCostsPass
     "mlir::sdy::SdyDialect"
   ];
   let options = [
-    Option<"unitPlans", "unit-plans", "std::string", "\"fixed\"", "Where a derivation unit's plan comes from: 'fixed', 'explored' (the cheapest plan of its explore key at the contract's binding), 'guide' or 'sparse' (see distributed-search-strategies for the others). Under 'guide' each unit is solved by its guide store at the mesh's own links (the plan search's finishing pricing), at finish-level within unit-budget-doublings. Under 'sparse' each unit is priced by the first answer of a sparse deriver of its own at the mesh's own links, within unit-budget-doublings; the remark names its segment plan. Default: fixed">,
-    Option<"checkUnitPrices", "check-unit-prices", "bool", "false", "Under unit-plans=explored, guide or sparse, check each unit's price against its plan priced part by part, a difference failing the unit's pricing; under sparse, its segment plan priced afresh. Default: false">,
-    Option<"finishLevel", "finish-level", "unsigned", "1", "Under unit-plans=guide: the guide store's effort, 1 or 2 (see distributed-search-strategies). Default: 1">,
-    Option<"unitBudgetDoublings", "unit-budget-doublings", "int", "1", "Under unit-plans=guide or sparse: a unit's byte budget is its unreplicated tile times 2^r, floored and widened as in distributed-search-strategies; below 0 every unit refuses. Within -62 to 62. Default: 1">,
+    Option<"unitPlans", "unit-plans", "std::string", "\"fixed\"", "Where a derivation unit's plan comes from: 'fixed', 'explored' (the cheapest plan of its explore key at the contract's binding) or 'sparse' (see distributed-search-strategies for the others). Under 'sparse' each unit is priced by the first answer of a sparse deriver of its own at the mesh's own links, within unit-budget-doublings; the remark names its segment plan. Default: fixed">,
+    Option<"checkUnitPrices", "check-unit-prices", "bool", "false", "Under unit-plans=explored or sparse, check each unit's price against its plan priced part by part, a difference failing the unit's pricing; under sparse, its segment plan priced afresh. Default: false">,
+    Option<"unitBudgetDoublings", "unit-budget-doublings", "int", "1", "Under unit-plans=sparse: a unit's byte budget is its unreplicated tile times 2^r, floored and widened as in distributed-search-strategies; below 0 every unit refuses. Within -62 to 62. Default: 1">,
     Option<"dumpKernelModulesTo", "dump-kernel-modules-to", "std::string", "\"\"", "If non-empty, write each kernel module lowered on a cache miss, simplified, as a new file under this directory (see KernelCostQuery). Default: \"\"">
   ];
   let statistics = [
@@ -1861,421 +1830,6 @@ def PrintGeneralPlansPass
            "\"\"",
            "If non-empty, write each kernel module a term is priced by under "
            "this directory (dumpKernelModule)">,
-  ];
-}
-
-def PrintFlatPlansPass
-    : Pass<"distributed-print-flat-plans", "::mlir::ModuleOp"> {
-  let summary = "Debug pass: prices a given flat plan, or solves for the "
-                "cheapest one, on each derivation unit, reported as remarks.";
-  let description = [{
-    For each distributed.DistributedKernel marked distributed.derivation_unit,
-    reads the contract of its dft body op (FlatPlanUnit in FlatPlan.h). A flat
-    plan is materialized as a right-nested block derivation placed from the
-    plan's layouts, with relayouts from the contract to the first layout and
-    from the last layout to the contract, and priced term by term
-    (lns::priceFlatPlan). One remark per unit:
-
-      flat plan: runs <k> cost <ns>
-        mask digits [<m> ...] in [<lin>] out [<lout>]
-        enter [<lin>] -> [<L1>] cost <ns>
-        run <r> to <point> at [<Lr>] cost <ns>
-        change [<Lr>] -> [<Lr+1>] cost <ns>
-        leave [<Lk>] -> [<lout>] cost <ns>
-        derivation <derivation>
-        peak: replication <r> bytes <b>
-
-    with runs numbered from 0 and a change after every run but the last. A
-    layout lists, per mask digit, the position it holds, `-` for none (the
-    mask digit is replicated); a point lists each transformed dimension's
-    consumed positions, joined by `.`. The unit's cost is the sum of its
-    terms' and its two ends'. The peak is the most mask digits a run's layout
-    replicates and the most bytes one device holds at one, the ends excluded.
-
-    With `plan` (runs separated by `;`, each `<point>:<layout>`, the point's
-    counts joined by `.` and the layout's entries by `,`, each a position or
-    `-`, for example `3:4,5;6:-,0`), that plan is placed on every unit.
-    Without it, each unit is solved (lns::solvePath) over the alphabet
-    `layouts` (layouts separated by `;`, each its entries joined by `,`;
-    default every injective layout, or with `replicated` every layout) and the
-    remark adds
-
-        solve: states <n> cost <ns> re-price <ns> changes <c>
-
-    the DP's (point, layout) states, its cost, the winner's price term by
-    term, which the solve checks equal, and the DP's change lookups between
-    distinct layouts. `prune` (`on`, `off` or `check`, default `on`) is how
-    the DP visits a change's previous layouts (PathPrune); under `check` the
-    pass fails where the pruned and unpruned DPs differ, and the line adds
-    `pruned <p>`, the changes the unpruned DP priced and the pruned one
-    didn't. Under `widen` the line is the widened winner's solve. `max-bytes`
-    and `max-replicated` drop the alphabet's layouts above that many bytes
-    per device or replicated mask digits before the solve (lns::PathBudget).
-    When no plan over the alphabet is legal, the remark is `flat plan: none
-    legal over the alphabet` and the cost is inf. `brute-force` also prices
-    every legal flat plan over the alphabet term by term (refused above 2000),
-    adds `brute force: plans <n> minimum <ns>`, and fails unless the solve's
-    cost is that minimum.
-    `widen` (not with `brute-force`) widens the solve for up to that many
-    rounds (lns::widenPath): each adds every one-mask-digit change of the
-    winner's layouts within the budget to the alphabet and solves again,
-    until a round is no cheaper. The solve line and the plan are then the
-    widened winner's, and the remark adds
-
-        widen: rounds <r> layouts <a> cost <ns> -> <ns>
-
-    the rounds solved, the last alphabet's size, and the first and final
-    costs.
-
-    `settings` (not with `widen` or `brute-force`) solves each unit at
-    several link settings: the mesh's own links, then `settings` - 1 draws of
-    the mesh's links (GuideStore.h drawLinks, seeded by the unit's index in
-    module order and the draw's), listed once each by their parameters. Each
-    setting is solved twice over the same alphabet and budget: from one
-    lns::PathTables built for the unit, with every setting's pricing sharing
-    one lns::RelayoutForms, and afresh, with tables and forms of its own. The
-    two must agree in plan and cost, or the pass fails. The remark is then
-
-        settings <k> forms <b> prices <p> reused <p - b>
-          setting <i> shared <plan> cost <ns> fresh <plan> cost <ns>
-
-    with <b> the normal forms the unit's shared solves built (every unit's
-    shared solves share one set of forms, so a unit may reuse an earlier
-    unit's), <p> the relayouts they priced over all settings, and plans
-    formatted as `plan` takes them (`none` when no plan is legal).
-
-    A malformed option, an illegal plan, a layout that doesn't fit a unit, a
-    failed check or a unit flat plans don't cover is an error and fails the
-    pass. The IR must be bound and is left unchanged.
-  }];
-  let dependentDialects = [
-    "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
-    "mlir::func::FuncDialect", "mlir::stablehlo::StablehloDialect",
-    "mlir::sdy::SdyDialect"
-  ];
-  let options = [
-    Option<"plan", "plan", "std::string", "\"\"",
-           "The flat plan to place on every unit: `<point>:<layout>` runs "
-           "separated by `;`; without it, each unit is solved">,
-    Option<"layouts", "layouts", "std::string", "\"\"",
-           "The alphabet to solve over: layouts separated by `;`, each its "
-           "entries joined by `,`, a position or `-` (default every injective "
-           "layout)">,
-    Option<"bruteForce", "brute-force", "bool", "false",
-           "Check the solve against every legal flat plan over the alphabet">,
-    Option<"replicated", "replicated", "bool", "false",
-           "Widen the default alphabet to every layout, replicated mask digits "
-           "included (not with `layouts`)">,
-    Option<"maxBytes", "max-bytes", "int64_t", "0",
-           "Drop the alphabet's layouts holding more bytes per device (unset: "
-           "no limit)">,
-    Option<"maxReplicated", "max-replicated", "unsigned", "0",
-           "Drop the alphabet's layouts replicating more mask digits (unset: "
-           "no limit)">,
-    Option<"widen", "widen", "unsigned", "0",
-           "Widening rounds after the solve, each adding the one-mask-digit "
-           "changes of the winner's layouts (0: none; not with `brute-force`)">,
-    Option<"settings", "settings", "unsigned", "0",
-           "Solve at the mesh's own links and this many minus one seeded "
-           "draws, from shared tables and afresh, and compare (0: off)">,
-    Option<"prune", "prune", "std::string", "\"on\"",
-           "How each solve visits a change's previous layouts: `on`, `off` "
-           "or `check` (both, failing on any difference)">,
-    Option<"relayoutKey", "relayout-key", "std::string", "\"on\"",
-           "How each solve keys the relayouts it prices: `on` (by pattern), "
-           "`off` (by both tensors) or `check` (by pattern, compared with "
-           "the full key, failing on any difference in price, or in steps "
-           "where the two differ only in positions)">,
-    Option<"tables", "tables", "std::string", "\"on\"",
-           "Where each solve's run tables take run prices from: `on` (the "
-           "run columns shared by every table of a run key), `off` (priced "
-           "per table) or `check` (both, failing on any difference)">,
-    Option<"termKey", "term-key", "std::string", "\"on\"",
-           "How each solve's run prices find a term not yet priced at its "
-           "own assignment: `on` (from a term with its canonical key), "
-           "`off` (by lowering it) or `check` (from the canonical key, "
-           "compared with its own price, failing on any difference)">
-  ];
-}
-
-def PrintGuideStorePass
-    : Pass<"distributed-print-guide-store", "::mlir::ModuleOp"> {
-  let summary = "Debug pass: reports what a guide store of flat plans builds "
-                "on each derivation unit, one stage at a time, as remarks.";
-  let description = [{
-    For each distributed.DistributedKernel marked distributed.derivation_unit,
-    reads the flat-plan view of its dft body op (FlatPlanUnit in FlatPlan.h)
-    and reports what a guide store would solve on for it (GuideStore.h). One
-    remark per unit.
-
-    `stage=family` prints the unit's shape, its
-    released unit's top degree and positions, and the seed family's masks per
-    degree with their distinct link settings:
-
-      guide store: shape <i> degree <top> positions <point> settings <s>
-        family <k> in [<lin>] out [<lout>] settings <distinct>
-
-    Shapes are numbered in first-seen order across the module, so units of
-    one operator shape print the same index whatever their batch holding.
-    `<s>` counts the unit's distinct settings over every mask, numbered from 0
-    in first-seen order. `links` adds, after the first line, one line per
-    setting with its bandwidth (bytes per nanosecond) and round latency
-    (nanoseconds) per physical axis:
-
-        setting <j>: bandwidth [<b> ...] latency [<l> ...]
-
-    `samples` is the number of key-seeded link draws per mask besides the
-    median link. With `solve`, each family mask is also refined at each of
-    its distinct settings: its stand-in solved over its seed alphabet with no
-    replication and widened for up to `widen-rounds` rounds
-    (lns::widenPath), adding after its family line
-
-        refine <k> in [<lin>] out [<lout>] setting <j>: layouts <a> rounds <r> cost <ns> -> <ns>
-
-    the widened alphabet's size, the rounds solved and the first and final
-    costs, or `no plan` when no plan over the seed is legal. The defaults of
-    `samples` and `widen-rounds` are untuned.
-
-    `stage=pool` builds the unit's shape's top-degree pool (lns::buildTopPool):
-    `rounds` refinement rounds over every top-degree family mask at each of
-    its link settings, the first from the mask's seed alphabet, later ones
-    from its own alphabet over the pool so far, each widened for up to
-    `widen-rounds` rounds. It prints the pool's size after each round, each
-    member over its slots (`<end>:<layout>;...`) with the round that admitted
-    it, how many of the members offered again at every slot permutation join
-    (none should: the pool keeps one member per plan up to a permutation of
-    slots), and every member ranked on the first top-degree family mask at
-    the median link, at its cheapest placement, with that placement priced
-    again term by term, then every placement of the member priced the same
-    way:
-
-      guide store: shape <i> degree <top> positions <point> settings <s> solves <c>
-        round <r>: members <m>
-        member <i> round <r>: <plan>
-        readmitted <count> of <offered>
-        ranked <rank> member <i> slots [<mask digit per slot>] cost <ns> reprice <ns>
-          placement [<mask digit per slot>] reprice <ns>
-
-    A ranked price that disagrees with its re-price is an error, as is a top
-    degree above 6, refused before any solve. The readmission check, the
-    placements and the pool's canonical forms all take time factorial in the
-    degree. The build skips verifying the scratch IR of its relayouts unless
-    `verify-scratch` is set; each ranked member's re-price always verifies.
-    The defaults of `rounds`, `samples` and `widen-rounds` are untuned.
-
-    `stage=degrees` builds the shape's pool at every degree (lns::buildPools):
-    the top degree's as `stage=pool` does, then each lower degree projected
-    from the top pool and, from degree 2 up, refined by one round over its
-    family masks, each at its settings with every axis that carries none of
-    the stand-in's mask digits at the median link (lns::onStandInAxes). Per
-    degree from the top down, it prints the members projected, the pool's
-    size, the distinct settings refined at and the solves, then, with
-    `links`, those settings, and the pool's members as `stage=pool` prints
-    them, ranked on the degree's first family mask:
-
-      guide store: shape <i> degree <top> positions <point>
-        degree <k> projected <p> members <m> settings <s> solves <c>
-          setting <j>: bandwidth [<b> ...] latency [<l> ...]
-          member <i> round <r, 0 if projected>: <plan>
-          readmitted <count> of <offered>
-          ranked <rank> member <i> slots [<mask digit per slot>] cost <ns> reprice <ns>
-            placement [<mask digit per slot>] reprice <ns>
-
-    `stage=alphabet` prints each unit's guide alphabet (lns::guideAlphabet)
-    at the median link within `cap` replicated mask digits (by default the
-    unit's degree), from its shape's pools as `stage=degrees` builds them,
-    once per shape: its size, its parts' sizes and the unit's ends, then per
-    embedded lower degree its layouts and its `embedded` cheapest members,
-    each with the unit's mask digit per slot, its ranked cost and its
-    materialized plan priced again term by term (a disagreement is an error),
-    and under it every injective map of its slots into the unit's mask digits
-    priced the same way, then every layout with the first part that gave it.
-    The parts are computed again to label the layouts, and a part whose size
-    differs from the alphabet's count is an error:
-
-      guide store: shape <i> degree <p> cap <c> layouts <t> own <a> gathered <g> in [<lin>] out [<lout>]
-        embedded <q>: layouts <e>
-        embedded <q> member <i> digits [<mask digit per slot>] cost <ns> reprice <ns>
-          placement [<mask digit per slot>] reprice <ns>
-        layout [<layout>] <own|embedded <q>|gathered>
-
-    A unit whose batch holds every mesh digit has an empty mask and builds no
-    pool: its alphabet is the one empty layout.
-
-    `stage=price` prices each unit's mask from its shape's guide store
-    (lns::GuideStore::get, built on the shape's first request) at every effort
-    level up to `level`, each by its own lns::GuideStore::price call, at the
-    median link (with `own-links`, the mesh's own parameters). With
-    `tile-doublings=r` the byte budget is the unit's unreplicated tile times
-    2^r (r may be negative); without it there is no budget. Each plan is
-    materialized and priced again term by term, and a disagreement with its
-    price is an error:
-
-      guide store: shape <i> degree <p> tile <bytes> budget <bytes|none> cap <c|none>
-        level <l> cost <ns> reprice <ns> replication <r> bytes <b> states <s> plan <plan>
-        level <l> no plan
-
-    `<c>` is the most mask digits a layout may replicate within the budget
-    (lns::replicationCap). `order=reverse` prices the units from the last,
-    so that unit builds its shape's store; remarks are emitted in module
-    order either way, so the two orders print the same when the store
-    doesn't depend on which unit built it. A `level` above 2, an unknown
-    `order` or a `tile-doublings` that isn't an integer within ±62 is an
-    error. Per-price wall times are `-debug-only=guide-store` lines, and each
-    widening round's are `-debug-only=path-solver` lines.
-
-    `stage=frontier` builds each unit's mask frontier (lns::MaskFrontiers)
-    within the budget `tile-doublings` gives, from guide stores built with
-    the store options above: units whose contracts differ only in which
-    physical axes carry their digits share a frontier key, and the key's
-    first unit in `order` solves its mask over its guide alphabet at the
-    median link and at `frontier-samples` key-seeded link draws. Per unit,
-    in module order:
-
-      guide store: frontier <k> built <0|1> budget <bytes|none> cap <c> solves <n>
-      guide store: frontier none budget <bytes> cap none solves 0
-
-    with keys numbered in module order and `<n>` the solves the unit's
-    request ran. On a build the first line goes on with
-    `settings <s> layouts <a> members <m>`, followed by the key's text, one
-    `key <line>` per line, with `links` each setting on the key's anonymous
-    axes (in the key's order), and each member:
-
-        member <i> setting <j> cost <ns> reprice <ns> kernels <ns> relayouts <r> replication <r> bytes <b> states <s> plan <plan>
-
-    over the key's canonical slots, its cost from its summary at its own
-    setting and its plan materialized on the unit and priced again term by
-    term at that setting; a disagreement is an error. Each unit is then
-    priced from its frontier (lns::MaskFrontiers::price) at the median link,
-    or with `own-links` at the mesh's own links:
-
-        price member <m> cost <ns> reprice <ns> replication <r> bytes <b> plan <plan>
-        price no plan
-        solve <ns|no plan>
-        level1 <ns|no plan>
-        totals solves <n> prices <n> memo-hits <n> checks <n>
-
-    with the plan over the unit's mask digits and its re-price on the unit
-    term by term (a disagreement is an error). The `solve` and `level1`
-    lines are printed only with `frontier-references`: `solve` is a
-    solvePath over the frontier's alphabet on the unit within the budget at
-    the same links, which no price may lie below and which places a plan
-    exactly when the price has one (an error otherwise), and `level1` the
-    guide store's level 1 there. Neither is counted in `totals`, the
-    frontiers' counters so far. Units with no frontier print the price and
-    totals only.
-    A `frontier-samples` above 3 is an error. Build times and per-price times
-    are `-debug-only=mask-frontier` lines.
-
-    `stage=charges` reads each unit, in `order`, through one charge store
-    (lns::ChargeStore) on the search's machine:
-    - per (operator shape, degree), witnesses: the guide store's level-1
-      plans of the seed family's masks at the median link within each
-      stand-in's unreplicated tile, their relayout steps charged to their
-      mask digits;
-    - a cell (what a mask digit holds at the input and output) reads as its
-      witnesses' mean charge, and a cell no witness has as its degree-1 base
-      case times the factor F;
-    - a seed with no plan within its tile is not a witness; a base case with
-      none is solved within doubled budgets up to `tile-doublings`
-      (distributed-search-strategies' default unit budget when unset), and a
-      unit whose cell has no base case even then is `unreadable`.
-    Per unit, in module order:
-
-      guide store: charges shape <i> degree <p> tile <bytes> witnesses <w> factor <F> kernel-per-tile-byte <x>
-        witness [<lin>] -> [<lout>] tile <bytes> kernel <ns> relayouts <ns> unshared-launches <n>
-          digit <d> cell <a>-><b> launches <l> rounds <r> bytes-per-tile-byte <y>
-        base <a>-><b> tile <bytes> [doublings <r>] relayouts <ns> launches <l> rounds <r> bytes-per-tile-byte <y>
-        cell <d> <a>-><b> <seen|base> launches <l> rounds <r> bytes <b> link class <c>
-        estimate kernel <ns> exposed <ns>
-        frontier <ns|no plan>
-
-    with `-` for a cell entry holding nothing. Witness lines print on the
-    first unit read of their (shape, degree); a base line prints on the first
-    unit that used it, for F (every witnessed cell's) or for one of its own
-    `base` cells. The estimate puts each mask digit on the
-    median link, or with `own-links` on its own mesh digit's link. `frontier`,
-    with `frontier-references` only, is the unit's mask frontier price at the
-    same links within its tile times 2^`tile-doublings` (0 when unset). A
-    `totals readings <n> witnesses <n> base-cases <n> solves <n> reads <n>
-    seeds-without-plan <n> unreadable <n>` remark on the module follows. The store's build times are
-    `-debug-only=charge-store` lines.
-
-    `prune` (`on`, `off` or `check`, default `on`) is how every path solve of
-    every stage visits a change's previous layouts (PathPrune, through
-    lns::StoreOptions); under `check` a pruned and an unpruned DP that differ
-    are an error.
-
-    An unknown stage or `prune`, or a unit flat plans don't cover, is an
-    error and fails the pass. The IR must be bound and is left unchanged.
-  }];
-  let dependentDialects = [
-    "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
-    "mlir::func::FuncDialect", "mlir::stablehlo::StablehloDialect",
-    "mlir::sdy::SdyDialect"
-  ];
-  let options = [
-    Option<"stage", "stage", "std::string", "\"family\"",
-           "What to print: `family`, `pool`, `degrees`, `alphabet`, `price`, "
-           "`frontier` or `charges`">,
-    Option<"solve", "solve", "bool", "false",
-           "Refine every family mask at each of its distinct link settings">,
-    Option<"samples", "samples", "unsigned", "4",
-           "Key-seeded link draws per mask besides the median link">,
-    Option<"widenRounds", "widen-rounds", "unsigned", "10",
-           "Widening rounds of each refinement">,
-    Option<"links", "links", "bool", "false",
-           "Print each distinct link setting">,
-    Option<"rounds", "rounds", "unsigned", "2",
-           "Refinement rounds of the top-degree pool (`stage=pool` and "
-           "`degrees`)">,
-    Option<"verifyScratch", "verify-scratch", "bool", "false",
-           "Verify the scratch IR of the pool builds' relayouts">,
-    Option<"cap", "cap", "int", "-1",
-           "Most mask digits `stage=alphabet` replicates beyond the own "
-           "alphabet; negative for the unit's degree">,
-    Option<"embedded", "embedded", "unsigned", "4",
-           "Members of each lower degree embedded in `stage=alphabet`">,
-    Option<"level", "level", "unsigned", "2",
-           "The highest effort level `stage=price` prices at: 0, 1 or 2">,
-    Option<"tileDoublings", "tile-doublings", "std::string", "\"\"",
-           "The byte budget of `stage=price` and `frontier`, and of "
-           "`charges`' frontier references, as a signed r: each unit's "
-           "unreplicated tile times 2^r; empty for no budget (0 for "
-           "`charges`). Under `charges` it is also how far base cases "
-           "widen (1 when empty)">,
-    Option<"order", "order", "std::string", "\"forward\"",
-           "The order `stage=price`, `frontier` and `charges` take units in: "
-           "`forward` or `reverse`">,
-    Option<"ownLinks", "own-links", "bool", "false",
-           "Price `stage=price`, `frontier` and `charges` at the mesh's own "
-           "link parameters">,
-    Option<"frontierSamples", "frontier-samples", "unsigned", "2",
-           "Key-seeded link draws of each mask frontier besides the median "
-           "link, at most 3">,
-    Option<"frontierReferences", "frontier-references", "bool", "false",
-           "Print `stage=frontier`'s `solve` and `level1` references, and "
-           "fail when a price lies below the full solve; print "
-           "`stage=charges`' `frontier` reference">,
-    Option<"prune", "prune", "std::string", "\"on\"",
-           "How every path solve visits a change's previous layouts: `on`, "
-           "`off` or `check` (both, failing on any difference)">,
-    Option<"relayoutKey", "relayout-key", "std::string", "\"on\"",
-           "How every path solve keys the relayouts it prices: `on` (by "
-           "pattern), `off` (by both tensors) or `check` (by pattern, "
-           "compared with the full key, failing on any difference in price, "
-           "or in steps where the two differ only in positions)">,
-    Option<"tables", "tables", "std::string", "\"on\"",
-           "Where every path solve's run tables and every alphabet ranking "
-           "take run prices from: `on` (the run columns shared by every "
-           "table and ranking of a run key), `off` (priced per table or "
-           "ranking) or `check` (both, failing on any difference)">,
-    Option<"termKey", "term-key", "std::string", "\"on\"",
-           "How every path solve's and alphabet ranking's run prices find a "
-           "term not yet priced at its own assignment: `on` (from a term "
-           "with its canonical key), `off` (by lowering it) or `check` "
-           "(from the canonical key, compared with its own price, failing "
-           "on any difference)">
   ];
 }
 
@@ -2574,10 +2128,9 @@ def PrintPlanDigitsPass
     blame and net are `heuristics`' and the critical steps those its `step`
     lines mark; for an infeasible plan every step counts as critical and no
     `opportunity` line is given. Estimates read parts at the median link
-    through a part cache, a unit under `unit-plans=guide` adding nothing to a
-    gain. A gain is `unpriceable` when a part it reads can't be priced,
-    and a model `infeasible` when either plan is. Values print to six
-    significant digits.
+    through a part cache. A gain is `unpriceable` when a part it reads can't
+    be priced, and a model `infeasible` when either plan is. Values print to
+    six significant digits.
 
     With `walk`, the binding walk (lns::mcpWalk) runs on `plan`, which must be
     legal, or on the plan without groups when `plan` is unset; it starts from
@@ -2733,25 +2286,13 @@ def PrintPlanDigitsPass
            "The machine's memory bytes per byte of a communication event's "
            "largest volume; untuned default. Must be "
            "finite and non-negative.">,
-    Option<"unitEstimates", "unit-estimates", "std::string",
-           "\"charges\"",
-           "Under `unit-plans=guide`, how `gains` and `repair` estimate "
-           "derivation units: 'charges' (from a charge store of their own, "
-           "as distributed-search-strategies' unit-estimates) or 'none' "
-           "(a unit adds nothing). Ignored under 'fixed'.">,
     Option<"unitPlans", "unit-plans", "std::string", "\"fixed\"",
            "How `events`, `rollout` and `heuristics` price derivation "
-           "units: 'fixed' (their fixed plans), 'guide' (from their mask "
-           "frontiers within distributed-search-strategies' default "
-           "budget, each price checked term by term on its unit, and a "
-           "remark `guide units: prices <n> widened <n>`) or 'sparse' "
-           "(by the first answer of a sparse deriver of their own within "
-           "the same budget, each price checked afresh on its unit). "
-           "Under 'guide', `gains` also reads its model this way, and "
-           "estimates units as `unit-estimates` says. 'guide' with "
-           "`leaf`, `walk`, `unbound-events` or `assignment` is an error; "
-           "'sparse' goes only with `events`, `rollout` and "
-           "`heuristics`.">
+           "units: 'fixed' (their fixed plans) or 'sparse' (by the first "
+           "answer of a sparse deriver of their own within "
+           "distributed-search-strategies' default budget, each price "
+           "checked afresh on its unit). 'sparse' goes only with `events`, "
+           "`rollout` and `heuristics`.">
   ];
 }
 
@@ -3292,19 +2833,8 @@ def PrintSegmentPlansPass
     sides. `impose-ties` adds tie classes (`;`-separated, each term indices
     joined by `,`) beside the rules', to exercise ties across a relayout.
 
-    With `flat-plan` (as distributed-print-flat-plans reads `plan`), the
-    unit's flat plan is converted (fromFlatPlan) and printed as above, then
-
-        positions: d<id>=<position> ...
-      segment plan agrees with flat plan
-
-    once every tensor node's holding, plan digit by plan digit, and both ends
-    match the flat plan's. A disagreement is an error naming the first
-    difference.
-
-    With `mode=price` (default `describe`), the plan (`plan` or the converted
-    `flat-plan`) is also priced exactly through an atom ledger
-    (lns::SegmentPricer), and the remark goes on:
+    With `mode=price` (default `describe`), the plan is also priced exactly
+    through an atom ledger (lns::SegmentPricer), and the remark goes on:
 
       segment price: total <ns> terms <ns> ends <ns>
         end input <p> cost <ns>
@@ -3361,8 +2891,6 @@ def PrintSegmentPlansPass
     Option<"plan", "plan", "std::string", "\"\"",
            "A segment plan: `<derivation>|<layout>;...`, each layout its "
            "entries joined by `,`, each a plan digit or `-`">,
-    Option<"flatPlan", "flat-plan", "std::string", "\"\"",
-           "A flat plan, converted to a segment plan and checked against it">,
     Option<"imposeTies", "impose-ties", "std::string", "\"\"",
            "Tie classes beside the rules': classes separated by `;`, each "
            "term indices separated by `,`">,
@@ -3427,15 +2955,7 @@ def PrintSparseDerivationPass
       must agree with its price and not refuse it (`re-price agrees`);
     - every descended price is at most its default plan's;
     - with `check=true`, every min-sum below 50,000 labelings is compared
-      with enumeration;
-    - with `reference=solve`, on a dft unit whose answer has a flat plan's
-      shape (a chain of block steps), the unit's flat plans are solved
-      exactly over every layout within the same budget (lns::solvePath), and
-      an answer below that optimum is an error; otherwise the remark ends
-      `at or above the exact optimum`. Other answers, which no flat plan
-      bounds, end `outside the flat plans`. Units of other kinds, units
-      whose flat plans can't be solved (too many layouts), and budgets no
-      flat plan fits end `no exact reference`.
+      with enumeration.
 
     With `stage=epoch`, every unit's first answer enters one archive
     (lns::SparseArchive), which is frozen; one epoch then improves every
@@ -3495,8 +3015,6 @@ def PrintSparseDerivationPass
            "Check that every plan an epoch reads is the frozen snapshot's">,
     Option<"check", "check", "bool", "false",
            "Compare every small min-sum with enumeration">,
-    Option<"reference", "reference", "std::string", "\"none\"",
-           "`none`, or `solve` to check against the exact flat-plan optimum">,
     Option<"maxBytes", "max-bytes", "int64_t", "0",
            "Byte budget per device on every tensor node (unset: no limit)">,
     Option<"maxReplicated", "max-replicated", "unsigned", "0",

@@ -2824,9 +2824,9 @@ private:
                                    PhysicalMeshOp chunkMesh) {
     const RewrittenOp &term = *lowered.term;
     std::shared_ptr<const CostCache::UnitEntry::Cut> cut;
-    if (failed(subEventQuery->lowerTerm(
-            *term.entry, term.op, term.assignment, /*dumpStem=*/"",
-            /*parts=*/nullptr, /*kernelTextKeys=*/nullptr, &cut, chunkMesh)))
+    if (failed(subEventQuery->lowerTerm(*term.entry, term.op, term.assignment,
+                                        /*dumpStem=*/"",
+                                        /*parts=*/nullptr, &cut, chunkMesh)))
       return failure();
     CostCache::UnitEntry::Term priced;
     priced.kind = cast<TermOp>(term.op).getKind().str();
@@ -3079,7 +3079,6 @@ using RecordedPiece = CostCache::UnitEntry::Piece;
 // What check-lowered-units found, for the pass's statistics.
 struct CheckCounts {
   size_t termsChecked = 0;
-  size_t termsCollectivesOnly = 0;
   size_t unitsSkipped = 0;
   size_t chunkItemsChecked = 0;
 };
@@ -3162,9 +3161,6 @@ public:
         continue;
       }
       const CostCache::UnitEntry &entry = *manifested->entry;
-      // A guide entry's run terms record no pieces: a run is priced as its
-      // local kernels, so only the absence of collectives is compared.
-      bool collectivesOnly = entry.flatPlan != nullptr;
       std::set<unsigned> compared;
       size_t checked = 0, glueOps = 0, gluedRuns = 0;
       for (const SplicedTerm *term : terms) {
@@ -3172,21 +3168,15 @@ public:
         assert(pricedIndex != manifested->pricedTerms.end() &&
                "a tagged term kernel stands for a priced term of its unit");
         CostCache::UnitEntry::Term priced = entry.terms[pricedIndex->second];
-        assert((collectivesOnly ? priced.kind == "run" && !priced.cut
-                                : priced.kind == term->kind && priced.cut) &&
-               "a fixed or segment plan's kind term records its pieces, a "
-               "guide plan's run none");
+        assert(priced.kind == term->kind && priced.cut &&
+               "a fixed or segment plan's kind term records its pieces");
         if (applyMutation(*term, priced))
           continue;
-        FailureOr<SmallVector<std::string>> mismatches =
-            collectivesOnly ? compareCollectives(*term)
-                            : compare(*term, priced);
+        FailureOr<SmallVector<std::string>> mismatches = compare(*term, priced);
         if (failed(mismatches))
           return failure();
         compared.insert(pricedIndex->second);
         ++checked;
-        if (collectivesOnly)
-          ++counts.termsCollectivesOnly;
         glueOps += term->glueOps;
         gluedRuns += term->gluedRuns.size();
         if (mismatches->empty())
@@ -3206,20 +3196,7 @@ public:
         compared.insert(pricedIndex->second);
         ++checked;
         SmallVector<std::string> mismatches;
-        if (collectivesOnly) {
-          // A guide entry records the run its term belongs to, without an
-          // assignment, priced as local kernels: no copy may communicate.
-          ++counts.termsCollectivesOnly;
-          for (const ExpandedItem::Copy &copy : item->copies) {
-            FailureOr<SmallVector<std::string>> collectives =
-                compareCollectives(*copy.term);
-            if (failed(collectives))
-              return failure();
-            for (const std::string &mismatch : *collectives)
-              mismatches.push_back("chunk " + std::to_string(copy.chunk) +
-                                   ": " + mismatch);
-          }
-        } else if (priced.kind != item->termKind)
+        if (priced.kind != item->termKind)
           mismatches.push_back("it is a " + item->termKind + ", priced a " +
                                priced.kind);
         else if (priced.assignment != item->wholeAssignment)
@@ -3247,9 +3224,8 @@ public:
             << ") has no lowered term compared with it";
       }
       InFlightDiagnostic unitRemark = remark();
-      unitRemark << checked << " terms compared with their priced plan"
-                 << (collectivesOnly ? ", by their collectives alone" : "")
-                 << "; " << glueOps << " glue ops outside the comparison";
+      unitRemark << checked << " terms compared with their priced plan; "
+                 << glueOps << " glue ops outside the comparison";
       if (gluedRuns > 0)
         unitRemark << "; " << gluedRuns
                    << " runs hold folded glue and are compared through their "
@@ -3754,10 +3730,6 @@ private:
     if (mutations.empty())
       return false;
     StringRef mutation = mutations.front();
-    // A guide run is compared by its collectives alone, which no mutation
-    // but `skip` breaks.
-    if (!priced.cut && mutation != "skip")
-      return false;
     auto firstPiece = [&](auto isWanted) {
       return llvm::find_if(term.pieces, isWanted);
     };
@@ -3874,20 +3846,6 @@ private:
     }
     mutations.erase(mutations.begin());
     return skip;
-  }
-
-  // What differs between `term`'s lowered pieces and a guide run, priced as
-  // local kernels: each collective or communication op among them.
-  FailureOr<SmallVector<std::string>>
-  compareCollectives(const SplicedTerm &term) {
-    SmallVector<std::string> mismatches;
-    for (auto [index, piece] : llvm::enumerate(term.pieces))
-      if (RecordedPiece::Kind kind = kindOf(piece);
-          kind != RecordedPiece::Kind::Run)
-        mismatches.push_back("piece " + std::to_string(index) + " is a " +
-                             describeKind(kind) +
-                             ", in a run priced as local kernels");
-    return mismatches;
   }
 
   // The kind of a lowered piece: a run kernel, a collective or a
@@ -4365,7 +4323,6 @@ struct PerDeviceLoweringPass
     LogicalResult chunksChecked =
         check.runChunks(expanded, rewriter.getChunkJoins(), counts);
     numTermsChecked += counts.termsChecked;
-    numTermsCollectivesOnly += counts.termsCollectivesOnly;
     numUnitsSkipped += counts.unitsSkipped;
     numChunkItemsChecked += counts.chunkItemsChecked;
     if (failed(checked) || failed(communicationChecked) ||

@@ -855,6 +855,29 @@ TermAssignment refineToPrimeMesh(const TermAssignment &contract) {
   return refined;
 }
 
+TermAssignment refineToPrimeDigits(const TermAssignment &contract) {
+  TermAssignment refined;
+  refined.mesh = contract.mesh;
+  auto refineTensor = [&](const TensorAssignment &tensor) {
+    return splitTensorDigits(
+        tensor, contract.mesh.digits.size(),
+        [](int64_t extent,
+           std::optional<size_t> held) -> SmallVector<DigitPiece> {
+          if (held || extent == 1)
+            return {{extent, held}};
+          SmallVector<DigitPiece> pieces;
+          for (uint64_t prime : getPrimeFactors(extent))
+            pieces.push_back({static_cast<int64_t>(prime), std::nullopt});
+          return pieces;
+        });
+  };
+  for (const TensorAssignment &tensor : contract.inputs)
+    refined.inputs.push_back(refineTensor(tensor));
+  for (const TensorAssignment &tensor : contract.outputs)
+    refined.outputs.push_back(refineTensor(tensor));
+  return refined;
+}
+
 FailureOr<RefinedAxes>
 refineToContractDigits(const GrammarDescription &description,
                        const TermAssignment &contract) {

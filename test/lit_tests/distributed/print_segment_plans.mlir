@@ -1,10 +1,9 @@
 // RUN: enzymexlamlir-opt "--distributed-print-segment-plans=derivation=block:3,base,base,base,block,base,base,base,base" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=DESCRIBE
-// RUN: enzymexlamlir-opt "--distributed-print-segment-plans=flat-plan=1:1,2;3:0,3;6:1,2" %s 2>&1 >/dev/null | FileCheck %s --check-prefixes=FLAT,HOLDINGS
-// RUN: enzymexlamlir-opt "--distributed-print-segment-plans=flat-plan=1:2,3;3:0,4;6:-,2" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=MOVING
 // RUN: enzymexlamlir-opt "--distributed-print-segment-plans=plan=block:3,base,base,base,block,base,base,base,base|1,10;4,7;12,3" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=HOLDINGS
+// RUN: enzymexlamlir-opt "--distributed-print-segment-plans=plan=block:3,base,base,base,block,base,base,base,base|10,17;4,14;-,3" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=MOVING
 
-// The 64-point fft unit of print_flat_plans_three_runs.mlir on a 2x2 mesh,
-// through the three-run block derivation that flat plan nests: three
+// A 64-point fft unit on a 2x2 mesh, through a three-run block derivation:
+// three
 // segments, one per run, each with its dft, joined by the two relayouts, which
 // are the only handoffs. The unit's two ends are on the first and last, and
 // list the contract digits each mask digit holds there.
@@ -28,14 +27,8 @@
 // DESCRIBE-NEXT: lineage [d11 d14 d16 d21]
 // DESCRIBE-NEXT: lineage [d18 d19 d20 d22]
 
-// The flat plan 1:1,2;3:0,3;6:1,2 as a segment plan, and its text form fed
-// back as `plan`: both print the same text and the holdings
-// print-general-plans prices for that flat plan
-// (print_general_plans_dft_three_runs.mlir). Each run's tensors hold its
-// layout's positions, so a run's dft and twiddle share one holding. Every
-// tensor node's holding and both ends agree with the flat plan's, and its ends
-// move nothing.
-// FLAT: remark: segment graph:
+// A segment plan whose segments each hold one star per mask digit: a run's
+// dft and twiddle share one holding, and its ends move nothing.
 // HOLDINGS: segment plan: block:3,base,base,base,block,base,base,base,base|1,10;4,7;12,3
 // HOLDINGS: tensor 0 holds [d1 d10]
 // HOLDINGS-NEXT: tensor 1 holds [d1 d10]
@@ -45,24 +38,22 @@
 // HOLDINGS-NEXT: tensor 5 holds [d4 d7]
 // HOLDINGS-NEXT: tensor 6 holds [d12 d3]
 // HOLDINGS-NEXT: tensor 7 holds [d12 d3]
-// FLAT-NEXT: end input 0: contract [[IN:.*]] tensor [[IN]]{{$}}
-// FLAT-NEXT: end output 0: contract [[OUT:.*]] tensor [[OUT]]{{$}}
-// FLAT: segment plan agrees with flat plan
+// HOLDINGS-NEXT: end input 0: contract [[IN:.*]] tensor [[IN]]{{$}}
+// HOLDINGS-NEXT: end output 0: contract [[OUT:.*]] tensor [[OUT]]{{$}}
 
 // `plan` alone gives the derivation (the HOLDINGS run above): the default of
 // `derivation` doesn't count against it.
 
-// A flat plan whose first layout differs from the contract's input and whose
-// last replicates a mask digit the output holds agrees too, ends included.
+// A plan whose first layout differs from the contract's input and whose last
+// replicates a mask digit the output holds: both ends move.
 // MOVING: end input 0: contract (2 2@0 2@1 2 2 2) tensor (2 2 2@0 2@1 2 2)
 // MOVING-NEXT: end output 0: contract (2 2 2 2@1 2@0 2) tensor (2 2 2 2@1 2 2)
-// MOVING: segment plan agrees with flat plan
 
 !p0 = !distributed.physical_comm_axis<2, 2>
 !p1 = !distributed.physical_comm_axis<2, 1>
 module {
 distributed.PhysicalMesh @mesh device_target "cpu" axes [!p0, !p1]
-func.func @segments_and_flat_plan_agreement_three_runs(%x: tensor<1xcomplex<f32>>) -> tensor<1xcomplex<f32>> {
+func.func @segments_three_runs(%x: tensor<1xcomplex<f32>>) -> tensor<1xcomplex<f32>> {
   %mesh:2 = distributed.GetPhysicalMeshAxes @mesh : !p0, !p1
   %l0 = distributed.DeviceLocalAxis 2 : <2>
   %f0 = axis.factor %l0 : !distributed.device_local_axis<2><2, 1>

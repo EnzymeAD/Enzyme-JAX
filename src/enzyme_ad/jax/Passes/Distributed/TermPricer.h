@@ -3,7 +3,6 @@
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/DerivationCache.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Charges.h"
-#include "src/enzyme_ad/jax/Passes/Distributed/AtomKeys.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 
 #include <map>
@@ -32,12 +31,7 @@ std::vector<int64_t> flattenTermAssignment(const TermAssignment &assignment);
 // The checks whose comparisons a test can force to disagree
 // (TermPricer::setForcedFault).
 enum class PricingCheck {
-  TermKey,
-  RelayoutKey,
-  Tables,
   AtomKey,
-  SolveSummary,
-  FrontierSummary,
   SparseReprice,
 };
 
@@ -51,17 +45,11 @@ enum class PricingCheck {
 // roles (keys peel their batch: a batch digit isn't a key axis, but a mesh
 // digit may hold one).
 //
-// Prices, rejections included, are memoized three times:
+// Prices, rejections included, are memoized twice:
 // - in the pricer, by the assignment's value (PositionalKey), so a repeated
 //   price neither prints nor hashes;
-// - in the pricer, by the term's canonical key (lns::termAtomKey) under
-//   TermKey::On and Check, so the members of an orbit of equally priced
-//   assignments (the same local tiles, held by other mesh digits) are lowered
-//   once between them;
 // - in the term level of the shared CostCache, by the printed and hashed
 //   assignment, which other pricers of the setup also read.
-// The positional memo is consulted first because a hit there is cheap, while
-// computing a canonical key reads the kind's roles.
 // A KeyId only means something within the context's DerivationCache, which
 // lives as long as the CostCache.
 //
@@ -75,16 +63,12 @@ public:
 
   // The latency in nanoseconds of the base case of `key`'s term at
   // `assignment`, as KernelCostQuery::priceKindTerm prices it, through its
-  // lowering or, as `termKey` says, the lowering of another assignment with
-  // its canonical key. Only callers given a `term-key` option ask for a mode
-  // other than Off. Fails, with an error at `loc`, when the base case
-  // doesn't admit the assignment, lowering or annotating fails, or under
-  // TermKey::Check the two prices differ. `key` must be interned in
+  // lowering. Fails, with an error at `loc`, when the base case doesn't admit
+  // the assignment, or lowering or annotating fails. `key` must be interned in
   // `derivation`'s expander.
   FailureOr<double> price(DerivationCache::Access &derivation, KeyId key,
                           const TermAssignment &assignment,
-                          std::optional<Location> loc = std::nullopt,
-                          TermKey termKey = TermKey::Off);
+                          std::optional<Location> loc = std::nullopt);
 
   const CostSetup &getSetup() const { return query.getSetup(); }
 
@@ -121,25 +105,9 @@ public:
   std::optional<TermAssignment> holdingRoleDigit(const PropagationKey &key,
                                                  size_t meshDigit) const;
 
-  // The canonical keys met at the setup's dense-path misses: this pricer's
-  // own, and the relayouts its PathPricings price (DenseKeyCounters). The
-  // pricer is the setup's one (getTermPricer), so they count over the life of
-  // the context.
-  lns::DenseKeyCounters &getKeyCounters() { return keyCounters; }
-
-  // Counts of the terms priced at their own assignment (found in the
-  // CostCache's term level or lowered) to answer a price request, and of the
-  // own-assignment comparisons TermKey::Check made. A comparison's own price
-  // is not counted in ownPrices().
-  size_t ownPrices() const { return ownPriceCount; }
-  size_t checks() const { return checkCount; }
-
   // Faults of the setup's pricing, in the order found: failures that say the
   // pricing is wrong rather than the thing priced infeasible. They come from
-  //  - the Check modes: TermKey::Check here, RelayoutKey::Check and
-  //    TableReuse::Check in the PathPricings sharing this pricer, and
-  //    KeyReduction::Check in the atom ledgers of the setup;
-  //  - the summary checks of a guide solve and of a mask frontier's member;
+  //  - KeyReduction::Check in the atom ledgers of the setup;
   //  - a sparse unit's failures once it has a derivation unit, its re-price
   //    disagreeing with its archived price among them
   //    (KernelCostQuery::sparseUnitOrFault).
@@ -159,10 +127,8 @@ public:
   LogicalResult emitPricingFault(Location loc, std::string message);
 
   // Debug only: while a check is forced, every comparison of a price it
-  // makes disagrees (TableReuse::Check's comparisons of term layouts and
-  // alphabets aren't forced), so a test can follow a fault to the search's
-  // failure. A forced check still runs only where its mode or option asks
-  // for it.
+  // makes disagrees, so a test can follow a fault to the search's failure. A
+  // forced check still runs only where its mode or option asks for it.
   bool forcesFault(PricingCheck check) const { return forcedFault == check; }
   void setForcedFault(std::optional<PricingCheck> check) {
     forcedFault = check;
@@ -180,38 +146,24 @@ private:
   std::string textKeyOf(MLIRContext *context, KeyId key,
                         const TermAssignment &assignment) const;
 
-  // A memoized price, whether it was priced at its own assignment rather than
-  // taken from its canonical key, whether a TermKey::Check request priced it,
-  // and in assertion builds the text key it was priced under, which every hit
-  // checks against its own: a PositionalKey that misses a printed field would
-  // map two assignments the text tells apart to one entry.
+  // A memoized price, and in assertion builds the text key it was priced
+  // under, which every hit checks against its own: a PositionalKey that misses
+  // a printed field would map two assignments the text tells apart to one
+  // entry.
   struct PricedTerm {
     CostCache::TermEntry entry;
-    bool own = true;
-    bool checked = false;
 #ifndef NDEBUG
     std::string textKey;
 #endif
   };
 
-  // The termAtomKey of `key`'s term at `assignment`; none for a kind that
-  // isn't registered, which can't be priced.
-  std::optional<lns::AtomKey> signatureOf(const PropagationKey &key, KeyId id,
-                                          const TermAssignment &assignment);
-
-  // `key`'s term priced at `assignment` itself: from the CostCache's term
-  // level (textKeyOf), else by lowering, the result stored there. A lowering's
-  // kernel texts enter `keyCounters` only with `countKernelTexts`.
+  // `key`'s term priced at `assignment`: from the CostCache's term level
+  // (textKeyOf), else by lowering, the result stored there.
   CostCache::TermEntry priceOwn(const PropagationKey &key, KeyId id,
-                                const TermAssignment &assignment,
-                                bool countKernelTexts);
+                                const TermAssignment &assignment);
 
   KernelCostQuery query;
   std::map<PositionalKey, PricedTerm> pricedTerms;
-  std::map<lns::AtomKey, CostCache::TermEntry> pricedSignatures;
-  lns::DenseKeyCounters keyCounters;
-  size_t ownPriceCount = 0;
-  size_t checkCount = 0;
   std::vector<std::string> faults;
   std::optional<PricingCheck> forcedFault;
 };

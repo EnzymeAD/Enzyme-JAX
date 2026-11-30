@@ -1,17 +1,14 @@
-// RUN: enzymexlamlir-opt --pass-pipeline='builtin.module(distributed-print-flat-plans{plan=3:4,5;6:1,0},distributed-print-general-plans{mode=price derivation=block,base,base,base,base holdings=7,13;7,13;7,13;9,15;9,15})' %s 2>&1 >/dev/null | FileCheck %s
+// RUN: enzymexlamlir-opt "--distributed-print-general-plans=mode=price derivation=block,base,base,base,base holdings=7,13;7,13;7,13;9,15;9,15" %s 2>&1 >/dev/null | FileCheck %s
 
 // RUN: enzymexlamlir-opt "--distributed-print-general-plans=derivation=block,base,base,base,base" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=DESCRIBE
 
 // distributed-print-general-plans prices a dft unit's derivation and
-// holdings as distributed-print-flat-plans prices the flat plan they spell.
-// The unit is print_flat_plans.mlir's 64-point fft on a 2x2 mesh, at the plan
-// 3:4,5;6:1,0, whose ends move nothing (the general plan has no end
+// holdings: a 64-point fft on a 2x2 mesh (the general plan has no end
 // relayouts). Its derivation is the block step splitting off 8 points (the
 // rule's first choice) with base children. Plan digits, as describe lists
 // them: the input's positions 4 and 5 are d7 and d13, which the first run's
 // three tensors hold; the output digits 4 and 5, the mirrors of positions 1
 // and 0, are d9 and d15, which the change and the second run hold.
-// CHECK: remark: flat plan: runs 2 cost [[TOTAL:[0-9.]+]]
 // CHECK: remark: general plan: derivation block(array<i64: 8>)[base, base, base, base]
 
 // Each dft term is one run: reshape, transpose, fft, transpose, reshape, on 16
@@ -19,7 +16,6 @@
 // bytes moved) and the memory-bound fft cost 0.0853 ns: 0.256.
 // CHECK-NEXT: term 0 dft cost 0.256{{$}}
 // CHECK: term 3 dft cost 0.256{{$}}
-// CHECK: total [[TOTAL]]
 
 // The boundary lines list the fft's input and output digits major-first:
 // the input's are the positions 0 to 5, the output's the digits the

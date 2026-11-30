@@ -793,7 +793,7 @@ PathBudget tileBudget(const DerivationUnit &unit, int doublings) {
     scaled = most;
   else
     scaled = tile << doublings;
-  // The unit may always hold what it is handed and hands on (guideBudget).
+  // The unit may always hold what it is handed and hands on.
   PathBudget budget;
   budget.maxBytes = std::max(scaled, contractTile);
   return budget;

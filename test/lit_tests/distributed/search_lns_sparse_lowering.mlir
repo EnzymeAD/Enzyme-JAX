@@ -2,9 +2,9 @@
 // keeps its answer's unit plans in the cost cache under each unit's
 // solve-mode key, so distributed-manifest-units in the same context lowers
 // the plans the search priced, and derives a first answer of its own when the
-// key differs or the search ran in another process. The input is search_lns_guide.mlir's
-// batched 8-point fft on a 2x2 mesh whose two axes have different links. No
-// plan, price or winner is pinned.
+// key differs or the search ran in another process. The input is
+// search_lns_fixed_units.mlir's batched 8-point fft on a 2x2 mesh whose two
+// axes have different links. No plan, price or winner is pinned.
 
 // lower: the winner lowers with no unit, term, kernel or abstract collective
 // left, its one unit's plan read from the search's entry after the cse,
@@ -26,7 +26,6 @@
 // LOWER_STATS-NEXT: (S) {{[0-9]+}} lowered-term-transposes
 // LOWER_STATS-NEXT: (S) {{[0-9]+}} priced-term-transposes
 // LOWER_STATS-NEXT: (S) {{[1-9][0-9]*}} terms-checked
-// LOWER_STATS-NEXT: (S) 0 terms-collectives-only
 // LOWER_STATS-NEXT: (S) 0 units-skipped
 
 // mismatch: a search at two budget doublings, lowered at the default one,

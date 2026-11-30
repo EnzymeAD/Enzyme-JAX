@@ -1,7 +1,5 @@
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-sparse-derivation=stage=library" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=STAGE
-// RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-sparse-derivation=reference=heavy" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=REFERENCE
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-sparse-derivation=trace=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=TRACE
-// RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-sparse-derivation=stage=epoch reference=solve" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=REFERENCE-STAGE
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-sparse-derivation=atom-key=maybe" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=ATOM-KEY
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-sparse-derivation=max-bytes=0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=MAX-BYTES
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-sparse-derivation=max-bytes=8 tile-doublings=0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=TWO-BUDGETS
@@ -17,9 +15,7 @@
 // ones.
 
 // STAGE: error: unknown `stage` 'library': expected `first`, `epoch` or `heavy`
-// REFERENCE: error: unknown `reference` 'heavy': expected `none` or `solve`
 // TRACE: error: `trace` needs `stage=epoch` or `stage=heavy`
-// REFERENCE-STAGE: error: `reference` needs `stage=first`
 // ATOM-KEY: error: unknown `atom-key` 'maybe': expected `on`, `off` or `check`
 // MAX-BYTES: error: `max-bytes` is 0: give a byte count of at least 1
 // TWO-BUDGETS: error: `max-bytes` and `tile-doublings` each set the byte budget: give at most one

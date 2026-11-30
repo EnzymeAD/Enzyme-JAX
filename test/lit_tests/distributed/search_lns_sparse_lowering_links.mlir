@@ -20,7 +20,6 @@
 // LOWER_STATS-NEXT: (S) {{[0-9]+}} lowered-term-transposes
 // LOWER_STATS-NEXT: (S) {{[0-9]+}} priced-term-transposes
 // LOWER_STATS-NEXT: (S) {{[1-9][0-9]*}} terms-checked
-// LOWER_STATS-NEXT: (S) 0 terms-collectives-only
 // LOWER_STATS-NEXT: (S) 0 units-skipped
 
 func.func @main(%a: tensor<16x16xcomplex<f32>>) -> tensor<16x16xcomplex<f32>> {

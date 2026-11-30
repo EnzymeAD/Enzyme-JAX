@@ -1,9 +1,7 @@
-#include "src/enzyme_ad/jax/Dialect/Distributed/DerivationCache.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/SegmentPlan.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
-#include "src/enzyme_ad/jax/Passes/Distributed/PathSolver.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/SparseDerivation.h"
 
 #include "llvm/Support/FormatVariadic.h"
@@ -81,11 +79,6 @@ struct PrintSparseDerivationPass
     if (traceReads && stage == "first")
       return module.emitError()
              << "`trace` needs `stage=epoch` or `stage=heavy`";
-    if (reference != "none" && stage != "first")
-      return module.emitError() << "`reference` needs `stage=first`";
-    if (reference != "none" && reference != "solve")
-      return module.emitError() << "unknown `reference` '" << reference
-                                << "': expected `none` or `solve`";
     if (atomKey != "on" && atomKey != "off" && atomKey != "check")
       return module.emitError() << "unknown `atom-key` '" << atomKey
                                 << "': expected `on`, `off` or `check`";
@@ -208,23 +201,6 @@ struct PrintSparseDerivationPass
       if (failed(checkReprice(*unit, setup, budget, planText, **answer)))
         return failure();
       remark << "\n  re-price agrees";
-      if (reference == "solve" && !isDft(*unit)) {
-        remark << "\n  no exact reference";
-      } else if (reference == "solve") {
-        FailureOr<bool> flat = isFlatShaped(*unit, **answer);
-        if (failed(flat))
-          return failure();
-        if (!*flat) {
-          remark << "\n  outside the flat plans";
-        } else {
-          FailureOr<bool> checked =
-              checkExact(printed, setup, budget, **answer);
-          if (failed(checked))
-            return failure();
-          remark << (*checked ? "\n  at or above the exact optimum"
-                              : "\n  no exact reference");
-        }
-      }
     }
     printed.op->emitRemark() << text;
     return success();
@@ -508,81 +484,6 @@ struct PrintSparseDerivationPass
              << formatLatency(priced->cost) << " afresh but was found at "
              << formatLatency(answer.priced.cost);
     return success();
-  }
-
-  // Only a dft unit has flat plans, and so an exact reference.
-  static bool isDft(const DerivationUnit &unit) {
-    FailureOr<TypedDescription> described = describe(unit.op);
-    assert(succeeded(described) && "a derivation unit's op is described");
-    return described->description.kind.getValue() == "dft";
-  }
-
-  // Whether the answer's derivation has a flat plan's shape
-  // (buildFlatPlanShape): a chain of rule steps whose children are base steps
-  // but for the last, which is the next step of the chain. Other derivations
-  // of a dft (a block nested in a non-last child) aren't flat plans, so the
-  // flat-plan optimum doesn't bound them.
-  FailureOr<bool> isFlatShaped(const DerivationUnit &unit,
-                               const lns::Answer &answer) {
-    FailureOr<TypedDescription> described = describe(unit.op);
-    assert(succeeded(described) && "a derivation unit's op is described");
-    DerivationCache::Access access =
-        getDerivationCache(unit.op->getContext()).use();
-    KeyId key = internKey(access, unit.op, described->description).id;
-    FailureOr<Derivation> derivation = buildDerivation(
-        access.expander, key, answer.plan.choices, unit.op->getLoc());
-    if (failed(derivation))
-      return failure();
-    const Derivation *step = &*derivation;
-    while (!step->children.empty()) {
-      for (const Derivation &child : ArrayRef(step->children).drop_back())
-        if (!child.children.empty())
-          return false;
-      step = &step->children.back();
-    }
-    return true;
-  }
-
-  // The unit's flat plans solved exactly over every layout within `budget`;
-  // the answer may not be cheaper. False, with nothing checked, when there is
-  // no optimum to check against: the unit has no flat-plan view, too many
-  // layouts to solve over, or no flat plan within the budget.
-  FailureOr<bool> checkExact(const PrintedUnit &printed, const CostSetup &setup,
-                             const lns::PathBudget &budget,
-                             const lns::Answer &answer) {
-    std::optional<FlatPlanUnit> flatUnit;
-    SmallVector<Layout> layouts;
-    {
-      // Those refusals mean no reference, so their diagnostics are dropped.
-      ScopedDiagnosticHandler quiet(printed.op->getContext(),
-                                    [](Diagnostic &) { return success(); });
-      FailureOr<FlatPlanUnit> viewed =
-          getFlatPlanUnit(printed.op, printed.contract);
-      if (failed(viewed))
-        return false;
-      size_t widest = viewed->maskDigits.size();
-      if (budget.maxReplicated)
-        widest = std::min<size_t>(widest, *budget.maxReplicated);
-      FailureOr<SmallVector<Layout>> every = lns::everyLayout(*viewed, widest);
-      if (failed(every))
-        return false;
-      flatUnit = std::move(*viewed);
-      layouts = std::move(*every);
-    }
-    lns::PathPricing pricing(setup);
-    FailureOr<lns::Solution> solution =
-        lns::solvePath(*flatUnit, layouts, pricing, budget);
-    if (failed(solution))
-      return failure();
-    if (solution->plan.runs.empty())
-      return false;
-    if (answer.priced.cost < solution->cost &&
-        !lns::pricesAgree(answer.priced.cost, solution->cost))
-      return printed.op->emitError()
-             << "the answer prices " << formatLatency(answer.priced.cost)
-             << ", below the exact flat-plan optimum "
-             << formatLatency(solution->cost);
-    return true;
   }
 };
 

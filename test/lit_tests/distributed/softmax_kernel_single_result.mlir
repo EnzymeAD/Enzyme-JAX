@@ -11,8 +11,7 @@
 // CHECK-NEXT: return %{{[^,]*}} : tensor<1x4096xf32>
 
 // The search runs on this one-device mesh, which has no mesh digit to take a
-// median link over, under the guide and the sparse deriver too.
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh1 device_target \"cpu\" axes [!distributed.physical_comm_axis<1, 1>] {device_flops = 1.0e12, device_mem_bandwidth = 1.0e11}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline --cse --canonicalize --distributed-search-strategies="unit-plans=guide search-rollouts=10 search-seed=1" %s -o /dev/null
+// median link over, under the sparse deriver too.
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh1 device_target \"cpu\" axes [!distributed.physical_comm_axis<1, 1>] {device_flops = 1.0e12, device_mem_bandwidth = 1.0e11}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline --cse --canonicalize --distributed-search-strategies="unit-plans=sparse search-rollouts=10 search-seed=1" %s -o /dev/null
 module {
   func.func @main(%x: tensor<1x4096xf32>) -> tensor<1x4096xf32> {

@@ -5,9 +5,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/DerivationExpander.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
 
-#include <map>
 #include <optional>
-#include <set>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -34,7 +32,7 @@
 // of a term's digits on different mesh digits lower to kernels of equal price
 // remains an assumption: the decodes differ (`id % 4` against `(id / 4) % 4`
 // on a [<4,4>, <4,1>] mesh) and the canonicalizer may fold them differently.
-// atom-key=check and path-term-key=check guard it.
+// atom-key=check guards it.
 namespace mlir::enzyme::distributed::lns {
 
 // How one reduction of a key is applied.
@@ -199,13 +197,6 @@ struct MaskDigitCell {
   std::optional<int64_t> input, output;
 };
 
-// A mesh digit outside a unit's mask that holds a batch digit, the same on
-// both ends, at `place` of the contract's input.
-struct FrozenBatchDigit {
-  size_t meshDigit;
-  DigitPlace place;
-};
-
 // A unit's mask at its contract, up to swaps of same-axis digits and of
 // equal-link axes.
 struct MaskKey {
@@ -222,85 +213,13 @@ struct MaskKey {
 };
 
 // The key of a unit whose operator is `operatorShape` (batch extents
-// included) on `termMesh`, with mask digits `cells` and frozen batch `batch`.
-// Per physical axis, its digits of extent 2 or more each give a record: a
-// mask digit its two positions, a batch digit its place. Records are sorted
-// within an axis and axes within a link class, as in relayoutAtomKey. Batch
-// places are kept under every option: which batch digit a unit freezes
-// decides its local tiles.
+// included) on `termMesh`, with mask digits `cells`. Per physical axis, its
+// digits of extent 2 or more each give a record: a mask digit its two
+// positions, any other digit a mark that it holds none. Records are sorted
+// within an axis and axes within a link class, as in relayoutAtomKey.
 MaskKey maskKey(StringRef operatorShape, const TermMesh &termMesh,
-                ArrayRef<MaskDigitCell> cells, ArrayRef<FrozenBatchDigit> batch,
-                const LinkClasses &linkClasses,
+                ArrayRef<MaskDigitCell> cells, const LinkClasses &linkClasses,
                 const AtomKeyOptions &options = {});
-
-// What the dense path's canonical keys would merge, counted at its existing
-// miss sites without changing any price, plan or cache: each set holds the
-// canonical keys met, and its size against the miss count says how many
-// misses a canonical key would have saved. Each key keeps the first price
-// met under it, and a later miss of the key priced differently (beyond
-// pricesAgree) counts as a conflict, which shows the canonical key merges
-// atoms that price differently. No pricing or search decision reads the
-// counters; they are only reported.
-struct DenseKeyCounters {
-  // Whether the miss sites count at all: computing keys costs CPU on every
-  // miss, so the counters are off unless a search asks for them
-  // (FrontierOptions::keyCounters).
-  bool enabled = false;
-  // TermPricer's positional memo misses, and per miss its termAtomKey with
-  // its latency, the text keys of the kernel modules its lowering priced, and
-  // its latency. A miss answered by the CostCache's term level, or under
-  // TermKey::On and Check by another term with the same termAtomKey, lowers
-  // nothing for the request, so its kernel texts aren't known: `kernelTexts`
-  // undercounts by those. Under TermKey::On and Check a miss counts the
-  // canonical key's price, so `termConflicts` stays 0 (Check fails on a
-  // disagreement instead); only TermKey::Off can record conflicts.
-  size_t terms = 0;
-  std::map<AtomKey, double> termSignatures;
-  size_t termConflicts = 0;
-  std::set<std::string> kernelTexts;
-  std::set<double> termLatencies;
-  // PathPricing's relayout price misses over every link setting, and per
-  // setting (an index into `settings`) its relayoutAtomKey's form, and form
-  // with size with its price. Under RelayoutKey::On a miss's price is its
-  // ChangePattern's, priced from the form of the first relayout met with the
-  // pattern, so a conflict count of zero holds only as far as the pattern key
-  // does (RelayoutKey::Check validates that).
-  size_t relayoutPatterns = 0;
-  std::set<std::pair<size_t, std::vector<int64_t>>> relayoutForms;
-  std::map<std::pair<size_t, AtomKey>, double> relayoutAtoms;
-  size_t relayoutConflicts = 0;
-  // Per setting, the ChangePatterns of the misses, as (context, labels)
-  // (RelayoutKey::On and Check only). A pattern already orders same-axis mask
-  // digits canonically, so this counts the patterns priced; a unit above
-  // kMaxSameAxisDigits mask digits (PathSolver.cpp) keeps positional
-  // patterns, so there it counts positional ones.
-  std::set<std::pair<size_t, std::vector<int64_t>>> relayoutSameAxisPatterns;
-  std::vector<std::string> settings;
-
-  // The index of the setting `paramsKey` (meshParamsKey) in `settings`.
-  size_t settingIndex(const std::string &paramsKey);
-  // Records a term miss priced at `latency` under `signature`.
-  void termPriced(AtomKey signature, double latency);
-  // Records a relayout miss at `setting` priced at `price` under `key`.
-  void relayoutPriced(size_t setting, AtomKey key, double price);
-};
-
-// Sizes of a DenseKeyCounters and of a MaskFrontiers' frontier counts.
-struct DenseKeyCounts {
-  size_t terms = 0;
-  size_t termSignatures = 0;
-  size_t kernelTexts = 0;
-  size_t termLatencies = 0;
-  size_t relayoutPatterns = 0;
-  size_t relayoutForms = 0;
-  size_t relayoutAtoms = 0;
-  size_t relayoutSameAxisPatterns = 0;
-  size_t termConflicts = 0;
-  size_t relayoutConflicts = 0;
-  // Frontiers built, and the distinct maskKeys of their solving units.
-  size_t frontierKeys = 0;
-  size_t maskKeys = 0;
-};
 
 } // namespace mlir::enzyme::distributed::lns
 

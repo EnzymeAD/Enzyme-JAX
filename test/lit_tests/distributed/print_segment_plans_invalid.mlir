@@ -8,7 +8,6 @@
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-segment-plans=derivation=block,base,base,base,base impose-ties=0,9" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=RANGE
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-segment-plans=derivation=block,base,base,base,base impose-ties=0,a" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=TIES
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-segment-plans=derivation=base plan=base|-,-" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=OPTIONS
-// RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-segment-plans=flat-plan=6:0,1 impose-ties=0,1" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FLAT-TIES
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-segment-plans=derivation=tblock,tblock,base,base,base" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=TIED-CHILDREN
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-segment-plans=plan=base|-,-,0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EXTENT
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-segment-plans=plan=base|0,-" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FROZEN
@@ -42,12 +41,11 @@
 // RELAYOUT: error: an imposed tie names term 2, a relayout, which has no layout to share
 // RANGE: error: an imposed tie names term 9, but the derivation has 4 terms
 // TIES: error: malformed `impose-ties` '0,a': expected classes separated by `;`, each term indices separated by `,`
-// OPTIONS: error: `derivation`, `plan` and `flat-plan` each give the derivation: give at most one
-// FLAT-TIES: error: `impose-ties` doesn't go with `flat-plan`, whose conversion has no ties
+// OPTIONS: error: `derivation` and `plan` each give the derivation: give at most one
 // MODE: error: unknown `mode` 'cost': expected `describe` or `price`
 // ATOM-KEY: error: unknown `atom-key` 'maybe': expected `on`, `off` or `check`
 // MAX-BYTES: error: `max-bytes` is 0: give a byte count of at least 1
-// PRICE-PLAN: error: `mode=price` prices a plan: give `plan` or `flat-plan`
+// PRICE-PLAN: error: `mode=price` prices a plan: give `plan`
 // TWO-BUDGETS: error: `max-bytes` and `tile-doublings` each set the byte budget: give at most one
 // DOUBLINGS: error: `tile-doublings` is -2147483648: give at most 62 doublings either way
 // DESCRIBE-BUDGET: error: `max-bytes`, `max-replicated`, `tile-doublings` and `atom-key` go only with `mode=price`

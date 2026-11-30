@@ -107,16 +107,13 @@ struct RelayoutReduction {
 // With `reduction`, the collective also reduces over its digits (see
 // buildRelayoutCollective), so the layouts may agree and it is still emitted.
 // The normal form records only the body's reduction kind.
-// `verifyScratch` is passed to partsOfScratchEmission.
 // Fails, with an error at `loc`, if the layouts' cuts don't nest into common
 // atoms, or if the emitted collective can't be normalized.
-FailureOr<std::optional<NormalizedCollective>>
-collectiveFromLayouts(PhysicalMeshOp mesh, const TermMesh &termMesh,
-                      const TensorAssignment &input,
-                      const TensorAssignment &output, Type elementType,
-                      Location loc,
-                      std::optional<RelayoutReduction> reduction = std::nullopt,
-                      bool verifyScratch = true);
+FailureOr<std::optional<NormalizedCollective>> collectiveFromLayouts(
+    PhysicalMeshOp mesh, const TermMesh &termMesh,
+    const TensorAssignment &input, const TensorAssignment &output,
+    Type elementType, Location loc,
+    std::optional<RelayoutReduction> reduction = std::nullopt);
 
 // Emits, at `builder`'s insertion point, the one atomic collective that moves
 // `localInput` from layout `input` to layout `output` on `termMesh`, and

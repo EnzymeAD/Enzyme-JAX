@@ -13,7 +13,6 @@
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/ChunkAttribute.h"
-#include "src/enzyme_ad/jax/Dialect/Distributed/FlatPlan.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/SegmentPlan.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/UnitPlan.h"
@@ -21,7 +20,6 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/ChunkItems.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
-#include "src/enzyme_ad/jax/Passes/Distributed/PathSolver.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/SegmentPricer.h"
 
 namespace mlir::enzyme::distributed {
@@ -330,8 +328,8 @@ bool matchesCachedEntry(MLIRContext *context, const MaterializedPlan &plan,
 
 // Which of a plan's end relayouts move something: from the unit's operand to
 // its first term's argument layout, and from its last term's result layout to
-// the unit's result. A free slice moves something. A flat or segment plan's
-// first and last layouts may differ from the contract's; a fixed plan's
+// the unit's result. A free slice moves something. A segment plan's first and
+// last layouts may differ from the contract's; a fixed plan's
 // derivation starts and ends at the contract, so it has neither.
 struct EndEdges {
   bool enter = false;
@@ -548,18 +546,6 @@ getFixedPlan(DistributedKernelOp unit, Operation *op,
   return plan;
 }
 
-// The flat plan `given` (the flat-plan option's, or the guide source's)
-// materialized at `contract`, the contract of a unit's body op `op`. Fails,
-// with an error at `op`, when `given` doesn't fit the unit.
-FailureOr<PlacedFlatPlan> getFlatPlan(Operation *op,
-                                      const TermAssignment &contract,
-                                      const FlatPlan &given) {
-  FailureOr<FlatPlanUnit> flatUnit = getFlatPlanUnit(op, contract);
-  if (failed(flatUnit))
-    return failure();
-  return materializeFlatPlan(*flatUnit, given);
-}
-
 // ManifestedUnits::Unit::pricedTerms of a plan whose term `index`, other than
 // a relayout, was priced as the entry's term `index + offset`.
 std::map<int64_t, unsigned> offsetPricedTerms(const MaterializedPlan &plan,
@@ -568,26 +554,6 @@ std::map<int64_t, unsigned> offsetPricedTerms(const MaterializedPlan &plan,
   for (auto [index, kind] : llvm::enumerate(plan.plan.kinds))
     if (!isRelayout(kind))
       priced[index] = index + offset;
-  return priced;
-}
-
-// ManifestedUnits::Unit::pricedTerms of the guide plan `placed`, priced as
-// `entry`: each term of a run maps to the entry's term for that run. The entry
-// lists a run term per run, in order, with relayout terms between them.
-std::map<int64_t, unsigned>
-guidePricedTerms(const PlacedFlatPlan &placed,
-                 const CostCache::UnitEntry &entry) {
-  std::map<int64_t, unsigned> priced;
-  size_t run = 0;
-  for (auto [index, term] : llvm::enumerate(entry.terms)) {
-    if (term.kind != "run")
-      continue;
-    assert(run < placed.runTerms.size() && "one run term per run of the plan");
-    for (size_t planTerm : placed.runTerms[run])
-      priced[planTerm] = index;
-    ++run;
-  }
-  assert(run == placed.runTerms.size() && "one run term per run of the plan");
   return priced;
 }
 
@@ -715,36 +681,6 @@ LogicalResult manifestSegmentPlan(DistributedKernelOp unit, int64_t ordinal,
                    getEndEdges(placed->enter, placed->leave));
 }
 
-// The guide source: the flat plan that `query`, in solve mode, prices `unit`
-// at, its slots read as `reading`. After a plan search in this context at the
-// same key that is the finishing phase's entry; otherwise it is a fresh solve,
-// which the query caches. `cached` says which. Fails, with an error at the
-// unit, when the unit can't be priced or its budget (`budgetDoublings` below 0)
-// is below its tile. `priced` receives the solve's entry.
-FailureOr<FlatPlan> getGuidePlan(DistributedKernelOp unit,
-                                 const KernelReading &reading,
-                                 KernelCostQuery &query, int budgetDoublings,
-                                 bool &cached,
-                                 std::optional<CostCache::UnitEntry> &priced) {
-  KernelCost cost = query.price(unit, reading);
-  assert(cost.unit && "a derivation unit's price carries its entry");
-  if (cost.unit->refused)
-    return unit.emitError()
-           << "distributed-manifest-units: " << cost.rejection
-           << " (unit-budget-doublings=" << budgetDoublings << ")";
-  if (!cost.latency)
-    return unit.emitError()
-           << "distributed-manifest-units: the unit's guide plan can't be "
-              "solved: "
-           << cost.rejection;
-  assert(cost.unit->source == CostCache::UnitEntry::Source::Guide &&
-         cost.unit->flatPlan && "a priced solve-mode unit has a flat plan");
-  cached = cost.cached;
-  FlatPlan plan = *cost.unit->flatPlan;
-  priced = std::move(cost.unit);
-  return plan;
-}
-
 // The sparse source: the segment plan text that `query`, in solve mode,
 // prices `unit` at, its slots read as `reading`. After a plan search in this
 // context it is the search's answer, which the search keeps under the unit's
@@ -776,18 +712,16 @@ getSparsePlan(DistributedKernelOp unit, const KernelReading &reading,
 }
 
 // Replaces `unit`, the unit numbered `ordinal`, by its plan in program
-// form: `flatPlan` when set (given, or the guide source's), otherwise
-// `segmentPlan` when set (given, or the sparse source's), otherwise the fixed
-// plan. `reading` gives the unit's slots (meshFromKernel).
+// form: `segmentPlan` when set (given, or the sparse source's), otherwise the
+// fixed plan. `reading` gives the unit's slots (meshFromKernel).
 //
 // A non-null `record` receives the unit's priced entry and which of its terms
 // each manifested term was priced as: the fixed plan's entry when one was
-// cached, the guide or sparse source's (already in `record`), or the given
-// segment plan's, priced here. A given flat plan has none.
+// cached, the sparse source's (already in `record`), or the given segment
+// plan's, priced here.
 LogicalResult manifestUnit(DistributedKernelOp unit, int64_t ordinal,
                            const KernelReading &reading, const CostSetup &setup,
                            const MeshCostParams &meshParams,
-                           const std::optional<FlatPlan> &flatPlan,
                            const std::optional<GivenSegmentPlan> &segmentPlan,
                            CostCache::ManifestedUnits::Unit *record) {
   Operation *op = &unit.getBody().front().front();
@@ -798,15 +732,6 @@ LogicalResult manifestUnit(DistributedKernelOp unit, int64_t ordinal,
       resolveSymbolOpFromAttr<PhysicalMeshOp>(unit, contract->mesh.symbol);
   assert(succeeded(mesh) && "the contract's mesh symbol names a PhysicalMesh");
 
-  if (flatPlan) {
-    FailureOr<PlacedFlatPlan> placed = getFlatPlan(op, *contract, *flatPlan);
-    if (failed(placed))
-      return failure();
-    if (record && record->entry)
-      record->pricedTerms = guidePricedTerms(*placed, *record->entry);
-    return lowerPlan(unit, ordinal, *mesh, placed->materialized,
-                     getEndEdges(placed->enter, placed->leave));
-  }
   if (segmentPlan)
     return manifestSegmentPlan(unit, ordinal, op, *contract, *mesh,
                                *segmentPlan, setup, meshParams, record);
@@ -843,26 +768,8 @@ struct ManifestUnitsPass
     if (!source) {
       emitError(getOperation().getLoc())
           << "distributed-manifest-units: unknown unit-plans '" << unitPlans
-          << "' (known: fixed, explored, guide, sparse)";
+          << "' (known: fixed, explored, sparse)";
       return signalPassFailure();
-    }
-    std::optional<FlatPlan> given;
-    if (!flatPlan.empty()) {
-      FailureOr<FlatPlan> parsed = lns::parsePlan(StringRef(flatPlan));
-      if (failed(parsed)) {
-        emitError(getOperation().getLoc())
-            << "distributed-manifest-units: malformed flat-plan '" << flatPlan
-            << "': expected " << lns::kPlanFormHint;
-        return signalPassFailure();
-      }
-      if (*source != UnitPlans::Fixed) {
-        emitError(getOperation().getLoc())
-            << "distributed-manifest-units: flat-plan replaces the units' "
-               "plan source, so it doesn't go with unit-plans="
-            << unitPlans;
-        return signalPassFailure();
-      }
-      given = std::move(*parsed);
     }
     std::optional<GivenSegmentPlan> givenSegmentPlan;
     if (!imposeTies.empty() && segmentPlan.empty()) {
@@ -872,12 +779,6 @@ struct ManifestUnitsPass
       return signalPassFailure();
     }
     if (!segmentPlan.empty()) {
-      if (given) {
-        emitError(getOperation().getLoc())
-            << "distributed-manifest-units: flat-plan and segment-plan each "
-               "give the units' plan: give at most one";
-        return signalPassFailure();
-      }
       if (*source != UnitPlans::Fixed) {
         emitError(getOperation().getLoc())
             << "distributed-manifest-units: segment-plan replaces the units' "
@@ -904,13 +805,10 @@ struct ManifestUnitsPass
         return signalPassFailure();
       givenSegmentPlan = GivenSegmentPlan{segmentPlan, std::move(*ties)};
     }
-    // Solve mode: no frontiers.
-    GuideUnitOptions guide{unitBudgetDoublings, finishLevel};
     // Even without units, so that a pipeline given bad options fails on any
     // input.
     std::optional<std::string> optionsError =
-        *source == UnitPlans::Guide ? guideUnitOptionsError(guide)
-        : *source == UnitPlans::Sparse
+        *source == UnitPlans::Sparse
             ? sparseUnitOptionsError(SparseUnitOptions{unitBudgetDoublings})
             : std::nullopt;
     if (optionsError) {
@@ -935,15 +833,11 @@ struct ManifestUnitsPass
     if (failed(setup))
       return signalPassFailure();
     MeshCostParams meshParams = meshCostParamsFromPhysicalMesh(setup->mesh);
-    // One query for every unit. Through the context, a guide query's solves
-    // share guide stores and path pricings with the plan search's, and a
-    // sparse query reads the unit entries the search kept.
-    std::optional<KernelCostQuery> guideQuery, sparseQuery;
-    if (*source == UnitPlans::Guide)
-      guideQuery.emplace(*setup, meshParams, "", UnitPlans::Guide, guide);
+    // One query for every unit. Through the context, a sparse query reads the
+    // unit entries the search kept.
+    std::optional<KernelCostQuery> sparseQuery;
     if (*source == UnitPlans::Sparse)
       sparseQuery.emplace(*setup, meshParams, "", UnitPlans::Sparse,
-                          GuideUnitOptions{},
                           SparseUnitOptions{unitBudgetDoublings});
     // Units an earlier run manifested keep their tags, so this run numbers
     // its units after them; a shared number would have check-lowered-units
@@ -962,19 +856,8 @@ struct ManifestUnitsPass
       FailureOr<KernelReading> reading = meshFromKernel(unit);
       if (failed(reading))
         return signalPassFailure();
-      std::optional<FlatPlan> unitPlan = given;
       CostCache::ManifestedUnits::Unit &unitRecord =
           record.units.emplace_back();
-      if (guideQuery) {
-        bool cached = false;
-        FailureOr<FlatPlan> solved =
-            getGuidePlan(unit, *reading, *guideQuery, unitBudgetDoublings,
-                         cached, unitRecord.entry);
-        if (failed(solved))
-          return signalPassFailure();
-        ++(cached ? numUnitsCached : numUnitsSolved);
-        unitPlan = std::move(*solved);
-      }
       // Owns the text the sparse source's plan reads.
       std::string sparseText;
       std::optional<GivenSegmentPlan> unitSegmentPlan = givenSegmentPlan;
@@ -998,7 +881,7 @@ struct ManifestUnitsPass
         unitSegmentPlan = GivenSegmentPlan{sparseText, {}};
       }
       if (failed(manifestUnit(unit, ordinal, *reading, *setup, meshParams,
-                              unitPlan, unitSegmentPlan,
+                              unitSegmentPlan,
                               recordUnitEntries ? &unitRecord : nullptr)))
         return signalPassFailure();
     }

@@ -747,15 +747,12 @@ FailureOr<SmallVector<Part, 4>> partsOf(const GrammarKindEntry &entry,
 //   (LoweringContext::deviceCoordinates) are decoded for.
 // - `loc` is the location of every scratch op, including those `emit` builds
 //   (LoweringContext::loc), and of every error.
-// - With `verifyScratch`, builds with assertions check that the scratch IR
-//   verifies. The check dominates relayout pricing in a dbg build, so a caller
-//   pricing many relayouts may clear it.
+// - Builds with assertions check that the scratch IR verifies.
 FailureOr<SmallVector<Part, 4>> partsOfScratchEmission(
     PhysicalMeshOp mesh, ArrayRef<MeshDigit> digits, TypeRange localInputTypes,
     Location loc,
     function_ref<FailureOr<SmallVector<Value>>(LoweringContext &, ValueRange)>
-        emit,
-    bool verifyScratch = true);
+        emit);
 
 // The grammar kinds known in one MLIRContext, keyed by GrammarTerm kind. The
 // DistributedDialect owns it and registers the built-in kinds; any other code
