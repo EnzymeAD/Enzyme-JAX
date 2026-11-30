@@ -406,7 +406,6 @@ struct DistributedSearchStrategiesPass
     options.settings.patience = patience;
     options.settings.walk = bindingWalk;
     options.dumpKernelModulesTo = dumpKernelModulesTo;
-    options.failOnBadCandidate = failOnBadCandidate;
     // checkStrategyOptions has parsed these.
     options.partCache = *lns::parsePartCacheMode(partCache);
     options.partKeyFault = *lns::parsePartKeyFault(forcePartKeyFault);
@@ -494,10 +493,8 @@ struct DistributedSearchStrategiesPass
                    << " moves, " << counters.metPlanHits << " met-plan hits, "
                    << counters.restarts << " restarts, " << counters.newBests
                    << " new bests, " << counters.accepted << " accepted, "
-                   << counters.infeasible << " infeasible, " << counters.failed
-                   << " failed, " << counters.plans << " plans, "
-                   << counters.walkKept << " walk trials kept, "
-                   << counters.badTrials << " bad trials\n";
+                   << counters.infeasible << " infeasible, " << counters.plans
+                   << " plans, " << counters.walkKept << " walk trials kept\n";
       if (winner->capacity || memoryCheck)
         llvm::errs() << "distributed-search-strategies: lns memory: capacity "
                      << (winner->capacity ? std::to_string(*winner->capacity)

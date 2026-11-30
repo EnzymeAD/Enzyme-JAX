@@ -287,21 +287,18 @@ LogicalResult writeLnsMainInfo(
   info["commit_or_version"] = stringOrNull("distributed.logging_commit");
   info["best_candidate_uid"] = static_cast<int64_t>(answer.uid);
   info["num_candidates_scored"] = static_cast<int64_t>(counters.plans);
-  info["num_candidates_failed"] = static_cast<int64_t>(counters.failed);
   info["lns"] = llvm::json::Object{
       {"budget", static_cast<int64_t>(settings.rollouts)},
       {"rollouts", static_cast<int64_t>(counters.rollouts)},
       {"plans", static_cast<int64_t>(counters.plans)},
       {"walk_ratings", static_cast<int64_t>(counters.walkRatings)},
       {"walk_kept", static_cast<int64_t>(counters.walkKept)},
-      {"bad_trials", static_cast<int64_t>(counters.badTrials)},
       {"moves", static_cast<int64_t>(counters.moves)},
       {"met_plan_hits", static_cast<int64_t>(counters.metPlanHits)},
       {"restarts", static_cast<int64_t>(counters.restarts)},
       {"new_bests", static_cast<int64_t>(counters.newBests)},
       {"accepted", static_cast<int64_t>(counters.accepted)},
       {"infeasible", static_cast<int64_t>(counters.infeasible)},
-      {"failed", static_cast<int64_t>(counters.failed)},
       {"part_cache", cacheLookupsToJson(partCache)},
       {"median_part_cache", cacheLookupsToJson(medianPartCache)},
       {"destroys", destroyUsesToJson(counters)},
@@ -513,9 +510,8 @@ Evaluator::Evaluator(ModuleOp module, DigitProgram program,
                      std::shared_ptr<LeafFactors> factors,
                      PreparedProgram prepared, ProgramOrder order,
                      Machine machine, llvm::StringRef dumpKernelModulesTo,
-                     bool failOnBadCandidate, PartCacheMode partCacheMode,
-                     const UnitPricing &units, const PartsCheck &partsCheck,
-                     PartKeyFault partKeyFault)
+                     PartCacheMode partCacheMode, const UnitPricing &units,
+                     const PartsCheck &partsCheck, PartKeyFault partKeyFault)
     : module(module), program(std::move(program)), factors(std::move(factors)),
       prepared(std::move(prepared)),
       query(this->prepared.setup, dumpKernelModulesTo, units.plans,
@@ -534,8 +530,8 @@ Evaluator::Evaluator(ModuleOp module, DigitProgram program,
                 partKeyFault),
       medianPartCache(medianPrepared, medianQuery, this->program, opAxes,
                       partCacheMode, partKeyFault),
-      unitPlans(units.plans), failOnBadCandidate(failOnBadCandidate),
-      partsCheck(partsCheck), forcedFault(units.forcedFault) {
+      unitPlans(units.plans), partsCheck(partsCheck),
+      forcedFault(units.forcedFault) {
   partCache.shareLinkFreeParts(medianPartCache);
   if (units.plans == UnitPlans::Sparse) {
     faultSource = getTermPricer(this->prepared.setup,
@@ -601,9 +597,9 @@ LogicalResult Evaluator::checkUnitPricing(llvm::StringRef noticedAfter) {
 
 FailureOr<std::unique_ptr<Evaluator>>
 Evaluator::build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
-                 bool failOnBadCandidate, PartCacheMode partCacheMode,
-                 const UnitPricing &units, const PartsCheck &partsCheck,
-                 const MemoryOptions &memory, PartKeyFault partKeyFault) {
+                 PartCacheMode partCacheMode, const UnitPricing &units,
+                 const PartsCheck &partsCheck, const MemoryOptions &memory,
+                 PartKeyFault partKeyFault) {
   FailureOr<DigitProgram> program = DigitProgram::build(module);
   if (failed(program))
     return failure();
@@ -623,8 +619,8 @@ Evaluator::build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
       Machine::build(*findUniquePhysicalMesh(module), *program, machineOptions);
   std::unique_ptr<Evaluator> evaluator(new Evaluator(
       module, std::move(*program), std::move(factors), std::move(*prepared),
-      std::move(*order), std::move(machine), dumpKernelModulesTo,
-      failOnBadCandidate, partCacheMode, units, partsCheck, partKeyFault));
+      std::move(*order), std::move(machine), dumpKernelModulesTo, partCacheMode,
+      units, partsCheck, partKeyFault));
   evaluator->memoryCheck = memory.check;
   if (evaluator->machine.capacity || memory.check) {
     CpuTimer timer(evaluator->memoryBuildSeconds);
@@ -774,8 +770,8 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
   if (failed(pricedStart))
     return failure();
   Priced &start = *pricedStart;
-  // A bad candidate is rolled out as infeasible too, so that under
-  // fail-on-bad-candidate its log is written before the search fails.
+  // A bad candidate is rolled out as infeasible too, so that its log is
+  // written before the search fails.
   FailureOr<CostRecord> startRecord = rollOut(start.events);
   if (failed(startRecord))
     return failure();
@@ -783,8 +779,7 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
   scored.startTime = startRecord->time;
 
   // The walk reads its ratings' parts with the same classification as the
-  // start: a refused or, with fail-on-bad-candidate off, bad binding rates
-  // infinite; a bad one under fail-on-bad-candidate fails the search. An
+  // start: a refused binding rates infinite and a bad one fails the search. An
   // infeasible start, or a plan without groups, is not walked.
   const Priced *record = &start;
   std::optional<Priced> walked;
@@ -807,21 +802,13 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
         Priced &trial = *priced;
         if (!trial.badReason)
           return std::move(trial.events);
-        if (failOnBadCandidate) {
-          std::string bound;
-          llvm::raw_string_ostream stream(bound);
-          stream << "[";
-          llvm::interleaveComma(binding, stream);
-          stream << "]";
-          mlir::emitError(module.getLoc())
-              << "distributed-search-strategies: lns candidate " << scored.uid
-              << " (plan " << formatGroups(plan.groups) << ") can't be priced "
-              << "at walk binding " << bound << ": " << *trial.badReason
-              << "; failing outright because fail-on-bad-candidate is set";
-          return failure();
-        }
-        ++counters.badTrials;
-        return std::move(trial.events);
+        InFlightDiagnostic diagnostic = mlir::emitError(module.getLoc());
+        diagnostic << "distributed-search-strategies: lns candidate "
+                   << scored.uid << " (plan " << formatGroups(plan.groups)
+                   << ") can't be priced at walk binding [";
+        llvm::interleaveComma(binding, diagnostic);
+        diagnostic << "]: " << *trial.badReason;
+        return failure();
       };
       auto rollOutTrial = [&](llvm::ArrayRef<unsigned>, const EventList &events)
           -> FailureOr<CostRecord> { return rollOut(events); };
@@ -882,23 +869,13 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
     }
   }
 
-  // Checked before the log is written, so that a mismatched plan is logged as
-  // infeasible (or, under fail-on-bad-candidate, logged before the search
-  // fails).
+  // Checked before the log is written, so that a mismatched plan is logged
+  // before the search fails.
   std::string partsMismatch;
   if (checksParts) {
     assert(recordParts && "a feasible record's parts were read");
     --partsCheck.plans;
     partsMismatch = checkPlanParts(scored, *recordParts, record->decisions);
-    // Given the record a rollout gives an infeasible plan, so it ranks after
-    // every feasible one.
-    if (!partsMismatch.empty() && !failOnBadCandidate) {
-      CostRecord mismatched;
-      mismatched.time = std::numeric_limits<double>::infinity();
-      mismatched.overflow = std::numeric_limits<uint64_t>::max();
-      mismatched.infeasible = "check-parts: " + partsMismatch;
-      scored.record = std::move(mismatched);
-    }
   }
 
   if (loggingRoot) {
@@ -910,13 +887,12 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
       return failure();
   }
 
-  // Under fail-on-bad-candidate, a bad candidate's first error says why; this
-  // second one fails the search and says where its parts are.
+  // A bad candidate's first error says why; this second one fails the search
+  // and says where its parts are.
   auto failOutright = [&]() -> FailureOr<const Scored *> {
     InFlightDiagnostic diagnostic = mlir::emitError(module.getLoc());
-    diagnostic << "distributed-search-strategies: failing outright because "
-                  "fail-on-bad-candidate is set and lns candidate "
-               << scored.uid << " failed; ";
+    diagnostic << "distributed-search-strategies: lns candidate " << scored.uid
+               << " failed; ";
     if (loggingRoot) {
       diagnostic << "its log is in "
                  << candidateLogDir(*loggingRoot, scored.uid);
@@ -929,28 +905,19 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
   // The errors are on a bare location, since an op-based error would attach
   // the whole module as a note.
   if (start.badReason) {
-    if (failOnBadCandidate) {
-      mlir::emitError(module.getLoc())
-          << "distributed-search-strategies: lns candidate " << scored.uid
-          << " (plan " << formatGroups(id.groups)
-          << ") can't be priced: " << *start.badReason;
-      return failOutright();
-    }
-    ++counters.failed;
+    mlir::emitError(module.getLoc())
+        << "distributed-search-strategies: lns candidate " << scored.uid
+        << " (plan " << formatGroups(id.groups)
+        << ") can't be priced: " << *start.badReason;
+    return failOutright();
   }
   if (!partsMismatch.empty()) {
-    InFlightDiagnostic diagnostic = failOnBadCandidate
-                                        ? mlir::emitError(module.getLoc())
-                                        : mlir::emitWarning(module.getLoc());
-    diagnostic << "distributed-search-strategies: check-parts mismatch for "
-                  "lns candidate "
-               << scored.uid << " (plan " << formatGroups(id.groups)
-               << "): " << partsMismatch;
-    if (failOnBadCandidate) {
-      diagnostic.report();
-      return failOutright();
-    }
-    ++counters.failed;
+    mlir::emitError(module.getLoc())
+        << "distributed-search-strategies: check-parts mismatch for lns "
+           "candidate "
+        << scored.uid << " (plan " << formatGroups(id.groups)
+        << "): " << partsMismatch;
+    return failOutright();
   }
   if (scored.record.infeasible) {
     ++counters.infeasible;
@@ -1683,9 +1650,8 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
   double cpuStart = processSeconds();
   auto wallStart = std::chrono::steady_clock::now();
   FailureOr<std::unique_ptr<Evaluator>> evaluator = Evaluator::build(
-      module, options.dumpKernelModulesTo, options.failOnBadCandidate,
-      options.partCache, options.units, options.partsCheck, options.memory,
-      options.partKeyFault);
+      module, options.dumpKernelModulesTo, options.partCache, options.units,
+      options.partsCheck, options.memory, options.partKeyFault);
   if (failed(evaluator))
     return failure();
   SearchCore core(options.settings, **evaluator);

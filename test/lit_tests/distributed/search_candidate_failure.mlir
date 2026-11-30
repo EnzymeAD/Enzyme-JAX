@@ -1,18 +1,13 @@
 // RUN: enzymexlamlir-opt --verify-each --split-input-file --distributed-search-strategies="search-rollouts=20 search-seed=1" --verify-diagnostics %s -o /dev/null
 // RUN: grep -v expected- %s | not enzymexlamlir-opt --verify-each --split-input-file --distributed-search-strategies="search-rollouts=20 search-seed=1" - -o /dev/null 2>&1 | FileCheck %s --check-prefix=LOUD
-// RUN: grep -v expected- %s | enzymexlamlir-opt --verify-each --mlir-print-op-on-diagnostic=false --split-input-file --distributed-search-strategies="search-rollouts=20 search-seed=1 fail-on-bad-candidate=false log-progress=true" - 2>&1 >/dev/null | FileCheck %s --check-prefix=OPTOUT
 
-// How the search reports a candidate it can't price. By default the first
-// candidate that fails ends the search: an error names the candidate and the
-// part that can't be priced or planned, and is followed by one error saying the
-// search fails outright. The first two runs leave op printing on; the second checks
-// that the candidate error carries no attached op dump, which would otherwise
-// print the whole module. The runs that strip the expected-* lines do so
-// because enzymexlamlir-opt checks them even without -verify-diagnostics.
-//
-// With fail-on-bad-candidate=false the search instead counts such a plan
-// infeasible and failed, finishes on one that is priced, and reports the count
-// under log-progress.
+// How the search reports a candidate it can't price. The first candidate that
+// fails ends the search: an error names the candidate and the part that can't
+// be priced or planned, and is followed by one error saying the candidate
+// failed and where its parts are. Both runs leave op printing on; the second
+// checks that the candidate error carries no attached op dump, which would
+// otherwise print the whole module. It strips the expected-* lines because
+// enzymexlamlir-opt checks them even without -verify-diagnostics.
 //
 // Both inputs are clustered IR, one per kind of part that fails. Each has only
 // a handful of plans, which the search exhausts within its budget, so the
@@ -24,7 +19,7 @@
 // search_lns_bad_candidate.mlir).
 
 // expected-error@+2 {{can't be priced: }}
-// expected-error@+1 {{failing outright because fail-on-bad-candidate is set and lns candidate}}
+// expected-error@+1 {{failed; rerun with --set-distributed-logging}}
 module {
   %a_axis = distributed.LogicalMeshAxes 2 : <2>
   %a = axis.factor %a_axis : !distributed.logical_mesh_axis<2><2, 1>
@@ -52,12 +47,8 @@ module {
   distributed.PhysicalMesh @mesh4 device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>]
 }
 
-// OPTOUT: distributed-search-strategies: lns: {{.*}}, {{[1-9][0-9]*}} failed,
-// OPTOUT-NOT: failing outright
-// OPTOUT-NOT: no viable candidate
-
 // LOUD: error: distributed-search-strategies: lns candidate {{[0-9]+}} (plan {{.*}}) can't be priced: kernel at {{.*}} can't be priced: {{.*}}position-dependent and holds a mesh digit
-// LOUD: error: distributed-search-strategies: failing outright because fail-on-bad-candidate is set and lns candidate {{[0-9]+}} failed; rerun with --set-distributed-logging
+// LOUD: error: distributed-search-strategies: lns candidate {{[0-9]+}} failed; rerun with --set-distributed-logging
 // LOUD-NOT: see current operation
 
 // -----
@@ -67,7 +58,7 @@ module {
 // reduction split can't plan it.
 
 // expected-error@+2 {{can't be planned: }}
-// expected-error@+1 {{failing outright because fail-on-bad-candidate is set and lns candidate}}
+// expected-error@+1 {{failed; rerun with --set-distributed-logging}}
 module {
   %data_axis = distributed.LogicalMeshAxes 16 : <16>
   %data = axis.factor %data_axis : !distributed.logical_mesh_axis<16><16, 1>
@@ -109,10 +100,6 @@ module {
   distributed.PhysicalMesh @mesh4 device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.000000e+06 : f64, device_mem_bandwidth = 1.000000e+09 : f64}
 }
 
-// OPTOUT: distributed-search-strategies: lns: {{.*}}, {{[1-9][0-9]*}} failed,
-// OPTOUT-NOT: failing outright
-// OPTOUT-NOT: no viable candidate
-
 // LOUD: error: distributed-search-strategies: lns candidate {{[0-9]+}} (plan {{.*}}) can't be priced: collective at {{.*}} can't be planned: {{.*}}isn't a known associative reduction
-// LOUD: error: distributed-search-strategies: failing outright because fail-on-bad-candidate is set and lns candidate {{[0-9]+}} failed; rerun with --set-distributed-logging
+// LOUD: error: distributed-search-strategies: lns candidate {{[0-9]+}} failed; rerun with --set-distributed-logging
 // LOUD-NOT: see current operation

@@ -181,7 +181,7 @@ struct Scored {
 struct Counters {
   // Every rollout, of start bindings and walk trials: what the budget counts.
   unsigned rollouts = 0;
-  // Plans evaluated for the first time, infeasible and failed ones included.
+  // Plans evaluated for the first time, infeasible ones included.
   unsigned plans = 0;
   unsigned moves = 0;
   // Evaluations answered from the memo.
@@ -229,18 +229,12 @@ struct Counters {
     unsigned movesOver = 0;
     unsigned movesInBand = 0;
   } memory;
-  // Plans whose record is infeasible, failed ones included.
+  // Plans whose record is infeasible.
   unsigned infeasible = 0;
-  // Bad candidates recorded as infeasible because fail-on-bad-candidate is
-  // off.
-  unsigned failed = 0;
   // Bindings the walks priced for the model, and walk trials that beat their
   // walk's record so far.
   unsigned walkRatings = 0;
   unsigned walkKept = 0;
-  // Walk ratings whose parts couldn't be priced, rated infinite because
-  // fail-on-bad-candidate is off.
-  unsigned badTrials = 0;
   // What the start bindings' assignments did, under StartBinding::Assignment:
   // each plan is solved, skipped or a fallback, and `moved` counts the solved
   // ones whose binding differs from first-fit.
@@ -421,9 +415,8 @@ public:
   // `partKeyFault` is the part caches' debug-only key fault.
   static FailureOr<std::unique_ptr<Evaluator>>
   build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
-        bool failOnBadCandidate, PartCacheMode partCacheMode,
-        const UnitPricing &units = {}, const PartsCheck &partsCheck = {},
-        const MemoryOptions &memory = {},
+        PartCacheMode partCacheMode, const UnitPricing &units = {},
+        const PartsCheck &partsCheck = {}, const MemoryOptions &memory = {},
         PartKeyFault partKeyFault = PartKeyFault::None);
 
   // The plan's record: from the memo if the plan was met before (by planId),
@@ -431,18 +424,13 @@ public:
   // out, then, with `walk`, walked from there by mcpWalk. `plan` must be
   // legal.
   //
-  // A plan is infeasible when a unit its fixed plan refuses is part of it, or
-  // under UnitPlans::Sparse a unit whose budget is below its tile. Any other
-  // part that can't be priced, a sparse unit without a derivation unit
-  // included, makes a bad candidate:
-  // with fail-on-bad-candidate it fails the evaluation with an error, otherwise
-  // the plan is infeasible and counted as failed. A plan whose parts
+  // A plan is infeasible only when a unit refuses it: a unit its fixed plan
+  // refuses is part of it, or under UnitPlans::Sparse a unit whose budget is
+  // below its tile. Any other part that can't be priced, a sparse unit without
+  // a derivation unit included, makes a bad candidate, which fails the
+  // evaluation with an error naming the plan's uid. A plan whose parts
   // check-parts finds differ from its IR (checkPlanParts) is a bad candidate
-  // too.
-  //
-  // A binding the walk rates is classified the same way, except that a bad
-  // one with fail-on-bad-candidate off only rates infinite and is counted as a
-  // bad trial.
+  // too. A binding the walk rates is classified the same way.
   //
   // Under a capacity, every feasible record the plan's rollouts give, its
   // walk's included, has the account's overflow, which is the same at every
@@ -546,10 +534,9 @@ public:
   // - else, under UnitPlans::Sparse with checkUnitPrices, a failed check of a
   //   unit the main query priced (KernelCostQuery::checkFailure); the median
   //   query doesn't check its units.
-  // A fault says the pricing is wrong, so it fails the search outright
-  // whatever fail-on-bad-candidate says, wherever it was found: the pricers
-  // that meet one may swallow its failure as a rejection or an absent
-  // estimate.
+  // A fault says the pricing is wrong, so it fails the search outright,
+  // wherever it was found: the pricers that meet one may swallow its failure
+  // as a rejection or an absent estimate.
   LogicalResult checkUnitPricing(llvm::StringRef noticedAfter);
 
   // While alive, the search prices in `phase`, which a forced fault confined
@@ -610,9 +597,9 @@ private:
   Evaluator(ModuleOp module, DigitProgram program,
             std::shared_ptr<LeafFactors> factors, PreparedProgram prepared,
             ProgramOrder order, Machine machine,
-            llvm::StringRef dumpKernelModulesTo, bool failOnBadCandidate,
-            PartCacheMode partCacheMode, const UnitPricing &units,
-            const PartsCheck &partsCheck, PartKeyFault partKeyFault);
+            llvm::StringRef dumpKernelModulesTo, PartCacheMode partCacheMode,
+            const UnitPricing &units, const PartsCheck &partsCheck,
+            PartKeyFault partKeyFault);
 
   // What differs between `parts`, the feasible `scored`'s parts as read at its
   // record binding under `decisions`, and its IR (checkCandidateParts), empty
@@ -654,7 +641,6 @@ private:
   std::unique_ptr<SparseDeriver> deriver, medianDeriver;
   std::unique_ptr<SparseArchive> archive, medianArchive;
   UnitPlans unitPlans;
-  bool failOnBadCandidate;
   // `plans` counts the plans still to check.
   PartsCheck partsCheck;
   // A std::map, so that nothing reads the memo in pointer order.
@@ -684,7 +670,7 @@ public:
   SearchCore(const Settings &settings, Evaluator &evaluator);
 
   // The best plan met, infeasible if every plan was. Fails on an engine fault
-  // or a bad candidate under fail-on-bad-candidate, with the error emitted.
+  // or a bad candidate, with the error emitted.
   FailureOr<const Scored *> run();
 
   const Counters &getCounters() const { return counters; }
@@ -883,7 +869,6 @@ struct LnsWinner {
 struct LnsOptions {
   Settings settings;
   std::string dumpKernelModulesTo;
-  bool failOnBadCandidate = true;
   PartCacheMode partCache = PartCacheMode::On;
   PartKeyFault partKeyFault = PartKeyFault::None;
   UnitPricing units;
@@ -899,7 +884,7 @@ struct LnsOptions {
 // search ends, also when every plan was infeasible:
 // - the run's identity and counts: `num_logical_axes`, `input_module_name`,
 //   `commit_or_version`, `best_candidate_uid`, `num_candidates_scored` (plans
-//   evaluated for the first time) and `num_candidates_failed`;
+//   evaluated for the first time);
 // - an `lns` object of the counters, the budget, CPU seconds per component
 //   and for the whole search, the whole search's wall-clock seconds, and:
 //   - the part caches' operator lookups (`part_cache` and

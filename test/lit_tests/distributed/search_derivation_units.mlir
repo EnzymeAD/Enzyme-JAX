@@ -6,15 +6,14 @@
 
 // ERR-NOT: error
 
-// The search prices a derivation unit from its fixed plan, so with
-// derive-operators every candidate holding an fft unit is priced: the search
-// fails outright on the first candidate it can't price (fail-on-bad-candidate),
-// and the winner keeps the unit kernel. check-parts compares every candidate's
-// units term by term with the kernels and edges their manifested plans become,
-// and lowers each candidate. The winner's lowering manifests its unit, so no
-// unit, distributed.Term, kernel or collective is left. It also checks each
-// term kernel against the term the search priced (check-lowered-units), where
-// a mismatch is an error.
+// With derive-operators every candidate holding an fft unit prices the unit
+// by its sparse plan (the default unit-plans): the search fails outright on the
+// first candidate it can't price, and the winner keeps the unit kernel.
+// check-parts compares every candidate's units term by term with the kernels
+// and edges their manifested plans become, and lowers each candidate. The
+// winner's lowering manifests its unit, so no unit, distributed.Term, kernel or
+// collective is left. It also checks each term kernel against the term the
+// search priced (check-lowered-units), where a mismatch is an error.
 // LOWER: check-lowered-units: unit {{[0-9]+}}: {{[1-9][0-9]*}} terms compared
 
 // A 4x8 fft, length [8].

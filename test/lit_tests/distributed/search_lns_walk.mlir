@@ -1,13 +1,13 @@
 // RUN: rm -rf %t.dir %t.dump-first-fit %t.dump-assigned && mkdir -p %t.dir %t.dump-first-fit %t.dump-assigned
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=walkmod" --verify-each --distributed-search-strategies="search-moves=20 log-progress=true binding-start=first-fit dump-kernel-modules-to=%t.dump-first-fit" %s -o /dev/null 2> %t.walk
 // RUN: FileCheck %s --check-prefix=WALK < %t.walk
-// RUN: test "$(sed -n 's/.* lns: \([0-9]*\) rollouts, .*, \([0-9]*\) plans, \([0-9]*\) walk trials kept,.*/\1 \2 \3/p' %t.walk | awk '{ print ($1 > $2) && ($3 >= 1) }')" = 1
+// RUN: test "$(sed -n 's/.* lns: \([0-9]*\) rollouts, .*, \([0-9]*\) plans, \([0-9]*\) walk trials kept.*/\1 \2 \3/p' %t.walk | awk '{ print ($1 > $2) && ($3 >= 1) }')" = 1
 // RUN: awk 1 %t.dir/walkmod-*/Candidates/*/info.json | FileCheck %s --check-prefix=WALK_LOG
 // RUN: test $(ls -d %t.dir/walkmod-*/Candidates/*/ | wc -l) -eq $(sed -n 's/.*"plans":\([0-9]*\).*/\1/p' %t.dir/walkmod-*/Main/info.json)
 // RUN: test "$(awk 1 %t.dir/walkmod-*/Candidates/*/info.json | sed -n 's/.*"binding":\[1\].*"start_rollout_time":\([-+.e0-9]*\),.*"summary":{.*"rollout_time":\([-+.e0-9]*\),.*/\2 \1/p' | awk '{ print $1 < $2 }')" = 1
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-moves=20 log-progress=true binding-walk=false" %s -o /dev/null 2> %t.nowalk
 // RUN: FileCheck %s --check-prefix=NO_WALK < %t.nowalk
-// RUN: test "$(sed -n 's/.* lns: \([0-9]*\) rollouts, .*, \([0-9]*\) plans, \([0-9]*\) walk trials kept,.*/\1 \2 \3/p' %t.nowalk | awk '{ print ($1 == $2) && ($3 == 0) }')" = 1
+// RUN: test "$(sed -n 's/.* lns: \([0-9]*\) rollouts, .*, \([0-9]*\) plans, \([0-9]*\) walk trials kept.*/\1 \2 \3/p' %t.nowalk | awk '{ print ($1 == $2) && ($3 == 0) }')" = 1
 
 // With binding-start=first-fit, the search walks each new plan's binding from
 // its first-fit start. The program is one matmul whose contracting axis, of
@@ -55,7 +55,7 @@
 // RUN: rm -rf %t.assigned && mkdir -p %t.assigned
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.assigned module-name=walkmod" --verify-each --distributed-search-strategies="search-moves=20 log-progress=true dump-kernel-modules-to=%t.dump-assigned" %s -o /dev/null 2> %t.assign
 // RUN: FileCheck %s --check-prefix=ASSIGNED < %t.assign
-// RUN: test "$(sed -n 's/.* lns: \([0-9]*\) rollouts, .*, \([0-9]*\) plans, \([0-9]*\) walk trials kept,.*/\1 \2 \3/p' %t.assign | awk '{ print ($1 == $2) && ($3 == 0) }')" = 1
+// RUN: test "$(sed -n 's/.* lns: \([0-9]*\) rollouts, .*, \([0-9]*\) plans, \([0-9]*\) walk trials kept.*/\1 \2 \3/p' %t.assign | awk '{ print ($1 == $2) && ($3 == 0) }')" = 1
 // RUN: awk 1 %t.assigned/walkmod-*/Candidates/*/info.json | FileCheck %s --check-prefix=ASSIGNED_LOG
 // RUN: test "$(sed -n 's/.*"assignment":{"fallbacks":\([0-9]*\),"moved":\([0-9]*\),"skipped":\([0-9]*\),"solved":\([0-9]*\)}.*"plans":\([0-9]*\),.*/\1 \2 \3 \4 \5/p' %t.assigned/walkmod-*/Main/info.json | awk '{ print ($2 >= 1) && ($1 + $3 + $4 == $5) }')" = 1
 // RUN: test $(ls %t.dump-assigned | wc -l) -ge 1

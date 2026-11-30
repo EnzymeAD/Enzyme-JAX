@@ -7,10 +7,10 @@
 // that plan with probability at least 1/4, so 100 moves miss it with
 // probability below 1e-12.
 
-// By default the bad candidate fails the search, naming it.
+// The bad candidate fails the search, naming it.
 // RUN: not enzymexlamlir-opt --verify-each --mlir-print-op-on-diagnostic=false --distributed-search-strategies="search-moves=100" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BAD_CANDIDATE
 // BAD_CANDIDATE: error: distributed-search-strategies: lns candidate {{[0-9]+}} (plan [2:{1}]) can't be priced: kernel at {{.*}} can't be priced: {{.*}}position-dependent and holds a mesh digit
-// BAD_CANDIDATE: error: distributed-search-strategies: failing outright because fail-on-bad-candidate is set and lns candidate {{[0-9]+}} failed; rerun with --set-distributed-logging=root=<dir> to get its parts
+// BAD_CANDIDATE: error: distributed-search-strategies: lns candidate {{[0-9]+}} failed; rerun with --set-distributed-logging=root=<dir> to get its parts
 
 // Under a logging root the error names the bad candidate's log directory,
 // written before the search fails, whose parts.json holds the rejection.
@@ -20,18 +20,6 @@
 // RUN: cat $(sed -n 's/.*its log is in \(.*\)$/\1/p' %t.logged.stderr)/parts.json | FileCheck %s --check-prefix=BAD_CANDIDATE_PARTS
 // BAD_CANDIDATE_LOGGED: lns candidate {{[0-9]+}} failed; its log is in {{.*}}/badmod-{{[^/]*}}/Candidates/{{[0-9]+$}}
 // BAD_CANDIDATE_PARTS: "rejected":"{{.*}}position-dependent and holds a mesh digit
-
-// With fail-on-bad-candidate=false the bad candidate is infeasible, counted as
-// failed, and the search answers a plan that is priced: main reads no logical
-// axis once it is applied.
-// RUN: enzymexlamlir-opt --verify-each --mlir-print-op-on-diagnostic=false --distributed-search-strategies="search-moves=100 fail-on-bad-candidate=false log-progress=true" %s -o %t.optout 2> %t.optout.stderr
-// RUN: FileCheck %s --check-prefix=BAD_CANDIDATE_OPTOUT < %t.optout.stderr
-// RUN: test $(sed -n 's/.* lns: .*, \([0-9]*\) failed,.*/\1/p' %t.optout.stderr) -gt 0
-// RUN: FileCheck %s --check-prefix=BAD_CANDIDATE_OPTOUT_IR < %t.optout
-// BAD_CANDIDATE_OPTOUT: distributed-search-strategies: lns: {{[0-9]+}} rollouts,
-// BAD_CANDIDATE_OPTOUT-NOT: error
-// BAD_CANDIDATE_OPTOUT_IR: "distributed.DistributedFunction"
-// BAD_CANDIDATE_OPTOUT_IR-NOT: logical_mesh_axis
 
 module {
   %a_axis = distributed.LogicalMeshAxes 2 : <2>

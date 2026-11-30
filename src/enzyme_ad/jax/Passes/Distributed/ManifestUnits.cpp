@@ -532,9 +532,8 @@ getFixedPlan(DistributedKernelOp unit, Operation *op,
       unitCacheKey(unit, contract, setup, meshParams, UnitPlans::Fixed);
   if (failed(key))
     return failure();
-  // A rejected entry may record no plan to compare with; one reaches here
-  // when the search scores a candidate it couldn't price (fail-on-bad-candidate
-  // off).
+  // A rejected entry records no plan to compare with, so only a priced one is
+  // checked.
   std::optional<CostCache::UnitEntry> entry =
       getCostCache(unit.getContext()).lookupUnit(*key);
   if (entry && entry->latency) {
