@@ -20,7 +20,25 @@
 // CPU, and each candidate log its overflow; the start plan, nothing sharded,
 // overflows by 2048 - 1000 bytes.
 // MAIN_INFO: "cpu_seconds":{{[{][^}]*}}"memory":
-// MAIN_INFO: "memory":{"answer_overflow":{{[0-9]+}},"capacity":1000,"checks":0,{{.*}}"held_overflow":true,"overflowing_rollouts":{{[1-9][0-9]*}}
+// MAIN_INFO: "memory":{"answer_overflow":{{[0-9]+}},"capacity":1000,"checks":0,
+// MAIN_INFO-DAG: "held_overflow":true
+// MAIN_INFO-DAG: "overflowing_rollouts":{{[1-9][0-9]*}}
+// MAIN_INFO-DAG: "entry":"off"
+// MAIN_INFO-DAG: "entry_plans":0
+// MAIN_INFO-DAG: "entry_unfit":0
+// MAIN_INFO-DAG: "entry_draws":0
+// MAIN_INFO-DAG: "entry_relief_steps":0
+// MAIN_INFO-DAG: "entry_evictions":0
+// MAIN_INFO-DAG: "start_draws":0
+// MAIN_INFO-DAG: "start_violation":{{[1-9][0-9]*}}
+// MAIN_INFO-DAG: "repair":"pressure"
+// MAIN_INFO-DAG: "pressure_repairs":{{[0-9]+}}
+// MAIN_INFO-DAG: "pressure_relief_steps":{{[0-9]+}}
+// MAIN_INFO-DAG: "pressure_evictions":{{[0-9]+}}
+// MAIN_INFO-DAG: "pressure_fit":{{[0-9]+}}
+// MAIN_INFO-DAG: "pressure_stalls":{{[0-9]+}}
+// MAIN_INFO-DAG: "moves_over":{{[0-9]+}}
+// MAIN_INFO-DAG: "moves_in_band":{{[0-9]+}}
 // CANDIDATE: "overflow":1048
 
 // search_no_capacity: without a capacity the search reports no memory.

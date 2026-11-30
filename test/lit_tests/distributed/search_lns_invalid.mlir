@@ -49,6 +49,12 @@
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="memory-margin=-0.5" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=MEMORY_MARGIN
 // MEMORY_MARGIN: error: distributed-search-strategies: memory-margin must be in [0, 1), got -0.5
 
+// An unknown memory repair, and a pressure band share outside [0, 1].
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="memory-repair=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_MEMORY_REPAIR
+// UNKNOWN_MEMORY_REPAIR: error: distributed-search-strategies: unknown memory-repair 'sometimes' (known: pressure, off)
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="pressure-band-share=1.5" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=PRESSURE_BAND_SHARE
+// PRESSURE_BAND_SHARE: error: distributed-search-strategies: pressure-band-share must be in [0, 1], got 1.5
+
 // A forced pricing fault names a known check, and a known phase after '@'.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=sparse force-pricing-fault=cost" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_FORCED_CHECK
 // UNKNOWN_FORCED_CHECK: error: distributed-search-strategies: unknown force-pricing-fault 'cost' (known: atom-key, sparse-reprice, each optionally followed by @start, @candidate or @estimate)

@@ -87,6 +87,17 @@ enum class MemoryEntry {
 // "fit" or "off"; nullopt for any other text.
 std::optional<MemoryEntry> parseMemoryEntry(llvm::StringRef text);
 
+// Whether a search under a memory capacity draws the pressure repair
+// (SearchCore::pressureAim).
+enum class MemoryRepair {
+  Pressure,
+  // Only the repairs of Settings::repairs.
+  Off,
+};
+
+// "pressure" or "off"; nullopt for any other text.
+std::optional<MemoryRepair> parseMemoryRepair(llvm::StringRef text);
+
 // The search's budget and move parameters. The numeric defaults (rollouts,
 // moves, destroyFraction, patience) are untuned.
 struct Settings {
@@ -125,6 +136,11 @@ struct Settings {
   // Relief aims at (1 - memoryMargin) of the capacity, a margin under it. In
   // [0, 1). Untuned.
   double memoryMargin = 0.02;
+  MemoryRepair memoryRepair = MemoryRepair::Pressure;
+  // The chance a move from a plan in the band (it fits the capacity, but its
+  // account's peak is above the target) draws the pressure repair. In [0, 1].
+  // Untuned.
+  double pressureBandShare = 0;
 };
 
 // A plan as evaluated.
@@ -149,6 +165,10 @@ struct Scored {
   unsigned rollouts = 1;
   // The start binding's rollout time.
   double startTime = 0;
+  // Under a capacity, the plan's account overflow (Evaluator::accountOverflow).
+  // Unlike the record's, it is held by every plan, infeasible and screened ones
+  // included, and doesn't depend on whether the plan was screened.
+  std::optional<uint64_t> accountOverflow;
   // A stand-in for a plan screened without a rollout (SearchCore::screen):
   // no binding or parts, and a record holding only its account's overflow.
   // It is neither feasible nor infeasible, and loses to both.
@@ -182,9 +202,13 @@ struct Counters {
   // plans screened, the times a screened plan was met again and screened
   // again, and the screened plans met again that passed and were rolled out.
   // Under MemoryEntry::Fit: the entry plans that fit and those that didn't,
-  // their draws, their relief steps and the digits those evicted, and the
-  // start plan's draws (0 for nothing sharded). Under a capacity: the start
-  // plan's violation, 0 when it fits.
+  // their draws, their relief, and the start plan's draws (0 for nothing
+  // sharded). Under a capacity: the start plan's violation, 0 when it fits,
+  // and the moves made from a feasible current plan over the capacity. Under
+  // MemoryRepair::Pressure: the pressure repairs, their relief steps and the
+  // digits those evicted, their children whose account fits the capacity, the
+  // stalls, and, with a positive pressureBandShare, the moves made from a
+  // current plan in the band.
   struct {
     unsigned checks = 0;
     unsigned overflowingRollouts = 0;
@@ -198,6 +222,12 @@ struct Counters {
     ReliefCounts entryRelief;
     unsigned startDraws = 0;
     std::optional<uint64_t> startViolation;
+    unsigned pressureRepairs = 0;
+    ReliefCounts pressureRelief;
+    unsigned pressureFit = 0;
+    unsigned pressureStalls = 0;
+    unsigned movesOver = 0;
+    unsigned movesInBand = 0;
   } memory;
   // Plans whose record is infeasible, failed ones included.
   unsigned infeasible = 0;
@@ -705,6 +735,27 @@ private:
   // parent's critical steps (every step for an infeasible parent); the random
   // repair ignores the parent.
   FailureOr<Plan> repair(const Draft &draft, const Scored &parent);
+  // The greedy or regret repair of the placed `draft`, on `parent`'s critical
+  // steps. Fails as repair does.
+  FailureOr<Plan> estimatedRepair(RepairKind kind, const Draft &placed,
+                                  const Scored &parent);
+  // What the pressure repair aims at on a move from `current`, or none when
+  // the move draws among Settings::repairs as without a capacity:
+  //  - over the capacity, the target, unless a stall holds. A stall ends once
+  //    the current plan overflows less than it did at the stall, or the
+  //    search restarts;
+  //  - in the band, the capacity, with chance pressureBandShare;
+  //  - below the band, from an infeasible plan, or under MemoryRepair::Off,
+  //    none.
+  // It draws a random number only in the band with a positive share, so a
+  // search whose plans never exceed the target makes the same random draws as
+  // without a capacity.
+  std::optional<uint64_t> pressureAim(const Scored &current);
+  // The pressure repair of `draft`, a destroyed plan of `parent`: its wanted
+  // digits placed, relieved toward `aim`, filled by the greedy repair, and
+  // relieved again if the fill broke the aim. Fails as repair does.
+  FailureOr<Plan> pressureRepair(const Draft &draft, const Scored &parent,
+                                 uint64_t aim);
   // Whether `kind` can destroy part of `current`. The fix destroy can when
   // some exchange of `current` scores (fixesOf), which is ranked only once fix
   // is drawn, and never for an infeasible `current`. The opportunity destroy
@@ -758,9 +809,10 @@ private:
   // cpu.memory. Fails, with an error emitted, where relieveDraft does.
   FailureOr<Plan> entryPlan();
   // lns::relieve of `draft` toward `target`, ties by placementGains, counting
-  // its steps and evictions. Fails, with an error emitted, only where a tie's
-  // estimate meets a check difference or a pricing fault.
-  FailureOr<Relief> relieveDraft(Draft draft, uint64_t target);
+  // its steps and evictions in `counts`. Fails, with an error emitted, only
+  // where a tie's estimate meets a check difference or a pricing fault.
+  FailureOr<Relief> relieveDraft(Draft draft, uint64_t target,
+                                 Counters::ReliefCounts &counts);
   // The aim relief takes under the capacity: (1 - memoryMargin) of it.
   uint64_t reliefTarget() const;
 
@@ -797,6 +849,9 @@ private:
   std::map<PlanId, Scored> screenedPlans;
   // Whether the last entry plan's draws all missed the capacity.
   bool entryMissed = false;
+  // While a stall holds, the account overflow of the current plan at the
+  // stall: the parent of a pressure child whose account overflowed no less.
+  std::optional<uint64_t> stalledAt;
   // When run() began, for the candidate logs' scored_at_ms.
   std::chrono::steady_clock::time_point startTime;
   Counters counters;
@@ -855,8 +910,11 @@ struct LnsOptions {
 // (`screened`, `screened_again`, `rolled_out_after_screening`), the `entry`
 // setting and what it did (`entry_plans`, `entry_unfit`, `entry_draws`,
 // `entry_relief_steps`, `entry_evictions`, `start_draws`, `start_violation`),
-// with `cpu_seconds.memory`. Each candidate log then has the record's
-// `overflow`, null when infeasible.
+// the moves from a feasible current plan over the capacity (`moves_over`), the
+// `repair` setting and what it did (`pressure_repairs`,
+// `pressure_relief_steps`, `pressure_evictions`, `pressure_fit`,
+// `pressure_stalls`, `moves_in_band`), with `cpu_seconds.memory`. Each
+// candidate log then has the record's `overflow`, null when infeasible.
 //
 // An answer that overflows the capacity is warned about on the module.
 //

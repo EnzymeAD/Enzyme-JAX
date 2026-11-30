@@ -365,6 +365,19 @@ LogicalResult writeLnsMainInfo(
         {"entry_evictions",
          static_cast<int64_t>(counters.memory.entryRelief.evictions)},
         {"start_draws", static_cast<int64_t>(counters.memory.startDraws)},
+        {"repair",
+         settings.memoryRepair == MemoryRepair::Pressure ? "pressure" : "off"},
+        {"pressure_repairs",
+         static_cast<int64_t>(counters.memory.pressureRepairs)},
+        {"pressure_relief_steps",
+         static_cast<int64_t>(counters.memory.pressureRelief.steps)},
+        {"pressure_evictions",
+         static_cast<int64_t>(counters.memory.pressureRelief.evictions)},
+        {"pressure_fit", static_cast<int64_t>(counters.memory.pressureFit)},
+        {"pressure_stalls",
+         static_cast<int64_t>(counters.memory.pressureStalls)},
+        {"moves_over", static_cast<int64_t>(counters.memory.movesOver)},
+        {"moves_in_band", static_cast<int64_t>(counters.memory.movesInBand)},
         {"start_violation", counters.memory.startViolation
                                 ? llvm::json::Value(static_cast<int64_t>(
                                       *counters.memory.startViolation))
@@ -463,6 +476,14 @@ std::optional<MemoryEntry> parseMemoryEntry(llvm::StringRef text) {
     return MemoryEntry::Fit;
   if (text == "off")
     return MemoryEntry::Off;
+  return std::nullopt;
+}
+
+std::optional<MemoryRepair> parseMemoryRepair(llvm::StringRef text) {
+  if (text == "pressure")
+    return MemoryRepair::Pressure;
+  if (text == "off")
+    return MemoryRepair::Off;
   return std::nullopt;
 }
 
@@ -708,6 +729,7 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
   std::optional<uint64_t> overflow;
   if (machine.capacity)
     overflow = knownOverflow ? *knownOverflow : accountOverflow(plan, counters);
+  scored.accountOverflow = overflow;
 
   // Every rollout, the start's and the walk's trials, counts toward the
   // budget.
@@ -1115,6 +1137,7 @@ FailureOr<const Scored *> SearchCore::screen(const Plan &child,
   standIn.screened = true;
   standIn.record.time = std::numeric_limits<double>::infinity();
   standIn.record.overflow = overflow;
+  standIn.accountOverflow = overflow;
   standIn.rollouts = 0;
   return &screenedPlans.emplace(std::move(id), std::move(standIn))
               .first->second;
@@ -1152,7 +1175,8 @@ uint64_t SearchCore::reliefTarget() const {
                            settings.memoryMargin);
 }
 
-FailureOr<Relief> SearchCore::relieveDraft(Draft draft, uint64_t target) {
+FailureOr<Relief> SearchCore::relieveDraft(Draft draft, uint64_t target,
+                                           Counters::ReliefCounts &counts) {
   auto tiedGains = [&](const Draft &plan, llvm::ArrayRef<MemoryPlacement> tied)
       -> FailureOr<llvm::SmallVector<double>> {
     FailureOr<llvm::SmallVector<double>> gains = [&] {
@@ -1171,9 +1195,9 @@ FailureOr<Relief> SearchCore::relieveDraft(Draft draft, uint64_t target) {
       relieve(*evaluator.getMemoryAccount(), evaluator.getProgram(),
               std::move(draft), target, tiedGains);
   if (succeeded(relief)) {
-    counters.memory.entryRelief.steps += relief->steps.size();
+    counts.steps += relief->steps.size();
     for (const Relief::Step &step : relief->steps)
-      counters.memory.entryRelief.evictions += step.placement.evicted.size();
+      counts.evictions += step.placement.evicted.size();
   }
   return relief;
 }
@@ -1187,8 +1211,8 @@ FailureOr<Plan> SearchCore::entryPlan() {
   std::optional<std::pair<uint64_t, Plan>> least;
   for (unsigned draw = 0; draw < draws; ++draw) {
     ++counters.memory.entryDraws;
-    FailureOr<Relief> relief =
-        relieveDraft(Draft{randomPlan(), 0}, reliefTarget());
+    FailureOr<Relief> relief = relieveDraft(
+        Draft{randomPlan(), 0}, reliefTarget(), counters.memory.entryRelief);
     if (failed(relief))
       return failure();
     Plan &plan = relief->draft.plan;
@@ -1398,7 +1422,12 @@ FailureOr<Plan> SearchCore::repair(const Draft &draft, const Scored &parent) {
   if (kind == RepairKind::Random)
     return randomRepair(evaluator.getProgram(), placed.plan, placed.removed,
                         rng);
+  return estimatedRepair(kind, placed, parent);
+}
 
+FailureOr<Plan> SearchCore::estimatedRepair(RepairKind kind,
+                                            const Draft &placed,
+                                            const Scored &parent) {
   // The parent's critical steps are read outside the estimates' timer, so
   // that their CPU stays under cpu.heuristics.
   FailureOr<llvm::ArrayRef<bool>> criticalSteps = criticalStepsOf(parent);
@@ -1420,6 +1449,79 @@ FailureOr<Plan> SearchCore::repair(const Draft &draft, const Scored &parent) {
   if (failed(evaluator.checkUnitPricing("a gain estimate")))
     return failure();
   return plan;
+}
+
+std::optional<uint64_t> SearchCore::pressureAim(const Scored &current) {
+  std::optional<uint64_t> capacity = evaluator.getMachine().capacity;
+  if (!capacity)
+    return std::nullopt;
+  // An infeasible plan loses to every feasible child, so its moves draw as
+  // below the band. No stall holds: a stall is only met from a feasible
+  // current plan, which an infeasible child never replaces, and a restart
+  // ends it.
+  if (current.record.infeasible) {
+    assert(!stalledAt && "a stall is only met from a feasible plan");
+    return std::nullopt;
+  }
+  bool off = settings.memoryRepair == MemoryRepair::Off;
+  uint64_t overflow = *current.accountOverflow;
+  if (stalledAt && overflow < *stalledAt)
+    stalledAt.reset();
+  if (overflow > 0) {
+    ++counters.memory.movesOver;
+    if (off || stalledAt)
+      return std::nullopt;
+    return reliefTarget();
+  }
+  // In the band the current plan fits, so a band draw aims at the capacity:
+  // `better` ranks a plan that fits by its time alone, and room under the
+  // capacity would cost time.
+  if (off || settings.pressureBandShare == 0)
+    return std::nullopt;
+  bool inBand = [&] {
+    CpuTimer timer(counters.cpu.memory);
+    return memoryOverflow(evaluator.getMemoryAccount()->held(current.plan),
+                          reliefTarget()) > 0;
+  }();
+  if (!inBand)
+    return std::nullopt;
+  ++counters.memory.movesInBand;
+  if (unitUniform(rng) >= settings.pressureBandShare)
+    return std::nullopt;
+  return *capacity;
+}
+
+FailureOr<Plan> SearchCore::pressureRepair(const Draft &draft,
+                                           const Scored &parent, uint64_t aim) {
+  ++counters.memory.pressureRepairs;
+  const MemoryAccount &account = *evaluator.getMemoryAccount();
+  auto relieveTimed = [&](Draft toRelieve) {
+    CpuTimer timer(counters.cpu.memory);
+    return relieveDraft(std::move(toRelieve), aim,
+                        counters.memory.pressureRelief);
+  };
+  FailureOr<Relief> relieved =
+      relieveTimed(placeWanted(evaluator.getProgram(), draft));
+  if (failed(relieved))
+    return failure();
+  FailureOr<Plan> filled =
+      estimatedRepair(RepairKind::Greedy, relieved->draft, parent);
+  if (failed(filled))
+    return failure();
+  bool broken = [&] {
+    CpuTimer timer(counters.cpu.memory);
+    return memoryViolation(account.held(*filled), aim) > 0;
+  }();
+  if (!broken)
+    return filled;
+  // The relieved draft's hints still index the filled plan: the fill only adds
+  // groups after its own.
+  Draft refilled = relieved->draft;
+  refilled.plan = std::move(*filled);
+  FailureOr<Relief> again = relieveTimed(std::move(refilled));
+  if (failed(again))
+    return failure();
+  return std::move(again->draft.plan);
 }
 
 FailureOr<const Scored *> SearchCore::run() {
@@ -1449,12 +1551,13 @@ FailureOr<const Scored *> SearchCore::run() {
          counters.moves < settings.moves) {
     ++counters.moves;
     Plan childPlan;
+    std::optional<uint64_t> aim;
     {
-      // cpu.moves is the move's time less its heuristics, fix ranking and
-      // estimates.
+      // cpu.moves is the move's time less its heuristics, fix ranking,
+      // estimates and memory work (the pressure repair's relief).
       auto rankingCpu = [&] {
         return counters.cpu.heuristics + counters.cpu.fix +
-               counters.cpu.estimates;
+               counters.cpu.estimates + counters.cpu.memory;
       };
       double moveCpu = 0;
       double rankingBefore = rankingCpu();
@@ -1462,9 +1565,11 @@ FailureOr<const Scored *> SearchCore::run() {
       FailureOr<Plan> repaired = failure();
       {
         CpuTimer timer(moveCpu);
+        aim = pressureAim(*current);
         draft = drawDestroy(*current);
         if (succeeded(draft))
-          repaired = repair(*draft, *current);
+          repaired = aim ? pressureRepair(*draft, *current, *aim)
+                         : repair(*draft, *current);
       }
       counters.cpu.moves += moveCpu - (rankingCpu() - rankingBefore);
       if (failed(draft) || failed(repaired))
@@ -1474,6 +1579,19 @@ FailureOr<const Scored *> SearchCore::run() {
     FailureOr<const Scored *> child = screen(childPlan, *current);
     if (failed(child))
       return failure();
+    // Read from the account overflows, which every child has whether it was
+    // screened, rolled out or found infeasible, so that the stall and fit
+    // counters and decisions don't depend on whether the child was screened.
+    if (aim) {
+      uint64_t parentOverflow = *current->accountOverflow;
+      uint64_t childOverflow = *(*child)->accountOverflow;
+      if (childOverflow == 0)
+        ++counters.memory.pressureFit;
+      if (parentOverflow > 0 && childOverflow >= parentOverflow) {
+        stalledAt = parentOverflow;
+        ++counters.memory.pressureStalls;
+      }
+    }
 
     bool newBest = searchBetter(**child, best);
     if (newBest) {
@@ -1506,6 +1624,7 @@ FailureOr<const Scored *> SearchCore::run() {
       // The restart plan becomes the current plan whatever its record, and is
       // kept if it is a new best, so the search never loses it.
       current = *fresh;
+      stalledAt.reset();
       noteHeld();
       if (searchBetter(*current, best))
         best = current;

@@ -1122,6 +1122,8 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"memoryEntry", "memory-entry", "std::string", "\"fit\"", "How a search under a memory capacity picks its start and restart plans. fit: the start plan is nothing sharded if its memory account fits, else, as every restart's plan, an entry plan: random plans, each relieved toward (1 - memory-margin) of the capacity by placing digits (one axis, or two axes an edge relates, into a group, evicting the group's members in conflict with them) that lower the summed excess the most; the first that fits the capacity, else the one of least excess. It draws entry-draws plans, or one after an entry plan none of whose draws fit, until a draw fits again. off: as without a capacity. Ignored without a capacity. log-progress's memory line and Main/info.json's lns.memory count the entry plans that fit and don't, their draws, relief steps and evictions, and log-progress gives the start plan. Default: fit">,
     Option<"entryDraws", "entry-draws", "unsigned", "4", "The most random plans an entry plan draws (memory-entry=fit). Must be positive. Untuned. Default: 4">,
     Option<"memoryMargin", "memory-margin", "double", "0.02", "Relief aims at (1 - memory-margin) of the capacity, so that the plans it makes fit with room; a plan is still ranked by its overflow against the capacity itself. In [0, 1). Ignored without a capacity. Untuned. Default: 0.02">,
+    Option<"memoryRepair", "memory-repair", "std::string", "\"pressure\"", "Whether a search under a memory capacity draws the pressure repair, which places the destroyed plan's wanted digits, relieves it (as entry plans are relieved), fills it by the greedy repair and relieves it again if the fill broke the aim. pressure: while the current plan is feasible and its memory account overflows the capacity, every move draws it, aimed at (1 - memory-margin) of the capacity, until a child's account overflows no less than its parent's, whether or not the child is feasible or screened; that stall lasts until the current plan overflows less, or the search restarts, and the moves draw among the repairs as without a capacity meanwhile. While the current plan fits but its account's peak is above the target, a move draws it with chance pressure-band-share, aimed at the capacity. Otherwise the moves are as without a capacity, drawing no other random number. off: never. Ignored without a capacity. log-progress's memory line and Main/info.json's lns.memory count the pressure repairs, their relief steps and evictions, their children whose account fits, the stalls, and the moves made from a feasible plan over the capacity and, with a positive share, in the band. Default: pressure">,
+    Option<"pressureBandShare", "pressure-band-share", "double", "0", "The chance a move from a plan that fits the capacity but whose memory account peaks above (1 - memory-margin) of it draws the pressure repair (memory-repair=pressure). In [0, 1]. Untuned. Default: 0">,
     Option<"memoryCheck", "memory-check", "bool", "false", "Debug check of the memory account: on every evaluated plan, at its record binding, compares each kernel step's operand and result tiles and each edge's copy with the plan's parts, a difference failing the search. Builds the account without a capacity too. Default: false">,
     Option<"failOnBadCandidate", "fail-on-bad-candidate", "bool", "true", "Fail this pass outright the first time any plan the search evaluates fails (one of its kernels can't be lowered for pricing, one of its collectives can't be planned, or its parts can't be read), printing the cause and the plan's uid (its parts are available through --set-distributed-logging=root=<dir>). Setting this to false is a debugging opt-out: a failing plan is instead counted infeasible and failed, the search routes around it, and the count is shown under log-progress. A binding a plan's walk can't price fails the pass naming the plan and the binding, with no candidate log; with false it rates infinite and is counted as a bad trial, shown under log-progress and in Main/info.json's lns.bad_trials. Default: true">,
     Option<"searchRollouts", "search-rollouts", "unsigned", "2000", "The budget, in rollouts: a new plan's start binding takes one and its binding walk one per trial binding; a plan met before costs none; the last move and its restart may spend past it. Must be positive. Untuned. Default: 2000">,
@@ -2268,7 +2270,13 @@ def PrintPlanDigitsPass
            "Run the plan search's `greedy` or `regret` repair on the draft "
            "of `plan` less `remove` at `binding`, with skip-best off, and "
            "report each digit it adds with its gain (and regret), why it "
-           "stopped and the plan it gives; empty runs none.">,
+           "stopped and the plan it gives; empty runs none. `pressure` "
+           "(which needs a capacity) runs the pressure repair instead, aimed "
+           "at (1 - `memory-margin`) of the capacity when `plan` overflows "
+           "it, else at the capacity: the draft is relieved, filled by the "
+           "greedy repair and relieved again if the fill broke the aim, "
+           "and the remark lists each placement and add, then `fits` or "
+           "`unfit` against the aim with the plan.">,
     Option<"walk", "walk", "bool", "false",
            "Run the binding walk on `plan` from `binding` (first-fit "
            "without one) and report its path, trials and end.">,
@@ -2297,8 +2305,8 @@ def PrintPlanDigitsPass
            "With `memory` and a capacity, relieve `plan` as the plan "
            "search's entry plans do and report each step.">,
     Option<"memoryMargin", "memory-margin", "double", "0.02",
-           "With `relieve`, relief aims at (1 - memory-margin) of the "
-           "capacity. In [0, 1).">,
+           "With `relieve` or `repair=pressure`, relief aims at "
+           "(1 - memory-margin) of the capacity. In [0, 1).">,
     Option<"vectorWidth", "vector-width", "uint64_t", "1024",
            "The machine's elements per pipelined block; untuned "
            "default. Must be positive.">,

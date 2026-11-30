@@ -290,6 +290,15 @@ struct DistributedSearchStrategiesPass
     if (entryDraws == 0)
       return moduleOp.emitError()
              << "distributed-search-strategies: entry-draws must be positive";
+    if (!lns::parseMemoryRepair(memoryRepair))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: unknown memory-repair '"
+             << memoryRepair << "' (known: pressure, off)";
+    if (!(pressureBandShare >= 0 && pressureBandShare <= 1))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: pressure-band-share must be "
+                "in [0, 1], got "
+             << general(pressureBandShare);
     if (!(memoryMargin >= 0 && memoryMargin < 1))
       return moduleOp.emitError()
              << "distributed-search-strategies: memory-margin must be in "
@@ -392,6 +401,8 @@ struct DistributedSearchStrategiesPass
     options.settings.memoryEntry = *lns::parseMemoryEntry(memoryEntry);
     options.settings.entryDraws = entryDraws;
     options.settings.memoryMargin = memoryMargin;
+    options.settings.memoryRepair = *lns::parseMemoryRepair(memoryRepair);
+    options.settings.pressureBandShare = pressureBandShare;
     // The clones' units are manifested as the winner's lowering manifests
     // them.
     options.partsCheck.options = PartsCheckOptions{
@@ -477,7 +488,17 @@ struct DistributedSearchStrategiesPass
                      << ", entry relief steps "
                      << counters.memory.entryRelief.steps
                      << ", entry evictions "
-                     << counters.memory.entryRelief.evictions << "\n";
+                     << counters.memory.entryRelief.evictions
+                     << ", pressure repairs " << counters.memory.pressureRepairs
+                     << ", pressure relief steps "
+                     << counters.memory.pressureRelief.steps
+                     << ", pressure evictions "
+                     << counters.memory.pressureRelief.evictions
+                     << ", pressure fit " << counters.memory.pressureFit
+                     << ", pressure stalls " << counters.memory.pressureStalls
+                     << ", moves over " << counters.memory.movesOver
+                     << ", moves in band " << counters.memory.movesInBand
+                     << "\n";
       if (winner->capacity || memoryCheck) {
         llvm::errs() << "distributed-search-strategies: lns start: ";
         if (counters.memory.startDraws == 0)

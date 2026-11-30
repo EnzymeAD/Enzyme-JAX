@@ -118,9 +118,10 @@ struct PrintPlanDigitsPass
       moduleOp.emitError() << "gains needs a plan and a binding";
       return signalPassFailure();
     }
-    if (!repair.empty() && repair != "greedy" && repair != "regret") {
+    if (!repair.empty() && repair != "greedy" && repair != "regret" &&
+        repair != "pressure") {
       moduleOp.emitError() << "unknown repair '" << repair
-                           << "' (known: greedy, regret)";
+                           << "' (known: greedy, regret, pressure)";
       return signalPassFailure();
     }
     if (!repair.empty() && (plan.empty() || binding.empty())) {
@@ -288,7 +289,11 @@ struct PrintPlanDigitsPass
     if (gains && failed(printGains(**setup, *parsedPlan, *parsedBinding,
                                    record->infeasible.has_value())))
       return signalPassFailure();
-    if (!repair.empty() && failed(printRepair(**setup)))
+    if (repair == "pressure") {
+      if (failed(printPressureRepair(**setup, *program, *order, built,
+                                     *parsedPlan)))
+        return signalPassFailure();
+    } else if (!repair.empty() && failed(printRepair(**setup)))
       return signalPassFailure();
   }
 
@@ -1451,10 +1456,19 @@ struct PrintPlanDigitsPass
     InFlightDiagnostic remark = moduleOp.emitRemark();
     remark << "relief of " << lns::formatGroups(given.groups) << " to "
            << target;
-    // Each step's group is numbered in the plan before it, whose groups only
-    // grow.
-    unsigned groups = given.groups.size();
-    for (const lns::Relief::Step &step : relief->steps) {
+    printPlacements(remark, relief->steps, given.groups.size());
+    remark << "\n  " << (relief->fits ? "fits " : "unfit ")
+           << lns::formatGroups(relief->draft.plan.groups);
+    return success();
+  }
+
+  // Appends one `place` line per relief step to `remark`. `groups` is the
+  // group count of the plan relief started from; each step's group is numbered
+  // in the plan before that step, whose groups only grow.
+  static void printPlacements(InFlightDiagnostic &remark,
+                              ArrayRef<lns::Relief::Step> steps,
+                              unsigned groups) {
+    for (const lns::Relief::Step &step : steps) {
       const lns::MemoryPlacement &placement = step.placement;
       remark << "\n  place ";
       llvm::interleave(
@@ -1473,8 +1487,80 @@ struct PrintPlanDigitsPass
       if (placement.group == groups)
         ++groups;
     }
-    remark << "\n  " << (relief->fits ? "fits " : "unfit ")
-           << lns::formatGroups(relief->draft.plan.groups);
+  }
+
+  // Remarks the plan search's pressure repair (SearchCore::pressureRepair) of
+  // the setup's draft, with skip-best off.
+  //
+  // The aim is the target when `given` overflows the capacity and the capacity
+  // otherwise, as the search aims from a parent in either state. The remark
+  // lists the relief steps, the greedy fill's adds, the second relief's steps
+  // if the fill broke the aim, and whether the result meets the aim.
+  LogicalResult printPressureRepair(EstimateSetup &setup,
+                                    const lns::DigitProgram &program,
+                                    const lns::ProgramOrder &order,
+                                    const lns::Machine &built,
+                                    const lns::Plan &given) {
+    ModuleOp moduleOp = getOperation();
+    if (!built.capacity)
+      return moduleOp.emitError() << "repair=pressure needs a capacity";
+    FailureOr<lns::MemoryAccount> account = lns::MemoryAccount::build(
+        moduleOp, order, program, lns::stepAxes(order, program));
+    if (failed(account))
+      return failure();
+    uint64_t aim =
+        lns::memoryOverflow(account->held(given), *built.capacity) > 0
+            ? lns::reliefTarget(*built.capacity, memoryMargin)
+            : *built.capacity;
+    auto tiedGains = [&](const lns::Draft &draft,
+                         ArrayRef<lns::MemoryPlacement> tied)
+        -> FailureOr<SmallVector<double>> {
+      FailureOr<SmallVector<double>> gains =
+          lns::placementGains(setup.sources, draft, tied);
+      if (failed(gains))
+        emitEstimateFailure("repair", setup);
+      return gains;
+    };
+    FailureOr<lns::Relief> relieved =
+        lns::relieve(*account, program, setup.draft, aim, tiedGains);
+    if (failed(relieved))
+      return failure();
+    lns::RepairTrace trace;
+    std::mt19937 unused;
+    FailureOr<lns::Plan> filled =
+        lns::greedyRepair(setup.sources, relieved->draft, setup.criticalSteps,
+                          /*skipBest=*/0, unused, &trace);
+    if (failed(filled))
+      return emitEstimateFailure("repair", setup);
+    std::optional<lns::Relief> again;
+    if (lns::memoryViolation(account->held(*filled), aim) > 0) {
+      lns::Draft refilled = relieved->draft;
+      refilled.plan = *filled;
+      FailureOr<lns::Relief> relief =
+          lns::relieve(*account, program, std::move(refilled), aim, tiedGains);
+      if (failed(relief))
+        return failure();
+      again = std::move(*relief);
+    }
+    const lns::Plan &repaired = again ? again->draft.plan : *filled;
+
+    InFlightDiagnostic remark = moduleOp.emitRemark();
+    remark << "repair pressure draft "
+           << lns::formatGroups(setup.draft.plan.groups) << " aim " << aim;
+    printPlacements(remark, relieved->steps, setup.draft.plan.groups.size());
+    for (const lns::RepairTrace::Step &step : trace.steps)
+      remark << "\n  add " << step.digit.axis << ":" << step.digit.prime
+             << " into "
+             << (step.newGroup ? std::string("new")
+                               : std::to_string(step.group))
+             << ": gain " << formatDouble("%.6g", step.gain);
+    if (again)
+      printPlacements(remark, again->steps, filled->groups.size());
+    remark << "\n  "
+           << (lns::memoryViolation(account->held(repaired), aim) == 0
+                   ? "fits "
+                   : "unfit ")
+           << lns::formatGroups(repaired.groups);
     return success();
   }
 
