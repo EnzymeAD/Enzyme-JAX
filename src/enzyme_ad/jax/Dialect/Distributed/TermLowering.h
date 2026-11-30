@@ -172,32 +172,6 @@ struct TermPieces {
 // they see the same pieces.
 TermPieces cutAtCollectives(LoweredTerm term);
 
-// The transposes of `cut`'s run `piece` that term pricing prices free, assuming
-// a backend fuses each into a neighbour. A transpose, looking through
-// reshapes, is fused when
-// - every use of its result is an elementwise op, or a run result that only
-//   collectives and term outputs read (a communication op absorbs nothing);
-//   or
-// - its operand comes from an elementwise op that nothing else reads.
-// Any other transpose stays priced, notably one between a collective or term
-// input and a compute op (fft, sort, reduce_window, convolution, gather): it
-// is the copy that lays out that op's operand.
-//
-// Assumptions, which XLA CPU bears out for some neighbours only:
-// - A collective absorbs a transpose it reads. XLA folds one into an
-//   all-to-all's packing copies; an all-gather, all-reduce or permute may not.
-// - A term output absorbs one, since whatever reads it either fuses the
-//   transpose or composes it with a transpose of its own. This under-prices
-//   a term whose output nothing downstream absorbs: the program's last term,
-//   or a consumer with no transpose of its own.
-//
-// Every term kernel is priced with the rule (KernelCostQuery::priceCut and
-// priceTermKernel); glue and kernels that aren't terms pay for every op. The
-// lowered program's kernels are annotated op by op, so their latencies
-// exceed the priced ones by the fused transposes.
-SmallVector<stablehlo::TransposeOp> getFusedTransposes(const TermPieces &cut,
-                                                       unsigned piece);
-
 // How a unit entry records what a piece reads (CostCache::UnitEntry::Piece),
 // and how the lowered IR's reads are compared with it.
 using RecordedRead = CostCache::UnitEntry::Piece::Read;

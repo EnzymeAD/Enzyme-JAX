@@ -143,12 +143,9 @@ std::string sumLoweredParts(ModuleOp originalModule,
 
 // Remarks how the leaf's cost differs from the sums of the candidate lowered
 // by the winner's pipeline. The difference is informational: the lowering
-// legitimately changes the program the leaf prices.
-// - FuseCollectives and MergeAdjacentTrivialKernels, which the leaf's cost
-//   doesn't model, and sinking a kernel's boundary chain into its consumer.
-// - The leaf prices a term's fused transposes free (getFusedTransposes) and
-//   the lowered kernels don't, so the lowered kernel sum is the larger by
-//   them.
+// legitimately changes the program the leaf prices: FuseCollectives and
+// MergeAdjacentTrivialKernels, which the leaf's cost doesn't model, and
+// sinking a kernel's boundary chain into its consumer.
 void remarkLoweredSums(ModuleOp originalModule, uint64_t uid,
                        const LeafCost &leaf, const LoweredSums &sums) {
   auto scientific = [](double value) {

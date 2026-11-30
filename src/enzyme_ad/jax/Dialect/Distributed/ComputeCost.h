@@ -36,11 +36,9 @@ namespace mlir::enzyme::distributed {
 //           the like) and nothing else reads it: 2 * update. Otherwise, on
 //           a kernel argument, a constant or a shared value, it copies the
 //           operand and pays the default.
-//   R4  No fusion: every op is costed alone, so a chain of elementwise ops
-//       pays for each intermediate's memory traffic. Only the pricing of terms
-//       and term kernels takes a term's fused transposes off this sum
-//       (getFusedTransposes); other kernels, glue and the lowered program's
-//       annotated kernels pay for every transpose.
+//   R4  No fusion: every op is costed alone everywhere, so a chain of
+//       elementwise ops pays for each intermediate's memory traffic and every
+//       transpose pays for its copy.
 //   R5  Compute and communication do not overlap: the compute total is added
 //       to the collective total.
 //   R6  Shapes are static. An op with a non-static-shaped or non-tensor

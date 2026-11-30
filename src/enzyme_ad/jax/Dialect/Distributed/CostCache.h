@@ -47,10 +47,6 @@ public:
   struct StructuralEntry {
     std::optional<std::string> textKey;
     std::string rejection;
-    // For a local term kernel, the latency of its term's fused transposes
-    // (getFusedTransposes), which the kernel's price subtracts from the text
-    // level's latency; 0 for any other kernel.
-    double fusedTransposes = 0;
   };
 
   // A backend's output for one simplified local module.

@@ -22,18 +22,11 @@
 // are placed back on the holder of d0, which they carry as the blocks do.
 // Plan 1 leaves them local, which the combine refuses: its two inputs must
 // hold the blocks' digits alike.
-//
-// Each scan transposes its tile so that the scanned digits are last, and back.
-// The transpose back goes to the term's output and is fused; the first feeds
-// the reduce_window and stays priced. scan_total and scan_combine have no
-// transpose.
 // PRICE: plan 0
-// PRICE-NEXT: term 0 scan cost {{[0-9.]+}} fused transposes 1{{$}}
-// PRICE-NOT: fused
+// PRICE-NEXT: term 0 scan cost {{[0-9.]+}}{{$}}
 // PRICE: term 2 relayout cost {{[0-9.]+}}
 // PRICE-NEXT: part collective
-// PRICE: term 3 scan cost {{[0-9.]+}} fused transposes 1{{$}}
-// PRICE-NOT: fused
+// PRICE: term 3 scan cost {{[0-9.]+}}{{$}}
 // PRICE: term 5 scan_combine cost {{[0-9.]+}}{{$}}
 // PRICE: total {{[0-9.]+}}
 // PRICE-NEXT: plan 1

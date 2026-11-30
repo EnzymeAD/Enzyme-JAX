@@ -21,16 +21,16 @@
 //   0.5 x 32 = 16.
 // - Exposed on the median link (30 B/ns, 2000 ns per round, 5000 ns a
 //   launch): 5000 x (3 + 1) + 3 x 2000 + 48 / 30 + 2000 + 16 / 30 = 28002.133.
-// - Kernel: 0.0159896 x 32 = 0.512.
+// - Kernel: 0.0173229 x 32 = 0.554.
 // - Totals: 12 solves are the 4 seeds, 1 each for the base cases of `0 -> 2`
 //   and `2 -> 0`, and 2 each for `0 -> 0`, `2 -> 2` and `- -> -`, which have
 //   no plan within their tile and one at a doubling: 5 base cases in all.
-// NO_PLAN: remark: guide store: charges shape 0 degree 2 tile 32 witnesses 0 factor 1 kernel-per-tile-byte 0.0159896
+// NO_PLAN: remark: guide store: charges shape 0 degree 2 tile 32 witnesses 0 factor 1 kernel-per-tile-byte 0.0173229
 // NO_PLAN-NEXT: base 0->2 tile 128 relayouts {{[0-9.]+}} launches 3 rounds 3 bytes-per-tile-byte 1.5
 // NO_PLAN-NEXT: base 2->0 tile 128 relayouts {{[0-9.]+}} launches 1 rounds 1 bytes-per-tile-byte 0.5
 // NO_PLAN-NEXT: cell 0 0->2 base launches 3 rounds 3 bytes 48 link class 1
 // NO_PLAN-NEXT: cell 1 2->0 base launches 1 rounds 1 bytes 16 link class 2
-// NO_PLAN-NEXT: estimate kernel 0.512 exposed 28002.133
+// NO_PLAN-NEXT: estimate kernel 0.554 exposed 28002.133
 // NO_PLAN: remark: guide store: charges totals readings 1 witnesses 5 base-cases 5 solves 12 reads 1 seeds-without-plan 4 unreadable 0
 
 // widened: holding nothing on mesh digits 1 and 2, the unit's cells are
@@ -38,17 +38,17 @@
 // replicates its mask digit at both ends and moves nothing, so the cells
 // charge nothing and the unit exposes 0; its kernel is the degree's, as above.
 // WIDENED: remark: guide store: charges totals
-// WIDENED: remark: guide store: charges shape 0 degree 2 tile 32 witnesses 0 factor 1 kernel-per-tile-byte 0.0159896
+// WIDENED: remark: guide store: charges shape 0 degree 2 tile 32 witnesses 0 factor 1 kernel-per-tile-byte 0.0173229
 // WIDENED-NEXT: base -->- tile 128 doublings 1 relayouts 0.000 launches 0 rounds 0 bytes-per-tile-byte 0
 // WIDENED-NEXT: cell 0 -->- base launches 0 rounds 0 bytes 0 link class 1
 // WIDENED-NEXT: cell 1 -->- base launches 0 rounds 0 bytes 0 link class 2
-// WIDENED-NEXT: estimate kernel 0.512 exposed 0.000
+// WIDENED-NEXT: estimate kernel 0.554 exposed 0.000
 
 // unreadable: with no doubling allowed, `- -> -` has no base case, so the
 // same unit has no estimate. The first unit's reading is unchanged, built
 // from the 2 base cases within their tile (9 solves: 4 seeds and 5 cells).
 // UNREADABLE: remark: guide store: charges totals readings 1 witnesses 2 base-cases 2 solves 9 reads 1 seeds-without-plan 4 unreadable 0
-// UNREADABLE: remark: guide store: charges shape 0 degree 2 tile 32 witnesses 0 factor 1 kernel-per-tile-byte 0.0159896
+// UNREADABLE: remark: guide store: charges shape 0 degree 2 tile 32 witnesses 0 factor 1 kernel-per-tile-byte 0.0173229
 // UNREADABLE-NEXT: unreadable
 // UNREADABLE: remark: guide store: charges totals readings 1 witnesses 2 base-cases 2 solves 9 reads 0 seeds-without-plan 4 unreadable 1
 

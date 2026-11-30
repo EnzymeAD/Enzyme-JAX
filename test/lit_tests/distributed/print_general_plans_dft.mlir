@@ -15,13 +15,10 @@
 // CHECK: remark: general plan: derivation block(array<i64: 8>)[base, base, base, base]
 
 // Each dft term is one run: reshape, transpose, fft, transpose, reshape, on 16
-// complex<f32> per device. The output transpose goes to the term's output, so
-// it is fused and free; the input transpose lays out the fft's operand and
-// stays priced. At the default 3000 bytes/ns, the input transpose (256 bytes
-// moved) and the memory-bound fft cost 0.0853 ns each: 0.171, not the 0.256 a
-// priced output transpose would make it.
-// CHECK-NEXT: term 0 dft cost 0.171 fused transposes 1{{$}}
-// CHECK: term 3 dft cost 0.171 fused transposes 1{{$}}
+// complex<f32> per device. At the default 3000 bytes/ns, each transpose (256
+// bytes moved) and the memory-bound fft cost 0.0853 ns: 0.256.
+// CHECK-NEXT: term 0 dft cost 0.256{{$}}
+// CHECK: term 3 dft cost 0.256{{$}}
 // CHECK: total [[TOTAL]]
 
 // The boundary lines list the fft's input and output digits major-first:

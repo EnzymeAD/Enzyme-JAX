@@ -14,12 +14,6 @@
 // The kernel is never held. The top digit of dimension 0 held throughout:
 // each stencil sends both halo slabs over the pair in one permute.
 // Replicated, neither communicates.
-//
-// With d0 held, the permute reads its slabs as the run before it leaves them,
-// so no transpose is fused into it, and none of a term's other transposes
-// fuse.
-// Replicated, the tile is already in blocked order and there is no transpose
-// to fuse either.
 // PRICE: plan 0
 // PRICE-NEXT: term 0 stencil cost {{[0-9.]+}}{{$}}
 // PRICE: part communication stablehlo.collective_permute
@@ -29,7 +23,6 @@
 // PRICE-NOT: part communication
 // PRICE: plan 1
 // PRICE-NOT: collective
-// PRICE-NOT: fused
 // PRICE: total {{[0-9.]+}}
 distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
 func.func @stencil(%a: tensor<64x32xf32>, %k: tensor<3x3xf32>) -> tensor<64x32xf32> {

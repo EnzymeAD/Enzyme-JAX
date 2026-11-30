@@ -403,15 +403,12 @@ struct PrintGeneralPlansPass
                               });
         continue;
       }
-      size_t fusedBefore = query.getFusedTransposeCount();
       FailureOr<std::pair<double, SmallVector<Part, 4>>> priced =
           priceTerm(query, *entry, term, loweringOp, assignment, index);
       if (failed(priced))
         return failure();
       total += priced->first;
       remark << " cost " << formatLatency(priced->first);
-      if (size_t fused = query.getFusedTransposeCount() - fusedBefore)
-        remark << " fused transposes " << fused;
       for (const Part &part : priced->second)
         remark << "\n    " << indentLines(printPart(part), "      ");
     }

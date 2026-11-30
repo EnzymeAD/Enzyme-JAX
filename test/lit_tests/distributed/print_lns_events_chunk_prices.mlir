@@ -8,10 +8,10 @@
 // re-planned at the chunk's payload, beside its whole plan.
 
 // chunk_prices_dft_unit: the 64-point fft unit of
-// print_lns_events_classes.mlir. Its first dft term takes 1024 ns, 512 for
-// its input transpose and 512 for the fft (its output transpose is fused and
-// free), so a chunk along axis 1's eight local elements is 128 ns and one
-// along axis 2's bit 512 ns, as the term lowered at either chunk prices it.
+// print_lns_events_classes.mlir. Its first dft term takes 1536 ns, 512 for
+// each of its two transposes and 512 for the fft, so a chunk along axis 1's
+// eight local elements is 192 ns and one along axis 2's bit 768 ns, as the
+// term lowered at either chunk prices it.
 // The twiddle after it takes 7036 ns, and its time over k is off both ways.
 // Along axis 2's bit a chunk is dearer than half (3580): every chunk pays the
 // scalar constants and coordinate decode again. Along the private digit u6 a
@@ -20,11 +20,11 @@
 // all-to-all after them, re-planned at half its payload along axis 2's bit,
 // is still one all-to-all, of 128 bytes in place of 256.
 // CHECK-LABEL: remark: events{{$}}
-// CHECK-NEXT: event 0: kernel step 1 term 0 seconds 1024 {{.*}} carries [1@1x8 2@1x2]{{$}}
+// CHECK-NEXT: event 0: kernel step 1 term 0 seconds 1536 {{.*}} carries [1@1x8 2@1x2]{{$}}
 // CHECK-NEXT: event 1: kernel step 1 term 1 seconds 7036 {{.*}} carries [u6@s1x2 1@1x8 2@1x2]{{$}}
 // CHECK-LABEL: remark: chunk prices
-// CHECK-NEXT: event 0 1@1x8: kernel over-k 128 query 128 agrees{{$}}
-// CHECK-NEXT: event 0 2@1x2: kernel over-k 512 query 512 agrees{{$}}
+// CHECK-NEXT: event 0 1@1x8: kernel over-k 192 query 192 agrees{{$}}
+// CHECK-NEXT: event 0 2@1x2: kernel over-k 768 query 768 agrees{{$}}
 // CHECK-NEXT: event 1 u6@s1x2: kernel over-k 3518 query 2140 differs{{$}}
 // CHECK: event 1 2@1x2: kernel over-k 3518 query 3580 differs{{$}}
 // CHECK: event 2 2@1x2: collective chunk {{[0-9]+}} ns [all-to-all in 128 out 128 {{[0-9]+}} ns] whole {{[0-9]+}} ns [all-to-all in 256 out 256 {{[0-9]+}} ns]{{$}}
