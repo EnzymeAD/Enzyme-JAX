@@ -6,11 +6,15 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweredCommunication.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/DistributedToStablehlo.h"
 
+#include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Parser/Parser.h"
+#include "mlir/Pass/PassManager.h"
+#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "mlir/Transforms/Passes.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -22,6 +26,22 @@
 namespace mlir::enzyme::distributed {
 
 namespace {
+
+bool hasStaticShape(Type type) {
+  auto shaped = dyn_cast<ShapedType>(type);
+  return !shaped || shaped.hasStaticShape();
+}
+
+// Whether `value` depends on the device that computes it.
+bool dependsOnPartitionId(Value value) {
+  SetVector<Operation *> slice;
+  BackwardSliceOptions options;
+  options.inclusive = true;
+  (void)getBackwardSlice(value, &slice, options);
+  return llvm::any_of(slice, [](Operation *op) {
+    return isa<stablehlo::PartitionIdOp, stablehlo::ReplicaIdOp>(op);
+  });
+}
 
 bool isConstant(Operation *op) { return op->hasTrait<OpTrait::ConstantLike>(); }
 
@@ -306,6 +326,58 @@ double heavyTierThreshold(double referenceNanoseconds, double share) {
 
 bool isBigTicket(const ExportedRegion &region, double threshold) {
   return region.latency * region.multiplicity >= threshold;
+}
+
+void makeScoringEntryPublic(ModuleOp module, func::FuncOp entry) {
+  for (auto function : module.getOps<func::FuncOp>())
+    function.setVisibility(function == entry
+                               ? SymbolTable::Visibility::Public
+                               : SymbolTable::Visibility::Private);
+}
+
+void addScoringPreparationPasses(OpPassManager &pipeline) {
+  pipeline.addPass(createInlinerPass(
+      /*opPipelines=*/{}, /*defaultPipelineBuilder=*/[](OpPassManager &) {}));
+  pipeline.addPass(createCSEPass());
+  GreedyRewriteConfig canonicalizeConfig;
+  canonicalizeConfig.setRegionSimplificationLevel(
+      GreedySimplifyRegionLevel::Disabled);
+  pipeline.addPass(createCanonicalizerPass(canonicalizeConfig));
+}
+
+LogicalResult prepareForScoring(ModuleOp copy, func::FuncOp entry) {
+  makeScoringEntryPublic(copy, entry);
+  PassManager passManager(copy.getContext());
+  addScoringPreparationPasses(passManager);
+  return passManager.run(copy);
+}
+
+LogicalResult diagnoseUnpriceable(func::FuncOp entry) {
+  bool failed = false;
+  entry.walk([&](Operation *op) {
+    auto fail = [&](const Twine &message) {
+      op->emitError() << "exported-program scoring can't price " << message;
+      failed = true;
+    };
+    if (isa<stablehlo::WhileOp>(op))
+      return fail("stablehlo.while: its body would be priced per iteration");
+    if (isa<stablehlo::CaseOp, stablehlo::IfOp>(op)) {
+      if (dependsOnPartitionId(op->getOperand(0)))
+        return fail(op->getName().getStringRef() +
+                    " on partition_id: each device class takes its own branch");
+      return fail(op->getName().getStringRef() +
+                  " on data: its branch is not known statically");
+    }
+    if (isa<func::CallOp>(op))
+      return fail("a call left after inlining");
+    // A terminator returns what an earlier op already reported.
+    if (op->hasTrait<OpTrait::IsTerminator>())
+      return;
+    if (!llvm::all_of(op->getOperandTypes(), hasStaticShape) ||
+        !llvm::all_of(op->getResultTypes(), hasStaticShape))
+      return fail("non-static shapes");
+  });
+  return success(!failed);
 }
 
 FailureOr<func::FuncOp> findScoringEntry(ModuleOp module, StringRef name) {

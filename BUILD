@@ -43,6 +43,7 @@ cc_binary(
     ],
     visibility = ["//visibility:public"],
     deps = [
+        "//src/enzyme_ad/jax:HloScheduling",
         "//src/enzyme_ad/jax:RegistryUtils",
         "//src/enzyme_ad/jax:XLADerivatives",
         "@stablehlo//stablehlo/tests:check_ops",

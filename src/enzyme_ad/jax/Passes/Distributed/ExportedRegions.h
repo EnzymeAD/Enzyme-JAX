@@ -5,6 +5,7 @@
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/Pass/PassManager.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 
@@ -162,6 +163,25 @@ double heavyTierThreshold(double referenceNanoseconds, double share);
 // keeps a program cut into many small repeated regions from leaving most of
 // its time below the threshold.
 bool isBigTicket(const ExportedRegion &region, double threshold);
+
+// Scoring and scheduling an exported program both start by preparing it, so
+// they read the same ops:
+//  - makeScoringEntryPublic makes `entry` the one public function of
+//    `module`;
+//  - addScoringPreparationPasses adds the passes that inline every call into
+//    it and simplify the module as a kernel module is simplified (CSE, then
+//    canonicalization with region simplification off). The inliner then drops
+//    the functions nothing calls any more, our export's global wrapper around
+//    the entry among them.
+// prepareForScoring does both on `copy`, a module no pass is running on.
+void makeScoringEntryPublic(ModuleOp module, func::FuncOp entry);
+void addScoringPreparationPasses(OpPassManager &pipeline);
+LogicalResult prepareForScoring(ModuleOp copy, func::FuncOp entry);
+
+// Emits an error at each op of `entry`, a prepared entry, that scoring can't
+// price (loops, branches, calls left after inlining, non-static shapes), and
+// fails if there is one. Collective kinds are left to the decoder.
+LogicalResult diagnoseUnpriceable(func::FuncOp entry);
 
 // The function of `module` that scoring reads: `name` when given, else
 // @main_per_device when the module has one (our export), else @main. Emits an

@@ -1,0 +1,58 @@
+#ifndef ENZYMEXLA_DISTRIBUTED_HLO_SCHEDULING_PASSES
+#define ENZYMEXLA_DISTRIBUTED_HLO_SCHEDULING_PASSES
+
+include "mlir/Pass/PassBase.td"
+
+// Passes that run XLA's HLO passes on exported programs. They live in their
+// own library, linked into enzymexlamlir-opt only, so that the XLA libraries
+// they need stay out of the Python extension.
+
+def ScheduleExportedProgramPass
+    : Pass<"distributed-schedule-exported-program", "::mlir::ModuleOp"> {
+  let summary = "Schedules an exported per-device StableHLO program with "
+                "XLA's latency-hiding scheduler under the search's cost model, "
+                "as StableHLO op order.";
+  let description = [{
+    Reads a module holding a distributed.PhysicalMesh and one per-device
+    entry function, as distributed-score-exported-program does, and reorders
+    the entry so that the scorer, which reads collectives and their first
+    receives in program order, prices the schedule XLA's latency-hiding
+    scheduler would give it. Every partitioner's program goes through the
+    same step, so none is scored on the schedule it happened to emit.
+
+    The pass:
+      1. prepares the module as the scorer prepares its copy (entry public,
+         calls inlined, CSE, canonicalization) and diagnoses what the scorer
+         can't price;
+      2. converts the entry to HLO, each op tagged so that its instructions
+         can be traced back to it, and makes every collective an async
+         start/done pair;
+      3. takes the program's own order as the base schedule: each start where
+         its collective is, each done just before the collective's first
+         reader;
+      4. schedules the entry (see schedule below);
+      5. reorders the entry's ops by the schedule, each op at its first
+         instruction and each collective at its start, constants first. Where
+         a done is not directly followed by a reader of its collective, a
+         stablehlo.optimization_barrier on the collective's results is placed
+         at the done and every later use reads the barrier, so the scorer
+         takes the barrier as the first receive.
+
+    schedule:
+      - identity: no scheduling. The output is the prepared input, op for op.
+      - sync: each done right after its start, so every collective is waited
+        for where it is issued.
+  }];
+  let dependentDialects = [
+    "enzyme::distributed::DistributedDialect", "mlir::func::FuncDialect",
+    "mlir::stablehlo::StablehloDialect"
+  ];
+  let options = [
+    Option<"entry", "entry", "std::string", "\"\"",
+           "The per-device entry; empty takes @main_per_device, else @main">,
+    Option<"schedule", "schedule", "std::string", "\"identity\"",
+           "identity or sync">,
+  ];
+}
+
+#endif // ENZYMEXLA_DISTRIBUTED_HLO_SCHEDULING_PASSES

@@ -1,0 +1,43 @@
+// RUN: enzymexlamlir-opt --split-input-file --verify-diagnostics --distributed-schedule-exported-program=schedule=identity %s
+// RUN: not enzymexlamlir-opt --split-input-file --distributed-schedule-exported-program=schedule=bogus %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=MODE
+
+// An unknown schedule is rejected before anything else.
+// MODE: error: unknown schedule 'bogus'
+
+// A module without a physical mesh can't be priced, so it isn't scheduled.
+// expected-error @below {{expected exactly one distributed physical mesh in module, found 0}}
+module {
+  func.func @main(%x: tensor<4096xf32>) -> tensor<4096xf32> {
+    %a = stablehlo.negate %x : tensor<4096xf32>
+    return %a : tensor<4096xf32>
+  }
+}
+
+// -----
+
+// The scorer's own diagnostics run first: a program it can't price isn't
+// scheduled.
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9], axis_latencies = [1.0e-6], launch_latency = 5.0e-6, device_flops = 1.0e9, device_mem_bandwidth = 1.0e12}
+
+func.func @main(%x: tensor<i64>) -> tensor<i64> {
+  // expected-error @below {{exported-program scoring can't price stablehlo.while}}
+  %r = stablehlo.while(%i = %x) : tensor<i64>
+  cond {
+    %c = stablehlo.compare LT, %i, %i : (tensor<i64>, tensor<i64>) -> tensor<i1>
+    stablehlo.return %c : tensor<i1>
+  } do {
+    stablehlo.return %i : tensor<i64>
+  }
+  return %r : tensor<i64>
+}
+
+// -----
+
+// A program XLA's exporter rejects is reported on the entry.
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9], axis_latencies = [1.0e-6], launch_latency = 5.0e-6, device_flops = 1.0e9, device_mem_bandwidth = 1.0e12}
+
+// expected-error-re @below {{can't convert the program to HLO: {{.*}}'arith.addf' op unsupported op for export to XLA}}
+func.func @main(%x: tensor<4096xf32>) -> tensor<4096xf32> {
+  %a = arith.addf %x, %x : tensor<4096xf32>
+  return %a : tensor<4096xf32>
+}

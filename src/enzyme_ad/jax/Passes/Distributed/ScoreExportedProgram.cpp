@@ -4,8 +4,8 @@
 // Passes.td for what it reads and reports.
 //
 // The pipeline:
-//  - prepare and diagnoseUnpriceable make a copy of the entry that can be
-//    priced;
+//  - prepareForScoring and diagnoseUnpriceable (ExportedRegions.h) make a copy
+//    of the entry that can be priced;
 //  - scoreEntry cuts it into regions (ExportedRegions.h), prices them, and
 //    decodes each collective (HloCollectiveDecoding.h);
 //  - rollOut times the regions and collectives together on the search's
@@ -29,11 +29,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 
-#include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Pass/PassManager.h"
-#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
-#include "mlir/Transforms/Passes.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -58,72 +54,6 @@ constexpr llvm::StringLiteral kSchema = "enzymexla.exported-score/1";
 
 // The model's times are nanoseconds; the report's are seconds.
 double seconds(double nanoseconds) { return nanoseconds * 1e-9; }
-
-// Makes `entry` the copy's one public function, inlines every call, and
-// simplifies the copy as a kernel module is simplified. The inliner then
-// drops the functions nothing calls any more, our export's global wrapper
-// around the entry among them.
-LogicalResult prepare(ModuleOp copy, func::FuncOp entry) {
-  for (auto function : copy.getOps<func::FuncOp>())
-    function.setVisibility(function == entry
-                               ? SymbolTable::Visibility::Public
-                               : SymbolTable::Visibility::Private);
-  PassManager passManager(copy.getContext());
-  passManager.addPass(createInlinerPass(
-      /*opPipelines=*/{}, /*defaultPipelineBuilder=*/[](OpPassManager &) {}));
-  passManager.addPass(createCSEPass());
-  GreedyRewriteConfig canonicalizeConfig;
-  canonicalizeConfig.setRegionSimplificationLevel(
-      GreedySimplifyRegionLevel::Disabled);
-  passManager.addPass(createCanonicalizerPass(canonicalizeConfig));
-  return passManager.run(copy);
-}
-
-bool hasStaticShape(Type type) {
-  auto shaped = dyn_cast<ShapedType>(type);
-  return !shaped || shaped.hasStaticShape();
-}
-
-// Whether `value` depends on the device that computes it.
-bool dependsOnPartitionId(Value value) {
-  SetVector<Operation *> slice;
-  BackwardSliceOptions options;
-  options.inclusive = true;
-  (void)getBackwardSlice(value, &slice, options);
-  return llvm::any_of(slice, [](Operation *op) {
-    return isa<stablehlo::PartitionIdOp, stablehlo::ReplicaIdOp>(op);
-  });
-}
-
-// Emits an error at each op of `entry` scoring can't price, and fails if
-// there is one. Collective kinds are left to the decoder.
-LogicalResult diagnoseUnpriceable(func::FuncOp entry) {
-  bool failed = false;
-  entry.walk([&](Operation *op) {
-    auto fail = [&](const Twine &message) {
-      op->emitError() << "exported-program scoring can't price " << message;
-      failed = true;
-    };
-    if (isa<stablehlo::WhileOp>(op))
-      return fail("stablehlo.while: its body would be priced per iteration");
-    if (isa<stablehlo::CaseOp, stablehlo::IfOp>(op)) {
-      if (dependsOnPartitionId(op->getOperand(0)))
-        return fail(op->getName().getStringRef() +
-                    " on partition_id: each device class takes its own branch");
-      return fail(op->getName().getStringRef() +
-                  " on data: its branch is not known statically");
-    }
-    if (isa<func::CallOp>(op))
-      return fail("a call left after inlining");
-    // A terminator returns what an earlier op already reported.
-    if (op->hasTrait<OpTrait::IsTerminator>())
-      return;
-    if (!llvm::all_of(op->getOperandTypes(), hasStaticShape) ||
-        !llvm::all_of(op->getResultTypes(), hasStaticShape))
-      return fail("non-static shapes");
-  });
-  return success(!failed);
-}
 
 // A collective of the entry with its decoded price.
 struct ScoredCollective {
@@ -686,7 +616,7 @@ struct ScoreExportedProgramPass
 
     OwningOpRef<ModuleOp> copy = module.clone();
     func::FuncOp copied = *findScoringEntry(*copy, entry);
-    if (failed(prepare(*copy, copied)))
+    if (failed(prepareForScoring(*copy, copied)))
       return signalPassFailure();
     unsigned devices = getDenseDeviceCount(getPhysicalAxes(setup->mesh));
     // The reference sums top-level ops, so it too needs a program without

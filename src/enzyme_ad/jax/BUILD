@@ -1272,6 +1272,59 @@ gentbl_cc_library(
     ],
 )
 
+td_library(
+    name = "HloSchedulingPassesTdFiles",
+    srcs = ["Passes/Distributed/HloScheduling/Passes.td"],
+    deps = [
+        "@llvm-project//mlir:PassBaseTdFiles",
+    ],
+)
+
+gentbl_cc_library(
+    name = "HloSchedulingPassesIncGen",
+    tbl_outs = [
+        (
+            [
+                "-gen-pass-decls",
+                "-name=distributedHloScheduling",
+            ],
+            "Passes/Distributed/HloScheduling/Passes.h.inc",
+        ),
+    ],
+    tblgen = "@llvm-project//mlir:mlir-tblgen",
+    td_file = "Passes/Distributed/HloScheduling/Passes.td",
+    deps = [
+        ":HloSchedulingPassesTdFiles",
+    ],
+)
+
+# Passes that run XLA's HLO passes on exported programs. Linked into
+# enzymexlamlir-opt only, so that XLADerivatives, and with it the Python
+# extension, doesn't take their XLA dependencies; each pass registers itself.
+cc_library(
+    name = "HloScheduling",
+    srcs = glob(["Passes/Distributed/HloScheduling/*.cpp"]),
+    hdrs = glob(["Passes/Distributed/HloScheduling/*.h"]),
+    copts = triton_copts,
+    deps = [
+        ":HloSchedulingPassesIncGen",
+        ":XLADerivatives",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Pass",
+        "@stablehlo//:stablehlo_ops",
+        "@xla//xla:xla_proto_cc",
+        "@xla//xla/hlo/ir:hlo",
+        "@xla//xla/hlo/transforms/collectives:async_collective_creator",
+        "@xla//xla/hlo/translate/mhlo_to_hlo:mlir_hlo_to_hlo",
+        "@xla//xla/service:hlo_proto_cc",
+    ],
+    alwayslink = True,
+)
+
 cc_library(
     name = "CheckedRewrite",
     hdrs = ["CheckedRewrite.h"],
