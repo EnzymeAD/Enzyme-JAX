@@ -716,22 +716,25 @@ struct ScoreExportedProgramPass
     if (failed(writeReport(reportJson(*score, *overlap, memory, copied),
                            this->report, module)))
       return signalPassFailure();
-    if (!graph.empty() &&
-        failed(exportGraph(*score, *overlap, machine, copied)))
+    if ((!graph.empty() || !modules.empty()) &&
+        failed(exportProgram(*score, *overlap, machine, copied)))
       signalPassFailure();
   }
 
 private:
   // The export options are user input, so they are checked here:
-  //  - the graph needs a full score;
+  //  - graph and modules need a full score;
   //  - the graph can't share its file or stdout with the report.
   LogicalResult checkExportOptions() {
-    if (graph.empty())
+    if (modulesKey != "pricing" && modulesKey != "text")
+      return getOperation().emitError()
+             << "modules-key is pricing or text, not '" << modulesKey << "'";
+    if (graph.empty() && modules.empty())
       return success();
     if (referenceOnly)
       return getOperation().emitError()
-             << "graph needs a full score, not reference-only";
-    if (graph == report)
+             << "graph and modules need a full score, not reference-only";
+    if (!graph.empty() && graph == report)
       return getOperation().emitError()
              << "graph and report are both written to '" << graph << "'";
     if (graph == "-" && report.empty())
@@ -740,22 +743,33 @@ private:
     return success();
   }
 
-  // Writes the graph option's output from the score (ExportedGraph.h).
-  LogicalResult exportGraph(const Score &score, const Overlap &overlap,
-                            const lns::Machine &machine, func::FuncOp copied) {
-    // Regions share a module only where the scorer shares their price.
-    FailureOr<RegionModules> modules = collectRegionModules(
-        score.cut, score.setup,
-        normalizeOffsets ? ModuleKey::Pricing : ModuleKey::Text);
-    if (failed(modules))
+  // Writes the graph and modules options' outputs from the score
+  // (ExportedGraph.h, ExportedModules.h).
+  LogicalResult exportProgram(const Score &score, const Overlap &overlap,
+                              const lns::Machine &machine,
+                              func::FuncOp copied) {
+    // Regions share a module only where the scorer shares their price, so
+    // without normalized offsets the pricing key is the text key.
+    ModuleKey key = modulesKey == "text" || !normalizeOffsets
+                        ? ModuleKey::Text
+                        : ModuleKey::Pricing;
+    FailureOr<RegionModules> regionModules =
+        collectRegionModules(score.cut, score.setup, key);
+    if (failed(regionModules))
       return failure();
+    if (!modules.empty() &&
+        failed(writeRegionModules(*regionModules, score.cut, score.setup.mesh,
+                                  modules, getOperation())))
+      return failure();
+    if (graph.empty())
+      return success();
     SmallVector<GraphCollective> collectives =
         llvm::map_to_vector(score.collectives, [](const ScoredCollective &c) {
           return GraphCollective{c.op, &c.decoded};
         });
     ExportedProgram program{score.cut,
                             collectives,
-                            *modules,
+                            *regionModules,
                             score.setup.mesh,
                             machine,
                             copied.getSymName(),

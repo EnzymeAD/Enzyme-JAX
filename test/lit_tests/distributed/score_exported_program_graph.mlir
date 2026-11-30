@@ -16,7 +16,7 @@
 // can't share a file, and a reference-only run has no graph.
 // STDOUT: error: graph=- prints the graph to stdout, so report needs a path
 // SAME: error: graph and report are both written to '{{.*}}.same'
-// REFERENCE: error: graph needs a full score, not reference-only
+// REFERENCE: error: graph and modules need a full score, not reference-only
 
 // One region and no collective: a single compute node of its own module,
 // reading nothing, with the mesh as MeshCostParams reads it and the default
@@ -26,7 +26,7 @@
 // CHECK-NEXT:  "group_sets": [
 // CHECK-NEXT:  ],
 // CHECK-NEXT:  "modules": [
-// CHECK-NEXT:  {"id":"[[ONLY:[0-9a-f]{16}]]","key":"pricing","price_ns":[[PRICE:[0-9]+]],"regions":1,"representative":0}
+// CHECK-NEXT:  {"id":"[[ONLY:[0-9a-f]{16}]]","key":"pricing","price_ns":[[PRICE:[0-9]+]],"regions":1,"representative":0,"text_hash":"{{[0-9a-f]+}}"}
 // CHECK-NEXT:  ],
 // CHECK-NEXT:  "nodes": [
 // CHECK-NEXT:  {"bytes":32,"bytes_in":16,"bytes_out":16,"duration_ns":[[PRICE]],"flops":4,"id":0,"kind":"compute",{{.*}}"module":"[[ONLY]]","reads":[],"region":0}
@@ -220,7 +220,7 @@ func.func @main(%x: tensor<4096xf32>) -> tensor<4096xf32> {
 // compute nodes name it, and it counts two regions.
 // CHECK-LABEL: "schema": "enzymexla.exported-graph/1",
 // CHECK:       "modules": [
-// CHECK-NEXT:  {"id":"[[SHARED:[0-9a-f]{16}]]",{{.*}}"regions":2,"representative":0}
+// CHECK-NEXT:  {"id":"[[SHARED:[0-9a-f]{16}]]",{{.*}}"regions":2,"representative":0,
 // CHECK-NEXT:  ],
 // CHECK:       {{{.*}}"id":0,"kind":"compute",{{.*}}"module":"[[SHARED]]",
 // CHECK:       {{{.*}}"id":2,"kind":"compute",{{.*}}"module":"[[SHARED]]",

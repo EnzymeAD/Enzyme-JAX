@@ -1300,8 +1300,17 @@ def ScoreExportedProgramPass
     dependency graph (schema "enzymexla.exported-graph/1", ExportedGraph.h):
     its regions with their prices and modules, its collectives with their
     decoded groups and the planner's chains, and the edges the overlap
-    timeline reads. A simulator trace writer reads it. The report is the
-    same with or without it.
+    timeline reads. A simulator trace writer reads it.
+
+    With modules, it writes each distinct region's module to that directory
+    as <module id>.mlir (ExportedModules.h): the @kernel the backend priced,
+    without the optimization barriers that start it and annotated with each
+    op's latency, in the calibration harness's kernel form, listed in
+    manifest.jsonl. Regions share a module by modules-key: pricing, the
+    scorer's normalized pricing key, or text, the exact module. Without
+    normalize-offsets the pricing key is the text key.
+
+    The report is the same with or without the graph and modules.
 
     Output paths: an empty report, or report=-, prints the report to stdout;
     graph=- prints the graph to stdout, so the report then needs a path, and
@@ -1332,7 +1341,13 @@ def ScoreExportedProgramPass
            "constant values); false shares them only among equal texts">,
     Option<"graph", "graph", "std::string", "\"\"",
            "Path of the program's dependency graph (JSON); '-' prints it to "
-           "stdout, and empty writes none">
+           "stdout, and empty writes none">,
+    Option<"modules", "modules", "std::string", "\"\"",
+           "Directory to write each distinct region's module to, with "
+           "manifest.jsonl; empty writes none">,
+    Option<"modulesKey", "modules-key", "std::string", "\"pricing\"",
+           "What makes two regions one module: `pricing`, the scorer's "
+           "normalized pricing key, or `text`, the exact module">
   ];
 }
 

@@ -363,6 +363,7 @@ llvm::json::Array modulesJson(const ExportedProgram &program) {
     array.push_back(llvm::json::Object{
         {"id", module.id},
         {"key", toString(program.modules.key)},
+        {"text_hash", module.textHash},
         {"representative", (int64_t)module.representative},
         {"regions", (int64_t)module.regions},
         {"price_ns", program.cut.regions[module.representative].latency}});
@@ -419,7 +420,7 @@ LogicalResult writeExportedGraph(const ExportedProgram &program, StringRef path,
     return errorAt->emitError()
            << "can't write the graph to " << path << ": " << error.message();
   printGraph(os, members);
-  return success();
+  return closeChecked(os, "graph", path, errorAt);
 }
 
 } // namespace mlir::enzyme::distributed
