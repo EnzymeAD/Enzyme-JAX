@@ -2944,6 +2944,37 @@ def PrintExplorePass
   ];
 }
 
+def PrintHloCollectivesPass
+    : Pass<"distributed-print-hlo-collectives", "::mlir::ModuleOp"> {
+  let summary = "Debug pass: reports each StableHLO collective decoded onto "
+                "the mesh's digits and priced through the planner.";
+  let description = [{
+    Decodes every StableHLO communication op in the module on the unique
+    physical mesh, as the exported-program scoring prices it
+    (HloCollectiveDecoding.h), and reports one remark per op:
+
+      <kind> groups <n> digits [(axis, stride, extent) ...][ irregular]
+          bytes <b> latency <ns> steps [<kind> axis<a>.x<extent> <ns>, ...]
+
+    With check-summaries, it checks the decoder against what the search's
+    own lowering priced, on a lowered module before export: each permute
+    carrying a `distributed.communication` summary must decode to the same
+    price as its summary, and every other collective, which the lowering
+    emits one plan step at a time, must decode to one regular step of its
+    own kind on one physical axis. A disagreement is an error on the op;
+    otherwise a remark on the module counts the ops checked. The program is
+    left unchanged.
+  }];
+  let dependentDialects = [
+    "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect"
+  ];
+  let options = [
+    Option<"checkSummaries", "check-summaries", "bool", "false",
+           "Check the decoder against the lowering's summaries and steps "
+           "instead of printing each op">
+  ];
+}
+
 def PrintPrimitiveFootprintsPass
     : Pass<"distributed-print-primitive-footprints", "::mlir::ModuleOp"> {
   let summary = "Test pass: prints the closed-form footprint of one primitive "

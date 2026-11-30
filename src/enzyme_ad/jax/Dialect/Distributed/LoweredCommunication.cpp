@@ -61,12 +61,6 @@ int64_t getStaticBytes(Type type) {
   return (int64_t)*bytes;
 }
 
-// The value of `digit` within `coordinate`, a device's coordinate on the
-// digit's physical axis.
-int64_t digitValue(int64_t coordinate, const MeshDigit &digit) {
-  return (coordinate / digit.stride) % digit.extent;
-}
-
 void printDigit(llvm::raw_ostream &os, const MeshDigit &digit) {
   os << "(" << digit.axis << ", " << digit.stride << ", " << digit.extent
      << ")";
@@ -85,14 +79,6 @@ std::string describe(StringRef kind, TypeRange operandTypes,
   });
   os << ", bytes " << summary.bytesIn << " -> " << summary.bytesOut;
   return text;
-}
-
-// Per physical axis, each device's coordinate on it.
-SmallVector<int64_t> decodeAxes(int64_t device,
-                                ArrayRef<PhysicalCommAxisType> axes) {
-  return llvm::map_to_vector(axes, [&](PhysicalCommAxisType axis) {
-    return (device / (int64_t)axis.getIdStride()) % (int64_t)axis.getExtent();
-  });
 }
 
 int64_t encodeAxes(ArrayRef<int64_t> coordinates,
@@ -138,6 +124,17 @@ DenseIntElementsAttr makePairs(MLIRContext *context, ArrayRef<int64_t> pairs) {
 }
 
 } // namespace
+
+int64_t digitValue(int64_t coordinate, const MeshDigit &digit) {
+  return (coordinate / digit.stride) % digit.extent;
+}
+
+SmallVector<int64_t> decodeAxes(int64_t device,
+                                ArrayRef<PhysicalCommAxisType> axes) {
+  return llvm::map_to_vector(axes, [&](PhysicalCommAxisType axis) {
+    return (device / (int64_t)axis.getIdStride()) % (int64_t)axis.getExtent();
+  });
+}
 
 void writeCommunicationSummary(Operation *op,
                                const CommunicationSummary &summary) {

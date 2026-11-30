@@ -1,0 +1,364 @@
+#include "src/enzyme_ad/jax/Passes/Distributed/HloCollectiveDecoding.h"
+
+#include "src/enzyme_ad/jax/Dialect/Distributed/ComputeCost.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/LoweredCommunication.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/NormalizedCollective.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
+
+#include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "stablehlo/dialect/StablehloOps.h"
+#include "llvm/ADT/STLExtras.h"
+
+#include <map>
+#include <numeric>
+#include <set>
+
+namespace mlir::enzyme::distributed {
+
+namespace {
+
+// The per-device bytes of `values`, which communication ops hold at static
+// shapes (the verifier and the scoring pass's preparation guarantee it).
+int64_t bytesOf(TypeRange types) {
+  int64_t bytes = 0;
+  for (Type type : types) {
+    std::optional<double> size = staticTensorBytes(type);
+    assert(size && "communication moves static tensors");
+    bytes += static_cast<int64_t>(*size);
+  }
+  return bytes;
+}
+
+// The greatest common divisor of the element widths of `types`, so a variadic
+// op's summed payload is a whole number of elements.
+int64_t commonElementBytes(TypeRange types) {
+  int64_t common = 0;
+  for (Type type : types)
+    common = std::gcd(common,
+                      elementBytesOf(cast<ShapedType>(type).getElementType()));
+  return common ? common : 1;
+}
+
+// The replica groups of `op` as device-id lists (see the header's mode
+// table), with -1 padding dropped.
+SmallVector<SmallVector<int64_t>> deviceGroups(DenseIntElementsAttr groups,
+                                               bool hasChannel,
+                                               bool globalDeviceIds,
+                                               int64_t deviceCount) {
+  SmallVector<int64_t> everyDevice =
+      llvm::to_vector(llvm::seq<int64_t>(0, deviceCount));
+  if (!hasChannel)
+    return llvm::map_to_vector(everyDevice, [](int64_t device) {
+      return SmallVector<int64_t>{device};
+    });
+  if (!globalDeviceIds || !groups || groups.empty())
+    return {everyDevice};
+  auto type = cast<RankedTensorType>(groups.getType());
+  int64_t width =
+      type.getRank() == 2 ? type.getDimSize(1) : type.getNumElements();
+  SmallVector<int64_t> ids(groups.getValues<int64_t>());
+  SmallVector<SmallVector<int64_t>> result;
+  for (size_t start = 0; start < ids.size(); start += width) {
+    SmallVector<int64_t> &group = result.emplace_back();
+    for (int64_t id : ArrayRef(ids).slice(start, width))
+      if (id >= 0)
+        group.push_back(id);
+  }
+  return result;
+}
+
+// The normal form of a collective of `kind` over the digits of a regular
+// group: each digit one mesh atom with the roles the header lists. Tile
+// atoms are listed only where a mesh atom names them: the local relabelings
+// of the rest move nothing.
+NormalizedCollective groupForm(StringRef kind, ArrayRef<MeshDigit> digits,
+                               int64_t payloadBytes, int64_t elementBytes,
+                               int64_t inputDim, int64_t outputDim) {
+  NormalizedCollective form;
+  form.payloadBytes = payloadBytes;
+  form.elementBytes = elementBytes;
+  bool reduces = kind == "all_reduce" || kind == "reduce_scatter";
+  form.reductionKind = reduces ? ReductionKind::Add : ReductionKind::None;
+  std::map<size_t, size_t> atomsOnAxis;
+  for (auto [position, digit] : llvm::enumerate(digits)) {
+    size_t index = position;
+    MeshAtom atom{digit.axis,
+                  atomsOnAxis[digit.axis]++,
+                  static_cast<uint64_t>(digit.extent),
+                  static_cast<uint64_t>(digit.stride),
+                  {AtomRole::Replicate},
+                  {AtomRole::Replicate}};
+    AtomLabel self{AtomSpace::Mesh, atom.axis, atom.atom};
+    auto gatherInto = [&](MeshAtomRole &role) {
+      role = {AtomRole::Tile, {AtomSpace::OutTile, (size_t)outputDim, index}};
+      form.tileAtoms.push_back(
+          {false, (size_t)outputDim, index, atom.extent, self, std::nullopt});
+    };
+    auto scatterFrom = [&](MeshAtomRole &role) {
+      role = {AtomRole::Tile, {AtomSpace::InTile, (size_t)inputDim, index}};
+      form.tileAtoms.push_back(
+          {true, (size_t)inputDim, index, atom.extent, self, std::nullopt});
+    };
+    if (reduces)
+      atom.in = {AtomRole::Reduced};
+    if (kind == "all_gather" || kind == "all_to_all")
+      gatherInto(atom.in);
+    if (kind == "reduce_scatter" || kind == "all_to_all")
+      scatterFrom(atom.out);
+    form.meshAtoms.push_back(atom);
+  }
+  // Input tile atoms first, as NormalizedCollective orders them.
+  llvm::stable_sort(form.tileAtoms, [](const TileAtom &a, const TileAtom &b) {
+    return a.isInput > b.isInput;
+  });
+  return form;
+}
+
+// One footprint of `kind` over a group of `size` devices treated as one atom
+// of the slowest of `axes`: the price of an irregular group.
+PrimitiveStep irregularStep(StringRef kind, ArrayRef<size_t> axes,
+                            uint64_t size, int64_t payload,
+                            const MeshCostParams &params) {
+  assert(!axes.empty() && "a group of distinct devices varies on some axis");
+  auto footprintOn = [&](size_t axis) {
+    std::vector<StepAtom> atoms{{axis, 0, size, 1}};
+    if (kind == "all_reduce")
+      return allReduceFootprint(atoms, payload, params);
+    if (kind == "reduce_scatter")
+      return reduceScatterFootprint(atoms, payload, params);
+    if (kind == "all_gather")
+      return allGatherFootprint(atoms, payload, params);
+    assert(kind == "all_to_all" && "a grouped collective kind");
+    return allToAllFootprint(atoms, payload, params);
+  };
+  // The slowest axis for this footprint, its rounds and its bandwidth both
+  // counted.
+  PrimitiveStep slowest = footprintOn(axes.front());
+  for (size_t axis : axes.drop_front()) {
+    PrimitiveStep step = footprintOn(axis);
+    if (step.isolatedDuration() > slowest.isolatedDuration())
+      slowest = std::move(step);
+  }
+  return slowest;
+}
+
+// The permute's pairs as a summary: per physical axis whose coordinate
+// changes for some pair, the axis as one digit, with the share of the mesh's
+// devices whose coordinate on it changes.
+CommunicationSummary permuteSummary(stablehlo::CollectivePermuteOp permute,
+                                    ArrayRef<PhysicalCommAxisType> axes,
+                                    int64_t deviceCount) {
+  SmallVector<int64_t> pairs(
+      permute.getSourceTargetPairs().getValues<int64_t>());
+  SmallVector<int64_t> changes(axes.size(), 0);
+  for (size_t index = 0; index + 1 < pairs.size(); index += 2) {
+    SmallVector<int64_t> from = decodeAxes(pairs[index], axes);
+    SmallVector<int64_t> to = decodeAxes(pairs[index + 1], axes);
+    for (size_t axis = 0; axis < axes.size(); ++axis)
+      changes[axis] += from[axis] != to[axis];
+  }
+  CommunicationSummary summary{PrimitiveKind::Permute, {}, 0, 0};
+  for (auto [axis, count] : llvm::enumerate(changes))
+    if (count)
+      summary.digits.push_back(
+          {MeshDigit{axis, 1, (int64_t)axes[axis].getExtent()},
+           (double)count / deviceCount});
+  summary.bytesIn = bytesOf(permute->getOperandTypes());
+  summary.bytesOut = bytesOf(permute->getResultTypes());
+  return summary;
+}
+
+// Sets `decoded`'s chain and latency to `steps`.
+void setChain(DecodedCommunication &decoded, std::vector<PrimitiveStep> steps) {
+  decoded.latency = 0;
+  for (const PrimitiveStep &step : steps)
+    decoded.latency += step.isolatedDuration();
+  decoded.steps = std::move(steps);
+}
+
+} // namespace
+
+DecodedGroup decodeGroup(ArrayRef<int64_t> group,
+                         ArrayRef<PhysicalCommAxisType> axes) {
+  DecodedGroup decoded;
+  decoded.devices.assign(group.begin(), group.end());
+  SmallVector<std::set<int64_t>> coordinates(axes.size());
+  for (int64_t device : group)
+    for (auto [axis, coordinate] : llvm::enumerate(decodeAxes(device, axes)))
+      coordinates[axis].insert(coordinate);
+
+  int64_t product = 1;
+  for (auto [axis, values] : llvm::enumerate(coordinates)) {
+    if (values.size() < 2)
+      continue;
+    decoded.axes.push_back(axis);
+    SmallVector<int64_t> sorted(values.begin(), values.end());
+    int64_t base = sorted.front();
+    int64_t stride = sorted[1] - base;
+    int64_t extent = sorted.size();
+    int64_t axisExtent = axes[axis].getExtent();
+    bool progression = llvm::all_of(llvm::enumerate(sorted), [&](auto entry) {
+      return entry.value() == base + (int64_t)entry.index() * stride;
+    });
+    // On a digit boundary: the digit's own value at `base` is 0.
+    if (!progression || axisExtent % (stride * extent) ||
+        (base / stride) % extent)
+      decoded.regular = false;
+    decoded.digits.push_back({axis, stride, extent});
+    product *= extent;
+  }
+  std::set<int64_t> distinct(group.begin(), group.end());
+  if (product != (int64_t)group.size() || distinct.size() != group.size())
+    decoded.regular = false;
+  if (!decoded.regular)
+    decoded.digits.clear();
+  return decoded;
+}
+
+FailureOr<DecodedCommunication>
+decodeHloCommunication(Operation *op, PhysicalMeshOp mesh,
+                       const MeshCostParams &params) {
+  // The program comes from any partitioner, so its numbering is checked
+  // against the mesh here.
+  auto module = op->getParentOfType<ModuleOp>();
+  if (auto replicas = module->getAttrOfType<IntegerAttr>("mhlo.num_replicas"))
+    if (replicas.getInt() != 1)
+      return op->emitError()
+             << "exported-program scoring reads ids as partition ids, which "
+                "needs one replica, not "
+             << replicas.getInt();
+  SmallVector<PhysicalCommAxisType> axes = getPhysicalAxes(mesh);
+  int64_t deviceCount = getDenseDeviceCount(axes);
+  if (auto partitions =
+          module->getAttrOfType<IntegerAttr>("mhlo.num_partitions"))
+    if (partitions.getInt() != deviceCount)
+      return op->emitError()
+             << "the program has " << partitions.getInt()
+             << " partitions but the mesh has " << deviceCount << " devices";
+  auto outsideMesh = [&](ArrayRef<int64_t> ids) {
+    return llvm::find_if(
+        ids, [&](int64_t id) { return id < 0 || id >= deviceCount; });
+  };
+  DecodedCommunication decoded;
+  StringRef name = op->getName().getStringRef();
+  name.consume_front("stablehlo.");
+  decoded.kind = name.str();
+  decoded.bytes = bytesOf(op->getOperandTypes());
+
+  if (auto permute = dyn_cast<stablehlo::CollectivePermuteOp>(op)) {
+    // Without a channel the pairs name replicas, and with one replica each
+    // partition keeps its own data.
+    if (!permute.getChannelHandleAttr()) {
+      decoded.summary =
+          CommunicationSummary{PrimitiveKind::Permute,
+                               {},
+                               decoded.bytes,
+                               bytesOf(permute->getResultTypes())};
+      return decoded;
+    }
+    SmallVector<int64_t> pairs(
+        permute.getSourceTargetPairs().getValues<int64_t>());
+    if (const int64_t *id = outsideMesh(pairs); id != pairs.end())
+      return op->emitError() << "device id " << *id << " is outside the mesh's "
+                             << deviceCount << " devices";
+    decoded.summary = permuteSummary(permute, axes, deviceCount);
+    for (const CrossedDigit &crossed : decoded.summary->digits)
+      decoded.digits.push_back(crossed.digit);
+    if (!decoded.digits.empty())
+      setChain(decoded, {priceCommunication(*decoded.summary, params)});
+    return decoded;
+  }
+
+  // The replica-group fields and tile dimensions of each grouped kind.
+  DenseIntElementsAttr groups;
+  bool hasChannel, globalDeviceIds = false;
+  int64_t inputDim = 0, outputDim = 0;
+  if (auto allReduce = dyn_cast<stablehlo::AllReduceOp>(op)) {
+    groups = cast<DenseIntElementsAttr>(allReduce.getReplicaGroupsAttr());
+    hasChannel = (bool)allReduce.getChannelHandleAttr();
+    globalDeviceIds = allReduce.getUseGlobalDeviceIds();
+  } else if (auto gather = dyn_cast<stablehlo::AllGatherOp>(op)) {
+    groups = cast<DenseIntElementsAttr>(gather.getReplicaGroupsAttr());
+    hasChannel = (bool)gather.getChannelHandleAttr();
+    globalDeviceIds = gather.getUseGlobalDeviceIds();
+    outputDim = gather.getAllGatherDim();
+  } else if (auto scatter = dyn_cast<stablehlo::ReduceScatterOp>(op)) {
+    groups = cast<DenseIntElementsAttr>(scatter.getReplicaGroupsAttr());
+    hasChannel = (bool)scatter.getChannelHandleAttr();
+    globalDeviceIds = scatter.getUseGlobalDeviceIds();
+    inputDim = scatter.getScatterDimension();
+  } else if (auto allToAll = dyn_cast<stablehlo::AllToAllOp>(op)) {
+    groups = cast<DenseIntElementsAttr>(allToAll.getReplicaGroupsAttr());
+    // all_to_all has no use_global_device_ids: with a channel its groups
+    // list partition ids.
+    hasChannel = (bool)allToAll.getChannelHandleAttr();
+    globalDeviceIds = true;
+    inputDim = allToAll.getSplitDimension();
+    outputDim = allToAll.getConcatDimension();
+  } else {
+    return op->emitError() << "exported-program scoring has no normal form for "
+                           << op->getName();
+  }
+
+  int64_t elementBytes = commonElementBytes(op->getOperandTypes());
+  for (ArrayRef<int64_t> group :
+       deviceGroups(groups, hasChannel, globalDeviceIds, deviceCount)) {
+    if (const int64_t *id = outsideMesh(group); id != group.end())
+      return op->emitError() << "device id " << *id << " is outside the mesh's "
+                             << deviceCount << " devices";
+    decoded.groups.push_back(decodeGroup(group, axes));
+  }
+
+  // Each distinct digit set is priced once; the op takes the slowest.
+  std::optional<int64_t> slowest;
+  std::set<std::pair<std::vector<int64_t>, bool>> priced;
+  for (const DecodedGroup &group : decoded.groups) {
+    if (group.devices.size() < 2)
+      continue;
+    std::vector<int64_t> signature;
+    for (const MeshDigit &digit : group.digits)
+      llvm::append_range(
+          signature,
+          ArrayRef<int64_t>{(int64_t)digit.axis, digit.stride, digit.extent});
+    for (size_t axis : group.axes)
+      signature.push_back(-1 - (int64_t)axis);
+    signature.push_back(group.devices.size());
+    if (!priced.insert({signature, group.regular}).second)
+      continue;
+
+    std::vector<PrimitiveStep> steps;
+    if (group.regular) {
+      NormalizedCollective form =
+          groupForm(decoded.kind, group.digits, decoded.bytes, elementBytes,
+                    inputDim, outputDim);
+      bool cached;
+      CostCache::CollectiveEntry entry =
+          priceNormalized(form, params, op->getContext(), cached);
+      // Each digit takes one plain role, which the planner can always plan
+      // when the extents divide what moves. StableHLO's verifier makes
+      // reduce_scatter's and all_to_all's shapes divide by their group width
+      // and rejects padded groups for them; all_gather and all_reduce need no
+      // division.
+      assert(entry.cost && "a regular group's collective can be planned");
+      steps = *entry.steps;
+    } else {
+      steps.push_back(irregularStep(decoded.kind, group.axes,
+                                    group.devices.size(), decoded.bytes,
+                                    params));
+    }
+    int64_t latency = 0;
+    for (const PrimitiveStep &step : steps)
+      latency += step.isolatedDuration();
+    if (slowest && latency <= *slowest)
+      continue;
+    slowest = latency;
+    decoded.digits = group.digits;
+    decoded.irregular = !group.regular;
+    setChain(decoded, std::move(steps));
+  }
+  return decoded;
+}
+
+} // namespace mlir::enzyme::distributed

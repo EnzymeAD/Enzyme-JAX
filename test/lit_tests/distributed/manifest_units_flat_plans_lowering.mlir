@@ -1,5 +1,6 @@
 // RUN: enzymexlamlir-opt --verify-each --distributed-manifest-units="flat-plan=6:-,-,-,-" --distributed-search-lowering-pipeline %s | FileCheck %s --check-prefix=DECLINE --implicit-check-not=distributed.Term --implicit-check-not=distributed.DistributedKernel --implicit-check-not=distributed.Collective
 // RUN: enzymexlamlir-opt --verify-each --distributed-manifest-units="flat-plan=2:2,3,4,5;6:-,-,-,-" --distributed-search-lowering-pipeline %s | FileCheck %s --check-prefix=GATHER --implicit-check-not=distributed.Term --implicit-check-not=distributed.DistributedKernel --implicit-check-not=distributed.Collective
+// RUN: enzymexlamlir-opt --distributed-manifest-units="flat-plan=2:2,3,4,5;6:-,-,-,-" --distributed-search-lowering-pipeline --distributed-print-hlo-collectives=check-summaries %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SUMMARIES --implicit-check-not=error
 
 // Given flat plans lowered per device by the search's lowering pipeline, whose
 // own manifest pass then finds no unit: a 64-point fft on the 16-device mesh
@@ -26,6 +27,11 @@
 // GATHER: stablehlo.fft %{{.*}}, type = FFT, length = [16]
 // GATHER: stablehlo.dynamic_slice
 // GATHER: return
+
+// The same lowering read back by the exported-program decoder: each lowered
+// collective of the gathering plan decodes to one step of its own kind on
+// one physical axis, the step its plan emitted.
+// SUMMARIES: remark: check-summaries: 0 permutes agree with their summaries, 2 collectives decode to one step of their kind
 
 !p0 = !distributed.physical_comm_axis<4, 4>
 !p1 = !distributed.physical_comm_axis<4, 1>

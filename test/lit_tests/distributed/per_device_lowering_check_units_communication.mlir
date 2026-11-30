@@ -1,5 +1,6 @@
 // RUN: enzymexlamlir-opt --verify-each --distributed-manifest-units="unit-plans=sparse unit-budget-doublings=0 record-unit-entries=true" --refine-partitioning-slots --distributed-per-device-lowering=check-lowered-units=true --mlir-pass-statistics --mlir-pass-statistics-display=list %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CHECKED --implicit-check-not=error
 // RUN: enzymexlamlir-opt --verify-each --distributed-search-lowering-pipeline="unit-plans=sparse unit-budget-doublings=0 check-lowered-units=true" --distributed-to-stablehlo %s 2>&1 | FileCheck %s --check-prefix=PIPELINE --implicit-check-not=error --implicit-check-not=distributed.communication
+// RUN: enzymexlamlir-opt --distributed-search-lowering-pipeline="unit-plans=sparse unit-budget-doublings=0" --distributed-print-hlo-collectives=check-summaries %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SUMMARIES --implicit-check-not=error
 
 // check-lowered-units compares a term's communication pieces with the priced
 // ones by their form, and checks each lowered communication op's device ids
@@ -9,6 +10,8 @@
 // - The CHECKED run: the manifest prices and records each unit's entry.
 // - The PIPELINE run: the lowering pipeline runs the same check, and the
 //   export keeps the permutes and drops their summaries.
+// - The SUMMARIES run: the exported-program decoder reads each lowered
+//   permute's ids and prices it as its summary does.
 
 // Two test_shift units in a row, each with the top digit of its data on the
 // mesh's one axis: each term cuts at its permute, and the module's two
@@ -23,6 +26,7 @@
 // PIPELINE: "stablehlo.collective_permute"
 // PIPELINE-NOT: handle = [[FIRST]],
 // PIPELINE-SAME: source_target_pairs
+// SUMMARIES: remark: check-summaries: 2 permutes agree with their summaries, 0 collectives decode to one step of their kind
 module {
   distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
   %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>

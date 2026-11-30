@@ -46,6 +46,14 @@ LogicalResult verifyCommunicationAttribute(Operation *op, Attribute value);
 // Whether `op` is a StableHLO op that moves data between devices.
 bool isHloCommunication(Operation *op);
 
+// The value of `digit` within `coordinate`, a device's coordinate on the
+// digit's physical axis.
+int64_t digitValue(int64_t coordinate, const MeshDigit &digit);
+
+// Per physical axis of `axes`, the coordinate of `device` on it.
+SmallVector<int64_t> decodeAxes(int64_t device,
+                                ArrayRef<PhysicalCommAxisType> axes);
+
 // What a communication op costs, as one line: its op name, operand and result
 // types, and summary. Device ids and the channel are left out, so a priced
 // op (without ids) and its lowering (with them) describe alike.
