@@ -1299,15 +1299,20 @@ def ScoreExportedProgramPass
         program order), each collective's chain running in the background
         from its supplier's finish, as an asynchronous-collective scheduler
         would run it;
-      - the serial sum, regions and collectives with nothing overlapped;
+      - the serial sum: regions and collectives with nothing overlapped;
       - compute by op class, and collectives grouped by kind, digits and
-        bytes with their serial and exposed time;
+        bytes with their serial and exposed time (the part that delays
+        compute);
       - the top regions by time times multiplicity, and the backend's
-        invocations and cache hits. With reference-seconds it also
-    gives the heavy tier the regions would take: a region is big-ticket when
-    its latency times the number of regions sharing its price reaches
-    heavy-share times the reference, and each big-ticket price is one heavy
-    invocation. Every region is still priced by the mesh's backend.
+        invocations and cache hits;
+      - peak memory per device, with and without donating the arguments the
+        program returns updated, against the mesh's device_memory_capacity.
+        Whether a peak fits is reported and never enforced;
+      - with reference-seconds, the heavy tier the regions would take: a
+        region is big-ticket when its latency times the number of regions
+        sharing its price reaches heavy-share times the reference, and each
+        big-ticket price is one heavy invocation. Every region is still
+        priced by the mesh's backend.
 
     With reference-only the pass reports only the reference: the roofline
     time of the entry's ops (the frontend program, unsharded) over the mesh's

@@ -2,6 +2,17 @@
 // per-device StableHLO under the search's own cost model, so every
 // partitioner's program is scored by one model. See the pass's description in
 // Passes.td for what it reads and reports.
+//
+// The pipeline:
+//  - prepare and diagnoseUnpriceable make a copy of the entry that can be
+//    priced;
+//  - scoreEntry cuts it into regions (ExportedRegions.h), prices them, and
+//    decodes each collective (HloCollectiveDecoding.h);
+//  - rollOut times the regions and collectives together on the search's
+//    machine model, giving the overlap numbers: the makespan, the time
+//    communication is hidden under compute, and the part of it that delays
+//    compute (exposed);
+//  - peakMemory gives the per-device memory numbers.
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/ComputeCost.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweredCommunication.h"
@@ -12,6 +23,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsMemory.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 
@@ -461,6 +473,157 @@ llvm::json::Object heavyJson(const Score &score, double share,
       {"coverage", score.compute > 0 ? covered / score.compute : 0.0}};
 }
 
+// Peak memory per device, by the plan search's memory rules applied to exact
+// local types (LnsMemory.h). The points are the regions in canonical order:
+//  - an argument is held at every point;
+//  - a region's output is held from its region to its last reader;
+//  - a collective's output is a new buffer, held from the point it is issued
+//    at (its latest producing region's) to its last reader;
+//  - a value the entry returns is read at the last point.
+// With donation, an argument the program returns updated shares its buffer
+// with that result: the buffer is held at every point, as the argument's and
+// then the result's, and the result adds nothing. No workload marks donation,
+// so each result is paired with the first unmatched argument of its type,
+// which pairs a training step's parameters and optimizer state with their
+// updates whatever else (a loss, a batch) sits between them.
+struct Memory {
+  double peak = 0;
+  double peakDonated = 0;
+  // The region at the fullest point without donation.
+  unsigned peakRegion = 0;
+  double arguments = 0;
+  double results = 0;
+  double donatedArguments = 0;
+  std::optional<uint64_t> capacity;
+};
+
+// Per argument of `entry`, the result it is donated to, if any.
+SmallVector<std::optional<unsigned>> donations(func::FuncOp entry) {
+  ArrayRef<Type> arguments = entry.getArgumentTypes();
+  SmallVector<std::optional<unsigned>> donated(arguments.size());
+  for (auto [result, type] : llvm::enumerate(entry.getResultTypes()))
+    for (size_t argument = 0; argument < arguments.size(); ++argument)
+      if (!donated[argument] && arguments[argument] == type) {
+        donated[argument] = result;
+        break;
+      }
+  return donated;
+}
+
+Memory peakMemory(const Score &score, func::FuncOp entry,
+                  std::optional<uint64_t> capacity) {
+  const RegionCut &cut = score.cut;
+  unsigned last = cut.regions.empty() ? 0 : cut.regions.size() - 1;
+  Block &body = entry.getBody().front();
+  Operation *terminator = body.getTerminator();
+
+  // The point each collective is issued at: after its latest producer.
+  DenseMap<Operation *, unsigned> issuedAt;
+  auto pointOf = [&](Operation *op) -> unsigned {
+    if (auto it = cut.regionOf.find(op); it != cut.regionOf.end())
+      return it->second;
+    if (auto it = issuedAt.find(op); it != issuedAt.end())
+      return it->second;
+    return 0;
+  };
+  for (const ScoredCollective &collective : score.collectives) {
+    unsigned point = 0;
+    for (Value operand : collective.op->getOperands())
+      if (Operation *producer = operand.getDefiningOp())
+        point = std::max(point, pointOf(producer));
+    issuedAt[collective.op] = point;
+  }
+  auto lastReader = [&](Value value) {
+    unsigned point = 0;
+    for (Operation *user : value.getUsers()) {
+      Operation *op = body.findAncestorOpInBlock(*user);
+      point = std::max(point, op == terminator ? last : pointOf(op));
+    }
+    return point;
+  };
+
+  Memory memory;
+  memory.capacity = capacity;
+  // Bytes held over [first, last] points, as a difference array.
+  SmallVector<double> plain(last + 2, 0), donated(last + 2, 0);
+  auto hold = [](SmallVector<double> &held, double bytes, unsigned first,
+                 unsigned to) {
+    held[first] += bytes;
+    held[to + 1] -= bytes;
+  };
+  auto bytesOf = [](Value value) {
+    return staticTensorBytes(value.getType()).value_or(0);
+  };
+
+  SmallVector<std::optional<unsigned>> donatedTo = donations(entry);
+  DenseSet<unsigned> donatedResults;
+  for (auto [index, argument] : llvm::enumerate(entry.getArguments())) {
+    double bytes = bytesOf(argument);
+    memory.arguments += bytes;
+    hold(plain, bytes, 0, last);
+    hold(donated, bytes, 0, last);
+    if (donatedTo[index]) {
+      memory.donatedArguments += bytes;
+      donatedResults.insert(*donatedTo[index]);
+    }
+  }
+  for (Value result : terminator->getOperands())
+    memory.results += bytesOf(result);
+
+  // A value returned in a donated argument's buffer adds nothing there.
+  auto donatedValue = [&](Value value) {
+    return llvm::any_of(terminator->getOpOperands(), [&](OpOperand &use) {
+      return use.get() == value &&
+             donatedResults.contains(use.getOperandNumber());
+    });
+  };
+  auto holdValue = [&](Value value, unsigned first) {
+    double bytes = bytesOf(value);
+    unsigned to = std::max(first, lastReader(value));
+    hold(plain, bytes, first, to);
+    if (!donatedValue(value))
+      hold(donated, bytes, first, to);
+  };
+  for (auto [index, region] : llvm::enumerate(cut.regions))
+    for (Value output : region.outputs)
+      holdValue(output, index);
+  for (const ScoredCollective &collective : score.collectives)
+    for (Value result : collective.op->getResults())
+      holdValue(result, issuedAt.lookup(collective.op));
+
+  double held = 0, heldDonated = 0;
+  for (unsigned point = 0; point <= last; ++point) {
+    held += plain[point];
+    heldDonated += donated[point];
+    if (held > memory.peak) {
+      memory.peak = held;
+      memory.peakRegion = point;
+    }
+    memory.peakDonated = std::max(memory.peakDonated, heldDonated);
+  }
+  return memory;
+}
+
+llvm::json::Object memoryJson(const Memory &memory) {
+  auto fits = [&](double peak) -> llvm::json::Value {
+    if (!memory.capacity)
+      return nullptr;
+    return lns::memoryOverflow({peak}, *memory.capacity) == 0;
+  };
+  return llvm::json::Object{
+      {"peak", memory.peak},
+      {"peak_region", (int64_t)memory.peakRegion},
+      {"peak_donated", memory.peakDonated},
+      {"capacity", memory.capacity
+                       ? llvm::json::Value((int64_t)*memory.capacity)
+                       : llvm::json::Value(nullptr)},
+      {"fits", fits(memory.peak)},
+      {"fits_donated", fits(memory.peakDonated)},
+      {"arguments", memory.arguments},
+      {"donated_arguments", memory.donatedArguments},
+      {"results", memory.results}};
+}
+
 // Writes `report` to `path`, or to stdout when it is empty.
 LogicalResult writeReport(const llvm::json::Value &report, StringRef path,
                           Operation *errorAt) {
@@ -525,12 +688,13 @@ struct ScoreExportedProgramPass
     FailureOr<Score> score = scoreEntry(copied, *setup, devices);
     if (failed(score))
       return signalPassFailure();
-    FailureOr<Overlap> overlap =
-        rollOut(*score, lns::Machine::build(setup->mesh, {}), module);
+    lns::Machine machine = lns::Machine::build(setup->mesh, {});
+    FailureOr<Overlap> overlap = rollOut(*score, machine, module);
     if (failed(overlap))
       return signalPassFailure();
-    if (failed(writeReport(reportJson(*score, *overlap, copied), this->report,
-                           module)))
+    Memory memory = peakMemory(*score, copied, machine.capacity);
+    if (failed(writeReport(reportJson(*score, *overlap, memory, copied),
+                           this->report, module)))
       signalPassFailure();
   }
 
@@ -579,7 +743,7 @@ private:
   }
 
   llvm::json::Value reportJson(const Score &score, const Overlap &overlap,
-                               func::FuncOp copied) {
+                               const Memory &memory, func::FuncOp copied) {
     size_t irregular =
         llvm::count_if(score.collectives, [](const ScoredCollective &c) {
           return c.decoded.irregular;
@@ -612,6 +776,7 @@ private:
              {"exposed_communication", seconds(overlap.exposed)},
              {"idle", seconds(overlap.makespan - overlap.compute)}}},
         {"collectives", collectivesJson(score, overlap)},
+        {"memory", memoryJson(memory)},
         {"top", topJson(score, top)},
         {"backend",
          llvm::json::Object{
