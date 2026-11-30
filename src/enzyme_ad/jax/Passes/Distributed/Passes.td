@@ -1277,7 +1277,10 @@ def ScoreExportedProgramPass
         chain running in the background from where the program issues it,
         once its operands have arrived, until the region at or after its
         first receive waits for it;
-      - the serial sum: regions and collectives with nothing overlapped;
+      - the serial sum: the timeline's regions and collectives each timed
+        alone, with nothing overlapped, so it bounds the makespan. A
+        collective's time alone includes its traffic through the memory
+        channel, which its planned price leaves out;
       - compute by op class, and collectives grouped by kind, digits and
         bytes with their serial and exposed time (the part that delays
         compute);

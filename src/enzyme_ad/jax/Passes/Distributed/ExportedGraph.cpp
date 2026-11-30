@@ -319,6 +319,7 @@ private:
         {"issued_after", before ? llvm::json::Value(regionNodes[before - 1])
                                 : llvm::json::Value(nullptr)},
         {"scorer_ns", decoded.latency},
+        {"alone_ns", collective.alone},
         {"location", locationText(op->getLoc())}};
     if (auto permute = dyn_cast<stablehlo::CollectivePermuteOp>(op)) {
       SmallVector<int64_t> flat(

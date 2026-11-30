@@ -215,3 +215,25 @@ func.func @main(%x: tensor<4096xf32>) -> tensor<4096xf32> {
   %b = stablehlo.exponential %p : tensor<4096xf32>
   return %b : tensor<4096xf32>
 }
+
+// -----
+
+// The serial time bounds the overlap even when the memory channel, as slow as
+// the link here, slows the collective beyond its planned price: an exposed
+// collective with nothing beside it to overlap gives overlap = serial.
+// CHECK-LABEL: {{^[{]$}}
+// CHECK:      "time": {
+// CHECK-NEXT:   "overlap": [[TIME:[0-9.e-]+]],
+// CHECK-NEXT:   "serial": [[TIME]]
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9], axis_latencies = [1.0e-6], launch_latency = 5.0e-6, device_flops = 1.0e9, device_mem_bandwidth = 1.0e9}
+
+func.func @main(%x: tensor<4096xf32>) -> tensor<4096xf32> {
+  %a = stablehlo.negate %x : tensor<4096xf32>
+  %r = "stablehlo.all_reduce"(%a) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 0>, replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>, use_global_device_ids}> ({
+  ^bb0(%l: tensor<f32>, %m: tensor<f32>):
+    %s = stablehlo.add %l, %m : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<4096xf32>) -> tensor<4096xf32>
+  %b = stablehlo.exponential %r : tensor<4096xf32>
+  return %b : tensor<4096xf32>
+}

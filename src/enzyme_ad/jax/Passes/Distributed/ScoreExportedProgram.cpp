@@ -139,13 +139,17 @@ struct Score {
   RegionPricingStats stats;
   std::vector<ScoredCollective> collectives;
   double compute = 0;
-  double communication = 0;
   std::optional<double> heavyThreshold;
   std::map<std::string, size_t> unknownOps;
   size_t skippedOps = 0;
 };
 
 // The rollout of a score's timeline. Times are nanoseconds.
+//
+// The serial time is the sum of the events' times alone, compute and
+// communication, so that it bounds the makespan up to rounding. A
+// collective's time alone is its planned price plus what the timeline adds
+// to it, such as its traffic through the memory channel.
 struct Overlap {
   double makespan = 0;
   // The kernel events' times alone, and the communication events'.
@@ -153,8 +157,11 @@ struct Overlap {
   double communicationAlone = 0;
   // The kernel events' delay given to communication (SimResult::exposed).
   double exposed = 0;
-  // Per collective of the score, its events' exposure.
+  // Per collective of the score, its events' times alone and exposure.
+  std::vector<double> aloneByCollective;
   std::vector<double> exposedByCollective;
+
+  double serial() const { return compute + communicationAlone; }
 };
 
 // The overlap timeline: the score's regions and collective steps as the
@@ -307,19 +314,24 @@ FailureOr<Overlap> rollOut(const Score &score, const lns::Machine &machine,
   }
   Overlap overlap;
   overlap.makespan = record->time;
-  DenseMap<unsigned, double> exposedOf;
+  DenseMap<unsigned, double> exposedOf, aloneOf;
   for (const lns::EventRecord &event : record->events) {
-    exposedOf[event.event] = event.exposed;
-    overlap.exposed += event.exposed;
-    overlap.communicationAlone +=
+    double alone =
         lns::aloneSeconds(machine, timeline.events.events[event.event]);
+    exposedOf[event.event] = event.exposed;
+    aloneOf[event.event] = alone;
+    overlap.exposed += event.exposed;
+    overlap.communicationAlone += alone;
   }
   for (const lns::OpRecord &op : record->ops)
     overlap.compute += op.alone;
   for (ArrayRef<unsigned> events : timeline.collectiveEvents) {
-    double exposed = 0;
-    for (unsigned event : events)
+    double alone = 0, exposed = 0;
+    for (unsigned event : events) {
+      alone += aloneOf.lookup(event);
       exposed += exposedOf.lookup(event);
+    }
+    overlap.aloneByCollective.push_back(alone);
     overlap.exposedByCollective.push_back(exposed);
   }
   return overlap;
@@ -388,7 +400,7 @@ llvm::json::Array collectivesJson(const Score &score, const Overlap &overlap) {
     if (inserted)
       groups.push_back({&decoded});
     ++groups[it->second].count;
-    groups[it->second].serial += decoded.latency;
+    groups[it->second].serial += overlap.aloneByCollective[position];
     groups[it->second].exposed += overlap.exposedByCollective[position];
   }
   llvm::json::Array array;
@@ -763,10 +775,10 @@ private:
       return failure();
     if (graph.empty())
       return success();
-    SmallVector<GraphCollective> collectives =
-        llvm::map_to_vector(score.collectives, [](const ScoredCollective &c) {
-          return GraphCollective{c.op, &c.decoded};
-        });
+    SmallVector<GraphCollective> collectives;
+    for (auto [collective, alone] :
+         llvm::zip_equal(score.collectives, overlap.aloneByCollective))
+      collectives.push_back({collective.op, &collective.decoded, alone});
     ExportedProgram program{score.cut,
                             collectives,
                             *regionModules,
@@ -774,7 +786,7 @@ private:
                             machine,
                             copied.getSymName(),
                             score.setup.backend->name(),
-                            score.compute + score.communication,
+                            overlap.serial(),
                             overlap.makespan};
     return writeExportedGraph(program, graph, getOperation());
   }
@@ -805,7 +817,6 @@ private:
             decodeHloCommunication(&op, setup.mesh, params);
         if (failed(decoded))
           return failure();
-        score.communication += decoded->latency;
         score.collectives.push_back({&op, std::move(*decoded)});
         continue;
       }
@@ -831,7 +842,6 @@ private:
     llvm::json::Object unknownOps;
     for (const auto &[name, count] : score.unknownOps)
       unknownOps[name] = (int64_t)count;
-    double serial = score.compute + score.communication;
     return llvm::json::Object{
         {"schema", kSchema},
         {"program",
@@ -843,10 +853,10 @@ private:
              {"device_classes", 1}}},
         {"headline", "overlap"},
         {"time", llvm::json::Object{{"overlap", seconds(overlap.makespan)},
-                                    {"serial", seconds(serial)}}},
-        {"serial",
-         llvm::json::Object{{"compute", seconds(score.compute)},
-                            {"communication", seconds(score.communication)}}},
+                                    {"serial", seconds(overlap.serial())}}},
+        {"serial", llvm::json::Object{{"compute", seconds(overlap.compute)},
+                                      {"communication",
+                                       seconds(overlap.communicationAlone)}}},
         {"compute_by_class", computeByClass(score)},
         // The tail after the last region is idle but given to no event.
         {"overlap",

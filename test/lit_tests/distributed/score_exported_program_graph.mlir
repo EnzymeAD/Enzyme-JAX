@@ -43,11 +43,12 @@ func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
 // An all-reduce issued after region 0 and first read in region 2: the
 // collective reads region 0 and is issued after it, region 1 reads only
 // region 0, and region 2 reads both. Its chain is the planner's one step,
-// whose isolated duration is the op's scorer price.
+// whose isolated duration is the op's scorer price and whose time alone is
+// the op's.
 // CHECK-LABEL: "schema": "enzymexla.exported-graph/1",
 // CHECK:       "nodes": [
 // CHECK-NEXT:  {{{.*}}"id":0,"kind":"compute",{{.*}}"reads":[],"region":0}
-// CHECK-NEXT:  {"bytes_in":16,"bytes_out":16,"chain":[{"algorithm":"recursive-doubling","alone_ns":{{[0-9]+}},"axes":[0],"bytes_in":16,"bytes_out":16,"digits":{{\[\[}}0,1,2]],"duration_ns":[[DURATION:[0-9]+]],"group_set":0,"kind":"all-reduce","step":0}],{{.*}}"id":1,{{.*}}"issued_after":0,"kind":"collective",{{.*}}"mixed":false,"op":"all_reduce","reads":[0],"scorer_ns":[[DURATION]]}
+// CHECK-NEXT:  {"alone_ns":[[ALONE:[0-9]+]],"bytes_in":16,"bytes_out":16,"chain":[{"algorithm":"recursive-doubling","alone_ns":[[ALONE]],"axes":[0],"bytes_in":16,"bytes_out":16,"digits":{{\[\[}}0,1,2]],"duration_ns":[[DURATION:[0-9]+]],"group_set":0,"kind":"all-reduce","step":0}],{{.*}}"id":1,{{.*}}"issued_after":0,"kind":"collective",{{.*}}"mixed":false,"op":"all_reduce","reads":[0],"scorer_ns":[[DURATION]]}
 // CHECK-NEXT:  {{{.*}}"id":2,"kind":"compute",{{.*}}"reads":[0],"region":1}
 // CHECK-NEXT:  {{{.*}}"id":3,"kind":"compute",{{.*}}"reads":[1,2],"region":2}
 // CHECK-NEXT:  ]
@@ -125,7 +126,7 @@ func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
 // CHECK-LABEL: "schema": "enzymexla.exported-graph/1",
 // CHECK:       "group_sets": [
 // CHECK-NEXT:  ],
-// CHECK:       {"bytes_in":16,"bytes_out":16,{{.*}}"id":1,"issued_after":0,"kind":"permute",{{.*}}"pairs":{{\[\[}}0,1],[1,0]],"reads":[0],
+// CHECK:       {{{.*}}"bytes_in":16,"bytes_out":16,{{.*}}"id":1,"issued_after":0,"kind":"permute",{{.*}}"pairs":{{\[\[}}0,1],[1,0]],"reads":[0],
 distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9], axis_latencies = [1.0e-6], launch_latency = 5.0e-6, device_flops = 1.0e9, device_mem_bandwidth = 1.0e9}
 
 func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
@@ -161,7 +162,7 @@ func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
 // CHECK-NEXT:  "digits":{{\[\[}}0,1,2]],"duration_ns":{{[0-9]+}},"group_set":1,"kind":"all-reduce","step":0}],{{.*}}"group_set":1,"id":2,"irregular":false,{{.*}}"mixed":false,"op":"all_reduce"
 // CHECK-NEXT:  "digits":{{\[\[}}1,2,2]],"duration_ns":{{[0-9]+}},"group_set":2,"kind":"all-reduce","step":0}],{{.*}}"group_set":2,"id":3,"irregular":false,{{.*}}"mixed":false,"op":"all_reduce"
 // CHECK-NEXT:  "group_set":3,"kind":"all-reduce","step":0}],"digits":[],"group_set":3,"id":4,"irregular":true,{{.*}}"op":"all_reduce"
-// CHECK-NEXT:  {"bytes_in":8,"bytes_out":32,{{.*}}"group_set":0,"id":5,{{.*}}"op":"all_gather"
+// CHECK-NEXT:  {{{.*}}"bytes_in":8,"bytes_out":32,{{.*}}"group_set":0,"id":5,{{.*}}"op":"all_gather"
 distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>] {axis_bandwidths = [1.0e9, 1.0e9], axis_latencies = [1.0e-6, 1.0e-6], launch_latency = 5.0e-6, device_flops = 1.0e9, device_mem_bandwidth = 1.0e9}
 
 func.func @main(%x: tensor<4xf32>, %y: tensor<2xf32>) -> (tensor<4xf32>, tensor<4xf32>, tensor<4xf32>, tensor<4xf32>, tensor<8xf32>) {

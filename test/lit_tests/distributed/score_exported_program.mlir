@@ -8,9 +8,11 @@
 // its JSON report. Every mesh here has 2 devices on one axis, 1 FLOP/ns and
 // 1 byte/ns of memory, and a 1 byte/ns link with 1000 ns rounds and a 5000 ns
 // launch. A unary op on tensor<4xf32> costs 16 + 16 = 32 ns. An all-reduce of
-// 16 bytes over 2 devices costs 6016 ns, the footprint
+// 16 bytes over 2 devices is planned at 6016 ns, the footprint
 // distributed-print-primitive-footprints gives for kind=all-reduce
-// payload-bytes=16 extents=2 axes=0 bandwidths=1 latency=1000.
+// payload-bytes=16 extents=2 axes=0 bandwidths=1 latency=1000. The timeline
+// times it alone at 16 ns more: it also moves twice its 16 bytes through the
+// 1 byte/ns memory, which outlasts its 16 ns on the link.
 //
 // The report's keys print sorted, so each case's checks follow key order
 // from the `{` that opens its report. Times are seconds, matched up to the
@@ -20,8 +22,8 @@
 // REPORT: error: can't write the report to {{.*}}missing/report.json
 
 // The serial sum: a region before the all-reduce and one after it, each 32 ns,
-// and the all-reduce. Without a reference the heavy tier keeps its keys, all
-// null but the share.
+// and the all-reduce timed alone. Without a reference the heavy tier keeps
+// its keys, all null but the share.
 // CHECK-LABEL: {{^[{]$}}
 // CHECK:        "heavy": {
 // CHECK-NEXT:     "coverage": null,
@@ -40,7 +42,7 @@
 // CHECK:          "group_size": 2,
 // CHECK-NEXT:     "irregular": false,
 // CHECK-NEXT:     "kind": "all_reduce",
-// CHECK-NEXT:     "serial_seconds": {{6.016(0*[1-9]?)e-06}}
+// CHECK-NEXT:     "serial_seconds": {{6.032(0*[1-9]?)e-06}}
 // CHECK:      "program": {
 // CHECK-NEXT:   "backend": "roofline",
 // CHECK-NEXT:   "device_classes": 1,
@@ -49,15 +51,13 @@
 // CHECK-NEXT:   "mesh": "mesh"
 // CHECK:      "schema": "enzymexla.exported-score/1",
 // CHECK-NEXT: "serial": {
-// CHECK-NEXT:   "communication": {{6.016(0*[1-9]?)e-06}},
+// CHECK-NEXT:   "communication": {{6.032(0*[1-9]?)e-06}},
 // CHECK-NEXT:   "compute": {{6.4(0*[1-9]?)e-08}}
-// The overlap has nothing to hide the all-reduce under. It is 16 ns above
-// the serial sum because the rollout also moves the all-reduce's memory
-// traffic, twice its 16 bytes, through this mesh's 1 byte/ns memory, which
-// outlasts its 16 ns on the link.
+// The overlap has nothing to hide the all-reduce under, so it is the serial
+// sum.
 // CHECK:      "time": {
 // CHECK-NEXT:   "overlap": {{6.096(0*[1-9]?)e-06}},
-// CHECK-NEXT:   "serial": {{6.08(0*[1-9]?)e-06}}
+// CHECK-NEXT:   "serial": {{6.096(0*[1-9]?)e-06}}
 // HEAVY-LABEL: {{^[{]$}}
 // LIGHT-LABEL: {{^[{]$}}
 // REFERENCE-LABEL: {{^[{]$}}

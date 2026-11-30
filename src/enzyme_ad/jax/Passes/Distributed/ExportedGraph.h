@@ -33,8 +33,10 @@
 //    - compute: a region, with its module, price and the roofline's flops
 //      and bytes. Regions run in order on one stream, so each follows the
 //      one before it without an edge.
-//    - collective: an HLO collective with its group set, bytes and the
-//      planner's chain in step order. Each step has its kind, the algorithm
+//    - collective: an HLO collective with its group set, bytes, the
+//      planner's price (scorer_ns), its time alone on the timeline
+//      (alone_ns; the compute nodes' durations and these sum to serial_ns) and
+//      the planner's chain in step order. Each step has its kind, the algorithm
 //      its footprint priced it with, the axes and digits its group spans, its
 //      group set, its bytes and its times. The chain is that of the op's
 //      slowest group when its groups differ (HloCollectiveDecoding.h). A step
@@ -59,6 +61,9 @@ namespace mlir::enzyme::distributed {
 struct GraphCollective {
   Operation *op;
   const DecodedCommunication *decoded;
+  // Nanoseconds: its events' times alone on the overlap timeline, its share
+  // of the scorer's serial sum.
+  double alone;
 };
 
 // What the graph is written from: the scorer's state after pricing and its
