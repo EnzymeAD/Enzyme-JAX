@@ -585,7 +585,9 @@ inline std::pair<APInt, APInt> getProvableIntegerRange(Value v, int depth = 0) {
   auto ty = cast<RankedTensorType>(v.getType());
   auto ety = cast<IntegerType>(ty.getElementType());
   unsigned width = ety.getWidth();
-  bool isUns = ety.isUnsignedInteger();
+  // i1 is a boolean in StableHLO, holding 0 or 1 (convert zero-extends it),
+  // not a signed integer holding -1 or 0.
+  bool isUns = ety.isUnsignedInteger() || width == 1;
   auto typeRange = [&]() -> std::pair<APInt, APInt> {
     if (isUns)
       return {APInt::getZero(128), APInt::getMaxValue(width).zext(128)};
