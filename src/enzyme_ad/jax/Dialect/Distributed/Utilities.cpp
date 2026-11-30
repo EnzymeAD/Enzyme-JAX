@@ -279,18 +279,17 @@ getDataMovingDimensions(::mlir::Operation *op) {
 // `rule` with every pass-through factor of `op`'s data-moving dimensions made
 // need-replication.
 //
-// Shardy calls a factor pass-through whenever the dimension keeps its size,
-// which only guides its propagation: XLA's partitioner still exchanges halos
-// for a shifting pad and offsets the start indices of a dynamic_update_slice.
 // Our readers take pass-through to mean that each device computes its own
 // block with no communication, and the per-device lowering emits the op on
-// local blocks unchanged, so these dimensions must run whole.
+// local blocks unchanged, so a dimension the op moves data along must not be
+// pass-through. Shardy's rules already mark these dimensions kPermutation, so
+// this changes nothing today; it guards the assumption against a rule that
+// marks one of them pass-through.
 //
 // For both ops the data-moving dimensions index the leading tensor operands
 // (pad's operand, dynamic_update_slice's operand and update), and every other
 // operand is a scalar, so a dimension is looked up in each operand of a
-// higher rank. This covers the update's own factor of a dynamic_update_slice
-// with constant start indices, which Shardy leaves pass-through.
+// higher rank.
 static ::mlir::sdy::OpShardingRuleAttr
 replicateDataMovingFactors(::mlir::Operation *op,
                            ::mlir::sdy::OpShardingRuleAttr rule) {
@@ -396,7 +395,7 @@ getOrSynthesizeOpShardingRule(::mlir::Operation *op) {
           shardingRule.isCustom());
     }
     // A pad or dynamic_update_slice can't run block by block along a
-    // dimension it moves data along, though Shardy calls it pass-through.
+    // dimension it moves data along.
     shardingRule = replicateDataMovingFactors(op, shardingRule);
     // Nor can an rng_bit_generator's output or an Eigh or Cholesky's matrix.
     if (::llvm::SmallVector<int64_t> whole =
