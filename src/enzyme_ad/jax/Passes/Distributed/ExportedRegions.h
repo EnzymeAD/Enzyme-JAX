@@ -138,6 +138,23 @@ struct RegionPricingStats {
 FailureOr<RegionPricingStats>
 priceRegions(RegionCut &cut, const CostSetup &setup, bool normalizeOffsets);
 
+// The heavy tier's reference: the roofline time, in nanoseconds, of every
+// top-level compute op of `entry` on `device`, at whatever shapes it has. On a
+// workload's unsharded program over the device count, it is the same for
+// every partitioner and plan of the workload.
+double rooflineNanoseconds(func::FuncOp entry, const DeviceCostParams &device);
+
+// The heavy tier's threshold: `share` of `referenceNanoseconds`, the reference
+// time per device. Every caller tiering against one workload computes it here,
+// so they tier alike.
+double heavyTierThreshold(double referenceNanoseconds, double share);
+
+// Whether `region` is big-ticket at `threshold`: its latency times the number
+// of regions sharing its price reaches it. Counting identical regions together
+// keeps a program cut into many small repeated regions from leaving most of
+// its time below the threshold.
+bool isBigTicket(const ExportedRegion &region, double threshold);
+
 // The function of `module` that scoring reads: `name` when given, else
 // @main_per_device when the module has one (our export), else @main. Emits an
 // error and fails when it is missing.

@@ -28,6 +28,11 @@ void setLatency(Operation *op, double nanoseconds);
 struct CostTarget {
   std::string deviceTarget;
   DeviceCostParams device;
+  // The heavy tier's threshold in nanoseconds, when the caller decides tiers.
+  // The caller compares a module's roofline time, weighted as it chooses,
+  // with it. A tiered backend's output depends on it, so it is part of the
+  // key.
+  std::optional<double> heavyThreshold;
 
   // Text that distinguishes any two targets a backend could cost
   // differently, for keying cached results. It covers every field above, so

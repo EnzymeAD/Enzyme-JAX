@@ -335,6 +335,26 @@ priceRegions(RegionCut &cut, const CostSetup &setup, bool normalizeOffsets) {
   return stats;
 }
 
+double rooflineNanoseconds(func::FuncOp entry, const DeviceCostParams &device) {
+  double total = 0;
+  for (Operation &op : entry.getBody().front().without_terminator()) {
+    // Communication is not compute (a frontend program has none anyway).
+    if (isRegionBoundary(&op))
+      continue;
+    if (std::optional<OpCost> cost = costOp(&op))
+      total += cost->time(device);
+  }
+  return total;
+}
+
+double heavyTierThreshold(double referenceNanoseconds, double share) {
+  return share * referenceNanoseconds;
+}
+
+bool isBigTicket(const ExportedRegion &region, double threshold) {
+  return region.latency * region.multiplicity >= threshold;
+}
+
 FailureOr<func::FuncOp> findScoringEntry(ModuleOp module, StringRef name) {
   SymbolTable symbols(module);
   if (!name.empty()) {

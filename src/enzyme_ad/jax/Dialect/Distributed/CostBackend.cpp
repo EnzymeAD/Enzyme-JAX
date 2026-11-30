@@ -29,6 +29,8 @@ std::string CostTarget::cacheKey() const {
   // Hex floats print every double exactly, so distinct values never collide.
   os << deviceTarget << "\n"
      << llvm::format("%a %a", device.flops, device.memBandwidth);
+  if (heavyThreshold)
+    os << llvm::format(" heavy %a", *heavyThreshold);
   return key;
 }
 

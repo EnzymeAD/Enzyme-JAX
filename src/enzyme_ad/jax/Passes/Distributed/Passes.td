@@ -1266,6 +1266,70 @@ def FuseCollectivesPass
   }];
 }
 
+def ScoreExportedProgramPass
+    : Pass<"distributed-score-exported-program", "::mlir::ModuleOp"> {
+  let summary = "Prices an exported per-device StableHLO program, from any "
+                "partitioner, under the search's cost model and writes a JSON "
+                "report.";
+  let description = [{
+    Reads a module holding a distributed.PhysicalMesh and one per-device
+    entry function, as every partitioner's executors run it, and prices it
+    the way the search prices its own plans: compute through the CostBackend
+    the mesh's device_target names, communication through the collective
+    planner. The program is left unchanged; the pass works on a copy.
+
+    Preparation, on the copy:
+      1. Every func.call into the entry is inlined.
+      2. CSE, then canonicalization with region simplification off.
+      3. What it can't price is diagnosed as an error: stablehlo.while,
+         stablehlo.case and stablehlo.if (whether the index depends on
+         partition_id or on data), a call left after inlining, a collective
+         kind without a normal form, and non-static shapes.
+
+    Compute is cut into communication-depth regions, each priced as a kernel
+    and deduplicated (ExportedRegions.h). Collectives are decoded from their
+    device ids onto the mesh's digits and planned (HloCollectiveDecoding.h).
+    Nothing at the program's boundary is priced: arguments arrive in each
+    partitioner's layout, as the executors time them.
+
+    The report (schema "enzymexla.exported-score/1", times in seconds, bytes
+    per device) gives the serial sum (regions and collectives in program
+    order, nothing overlapped), compute by op class, collectives grouped by
+    kind, digits and bytes, the top regions by time times multiplicity, and
+    the backend's invocations and cache hits. With reference-seconds it also
+    gives the heavy tier the regions would take: a region is big-ticket when
+    its latency times the number of regions sharing its price reaches
+    heavy-share times the reference, and each big-ticket price is one heavy
+    invocation. Every region is still priced by the mesh's backend.
+
+    With reference-only the pass reports only the reference: the roofline
+    time of the entry's ops (the frontend program, unsharded) over the mesh's
+    device count, the number the pipeline passes back as reference-seconds.
+  }];
+  let dependentDialects = [
+    "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
+    "mlir::func::FuncDialect", "mlir::stablehlo::StablehloDialect"
+  ];
+  let options = [
+    Option<"report", "report", "std::string", "\"\"",
+           "Path of the JSON report; empty prints it to stdout">,
+    Option<"top", "top", "unsigned", "20",
+           "How many regions the report's top list holds">,
+    Option<"entry", "entry", "std::string", "\"\"",
+           "The per-device entry; empty takes @main_per_device, else @main">,
+    Option<"referenceSeconds", "reference-seconds", "double", "0.0",
+           "The heavy tier's reference: the workload's unsharded roofline "
+           "time per device, from a reference-only run; 0 reports no tier">,
+    Option<"heavyShare", "heavy-share", "double", "0.001",
+           "The heavy tier's threshold as a share of reference-seconds">,
+    Option<"referenceOnly", "reference-only", "bool", "false",
+           "Report only the reference time of the entry and stop">,
+    Option<"normalizeOffsets", "normalize-offsets", "bool", "true",
+           "Share prices among regions equal up to slice and pad offsets and "
+           "constant values; false shares them only among equal texts">
+  ];
+}
+
 def PrintComputeCostPass
     : Pass<"distributed-print-compute-cost", "::mlir::ModuleOp"> {
   let summary = "Debug pass: reports the roofline compute cost of each op in "
