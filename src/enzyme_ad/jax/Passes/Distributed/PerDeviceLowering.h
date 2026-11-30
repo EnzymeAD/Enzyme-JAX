@@ -7,8 +7,6 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/TermLowering.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ShardyKernelLowering.h"
 
-#include <map>
-
 namespace mlir::enzyme::distributed {
 
 // Reports an error on `op` and returns false if a tensor it takes or yields is
@@ -62,10 +60,17 @@ struct TermKernelValue {
   unsigned index;
 };
 
-// The glue of a term kernel (the reshapes and transposes around its term)
-// that the per-device lowering emits as local kernels of their own, and where
-// each value the lowering's pieces read comes from.
-struct UnfoldedTermGlue {
+// A communicating term kernel's pieces as the per-device lowering emits them:
+// the glue kernels around the term, which hold the glue (the reshapes and
+// transposes around the term) that doesn't fold into the term's runs, and the
+// term's cut with the glue that does fold inside its runs. Also records where
+// each value the pieces read comes from.
+struct TermKernelPieces {
+  // The term's cut as the lowering emits it: a term input whose glue chain
+  // folds is read where the chain starts by the first run, which exports the
+  // chain's output to later readers, and glue after the term that folds
+  // makes the last run produce the term's result through it.
+  TermPieces termCut;
   // Per side, the glue kernel's body as a module holding @kernel, which takes
   // the device's tiles the glue reads and returns those the rest of the kernel
   // reads; null when the side's glue all folds, or it has none. Before the
@@ -73,34 +78,24 @@ struct UnfoldedTermGlue {
   OwningOpRef<ModuleOp> before, after;
   // Per argument of each glue kernel, what it reads.
   SmallVector<TermKernelValue> beforeReads, afterReads;
-  // Per term operand, what the term reads there: a kernel argument or a
-  // result of the glue kernel before it. A folded chain is read where it
-  // starts, a kernel argument, by the term's first run.
-  struct TermOperand {
-    TermKernelValue source;
-    bool folded;
-  };
-  SmallVector<TermOperand> termOperands;
-  // Per term operand whose folded chain a later piece or a term output
-  // reads, the result of the term's first run that exports the chain's
-  // output, numbered after the run's own results (getFoldedGlueOutputs).
-  std::map<unsigned, unsigned> foldedOutputs;
+  // Per term input of `termCut`, what it reads: a kernel argument, where a
+  // folded chain starts, or a result of the glue kernel before the term.
+  SmallVector<TermKernelValue> termOperands;
   // Per kernel result, its value. Glue after the term that folds into its last
   // run yields the term's result.
   SmallVector<TermKernelValue> results;
 };
 
-// The glue of term kernel `kernel` at `reading`, on `mesh`, that doesn't fold
-// into the term's run next to it, and where the lowering's pieces read their
-// values. Pricing charges each glue kernel as a run of its own, since a term's
-// cut prices only folded glue, as free (KernelCostQuery::priceTermKernel).
-// `cut` is the kernel's term cut without glue (cutAtCollectives), whose
-// pieces decide which chains fold. Fails, with errors emitted, on whatever
-// the lowering's reading of the kernel's ops (readTermKernelOp) refuses.
-FailureOr<UnfoldedTermGlue> buildUnfoldedTermGlue(DistributedKernelOp kernel,
+// The pieces of term kernel `kernel` at `reading`, on `mesh`, as the
+// lowering emits them, so that pricing prices exactly the emitted runs and
+// glue kernels (KernelCostQuery::priceTermKernel). `cut` is the kernel's term
+// cut without glue (cutAtCollectives), whose pieces decide which chains fold.
+// Fails, with errors emitted, on whatever the lowering's reading of the
+// kernel's ops (readTermKernelOp) refuses, or when a base case fails.
+FailureOr<TermKernelPieces> buildTermKernelPieces(DistributedKernelOp kernel,
                                                   const KernelReading &reading,
                                                   PhysicalMeshOp mesh,
-                                                  const TermPieces &cut);
+                                                  TermPieces cut);
 
 // Lowers one kernel as distributed-per-device-lowering does: reads its
 // assignment and classifies its body ops, then rewrites it to the per-device

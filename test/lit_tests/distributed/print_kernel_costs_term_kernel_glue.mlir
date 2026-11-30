@@ -1,14 +1,15 @@
 // RUN: rm -rf %t.dir && mkdir -p %t.dir
 // RUN: enzymexlamlir-opt --split-input-file --verify-each "--distributed-print-kernel-costs=dump-kernel-modules-to=%t.dir" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=COST
 // RUN: cat %t.dir/term-kernel-glue-*.mlir | FileCheck %s --check-prefix=GLUE
+// RUN: cat %t.dir/term-kernel-??????.mlir | FileCheck %s --check-prefix=RUNS
 // RUN: ls %t.dir | FileCheck %s --check-prefix=FILES
 
 // distributed-print-kernel-costs prices a term kernel whose term communicates
-// through its term's cut, with the glue around the term free where it folds
-// into the term's run next to it, as the per-device lowering folds it. Glue
-// that can't fold is a kernel of its own in the lowering, so it is priced as
-// one too: its module is dumped as term-kernel-glue (GLUE), once per such
-// side (FILES).
+// as the per-device lowering emits it: its term's cut, with the glue around
+// the term inside the run next to it where it folds there (RUNS, the runs
+// dumped as term-kernel), and each glue kernel the lowering emits for glue
+// that can't fold, dumped as term-kernel-glue (GLUE), once per such side
+// (FILES).
 // FILES-COUNT-2: term-kernel-glue-
 // FILES-NOT: term-kernel-glue-
 
@@ -59,8 +60,10 @@ func.func @no_fold_glue_before_srt_swap(%g: tensor<4x2xf32>) -> tensor<4x2xf32> 
 // -----
 
 // A stencil whose data is transposed before it: the glue folds into the cut's
-// first run and costs nothing of its own.
+// first run, which is priced reading the data's tile before the transpose
+// (2x8, where the term reads 8x2), the transpose composed into its ops.
 // COST: remark: kernel cost {{[0-9.]+}} slots
+// RUNS: func.func @kernel({{.*}}: tensor<2x8xf32>{{.*}}) ->
 !p0 = !distributed.physical_comm_axis<2, 1>
 distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!p0]
 func.func @fold_glue_before_stencil(%g: tensor<2x16xf32>, %w: tensor<3xf32>) -> tensor<16x2xf32> {

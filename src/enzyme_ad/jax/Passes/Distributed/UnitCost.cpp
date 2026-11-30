@@ -778,28 +778,22 @@ double runTouchedBytes(ModuleOp kernel) {
 
 // A communicating term kernel's pieces as the per-device lowering emits them
 // (KernelCost::pieces): the glue kernel `before`, the term's cut `termCut`
-// (priceCut's record), then the glue kernel `after`, each present when `glue`
-// has that kernel. Reads and outputs are translated from the term's values to
-// the kernel's through `glue`:
-// - a term input read directly or from the glue kernel before the term reads
-//   that kernel argument or glue result;
-// - a term input whose chain folds is read at the chain's start, a kernel
-//   argument, by the term's first run, and at the result that run exports
-//   for it (UnfoldedTermGlue::foldedOutputs) by later pieces and outputs;
+// (priceCut's record of `pieces.termCut`), then the glue kernel `after`, each
+// glue kernel present when `pieces` has it. Reads and outputs are translated
+// from the term's values to the kernel's through `pieces`:
+// - a term input reads the kernel argument or glue result it reads in
+//   `pieces.termOperands`;
 // - a term piece's index moves past the glue piece before it.
-// The first run's result numbers are those of the cut without glue, then the
-// exported ones. They can differ from the lowering's, which is harmless: the
-// events read only which piece a read names.
 std::shared_ptr<const CostCache::UnitEntry::Cut>
 recordTermKernelPieces(const CostCache::UnitEntry::Cut &termCut,
-                       const UnfoldedTermGlue &glue,
+                       const TermKernelPieces &pieces,
                        std::optional<CostCache::UnitEntry::Piece> before,
                        std::optional<CostCache::UnitEntry::Piece> after) {
   using Piece = CostCache::UnitEntry::Piece;
   using Read = Piece::Read;
   using Kind = TermKernelValue::Kind;
-  assert(before.has_value() == bool(glue.before) &&
-         after.has_value() == bool(glue.after) &&
+  assert(before.has_value() == bool(pieces.before) &&
+         after.has_value() == bool(pieces.after) &&
          "one glue piece per glue kernel");
   unsigned shift = before ? 1 : 0;
   unsigned afterPiece = shift + termCut.pieces.size();
@@ -810,21 +804,11 @@ recordTermKernelPieces(const CostCache::UnitEntry::Cut &termCut,
            "a term operand is a kernel argument or glue before the term");
     return {Read::Kind::PieceOutput, 0, value.index};
   };
-  // A read of the term's piece `piece` (the term's outputs read as no
-  // piece's).
-  auto ofTermRead = [&](Read read, std::optional<size_t> piece) -> Read {
+  // A read of one of the term's pieces, or of its outputs.
+  auto ofTermRead = [&](Read read) -> Read {
     switch (read.kind) {
-    case Read::Kind::TermInput: {
-      const UnfoldedTermGlue::TermOperand &operand =
-          glue.termOperands[read.index];
-      if (operand.folded && piece != 0) {
-        auto exported = glue.foldedOutputs.find(read.index);
-        assert(exported != glue.foldedOutputs.end() &&
-               "the first run exports each folded input read after it");
-        return {Read::Kind::PieceOutput, shift, exported->second};
-      }
-      return argumentOrGlueBefore(operand.source);
-    }
+    case Read::Kind::TermInput:
+      return argumentOrGlueBefore(pieces.termOperands[read.index]);
     case Read::Kind::PieceOutput:
       read.index += shift;
       return read;
@@ -840,7 +824,7 @@ recordTermKernelPieces(const CostCache::UnitEntry::Cut &termCut,
     case Kind::GlueBefore:
       return argumentOrGlueBefore(value);
     case Kind::TermResult:
-      return ofTermRead(termCut.outputs[value.index], std::nullopt);
+      return ofTermRead(termCut.outputs[value.index]);
     case Kind::GlueAfter:
       return {Read::Kind::PieceOutput, afterPiece, value.index};
     }
@@ -849,20 +833,21 @@ recordTermKernelPieces(const CostCache::UnitEntry::Cut &termCut,
 
   auto cut = std::make_shared<CostCache::UnitEntry::Cut>();
   if (before) {
-    llvm::transform(glue.beforeReads, std::back_inserter(before->reads),
+    llvm::transform(pieces.beforeReads, std::back_inserter(before->reads),
                     ofValue);
     cut->pieces.push_back(std::move(*before));
   }
-  for (auto [index, piece] : llvm::enumerate(termCut.pieces)) {
+  for (const Piece &piece : termCut.pieces) {
     Piece &translated = cut->pieces.emplace_back(piece);
     for (Read &read : translated.reads)
-      read = ofTermRead(read, index);
+      read = ofTermRead(read);
   }
   if (after) {
-    llvm::transform(glue.afterReads, std::back_inserter(after->reads), ofValue);
+    llvm::transform(pieces.afterReads, std::back_inserter(after->reads),
+                    ofValue);
     cut->pieces.push_back(std::move(*after));
   }
-  llvm::transform(glue.results, std::back_inserter(cut->outputs), ofValue);
+  llvm::transform(pieces.results, std::back_inserter(cut->outputs), ofValue);
   return cut;
 }
 
@@ -1045,15 +1030,14 @@ KernelCostQuery::priceTermKernel(DistributedKernelOp kernel,
   // which the carrier lowers with its glue in one kernel that `lower` prices.
   if (!cut.source)
     return std::nullopt;
-  // Glue the lowering can't fold into the term's runs is a kernel of its own
-  // there, so it is priced as one; folded glue is free, as in the term's
-  // price. The glue is read off the cut before priceCut simplifies its runs.
-  FailureOr<UnfoldedTermGlue> glue =
-      buildUnfoldedTermGlue(kernel, reading, mesh, cut);
-  if (failed(glue))
+  // Priced as the lowering emits it: the term's cut with the glue that folds
+  // inside its runs, then each glue kernel holding the glue that doesn't.
+  FailureOr<TermKernelPieces> pieces =
+      buildTermKernelPieces(kernel, reading, mesh, std::move(cut));
+  if (failed(pieces))
     return rejected();
   std::shared_ptr<const CostCache::UnitEntry::Cut> termCut;
-  FailureOr<double> latency = priceCut(cut, term, mesh,
+  FailureOr<double> latency = priceCut(pieces->termCut, term, mesh,
                                        /*dumpStem=*/"term-kernel",
                                        /*kernelTextKeys=*/nullptr, &termCut);
   if (failed(latency))
@@ -1062,8 +1046,8 @@ KernelCostQuery::priceTermKernel(DistributedKernelOp kernel,
   // without one.
   std::optional<CostCache::UnitEntry::Piece> gluePieces[2];
   for (auto [side, module] :
-       llvm::enumerate(std::array<OwningOpRef<ModuleOp> *, 2>{&glue->before,
-                                                              &glue->after})) {
+       llvm::enumerate(std::array<OwningOpRef<ModuleOp> *, 2>{
+           &pieces->before, &pieces->after})) {
     if (!*module)
       continue;
     if (failed(simplifier(**module)))
@@ -1085,7 +1069,7 @@ KernelCostQuery::priceTermKernel(DistributedKernelOp kernel,
   }
   KernelCost cost{*latency, "", /*cached=*/false};
   cost.pieces = recordTermKernelPieces(
-      *termCut, *glue, std::move(gluePieces[0]), std::move(gluePieces[1]));
+      *termCut, *pieces, std::move(gluePieces[0]), std::move(gluePieces[1]));
   return cost;
 }
 

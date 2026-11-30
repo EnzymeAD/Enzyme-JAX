@@ -621,14 +621,13 @@ private:
   // The cost of `kernel` at `reading`, lowered on `mesh`, when it is a term
   // kernel whose term communicates; none for any other kernel, which `lower`
   // lowers. The per-device lowering cuts such a kernel into several kernels
-  // and collectives, which one kernel module can't hold, so the term is
-  // priced as a unit's kind term is (lowerTerm). Glue that folds into the
-  // term's runs is free, as there; glue that doesn't is a kernel of its own
-  // in the lowering, priced as one (buildUnfoldedTermGlue). The price is the
-  // term's (priceCut), then each glue kernel's in emission order, and the
-  // cost records the same addends as its pieces (KernelCost::pieces). The cost
-  // is not cached at the structural level, whose entries name one kernel
-  // module.
+  // and collectives, which one kernel module can't hold, so it is priced
+  // piece by piece as the lowering emits it (buildTermKernelPieces): the
+  // term's cut with the glue that folds into its runs inside them (priceCut),
+  // then each glue kernel holding the glue that doesn't, in emission order.
+  // The backend prices the glue ops like any others. The cost records the
+  // same addends as its pieces (KernelCost::pieces). The cost is not cached
+  // at the structural level, whose entries name one kernel module.
   //
   // A local term kernel is one kernel module, which `lower` prices with its
   // glue op by op.

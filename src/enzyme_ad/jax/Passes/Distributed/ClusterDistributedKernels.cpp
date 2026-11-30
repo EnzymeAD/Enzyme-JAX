@@ -112,17 +112,16 @@ static Type getLocalTypeForValue(
 
 // Determines whether `value` is already at the distributed dialect's LOCAL
 // (per-device shard) scope as opposed to GLOBAL (full-tensor) scope, by
-// walking back through scope-preserving ops. This can no longer be read off
-// a value's own tensor shape: AnchorPartitioningOp is scope-agnostic (its
-// AllTypesMatch input/output are the identical type, whichever scope that
-// happens to be), so the scope has to be established by whatever real
-// boundary sits further upstream -- a Cast op, a collective's own Await
-// (always local -- see this file's DistributedCollectiveOp/DistributedAwait
-// usage), or a DistributedKernelOp's/DistributedCallOp's own operand/result
-// (always local). Anything else (a plain compute op's result, a function
-// block argument) is GLOBAL by default, matching this dialect's baseline
-// assumption that ordinary tensor values are full-tensor until something
-// explicitly shards them.
+// walking back through scope-preserving ops. A value's own tensor shape
+// doesn't say: AnchorPartitioningOp is scope-agnostic (its AllTypesMatch
+// input and output have one type, whichever scope that is), so the scope is
+// established by the nearest real boundary upstream: a Cast op, a
+// collective's Await (always local, see this file's
+// DistributedCollectiveOp/DistributedAwait usage), or a DistributedKernelOp's
+// or DistributedCallOp's own operand or result (always local). Anything else
+// (a plain compute op's result, a function block argument) is GLOBAL by
+// default, matching this dialect's baseline assumption that ordinary tensor
+// values are full-tensor until something explicitly shards them.
 static bool isLocallyScopedValue(Value value) {
   for (int step = 0; step < 8; ++step) {
     Operation *producer = value.getDefiningOp();
@@ -522,7 +521,8 @@ struct ClusterDistributedKernelsPass
 
     // Gives the reshapes and transposes next to the communicating `term` its
     // bucket `key`, so that they share its kernel, which then still is a term
-    // kernel (isTermKernel) and prices its glue free. Glue joins when it has
+    // kernel (isTermKernel): it lowers as one unit, with the glue that can
+    // fold into the term's runs emitted inside them. Glue joins when it has
     // the term's basis and lies on a chain that only the term's kernel reads:
     // - on the producer side, glue whose one use is the term or joined glue;
     // - on the consumer side, glue whose operand is the term's or joined

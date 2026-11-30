@@ -1094,7 +1094,8 @@ struct ExpandedItem {
 struct TermTransposeCounts {
   // Among the glue ops around terms.
   size_t glue = 0;
-  // In the terms' runs emitted without their glue, as they are priced.
+  // In the terms' runs emitted without their glue, as a unit's terms are
+  // priced.
   size_t priced = 0;
   // In what the term kernels became: their run and glue kernels.
   size_t lowered = 0;
@@ -1126,7 +1127,7 @@ std::map<StringRef, size_t> countNonViewOps(ModuleOp module) {
 // A term kernel's glue is the reshapes and transposes around its term. The
 // rewrite either folds a side's glue into the term's run next to it or emits
 // it as a local kernel of its own (see ModuleRewriter's term kernels), and
-// pricing charges the second kind as a run (buildUnfoldedTermGlue).
+// pricing prices both as emitted (buildTermKernelPieces).
 
 // Whether `ops` form a chain: each op has one operand and one result, each
 // reads the one before it, and each result but the last is read only by the
@@ -1352,35 +1353,232 @@ std::vector<RewrittenOp> getUnfoldedBefore(const TermGlueShape &shape,
   return unfolded;
 }
 
-// Per folded term input whose chain's output a later piece or a term output
-// reads, the result number under which the term's first run exports it.
-// `cut` is the term cut without glue and `folds` marks the folded chains; the
-// numbers continue after the first run's own results in `cut`.
-//
-// They only keep a pricing record's reads apart. The lowering's numbers for
-// the glued run (findGlueOutputs) can differ, since they depend on where the
-// run's other ops sit.
-GlueOutputs getFoldedGlueOutputs(const TermPieces &cut,
-                                 const GlueFolds &folds) {
-  auto readsLater = [&](unsigned input) {
-    Source source = TermInputSource{input};
-    return llvm::is_contained(cut.outputs, source) ||
-           llvm::any_of(llvm::drop_begin(cut.pieces),
-                        [&](const TermPiece &piece) {
-                          return llvm::is_contained(piece.reads, source);
-                        });
-  };
+// The number of results of `piece`, a run.
+[[maybe_unused]] unsigned runResultCount(const TermPiece &piece) {
+  return std::get<TermPiece::Run>(piece.content)
+      .kernel.get()
+      .lookupSymbol<func::FuncOp>("kernel")
+      .getNumResults();
+}
+
+// Where `glued`, a cut with glue folded into its first run, puts the glue's
+// outputs: per term input, the run's result that a later piece or an output
+// reads where `plain`, the same term cut without the glue, reads that input.
+// A term input nothing after the first run reads has none.
+GlueOutputs findGlueOutputs(const TermPieces &plain, const TermPieces &glued) {
   GlueOutputs outputs;
-  if (folds.chains.empty())
-    return outputs;
-  unsigned result = std::get<TermPiece::Run>(cut.pieces.front().content)
-                        .kernel.get()
-                        .lookupSymbol<func::FuncOp>("kernel")
-                        .getNumResults();
-  for (auto [input, foldsChain] : llvm::enumerate(folds.chains))
-    if (foldsChain && readsLater(input))
-      outputs.emplace(input, result++);
+  auto find = [&](ArrayRef<Source> plainReads, ArrayRef<Source> gluedReads) {
+    for (auto [plainRead, gluedRead] : llvm::zip(plainReads, gluedReads)) {
+      auto *input = std::get_if<TermInputSource>(&plainRead);
+      auto *output = std::get_if<PieceOutputSource>(&gluedRead);
+      if (input && output && output->piece == 0)
+        outputs.emplace(input->index, output->result);
+    }
+  };
+  for (auto [plainPiece, gluedPiece] :
+       llvm::drop_begin(llvm::zip(plain.pieces, glued.pieces)))
+    find(plainPiece.reads, gluedPiece.reads);
+  find(plain.outputs, glued.outputs);
   return outputs;
+}
+
+// Whether each of `glueOutputs` is, in `glued`'s first run, a view
+// (reshapes and transposes) of the argument the run reads its term input
+// at.
+[[maybe_unused]] bool areViewsOfInputs(const TermPieces &glued,
+                                       const GlueOutputs &glueOutputs) {
+  const TermPiece &first = glued.pieces.front();
+  auto kernel = std::get<TermPiece::Run>(first.content)
+                    .kernel.get()
+                    .lookupSymbol<func::FuncOp>("kernel");
+  Operation *terminator = kernel.getBody().front().getTerminator();
+  return llvm::all_of(glueOutputs, [&](auto output) {
+    auto [input, result] = output;
+    Value value = terminator->getOperand(result);
+    while (Operation *producer = value.getDefiningOp()) {
+      if (!isa<stablehlo::ReshapeOp, stablehlo::TransposeOp>(producer))
+        return false;
+      value = producer->getOperand(0);
+    }
+    auto argument = cast<BlockArgument>(value);
+    return first.reads[argument.getArgNumber()] ==
+           Source(TermInputSource{input});
+  });
+}
+
+// Whether every output of `cut` is a result of its last piece, the one glue
+// after the term folds into.
+[[maybe_unused]] bool comesFromLastPiece(const TermPieces &cut) {
+  return llvm::all_of(cut.outputs, [&](const Source &source) {
+    auto *output = std::get_if<PieceOutputSource>(&source);
+    return output && output->piece + 1 == cut.pieces.size();
+  });
+}
+
+// Whether `glued`, a cut of a term with glue folded in, has the same
+// pieces as `plain`, the cut without it, reading the same sources and with
+// the same outputs once its reads are translated (translateGluedRead), so
+// that the two differ only in what their runs compute.
+bool haveSamePieces(const TermPieces &plain, const TermPieces &glued,
+                    const GlueOutputs &glueOutputs) {
+  auto recorded = [](ArrayRef<Source> sources) {
+    return llvm::map_to_vector(sources, recordSource);
+  };
+  auto translated = [&](ArrayRef<Source> sources) {
+    return llvm::map_to_vector(sources, [&](const Source &source) {
+      return translateGluedRead(recordSource(source), glueOutputs);
+    });
+  };
+  if (plain.pieces.size() != glued.pieces.size() ||
+      recorded(plain.outputs) != translated(glued.outputs))
+    return false;
+  for (auto [piece, gluedPiece] : llvm::zip_equal(plain.pieces, glued.pieces))
+    if (piece.content.index() != gluedPiece.content.index() ||
+        recorded(piece.reads) != translated(gluedPiece.reads))
+      return false;
+  return true;
+}
+
+// Whether each run of one cut has the same non-view ops (countNonViewOps) as
+// the same run of the other; the cuts have the same pieces.
+bool haveSameNonViewOps(const TermPieces &one, const TermPieces &other) {
+  for (auto [piece, otherPiece] : llvm::zip_equal(one.pieces, other.pieces)) {
+    auto *run = std::get_if<TermPiece::Run>(&piece.content);
+    if (run && countNonViewOps(*run->kernel) !=
+                   countNonViewOps(
+                       *std::get<TermPiece::Run>(otherPiece.content).kernel))
+      return false;
+  }
+  return true;
+}
+
+// Lowers `shape`'s term on `mesh`, emitting around it in its function the
+// glue of each side that `folds` marks, and cuts the result at its cut
+// points. The function takes one tile per term input: where its chain
+// starts when that chain folds, else the term's own input. `emitDeviceIds`
+// is as for lowerTermPerDevice.
+FailureOr<TermPieces> cutWithGlue(const TermGlueShape &shape, GlueFolds folds,
+                                  PhysicalMeshOp mesh, bool emitDeviceIds) {
+  const RewrittenOp &term = *shape.term;
+  auto emitChain = [&](ArrayRef<const RewrittenOp *> chain,
+                       LoweringContext &context,
+                       Value input) -> FailureOr<Value> {
+    Value value = input;
+    for (const RewrittenOp *op : chain) {
+      FailureOr<Value> emitted =
+          emitGlue(context.builder, *op, mesh, context.deviceCoordinates, value,
+                   /*compose=*/true);
+      if (failed(emitted))
+        return failure();
+      value = *emitted;
+    }
+    return value;
+  };
+  // Per term input, the glue chain emitted before it: none unless that
+  // chain folds.
+  auto chainOf = [&](size_t input) -> ArrayRef<const RewrittenOp *> {
+    if (!folds.before || !folds.chains[input])
+      return {};
+    return (*shape.chains)[input];
+  };
+  // TermGlue holds function_refs, which don't own their callables, so the
+  // closures are locals that stay alive through the lowering.
+  auto emitBefore = [&](LoweringContext &context,
+                        ValueRange inputs) -> FailureOr<SmallVector<Value>> {
+    SmallVector<Value> termInputs;
+    for (auto [index, input] : llvm::enumerate(inputs)) {
+      FailureOr<Value> emitted = emitChain(chainOf(index), context, input);
+      if (failed(emitted))
+        return failure();
+      termInputs.push_back(*emitted);
+    }
+    return termInputs;
+  };
+  auto emitAfter = [&](LoweringContext &context,
+                       ValueRange outputs) -> FailureOr<SmallVector<Value>> {
+    if (!folds.after)
+      return SmallVector<Value>(outputs);
+    SmallVector<const RewrittenOp *> chain = llvm::map_to_vector(
+        shape.after, [](const RewrittenOp &op) { return &op; });
+    FailureOr<Value> emitted = emitChain(chain, context, outputs.front());
+    if (failed(emitted))
+      return failure();
+    return SmallVector<Value>{*emitted};
+  };
+  TermGlue glue{{}, emitBefore, emitAfter};
+  for (auto [index, operand] : llvm::enumerate(term.op->getOperands())) {
+    ArrayRef<const RewrittenOp *> chain = chainOf(index);
+    const TensorAssignment &tensor = chain.empty()
+                                         ? term.assignment.inputs[index]
+                                         : chain.front()->assignment.inputs[0];
+    Value read = chain.empty() ? operand : chain.front()->op->getOperand(0);
+    glue.inputTypes.push_back(getLocalType(
+        tensor, cast<RankedTensorType>(read.getType()).getElementType()));
+  }
+  FailureOr<LoweredTerm> lowered = lowerTermPerDevice(
+      *term.entry, term.op, term.assignment, mesh, &glue, emitDeviceIds);
+  if (failed(lowered))
+    return failure();
+  return cutAtCollectives(std::move(*lowered));
+}
+
+// A term kernel's term cut as the rewrite emits it, with the glue that folds
+// inside its runs.
+struct GluedTermCut {
+  GlueFolds folds;
+  TermPieces pieces;
+  // The cut without the glue when some glue folds, for check-lowered-units.
+  std::optional<TermPieces> unglued;
+  // Where the glue folded before the term puts its outputs in `pieces`'
+  // first run (translateGluedRead).
+  GlueOutputs glueOutputs;
+};
+
+// Folds the glue of `shape` into `plain`, its term's cut without glue lowered
+// on `mesh`, by recutting the term with the glue emitted around it when
+// either side folds (getGlueFolds). The rewrite emits this cut and pricing
+// prices it, so the runs priced are the runs emitted. `emitDeviceIds` is as
+// for lowerTermPerDevice. Fails, with the error emitted, when the term's or a
+// reshape's base case does.
+FailureOr<GluedTermCut> foldTermGlue(const TermGlueShape &shape,
+                                     TermPieces plain, PhysicalMeshOp mesh,
+                                     bool emitDeviceIds) {
+  GluedTermCut cut{
+      getGlueFolds(shape, plain), std::move(plain), std::nullopt, {}};
+  const GlueFolds &folds = cut.folds;
+  TermPieces &pieces = cut.pieces;
+  assert((!folds.after || comesFromLastPiece(pieces)) &&
+         "every kind produces its output in its last piece");
+  if (!folds.before && !folds.after)
+    return cut;
+  FailureOr<TermPieces> glued = cutWithGlue(shape, folds, mesh, emitDeviceIds);
+  if (failed(glued))
+    return failure();
+  GlueOutputs &glueOutputs = cut.glueOutputs;
+  if (folds.before)
+    glueOutputs = findGlueOutputs(pieces, *glued);
+  assert(llvm::all_of(glueOutputs,
+                      [&](auto output) {
+                        return llvm::count_if(glueOutputs, [&](auto other) {
+                                 return other.second == output.second;
+                               }) == 1;
+                      }) &&
+         "each glued term input has a first-run result of its own");
+  assert((!folds.before ||
+          (areViewsOfInputs(*glued, glueOutputs) &&
+           runResultCount(glued->pieces.front()) ==
+               runResultCount(pieces.pieces.front()) + glueOutputs.size())) &&
+         "the first run exports each glue output, a view of the term "
+         "input it glues, besides its own results");
+  assert(haveSamePieces(pieces, *glued, glueOutputs) &&
+         "glue folds only into a first run that reads the term inputs it "
+         "glues, which exports the glue's outputs to their later readers, "
+         "or into a last run that produces the term's outputs");
+  assert(haveSameNonViewOps(pieces, *glued) &&
+         "folding glue adds and removes only reshapes and transposes");
+  cut.unglued = std::move(pieces);
+  pieces = std::move(*glued);
+  return cut;
 }
 
 // Rewrites, in program order, the ops that phase 0 read. A producer comes
@@ -1658,12 +1856,14 @@ private:
   // - after the term, the glue is one chain from its one result.
   // The cut with the glue folded in then has the same pieces, reading the
   // same values up to that change (translateGluedRead), as the cut without it
-  // (haveSamePieces). Glue that doesn't fold is a local kernel of its own,
-  // which pricing charges as a run (buildUnfoldedTermGlue).
+  // (haveSamePieces). Glue that doesn't fold is a local kernel of its own.
+  // foldTermGlue builds this cut for both the rewrite and pricing
+  // (buildTermKernelPieces), so a term kernel's price covers the runs emitted.
   //
-  // Every other run kernel is exactly the module the search priced; a folded
-  // one is that module with the glue folded in, which check-lowered-units
-  // compares through the term emitted without glue. A local kernel has no
+  // Every other run kernel is exactly the module the search priced. A folded
+  // one is the module the term kernel's own price covers; the unit's price
+  // covers the term without glue, which check-lowered-units compares against
+  // through the term emitted without glue (`unglued`). A local kernel has no
   // slots and declares no partitioning, so the rest of the pipeline treats it
   // as trivially local.
 
@@ -1877,177 +2077,6 @@ private:
     });
   }
 
-  // The number of results of `piece`, a run.
-  [[maybe_unused]] static unsigned runResultCount(const TermPiece &piece) {
-    return std::get<TermPiece::Run>(piece.content)
-        .kernel.get()
-        .lookupSymbol<func::FuncOp>("kernel")
-        .getNumResults();
-  }
-
-  // Where `glued`, a cut with glue folded into its first run, puts the glue's
-  // outputs: per term input, the run's result that a later piece or an output
-  // reads where `plain`, the same term cut without the glue, reads that input.
-  // A term input nothing after the first run reads has none.
-  static GlueOutputs findGlueOutputs(const TermPieces &plain,
-                                     const TermPieces &glued) {
-    GlueOutputs outputs;
-    auto find = [&](ArrayRef<Source> plainReads, ArrayRef<Source> gluedReads) {
-      for (auto [plainRead, gluedRead] : llvm::zip(plainReads, gluedReads)) {
-        auto *input = std::get_if<TermInputSource>(&plainRead);
-        auto *output = std::get_if<PieceOutputSource>(&gluedRead);
-        if (input && output && output->piece == 0)
-          outputs.emplace(input->index, output->result);
-      }
-    };
-    for (auto [plainPiece, gluedPiece] :
-         llvm::drop_begin(llvm::zip(plain.pieces, glued.pieces)))
-      find(plainPiece.reads, gluedPiece.reads);
-    find(plain.outputs, glued.outputs);
-    return outputs;
-  }
-
-  // Whether each of `glueOutputs` is, in `glued`'s first run, a view
-  // (reshapes and transposes) of the argument the run reads its term input
-  // at.
-  [[maybe_unused]] static bool
-  areViewsOfInputs(const TermPieces &glued, const GlueOutputs &glueOutputs) {
-    const TermPiece &first = glued.pieces.front();
-    auto kernel = std::get<TermPiece::Run>(first.content)
-                      .kernel.get()
-                      .lookupSymbol<func::FuncOp>("kernel");
-    Operation *terminator = kernel.getBody().front().getTerminator();
-    return llvm::all_of(glueOutputs, [&](auto output) {
-      auto [input, result] = output;
-      Value value = terminator->getOperand(result);
-      while (Operation *producer = value.getDefiningOp()) {
-        if (!isa<stablehlo::ReshapeOp, stablehlo::TransposeOp>(producer))
-          return false;
-        value = producer->getOperand(0);
-      }
-      auto argument = cast<BlockArgument>(value);
-      return first.reads[argument.getArgNumber()] ==
-             Source(TermInputSource{input});
-    });
-  }
-
-  // Whether every output of `cut` is a result of its last piece, the one glue
-  // after the term folds into.
-  [[maybe_unused]] static bool comesFromLastPiece(const TermPieces &cut) {
-    return llvm::all_of(cut.outputs, [&](const Source &source) {
-      auto *output = std::get_if<PieceOutputSource>(&source);
-      return output && output->piece + 1 == cut.pieces.size();
-    });
-  }
-
-  // Whether `glued`, a cut of a term with glue folded in, has the same
-  // pieces as `plain`, the cut without it, reading the same sources and with
-  // the same outputs once its reads are translated (translateGluedRead), so
-  // that the two differ only in what their runs compute.
-  static bool haveSamePieces(const TermPieces &plain, const TermPieces &glued,
-                             const GlueOutputs &glueOutputs) {
-    auto recorded = [](ArrayRef<Source> sources) {
-      return llvm::map_to_vector(sources, recordSource);
-    };
-    auto translated = [&](ArrayRef<Source> sources) {
-      return llvm::map_to_vector(sources, [&](const Source &source) {
-        return translateGluedRead(recordSource(source), glueOutputs);
-      });
-    };
-    if (plain.pieces.size() != glued.pieces.size() ||
-        recorded(plain.outputs) != translated(glued.outputs))
-      return false;
-    for (auto [piece, gluedPiece] : llvm::zip_equal(plain.pieces, glued.pieces))
-      if (piece.content.index() != gluedPiece.content.index() ||
-          recorded(piece.reads) != translated(gluedPiece.reads))
-        return false;
-    return true;
-  }
-
-  // Whether each run of one cut has the same non-view ops (countNonViewOps) as
-  // the same run of the other; the cuts have the same pieces.
-  static bool haveSameNonViewOps(const TermPieces &one,
-                                 const TermPieces &other) {
-    for (auto [piece, otherPiece] : llvm::zip_equal(one.pieces, other.pieces)) {
-      auto *run = std::get_if<TermPiece::Run>(&piece.content);
-      if (run && countNonViewOps(*run->kernel) !=
-                     countNonViewOps(
-                         *std::get<TermPiece::Run>(otherPiece.content).kernel))
-        return false;
-    }
-    return true;
-  }
-
-  // Lowers `shape`'s term on `mesh`, emitting around it in its function the
-  // glue of each side that `folds` marks, and cuts the result at its cut
-  // points. The function takes one tile per term input: where its chain
-  // starts when that chain folds, else the term's own input.
-  FailureOr<TermPieces> cutWithGlue(const TermGlueShape &shape, GlueFolds folds,
-                                    PhysicalMeshOp mesh) {
-    const RewrittenOp &term = *shape.term;
-    auto emitChain = [&](ArrayRef<const RewrittenOp *> chain,
-                         LoweringContext &context,
-                         Value input) -> FailureOr<Value> {
-      Value value = input;
-      for (const RewrittenOp *op : chain) {
-        FailureOr<Value> emitted =
-            emitGlue(context.builder, *op, mesh, context.deviceCoordinates,
-                     value, /*compose=*/true);
-        if (failed(emitted))
-          return failure();
-        value = *emitted;
-      }
-      return value;
-    };
-    // Per term input, the glue chain emitted before it: none unless that
-    // chain folds.
-    auto chainOf = [&](size_t input) -> ArrayRef<const RewrittenOp *> {
-      if (!folds.before || !folds.chains[input])
-        return {};
-      return (*shape.chains)[input];
-    };
-    // TermGlue holds function_refs, which don't own their callables, so the
-    // closures are locals that stay alive through the lowering.
-    auto emitBefore = [&](LoweringContext &context,
-                          ValueRange inputs) -> FailureOr<SmallVector<Value>> {
-      SmallVector<Value> termInputs;
-      for (auto [index, input] : llvm::enumerate(inputs)) {
-        FailureOr<Value> emitted = emitChain(chainOf(index), context, input);
-        if (failed(emitted))
-          return failure();
-        termInputs.push_back(*emitted);
-      }
-      return termInputs;
-    };
-    auto emitAfter = [&](LoweringContext &context,
-                         ValueRange outputs) -> FailureOr<SmallVector<Value>> {
-      if (!folds.after)
-        return SmallVector<Value>(outputs);
-      SmallVector<const RewrittenOp *> chain = llvm::map_to_vector(
-          shape.after, [](const RewrittenOp &op) { return &op; });
-      FailureOr<Value> emitted = emitChain(chain, context, outputs.front());
-      if (failed(emitted))
-        return failure();
-      return SmallVector<Value>{*emitted};
-    };
-    TermGlue glue{{}, emitBefore, emitAfter};
-    for (auto [index, operand] : llvm::enumerate(term.op->getOperands())) {
-      ArrayRef<const RewrittenOp *> chain = chainOf(index);
-      const TensorAssignment &tensor =
-          chain.empty() ? term.assignment.inputs[index]
-                        : chain.front()->assignment.inputs[0];
-      Value read = chain.empty() ? operand : chain.front()->op->getOperand(0);
-      glue.inputTypes.push_back(getLocalType(
-          tensor, cast<RankedTensorType>(read.getType()).getElementType()));
-    }
-    FailureOr<LoweredTerm> lowered =
-        lowerTermPerDevice(*term.entry, term.op, term.assignment, mesh, &glue,
-                           /*emitDeviceIds=*/true);
-    if (failed(lowered))
-      return failure();
-    return cutAtCollectives(std::move(*lowered));
-  }
-
   // A term kernel lowered and cut (see the section comment), ready to be
   // spliced once, or once per chunk.
   struct LoweredTermKernel {
@@ -2090,42 +2119,12 @@ private:
     for (const RewrittenOp &op : ops)
       transposeCounts.glue += isa<stablehlo::TransposeOp>(op.op);
 
-    // Recut with the glue folded in when either side can fold (see the section
-    // comment), keeping the plain cut as `unglued` for check-lowered-units.
     TermGlueShape shape = getTermGlueShape(ops);
-    GlueFolds folds = getGlueFolds(shape, pieces);
-    assert((!folds.after || comesFromLastPiece(pieces)) &&
-           "every kind produces its output in its last piece");
-    std::optional<TermPieces> unglued;
-    GlueOutputs glueOutputs;
-    if (folds.before || folds.after) {
-      FailureOr<TermPieces> glued = cutWithGlue(shape, folds, mesh);
-      if (failed(glued))
-        return failure();
-      if (folds.before)
-        glueOutputs = findGlueOutputs(pieces, *glued);
-      assert(llvm::all_of(glueOutputs,
-                          [&](auto output) {
-                            return llvm::count_if(glueOutputs, [&](auto other) {
-                                     return other.second == output.second;
-                                   }) == 1;
-                          }) &&
-             "each glued term input has a first-run result of its own");
-      assert((!folds.before || (areViewsOfInputs(*glued, glueOutputs) &&
-                                runResultCount(glued->pieces.front()) ==
-                                    runResultCount(pieces.pieces.front()) +
-                                        glueOutputs.size())) &&
-             "the first run exports each glue output, a view of the term "
-             "input it glues, besides its own results");
-      assert(haveSamePieces(pieces, *glued, glueOutputs) &&
-             "glue folds only into a first run that reads the term inputs it "
-             "glues, which exports the glue's outputs to their later readers, "
-             "or into a last run that produces the term's outputs");
-      assert(haveSameNonViewOps(pieces, *glued) &&
-             "folding glue adds and removes only reshapes and transposes");
-      unglued = std::move(pieces);
-      pieces = std::move(*glued);
-    }
+    FailureOr<GluedTermCut> cut =
+        foldTermGlue(shape, std::move(pieces), mesh, /*emitDeviceIds=*/true);
+    if (failed(cut))
+      return failure();
+    const GlueFolds &folds = cut->folds;
     // Only the chains that fold; the rest is spliced as a glue kernel.
     SmallVector<SmallVector<const RewrittenOp *>> chains;
     if (folds.before)
@@ -2139,9 +2138,9 @@ private:
                              std::move(chains),
                              folds.before,
                              folds.after,
-                             std::move(pieces),
-                             std::move(unglued),
-                             std::move(glueOutputs)};
+                             std::move(cut->pieces),
+                             std::move(cut->unglued),
+                             std::move(cut->glueOutputs)};
   }
 
   // What splicing a lowered term kernel built.
@@ -4136,10 +4135,10 @@ private:
 
 } // namespace
 
-FailureOr<UnfoldedTermGlue> buildUnfoldedTermGlue(DistributedKernelOp kernel,
+FailureOr<TermKernelPieces> buildTermKernelPieces(DistributedKernelOp kernel,
                                                   const KernelReading &reading,
                                                   PhysicalMeshOp mesh,
-                                                  const TermPieces &cut) {
+                                                  TermPieces cut) {
   FailureOr<TermAssignment> kernelAssignment =
       assignmentFromIR(kernel, reading);
   if (failed(kernelAssignment))
@@ -4155,7 +4154,11 @@ FailureOr<UnfoldedTermGlue> buildUnfoldedTermGlue(DistributedKernelOp kernel,
   if (!ok)
     return failure();
   TermGlueShape shape = getTermGlueShape(plan.rewritten);
-  GlueFolds folds = getGlueFolds(shape, cut);
+  FailureOr<GluedTermCut> glued =
+      foldTermGlue(shape, std::move(cut), mesh, /*emitDeviceIds=*/false);
+  if (failed(glued))
+    return failure();
+  const GlueFolds &folds = glued->folds;
   const RewrittenOp &term = *shape.term;
   // The device's tile type of a value glue reads: a kernel argument, a term
   // result, or a result of glue before the term read by glue after it.
@@ -4207,7 +4210,8 @@ FailureOr<UnfoldedTermGlue> buildUnfoldedTermGlue(DistributedKernelOp kernel,
   auto valuesOf = [&](ValueRange values) {
     return llvm::map_to_vector(values, valueAt);
   };
-  UnfoldedTermGlue glue;
+  TermKernelPieces pieces;
+  pieces.termCut = std::move(glued->pieces);
   std::vector<RewrittenOp> unfoldedBefore = getUnfoldedBefore(shape, folds);
   if (!unfoldedBefore.empty()) {
     GlueBoundary boundary = getGlueBoundary(unfoldedBefore);
@@ -4215,8 +4219,8 @@ FailureOr<UnfoldedTermGlue> buildUnfoldedTermGlue(DistributedKernelOp kernel,
         buildGlueKernel(unfoldedBefore, boundary);
     if (failed(module))
       return failure();
-    glue.before = std::move(*module);
-    glue.beforeReads = valuesOf(boundary.read.getArrayRef());
+    pieces.before = std::move(*module);
+    pieces.beforeReads = valuesOf(boundary.read.getArrayRef());
     for (auto [result, value] : llvm::enumerate(boundary.yielded))
       valueOf[value] = {Kind::GlueBefore, (unsigned)result};
   }
@@ -4224,9 +4228,8 @@ FailureOr<UnfoldedTermGlue> buildUnfoldedTermGlue(DistributedKernelOp kernel,
     bool folded = folds.before && folds.chains[index];
     Value read =
         folded ? (*shape.chains)[index].front()->op->getOperand(0) : operand;
-    glue.termOperands.push_back({valueAt(read), folded});
+    pieces.termOperands.push_back(valueAt(read));
   }
-  glue.foldedOutputs = getFoldedGlueOutputs(cut, folds);
   for (OpResult result : term.op->getResults())
     valueOf[result] = {Kind::TermResult, result.getResultNumber()};
   if (folds.after) {
@@ -4237,13 +4240,13 @@ FailureOr<UnfoldedTermGlue> buildUnfoldedTermGlue(DistributedKernelOp kernel,
         buildGlueKernel(shape.after, boundary);
     if (failed(module))
       return failure();
-    glue.after = std::move(*module);
-    glue.afterReads = valuesOf(boundary.read.getArrayRef());
+    pieces.after = std::move(*module);
+    pieces.afterReads = valuesOf(boundary.read.getArrayRef());
     for (auto [result, value] : llvm::enumerate(boundary.yielded))
       valueOf[value] = {Kind::GlueAfter, (unsigned)result};
   }
-  glue.results = valuesOf(body.getTerminator()->getOperands());
-  return glue;
+  pieces.results = valuesOf(body.getTerminator()->getOperands());
+  return pieces;
 }
 
 LogicalResult lowerKernelPerDevice(DistributedKernelOp kernel,
