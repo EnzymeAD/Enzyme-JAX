@@ -38,6 +38,11 @@ SmallVector<Operation *> taggedOps(func::FuncOp entry) {
   return ops;
 }
 
+bool isProgramLeaf(Operation *op) {
+  return op->hasTrait<OpTrait::ConstantLike>() ||
+         isa<stablehlo::PartitionIdOp>(op);
+}
+
 std::optional<unsigned> tagOf(const xla::HloInstruction *instruction) {
   llvm::StringRef name = instruction->metadata().op_name();
   unsigned tag;
@@ -220,10 +225,6 @@ FailureOr<unsigned> writeBackOrder(ArrayRef<Operation *> ops,
                                    ArrayRef<xla::HloInstruction *> sequence) {
   assert(!ops.empty() && "an entry with no ops has nothing to order");
   Block &body = *ops.front()->getBlock();
-  auto isLeaf = [](Operation *op) {
-    return op->hasTrait<OpTrait::ConstantLike>() ||
-           isa<stablehlo::PartitionIdOp>(op);
-  };
 
   // Each op's position: its first instruction's, constants before all. The
   // exporter doesn't tag constants, so they are placed without one.
@@ -255,7 +256,7 @@ FailureOr<unsigned> writeBackOrder(ArrayRef<Operation *> ops,
     for (size_t index = done + 1; index < sequence.size(); ++index) {
       std::optional<unsigned> tag = tagOf(sequence[index]);
       if (!tag || *tag == unsigned(collective) ||
-          *position[*tag] != long(index) || isLeaf(ops[*tag]))
+          *position[*tag] != long(index) || isProgramLeaf(ops[*tag]))
         continue;
       bool reads = llvm::any_of(issued->getUsers(), [&](Operation *user) {
         return body.findAncestorOpInBlock(*user) == ops[*tag];

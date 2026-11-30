@@ -39,9 +39,26 @@ def ScheduleExportedProgramPass
          takes the barrier as the first receive.
 
     schedule:
+      - latency-hiding (default): XLA's LatencyHidingScheduler, with the
+        configuration XLA:GPU uses (aggressive scheduling policies), under the
+        scorer's cost model:
+          - each compute op costs its per-op roofline price;
+          - a collective's start-to-done latency is its chain's time alone on
+            the scorer's timeline, memory traffic included;
+          - each physical axis is one resource, with as many collectives in
+            flight as the timeline allows on it (axis_collectives_in_flight,
+            else the timeline's default);
+          - the memory limit is the mesh's device_memory_capacity, raised to
+            the program's own peak in its given order when that is higher;
+            no limit without a capacity.
       - identity: no scheduling. The output is the prepared input, op for op.
       - sync: each done right after its start, so every collective is waited
         for where it is issued.
+
+    report=<path> writes a JSON report: the scheduler's own estimates of the
+    entry's time and memory peak before and after, the memory limit and its
+    source, the collectives whose issue point moved, the barriers written,
+    and the seconds each step took.
   }];
   let dependentDialects = [
     "enzyme::distributed::DistributedDialect", "mlir::func::FuncDialect",
@@ -50,8 +67,10 @@ def ScheduleExportedProgramPass
   let options = [
     Option<"entry", "entry", "std::string", "\"\"",
            "The per-device entry; empty takes @main_per_device, else @main">,
-    Option<"schedule", "schedule", "std::string", "\"identity\"",
-           "identity or sync">,
+    Option<"schedule", "schedule", "std::string", "\"latency-hiding\"",
+           "latency-hiding, identity or sync">,
+    Option<"report", "report", "std::string", "\"\"",
+           "Path of a JSON report; empty writes none">,
   ];
 }
 

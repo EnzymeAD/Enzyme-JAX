@@ -5,19 +5,27 @@
 //
 // The pass's steps are those of the description: prepare the entry
 // (ExportedRegions.h), convert it to HLO with async collectives and set its
-// own order as the base schedule, order it, and write the order back
-// (HloRoundTrip.h).
+// own order as the base schedule (HloRoundTrip.h), schedule it under the
+// scorer's cost model (ExportedSchedulerModel.h), and write the order back.
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/LoweredCommunication.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ExportedRegions.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/HloScheduling/ExportedSchedulerModel.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/HloScheduling/HloRoundTrip.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Pass/Pass.h"
 #include "stablehlo/dialect/StablehloOps.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringSwitch.h"
+#include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/JSON.h"
+#include "llvm/Support/Timer.h"
+#include "llvm/Support/raw_ostream.h"
 
 namespace mlir::enzyme::distributed {
 
@@ -27,7 +35,67 @@ namespace mlir::enzyme::distributed {
 
 namespace {
 
-enum class ScheduleMode { Identity, Sync };
+constexpr llvm::StringLiteral kSchema = "enzymexla.exported-schedule/1";
+
+enum class ScheduleMode { Identity, Sync, LatencyHiding };
+
+// The wall seconds each named step took, as a JSON object keyed by step.
+class StepClock {
+public:
+  void lap(llvm::StringRef step) {
+    double now = llvm::TimeRecord::getCurrentTime(true).getWallTime();
+    steps.push_back({step.str(), now - last});
+    last = now;
+  }
+  llvm::json::Object json() const {
+    llvm::json::Object object;
+    for (const auto &[step, seconds] : steps)
+      object[step] = seconds;
+    return object;
+  }
+
+private:
+  double last = llvm::TimeRecord::getCurrentTime(true).getWallTime();
+  std::vector<std::pair<std::string, double>> steps;
+};
+
+// The number of collectives `scheduled` issues after a different number of
+// other ops than `base` does.
+size_t movedCollectives(ArrayRef<Operation *> ops,
+                        ArrayRef<xla::HloInstruction *> base,
+                        ArrayRef<xla::HloInstruction *> scheduled) {
+  auto issuePoints = [&](ArrayRef<xla::HloInstruction *> sequence) {
+    DenseMap<unsigned, unsigned> issuedAfter;
+    DenseSet<unsigned> placed;
+    for (const xla::HloInstruction *instruction : sequence) {
+      std::optional<unsigned> tag = tagOf(instruction);
+      if (!tag || isProgramLeaf(ops[*tag]) || !placed.insert(*tag).second)
+        continue;
+      if (isHloCommunication(ops[*tag]))
+        issuedAfter[*tag] = placed.size() - 1;
+    }
+    return issuedAfter;
+  };
+  DenseMap<unsigned, unsigned> before = issuePoints(base);
+  DenseMap<unsigned, unsigned> after = issuePoints(scheduled);
+  return llvm::count_if(before, [&](const auto &entry) {
+    return after.lookup(entry.first) != entry.second;
+  });
+}
+
+// Writes `report` to `path`; nothing when it is empty.
+LogicalResult writeReport(const llvm::json::Value &report, StringRef path,
+                          Operation *errorAt) {
+  if (path.empty())
+    return success();
+  std::error_code error;
+  llvm::raw_fd_ostream os(path, error);
+  if (error)
+    return errorAt->emitError()
+           << "can't write the report to " << path << ": " << error.message();
+  os << llvm::formatv("{0:2}", report) << "\n";
+  return success();
+}
 
 struct ScheduleExportedProgramPass
     : public impl::ScheduleExportedProgramPassBase<
@@ -40,12 +108,14 @@ struct ScheduleExportedProgramPass
         llvm::StringSwitch<std::optional<ScheduleMode>>(schedule)
             .Case("identity", ScheduleMode::Identity)
             .Case("sync", ScheduleMode::Sync)
+            .Case("latency-hiding", ScheduleMode::LatencyHiding)
             .Default(std::nullopt);
     if (!mode) {
       module.emitError() << "unknown schedule '" << schedule
-                         << "': expected identity or sync";
+                         << "': expected latency-hiding, identity or sync";
       return signalPassFailure();
     }
+    StepClock clock;
     FailureOr<CostSetup> setup = resolveCostSetup(module);
     if (failed(setup))
       return signalPassFailure(); // Diagnostic already emitted.
@@ -60,8 +130,13 @@ struct ScheduleExportedProgramPass
         failed(diagnoseUnpriceable(prepared)))
       return signalPassFailure();
     SmallVector<Operation *> ops = taggedOps(prepared);
-    if (ops.empty())
+    llvm::json::Object reportJson{{"schema", kSchema}, {"schedule", schedule}};
+    if (ops.empty()) {
+      if (failed(writeReport(std::move(reportJson), report, module)))
+        signalPassFailure();
       return;
+    }
+    clock.lap("prepare");
 
     unsigned devices = getDenseDeviceCount(getPhysicalAxes(setup->mesh));
     FailureOr<std::unique_ptr<xla::HloModule>> hlo =
@@ -71,12 +146,63 @@ struct ScheduleExportedProgramPass
     std::vector<xla::HloInstruction *> base = baseSequence(
         **hlo, *mode == ScheduleMode::Sync ? DonePlacement::AfterStart
                                            : DonePlacement::BeforeFirstReader);
+    // Setting the base as the module's schedule checks that it is one.
     if (failed(setSchedule(**hlo, base, prepared)))
       return signalPassFailure();
-    const xla::HloInstructionSequence &scheduled =
-        (*hlo)->schedule().sequence((*hlo)->entry_computation());
-    if (failed(writeBackOrder(ops, scheduled.instructions())))
+    clock.lap("convert");
+
+    std::vector<xla::HloInstruction *> sequence = base;
+    if (*mode == ScheduleMode::LatencyHiding) {
+      FailureOr<SchedulerRun> run = scheduleEntry(ops, *setup, **hlo, base);
+      if (failed(run))
+        return signalPassFailure();
+      sequence = run->sequence;
+      reportJson["scheduler"] = schedulerJson(*run);
+      reportJson["moved_collectives"] =
+          (int64_t)movedCollectives(ops, base, sequence);
+      clock.lap("schedule");
+    }
+
+    FailureOr<unsigned> barriers = writeBackOrder(ops, sequence);
+    if (failed(barriers))
       return signalPassFailure();
+    clock.lap("write_back");
+    reportJson["barriers"] = (int64_t)*barriers;
+    reportJson["seconds"] = clock.json();
+    if (failed(writeReport(std::move(reportJson), report, module)))
+      signalPassFailure();
+  }
+
+private:
+  // Schedules the entry from `base` under the scorer's cost model, with the
+  // mesh's per-axis overlap limits and device memory capacity.
+  FailureOr<SchedulerRun> scheduleEntry(ArrayRef<Operation *> ops,
+                                        const CostSetup &setup,
+                                        xla::HloModule &hlo,
+                                        ArrayRef<xla::HloInstruction *> base) {
+    lns::Machine machine = lns::Machine::build(setup.mesh, {});
+    FailureOr<CollectiveCosts> collectives =
+        priceCollectives(ops, setup, machine);
+    if (failed(collectives))
+      return failure();
+    auto costs = std::make_shared<const InstructionCosts>(
+        instructionCosts(base, perOpPrices(ops, setup), *collectives));
+    return runLatencyHidingScheduler(hlo, base, costs,
+                                     axisOverlapLimits(setup.mesh),
+                                     machine.capacity, getOperation());
+  }
+
+  static llvm::json::Object schedulerJson(const SchedulerRun &run) {
+    auto seconds = [](double nanoseconds) { return nanoseconds * 1e-9; };
+    return llvm::json::Object{
+        {"estimate_before", seconds(run.timeBefore)},
+        {"estimate_after", seconds(run.timeAfter)},
+        {"memory_peak_before", run.peakBefore},
+        {"memory_peak_after", run.peakAfter},
+        {"memory_limit", run.memoryLimit
+                             ? llvm::json::Value((int64_t)*run.memoryLimit)
+                             : llvm::json::Value(nullptr)},
+        {"memory_limit_source", run.limitSource}};
   }
 };
 

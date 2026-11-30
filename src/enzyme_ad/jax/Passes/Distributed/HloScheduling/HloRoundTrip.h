@@ -42,6 +42,11 @@ llvm::SmallVector<Operation *> taggedOps(func::FuncOp entry);
 FailureOr<std::unique_ptr<xla::HloModule>> convertToAsyncHlo(func::FuncOp entry,
                                                              unsigned devices);
 
+// Whether `op` is a constant or partition_id. Neither is a member of the
+// scorer's regions (ExportedRegions.h), so neither costs anything, receives
+// a collective, or counts as the op after a done.
+bool isProgramLeaf(Operation *op);
+
 // The tag of `instruction`, if it carries one.
 std::optional<unsigned> tagOf(const xla::HloInstruction *instruction);
 

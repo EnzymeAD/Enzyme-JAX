@@ -1317,10 +1317,12 @@ cc_library(
         "@llvm-project//mlir:Pass",
         "@stablehlo//:stablehlo_ops",
         "@xla//xla:xla_proto_cc",
+        "@xla//xla/hlo/analysis:alias_info",
         "@xla//xla/hlo/ir:hlo",
         "@xla//xla/hlo/transforms/collectives:async_collective_creator",
         "@xla//xla/hlo/translate/mhlo_to_hlo:mlir_hlo_to_hlo",
         "@xla//xla/service:hlo_proto_cc",
+        "@xla//xla/service:latency_hiding_scheduler",
     ],
     alwayslink = True,
 )
