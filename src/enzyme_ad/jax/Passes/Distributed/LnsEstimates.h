@@ -5,6 +5,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsMemory.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMoves.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPartCache.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
@@ -200,6 +201,16 @@ struct Regret {
 // The regret of `digit` over `groups`, which is not empty.
 FailureOr<Regret> regret(GainEstimator &estimator, Digit digit,
                          llvm::ArrayRef<unsigned> groups);
+
+// The estimated gain of each of `placements` (relieve's) on the legal
+// `draft`, every step counted: GainEstimator::gain of each placed digit,
+// summed, by an estimator over `draft` with the placement's evictions made
+// (one estimator shared by the placements that evict nothing). The gain the
+// evicted digits gave is not subtracted. Fails only on a part-cache=check
+// difference, which `sources` then names, emitting nothing.
+FailureOr<llvm::SmallVector<double>>
+placementGains(const EstimateSources &sources, const Draft &draft,
+               llvm::ArrayRef<MemoryPlacement> placements);
 
 // The unsharded digits of the legal `plan` with no legal group that some
 // group of their prime, holding no digit of their axis, could take once the

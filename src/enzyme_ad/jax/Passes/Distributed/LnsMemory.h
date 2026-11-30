@@ -3,6 +3,7 @@
 
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsMoves.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
 
 #include "mlir/IR/BuiltinOps.h"
@@ -62,16 +63,6 @@
 //   needs the result only until it runs; the account accepts it.
 // - The IR is read once, when the account is built.
 namespace mlir::enzyme::distributed::lns {
-
-// What a plan shards of each logical axis (defined in LnsMemory.cpp).
-struct AxisShards;
-
-// One digit added to a group of a plan, or, at the plan's group count, to a
-// new group.
-struct MemoryAdd {
-  Digit digit;
-  unsigned group;
-};
 
 class MemoryAccount {
 public:
@@ -154,11 +145,6 @@ public:
   // Per point, the bytes one device holds under the legal `plan`.
   llvm::SmallVector<double> held(const Plan &plan) const;
 
-  // memoryViolation of `plan` with `adds` made in order, each a digit legal
-  // in its group at that point, without building the plan.
-  uint64_t violationAfter(const Plan &plan, llvm::ArrayRef<MemoryAdd> adds,
-                          uint64_t capacity) const;
-
   // The pairs of distinct logical axes some edge reads in one dimension, one
   // on its input and the other on its output, each pair once as (lower,
   // higher). Sharding one side alone makes the edge move data, so its copy can
@@ -166,10 +152,6 @@ public:
   llvm::ArrayRef<std::pair<unsigned, unsigned>> getRelatedPairs() const {
     return relatedPairs;
   }
-  // Whether some edge reads logical axis `axis` on its input or output. Only
-  // such an axis's copies depend on which group its digit joins; the tiles of
-  // every other axis depend only on how many of its digits are sharded.
-  bool readByEdge(unsigned axis) const { return edgeAxes[axis]; }
 
   // The per-device bytes, under `plan`, of a tensor or copy of `bytes` global
   // bytes sharded by `axes`.
@@ -204,14 +186,9 @@ public:
   unsigned getAxisCount() const { return axisPrimes.size(); }
 
 private:
-  llvm::SmallVector<double> heldUnder(const AxisShards &shards) const;
-  llvm::SmallVector<std::optional<std::pair<unsigned, unsigned>>>
-  heldCopiesUnder(const AxisShards &shards) const;
-
   // Per logical axis, its prime factors, from the digit program.
   llvm::SmallVector<llvm::SmallVector<uint64_t>> axisPrimes;
   std::vector<std::pair<unsigned, unsigned>> relatedPairs;
-  llvm::SmallVector<bool> edgeAxes;
   llvm::SmallVector<unsigned> pointSteps;
   std::vector<Tensor> tensors;
   std::vector<Copy> copies;
@@ -224,37 +201,62 @@ uint64_t memoryOverflow(llvm::ArrayRef<double> held, uint64_t capacity);
 // The summed excess over points: sum of max(0, held - capacity), rounded up.
 uint64_t memoryViolation(llvm::ArrayRef<double> held, uint64_t capacity);
 
-// What completion did: the completed plan, each step's adds with the
-// violation they relieved, and whether the plan fits.
-struct Completion {
+// The target relief aims at under `capacity`: (1 - `margin`) of it, rounded
+// down, `margin` in [0, 1).
+uint64_t reliefTarget(uint64_t capacity, double margin);
+
+// One step of relief: the axes of `axes` each take a digit of `prime` in
+// group `group` of the plan before the step (its group count for a new
+// group), and the members of that group in conflict with any of them are
+// evicted.
+struct MemoryPlacement {
+  // One axis, or a related pair (getRelatedPairs), rising.
+  llvm::SmallVector<unsigned, 2> axes;
+  uint64_t prime;
+  unsigned group;
+  // The axes evicted from `group`, rising.
+  llvm::SmallVector<unsigned> evicted;
+};
+
+// What relief did: the relieved draft, each step with the violation it
+// relieved, and whether the draft reached the target.
+struct Relief {
   struct Step {
-    // One add, or the two of a paired add.
-    llvm::SmallVector<MemoryAdd, 2> adds;
+    MemoryPlacement placement;
     uint64_t relief;
   };
-  Plan plan;
+  Draft draft;
   llvm::SmallVector<Step> steps;
   bool fits = false;
 };
 
-// The estimated gains (GainEstimator::gain, summed over a paired add's two
-// adds) of each of `tied`, candidate steps on `draft`, in order. Fails, with an
-// error emitted, where the estimator does.
+// The estimated gains of each of `tied`, placements on `draft` of equal relief
+// and equally many evictions, in order: GainEstimator::gain of each placed
+// digit, summed. Fails, with an error emitted, where the estimator does.
 using TiedGains = function_ref<FailureOr<llvm::SmallVector<double>>(
-    const Plan &draft, llvm::ArrayRef<llvm::SmallVector<MemoryAdd, 2>> tied)>;
+    const Draft &draft, llvm::ArrayRef<MemoryPlacement> tied)>;
 
-// Adds digits to the legal `draft` until it fits under `capacity`, or no add
-// relieves its violation. Each step takes, among the candidates whose relief
-// (the violation before less after) is positive, the largest:
-//  - every addable digit in every legal group;
-//  - every paired add: one digit each of a related pair of axes
-//    (getRelatedPairs) that don't conflict, into one group legal for both.
-// Candidates within a 1e-6 share of the largest relief tie, and go by `gains`
-// falling, then by their adds' (axis, prime, group) rising. `gains` is called
-// only on a tie. Fails only where `gains` does.
-FailureOr<Completion> complete(const MemoryAccount &account,
-                               const DigitProgram &program, Plan draft,
-                               uint64_t capacity, TiedGains gains);
+// Steepest descent of the legal `draft`'s violation against `target`
+// (memoryViolation), placement by placement, until it is 0 or no placement
+// lowers it.
+// - Hot axes: a point is hot when it holds more than `target`, and an axis is
+//   hot when it shards a tensor or a held copy live at a hot point, or is read
+//   by such a copy's edge. Only placements seating a hot axis are scored, so
+//   one that would relieve only through what it evicts is not found.
+// - Placements: one hot axis, or a related pair of axes not in conflict with
+//   each other with a hot member, each with an unsharded digit of a prime, into
+//   a group of that prime that holds neither, or a new group while a mesh digit
+//   of the prime is free. The group's members in conflict with a placed axis
+//   are evicted, so a group the plan has filled can still be used.
+// - Choice: the largest relief (the violation before less after, each read
+//   from the account) above 0. Within a 1e-6 share of it, the fewest evicted
+//   digits, then the highest `gains` (called only on a tie that remains), then
+//   the placements' (axes, prime, group) rising.
+// A placement never empties a group, so the draft's hints keep indexing its
+// groups, and a new group goes beyond them. Fails only where `gains` does.
+FailureOr<Relief> relieve(const MemoryAccount &account,
+                          const DigitProgram &program, Draft draft,
+                          uint64_t target, TiedGains gains);
 
 // memory-check: what differs between `account` under the legal `plan` and the
 // plan's bound parts `parts`, one description per difference, empty when they

@@ -21,16 +21,16 @@
 
 namespace mlir::enzyme::distributed::lns {
 
+namespace {
+
+using Step = ProgramOrder::Step;
+
 // What a plan shards of each logical axis: the product of the primes of the
 // groups holding a digit of it, and those groups' indices, rising.
 struct AxisShards {
   llvm::SmallVector<uint64_t> divisor;
   llvm::SmallVector<llvm::SmallVector<unsigned>> groups;
 };
-
-namespace {
-
-using Step = ProgramOrder::Step;
 
 AxisShards shardsOf(const Plan &plan, size_t axes) {
   AxisShards shards;
@@ -298,23 +298,15 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
     }
     account.kernelReads.push_back(std::move(reads));
   }
-  // The axes edges read, and the pairs they relate within a dimension.
-  account.edgeAxes.assign(program.axes.size(), false);
+  // The pairs of axes an edge relates within a dimension.
   std::set<std::pair<unsigned, unsigned>> pairs;
   for (const Copy &copy : account.copies)
     for (auto [input, output] : llvm::zip_equal(copy.input, copy.output))
-      for (const Factor &in : input) {
-        if (in.kind != Factor::Kind::Logical)
-          continue;
-        account.edgeAxes[in.index] = true;
-        for (const Factor &out : output) {
-          if (out.kind != Factor::Kind::Logical)
-            continue;
-          account.edgeAxes[out.index] = true;
-          if (in.index != out.index)
+      for (const Factor &in : input)
+        for (const Factor &out : output)
+          if (in.kind == Factor::Kind::Logical &&
+              out.kind == Factor::Kind::Logical && in.index != out.index)
             pairs.insert(std::minmax(in.index, out.index));
-        }
-      }
   account.relatedPairs.assign(pairs.begin(), pairs.end());
   // Each copy's readers, which all come after its edge.
   for (auto [index, copy] : llvm::enumerate(account.copies))
@@ -410,11 +402,7 @@ bool MemoryAccount::copyHeld(const Plan &plan, const Copy &copy) const {
 
 llvm::SmallVector<std::optional<std::pair<unsigned, unsigned>>>
 MemoryAccount::heldCopies(const Plan &plan) const {
-  return heldCopiesUnder(shardsOf(plan, axisPrimes.size()));
-}
-
-llvm::SmallVector<std::optional<std::pair<unsigned, unsigned>>>
-MemoryAccount::heldCopiesUnder(const AxisShards &shards) const {
+  AxisShards shards = shardsOf(plan, axisPrimes.size());
   // Readers come after the edges they read, so a reverse walk knows each
   // reading edge's last use first. A reading edge that moves data ends the use
   // at the first point after it (the transfer may still be in flight). One that
@@ -441,23 +429,7 @@ MemoryAccount::heldCopiesUnder(const AxisShards &shards) const {
 }
 
 llvm::SmallVector<double> MemoryAccount::held(const Plan &plan) const {
-  return heldUnder(shardsOf(plan, axisPrimes.size()));
-}
-
-uint64_t MemoryAccount::violationAfter(const Plan &plan,
-                                       llvm::ArrayRef<MemoryAdd> adds,
-                                       uint64_t capacity) const {
   AxisShards shards = shardsOf(plan, axisPrimes.size());
-  for (const MemoryAdd &add : adds) {
-    shards.divisor[add.digit.axis] *= add.digit.prime;
-    llvm::SmallVector<unsigned> &groups = shards.groups[add.digit.axis];
-    groups.insert(llvm::upper_bound(groups, add.group), add.group);
-  }
-  return memoryViolation(heldUnder(shards), capacity);
-}
-
-llvm::SmallVector<double>
-MemoryAccount::heldUnder(const AxisShards &shards) const {
   // Interval adds as a difference array, then a prefix sum.
   llvm::SmallVector<double> held(pointSteps.size() + 1, 0);
   for (const Tensor &tensor : tensors) {
@@ -465,7 +437,7 @@ MemoryAccount::heldUnder(const AxisShards &shards) const {
     held[tensor.first] += tile;
     held[tensor.last + 1] -= tile;
   }
-  for (auto [copy, range] : llvm::zip_equal(copies, heldCopiesUnder(shards))) {
+  for (auto [copy, range] : llvm::zip_equal(copies, heldCopies(plan))) {
     if (!range)
       continue;
     double tile = tileOf(copy.bytes, copy.axes, shards);
@@ -491,113 +463,191 @@ uint64_t memoryViolation(llvm::ArrayRef<double> held, uint64_t capacity) {
   return std::ceil(excess);
 }
 
-namespace {
-
-// A completion candidate: its adds and their relief.
-struct Candidate {
-  llvm::SmallVector<MemoryAdd, 2> adds;
-  uint64_t relief;
-};
-
-// The order ties fall back to: the adds' (axis, prime, group), rising.
-bool addsBefore(llvm::ArrayRef<MemoryAdd> a, llvm::ArrayRef<MemoryAdd> b) {
-  auto key = [](const MemoryAdd &add) {
-    return std::make_tuple(add.digit.axis, add.digit.prime, add.group);
-  };
-  return std::lexicographical_compare(
-      a.begin(), a.end(), b.begin(), b.end(),
-      [&](const MemoryAdd &x, const MemoryAdd &y) { return key(x) < key(y); });
+uint64_t reliefTarget(uint64_t capacity, double margin) {
+  assert(margin >= 0 && margin < 1 && "the option checks refuse other margins");
+  if (margin == 0)
+    return capacity;
+  return uint64_t(std::floor((1 - margin) * double(capacity)));
 }
 
-// The candidates of `plan` (see complete) with positive relief from `now`.
-std::vector<Candidate> relievingCandidates(const MemoryAccount &account,
-                                           const DigitProgram &program,
-                                           const Plan &plan, uint64_t now,
-                                           uint64_t capacity) {
-  std::vector<Candidate> found;
-  auto consider = [&](llvm::SmallVector<MemoryAdd, 2> adds,
-                      std::optional<uint64_t> &after) {
-    if (!after)
-      after = account.violationAfter(plan, adds, capacity);
-    if (*after < now)
-      found.push_back({std::move(adds), now - *after});
+namespace {
+
+// Relief's candidate: a placement, the draft it gives and its violation.
+struct Candidate {
+  MemoryPlacement placement;
+  Plan plan;
+  uint64_t violation;
+};
+
+// The axes that can change what a point over `target` holds under `plan`
+// (relieve's hot axes).
+llvm::SmallVector<bool> hotAxes(const MemoryAccount &account,
+                                llvm::ArrayRef<double> held, const Plan &plan,
+                                uint64_t target, size_t axisCount) {
+  // hotBefore[i]: how many of the points before i are hot.
+  llvm::SmallVector<unsigned> hotBefore(held.size() + 1, 0);
+  for (auto [point, bytes] : llvm::enumerate(held))
+    hotBefore[point + 1] = hotBefore[point] + (bytes > target);
+  auto anyHot = [&](unsigned first, unsigned last) {
+    return hotBefore[last + 1] > hotBefore[first];
   };
-  for (const auto &[digit, groups] : addable(program, plan)) {
-    // Every group gives an axis no edge reads the same violation.
-    std::optional<uint64_t> shared;
-    for (unsigned group : groups) {
-      std::optional<uint64_t> after =
-          account.readByEdge(digit.axis) ? std::nullopt : shared;
-      consider({{digit, group}}, after);
-      shared = after;
-    }
-  }
-  for (auto [first, second] : account.getRelatedPairs()) {
-    if (program.conflict(first, second))
+  llvm::SmallVector<bool> hot(axisCount, false);
+  for (const MemoryAccount::Tensor &tensor : account.getTensors())
+    if (anyHot(tensor.first, tensor.last))
+      for (unsigned axis : tensor.axes)
+        hot[axis] = true;
+  for (auto [copy, range] :
+       llvm::zip_equal(account.getCopies(), account.heldCopies(plan))) {
+    if (!range || !anyHot(range->first, range->second))
       continue;
-    llvm::SmallVector<uint64_t> primes(program.axes[first].primes);
-    llvm::sort(primes);
-    primes.erase(std::unique(primes.begin(), primes.end()), primes.end());
-    for (uint64_t prime : primes) {
-      if (!llvm::is_contained(program.axes[second].primes, prime))
-        continue;
-      llvm::SmallVector<unsigned> secondGroups =
-          legalGroups(program, plan, {second, prime});
-      for (unsigned group : legalGroups(program, plan, {first, prime})) {
-        if (!llvm::is_contained(secondGroups, group))
-          continue;
-        std::optional<uint64_t> after;
-        consider({{{first, prime}, group}, {{second, prime}, group}}, after);
-      }
-    }
+    for (unsigned axis : llvm::concat<const unsigned>(copy.axes, copy.reduced))
+      hot[axis] = true;
+    for (const auto &dimension :
+         llvm::concat<const llvm::SmallVector<MemoryAccount::Factor>>(
+             copy.input, copy.output))
+      for (const MemoryAccount::Factor &factor : dimension)
+        if (factor.kind == MemoryAccount::Factor::Kind::Logical)
+          hot[factor.index] = true;
   }
-  return found;
+  return hot;
+}
+
+// `plan` with `placement` made: its axes join its group, or a new group, and
+// the evicted axes leave it.
+Plan place(const Plan &plan, const MemoryPlacement &placement) {
+  Plan placed = plan;
+  if (placement.group == placed.groups.size())
+    placed.groups.push_back(Group(placement.prime, {}));
+  llvm::SmallVector<unsigned> &members = placed.groups[placement.group].axes;
+  for (unsigned axis : placement.evicted)
+    llvm::erase(members, axis);
+  llvm::append_range(members, placement.axes);
+  llvm::sort(members);
+  return placed;
+}
+
+// The placements of `axes` (one axis, or a pair) in the legal `plan` (see
+// relieve), with the members each evicts.
+void placementsOf(
+    const DigitProgram &program, const Plan &plan,
+    const std::map<std::pair<unsigned, uint64_t>, unsigned> &sharded,
+    llvm::ArrayRef<unsigned> axes,
+    llvm::SmallVectorImpl<MemoryPlacement> &out) {
+  llvm::SmallVector<uint64_t> primes(program.axes[axes.front()].primes);
+  llvm::sort(primes);
+  primes.erase(std::unique(primes.begin(), primes.end()), primes.end());
+  for (uint64_t prime : primes) {
+    bool free = llvm::all_of(axes, [&](unsigned axis) {
+      auto found = sharded.find({axis, prime});
+      return (found == sharded.end() ? 0 : found->second) <
+             program.digitCount(axis, prime);
+    });
+    if (!free)
+      continue;
+    unsigned groupsOfPrime = 0;
+    for (auto [index, group] : llvm::enumerate(plan.groups)) {
+      if (group.prime != prime)
+        continue;
+      ++groupsOfPrime;
+      if (llvm::any_of(axes, [&](unsigned axis) {
+            return llvm::is_contained(group.axes, axis);
+          }))
+        continue;
+      MemoryPlacement placement{
+          llvm::SmallVector<unsigned, 2>(axes), prime, unsigned(index), {}};
+      for (unsigned member : group.axes)
+        if (llvm::any_of(axes, [&](unsigned axis) {
+              return program.conflict(axis, member);
+            }))
+          placement.evicted.push_back(member);
+      out.push_back(std::move(placement));
+    }
+    if (groupsOfPrime < program.meshDigitCount(prime))
+      out.push_back({llvm::SmallVector<unsigned, 2>(axes),
+                     prime,
+                     unsigned(plan.groups.size()),
+                     {}});
+  }
+}
+
+// The order relief's ties fall back to: (axes, prime, group), rising.
+bool placementBefore(const MemoryPlacement &a, const MemoryPlacement &b) {
+  return std::tie(a.axes, a.prime, a.group) <
+         std::tie(b.axes, b.prime, b.group);
 }
 
 } // namespace
 
-FailureOr<Completion> complete(const MemoryAccount &account,
-                               const DigitProgram &program, Plan draft,
-                               uint64_t capacity, TiedGains gains) {
-  Completion completion{std::move(draft), {}, false};
-  Plan &plan = completion.plan;
+FailureOr<Relief> relieve(const MemoryAccount &account,
+                          const DigitProgram &program, Draft draft,
+                          uint64_t target, TiedGains gains) {
+  Relief relief{std::move(draft), {}, false};
+  Plan &plan = relief.draft.plan;
   while (true) {
-    uint64_t now = memoryViolation(account.held(plan), capacity);
+    llvm::SmallVector<double> held = account.held(plan);
+    uint64_t now = memoryViolation(held, target);
     if (now == 0) {
-      completion.fits = true;
-      return completion;
+      relief.fits = true;
+      return relief;
     }
-    std::vector<Candidate> found =
-        relievingCandidates(account, program, plan, now, capacity);
-    if (found.empty())
-      return completion;
-    uint64_t most = 0;
-    for (const Candidate &candidate : found)
-      most = std::max(most, candidate.relief);
+    llvm::SmallVector<bool> hot =
+        hotAxes(account, held, plan, target, program.axes.size());
+    std::map<std::pair<unsigned, uint64_t>, unsigned> sharded = counts(plan);
+    llvm::SmallVector<MemoryPlacement> placements;
+    for (auto [axis, isHot] : llvm::enumerate(hot))
+      if (isHot)
+        placementsOf(program, plan, sharded, {unsigned(axis)}, placements);
+    for (auto [first, second] : account.getRelatedPairs())
+      if ((hot[first] || hot[second]) && !program.conflict(first, second))
+        placementsOf(program, plan, sharded, {first, second}, placements);
+
+    std::vector<Candidate> relieving;
+    for (MemoryPlacement &placement : placements) {
+      Plan placed = place(plan, placement);
+      assert(!legality(program, placed) && "a placement keeps the plan legal");
+      uint64_t after = memoryViolation(account.held(placed), target);
+      if (after < now)
+        relieving.push_back({std::move(placement), std::move(placed), after});
+    }
+    if (relieving.empty())
+      return relief;
+
+    // The largest relief, and the candidates tied with it on relief and then
+    // on evictions.
+    uint64_t least = now;
+    for (const Candidate &candidate : relieving)
+      least = std::min(least, candidate.violation);
+    double tolerance = double(now - least) * 1e-6;
     std::vector<Candidate> tied;
-    for (Candidate &candidate : found)
-      if (double(candidate.relief) >= double(most) * (1 - 1e-6))
+    for (Candidate &candidate : relieving)
+      if (double(candidate.violation - least) <= tolerance)
         tied.push_back(std::move(candidate));
-    llvm::stable_sort(tied, [](const Candidate &a, const Candidate &b) {
-      return addsBefore(a.adds, b.adds);
+    size_t fewest = tied.front().placement.evicted.size();
+    for (const Candidate &candidate : tied)
+      fewest = std::min(fewest, candidate.placement.evicted.size());
+    llvm::erase_if(tied, [&](const Candidate &candidate) {
+      return candidate.placement.evicted.size() != fewest;
     });
+    llvm::sort(tied, [](const Candidate &a, const Candidate &b) {
+      return placementBefore(a.placement, b.placement);
+    });
+    size_t chosen = 0;
     if (tied.size() > 1) {
-      llvm::SmallVector<llvm::SmallVector<MemoryAdd, 2>> tiedAdds;
+      llvm::SmallVector<MemoryPlacement> tiedPlacements;
       for (const Candidate &candidate : tied)
-        tiedAdds.push_back(candidate.adds);
-      FailureOr<llvm::SmallVector<double>> tiedGains = gains(plan, tiedAdds);
+        tiedPlacements.push_back(candidate.placement);
+      FailureOr<llvm::SmallVector<double>> tiedGains =
+          gains(relief.draft, tiedPlacements);
       if (failed(tiedGains))
         return failure();
       // The first of the highest gain, in the fallback order.
-      size_t chosen = 0;
       for (size_t index = 1; index < tied.size(); ++index)
         if ((*tiedGains)[index] > (*tiedGains)[chosen])
           chosen = index;
-      std::swap(tied[0], tied[chosen]);
     }
-    for (const MemoryAdd &add : tied[0].adds)
-      plan = lns::add(program, plan, add.digit, add.group);
-    completion.steps.push_back({tied[0].adds, tied[0].relief});
+    Candidate &step = tied[chosen];
+    relief.steps.push_back({step.placement, now - step.violation});
+    plan = std::move(step.plan);
   }
 }
 

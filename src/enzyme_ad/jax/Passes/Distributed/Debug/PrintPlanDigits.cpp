@@ -139,8 +139,13 @@ struct PrintPlanDigitsPass
       moduleOp.emitError() << "memory-check needs memory";
       return signalPassFailure();
     }
-    if (complete && !memory) {
-      moduleOp.emitError() << "complete needs memory";
+    if (relieve && !memory) {
+      moduleOp.emitError() << "relieve needs memory";
+      return signalPassFailure();
+    }
+    if (!(memoryMargin >= 0 && memoryMargin < 1)) {
+      moduleOp.emitError() << "memory-margin must be in [0, 1), got "
+                           << general(memoryMargin);
       return signalPassFailure();
     }
     if (plan.empty() && !binding.empty()) {
@@ -1389,10 +1394,10 @@ struct PrintPlanDigitsPass
              << " violation " << lns::memoryViolation(held, *built.capacity);
     remark.report();
 
-    if (complete) {
+    if (relieve) {
       if (!built.capacity)
-        return moduleOp.emitError() << "complete needs a capacity";
-      if (failed(printCompletion(program, *order, built, *account, given)))
+        return moduleOp.emitError() << "relieve needs a capacity";
+      if (failed(printRelief(program, *order, built, *account, given)))
         return failure();
     }
     if (!memoryCheck)
@@ -1411,70 +1416,65 @@ struct PrintPlanDigitsPass
     return success();
   }
 
-  // Remarks each step of lns::complete on the legal `given` under `built`'s
-  // capacity. Tied steps are broken by gains from an estimate setup over the
-  // draft with every step counted, built on the first tie.
-  LogicalResult printCompletion(const lns::DigitProgram &program,
-                                const lns::ProgramOrder &order,
-                                const lns::Machine &built,
-                                const lns::MemoryAccount &account,
-                                const lns::Plan &given) {
+  // Remarks each step of lns::relieve on the legal `given` toward
+  // (1 - memory-margin) of `built`'s capacity. Tied steps are broken by gains
+  // from an estimate setup over the draft with every step counted, built on
+  // the first tie.
+  LogicalResult printRelief(const lns::DigitProgram &program,
+                            const lns::ProgramOrder &order,
+                            const lns::Machine &built,
+                            const lns::MemoryAccount &account,
+                            const lns::Plan &given) {
     ModuleOp moduleOp = getOperation();
+    uint64_t target = lns::reliefTarget(*built.capacity, memoryMargin);
     std::unique_ptr<EstimateSetup> setup;
-    auto tiedGains =
-        [&](const lns::Plan &draft,
-            ArrayRef<SmallVector<lns::MemoryAdd, 2>> tied)
+    auto tiedGains = [&](const lns::Draft &draft,
+                         ArrayRef<lns::MemoryPlacement> tied)
         -> FailureOr<SmallVector<double>> {
       if (!setup) {
         FailureOr<PreparedProgram> prepared = PreparedProgram::build(moduleOp);
         if (failed(prepared))
           return failure();
         setup = std::make_unique<EstimateSetup>(moduleOp, program, order, built,
-                                                std::move(*prepared),
-                                                lns::Draft{draft, 0});
+                                                std::move(*prepared), draft);
       }
-      lns::GainEstimator estimator(setup->sources, lns::Draft{draft, 0}, {});
-      SmallVector<double> gains;
-      for (const SmallVector<lns::MemoryAdd, 2> &adds : tied) {
-        double sum = 0;
-        for (const lns::MemoryAdd &add : adds) {
-          FailureOr<double> gain = estimator.gain(add.digit, add.group);
-          if (failed(gain)) {
-            emitEstimateFailure("complete", *setup);
-            return failure();
-          }
-          sum += *gain;
-        }
-        gains.push_back(sum);
-      }
+      FailureOr<SmallVector<double>> gains =
+          lns::placementGains(setup->sources, draft, tied);
+      if (failed(gains))
+        emitEstimateFailure("relieve", *setup);
       return gains;
     };
-    FailureOr<lns::Completion> completed =
-        lns::complete(account, program, given, *built.capacity, tiedGains);
-    if (failed(completed))
+    FailureOr<lns::Relief> relief =
+        lns::relieve(account, program, lns::Draft{given, 0}, target, tiedGains);
+    if (failed(relief))
       return failure();
     InFlightDiagnostic remark = moduleOp.emitRemark();
-    remark << "completion of " << lns::formatGroups(given.groups);
-    // Each step's groups are numbered in the plan before it, whose groups only
+    remark << "relief of " << lns::formatGroups(given.groups) << " to "
+           << target;
+    // Each step's group is numbered in the plan before it, whose groups only
     // grow.
     unsigned groups = given.groups.size();
-    for (const lns::Completion::Step &step : completed->steps) {
-      unsigned group = step.adds.front().group;
-      remark << "\n  " << (step.adds.size() == 1 ? "add " : "pair ");
+    for (const lns::Relief::Step &step : relief->steps) {
+      const lns::MemoryPlacement &placement = step.placement;
+      remark << "\n  place ";
       llvm::interleave(
-          step.adds, remark,
-          [&](const lns::MemoryAdd &add) {
-            remark << add.digit.axis << ":" << add.digit.prime;
-          },
+          placement.axes, remark,
+          [&](unsigned axis) { remark << axis << ":" << placement.prime; },
           ",");
-      remark << " to "
-             << (group == groups ? std::string("new") : std::to_string(group))
-             << " relief " << step.relief;
-      if (group == groups)
+      remark << " in "
+             << (placement.group == groups ? std::string("new")
+                                           : std::to_string(placement.group));
+      if (!placement.evicted.empty()) {
+        remark << " evicting [";
+        llvm::interleave(placement.evicted, remark, " ");
+        remark << "]";
+      }
+      remark << " relief " << step.relief;
+      if (placement.group == groups)
         ++groups;
     }
-    remark << "\n  " << (completed->fits ? "fits " : "unfit ")
-           << lns::formatGroups(completed->plan.groups);
+    remark << "\n  " << (relief->fits ? "fits " : "unfit ")
+           << lns::formatGroups(relief->draft.plan.groups);
     return success();
   }
 

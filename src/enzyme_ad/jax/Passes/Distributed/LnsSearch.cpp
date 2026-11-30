@@ -42,9 +42,8 @@ private:
 std::string describe(const Scored &scored) {
   if (scored.screened)
     return "uid " + std::to_string(scored.uid) + " plan " +
-           formatGroups(planId(scored.plan).groups) +
-           " screened, overflow " + std::to_string(scored.record.overflow) +
-           " B";
+           formatGroups(planId(scored.plan).groups) + " screened, overflow " +
+           std::to_string(scored.record.overflow) + " B";
   std::string text = "uid " + std::to_string(scored.uid) + " plan " +
                      formatGroups(planId(scored.plan).groups) + " ";
   if (scored.record.infeasible)
@@ -361,14 +360,15 @@ LogicalResult writeLnsMainInfo(
         {"entry_plans", static_cast<int64_t>(counters.memory.entryPlans)},
         {"entry_unfit", static_cast<int64_t>(counters.memory.entryUnfit)},
         {"entry_draws", static_cast<int64_t>(counters.memory.entryDraws)},
-        {"completion_steps",
-         static_cast<int64_t>(counters.memory.completionSteps)},
+        {"entry_relief_steps",
+         static_cast<int64_t>(counters.memory.entryRelief.steps)},
+        {"entry_evictions",
+         static_cast<int64_t>(counters.memory.entryRelief.evictions)},
         {"start_draws", static_cast<int64_t>(counters.memory.startDraws)},
-        {"start_violation",
-         counters.memory.startViolation
-             ? llvm::json::Value(
-                   static_cast<int64_t>(*counters.memory.startViolation))
-             : llvm::json::Value(nullptr)}};
+        {"start_violation", counters.memory.startViolation
+                                ? llvm::json::Value(static_cast<int64_t>(
+                                      *counters.memory.startViolation))
+                                : llvm::json::Value(nullptr)}};
     (*lns.getObject("cpu_seconds"))["memory"] = counters.cpu.memory;
   }
 
@@ -693,7 +693,7 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
   }
 
   ++counters.plans;
-  Scored scored{plan, {}, {}, {}, reservedUid ? *reservedUid : reserveUid(),
+  Scored scored{plan,     {}, {}, {}, reservedUid ? *reservedUid : reserveUid(),
                 parentUid};
   {
     CpuTimer timer(counters.cpu.binding);
@@ -1147,53 +1147,62 @@ Plan SearchCore::randomPlan() {
   return randomRepair(evaluator.getProgram(), Plan{}, digits, rng);
 }
 
-FailureOr<Plan> SearchCore::entryPlan() {
-  assert(settings.entryDraws > 0 && "the option check refuses no draws");
-  CpuTimer timer(counters.cpu.memory);
-  const MemoryAccount &account = *evaluator.getMemoryAccount();
-  uint64_t capacity = *evaluator.getMachine().capacity;
-  auto tiedGains = [&](const Plan &draft,
-                       llvm::ArrayRef<llvm::SmallVector<MemoryAdd, 2>> tied)
+uint64_t SearchCore::reliefTarget() const {
+  return lns::reliefTarget(*evaluator.getMachine().capacity,
+                           settings.memoryMargin);
+}
+
+FailureOr<Relief> SearchCore::relieveDraft(Draft draft, uint64_t target) {
+  auto tiedGains = [&](const Draft &plan, llvm::ArrayRef<MemoryPlacement> tied)
       -> FailureOr<llvm::SmallVector<double>> {
-    llvm::SmallVector<double> gains;
-    {
+    FailureOr<llvm::SmallVector<double>> gains = [&] {
       Evaluator::PhaseScope estimating(evaluator, PricingPhase::Estimate);
-      GainEstimator estimator(estimateSources(), Draft{draft, 0}, {});
-      for (const llvm::SmallVector<MemoryAdd, 2> &adds : tied) {
-        double sum = 0;
-        for (const MemoryAdd &add : adds) {
-          FailureOr<double> gain = estimator.gain(add.digit, add.group);
-          if (failed(gain))
-            return evaluator.emitEstimateCheckFailure();
-          sum += *gain;
-        }
-        gains.push_back(sum);
-      }
-    }
+      return placementGains(estimateSources(), plan, tied);
+    }();
+    if (failed(gains))
+      return evaluator.emitEstimateCheckFailure();
     // As in repair: a unit read that meets a fault leaves its estimate empty
     // rather than failing it.
     if (failed(evaluator.checkUnitPricing("a gain estimate")))
       return failure();
     return gains;
   };
+  FailureOr<Relief> relief =
+      relieve(*evaluator.getMemoryAccount(), evaluator.getProgram(),
+              std::move(draft), target, tiedGains);
+  if (succeeded(relief)) {
+    counters.memory.entryRelief.steps += relief->steps.size();
+    for (const Relief::Step &step : relief->steps)
+      counters.memory.entryRelief.evictions += step.placement.evicted.size();
+  }
+  return relief;
+}
+
+FailureOr<Plan> SearchCore::entryPlan() {
+  assert(settings.entryDraws > 0 && "the option check refuses no draws");
+  CpuTimer timer(counters.cpu.memory);
+  const MemoryAccount &account = *evaluator.getMemoryAccount();
+  uint64_t capacity = *evaluator.getMachine().capacity;
+  unsigned draws = entryMissed ? 1 : settings.entryDraws;
   std::optional<std::pair<uint64_t, Plan>> least;
-  for (unsigned draw = 0; draw < settings.entryDraws; ++draw) {
+  for (unsigned draw = 0; draw < draws; ++draw) {
     ++counters.memory.entryDraws;
-    FailureOr<Completion> completed = complete(
-        account, evaluator.getProgram(), randomPlan(), capacity, tiedGains);
-    if (failed(completed))
+    FailureOr<Relief> relief =
+        relieveDraft(Draft{randomPlan(), 0}, reliefTarget());
+    if (failed(relief))
       return failure();
-    counters.memory.completionSteps += completed->steps.size();
-    if (completed->fits) {
+    Plan &plan = relief->draft.plan;
+    uint64_t violation = memoryViolation(account.held(plan), capacity);
+    if (violation == 0) {
       ++counters.memory.entryPlans;
-      return std::move(completed->plan);
+      entryMissed = false;
+      return std::move(plan);
     }
-    uint64_t violation =
-        memoryViolation(account.held(completed->plan), capacity);
     if (!least || violation < least->first)
-      least.emplace(violation, std::move(completed->plan));
+      least.emplace(violation, std::move(plan));
   }
   ++counters.memory.entryUnfit;
+  entryMissed = true;
   return std::move(least->second);
 }
 

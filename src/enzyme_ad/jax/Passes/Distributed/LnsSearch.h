@@ -78,7 +78,7 @@ std::optional<MemoryScreen> parseMemoryScreen(llvm::StringRef text);
 
 // How a search under a memory capacity picks its start and restart plans.
 enum class MemoryEntry {
-  // Drawn and completed until one fits (SearchCore::entryPlan).
+  // Drawn and relieved until one fits (SearchCore::entryPlan).
   Fit,
   // As without a capacity.
   Off,
@@ -119,8 +119,12 @@ struct Settings {
   // Ignored without a memory capacity, as are the two below.
   MemoryScreen memoryScreen = MemoryScreen::Dominance;
   MemoryEntry memoryEntry = MemoryEntry::Fit;
-  // The most random plans an entry plan draws. Positive. Untuned.
-  unsigned entryDraws = 20;
+  // The most random plans an entry plan draws while entry plans fit.
+  // Positive. Untuned.
+  unsigned entryDraws = 4;
+  // Relief aims at (1 - memoryMargin) of the capacity, a margin under it. In
+  // [0, 1). Untuned.
+  double memoryMargin = 0.02;
 };
 
 // A plan as evaluated.
@@ -167,15 +171,20 @@ struct Counters {
   unsigned accepted = 0;
   // Moves whose child was a new best; restarts are not counted.
   unsigned newBests = 0;
+  // Relief's steps and the digits they evicted.
+  struct ReliefCounts {
+    unsigned steps = 0;
+    unsigned evictions = 0;
+  };
   // Under a memory capacity or memory-check: the plans memory-check compared
   // with their parts, the rollouts of plans that overflow, and whether the
   // current plan ever overflowed. Under MemoryScreen::Dominance: the distinct
   // plans screened, the times a screened plan was met again and screened
   // again, and the screened plans met again that passed and were rolled out.
   // Under MemoryEntry::Fit: the entry plans that fit and those that didn't,
-  // their draws and completion steps, and the start plan's draws (0 for
-  // nothing sharded). Under a capacity: the start plan's violation, 0 when it
-  // fits.
+  // their draws, their relief steps and the digits those evicted, and the
+  // start plan's draws (0 for nothing sharded). Under a capacity: the start
+  // plan's violation, 0 when it fits.
   struct {
     unsigned checks = 0;
     unsigned overflowingRollouts = 0;
@@ -186,7 +195,7 @@ struct Counters {
     unsigned entryPlans = 0;
     unsigned entryUnfit = 0;
     unsigned entryDraws = 0;
-    unsigned completionSteps = 0;
+    ReliefCounts entryRelief;
     unsigned startDraws = 0;
     std::optional<uint64_t> startViolation;
   } memory;
@@ -741,13 +750,19 @@ private:
   Plan randomPlan();
   // Whether start and restart plans are entry plans.
   bool entersByFit() const;
-  // Up to settings.entryDraws random plans, each completed (lns::complete,
-  // ties by the gains a GainEstimator over the draft estimates with every
-  // step counted): the first that fits, else the least violation (the first
-  // of equals). Its CPU, the estimates' included, goes to cpu.memory. Fails,
-  // with an error emitted, only where a tie's estimate meets a check
-  // difference or a pricing fault.
+  // Random plans, each relieved toward the target (relieveDraft): the first
+  // that fits the capacity, whether or not it reaches the target, else the
+  // draw of least violation against the capacity (the first of equals). It
+  // draws up to settings.entryDraws plans, but only one once an earlier entry
+  // plan has had no draw fit, until a draw fits again. Its CPU goes to
+  // cpu.memory. Fails, with an error emitted, where relieveDraft does.
   FailureOr<Plan> entryPlan();
+  // lns::relieve of `draft` toward `target`, ties by placementGains, counting
+  // its steps and evictions. Fails, with an error emitted, only where a tie's
+  // estimate meets a check difference or a pricing fault.
+  FailureOr<Relief> relieveDraft(Draft draft, uint64_t target);
+  // The aim relief takes under the capacity: (1 - memoryMargin) of it.
+  uint64_t reliefTarget() const;
 
   FailureOr<const Scored *>
   evaluate(const Plan &plan, std::optional<unsigned> parentUid,
@@ -780,6 +795,8 @@ private:
   // The stand-ins of the screened plans not rolled out since; a std::map, so
   // that a stand-in returned by screen stays where it is.
   std::map<PlanId, Scored> screenedPlans;
+  // Whether the last entry plan's draws all missed the capacity.
+  bool entryMissed = false;
   // When run() began, for the candidate logs' scored_at_ms.
   std::chrono::steady_clock::time_point startTime;
   Counters counters;
@@ -837,8 +854,9 @@ struct LnsOptions {
 // overflow (`answer_overflow`), the `screen` setting and what it did
 // (`screened`, `screened_again`, `rolled_out_after_screening`), the `entry`
 // setting and what it did (`entry_plans`, `entry_unfit`, `entry_draws`,
-// `completion_steps`, `start_draws`, `start_violation`), with
-// `cpu_seconds.memory`. Each candidate log then has the record's `overflow`, null when infeasible.
+// `entry_relief_steps`, `entry_evictions`, `start_draws`, `start_violation`),
+// with `cpu_seconds.memory`. Each candidate log then has the record's
+// `overflow`, null when infeasible.
 //
 // An answer that overflows the capacity is warned about on the module.
 //

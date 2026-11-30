@@ -288,6 +288,48 @@ FailureOr<Regret> regret(GainEstimator &estimator, Digit digit,
   return Regret{best - second, best, group};
 }
 
+FailureOr<llvm::SmallVector<double>>
+placementGains(const EstimateSources &sources, const Draft &draft,
+               llvm::ArrayRef<MemoryPlacement> placements) {
+  std::optional<GainEstimator> shared;
+  llvm::SmallVector<double> gains;
+  for (const MemoryPlacement &placement : placements) {
+    // The evictions made first, so that each placed digit is addable. An
+    // emptied group is dropped with its hint, and the placement then starts a
+    // new group.
+    std::optional<GainEstimator> own;
+    GainEstimator *estimator;
+    unsigned group = placement.group;
+    if (placement.evicted.empty()) {
+      if (!shared)
+        shared.emplace(sources, draft, llvm::ArrayRef<bool>{});
+      estimator = &*shared;
+    } else {
+      llvm::SmallVector<ShardedDigit> evicted;
+      for (unsigned axis : placement.evicted)
+        evicted.push_back({axis, group});
+      Draft base = draft;
+      base.plan = drop(draft.plan, evicted);
+      if (base.plan.groups.size() < draft.plan.groups.size()) {
+        if (group < base.hints.size())
+          base.hints.erase(base.hints.begin() + group);
+        group = base.plan.groups.size();
+      }
+      own.emplace(sources, std::move(base), llvm::ArrayRef<bool>{});
+      estimator = &*own;
+    }
+    double sum = 0;
+    for (unsigned axis : placement.axes) {
+      FailureOr<double> gain = estimator->gain({axis, placement.prime}, group);
+      if (failed(gain))
+        return failure();
+      sum += *gain;
+    }
+    gains.push_back(sum);
+  }
+  return gains;
+}
+
 llvm::SmallVector<Digit> opportunityDigits(const DigitProgram &program,
                                            const Plan &plan) {
   std::map<std::pair<unsigned, uint64_t>, unsigned> sharded = counts(plan);

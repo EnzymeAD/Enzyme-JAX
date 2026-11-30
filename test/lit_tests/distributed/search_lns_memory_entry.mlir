@@ -1,4 +1,5 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=40 search-moves=300 memory-capacity=1000 memory-check=true log-progress=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FIT
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=40 search-moves=300 memory-capacity=1000 memory-margin=0.5 memory-check=true log-progress=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FIT_MARGIN
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=40 search-moves=300 memory-capacity=1 memory-check=true log-progress=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNFIT
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=40 search-moves=300 memory-check=true log-progress=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=NOCAP
 
@@ -12,19 +13,24 @@
 // depends on the draws.
 // FIT: lns start: entry plan, draws {{[1-9][0-9]*}}, {{fits|unfit}}, violation {{[0-9]+}}
 
-// entry_unfit: no plan fits 1 byte, so every entry plan is the least-violation
-// draw of its 20, and the answer's overflow is warned about. The least
-// violation any plan has is 1277 bytes: on two mesh digits every tensor is at
-// best a quarter, 128 bytes, held 3, 4 and 3 deep at the three points
-// (383 + 511 + 383). Completion reaches it from some of the start's draws, so
-// the start plan has it.
+// entry_fit_short_of_target: at memory-margin=0.5 relief aims at 500 bytes,
+// under every plan's fullest point, so no draw reaches the target. An entry
+// plan still takes the first draw that fits the capacity.
+// FIT_MARGIN: lns memory: capacity 1000, {{.*}} entry plans {{[1-9][0-9]*}}, entry unfit 0,
+
+// entry_unfit: no plan fits 1 byte, so every entry plan is the draw of least
+// violation among its draws (4 for the start plan), and the answer's overflow
+// is warned about. The least violation any plan has is 1277 bytes: on two mesh
+// digits every tensor is at best a quarter, 128 bytes, held 3, 4 and 3 deep at
+// the three points (383 + 511 + 383). Relief reaches it from every draw on
+// this chain, so the start plan has it whichever draw it keeps.
 // UNFIT: warning: distributed-search-strategies: the plan search's answer overflows the device memory capacity by {{[1-9][0-9]*}} bytes
 // UNFIT: lns memory: capacity 1, {{.*}} entry plans 0, entry unfit {{[1-9][0-9]*}},
-// UNFIT: lns start: entry plan, draws 20, unfit, violation 1277{{$}}
+// UNFIT: lns start: entry plan, draws 4, unfit, violation 1277{{$}}
 
 // entry_no_capacity: without a capacity the search starts from nothing
 // sharded and draws no entry plan.
-// NOCAP: lns memory: capacity none, {{.*}} entry plans 0, entry unfit 0, entry draws 0, completion steps 0
+// NOCAP: lns memory: capacity none, {{.*}} entry plans 0, entry unfit 0, entry draws 0, entry relief steps 0, entry evictions 0
 // NOCAP: lns start: nothing sharded
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>

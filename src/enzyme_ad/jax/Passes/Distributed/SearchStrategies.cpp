@@ -290,6 +290,11 @@ struct DistributedSearchStrategiesPass
     if (entryDraws == 0)
       return moduleOp.emitError()
              << "distributed-search-strategies: entry-draws must be positive";
+    if (!(memoryMargin >= 0 && memoryMargin < 1))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: memory-margin must be in "
+                "[0, 1), got "
+             << general(memoryMargin);
     if (!forcePricingFault.empty() && !lns::parseForcedFault(forcePricingFault))
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown force-pricing-fault '"
@@ -386,6 +391,7 @@ struct DistributedSearchStrategiesPass
     options.settings.memoryScreen = *lns::parseMemoryScreen(memoryScreen);
     options.settings.memoryEntry = *lns::parseMemoryEntry(memoryEntry);
     options.settings.entryDraws = entryDraws;
+    options.settings.memoryMargin = memoryMargin;
     // The clones' units are manifested as the winner's lowering manifests
     // them.
     options.partsCheck.options = PartsCheckOptions{
@@ -468,8 +474,10 @@ struct DistributedSearchStrategiesPass
                      << ", entry plans " << counters.memory.entryPlans
                      << ", entry unfit " << counters.memory.entryUnfit
                      << ", entry draws " << counters.memory.entryDraws
-                     << ", completion steps "
-                     << counters.memory.completionSteps << "\n";
+                     << ", entry relief steps "
+                     << counters.memory.entryRelief.steps
+                     << ", entry evictions "
+                     << counters.memory.entryRelief.evictions << "\n";
       if (winner->capacity || memoryCheck) {
         llvm::errs() << "distributed-search-strategies: lns start: ";
         if (counters.memory.startDraws == 0)
