@@ -132,7 +132,7 @@ DerivationTensor relayoutOntoFresh(DerivationBuilder &builder,
   OperatorAxis output = builder.product({fresh});
   TermAxes relayout;
   relayout.addPair(input, output);
-  return relayout.build(builder, "relayout", tensor, /*params=*/nullptr,
+  return relayout.build(builder, kRelayoutKind, tensor, /*params=*/nullptr,
                         dims.elementType);
 }
 

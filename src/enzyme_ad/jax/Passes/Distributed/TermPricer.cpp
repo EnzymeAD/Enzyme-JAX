@@ -186,7 +186,7 @@ FailureOr<double> TermPricer::price(DerivationCache::Access &derivation,
   const PropagationKey &key = derivation.expander.key(id);
   MLIRContext *context = key.getKind().getContext();
   Location loc = maybeLoc.value_or(UnknownLoc::get(context));
-  if (key.getKind() == "relayout")
+  if (isRelayout(key.getKind()))
     return emitError(loc) << "relayout terms are priced by the collective memo";
   auto latencyOf = [&](const CostCache::TermEntry &entry) -> FailureOr<double> {
     if (!entry.latency)

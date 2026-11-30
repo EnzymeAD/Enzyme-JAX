@@ -82,6 +82,11 @@ llvm::raw_ostream &operator<<(llvm::raw_ostream &os,
 // Whether `kind` is in the reserved `sdy.` namespace of Shardy-described ops.
 bool isShardyKind(StringRef kind);
 
+// The kind of a relayout, the grammar's built-in term that moves digits
+// between layouts without computing.
+inline constexpr StringLiteral kRelayoutKind = "relayout";
+inline bool isRelayout(StringRef kind) { return kind == kRelayoutKind; }
+
 // An op described as a grammar operator, without rewriting it.
 struct GrammarDescription {
   // A registered grammar kind, or for an op described through its Shardy rule,

@@ -751,14 +751,14 @@ describeSparseUnitMismatch(const KernelPart &leaf,
                            const ManifestedUnit &bound) {
   SmallVector<std::string> mismatches;
   ArrayRef<CostCache::UnitEntry::Term> terms = leaf.cost.unit->terms;
-  auto isRelayout = [](const CostCache::UnitEntry::Term &term) {
-    return term.kind == "relayout";
+  auto isRelayoutTerm = [](const CostCache::UnitEntry::Term &term) {
+    return isRelayout(term.kind);
   };
   // A unit's plan is a chain from one input to one output, and its terms
   // start and end with a term other than a relayout.
-  assert(terms.size() >= 3 && isRelayout(terms.front()) &&
-         isRelayout(terms.back()) && !isRelayout(terms[1]) &&
-         !isRelayout(terms[terms.size() - 2]) &&
+  assert(terms.size() >= 3 && isRelayoutTerm(terms.front()) &&
+         isRelayoutTerm(terms.back()) && !isRelayoutTerm(terms[1]) &&
+         !isRelayoutTerm(terms[terms.size() - 2]) &&
          "a sparse entry lists one end relayout on each side of its terms");
   int64_t numPlanTerms = terms.size() - 2;
 
@@ -795,10 +795,10 @@ describeSparseUnitMismatch(const KernelPart &leaf,
   for (int64_t index = 0; index < numPlanTerms; ++index) {
     const CostCache::UnitEntry::Term &term = terms[index + 1];
     std::string name = "term " + std::to_string(index) + " (" + term.kind + ")";
-    if (isRelayout(term)) {
+    if (isRelayoutTerm(term)) {
       // The edge stands for this relayout alone, as a sparse plan places one
       // relayout between two other terms.
-      assert(!isRelayout(terms[index + 2]) &&
+      assert(!isRelayoutTerm(terms[index + 2]) &&
              "a sparse plan's relayout run has one relayout");
       checkEdge(name, term, index);
       continue;
@@ -846,7 +846,7 @@ SmallVector<std::string> describeUnitMismatch(const KernelPart &leaf,
   for (size_t index = 0; index < entry.terms.size();) {
     const CostCache::UnitEntry::Term &term = entry.terms[index];
     std::string name = "term " + std::to_string(index) + " (" + term.kind + ")";
-    if (term.kind != "relayout") {
+    if (!isRelayout(term.kind)) {
       auto found = bound.kernels.find(index);
       ++index;
       if (found == bound.kernels.end()) {
@@ -861,7 +861,7 @@ SmallVector<std::string> describeUnitMismatch(const KernelPart &leaf,
     }
 
     size_t first = index;
-    while (index < entry.terms.size() && entry.terms[index].kind == "relayout")
+    while (index < entry.terms.size() && isRelayout(entry.terms[index].kind))
       ++index;
     NamedAttrList merged(parse(entry.terms[first].assignment));
     merged.set("outputs",

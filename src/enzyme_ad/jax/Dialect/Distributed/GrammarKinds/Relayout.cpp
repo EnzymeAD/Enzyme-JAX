@@ -399,7 +399,7 @@ void registerRelayoutKind(GrammarRegistry &registry) {
   entry.pairedDimensions = relayoutPairedDimensions;
   entry.lower = relayoutLower;
   entry.parts = relayoutParts;
-  registry.registerEntry("relayout", std::move(entry));
+  registry.registerEntry(kRelayoutKind, std::move(entry));
 }
 
 } // namespace mlir::enzyme::distributed

@@ -540,13 +540,13 @@ SmallVector<DerivationTensor> applyBlock(DerivationBuilder &builder,
   AxisFactor fresh = builder.newAxis(top);
   OperatorAxis h1 = builder.product({fresh});
   DerivationTensor movedTotals =
-      buildTermOfAxes(builder, "relayout", ValueRange(totals), {{h}}, {h1},
+      buildTermOfAxes(builder, kRelayoutKind, ValueRange(totals), {{h}}, {h1},
                       /*params=*/nullptr, dims.elementType);
   DerivationTensor exclusiveTotals = buildTermOfAxes(
       builder, "scan", ValueRange(movedTotals), {withPair({h1})},
       withPair({h1}), exclusive, dims.elementType);
   DerivationTensor placedTotals = buildTermOfAxes(
-      builder, "relayout", ValueRange(exclusiveTotals), {{h1}}, {h},
+      builder, kRelayoutKind, ValueRange(exclusiveTotals), {{h1}}, {h},
       /*params=*/nullptr, dims.elementType);
   return {buildTermOfAxes(builder, "scan_combine", ValueRange{placedTotals, y},
                           {withPair({h}), withPair({h, l})}, withPair({h, l}),

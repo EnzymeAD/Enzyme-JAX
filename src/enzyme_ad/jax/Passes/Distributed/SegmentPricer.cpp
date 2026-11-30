@@ -596,7 +596,8 @@ FailureOr<PricedPlan> SegmentPricer::price(const DerivationUnit &unit,
       estimate = *closed;
     }
     CostCache::UnitEntry::Term &term = priced.terms.emplace_back();
-    term.kind = atom.isRelayout ? "relayout" : atom.info->term.getKind().str();
+    term.kind =
+        atom.isRelayout ? kRelayoutKind.str() : atom.info->term.getKind().str();
     FailureOr<double> latency =
         priceAtom(atom, withSteps && atom.isRelayout ? &term.steps : nullptr);
     if (failed(latency))

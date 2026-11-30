@@ -328,8 +328,6 @@ bool matchesCachedEntry(MLIRContext *context, const MaterializedPlan &plan,
   return true;
 }
 
-bool isRelayout(StringRef kind) { return kind == "relayout"; }
-
 // Which of a plan's end relayouts move something: from the unit's operand to
 // its first term's argument layout, and from its last term's result layout to
 // the unit's result. A free slice moves something. A flat or segment plan's

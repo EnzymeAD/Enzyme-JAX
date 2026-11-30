@@ -218,7 +218,7 @@ SmallVector<DerivationTensor> applyBlock(DerivationBuilder &builder,
       relayout.addPair(input, output);
     }
   }
-  tensor = relayout.build(builder, "relayout", tensor,
+  tensor = relayout.build(builder, kRelayoutKind, tensor,
                           /*params=*/nullptr, elementType);
 
   // Block 2: the fresh j_bot to k_top, writing the key's output.

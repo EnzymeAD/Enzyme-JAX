@@ -517,7 +517,7 @@ private:
       return std::nullopt;
     }
     for (auto [term, entry] : llvm::enumerate(unit.terms)) {
-      if (entry.kind == "relayout") {
+      if (isRelayout(entry.kind)) {
         inputs = addChain(index, term, entry.steps, std::move(inputs));
         continue;
       }
@@ -570,7 +570,7 @@ private:
         if (!producer.isProgramInput())
           waitOn(outputs[*producer.step][producer.result]);
       }
-      if (entry.kind == "relayout") {
+      if (isRelayout(entry.kind)) {
         termOutputs.push_back(
             addChain(index, term, entry.steps, std::move(waits)));
         continue;

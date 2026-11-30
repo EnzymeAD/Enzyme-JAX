@@ -205,7 +205,7 @@ LogicalResult verifyUnitChunkItem(DistributedKernelOp unit,
 
   StringRef kind = plan.plan.kinds[term];
   std::optional<std::string> rejection;
-  if (kind == "relayout") {
+  if (isRelayout(kind)) {
     // Such a relayout lowers to no edge and has no rollout event, so an item
     // on it means the item's writer and the plan disagree.
     if (sameTensorAssignment(assignment.inputs.front(),

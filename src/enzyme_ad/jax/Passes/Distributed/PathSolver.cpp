@@ -1383,8 +1383,8 @@ FailureOr<std::vector<CostCache::UnitEntry::Term>> summaryTerms(
            summary.relayoutBoundary[relayout] == boundary;
          ++relayout) {
       CostCache::UnitEntry::Term term{
-          "relayout", "", formatLayout(before) + " -> " + formatLayout(after),
-          0};
+          kRelayoutKind.str(), "",
+          formatLayout(before) + " -> " + formatLayout(after), 0};
       std::shared_ptr<const std::vector<PrimitiveStep>> steps;
       FailureOr<double> latency =
           priceForm(summary.relayouts[relayout], params, unit.op, &steps);

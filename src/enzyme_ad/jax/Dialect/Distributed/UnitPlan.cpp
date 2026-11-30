@@ -364,7 +364,7 @@ FailureOr<TermChain> readChain(Operation *op, func::FuncOp func) {
   return chain;
 }
 
-bool isRelayout(GrammarTermOp term) { return term.getKind() == "relayout"; }
+bool isRelayout(GrammarTermOp term) { return isRelayout(term.getKind()); }
 
 namespace {
 

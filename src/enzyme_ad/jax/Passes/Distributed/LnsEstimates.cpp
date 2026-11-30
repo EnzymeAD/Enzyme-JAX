@@ -300,7 +300,7 @@ FailureOr<GainEstimator::Estimate> GainEstimator::unitEstimate(size_t index,
   assert(cost.unit && "a priced unit has its plan's terms");
   OpEstimate estimate{0, 0};
   for (const CostCache::UnitEntry::Term &term : cost.unit->terms) {
-    if (term.kind != "relayout")
+    if (!isRelayout(term.kind))
       estimate.kernel += term.latency;
     else if (term.steps)
       estimate.exposed += chainSeconds(*term.steps, read.firstFit);

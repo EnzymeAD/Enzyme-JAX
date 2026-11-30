@@ -197,7 +197,7 @@ struct PrintStructurePass
                               Operation *op) {
     const PropagationKey &propagationKey = derivation.expander.key(key);
     StringAttr kind = propagationKey.getKind();
-    if (kind == "relayout" ||
+    if (kind == kRelayoutKind ||
         !getGrammarRegistry(kind.getContext()).lookup(kind.getValue()))
       return true;
     std::string text;

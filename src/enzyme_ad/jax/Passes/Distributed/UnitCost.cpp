@@ -653,7 +653,7 @@ KernelCostQuery::priceTerms(Operation *op, const MaterializedPlan &materialized,
         describeTensorPlacement(assignment.inputs.front()) + " -> " +
             describeTensorPlacement(assignment.outputs.front()),
         0};
-    if (kind == "relayout") {
+    if (isRelayout(kind)) {
       Type elementType = getElementTypes(loweringOp).first.front();
       FailureOr<double> latency =
           priceRelayout(assignment.inputs.front(), assignment.outputs.front(),

@@ -3239,7 +3239,7 @@ public:
       // A priced kind term whose lowering was not compared would let a unit
       // pass with part of its plan unchecked.
       for (auto [index, priced] : llvm::enumerate(entry.terms)) {
-        if (priced.kind == "relayout" || compared.count(index))
+        if (isRelayout(priced.kind) || compared.count(index))
           continue;
         ok = false;
         emitError(module.getLoc())

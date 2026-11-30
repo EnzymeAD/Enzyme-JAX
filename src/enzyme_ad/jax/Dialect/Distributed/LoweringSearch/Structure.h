@@ -96,10 +96,6 @@ struct Application {
   SmallVector<unsigned> breaks;
 };
 
-// The kind name of a relayout, which moves digits between layouts without
-// computing.
-inline constexpr StringLiteral kRelayoutKind = "relayout";
-
 // The sub-digits of each atom of key axis `axis`, read as `opinion`, whose
 // atoms have the given extents (major-first): see SubDigit. An atom of extent 1
 // has none.
