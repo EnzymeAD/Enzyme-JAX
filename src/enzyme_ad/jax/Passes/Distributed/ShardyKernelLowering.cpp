@@ -927,6 +927,12 @@ lowerKernelBodyThroughShardy(DistributedKernelOp kernelOp,
   bool lowered =
       succeeded(runShardyLowering(shardyModule, options.verifyShardyLowering));
   stripPlaceholderAllReduces(shardyModule);
+  // The sharding rules left on the body's ops give the global op's factor
+  // sizes, which the local op no longer has. sdy::removeShardingRules keeps
+  // custom rules, such as the one JAX attaches to a batched custom call, so
+  // every rule is dropped here.
+  shardyModule.walk(
+      [](Operation *op) { op->removeAttr(mlir::sdy::kShardingRuleAttr); });
   if (options.dumpLoweredModules) {
     llvm::dbgs() << "Dumping lowered module:\n";
     llvm::dbgs() << shardyModule << "\n";

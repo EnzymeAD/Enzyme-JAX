@@ -300,3 +300,71 @@ func.func @negative_custom_call_pointwise(%a: tensor<3x4x4xf32>) -> tensor<3x4x4
   %0 = stablehlo.custom_call @mhlo.erf(%a) : (tensor<3x4x4xf32>) -> tensor<3x4x4xf32>
   return %0 : tensor<3x4x4xf32>
 }
+
+// -----
+
+// A batched LAPACK eigensolver, with the Shardy rule JAX attaches, is parallel
+// along its batch dimension (num_batch_dims) and local along every matrix,
+// eigenvalue and info dimension past it.
+// CHECK: remark: grammar sdy.stablehlo.custom_call axes #distributed.operator_axes<([i, j, k])->([i, l, m], [i, n], [i]) {i=4, j=8, k=8, l=8, m=8, n=8}> signature [parallel, local, local, local, local, local]
+func.func @solver_batched_eigen(%a: tensor<4x8x8xf32>) -> (tensor<4x8x8xf32>, tensor<4x8xf32>, tensor<4xi32>) {
+  %0:3 = stablehlo.custom_call @lapack_ssyevd_ffi(%a) {mhlo.backend_config = {mode = 86 : ui8, uplo = 76 : ui8}, mhlo.frontend_attributes = {num_batch_dims = "1"}, operand_layouts = [dense<[1, 2, 0]> : tensor<3xindex>], output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 0, operand_tuple_indices = []>], result_layouts = [dense<[1, 2, 0]> : tensor<3xindex>, dense<[1, 0]> : tensor<2xindex>, dense<0> : tensor<1xindex>], sdy.sharding_rule = #sdy.op_sharding_rule<([i, j, k])->([i, l, m], [i, n], [i]) {i=4, j=8, k=8, l=8, m=8, n=8}, custom>} : (tensor<4x8x8xf32>) -> (tensor<4x8x8xf32>, tensor<4x8xf32>, tensor<4xi32>)
+  return %0#0, %0#1, %0#2 : tensor<4x8x8xf32>, tensor<4x8xf32>, tensor<4xi32>
+}
+
+// -----
+
+// negative_solver_unparsable_batch_count: a num_batch_dims that isn't a
+// decimal count in range counts as no batch dimensions, so the eigensolver is
+// local along every dimension.
+// CHECK: remark: grammar sdy.stablehlo.custom_call axes #distributed.operator_axes<([i, j, k])->([i, l, m], [i, n], [i]) {i=4, j=8, k=8, l=8, m=8, n=8}> signature [local, local, local, local, local, local]
+func.func @negative_solver_unparsable_batch_count(%a: tensor<4x8x8xf32>) -> (tensor<4x8x8xf32>, tensor<4x8xf32>, tensor<4xi32>) {
+  %0:3 = stablehlo.custom_call @lapack_ssyevd_ffi(%a) {mhlo.backend_config = {mode = 86 : ui8, uplo = 76 : ui8}, mhlo.frontend_attributes = {num_batch_dims = "one"}, sdy.sharding_rule = #sdy.op_sharding_rule<([i, j, k])->([i, l, m], [i, n], [i]) {i=4, j=8, k=8, l=8, m=8, n=8}, custom>} : (tensor<4x8x8xf32>) -> (tensor<4x8x8xf32>, tensor<4x8xf32>, tensor<4xi32>)
+  return %0#0, %0#1, %0#2 : tensor<4x8x8xf32>, tensor<4x8xf32>, tensor<4xi32>
+}
+
+// -----
+
+// negative_solver_batch_count_out_of_range: a num_batch_dims past operand 0's
+// batch rank counts as no batch dimensions too.
+// CHECK: remark: grammar sdy.stablehlo.custom_call axes #distributed.operator_axes<([i, j, k])->([i, l, m], [i, n], [i]) {i=4, j=8, k=8, l=8, m=8, n=8}> signature [local, local, local, local, local, local]
+func.func @negative_solver_batch_count_out_of_range(%a: tensor<4x8x8xf32>) -> (tensor<4x8x8xf32>, tensor<4x8xf32>, tensor<4xi32>) {
+  %0:3 = stablehlo.custom_call @lapack_ssyevd_ffi(%a) {mhlo.backend_config = {mode = 86 : ui8, uplo = 76 : ui8}, mhlo.frontend_attributes = {num_batch_dims = "2"}, sdy.sharding_rule = #sdy.op_sharding_rule<([i, j, k])->([i, l, m], [i, n], [i]) {i=4, j=8, k=8, l=8, m=8, n=8}, custom>} : (tensor<4x8x8xf32>) -> (tensor<4x8x8xf32>, tensor<4x8xf32>, tensor<4xi32>)
+  return %0#0, %0#1, %0#2 : tensor<4x8x8xf32>, tensor<4x8xf32>, tensor<4xi32>
+}
+
+// -----
+
+// A batched custom call of a routine the compute cost has no count for, here
+// a singular value decomposition, is parallel along its batch dimension
+// (num_batch_dims) and local along every dimension past it.
+// CHECK-LABEL: remark: grammar sdy.stablehlo.custom_call axes #distributed.operator_axes<([i, j, k])->([i, l, m], [i, n], [i, o, p], [i, q, r], [i]) {i=4, j=8, k=8, l=8, m=8, n=8, o=8, p=8, q=8, r=8}>
+// CHECK-SAME: signature [parallel, local, local, local, local, local, local, local, local, local]
+func.func @batched_call_unknown_routine(%a: tensor<4x8x8xf32>) -> (tensor<4x8xf32>, tensor<4x8x8xf32>) {
+  %0:5 = stablehlo.custom_call @lapack_sgesdd_ffi(%a) {mhlo.backend_config = {mode = 65 : ui8}, mhlo.frontend_attributes = {num_batch_dims = "1"}, sdy.sharding_rule = #sdy.op_sharding_rule<([i, j, k])->([i, l, m], [i, n], [i, o, p], [i, q, r], [i]) {i=4, j=8, k=8, l=8, m=8, n=8, o=8, p=8, q=8, r=8}, custom>} : (tensor<4x8x8xf32>) -> (tensor<4x8x8xf32>, tensor<4x8xf32>, tensor<4x8x8xf32>, tensor<4x8x8xf32>, tensor<4xi32>)
+  return %0#1, %0#2 : tensor<4x8xf32>, tensor<4x8x8xf32>
+}
+
+// -----
+
+// A batched triangular solve, whose two operands are a matrix and a block of
+// right-hand sides, is parallel along the batch they share and local along
+// both matrices' dimensions.
+// CHECK-LABEL: remark: grammar sdy.stablehlo.custom_call axes #distributed.operator_axes<([i, j, k], [i, l, m])->([i, n, o]) {i=2, j=4, k=4, l=4, m=3, n=4, o=3}>
+// CHECK-SAME: signature [parallel, local, local, local, local, local, local]
+func.func @batched_call_triangular_solve(%a: tensor<2x4x4xf32>, %b: tensor<2x4x3xf32>) -> tensor<2x4x3xf32> {
+  %0 = stablehlo.custom_call @lapack_strsm_ffi(%a, %b) {mhlo.backend_config = {diag = 78 : ui8, side = 76 : ui8, trans_x = 78 : ui8, uplo = 76 : ui8}, mhlo.frontend_attributes = {num_batch_dims = "1"}, sdy.sharding_rule = #sdy.op_sharding_rule<([i, j, k], [i, l, m])->([i, n, o]) {i=2, j=4, k=4, l=4, m=3, n=4, o=3}, custom>} : (tensor<2x4x4xf32>, tensor<2x4x3xf32>) -> tensor<2x4x3xf32>
+  return %0 : tensor<2x4x3xf32>
+}
+
+// -----
+
+// A batched tridiagonal solve, whose diagonals have one dimension past the
+// batch and whose right-hand sides have two, is parallel along the batch
+// alone.
+// CHECK-LABEL: remark: grammar sdy.stablehlo.custom_call axes #distributed.operator_axes<([i, j], [i, k], [i, l], [i, m, n])->([i, o], [i, p], [i, q], [i, r, s], [i]) {i=2, j=5, k=5, l=5, m=5, n=3, o=5, p=5, q=5, r=5, s=3}>
+// CHECK-SAME: signature [parallel, local, local, local, local, local, local, local, local, local, local]
+func.func @batched_call_tridiagonal_solve(%l: tensor<2x5xf32>, %d: tensor<2x5xf32>, %u: tensor<2x5xf32>, %b: tensor<2x5x3xf32>) -> tensor<2x5x3xf32> {
+  %0:5 = stablehlo.custom_call @lapack_sgtsv_ffi(%l, %d, %u, %b) {mhlo.frontend_attributes = {num_batch_dims = "1"}, sdy.sharding_rule = #sdy.op_sharding_rule<([i, j], [i, k], [i, l], [i, m, n])->([i, o], [i, p], [i, q], [i, r, s], [i]) {i=2, j=5, k=5, l=5, m=5, n=3, o=5, p=5, q=5, r=5, s=3}, custom>} : (tensor<2x5xf32>, tensor<2x5xf32>, tensor<2x5xf32>, tensor<2x5x3xf32>) -> (tensor<2x5xf32>, tensor<2x5xf32>, tensor<2x5xf32>, tensor<2x5x3xf32>, tensor<2xi32>)
+  return %0#3 : tensor<2x5x3xf32>
+}

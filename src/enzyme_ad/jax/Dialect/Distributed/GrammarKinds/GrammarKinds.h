@@ -80,6 +80,12 @@ void registerIotaKind(GrammarRegistry &registry);
 // sizes.
 void registerDynamicSliceKind(GrammarRegistry &registry);
 
+// Registers the per-device base case of the batched custom calls that
+// isBatchedCustomCall recognizes (Solver.h). It also makes their non-batch
+// dimensions need-replication (GrammarKindEntry::wholeFactors), since each
+// problem is computed whole on one device.
+void registerSolverKind(GrammarRegistry &registry);
+
 // Whether an iota is held along its own dimension, which needs an offset per
 // device. `heldDimensions` are the held dimensions of its result. Used by the
 // per-device lowering's choice of base case and by the check on iotas that

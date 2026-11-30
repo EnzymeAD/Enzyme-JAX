@@ -1,5 +1,7 @@
 #include "Utilities.h"
 
+#include "GrammarRegistry.h"
+
 #include "src/enzyme_ad/jax/Utils.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -310,8 +312,8 @@ replicateDataMovingFactors(::mlir::Operation *op,
 // whole, though Shardy's rule lets them be sharded:
 // - an rng_bit_generator's output, since every device would draw the same
 //   numbers from the one replicated state;
-// - the last two (matrix) dimensions of an Eigh or Cholesky custom_call, which
-//   factorizes the whole matrix. The leading batch dimensions stay shardable.
+// - those a lowering-only base case names (GrammarKindEntry::wholeFactors),
+//   such as a solver's problem dimensions.
 //
 // Shardy also lists CompactWyHelper and InvertDiagBlocks{Lower,Upper}Triangular
 // as pointwise, but their operand layouts aren't documented in Shardy, XLA or
@@ -319,22 +321,20 @@ replicateDataMovingFactors(::mlir::Operation *op,
 static ::llvm::SmallVector<int64_t>
 getWholeTensorFactors(::mlir::Operation *op,
                       ::mlir::sdy::OpShardingRuleAttr rule) {
-  ::llvm::ArrayRef<::mlir::sdy::DimMappingAttr> dimensions;
   if (isa<::mlir::stablehlo::RngBitGeneratorOp>(op)) {
-    dimensions = rule.getResultMappings()[1].getDimMappings();
-  } else if (auto call = dyn_cast<::mlir::stablehlo::CustomCallOp>(op);
-             call && (call.getCallTargetName() == "Eigh" ||
-                      call.getCallTargetName() == "Cholesky")) {
-    dimensions = rule.getOperandMappings()[0].getDimMappings();
-    assert(dimensions.size() >= 2 && "Eigh and Cholesky take a matrix");
-    dimensions = dimensions.take_back(2);
+    ::llvm::SmallVector<int64_t> factors;
+    for (::mlir::sdy::DimMappingAttr dimension :
+         rule.getResultMappings()[1].getDimMappings())
+      for (int64_t factor : dimension.getFactorIndices())
+        if (rule.isPassThroughFactor(factor))
+          factors.push_back(factor);
+    return factors;
   }
-  ::llvm::SmallVector<int64_t> factors;
-  for (::mlir::sdy::DimMappingAttr dimension : dimensions)
-    for (int64_t factor : dimension.getFactorIndices())
-      if (rule.isPassThroughFactor(factor))
-        factors.push_back(factor);
-  return factors;
+  const GrammarKindEntry *entry =
+      getGrammarRegistry(op->getContext()).lookupLoweringOnlyEntry(op);
+  if (entry && entry->wholeFactors)
+    return entry->wholeFactors(op, rule);
+  return {};
 }
 
 // The kind of reduction `reduceOp`'s reducer performs, restricting `rule` to
@@ -397,7 +397,7 @@ getOrSynthesizeOpShardingRule(::mlir::Operation *op) {
     // A pad or dynamic_update_slice can't run block by block along a
     // dimension it moves data along.
     shardingRule = replicateDataMovingFactors(op, shardingRule);
-    // Nor can an rng_bit_generator's output or an Eigh or Cholesky's matrix.
+    // Nor can an rng_bit_generator's output or a solver's matrices.
     if (::llvm::SmallVector<int64_t> whole =
             getWholeTensorFactors(op, shardingRule);
         !whole.empty())

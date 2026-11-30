@@ -16,26 +16,13 @@ bool dynamicSliceAdmits(Operation *op, const TermAssignment &assignment) {
   const TensorAssignment &operand = assignment.inputs[0];
   const TensorAssignment &result = assignment.outputs[0];
   ArrayRef<int64_t> operandShape = slice.getOperand().getType().getShape();
-  // Per mesh digit, the extent and stride of the digit of `dimension` that
-  // `tensor` holds it on. How the unheld digits split the rest doesn't matter,
-  // since the local tile keeps them in natural order.
-  auto heldOn = [](const TensorAssignment &tensor, int64_t dimension) {
-    return llvm::map_to_vector(
-        tensor.layout,
-        [&](std::optional<DigitPlace> place)
-            -> std::optional<std::pair<int64_t, int64_t>> {
-          if (!place || place->dimension != dimension)
-            return std::nullopt;
-          return std::pair(getDigitExtent(tensor, *place),
-                           getDigitWeight(tensor, *place));
-        });
-  };
   for (auto [dimension, size] : llvm::enumerate(slice.getSliceSizes())) {
     if (size != operandShape[dimension]) {
       if (holdsDimension(operand, dimension) ||
           holdsDimension(result, dimension))
         return false;
-    } else if (heldOn(operand, dimension) != heldOn(result, dimension)) {
+    } else if (getDimensionHolding(operand, dimension) !=
+               getDimensionHolding(result, dimension)) {
       return false;
     }
   }

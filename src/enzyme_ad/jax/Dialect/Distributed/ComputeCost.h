@@ -79,6 +79,23 @@ namespace mlir::enzyme::distributed {
 //                             reverse, copy
 //   free (0 flops, 0 bytes)   reshape, bitcast_convert, constant, iota, tuple,
 //                             get_tuple_element, optimization_barrier
+//   solver custom calls       per problem of the batch (Solver.h); sources
+//                             are in solverFlops (ComputeCost.cpp). n is the
+//                             order of the matrix, p and q the larger and
+//                             smaller side of an m x n one:
+//     syevd, heevd, Eigh        4 n^3 with eigenvectors, 4 n^3 / 3 without
+//                               (divide and conquer); an underestimate for
+//                               Jacobi solvers (TPU Eigh, and cuSolver's
+//                               syevj for small n)
+//     potrf, Cholesky           n^3 / 3
+//     getrf                     p q^2 - q^3 / 3
+//     geqrf                     2 p q^2 - 2 q^3 / 3
+//     orgqr, ungqr              4 m n k - 2 (m + n) k^2 + 4 k^3 / 3, k the
+//                               number of reflectors
+//     trsm                      numel(B) * k over the whole batch, k the
+//                               order of the triangular matrix
+//     gtsv, gtsv2               8 * numel(right-hand sides) over the batch
+//   other batched custom calls  bytes only, like an unknown op
 //   collectives               all_reduce, all_gather, reduce_scatter,
 //                             all_to_all, collective_permute,
 //                             collective_broadcast: communication that the
@@ -88,7 +105,8 @@ namespace mlir::enzyme::distributed {
 //
 // Flops count real operations. An op with a complex operand or result costs
 // more per element than the table says:
-//   dot_general, dot, convolution   4x (a complex multiply-add is 8 flops)
+//   dot_general, dot, convolution,  4x (a complex multiply-add is 8 flops)
+//   solver custom calls
 //   multiply, divide                6 and 11 per element
 //   other elementwise arithmetic    2 per element, also for ops that only
 //                                   move or compare components (real, imag,

@@ -1,5 +1,7 @@
 #include "ComputeCost.h"
 
+#include "GrammarKinds/Solver.h"
+
 #include "mlir/IR/BuiltinTypes.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/STLExtras.h"
@@ -127,6 +129,65 @@ double complexArithmeticFlops(StringRef name) {
   return 2;
 }
 
+// Flops of a solver call on real elements, for its whole batch, by the table
+// in ComputeCost.h. The dense counts are LAPACK's (multiplies plus adds,
+// leading terms) from LAWN 41 (Blackford and Dongarra, "Installation Guide for
+// LAPACK", appendix on operation counts); the symmetric eigensolver's and the
+// tridiagonal solve's are explained at their cases.
+double solverFlops(Operation *call, SolverRoutine routine) {
+  ArrayRef<int64_t> shape =
+      cast<RankedTensorType>(call->getOperand(0).getType()).getShape();
+  if (routine == SolverRoutine::TriangularSolve)
+    return numelOf(call->getOperand(1).getType()) * shape.back();
+  if (routine == SolverRoutine::TridiagonalSolve) {
+    // A coarse count: 8 flops per row and right-hand side column, which
+    // lumps the pivoted elimination (a few flops per row) and the
+    // substitutions into each column.
+    return 8 * numelOf(call->getOperand(3).getType());
+  }
+  double m = shape[shape.size() - 2], n = shape.back();
+  double batch = 1;
+  for (int64_t size : shape.drop_back(2))
+    batch *= size;
+  double p = std::max(m, n), q = std::min(m, n);
+  double perProblem = 0;
+  switch (routine) {
+  case SolverRoutine::SymmetricEigen:
+    // Divide and conquer (syevd, heevd):
+    // - reduction to tridiagonal form: 4 n^3 / 3, the whole count without
+    //   eigenvectors;
+    // - with eigenvectors, also applying the reduction's reflectors (2 n^3)
+    //   and the tridiagonal solver's merges (at most 4 n^3 / 3, usually much
+    //   less because of deflation; Demmel, "Applied Numerical Linear
+    //   Algebra", SIAM 1997, ch. 5).
+    // 4 n^3 is a round figure for the with-eigenvectors total. Jacobi
+    // solvers do several sweeps of a few n^3 flops each, so the figure
+    // underestimates TPU Eigh and cuSolver's syevj, which JAX's cuSolver
+    // eigensolver uses for small matrices.
+    perProblem = computesEigenvectors(call) ? 4 * n * n * n : 4 * n * n * n / 3;
+    break;
+  case SolverRoutine::Cholesky:
+    perProblem = n * n * n / 3;
+    break;
+  case SolverRoutine::LU:
+    perProblem = p * q * q - q * q * q / 3;
+    break;
+  case SolverRoutine::QR:
+    perProblem = 2 * p * q * q - 2 * q * q * q / 3;
+    break;
+  case SolverRoutine::HouseholderProduct: {
+    auto taus = cast<RankedTensorType>(call->getOperand(1).getType());
+    double k = taus.getShape().back();
+    perProblem = 4 * m * n * k - 2 * (m + n) * k * k + 4 * k * k * k / 3;
+    break;
+  }
+  case SolverRoutine::TriangularSolve:
+  case SolverRoutine::TridiagonalSolve:
+    llvm_unreachable("priced above");
+  }
+  return batch * perProblem;
+}
+
 } // namespace
 
 std::optional<double> staticTensorBytes(Type type) {
@@ -249,6 +310,11 @@ std::optional<OpCost> costOp(Operation *op) {
   if (isa<stablehlo::ReduceOp, stablehlo::ReduceWindowOp>(op)) {
     for (Type type : op->getOperandTypes())
       cost.flops += (complex ? 2 : 1) * numelOf(type);
+    return cost;
+  }
+
+  if (std::optional<SolverRoutine> routine = getSolverRoutine(op)) {
+    cost.flops = contractionFactor * solverFlops(op, *routine);
     return cost;
   }
 

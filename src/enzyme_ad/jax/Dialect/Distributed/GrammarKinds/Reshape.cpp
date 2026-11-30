@@ -56,6 +56,7 @@ void registerReshapeKind(GrammarRegistry &registry) {
   GrammarKindEntry entry;
   entry.admits = reshapeAdmits;
   entry.lower = reshapeLower;
+  entry.retypeOnContiguous = true;
   entry.admitsRejection =
       "the digits of this reshape's operand and result don't line up, so one "
       "device's tile isn't a reshape of its operand's";

@@ -13,6 +13,7 @@ void registerBuiltinGrammarEntries(GrammarRegistry &registry) {
   registerConstantKind(registry);
   registerIotaKind(registry);
   registerDynamicSliceKind(registry);
+  registerSolverKind(registry);
 }
 
 } // namespace mlir::enzyme::distributed

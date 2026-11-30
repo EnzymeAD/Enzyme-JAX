@@ -641,9 +641,11 @@ selectBaseCase(Operation *op, const OpShardings &shardings, bool topLevel) {
 // - recorded for a base case (see selectBaseCase; a program-form term always
 //   is). It must sit directly in the kernel's body, since the device
 //   coordinates its code reads are hoisted only out of that block; or
-// - left to Shardy, which a strided op may be only if it is relabel-invariant,
-//   and a contiguous reshape nested in a region only if its base case admits
-//   its assignment.
+// - left to Shardy, which a strided op may be only if it is relabel-invariant.
+//   An op nested in a region with a base case is left to Shardy only if the
+//   base case admits its assignment and reads no device coordinates on it:
+//   on a contiguous assignment, GrammarKindEntry::retypeOnContiguous; on a
+//   strided one, also GrammarKindEntry::relabelInvariant.
 bool readBodyOp(Operation *op, KernelPlan &plan, DeclarationCache &cache) {
   const OpShardings &shardings = cache.get(op);
   if (!checkOperandsLineUp(op, shardings, cache))
@@ -658,10 +660,10 @@ bool readBodyOp(Operation *op, KernelPlan &plan, DeclarationCache &cache) {
                                       : selectBaseCase(op, shardings, topLevel);
   if (!entry)
     return !strided || checkRelabelInvariant(op, shardings);
-  // A contiguous reshape's base case reads no device coordinates, and once the
-  // entry admits its assignment, Shardy's retype emits the same code.
-  if (!topLevel && !strided && isa<stablehlo::ReshapeOp>(op))
-    return succeeded(readAdmittedAssignment(op, entry, plan));
+  if (!topLevel && entry->retypeOnContiguous &&
+      (!strided || entry->relabelInvariant))
+    return succeeded(readAdmittedAssignment(op, entry, plan)) &&
+           (!strided || checkRelabelInvariant(op, shardings));
   if (!topLevel) {
     op->emitError() << "this operator's base case must be lowered directly in "
                        "its kernel's body, not nested in a region, so that "

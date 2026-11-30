@@ -296,6 +296,18 @@ bool holdsDimension(const TensorAssignment &tensor, int64_t dimension) {
   });
 }
 
+SmallVector<std::optional<std::pair<int64_t, int64_t>>>
+getDimensionHolding(const TensorAssignment &tensor, int64_t dimension) {
+  return llvm::map_to_vector(tensor.layout,
+                             [&](std::optional<DigitPlace> place)
+                                 -> std::optional<std::pair<int64_t, int64_t>> {
+                               if (!place || place->dimension != dimension)
+                                 return std::nullopt;
+                               return std::pair(getDigitExtent(tensor, *place),
+                                                getDigitWeight(tensor, *place));
+                             });
+}
+
 SmallVector<SmallVector<DigitPlace>>
 getNaturalLocalOrder(ArrayRef<SmallVector<int64_t>> dims,
                      ArrayRef<std::optional<DigitPlace>> layout) {

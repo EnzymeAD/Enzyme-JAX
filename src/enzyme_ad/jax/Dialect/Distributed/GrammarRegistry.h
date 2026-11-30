@@ -390,6 +390,13 @@ std::optional<size_t> getHoldingMeshDigit(const TensorAssignment &tensor,
 // Whether a mesh digit holds any digit of `dimension`.
 bool holdsDimension(const TensorAssignment &tensor, int64_t dimension);
 
+// Per mesh digit, the extent and stride of the digit of `dimension` that
+// `tensor` holds on it, or nullopt where it holds none of them. Two tensors
+// whose holdings of a dimension compare equal give each device the same block
+// of it, since a local tile keeps the unheld digits in natural order.
+SmallVector<std::optional<std::pair<int64_t, int64_t>>>
+getDimensionHolding(const TensorAssignment &tensor, int64_t dimension);
+
 // The natural local order of a tensor with digits `dims` held at `layout`:
 // one local dimension per logical dimension, its unheld digits in digit order.
 SmallVector<SmallVector<DigitPlace>>
@@ -630,6 +637,26 @@ struct GrammarKindEntry {
   // Ops that don't need it are left to Shardy.
   std::function<bool(Operation *op, ArrayRef<int64_t> heldDimensions)>
       needsBaseCase;
+  // For a lowering-only entry: whether `lower` reads no device coordinates.
+  // Then, on a contiguous assignment the entry admits, Shardy's retype emits
+  // the same code as `lower`, so the op may sit nested in a region of its
+  // kernel. Base cases that read coordinates can't be lowered there, since
+  // the coordinates can't be hoisted out of the region.
+  bool retypeOnContiguous = false;
+  // For an entry with retypeOnContiguous: whether `lower` reads no device
+  // coordinates on any assignment it admits, strided ones included, since it
+  // computes each device's block the same way wherever the block sits. A
+  // nested op of such an entry may then be strided too, as long as it is
+  // relabel-invariant, so Shardy's retype on the contiguous view gives each
+  // device its tile.
+  bool relabelInvariant = false;
+  // For a lowering-only entry: the pass-through factors of `rule`, `op`'s
+  // Shardy rule, along dimensions `op` computes over as a whole, which
+  // getOrSynthesizeOpShardingRule makes need-replication. Shardy calls them
+  // pass-through only to guide its propagation. Null when there are none.
+  std::function<SmallVector<int64_t>(Operation *op,
+                                     sdy::OpShardingRuleAttr rule)>
+      wholeFactors;
   // Reads a frontend's tag of this kind, a `stablehlo.composite` named
   // `enzyme.distributed.<kind>` whose version distributed-import-operators
   // has checked, into the term it imports as, or declines it with the
@@ -775,8 +802,9 @@ public:
   // - no recognize() or term can name the entry;
   // - the entry has no base signature and is never priced;
   // - `recognizes` picks the ops the entry lowers, and the entry sets `admits`,
-  //   `admitsRejection` and `lower`, and `needsBaseCase` when some ops that
-  //   hold a mesh digit are left to Shardy.
+  //   `admitsRejection` and `lower`, `needsBaseCase` when some ops that hold a
+  //   mesh digit are left to Shardy, and `wholeFactors` when Shardy's rule
+  //   lets the op be sharded along dimensions it can't run block by block.
   using LoweringOnlyRecognizer = std::function<bool(Operation *op)>;
   void registerLoweringOnlyEntry(LoweringOnlyRecognizer recognizes,
                                  GrammarKindEntry entry);
