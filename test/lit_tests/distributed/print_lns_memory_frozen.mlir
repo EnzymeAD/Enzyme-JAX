@@ -11,7 +11,9 @@
 // accepts the over-count. Each check prefix is one case.
 
 // memory_frozen_bound_onto: with axis 0 on mesh digit 0, edge 0's part moves
-// nothing, yet the account holds its copy; memory-check agrees.
+// nothing, yet the account holds its copy; memory-check agrees. Edge 1's copy,
+// read by k1 at step 3, is held from point 0 (k0, step 2), the first point
+// after edge 1's step.
 // BOUND_ONTO: remark: memory: capacity none
 // BOUND_ONTO-NEXT: point 0 step 2: held {{[0-9]+}} copies [0:64 1:128]{{$}}
 // BOUND_ONTO: remark: memory matches the parts

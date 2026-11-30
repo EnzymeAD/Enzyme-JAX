@@ -2370,19 +2370,23 @@ def PrintPlanDigitsPass
         point <i> step <s>|end: held <bytes> copies [<edge step>:<bytes> ...]
         overflow <bytes> violation <bytes>
 
-    Held counts main's arguments at every point, each kernel result from its
-    step to the last point reading it (directly or through edges, `end`
-    reading main's results), and the copies listed: the output of each edge
-    that moves data under the plan, from the first point after the edge
-    through its last use (a kernel or `end` reading it, or an edge reading
-    it: until that edge runs if it moves data, else through its own last
-    use). Tiles are global bytes over the primes the plan shards of each logical axis. The
-    overflow is the most held less the capacity, and the violation the sum
-    of each point's excess, both at least 0; the line is left out without a
-    capacity. With `memory-check`, the plan is bound at `binding` (first-fit
-    without one), and its parts' operand and result tiles and identity edges
-    are compared with the account, giving the remark `memory matches the
-    parts` or an error listing the differences.
+    Held counts:
+    - main's arguments, at every point;
+    - each kernel result, from its step to the last point reading it
+      (directly or through edges; `end` reads main's results);
+    - the copies listed: the output of each edge that moves data under the
+      plan, from the first point after the edge through its last use. A
+      kernel or `end` reading it uses it at that point. An edge reading it
+      uses it through the first point after that edge if that edge moves
+      data, else through that edge's own last use.
+
+    Tiles are global bytes over the primes the plan shards of each logical
+    axis. The overflow is the most held less the capacity, and the violation
+    the sum of each point's excess, both at least 0; the line is left out
+    without a capacity. With `memory-check`, the plan is bound at `binding`
+    (first-fit without one), and its parts' operand and result tiles and
+    identity edges are compared with the account, giving the remark `memory
+    matches the parts` or an error listing the differences.
 
     With `rollout` (which needs a legal `plan` and a `binding`, else it is an
     error), those events are timed on one device by the fluid simulation

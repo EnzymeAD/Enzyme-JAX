@@ -297,11 +297,14 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
     account.kernelReads.push_back(std::move(reads));
   }
   // Each copy's readers, which all come after its edge.
-  for (Copy &copy : account.copies)
+  for (auto [index, copy] : llvm::enumerate(account.copies))
     for (unsigned reader : builder.readers.lookup({copy.step, 0})) {
-      if (order.steps[reader].kind == Step::Kind::Edge)
+      if (order.steps[reader].kind == Step::Kind::Edge) {
+        // heldCopies walks the copies in reverse, relying on this order.
+        assert(edgeCopy.at(reader) > index &&
+               "a reading edge's copy follows the copy it reads");
         copy.edgeReaders.push_back(edgeCopy.at(reader));
-      else
+      } else
         copy.lastReader =
             std::max(copy.lastReader, int(builder.pointOf.at(reader)));
     }
@@ -389,9 +392,9 @@ llvm::SmallVector<std::optional<std::pair<unsigned, unsigned>>>
 MemoryAccount::heldCopies(const Plan &plan) const {
   AxisShards shards = shardsOf(plan, axisPrimes.size());
   // Readers come after the edges they read, so a reverse walk knows each
-  // reading edge's last use first. A reading edge that moves data uses the
-  // copy only until it runs (the point before its first); one that moves none
-  // aliases it, so extends the use to its own last use.
+  // reading edge's last use first. A reading edge that moves data ends the use
+  // at the first point after it (the transfer may still be in flight). One that
+  // moves none aliases the copy, so the use lasts to its own last use.
   llvm::SmallVector<bool> moves(copies.size());
   llvm::SmallVector<int> lastUse(copies.size());
   for (size_t index = copies.size(); index-- > 0;) {
@@ -399,7 +402,7 @@ MemoryAccount::heldCopies(const Plan &plan) const {
     moves[index] = copyHeldUnder(copy, shards, axisPrimes);
     int last = copy.lastReader;
     for (unsigned reader : copy.edgeReaders)
-      last = std::max(last, moves[reader] ? int(copies[reader].first) - 1
+      last = std::max(last, moves[reader] ? int(copies[reader].first)
                                           : lastUse[reader]);
     lastUse[index] = last;
   }

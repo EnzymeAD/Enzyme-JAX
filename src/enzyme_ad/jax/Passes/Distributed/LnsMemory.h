@@ -23,12 +23,15 @@
 //   ProgramOrder's kernel steps, then `end`. Edge steps are not points.
 // - Held tensors: main's arguments are held at every point. A kernel step's
 //   results are held from their step to the last point reading them, directly
-//   or through edges. A value main returns is read by `end`.
+//   or through any chain of edges, since an edge may alias its input. A value
+//   main returns is read by `end`.
 // - Held copies: an edge that moves data between devices outputs a copy of its
 //   own. It is held from the first point after the edge through the last point
 //   using it, even if no point between reads it. A use is:
 //   - a kernel or `end` reading it, at that point;
-//   - an edge reading it that moves data, which uses it until that edge runs;
+//   - an edge reading it that moves data, which uses it until that edge runs:
+//     the copy is held through the first point after that edge, as the
+//     transfer may still be in the network;
 //   - an edge reading it that moves none, which aliases it, so uses it until
 //     that edge's own last use.
 //   An edge that moves no data holds no copy, even when its part is not an
@@ -52,9 +55,9 @@
 //   - a dimension holding one axis in groups {g0,g1} against `[B{g0}, C{g1}]`,
 //     B fully sharded, is an identity only when g0's mesh digit is below g1's.
 //   memory-check accepts these over-counts and reports any other difference.
-// - A kernel result read through an edge is held to the edge's last use, as
-//   the edge may alias it, though one that moves data needs it only until it
-//   runs: an accepted over-count.
+// - A kernel result is held to the last point reading it through any chain of
+//   edges. This over-counts when an edge on the chain moves data, as that edge
+//   needs the result only until it runs; the account accepts it.
 // - The IR is read once, when the account is built.
 namespace mlir::enzyme::distributed::lns {
 
