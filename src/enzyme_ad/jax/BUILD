@@ -1,3 +1,4 @@
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
 load("@jax//jaxlib:symlink_files.bzl", "symlink_inputs")
 load("@llvm-project//mlir:tblgen.bzl", "gentbl_cc_library", "td_library")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
@@ -20,6 +21,21 @@ exports_files([
 ]))
 
 licenses(["notice"])
+
+# Optional cost backends, each a library under
+# Dialect/Distributed/CostBackends/<Name>/ that registers itself when linked.
+# A flag per backend links it into enzymexlamlir-opt (//:enzymexlamlir-opt)
+# and enables its lit feature (//test:lit_site_cfg_py), e.g.
+# --//src/enzyme_ad/jax:cost_backend_echo.
+bool_flag(
+    name = "cost_backend_echo",
+    build_setting_default = False,
+)
+
+config_setting(
+    name = "cost_backend_echo_enabled",
+    flag_values = {":cost_backend_echo": "True"},
+)
 
 config_setting(
     name = "disable_triton_config",
@@ -1438,6 +1454,20 @@ cc_library(
         "@xla//xla/mlir_hlo",
         "@zlib",
     ],
+)
+
+# A test-only cost backend, "echo", that prices every op at 1 ns.
+cc_library(
+    name = "EchoCostBackend",
+    srcs = ["Dialect/Distributed/CostBackends/Echo/EchoBackend.cpp"],
+    deps = [
+        ":XLADerivatives",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Support",
+    ],
+    alwayslink = True,
 )
 
 cc_library(

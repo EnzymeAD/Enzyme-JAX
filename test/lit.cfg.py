@@ -44,6 +44,9 @@ config.environment["PATH"] = path
 config.environment["ENZYME_TEST_NOWHEEL"] = "1"
 if getattr(config, "enable_triton", True):
     config.available_features.add("triton")
+# Optional cost backends linked into enzymexlamlir-opt by their build flags.
+if getattr(config, "cost_backend_echo", False):
+    config.available_features.add("cost-backend-echo")
 
 if "PYTHONPATH" in os.environ:
     config.environment["PYTHONPATH"] = os.environ["PYTHONPATH"]

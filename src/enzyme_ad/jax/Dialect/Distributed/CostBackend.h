@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace mlir::enzyme::distributed {
@@ -77,6 +78,15 @@ CostBackend *lookupCostBackend(llvm::StringRef deviceTarget);
 
 // Every registered device_target name, sorted.
 std::vector<std::string> registeredCostBackendNames();
+
+// Registers a backend on construction. An optional backend's library, linked
+// with alwayslink, defines one static registrar, so linking the library is
+// what registers the backend.
+struct CostBackendRegistrar {
+  CostBackendRegistrar(llvm::StringRef name, CostBackendFactory factory) {
+    registerCostBackend(name, std::move(factory));
+  }
+};
 
 } // namespace mlir::enzyme::distributed
 

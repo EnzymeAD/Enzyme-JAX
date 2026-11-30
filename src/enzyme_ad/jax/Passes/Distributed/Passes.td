@@ -1366,6 +1366,16 @@ def PrintComputeCostPass
   ];
 }
 
+def PrintCostBackendsPass
+    : Pass<"distributed-print-cost-backends", "::mlir::ModuleOp"> {
+  let summary = "Debug pass: reports the device_target names of the cost "
+                "backends linked into this binary as a remark.";
+  let description = [{
+    Optional backends register themselves when their library is linked, so
+    the list depends on the build flags (src/enzyme_ad/jax/BUILD).
+  }];
+}
+
 def PrintCollectivePlanPass
     : Pass<"distributed-print-collective-plan", "::mlir::ModuleOp"> {
   let summary = "Debug pass: reports each atomic collective's normal form "

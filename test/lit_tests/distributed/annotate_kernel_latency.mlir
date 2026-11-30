@@ -30,8 +30,9 @@ func.func @roofline_latency(%x: tensor<2x4xf32>, %w: tensor<4x3xf32>) -> tensor<
 // -----
 
 // A device_target with no registered cost backend is diagnosed, naming the
-// registered ones.
-// expected-error @below {{no cost backend registered for device_target 'gpu' (registered: cpu, roofline)}}
+// registered ones. The list also holds whichever optional backends the build
+// flags link, so only the in-house names are pinned.
+// expected-error-re @below {{no cost backend registered for device_target 'gpu' (registered: cpu, {{.*}}roofline{{.*}})}}
 distributed.PhysicalMesh @mesh0 device_target "gpu" axes [!distributed.physical_comm_axis<2, 1>]
 func.func @negative_unregistered_target(%x: tensor<4xf32>) -> tensor<4xf32> {
   %r = distributed.DistributedKernel (%x : tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[]] : unreduced_axes = []>]>

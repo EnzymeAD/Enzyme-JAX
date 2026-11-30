@@ -23,6 +23,9 @@ lit_expand_template(
             "@ENZYME_BINARY_DIR@": "",
             "@ENABLE_TRITON@": "1",
         },
+    }) | select({
+        "//src/enzyme_ad/jax:cost_backend_echo_enabled": {"@COST_BACKEND_ECHO@": "1"},
+        "//conditions:default": {"@COST_BACKEND_ECHO@": "0"},
     }),
     template = "lit.site.cfg.py.in",
     visibility = [":__subpackages__"],

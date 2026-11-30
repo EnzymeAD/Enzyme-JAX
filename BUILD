@@ -54,7 +54,10 @@ cc_binary(
         "@llvm-project//mlir:Transforms",
         "@tsl//tsl/platform:env",
         "@tsl//tsl/platform:env_impl",
-    ] + if_llvm_aarch32_available([
+    ] + select({
+        "//src/enzyme_ad/jax:cost_backend_echo_enabled": ["//src/enzyme_ad/jax:EchoCostBackend"],
+        "//conditions:default": [],
+    }) + if_llvm_aarch32_available([
         "@llvm-project//llvm:ARMAsmParser",
         "@llvm-project//llvm:ARMCodeGen",
     ]) + if_llvm_aarch64_available([

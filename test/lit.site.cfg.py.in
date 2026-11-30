@@ -12,6 +12,7 @@ if len(config.enzymexla_tools_dir) == 0:
   config.enzymexla_tools_dir = os.getcwd()
 
 config.enable_triton = "@ENABLE_TRITON@" == "1"
+config.cost_backend_echo = "@COST_BACKEND_ECHO@" == "1"
 
 cfgfile = os.path.dirname(os.path.abspath(__file__)) + "/lit.cfg.py"
 lit_config.load_config(config, cfgfile)
