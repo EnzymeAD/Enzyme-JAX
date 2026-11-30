@@ -112,14 +112,14 @@ def search_pipeline_prefix(
     Optional environment variables let a run select the search and its
     lowering without editing a test; unset, they change neither pipeline:
     - DISTRIBUTED_SEARCH_OPTIONS: space-separated `key=value` options appended
-      to --distributed-search-strategies' own (e.g. "unit-plans=sparse").
+      to --distributed-search-strategies' own (e.g. "unit-plans=fixed").
     - DISTRIBUTED_SEARCH_LOGGING_ROOT: a directory under which
       --set-distributed-logging, run just before the search, writes the
       search's logs (one run directory per pipeline invocation).
     - DISTRIBUTED_LOWERING_OPTIONS: space-separated `key=value` options of
       --distributed-search-lowering-pipeline, which build_export_pipeline_argv
-      runs after this prefix (e.g. "unit-plans=sparse", to lower the units a
-      search under unit-plans=sparse priced)."""
+      runs after this prefix (e.g. "unit-plans=fixed", to lower the units a
+      search under unit-plans=fixed priced)."""
     conversion = "--shardy-to-distributed-pipeline"
     if whole_program:
         conversion += "=whole-program=true"

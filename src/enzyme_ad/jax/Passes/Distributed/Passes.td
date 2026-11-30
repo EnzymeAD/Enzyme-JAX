@@ -501,10 +501,10 @@ def ManifestUnitsPass
       argument (enter) or the last kernel's result (leave).
 
     Plan sources:
-    - fixed (the default): choosePlan in UnitPlan.h. Its derivation starts
+    - fixed: choosePlan in UnitPlan.h. Its derivation starts
       and ends at the contract, so it has no end edges. When the search
       priced the unit, the plan must be the one it cached (asserted).
-    - sparse (unit-plans=sparse): each unit's segment plan as KernelCostQuery
+    - sparse (the default): each unit's segment plan as KernelCostQuery
       prices it in solve mode within unit-budget-doublings, read from the
       unit level of the cost cache. After a plan search in the same context
       with the same unit-budget-doublings, the search has kept its answer's
@@ -526,10 +526,10 @@ def ManifestUnitsPass
       SegmentPlan.h), and no cache entry is read. Only a derivation that is a
       chain of one-input, one-output terms lowers: any other is an error at
       the unit's body op, and so is a plan that doesn't fit the unit. The
-      option is an error with any unit-plans other than fixed. `impose-ties`
-      (test only) builds the skeleton with the same extra tie classes as
-      distributed-print-segment-plans, so a plan it prints under them reads
-      the same stars here.
+      given plan replaces the plan source, so unit-plans isn't read.
+      `impose-ties` (test only) builds the skeleton with the same extra tie
+      classes as distributed-print-segment-plans, so a plan it prints under
+      them reads the same stars here.
 
     Manifested kernels and edges carry distributed.derivation_term =
     array<i64: unit, term>: a change edge's term is its first relayout's, the
@@ -556,9 +556,9 @@ def ManifestUnitsPass
     "mlir::sdy::SdyDialect"
   ];
   let options = [
-    Option<"unitPlans", "unit-plans", "std::string", "\"fixed\"", "Where the units' plans come from: 'fixed' (choosePlan), 'explored' (explore frontiers, which this pass cannot lower) or 'sparse' (each unit's segment plan: the plan search's answer when it ran in this context, else the unit's first answer). Default: fixed">,
+    Option<"unitPlans", "unit-plans", "std::string", "\"sparse\"", "Where the units' plans come from: 'fixed' (choosePlan), 'explored' (explore frontiers, which this pass cannot lower) or 'sparse' (each unit's segment plan: the plan search's answer when it ran in this context, else the unit's first answer). Default: sparse">,
     Option<"unitBudgetDoublings", "unit-budget-doublings", "int", "1", "Under unit-plans=sparse: a unit's byte budget is its unreplicated tile times 2^r, floored and widened as in distributed-search-strategies; below 0 every unit refuses, an error. Within -62 to 62. Default: 1">,
-    Option<"segmentPlan", "segment-plan", "std::string", "\"\"", "Debug: lower every unit from this segment plan, in formatSegmentPlan's form (e.g. 'block,base,base,base,base|7,13;9,15'), instead of its plan source. Needs unit-plans=fixed. Default: empty (off)">,
+    Option<"segmentPlan", "segment-plan", "std::string", "\"\"", "Debug: lower every unit from this segment plan, in formatSegmentPlan's form (e.g. 'block,base,base,base,base|7,13;9,15'), instead of its plan source, so unit-plans isn't read. Default: empty (off)">,
     Option<"imposeTies", "impose-ties", "std::string", "\"\"", "Test only, with segment-plan: tie classes beside the rules' for the plan's skeleton, as distributed-print-segment-plans takes them (classes separated by `;`, each term indices separated by `,`), so that a plan it prints under them lowers as printed. Default: empty (none)">,
     Option<"recordUnitEntries", "record-unit-entries", "bool", "false", "Keep, in the cost cache, the priced entry each unit is manifested from, for distributed-per-device-lowering's check-lowered-units: the fixed plan's, when the search or another pricing in this context priced the unit; the sparse source's, whose terms take their pieces from pricing its plan again here; a given segment plan's, which this pass prices with its pieces. Default: false">
   ];
@@ -1135,7 +1135,7 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"lnsDestroys", "lns-destroys", "std::string", "\"random,blamed,opportunity,color-group,operator-neighborhood\"", "The destroys a move draws among, uniformly, as a comma list. random: a uniform sample of the current plan's sharded digits. blamed: a sample biased toward digits of low net score: the compute a digit saves on the critical path less the delay its communication causes critical kernels; an infeasible current plan, which has no scores, gets random's sample. opportunity: for an unsharded digit with no legal group, the members of one group of its prime that conflict with it (the group whose conflicting members' net scores sum least), removed so that the repair first places the digit there; the digit is drawn biased toward high estimated gain less the net scores given up; it is available only when some digit is blocked with such a group, and an infeasible current plan gets random's sample; its opportunity costs count in Main/info.json's lns.estimates. color-group: every digit of a uniformly drawn group. operator-neighborhood: every sharded digit a uniformly drawn kernel's slots read. fix: a Kempe exchange between two groups of one prime that the critical-path model expects to gain from under the inherited binding, taken apart so that the repair first places each moved digit where the exchange sends it; it is available only when some exchange gains more than 1e-9 of the current plan's model time, and its exchanges are ranked only when it is drawn. An unavailable draw is counted (lns.destroys.<kind>.unavailable) and another destroy drawn, spending no move. An unknown, empty or repeated name is an error, and so is a list of destroys that can be unavailable (opportunity, fix) only. Main/info.json's lns.destroys counts each kind's uses. Default: every destroy but fix">,
     Option<"lnsRepairs", "lns-repairs", "std::string", "\"random,greedy,regret\"", "The repairs a move draws among, uniformly, as a comma list. random: a uniform number of uniformly drawn digits added at uniformly drawn legal groups. greedy: the digit and group of highest estimated gain, one at a time while it is positive, now and then (5%) the second best instead, when it also gains. regret: one at a time, among the digits whose best estimated gain is positive, the one whose best group gains most over its second best, into its best group. The estimates count kernel time saved on the current plan's critical steps and communication added on every step, each event timed alone; Main/info.json's lns.estimates counts the gains and cpu_seconds.estimates their CPU. An unknown, empty or repeated name is an error. Main/info.json's lns.repairs counts each kind's uses. Default: every repair">,
     Option<"searchSeed", "search-seed", "unsigned", "0", "Random seed of the search, so a run is reproducible from its command line. Default: 0">,
-    Option<"unitPlans", "unit-plans", "std::string", "\"fixed\"", "Where a derivation unit's plan, and so its price, comes from: 'fixed' (the first string of its operator that dominates its contract, priced term by term) or 'sparse' (each unit priced by a sparse deriver over segment plans within unit-budget-doublings, read from an archive of first answers per mask, one at the mesh's own links and one at the median link; a plan is infeasible only where a budget is below a unit's tile, a unit with no derivation unit is a bad candidate, and any other failure to price a unit (the deriver's, a budget that never fits, an archived price its terms disagree with) fails the search as a fault of the pricing, at either link; the best plan is the answer; the repairs' gain estimates read units through the median archive; lns.units counts each archive's answers and their widenings per read of a unit (part-cache=check re-reads included, and a unit read again widens again), its keys and its deriver's work, lns.cpu_seconds.units.sparse their CPU, and lns.winner_units gives each unit of the answer with its plan text; the answer's unit plans are kept in the cost cache, where distributed-manifest-units with unit-plans=sparse and the same unit-budget-doublings reads them in the same context). Under sparse, dump-best lowers the winner's units as the search priced them. Default: fixed">,
+    Option<"unitPlans", "unit-plans", "std::string", "\"sparse\"", "Where a derivation unit's plan, and so its price, comes from: 'fixed' (the first string of its operator that dominates its contract, priced term by term) or 'sparse' (each unit priced by a sparse deriver over segment plans within unit-budget-doublings, read from an archive of first answers per mask, one at the mesh's own links and one at the median link; a plan is infeasible only where a budget is below a unit's tile, a unit with no derivation unit is a bad candidate, and any other failure to price a unit (the deriver's, a budget that never fits, an archived price its terms disagree with) fails the search as a fault of the pricing, at either link; the best plan is the answer; the repairs' gain estimates read units through the median archive; lns.units counts each archive's answers and their widenings per read of a unit (part-cache=check re-reads included, and a unit read again widens again), its keys and its deriver's work, lns.cpu_seconds.units.sparse their CPU, and lns.winner_units gives each unit of the answer with its plan text; the answer's unit plans are kept in the cost cache, where distributed-manifest-units with unit-plans=sparse and the same unit-budget-doublings reads them in the same context). Under sparse, dump-best lowers the winner's units as the search priced them. Default: sparse">,
     Option<"checkUnitPrices", "check-unit-prices", "bool", "false", "Debug check under unit-plans=sparse: each unit the search prices at the mesh's own links is compared with its plan text priced afresh with positional atom keys, and a difference fails the search. Default: false">,
     Option<"atomKey", "atom-key", "std::string", "\"on\"", "unit-plans=sparse: how the sparse derivers' atom ledgers key the terms and relayouts they price (lns::AtomKeyOptions): 'on' shares one price per canonical key, 'off' keys atoms by position, and 'check' also prices every atom a canonical key answered by its positional key and fails the search on any difference. 'check' changes only the search's time; 'off' can also change which first answers the derivers find (it keys the archives' answers and the estimates the derivers choose layouts by), and so the result. Default: on">,
     Option<"unitBudgetDoublings", "unit-budget-doublings", "int", "1", "unit-plans=sparse: a unit's byte budget per device is its unreplicated tile times 2^r, a stand-in for a device's capacity, floored at what the unit is handed and widened until its deriver has a plan (Main/info.json's lns.units.widened counts the doublings); below 0 every unit refuses and the plan is infeasible. Within -62 to 62. Untuned. Default: 1">,
@@ -1584,7 +1584,7 @@ def PrintKernelCostsPass
     "mlir::sdy::SdyDialect"
   ];
   let options = [
-    Option<"unitPlans", "unit-plans", "std::string", "\"fixed\"", "Where a derivation unit's plan comes from: 'fixed', 'explored' (the cheapest plan of its explore key at the contract's binding) or 'sparse' (see distributed-search-strategies for the others). Under 'sparse' each unit is priced by the first answer of a sparse deriver of its own at the mesh's own links, within unit-budget-doublings; the remark names its segment plan. Default: fixed">,
+    Option<"unitPlans", "unit-plans", "std::string", "\"sparse\"", "Where a derivation unit's plan comes from: 'fixed', 'explored' (the cheapest plan of its explore key at the contract's binding) or 'sparse' (see distributed-search-strategies for the others). Under 'sparse' each unit is priced by the first answer of a sparse deriver of its own at the mesh's own links, within unit-budget-doublings; the remark names its segment plan. Default: sparse">,
     Option<"checkUnitPrices", "check-unit-prices", "bool", "false", "Under unit-plans=explored or sparse, check each unit's price against its plan priced part by part, a difference failing the unit's pricing; under sparse, its segment plan priced afresh. Default: false">,
     Option<"unitBudgetDoublings", "unit-budget-doublings", "int", "1", "Under unit-plans=sparse: a unit's byte budget is its unreplicated tile times 2^r, floored and widened as in distributed-search-strategies; below 0 every unit refuses. Within -62 to 62. Default: 1">,
     Option<"dumpKernelModulesTo", "dump-kernel-modules-to", "std::string", "\"\"", "If non-empty, write each kernel module lowered on a cache miss, simplified, as a new file under this directory (see KernelCostQuery). Default: \"\"">
@@ -2361,13 +2361,13 @@ def PrintPlanDigitsPass
            "The machine's memory bytes per byte of a communication event's "
            "largest volume; untuned default. Must be "
            "finite and non-negative.">,
-    Option<"unitPlans", "unit-plans", "std::string", "\"fixed\"",
-           "How `events`, `rollout` and `heuristics` price derivation "
-           "units: 'fixed' (their fixed plans) or 'sparse' (by the first "
-           "answer of a sparse deriver of their own within "
-           "distributed-search-strategies' default budget, each price "
-           "checked afresh on its unit). 'sparse' goes only with `events`, "
-           "`rollout` and `heuristics`.">
+    Option<"unitPlans", "unit-plans", "std::string", "\"sparse\"",
+           "How every print prices derivation units: 'fixed' (their "
+           "fixed plans) or 'sparse' (by the first answer of a sparse "
+           "deriver of their own within distributed-search-strategies' "
+           "default budget, at the mesh's own links or the median link as "
+           "the print reads the program, each price at the mesh's own "
+           "links checked afresh on its unit). Default: sparse">
   ];
 }
 

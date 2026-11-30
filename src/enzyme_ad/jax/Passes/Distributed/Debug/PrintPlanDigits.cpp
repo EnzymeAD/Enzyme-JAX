@@ -64,13 +64,6 @@ struct PrintPlanDigitsPass
                            << "' (known: fixed, sparse)";
       return signalPassFailure();
     }
-    if (source == UnitPlans::Sparse &&
-        (leaf || walk || unboundEvents || assignment || fixes || gains ||
-         !repair.empty())) {
-      moduleOp.emitError()
-          << "unit-plans=sparse prices only events, rollout and heuristics";
-      return signalPassFailure();
-    }
     if (!chunkPrices.empty() && !events) {
       moduleOp.emitError() << "chunk-prices needs events";
       return signalPassFailure();
@@ -322,10 +315,13 @@ struct PrintPlanDigitsPass
     std::optional<MeshCostParams> edgeParams;
   };
 
-  // The query at the mesh's own links that prices units:
-  // - by default, by their fixed plans;
-  // - under UnitPlans::Sparse, by first answers in solve mode, each price
-  //   checked afresh from its plan text (check-unit-prices).
+  // The plan source every print prices units from (unit-plans).
+  UnitPlans unitPlanSource() const { return *parseUnitPlans(unitPlans); }
+
+  // The query at the mesh's own links that prices units from `units`:
+  // - UnitPlans::Fixed, by their fixed plans;
+  // - UnitPlans::Sparse, by first answers in solve mode, each price checked
+  //   afresh from its plan text (check-unit-prices).
   static std::unique_ptr<KernelCostQuery>
   buildQuery(const PreparedProgram &prepared, UnitPlans units) {
     if (units == UnitPlans::Sparse)
@@ -350,10 +346,10 @@ struct PrintPlanDigitsPass
       return failure();
     if (atMedianLink) {
       *prepared = lns::preparedAtMedianLink(std::move(*prepared));
-      priced.query = std::make_unique<KernelCostQuery>(prepared->setup,
-                                                       prepared->meshParams);
+      priced.query = std::make_unique<KernelCostQuery>(
+          prepared->setup, prepared->meshParams, "", unitPlanSource());
     } else {
-      priced.query = buildQuery(*prepared, *parseUnitPlans(unitPlans));
+      priced.query = buildQuery(*prepared, unitPlanSource());
     }
     LeafBindings view = lns::leafBindingsView(priced.decisions);
     FailureOr<LeafParts> parts =
@@ -396,10 +392,11 @@ struct PrintPlanDigitsPass
       remark << "\n  unpriceable: " << cost.unpriceable;
     remark.report();
 
-    OwningOpRef<ModuleOp> bound =
-        cloneAndBindDecisions(moduleOp, priced.decisions, priced.factors,
-                              /*disableVerifier=*/false, UnitLoweringOptions{},
-                              /*manifestUnits=*/true);
+    // The units are manifested from the plan source they were priced from.
+    OwningOpRef<ModuleOp> bound = cloneAndBindDecisions(
+        moduleOp, priced.decisions, priced.factors,
+        /*disableVerifier=*/false, UnitLoweringOptions{unitPlans},
+        /*manifestUnits=*/true);
     if (!bound)
       return moduleOp.emitError()
              << "applying the plan to a clone or manifesting its units failed";
@@ -779,7 +776,8 @@ struct PrintPlanDigitsPass
     if (failed(prepared))
       return failure();
     PreparedProgram median = lns::preparedAtMedianLink(std::move(*prepared));
-    KernelCostQuery query(median.setup, median.meshParams);
+    KernelCostQuery query(median.setup, median.meshParams, "",
+                          unitPlanSource());
     FailureOr<lns::ProgramOrder> order = lns::ProgramOrder::build(moduleOp);
     if (failed(order))
       return failure();
@@ -980,10 +978,10 @@ struct PrintPlanDigitsPass
   struct EstimateSetup {
     EstimateSetup(ModuleOp moduleOp, const lns::DigitProgram &program,
                   const lns::ProgramOrder &order, const lns::Machine &built,
-                  PreparedProgram prepared, lns::Draft draft)
+                  PreparedProgram prepared, lns::Draft draft, UnitPlans units)
         : draft(std::move(draft)),
           median(lns::preparedAtMedianLink(std::move(prepared))),
-          query(median.setup, median.meshParams),
+          query(median.setup, median.meshParams, "", units),
           axes(lns::OpAxes::build(median, order, program)),
           cache(median, query, program, axes, lns::PartCacheMode::On),
           factors(moduleOp, program),
@@ -1017,7 +1015,7 @@ struct PrintPlanDigitsPass
       return failure();
     auto setup = std::make_unique<EstimateSetup>(
         moduleOp, program, order, built, std::move(*prepared),
-        lns::takeOut(given, givenBinding, *removed));
+        lns::takeOut(given, givenBinding, *removed), unitPlanSource());
     if (!record.infeasible) {
       FailureOr<std::vector<double>> unsharded =
           unshardedSeconds(program, order, built);
@@ -1211,11 +1209,11 @@ struct PrintPlanDigitsPass
   struct EventReader {
     EventReader(ModuleOp moduleOp, const lns::DigitProgram &program,
                 PreparedProgram preparedProgram, lns::ProgramOrder order,
-                lns::Machine machine)
+                lns::Machine machine, UnitPlans units)
         : moduleOp(moduleOp), program(program), factors(moduleOp, program),
           prepared(std::move(preparedProgram)),
-          query(buildQuery(prepared, UnitPlans::Fixed)),
-          order(std::move(order)), machine(std::move(machine)) {}
+          query(buildQuery(prepared, units)), order(std::move(order)),
+          machine(std::move(machine)) {}
 
     lns::EventList read(const lns::Plan &given,
                         llvm::ArrayRef<unsigned> bound) {
@@ -1255,9 +1253,9 @@ struct PrintPlanDigitsPass
       return failure();
     lns::Machine built = lns::Machine::build(*findUniquePhysicalMesh(moduleOp),
                                              program, machineOptions());
-    return std::make_unique<EventReader>(moduleOp, program,
-                                         std::move(*prepared),
-                                         std::move(*order), std::move(built));
+    return std::make_unique<EventReader>(
+        moduleOp, program, std::move(*prepared), std::move(*order),
+        std::move(built), unitPlanSource());
   }
 
   // Remarks the ranked Kempe exchanges of the bound plan (lns::rankFixes),
@@ -1482,7 +1480,8 @@ struct PrintPlanDigitsPass
         if (failed(prepared))
           return failure();
         setup = std::make_unique<EstimateSetup>(moduleOp, program, order, built,
-                                                std::move(*prepared), draft);
+                                                std::move(*prepared), draft,
+                                                unitPlanSource());
       }
       FailureOr<SmallVector<double>> gains =
           lns::placementGains(setup->sources, draft, tied);

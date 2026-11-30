@@ -1,11 +1,11 @@
-// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-search-lowering-pipeline %s | FileCheck %s --implicit-check-not=distributed.Term --implicit-check-not=distributed.DistributedKernel --implicit-check-not=distributed.Collective
+// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-search-lowering-pipeline=unit-plans=fixed %s | FileCheck %s --implicit-check-not=distributed.Term --implicit-check-not=distributed.DistributedKernel --implicit-check-not=distributed.Collective
 
 // The search's lowering pipeline manifests a derivation unit before refining
 // slots, and lowers its term kernels and edges per device: a 4x8 fft, length
-// [8], with its input local and its output held by both mesh digits (plan: dft,
-// twiddle, identity relayout, dft, twiddle, relayout, dft). Every term lowers
-// through its kind's base case, and the one relayout that moves something
-// becomes the slice of a replicated tile.
+// [8], with its input local and its output held by both mesh digits (fixed
+// plan: dft, twiddle, identity relayout, dft, twiddle, relayout, dft). Every
+// term lowers through its kind's base case, and the one relayout that moves
+// something becomes the slice of a replicated tile.
 // CHECK-LABEL: func.func @fft2d_held_output
 // CHECK: stablehlo.fft %{{.*}}, type = FFT, length = [2] {{.*}} : (tensor<2x2x4x2xcomplex<f32>>)
 // CHECK: stablehlo.cosine

@@ -1,9 +1,9 @@
-// RUN: enzymexlamlir-opt %s --split-input-file --verify-diagnostics --mlir-print-op-on-diagnostic=false --distributed-manifest-units -o /dev/null
+// RUN: enzymexlamlir-opt %s --split-input-file --verify-diagnostics --mlir-print-op-on-diagnostic=false --distributed-manifest-units=unit-plans=fixed -o /dev/null
 
 // distributed-manifest-units checks, before lowering any unit, that every
 // chunked kernel and edge carries the digit its distributed.chunk names, and
-// a unit's chunked terms against its plan. The form is the verifier's
-// (chunk_attribute_invalid.mlir).
+// a unit's chunked terms against its plan, here its fixed plan. The form is
+// the verifier's (chunk_attribute_invalid.mlir).
 
 // ok_ordinary: a negate is an independent chunk along its local digit of 8,
 // whose major 2 the chunks take.

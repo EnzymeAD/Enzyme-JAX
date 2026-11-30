@@ -1,6 +1,6 @@
-// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --verify-each --distributed-print-plan-digits="plan=0 binding=0 events=true rollout=true" %s -o /dev/null 2>&1 | FileCheck %s
+// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --verify-each --distributed-print-plan-digits="plan=0 binding=0 events=true rollout=true unit-plans=fixed" %s -o /dev/null 2>&1 | FileCheck %s
 // RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --verify-each --distributed-print-plan-digits="plan=0 binding=0 events=true rollout=true unit-plans=sparse" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SPARSE
-// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --verify-each --distributed-print-plan-digits="plan=0 unbound-events=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNBOUND
+// RUN: enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --verify-each --distributed-print-plan-digits="plan=0 unbound-events=true unit-plans=fixed" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNBOUND
 
 // Units whose plan holds a digit their kind term communicates over, and term
 // kernels whose term communicates: the term's events are its pieces. The unit

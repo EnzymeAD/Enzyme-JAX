@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-manifest-units %s | FileCheck %s --implicit-check-not=distributed.derivation_unit
+// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-manifest-units=unit-plans=fixed %s | FileCheck %s --implicit-check-not=distributed.derivation_unit
 
 // distributed-manifest-units replaces each derivation unit by its fixed plan:
 // one kernel per dft or twiddle term, holding the term as a distributed.Term

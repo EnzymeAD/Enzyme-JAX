@@ -1,4 +1,4 @@
-// RUN: not enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --distributed-print-kernel-costs --distributed-manifest-units=record-unit-entries=true --refine-partitioning-slots "--distributed-per-device-lowering=check-lowered-units=true mutate-lowered-units=chunk-assignment" %s -o /dev/null 2>&1 | FileCheck %s
+// RUN: not enzymexlamlir-opt --mlir-print-op-on-diagnostic=false --distributed-print-kernel-costs=unit-plans=fixed "--distributed-manifest-units=record-unit-entries=true unit-plans=fixed" --refine-partitioning-slots "--distributed-per-device-lowering=check-lowered-units=true mutate-lowered-units=chunk-assignment" %s -o /dev/null 2>&1 | FileCheck %s
 
 // check-lowered-units compares a chunked term with its unit's priced term as
 // well as with its sub-events: a wrong priced assignment (mutate-lowered-units

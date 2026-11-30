@@ -778,13 +778,9 @@ struct ManifestUnitsPass
       return signalPassFailure();
     }
     if (!segmentPlan.empty()) {
-      if (*source != UnitPlans::Fixed) {
-        emitError(getOperation().getLoc())
-            << "distributed-manifest-units: segment-plan replaces the units' "
-               "plan source, so it doesn't go with unit-plans="
-            << unitPlans;
-        return signalPassFailure();
-      }
+      // The given plan replaces the units' plan source, so unit-plans isn't
+      // read.
+      source = UnitPlans::Fixed;
       // The layouts are read per unit, against its skeleton; the derivation
       // is read here, so that a malformed one fails on any input.
       auto emitModuleError = [&] {

@@ -335,7 +335,7 @@ std::optional<ForcedFault> parseForcedFault(llvm::StringRef text);
 // UnitPlans::Sparse from archives of sparse plans within budgetDoublings
 // (SparseUnitOptions). The defaults are untuned.
 struct UnitPricing {
-  UnitPlans plans = UnitPlans::Fixed;
+  UnitPlans plans = UnitPlans::Sparse;
   int budgetDoublings = 1;
   // Under UnitPlans::Sparse: whether each unit the search prices at the
   // mesh's own links is checked against its plan text priced afresh

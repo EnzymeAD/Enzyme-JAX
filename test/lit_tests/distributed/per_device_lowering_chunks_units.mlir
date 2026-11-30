@@ -1,5 +1,5 @@
-// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-manifest-units --refine-partitioning-slots --distributed-per-device-lowering %s | FileCheck %s
-// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-print-kernel-costs --distributed-manifest-units=record-unit-entries=true --refine-partitioning-slots --distributed-per-device-lowering=check-lowered-units=true --mlir-pass-statistics --mlir-pass-statistics-display=list %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CHECKED --implicit-check-not=error
+// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-manifest-units=unit-plans=fixed --refine-partitioning-slots --distributed-per-device-lowering %s | FileCheck %s
+// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-print-kernel-costs=unit-plans=fixed "--distributed-manifest-units=record-unit-entries=true unit-plans=fixed" --refine-partitioning-slots --distributed-per-device-lowering=check-lowered-units=true --mlir-pass-statistics --mlir-pass-statistics-display=list %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CHECKED --implicit-check-not=error
 
 // distributed-per-device-lowering expands the term kernels and edges a unit's
 // chunked terms become. The manifest builds them, so the cases run it first:

@@ -1,7 +1,7 @@
 // A program whose every plan is infeasible ends in the no-viable-candidate
 // error, which names the first plan's reason. Its unit is a negate with no
 // derivation rules, so the fixed plan refuses it whatever the plan.
-// RUN: not enzymexlamlir-opt --verify-each --mlir-print-op-on-diagnostic=false --distributed-search-strategies="search-rollouts=20" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=INFEASIBLE_ALL
+// RUN: not enzymexlamlir-opt --verify-each --mlir-print-op-on-diagnostic=false --distributed-search-strategies="unit-plans=fixed search-rollouts=20" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=INFEASIBLE_ALL
 // INFEASIBLE_ALL: error: distributed-search-strategies: no viable candidate found (every plan the search evaluated was infeasible; the first: kernel at {{.*}} can't be priced: {{.*}}a derivation unit's operator (sdy.stablehlo.negate) has no derivation rules
 // INFEASIBLE_ALL-NOT: failing outright
 
@@ -15,7 +15,7 @@
 // Under a logging root, Main/info.json is written although the search fails,
 // with every rollout counted infeasible.
 // RUN: rm -rf %t.dir && mkdir -p %t.dir
-// RUN: not enzymexlamlir-opt --verify-each --mlir-print-op-on-diagnostic=false --set-distributed-logging="root=%t.dir module-name=infmod" --distributed-search-strategies="search-rollouts=20" %s -o /dev/null
+// RUN: not enzymexlamlir-opt --verify-each --mlir-print-op-on-diagnostic=false --set-distributed-logging="root=%t.dir module-name=infmod" --distributed-search-strategies="unit-plans=fixed search-rollouts=20" %s -o /dev/null
 // RUN: cat %t.dir/infmod-*/Main/info.json | FileCheck %s --check-prefix=INFEASIBLE_MAIN_INFO
 // INFEASIBLE_MAIN_INFO: "input_module_name":"infmod"
 // INFEASIBLE_MAIN_INFO-SAME: "infeasible":[[ROLLOUTS:[1-9][0-9]*]],
@@ -26,8 +26,8 @@
 // blamed destroy takes the random destroy's sample: a blamed-only search
 // counts every move as blamed and prints what a random-only one prints.
 // RUN: rm -rf %t.blamed.dir && mkdir -p %t.blamed.dir
-// RUN: not enzymexlamlir-opt --verify-each --mlir-print-op-on-diagnostic=false --set-distributed-logging="root=%t.blamed.dir module-name=infmod" --distributed-search-strategies="search-rollouts=20 search-moves=100 lns-destroys=blamed log-progress=true" %s -o /dev/null 2> %t.blamed
-// RUN: not enzymexlamlir-opt --verify-each --mlir-print-op-on-diagnostic=false --distributed-search-strategies="search-rollouts=20 search-moves=100 lns-destroys=random log-progress=true" %s -o /dev/null 2> %t.random
+// RUN: not enzymexlamlir-opt --verify-each --mlir-print-op-on-diagnostic=false --set-distributed-logging="root=%t.blamed.dir module-name=infmod" --distributed-search-strategies="unit-plans=fixed search-rollouts=20 search-moves=100 lns-destroys=blamed log-progress=true" %s -o /dev/null 2> %t.blamed
+// RUN: not enzymexlamlir-opt --verify-each --mlir-print-op-on-diagnostic=false --distributed-search-strategies="unit-plans=fixed search-rollouts=20 search-moves=100 lns-destroys=random log-progress=true" %s -o /dev/null 2> %t.random
 // RUN: diff %t.blamed %t.random
 // RUN: cat %t.blamed.dir/infmod-*/Main/info.json | FileCheck %s --check-prefix=INFEASIBLE_BLAMED
 // INFEASIBLE_BLAMED: "destroys":{"blamed":{"unavailable":0,"used":[[MOVES:[1-9][0-9]*]]},
@@ -36,7 +36,7 @@
 // An infeasible current plan has no model time to gain on, so the fix
 // destroy is never available: every move is the random destroy's.
 // RUN: rm -rf %t.fix.dir && mkdir -p %t.fix.dir
-// RUN: not enzymexlamlir-opt --verify-each --mlir-print-op-on-diagnostic=false --set-distributed-logging="root=%t.fix.dir module-name=infmod" --distributed-search-strategies="search-rollouts=20 search-moves=100 lns-destroys=fix,random" %s -o /dev/null
+// RUN: not enzymexlamlir-opt --verify-each --mlir-print-op-on-diagnostic=false --set-distributed-logging="root=%t.fix.dir module-name=infmod" --distributed-search-strategies="unit-plans=fixed search-rollouts=20 search-moves=100 lns-destroys=fix,random" %s -o /dev/null
 // RUN: cat %t.fix.dir/infmod-*/Main/info.json | FileCheck %s --check-prefix=INFEASIBLE_FIX
 // INFEASIBLE_FIX: "fix":{"unavailable":{{[1-9][0-9]*}},"used":0},{{.*}}"random":{"unavailable":0,"used":[[MOVES:[1-9][0-9]*]]}}
 // INFEASIBLE_FIX-SAME: "moves":[[MOVES]],

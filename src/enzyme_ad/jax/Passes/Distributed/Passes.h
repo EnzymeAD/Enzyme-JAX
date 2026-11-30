@@ -56,7 +56,7 @@ void hoistPartitionId(DistributedKernelOp kernelOp, Value partitionId = {});
 //    fusion distributed-report-lowered-units reports how many of each unit's
 //    term collectives were fused or dropped.
 struct UnitLoweringOptions {
-  std::string unitPlans = "fixed";
+  std::string unitPlans = "sparse";
   int budgetDoublings = 1;
   std::string segmentPlan;
   bool checkLoweredUnits = false;

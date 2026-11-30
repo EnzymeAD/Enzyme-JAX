@@ -1,5 +1,5 @@
 // RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-print-unit-plans %s 2>&1 >/dev/null | FileCheck %s
-// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-print-unit-plans --distributed-manifest-units --distributed-print-kernel-costs %s 2>&1 >/dev/null | FileCheck %s --check-prefix=MANIFEST
+// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-print-unit-plans --distributed-manifest-units=unit-plans=fixed --distributed-print-kernel-costs=unit-plans=fixed %s 2>&1 >/dev/null | FileCheck %s --check-prefix=MANIFEST
 
 // Each derivation unit's fixed plan: the contract its bound slots give its fft
 // as a string on the refined key's axes, the base string if it dominates it

@@ -1,5 +1,5 @@
 // RUN: enzymexlamlir-opt --split-input-file --verify-each --verify-diagnostics --distributed-print-unit-plans %s -o /dev/null
-// RUN: not enzymexlamlir-opt --verify-each --split-input-file --distributed-print-kernel-costs %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CACHED
+// RUN: not enzymexlamlir-opt --verify-each --split-input-file --distributed-print-kernel-costs=unit-plans=fixed %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CACHED
 
 // A 64-point fft whose most major input digit is held. Every block step
 // transforms an input's major digits first, so no derivation keeps that digit

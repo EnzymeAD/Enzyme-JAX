@@ -1,5 +1,5 @@
-// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-manifest-units %s | FileCheck %s
-// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-manifest-units --distributed-manifest-units %s -o /dev/null
+// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-manifest-units=unit-plans=fixed %s | FileCheck %s
+// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-manifest-units=unit-plans=fixed --distributed-manifest-units=unit-plans=fixed %s -o /dev/null
 
 // distributed-manifest-units passes each chunked term's distributed.chunk
 // item from the unit to the kernel or edge it builds for the term, with the
@@ -9,10 +9,10 @@
 // attribute checks it.
 
 // The 4x8 fft of manifest_units.mlir whose batch is held by mesh digit 1 then
-// a local 2 (dft, twiddle, relayout, dft, twiddle, relayout, dft). Terms 0 to
-// 5 output the batch as dimension 3 or 2, its local 2 as digit 1; the last
-// kernel yields the contract's output view, whose batch is dimension 0. The
-// twiddles carry no chunk.
+// a local 2 (fixed plan: dft, twiddle, relayout, dft, twiddle, relayout,
+// dft). Terms 0 to 5 output the batch as dimension 3 or 2, its local 2 as
+// digit 1; the last kernel yields the contract's output view, whose batch is
+// dimension 0. The twiddles carry no chunk.
 // CHECK-LABEL: func.func @pass_chunks(
 // CHECK: } {distributed.chunk = {digit = 1 : i64, dimension = 3 : i64, extents = array<i64: 2>, position = 0 : i64, run = 0 : i64, stage = 0 : i64}, distributed.derivation_term = array<i64: 0, 0>}
 // CHECK: } {distributed.derivation_term = array<i64: 0, 1>}

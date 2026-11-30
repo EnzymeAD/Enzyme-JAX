@@ -22,7 +22,7 @@
 
 // Outside the sparse path the unit price check and the atom keys are
 // ignored, with a warning.
-// RUN: enzymexlamlir-opt --distributed-search-strategies="check-unit-prices=true atom-key=off" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SPARSE_ONLY
+// RUN: enzymexlamlir-opt --distributed-search-strategies="unit-plans=fixed check-unit-prices=true atom-key=off" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SPARSE_ONLY
 // SPARSE_ONLY: warning: distributed-search-strategies: unit-plans=fixed ignores check-unit-prices, atom-key{{$}}
 
 // An unknown atom-key mode.
@@ -123,7 +123,7 @@
 
 // The sparse path's budget doublings and forced faults are ignored under the
 // fixed plans, with a warning.
-// RUN: enzymexlamlir-opt --distributed-search-strategies="search-rollouts=2 unit-budget-doublings=2 force-pricing-fault=atom-key" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FIXED_IGNORED
+// RUN: enzymexlamlir-opt --distributed-search-strategies="unit-plans=fixed search-rollouts=2 unit-budget-doublings=2 force-pricing-fault=atom-key" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FIXED_IGNORED
 // FIXED_IGNORED: warning: distributed-search-strategies: unit-plans=fixed ignores unit-budget-doublings, force-pricing-fault{{$}}
 
 // A module without a function @main is reported.

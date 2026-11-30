@@ -1,5 +1,5 @@
 // RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-print-kernel-costs="unit-plans=explored check-unit-prices=true" %s 2>&1 >/dev/null | FileCheck %s
-// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-print-kernel-costs %s 2>&1 >/dev/null | FileCheck %s --check-prefix=FIXED --implicit-check-not="plan explored"
+// RUN: enzymexlamlir-opt --split-input-file --verify-each --distributed-print-kernel-costs=unit-plans=fixed %s 2>&1 >/dev/null | FileCheck %s --check-prefix=FIXED --implicit-check-not="plan explored"
 
 // A derivation unit priced under unit-plans=explored is priced from the
 // cheapest plan of its explore key at the contract's binding, with the debug
