@@ -356,7 +356,19 @@ LogicalResult writeLnsMainInfo(
         {"screened", static_cast<int64_t>(counters.memory.screened)},
         {"screened_again", static_cast<int64_t>(counters.memory.screenedAgain)},
         {"rolled_out_after_screening",
-         static_cast<int64_t>(counters.memory.rolledOutAfterScreening)}};
+         static_cast<int64_t>(counters.memory.rolledOutAfterScreening)},
+        {"entry", settings.memoryEntry == MemoryEntry::Fit ? "fit" : "off"},
+        {"entry_plans", static_cast<int64_t>(counters.memory.entryPlans)},
+        {"entry_unfit", static_cast<int64_t>(counters.memory.entryUnfit)},
+        {"entry_draws", static_cast<int64_t>(counters.memory.entryDraws)},
+        {"completion_steps",
+         static_cast<int64_t>(counters.memory.completionSteps)},
+        {"start_draws", static_cast<int64_t>(counters.memory.startDraws)},
+        {"start_violation",
+         counters.memory.startViolation
+             ? llvm::json::Value(
+                   static_cast<int64_t>(*counters.memory.startViolation))
+             : llvm::json::Value(nullptr)}};
     (*lns.getObject("cpu_seconds"))["memory"] = counters.cpu.memory;
   }
 
@@ -443,6 +455,14 @@ std::optional<MemoryScreen> parseMemoryScreen(llvm::StringRef text) {
     return MemoryScreen::Dominance;
   if (text == "off")
     return MemoryScreen::Off;
+  return std::nullopt;
+}
+
+std::optional<MemoryEntry> parseMemoryEntry(llvm::StringRef text) {
+  if (text == "fit")
+    return MemoryEntry::Fit;
+  if (text == "off")
+    return MemoryEntry::Off;
   return std::nullopt;
 }
 
@@ -1100,13 +1120,81 @@ FailureOr<const Scored *> SearchCore::screen(const Plan &child,
               .first->second;
 }
 
-Plan SearchCore::startPlan() { return Plan{}; }
+bool SearchCore::entersByFit() const {
+  return evaluator.getMachine().capacity &&
+         settings.memoryEntry == MemoryEntry::Fit;
+}
 
-Plan SearchCore::restartPlan() {
+FailureOr<Plan> SearchCore::startPlan() {
+  if (!entersByFit() || evaluator.accountOverflow(Plan{}, counters) == 0)
+    return Plan{};
+  unsigned drawsBefore = counters.memory.entryDraws;
+  FailureOr<Plan> plan = entryPlan();
+  counters.memory.startDraws = counters.memory.entryDraws - drawsBefore;
+  return plan;
+}
+
+FailureOr<Plan> SearchCore::restartPlan() {
+  if (entersByFit())
+    return entryPlan();
+  return randomPlan();
+}
+
+Plan SearchCore::randomPlan() {
   unsigned digits = 0;
   for (const LogicalAxis &axis : evaluator.getProgram().axes)
     digits += axis.primes.size();
   return randomRepair(evaluator.getProgram(), Plan{}, digits, rng);
+}
+
+FailureOr<Plan> SearchCore::entryPlan() {
+  assert(settings.entryDraws > 0 && "the option check refuses no draws");
+  CpuTimer timer(counters.cpu.memory);
+  const MemoryAccount &account = *evaluator.getMemoryAccount();
+  uint64_t capacity = *evaluator.getMachine().capacity;
+  auto tiedGains = [&](const Plan &draft,
+                       llvm::ArrayRef<llvm::SmallVector<MemoryAdd, 2>> tied)
+      -> FailureOr<llvm::SmallVector<double>> {
+    llvm::SmallVector<double> gains;
+    {
+      Evaluator::PhaseScope estimating(evaluator, PricingPhase::Estimate);
+      GainEstimator estimator(estimateSources(), Draft{draft, 0}, {});
+      for (const llvm::SmallVector<MemoryAdd, 2> &adds : tied) {
+        double sum = 0;
+        for (const MemoryAdd &add : adds) {
+          FailureOr<double> gain = estimator.gain(add.digit, add.group);
+          if (failed(gain))
+            return evaluator.emitEstimateCheckFailure();
+          sum += *gain;
+        }
+        gains.push_back(sum);
+      }
+    }
+    // As in repair: a unit read that meets a fault leaves its estimate empty
+    // rather than failing it.
+    if (failed(evaluator.checkUnitPricing("a gain estimate")))
+      return failure();
+    return gains;
+  };
+  std::optional<std::pair<uint64_t, Plan>> least;
+  for (unsigned draw = 0; draw < settings.entryDraws; ++draw) {
+    ++counters.memory.entryDraws;
+    FailureOr<Completion> completed = complete(
+        account, evaluator.getProgram(), randomPlan(), capacity, tiedGains);
+    if (failed(completed))
+      return failure();
+    counters.memory.completionSteps += completed->steps.size();
+    if (completed->fits) {
+      ++counters.memory.entryPlans;
+      return std::move(completed->plan);
+    }
+    uint64_t violation =
+        memoryViolation(account.held(completed->plan), capacity);
+    if (!least || violation < least->first)
+      least.emplace(violation, std::move(completed->plan));
+  }
+  ++counters.memory.entryUnfit;
+  return std::move(least->second);
 }
 
 FailureOr<Draft> SearchCore::drawDestroy(const Scored &current) {
@@ -1327,7 +1415,15 @@ FailureOr<Plan> SearchCore::repair(const Draft &draft, const Scored &parent) {
 
 FailureOr<const Scored *> SearchCore::run() {
   startTime = std::chrono::steady_clock::now();
-  FailureOr<const Scored *> start = evaluateEntry(startPlan());
+  FailureOr<Plan> startingPlan = startPlan();
+  if (failed(startingPlan))
+    return failure();
+  if (std::optional<uint64_t> capacity = evaluator.getMachine().capacity) {
+    CpuTimer timer(counters.cpu.memory);
+    counters.memory.startViolation = memoryViolation(
+        evaluator.getMemoryAccount()->held(*startingPlan), *capacity);
+  }
+  FailureOr<const Scored *> start = evaluateEntry(*startingPlan);
   if (failed(start))
     return failure();
   current = best = *start;
@@ -1392,7 +1488,10 @@ FailureOr<const Scored *> SearchCore::run() {
                << current->uid << ", best uid " << best->uid << "\n");
 
     if (stale > settings.patience) {
-      FailureOr<const Scored *> fresh = evaluateEntry(restartPlan());
+      FailureOr<Plan> restart = restartPlan();
+      if (failed(restart))
+        return failure();
+      FailureOr<const Scored *> fresh = evaluateEntry(*restart);
       if (failed(fresh))
         return failure();
       // The restart plan becomes the current plan whatever its record, and is
@@ -1472,6 +1571,11 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
         << *(*evaluator)->getFirstInfeasible() << ")";
     return failure();
   }
+  if (uint64_t overflow = (*answer)->record.overflow; overflow > 0)
+    mlir::emitWarning(module.getLoc())
+        << "distributed-search-strategies: the plan search's answer "
+           "overflows the device memory capacity by "
+        << overflow << " bytes";
   return LnsWinner{(*evaluator)->decisions(**answer),
                    (*evaluator)->getFactors(), counters, **answer, capacity};
 }

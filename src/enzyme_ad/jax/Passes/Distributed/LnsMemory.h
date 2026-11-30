@@ -8,6 +8,8 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Support/LLVM.h"
 
+#include "llvm/ADT/STLFunctionalExtras.h"
+
 #include "llvm/ADT/SmallVector.h"
 
 #include <cstdint>
@@ -60,6 +62,16 @@
 //   needs the result only until it runs; the account accepts it.
 // - The IR is read once, when the account is built.
 namespace mlir::enzyme::distributed::lns {
+
+// What a plan shards of each logical axis (defined in LnsMemory.cpp).
+struct AxisShards;
+
+// One digit added to a group of a plan, or, at the plan's group count, to a
+// new group.
+struct MemoryAdd {
+  Digit digit;
+  unsigned group;
+};
 
 class MemoryAccount {
 public:
@@ -142,6 +154,23 @@ public:
   // Per point, the bytes one device holds under the legal `plan`.
   llvm::SmallVector<double> held(const Plan &plan) const;
 
+  // memoryViolation of `plan` with `adds` made in order, each a digit legal
+  // in its group at that point, without building the plan.
+  uint64_t violationAfter(const Plan &plan, llvm::ArrayRef<MemoryAdd> adds,
+                          uint64_t capacity) const;
+
+  // The pairs of distinct logical axes some edge reads in one dimension, one
+  // on its input and the other on its output, each pair once as (lower,
+  // higher). Sharding one side alone makes the edge move data, so its copy can
+  // outweigh what the digit saves; one digit of each in one group may not.
+  llvm::ArrayRef<std::pair<unsigned, unsigned>> getRelatedPairs() const {
+    return relatedPairs;
+  }
+  // Whether some edge reads logical axis `axis` on its input or output. Only
+  // such an axis's copies depend on which group its digit joins; the tiles of
+  // every other axis depend only on how many of its digits are sharded.
+  bool readByEdge(unsigned axis) const { return edgeAxes[axis]; }
+
   // The per-device bytes, under `plan`, of a tensor or copy of `bytes` global
   // bytes sharded by `axes`.
   double tile(const Plan &plan, double bytes,
@@ -175,8 +204,14 @@ public:
   unsigned getAxisCount() const { return axisPrimes.size(); }
 
 private:
+  llvm::SmallVector<double> heldUnder(const AxisShards &shards) const;
+  llvm::SmallVector<std::optional<std::pair<unsigned, unsigned>>>
+  heldCopiesUnder(const AxisShards &shards) const;
+
   // Per logical axis, its prime factors, from the digit program.
   llvm::SmallVector<llvm::SmallVector<uint64_t>> axisPrimes;
+  std::vector<std::pair<unsigned, unsigned>> relatedPairs;
+  llvm::SmallVector<bool> edgeAxes;
   llvm::SmallVector<unsigned> pointSteps;
   std::vector<Tensor> tensors;
   std::vector<Copy> copies;
@@ -188,6 +223,38 @@ private:
 uint64_t memoryOverflow(llvm::ArrayRef<double> held, uint64_t capacity);
 // The summed excess over points: sum of max(0, held - capacity), rounded up.
 uint64_t memoryViolation(llvm::ArrayRef<double> held, uint64_t capacity);
+
+// What completion did: the completed plan, each step's adds with the
+// violation they relieved, and whether the plan fits.
+struct Completion {
+  struct Step {
+    // One add, or the two of a paired add.
+    llvm::SmallVector<MemoryAdd, 2> adds;
+    uint64_t relief;
+  };
+  Plan plan;
+  llvm::SmallVector<Step> steps;
+  bool fits = false;
+};
+
+// The estimated gains (GainEstimator::gain, summed over a paired add's two
+// adds) of each of `tied`, candidate steps on `draft`, in order. Fails, with an
+// error emitted, where the estimator does.
+using TiedGains = function_ref<FailureOr<llvm::SmallVector<double>>(
+    const Plan &draft, llvm::ArrayRef<llvm::SmallVector<MemoryAdd, 2>> tied)>;
+
+// Adds digits to the legal `draft` until it fits under `capacity`, or no add
+// relieves its violation. Each step takes, among the candidates whose relief
+// (the violation before less after) is positive, the largest:
+//  - every addable digit in every legal group;
+//  - every paired add: one digit each of a related pair of axes
+//    (getRelatedPairs) that don't conflict, into one group legal for both.
+// Candidates within a 1e-6 share of the largest relief tie, and go by `gains`
+// falling, then by their adds' (axis, prime, group) rising. `gains` is called
+// only on a tie. Fails only where `gains` does.
+FailureOr<Completion> complete(const MemoryAccount &account,
+                               const DigitProgram &program, Plan draft,
+                               uint64_t capacity, TiedGains gains);
 
 // memory-check: what differs between `account` under the legal `plan` and the
 // plan's bound parts `parts`, one description per difference, empty when they

@@ -1119,6 +1119,8 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"logProgress", "log-progress", "bool", "false", "Log one line of the search's counters once it ends. Default: false">,
     Option<"memoryCapacity", "memory-capacity", "uint64_t", "0", "Bytes one device holds, in place of the physical mesh's device_memory_capacity; 0 keeps the mesh's. Under a capacity each plan's record carries its overflow: the bytes past the capacity at the fullest point of its memory account (main's arguments throughout, each kernel's results until their last reader, the output of each edge that moves data from the first point after the edge to its last use), and plans that overflow less rank first, then by time. log-progress then logs a memory line, and Main/info.json gains lns.memory. Default: 0">,
     Option<"memoryScreen", "memory-screen", "std::string", "\"dominance\"", "Which children a search under a memory capacity rolls out. dominance: not a child whose memory account overflows more than the current plan's record, which would lose to it whatever its time; it is answered by a stand-in that loses every comparison, and checked again if met again. The search makes the same moves as with off for as long as both run, each screened child saving its rollouts, so under a finite search-rollouts it makes more moves. Check-parts and fail-on-bad-candidate see only the plans rolled out, so they can meet different plans than with off. off: every child. Ignored without a capacity. log-progress's memory line and Main/info.json's lns.memory count the plans screened, those screened again when met again, and those rolled out after screening. Default: dominance">,
+    Option<"memoryEntry", "memory-entry", "std::string", "\"fit\"", "How a search under a memory capacity picks its start and restart plans. fit: the start plan is nothing sharded if its memory account fits, else, as every restart's plan, an entry plan: up to entry-draws random plans, each completed by adding the digit, or the pair of digits of two axes an edge relates into one group, that relieves the summed excess over the capacity most (ties by estimated gain) until it fits or nothing relieves; the first that fits, else the one of least excess. off: as without a capacity. Ignored without a capacity. log-progress's memory line and Main/info.json's lns.memory count the entry plans that fit and don't, their draws and completion steps, and log-progress gives the start plan. Default: fit">,
+    Option<"entryDraws", "entry-draws", "unsigned", "20", "The most random plans an entry plan draws (memory-entry=fit). Must be positive. Untuned. Default: 20">,
     Option<"memoryCheck", "memory-check", "bool", "false", "Debug check of the memory account: on every evaluated plan, at its record binding, compares each kernel step's operand and result tiles and each edge's copy with the plan's parts, a difference failing the search. Builds the account without a capacity too. Default: false">,
     Option<"failOnBadCandidate", "fail-on-bad-candidate", "bool", "true", "Fail this pass outright the first time any plan the search evaluates fails (one of its kernels can't be lowered for pricing, one of its collectives can't be planned, or its parts can't be read), printing the cause and the plan's uid (its parts are available through --set-distributed-logging=root=<dir>). Setting this to false is a debugging opt-out: a failing plan is instead counted infeasible and failed, the search routes around it, and the count is shown under log-progress. A binding a plan's walk can't price fails the pass naming the plan and the binding, with no candidate log; with false it rates infinite and is counted as a bad trial, shown under log-progress and in Main/info.json's lns.bad_trials. Default: true">,
     Option<"searchRollouts", "search-rollouts", "unsigned", "2000", "The budget, in rollouts: a new plan's start binding takes one and its binding walk one per trial binding; a plan met before costs none; the last move and its restart may spend past it. Must be positive. Untuned. Default: 2000">,
@@ -2032,6 +2034,17 @@ def PrintPlanDigitsPass
     identity edges are compared with the account, giving the remark `memory
     matches the parts` or an error listing the differences.
 
+    With `complete` (which needs `memory` and a capacity, else it is an
+    error), one more remark gives the plan search's completion of `plan`
+    (lns::complete): each step's add or paired add, largest relief of the
+    summed excess first, ties by the gain the repairs' estimate gives with
+    every step counted, until the plan fits or nothing relieves.
+
+      completion of <plan>
+        add <axis>:<prime> to <group>|new relief <bytes>
+        pair <axis>:<prime>,<axis>:<prime> to <group>|new relief <bytes>
+        fits|unfit <plan>
+
     With `rollout` (which needs a legal `plan` and a `binding`, else it is an
     error), those events are timed on one device by the fluid simulation
     (lns::rollout), communication overlapping compute, and one more remark on
@@ -2278,6 +2291,9 @@ def PrintPlanDigitsPass
     Option<"memoryCheck", "memory-check", "bool", "false",
            "With `memory`, compare the account with the parts of `plan` at "
            "`binding` (first-fit without one).">,
+    Option<"complete", "complete", "bool", "false",
+           "With `memory` and a capacity, complete `plan` as the plan "
+           "search's entry plans do and report each step.">,
     Option<"vectorWidth", "vector-width", "uint64_t", "1024",
            "The machine's elements per pipelined block; untuned "
            "default. Must be positive.">,

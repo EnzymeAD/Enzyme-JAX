@@ -41,6 +41,12 @@
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="memory-screen=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_MEMORY_SCREEN
 // UNKNOWN_MEMORY_SCREEN: error: distributed-search-strategies: unknown memory-screen 'sometimes' (known: dominance, off)
 
+// An unknown memory entry, and no entry draws.
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="memory-entry=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_MEMORY_ENTRY
+// UNKNOWN_MEMORY_ENTRY: error: distributed-search-strategies: unknown memory-entry 'sometimes' (known: fit, off)
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="entry-draws=0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=NO_ENTRY_DRAWS
+// NO_ENTRY_DRAWS: error: distributed-search-strategies: entry-draws must be positive
+
 // A forced pricing fault names a known check, and a known phase after '@'.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=sparse force-pricing-fault=cost" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_FORCED_CHECK
 // UNKNOWN_FORCED_CHECK: error: distributed-search-strategies: unknown force-pricing-fault 'cost' (known: atom-key, sparse-reprice, each optionally followed by @start, @candidate or @estimate)

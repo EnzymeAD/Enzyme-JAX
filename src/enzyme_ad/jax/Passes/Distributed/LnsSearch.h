@@ -44,9 +44,11 @@
 //   less rank first, then by time. A child whose account overflows more than
 //   the current plan's record would lose to it whatever its time, so it can be
 //   screened: answered by a stand-in without a rollout (SearchCore::screen).
+//   The start and restart plans are drawn until one fits
+//   (SearchCore::entryPlan).
 // - Acceptance: the child replaces the current plan when it is not worse.
 // - Restarts: after `patience` moves without a new best, the search restarts
-//   from a random plan.
+//   from a random plan, or under a memory capacity from an entry plan.
 // - Budget: the search stops after `rollouts` rollouts or `moves` moves. The
 //   best plan is the answer: the search's prices are already at the mesh's
 //   own links.
@@ -73,6 +75,17 @@ enum class MemoryScreen {
 
 // "dominance" or "off"; nullopt for any other text.
 std::optional<MemoryScreen> parseMemoryScreen(llvm::StringRef text);
+
+// How a search under a memory capacity picks its start and restart plans.
+enum class MemoryEntry {
+  // Drawn and completed until one fits (SearchCore::entryPlan).
+  Fit,
+  // As without a capacity.
+  Off,
+};
+
+// "fit" or "off"; nullopt for any other text.
+std::optional<MemoryEntry> parseMemoryEntry(llvm::StringRef text);
 
 // The search's budget and move parameters. The numeric defaults (rollouts,
 // moves, destroyFraction, patience) are untuned.
@@ -103,8 +116,11 @@ struct Settings {
   double biasedPickPower = 3.0;
   // The greedy repair's chance of taking the second-best addition. Untuned.
   double skipBest = 0.05;
-  // Ignored without a memory capacity.
+  // Ignored without a memory capacity, as are the two below.
   MemoryScreen memoryScreen = MemoryScreen::Dominance;
+  MemoryEntry memoryEntry = MemoryEntry::Fit;
+  // The most random plans an entry plan draws. Positive. Untuned.
+  unsigned entryDraws = 20;
 };
 
 // A plan as evaluated.
@@ -156,6 +172,10 @@ struct Counters {
   // current plan ever overflowed. Under MemoryScreen::Dominance: the distinct
   // plans screened, the times a screened plan was met again and screened
   // again, and the screened plans met again that passed and were rolled out.
+  // Under MemoryEntry::Fit: the entry plans that fit and those that didn't,
+  // their draws and completion steps, and the start plan's draws (0 for
+  // nothing sharded). Under a capacity: the start plan's violation, 0 when it
+  // fits.
   struct {
     unsigned checks = 0;
     unsigned overflowingRollouts = 0;
@@ -163,6 +183,12 @@ struct Counters {
     unsigned screened = 0;
     unsigned screenedAgain = 0;
     unsigned rolledOutAfterScreening = 0;
+    unsigned entryPlans = 0;
+    unsigned entryUnfit = 0;
+    unsigned entryDraws = 0;
+    unsigned completionSteps = 0;
+    unsigned startDraws = 0;
+    std::optional<uint64_t> startViolation;
   } memory;
   // Plans whose record is infeasible, failed ones included.
   unsigned infeasible = 0;
@@ -647,11 +673,14 @@ private:
   //  - the answer is the best plan, and a screened child's record would lose
   //    to it, so the answer is the same too.
   FailureOr<const Scored *> screen(const Plan &child, const Scored &parent);
-  // The legal plan the search starts from. Currently nothing sharded.
-  Plan startPlan();
-  // The legal plan a restart moves to. Currently a random repair from nothing
-  // sharded.
-  Plan restartPlan();
+  // The legal plan the search starts from: nothing sharded, unless under a
+  // capacity with MemoryEntry::Fit that overflows, and then an entry plan.
+  // Fails, with an error emitted, where entryPlan does.
+  FailureOr<Plan> startPlan();
+  // The legal plan a restart moves to: a random plan (randomPlan), or under a
+  // capacity with MemoryEntry::Fit an entry plan. Fails, with an error
+  // emitted, where entryPlan does.
+  FailureOr<Plan> restartPlan();
   // Destroys part of `current`; the result must be legal. Fails, with an
   // error emitted, only on a part-cache=check difference. Currently:
   //  - draws a kind uniformly among the enabled destroys; one not available
@@ -708,6 +737,17 @@ private:
   FailureOr<llvm::ArrayRef<bool>> criticalStepsOf(const Scored &scored);
   // The evaluator's estimate sources, counting gains in `counters.estimates`.
   EstimateSources estimateSources();
+  // A random repair from nothing sharded that may add every digit.
+  Plan randomPlan();
+  // Whether start and restart plans are entry plans.
+  bool entersByFit() const;
+  // Up to settings.entryDraws random plans, each completed (lns::complete,
+  // ties by the gains a GainEstimator over the draft estimates with every
+  // step counted): the first that fits, else the least violation (the first
+  // of equals). Its CPU, the estimates' included, goes to cpu.memory. Fails,
+  // with an error emitted, only where a tie's estimate meets a check
+  // difference or a pricing fault.
+  FailureOr<Plan> entryPlan();
 
   FailureOr<const Scored *>
   evaluate(const Plan &plan, std::optional<unsigned> parentUid,
@@ -795,9 +835,12 @@ struct LnsOptions {
 // (`checks`), the rollouts of overflowing plans (`overflowing_rollouts`),
 // whether the current plan ever overflowed (`held_overflow`), the answer's
 // overflow (`answer_overflow`), the `screen` setting and what it did
-// (`screened`, `screened_again`, `rolled_out_after_screening`), with
-// `cpu_seconds.memory`. Each candidate log
-// then has the record's `overflow`, null when infeasible.
+// (`screened`, `screened_again`, `rolled_out_after_screening`), the `entry`
+// setting and what it did (`entry_plans`, `entry_unfit`, `entry_draws`,
+// `completion_steps`, `start_draws`, `start_violation`), with
+// `cpu_seconds.memory`. Each candidate log then has the record's `overflow`, null when infeasible.
+//
+// An answer that overflows the capacity is warned about on the module.
 //
 // Under UnitPlans::Sparse `lns` adds:
 // - `units`: the main query's units answered (`answers`) and their budget

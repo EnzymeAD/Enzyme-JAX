@@ -139,6 +139,10 @@ struct PrintPlanDigitsPass
       moduleOp.emitError() << "memory-check needs memory";
       return signalPassFailure();
     }
+    if (complete && !memory) {
+      moduleOp.emitError() << "complete needs memory";
+      return signalPassFailure();
+    }
     if (plan.empty() && !binding.empty()) {
       moduleOp.emitError() << "binding needs a plan";
       return signalPassFailure();
@@ -1385,6 +1389,12 @@ struct PrintPlanDigitsPass
              << " violation " << lns::memoryViolation(held, *built.capacity);
     remark.report();
 
+    if (complete) {
+      if (!built.capacity)
+        return moduleOp.emitError() << "complete needs a capacity";
+      if (failed(printCompletion(program, *order, built, *account, given)))
+        return failure();
+    }
     if (!memoryCheck)
       return success();
     lns::Binding bound =
@@ -1398,6 +1408,73 @@ struct PrintPlanDigitsPass
       return moduleOp.emitError() << "memory differs from the parts: "
                                   << llvm::join(mismatches, "; ");
     moduleOp.emitRemark() << "memory matches the parts";
+    return success();
+  }
+
+  // Remarks each step of lns::complete on the legal `given` under `built`'s
+  // capacity. Tied steps are broken by gains from an estimate setup over the
+  // draft with every step counted, built on the first tie.
+  LogicalResult printCompletion(const lns::DigitProgram &program,
+                                const lns::ProgramOrder &order,
+                                const lns::Machine &built,
+                                const lns::MemoryAccount &account,
+                                const lns::Plan &given) {
+    ModuleOp moduleOp = getOperation();
+    std::unique_ptr<EstimateSetup> setup;
+    auto tiedGains =
+        [&](const lns::Plan &draft,
+            ArrayRef<SmallVector<lns::MemoryAdd, 2>> tied)
+        -> FailureOr<SmallVector<double>> {
+      if (!setup) {
+        FailureOr<PreparedProgram> prepared = PreparedProgram::build(moduleOp);
+        if (failed(prepared))
+          return failure();
+        setup = std::make_unique<EstimateSetup>(moduleOp, program, order, built,
+                                                std::move(*prepared),
+                                                lns::Draft{draft, 0});
+      }
+      lns::GainEstimator estimator(setup->sources, lns::Draft{draft, 0}, {});
+      SmallVector<double> gains;
+      for (const SmallVector<lns::MemoryAdd, 2> &adds : tied) {
+        double sum = 0;
+        for (const lns::MemoryAdd &add : adds) {
+          FailureOr<double> gain = estimator.gain(add.digit, add.group);
+          if (failed(gain)) {
+            emitEstimateFailure("complete", *setup);
+            return failure();
+          }
+          sum += *gain;
+        }
+        gains.push_back(sum);
+      }
+      return gains;
+    };
+    FailureOr<lns::Completion> completed =
+        lns::complete(account, program, given, *built.capacity, tiedGains);
+    if (failed(completed))
+      return failure();
+    InFlightDiagnostic remark = moduleOp.emitRemark();
+    remark << "completion of " << lns::formatGroups(given.groups);
+    // Each step's groups are numbered in the plan before it, whose groups only
+    // grow.
+    unsigned groups = given.groups.size();
+    for (const lns::Completion::Step &step : completed->steps) {
+      unsigned group = step.adds.front().group;
+      remark << "\n  " << (step.adds.size() == 1 ? "add " : "pair ");
+      llvm::interleave(
+          step.adds, remark,
+          [&](const lns::MemoryAdd &add) {
+            remark << add.digit.axis << ":" << add.digit.prime;
+          },
+          ",");
+      remark << " to "
+             << (group == groups ? std::string("new") : std::to_string(group))
+             << " relief " << step.relief;
+      if (group == groups)
+        ++groups;
+    }
+    remark << "\n  " << (completed->fits ? "fits " : "unfit ")
+           << lns::formatGroups(completed->plan.groups);
     return success();
   }
 

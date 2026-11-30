@@ -283,6 +283,13 @@ struct DistributedSearchStrategiesPass
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown memory-screen '"
              << memoryScreen << "' (known: dominance, off)";
+    if (!lns::parseMemoryEntry(memoryEntry))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: unknown memory-entry '"
+             << memoryEntry << "' (known: fit, off)";
+    if (entryDraws == 0)
+      return moduleOp.emitError()
+             << "distributed-search-strategies: entry-draws must be positive";
     if (!forcePricingFault.empty() && !lns::parseForcedFault(forcePricingFault))
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown force-pricing-fault '"
@@ -377,6 +384,8 @@ struct DistributedSearchStrategiesPass
       options.memory.capacity = memoryCapacity;
     options.memory.check = memoryCheck;
     options.settings.memoryScreen = *lns::parseMemoryScreen(memoryScreen);
+    options.settings.memoryEntry = *lns::parseMemoryEntry(memoryEntry);
+    options.settings.entryDraws = entryDraws;
     // The clones' units are manifested as the winner's lowering manifests
     // them.
     options.partsCheck.options = PartsCheckOptions{
@@ -455,7 +464,23 @@ struct DistributedSearchStrategiesPass
                      << " checks, screened " << counters.memory.screened
                      << ", screened again " << counters.memory.screenedAgain
                      << ", rolled out after screening "
-                     << counters.memory.rolledOutAfterScreening << "\n";
+                     << counters.memory.rolledOutAfterScreening
+                     << ", entry plans " << counters.memory.entryPlans
+                     << ", entry unfit " << counters.memory.entryUnfit
+                     << ", entry draws " << counters.memory.entryDraws
+                     << ", completion steps "
+                     << counters.memory.completionSteps << "\n";
+      if (winner->capacity || memoryCheck) {
+        llvm::errs() << "distributed-search-strategies: lns start: ";
+        if (counters.memory.startDraws == 0)
+          llvm::errs() << "nothing sharded";
+        else
+          llvm::errs() << "entry plan, draws " << counters.memory.startDraws;
+        if (std::optional<uint64_t> violation = counters.memory.startViolation)
+          llvm::errs() << ", " << (*violation == 0 ? "fits" : "unfit")
+                       << ", violation " << *violation;
+        llvm::errs() << "\n";
+      }
     }
   }
 

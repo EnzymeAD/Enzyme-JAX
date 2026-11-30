@@ -15,13 +15,11 @@
 #include <cassert>
 #include <cmath>
 #include <map>
+#include <set>
+#include <tuple>
 #include <utility>
 
 namespace mlir::enzyme::distributed::lns {
-
-namespace {
-
-using Step = ProgramOrder::Step;
 
 // What a plan shards of each logical axis: the product of the primes of the
 // groups holding a digit of it, and those groups' indices, rising.
@@ -29,6 +27,10 @@ struct AxisShards {
   llvm::SmallVector<uint64_t> divisor;
   llvm::SmallVector<llvm::SmallVector<unsigned>> groups;
 };
+
+namespace {
+
+using Step = ProgramOrder::Step;
 
 AxisShards shardsOf(const Plan &plan, size_t axes) {
   AxisShards shards;
@@ -296,6 +298,24 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
     }
     account.kernelReads.push_back(std::move(reads));
   }
+  // The axes edges read, and the pairs they relate within a dimension.
+  account.edgeAxes.assign(program.axes.size(), false);
+  std::set<std::pair<unsigned, unsigned>> pairs;
+  for (const Copy &copy : account.copies)
+    for (auto [input, output] : llvm::zip_equal(copy.input, copy.output))
+      for (const Factor &in : input) {
+        if (in.kind != Factor::Kind::Logical)
+          continue;
+        account.edgeAxes[in.index] = true;
+        for (const Factor &out : output) {
+          if (out.kind != Factor::Kind::Logical)
+            continue;
+          account.edgeAxes[out.index] = true;
+          if (in.index != out.index)
+            pairs.insert(std::minmax(in.index, out.index));
+        }
+      }
+  account.relatedPairs.assign(pairs.begin(), pairs.end());
   // Each copy's readers, which all come after its edge.
   for (auto [index, copy] : llvm::enumerate(account.copies))
     for (unsigned reader : builder.readers.lookup({copy.step, 0})) {
@@ -390,7 +410,11 @@ bool MemoryAccount::copyHeld(const Plan &plan, const Copy &copy) const {
 
 llvm::SmallVector<std::optional<std::pair<unsigned, unsigned>>>
 MemoryAccount::heldCopies(const Plan &plan) const {
-  AxisShards shards = shardsOf(plan, axisPrimes.size());
+  return heldCopiesUnder(shardsOf(plan, axisPrimes.size()));
+}
+
+llvm::SmallVector<std::optional<std::pair<unsigned, unsigned>>>
+MemoryAccount::heldCopiesUnder(const AxisShards &shards) const {
   // Readers come after the edges they read, so a reverse walk knows each
   // reading edge's last use first. A reading edge that moves data ends the use
   // at the first point after it (the transfer may still be in flight). One that
@@ -417,7 +441,23 @@ MemoryAccount::heldCopies(const Plan &plan) const {
 }
 
 llvm::SmallVector<double> MemoryAccount::held(const Plan &plan) const {
+  return heldUnder(shardsOf(plan, axisPrimes.size()));
+}
+
+uint64_t MemoryAccount::violationAfter(const Plan &plan,
+                                       llvm::ArrayRef<MemoryAdd> adds,
+                                       uint64_t capacity) const {
   AxisShards shards = shardsOf(plan, axisPrimes.size());
+  for (const MemoryAdd &add : adds) {
+    shards.divisor[add.digit.axis] *= add.digit.prime;
+    llvm::SmallVector<unsigned> &groups = shards.groups[add.digit.axis];
+    groups.insert(llvm::upper_bound(groups, add.group), add.group);
+  }
+  return memoryViolation(heldUnder(shards), capacity);
+}
+
+llvm::SmallVector<double>
+MemoryAccount::heldUnder(const AxisShards &shards) const {
   // Interval adds as a difference array, then a prefix sum.
   llvm::SmallVector<double> held(pointSteps.size() + 1, 0);
   for (const Tensor &tensor : tensors) {
@@ -425,7 +465,7 @@ llvm::SmallVector<double> MemoryAccount::held(const Plan &plan) const {
     held[tensor.first] += tile;
     held[tensor.last + 1] -= tile;
   }
-  for (auto [copy, range] : llvm::zip_equal(copies, heldCopies(plan))) {
+  for (auto [copy, range] : llvm::zip_equal(copies, heldCopiesUnder(shards))) {
     if (!range)
       continue;
     double tile = tileOf(copy.bytes, copy.axes, shards);
@@ -449,6 +489,116 @@ uint64_t memoryViolation(llvm::ArrayRef<double> held, uint64_t capacity) {
     if (bytes > capacity)
       excess += bytes - capacity;
   return std::ceil(excess);
+}
+
+namespace {
+
+// A completion candidate: its adds and their relief.
+struct Candidate {
+  llvm::SmallVector<MemoryAdd, 2> adds;
+  uint64_t relief;
+};
+
+// The order ties fall back to: the adds' (axis, prime, group), rising.
+bool addsBefore(llvm::ArrayRef<MemoryAdd> a, llvm::ArrayRef<MemoryAdd> b) {
+  auto key = [](const MemoryAdd &add) {
+    return std::make_tuple(add.digit.axis, add.digit.prime, add.group);
+  };
+  return std::lexicographical_compare(
+      a.begin(), a.end(), b.begin(), b.end(),
+      [&](const MemoryAdd &x, const MemoryAdd &y) { return key(x) < key(y); });
+}
+
+// The candidates of `plan` (see complete) with positive relief from `now`.
+std::vector<Candidate> relievingCandidates(const MemoryAccount &account,
+                                           const DigitProgram &program,
+                                           const Plan &plan, uint64_t now,
+                                           uint64_t capacity) {
+  std::vector<Candidate> found;
+  auto consider = [&](llvm::SmallVector<MemoryAdd, 2> adds,
+                      std::optional<uint64_t> &after) {
+    if (!after)
+      after = account.violationAfter(plan, adds, capacity);
+    if (*after < now)
+      found.push_back({std::move(adds), now - *after});
+  };
+  for (const auto &[digit, groups] : addable(program, plan)) {
+    // Every group gives an axis no edge reads the same violation.
+    std::optional<uint64_t> shared;
+    for (unsigned group : groups) {
+      std::optional<uint64_t> after =
+          account.readByEdge(digit.axis) ? std::nullopt : shared;
+      consider({{digit, group}}, after);
+      shared = after;
+    }
+  }
+  for (auto [first, second] : account.getRelatedPairs()) {
+    if (program.conflict(first, second))
+      continue;
+    llvm::SmallVector<uint64_t> primes(program.axes[first].primes);
+    llvm::sort(primes);
+    primes.erase(std::unique(primes.begin(), primes.end()), primes.end());
+    for (uint64_t prime : primes) {
+      if (!llvm::is_contained(program.axes[second].primes, prime))
+        continue;
+      llvm::SmallVector<unsigned> secondGroups =
+          legalGroups(program, plan, {second, prime});
+      for (unsigned group : legalGroups(program, plan, {first, prime})) {
+        if (!llvm::is_contained(secondGroups, group))
+          continue;
+        std::optional<uint64_t> after;
+        consider({{{first, prime}, group}, {{second, prime}, group}}, after);
+      }
+    }
+  }
+  return found;
+}
+
+} // namespace
+
+FailureOr<Completion> complete(const MemoryAccount &account,
+                               const DigitProgram &program, Plan draft,
+                               uint64_t capacity, TiedGains gains) {
+  Completion completion{std::move(draft), {}, false};
+  Plan &plan = completion.plan;
+  while (true) {
+    uint64_t now = memoryViolation(account.held(plan), capacity);
+    if (now == 0) {
+      completion.fits = true;
+      return completion;
+    }
+    std::vector<Candidate> found =
+        relievingCandidates(account, program, plan, now, capacity);
+    if (found.empty())
+      return completion;
+    uint64_t most = 0;
+    for (const Candidate &candidate : found)
+      most = std::max(most, candidate.relief);
+    std::vector<Candidate> tied;
+    for (Candidate &candidate : found)
+      if (double(candidate.relief) >= double(most) * (1 - 1e-6))
+        tied.push_back(std::move(candidate));
+    llvm::stable_sort(tied, [](const Candidate &a, const Candidate &b) {
+      return addsBefore(a.adds, b.adds);
+    });
+    if (tied.size() > 1) {
+      llvm::SmallVector<llvm::SmallVector<MemoryAdd, 2>> tiedAdds;
+      for (const Candidate &candidate : tied)
+        tiedAdds.push_back(candidate.adds);
+      FailureOr<llvm::SmallVector<double>> tiedGains = gains(plan, tiedAdds);
+      if (failed(tiedGains))
+        return failure();
+      // The first of the highest gain, in the fallback order.
+      size_t chosen = 0;
+      for (size_t index = 1; index < tied.size(); ++index)
+        if ((*tiedGains)[index] > (*tiedGains)[chosen])
+          chosen = index;
+      std::swap(tied[0], tied[chosen]);
+    }
+    for (const MemoryAdd &add : tied[0].adds)
+      plan = lns::add(program, plan, add.digit, add.group);
+    completion.steps.push_back({tied[0].adds, tied[0].relief});
+  }
 }
 
 namespace {
