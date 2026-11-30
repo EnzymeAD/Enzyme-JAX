@@ -139,7 +139,7 @@ struct SegmentPricer::SkeletonState {
     // Null for a relayout.
     const GrammarKindEntry *entry = nullptr;
     KeyId key = 0;
-    // The op its base case lowers on: the term, or a dft's batched copy.
+    // The op its base case lowers on: the term, or its batched copy.
     Operation *loweringOp = nullptr;
     // The element type of its first input.
     Type elementType;
@@ -153,7 +153,7 @@ struct SegmentPricer::SkeletonState {
   };
   SmallVector<TermInfo> terms;
   DenseMap<Operation *, unsigned> tensorIndex;
-  BatchedDftMemo batchedDfts;
+  BatchedTermMemo batchedCopies;
   // Per segment, per joint layout asked about.
   SmallVector<std::map<JointLayout, SegmentFacts>> facts;
 };
@@ -220,12 +220,11 @@ SegmentPricer::SkeletonState &SegmentPricer::stateOf(const Skeleton &skeleton) {
     FailureOr<KeyId> key = derivation.expander.intern(term);
     assert(succeeded(key) && "a materialized derivation's terms intern");
     info.key = *key;
-    // A dft's base case reads its batch from its roles (buildBatchedDft).
-    if (term.getKind() == "dft") {
+    if (info.entry->batchInRoles) {
       SmallVector<int64_t> batchExtents;
       for (PlanDigit digit : getInputBatchDigits(plan, term, 0))
         batchExtents.push_back(plan.digits.extents[digit]);
-      info.loweringOp = state->batchedDfts.get(term, batchExtents);
+      info.loweringOp = state->batchedCopies.get(term, batchExtents);
     }
   }
   state->facts.resize(skeleton.graph.segments.size());

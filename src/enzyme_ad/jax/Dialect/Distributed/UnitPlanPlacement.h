@@ -161,18 +161,18 @@ OpBuilder startBatchedTerms(Operation *op, MaterializedPlan &materialized);
 // Lays `term` out with its input held as `inputHolding` and its output as
 // `outputHolding`, and appends it to `materialized`'s per-term fields: its
 // kind and assignment, its lowering op (prepareLoweringOp, built at
-// `batchedBuilder` or taken from `batchedDfts`), its views and its batch
+// `batchedBuilder` or taken from `batchedCopies`), its views and its batch
 // extents. Its batch atoms are its input's atoms outside its roles. Fails, with
 // an error at `op`, when the term doesn't admit its assignment.
 //
-// Requires `term` to be in `digits.roleDims`, and, without `batchedDfts`,
+// Requires `term` to be in `digits.roleDims`, and, without `batchedCopies`,
 // `batchedBuilder` to insert into `materialized.batchedTerms`.
 LogicalResult assignTerm(Operation *op, MaterializedPlan &materialized,
                          const PlanDigits &digits, GrammarTermOp term,
                          const Holding &inputHolding,
                          const Holding &outputHolding, const TermMesh &mesh,
                          OpBuilder &batchedBuilder,
-                         BatchedDftMemo *batchedDfts = nullptr);
+                         BatchedTermMemo *batchedCopies = nullptr);
 
 // Completes `materialized` once every term is assigned: the plan digits'
 // extents, and the views of the contract's input and output, each contract

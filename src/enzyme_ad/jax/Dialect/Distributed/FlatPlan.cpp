@@ -523,7 +523,7 @@ LogicalResult placeTerm(const FlatPlanUnit &unit, const FlatPlanShape &shape,
                         const Layout &outputLayout,
                         MaterializedPlan &materialized,
                         OpBuilder &batchedBuilder,
-                        BatchedDftMemo *batchedDfts) {
+                        BatchedTermMemo *batchedCopies) {
   GrammarTermOp term = shape.chain.terms[index];
   Holding inputHolding =
       holdingAt(shape, term.getTensor(/*isOutput=*/false, 0), inputLayout);
@@ -533,7 +533,7 @@ LogicalResult placeTerm(const FlatPlanUnit &unit, const FlatPlanShape &shape,
          "a dft or twiddle carries its run's holding");
   return assignTerm(unit.op, materialized, shape.digits, term, inputHolding,
                     outputHolding, unit.contract.mesh, batchedBuilder,
-                    batchedDfts);
+                    batchedCopies);
 }
 
 FailureOr<std::vector<TermAssignment>> layOutRun(const FlatPlanUnit &unit,
@@ -547,7 +547,7 @@ FailureOr<std::vector<TermAssignment>> layOutRun(const FlatPlanUnit &unit,
   OpBuilder unusedBuilder(unit.op->getContext());
   for (size_t term : shape.runTerms[run])
     if (failed(placeTerm(unit, shape, term, layout, layout, scratch,
-                         unusedBuilder, &shape.batchedDfts)))
+                         unusedBuilder, &shape.batchedCopies)))
       return failure();
   return std::move(scratch.plan.assignments);
 }

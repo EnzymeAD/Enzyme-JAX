@@ -349,16 +349,16 @@ struct PrintGeneralPlansPass
                            ArrayRef<DenseMap<Operation *, Holding>> plans,
                            const CostSetup &setup) {
     KernelCostQuery query(setup, dumpKernelModulesTo);
-    // A dft term's batched copy depends only on the plan digits, which every
+    // A term's batched copy depends only on the plan digits, which every
     // plan shares, so one copy per term serves them all.
-    BatchedDftMemo batchedDfts;
+    BatchedTermMemo batchedCopies;
     std::string text;
     llvm::raw_string_ostream remark(text);
     remark << "general plan: derivation " << plan.derivationText;
     for (auto [index, held] : llvm::enumerate(plans)) {
       if (plans.size() > 1)
         remark << "\n  plan " << index;
-      if (failed(pricePlan(remark, plan, held, setup, query, batchedDfts)))
+      if (failed(pricePlan(remark, plan, held, setup, query, batchedCopies)))
         return failure();
     }
     op->emitRemark() << text;
@@ -368,7 +368,7 @@ struct PrintGeneralPlansPass
   LogicalResult pricePlan(llvm::raw_ostream &remark, const GeneralPlan &plan,
                           const DenseMap<Operation *, Holding> &held,
                           const CostSetup &setup, KernelCostQuery &query,
-                          BatchedDftMemo &batchedDfts) {
+                          BatchedTermMemo &batchedCopies) {
     PhysicalMeshOp mesh = setup.mesh;
     const GrammarRegistry &registry = getGrammarRegistry(mesh->getContext());
     double total = 0;
@@ -382,13 +382,12 @@ struct PrintGeneralPlansPass
       remark << "\n  term " << index << " " << term.getKind();
       const GrammarKindEntry *entry = registry.lookup(term.getKind());
       assert(entry && "a derivation's terms are of registered kinds");
-      // A dft's base case reads its batch from its roles (buildBatchedDft).
       Operation *loweringOp = term;
-      if (term.getKind() == "dft") {
+      if (entry->batchInRoles) {
         SmallVector<int64_t> batchExtents;
         for (PlanDigit digit : getInputBatchDigits(plan, term, 0))
           batchExtents.push_back(plan.digits.extents[digit]);
-        loweringOp = batchedDfts.get(term, batchExtents);
+        loweringOp = batchedCopies.get(term, batchExtents);
       }
       if (entry->admits && !entry->admits(loweringOp, assignment)) {
         ++refused;

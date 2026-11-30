@@ -215,7 +215,7 @@ LogicalResult verifyUnitChunkItem(DistributedKernelOp unit,
     rejection = collectiveRejection(assignment.inputs.front(),
                                     assignment.outputs.front(), item.place);
   } else {
-    // A dft's base case reads its batch from its roles, so the term is judged
+    // A kind may read its batch from its roles, so the term is judged
     // as the op its base case lowers (MaterializedPlan::loweringOps).
     auto lowered = cast<GrammarTermOp>(plan.loweringOps[term]);
     std::variant<TermChunk, std::string> chunk =

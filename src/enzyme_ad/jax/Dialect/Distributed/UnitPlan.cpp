@@ -517,7 +517,7 @@ LogicalResult assignTerm(Operation *op, MaterializedPlan &materialized,
                          const Holding &inputHolding,
                          const Holding &outputHolding, const TermMesh &mesh,
                          OpBuilder &batchedBuilder,
-                         BatchedDftMemo *batchedDfts) {
+                         BatchedTermMemo *batchedCopies) {
   DerivationTensorOp input = term.getTensor(/*isOutput=*/false, 0);
   // Batch atoms in the input's order, so that paired dimensions line up.
   const auto &roleDims = digits.roleDims.find(term)->second;
@@ -549,7 +549,7 @@ LogicalResult assignTerm(Operation *op, MaterializedPlan &materialized,
   }
   FailureOr<Operation *> loweringOp =
       prepareLoweringOp(batchedBuilder, term, batchExtents, assignment,
-                        op->getLoc(), batchedDfts);
+                        op->getLoc(), batchedCopies);
   if (failed(loweringOp))
     return failure();
 
@@ -1020,8 +1020,11 @@ OperatorAxesAttr getBatchedRoles(OperatorAxesAttr roles,
                                {outputDims});
 }
 
-GrammarTermOp buildBatchedDft(OpBuilder &builder, GrammarTermOp term,
-                              ArrayRef<int64_t> batchExtents) {
+GrammarTermOp buildBatchedTerm(OpBuilder &builder, GrammarTermOp term,
+                               ArrayRef<int64_t> batchExtents) {
+  auto [inputTypes, outputTypes] = getElementTypes(term);
+  assert(inputTypes.size() == 1 && outputTypes.size() == 1 &&
+         "a batchInRoles kind's term has one input and one output");
   OperatorAxesAttr batchedRoles =
       getBatchedRoles(term.getRoles(), batchExtents);
   DerivationBuilder derivation(builder, term.getLoc());
@@ -1036,18 +1039,18 @@ GrammarTermOp buildBatchedDft(OpBuilder &builder, GrammarTermOp term,
        batchedRoles.getMappings(/*isResult=*/false)[0].getDimMappings())
     for (int64_t axis : dimension.getFactorIndices())
       inputFactors.push_back(factors[axis]);
-  Type elementType = getElementTypes(term).first.front();
+  Type elementType = inputTypes.front();
   DerivationTensor input = derivation.input(elementType, inputFactors);
   DerivationTensor output =
-      derivation.term("dft", {input}, operatorAxes, batchedRoles,
+      derivation.term(term.getKind(), {input}, operatorAxes, batchedRoles,
                       term.getParams().value_or(nullptr), {elementType})[0];
   return cast<GrammarTermOp>(cast<DerivationTensorOp>(output.getDefiningOp())
                                  .getDefinition()
                                  .getDefiningOp());
 }
 
-GrammarTermOp BatchedDftMemo::get(GrammarTermOp term,
-                                  ArrayRef<int64_t> batchExtents) {
+GrammarTermOp BatchedTermMemo::get(GrammarTermOp term,
+                                   ArrayRef<int64_t> batchExtents) {
   auto [it, inserted] = copies.try_emplace(
       {term.getOperation(), SmallVector<int64_t>(batchExtents)});
   if (!inserted)
@@ -1055,12 +1058,12 @@ GrammarTermOp BatchedDftMemo::get(GrammarTermOp term,
   OpBuilder builder(term.getContext());
   if (!scratch) {
     // Detached, as MaterializedPlan's batchedTerms.
-    scratch = builder.create<func::FuncOp>(term.getLoc(), "batched_dfts",
+    scratch = builder.create<func::FuncOp>(term.getLoc(), "batched_terms",
                                            builder.getFunctionType({}, {}));
     scratch->addEntryBlock();
   }
   builder.setInsertionPointToEnd(&scratch->front());
-  it->second = buildBatchedDft(builder, term, batchExtents);
+  it->second = buildBatchedTerm(builder, term, batchExtents);
   return it->second;
 }
 
@@ -1068,14 +1071,14 @@ FailureOr<Operation *> prepareLoweringOp(OpBuilder &builder, GrammarTermOp term,
                                          ArrayRef<int64_t> batchExtents,
                                          const TermAssignment &assignment,
                                          Location errorLocation,
-                                         BatchedDftMemo *batchedDfts) {
-  Operation *loweringOp = term;
-  if (term.getKind() == "dft")
-    loweringOp = batchedDfts ? batchedDfts->get(term, batchExtents)
-                             : buildBatchedDft(builder, term, batchExtents);
+                                         BatchedTermMemo *batchedCopies) {
   const GrammarKindEntry *entry =
       getGrammarRegistry(term.getContext()).lookup(term.getKind());
   assert(entry && "a derivation's terms are of registered kinds");
+  Operation *loweringOp = term;
+  if (entry->batchInRoles)
+    loweringOp = batchedCopies ? batchedCopies->get(term, batchExtents)
+                               : buildBatchedTerm(builder, term, batchExtents);
   if (entry->admits && !entry->admits(loweringOp, assignment))
     return emitError(errorLocation)
            << "the " << term.getKind() << " term doesn't admit its assignment: "
