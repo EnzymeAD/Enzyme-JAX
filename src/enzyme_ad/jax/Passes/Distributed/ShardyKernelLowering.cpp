@@ -654,9 +654,9 @@ static void constructShardyAttributes(DistributedKernelOp originalKernel,
   mlir::sdy::TensorShardingPerValueAttr outputShardings =
       translateIndexedShardingPerValue(
           ctx, kMeshName, originalKernel.getOutputShardings(), mesh);
-  for (auto [resultIndex, sharding] :
-       llvm::enumerate(outputShardings.getShardings()))
-    mlir::sdy::setFuncResultSharding(shardyFunc, resultIndex, sharding);
+  for (int64_t resultIndex : llvm::seq<int64_t>(0, shardyFunc.getNumResults()))
+    mlir::sdy::setFuncResultSharding(shardyFunc, resultIndex,
+                                     outputShardings.getSharding(resultIndex));
 
   // Every op in the body is annotated explicitly (no reliance on producer/
   // consumer sharding matching): output_shardings pins the op's own results
