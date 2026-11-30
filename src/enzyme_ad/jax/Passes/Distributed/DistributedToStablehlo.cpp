@@ -36,8 +36,6 @@ namespace mlir::enzyme::distributed {
 
 namespace {
 
-constexpr StringLiteral kPerDeviceEntryName = "main_per_device";
-
 // How one function argument or result crosses the local/global boundary: the
 // per-device type, and the HloSharding of the global value.
 struct BoundaryLayout {

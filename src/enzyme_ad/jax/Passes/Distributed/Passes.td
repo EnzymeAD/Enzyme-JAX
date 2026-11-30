@@ -2975,6 +2975,40 @@ def PrintHloCollectivesPass
   ];
 }
 
+def PrintExportedRegionsPass
+    : Pass<"distributed-print-exported-regions", "::mlir::ModuleOp"> {
+  let summary = "Debug pass: reports the communication-depth regions of a "
+                "per-device program and their backend prices.";
+  let description = [{
+    Cuts the scoring entry (ExportedRegions.h: `entry`, else
+    @main_per_device, else @main) into communication-depth regions, prices
+    each through the CostBackend of the unique physical mesh, and reports a
+    remark at each region's first op, in canonical order:
+
+      region <i> depth <d> ops <n> inputs <k> outputs <m> latency <ns>
+          representative <r> multiplicity <c>
+
+    then one on the module:
+
+      regions <n> unique text <t> normalized <u> invocations <i>
+          cache hits <h>
+
+    The entry must be one block without calls. The program is left
+    unchanged.
+  }];
+  let dependentDialects = [
+    "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
+    "func::FuncDialect", "stablehlo::StablehloDialect"
+  ];
+  let options = [
+    Option<"entry", "entry", "std::string", "\"\"",
+           "The function to cut; empty takes @main_per_device, else @main">,
+    Option<"normalizeOffsets", "normalize-offsets", "bool", "true",
+           "Share prices among regions equal up to slice and pad offsets and "
+           "constant values; false shares them only among equal texts">
+  ];
+}
+
 def PrintPrimitiveFootprintsPass
     : Pass<"distributed-print-primitive-footprints", "::mlir::ModuleOp"> {
   let summary = "Test pass: prints the closed-form footprint of one primitive "

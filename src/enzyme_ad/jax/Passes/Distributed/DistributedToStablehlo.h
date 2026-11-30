@@ -8,6 +8,9 @@
 
 namespace mlir::enzyme::distributed {
 
+// The private per-device function the export's global @main calls.
+constexpr llvm::StringLiteral kPerDeviceEntryName = "main_per_device";
+
 // The pieces of the global-shaped export entry (a @main in the form
 // jax.shard_map lowers to) that other producers of per-device programs reuse.
 
