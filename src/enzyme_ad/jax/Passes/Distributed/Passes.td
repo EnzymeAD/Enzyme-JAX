@@ -1340,8 +1340,10 @@ def ScoreExportedProgramPass
     Option<"referenceOnly", "reference-only", "bool", "false",
            "Report only the reference time of the entry and stop">,
     Option<"normalizeOffsets", "normalize-offsets", "bool", "true",
-           "Share prices among regions equal up to slice and pad offsets and "
-           "constant values; false shares them only among equal texts">
+           "Share prices among regions equal up to the values the cost "
+           "backend's prices don't depend on (CostBackend::"
+           "normalizeForPricing; for the roofline, slice and pad offsets and "
+           "constant values); false shares them only among equal texts">
   ];
 }
 
@@ -3094,8 +3096,10 @@ def PrintExportedRegionsPass
     Option<"entry", "entry", "std::string", "\"\"",
            "The function to cut; empty takes @main_per_device, else @main">,
     Option<"normalizeOffsets", "normalize-offsets", "bool", "true",
-           "Share prices among regions equal up to slice and pad offsets and "
-           "constant values; false shares them only among equal texts">
+           "Share prices among regions equal up to the values the cost "
+           "backend's prices don't depend on (CostBackend::"
+           "normalizeForPricing; for the roofline, slice and pad offsets and "
+           "constant values); false shares them only among equal texts">
   ];
 }
 

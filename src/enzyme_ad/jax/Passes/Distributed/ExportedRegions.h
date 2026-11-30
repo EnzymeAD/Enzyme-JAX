@@ -139,8 +139,10 @@ struct RegionPricingStats {
 
 // Builds, simplifies and prices every region of `cut` on `setup`, setting
 // each region's keys, latency, representative, multiplicity and classes.
-// With `normalizeOffsets` regions share prices by the normalized key, else by
-// the text key. Fails with the backend's or simplifier's diagnostic.
+// With `normalizeOffsets` regions share prices by the normalized key, the
+// text key of the module the backend normalized for pricing
+// (CostBackend::normalizeForPricing), else by the text key. Fails with the
+// backend's or simplifier's diagnostic.
 FailureOr<RegionPricingStats>
 priceRegions(RegionCut &cut, const CostSetup &setup, bool normalizeOffsets);
 

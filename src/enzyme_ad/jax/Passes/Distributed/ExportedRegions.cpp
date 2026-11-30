@@ -50,43 +50,6 @@ double bytesOfValues(ArrayRef<Value> values) {
   return bytes;
 }
 
-// Sets every slice's starts, every pad's low padding and every constant's
-// value in `module` to fixed values, keeping each op's types, so regions that
-// differ only there print alike. The result still verifies.
-void eraseOffsets(ModuleOp module) {
-  module.walk([](Operation *op) {
-    if (auto slice = dyn_cast<stablehlo::SliceOp>(op)) {
-      auto type = cast<RankedTensorType>(slice.getType());
-      SmallVector<int64_t> starts(type.getRank(), 0), limits;
-      for (auto [size, stride] :
-           llvm::zip_equal(type.getShape(), slice.getStrides()))
-        limits.push_back(size ? (size - 1) * stride + 1 : 0);
-      slice.setStartIndices(starts);
-      slice.setLimitIndices(limits);
-      return;
-    }
-    if (auto pad = dyn_cast<stablehlo::PadOp>(op)) {
-      auto operand = cast<RankedTensorType>(pad.getOperand().getType());
-      auto result = cast<RankedTensorType>(pad.getType());
-      SmallVector<int64_t> low(operand.getRank(), 0), high;
-      for (auto [index, interior] : llvm::enumerate(pad.getInteriorPadding())) {
-        int64_t size = operand.getDimSize(index);
-        high.push_back(result.getDimSize(index) - size -
-                       std::max<int64_t>(size - 1, 0) * interior);
-      }
-      pad.setEdgePaddingLow(low);
-      pad.setEdgePaddingHigh(high);
-      return;
-    }
-    if (auto constant = dyn_cast<stablehlo::ConstantOp>(op)) {
-      auto type = cast<ShapedType>(constant.getType());
-      Attribute zero = Builder(op->getContext()).getZeroAttr(type);
-      if (zero)
-        constant.setValueAttr(cast<ElementsAttr>(zero));
-    }
-  });
-}
-
 ComputeClass classOf(Operation *op, const OpCost &cost) {
   if (cost.unknown)
     return ComputeClass::Unknown;
@@ -290,7 +253,7 @@ priceRegions(RegionCut &cut, const CostSetup &setup, bool normalizeOffsets) {
       return failure(); // The failing pass already emitted a diagnostic.
     region.textKey = kernelTextKey(*setup.backend, setup.target, *module);
     OwningOpRef<ModuleOp> normalized = module->clone();
-    eraseOffsets(*normalized);
+    setup.backend->normalizeForPricing(*normalized);
     region.normalizedKey =
         kernelTextKey(*setup.backend, setup.target, *normalized);
     texts.insert(region.textKey);

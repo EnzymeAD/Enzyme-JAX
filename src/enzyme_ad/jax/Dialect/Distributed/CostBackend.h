@@ -63,6 +63,13 @@ public:
   // kernel.
   virtual LogicalResult annotate(ModuleOp kernelModule,
                                  const CostTarget &target) = 0;
+
+  // Rewrites `kernelModule` in place so that modules this backend prices
+  // alike print alike, by setting values its prices don't depend on to fixed
+  // ones. The result still verifies and keeps every op's types. Callers key
+  // a module's price by its printed normal form. By default nothing is
+  // erased.
+  virtual void normalizeForPricing(ModuleOp kernelModule) const {}
 };
 
 using CostBackendFactory = std::function<std::unique_ptr<CostBackend>()>;
