@@ -66,6 +66,11 @@ private:
 };
 
 std::string describe(const Scored &scored) {
+  if (scored.screened)
+    return "uid " + std::to_string(scored.uid) + " plan " +
+           formatGroups(planId(scored.plan).groups) +
+           " screened, overflow " + std::to_string(scored.record.overflow) +
+           " B";
   std::string text = "uid " + std::to_string(scored.uid) + " plan " +
                      formatGroups(planId(scored.plan).groups) + " ";
   if (scored.record.infeasible)
@@ -453,7 +458,14 @@ LogicalResult writeLnsMainInfo(
         {"answer_overflow",
          answer.feasible()
              ? llvm::json::Value(static_cast<int64_t>(answer.record.overflow))
-             : llvm::json::Value(nullptr)}};
+             : llvm::json::Value(nullptr)},
+        {"screen", settings.memoryScreen == MemoryScreen::Dominance
+                       ? "dominance"
+                       : "off"},
+        {"screened", static_cast<int64_t>(counters.memory.screened)},
+        {"screened_again", static_cast<int64_t>(counters.memory.screenedAgain)},
+        {"rolled_out_after_screening",
+         static_cast<int64_t>(counters.memory.rolledOutAfterScreening)}};
     (*lns.getObject("cpu_seconds"))["memory"] = counters.cpu.memory;
   }
 
@@ -580,11 +592,22 @@ std::optional<StartBinding> parseStartBinding(llvm::StringRef text) {
   return std::nullopt;
 }
 
+std::optional<MemoryScreen> parseMemoryScreen(llvm::StringRef text) {
+  if (text == "dominance")
+    return MemoryScreen::Dominance;
+  if (text == "off")
+    return MemoryScreen::Off;
+  return std::nullopt;
+}
+
 bool searchBetter(const Scored &a, const Scored *b) {
   if (!b)
     return true;
-  if (a.feasible() != b->feasible())
-    return a.feasible();
+  auto tier = [](const Scored &scored) {
+    return scored.feasible() ? 2 : scored.screened ? 0 : 1;
+  };
+  if (tier(a) != tier(*b))
+    return tier(a) > tier(*b);
   return a.feasible() && better(a.record, b->record);
 }
 
@@ -860,7 +883,9 @@ FailureOr<const Scored *>
 Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
                     function_ref<FailureOr<Binding>(const Plan &)> bind,
                     bool walk, Counters &counters,
-                    const SearchProgress &progress) {
+                    const SearchProgress &progress,
+                    std::optional<uint64_t> knownOverflow,
+                    std::optional<unsigned> reservedUid) {
   assert(!legality(program, plan) && "only legal plans are evaluated");
   PlanId id = planId(plan);
   if (auto found = memo.find(id); found != memo.end()) {
@@ -869,7 +894,8 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
   }
 
   ++counters.plans;
-  Scored scored{plan, {}, {}, {}, counters.plans, parentUid};
+  Scored scored{plan, {}, {}, {}, reservedUid ? *reservedUid : reserveUid(),
+                parentUid};
   {
     CpuTimer timer(counters.cpu.binding);
     FailureOr<Binding> start = bind(plan);
@@ -881,10 +907,8 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
   // The plan's overflow, under a capacity: the same at every binding, so
   // computed once.
   std::optional<uint64_t> overflow;
-  if (machine.capacity) {
-    CpuTimer timer(counters.cpu.memory);
-    overflow = memoryOverflow(memoryAccount->held(plan), *machine.capacity);
-  }
+  if (machine.capacity)
+    overflow = knownOverflow ? *knownOverflow : accountOverflow(plan, counters);
 
   // Every rollout, the start's and the walk's trials, counts toward the
   // budget.
@@ -1085,6 +1109,15 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
   return &memo.emplace(std::move(id), std::move(scored)).first->second;
 }
 
+bool Evaluator::met(const Plan &plan) const {
+  return memo.count(planId(plan)) > 0;
+}
+
+uint64_t Evaluator::accountOverflow(const Plan &plan, Counters &counters) {
+  CpuTimer timer(counters.cpu.memory);
+  return memoryOverflow(memoryAccount->held(plan), *machine.capacity);
+}
+
 LogicalResult Evaluator::emitEstimateCheckFailure() {
   if (failed(checkUnitPricing("a gain estimate")))
     return failure();
@@ -1273,19 +1306,68 @@ unsigned SearchCore::uniform(unsigned low, unsigned high) {
 }
 
 FailureOr<const Scored *>
-SearchCore::evaluate(const Plan &plan, std::optional<unsigned> parentUid) {
+SearchCore::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
+                     std::optional<uint64_t> knownOverflow,
+                     std::optional<unsigned> reservedUid) {
   return evaluator.evaluate(
       plan, parentUid, [&](const Plan &toBind) { return bind(toBind); },
-      settings.walk, counters, SearchProgress{startTime, best});
+      settings.walk, counters, SearchProgress{startTime, best}, knownOverflow,
+      reservedUid);
 }
 
 FailureOr<Binding> SearchCore::bind(const Plan &plan) {
   return evaluator.startBinding(plan, settings.start, counters);
 }
 
+FailureOr<const Scored *>
+SearchCore::evaluateScreened(std::map<PlanId, Scored>::iterator found) {
+  ++counters.memory.rolledOutAfterScreening;
+  Scored standIn = std::move(found->second);
+  screenedPlans.erase(found);
+  return evaluate(standIn.plan, standIn.parentUid, standIn.record.overflow,
+                  standIn.uid);
+}
+
+FailureOr<const Scored *> SearchCore::evaluateEntry(const Plan &plan) {
+  if (auto found = screenedPlans.find(planId(plan));
+      found != screenedPlans.end())
+    return evaluateScreened(found);
+  return evaluate(plan, std::nullopt);
+}
+
+std::optional<uint64_t> SearchCore::overflowBar(const Scored &parent) const {
+  // An infeasible parent loses to every feasible child, so none is screened.
+  if (!evaluator.getMachine().capacity ||
+      settings.memoryScreen != MemoryScreen::Dominance || !parent.feasible())
+    return std::nullopt;
+  return parent.record.overflow;
+}
+
 FailureOr<const Scored *> SearchCore::screen(const Plan &child,
                                              const Scored &parent) {
-  return evaluate(child, parent.uid);
+  std::optional<uint64_t> bar = overflowBar(parent);
+  if (auto found = screenedPlans.find(planId(child));
+      found != screenedPlans.end()) {
+    if (bar && found->second.record.overflow > *bar) {
+      ++counters.memory.screenedAgain;
+      return &found->second;
+    }
+    return evaluateScreened(found);
+  }
+  if (!bar || evaluator.met(child))
+    return evaluate(child, parent.uid);
+  uint64_t overflow = evaluator.accountOverflow(child, counters);
+  if (overflow <= *bar)
+    return evaluate(child, parent.uid, overflow);
+  ++counters.memory.screened;
+  PlanId id = planId(child);
+  Scored standIn{child, {}, {}, {}, evaluator.reserveUid(), parent.uid};
+  standIn.screened = true;
+  standIn.record.time = std::numeric_limits<double>::infinity();
+  standIn.record.overflow = overflow;
+  standIn.rollouts = 0;
+  return &screenedPlans.emplace(std::move(id), std::move(standIn))
+              .first->second;
 }
 
 Plan SearchCore::startPlan() { return Plan{}; }
@@ -1518,13 +1600,14 @@ FailureOr<const Scored *> SearchCore::finish() {
     return best;
   CpuTimer timer(counters.cpu.finishing);
   std::vector<const Scored *> plans = evaluator.feasiblePlans();
-  llvm::sort(plans, [](const Scored *a, const Scored *b) {
+  auto searchOrder = [](const Scored *a, const Scored *b) {
     if (better(a->record, b->record))
       return true;
     if (better(b->record, a->record))
       return false;
     return a->uid < b->uid;
-  });
+  };
+  llvm::sort(plans, searchOrder);
   // A feasible final record beats an infeasible one; otherwise `better`.
   auto finishBetter = [](const Scored &a, const Scored &b) {
     const CostRecord &first = a.finalRecord();
@@ -1534,7 +1617,37 @@ FailureOr<const Scored *> SearchCore::finish() {
     return !first.infeasible && better(first, second);
   };
   const Scored *answer = nullptr;
-  for (const Scored *scored : plans) {
+  for (size_t next = 0;; ++next) {
+    // A screened plan would be in `plans` had it been rolled out. It can come
+    // before plans[next] only if it overflows no more, and can be reached
+    // only if it overflows no more than a feasible answer; those are rolled
+    // out now and merged in, so the answer is that of a search that screens
+    // nothing. Merging only places plans at or after `next`, of no more
+    // overflow, so none of the rest could come first.
+    if (!screenedPlans.empty()) {
+      uint64_t limit = next < plans.size()
+                           ? plans[next]->record.overflow
+                           : std::numeric_limits<uint64_t>::max();
+      if (answer && !answer->finalRecord().infeasible)
+        limit = std::min(limit, answer->finalRecord().overflow);
+      llvm::SmallVector<PlanId> reachable;
+      for (const auto &[id, standIn] : screenedPlans)
+        if (standIn.record.overflow <= limit)
+          reachable.push_back(id);
+      for (const PlanId &id : reachable) {
+        FailureOr<const Scored *> rolled =
+            evaluateScreened(screenedPlans.find(id));
+        if (failed(rolled))
+          return failure();
+        if ((*rolled)->feasible())
+          plans.insert(std::upper_bound(plans.begin() + next, plans.end(),
+                                        *rolled, searchOrder),
+                       *rolled);
+      }
+    }
+    if (next == plans.size())
+      break;
+    const Scored *scored = plans[next];
     // Until some re-price is feasible, every plan is a candidate answer. A
     // re-price keeps the plan's overflow, so once the plans overflow more
     // than the answer none can overtake it.
@@ -1571,7 +1684,7 @@ FailureOr<const Scored *> SearchCore::finish() {
 
 FailureOr<const Scored *> SearchCore::run() {
   startTime = std::chrono::steady_clock::now();
-  FailureOr<const Scored *> start = evaluate(startPlan(), std::nullopt);
+  FailureOr<const Scored *> start = evaluateEntry(startPlan());
   if (failed(start))
     return failure();
   current = best = *start;
@@ -1637,7 +1750,7 @@ FailureOr<const Scored *> SearchCore::run() {
                << current->uid << ", best uid " << best->uid << "\n");
 
     if (stale > settings.patience) {
-      FailureOr<const Scored *> fresh = evaluate(restartPlan(), std::nullopt);
+      FailureOr<const Scored *> fresh = evaluateEntry(restartPlan());
       if (failed(fresh))
         return failure();
       // The restart plan becomes the current plan whatever its record, and is

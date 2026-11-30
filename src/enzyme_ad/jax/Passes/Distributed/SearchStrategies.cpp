@@ -310,6 +310,10 @@ struct DistributedSearchStrategiesPass
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown binding-start '"
              << bindingStart << "' (known: assignment, first-fit)";
+    if (!lns::parseMemoryScreen(memoryScreen))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: unknown memory-screen '"
+             << memoryScreen << "' (known: dominance, off)";
     if (!forcePricingFault.empty() && !lns::parseForcedFault(forcePricingFault))
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown force-pricing-fault '"
@@ -440,6 +444,7 @@ struct DistributedSearchStrategiesPass
     if (memoryCapacity > 0)
       options.memory.capacity = memoryCapacity;
     options.memory.check = memoryCheck;
+    options.settings.memoryScreen = *lns::parseMemoryScreen(memoryScreen);
     // The clones' units are manifested as the winner's lowering manifests
     // them.
     options.partsCheck.options = PartsCheckOptions{
@@ -522,7 +527,10 @@ struct DistributedSearchStrategiesPass
                      << ", answer overflow " << scored.record.overflow << " B, "
                      << counters.memory.overflowingRollouts
                      << " overflowing rollouts, " << counters.memory.checks
-                     << " checks\n";
+                     << " checks, screened " << counters.memory.screened
+                     << ", screened again " << counters.memory.screenedAgain
+                     << ", rolled out after screening "
+                     << counters.memory.rolledOutAfterScreening << "\n";
     }
   }
 

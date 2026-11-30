@@ -42,7 +42,9 @@
 //   answered from the memo and never rolled out again.
 // - Memory: under a device memory capacity, a plan's record carries the bytes
 //   its account (LnsMemory.h) holds past the capacity, so plans that overflow
-//   less rank first, then by time.
+//   less rank first, then by time. A child whose account overflows more than
+//   the current plan's record would lose to it whatever its time, so it can be
+//   screened: answered by a stand-in without a rollout (SearchCore::screen).
 // - Acceptance: the child replaces the current plan when it is not worse.
 // - Restarts: after `patience` moves without a new best, the search restarts
 //   from a random plan.
@@ -64,6 +66,17 @@ enum class StartBinding {
 
 // "assignment" or "first-fit"; nullopt for any other text.
 std::optional<StartBinding> parseStartBinding(llvm::StringRef text);
+
+// Which children a search under a memory capacity rolls out.
+enum class MemoryScreen {
+  // Not a child whose account overflows more than the current plan's record.
+  Dominance,
+  // Every child.
+  Off,
+};
+
+// "dominance" or "off"; nullopt for any other text.
+std::optional<MemoryScreen> parseMemoryScreen(llvm::StringRef text);
 
 // The search's budget and move parameters. The numeric defaults (rollouts,
 // moves, destroyFraction, patience, finishFraction) are untuned.
@@ -99,6 +112,8 @@ struct Settings {
   double biasedPickPower = 3.0;
   // The greedy repair's chance of taking the second-best addition. Untuned.
   double skipBest = 0.05;
+  // Ignored without a memory capacity.
+  MemoryScreen memoryScreen = MemoryScreen::Dominance;
 };
 
 // A plan as evaluated.
@@ -112,7 +127,9 @@ struct Scored {
   // The sum of the parts' prices at `binding`, for comparison with the
   // rollout's time.
   LeafCost sumOfParts;
-  // The plan's number among the plans evaluated for the first time, from 1.
+  // The plan's number among the plans met for the first time, from 1. A
+  // screened plan takes its number when it is screened, so that it has the
+  // number it would have without screening.
   unsigned uid;
   // The uid of the plan whose move first met this one; none for the start and
   // restart plans.
@@ -125,8 +142,12 @@ struct Scored {
   // its record binding rolled out with every unit solved at the plan's own
   // links.
   std::optional<CostRecord> finishRecord;
+  // A stand-in for a plan screened without a rollout (SearchCore::screen):
+  // no binding or parts, and a record holding only its account's overflow.
+  // It is neither feasible nor infeasible, and loses to both.
+  bool screened = false;
 
-  bool feasible() const { return !record.infeasible; }
+  bool feasible() const { return !screened && !record.infeasible; }
   // The finishing phase's record where there is one, else the search's.
   const CostRecord &finalRecord() const {
     return finishRecord ? *finishRecord : record;
@@ -149,11 +170,16 @@ struct Counters {
   unsigned newBests = 0;
   // Under a memory capacity or memory-check: the plans memory-check compared
   // with their parts, the rollouts of plans that overflow, and whether the
-  // current plan ever overflowed.
+  // current plan ever overflowed. Under MemoryScreen::Dominance: the distinct
+  // plans screened, the times a screened plan was met again and screened
+  // again, and the screened plans met again that passed and were rolled out.
   struct {
     unsigned checks = 0;
     unsigned overflowingRollouts = 0;
     bool heldOverflow = false;
+    unsigned screened = 0;
+    unsigned screenedAgain = 0;
+    unsigned rolledOutAfterScreening = 0;
   } memory;
   // Plans whose record is infeasible, failed ones included.
   unsigned infeasible = 0;
@@ -252,8 +278,9 @@ struct Counters {
 };
 
 // Whether `a` is a better answer than `b`: a feasible plan beats an
-// infeasible one and an infeasible one beats nothing (a null `b`); otherwise
-// `better` decides. Two infeasible plans tie.
+// infeasible one, an infeasible one beats a screened stand-in, and anything
+// beats nothing (a null `b`); otherwise `better` decides. Two infeasible plans
+// tie, as do two stand-ins.
 bool searchBetter(const Scored &a, const Scored *b);
 
 // Where the search stands when a plan is evaluated, for its candidate log.
@@ -428,8 +455,11 @@ public:
   //
   // Under a capacity, every feasible record the plan's rollouts give, its
   // walk's included, has the account's overflow, which is the same at every
-  // binding. Under memory-check, the account and the record binding's parts
-  // are compared; a difference fails the evaluation with an error.
+  // binding: `knownOverflow` when given (accountOverflow's, computed by the
+  // caller), else computed here. A new plan takes the next uid (reserveUid),
+  // or `reservedUid` when given. Under memory-check, the account and the
+  // record binding's parts are compared; a difference fails the evaluation
+  // with an error.
   //
   // A rollout whose simulation stops, a part-cache=check read whose cached
   // part differs from a fresh one, a frontier-check price that differs from
@@ -444,7 +474,17 @@ public:
   FailureOr<const Scored *>
   evaluate(const Plan &plan, std::optional<unsigned> parentUid,
            function_ref<FailureOr<Binding>(const Plan &)> bind, bool walk,
-           Counters &counters, const SearchProgress &progress);
+           Counters &counters, const SearchProgress &progress,
+           std::optional<uint64_t> knownOverflow = std::nullopt,
+           std::optional<unsigned> reservedUid = std::nullopt);
+  // The next plan's uid, for a plan screened before it is evaluated.
+  unsigned reserveUid() { return ++uids; }
+
+  // Whether `plan` is in the memo, so that evaluate answers it from there.
+  bool met(const Plan &plan) const;
+  // The account's overflow of the legal `plan` under the capacity, its CPU in
+  // `counters.cpu.memory`. Needs a capacity.
+  uint64_t accountOverflow(const Plan &plan, Counters &counters);
 
   // The binding the legal `plan` starts from under `start`, counting what the
   // assignment did in `counters.assignment`. The assignment is skipped,
@@ -682,6 +722,8 @@ private:
   PartsCheck partsCheck;
   // A std::map, so that nothing reads the memo in pointer order.
   std::map<PlanId, Scored> memo;
+  // The uids given out so far.
+  unsigned uids = 0;
   std::optional<std::string> firstInfeasible;
   std::optional<MemoryAccount> memoryAccount;
   double memoryBuildSeconds = 0;
@@ -720,8 +762,27 @@ private:
   // emitted, fails the search.
   FailureOr<Binding> bind(const Plan &plan);
   // Decides whether a move's child gets evaluated, returning its record.
-  // Must return a record for every child, since acceptance reads it.
-  // Currently evaluates every child.
+  // Must return a record for every child, since acceptance reads it, and must
+  // not change which moves the search makes. Evaluates every child, except
+  // under a capacity with MemoryScreen::Dominance, where the bar is the
+  // record overflow of `parent` (the current plan) when it is feasible:
+  //  - a child in the memo is answered from it;
+  //  - a new child whose account overflows more than the bar gets a stand-in
+  //    (Scored::screened), kept with the child as first met;
+  //  - a screened child met again is checked against the bar of that moment,
+  //    and if it passes is evaluated in the group order it was first met in,
+  //    since the order indexes its binding and breaks its assignment's ties.
+  //    A restart to a screened plan is evaluated the same way.
+  // A screened child met when there is no bar is evaluated the same way.
+  //
+  // Why screening is exact:
+  //  - a record's overflow is its account's, so a screened child's record would
+  //    overflow more than `parent`'s, and through it more than the best's, and
+  //    lose to both;
+  //  - the moves are therefore those of a search that screens nothing, for as
+  //    long as both run, and a screened plan keeps the uid it would have had;
+  //  - under UnitPlans::Guide, finishing rolls out a screened plan once it
+  //    could be reached (finish), so the answer is the same too.
   FailureOr<const Scored *> screen(const Plan &child, const Scored &parent);
   // The legal plan the search starts from. Currently nothing sharded.
   Plan startPlan();
@@ -752,6 +813,8 @@ private:
   //    program without units keeps each record, counted as skipped;
   //  - once some re-price is feasible, stops when the rollouts reach the
   //    budget or before a plan that can't overtake (Settings::finishOptimism);
+  //  - rolls out a screened plan once it could come next or overtake, so that
+  //    it visits the plans a search that screens nothing would;
   //  - answers the best re-priced plan.
   // A last re-price may run past the budget, as the last move may. Fails, its
   // error emitted, where finishPrice does.
@@ -799,8 +862,21 @@ private:
   // The evaluator's estimate sources, counting gains in `counters.estimates`.
   EstimateSources estimateSources();
 
-  FailureOr<const Scored *> evaluate(const Plan &plan,
-                                     std::optional<unsigned> parentUid);
+  FailureOr<const Scored *>
+  evaluate(const Plan &plan, std::optional<unsigned> parentUid,
+           std::optional<uint64_t> knownOverflow = std::nullopt,
+           std::optional<unsigned> reservedUid = std::nullopt);
+  // The most overflow a child of `parent` may have in its account and still be
+  // rolled out; none when every child is (screen).
+  std::optional<uint64_t> overflowBar(const Scored &parent) const;
+  // Evaluates the screened plan `found` in the group order it was first met
+  // in, under the parent it was first met from, as a search that screens
+  // nothing would have, and drops its stand-in.
+  FailureOr<const Scored *>
+  evaluateScreened(std::map<PlanId, Scored>::iterator found);
+  // Evaluates a start or restart plan, which enters whatever its overflow. One
+  // screened before is evaluateScreened's.
+  FailureOr<const Scored *> evaluateEntry(const Plan &plan);
   // A uniform draw in [low, high].
   unsigned uniform(unsigned low, unsigned high);
 
@@ -814,6 +890,9 @@ private:
   std::optional<std::vector<double>> unshardedSeconds;
   std::map<PlanId, Heuristics> heuristicsMemo;
   std::map<PlanId, FixRanking> fixMemo;
+  // The stand-ins of the screened plans not rolled out since; a std::map, so
+  // that a stand-in returned by screen stays where it is.
+  std::map<PlanId, Scored> screenedPlans;
   // When run() began, for the candidate logs' scored_at_ms.
   std::chrono::steady_clock::time_point startTime;
   Counters counters;
@@ -870,8 +949,10 @@ struct LnsOptions {
 // Under a memory capacity or memory-check `lns` adds `memory`: the
 // `capacity` (null under memory-check alone), the plans memory-check compared
 // (`checks`), the rollouts of overflowing plans (`overflowing_rollouts`),
-// whether the current plan ever overflowed (`held_overflow`) and the answer's
-// overflow (`answer_overflow`), with `cpu_seconds.memory`. Each candidate log
+// whether the current plan ever overflowed (`held_overflow`), the answer's
+// overflow (`answer_overflow`), the `screen` setting and what it did
+// (`screened`, `screened_again`, `rolled_out_after_screening`), with
+// `cpu_seconds.memory`. Each candidate log
 // then has the record's `overflow`, null when infeasible.
 //
 // Under UnitPlans::Guide `lns` adds:

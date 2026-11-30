@@ -66,6 +66,10 @@
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="binding-start=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_BINDING_START
 // UNKNOWN_BINDING_START: error: distributed-search-strategies: unknown binding-start 'sometimes' (known: assignment, first-fit)
 
+// An unknown memory screen.
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="memory-screen=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_MEMORY_SCREEN
+// UNKNOWN_MEMORY_SCREEN: error: distributed-search-strategies: unknown memory-screen 'sometimes' (known: dominance, off)
+
 // A forced pricing fault names a known check, and a known phase after '@'.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=guide force-pricing-fault=cost" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_FORCED_CHECK
 // UNKNOWN_FORCED_CHECK: error: distributed-search-strategies: unknown force-pricing-fault 'cost' (known: term-key, relayout-key, tables, atom-key, solve-summary, frontier-summary, sparse-reprice, each optionally followed by @start, @candidate, @estimate or @finish)
