@@ -128,6 +128,10 @@ struct PrintPlanDigitsPass
       moduleOp.emitError() << "repair needs a plan and a binding";
       return signalPassFailure();
     }
+    if (partKeys && (plan.empty() || binding.empty())) {
+      moduleOp.emitError() << "part-keys needs a plan and a binding";
+      return signalPassFailure();
+    }
     if (moves && plan.empty()) {
       moduleOp.emitError() << "moves needs a plan";
       return signalPassFailure();
@@ -183,6 +187,14 @@ struct PrintPlanDigitsPass
         return signalPassFailure();
       }
       printMoves(*program, *parsedPlan);
+    }
+    if (partKeys) {
+      if (lns::legality(*program, *parsedPlan)) {
+        moduleOp.emitError() << "part-keys needs a legal plan";
+        return signalPassFailure();
+      }
+      if (failed(printPartKeys(*program, *parsedPlan, *parsedBinding)))
+        return signalPassFailure();
     }
     if (walk) {
       if (lns::legality(*program, *parsedPlan)) {
@@ -724,6 +736,35 @@ struct PrintPlanDigitsPass
       total += cost[row * columns + column];
     moduleOp.emitRemark() << "hungarian [" << formatList(assigned) << "] total "
                           << general(total);
+    return success();
+  }
+
+  // Remarks the key of each kernel's core in the plan search's part cache at
+  // `given` bound by `bound`.
+  LogicalResult printPartKeys(const lns::DigitProgram &program,
+                              const lns::Plan &given,
+                              const lns::Binding &bound) {
+    ModuleOp moduleOp = getOperation();
+    FailureOr<PreparedProgram> prepared = PreparedProgram::build(moduleOp);
+    if (failed(prepared))
+      return failure();
+    FailureOr<lns::ProgramOrder> order = lns::ProgramOrder::build(moduleOp);
+    if (failed(order))
+      return failure();
+    lns::OpAxes axes = lns::OpAxes::build(*prepared, *order, program);
+    KernelCostQuery query(prepared->setup);
+    lns::PartCache cache(*prepared, query, program, axes,
+                         lns::PartCacheMode::On);
+    lns::Placement placement = lns::placementOf(program, given, bound);
+    InFlightDiagnostic remark = moduleOp.emitRemark();
+    remark << "part keys";
+    for (size_t index : llvm::seq(prepared->kernels.size()))
+      remark << "\n  kernel " << index << ": "
+             << (axes.kernelKeys[index] == lns::OpAxes::KeyKind::Ordinary
+                     ? "ordinary"
+                     : "positional")
+             << " axes [" << formatList(axes.kernels[index]) << "] key ["
+             << formatList(cache.kernelCoreKey(index, placement)) << "]";
     return success();
   }
 

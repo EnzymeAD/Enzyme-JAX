@@ -271,7 +271,7 @@ FailureOr<Relief> relieve(const MemoryAccount &account,
 // `order` is the one the account was built from.
 llvm::SmallVector<std::string>
 describeMemoryMismatch(const MemoryAccount &account, const ProgramOrder &order,
-                       const Plan &plan, const LeafPartsView &parts);
+                       const Plan &plan, const LeafParts &parts);
 
 } // namespace mlir::enzyme::distributed::lns
 

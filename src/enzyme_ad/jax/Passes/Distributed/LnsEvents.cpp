@@ -267,9 +267,9 @@ public:
     for (const ProgramOrder::Step &step : order.steps) {
       Operation *partOp = nullptr;
       if (step.kind == ProgramOrder::Step::Kind::Kernel)
-        partOp = parts.kernels()[step.part].part->kernel;
+        partOp = parts.kernels()[step.part].core->kernel;
       else if (step.kind == ProgramOrder::Step::Kind::Edge)
-        if (const CollectivePart *part = parts.edges()[step.part].part)
+        if (const EdgeCore *part = parts.edges()[step.part].core)
           partOp = part->collective;
       assert((!partOp || partOp == step.op) &&
              "the parts are of the order's program, in PreparedProgram order");
@@ -486,7 +486,7 @@ private:
   std::optional<std::string> addKernel(unsigned index,
                                        const ProgramOrder::Step &step,
                                        SmallVector<unsigned> inputs) {
-    const KernelPart &part = *parts.kernels()[step.part].part;
+    const KernelCore &part = *parts.kernels()[step.part].core;
     if (!part.cost.latency)
       return "kernel at " + mlir::debugString(part.kernel->getLoc()) +
              " can't be priced: " + part.cost.rejection;
@@ -604,12 +604,12 @@ private:
                                      SmallVector<unsigned> inputs) {
     // leafParts gives every edge that is not an identity a part, an
     // unplannable one included, so an edge without one moves nothing.
-    const CollectivePart *found = parts.edges()[step.part].part;
+    const EdgeCore *found = parts.edges()[step.part].core;
     if (!found) {
       addOutputs(step, std::move(inputs));
       return std::nullopt;
     }
-    const CollectivePart &part = *found;
+    const EdgeCore &part = *found;
     if (!part.cost)
       return "collective at " + mlir::debugString(part.collective->getLoc()) +
              " can't be planned: " + part.unplannable;

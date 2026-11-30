@@ -417,11 +417,14 @@ public:
   // The machine's capacity is `memory.capacity`, else the mesh's. Under a
   // capacity or memory-check the memory account is built too, failing with
   // its errors.
+  //
+  // `partKeyFault` is the part caches' debug-only key fault.
   static FailureOr<std::unique_ptr<Evaluator>>
   build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
         bool failOnBadCandidate, PartCacheMode partCacheMode,
         const UnitPricing &units = {}, const PartsCheck &partsCheck = {},
-        const MemoryOptions &memory = {});
+        const MemoryOptions &memory = {},
+        PartKeyFault partKeyFault = PartKeyFault::None);
 
   // The plan's record: from the memo if the plan was met before (by planId),
   // else bound by `bind` (the start binding), priced part by part and rolled
@@ -597,13 +600,19 @@ private:
   FailureOr<Priced> price(PartCache &cache, const Plan &plan,
                           llvm::ArrayRef<unsigned> binding, double &partsCpu,
                           double &eventsCpu);
+  // The full parts of `priced`, read through `cache` at `binding`
+  // (PartCache::detail). Fails, with an error emitted, when a part differs
+  // from its core.
+  FailureOr<LeafParts> detail(PartCache &cache, const Plan &plan,
+                              llvm::ArrayRef<unsigned> binding,
+                              const Priced &priced);
 
   Evaluator(ModuleOp module, DigitProgram program,
             std::shared_ptr<LeafFactors> factors, PreparedProgram prepared,
             ProgramOrder order, Machine machine,
             llvm::StringRef dumpKernelModulesTo, bool failOnBadCandidate,
             PartCacheMode partCacheMode, const UnitPricing &units,
-            const PartsCheck &partsCheck);
+            const PartsCheck &partsCheck, PartKeyFault partKeyFault);
 
   // What differs between `parts`, the feasible `scored`'s parts as read at its
   // record binding under `decisions`, and its IR (checkCandidateParts), empty
@@ -876,6 +885,7 @@ struct LnsOptions {
   std::string dumpKernelModulesTo;
   bool failOnBadCandidate = true;
   PartCacheMode partCache = PartCacheMode::On;
+  PartKeyFault partKeyFault = PartKeyFault::None;
   UnitPricing units;
   PartsCheck partsCheck;
   MemoryOptions memory;

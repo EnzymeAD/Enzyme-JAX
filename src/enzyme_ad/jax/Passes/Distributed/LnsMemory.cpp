@@ -710,7 +710,7 @@ bool copyMayVanish(const MemoryAccount::Copy &copy, const AxisShards &shards) {
 
 llvm::SmallVector<std::string>
 describeMemoryMismatch(const MemoryAccount &account, const ProgramOrder &order,
-                       const Plan &plan, const LeafPartsView &parts) {
+                       const Plan &plan, const LeafParts &parts) {
   llvm::SmallVector<std::string> mismatches;
   auto tileOfSource = [&](const MemoryAccount::Source &source) {
     if (source.kind == MemoryAccount::Source::Kind::Copy) {
@@ -736,8 +736,7 @@ describeMemoryMismatch(const MemoryAccount &account, const ProgramOrder &order,
     mismatches.push_back(std::move(text));
   };
   for (const MemoryAccount::KernelReads &reads : account.getKernelReads()) {
-    const KernelPart &part =
-        *parts.kernels()[order.steps[reads.step].part].part;
+    const KernelPart &part = parts.kernels[order.steps[reads.step].part];
     DistributedKernelOp kernel = part.kernel;
     Block &body = kernel.getBody().front();
     for (auto [index, source] : llvm::enumerate(reads.operands))
@@ -751,9 +750,10 @@ describeMemoryMismatch(const MemoryAccount &account, const ProgramOrder &order,
               body.getTerminator()->getOperand(index));
   }
   AxisShards shards = shardsOf(plan, account.getAxisCount());
+  std::vector<const CollectivePart *> collectives = collectivesByEdge(parts);
   for (const MemoryAccount::Copy &copy : account.getCopies()) {
     bool held = account.copyHeld(plan, copy);
-    const CollectivePart *part = parts.edges()[copy.edge].part;
+    const CollectivePart *part = collectives[copy.edge];
     bool moves = part && movesData(*part);
     // An over-count that depends on the binding is the account's upper bound,
     // so it is not reported.
