@@ -28,7 +28,9 @@
 //  - no channel (cross-replica): each partition communicates only with itself.
 //    A collective_permute's pairs read the same way: with a channel they pair
 //    devices, and without one nothing moves.
-// An empty group list is one group of every device.
+// An empty group list is one group of every device. A group list is a dense
+// table or a #stablehlo.replica_group_mesh_axes (as Shardy exports it), which
+// reads as the table StableHLO expands it to.
 //
 // Decoding a group
 // ----------------
@@ -94,7 +96,8 @@ DecodedGroup decodeGroup(llvm::ArrayRef<int64_t> group,
 // (isHloCommunication), on `mesh` with `params`. Fails, with an error on
 // `op`, for a kind without a normal form here (collective_broadcast, send,
 // recv), for a module of more than one replica or of a partition count other
-// than the mesh's device count, or for a device id outside the mesh.
+// than the mesh's device count, for a device id outside the mesh, or for mesh
+// axes whose mesh isn't found or that name a sub-axis.
 FailureOr<DecodedCommunication>
 decodeHloCommunication(Operation *op, PhysicalMeshOp mesh,
                        const MeshCostParams &params);

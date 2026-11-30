@@ -8,6 +8,9 @@
 
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/SymbolTable.h"
+#include "shardy/dialect/sdy/ir/dialect.h"
+#include "stablehlo/dialect/ReplicaGroupUtils.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/STLExtras.h"
 
@@ -41,25 +44,48 @@ int64_t commonElementBytes(TypeRange types) {
   return common ? common : 1;
 }
 
-// The replica groups of `op` as device-id lists (see the header's mode
-// table), with -1 padding dropped.
-SmallVector<SmallVector<int64_t>> deviceGroups(DenseIntElementsAttr groups,
-                                               bool hasChannel,
-                                               bool globalDeviceIds,
-                                               int64_t deviceCount) {
-  SmallVector<int64_t> everyDevice =
-      llvm::to_vector(llvm::seq<int64_t>(0, deviceCount));
-  if (!hasChannel)
-    return llvm::map_to_vector(everyDevice, [](int64_t device) {
-      return SmallVector<int64_t>{device};
-    });
-  if (!globalDeviceIds || !groups || groups.empty())
-    return {everyDevice};
+// The groups `attr` lists, as written: rows of a dense table with -1 padding
+// dropped, or the groups a #stablehlo.replica_group_mesh_axes names. The
+// latter's mesh is inline or, as Shardy exports it, an sdy.mesh symbol; it is
+// expanded as StableHLO defines it (flattenReplicaGroupMeshAxes), which
+// fails with an error on `op` for a sub-axis. Empty for an empty table.
+FailureOr<SmallVector<SmallVector<int64_t>>> listedGroups(Attribute attr,
+                                                          Operation *op) {
+  if (auto meshAxes = dyn_cast<stablehlo::ReplicaGroupMeshAxesAttr>(attr)) {
+    Attribute mesh = meshAxes.getMesh();
+    if (auto symbol = dyn_cast<FlatSymbolRefAttr>(mesh)) {
+      // The verifier only checks that the symbol exists; the mesh it names
+      // comes from the partitioner.
+      auto meshOp =
+          SymbolTable::lookupNearestSymbolFrom<sdy::MeshOp>(op, symbol);
+      if (!meshOp)
+        return op->emitError()
+               << "replica_groups names " << symbol << ", which is no sdy.mesh";
+      sdy::MeshAttr sdyMesh = meshOp.getMesh();
+      SmallVector<stablehlo::MeshAxisAttr> axes =
+          llvm::map_to_vector(sdyMesh.getAxes(), [&](sdy::MeshAxisAttr axis) {
+            return stablehlo::MeshAxisAttr::get(op->getContext(),
+                                                axis.getName(), axis.getSize());
+          });
+      DenseIntElementsAttr deviceIds;
+      if (!sdyMesh.getDeviceIds().empty())
+        deviceIds = DenseIntElementsAttr::get(
+            RankedTensorType::get({(int64_t)sdyMesh.getDeviceIds().size()},
+                                  IntegerType::get(op->getContext(), 64)),
+            sdyMesh.getDeviceIds());
+      mesh = stablehlo::MeshAttr::get(op->getContext(), axes, deviceIds);
+    }
+    return stablehlo::flattenReplicaGroupMeshAxes(mesh, meshAxes.getAxes(),
+                                                  op->getLoc());
+  }
+  auto groups = cast<DenseIntElementsAttr>(attr);
+  SmallVector<SmallVector<int64_t>> result;
+  if (groups.empty())
+    return result;
   auto type = cast<RankedTensorType>(groups.getType());
   int64_t width =
       type.getRank() == 2 ? type.getDimSize(1) : type.getNumElements();
   SmallVector<int64_t> ids(groups.getValues<int64_t>());
-  SmallVector<SmallVector<int64_t>> result;
   for (size_t start = 0; start < ids.size(); start += width) {
     SmallVector<int64_t> &group = result.emplace_back();
     for (int64_t id : ArrayRef(ids).slice(start, width))
@@ -67,6 +93,22 @@ SmallVector<SmallVector<int64_t>> deviceGroups(DenseIntElementsAttr groups,
         group.push_back(id);
   }
   return result;
+}
+
+// The replica groups of an op whose groups list `listed` as device-id lists
+// (see the header's mode table).
+SmallVector<SmallVector<int64_t>>
+deviceGroups(SmallVector<SmallVector<int64_t>> listed, bool hasChannel,
+             bool globalDeviceIds, int64_t deviceCount) {
+  SmallVector<int64_t> everyDevice =
+      llvm::to_vector(llvm::seq<int64_t>(0, deviceCount));
+  if (!hasChannel)
+    return llvm::map_to_vector(everyDevice, [](int64_t device) {
+      return SmallVector<int64_t>{device};
+    });
+  if (!globalDeviceIds || listed.empty())
+    return {everyDevice};
+  return listed;
 }
 
 // The normal form of a collective of `kind` over the digits of a regular
@@ -272,25 +314,25 @@ decodeHloCommunication(Operation *op, PhysicalMeshOp mesh,
   }
 
   // The replica-group fields and tile dimensions of each grouped kind.
-  DenseIntElementsAttr groups;
+  Attribute groups;
   bool hasChannel, globalDeviceIds = false;
   int64_t inputDim = 0, outputDim = 0;
   if (auto allReduce = dyn_cast<stablehlo::AllReduceOp>(op)) {
-    groups = cast<DenseIntElementsAttr>(allReduce.getReplicaGroupsAttr());
+    groups = allReduce.getReplicaGroupsAttr();
     hasChannel = (bool)allReduce.getChannelHandleAttr();
     globalDeviceIds = allReduce.getUseGlobalDeviceIds();
   } else if (auto gather = dyn_cast<stablehlo::AllGatherOp>(op)) {
-    groups = cast<DenseIntElementsAttr>(gather.getReplicaGroupsAttr());
+    groups = gather.getReplicaGroupsAttr();
     hasChannel = (bool)gather.getChannelHandleAttr();
     globalDeviceIds = gather.getUseGlobalDeviceIds();
     outputDim = gather.getAllGatherDim();
   } else if (auto scatter = dyn_cast<stablehlo::ReduceScatterOp>(op)) {
-    groups = cast<DenseIntElementsAttr>(scatter.getReplicaGroupsAttr());
+    groups = scatter.getReplicaGroupsAttr();
     hasChannel = (bool)scatter.getChannelHandleAttr();
     globalDeviceIds = scatter.getUseGlobalDeviceIds();
     inputDim = scatter.getScatterDimension();
   } else if (auto allToAll = dyn_cast<stablehlo::AllToAllOp>(op)) {
-    groups = cast<DenseIntElementsAttr>(allToAll.getReplicaGroupsAttr());
+    groups = allToAll.getReplicaGroupsAttr();
     // all_to_all has no use_global_device_ids: with a channel its groups
     // list partition ids.
     hasChannel = (bool)allToAll.getChannelHandleAttr();
@@ -302,9 +344,13 @@ decodeHloCommunication(Operation *op, PhysicalMeshOp mesh,
                            << op->getName();
   }
 
+  FailureOr<SmallVector<SmallVector<int64_t>>> listed =
+      listedGroups(groups, op);
+  if (failed(listed))
+    return failure();
   int64_t elementBytes = commonElementBytes(op->getOperandTypes());
-  for (ArrayRef<int64_t> group :
-       deviceGroups(groups, hasChannel, globalDeviceIds, deviceCount)) {
+  for (ArrayRef<int64_t> group : deviceGroups(std::move(*listed), hasChannel,
+                                              globalDeviceIds, deviceCount)) {
     if (const int64_t *id = outsideMesh(group); id != group.end())
       return op->emitError() << "device id " << *id << " is outside the mesh's "
                              << deviceCount << " devices";

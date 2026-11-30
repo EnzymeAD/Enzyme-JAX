@@ -1678,6 +1678,7 @@ cc_library(
         "@stablehlo//:reference_ops",
         "@stablehlo//:reference_scope",
         "@stablehlo//:reference_types",
+        "@stablehlo//:replica_group_utils",
         "@stablehlo//:stablehlo_builder",
         "@stablehlo//:stablehlo_ops",
         "@stablehlo//:stablehlo_passes",
