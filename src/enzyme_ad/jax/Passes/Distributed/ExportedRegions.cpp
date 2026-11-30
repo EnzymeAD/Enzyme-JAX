@@ -12,7 +12,7 @@
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Parser/Parser.h"
 #include "stablehlo/dialect/StablehloOps.h"
-#include "llvm/ADT/EquivalenceClasses.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/StringMap.h"
@@ -178,56 +178,46 @@ bool isRegionBoundary(Operation *op) { return isHloCommunication(op); }
 RegionCut cutRegions(func::FuncOp entry) {
   RegionCut cut;
   Block &body = entry.getBody().front();
-  SmallVector<Operation *> members;
-  DenseMap<Operation *, unsigned> position;
-  for (Operation &op : body.without_terminator()) {
-    unsigned next = position.size();
-    position[&op] = next;
-    unsigned depth = 0;
-    for (Value operand : topLevelOperands(&op, body))
-      if (Operation *producer = operand.getDefiningOp())
-        depth = std::max(depth, cut.depthOf.lookup(producer) +
-                                    (isRegionBoundary(producer) ? 1 : 0));
-    cut.depthOf[&op] = depth;
-    if (!isRegionBoundary(&op) && !isSharedLeaf(&op))
-      members.push_back(&op);
-  }
-
-  // Members joined by a dataflow edge at equal depth share a region.
-  llvm::EquivalenceClasses<Operation *> components;
-  for (Operation *op : members) {
-    components.insert(op);
-    for (Value operand : topLevelOperands(op, body)) {
-      Operation *producer = operand.getDefiningOp();
-      if (producer && components.contains(producer) &&
-          cut.depthOf.lookup(producer) == cut.depthOf.lookup(op))
-        components.unionSets(producer, op);
-    }
-  }
-  // One region per component, its ops in program order; regions in
-  // canonical order.
-  DenseMap<Operation *, unsigned> regionOfLeader;
   std::vector<ExportedRegion> regions;
-  for (Operation *op : members) {
-    Operation *leader = components.getLeaderValue(op);
-    auto [it, inserted] = regionOfLeader.try_emplace(leader, regions.size());
-    if (inserted)
-      regions.emplace_back().depth = cut.depthOf.lookup(op);
-    regions[it->second].ops.push_back(op);
+  // Collectives whose results nothing has received yet.
+  DenseSet<Operation *> unreceived;
+  // Marks the collectives `reader` reads as received by `region`, and
+  // returns whether there were any.
+  auto receive = [&](Operation *reader, unsigned region) {
+    bool receives = false;
+    for (Value operand : topLevelOperands(reader, body))
+      if (Operation *producer = operand.getDefiningOp())
+        if (unreceived.erase(producer)) {
+          cut.firstReceive[producer] = region;
+          receives = true;
+        }
+    return receives;
+  };
+  bool runOpen = false;
+  // A collective closes the run before it, and its first receive opens a
+  // new one. The first reader of a collective's result receives it, whether
+  // compute or another collective. A collective receiving one closes the run,
+  // so the next compute op opens a region, numbered regions.size(), and that
+  // region is the one that waits for it.
+  for (Operation &op : body.without_terminator()) {
+    if (isRegionBoundary(&op)) {
+      receive(&op, regions.size());
+      cut.regionsBefore[&op] = regions.size();
+      unreceived.insert(&op);
+      runOpen = false;
+      continue;
+    }
+    if (isSharedLeaf(&op))
+      continue;
+    if (receive(&op, regions.size()) || !runOpen)
+      regions.emplace_back();
+    runOpen = true;
+    cut.regionOf[&op] = regions.size() - 1;
+    regions.back().ops.push_back(&op);
   }
-  llvm::stable_sort(
-      regions, [&](const ExportedRegion &a, const ExportedRegion &b) {
-        if (a.depth != b.depth)
-          return a.depth < b.depth;
-        return position.lookup(a.ops.front()) < position.lookup(b.ops.front());
-      });
 
   for (auto [index, region] : llvm::enumerate(regions)) {
-    for (Operation *op : region.ops)
-      cut.regionOf[op] = index;
     region.representative = index;
-  }
-  for (auto [index, region] : llvm::enumerate(regions)) {
     llvm::SetVector<Value> inputs, outputs, partitionIds;
     for (Operation *op : region.ops) {
       for (Value operand : topLevelOperands(op, body)) {

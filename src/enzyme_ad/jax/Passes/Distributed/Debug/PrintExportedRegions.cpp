@@ -55,10 +55,9 @@ struct PrintExportedRegionsPass
       // At the location alone: emitting on the op would print it, and
       // printing verifies it, per remark.
       emitRemark(region.ops.front()->getLoc())
-          << "region " << index << " depth " << region.depth << " ops "
-          << region.ops.size() << " inputs " << region.inputs.size()
-          << " outputs " << region.outputs.size() << " latency "
-          << shortest(region.latency) << " representative "
+          << "region " << index << " ops " << region.ops.size() << " inputs "
+          << region.inputs.size() << " outputs " << region.outputs.size()
+          << " latency " << shortest(region.latency) << " representative "
           << region.representative << " multiplicity " << region.multiplicity;
     module.emitRemark() << "regions " << cut.regions.size() << " unique text "
                         << stats->uniqueText << " normalized "

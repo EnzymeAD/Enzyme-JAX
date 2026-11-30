@@ -156,25 +156,28 @@ struct Overlap {
 };
 
 // The overlap timeline: the score's regions and collective steps as the
-// rollout's events, in canonical order.
+// rollout's events, in program order.
 //
 // - Each region is a kernel event of its latency and boundary bytes, reading
-//   the events that produce its inputs.
-// - Each collective's chain steps follow, as communication events, once every
-//   event producing its operands is placed. Each later step's supplier is the
-//   step before it. A communication event has one supplier, so the first
-//   step's is the operand event that finishes last in `finish` (an earlier
-//   rollout's finish times), else the last placed. A collective that moves
-//   nothing places no event, and its readers read its operand's.
-// Regions run on the operator stream in canonical order (depth, then program
-// order), and communication runs in the background from its supplier's
-// finish, so every program is scheduled by one rule whatever order its
-// exporter wrote it in.
+//   the events that produce its inputs and those of the collectives it waits
+//   for (RegionCut::firstReceive). Regions run on the operator stream in
+//   program order.
+// - Each collective's chain steps follow the region the program issues it
+//   after, as communication events. Each later step's supplier is the step
+//   before it. A communication event has one supplier, so the first step's is
+//   whichever of that region and the events producing its operands finishes
+//   last in `finish` (an earlier rollout's finish times), else the last
+//   placed. A collective that moves nothing places no event, and its readers
+//   read its operand's.
+// A collective thus runs in the background from where the program issues it,
+// under the regions before the one that waits for it, as does every region
+// after that one on the stream.
 struct Timeline {
   lns::EventList events;
   // Per collective of the score, the indices of its events.
   std::vector<SmallVector<unsigned>> collectiveEvents;
-  // Per collective of the score, its first step's supplier, if any.
+  // Per collective of the score, its first step's supplier, if any. For a
+  // collective that moves nothing, the operand event its readers read.
   std::vector<std::optional<unsigned>> firstSuppliers;
 };
 
@@ -184,6 +187,7 @@ Timeline buildTimeline(const Score &score, const lns::Machine &machine,
   timeline.collectiveEvents.resize(score.collectives.size());
   timeline.firstSuppliers.resize(score.collectives.size());
   DenseMap<Value, unsigned> producer;
+  SmallVector<unsigned> regionEvents;
   auto eventsOf = [&](ValueRange values) {
     SmallVector<unsigned> events;
     for (Value value : values)
@@ -193,36 +197,32 @@ Timeline buildTimeline(const Score &score, const lns::Machine &machine,
     events.erase(llvm::unique(events), events.end());
     return events;
   };
-  // A collective is ready once no region it reads from is still unplaced.
-  SmallVector<unsigned> pending;
-  for (unsigned index = 0; index < score.collectives.size(); ++index)
-    pending.push_back(index);
-  DenseSet<unsigned> placedRegions;
-  DenseSet<Operation *> placedCollectives;
-  auto ready = [&](const ScoredCollective &collective) {
-    for (Value operand : collective.op->getOperands()) {
-      Operation *def = operand.getDefiningOp();
-      if (!def)
-        continue;
-      if (auto it = score.cut.regionOf.find(def);
-          it != score.cut.regionOf.end() && !placedRegions.contains(it->second))
-        return false;
-      if (isRegionBoundary(def) && !placedCollectives.contains(def))
-        return false;
-    }
-    return true;
+  // The event of `events` that finishes last in `finish`, else the last
+  // placed.
+  auto latest = [&](ArrayRef<unsigned> events) -> std::optional<unsigned> {
+    if (events.empty())
+      return std::nullopt;
+    if (finish.empty())
+      return *llvm::max_element(events);
+    return *llvm::max_element(
+        events, [&](unsigned a, unsigned b) { return finish[a] < finish[b]; });
   };
   auto placeCollective = [&](unsigned index) {
     const ScoredCollective &collective = score.collectives[index];
-    SmallVector<unsigned> suppliers = eventsOf(collective.op->getOperands());
-    std::optional<unsigned> supplier;
-    if (!suppliers.empty())
-      supplier =
-          finish.empty()
-              ? suppliers.back()
-              : *llvm::max_element(suppliers, [&](unsigned a, unsigned b) {
-                  return finish[a] < finish[b];
-                });
+    SmallVector<unsigned> operandEvents =
+        eventsOf(collective.op->getOperands());
+    if (collective.decoded.steps.empty()) {
+      std::optional<unsigned> supplier = latest(operandEvents);
+      timeline.firstSuppliers[index] = supplier;
+      if (supplier)
+        for (Value result : collective.op->getResults())
+          producer[result] = *supplier;
+      return;
+    }
+    SmallVector<unsigned> waits = operandEvents;
+    if (unsigned before = score.cut.regionsBefore.lookup(collective.op))
+      waits.push_back(regionEvents[before - 1]);
+    std::optional<unsigned> supplier = latest(waits);
     timeline.firstSuppliers[index] = supplier;
     for (auto [chainIndex, step] : llvm::enumerate(collective.decoded.steps)) {
       lns::CommEvent comm = lns::commEventOf(machine, step, chainIndex);
@@ -233,53 +233,56 @@ Timeline buildTimeline(const Score &score, const lns::Machine &machine,
           {static_cast<unsigned>(score.cut.regions.size() + index),
            std::nullopt, std::move(comm)});
     }
-    if (supplier)
-      for (Value result : collective.op->getResults())
-        producer[result] = *supplier;
-    placedCollectives.insert(collective.op);
+    for (Value result : collective.op->getResults())
+      producer[result] = *supplier;
   };
-  auto placeReady = [&] {
-    bool placed = true;
-    while (placed) {
-      placed = false;
-      for (unsigned *it = pending.begin(); it != pending.end();) {
-        if (!ready(score.collectives[*it])) {
-          ++it;
-          continue;
-        }
-        placeCollective(*it);
-        it = pending.erase(it);
-        placed = true;
-      }
-    }
+  // The score's collectives are in program order, so each is placed once the
+  // regions the program starts before it are.
+  unsigned nextCollective = 0;
+  auto placeCollectivesAfter = [&](unsigned regions) {
+    for (; nextCollective < score.collectives.size() &&
+           score.cut.regionsBefore.lookup(
+               score.collectives[nextCollective].op) == regions;
+         ++nextCollective)
+      placeCollective(nextCollective);
   };
 
-  placeReady();
+  // Per region, the results of the collectives it first receives.
+  std::vector<SmallVector<Value>> received(score.cut.regions.size());
+  for (const ScoredCollective &collective : score.collectives)
+    if (auto it = score.cut.firstReceive.find(collective.op);
+        it != score.cut.firstReceive.end() && it->second < received.size())
+      llvm::append_range(received[it->second], collective.op->getResults());
+
+  placeCollectivesAfter(0);
   for (auto [index, region] : llvm::enumerate(score.cut.regions)) {
+    SmallVector<Value> reads(region.inputs);
+    llvm::append_range(reads, received[index]);
     lns::KernelEvent kernel{region.latency, region.bytesIn + region.bytesOut,
-                            eventsOf(region.inputs)};
+                            eventsOf(reads)};
     unsigned event = timeline.events.events.size();
     timeline.events.events.push_back(
         {static_cast<unsigned>(index), std::nullopt, std::move(kernel)});
+    regionEvents.push_back(event);
     for (Value output : region.outputs)
       producer[output] = event;
-    placedRegions.insert(index);
-    placeReady();
+    placeCollectivesAfter(index + 1);
   }
-  assert(pending.empty() && "every collective reads only placed events");
+  assert(nextCollective == score.collectives.size() &&
+         "every collective is issued after some number of regions");
   return timeline;
 }
 
 // How many times rollOut rebuilds the timeline to settle the suppliers of
-// collectives with several operand events. One rebuild settles every program
-// whose late operands don't depend on another such choice.
+// collectives with several events to wait for. One rebuild settles every
+// program whose late operands don't depend on another such choice.
 constexpr unsigned kSupplierRounds = 8;
 
 // Times the score's timeline with the rollout on `machine`. A collective
-// reading several events must wait for all of them, but a communication event
-// waits on one supplier, so the timeline is rebuilt with each such
-// collective's latest-finishing operand event as its supplier until the
-// choice no longer changes.
+// must wait for its operands' events and for the region it is issued after,
+// but a communication event waits on one supplier, so the timeline is rebuilt
+// with each collective's latest-finishing such event as its supplier until
+// the choice no longer changes.
 FailureOr<Overlap> rollOut(const Score &score, const lns::Machine &machine,
                            Operation *errorAt) {
   Timeline timeline;
@@ -474,11 +477,15 @@ llvm::json::Object heavyJson(const Score &score, double share,
 }
 
 // Peak memory per device, by the plan search's memory rules applied to exact
-// local types (LnsMemory.h). The points are the regions in canonical order:
+// local types (LnsMemory.h). The points are the regions in program order, so
+// a value is held where the program has it live:
 //  - an argument is held at every point;
 //  - a region's output is held from its region to its last reader;
-//  - a collective's output is a new buffer, held from the point it is issued
-//    at (its latest producing region's) to its last reader;
+//  - a collective's output is a new buffer, held from the first region after
+//    the collective (or the last region, if none follows) to its last reader;
+//  - a collective's operands are held while it is in flight: through the
+//    region before its first receive and at least at its own point. One
+//    nothing receives is in flight to the last region;
 //  - a value the entry returns is read at the last point.
 // With donation, an argument the program returns updated shares its buffer
 // with that result: the buffer is held at every point, as the argument's and
@@ -517,28 +524,36 @@ Memory peakMemory(const Score &score, func::FuncOp entry,
   Block &body = entry.getBody().front();
   Operation *terminator = body.getTerminator();
 
-  // The point each collective is issued at: after its latest producer.
-  DenseMap<Operation *, unsigned> issuedAt;
+  // A member's point is its region, and a collective's the first region
+  // after it.
   auto pointOf = [&](Operation *op) -> unsigned {
     if (auto it = cut.regionOf.find(op); it != cut.regionOf.end())
       return it->second;
-    if (auto it = issuedAt.find(op); it != issuedAt.end())
-      return it->second;
-    return 0;
+    return std::min(cut.regionsBefore.lookup(op), last);
   };
+  // Per collective, the last point it is in flight: the region before its
+  // first receive. One nothing receives is read only by the return, if at
+  // all, so it is in flight to the last point.
+  DenseMap<Operation *, unsigned> inFlightUntil;
   for (const ScoredCollective &collective : score.collectives) {
-    unsigned point = 0;
-    for (Value operand : collective.op->getOperands())
-      if (Operation *producer = operand.getDefiningOp())
-        point = std::max(point, pointOf(producer));
-    issuedAt[collective.op] = point;
+    Operation *op = collective.op;
+    unsigned until = last;
+    if (auto it = cut.firstReceive.find(op); it != cut.firstReceive.end())
+      until = it->second > 0 ? std::min(it->second - 1, last) : 0;
+    inFlightUntil[op] = std::max(pointOf(op), until);
   }
+  // The last point at which `op` reads its operands.
+  auto readsUntil = [&](Operation *op) -> unsigned {
+    if (op == terminator)
+      return last;
+    if (auto it = inFlightUntil.find(op); it != inFlightUntil.end())
+      return it->second;
+    return pointOf(op);
+  };
   auto lastReader = [&](Value value) {
     unsigned point = 0;
-    for (Operation *user : value.getUsers()) {
-      Operation *op = body.findAncestorOpInBlock(*user);
-      point = std::max(point, op == terminator ? last : pointOf(op));
-    }
+    for (Operation *user : value.getUsers())
+      point = std::max(point, readsUntil(body.findAncestorOpInBlock(*user)));
     return point;
   };
 
@@ -589,7 +604,7 @@ Memory peakMemory(const Score &score, func::FuncOp entry,
       holdValue(output, index);
   for (const ScoredCollective &collective : score.collectives)
     for (Value result : collective.op->getResults())
-      holdValue(result, issuedAt.lookup(collective.op));
+      holdValue(result, pointOf(collective.op));
 
   double held = 0, heldDonated = 0;
   for (unsigned point = 0; point <= last; ++point) {

@@ -1287,28 +1287,30 @@ def ScoreExportedProgramPass
          partition_id or on data), a call left after inlining, a collective
          kind without a normal form, and non-static shapes.
 
-    Compute is cut into communication-depth regions, each priced as a kernel
-    and deduplicated (ExportedRegions.h). Collectives are decoded from their
-    device ids onto the mesh's digits and planned (HloCollectiveDecoding.h).
+    Compute is cut, in program order, into regions between collectives and
+    their first receives, each priced as a kernel and deduplicated
+    (ExportedRegions.h). Collectives are decoded from their device ids onto
+    the mesh's digits and planned (HloCollectiveDecoding.h).
     Nothing at the program's boundary is priced: arguments arrive in each
     partitioner's layout, as the executors time them.
 
     The report (schema "enzymexla.exported-score/1", times in seconds, bytes
     per device) gives:
       - the headline, the overlap makespan: the rollout's simulation of the
-        regions on the device's stream in canonical order (depth, then
-        program order), each collective's chain running in the background
-        from its supplier's finish, as an asynchronous-collective scheduler
-        would run it;
+        regions on the device's stream in program order, each collective's
+        chain running in the background from where the program issues it,
+        once its operands have arrived, until the region at or after its
+        first receive waits for it;
       - the serial sum: regions and collectives with nothing overlapped;
       - compute by op class, and collectives grouped by kind, digits and
         bytes with their serial and exposed time (the part that delays
         compute);
       - the top regions by time times multiplicity, and the backend's
         invocations and cache hits;
-      - peak memory per device, with and without donating the arguments the
-        program returns updated, against the mesh's device_memory_capacity.
-        Whether a peak fits is reported and never enforced;
+      - peak memory per device over the regions in program order, with and
+        without donating the arguments the program returns updated, against
+        the mesh's device_memory_capacity. Whether a peak fits is reported
+        and never enforced;
       - with reference-seconds, the heavy tier the regions would take: a
         region is big-ticket when its latency times the number of regions
         sharing its price reaches heavy-share times the reference, and each
@@ -3064,15 +3066,16 @@ def PrintHloCollectivesPass
 
 def PrintExportedRegionsPass
     : Pass<"distributed-print-exported-regions", "::mlir::ModuleOp"> {
-  let summary = "Debug pass: reports the communication-depth regions of a "
-                "per-device program and their backend prices.";
+  let summary = "Debug pass: reports the regions of a per-device program "
+                "and their backend prices.";
   let description = [{
     Cuts the scoring entry (ExportedRegions.h: `entry`, else
-    @main_per_device, else @main) into communication-depth regions, prices
-    each through the CostBackend of the unique physical mesh, and reports a
-    remark at each region's first op, in canonical order:
+    @main_per_device, else @main) into regions, in program order between
+    collectives and their first receives, prices each through the
+    CostBackend of the unique physical mesh, and reports a remark at each
+    region's first op, in program order:
 
-      region <i> depth <d> ops <n> inputs <k> outputs <m> latency <ns>
+      region <i> ops <n> inputs <k> outputs <m> latency <ns>
           representative <r> multiplicity <c>
 
     then one on the module:

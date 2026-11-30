@@ -1,22 +1,24 @@
 // RUN: enzymexlamlir-opt --split-input-file --distributed-score-exported-program %s -o /dev/null | FileCheck %s
 
-// Peak memory per device. The points are the regions in canonical order;
+// Peak memory per device. The points are the regions in program order;
 // arguments are held at every point, a region's outputs from their region to
-// their last reader, and a collective's output, a new buffer, from the point
-// it is issued at to its last reader. Keys print sorted, and bytes are per
-// device.
+// their last reader, and a collective's output, a new buffer, from the first
+// region after the collective to its last reader. Keys print sorted, and
+// bytes are per device.
 
-// Three regions: r0 (negate x, feeding an all-reduce), r1 (negate y, feeding
-// a reduce-scatter), and r2 reading both results. Bytes held at each point,
-// over 512 bytes of arguments:
-//   r0: negate's 256 and the all-reduce's copy, issued here (256): 1024
-//   r1: the all-reduce's copy, which r2 reads (256), negate's 256 and the
-//       reduce-scatter's 128: 1152
-//   r2: the all-reduce's copy, the reduce-scatter's 128 and the result's
-//       128: 1024
-// The peak is at r1 only because the all-reduce's copy is held from its
-// issue. No result has an argument's type, so nothing is donated, and the
-// 600-byte capacity doesn't hold the peak.
+// Four regions, each first receive starting one: r0 (negate x, feeding an
+// all-reduce), r1 (negate y, feeding a reduce-scatter), r2 (the slice
+// receiving the all-reduce) and r3 (the add receiving the reduce-scatter).
+// Bytes held at each point, over 512 bytes of arguments:
+//   r0: negate's 256: 768
+//   r1: negate's 256, read by the all-reduce in flight here, the all-reduce's
+//       copy (256) and the second negate's 256: 1280
+//   r2: the all-reduce's copy, the second negate's 256 (read by the
+//       reduce-scatter in flight here), the reduce-scatter's 128 and the
+//       slice's 128: 1280
+//   r3: the reduce-scatter's 128, the slice's 128 and the result's 128: 896
+// No result has an argument's type, so nothing is donated, and the 600-byte
+// capacity doesn't hold the peak.
 // CHECK-LABEL: {{^[{]$}}
 // CHECK:      "memory": {
 // CHECK-NEXT:   "arguments": 512,
@@ -24,8 +26,8 @@
 // CHECK-NEXT:   "donated_arguments": 0,
 // CHECK-NEXT:   "fits": false,
 // CHECK-NEXT:   "fits_donated": false,
-// CHECK-NEXT:   "peak": 1152,
-// CHECK-NEXT:   "peak_donated": 1152,
+// CHECK-NEXT:   "peak": 1280,
+// CHECK-NEXT:   "peak_donated": 1280,
 // CHECK-NEXT:   "peak_region": 1,
 // CHECK-NEXT:   "results": 128
 distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {device_memory_capacity = 600 : i64}
@@ -46,6 +48,143 @@ func.func @main(%x: tensor<64xf32>, %y: tensor<64xf32>) -> tensor<32xf32> {
   %h = stablehlo.slice %r [0:32] : (tensor<64xf32>) -> tensor<32xf32>
   %b = stablehlo.add %h, %q : tensor<32xf32>
   return %b : tensor<32xf32>
+}
+
+// -----
+
+// A weight slice is held from where the program slices it, late in the
+// program, beside its reader. Regions: r0 (negate x), r1 (the slice
+// receiving the first all-reduce), r2 (the weight slice and its reshape) and
+// r3 (receiving the second all-reduce). Over 12288 bytes of arguments:
+//   r0: negate's 4096: 16384
+//   r1: negate's 4096, the all-reduce's copy (4096) and the slice's 64: 20544
+//   r2: the slice's 64, the second all-reduce's copy (64) and the reshaped
+//       weight slice (4096): 16512
+//   r3: the copy's 64, the weight slice's 4096 and the result's 2048: 18496
+// CHECK-LABEL: {{^[{]$}}
+// CHECK:      "memory": {
+// CHECK:        "peak": 20544,
+// CHECK-NEXT:   "peak_donated": 20544,
+// CHECK-NEXT:   "peak_region": 1,
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+
+func.func @main(%x: tensor<1024xf32>, %w: tensor<2x1024xf32>) -> tensor<512xf32> {
+  %a = stablehlo.negate %x : tensor<1024xf32>
+  %r = "stablehlo.all_reduce"(%a) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 0>, replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>, use_global_device_ids}> ({
+  ^bb0(%l: tensor<f32>, %m: tensor<f32>):
+    %s = stablehlo.add %l, %m : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<1024xf32>) -> tensor<1024xf32>
+  %b = stablehlo.slice %r [0:16] : (tensor<1024xf32>) -> tensor<16xf32>
+  %q = "stablehlo.all_reduce"(%b) <{channel_handle = #stablehlo.channel_handle<handle = 2, type = 0>, replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>, use_global_device_ids}> ({
+  ^bb0(%l: tensor<f32>, %m: tensor<f32>):
+    %s = stablehlo.add %l, %m : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<16xf32>) -> tensor<16xf32>
+  %w1 = stablehlo.slice %w [1:2, 0:1024] : (tensor<2x1024xf32>) -> tensor<1x1024xf32>
+  %t = stablehlo.reshape %w1 : (tensor<1x1024xf32>) -> tensor<1024xf32>
+  %u = stablehlo.broadcast_in_dim %q, dims = [0] : (tensor<16xf32>) -> tensor<16x32xf32>
+  %v = stablehlo.reshape %u : (tensor<16x32xf32>) -> tensor<512xf32>
+  %h = stablehlo.slice %t [0:512] : (tensor<1024xf32>) -> tensor<512xf32>
+  %c = stablehlo.add %v, %h : tensor<512xf32>
+  return %c : tensor<512xf32>
+}
+
+// -----
+
+// A collective reads its operand until the region before its first receive.
+// The first all-reduce is in flight over r1 and r2, so its operand is held
+// through r2. Regions: r0 (negate x), r1 (abs y), r2 (exponential y), r3 (the
+// add receiving the first all-reduce) and r4 (the add receiving the second).
+// Over 512 bytes of arguments, at r2: the negate's 256, the first
+// all-reduce's copy (256), the abs (256, read by the second all-reduce in
+// flight to r3), the second all-reduce's copy (256) and the exponential's
+// 256: 1792. Holding the operands only to the first region after each
+// collective would give 1536.
+// CHECK-LABEL: {{^[{]$}}
+// CHECK:      "memory": {
+// CHECK:        "peak": 1792,
+// CHECK-NEXT:   "peak_donated": 1792,
+// CHECK-NEXT:   "peak_region": 2,
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+
+func.func @main(%x: tensor<64xf32>, %y: tensor<64xf32>) -> tensor<64xf32> {
+  %a = stablehlo.negate %x : tensor<64xf32>
+  %c1 = "stablehlo.all_reduce"(%a) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 0>, replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>, use_global_device_ids}> ({
+  ^bb0(%l: tensor<f32>, %m: tensor<f32>):
+    %s = stablehlo.add %l, %m : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<64xf32>) -> tensor<64xf32>
+  %b = stablehlo.abs %y : tensor<64xf32>
+  %c2 = "stablehlo.all_reduce"(%b) <{channel_handle = #stablehlo.channel_handle<handle = 2, type = 0>, replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>, use_global_device_ids}> ({
+  ^bb0(%l: tensor<f32>, %m: tensor<f32>):
+    %s = stablehlo.add %l, %m : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<64xf32>) -> tensor<64xf32>
+  %d = stablehlo.exponential %y : tensor<64xf32>
+  %e = stablehlo.add %c1, %d : tensor<64xf32>
+  %f = stablehlo.add %e, %c2 : tensor<64xf32>
+  return %f : tensor<64xf32>
+}
+
+// -----
+
+// A collective that another collective first reads is received there. The
+// second all-reduce receives the first, and the slice in r1 receives the
+// second, so the negate's 1024 bytes are held through r1 only. At r2 (the
+// broadcast receiving the third all-reduce), over 1024 bytes of arguments:
+// the slice's 256, the third all-reduce's copy (256) and the broadcast's
+// 4096: 5632. Holding the negate to the last region would add its 1024.
+// CHECK-LABEL: {{^[{]$}}
+// CHECK:      "memory": {
+// CHECK:        "peak": 5632,
+// CHECK-NEXT:   "peak_donated": 5632,
+// CHECK-NEXT:   "peak_region": 2,
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+
+func.func @main(%x: tensor<256xf32>) -> tensor<16x64xf32> {
+  %a = stablehlo.negate %x : tensor<256xf32>
+  %c1 = "stablehlo.all_reduce"(%a) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 0>, replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>, use_global_device_ids}> ({
+  ^bb0(%l: tensor<f32>, %m: tensor<f32>):
+    %s = stablehlo.add %l, %m : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<256xf32>) -> tensor<256xf32>
+  %c2 = "stablehlo.all_reduce"(%c1) <{channel_handle = #stablehlo.channel_handle<handle = 2, type = 0>, replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>, use_global_device_ids}> ({
+  ^bb0(%l: tensor<f32>, %m: tensor<f32>):
+    %s = stablehlo.add %l, %m : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<256xf32>) -> tensor<256xf32>
+  %b = stablehlo.slice %c2 [0:64] : (tensor<256xf32>) -> tensor<64xf32>
+  %c3 = "stablehlo.all_reduce"(%b) <{channel_handle = #stablehlo.channel_handle<handle = 3, type = 0>, replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>, use_global_device_ids}> ({
+  ^bb0(%l: tensor<f32>, %m: tensor<f32>):
+    %s = stablehlo.add %l, %m : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<64xf32>) -> tensor<64xf32>
+  %e = stablehlo.broadcast_in_dim %c3, dims = [1] : (tensor<64xf32>) -> tensor<16x64xf32>
+  return %e : tensor<16x64xf32>
+}
+
+// -----
+
+// A collective after the last region, a trailing all-reduce whose result the
+// program returns, has no later point: its copy is counted at the last
+// region, beside its operand. At r0 (the negate): the argument's 256, the
+// negate's 256 and the copy's 256: 768.
+// CHECK-LABEL: {{^[{]$}}
+// CHECK:      "memory": {
+// CHECK:        "peak": 768,
+// CHECK-NEXT:   "peak_donated": 512,
+// CHECK-NEXT:   "peak_region": 0,
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+
+func.func @main(%x: tensor<64xf32>) -> tensor<64xf32> {
+  %a = stablehlo.negate %x : tensor<64xf32>
+  %r = "stablehlo.all_reduce"(%a) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 0>, replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>, use_global_device_ids}> ({
+  ^bb0(%l: tensor<f32>, %m: tensor<f32>):
+    %s = stablehlo.add %l, %m : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<64xf32>) -> tensor<64xf32>
+  return %r : tensor<64xf32>
 }
 
 // -----

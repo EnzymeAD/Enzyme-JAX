@@ -18,16 +18,17 @@
 //
 // The cut
 // -------
-// An op's depth is the largest number of collectives on any path from the
-// program's inputs to it. A region is a connected component of the
-// compute-only dataflow graph among ops of equal depth.
-//  - Regions are convex: a path between two ops of depth d that leaves the
-//    region either passes a collective, which puts its end at depth d + 1 or
-//    more, or stays among compute ops of depth d, which joins them. So
-//    contracting regions leaves a DAG.
-//  - The cut depends only on dataflow, so every exporter's program is cut by
-//    the same rule whatever its op order.
-//  - Collectives bound regions, as they bound XLA's fusions.
+// Regions follow the program's own op order. A region is a maximal run of
+// compute ops between two cut points, which are
+//  - each collective, where the program issues it, and
+//  - each collective's first receive: the first op after it, compute or
+//    collective, that reads one of its results.
+// So the compute between a collective and its first receive falls in regions
+// of its own, which the timeline may run while the collective is in flight.
+// The region that waits for the collective is the one its first receive
+// starts or, when that receive is another collective, the first region after
+// that collective. Every edge runs forward in program order, so contracting
+// regions leaves a DAG.
 // Constants are not members: each region clones the ones it reads.
 // stablehlo.partition_id is not a member either: its value is a region input,
 // placed last, as HoistKernelPartitionId hoists it out of a kernel. (After
@@ -77,7 +78,6 @@ struct ClassCost {
 struct ExportedRegion {
   // The member ops in program order.
   llvm::SmallVector<Operation *> ops;
-  unsigned depth = 0;
   // Values read from outside the region (partition_id last), and values the
   // region defines that are read outside it, in program order.
   llvm::SmallVector<Value> inputs;
@@ -99,13 +99,19 @@ struct ExportedRegion {
   std::map<ComputeClass, ClassCost> classes;
 };
 
-// The regions of `entry` in canonical order: by depth, then by the program
-// position of each region's first op. `depthOf` holds the depth of every op
-// of the entry block, collectives included.
+// The regions of `entry` in program order, and where its collectives sit
+// among them.
 struct RegionCut {
   std::vector<ExportedRegion> regions;
   llvm::DenseMap<Operation *, unsigned> regionOf;
-  llvm::DenseMap<Operation *, unsigned> depthOf;
+  // Per collective, the number of regions the program starts before it: it
+  // is issued once region `regionsBefore - 1` has run.
+  llvm::DenseMap<Operation *, unsigned> regionsBefore;
+  // Per received collective, the region that waits for it (see the cut
+  // above). The collective is in flight until then. It may equal
+  // regions.size() when no compute follows a collective receiver. A
+  // collective that only the return reads, or nothing, has no entry.
+  llvm::DenseMap<Operation *, unsigned> firstReceive;
 };
 
 // Whether `op` is a boundary of the cut rather than a member: a collective
