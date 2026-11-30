@@ -26,12 +26,22 @@
 //     flops = 0, bytes = 2 * 16 = 32, time = 0.32, counted as unknown
 //   the DistributedYield terminator is not costed
 //
-// Total = 10.24 + 3.84 + 2.88 + 2.56 + 0 + 0.32 = 19.84 over 6 ops.
-// With the flops and mem-bandwidth options set to 1e6, which override the
-// mesh, every time shrinks by 1e4 (0.001984 in total).
-// FAST: compute cost: total=0.001984
+// A second kernel holds legacy dots, which contract the lhs's last
+// dimension:
+//   dot 8x16 . 16 -> 8, f32:
+//     flops = 2 * 8 * 16 = 256, bytes = (128 + 16 + 8) * 4 = 608
+//     time = max(2.56, 6.08) = 6.08, memory bound
+//   dot 16 . 16x4 -> 4, f32, a vector lhs:
+//     flops = 2 * 4 * 16 = 128, bytes = (16 + 64 + 4) * 4 = 336, time = 3.36
+//   dot 16 . 16 -> scalar, f32:
+//     flops = 2 * 1 * 16 = 32, bytes = (16 + 16 + 1) * 4 = 132, time = 1.32
+//
+// Total = 10.24 + 3.84 + 2.88 + 2.56 + 0 + 0.32 + 6.08 + 3.36 + 1.32 = 30.6
+// over 9 ops. With the flops and mem-bandwidth options set to 1e6, which
+// override the mesh, every time shrinks by 1e4 (0.00306 in total).
+// FAST: compute cost: total=0.00306{{$}}
 
-// expected-remark @below {{compute cost: total=19.84 over 1 kernels, 6 ops (unknown: 1, collective: 0, skipped: 0)}}
+// expected-remark @below {{compute cost: total=30.6 over 2 kernels, 9 ops (unknown: 1, collective: 0, skipped: 0)}}
 module {
   distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e11, device_mem_bandwidth = 1.0e11}
 
@@ -55,5 +65,21 @@ module {
       distributed.DistributedYield (%f : tensor<32xf32>, %n : tensor<4xi32>)
     }
     return %r#0, %r#1 : tensor<32xf32>, tensor<4xi32>
+  }
+
+  func.func @legacy_dot(%a: tensor<8x16xf32>, %v: tensor<16xf32>, %w: tensor<16x4xf32>) -> (tensor<8xf32>, tensor<4xf32>, tensor<f32>) {
+    %r:3 = distributed.DistributedKernel (%a : tensor<8x16xf32>, %v : tensor<16xf32>, %w : tensor<16x4xf32>) <[<dim_partitioning_axes = [[], []] : unreduced_axes = []>, <dim_partitioning_axes = [[]] : unreduced_axes = []>, <dim_partitioning_axes = [[], []] : unreduced_axes = []>]>
+      -> (tensor<8xf32>, tensor<4xf32>, tensor<f32>) <[<dim_partitioning_axes = [[]] : unreduced_axes = []>, <dim_partitioning_axes = [[]] : unreduced_axes = []>, <dim_partitioning_axes = [] : unreduced_axes = []>]>
+      axes () {
+    ^bb0(%x: tensor<8x16xf32>, %y: tensor<16xf32>, %z: tensor<16x4xf32>):
+      // expected-remark @below {{flops=256 bytes=608 time=6.08}}
+      %d = stablehlo.dot %x, %y : (tensor<8x16xf32>, tensor<16xf32>) -> tensor<8xf32>
+      // expected-remark @below {{flops=128 bytes=336 time=3.36}}
+      %e = stablehlo.dot %y, %z : (tensor<16xf32>, tensor<16x4xf32>) -> tensor<4xf32>
+      // expected-remark @below {{flops=32 bytes=132 time=1.32}}
+      %s = stablehlo.dot %y, %y : (tensor<16xf32>, tensor<16xf32>) -> tensor<f32>
+      distributed.DistributedYield (%d : tensor<8xf32>, %e : tensor<4xf32>, %s : tensor<f32>)
+    }
+    return %r#0, %r#1, %r#2 : tensor<8xf32>, tensor<4xf32>, tensor<f32>
   }
 }

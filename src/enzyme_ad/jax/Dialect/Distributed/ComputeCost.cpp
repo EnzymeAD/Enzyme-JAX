@@ -15,8 +15,9 @@ namespace {
 enum class Kind { Arithmetic, Transcendental, Movement, Free, Collective };
 
 // The op kinds of the table in ComputeCost.h, by name without the dialect
-// prefix. dot_general, convolution, reduce and reduce_window are handled
-// separately because their flops are not a function of the result size.
+// prefix. costOp prices dot_general, dot, convolution, fft, sort, reduce and
+// reduce_window before consulting this table, because their flops are not a
+// function of the result size; they are not listed here.
 const llvm::StringMap<Kind> &kindTable() {
   static const llvm::StringMap<Kind> table = [] {
     llvm::StringMap<Kind> t;
@@ -126,6 +127,13 @@ std::optional<OpCost> costOp(Operation *op) {
          dot.getDotDimensionNumbers().getLhsContractingDimensions())
       contracting *= lhs.getDimSize(dim);
     cost.flops = 2 * resultNumel * contracting;
+    return cost;
+  }
+  if (auto dot = dyn_cast<stablehlo::DotOp>(op)) {
+    // Legacy dot (vector or matrix operands) contracts the lhs's last
+    // dimension with the rhs's first.
+    auto lhs = cast<RankedTensorType>(dot.getLhs().getType());
+    cost.flops = 2 * resultNumel * lhs.getDimSize(lhs.getRank() - 1);
     return cost;
   }
   if (auto conv = dyn_cast<stablehlo::ConvolutionOp>(op)) {

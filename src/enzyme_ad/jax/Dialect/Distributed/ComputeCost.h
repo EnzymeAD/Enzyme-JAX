@@ -46,6 +46,8 @@ namespace mlir::enzyme::distributed {
 // Flops per op (result and operand sizes are element counts; T is
 // kTranscendentalWeight):
 //   dot_general               2 * numel(result) * prod(contracting dims)
+//   dot                       2 * numel(result) * the lhs's last dim, the
+//                             one it contracts
 //   convolution               2 * numel(result) * numel(kernel) / C_out,
 //                             i.e. prod(kernel spatial) * C_in / groups per
 //                             output element (batch_group_count is ignored)
