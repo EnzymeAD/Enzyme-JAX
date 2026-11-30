@@ -14,6 +14,9 @@ def AxisDialect : Dialect {
   let description = [{SSA algebra over canonical axes and axis factors.}];
   let cppNamespace = "::mlir::enzyme::axis";
   let useDefaultTypePrinterParser = 1;
+  // Inherent attributes print and parse through attr-dict, so mesh
+  // configuration files and other hand-written inputs keep their spelling.
+  let useStrictPropertiesInAssemblyFormat = 0;
 }
 
 class AxisDialectType<string name, string type_mnemonic, list<Trait> traits = [

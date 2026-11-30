@@ -68,8 +68,13 @@ struct ConvertShardyBreaksPass
       if (auto reshard = dyn_cast<mlir::sdy::ReshardOp>(op)) {
         // A barrier is an identity on its operand's sharding, so a reshard
         // of one compares against the sharding behind it.
+        Value behindBarriers = input;
+        while (
+            auto barrier =
+                behindBarriers.getDefiningOp<mlir::sdy::PropagationBarrierOp>())
+          behindBarriers = barrier.getInput();
         mlir::sdy::TensorShardingAttr source =
-            mlir::sdy::getShardingBypassingBarriers(input);
+            mlir::sdy::getSharding(behindBarriers);
         brokenDims = changedDims(source, reshard.getSharding());
       }
       breaks.push_back({op, std::move(brokenDims)});

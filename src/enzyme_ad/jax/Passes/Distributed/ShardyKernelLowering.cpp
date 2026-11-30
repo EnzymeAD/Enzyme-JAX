@@ -432,7 +432,9 @@ static llvm::SmallVector<mlir::sdy::AxisRefAttr> orderPlaceholderReductionAxes(
   return shardyAxisRefsForIndices(orderedSlots, mesh);
 }
 
-// Adds `extraAxisIndices` to `sharding`'s unreduced axes (no-op if empty).
+// Adds `extraAxisIndices` to `sharding`'s unreduced axes (no-op if empty),
+// reduced by sum like the placeholder all_reduce insertPlaceholderAllReduces
+// builds over them.
 static mlir::sdy::TensorShardingAttr withAdditionalUnreducedAxes(
     MLIRContext *ctx, mlir::sdy::TensorShardingAttr sharding,
     llvm::ArrayRef<int64_t> extraAxisIndices, const KernelMesh &mesh) {
@@ -443,7 +445,7 @@ static mlir::sdy::TensorShardingAttr withAdditionalUnreducedAxes(
       sharding.getUnreducedAxes().begin(), sharding.getUnreducedAxes().end());
   llvm::append_range(unreduced,
                      shardyAxisRefsForIndices(extraAxisIndices, mesh));
-  return sharding.replaceUnreducedAxes(unreduced);
+  return sharding.replaceUnreducedAxes(unreduced, mlir::sdy::ReductionOp::SUM);
 }
 
 // Marks `op`'s own result sharding as unreduced along `reductionAxes` (so its
@@ -737,7 +739,9 @@ static void constructShardyAttributes(DistributedKernelOp originalKernel,
   mlir::sdy::TensorShardingPerValueAttr outputShardings =
       translateIndexedShardingPerValue(
           ctx, kMeshName, originalKernel.getOutputShardings(), mesh);
-  mlir::sdy::setFuncResultShardings(shardyFunc, outputShardings);
+  for (auto [resultIndex, sharding] :
+       llvm::enumerate(outputShardings.getShardings()))
+    mlir::sdy::setFuncResultSharding(shardyFunc, resultIndex, sharding);
 
   // Every op in the body is annotated explicitly (no reliance on producer/
   // consumer sharding matching): output_shardings pins the op's own results

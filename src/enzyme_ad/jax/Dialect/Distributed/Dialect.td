@@ -14,6 +14,9 @@ def DistributedDialect : Dialect {
   let dependentDialects = ["::mlir::sdy::SdyDialect"];
   let useDefaultAttributePrinterParser = 1;
   let useDefaultTypePrinterParser = 1;
+  // Inherent attributes print and parse through attr-dict, so mesh
+  // configuration files and other hand-written inputs keep their spelling.
+  let useStrictPropertiesInAssemblyFormat = 0;
   // Checks distributed.latency (CostBackend.h).
   let hasOperationAttrVerify = 1;
   let extraClassDeclaration = [{

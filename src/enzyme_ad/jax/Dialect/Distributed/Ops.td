@@ -24,7 +24,8 @@ def PureDistributedMetadata : TraitList<[PureMetadataTrait]>;
 def DeclarativeDistributedMetadata : TraitList<[DeclarativeMetadataTrait]>;
 
 def PhysicalMeshOp
-  : DistributedOp<"PhysicalMesh", [DeclarativeDistributedMetadata, Symbol]> {
+  : DistributedOp<"PhysicalMesh", [DeclarativeDistributedMetadata, Symbol,
+                                    SymbolName, SymbolVisibility]> {
   let description = [{Declares a mesh of device targets along with their local
                           communication hierarchy.
 
@@ -52,7 +53,8 @@ def PhysicalMeshOp
                      OptionalAttr<I64ArrayAttr> : $axis_collectives_in_flight,
                      OptionalAttr<F64Attr> : $device_flops,
                      OptionalAttr<F64Attr> : $device_mem_bandwidth,
-                     OptionalAttr<I64Attr> : $device_memory_capacity
+                     OptionalAttr<I64Attr> : $device_memory_capacity,
+                     OptionalAttr<StrAttr> : $sym_visibility
   );
   let assemblyFormat =
       "$sym_name `device_target` $device_target `axes` $axes attr-dict";
@@ -118,6 +120,8 @@ def DeviceLocalAxisOp : DistributedOp<"DeviceLocalAxis", [
 
 def DistributedFunctionOp : DistributedOp<"DistributedFunction", [
   Symbol,
+  SymbolName,
+  SymbolVisibility,
   OpAsmOpInterface,
   SingleBlock,
   FunctionOpInterface
