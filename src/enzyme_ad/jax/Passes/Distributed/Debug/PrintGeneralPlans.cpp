@@ -408,10 +408,12 @@ struct PrintGeneralPlansPass
     return success();
   }
 
-  // The price of one term and the parts it is priced from, as
-  // KernelCostQuery::priceTerms prices it: a relayout by its collective
-  // (relayoutForm, priceForm), its one part; any other term by priceKindTerm,
-  // the parts listed being the kind's own when it has them.
+  // The price of one term and the parts it is priced from: a relayout by its
+  // collective (relayoutForm, priceForm), its one part; any other term alone
+  // by priceKindTerm, the parts listed being the kind's own when it has them.
+  // A general plan has no contract to give its ends a view, so its terms have
+  // no kernels: a unit's term costs its kernel, glue included
+  // (KernelCostQuery::priceUnitTerm).
   FailureOr<std::pair<double, SmallVector<Part, 4>>>
   priceTerm(KernelCostQuery &query, const GrammarKindEntry &entry,
             GrammarTermOp term, const TermAssignment &assignment,

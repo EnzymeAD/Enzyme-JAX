@@ -1,6 +1,7 @@
-// The pricing of derivation units: KernelCostQuery::priceUnit and the scratch
-// lowering of a plan's terms, and of term kernels whose term is lowered the
-// same way (KernelCostQuery::priceTermKernel).
+// The pricing of derivation units: KernelCostQuery::priceUnit, the pricing of
+// a plan's terms through their kernels (KernelCostQuery::priceUnitTerm), and
+// the scratch lowering of a term and of a term kernel
+// (KernelCostQuery::priceTermKernel).
 
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 
@@ -23,6 +24,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/SparseDerivation.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/TermPricer.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/UnitExplorer.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/UnitTermKernel.h"
 
 #include <algorithm>
 #include <array>
@@ -186,7 +188,7 @@ KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
         unitPlans == UnitPlans::Explored ? exploreUnit(op, *contract, reading)
         : unitPlans == UnitPlans::Sparse
             ? solveSparseUnit(op, *contract, errors)
-            : planUnit(op, *contract, *key);
+            : planUnit(op, *contract);
     entry = succeeded(planned) ? std::move(*planned) : rejected();
     if (pricingFaultCount() == faultsBefore)
       cache.insertUnit(*key, *entry);
@@ -376,9 +378,8 @@ KernelCostQuery::sparseUnit(Operation *op, const DerivationUnit &unit,
   lns::SparseDeriver &deriver = archive->getDeriver();
   const Skeleton &skeleton = deriver.skeleton(unit, (*answer)->skeleton);
   SegmentPlan plan = archive->planFor(unit, **answer);
-  FailureOr<lns::PricedPlan> priced =
-      deriver.pricer().price(unit, skeleton, plan.layouts, budget,
-                             /*withSteps=*/true, /*withPieces=*/true);
+  FailureOr<lns::PricedPlan> priced = deriver.pricer().price(
+      unit, skeleton, plan.layouts, budget, lns::PlanDetail::Pieces);
   if (failed(priced))
     return failure();
   std::string planText = formatSegmentPlan(skeleton, plan);
@@ -430,8 +431,7 @@ KernelCostQuery::checkSparseUnit(Operation *op, const TermAssignment &contract,
 }
 
 FailureOr<CostCache::UnitEntry>
-KernelCostQuery::planUnit(Operation *op, const TermAssignment &contract,
-                          llvm::StringRef unitKey) {
+KernelCostQuery::planUnit(Operation *op, const TermAssignment &contract) {
   FailureOr<MaterializedPlan> plan = choosePlan(op, contract);
   if (failed(plan))
     return failure();
@@ -440,7 +440,7 @@ KernelCostQuery::planUnit(Operation *op, const TermAssignment &contract,
   entry.key = plan->plan.key;
   entry.frontierIndex = plan->plan.frontierIndex;
   FailureOr<std::vector<CostCache::UnitEntry::Term>> terms =
-      priceTerms(op, *plan, unitKey);
+      priceTerms(op, *plan);
   if (failed(terms))
     return failure();
   entry.terms = std::move(*terms);
@@ -452,13 +452,14 @@ KernelCostQuery::planUnit(Operation *op, const TermAssignment &contract,
 }
 
 FailureOr<std::vector<CostCache::UnitEntry::Term>>
-KernelCostQuery::priceTerms(Operation *op, const MaterializedPlan &materialized,
-                            llvm::StringRef unitKey) {
+KernelCostQuery::priceTerms(Operation *op,
+                            const MaterializedPlan &materialized) {
   const GrammarRegistry &registry = getGrammarRegistry(op->getContext());
+  UnitTerms unitTerms = getUnitTerms(materialized);
   std::vector<CostCache::UnitEntry::Term> terms;
-  for (auto [index, kind, assignment, planTerm] :
-       llvm::enumerate(materialized.plan.kinds, materialized.plan.assignments,
-                       materialized.terms)) {
+  for (auto [kind, assignment, planTerm, unitTerm] :
+       llvm::zip_equal(materialized.plan.kinds, materialized.plan.assignments,
+                       materialized.terms, unitTerms)) {
     CostCache::UnitEntry::Term term{
         kind,
         mlir::debugString(printTermAssignment(op->getContext(), assignment)),
@@ -476,18 +477,36 @@ KernelCostQuery::priceTerms(Operation *op, const MaterializedPlan &materialized,
     } else {
       const GrammarKindEntry *kindEntry = registry.lookup(kind);
       assert(kindEntry && "a plan's terms are of registered kinds");
-      std::string dumpStem = "unit-" + unitKey.substr(0, 12).str() + "-term" +
-                             std::to_string(index);
-      FailureOr<double> latency =
-          lowerTerm(*kindEntry, planTerm, assignment, dumpStem,
-                    /*parts=*/nullptr, &term.cut);
-      if (failed(latency))
+      FailureOr<KernelCost> cost = priceUnitTerm(*unitTerm, assignment);
+      if (failed(cost))
         return failure();
-      term.latency = *latency;
+      term.latency = *cost->latency;
+      term.pieces = std::move(cost->pieces);
+      auto cut = termCut(*kindEntry, planTerm, assignment);
+      if (failed(cut))
+        return failure();
+      term.cut = std::move(*cut);
     }
     terms.push_back(std::move(term));
   }
   return terms;
+}
+
+FailureOr<KernelCost>
+KernelCostQuery::priceUnitTerm(const UnitTerm &term,
+                               const TermAssignment &assignment) {
+  ScratchTermKernel scratch =
+      buildScratchTermKernel(setup.mesh, term, assignment);
+  FailureOr<KernelReading> reading = meshFromKernel(scratch.kernel);
+  assert(succeeded(reading) && "slots built from an assignment read back");
+  KernelCost cost = price(scratch.kernel, *reading);
+  if (!cost.latency) {
+    GrammarTermOp op = term.term;
+    return op.emitError() << "the " << op.getKind()
+                          << " term's kernel can't be priced: "
+                          << cost.rejection;
+  }
+  return cost;
 }
 
 FailureOr<double> KernelCostQuery::priceRelayout(

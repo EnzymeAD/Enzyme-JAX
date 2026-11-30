@@ -62,35 +62,49 @@ LogicalResult AtomLedger::fail(std::string message) {
   return failure();
 }
 
+FailureOr<double> AtomLedger::lowerTerm(const GrammarKindEntry &entry,
+                                        GrammarTermOp term,
+                                        const TermAssignment &assignment,
+                                        const UnitTerm *unitTerm,
+                                        llvm::StringRef dumpStem) {
+  if (!unitTerm)
+    return query.priceKindTerm(entry, term, assignment, dumpStem);
+  FailureOr<KernelCost> cost = query.priceUnitTerm(*unitTerm, assignment);
+  if (failed(cost))
+    return failure();
+  return *cost->latency;
+}
+
 FailureOr<double> AtomLedger::priceTerm(const GrammarKindEntry &entry,
                                         GrammarTermOp term, KeyId key,
-                                        const TermAssignment &assignment) {
+                                        const TermAssignment &assignment,
+                                        const UnitTerm *unitTerm) {
   firstCheckFailure.reset();
   LinkClasses linkClasses =
       linkClassesOf(query.getMeshParams(), assignment.mesh);
   TermDigitRoles digitRoles = termDigitRolesOf(entry, term, assignment);
   AtomKey atomKey =
-      termAtomKey(key, digitRoles, assignment, linkClasses, options);
+      termAtomKey(key, digitRoles, assignment, linkClasses, options, unitTerm);
+  auto positionalKey = [&] {
+    return termAtomKey(key, digitRoles, assignment, linkClasses, positional,
+                       unitTerm);
+  };
   if (auto found = termPrices.find(atomKey); found != termPrices.end()) {
     ++stats.hits;
-    if (checking && failed(checkTerm(entry, term,
-                                     termAtomKey(key, digitRoles, assignment,
-                                                 linkClasses, positional),
-                                     assignment, found->second)))
+    if (checking && failed(checkTerm(entry, term, positionalKey(), assignment,
+                                     unitTerm, found->second)))
       return failure();
     return found->second;
   }
   ++stats.termMisses;
   FailureOr<double> price =
-      query.priceKindTerm(entry, term, assignment,
-                          /*dumpStem=*/"atom-term-" + std::to_string(key));
+      lowerTerm(entry, term, assignment, unitTerm,
+                /*dumpStem=*/"atom-term-" + std::to_string(key));
   if (failed(price))
     return failure();
   termPrices.emplace(std::move(atomKey), *price);
   if (checking)
-    positionalTermPrices.emplace(
-        termAtomKey(key, digitRoles, assignment, linkClasses, positional),
-        *price);
+    positionalTermPrices.emplace(positionalKey(), *price);
   return *price;
 }
 
@@ -98,16 +112,15 @@ LogicalResult AtomLedger::checkTerm(const GrammarKindEntry &entry,
                                     GrammarTermOp term,
                                     const AtomKey &positionalKey,
                                     const TermAssignment &assignment,
-                                    double price) {
+                                    const UnitTerm *unitTerm, double price) {
   ++stats.checks;
   auto found = positionalTermPrices.find(positionalKey);
   double own;
   if (found != positionalTermPrices.end()) {
     own = found->second;
   } else {
-    FailureOr<double> priced =
-        query.priceKindTerm(entry, term, assignment,
-                            /*dumpStem=*/"atom-term-check");
+    FailureOr<double> priced = lowerTerm(entry, term, assignment, unitTerm,
+                                         /*dumpStem=*/"atom-term-check");
     if (failed(priced))
       return failure();
     own = *priced;
@@ -238,12 +251,13 @@ LogicalResult AtomLedger::checkRelayout(const TensorAssignment &from,
               " by its own form");
 }
 
-std::optional<double>
-AtomLedger::knownTerm(const GrammarKindEntry &entry, GrammarTermOp term,
-                      KeyId key, const TermAssignment &assignment) const {
+std::optional<double> AtomLedger::knownTerm(const GrammarKindEntry &entry,
+                                            GrammarTermOp term, KeyId key,
+                                            const TermAssignment &assignment,
+                                            const UnitTerm *unitTerm) const {
   AtomKey atomKey = termAtomKey(
       key, termDigitRolesOf(entry, term, assignment), assignment,
-      linkClassesOf(query.getMeshParams(), assignment.mesh), options);
+      linkClassesOf(query.getMeshParams(), assignment.mesh), options, unitTerm);
   auto found = termPrices.find(atomKey);
   if (found == termPrices.end())
     return std::nullopt;

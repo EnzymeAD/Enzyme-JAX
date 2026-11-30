@@ -124,8 +124,8 @@ public:
       std::shared_ptr<const std::vector<PrimitiveStep>> steps;
     };
     // A kind term's pieces in emission order, and where each of the term's
-    // outputs comes from. Its price is its collectives' latencies, then its
-    // runs', each summed in emission order.
+    // outputs comes from. The pieces' price is the collectives' latencies,
+    // then the runs', each summed in emission order.
     struct Cut {
       std::vector<Piece> pieces;
       std::vector<Piece::Read> outputs;
@@ -141,8 +141,9 @@ public:
       // describeTensorPlacement, `<input> -> <output>`; for a sparse plan's
       // term, every input and output.
       std::string placement;
-      // Nanoseconds: a dft's or twiddle's annotated latency, or a relayout's
-      // collective cost.
+      // Nanoseconds: a relayout's collective cost; any other term's kernel's
+      // cost, its glue included (KernelCostQuery::priceUnitTerm), or for a
+      // term whose plan the manifest can't lower, the term's alone.
       double latency = 0;
       // A relayout's collective plan (CollectiveEntry::steps); null for
       // other terms and for a relayout that moves nothing.
@@ -153,14 +154,22 @@ public:
       // chain: each term reads the one before it, the first the unit's
       // operand.
       std::optional<std::vector<Read>> reads;
-      // A kind term's cut at its collectives (cutAtCollectives), emitted at
-      // its own assignment. Set for:
+      // The pieces of a kind term's kernel, glue included, as the per-device
+      // lowering emits them (KernelCost::pieces). Their latencies sum to
+      // `latency`, and the rollout reads them as the term's events.
+      // - A term priced alone has its own cut here.
+      // - Null when the kernel is one kernel module: one event of `latency`.
+      // Set for a fixed plan's terms and for a sparse unit's.
+      std::shared_ptr<const Cut> pieces;
+      // A kind term's own cut at its collectives (cutAtCollectives), emitted
+      // at its own assignment without its kernel's glue, so its latencies
+      // need not sum to `latency`. check-lowered-units compares the term's
+      // lowering with it. Set for:
       // - a fixed plan's terms;
-      // - a sparse unit's terms, the sparse source's entry included: the
-      //   manifest prices its plan again (addPieces) only to check that the
-      //   two agree;
-      // - a given segment plan's terms, in the entries the manifest records
-      //   (record-unit-entries).
+      // - the terms of the entries the manifest records
+      //   (record-unit-entries): a given segment plan's, and the sparse
+      //   source's, which take the cuts of the manifest's own pricing of the
+      //   plan (addCuts).
       // Null for other terms. Shared so that a cache hit doesn't copy it.
       std::shared_ptr<const Cut> cut;
     };

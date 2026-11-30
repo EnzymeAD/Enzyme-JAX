@@ -201,6 +201,14 @@ struct PlacedSegmentPlan {
   std::pair<TensorAssignment, TensorAssignment> enter, leave;
 };
 
+// The unit terms (getUnitTerms) of every plan of `skeleton`, which a plan's
+// layouts don't change: its terms' views, and the contract's as
+// placeSegmentPlan gives them. None when the manifest lowers no plan of the
+// skeleton (placeSegmentPlan's chain), whose terms then have no kernels. The
+// unit terms are valid while the skeleton lives.
+std::optional<UnitTerms> getUnitTerms(const DerivationUnit &unit,
+                                      const Skeleton &skeleton);
+
 // `plan`, a plan of `skeleton` (parseSegmentPlan), laid out term by term at
 // the holdings it gives each tensor node (holdingOf), with the unit's ends at
 // endAssignments.

@@ -24,6 +24,7 @@ struct DerivationUnit;
 class TermPricer;
 struct TermPieces;
 struct MaterializedPlan;
+struct UnitTerm;
 namespace lns {
 class SparseArchive;
 
@@ -416,21 +417,33 @@ public:
           const TermAssignment &assignment);
 
   // The latency of a term of the non-relayout kind `entry` on `op` at
-  // `assignment`, through its lowering (lowerTerm). A non-null `parts`
-  // receives the kind's parts (partsOf): its hand-written ones, or those of
-  // the same lowering. Fails with errors emitted.
+  // `assignment` alone, without a kernel around it, through its lowering
+  // (lowerTerm). A non-null `parts` receives the kind's parts (partsOf): its
+  // hand-written ones, or those of the same lowering. Fails with errors
+  // emitted.
   FailureOr<double> priceKindTerm(const GrammarKindEntry &entry, Operation *op,
                                   const TermAssignment &assignment,
                                   llvm::StringRef dumpStem,
                                   SmallVector<Part, 4> *parts = nullptr);
 
+  // The cost of `term`, a term of a unit's plan, at `assignment`: the cost of
+  // its kernel, which the manifest replaces the unit's term by, built in a
+  // scratch module (buildScratchTermKernel) and priced as `price` prices a
+  // kernel of the program. A unit's term therefore costs what its kernel
+  // costs once the unit is manifested, the glue around the term included:
+  // folded into the term's runs or in kernels of its own, as the per-device
+  // lowering emits it. The cost carries the kernel's pieces when the term
+  // communicates (KernelCost::pieces). Fails, with an error at the term, when
+  // the kernel can't be priced.
+  FailureOr<KernelCost> priceUnitTerm(const UnitTerm &term,
+                                      const TermAssignment &assignment);
+
   // The prices of `materialized`'s terms, the plan of the unit whose body op is
   // `op`, in IR order: a relayout through priceRelayout with its steps, any
-  // other term through lowerTerm with its pieces, a lowered module dumped as
-  // `unit-<unitKey prefix>-term<i>`. Fails with errors emitted.
+  // other term through priceUnitTerm with its kernel's pieces, and with its
+  // own cut (termCut). Fails with errors emitted.
   FailureOr<std::vector<CostCache::UnitEntry::Term>>
-  priceTerms(Operation *op, const MaterializedPlan &materialized,
-             llvm::StringRef unitKey);
+  priceTerms(Operation *op, const MaterializedPlan &materialized);
 
   // The latency of relaying a tensor of `elementType` out from `from` to `to`
   // on `termMesh`: the collective between the two layouts
@@ -505,17 +518,15 @@ private:
                                             PhysicalMeshOp mesh);
 
   // The cost of the derivation unit `kernel`: its plan at the contract its
-  // body op reads at `reading` (choosePlan), each term priced like a kernel,
+  // body op reads at `reading` (choosePlan), its terms priced one by one and
   // summed. Under UnitPlans::Explored, exploreUnit prices the unit instead;
   // under UnitPlans::Sparse, sparseUnit does, in search mode bypassing the
   // unit level of the cache.
   //
-  // A term of a kind with a lowering, such as a dft or twiddle, is lowered
-  // alone through its kind's base case in a scratch kernel module that the
-  // backend annotates; a kind without one, such as a sort, is priced from its
-  // parts; a relayout is the collective between its two layouts. A unit with no
-  // plan, or a term that can't be lowered or planned, is cached as rejected
-  // with the errors raised (UnitCost.cpp).
+  // A term other than a relayout costs what its kernel does once the unit is
+  // manifested (priceUnitTerm); a relayout is the collective between its two
+  // layouts. A unit with no plan, or a term that can't be lowered or planned,
+  // is cached as rejected with the errors raised (UnitCost.cpp).
   KernelCost priceUnit(DistributedKernelOp kernel, const KernelReading &reading,
                        const KernelFingerprint *fingerprint);
   // The unit whose body op is `op` priced by explore: its key at `contract`
@@ -578,10 +589,8 @@ private:
   size_t pricingFaultCount();
   // The plan of the unit whose body op is `op` (choosePlan) and the prices of
   // its terms (priceTerms). Fails with errors emitted.
-  // `unitKey` names the unit in dumped term modules.
   FailureOr<CostCache::UnitEntry> planUnit(Operation *op,
-                                           const TermAssignment &contract,
-                                           llvm::StringRef unitKey);
+                                           const TermAssignment &contract);
 
   CostSetup setup;
   MeshCostParams meshParams;

@@ -872,7 +872,54 @@ PlanView getBoundaryView(const DerivationUnit &unit, const Skeleton &skeleton,
   return view;
 }
 
+// Why the manifest lowers no plan of `general`'s derivation, or none when it
+// lowers them: MaterializedPlan and the manifest's lowering assume a chain of
+// one-input, one-output terms with a kernel at each end.
+std::optional<std::string> getChainRejection(const GeneralPlan &general) {
+  std::string rejection;
+  llvm::raw_string_ostream os(rejection);
+  os << "not yet implemented: lowering a segment plan whose derivation "
+     << general.derivationText;
+  for (auto [index, constTerm] : llvm::enumerate(general.terms)) {
+    GrammarTermOp term = constTerm;
+    if (term.getInputs().size() != 1 || term.getOutputs().size() != 1) {
+      os << " isn't a chain of one-input, one-output terms: term " << index
+         << " (" << term.getKind() << ") has " << term.getInputs().size()
+         << " inputs and " << term.getOutputs().size() << " outputs";
+      return rejection;
+    }
+  }
+  // The manifest lowers the end relayouts as edges at the unit's boundary and
+  // relayout terms as edges between kernels, so it needs a kernel at each end
+  // of the chain. No registered rule puts a relayout first or last today.
+  for (GrammarTermOp term : {general.terms.front(), general.terms.back()})
+    if (isRelayout(term)) {
+      os << " starts or ends with a relayout term";
+      return rejection;
+    }
+  return std::nullopt;
+}
+
 } // namespace
+
+std::optional<UnitTerms> getUnitTerms(const DerivationUnit &unit,
+                                      const Skeleton &skeleton) {
+  const GeneralPlan &general = skeleton.plan;
+  if (getChainRejection(general))
+    return std::nullopt;
+  SmallVector<std::array<PlanView, 2>> termViews;
+  SmallVector<SmallVector<int64_t>> batchExtents;
+  for (GrammarTermOp term : general.terms) {
+    TermViews views = getTermViews(general.digits, term);
+    termViews.push_back(std::move(views.views));
+    batchExtents.push_back(std::move(views.batchExtents));
+  }
+  return getUnitTerms(
+      general.terms, termViews, batchExtents,
+      {getBoundaryView(unit, skeleton, /*position=*/0),
+       getBoundaryView(unit, skeleton, unit.contract.inputs.size())},
+      general.digits.extents);
+}
 
 FailureOr<PlacedSegmentPlan> placeSegmentPlan(const DerivationUnit &unit,
                                               const Skeleton &skeleton,
@@ -881,29 +928,12 @@ FailureOr<PlacedSegmentPlan> placeSegmentPlan(const DerivationUnit &unit,
   const SegmentGraph &graph = skeleton.graph;
   assert(plan.layouts.size() == graph.segments.size() &&
          "the plan is one of the skeleton's");
-  for (auto [index, constTerm] : llvm::enumerate(general.terms)) {
-    GrammarTermOp term = constTerm;
-    if (term.getInputs().size() != 1 || term.getOutputs().size() != 1)
-      return unit.op->emitError()
-             << "not yet implemented: lowering a segment plan whose derivation "
-             << general.derivationText
-             << " isn't a chain of one-input, one-output terms: term " << index
-             << " (" << term.getKind() << ") has " << term.getInputs().size()
-             << " inputs and " << term.getOutputs().size() << " outputs";
-  }
+  if (std::optional<std::string> rejection = getChainRejection(general))
+    return unit.op->emitError() << *rejection;
   // With every term one-input, one-output, the derivation is a chain from
   // the unit's one input to its one output.
   assert(general.inputs.size() == 1 && general.outputs.size() == 1 &&
          graph.ends.size() == 2 && "a chain has one input and one output");
-  // The manifest lowers the end relayouts as edges at the unit's boundary and
-  // relayout terms as edges between kernels, so it needs a kernel at each end
-  // of the chain. No registered rule puts a relayout first or last today.
-  for (GrammarTermOp term : {general.terms.front(), general.terms.back()})
-    if (isRelayout(term))
-      return unit.op->emitError()
-             << "not yet implemented: lowering a segment plan whose derivation "
-             << general.derivationText
-             << " starts or ends with a relayout term";
 
   PlacedSegmentPlan placed;
   placed.op = unit.op;

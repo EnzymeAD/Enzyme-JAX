@@ -535,8 +535,7 @@ SparseDeriver::Search::price(unsigned skeleton, ArrayRef<JointLayout> layouts) {
   if (auto found = prices.find(key); found != prices.end())
     return found->second;
   FailureOr<PricedPlan> priced =
-      pricer.price(unit, entryOf(skeleton).skeleton, layouts, budget,
-                   /*withSteps=*/false);
+      pricer.price(unit, entryOf(skeleton).skeleton, layouts, budget);
   if (failed(priced))
     return failure();
   if (priced->refused)
@@ -1766,8 +1765,7 @@ FailureOr<PricedPlan> priceSegmentPlanAfresh(KernelCostQuery &query,
     return failure();
   AtomLedger ledger(query, keys);
   SegmentPricer pricer(query, ledger);
-  return pricer.price(unit, *skeleton, parsed->layouts, budget,
-                      /*withSteps=*/false);
+  return pricer.price(unit, *skeleton, parsed->layouts, budget);
 }
 
 } // namespace mlir::enzyme::distributed::lns

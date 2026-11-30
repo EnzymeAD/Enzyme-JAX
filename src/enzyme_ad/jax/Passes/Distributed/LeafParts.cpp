@@ -610,13 +610,15 @@ void describeKernelPriceMismatch(SmallVectorImpl<std::string> &mismatches,
     expectEqual(mismatches, "unit plan", planText(leafUnit),
                 planText(boundUnit));
     // Per term, its kind, latency, the physical axes of its steps' atoms,
-    // what it reads and its cut.
+    // its pieces, its cut and what it reads.
     auto termsText = [](const CostCache::UnitEntry &unit) {
       std::string text;
       llvm::raw_string_ostream os(text);
       for (const CostCache::UnitEntry::Term &term : unit.terms) {
         os << term.kind << " " << term.latency << " ["
            << describeStepAxes(term.steps.get()) << "]";
+        if (term.pieces)
+          os << " pieces {" << describeCut(*term.pieces) << "}";
         if (term.cut)
           os << " cut {" << describeCut(*term.cut) << "}";
         if (term.reads)
@@ -752,30 +754,23 @@ TermAssignment withoutUnheldDigits(const TermAssignment &assignment) {
 }
 
 // What differs between `term`, a priced term other than a relayout, and
-// `kernel`, the term kernel its plan became: the kernel must lower and its
-// term read the priced assignment exactly. Appends to `mismatches`, naming
-// the term `name`.
+// `kernel`, the term kernel its plan became: the kernel must lower, cost what
+// the term was priced at, and its term read the priced assignment exactly.
+// Appends to `mismatches`, naming the term `name`.
 //
-// A kernel holding only its term must also cost what the term was priced at,
-// up to pricesAgree's tolerance: under atom keys the term's price may come
-// from another placement's kernel, equal to this one's only by the
-// assumption stated in AtomKeys.h. A kernel with glue (the reshapes and
-// transposes converting views between terms) legitimately costs more or less:
-// the backend prices the glue in the kernel, in its own runs or folded into
-// the term's, while the unit's price is its terms' alone and leaves the glue
-// out.
+// A unit's term is priced as its kernel, glue included
+// (KernelCostQuery::priceUnitTerm), so the two costs are the same pricing of
+// the same kernel. They are compared up to pricesAgree's tolerance: under
+// atom keys the term's price may come from another placement's kernel, equal
+// to this one's only by the assumption stated in AtomKeys.h.
 void describeTermKernelMismatch(const std::string &name,
                                 const CostCache::UnitEntry::Term &term,
                                 const KernelPart &kernel,
                                 SmallVector<std::string> &mismatches) {
-  DistributedKernelOp op = kernel.kernel;
-  bool holdsOnlyTerm =
-      llvm::hasSingleElement(op.getBody().front().without_terminator());
   if (!kernel.cost.latency)
     mismatches.push_back(
         name + "'s kernel can't be lowered: " + kernel.cost.rejection);
-  else if (holdsOnlyTerm &&
-           !lns::pricesAgree(*kernel.cost.latency, term.latency))
+  else if (!lns::pricesAgree(*kernel.cost.latency, term.latency))
     mismatches.push_back(name + "'s kernel costs " +
                          std::to_string(*kernel.cost.latency) + ", priced " +
                          std::to_string(term.latency));
@@ -878,13 +873,14 @@ describeSparseUnitMismatch(const KernelPart &leaf,
 }
 
 // What differs between the unit `leaf` priced and the kernels and edges its
-// plan became in the bound program. Each dft or twiddle term must be one kernel
-// whose term reads the priced assignment exactly and lowers, at the term's
-// price when it holds no glue (describeTermKernelMismatch). Each run of
-// relayouts must be one edge moving the run's first input layout to its last
-// output layout, or none when the two agree; a run of one relayout must cost
-// what it was priced at. A sparse unit is compared by
-// describeSparseUnitMismatch.
+// plan became in the bound program.
+// - Each term other than a relayout must be one kernel whose term reads the
+//   priced assignment exactly, lowers, and costs the term's price
+//   (describeTermKernelMismatch).
+// - Each run of relayouts must be one edge moving the run's first input layout
+//   to its last output layout, or none when the two agree; a run of one
+//   relayout must cost what it was priced at.
+// A sparse unit is compared by describeSparseUnitMismatch.
 SmallVector<std::string> describeUnitMismatch(const KernelPart &leaf,
                                               const ManifestedUnit &bound) {
   const CostCache::UnitEntry &entry = *leaf.cost.unit;

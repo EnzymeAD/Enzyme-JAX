@@ -1259,9 +1259,13 @@ FailureOr<KernelCost> ChunkPricer::queryKernelChunk(const Event &event,
                        **chunkMesh);
   }
 
-  // A unit's term is lowered alone, as the unit's price lowers it, at its
-  // plan's assignment with the chunk digit held on the chunk axis. Only a
-  // fixed-plan unit's terms carry digits, so the unit has a plan here.
+  // A unit's chunked term is priced without its kernel's glue: the term is
+  // lowered alone at its plan's assignment with the chunk digit held on the
+  // chunk axis, which is what the per-device lowering records as the
+  // sub-event of a chunked term kernel (check-lowered-units). The term's whole
+  // price is its kernel's with the glue, so a chunked term's chunks don't sum
+  // to it: they leave the glue out. Only a fixed-plan unit's terms carry
+  // digits, so the unit has a plan here.
   const MaterializedPlan &plan = *reader->unitPlan(part).plan;
   unsigned term = *event.term;
   MLIRContext *context = part.kernel->getContext();

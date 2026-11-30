@@ -19,7 +19,8 @@ namespace mlir::enzyme::distributed::lns {
 // Exact prices of atoms by their canonical keys (AtomKeys.h), at one cost
 // setup and one link setting: the query's. Each price-distinct atom is priced
 // once:
-// - a term on a key miss, through its lowering (priceKindTerm);
+// - a term on a key miss: a unit's term through its kernel (priceUnitTerm),
+//   any other alone through its lowering (priceKindTerm);
 // - a relayout's normal form on a form miss, from scratch IR (relayoutForm),
 //   then priced at every payload asked for by re-running the decomposer on
 //   the kept form with the asking payload (priceForm), never building IR
@@ -44,11 +45,15 @@ public:
   AtomLedger(KernelCostQuery &query, AtomKeyOptions options = {});
 
   // The exact price of the non-relayout `term`, of kind `entry` and interned
-  // as `key`, at `assignment`, its base case lowered on a miss
-  // (priceKindTerm). Fails, with errors emitted, when it can't be priced, or
-  // under Check, emitting nothing, on a difference.
+  // as `key`, at `assignment`, lowered on a miss. With a non-null `unitTerm`,
+  // the term as its unit's plan builds its kernel, the price is the kernel's,
+  // glue included (priceUnitTerm), and the key tells its glue apart
+  // (termAtomKey); otherwise it is the term's alone (priceKindTerm). Fails,
+  // with errors emitted, when it can't be priced, or under Check, emitting
+  // nothing, on a difference.
   FailureOr<double> priceTerm(const GrammarKindEntry &entry, GrammarTermOp term,
-                              KeyId key, const TermAssignment &assignment);
+                              KeyId key, const TermAssignment &assignment,
+                              const UnitTerm *unitTerm = nullptr);
 
   // The exact price of relaying a tensor of `elementType` from `from` to `to`
   // on `termMesh`; 0 when nothing moves. A non-null `steps` receives the
@@ -64,7 +69,8 @@ public:
   // priceTerm or priceRelayout would return without pricing anything.
   std::optional<double> knownTerm(const GrammarKindEntry &entry,
                                   GrammarTermOp term, KeyId key,
-                                  const TermAssignment &assignment) const;
+                                  const TermAssignment &assignment,
+                                  const UnitTerm *unitTerm = nullptr) const;
   std::optional<double> knownRelayout(const TensorAssignment &from,
                                       const TensorAssignment &to,
                                       const TermMesh &termMesh,
@@ -92,7 +98,14 @@ private:
   // in checkFailure.
   LogicalResult checkTerm(const GrammarKindEntry &entry, GrammarTermOp term,
                           const AtomKey &positionalKey,
-                          const TermAssignment &assignment, double price);
+                          const TermAssignment &assignment,
+                          const UnitTerm *unitTerm, double price);
+  // The price of `term` at `assignment` lowered afresh, as priceTerm defines
+  // it; a lowered module of a term priced alone is dumped under `dumpStem`.
+  FailureOr<double> lowerTerm(const GrammarKindEntry &entry, GrammarTermOp term,
+                              const TermAssignment &assignment,
+                              const UnitTerm *unitTerm,
+                              llvm::StringRef dumpStem);
   LogicalResult checkRelayout(const TensorAssignment &from,
                               const TensorAssignment &to,
                               const TermMesh &termMesh, Type elementType,

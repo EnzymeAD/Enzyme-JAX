@@ -145,11 +145,15 @@ struct SegmentPricer::SkeletonState {
     // The tensors' digits don't depend on the holdings, so one serves every
     // plan.
     std::optional<double> allLocalPrice;
-    // Its cut at each assignment asked (cutOf), by the assignment printed.
+    // The term as its kernel is built, for a term of a skeleton whose plans
+    // the manifest lowers (getUnitTerms); none for a relayout.
+    std::optional<UnitTerm> unitTerm;
+    // Its cut and its kernel's pieces at each assignment asked (cutOf,
+    // piecesOf), by the assignment printed.
     std::map<std::string, std::shared_ptr<const CostCache::UnitEntry::Cut>>
-        cuts;
+        cuts, pieces;
   };
-  SmallVector<TermInfo> terms;
+  SmallVector<TermInfo, 0> terms;
   DenseMap<Operation *, unsigned> tensorIndex;
   // Per segment, per joint layout asked about.
   SmallVector<std::map<JointLayout, SegmentFacts>> facts;
@@ -178,6 +182,9 @@ struct SegmentPricer::Atom {
   Type elementType;
   // Where pricing errors go.
   Operation *op = nullptr;
+  // For a term priced through its kernel, the term as the kernel is built;
+  // null for a relayout and for a term priced alone.
+  const UnitTerm *unitTerm = nullptr;
 };
 
 SegmentPricer::SegmentPricer(KernelCostQuery &query, AtomLedger &ledger)
@@ -185,7 +192,8 @@ SegmentPricer::SegmentPricer(KernelCostQuery &query, AtomLedger &ledger)
 
 SegmentPricer::~SegmentPricer() = default;
 
-SegmentPricer::SkeletonState &SegmentPricer::stateOf(const Skeleton &skeleton) {
+SegmentPricer::SkeletonState &SegmentPricer::stateOf(const DerivationUnit &unit,
+                                                     const Skeleton &skeleton) {
   std::unique_ptr<SkeletonState> &state = skeletons[&skeleton];
   if (state) {
     assert(state->terms.size() == skeleton.plan.terms.size() &&
@@ -217,6 +225,9 @@ SegmentPricer::SkeletonState &SegmentPricer::stateOf(const Skeleton &skeleton) {
     assert(succeeded(key) && "a materialized derivation's terms intern");
     info.key = *key;
   }
+  if (auto unitTerms = getUnitTerms(unit, skeleton))
+    for (auto [info, unitTerm] : llvm::zip_equal(state->terms, *unitTerms))
+      info.unitTerm = std::move(unitTerm);
   state->facts.resize(skeleton.graph.segments.size());
   return *state;
 }
@@ -224,7 +235,7 @@ SegmentPricer::SkeletonState &SegmentPricer::stateOf(const Skeleton &skeleton) {
 const SegmentPricer::SegmentFacts &
 SegmentPricer::factsOf(const DerivationUnit &unit, const Skeleton &skeleton,
                        unsigned segment, const JointLayout &joint) {
-  SkeletonState &state = stateOf(skeleton);
+  SkeletonState &state = stateOf(unit, skeleton);
   auto [found, inserted] = state.facts[segment].try_emplace(joint);
   SegmentFacts &facts = found->second;
   if (!inserted)
@@ -343,7 +354,7 @@ SegmentPricer::Atom
 SegmentPricer::handoffAtom(const DerivationUnit &unit, const Skeleton &skeleton,
                            const SegmentGraph::Handoff &handoff,
                            ArrayRef<JointLayout> layouts) {
-  SkeletonState &state = stateOf(skeleton);
+  SkeletonState &state = stateOf(unit, skeleton);
   SkeletonState::TermInfo &info = state.terms[handoff.term];
   Holdings holdings(unit, skeleton, layouts);
   Atom atom;
@@ -356,6 +367,19 @@ SegmentPricer::handoffAtom(const DerivationUnit &unit, const Skeleton &skeleton,
                         });
   atom.elementType = info.elementType;
   atom.op = info.term;
+  return atom;
+}
+
+SegmentPricer::Atom SegmentPricer::termAtom(SkeletonState &state, unsigned term,
+                                            const TermAssignment &assignment) {
+  SkeletonState::TermInfo &info = state.terms[term];
+  Atom atom;
+  atom.info = &info;
+  atom.assignment = assignment;
+  atom.elementType = info.elementType;
+  atom.op = info.term;
+  if (info.unitTerm)
+    atom.unitTerm = &*info.unitTerm;
   return atom;
 }
 
@@ -387,7 +411,7 @@ SegmentPricer::planAtoms(const DerivationUnit &unit, const Skeleton &skeleton,
   const SegmentGraph &graph = skeleton.graph;
   assert(layouts.size() == graph.segments.size() &&
          "a plan has one layout per segment");
-  SkeletonState &state = stateOf(skeleton);
+  SkeletonState &state = stateOf(unit, skeleton);
   // Per GeneralPlan::terms index, its segment's facts' assignment.
   DenseMap<unsigned, const TermAssignment *> termAssignments;
   for (auto [segment, layout] : llvm::enumerate(layouts)) {
@@ -413,12 +437,7 @@ SegmentPricer::planAtoms(const DerivationUnit &unit, const Skeleton &skeleton,
       atoms.push_back(handoffAtom(unit, skeleton, *handoff, layouts));
       continue;
     }
-    SkeletonState::TermInfo &info = state.terms[term];
-    Atom &atom = atoms.emplace_back();
-    atom.info = &info;
-    atom.assignment = *termAssignments.lookup(term);
-    atom.elementType = info.elementType;
-    atom.op = info.term;
+    atoms.push_back(termAtom(state, term, *termAssignments.lookup(term)));
   }
   addEnds(/*outputs=*/true);
   return std::nullopt;
@@ -431,7 +450,7 @@ std::optional<double> SegmentPricer::known(const Atom &atom) {
                                 assignment.outputs.front(), assignment.mesh,
                                 atom.elementType);
   return ledger.knownTerm(*atom.info->entry, atom.info->term, atom.info->key,
-                          assignment);
+                          assignment, atom.unitTerm);
 }
 
 FailureOr<double> SegmentPricer::closedForm(const Atom &atom) {
@@ -450,6 +469,7 @@ FailureOr<double> SegmentPricer::closedForm(const Atom &atom) {
 
   SkeletonState::TermInfo &info = *atom.info;
   if (!info.allLocalPrice) {
+    // Priced alone: an estimate leaves the kernel's glue out.
     TermAssignment local = assignment;
     for (TensorAssignment &tensor : local.inputs)
       tensor = allLocal(tensor);
@@ -520,7 +540,7 @@ FailureOr<double> SegmentPricer::priceAtom(
                                  assignment.outputs.front(), assignment.mesh,
                                  atom.elementType, atom.op, steps)
           : ledger.priceTerm(*atom.info->entry, atom.info->term, atom.info->key,
-                             assignment);
+                             assignment, atom.unitTerm);
   if (failed(price) && ledger.checkFailure())
     return atom.op->emitError() << *ledger.checkFailure();
   return price;
@@ -539,12 +559,29 @@ SegmentPricer::cutOf(const Atom &atom, const std::string &assignment) {
   return cut;
 }
 
+FailureOr<std::shared_ptr<const CostCache::UnitEntry::Cut>>
+SegmentPricer::piecesOf(const Atom &atom, const std::string &assignment) {
+  if (!atom.unitTerm)
+    return cutOf(atom, assignment);
+  auto [found, inserted] = atom.info->pieces.try_emplace(assignment);
+  if (inserted) {
+    FailureOr<KernelCost> cost =
+        query.priceUnitTerm(*atom.unitTerm, atom.assignment);
+    if (failed(cost)) {
+      atom.info->pieces.erase(found);
+      return failure();
+    }
+    found->second = std::move(cost->pieces);
+  }
+  return found->second;
+}
+
 FailureOr<PricedPlan> SegmentPricer::price(const DerivationUnit &unit,
                                            const Skeleton &skeleton,
                                            ArrayRef<JointLayout> layouts,
                                            const PathBudget &budget,
-                                           bool withSteps, bool withPieces) {
-  assert((withSteps || !withPieces) && "pieces come with the steps");
+                                           PlanDetail detail) {
+  bool withSteps = detail >= PlanDetail::Steps;
   PricedPlan priced;
   auto refuse = [&](std::string rejection) {
     ++stats.plansRefused;
@@ -599,9 +636,15 @@ FailureOr<PricedPlan> SegmentPricer::price(const DerivationUnit &unit,
       if (atom.info)
         term.assignment =
             mlir::debugString(printTermAssignment(context, atom.assignment));
-      if (withPieces && atom.info && !atom.isRelayout) {
-        FailureOr<std::shared_ptr<const CostCache::UnitEntry::Cut>> cut =
-            cutOf(atom, term.assignment);
+      bool isKindTerm = atom.info && !atom.isRelayout;
+      if (isKindTerm && detail >= PlanDetail::Pieces) {
+        auto pieces = piecesOf(atom, term.assignment);
+        if (failed(pieces))
+          return failure();
+        term.pieces = std::move(*pieces);
+      }
+      if (isKindTerm && detail >= PlanDetail::Cuts) {
+        auto cut = cutOf(atom, term.assignment);
         if (failed(cut))
           return failure();
         term.cut = std::move(*cut);
@@ -652,7 +695,7 @@ SegmentPricer::tables(const DerivationUnit &unit, const Skeleton &skeleton,
                       const PathBudget &budget) {
   const SegmentGraph &graph = skeleton.graph;
   assert(domains.size() == graph.segments.size() && "a domain per segment");
-  SkeletonState &state = stateOf(skeleton);
+  SkeletonState &state = stateOf(unit, skeleton);
   MinSumTables tables;
   for (auto [segment, domain] : llvm::enumerate(domains)) {
     std::vector<double> &unary = tables.unary.emplace_back();
@@ -668,11 +711,8 @@ SegmentPricer::tables(const DerivationUnit &unit, const Skeleton &skeleton,
       SmallVector<JointLayout> layouts = layoutsWith(skeleton, segment, joint);
       SmallVector<Atom, 0> atoms;
       for (auto [term, assignment] :
-           llvm::zip_equal(graph.segments[segment].terms, facts.assignments)) {
-        SkeletonState::TermInfo &info = state.terms[term];
-        atoms.push_back(
-            Atom{&info, false, assignment, info.elementType, info.term});
-      }
+           llvm::zip_equal(graph.segments[segment].terms, facts.assignments))
+        atoms.push_back(termAtom(state, term, assignment));
       for (const SegmentGraph::End &end : graph.ends)
         if (end.segment == segment)
           atoms.push_back(endAtom(unit, skeleton, end, layouts));

@@ -90,6 +90,41 @@ struct MaterializedPlan {
   SmallVector<uint64_t> digitExtents;
 };
 
+// One term of a unit's plan, other than a relayout, with the views its kernel
+// takes and yields (UnitTermKernel.h). The manifest builds that kernel, and
+// pricing prices it.
+struct UnitTerm {
+  // The term in its plan's derivation IR.
+  GrammarTermOp term;
+  // The views of its input and output: its assignment's dimensions.
+  std::array<PlanView, 2> views;
+  // The views its kernel takes its operand in and yields its result in. The
+  // kernel converts between them and the term's own views by reshapes and
+  // transposes, its glue; a side whose two views agree has none.
+  PlanView argumentView, resultView;
+  // The extents of its batch dimensions (getBatchedRoles).
+  SmallVector<int64_t> batchExtents;
+  // The extents of the plan's digits, which the plan owns.
+  ArrayRef<uint64_t> digitExtents;
+};
+
+// Per term of a plan, its unit term; none for a relayout.
+using UnitTerms = SmallVector<std::optional<UnitTerm>, 0>;
+
+// The unit terms of `plan`. Values between a plan's kernels are tensors in
+// their producer's view:
+// - the first kernel takes the unit's operand in the contract's input view,
+//   and the last yields the contract's output view;
+// - a kernel before a run of relayouts yields the run's input view, at which
+//   the run's edge runs. A relayout keeps each dimension's extent, so the next
+//   kernel takes the run's output view, which can group a dimension's digits
+//   differently from its term's input;
+// - any other kernel yields its term's output view, which the next kernel
+//   takes.
+// `plan` starts and ends with a term other than a relayout, and stays alive
+// while the unit terms are used.
+UnitTerms getUnitTerms(const MaterializedPlan &plan);
+
 // `roles`, the roles of a one-input, one-output term, with one both-sided axis
 // of each of `batchExtents` appended to its axes and, in order, as dimensions
 // after its own on both sides: the roles of the term applied to tensors that

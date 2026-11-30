@@ -4,6 +4,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/CollectiveCost.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/DerivationExpander.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/UnitPlan.h"
 
 #include <optional>
 #include <string>
@@ -12,9 +13,10 @@
 
 // Canonical value keys of pricing atoms, computed from values before any IR.
 //
-// An atom is a non-relayout term at an assignment, or a relayout between two
-// tensor assignments. Its key keeps what its price reads and drops what it
-// doesn't, so every member of an orbit of equally priced atoms shares one key:
+// An atom is a non-relayout term at an assignment, with the glue of its
+// kernel when it is a unit's term (UnitTerm), or a relayout between two tensor
+// assignments. Its key keeps what its price reads and drops what it doesn't,
+// so every member of an orbit of equally priced atoms shares one key:
 // - a kernel reads its local tile, never which mesh digit holds a digit;
 // - a communication reads, per link class, how many of its digits do what,
 //   and its payload, never which digit of an axis or which of two equal-link
@@ -167,10 +169,20 @@ TermDigitRoles termDigitRolesOf(const GrammarKindEntry &entry,
 //   collectives over one axis group into one step, and their link classes.
 // Held batch digits contribute nothing beyond the local shape. No mesh digit
 // index, stride or physical axis appears under the default options.
+//
+// A non-null `unitTerm` is the term as its unit's plan builds its kernel, at
+// the same assignment, and the key is the kernel's, glue included:
+// - per side, whether the kernel's view differs from the term's, and if so
+//   the kernel's view as the places of the term's own digits, which names the
+//   glue's reshapes and transposes whatever the plan digits are called;
+// - on a side with glue, held batch digits are listed like held role digits,
+//   since the glue's tiles in the kernel's view depend on which digits are
+//   held, not on the term's local shape alone.
 AtomKey termAtomKey(KeyId key, const TermDigitRoles &digitRoles,
                     const TermAssignment &assignment,
                     const LinkClasses &linkClasses,
-                    const AtomKeyOptions &options = {});
+                    const AtomKeyOptions &options = {},
+                    const UnitTerm *unitTerm = nullptr);
 
 // The key of relaying a tensor of `elementType` from `from` to `to` on
 // `termMesh`; the two tensors have the same dims. Per mesh digit, a status:

@@ -360,10 +360,11 @@ private:
     return inputs;
   }
 
-  // Whether `cut`, a kind term's recorded cut or a term kernel's pieces
-  // (KernelCost::pieces), holds a collective or a communication op, so that
-  // its events are its pieces (addTermPieces). A kind term or a kernel without
-  // such a cut is one kernel event: a cut of one run at its price.
+  // Whether `cut`, a kind term's pieces (CostCache::UnitEntry::Term::pieces)
+  // or a term kernel's (KernelCost::pieces), holds a collective or a
+  // communication op, so that its events are its pieces (addTermPieces). A
+  // kind term or a kernel without such pieces is one kernel event at its
+  // price.
   static bool
   hasPieceEvents(const std::shared_ptr<const CostCache::UnitEntry::Cut> &cut) {
     return cut && llvm::any_of(cut->pieces,
@@ -402,7 +403,8 @@ private:
   //   the pieces: the search's estimates and charges see one term at that
   //   sum.
   //
-  // A sparse plan's term records its reads without saying which input each
+  // A unit term's pieces name its kernel's operands as their term inputs. A
+  // sparse plan's term records its reads without saying which input each
   // feeds, so a unit passes the same events for every term input; a chain's
   // term has one. A term kernel's operands each wait on their own producer,
   // so a piece waits only on the operands it reads.
@@ -520,9 +522,9 @@ private:
         inputs = addChain(index, term, entry.steps, std::move(inputs));
         continue;
       }
-      if (hasPieceEvents(entry.cut)) {
+      if (hasPieceEvents(entry.pieces)) {
         inputs = joinEvents(addTermPieces(
-            index, term, *entry.cut,
+            index, term, *entry.pieces,
             [&](unsigned) -> ArrayRef<unsigned> { return inputs; }));
         continue;
       }
@@ -574,9 +576,9 @@ private:
             addChain(index, term, entry.steps, std::move(waits)));
         continue;
       }
-      if (hasPieceEvents(entry.cut)) {
+      if (hasPieceEvents(entry.pieces)) {
         termOutputs.push_back(joinEvents(addTermPieces(
-            index, term, *entry.cut,
+            index, term, *entry.pieces,
             [&](unsigned) -> ArrayRef<unsigned> { return waits; })));
         continue;
       }

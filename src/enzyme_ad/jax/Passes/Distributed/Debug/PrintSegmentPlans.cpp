@@ -331,7 +331,7 @@ struct PrintSegmentPlansPass
     if (failed(before))
       return failure();
     FailureOr<lns::PricedPlan> priced =
-        pricer.price(unit, skeleton, layouts, budget, /*withSteps=*/false);
+        pricer.price(unit, skeleton, layouts, budget);
     if (failed(priced))
       return failure();
     if (priced->refused) {
@@ -374,7 +374,7 @@ struct PrintSegmentPlansPass
 
     size_t atomsAgain = firstTimeAtoms(ledger.stats);
     FailureOr<lns::PricedPlan> again =
-        pricer.price(unit, skeleton, layouts, budget, /*withSteps=*/false);
+        pricer.price(unit, skeleton, layouts, budget);
     if (failed(again))
       return failure();
     remark << "\n  again: total " << formatLatency(again->cost)

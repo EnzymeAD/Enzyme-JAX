@@ -226,8 +226,8 @@ double roundsOnAxis(const Machine &machine, const CommEvent &comm,
 //    and earlier terms it names (CostCache::UnitEntry::Term::reads), and a
 //    unit with several unread terms ends in a kernel event of no time reading
 //    them;
-//  - within a unit, a kind term whose recorded cut
-//    (CostCache::UnitEntry::Term::cut) holds a collective: its pieces in
+//  - within a unit, a kind term whose kernel's pieces
+//    (CostCache::UnitEntry::Term::pieces) hold a collective: its pieces in
 //    emission order, runs as kernel events and collectives as their plans'
 //    steps. The lowered program emits such a collective at function level,
 //    like an edge's, so it takes a link and other work can run beside it.

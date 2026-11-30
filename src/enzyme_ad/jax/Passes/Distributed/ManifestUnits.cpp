@@ -21,6 +21,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/SegmentPricer.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/UnitTermKernel.h"
 
 namespace mlir::enzyme::distributed {
 
@@ -28,124 +29,6 @@ namespace mlir::enzyme::distributed {
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h.inc"
 
 namespace {
-
-constexpr StringLiteral kArgumentShardings = "distributed.argument_shardings";
-constexpr StringLiteral kOutputShardings = "distributed.output_shardings";
-
-//===----------------------------------------------------------------------===//
-// Views
-//===----------------------------------------------------------------------===//
-
-SmallVector<size_t> flatten(const PlanView &view) {
-  SmallVector<size_t> digits;
-  for (ArrayRef<size_t> dimension : view)
-    llvm::append_range(digits, dimension);
-  return digits;
-}
-
-// The global type of a tensor of `view`.
-RankedTensorType getViewType(const PlanView &view, ArrayRef<uint64_t> extents,
-                             Type elementType) {
-  SmallVector<int64_t> shape;
-  for (ArrayRef<size_t> dimension : view) {
-    int64_t size = 1;
-    for (size_t digit : dimension)
-      size *= extents[digit];
-    shape.push_back(size);
-  }
-  return RankedTensorType::get(shape, elementType);
-}
-
-// The type of a value between kernels whose kernel gives every digit of
-// `view` a slot: its global type divided by every factor.
-RankedTensorType getSlottedType(const PlanView &view, Type elementType) {
-  return RankedTensorType::get(SmallVector<int64_t>(view.size(), 1),
-                               elementType);
-}
-
-// Where each plan digit of one tensor sits among its kernel's slots.
-using SlotOfDigit = DenseMap<size_t, int64_t>;
-
-// The sharding of a tensor of `view` whose digits sit in `slotOf`.
-IndexedTensorShardingAttr getViewSharding(MLIRContext *context,
-                                          const PlanView &view,
-                                          const SlotOfDigit &slotOf) {
-  SmallVector<DenseI64ArrayAttr> dimensions;
-  for (ArrayRef<size_t> dimension : view) {
-    SmallVector<int64_t> slots;
-    for (size_t digit : dimension) {
-      auto found = slotOf.find(digit);
-      assert(found != slotOf.end() && "two views of a tensor list its digits");
-      slots.push_back(found->second);
-    }
-    dimensions.push_back(DenseI64ArrayAttr::get(context, slots));
-  }
-  return IndexedTensorShardingAttr::get(context, dimensions,
-                                        DenseI64ArrayAttr::get(context, {}));
-}
-
-IndexedTensorShardingPerValueAttr
-getPerValue(IndexedTensorShardingAttr sharding) {
-  return IndexedTensorShardingPerValueAttr::get(sharding.getContext(),
-                                                {sharding});
-}
-
-// Converts `value`, a global tensor of view `from`, to view `to` of the same
-// digits: a reshape to one dimension per digit, a transpose into `to`'s digit
-// order and a reshape to `to`'s dimensions, each left out when it changes
-// nothing. Each op declares its tensors over the kernel's slots `slotOf`, as a
-// clustered body op does.
-Value convertView(OpBuilder &builder, Location loc, Value value,
-                  const PlanView &from, const PlanView &to,
-                  ArrayRef<uint64_t> extents, const SlotOfDigit &slotOf) {
-  if (from == to)
-    return value;
-  MLIRContext *context = builder.getContext();
-  Type elementType = cast<RankedTensorType>(value.getType()).getElementType();
-  SmallVector<size_t> fromDigits = flatten(from);
-  SmallVector<size_t> toDigits = flatten(to);
-  assert(std::is_permutation(fromDigits.begin(), fromDigits.end(),
-                             toDigits.begin(), toDigits.end()) &&
-         "two views of a tensor list its digits");
-
-  PlanView current = from;
-  auto declare = [&](Operation *op, const PlanView &input,
-                     const PlanView &output) {
-    op->setAttr(kArgumentShardings,
-                getPerValue(getViewSharding(context, input, slotOf)));
-    op->setAttr(kOutputShardings,
-                getPerValue(getViewSharding(context, output, slotOf)));
-  };
-  auto reshapeTo = [&](const PlanView &view) {
-    auto reshape = builder.create<stablehlo::ReshapeOp>(
-        loc, getViewType(view, extents, elementType), value);
-    declare(reshape, current, view);
-    value = reshape.getResult();
-    current = view;
-  };
-  auto atoms = [](ArrayRef<size_t> digits) {
-    return llvm::map_to_vector(
-        digits, [](size_t digit) { return SmallVector<size_t>{digit}; });
-  };
-
-  if (current != atoms(fromDigits))
-    reshapeTo(atoms(fromDigits));
-  SmallVector<int64_t> permutation;
-  for (size_t digit : toDigits)
-    permutation.push_back(llvm::find(fromDigits, digit) - fromDigits.begin());
-  if (!llvm::equal(permutation, llvm::seq<int64_t>(0, permutation.size()))) {
-    PlanView permuted = atoms(toDigits);
-    auto transpose = builder.create<stablehlo::TransposeOp>(
-        loc, getViewType(permuted, extents, elementType), value,
-        builder.getDenseI64ArrayAttr(permutation));
-    declare(transpose, current, permuted);
-    value = transpose.getResult();
-    current = permuted;
-  }
-  if (current != to)
-    reshapeTo(to);
-  return value;
-}
 
 // `item` with its place, a digit of view `from`, moved to view `to` of the
 // same digits: the place of the same plan digit.
@@ -165,79 +48,6 @@ ChunkItem moveChunkPlace(ChunkItem item, const PlanView &from,
 //===----------------------------------------------------------------------===//
 // Kernels and edges
 //===----------------------------------------------------------------------===//
-
-// The slots of one term's kernel (assignmentToIR), and where the digits of
-// the term's input and output sit among them.
-struct TermSlots {
-  AssignmentSlots slots;
-  std::array<SlotOfDigit, 2> slotOfDigit;
-};
-
-TermSlots buildTermSlots(OpBuilder &builder, Location loc, ValueRange meshAxes,
-                         const TermAssignment &assignment,
-                         const std::array<PlanView, 2> &views) {
-  TermSlots result;
-  result.slots = assignmentToIR(builder, loc, meshAxes, assignment);
-  for (bool isOutput : {false, true}) {
-    IndexedTensorShardingAttr sharding =
-        (isOutput ? result.slots.outputs : result.slots.inputs)
-            .getShardings()
-            .front();
-    for (auto [dimension, digits] : llvm::enumerate(views[isOutput])) {
-      ArrayRef<int64_t> slots =
-          sharding.getDimPartitioningAxes()[dimension].asArrayRef();
-      assert(slots.size() == digits.size() &&
-             "a term's view has one digit per slot of its dimension");
-      for (auto [digit, slot] : llvm::zip_equal(digits, slots))
-        result.slotOfDigit[isOutput][digit] = slot;
-    }
-  }
-  return result;
-}
-
-// The kernel of term `index` of `plan`, which isn't a relayout, over `slots`.
-// Its operand `operand` arrives in view `argumentView` and it yields view
-// `resultView`. The body converts the argument to the term's input view,
-// applies the term in program form and converts its output to `resultView`.
-DistributedKernelOp buildTermKernel(OpBuilder &builder, Location loc,
-                                    const MaterializedPlan &plan, size_t index,
-                                    const TermSlots &slots, Value operand,
-                                    const PlanView &argumentView,
-                                    const PlanView &resultView) {
-  MLIRContext *context = builder.getContext();
-  GrammarTermOp term = plan.terms[index];
-  const std::array<PlanView, 2> &views = plan.termViews[index];
-  auto [inputElementTypes, outputElementTypes] = getElementTypes(term);
-  Type inputElementType = inputElementTypes.front();
-  Type outputElementType = outputElementTypes.front();
-
-  auto kernel = builder.create<DistributedKernelOp>(
-      loc, TypeRange{getSlottedType(resultView, outputElementType)},
-      ValueRange{operand}, ValueRange(slots.slots.slots),
-      getPerValue(getViewSharding(context, argumentView, slots.slotOfDigit[0])),
-      getPerValue(getViewSharding(context, resultView, slots.slotOfDigit[1])));
-
-  OpBuilder::InsertionGuard guard(builder);
-  Type argumentType =
-      getViewType(argumentView, plan.digitExtents, inputElementType);
-  Block *body =
-      builder.createBlock(&kernel.getBody(), {}, {argumentType}, {loc});
-  Value input = convertView(builder, loc, body->getArgument(0), argumentView,
-                            views[0], plan.digitExtents, slots.slotOfDigit[0]);
-  auto termOp = builder.create<TermOp>(
-      loc,
-      TypeRange{getViewType(views[1], plan.digitExtents, outputElementType)},
-      ValueRange{input}, term.getKindAttr(),
-      getBatchedRoles(term.getRoles(), plan.batchExtents[index]),
-      term.getParamsAttr());
-  termOp->setAttr(kArgumentShardings, slots.slots.inputs);
-  termOp->setAttr(kOutputShardings, slots.slots.outputs);
-  Value output =
-      convertView(builder, loc, termOp.getOutputs().front(), views[1],
-                  resultView, plan.digitExtents, slots.slotOfDigit[1]);
-  builder.create<DistributedYieldOp>(loc, TypeRange{}, ValueRange{output});
-  return kernel;
-}
 
 // The factors of the slots a dimension of `sharding` lists, major-first.
 SmallVector<Value> getDimensionFactors(IndexedTensorShardingAttr sharding,
@@ -349,14 +159,12 @@ getEndEdges(const std::pair<TensorAssignment, TensorAssignment> &enter,
 // built on `mesh`.
 //
 // - Each term other than a relayout becomes a kernel over slots built from its
-//   assignment (assignmentToIR), holding the term as a distributed.Term.
-// - Values between kernels are global tensors in their producer's view. Each
-//   kernel converts its operand to its term's input view in its prologue
-//   (convertView), and its output in its epilogue where the next step needs
-//   another view: the last kernel's to the contract's output view, and a
-//   kernel's before a relayout run to the run's input view, which can group a
-//   dimension's atoms differently from the kernel's term's output. The first
-//   kernel takes the unit's operand in the contract's input view.
+//   assignment (assignmentToIR), holding the term as a distributed.Term
+//   (buildTermKernel).
+// - Values between kernels are global tensors in their producer's view
+//   (getUnitTerms). Each kernel converts its operand to its term's input view
+//   in its prologue, and its output in its epilogue where the next step needs
+//   another view.
 // - A run of consecutive relayouts becomes one edge collective between the
 //   kernels around it, at the run's input view, from the first relayout's input
 //   layout to the last one's output layout; none when the two agree. A
@@ -436,8 +244,8 @@ LogicalResult lowerPlan(DistributedKernelOp unit, int64_t ordinal,
                                                plan.termViews[term][1], view)));
   };
 
+  UnitTerms unitTerms = getUnitTerms(plan);
   Value current = unit.getArguments().front();
-  PlanView currentView = boundary[0];
   DistributedKernelOp producer;
   // The slots of the next kernel, when an edge into it needed them first.
   std::optional<TermSlots> nextSlots;
@@ -453,25 +261,17 @@ LogicalResult lowerPlan(DistributedKernelOp unit, int64_t ordinal,
     current = await.getValue();
   }
   for (size_t index = 0; index < numTerms;) {
-    if (!isRelayout(kinds[index])) {
-      const std::array<PlanView, 2> &views = plan.termViews[index];
+    if (const std::optional<UnitTerm> &unitTerm = unitTerms[index]) {
       TermSlots slots =
-          nextSlots ? std::move(*nextSlots)
-                    : buildTermSlots(builder, loc, meshAxes.getResults(),
-                                     plan.plan.assignments[index], views);
+          nextSlots
+              ? std::move(*nextSlots)
+              : buildTermSlots(builder, loc, meshAxes.getResults(),
+                               plan.plan.assignments[index], unitTerm->views);
       nextSlots.reset();
-      // A kernel before a relayout run yields the run's input view, at which
-      // the run's edge runs.
-      const PlanView &resultView = index + 1 == numTerms ? boundary[1]
-                                   : isRelayout(kinds[index + 1])
-                                       ? plan.termViews[index + 1][0]
-                                       : views[1];
-      producer = buildTermKernel(builder, loc, plan, index, slots, current,
-                                 currentView, resultView);
+      producer = buildTermKernel(builder, loc, *unitTerm, slots, current);
       tag(producer, index);
-      passChunk(producer, index, resultView);
+      passChunk(producer, index, unitTerm->resultView);
       current = producer.getResult(0);
-      currentView = resultView;
       ++index;
       continue;
     }
@@ -480,10 +280,8 @@ LogicalResult lowerPlan(DistributedKernelOp unit, int64_t ordinal,
     // merges into one edge.
     size_t first = index;
     size_t end = index;
-    for (; end < numTerms && isRelayout(kinds[end]); ++end)
-      assert(plan.termViews[end][0] ==
-                 (end == first ? currentView : plan.termViews[end - 1][1]) &&
-             "a relayout's input is in its producer's view");
+    while (end < numTerms && isRelayout(kinds[end]))
+      ++end;
     assert(end < numTerms && "a relayout run ends before the plan does");
     const TensorAssignment &from = plan.plan.assignments[first].inputs.front();
     const TensorAssignment &to = plan.plan.assignments[end - 1].outputs.front();
@@ -500,7 +298,6 @@ LogicalResult lowerPlan(DistributedKernelOp unit, int64_t ordinal,
       passChunk(await, first, edgeView);
       current = await.getValue();
     }
-    currentView = edgeView;
     index = end;
   }
   if (ends.leave) {
@@ -579,15 +376,15 @@ CostCache::UnitEntry sparseEntry(const Skeleton &skeleton,
   return entry;
 }
 
-// Gives each term of `entry`, a sparse unit's entry, the cut of its term in
-// `priced`, its plan priced again with pieces by the manifest. Fails, with an
-// error at `op`, when the two pricings differ in price, term count or a
-// term's kind or assignment. Both price the same plan, so a difference is a
-// pricing fault (for example a canonical atom key that prices differently
-// under another ledger's history). Without the agreement, the pieces would
-// not belong to the price the search chose the plan at.
-LogicalResult addPieces(Operation *op, CostCache::UnitEntry &entry,
-                        const lns::PricedPlan &priced) {
+// Gives each term of `entry`, a sparse unit's entry, its cut from `priced`,
+// the same plan priced again by the manifest with cuts. Fails, with an error
+// at `op`, when the two pricings differ in price, term count or a term's kind
+// or assignment. Both price the same plan, so a difference is a pricing fault
+// (for example a canonical atom key that prices differently under another
+// ledger's history), and the cuts would not belong to the plan the search
+// priced.
+LogicalResult addCuts(Operation *op, CostCache::UnitEntry &entry,
+                      const lns::PricedPlan &priced) {
   assert(entry.source == CostCache::UnitEntry::Source::Sparse &&
          entry.segmentPlan && "the sparse source's entry has a segment plan");
   auto disagree = [&] {
@@ -621,7 +418,7 @@ LogicalResult addPieces(Operation *op, CostCache::UnitEntry &entry,
 // because its terms live in its skeleton's derivation IR (PlacedSegmentPlan),
 // which dies on return. Fails, with an error at `op`, when the plan doesn't
 // fit the unit or its derivation isn't a chain, or when `record`'s entry
-// prices the plan otherwise (addPieces).
+// prices the plan otherwise (addCuts).
 //
 // A non-null `record` receives the plan priced with its pieces, as a sparse
 // entry, so that check-lowered-units can compare the unit's lowering with it.
@@ -662,13 +459,12 @@ LogicalResult manifestSegmentPlan(DistributedKernelOp unit, int64_t ordinal,
     lns::SegmentPricer pricer(query, ledger);
     FailureOr<lns::PricedPlan> priced =
         pricer.price(*derivationUnit, *skeleton, plan->layouts,
-                     lns::PathBudget{}, /*withSteps=*/true,
-                     /*withPieces=*/true);
+                     lns::PathBudget{}, lns::PlanDetail::Cuts);
     if (failed(priced))
       return failure();
     assert(!priced->refused && "a placed plan's segments are legal");
     if (record->entry) {
-      if (failed(addPieces(op, *record->entry, *priced)))
+      if (failed(addCuts(op, *record->entry, *priced)))
         return failure();
     } else
       record->entry = sparseEntry(*skeleton, *plan, std::move(*priced));

@@ -149,6 +149,34 @@ void appendDims(std::vector<int64_t> &form, const TensorAssignment &tensor) {
   }
 }
 
+// Appends `kernelView`, the view of one side of a unit term's kernel, as the
+// places its digits have in `termView`, the term's own view of that side:
+// 0 when the two agree, else 1, then per dimension its digit count and each
+// digit's place.
+void appendKernelView(std::vector<int64_t> &form, const PlanView &termView,
+                      const PlanView &kernelView) {
+  if (kernelView == termView) {
+    form.push_back(0);
+    return;
+  }
+  DenseMap<size_t, DigitPlace> placeOf;
+  for (auto [dimension, digits] : llvm::enumerate(termView))
+    for (auto [index, digit] : llvm::enumerate(digits))
+      placeOf[digit] = DigitPlace{static_cast<int64_t>(dimension),
+                                  static_cast<int64_t>(index)};
+  form.push_back(1);
+  form.push_back(kernelView.size());
+  for (ArrayRef<size_t> digits : kernelView) {
+    form.push_back(digits.size());
+    for (size_t digit : digits) {
+      assert(placeOf.count(digit) &&
+             "two views of one tensor list the same digits");
+      DigitPlace place = placeOf.lookup(digit);
+      llvm::append_range(form, ArrayRef<int64_t>{place.dimension, place.digit});
+    }
+  }
+}
+
 } // namespace
 
 LinkClasses linkClassesOf(const MeshCostParams &params, const TermMesh &mesh) {
@@ -261,7 +289,7 @@ TermDigitRoles termDigitRolesOf(const GrammarKindEntry &entry,
 AtomKey termAtomKey(KeyId key, const TermDigitRoles &digitRoles,
                     const TermAssignment &assignment,
                     const LinkClasses &linkClasses,
-                    const AtomKeyOptions &options) {
+                    const AtomKeyOptions &options, const UnitTerm *unitTerm) {
   SmallVector<const TensorAssignment *> tensors;
   for (const TensorAssignment &tensor : llvm::concat<const TensorAssignment>(
            assignment.inputs, assignment.outputs))
@@ -272,6 +300,17 @@ AtomKey termAtomKey(KeyId key, const TermDigitRoles &digitRoles,
   AtomKey atomKey;
   std::vector<int64_t> &form = atomKey.form;
   form.push_back(key);
+  // Per tensor position, whether the kernel's view of it differs from the
+  // term's: a unit term's input and output.
+  SmallVector<bool, 2> hasGlue(tensors.size(), false);
+  form.push_back(unitTerm != nullptr);
+  if (unitTerm) {
+    assert(tensors.size() == 2 && "a unit's term has one input and one output");
+    appendKernelView(form, unitTerm->views[0], unitTerm->argumentView);
+    appendKernelView(form, unitTerm->views[1], unitTerm->resultView);
+    hasGlue = {unitTerm->argumentView != unitTerm->views[0],
+               unitTerm->resultView != unitTerm->views[1]};
+  }
   form.push_back(tensors.size());
   for (const TensorAssignment *tensor : tensors) {
     appendDims(form, *tensor);
@@ -327,7 +366,8 @@ AtomKey termAtomKey(KeyId key, const TermDigitRoles &digitRoles,
           continue;
         DigitRole role = digitRoles[position][dimension][digit];
         bool isBatch = role == DigitRole::Batch;
-        if (isBatch && reduces(options.batchLabels))
+        bool namesHolder = isBatch && !reduces(options.batchLabels);
+        if (isBatch && !namesHolder && !hasGlue[position])
           continue;
         int64_t extent = tensor->dims[dimension][digit];
         llvm::append_range(form,
@@ -335,7 +375,7 @@ AtomKey termAtomKey(KeyId key, const TermDigitRoles &digitRoles,
                                              static_cast<int64_t>(dimension),
                                              static_cast<int64_t>(digit),
                                              extent, labelOf(*holder)});
-        if (!reduces(options.sameAxis) || isBatch) {
+        if (!reduces(options.sameAxis) || namesHolder) {
           form.push_back(*holder);
         } else if (role == DigitRole::CommunicatingRole) {
           form.push_back(-2);

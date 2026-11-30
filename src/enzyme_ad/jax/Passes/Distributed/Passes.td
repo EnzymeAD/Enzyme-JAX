@@ -491,9 +491,9 @@ def ManifestUnitsPass
       digit of the term's assignment (assignmentToIR) and whose body holds the
       term as a distributed.Term, beside reshape and transpose glue that
       converts the kernel's operand from its producer's view and, in the last
-      kernel, its result to the unit's output view. The unit's price, made of
-      its terms alone, leaves that glue out; the term kernel's own price
-      includes it;
+      kernel, its result to the unit's output view. The unit's price for
+      the term is this kernel's price, glue included
+      (KernelCostQuery::priceUnitTerm);
     - each run of consecutive relayouts becomes one edge collective between
       the kernels around it, or nothing when its two layouts agree;
     - each end relayout that moves something (a free slice included) becomes
@@ -597,7 +597,7 @@ def PerDeviceLoweringPass
     Statistic<"numGlueTransposes", "glue-transposes",
               "Transposes among the glue ops around the terms of term kernels">,
     Statistic<"numPricedTermTransposes", "priced-term-transposes",
-              "Transposes in the runs of term kernels' terms emitted without their glue, as a unit's terms are priced">,
+              "Transposes in the runs of term kernels' terms emitted without their glue, as a unit's terms' own cuts record them">,
     Statistic<"numLoweredTermTransposes", "lowered-term-transposes",
               "Transposes in the run and glue kernels the term kernels became, after glue folded into the runs next to it">
   ];
@@ -700,8 +700,9 @@ def PerDeviceLoweringPass
 
     check-lowered-units compares each term kernel this pass lowered, tagged
     by distributed-manifest-units (distributed.derivation_term), with the
-    term of the priced entry its unit was manifested from, before merging and
-    fusion can change it:
+    cut of that term alone, without its kernel's glue
+    (CostCache::UnitEntry::Term::cut), in the priced entry its unit was
+    manifested from, before merging and fusion can change it:
     - the term's assignment, read from the IR, prints as the entry's;
     - the term's lowered pieces (its run kernels, collectives and
       communication ops, glue excluded) are, in order, of the entry's kinds
@@ -1141,7 +1142,7 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"unitBudgetDoublings", "unit-budget-doublings", "int", "1", "unit-plans=sparse: a unit's byte budget per device is its unreplicated tile times 2^r, a stand-in for a device's capacity, floored at what the unit is handed and widened until its deriver has a plan (Main/info.json's lns.units.widened counts the doublings); below 0 every unit refuses and the plan is infeasible. Within -62 to 62. Untuned. Default: 1">,
     Option<"forcePartKeyFault", "force-part-key-fault", "std::string", "\"\"", "Debug only, for tests of how a part-cache difference fails the search: 'kernel' or 'edge' leaves the key axis of highest index out of the key of every kernel's or every edge's core, so that a hit may be stale. It needs a comparison of cores with fresh reads, else it is an error: part-cache=check, which compares every hit, or part-cache=on or positional with a candidate log (set-distributed-logging), memory-check or check-parts, whose detail reads compare each record's cores. Default: none">,
     Option<"forcePricingFault", "force-pricing-fault", "std::string", "\"\"", "Debug only, for tests of how a pricing fault fails the search. Under unit-plans=sparse: forces every comparison of one pricing check to disagree, as if the pricing were wrong: 'atom-key' (the derivers' atom ledgers, with atom-key=check also given) or 'sparse-reprice' (a unit's archived plan priced again against its archived price). A suffix '@start', '@candidate' or '@estimate' confines it to the start bindings' assignments, the candidates' parts or the gain estimates; a comparison made and memoized in an earlier phase is not made again, so a confined check reaches only the comparisons first made in its phase. A check that can never fire is an error: its plans or mode not given, or a phase the search's other options leave without unit prices ('@start' under binding-start=first-fit, '@estimate' without an opportunity destroy, a greedy or regret repair). Any fault fails the search. Default: empty (none)">,
-    Option<"checkParts", "check-parts", "std::string", "\"\"", "Debug check of the search's pricing: for the first N plans evaluated with a feasible record ('all' for every one; empty for none), at each one's record binding, compares the parts the plan was priced from (each kernel's slots and assignment, each edge collective's layouts and normal form) with the same parts read from the plan's IR with its decisions applied and its units manifested. The two readings price through the same cache, so prices are not checked independently. A unit's term kernel that holds only its term must also cost the term's price, within 1e-6 relative (lns::pricesAgree), since under atom keys that price may come from another placement's kernel. A difference fails the search. Units are manifested as the winner's lowering manifests them (unit-plans, unit-budget-doublings); under unit-plans=sparse each checked plan's unit plans are kept in the cost cache for this, as the answer's are, and a unit's relayouts are compared by whether they move something and their cost, not their layouts. A plan whose units the manifest doesn't lower yet (it reports 'not yet implemented', as for a sparse plan that isn't a chain) can't be checked: it draws a warning and stays a candidate. The readings comparison is the hard check; the check also lowers the plan up to and including kernel inlining, sums its kernels' distributed.latency and its collectives' planCollective durations, and remarks the leaf's sums against them with their deltas. The sum delta is only remarked, since the lowering can legitimately change the program the leaf prices: FuseCollectives (which can merge chains), MergeAdjacentTrivialKernels and a boundary chain sunk into its consumer (which can duplicate it). Default: empty">
+    Option<"checkParts", "check-parts", "std::string", "\"\"", "Debug check of the search's pricing: for the first N plans evaluated with a feasible record ('all' for every one; empty for none), at each one's record binding, compares the parts the plan was priced from (each kernel's slots and assignment, each edge collective's layouts and normal form) with the same parts read from the plan's IR with its decisions applied and its units manifested. The two readings price through the same cache, so prices are not checked independently. A unit's term kernel must also cost the term's price, which is that kernel's with its glue, within 1e-6 relative (lns::pricesAgree), since under atom keys that price may come from another placement's kernel. A difference fails the search. Units are manifested as the winner's lowering manifests them (unit-plans, unit-budget-doublings); under unit-plans=sparse each checked plan's unit plans are kept in the cost cache for this, as the answer's are, and a unit's relayouts are compared by whether they move something and their cost, not their layouts. A plan whose units the manifest doesn't lower yet (it reports 'not yet implemented', as for a sparse plan that isn't a chain) can't be checked: it draws a warning and stays a candidate. The readings comparison is the hard check; the check also lowers the plan up to and including kernel inlining, sums its kernels' distributed.latency and its collectives' planCollective durations, and remarks the leaf's sums against them with their deltas. The sum delta is only remarked, since the lowering can legitimately change the program the leaf prices: FuseCollectives (which can merge chains), MergeAdjacentTrivialKernels and a boundary chain sunk into its consumer (which can duplicate it). Default: empty">
   ];
 }
 
@@ -1831,13 +1832,15 @@ def PrintGeneralPlansPass
 
     with each part as print-parts prints it (printPart). `holdings` may hold
     several plans separated by `|`: they share the derivation, and each
-    plan's lines follow a `plan <i>` line, in order. Terms are priced as
-    KernelCostQuery::priceTerms prices a unit's: a relayout by the collective
-    between its layouts (relayoutForm), planned and priced at the mesh's cost
-    parameters (priceForm); any other term by priceKindTerm, through its
-    lowering: a local lowering is one kernel module annotated by the cost
-    backend, and a lowering that communicates is cut at its collectives, each
-    priced by priceForm and each local run between them a kernel module.
+    plan's lines follow a `plan <i>` line, in order. A relayout is priced by
+    the collective between its layouts (relayoutForm), planned and priced at
+    the mesh's cost parameters (priceForm); any other term alone by
+    priceKindTerm, through its lowering: a local lowering is one kernel module
+    annotated by the cost backend, and a lowering that communicates is cut at
+    its collectives, each priced by priceForm and each local run between them
+    a kernel module. A unit's price adds each term's kernel's glue
+    (KernelCostQuery::priceUnitTerm), which a general plan, having no
+    contract, doesn't have.
     The parts listed are the kind's (partsOf). With `dump-kernel-modules-to`,
     each kernel module a term is priced by is written there. A term whose base
     case doesn't admit its assignment is refused and the others are still

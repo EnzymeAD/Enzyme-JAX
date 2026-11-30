@@ -9,8 +9,11 @@
 
 // pieces_alone: a communicating term's pieces follow their reads and, alone, add up to its price.
 // A sort of 4 with its top digit on the mesh digit, whose plan swaps over the
-// held digit:
-// - the swap's all-gather waits on an earlier event (`after` an index);
+// held digit. The swap's pieces are its kernel's:
+// - the glue before the swap, a reshape that can't fold into a run since the
+//   swap starts with its gather, is a kernel piece of its own, which waits on
+//   the term before;
+// - the swap's all-gather waits on that piece (`after` its index);
 // - the parity of the device's coordinate, a piece of its own, reads nothing;
 // - the kernel keeping one of the gathered pair reads a communication event,
 //   the gather's last step, and the parity;
@@ -18,9 +21,10 @@
 // The events' own times add up to the term's price; the rollout's time is
 // left unchecked, since the parity overlaps the gather.
 // CHECK-LABEL: remark: events{{$}}
-// CHECK: all-gather step [[STEP:[0-9]+]] term [[SWAP:[0-9]+]] piece 0 chain 0 {{.*}} after {{[0-9]+}} carries []{{$}}
-// CHECK: event [[PARITY:[0-9]+]]: kernel step [[STEP]] term [[SWAP]] piece 1 {{.*}} inputs [] carries []{{$}}
-// CHECK: kernel step [[STEP]] term [[SWAP]] piece 2 {{.*}} inputs {{\[}}[[READ:[0-9]+]] [[PARITY]]{{\]}} carries []{{$}}
+// CHECK: event [[GLUE:[0-9]+]]: kernel step [[STEP:[0-9]+]] term [[SWAP:[0-9]+]] piece 0 {{.*}} inputs {{\[}}{{[0-9]+}}{{\]}} carries []{{$}}
+// CHECK-NEXT: all-gather step [[STEP]] term [[SWAP]] piece 1 chain 0 {{.*}} after [[GLUE]] carries []{{$}}
+// CHECK: event [[PARITY:[0-9]+]]: kernel step [[STEP]] term [[SWAP]] piece 2 {{.*}} inputs [] carries []{{$}}
+// CHECK: kernel step [[STEP]] term [[SWAP]] piece 3 {{.*}} inputs {{\[}}[[READ:[0-9]+]] [[PARITY]]{{\]}} carries []{{$}}
 // CHECK: remark: events match the sum of parts
 // CHECK: remark: rollout time
 // CHECK: {{^}}  event [[READ]]: start

@@ -20,6 +20,22 @@ struct PathBudget {
   std::optional<size_t> maxReplicated;
 };
 
+// What SegmentPricer::price records of a plan's terms beside their latencies,
+// each level adding to the one before.
+enum class PlanDetail {
+  // Latencies alone.
+  Prices,
+  // Each term's assignment, placement and reads, and a relayout's
+  // collective's steps.
+  Steps,
+  // A kind term's pieces, which the rollout's events read
+  // (CostCache::UnitEntry::Term::pieces).
+  Pieces,
+  // A kind term's own cut, which check-lowered-units reads
+  // (CostCache::UnitEntry::Term::cut).
+  Cuts,
+};
+
 // A segment plan priced exactly. Nanoseconds.
 struct PricedPlan {
   // Whether a segment is illegal (SegmentPricer::legal), and why; nothing else
@@ -68,13 +84,22 @@ inline constexpr double kSoftBudgetPenalty = 1e12;
 // relayouts between the holdings of their two sides, and its ends' relayouts
 // (endAssignments).
 //
+// A term's price is its kernel's, as the manifest builds it for a plan of the
+// skeleton, glue included (getUnitTerms, KernelCostQuery::priceUnitTerm), so
+// two plans that differ only in the views between their terms differ in
+// price. The manifest lowers only a chain of one-input, one-output terms
+// (placeSegmentPlan); the terms of any other skeleton have no kernels and are
+// priced alone (KernelCostQuery::priceKindTerm).
+//
 // The estimate of an atom the ledger knows is its price. Otherwise:
 // - a term costs its all-local price (the same assignment holding nothing,
-//   itself a ledger atom, so the only lowering an estimate may do) over the
-//   product of the extents of the mesh digits holding any of its tensors,
-//   plus, if it holds communicating digits (termDigitRolesOf), one launch and
-//   per such digit its axis's round latency and the term's smallest local
-//   tile over the axis's bandwidth;
+//   priced alone, itself a ledger atom, so the only lowering an estimate may
+//   do) over the product of the extents of the mesh digits holding any of its
+//   tensors, plus, if it holds communicating digits (termDigitRolesOf), one
+//   launch and per such digit its axis's round latency and the term's
+//   smallest local tile over the axis's bandwidth. The kernel's glue is left
+//   out: its transposes add to the price, so an estimate without them leans
+//   low;
 // - a relayout costs, if it has paying mesh digits (holding a digit on its
 //   input that its output doesn't hold there), one launch, plus per paying
 //   digit its axis's round latency and half the input's local tile over the
@@ -124,17 +149,14 @@ public:
                       const PathBudget &budget);
 
   // The exact price of `layouts`, one per segment, entering every atom it
-  // meets into the ledger. Refused when a segment is illegal. With `withSteps`
-  // each term also carries its assignment, placement and reads, and a
-  // relayout its collective's steps; with `withPieces` as well, a kind term
-  // carries its cut at its own assignment (KernelCostQuery::termCut).
-  // Fails, with errors emitted, when an atom can't be priced or a ledger check
-  // differs (the difference is the error).
+  // meets into the ledger. Refused when a segment is illegal. Each term
+  // carries what `detail` asks for. Fails, with errors emitted, when an atom
+  // can't be priced or a ledger check differs (the difference is the error).
   FailureOr<PricedPlan> price(const DerivationUnit &unit,
                               const Skeleton &skeleton,
                               ArrayRef<JointLayout> layouts,
-                              const PathBudget &budget, bool withSteps,
-                              bool withPieces = false);
+                              const PathBudget &budget,
+                              PlanDetail detail = PlanDetail::Prices);
 
   // The estimate of `layouts` (see the class comment), ignoring the budget;
   // inf when a segment names a star twice or a term doesn't admit its
@@ -170,12 +192,19 @@ private:
   struct SegmentFacts;
   struct Atom;
 
-  SkeletonState &stateOf(const Skeleton &skeleton);
+  // `skeleton`'s state, built on first use from `unit`, any unit the
+  // skeleton serves: they share the contract's digits, and with them the
+  // unit terms.
+  SkeletonState &stateOf(const DerivationUnit &unit, const Skeleton &skeleton);
   // `joint`'s legality facts at `segment`, memoized per skeleton.
   const SegmentFacts &factsOf(const DerivationUnit &unit,
                               const Skeleton &skeleton, unsigned segment,
                               const JointLayout &joint);
 
+  // The atom of non-relayout term `term` of `state`'s skeleton at
+  // `assignment`, priced through its kernel when it has one.
+  Atom termAtom(SkeletonState &state, unsigned term,
+                const TermAssignment &assignment);
   // The atoms of a plan's items, each laid out at `layouts` (which needs to
   // set only the segments the item's tensors are in).
   Atom handoffAtom(const DerivationUnit &unit, const Skeleton &skeleton,
@@ -207,6 +236,11 @@ private:
   // hold other values.
   FailureOr<std::shared_ptr<const CostCache::UnitEntry::Cut>>
   cutOf(const Atom &atom, const std::string &assignment);
+  // The pieces of `atom`, a kind term, as cutOf: its kernel's
+  // (KernelCost::pieces, null for a kernel of one module), or for a term
+  // priced alone its own cut.
+  FailureOr<std::shared_ptr<const CostCache::UnitEntry::Cut>>
+  piecesOf(const Atom &atom, const std::string &assignment);
 
   KernelCostQuery &query;
   AtomLedger &ledger;
