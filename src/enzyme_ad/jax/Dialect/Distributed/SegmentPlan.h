@@ -97,7 +97,7 @@ struct SegmentGraph {
   // that share a term merged. Each has at least two terms.
   SmallVector<SmallVector<unsigned>> tieClasses;
   // Per plan digit, the lowest plan digit of its lineage class: digits a
-  // term's paired dimensions join (a relayout pairs every dimension). Read
+  // term's aligned dimensions join (a relayout aligns every dimension). Read
   // only to propose plans; legality and price don't depend on it.
   SmallVector<PlanDigit> lineage;
 

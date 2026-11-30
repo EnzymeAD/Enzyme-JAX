@@ -198,7 +198,8 @@ func.func @negative_chunk_carried_by_none(%arg: !distributed.tensor<f32>) -> !di
 // -----
 
 // A dft's transformed digit is Localize: every output element reads every
-// input element along it.
+// input element along it. The dft's alignedDimensions pair that dimension,
+// but chunking reads only pairedDimensions, so it is still refused.
 !a4 = !distributed.logical_mesh_axis<4>
 !f4 = !axis.axis_factor<!a4, 4, 1>
 !a8 = !distributed.logical_mesh_axis<8>

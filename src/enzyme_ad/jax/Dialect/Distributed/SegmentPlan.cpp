@@ -433,9 +433,10 @@ void pairTiedDigits(const GeneralPlan &plan,
   }
 }
 
-// Plan digits a term pairs, each with the lowest of its class: a relayout's
-// dimensions in order, any other term's pairedDimensions. Two paired
-// dimensions join their digits where alignExtents cuts them one to one.
+// Plan digits a term aligns, each with the lowest of its class: a relayout's
+// dimensions in order, any other term's aligned dimensions
+// (alignedDimensionsOf). Two aligned dimensions join their digits where
+// alignExtents cuts them one to one.
 SmallVector<PlanDigit> readLineage(const GeneralPlan &plan) {
   const PlanDigits &digits = plan.digits;
   DisjointSets lineage(digits.extents.size());
@@ -462,9 +463,9 @@ SmallVector<PlanDigit> readLineage(const GeneralPlan &plan) {
       continue;
     }
     const GrammarKindEntry *entry = registry.lookup(term.getKind());
-    if (!entry || !entry->pairedDimensions)
+    if (!entry)
       continue;
-    for (auto [input, output] : entry->pairedDimensions(term.getRoles()))
+    for (auto [input, output] : alignedDimensionsOf(*entry, term.getRoles()))
       join(roleDims[0][input], roleDims[1][output]);
   }
   return llvm::map_to_vector(llvm::seq<size_t>(0, digits.extents.size()),

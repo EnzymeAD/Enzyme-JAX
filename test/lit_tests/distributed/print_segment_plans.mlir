@@ -18,6 +18,15 @@
 // DESCRIBE-NEXT: end input 0 = tensor 0: segment 0 contract [0.1 0.2]
 // DESCRIBE-NEXT: end output 0 = tensor 7: segment 2 contract [0.4 0.3]
 // DESCRIBE-NOT: {{^ *tie }}
+// Lineage follows each digit through the dfts too, whose transformed dimension
+// keeps its digits in place (alignedDimensions), so each class spans all three
+// runs rather than stopping at a dft.
+// DESCRIBE: lineage [d0 d4 d5]
+// DESCRIBE-NEXT: lineage [d1 d3 d6 d8]
+// DESCRIBE-NEXT: lineage [d2 d7 d9 d17]
+// DESCRIBE-NEXT: lineage [d10 d12 d13 d15]
+// DESCRIBE-NEXT: lineage [d11 d14 d16 d21]
+// DESCRIBE-NEXT: lineage [d18 d19 d20 d22]
 
 // The flat plan 1:1,2;3:0,3;6:1,2 as a segment plan, and its text form fed
 // back as `plan`: both print the same text and the holdings

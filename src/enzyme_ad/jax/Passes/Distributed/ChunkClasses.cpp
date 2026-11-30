@@ -316,7 +316,9 @@ admittedChunkRejection(const ChunkedTerm &term, const GrammarKindEntry &entry,
 
 // Per plan digit of a fixed plan, the lowest plan digit of its lineage
 // class: the digits that a relayout's dimensions, or another term's paired
-// dimensions, place at the same stride with the same extent.
+// dimensions, place at the same stride with the same extent. Only paired
+// dimensions are used (not alignedDimensions), so a chunk class never follows
+// a digit through a dft's transform, which mixes its elements.
 SmallVector<unsigned> fixedPlanLineage(const MaterializedPlan &plan) {
   SmallVector<unsigned> parent(plan.digitExtents.size());
   std::iota(parent.begin(), parent.end(), 0);

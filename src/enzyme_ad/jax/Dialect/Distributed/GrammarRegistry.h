@@ -577,6 +577,9 @@ struct GrammarKindEntry {
   // dft's transformed dimension takes its digits through the transform in
   // place. Each dimension is in at most one pair, and paired dimensions have
   // equal extent. Null means pairedDimensions, which these extend.
+  // These are for lineage and layout structure, never chunk independence:
+  // a chunk along a dft's transformed dimension would split elements the
+  // transform mixes, so chunking reads pairedDimensions.
   std::function<SmallVector<std::pair<int64_t, int64_t>>(
       OperatorAxesAttr roles)>
       alignedDimensions;
