@@ -222,8 +222,9 @@ func.func @custom_rule_single_use_resized(%a: tensor<8x4xf32>) -> tensor<8xf32> 
 
 // -----
 
-// negative_convolution_unit_window: a size-1 kernel window dimension already
-// matches its size-1 factor (m), which keeps its place and signature.
+// A size-1 kernel window dimension already matches its size-1 factor (m),
+// which is not resized. The spatial factor (j) is parallel, since each output
+// position reads only its own input position.
 // CHECK: remark: grammar sdy.stablehlo.convolution axes #distributed.operator_axes<([i, j, k], [m, k, l])->([i, j, l]) {i=1, j=8, k=4, l=2, m=1}> signature [parallel, parallel, reduce(add), parallel, parallel]
 func.func @negative_convolution_unit_window(%a: tensor<1x8x4xf32>, %k: tensor<1x4x2xf32>) -> tensor<1x8x2xf32> {
   %0 = stablehlo.convolution(%a, %k) dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f], window = {} {batch_group_count = 1 : i64, feature_group_count = 1 : i64} : (tensor<1x8x4xf32>, tensor<1x4x2xf32>) -> tensor<1x8x2xf32>
