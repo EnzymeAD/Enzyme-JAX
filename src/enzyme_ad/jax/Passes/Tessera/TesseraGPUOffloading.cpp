@@ -60,37 +60,46 @@ struct TesseraGPUOffloadingPass
             appendRegion(rewriter, guard.getElseRegion(), next.getElseRegion());
         }
 
-        static void insertDeviceOps(SmallVector<GuardOp> &guards) {
-            for (GuardOp guard : guards) {
-                // find the tessera.calls in the then regions
-                Region &thenRegion = guard.getThenRegion();
-                for (Block &b : thenRegion) {
-                    for (Operation &op : b) {
-                        if (auto call = dyn_cast<tessera::CallOp>(op)) {
-                            auto module = call->getParentOfType<ModuleOp>();
-                            auto calleeAttr = call.getCalleeAttr();
-                            if (!calleeAttr)
-                                return failure();
+        static void insertCopies(RewriterBase &rewriter, CallOp call) {
+            auto calleeAttr = call.getCalleeAttr();
+            if (!calleeAttr)
+                return;
+            ModuleOp module = call->getParentOfType<ModuleOp>();
+            auto callee = SymbolTable::lookupSymbolIn(module, calleeAttr);
+            auto define = dyn_cast_or_null<tessera::DefineOp>(callee);
+            auto name = define->getAttrOfType<StringAttr>("tessera.original_name");
+            if (!name)
+                return;
+            Location loc = call.getLoc();
+            Type i32 = rewriter.getI32Type();
+            SmallVector<Value> host(call.getOperands());
+            SmallVector<Type> sizeTypes{i32};
+            llvm::append_range(sizeTypes, call.getOperandTypes());
 
-                            auto callee = SymbolTable::lookupSymbolIn(module, calleeAttr);
-                            auto defineOp = dyn_cast_or_null<tessera::DefineOp>(callee);
-                            // TODO: finish this part
-                            for (unsigned int i = 0; i < defineOp.getNumArguments(); i++) {
-                                if (isDevArg(i)) {
-                                    unsigned callIdx = getCallOperandForArg(i);
-                                    // auto toDeviceOp = tessera::ToDeviceOp::create(
-                                    //     call->getOperand(callIdx), 
+            for (unsigned i = 0, e = host.size(); i < e; ++i) {
+                std::optional<ArgDirection> dir = define.getDevMode(i);
+                if (!dir)
+                    continue;
+                rewriter.setInsertionPoint(call);
+                FailureOr<LLVM::LLVMFuncOp> sizeFn = LLVM::lookupOrCreateFn(
+                    rewriter, call->getParentOfType<ModuleOp>(),
+                    (name.getValue() + "_bytes").str(), sizeTypes, rewriter.getI64Type());
+                SmallVector<Value> sizeArgs{LLVM::ConstantOp::create(
+                    rewriter, loc, i32, rewriter.getI32IntegerAttr(i))};
+                llvm::append_range(sizeArgs, host);
+                Value bytes =
+                    LLVM::CallOp::create(rewriter, loc, *sizeFn, sizeArgs).getResult();
+                Value dev =
+                    ToDeviceOp::create(rewriter, loc, host[i].getType(), host[i], bytes);
+                rewriter.modifyOpInPlace(call, [&] { call->setOperand(i, dev); });
 
-                                    // )
-                                    call->setOperand(callIdx, dev)
-                                }
-                            }
-                        }
-                    }
+                rewriter.setInsertionPointAfter(call);
+                if (*dir != ArgDirection::in) {
+                    FromDeviceOp from = FromDeviceOp::create(rewriter, loc, host[i], dev, bytes);
+                    rewriter.setInsertionPointAfter(from);
                 }
-                // look at each of the targets/tessera.defines ops?
 
-                // collect all of the parameters that were marked (all of the parameters that need to be loaded in, and all that needs to be brought back to the host)
+                FreeDeviceOp::create(rewriter, loc, dev);
             }
         }
 
@@ -130,7 +139,17 @@ struct TesseraGPUOffloadingPass
                 rewriter.eraseOp(op);
             guards.clear();
             getOperation()->walk([&](GuardOp guard) { guards.push_back(guard); });
-            insertDeviceOps(guards);
+            for (GuardOp guard : guards) {
+                // find the tessera.calls in the then regions
+                Region &thenRegion = guard.getThenRegion();
+                for (Block &b : thenRegion) {
+                    for (Operation &op : b) {
+                        if (auto call = dyn_cast<tessera::CallOp>(op)) {
+                            insertCopies(rewriter, call);
+                        }
+                    }
+                }
+            }
         }
     };
 }
