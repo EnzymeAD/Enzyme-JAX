@@ -217,6 +217,7 @@ struct PrintSparseDerivationPass
            << work.estimateViolations << " min-sum checks " << work.minSumChecks
            << " seeds refused " << work.seedsRefused
            << " witnesses untranslated " << work.witnessesUntranslated
+           << " contracts unkeyed " << work.contractsUnkeyed
            << " moves refused " << work.movesRefused;
   }
 

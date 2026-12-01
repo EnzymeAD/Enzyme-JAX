@@ -2664,6 +2664,7 @@ def PrintSparseDerivationPass
           relayout sizes <n> table entries <n> min-sum calls <n>
           guard trips <n> fallbacks <n> exact stops <n> estimate violations <n>
           min-sum checks <n> seeds refused <n> witnesses untranslated <n>
+          contracts unkeyed <n> moves refused <n>
         re-price agrees
 
     - `mask key` is the canonical key answers are memoized under; a unit

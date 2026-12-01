@@ -376,3 +376,111 @@ func.func @scan_skeletons_shared_across_holdings(%x: tensor<1x1xf32>) -> (tensor
   return %ya, %yb : tensor<1x1xf32>, tensor<1x1xf32>
 }
 }
+
+// -----
+
+// A scan of 15 that reads 5*3 and writes 3*5, all unheld, offers the
+// one-term plan, though its boundaries refine no key for frontier seeds.
+// CHECK: :[[@LINE+23]]:{{[0-9]+}}: remark: sparse derivation: unit 0
+// CHECK: skeleton {{[0-9]+}}: base{{$}}
+// CHECK: contracts unkeyed {{[1-9][0-9]*}}
+// CHECK: re-price agrees
+
+!p0 = !distributed.physical_comm_axis<2, 2>
+!p1 = !distributed.physical_comm_axis<2, 1>
+module {
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!p0, !p1]
+func.func @scan_unheld_orders_differ_across_boundaries(%x: tensor<1x1xf32>) -> tensor<1x1xf32> {
+  %l0 = distributed.DeviceLocalAxis 5 : <5>
+  %f0 = axis.factor %l0 : !distributed.device_local_axis<5><5, 1>
+  %s0 = axis.product (%f0 : !axis.axis_factor<!distributed.device_local_axis<5>, 5, 1>)
+  %l1 = distributed.DeviceLocalAxis 3 : <3>
+  %f1 = axis.factor %l1 : !distributed.device_local_axis<3><3, 1>
+  %s1 = axis.product (%f1 : !axis.axis_factor<!distributed.device_local_axis<3>, 3, 1>)
+  %l2 = distributed.DeviceLocalAxis 2 : <2>
+  %f2 = axis.factor %l2 : !distributed.device_local_axis<2><2, 1>
+  %s2 = axis.product (%f2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %y = distributed.DistributedKernel (%x : tensor<1x1xf32>) <[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[1, 0], [2]] : unreduced_axes = []>]>
+    axes (%s0 : !axis.factor_group<5>, %s1 : !axis.factor_group<3>, %s2 : !axis.factor_group<2>) {
+  ^bb0(%arg: tensor<15x2xf32>):
+    %t = distributed.Term "scan"(%arg) roles <([i, j])->([i, j]) {i=15, j=2}> params {monoid = "affine"} {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1, 0], [2]] : unreduced_axes = []>]>} : (tensor<15x2xf32>) -> tensor<15x2xf32>
+    distributed.DistributedYield (%t : tensor<15x2xf32>)
+  } {distributed.derivation_unit}
+  return %y : tensor<1x1xf32>
+}
+}
+
+// -----
+
+// A scan of 6 that reads 3*2 with the 2 held and writes 3*2 unheld holds one
+// axis by different mesh digits, so it has no string on its key: it is
+// derived from its rule seeds and still gets an answer.
+// CHECK: :[[@LINE+29]]:{{[0-9]+}}: remark: sparse derivation: unit 0
+// CHECK: answer: {{.*}} price
+// CHECK: contracts unkeyed {{[1-9][0-9]*}}
+// CHECK: re-price agrees
+
+!p0 = !distributed.physical_comm_axis<2, 2>
+!p1 = !distributed.physical_comm_axis<2, 1>
+module {
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!p0, !p1]
+func.func @scan_held_and_unheld_cuts_differ(%x: tensor<1x1xf32>) -> tensor<1x1xf32> {
+  %mesh:2 = distributed.GetPhysicalMeshAxes @mesh : !p0, !p1
+  %l0 = distributed.DeviceLocalAxis 3 : <3>
+  %f0 = axis.factor %l0 : !distributed.device_local_axis<3><3, 1>
+  %s0 = axis.product (%f0 : !axis.axis_factor<!distributed.device_local_axis<3>, 3, 1>)
+  %f1 = axis.factor %mesh#0 : !distributed.physical_comm_axis<2, 2><2, 1>
+  %s1 = axis.product (%f1 : !axis.axis_factor<!distributed.physical_comm_axis<2, 2>, 2, 1>)
+  %l2 = distributed.DeviceLocalAxis 2 : <2>
+  %f2 = axis.factor %l2 : !distributed.device_local_axis<2><2, 1>
+  %s2 = axis.product (%f2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %l3 = distributed.DeviceLocalAxis 3 : <3>
+  %f3 = axis.factor %l3 : !distributed.device_local_axis<3><3, 1>
+  %s3 = axis.product (%f3 : !axis.axis_factor<!distributed.device_local_axis<3>, 3, 1>)
+  %l4 = distributed.DeviceLocalAxis 2 : <2>
+  %f4 = axis.factor %l4 : !distributed.device_local_axis<2><2, 1>
+  %s4 = axis.product (%f4 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %y = distributed.DistributedKernel (%x : tensor<1x1xf32>) <[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[3, 4], [2]] : unreduced_axes = []>]>
+    axes (%s0 : !axis.factor_group<3>, %s1 : !axis.factor_group<2>, %s2 : !axis.factor_group<2>, %s3 : !axis.factor_group<3>, %s4 : !axis.factor_group<2>) {
+  ^bb0(%arg: tensor<6x2xf32>):
+    %t = distributed.Term "scan"(%arg) roles <([i, j])->([i, j]) {i=6, j=2}> params {monoid = "affine"} {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[3, 4], [2]] : unreduced_axes = []>]>} : (tensor<6x2xf32>) -> tensor<6x2xf32>
+    distributed.DistributedYield (%t : tensor<6x2xf32>)
+  } {distributed.derivation_unit}
+  return %y : tensor<1x1xf32>
+}
+}
+
+// -----
+
+// A scan over operator axes of 5 then 3 whose unheld contract digits are
+// cut 3*5 offers the one-term plan, recut across the axes' border.
+// CHECK: :[[@LINE+22]]:{{[0-9]+}}: remark: sparse derivation: unit 0
+// CHECK: skeleton {{[0-9]+}}: base{{$}}
+// CHECK: re-price agrees
+
+!p0 = !distributed.physical_comm_axis<2, 2>
+!p1 = !distributed.physical_comm_axis<2, 1>
+module {
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!p0, !p1]
+func.func @scan_unheld_digits_recut_across_axes(%x: tensor<1x1xf32>) -> tensor<1x1xf32> {
+  %l0 = distributed.DeviceLocalAxis 3 : <3>
+  %f0 = axis.factor %l0 : !distributed.device_local_axis<3><3, 1>
+  %s0 = axis.product (%f0 : !axis.axis_factor<!distributed.device_local_axis<3>, 3, 1>)
+  %l1 = distributed.DeviceLocalAxis 5 : <5>
+  %f1 = axis.factor %l1 : !distributed.device_local_axis<5><5, 1>
+  %s1 = axis.product (%f1 : !axis.axis_factor<!distributed.device_local_axis<5>, 5, 1>)
+  %l2 = distributed.DeviceLocalAxis 2 : <2>
+  %f2 = axis.factor %l2 : !distributed.device_local_axis<2><2, 1>
+  %s2 = axis.product (%f2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %y = distributed.DistributedKernel (%x : tensor<1x1xf32>) <[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>
+    axes (%s0 : !axis.factor_group<3>, %s1 : !axis.factor_group<5>, %s2 : !axis.factor_group<2>) {
+  ^bb0(%arg: tensor<15x2xf32>):
+    %t = distributed.Term "scan"(%arg) roles <([i j, k])->([i j, k]) {i=5, j=3, k=2}> params {monoid = "affine"} {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>} : (tensor<15x2xf32>) -> tensor<15x2xf32>
+    distributed.DistributedYield (%t : tensor<15x2xf32>)
+  } {distributed.derivation_unit}
+  return %y : tensor<1x1xf32>
+}
+}

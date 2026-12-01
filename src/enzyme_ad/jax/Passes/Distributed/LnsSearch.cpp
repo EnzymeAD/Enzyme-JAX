@@ -246,6 +246,7 @@ llvm::json::Object sparseQueryStatsToJson(const SparseQueryStats &stats) {
            {"estimate_violations", count(work.estimateViolations)},
            {"seeds_refused", count(work.seedsRefused)},
            {"witnesses_untranslated", count(work.witnessesUntranslated)},
+           {"contracts_unkeyed", count(work.contractsUnkeyed)},
            {"moves_refused", count(work.movesRefused)}}}};
 }
 

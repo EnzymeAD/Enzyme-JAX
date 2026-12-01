@@ -79,3 +79,39 @@ func.func @fft_batch_cut_differently(%x: tensor<1x1xcomplex<f32>>) -> tensor<1x1
   } {distributed.derivation_unit}
   return %y : tensor<1x1xcomplex<f32>>
 }
+
+// -----
+
+// A scan of 6 that reads 3*2 with the 2 held and writes 3*2 unheld holds one
+// axis by different mesh digits, which a fixed plan can't read on its key.
+!p0 = !distributed.physical_comm_axis<2, 2>
+!p1 = !distributed.physical_comm_axis<2, 1>
+module {
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!p0, !p1]
+func.func @scan_held_and_unheld_cuts_differ(%x: tensor<1x1xf32>) -> tensor<1x1xf32> {
+  %mesh:2 = distributed.GetPhysicalMeshAxes @mesh : !p0, !p1
+  %l0 = distributed.DeviceLocalAxis 3 : <3>
+  %f0 = axis.factor %l0 : !distributed.device_local_axis<3><3, 1>
+  %s0 = axis.product (%f0 : !axis.axis_factor<!distributed.device_local_axis<3>, 3, 1>)
+  %f1 = axis.factor %mesh#0 : !distributed.physical_comm_axis<2, 2><2, 1>
+  %s1 = axis.product (%f1 : !axis.axis_factor<!distributed.physical_comm_axis<2, 2>, 2, 1>)
+  %l2 = distributed.DeviceLocalAxis 2 : <2>
+  %f2 = axis.factor %l2 : !distributed.device_local_axis<2><2, 1>
+  %s2 = axis.product (%f2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %l3 = distributed.DeviceLocalAxis 3 : <3>
+  %f3 = axis.factor %l3 : !distributed.device_local_axis<3><3, 1>
+  %s3 = axis.product (%f3 : !axis.axis_factor<!distributed.device_local_axis<3>, 3, 1>)
+  %l4 = distributed.DeviceLocalAxis 2 : <2>
+  %f4 = axis.factor %l4 : !distributed.device_local_axis<2><2, 1>
+  %s4 = axis.product (%f4 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %y = distributed.DistributedKernel (%x : tensor<1x1xf32>) <[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[3, 4], [2]] : unreduced_axes = []>]>
+    axes (%s0 : !axis.factor_group<3>, %s1 : !axis.factor_group<2>, %s2 : !axis.factor_group<2>, %s3 : !axis.factor_group<3>, %s4 : !axis.factor_group<2>) {
+  ^bb0(%arg: tensor<6x2xf32>):
+    // expected-error@+1 {{the unit's contract holds one operator axis by different mesh digits}}
+    %t = distributed.Term "scan"(%arg) roles <([i, j])->([i, j]) {i=6, j=2}> params {monoid = "affine"} {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[3, 4], [2]] : unreduced_axes = []>]>} : (tensor<6x2xf32>) -> tensor<6x2xf32>
+    distributed.DistributedYield (%t : tensor<6x2xf32>)
+  } {distributed.derivation_unit}
+  return %y : tensor<1x1xf32>
+}
+}

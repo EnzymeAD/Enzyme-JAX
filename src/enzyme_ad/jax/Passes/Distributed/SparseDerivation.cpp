@@ -3,6 +3,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/DerivationCache.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/DerivationPareto.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/UnitPlan.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/UnitPlanPlacement.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/MinSum.h"
 
 #include <limits>
@@ -110,6 +111,7 @@ DeriverWork DeriverWork::operator-(const DeriverWork &earlier) const {
   difference.seedsRefused = seedsRefused - earlier.seedsRefused;
   difference.witnessesUntranslated =
       witnessesUntranslated - earlier.witnessesUntranslated;
+  difference.contractsUnkeyed = contractsUnkeyed - earlier.contractsUnkeyed;
   difference.movesRefused = movesRefused - earlier.movesRefused;
   return difference;
 }
@@ -861,24 +863,44 @@ SmallVector<SmallVector<StepChoice>> ruleChoiceSeeds(MLIRContext *context,
 // The witness derivations of the frontier strings of the unit's key, refined
 // to its contract's digits, that dominate the contract's string (the strings
 // choosePlan tries), as steps of `key`. Witnesses without a step-for-step
-// counterpart are counted in `untranslated`. Fails, with an error at the
-// unit's op, as choosePlan does when the contract can't be read on its key.
+// counterpart are counted in `work.witnessesUntranslated`.
+//
+// A contract that can't be read on a key of its own has none, and is counted
+// in `work.contractsUnkeyed`: one whose boundaries cut an axis in different
+// orders (3*2 against 2*3) refines no key, and one that holds an axis by
+// different mesh digits on different boundaries has no string on it. The unit
+// is then derived from its rule seeds alone. Fails, with an error at the
+// unit's op, when the contract's digits refine its axes but don't line up
+// with them, or when the key's frontier can't be looked up.
 FailureOr<SmallVector<SmallVector<StepChoice>>>
-frontierSeeds(const DerivationUnit &unit, KeyId key, size_t &untranslated) {
+frontierSeeds(const DerivationUnit &unit, KeyId key, DeriverWork &work) {
   Operation *op = unit.op;
   FailureOr<TypedDescription> described = describe(op);
   assert(succeeded(described) && "a derivation unit's op is described");
   FailureOr<RefinedAxes> refined =
       refineToContractDigits(described->description, unit.contract);
-  assert(succeeded(refined) &&
-         "a derivation unit's prime-cut contract refines its operator's axes");
+  if (failed(refined)) {
+    ++work.contractsUnkeyed;
+    return SmallVector<SmallVector<StepChoice>>{};
+  }
+  // Digits that refine the axes line up with them, so a failure here is a
+  // fault and keeps its error; past it, contractString fails only for an axis
+  // held by different mesh digits.
+  if (failed(alignContractAxes(op, refined->description, unit.contract)))
+    return failure();
   DerivationCache::Access access = getDerivationCache(op->getContext()).use();
   InternedKey refinedKey = internKey(access, op, refined->description);
-  FailureOr<CanonicalString> string =
-      contractString(op, refined->description, refinedKey.axisMap,
-                     refinedKey.extents, unit.contract);
-  if (failed(string))
-    return failure();
+  FailureOr<CanonicalString> string = failure();
+  {
+    ScopedDiagnosticHandler quiet(op->getContext(),
+                                  [](Diagnostic &) { return success(); });
+    string = contractString(op, refined->description, refinedKey.axisMap,
+                            refinedKey.extents, unit.contract);
+  }
+  if (failed(string)) {
+    ++work.contractsUnkeyed;
+    return SmallVector<SmallVector<StepChoice>>{};
+  }
   FailureOr<ArrayRef<ParetoEntry>> frontier =
       lookupFrontier(access, op, refinedKey.id);
   if (failed(frontier))
@@ -890,7 +912,7 @@ frontierSeeds(const DerivationUnit &unit, KeyId key, size_t &untranslated) {
     Derivation witness = access.engine.derivation(refinedKey.id, index);
     SmallVector<StepChoice> choices;
     if (failed(translateDerivation(access.expander, witness, key, choices))) {
-      ++untranslated;
+      ++work.witnessesUntranslated;
       continue;
     }
     seeds.push_back(std::move(choices));
@@ -1007,7 +1029,7 @@ SparseDeriver::shapeOf(const DerivationUnit &unit) {
   std::vector<int64_t> mask = maskKeyOf(unit).cells;
   if (!shape->masksSeeded.count(mask)) {
     FailureOr<SmallVector<SmallVector<StepChoice>>> witnesses =
-        frontierSeeds(unit, key, own.witnessesUntranslated);
+        frontierSeeds(unit, key, own);
     if (failed(witnesses))
       return failure();
     addSeeds(*witnesses);

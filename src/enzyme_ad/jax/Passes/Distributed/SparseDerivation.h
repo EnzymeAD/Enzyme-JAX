@@ -115,6 +115,10 @@ struct DeriverWork {
   // (translateDerivation).
   size_t seedsRefused = 0;
   size_t witnessesUntranslated = 0;
+  // Contracts, once per unit shape and mask key, that can't be read on a key
+  // of their own, so their units get no frontier witnesses (frontierSeeds)
+  // and are derived from rule seeds alone.
+  size_t contractsUnkeyed = 0;
   // Moves of a derivation (one-step edits) that buildSkeleton refused.
   size_t movesRefused = 0;
 
