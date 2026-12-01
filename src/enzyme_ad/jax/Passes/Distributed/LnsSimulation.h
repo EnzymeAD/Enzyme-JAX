@@ -199,6 +199,29 @@ struct SimResult {
   size_t failedTurn = 0;
 };
 
+/// The activity's rate when it runs with nothing else on its channels.
+double rateAlone(const Activity &activity, llvm::ArrayRef<double> capacity);
+
+/// The running activities' rates and, per activity, the channel that stopped
+/// its rise: for an event still waiting for its turn on a link, that link;
+/// else the first full channel among its uses; none when its cap did.
+struct Sharing {
+  llvm::SmallVector<double> rate;
+  llvm::SmallVector<std::optional<unsigned>> heldBy;
+};
+
+/// Rates of the `running` activities under the sharing rule, in the order of
+/// `running`; `rank` gives each activity's admission order, by activity index.
+/// Every activity still rising gains rate at one byte per ns of its main
+/// channel (an activity without channels rises straight to its cap), except
+/// that on a link only the one of lowest rank among those still rising there
+/// rises. Each round rises until the first activity reaches its cap or the
+/// first channel fills; the activities that this stops keep their rate, and
+/// the rest rise in the next round. A full link stops every event on it,
+/// including those still waiting for their turn there.
+Sharing shareRates(const Timeline &timeline, llvm::ArrayRef<unsigned> running,
+                   llvm::ArrayRef<unsigned> rank);
+
 /// Times every activity of `timeline`. Fails once `momentsPerActivity` times
 /// the activity count of moments are used up.
 SimResult simulate(const Timeline &timeline,

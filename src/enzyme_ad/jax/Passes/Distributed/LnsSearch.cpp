@@ -1137,6 +1137,7 @@ FailureOr<const Scored *> SearchCore::screen(const Plan &child,
   Scored standIn{child, {}, {}, {}, evaluator.reserveUid(), parent.uid};
   standIn.screened = true;
   standIn.record.time = std::numeric_limits<double>::infinity();
+  standIn.record.plainTime = std::numeric_limits<double>::infinity();
   standIn.record.overflow = overflow;
   standIn.accountOverflow = overflow;
   standIn.rollouts = 0;

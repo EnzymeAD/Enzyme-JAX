@@ -2024,6 +2024,19 @@ def PrintPlanDigitsPass
     doesn't carry is an error. A plan whose events are infeasible gets no
     chunk prices.
 
+    With `chunk-query`, one more remark gives the chord in 1/k that chunk
+    runs are planned at (lns::PricedChunkPrices, lns::chordPrice) for each
+    requested kernel event whose digit allows a count of 2, 4 or 8 under the
+    default max-chunks of 8:
+
+      chunk chords
+        event <i> <digit>: c1 <ns> K <K> cK <ns> c(<k>) <ns> ...
+        event <i> <digit>: c1 <ns> K <K> unpriced
+
+    `c1` is the event's whole price and `cK` one chunk's at the largest count
+    K, the query's raised to at least c1 / K; `unpriced` when the query is
+    rejected. Each allowed count k gets its chord price c(k).
+
     With `memory` (which needs a legal `plan`, else it is an error), one more
     remark on the module gives what one device holds under the plan
     (lns::MemoryAccount), at each point of the program order: each kernel
@@ -2548,6 +2561,22 @@ def TestChunkRunsPass
       expanded time <t>
       expanded [<event> | <event>#<j> | split(<event>)#<j> | join(<event>) ...]
 
+    With `model`, the runs are those of lns::chunkedRollout (ChunkModel.h),
+    and it also reports, when runs were proposed:
+
+      model rho <rho> memory passes on|off
+      model without <M0> with <M1> passes [<time> ...]
+      plain model without <P0> with <P1>
+      dropped run <r>                                 (per run dropped)
+      estimate <T_est> | estimate keeps no runs
+      plain estimate <T_sim - (P0 - P1)>
+      expanded <S1> error <%> plain error <%> model gap <M1 - S1>
+
+    `passes` lists each pass's time of M1, and `plain` is the model without
+    memory passes. M1, P1 and S1 are taken with the runs not dropped, S1 by
+    the rollout of their expanded list; the errors are the estimates' against
+    S1 in percent, and the gap is in whole ns.
+
     The list is statements separated by `;`:
 
       launch <ns>
@@ -2585,6 +2614,14 @@ def TestChunkRunsPass
     Option<"momentsPerActivity", "moments-per-activity", "unsigned", "2000",
            "The rollouts' guard: moments per activity before a rollout "
            "fails">,
+    Option<"model", "model", "bool", "false",
+           "Plan through lns::chunkedRollout and report its estimate against "
+           "the expanded runs' rollout">,
+    Option<"memoryPasses", "memory-passes", "unsigned", "5",
+           "With `model`, the most times the model is taken when the memory "
+           "passes run">,
+    Option<"memoryRho", "memory-rho", "double", "0.15",
+           "With `model`, the least rho at which the memory passes run">,
   ];
 }
 

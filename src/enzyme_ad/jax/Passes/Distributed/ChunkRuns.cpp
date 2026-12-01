@@ -1,4 +1,5 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/ChunkRuns.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/MathExtras.h"
@@ -29,18 +30,6 @@ bool carries(const Event &event, const CarriedDigit &digit) {
 
 bool isKernel(const Event &event) {
   return std::holds_alternative<KernelEvent>(event.body);
-}
-
-// The counts in {2, 4, 8} that divide `digit`'s extent and are at most
-// `maxChunks`, rising. Each is a prefix of the digit's chunk digits, a list
-// of 2s.
-SmallVector<unsigned> allowedCounts(const CarriedDigit &digit,
-                                    unsigned maxChunks) {
-  SmallVector<unsigned> counts;
-  for (unsigned k : {2u, 4u, 8u})
-    if (k <= maxChunks && digit.extent % k == 0)
-      counts.push_back(k);
-  return counts;
 }
 
 // The events that read each event: kernels through their inputs and
@@ -379,14 +368,14 @@ private:
     }
 
     // Communication between the group's kernels that no group item releases
-    // goes first, at its place; what a group item releases follows the
-    // group.
+    // goes first, at its place; what a group item releases, through any
+    // steps of its chain, follows the group.
     SmallVector<unsigned> after;
     for (unsigned index = first + 1; index < last; ++index) {
       if (emitted[index] || isKernel(events.events[index]))
         continue;
       std::optional<unsigned> supplier =
-          std::get<CommEvent>(events.events[index].body).supplier;
+          chainSupplier(events, chainEndingAt(events, index).front());
       bool released = supplier && llvm::is_contained(group, *supplier);
       if (runOf[index] && !released) {
         for (unsigned chunk = 0; chunk < countOf[index]; ++chunk)
@@ -988,14 +977,14 @@ private:
     StallPlan result;
     result.stall = stall;
     result.candidates = candidatesFor(stall);
-    double latency = chainLatency(stall.input);
+    double latency = lns::chainLatency(events, stall.input);
 
     std::optional<unsigned> chosen;
     double best = -kInfinity;
-    for (const Candidate &candidate : result.candidates)
+    for (const RunCandidate &candidate : result.candidates)
       if (eligible(candidate, latency))
         best = std::max(best, *candidate.g);
-    auto rank = [](const Candidate &candidate) {
+    auto rank = [](const RunCandidate &candidate) {
       return std::make_tuple(
           candidate.itemCount(), candidate.k,
           std::max(candidate.producer.size(), candidate.consumer.size()),
@@ -1014,15 +1003,8 @@ private:
     return result;
   }
 
-  static bool eligible(const Candidate &candidate, double latency) {
+  static bool eligible(const RunCandidate &candidate, double latency) {
     return candidate.g && *candidate.g >= latency && !candidate.refusedByMemory;
-  }
-
-  double chainLatency(unsigned last) const {
-    double latency = 0;
-    for (unsigned step : chainEndingAt(events, last))
-      latency += std::get<CommEvent>(events.events[step].body).latency;
-    return latency;
   }
 
   double chainTransfer(unsigned last) const {
@@ -1033,11 +1015,11 @@ private:
     return transfer;
   }
 
-  SmallVector<Candidate, 0> candidatesFor(const Stall &stall) {
-    SmallVector<Candidate, 0> candidates;
+  SmallVector<RunCandidate, 0> candidatesFor(const Stall &stall) {
+    SmallVector<RunCandidate, 0> candidates;
     SmallVector<unsigned> chain = chainEndingAt(events, stall.input);
     double transfer = chainTransfer(stall.input);
-    double latency = chainLatency(stall.input);
+    double latency = lns::chainLatency(events, stall.input);
     std::optional<unsigned> supplier = chainSupplier(events, chain.front());
     SmallVector<unsigned> coChain;
     if (stall.coStall && !isKernel(events.events[*stall.coStall]))
@@ -1053,9 +1035,9 @@ private:
       bool bothSides = producerSide && consumerSide &&
                        sectionOf(*supplier) == sectionOf(stall.op);
       bool fanIn = !coChain.empty() && chainUsable(coChain, digit);
-      for (unsigned k : allowedCounts(digit, options.maxChunks)) {
+      for (unsigned k : allowedChunkCounts(digit, options.maxChunks)) {
         auto make = [&](RunShape shape, bool withCoStall) {
-          Candidate candidate;
+          RunCandidate candidate;
           candidate.digit = digit;
           candidate.k = k;
           candidate.shape = shape;
@@ -1093,7 +1075,7 @@ private:
   }
 
   // Grows `candidate`'s sides by work to its shape's budget (see planRuns).
-  void grow(Candidate &candidate, double recover, double transfer,
+  void grow(RunCandidate &candidate, double recover, double transfer,
             double latency, std::optional<unsigned> supplier, unsigned op) {
     double k = candidate.k;
     bool twoSided = candidate.shape == RunShape::TwoSided;
@@ -1158,12 +1140,12 @@ private:
   }
 
   // The candidate's run, its items at its count.
-  ChunkRun runOf(const Candidate &candidate) const {
+  ChunkRun runOf(const RunCandidate &candidate) const {
     ChunkRun run;
     run.digit = candidate.digit;
     unsigned held = log2Count(candidate.k);
     run.extents.assign(held, 2);
-    run.largest = allowedCounts(candidate.digit, options.maxChunks).back();
+    run.largest = allowedChunkCounts(candidate.digit, options.maxChunks).back();
     auto add = [&](ArrayRef<unsigned> events) {
       for (unsigned event : events)
         run.items.push_back({event, held});
@@ -1178,7 +1160,7 @@ private:
 
   // Scores `candidate` (see planRuns): readers join under the screen, then
   // the screen, then, past it, `g` at the chord price.
-  void score(Candidate &candidate, const Stall &stall, double latency) {
+  void score(RunCandidate &candidate, const Stall &stall, double latency) {
     auto screenPrice = [&](unsigned event, unsigned count) {
       return prices.whole(event) / count;
     };
@@ -1194,7 +1176,7 @@ private:
         SmallVector<unsigned> chain = chainStartingAt(events, readers, reader);
         if (!chainUsable(chain, candidate.digit))
           continue;
-        Candidate joined = candidate;
+        RunCandidate joined = candidate;
         joined.readersJoined.append(chain);
         llvm::sort(joined.readersJoined);
         double screen = localGain(joined, stall, screenPrice).first;
@@ -1207,7 +1189,8 @@ private:
     if (candidate.screen < latency)
       return;
 
-    unsigned largest = allowedCounts(candidate.digit, options.maxChunks).back();
+    unsigned largest =
+        allowedChunkCounts(candidate.digit, options.maxChunks).back();
     llvm::DenseMap<unsigned, double> chunkPrice;
     for (unsigned item :
          llvm::concat<const unsigned>(candidate.producer, candidate.consumer)) {
@@ -1247,7 +1230,7 @@ private:
   // `g` and the device overhead of `candidate` with kernel chunks at
   // `chunkSeconds` (see planRuns).
   std::pair<double, double>
-  localGain(const Candidate &candidate, const Stall &stall,
+  localGain(const RunCandidate &candidate, const Stall &stall,
             LocalTiming::ChunkSeconds chunkSeconds) const {
     ChunkRun run = runOf(candidate);
     unsigned begin = run.items.front().event;
@@ -1304,7 +1287,7 @@ private:
 
   // Makes the chosen candidate a run, or merges it into the runs of its
   // digit it shares an item with, a shared item taking the larger count.
-  void adopt(StallPlan &result, const Candidate &candidate) {
+  void adopt(StallPlan &result, const RunCandidate &candidate) {
     ChunkRun fresh = runOf(candidate);
     SmallVector<unsigned> sharing;
     for (const ChunkRun::Item &item : fresh.items)
@@ -1466,9 +1449,30 @@ SmallVector<Stall> findStalls(const EventList &events, const FrozenTimes &times,
   return stalls;
 }
 
+double chainLatency(const EventList &events, unsigned last) {
+  double latency = 0;
+  for (unsigned step : chainEndingAt(events, last))
+    latency += std::get<CommEvent>(events.events[step].body).latency;
+  return latency;
+}
+
+SmallVector<unsigned> allowedChunkCounts(const CarriedDigit &digit,
+                                         unsigned maxChunks) {
+  SmallVector<unsigned> counts;
+  for (unsigned k : {2u, 4u, 8u})
+    if (k <= maxChunks && digit.extent % k == 0)
+      counts.push_back(k);
+  return counts;
+}
+
+double flooredLargestChunk(double whole, double largestChunk,
+                           unsigned largest) {
+  return std::max(largestChunk, whole / largest);
+}
+
 double chordPrice(double whole, double largestChunk, unsigned largest,
                   unsigned k) {
-  double atLargest = std::max(largestChunk, whole / largest);
+  double atLargest = flooredLargestChunk(whole, largestChunk, largest);
   return whole + (atLargest - whole) * (1.0 - 1.0 / k) / (1.0 - 1.0 / largest);
 }
 
@@ -1502,7 +1506,7 @@ double FixedChunkPrices::memoryBytes(unsigned event) {
 
 double FixedChunkPrices::outputBytes(unsigned event) { return output[event]; }
 
-unsigned Candidate::itemCount() const {
+unsigned RunCandidate::itemCount() const {
   return producer.size() + consumer.size() + collectives.size() +
          readersJoined.size();
 }

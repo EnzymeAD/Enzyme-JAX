@@ -22,7 +22,6 @@
 
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
-#include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
@@ -33,6 +32,8 @@
 #include <tuple>
 
 namespace mlir::enzyme::distributed::lns {
+
+struct CostRecord;
 
 // The start and finish of every event in one simulation, by event index.
 struct FrozenTimes {
@@ -72,6 +73,10 @@ llvm::SmallVector<Stall> findStalls(const EventList &events,
                                     const FrozenTimes &times,
                                     const Machine &machine);
 
+// L: the summed latencies of the collective chain ending at the
+// communication event `last`, the least gain a run at its stall must make.
+double chainLatency(const EventList &events, unsigned last);
+
 // What planning reads per event: kernel prices whole and in chunks, and the
 // bytes a split or join passes over. Events are indices into the list being
 // planned.
@@ -91,9 +96,20 @@ public:
   virtual double outputBytes(unsigned event) = 0;
 };
 
+// The chunk counts a run of `digit` may take: those in {2, 4, 8} that divide
+// its extent and are at most `maxChunks`, rising. Each is a prefix of the
+// digit's chunk digits, a list of 2s; the last is the largest count, at which
+// c_K is read.
+llvm::SmallVector<unsigned> allowedChunkCounts(const CarriedDigit &digit,
+                                               unsigned maxChunks);
+
+// c_K as the chord reads it: `largestChunk`, one chunk's price in `largest`,
+// raised to at least whole / largest, since cutting a kernel never makes its
+// total cheaper. Every chunk price passes through here.
+double flooredLargestChunk(double whole, double largestChunk, unsigned largest);
+
 // The price of one chunk in `k`, on the chord in 1/k through the whole price
-// `whole` (k = 1) and `largestChunk` at k = `largest`, the latter raised to at
-// least whole / largest.
+// `whole` (k = 1) and flooredLargestChunk at k = `largest`.
 double chordPrice(double whole, double largestChunk, unsigned largest,
                   unsigned k);
 
@@ -137,7 +153,7 @@ enum class RunShape { Producer, TwoSided, Consumer };
 
 // One way to hide a stall: a digit, a chunk count and the items around the
 // stalled collective.
-struct Candidate {
+struct RunCandidate {
   CarriedDigit digit;
   unsigned k;
   RunShape shape;
@@ -215,7 +231,7 @@ struct ChunkRun {
 // What happened at one stall.
 struct StallPlan {
   Stall stall;
-  llvm::SmallVector<Candidate, 0> candidates;
+  llvm::SmallVector<RunCandidate, 0> candidates;
   enum class Outcome { NoRun, Kept, Merged };
   Outcome outcome = Outcome::NoRun;
   // The chosen candidate.

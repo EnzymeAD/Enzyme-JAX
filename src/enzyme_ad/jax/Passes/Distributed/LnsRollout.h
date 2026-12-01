@@ -1,6 +1,7 @@
 #ifndef ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSROLLOUT_H
 #define ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSROLLOUT_H
 
+#include "src/enzyme_ad/jax/Passes/Distributed/ChunkRuns.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
@@ -67,6 +68,12 @@ struct CostRecord {
   llvm::SmallVector<unsigned, 0> criticalPath;
   // Set, with no records, when the plan can't run: the events' reason.
   std::optional<std::string> infeasible;
+  // The chunk runs the plan is estimated with, if any (chunkedRollout,
+  // ChunkModel.h). The records above are of the plan without them.
+  llvm::SmallVector<ChunkRun, 0> runs;
+  // The simulated time of the plan without runs: `time` itself, unless
+  // `runs` hold, when `time` is the estimate with them.
+  double plainTime = 0;
 };
 
 // Less overflow first, then less time.
@@ -94,8 +101,9 @@ rollout(const EventList &events, const Machine &machine,
 struct ModelRecord {
   // The latest finish. Infinity for an infeasible list.
   double time = 0;
-  // Per event, in event order; empty for an infeasible list.
-  llvm::SmallVector<double> finish;
+  // Per event, in event order; empty for an infeasible list. A kernel event
+  // starts when it runs and a communication event when it is admitted.
+  llvm::SmallVector<double> start, finish;
   // The events on the critical path, rising.
   llvm::SmallVector<unsigned> critical;
 };
@@ -123,6 +131,44 @@ struct ModelRecord {
 //  - from a communication event to the event it last waited behind for a
 //    link, if it ever waited, else to its supplier.
 ModelRecord criticalPathModel(const EventList &events, const Machine &machine);
+
+// Adjustments to criticalPathModel's times, per event of the list it times.
+// An empty array leaves every event as it is.
+struct ModelPace {
+  // A factor on each event's time alone: a kernel event's seconds, or a
+  // communication event's transfer past its latency.
+  llvm::ArrayRef<double> stretch;
+  // The memory bytes of each kernel event held to the memory floor, 0 for
+  // none. While such a kernel runs, it takes what the memory channel leaves
+  // of the traffic of the moving events that `drawsMemory` marks, at most
+  // its rate alone, so it takes max(seconds, (bytes + f V) / M) when that
+  // traffic, V bytes moved, is steady while it runs.
+  llvm::ArrayRef<double> floorBytes;
+  // Per event, whether its traffic counts against floored kernels while it
+  // moves: eventMemoryFactor times its largest volume, at its pace.
+  llvm::ArrayRef<bool> drawsMemory;
+};
+
+// A stretch of a model's timing during which the same kernel event runs and
+// the same communication events move, all at constant pace.
+struct ModelSpan {
+  double begin, end;
+  std::optional<unsigned> kernel;
+  llvm::SmallVector<unsigned, 4> moving;
+};
+
+// criticalPathModel under `pace`. With `spans`, also appends the timing's
+// spans in time order, those in which nothing runs or moves left out.
+ModelRecord
+criticalPathModel(const EventList &events, const Machine &machine,
+                  const ModelPace &pace,
+                  llvm::SmallVectorImpl<ModelSpan> *spans = nullptr);
+
+// The rollout's timeline of `events` on `machine`: activity i is event i,
+// a kernel event an operator moving its touched bytes through memory (at most
+// what memory carries in its seconds), a communication event its volumes on
+// its links, longest transfer first, then its memory traffic.
+Timeline timelineOf(const EventList &events, const Machine &machine);
 
 // A sharded digit's share of a communication event: the digit of `axis` in
 // `plan.groups[group]`, owning `fraction` of the event.

@@ -3,6 +3,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ApplyDecisions.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ChunkClasses.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/ChunkPricing.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsAssignment.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEstimates.h"
@@ -574,6 +575,54 @@ struct PrintPlanDigitsPass
          << formatSteps(*wholeSteps) << "]";
     }
     getOperation().emitRemark() << "chunk prices" << lines;
+    if (chunkQuery)
+      return printChunkChords(list, *requests, pricer);
+    return success();
+  }
+
+  // Remarks the chord each requested kernel event's chunks are planned at
+  // (lns::PricedChunkPrices): c1, c_K at the largest count K the digit allows
+  // under the default max-chunks, and c(k) at each count allowed.
+  LogicalResult
+  printChunkChords(const lns::EventList &list,
+                   ArrayRef<std::pair<unsigned, lns::CarriedDigit>> requests,
+                   lns::ChunkPricer &pricer) {
+    lns::ChunkCounters counters;
+    lns::ChunkPriceCache cache(counters);
+    lns::PricedChunkPrices prices(
+        list, cache, [&]() -> lns::ChunkPricer & { return pricer; },
+        [&](unsigned event) { return lns::PartKey{list.events[event].step}; },
+        /*outputBytes=*/{}, /*cpuSoFar=*/0);
+    unsigned maxChunks = lns::ChunkRunOptions().maxChunks;
+    std::string lines;
+    llvm::raw_string_ostream os(lines);
+    for (auto [index, digit] : requests) {
+      if (!std::holds_alternative<lns::KernelEvent>(list.events[index].body))
+        continue;
+      SmallVector<unsigned> counts = lns::allowedChunkCounts(digit, maxChunks);
+      if (counts.empty())
+        continue;
+      unsigned largest = counts.back();
+      double whole = prices.whole(index);
+      os << "\n  event " << index << " " << lns::describeCarriedDigit(digit)
+         << ": c1 " << formatDouble("%.6g", whole) << " K " << largest;
+      std::optional<double> atLargest =
+          prices.largestChunk(index, digit, largest);
+      if (!atLargest) {
+        os << " unpriced";
+        continue;
+      }
+      os << " cK "
+         << formatDouble("%.6g",
+                         lns::flooredLargestChunk(whole, *atLargest, largest));
+      for (unsigned k : counts)
+        os << " c(" << k << ") "
+           << formatDouble("%.6g",
+                           lns::chordPrice(whole, *atLargest, largest, k));
+    }
+    if (prices.queryFailedWithError())
+      return failure();
+    getOperation().emitRemark() << "chunk chords" << lines;
     return success();
   }
 

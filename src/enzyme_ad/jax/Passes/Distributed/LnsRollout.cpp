@@ -71,12 +71,30 @@ bool better(const CostRecord &a, const CostRecord &b) {
   return std::tie(a.overflow, a.time) < std::tie(b.overflow, b.time);
 }
 
+Timeline timelineOf(const EventList &events, const Machine &machine) {
+  Timeline timeline;
+  for (const Channel &channel : machine.channels)
+    timeline.capacity.push_back(channel.capacity);
+  timeline.service.resize(machine.channels.size());
+  for (auto [axis, link] : llvm::enumerate(machine.axisLink))
+    timeline.service[link] = {true, machine.inFlight[axis]};
+  for (const Event &event : events.events) {
+    if (const auto *kernel = std::get_if<KernelEvent>(&event.body))
+      timeline.activities.push_back(kernelActivity(*kernel, machine));
+    else
+      timeline.activities.push_back(
+          commActivity(std::get<CommEvent>(event.body), machine));
+  }
+  return timeline;
+}
+
 FailureOr<CostRecord> rollout(const EventList &events, const Machine &machine,
                               function_ref<InFlightDiagnostic()> emitError,
                               unsigned momentsPerActivity) {
   CostRecord record;
   if (events.infeasible) {
     record.time = std::numeric_limits<double>::infinity();
+    record.plainTime = record.time;
     record.overflow = std::numeric_limits<uint64_t>::max();
     record.infeasible = events.infeasible;
     return record;
@@ -84,22 +102,11 @@ FailureOr<CostRecord> rollout(const EventList &events, const Machine &machine,
 
   // Activity i is event i: the events' device order is the operators' order,
   // and every event reads only earlier ones, as the timeline requires.
-  Timeline timeline;
-  for (const Channel &channel : machine.channels)
-    timeline.capacity.push_back(channel.capacity);
-  timeline.service.resize(machine.channels.size());
-  for (auto [axis, link] : llvm::enumerate(machine.axisLink))
-    timeline.service[link] = {true, machine.inFlight[axis]};
+  Timeline timeline = timelineOf(events, machine);
   SmallVector<unsigned> operatorEvents;
-  for (auto [index, event] : llvm::enumerate(events.events)) {
-    if (const auto *kernel = std::get_if<KernelEvent>(&event.body)) {
-      timeline.activities.push_back(kernelActivity(*kernel, machine));
+  for (auto [index, event] : llvm::enumerate(events.events))
+    if (std::holds_alternative<KernelEvent>(event.body))
       operatorEvents.push_back(index);
-    } else {
-      timeline.activities.push_back(
-          commActivity(std::get<CommEvent>(event.body), machine));
-    }
-  }
 
   SimResult result = simulate(timeline, momentsPerActivity);
   if (result.failure) {
@@ -115,6 +122,7 @@ FailureOr<CostRecord> rollout(const EventList &events, const Machine &machine,
   // Activity indices are event indices, so slices and the critical path carry
   // over as they are.
   record.time = result.time;
+  record.plainTime = result.time;
   for (auto [index, event] : llvm::enumerate(events.events)) {
     if (const auto *kernel = std::get_if<KernelEvent>(&event.body))
       record.ops.push_back({unsigned(index), result.start[index],
@@ -135,11 +143,14 @@ namespace {
 // The forward pass of criticalPathModel: a moment-by-moment timing in which
 // kernel events run alone, one after another, and communication events pass
 // the in-flight rule's admission (FlightGate), wait out their latency, then
-// move while they hold every link they use.
+// move while they hold every link they use. Times are paced by ModelPace.
 class ModelTiming {
 public:
-  ModelTiming(const EventList &events, const Machine &machine)
-      : events(events), gate(flightLimits(machine)) {
+  ModelTiming(const EventList &events, const Machine &machine,
+              const ModelPace &pace, SmallVectorImpl<ModelSpan> *spans)
+      : events(events), pace(pace), spans(spans),
+        memoryBandwidth(machine.channels[machine.memory].capacity),
+        gate(flightLimits(machine)) {
     unsigned count = events.events.size();
     start.assign(count, 0);
     finish.assign(count, 0);
@@ -148,6 +159,7 @@ public:
     done.assign(count, false);
     latencyEnd.assign(count, 0);
     left.assign(count, 0);
+    memoryRate.assign(count, 0);
     links.resize(count);
     dependents.resize(count);
     taker.resize(machine.channels.size());
@@ -160,10 +172,19 @@ public:
         continue;
       }
       const CommEvent &comm = std::get<CommEvent>(event.body);
-      for (auto [axis, volume] : llvm::enumerate(comm.volume))
-        if (volume != 0)
-          links[index].push_back(machine.axisLink[axis]);
-      left[index] = aloneSeconds(machine, event) - comm.latency;
+      double largestVolume = 0;
+      for (auto [axis, volume] : llvm::enumerate(comm.volume)) {
+        if (volume == 0)
+          continue;
+        links[index].push_back(machine.axisLink[axis]);
+        largestVolume = std::max(largestVolume, volume);
+      }
+      left[index] =
+          (aloneSeconds(machine, event) - comm.latency) * stretchOf(index);
+      if (!pace.drawsMemory.empty() && pace.drawsMemory[index] &&
+          left[index] > 0)
+        memoryRate[index] =
+            machine.eventMemoryFactor * largestVolume / left[index];
       if (comm.supplier)
         dependents[*comm.supplier].push_back(index);
       else
@@ -199,6 +220,10 @@ private:
     return limits;
   }
 
+  double stretchOf(unsigned index) const {
+    return pace.stretch.empty() ? 1.0 : pace.stretch[index];
+  }
+
   void markDone(unsigned index) {
     done[index] = true;
     finish[index] = t;
@@ -208,6 +233,29 @@ private:
       gate.release(dependent, t, links[dependent]);
   }
 
+  bool kernelFinished() const {
+    return floored ? kernelWork <= 0 : finish[*runningKernel] <= t;
+  }
+
+  // Starts kernel event `index` at `t`. A floored kernel's finish is known
+  // only once it is reached, as its pace follows the traffic beside it.
+  void startKernel(unsigned index) {
+    const auto &kernel = std::get<KernelEvent>(events.events[index].body);
+    double seconds = kernel.seconds * stretchOf(index);
+    start[index] = t;
+    runningKernel = index;
+    floored =
+        !pace.floorBytes.empty() && pace.floorBytes[index] > 0 && seconds > 0;
+    if (!floored) {
+      finish[index] = t + seconds;
+      return;
+    }
+    kernelWork = seconds;
+    // At most what memory carries in its seconds, so that alone it runs at
+    // its own rate.
+    kernelDemand = std::min(pace.floorBytes[index] / seconds, memoryBandwidth);
+  }
+
   // Applies every change at `t`: finishes, the next kernel event's start and
   // admissions. As in the rollout, admission waits until the rest settles,
   // so ties in release go by event order.
@@ -215,7 +263,7 @@ private:
     bool changed = true;
     while (changed) {
       changed = false;
-      if (runningKernel && finish[*runningKernel] <= t) {
+      if (runningKernel && kernelFinished()) {
         markDone(*runningKernel);
         runningKernel.reset();
         changed = true;
@@ -233,9 +281,7 @@ private:
         if (llvm::all_of(kernel.inputs,
                          [&](unsigned input) { return done[input]; })) {
           ++nextKernel;
-          start[index] = t;
-          finish[index] = t + kernel.seconds;
-          runningKernel = index;
+          startKernel(index);
           changed = true;
         }
       }
@@ -253,7 +299,8 @@ private:
 
   // Chooses this moment's moving events: in admission order, an event past
   // its latency moves if none of its links is taken yet, and takes them. One
-  // that can't, and every queued event, records what it waits behind.
+  // that can't, and every queued event, records what it waits behind. A
+  // floored kernel takes what memory the moving traffic leaves it.
   void serve() {
     moving.clear();
     llvm::fill(taker, std::nullopt);
@@ -283,14 +330,25 @@ private:
       heldBehind[queued.activity] =
           wait.fullLink ? *holder[*wait.fullLink] : *wait.earlier;
     }
+    if (runningKernel && floored) {
+      double drawn = 0;
+      for (unsigned index : moving)
+        drawn += memoryRate[index];
+      kernelSpeed =
+          std::min(1.0, std::max(0.0, memoryBandwidth - drawn) / kernelDemand);
+    }
   }
 
   // Moves to the next moment: a kernel event finishing, a latency ending or
   // a moving event finishing.
   void advance() {
     double next = std::numeric_limits<double>::infinity();
-    if (runningKernel)
-      next = finish[*runningKernel];
+    if (runningKernel) {
+      if (!floored)
+        next = finish[*runningKernel];
+      else if (kernelSpeed > 0)
+        next = t + kernelWork / kernelSpeed;
+    }
     for (unsigned index : flying)
       if (latencyEnd[index] > t)
         next = std::min(next, latencyEnd[index]);
@@ -298,12 +356,19 @@ private:
       next = std::min(next, t + left[index]);
     assert(next < std::numeric_limits<double>::infinity() &&
            "nothing can happen: the model is stuck");
+    if (spans && (runningKernel || !moving.empty()))
+      spans->push_back(
+          {t, next, runningKernel, {moving.begin(), moving.end()}});
     // What ends within the rollout's tolerance of `next` ends exactly at it,
     // so that near-equal finishes release their dependents in one moment, in
     // event order, as in the rollout.
     double snap = next * (1.0 + kTight);
-    if (runningKernel && finish[*runningKernel] <= snap)
+    if (runningKernel && !floored && finish[*runningKernel] <= snap)
       finish[*runningKernel] = next;
+    if (runningKernel && floored)
+      kernelWork = kernelSpeed > 0 && t + kernelWork / kernelSpeed <= snap
+                       ? 0
+                       : kernelWork - kernelSpeed * (next - t);
     for (unsigned index : flying)
       if (latencyEnd[index] > t && latencyEnd[index] <= snap)
         latencyEnd[index] = next;
@@ -313,11 +378,15 @@ private:
   }
 
   const EventList &events;
+  const ModelPace &pace;
+  SmallVectorImpl<ModelSpan> *spans;
+  double memoryBandwidth;
   FlightGate gate;
   SmallVector<bool> done;
   // Per communication event: when its latency ends, its transfer seconds
-  // left, and the links it uses.
-  SmallVector<double> latencyEnd, left;
+  // left, the links it uses, and the bytes per ns it draws from floored
+  // kernels while it moves.
+  SmallVector<double> latencyEnd, left, memoryRate;
   SmallVector<SmallVector<unsigned>> links;
   // Per event, the communication events it supplies.
   SmallVector<SmallVector<unsigned>> dependents;
@@ -325,6 +394,10 @@ private:
   SmallVector<unsigned> kernels;
   size_t nextKernel = 0;
   std::optional<unsigned> runningKernel;
+  // For a floored running kernel: its seconds of work left at full pace, its
+  // memory bytes per ns at full pace, and this moment's pace.
+  bool floored = false;
+  double kernelWork = 0, kernelDemand = 0, kernelSpeed = 1;
   // The admitted communication events not finished, in admission order, and
   // those moving this moment.
   SmallVector<unsigned> flying, moving;
@@ -337,6 +410,12 @@ private:
 } // namespace
 
 ModelRecord criticalPathModel(const EventList &events, const Machine &machine) {
+  return criticalPathModel(events, machine, ModelPace{});
+}
+
+ModelRecord criticalPathModel(const EventList &events, const Machine &machine,
+                              const ModelPace &pace,
+                              SmallVectorImpl<ModelSpan> *spans) {
   ModelRecord model;
   if (events.infeasible) {
     model.time = std::numeric_limits<double>::infinity();
@@ -344,8 +423,9 @@ ModelRecord criticalPathModel(const EventList &events, const Machine &machine) {
   }
 
   unsigned count = events.events.size();
-  ModelTiming timing(events, machine);
+  ModelTiming timing(events, machine, pace, spans);
   timing.run();
+  model.start = timing.start;
   model.finish = timing.finish;
   for (double finish : model.finish)
     model.time = std::max(model.time, finish);

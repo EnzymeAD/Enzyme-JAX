@@ -1,3 +1,4 @@
+#include "src/enzyme_ad/jax/Passes/Distributed/ChunkModel.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ChunkRuns.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
@@ -378,12 +379,30 @@ struct TestChunkRunsPass
       memory.held = parser.held;
       memory.capacity = *machine.capacity;
     }
-    lns::RunPlan plan = lns::planRuns(events, times, stalls, prices, machine,
-                                      options, parser.sections, memory);
+    lns::RunPlan plan;
+    std::optional<lns::ChunkedRollout> estimated;
+    if (model) {
+      lns::ChunkRolloutOptions rolloutOptions;
+      rolloutOptions.runs = options;
+      rolloutOptions.model = modelOptions();
+      rolloutOptions.sections = parser.sections;
+      rolloutOptions.memory = memory;
+      rolloutOptions.momentsPerActivity = momentsPerActivity;
+      FailureOr<lns::ChunkedRollout> result =
+          lns::chunkedRollout(events, machine, prices, rolloutOptions,
+                              [&] { return module.emitError(); });
+      if (failed(result))
+        return signalPassFailure();
+      estimated = std::move(*result);
+      plan = estimated->plan;
+    } else {
+      plan = lns::planRuns(events, times, stalls, prices, machine, options,
+                           parser.sections, memory);
+    }
 
     for (const lns::StallPlan &served : plan.stalls) {
       StringRef op = nameOf(served.stall.op);
-      for (const lns::Candidate &candidate : served.candidates)
+      for (const lns::RunCandidate &candidate : served.candidates)
         printCandidate(module, op, candidate);
       InFlightDiagnostic remark = module.emitRemark();
       remark << "at " << op << ": ";
@@ -411,6 +430,9 @@ struct TestChunkRunsPass
       remark << "]";
     }
     module.emitRemark() << "queries " << prices.queries();
+    if (estimated && failed(printModel(module, events, machine, prices,
+                                       *estimated, record->time)))
+      return signalPassFailure();
 
     if (!expand)
       return;
@@ -450,13 +472,94 @@ struct TestChunkRunsPass
 private:
   StringRef nameOf(unsigned event) const { return eventNames[event]; }
 
+  lns::ChunkModelOptions modelOptions() const {
+    lns::ChunkModelOptions options;
+    options.memoryPasses = memoryPasses;
+    options.memoryRho = memoryRho;
+    return options;
+  }
+
+  // Reports the estimate of `chunked` beside the plain model's, and both
+  // against the rollout of the runs not dropped, expanded. `plainTime` is
+  // T_sim.
+  LogicalResult printModel(ModuleOp module, const lns::EventList &events,
+                           const lns::Machine &machine,
+                           lns::ChunkPrices &prices,
+                           const lns::ChunkedRollout &chunked,
+                           double plainTime) {
+    if (!chunked.with)
+      return success();
+    SmallVector<lns::ChunkRun, 0> runs;
+    for (auto [index, run] : llvm::enumerate(chunked.plan.runs))
+      if (!chunked.dropped[index])
+        runs.push_back(run);
+    lns::ChunkModelOptions plainOptions;
+    plainOptions.memoryPasses = 1;
+    lns::ChunkModel plainWithout =
+        lns::chunkedModel(events, {}, prices, machine, plainOptions);
+    lns::ChunkModel plainWith =
+        lns::chunkedModel(events, runs, prices, machine, plainOptions);
+
+    double rho = lns::memoryRho(machine);
+    bool passes = memoryPasses > 1 && rho >= memoryRho;
+    module.emitRemark() << "model rho " << formatNumber(rho)
+                        << " memory passes " << (passes ? "on" : "off");
+    double without = chunked.without->record.time;
+    double with = chunked.with->record.time;
+    {
+      InFlightDiagnostic remark = module.emitRemark();
+      remark << "model without " << formatNumber(without) << " with "
+             << formatNumber(with) << " passes [";
+      llvm::interleave(
+          chunked.with->passTimes, remark,
+          [&](double time) { remark << formatNumber(time); }, " ");
+      remark << "]";
+    }
+    module.emitRemark() << "plain model without "
+                        << formatNumber(plainWithout.record.time) << " with "
+                        << formatNumber(plainWith.record.time);
+    for (auto [index, dropped] : llvm::enumerate(chunked.dropped))
+      if (dropped)
+        module.emitRemark() << "dropped run " << index;
+    if (chunked.record.runs.empty())
+      module.emitRemark() << "estimate keeps no runs";
+    else
+      module.emitRemark() << "estimate " << formatNumber(chunked.record.time);
+    double estimate = plainTime - (without - with);
+    double plainEstimate =
+        plainTime - (plainWithout.record.time - plainWith.record.time);
+    module.emitRemark() << "plain estimate " << formatNumber(plainEstimate);
+
+    if (runs.empty())
+      return success();
+    lns::ExpandedList expanded = lns::expand(events, runs, prices, machine);
+    FailureOr<lns::CostRecord> simulated = lns::rollout(
+        expanded.events, machine, [&] { return module.emitError(); },
+        momentsPerActivity);
+    if (failed(simulated))
+      return failure();
+    auto percent = [&](double value) {
+      std::string text;
+      llvm::raw_string_ostream(text) << llvm::format(
+          "%.2f", 100 * (value - simulated->time) / simulated->time);
+      return text;
+    };
+    std::string gap;
+    llvm::raw_string_ostream(gap)
+        << llvm::format("%.0f", with - simulated->time);
+    module.emitRemark() << "expanded " << formatNumber(simulated->time)
+                        << " error " << percent(estimate) << "% plain error "
+                        << percent(plainEstimate) << "% model gap " << gap;
+    return success();
+  }
+
   std::string describe(const lns::CarriedDigit &digit) const {
     return axisNames[digit.cls.index] + "@" + std::to_string(digit.stride) +
            "x" + std::to_string(digit.extent);
   }
 
   void printCandidate(ModuleOp module, StringRef op,
-                      const lns::Candidate &candidate) const {
+                      const lns::RunCandidate &candidate) const {
     InFlightDiagnostic remark = module.emitRemark();
     remark << "candidate at " << op << ": ";
     switch (candidate.shape) {

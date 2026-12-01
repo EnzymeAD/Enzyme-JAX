@@ -27,7 +27,8 @@ bool isFree(const Activity &activity) {
   return activity.uses.empty() && activity.cap == kInfinity;
 }
 
-/// The activity's rate when it runs with nothing else on its channels.
+} // namespace
+
 double rateAlone(const Activity &activity, llvm::ArrayRef<double> capacity) {
   double rate = activity.cap;
   for (const Use &use : activity.uses)
@@ -35,22 +36,6 @@ double rateAlone(const Activity &activity, llvm::ArrayRef<double> capacity) {
   return rate;
 }
 
-/// The running activities' rates and, per activity, the channel that stopped
-/// its rise: for an event still waiting for its turn on a link, that link;
-/// else the first full channel among its uses; none when its cap did.
-struct Sharing {
-  llvm::SmallVector<double> rate;
-  llvm::SmallVector<std::optional<unsigned>> heldBy;
-};
-
-/// Rates of the `running` activities under the sharing rule. Every activity
-/// still rising gains rate at one byte per ns of its main channel (an activity
-/// without channels rises straight to its cap), except that on a link only
-/// the one of lowest `rank` (admission order) among those still rising there
-/// rises. Each round rises until the first activity reaches its cap or the
-/// first channel fills; the activities that this stops keep their rate, and
-/// the rest rise in the next round. A full link stops every event on it,
-/// including those still waiting for their turn there.
 Sharing shareRates(const Timeline &timeline, llvm::ArrayRef<unsigned> running,
                    llvm::ArrayRef<unsigned> rank) {
   Sharing sharing;
@@ -141,6 +126,8 @@ Sharing shareRates(const Timeline &timeline, llvm::ArrayRef<unsigned> running,
   }
   return sharing;
 }
+
+namespace {
 
 /// Removes the elements of `list` that satisfy `predicate` and returns them.
 template <typename Predicate>

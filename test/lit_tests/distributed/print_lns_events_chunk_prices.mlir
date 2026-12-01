@@ -28,6 +28,13 @@
 // CHECK-NEXT: event 1 u6@s1x2: kernel over-k 3518 query 2140 differs{{$}}
 // CHECK: event 1 2@1x2: kernel over-k 3518 query 3580 differs{{$}}
 // CHECK: event 2 2@1x2: collective chunk {{[0-9]+}} ns [all-to-all in 128 out 128 {{[0-9]+}} ns] whole {{[0-9]+}} ns [all-to-all in 256 out 256 {{[0-9]+}} ns]{{$}}
+// The chords runs are planned at. Along u6 the query (2140) is below the
+// twiddle's half (3518), so c_K is raised to c1 / K = 3518. Along axis 1's
+// eight elements the query at K = 8 is 988, and c(k) = c1 + (988 - c1)
+// (1 - 1/k) / (7/8) gives 3580 at k = 2 and 1852 at k = 4.
+// CHECK-LABEL: remark: chunk chords
+// CHECK: event 1 u6@s1x2: c1 7036 K 2 cK 3518 c(2) 3518{{$}}
+// CHECK-NEXT: event 1 1@1x8: c1 7036 K 8 cK 988 c(2) 3580 c(4) 1852 c(8) 988{{$}}
 func.func @main(%a: tensor<64xcomplex<f32>>) -> tensor<64xcomplex<f32>> {
   %0 = stablehlo.fft %a, type = FFT, length = [64] : (tensor<64xcomplex<f32>>) -> tensor<64xcomplex<f32>>
   return %0 : tensor<64xcomplex<f32>>
@@ -61,6 +68,10 @@ func.func @main(%a: tensor<4x8xf32>, %b: tensor<4x8xf32>) -> tensor<4x8xf32> {
 // CHECK-LABEL: remark: chunk prices
 // CHECK-NEXT: event 1 0@1x4: kernel over-k 21 query 24 differs{{$}}
 // CHECK-NEXT: event 2 0@1x4: collective chunk {{[0-9]+}} ns [all-reduce in 4 out 4 {{[0-9]+}} ns] whole {{[0-9]+}} ns [all-reduce in 16 out 16 {{[0-9]+}} ns]{{$}}
+// Its chord runs through c1 = 84 and the query at K = 4: c(2) = 84 + (24 -
+// 84) (1/2) / (3/4) = 44, and c(K) is the query, 24.
+// CHECK-LABEL: remark: chunk chords
+// CHECK-NEXT: event 1 0@1x4: c1 84 K 4 cK 24 c(2) 44 c(4) 24{{$}}
 func.func @main(%a: tensor<4x8xf32>) -> tensor<4xf32> {
   %zero = stablehlo.constant dense<0.0> : tensor<f32>
   %0 = stablehlo.reduce(%a init: %zero) applies stablehlo.add across dimensions = [1] : (tensor<4x8xf32>, tensor<f32>) -> tensor<4xf32>
