@@ -360,8 +360,8 @@ classifyReduceAndRestrictRule(::mlir::stablehlo::ReduceOp reduceOp,
 // - `entry`, the op's lowering-only base case, when it builds the rule itself
 //   (GrammarKindEntry::shardingRule);
 // - Shardy: a rule left on the op, else its registry's.
-// A rule on the op that isn't custom is Shardy's registry output, so the
-// entry's rule comes before it.
+// A rule on the op that isn't custom is Shardy's registry output, so it ranks
+// below the entry's rule.
 static ::mlir::sdy::OpShardingRuleAttr
 getBaseShardingRule(::mlir::Operation *op, const GrammarKindEntry *entry) {
   auto ruleOnOp = op->getAttrOfType<::mlir::sdy::OpShardingRuleAttr>(
@@ -370,7 +370,9 @@ getBaseShardingRule(::mlir::Operation *op, const GrammarKindEntry *entry) {
     return ruleOnOp;
   if (entry && entry->shardingRule)
     return entry->shardingRule(op);
-  return ::mlir::sdy::getOrCreateShardingRule(op);
+  // Don't write the rule onto the op: reading a rule must leave the IR as is.
+  return ::mlir::sdy::getOrCreateShardingRule(
+      op, /*conservativePropagation=*/false, /*setShardingRuleOnOp=*/false);
 }
 
 OpShardingRuleAndReductionKind
