@@ -166,7 +166,7 @@ struct FoldMpiWaitOp : public OpRewritePattern<comm::MpiWaitOp> {
 };
 
 template <typename OpTy>
-static LogicalResult sortByTag(SmallVectorImpl<OpTy> &ops) {
+static LogicalResult sortByTag(MutableArrayRef<OpTy> ops) {
   if (ops.size() < 2)
     return success();
   SmallVector<std::pair<int64_t, OpTy>> keyed;
@@ -254,7 +254,8 @@ struct FoldMpiWaitallOp : public OpRewritePattern<comm::MpiWaitallOp> {
       else
         irecvs.push_back(cast<comm::MpiIrecvOp>(producer));
     }
-    if (failed(sortByTag(isends)) || failed(sortByTag(irecvs)))
+    if (failed(sortByTag<comm::MpiIsendOp>(isends)) ||
+        failed(sortByTag<comm::MpiIrecvOp>(irecvs)))
       return rewriter.notifyMatchFailure(
           op, "expected constant tags to order multiple sends or recvs "
               "within an nccl.group");
