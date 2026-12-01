@@ -210,6 +210,16 @@ AtomKey relayoutAtomKey(const TensorAssignment &from,
 bool hasRelayoutAtomKey(const TensorAssignment &from,
                         const TensorAssignment &to);
 
+// An exact key of relaying a tensor of `elementType` from `from` to `to` on
+// `termMesh`, for a relayout without an atom key: the element type, each mesh
+// digit, and each side's dims, holdings and local order by position, nothing
+// relabelled. Relayouts on one mesh with equal keys are the same relayout; the
+// mesh's symbol isn't part of the key.
+std::vector<int64_t> exactRelayoutKey(const TensorAssignment &from,
+                                      const TensorAssignment &to,
+                                      const TermMesh &termMesh,
+                                      Type elementType);
+
 // One mask digit of a unit: the mesh digit it is, and the positions the
 // contract's input and output hold on it, if any.
 struct MaskDigitCell {

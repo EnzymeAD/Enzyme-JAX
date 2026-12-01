@@ -137,11 +137,8 @@ FailureOr<double> AtomLedger::priceRelayout(
     const TermMesh &termMesh, Type elementType, Operation *op,
     std::shared_ptr<const std::vector<PrimitiveStep>> *steps) {
   firstCheckFailure.reset();
-  // Nothing is kept for an unkeyed relayout, so every request builds its form.
-  if (!hasRelayoutAtomKey(from, to)) {
-    ++stats.relayoutFormMisses;
-    return query.priceRelayout(from, to, termMesh, elementType, op, steps);
-  }
+  if (!hasRelayoutAtomKey(from, to))
+    return priceUnkeyedRelayout(from, to, termMesh, elementType, op, steps);
   const MeshCostParams &params = query.getMeshParams();
   LinkClasses linkClasses = linkClassesOf(params, termMesh);
   AtomKey key =
@@ -178,6 +175,28 @@ FailureOr<double> AtomLedger::priceRelayout(
       failed(query.priceRelayout(from, to, termMesh, elementType, op, steps)))
     return failure();
   return price;
+}
+
+FailureOr<double> AtomLedger::priceUnkeyedRelayout(
+    const TensorAssignment &from, const TensorAssignment &to,
+    const TermMesh &termMesh, Type elementType, Operation *op,
+    std::shared_ptr<const std::vector<PrimitiveStep>> *steps) {
+  std::vector<int64_t> key = exactRelayoutKey(from, to, termMesh, elementType);
+  if (auto found = unkeyedRelayoutPrices.find(key);
+      found != unkeyedRelayoutPrices.end()) {
+    ++stats.hits;
+    if (steps &&
+        failed(query.priceRelayout(from, to, termMesh, elementType, op, steps)))
+      return failure();
+    return found->second;
+  }
+  ++stats.relayoutFormMisses;
+  FailureOr<double> price =
+      query.priceRelayout(from, to, termMesh, elementType, op, steps);
+  if (failed(price))
+    return failure();
+  unkeyedRelayoutPrices.emplace(std::move(key), *price);
+  return *price;
 }
 
 FailureOr<double> AtomLedger::priceNewForm(
@@ -272,8 +291,13 @@ std::optional<double> AtomLedger::knownRelayout(const TensorAssignment &from,
                                                 const TensorAssignment &to,
                                                 const TermMesh &termMesh,
                                                 Type elementType) const {
-  if (!hasRelayoutAtomKey(from, to))
-    return std::nullopt;
+  if (!hasRelayoutAtomKey(from, to)) {
+    auto found = unkeyedRelayoutPrices.find(
+        exactRelayoutKey(from, to, termMesh, elementType));
+    if (found == unkeyedRelayoutPrices.end())
+      return std::nullopt;
+    return found->second;
+  }
   AtomKey key =
       relayoutAtomKey(from, to, termMesh, elementType,
                       linkClassesOf(query.getMeshParams(), termMesh), options);

@@ -149,6 +149,17 @@ void appendDims(std::vector<int64_t> &form, const TensorAssignment &tensor) {
   }
 }
 
+// `tensor`'s local order in full: per local dimension, its digit count, then
+// each digit's place.
+void appendLocalOrder(std::vector<int64_t> &form,
+                      const TensorAssignment &tensor) {
+  for (ArrayRef<DigitPlace> places : tensor.localOrder) {
+    form.push_back(places.size());
+    for (DigitPlace place : places)
+      llvm::append_range(form, ArrayRef<int64_t>{place.dimension, place.digit});
+  }
+}
+
 // Appends `kernelView`, the view of one side of a unit term's kernel, as the
 // places its digits have in `termView`, the term's own view of that side:
 // 0 when the two agree, else 1, then per dimension its digit count and each
@@ -328,12 +339,7 @@ AtomKey termAtomKey(KeyId key, const TermDigitRoles &digitRoles,
     form.push_back(natural);
     if (natural)
       continue;
-    for (ArrayRef<DigitPlace> places : tensor->localOrder) {
-      form.push_back(places.size());
-      for (DigitPlace place : places)
-        llvm::append_range(form,
-                           ArrayRef<int64_t>{place.dimension, place.digit});
-    }
+    appendLocalOrder(form, *tensor);
   }
 
   // Holders are labelled by first appearance among the held digits the key
@@ -406,6 +412,32 @@ AtomKey termAtomKey(KeyId key, const TermDigitRoles &digitRoles,
 bool hasRelayoutAtomKey(const TensorAssignment &from,
                         const TensorAssignment &to) {
   return from.dims == to.dims;
+}
+
+std::vector<int64_t> exactRelayoutKey(const TensorAssignment &from,
+                                      const TensorAssignment &to,
+                                      const TermMesh &termMesh,
+                                      Type elementType) {
+  std::vector<int64_t> form{identityOf(elementType)};
+  form.push_back(termMesh.digits.size());
+  for (const MeshDigit &digit : termMesh.digits)
+    llvm::append_range(form, ArrayRef<int64_t>{static_cast<int64_t>(digit.axis),
+                                               digit.stride, digit.extent});
+  // An unheld mesh digit is -1, which no dimension index is.
+  for (const TensorAssignment *tensor : {&from, &to}) {
+    appendDims(form, *tensor);
+    for (const std::optional<DigitPlace> &place : tensor->layout) {
+      if (!place) {
+        form.push_back(-1);
+        continue;
+      }
+      llvm::append_range(form,
+                         ArrayRef<int64_t>{place->dimension, place->digit});
+    }
+    form.push_back(tensor->localOrder.size());
+    appendLocalOrder(form, *tensor);
+  }
+  return form;
 }
 
 AtomKey relayoutAtomKey(const TensorAssignment &from,

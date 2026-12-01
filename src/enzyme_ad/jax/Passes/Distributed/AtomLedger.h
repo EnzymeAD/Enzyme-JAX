@@ -28,14 +28,15 @@ namespace mlir::enzyme::distributed::lns {
 //   so a price is never scaled.
 //
 // A relayout between two factorings of its tensor (relayoutAtomKey keys one
-// factoring) has no key: it is priced from its own form on every request and
-// is never known.
+// factoring) has no atom key: it is priced from its own form and kept under
+// its exact key (exactRelayoutKey), so only the same relayout meets it again.
+// Its form is never shared, so Check has nothing to compare for it.
 //
 // A kept form leaves out the tile atoms a relayout only relabels tile to
 // tile (withoutLocalRelabels in AtomLedger.cpp).
 //
-// Under Check (any reduction of `options` set to Check), every hit and every
-// payload re-price also prices the asking atom by its positional key (the
+// Under Check (any reduction of `options` set to Check), every keyed hit and
+// every payload re-price also prices the asking atom by its positional key (the
 // Check reductions Off), a relayout from its own form, and compares the two
 // with pricesAgree; so does a new form against the form it was kept from. A
 // difference fails that request, emitting nothing, and is kept in
@@ -70,8 +71,8 @@ public:
       std::shared_ptr<const std::vector<PrimitiveStep>> *steps = nullptr);
 
   // The price already kept for this atom's canonical key, if any: what
-  // priceTerm or priceRelayout would return without pricing anything. None
-  // for a relayout without a key.
+  // priceTerm or priceRelayout would return without pricing anything. A
+  // relayout without an atom key is looked up by its exact key.
   std::optional<double> knownTerm(const GrammarKindEntry &entry,
                                   GrammarTermOp term, KeyId key,
                                   const TermAssignment &assignment,
@@ -81,8 +82,8 @@ public:
                                       const TermMesh &termMesh,
                                       Type elementType) const;
 
-  // First-time work by atom type, every form an unkeyed relayout builds, and
-  // the requests answered from the ledger and compared under Check.
+  // First-time work by atom type, and the requests answered from the ledger
+  // and compared under Check.
   struct Stats {
     size_t termMisses = 0;
     size_t relayoutFormMisses = 0;
@@ -115,6 +116,12 @@ private:
                               const TensorAssignment &to,
                               const TermMesh &termMesh, Type elementType,
                               Operation *op, double price);
+  // priceRelayout for a relayout without an atom key: from its exact key's
+  // entry, else from its own form, which is then kept under that key.
+  FailureOr<double> priceUnkeyedRelayout(
+      const TensorAssignment &from, const TensorAssignment &to,
+      const TermMesh &termMesh, Type elementType, Operation *op,
+      std::shared_ptr<const std::vector<PrimitiveStep>> *steps);
   // priceRelayout on a form miss: builds the form from scratch IR, keeps it
   // without its local relabels and prices it, with `steps` when asked, since
   // the form is this relayout's own.
@@ -140,6 +147,8 @@ private:
   bool checking;
   std::map<AtomKey, double> termPrices;
   std::map<AtomKey, double> relayoutPrices;
+  // Prices of relayouts without an atom key, by exactRelayoutKey.
+  std::map<std::vector<int64_t>, double> unkeyedRelayoutPrices;
   // Per relayout form, the normal form built for its first relayout; none
   // when nothing moves.
   std::map<std::vector<int64_t>, std::optional<NormalizedCollective>> forms;
