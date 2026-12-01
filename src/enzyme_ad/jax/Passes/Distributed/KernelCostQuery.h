@@ -20,7 +20,7 @@
 namespace mlir::enzyme::distributed {
 
 struct DerivationUnit;
-class TermPricer;
+class PricingFaults;
 struct TermPieces;
 struct MaterializedPlan;
 struct UnitTerm;
@@ -560,13 +560,13 @@ private:
   // Emits an error on failure.
   LogicalResult checkSparseUnit(Operation *op, const TermAssignment &contract,
                                 const CostCache::UnitEntry &entry);
-  // The setup's TermPricer, which keeps the pricing faults of every query
-  // on the setup; fetched on first use.
-  TermPricer &getFaultSource();
+  // The setup's pricing-fault record, shared by every query on the setup;
+  // fetched on first use.
+  PricingFaults &getFaultSource();
   // Whether the query's unit plans, UnitPlans::Sparse, price with the checks
   // that find pricing faults.
   bool pricingChecked() const;
-  // How many pricing faults the setup has met (TermPricer::pricingFaults)
+  // How many pricing faults the setup has met (PricingFaults::pricingFaults)
   // when pricingChecked(); 0 otherwise.
   size_t pricingFaultCount();
   // The plan of the unit whose body op is `op` (choosePlan) and the prices of
@@ -583,8 +583,8 @@ private:
   KernelModuleSimplifier simplifier;
   SparseStats sparseStats;
   std::optional<std::string> firstCheckFailure;
-  // getFaultSource's TermPricer.
-  std::shared_ptr<TermPricer> faultSource;
+  // getFaultSource's record.
+  std::shared_ptr<PricingFaults> faultSource;
 };
 
 } // namespace mlir::enzyme::distributed

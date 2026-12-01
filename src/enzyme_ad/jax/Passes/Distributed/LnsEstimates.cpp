@@ -130,7 +130,7 @@ FailureOr<GainEstimator::Estimate> GainEstimator::unitEstimate(size_t index,
   }
   // A unit has no latency when its fixed plan refuses it, when its sparse
   // budget fits no layout, or when its sparse pricing is at fault (the setup
-  // keeps that for the search to fail on, TermPricer::pricingFaults, read by
+  // keeps that for the search to fail on, PricingFaults::pricingFaults, read by
   // Evaluator::checkUnitPricing).
   const KernelCost &cost = (*part)->cost;
   if (!cost.latency)

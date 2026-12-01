@@ -13,8 +13,8 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPartCache.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/PricingFaults.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/SparseDerivation.h"
-#include "src/enzyme_ad/jax/Passes/Distributed/TermPricer.h"
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Support/LLVM.h"
@@ -317,10 +317,11 @@ enum class PricingPhase {
   Estimate,
 };
 
-// Debug only: a pricing check forced to disagree (TermPricer::setForcedFault)
-// throughout the search, or only while `phase` prices. A check confined to a
-// phase reaches only the comparisons first made in it: a comparison that
-// agreed in an earlier phase is memoized and not made again.
+// Debug only: a pricing check forced to disagree
+// (PricingFaults::setForcedFault) throughout the search, or only while `phase`
+// prices. A check confined to a phase reaches only the comparisons first made
+// in it: a comparison that agreed in an earlier phase is memoized and not made
+// again.
 struct ForcedFault {
   PricingCheck check;
   std::optional<PricingPhase> phase;
@@ -530,7 +531,7 @@ public:
 
   // Fails, with an error naming the first fault and `noticedAfter`, the step
   // the search had just taken, once the search's pricing has met a fault:
-  // - a fault of the setup's pricing (TermPricer::pricingFaults) found since
+  // - a fault of the setup's pricing (PricingFaults::pricingFaults) found since
   //   the evaluator was built, by either query;
   // - else, under UnitPlans::Sparse with checkUnitPrices, a failed check of a
   //   unit the main query priced (KernelCostQuery::checkFailure); the median
@@ -652,10 +653,10 @@ private:
   std::optional<MemoryAccount> memoryAccount;
   double memoryBuildSeconds = 0;
   bool memoryCheck = false;
-  // The setup's TermPricer, which keeps its pricing faults, and how many it
-  // kept before this search; null unless units are priced under
+  // The setup's pricing-fault record, and how many faults it kept before
+  // this search; null unless units are priced under
   // UnitPlans::Sparse.
-  std::shared_ptr<TermPricer> faultSource;
+  std::shared_ptr<PricingFaults> faultSource;
   size_t faultsBefore = 0;
   std::optional<ForcedFault> forcedFault;
   std::optional<PricingPhase> phase;

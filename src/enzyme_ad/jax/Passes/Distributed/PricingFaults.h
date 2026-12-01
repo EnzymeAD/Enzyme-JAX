@@ -1,5 +1,5 @@
-#ifndef ENZYME_AD_JAX_PASSES_DISTRIBUTED_TERM_PRICER_H
-#define ENZYME_AD_JAX_PASSES_DISTRIBUTED_TERM_PRICER_H
+#ifndef ENZYME_AD_JAX_PASSES_DISTRIBUTED_PRICING_FAULTS_H
+#define ENZYME_AD_JAX_PASSES_DISTRIBUTED_PRICING_FAULTS_H
 
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 
@@ -11,17 +11,17 @@
 namespace mlir::enzyme::distributed {
 
 // The checks whose comparisons a test can force to disagree
-// (TermPricer::setForcedFault).
+// (PricingFaults::setForcedFault).
 enum class PricingCheck {
   AtomKey,
   SparseReprice,
 };
 
 // The record of a setup's pricing faults, one per setup for the life of the
-// context (getTermPricer).
+// context (getPricingFaults).
 //
 // Same threading as KernelCostQuery: single-threaded.
-class TermPricer {
+class PricingFaults {
 public:
   // Faults of the setup's pricing, in the order found: failures that say the
   // pricing is wrong rather than the thing priced infeasible. They come from
@@ -57,11 +57,11 @@ private:
   std::optional<PricingCheck> forcedFault;
 };
 
-// The TermPricer of `setup`'s mesh by value, made on first use and kept for the
-// life of the context, so searches that clone their module share one record
-// per mesh.
-std::shared_ptr<TermPricer> getTermPricer(const CostSetup &setup);
+// The pricing-fault record of `setup`'s mesh by value, made on first use and
+// kept for the life of the context, so searches that clone their module share
+// one record per mesh.
+std::shared_ptr<PricingFaults> getPricingFaults(const CostSetup &setup);
 
 } // namespace mlir::enzyme::distributed
 
-#endif // ENZYME_AD_JAX_PASSES_DISTRIBUTED_TERM_PRICER_H
+#endif // ENZYME_AD_JAX_PASSES_DISTRIBUTED_PRICING_FAULTS_H

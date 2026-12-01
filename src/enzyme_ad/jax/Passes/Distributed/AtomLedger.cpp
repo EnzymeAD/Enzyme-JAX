@@ -1,6 +1,6 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/AtomLedger.h"
 
-#include "src/enzyme_ad/jax/Passes/Distributed/TermPricer.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/PricingFaults.h"
 
 #include "llvm/Support/FormatVariadic.h"
 
@@ -44,10 +44,10 @@ AtomLedger::AtomLedger(KernelCostQuery &query, AtomKeyOptions options)
                                    options.linkClass, options.payloadParameter},
                                   KeyReduction::Check)) {}
 
-TermPricer &AtomLedger::faultSource() {
-  if (!termPricer)
-    termPricer = getTermPricer(query.getSetup());
-  return *termPricer;
+PricingFaults &AtomLedger::faultSource() {
+  if (!faultRecord)
+    faultRecord = getPricingFaults(query.getSetup());
+  return *faultRecord;
 }
 
 bool AtomLedger::agree(double price, double own) {

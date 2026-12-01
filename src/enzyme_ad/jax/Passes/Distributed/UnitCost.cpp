@@ -20,8 +20,8 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/PerDeviceLowering.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/PricingFaults.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/SparseDerivation.h"
-#include "src/enzyme_ad/jax/Passes/Distributed/TermPricer.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/UnitTermKernel.h"
 
 #include <algorithm>
@@ -162,7 +162,7 @@ KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
     // contract is the cause (noDerivationUnit). Once it has one, every
     // failure of sparseUnit is a fault of the pricing (sparseUnitOrFault), as
     // is a failed check under `checkUnitPrices`; the search fails on either
-    // (TermPricer::pricingFaults, checkFailure), and the entry is rejected,
+    // (PricingFaults::pricingFaults, checkFailure), and the entry is rejected,
     // never cached.
     bool unexpressible = false;
     FailureOr<DerivationUnit> unit =
@@ -195,7 +195,7 @@ KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
   std::optional<CostCache::UnitEntry> entry = cache.lookupUnit(*key);
   bool cached = entry.has_value();
   if (!entry) {
-    // A pricing fault met while solving the unit (TermPricer::pricingFaults)
+    // A pricing fault met while solving the unit (PricingFaults::pricingFaults)
     // is the pricing's rather than the unit's, so its rejection isn't
     // cached; the setup keeps the fault for the search to fail on.
     size_t faultsBefore = pricingFaultCount();
@@ -229,9 +229,9 @@ KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
   return cost;
 }
 
-TermPricer &KernelCostQuery::getFaultSource() {
+PricingFaults &KernelCostQuery::getFaultSource() {
   if (!faultSource)
-    faultSource = getTermPricer(setup);
+    faultSource = getPricingFaults(setup);
   return *faultSource;
 }
 

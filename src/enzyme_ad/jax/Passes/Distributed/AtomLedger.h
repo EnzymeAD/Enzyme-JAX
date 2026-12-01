@@ -11,7 +11,7 @@
 #include <vector>
 
 namespace mlir::enzyme::distributed {
-class TermPricer;
+class PricingFaults;
 } // namespace mlir::enzyme::distributed
 
 namespace mlir::enzyme::distributed::lns {
@@ -36,7 +36,7 @@ namespace mlir::enzyme::distributed::lns {
 // with pricesAgree; so does a new form against the form it was kept from. A
 // difference fails that request, emitting nothing, and is kept in
 // checkFailure for the caller to report, and as a pricing fault of the setup
-// (TermPricer::pricingFaults), which no caller can lose. A price is stored
+// (PricingFaults::pricingFaults), which no caller can lose. A price is stored
 // only once its check has passed.
 //
 // Not thread-safe; valid while the query lives.
@@ -118,9 +118,9 @@ private:
                const TermMesh &termMesh, Type elementType, Operation *op,
                const AtomKey &key,
                std::shared_ptr<const std::vector<PrimitiveStep>> *steps);
-  // The setup's TermPricer, which keeps the ledger's check differences as
-  // pricing faults; looked up on first use.
-  TermPricer &faultSource();
+  // The setup's pricing-fault record, which keeps the ledger's check
+  // differences as faults; looked up on first use.
+  PricingFaults &faultSource();
   // Whether a Check comparison finds `price` and `own` to agree, unless the
   // atom key check is forced to disagree.
   bool agree(double price, double own);
@@ -142,7 +142,7 @@ private:
   std::map<AtomKey, double> positionalTermPrices;
   std::map<AtomKey, double> positionalRelayoutPrices;
   std::optional<std::string> firstCheckFailure;
-  std::shared_ptr<TermPricer> termPricer;
+  std::shared_ptr<PricingFaults> faultRecord;
 };
 
 } // namespace mlir::enzyme::distributed::lns
