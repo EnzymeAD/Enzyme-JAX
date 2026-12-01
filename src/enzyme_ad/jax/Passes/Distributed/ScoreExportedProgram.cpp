@@ -95,7 +95,7 @@ struct Overlap {
 };
 
 // The overlap timeline: the score's regions and collective steps as the
-// rollout's events, in program order.
+// rollout's events, in the order the device issues them (walkIssueOrder).
 //
 // - Each region is a kernel event of its latency and boundary bytes, reading
 //   the events that produce its inputs and those of the collectives it waits
@@ -107,7 +107,7 @@ struct Overlap {
 //   whichever of that region and the events producing its operands finishes
 //   last in `finish` (an earlier rollout's finish times), else the last
 //   placed. A collective that moves nothing places no event, and its readers
-//   read its operand's.
+//   read the operand event that finishes last.
 // A collective thus runs in the background from where the program issues it,
 // under the regions before the one that waits for it, as does every region
 // after that one on the stream.
@@ -125,17 +125,6 @@ Timeline buildTimeline(const Score &score, const lns::Machine &machine,
   Timeline timeline;
   timeline.collectiveEvents.resize(score.collectives.size());
   timeline.firstSuppliers.resize(score.collectives.size());
-  DenseMap<Value, unsigned> producer;
-  SmallVector<unsigned> regionEvents;
-  auto eventsOf = [&](ValueRange values) {
-    SmallVector<unsigned> events;
-    for (Value value : values)
-      if (auto it = producer.find(value); it != producer.end())
-        events.push_back(it->second);
-    llvm::sort(events);
-    events.erase(llvm::unique(events), events.end());
-    return events;
-  };
   // The event of `events` that finishes last in `finish`, else the last
   // placed.
   auto latest = [&](ArrayRef<unsigned> events) -> std::optional<unsigned> {
@@ -146,21 +135,27 @@ Timeline buildTimeline(const Score &score, const lns::Machine &machine,
     return *llvm::max_element(
         events, [&](unsigned a, unsigned b) { return finish[a] < finish[b]; });
   };
-  auto placeCollective = [&](unsigned index) {
+  auto addRegion = [&](unsigned index, ArrayRef<unsigned> reads) {
+    const ExportedRegion &region = score.cut.regions[index];
+    unsigned event = timeline.events.events.size();
+    timeline.events.events.push_back(
+        {index, std::nullopt,
+         lns::KernelEvent{region.latency, region.bytesIn + region.bytesOut,
+                          SmallVector<unsigned>(reads)}});
+    return event;
+  };
+  auto addCollective = [&](unsigned index, ArrayRef<unsigned> operandEvents,
+                           std::optional<unsigned> issuedAfter) {
     const ScoredCollective &collective = score.collectives[index];
-    SmallVector<unsigned> operandEvents =
-        eventsOf(collective.op->getOperands());
     if (collective.decoded.steps.empty()) {
       std::optional<unsigned> supplier = latest(operandEvents);
       timeline.firstSuppliers[index] = supplier;
-      if (supplier)
-        for (Value result : collective.op->getResults())
-          producer[result] = *supplier;
-      return;
+      return supplier ? SmallVector<unsigned>{*supplier}
+                      : SmallVector<unsigned>();
     }
-    SmallVector<unsigned> waits = operandEvents;
-    if (unsigned before = score.cut.regionsBefore.lookup(collective.op))
-      waits.push_back(regionEvents[before - 1]);
+    SmallVector<unsigned> waits(operandEvents);
+    if (issuedAfter)
+      waits.push_back(*issuedAfter);
     std::optional<unsigned> supplier = latest(waits);
     timeline.firstSuppliers[index] = supplier;
     for (auto [chainIndex, step] : llvm::enumerate(collective.decoded.steps)) {
@@ -173,43 +168,14 @@ Timeline buildTimeline(const Score &score, const lns::Machine &machine,
           {static_cast<unsigned>(score.cut.regions.size() + index),
            std::nullopt, std::move(comm)});
     }
-    for (Value result : collective.op->getResults())
-      producer[result] = *supplier;
+    return SmallVector<unsigned>{*supplier};
   };
-  // The score's collectives are in program order, so each is placed once the
-  // regions the program starts before it are.
-  unsigned nextCollective = 0;
-  auto placeCollectivesAfter = [&](unsigned regions) {
-    for (; nextCollective < score.collectives.size() &&
-           score.cut.regionsBefore.lookup(
-               score.collectives[nextCollective].op) == regions;
-         ++nextCollective)
-      placeCollective(nextCollective);
-  };
-
-  // Per region, the results of the collectives it first receives.
-  std::vector<SmallVector<Value>> received(score.cut.regions.size());
-  for (const ScoredCollective &collective : score.collectives)
-    if (auto it = score.cut.firstReceive.find(collective.op);
-        it != score.cut.firstReceive.end() && it->second < received.size())
-      llvm::append_range(received[it->second], collective.op->getResults());
-
-  placeCollectivesAfter(0);
-  for (auto [index, region] : llvm::enumerate(score.cut.regions)) {
-    SmallVector<Value> reads(region.inputs);
-    llvm::append_range(reads, received[index]);
-    lns::KernelEvent kernel{region.latency, region.bytesIn + region.bytesOut,
-                            eventsOf(reads)};
-    unsigned event = timeline.events.events.size();
-    timeline.events.events.push_back(
-        {static_cast<unsigned>(index), std::nullopt, std::move(kernel)});
-    regionEvents.push_back(event);
-    for (Value output : region.outputs)
-      producer[output] = event;
-    placeCollectivesAfter(index + 1);
-  }
-  assert(nextCollective == score.collectives.size() &&
-         "every collective is issued after some number of regions");
+  walkIssueOrder(score.cut,
+                 llvm::map_to_vector(score.collectives,
+                                     [](const ScoredCollective &collective) {
+                                       return collective.op;
+                                     }),
+                 addRegion, addCollective);
   return timeline;
 }
 

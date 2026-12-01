@@ -6,11 +6,14 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Pass/PassManager.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallVector.h"
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -122,6 +125,30 @@ bool isRegionBoundary(Operation *op);
 // Cuts `entry`, a function of one block whose calls are inlined, into its
 // regions.
 RegionCut cutRegions(func::FuncOp entry);
+
+// Walks `cut`'s regions and `collectives` (the entry's, in program order) in
+// the order the device issues them: the collectives issued before any
+// region, then each region followed by the collectives issued after it. The
+// scorer's timeline and the exported graph both place their nodes this way,
+// each numbering its own.
+// - addRegion(region, reads) gets the nodes producing the region's inputs and
+//   those of the collectives it first receives (RegionCut::firstReceive), and
+//   returns the region's node, which its outputs' readers read.
+// - addCollective(collective, reads, issuedAfter) gets the nodes producing its
+//   operands and the node of the region the program issues it after (none
+//   before the first region), and returns the nodes its results' readers
+//   read.
+// `reads` rise without repeats. Arguments, constants and partition_id have no
+// node.
+void walkIssueOrder(const RegionCut &cut,
+                    llvm::ArrayRef<Operation *> collectives,
+                    llvm::function_ref<unsigned(unsigned region,
+                                                llvm::ArrayRef<unsigned> reads)>
+                        addRegion,
+                    llvm::function_ref<llvm::SmallVector<unsigned>(
+                        unsigned collective, llvm::ArrayRef<unsigned> reads,
+                        std::optional<unsigned> issuedAfter)>
+                        addCollective);
 
 // The @kernel module of `region`, built in `context`. The caller owns it.
 OwningOpRef<ModuleOp> buildRegionModule(const ExportedRegion &region,

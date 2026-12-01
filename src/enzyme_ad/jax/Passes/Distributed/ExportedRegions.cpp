@@ -158,6 +158,62 @@ const char *toString(ComputeClass computeClass) {
 
 bool isRegionBoundary(Operation *op) { return isHloCommunication(op); }
 
+void walkIssueOrder(
+    const RegionCut &cut, ArrayRef<Operation *> collectives,
+    function_ref<unsigned(unsigned region, ArrayRef<unsigned> reads)> addRegion,
+    function_ref<SmallVector<unsigned>(unsigned collective,
+                                       ArrayRef<unsigned> reads,
+                                       std::optional<unsigned> issuedAfter)>
+        addCollective) {
+  DenseMap<Value, SmallVector<unsigned>> producers;
+  auto readsOf = [&](ValueRange values) {
+    SmallVector<unsigned> nodes;
+    for (Value value : values)
+      if (auto it = producers.find(value); it != producers.end())
+        llvm::append_range(nodes, it->second);
+    llvm::sort(nodes);
+    nodes.erase(llvm::unique(nodes), nodes.end());
+    return nodes;
+  };
+
+  // Per region, the results of the collectives it first receives.
+  std::vector<SmallVector<Value>> received(cut.regions.size());
+  for (Operation *collective : collectives)
+    if (auto it = cut.firstReceive.find(collective);
+        it != cut.firstReceive.end() && it->second < received.size())
+      llvm::append_range(received[it->second], collective->getResults());
+
+  SmallVector<unsigned> regionNodes;
+  unsigned next = 0;
+  auto addCollectivesAfter = [&](unsigned regions) {
+    for (; next < collectives.size() &&
+           cut.regionsBefore.lookup(collectives[next]) == regions;
+         ++next) {
+      Operation *collective = collectives[next];
+      std::optional<unsigned> issuedAfter;
+      if (regions)
+        issuedAfter = regionNodes[regions - 1];
+      SmallVector<unsigned> resultNodes =
+          addCollective(next, readsOf(collective->getOperands()), issuedAfter);
+      for (Value result : collective->getResults())
+        producers[result] = resultNodes;
+    }
+  };
+
+  addCollectivesAfter(0);
+  for (auto [index, region] : llvm::enumerate(cut.regions)) {
+    SmallVector<Value> reads(region.inputs);
+    llvm::append_range(reads, received[index]);
+    unsigned node = addRegion(index, readsOf(reads));
+    regionNodes.push_back(node);
+    for (Value output : region.outputs)
+      producers[output] = {node};
+    addCollectivesAfter(index + 1);
+  }
+  assert(next == collectives.size() &&
+         "every collective is issued after some number of regions");
+}
+
 RegionCut cutRegions(func::FuncOp entry) {
   RegionCut cut;
   Block &body = entry.getBody().front();

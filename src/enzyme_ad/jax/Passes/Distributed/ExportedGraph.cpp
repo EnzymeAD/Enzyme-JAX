@@ -179,49 +179,35 @@ stepGroups(const PrimitiveStep &step, ArrayRef<PhysicalCommAxisType> axes) {
   return llvm::to_vector(llvm::make_second_range(byFirst));
 }
 
-// The graph's nodes in program order, as the scorer's timeline places them
-// (buildTimeline): the collectives issued before any region, then each region
-// followed by the collectives issued after it.
+// The graph's nodes in the order the scorer's timeline places them
+// (walkIssueOrder): the collectives issued before any region, then each
+// region followed by the collectives issued after it.
 class NodeList {
 public:
   NodeList(const ExportedProgram &program, GroupSets &groupSets)
       : program(program), groupSets(groupSets),
-        axes(getPhysicalAxes(program.mesh)),
-        received(program.cut.regions.size()) {
-    for (const GraphCollective &collective : program.collectives)
-      if (auto it = program.cut.firstReceive.find(collective.op);
-          it != program.cut.firstReceive.end() && it->second < received.size())
-        llvm::append_range(received[it->second], collective.op->getResults());
-  }
+        axes(getPhysicalAxes(program.mesh)) {}
 
   llvm::json::Array build() {
-    addCollectivesIssuedAfter(0);
-    for (unsigned region = 0; region < program.cut.regions.size(); ++region) {
-      addRegion(region);
-      addCollectivesIssuedAfter(region + 1);
-    }
-    assert(nextCollective == program.collectives.size() &&
-           "every collective is issued after some number of regions");
+    walkIssueOrder(
+        program.cut,
+        llvm::map_to_vector(
+            program.collectives,
+            [](const GraphCollective &collective) { return collective.op; }),
+        [&](unsigned region, ArrayRef<unsigned> reads) {
+          return addRegion(region, reads);
+        },
+        [&](unsigned collective, ArrayRef<unsigned> reads,
+            std::optional<unsigned> issuedAfter) {
+          return addCollective(program.collectives[collective], reads,
+                               issuedAfter);
+        });
     return std::move(nodes);
   }
 
 private:
-  // The nodes producing `values`, rising, without repeats. Arguments,
-  // constants and partition_id have none.
-  SmallVector<int64_t> producersOf(ValueRange values) {
-    SmallVector<int64_t> ids;
-    for (Value value : values)
-      if (auto it = producers.find(value); it != producers.end())
-        llvm::append_range(ids, it->second);
-    llvm::sort(ids);
-    ids.erase(llvm::unique(ids), ids.end());
-    return ids;
-  }
-
-  void addRegion(unsigned index) {
+  unsigned addRegion(unsigned index, ArrayRef<unsigned> reads) {
     const ExportedRegion &region = program.cut.regions[index];
-    SmallVector<Value> reads(region.inputs);
-    llvm::append_range(reads, received[index]);
     double flops = 0, bytes = 0;
     for (const auto &[computeClass, cost] : region.classes) {
       flops += cost.flops;
@@ -229,9 +215,9 @@ private:
     }
     const RegionModule &module =
         program.modules.modules[program.modules.moduleOf[index]];
-    int64_t id = nodes.size();
+    unsigned id = nodes.size();
     nodes.push_back(llvm::json::Object{
-        {"id", id},
+        {"id", (int64_t)id},
         {"kind", "compute"},
         {"region", (int64_t)index},
         {"module", module.id},
@@ -241,10 +227,8 @@ private:
         {"bytes_in", region.bytesIn},
         {"bytes_out", region.bytesOut},
         {"location", locationText(region.ops.front()->getLoc())},
-        {"reads", integersJson(producersOf(reads))}});
-    regionNodes.push_back(id);
-    for (Value output : region.outputs)
-      producers[output] = {id};
+        {"reads", integersJson(reads)}});
+    return id;
   }
 
   // The planner's chain in step order, with each step's time alone on the
@@ -292,33 +276,24 @@ private:
     return chain;
   }
 
-  void addCollectivesIssuedAfter(unsigned regions) {
-    for (; nextCollective < program.collectives.size() &&
-           program.cut.regionsBefore.lookup(
-               program.collectives[nextCollective].op) == regions;
-         ++nextCollective)
-      addCollective(program.collectives[nextCollective]);
-  }
-
-  void addCollective(const GraphCollective &collective) {
+  // The collective's node. One that moves nothing has none: it returns
+  // `reads`, the producers of its operands, which its readers read instead.
+  SmallVector<unsigned> addCollective(const GraphCollective &collective,
+                                      ArrayRef<unsigned> reads,
+                                      std::optional<unsigned> issuedAfter) {
     Operation *op = collective.op;
     const DecodedCommunication &decoded = *collective.decoded;
-    if (decoded.steps.empty()) {
-      SmallVector<int64_t> operandProducers = producersOf(op->getOperands());
-      for (Value result : op->getResults())
-        producers[result] = operandProducers;
-      return;
-    }
-    int64_t id = nodes.size();
-    unsigned before = program.cut.regionsBefore.lookup(op);
+    if (decoded.steps.empty())
+      return SmallVector<unsigned>(reads);
+    unsigned id = nodes.size();
     llvm::json::Object node{
-        {"id", id},
+        {"id", (int64_t)id},
         {"op", decoded.kind},
         {"bytes_in", bytesOfTypes(op->getOperandTypes())},
         {"bytes_out", bytesOfTypes(op->getResultTypes())},
-        {"reads", integersJson(producersOf(op->getOperands()))},
-        {"issued_after", before ? llvm::json::Value(regionNodes[before - 1])
-                                : llvm::json::Value(nullptr)},
+        {"reads", integersJson(reads)},
+        {"issued_after", issuedAfter ? llvm::json::Value((int64_t)*issuedAfter)
+                                     : llvm::json::Value(nullptr)},
         {"scorer_ns", decoded.latency},
         {"alone_ns", collective.alone},
         {"location", locationText(op->getLoc())}};
@@ -343,19 +318,12 @@ private:
       node["chain"] = chainJson(decoded, groupSet, decoded.irregular || mixed);
     }
     nodes.push_back(std::move(node));
-    for (Value result : op->getResults())
-      producers[result] = {id};
+    return {id};
   }
 
   const ExportedProgram &program;
   GroupSets &groupSets;
   SmallVector<PhysicalCommAxisType> axes;
-  // Per region, the results of the collectives it first receives.
-  std::vector<SmallVector<Value>> received;
-  // Per value, the nodes a reader of it reads.
-  DenseMap<Value, SmallVector<int64_t>> producers;
-  SmallVector<int64_t> regionNodes;
-  unsigned nextCollective = 0;
   llvm::json::Array nodes;
 };
 
