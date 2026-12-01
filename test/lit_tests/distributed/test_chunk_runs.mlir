@@ -472,6 +472,36 @@ module @screen_insignificant_stall attributes {distributed.test_chunk_runs = "la
 
 // -----
 
+// A stall recovers at most its chain's own time; time the chain spends
+// queued behind another collective is not recoverable. With one collective
+// in flight on x, e waits behind h (issued at 1000, done at 202000) and
+// finishes at 204500, so o waits E = 193500 from p's finish at 11000; e's own
+// time is L + a = 2500.
+// With @screen_insignificant_stall's prices the cheapest run costs 5285.7,
+// above 2500, and 2500 is above the coverage share of 1572.5 (T = 314500).
+// CHECK-LABEL: chunk runs @stall_capped_by_own_chain
+// CHECK: stall o on e: E 193500 alone 2500{{$}}
+// SCREEN-LABEL: chunk runs @stall_capped_by_own_chain
+// SCREEN: stall o on e: E 193500 alone 2500{{$}}
+// SCREEN: screen o: insignificant{{$}}
+// SCREEN-NOT: candidate at o
+// SCREEN-NOT: run 0
+// SCREEN: queries
+module @stall_capped_by_own_chain attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 1; op s seconds 1000; event h uses x:200000 latency 1000 after s; op p seconds 10000 chunk 5000 carries a@1x8; event e uses x:1500 latency 1000 after p carries a@1x8; op o seconds 100000 chunk 30000 after e carries a@1x8; op z seconds 10000 after o,h"} {
+}
+
+// -----
+
+// The cap is the own time of every step of the chain: e1 and e2 both queue
+// behind h, e1 finishing at 204500 and e2 at 208000, so E = 197000 and the
+// cap is 2500 (e1) + 3500 (e2) = 6000.
+// CHECK-LABEL: chunk runs @stall_capped_by_own_chain_two_steps
+// CHECK: stall o on e2: E 197000 alone 6000{{$}}
+module @stall_capped_by_own_chain_two_steps attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 1; op s seconds 1000; event h uses x:200000 latency 1000 after s; op p seconds 10000 carries a@1x8; event e1 uses x:1500 latency 1000 after p carries a@1x8; event e2 uses x:2500 latency 1000 after e1 carries a@1x8; op o seconds 100000 after e2 carries a@1x8; op z seconds 10000 after o,h"} {
+}
+
+// -----
+
 // A stall is the wait the simulation measures, which can be less than the
 // collective's time: e moves for 81000, but q, which doesn't read it, runs for
 // 80500 meanwhile, so o starts 500 after q, below the threshold, and no stall

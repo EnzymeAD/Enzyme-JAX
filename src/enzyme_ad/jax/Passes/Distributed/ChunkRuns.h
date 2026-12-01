@@ -73,13 +73,16 @@ struct Stall {
   // Its input that finished second last, when that finished at least the
   // threshold after t0.
   std::optional<unsigned> coStall;
-  // E: the operator's start less t0.
+  // E: the operator's start less t0, the whole wait however it arose.
   double seconds;
   // E_e: what hiding `input` alone can recover, since the operator still
-  // waits for the co-stall whole: finish(input) - max(t0, finish(coStall)).
+  // waits for the co-stall whole: finish(input) - max(t0, finish(coStall)),
+  // at most the chain's own time (each step's aloneSeconds).
   double alone;
   // E', what a run at the stall can recover: E when the co-stall can join a
   // run (its chain carries a digit continuing into the operator's), else E_e.
+  // Only E_e is capped at the chain's own time, so a fan-in E' still counts
+  // any time the chains queued behind other collectives.
   double recoverable;
   // Whether `input`, or a co-stall that can join a run, is on the
   // simulation's critical path.

@@ -95,6 +95,16 @@ SmallVector<unsigned> chainEndingAt(const EventList &events, unsigned last) {
   return chain;
 }
 
+// The own time of the collective chain ending at `last`: each step's
+// aloneSeconds, as if nothing else used its links.
+double chainSeconds(const EventList &events, const Machine &machine,
+                    unsigned last) {
+  double seconds = 0;
+  for (unsigned step : chainEndingAt(events, last))
+    seconds += aloneSeconds(machine, events.events[step]);
+  return seconds;
+}
+
 // The steps of the collective chain starting at `first`: it and every
 // communication event it supplies, transitively, rising.
 SmallVector<unsigned> chainStartingAt(const EventList &events,
@@ -1086,11 +1096,8 @@ private:
   }
 
   double chainTransfer(unsigned last) const {
-    double transfer = 0;
-    for (unsigned step : chainEndingAt(events, last))
-      transfer += aloneSeconds(machine, events.events[step]) -
-                  std::get<CommEvent>(events.events[step].body).latency;
-    return transfer;
+    return chainSeconds(events, machine, last) -
+           lns::chainLatency(events, last);
   }
 
   // Whether every event of `group` is in `section`.
@@ -1584,8 +1591,11 @@ SmallVector<Stall> findStalls(const EventList &events, const FrozenTimes &times,
     std::optional<unsigned> coStall;
     if (inputs.size() > 1 && times.finish[inputs[1]] - t0 >= threshold)
       coStall = inputs[1];
-    double alone = times.finish[input] -
-                   std::max(t0, coStall ? times.finish[*coStall] : t0);
+    // The chain may queue on its links behind collectives that no run at
+    // this stall moves, so hiding it recovers at most its own time.
+    double afterCoStall = times.finish[input] -
+                          std::max(t0, coStall ? times.finish[*coStall] : t0);
+    double alone = std::min(chainSeconds(events, machine, input), afterCoStall);
 
     bool coStallCarries =
         coStall && coStallJoins(events, index, input, *coStall);
