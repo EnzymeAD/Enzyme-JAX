@@ -845,7 +845,11 @@ void nameAcrossStillRelayouts(std::vector<CostCache::UnitEntry::Term> &terms,
 PartCarries::PartCarries(const LeafParts &parts, const DigitProgram &program,
                          unsigned maxChunks)
     : PartCarries(program, maxChunks) {
-  setParts(parts);
+  hasParts = true;
+  for (const KernelPart &part : parts.kernels)
+    kernels[part.kernel] = &part;
+  for (const CollectivePart &part : parts.collectives)
+    collectives[part.collective] = &part;
 }
 
 PartCarries::PartCarries(const DigitProgram &program, unsigned maxChunks)
@@ -854,30 +858,25 @@ PartCarries::PartCarries(const DigitProgram &program, unsigned maxChunks)
     axisIndex[axis.value] = index;
 }
 
-void PartCarries::setParts(const LeafParts &parts) {
-  assert(!hasParts && "the whole parts are set once");
-  hasParts = true;
-  for (const KernelPart &part : parts.kernels)
-    kernels[part.kernel] = &part;
-  for (const CollectivePart &part : parts.collectives)
-    collectives[part.collective] = &part;
-}
-
 SmallVector<CarriedChunk> PartCarries::kernelChunks(Operation *kernel) {
-  auto found = kernelMemo.find(kernel);
-  if (found == kernelMemo.end())
-    found = kernelMemo.try_emplace(kernel, readKernelChunks(kernelPart(kernel)))
-                .first;
-  return found->second;
+  return kernelChunks(kernelPart(kernel));
 }
 
 SmallVector<CarriedChunk> PartCarries::edgeChunks(Operation *collective) {
-  auto found = edgeMemo.find(collective);
+  return edgeChunks(collectivePart(collective));
+}
+
+SmallVector<CarriedChunk> PartCarries::kernelChunks(const KernelPart &part) {
+  auto found = kernelMemo.find(part.kernel);
+  if (found == kernelMemo.end())
+    found = kernelMemo.try_emplace(part.kernel, readKernelChunks(part)).first;
+  return found->second;
+}
+
+SmallVector<CarriedChunk> PartCarries::edgeChunks(const CollectivePart &part) {
+  auto found = edgeMemo.find(part.collective);
   if (found == edgeMemo.end())
-    found =
-        edgeMemo
-            .try_emplace(collective, readEdgeChunks(collectivePart(collective)))
-            .first;
+    found = edgeMemo.try_emplace(part.collective, readEdgeChunks(part)).first;
   return found->second;
 }
 

@@ -190,6 +190,14 @@ describeEdgeDetailMismatch(const EdgeCore *core,
   return mismatches;
 }
 
+// Why a detail read of `op` failed: it disagrees with the op's core.
+std::string describeDetailFailure(Operation *op,
+                                  llvm::ArrayRef<std::string> mismatches) {
+  return "part-cache: the core of the op at " +
+         mlir::debugString(op->getLoc()) +
+         " differs from its detail read: " + llvm::join(mismatches, "; ");
+}
+
 // Whether readEdgePart normalized `part`: it leaves the normal form empty only
 // for a reduction the per-device lowering can't carry, which is unplannable at
 // every link setting.
@@ -391,7 +399,14 @@ PartCache::lookupEdge(size_t index, const Placement &placement,
           return failure();
         if (!*part)
           return std::optional<EdgeCore>();
-        return std::optional<EdgeCore>(EdgeCore(std::move(**part)));
+        if (!keepsEdgeParts)
+          return std::optional<EdgeCore>(EdgeCore(std::move(**part)));
+        // An edge's core key is the placement key edgeDetail stores its part
+        // under, so this read is the one edgeDetail would make here.
+        EdgeCore core = static_cast<const EdgeCore &>(**part);
+        edgeDetails[index].try_emplace(
+            placementKey(axes.edges[index], placement), std::move(*part));
+        return std::optional<EdgeCore>(std::move(core));
       },
       reuse, describeEdgeMismatch);
 }
@@ -467,78 +482,96 @@ void PartCache::nameLeafInCheckFailure(const Plan &plan,
   os << "])";
 }
 
+FailureOr<const KernelPart *>
+PartCache::kernelDetail(size_t index, const Placement &placement,
+                        ViewGetter view, const KernelCore &core) {
+  lastCheckFailure.reset();
+  const PreparedProgram::Kernel &kernel = prepared.kernels[index];
+  std::map<PlacementKey, KernelPart> &details = kernelDetails[index];
+  PlacementKey key = placementKey(axes.kernels[index], placement);
+  auto found = details.find(key);
+  if (found != details.end())
+    return &found->second;
+  FailureOr<KernelPart> part =
+      readKernelPart(kernel.op, kernel.multiplicity, leafResolver(view()),
+                     prepared.setup.mesh);
+  // meshFromKernel's and assignmentFromIR's failures don't depend on the
+  // placement, since every placement binds whole mesh digits of the one
+  // program mesh, and the kernel's core has been read.
+  assert(succeeded(part) && "a kernel's read fails at every placement or none");
+  ++detailReads;
+  // A kernel's price is a function of its canonical slots.
+  if (part->canonicalSlots != core.canonicalSlots) {
+    lastCheckFailure = describeDetailFailure(
+        kernel.op, {"canonical slots: core " + core.canonicalSlots +
+                    ", fresh " + part->canonicalSlots});
+    return failure();
+  }
+  return &details.emplace(std::move(key), std::move(*part)).first->second;
+}
+
+FailureOr<const std::optional<CollectivePart> *>
+PartCache::edgeDetail(size_t index, const Placement &placement, ViewGetter view,
+                      const EdgeCore *core) {
+  lastCheckFailure.reset();
+  std::map<PlacementKey, std::optional<CollectivePart>> &details =
+      edgeDetails[index];
+  PlacementKey key = placementKey(axes.edges[index], placement);
+  auto found = details.find(key);
+  if (found != details.end())
+    return &found->second;
+  FailureOr<std::optional<CollectivePart>> part =
+      readEdgePart(prepared, index, leafResolver(view()));
+  assert(succeeded(part) && "the edge's core has read the same layouts");
+  ++detailReads;
+  SmallVector<std::string> mismatches = describeEdgeDetailMismatch(core, *part);
+  if (!mismatches.empty()) {
+    lastCheckFailure =
+        describeDetailFailure(prepared.edges[index].op, mismatches);
+    return failure();
+  }
+  return &details.emplace(std::move(key), std::move(*part)).first->second;
+}
+
 FailureOr<LeafParts> PartCache::detail(const Plan &plan,
                                        llvm::ArrayRef<unsigned> binding,
                                        const LeafBindings &view,
                                        const LeafPartsView &cores) {
   lastCheckFailure.reset();
   Placement placement = placementOf(program, plan, binding);
-  // A SlotResolver only refers to its callable, so the resolver is held here.
-  std::function<FailureOr<SlotFactors>(Value)> resolve = leafResolver(view);
-  auto failDetail =
-      [&](Operation *op,
-          llvm::ArrayRef<std::string> mismatches) -> FailureOr<LeafParts> {
-    lastCheckFailure =
-        ("part-cache: the core of the op at " +
-         mlir::debugString(op->getLoc()) +
-         " differs from its detail read: " + llvm::join(mismatches, "; "));
+  auto getView = [&]() -> const LeafBindings & { return view; };
+  auto failRead = [&]() -> FailureOr<LeafParts> {
     nameLeafInCheckFailure(plan, binding);
     return failure();
   };
 
   LeafParts parts;
   parts.kernels.reserve(prepared.kernels.size());
-  for (auto [index, kernel] : llvm::enumerate(prepared.kernels)) {
+  for (size_t index : llvm::seq(prepared.kernels.size())) {
     const LeafPartsView::Kernel &read = cores.kernels()[index];
-    std::map<PlacementKey, KernelPart> &details = kernelDetails[index];
-    PlacementKey key = placementKey(axes.kernels[index], placement);
-    auto found = details.find(key);
-    if (found == details.end()) {
-      FailureOr<KernelPart> part = readKernelPart(
-          kernel.op, kernel.multiplicity, resolve, prepared.setup.mesh);
-      // meshFromKernel's and assignmentFromIR's failures don't depend on the
-      // placement, since every placement binds whole mesh digits of the one
-      // program mesh, and read() has read this kernel's core.
-      assert(succeeded(part) &&
-             "a kernel's read fails at every placement or none");
-      ++detailReads;
-      // A kernel's price is a function of its canonical slots.
-      if (part->canonicalSlots != read.core->canonicalSlots)
-        return failDetail(kernel.op, {"canonical slots: core " +
-                                      read.core->canonicalSlots + ", fresh " +
-                                      part->canonicalSlots});
-      found = details.emplace(std::move(key), std::move(*part)).first;
-    }
-    KernelPart &part = parts.kernels.emplace_back(found->second);
+    FailureOr<const KernelPart *> stored =
+        kernelDetail(index, placement, getView, *read.core);
+    if (failed(stored))
+      return failRead();
+    KernelPart &part = parts.kernels.emplace_back(**stored);
     static_cast<KernelCore &>(part) = *read.core;
     if (read.hit)
       part.cost.cached = true;
   }
 
-  for (auto [index, edge] : llvm::enumerate(prepared.edges)) {
+  for (size_t index : llvm::seq(prepared.edges.size())) {
     const LeafPartsView::Edge &read = cores.edges()[index];
-    std::map<PlacementKey, std::optional<CollectivePart>> &details =
-        edgeDetails[index];
-    PlacementKey key = placementKey(axes.edges[index], placement);
-    auto found = details.find(key);
-    if (found == details.end()) {
-      FailureOr<std::optional<CollectivePart>> part =
-          readEdgePart(prepared, index, resolve);
-      assert(succeeded(part) && "read() has read the same layouts");
-      ++detailReads;
-      SmallVector<std::string> mismatches =
-          describeEdgeDetailMismatch(read.core, *part);
-      if (!mismatches.empty())
-        return failDetail(edge.op, mismatches);
-      found = details.emplace(std::move(key), std::move(*part)).first;
-    }
-    if (!found->second) {
+    FailureOr<const std::optional<CollectivePart> *> stored =
+        edgeDetail(index, placement, getView, read.core);
+    if (failed(stored))
+      return failRead();
+    if (!**stored) {
       parts.identityEdges.push_back(index);
       continue;
     }
     // The layouts and normal form are this placement's; the price is the
-    // core's, which the comparison above has shown equal to this read's.
-    CollectivePart &part = parts.collectives.emplace_back(*found->second);
+    // core's, which edgeDetail has shown equal to this read's.
+    CollectivePart &part = parts.collectives.emplace_back(***stored);
     part.cost = read.core->cost;
     part.steps = read.core->steps;
     part.unplannable = read.core->unplannable;

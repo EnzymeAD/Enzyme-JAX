@@ -169,12 +169,14 @@ public:
   // read fresh. Under the debug-only PartKeyFault::Carries, carries are keyed
   // by the op alone. `logging` keeps the chunk-price study, the stalls served
   // (under chunks=search) and the finalists' largest stalls after their runs,
-  // which the search's info log reports.
+  // which the search's info log reports. Under chunks=search, unless
+  // part-cache=off, `cache` keeps the edge parts its core lookups read
+  // (PartCache::keepEdgeParts), since most carries read an edge's part.
   SearchChunks(const ChunkSearchOptions &options, const DigitProgram &program,
                const ProgramOrder &order, const PreparedProgram &prepared,
-               KernelCostQuery &query, const PartCache &cache,
-               const Machine &machine, const MemoryAccount &account,
-               PartCacheMode mode, PartKeyFault fault, bool logging);
+               KernelCostQuery &query, PartCache &cache, const Machine &machine,
+               const MemoryAccount &account, PartCacheMode mode,
+               PartKeyFault fault, bool logging);
 
   // The plan's whole parts at its binding, read only when a lookup needs
   // them (PartCache::detail), and kept by the caller at least until the
@@ -233,13 +235,22 @@ private:
       function_ref<InFlightDiagnostic()> emitError,
       function_ref<LogicalResult(ChunkLine &, const EventMemory &)> body);
   // Fills each event's carries, from the cache or through `carries`, always
-  // through `carries` under part-cache=off.
-  // `needParts` gives `carries` the whole parts before an ordinary kernel's
-  // or an edge's carries are read.
+  // through `carries` under part-cache=off. An ordinary kernel's or an edge's
+  // carries are read from its own part (PartCache::kernelDetail, edgeDetail)
+  // at `placement`, whose bindings are `view`.
   LogicalResult assignCarries(EventList &events, const LeafPartsView &cores,
-                              const Placement &placement, PartCarries &carries,
-                              function_ref<LogicalResult()> needParts,
+                              const Placement &placement,
+                              const LeafBindings &view, PartCarries &carries,
+                              DetailGetter detail,
                               function_ref<InFlightDiagnostic()> emitError);
+  // The chunks `event`, neither `end` nor a piece, carries (chunksOf), an
+  // ordinary kernel's or an edge's read from its own part. Fails where that
+  // part's read does, after `detail` has reported the failure, naming the
+  // leaf.
+  FailureOr<SmallVector<CarriedChunk>>
+  readChunks(const Event &event, const LeafPartsView &cores,
+             const Placement &placement, const LeafBindings &view,
+             PartCarries &carries, DetailGetter detail);
   // Adds the stalls `estimated` served, and every stall in a sparse unit's
   // end of its rollout `simulated`, to `served`.
   void surveyStalls(const EventList &events, const LeafPartsView &cores,
@@ -255,7 +266,7 @@ private:
   const ProgramOrder &order;
   const PreparedProgram &prepared;
   KernelCostQuery &query;
-  const PartCache &cache;
+  PartCache &cache;
   const Machine &machine;
   const MemoryAccount &account;
   PartCacheMode mode;

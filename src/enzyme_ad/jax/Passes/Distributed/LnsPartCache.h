@@ -177,6 +177,13 @@ public:
   // The same, one way only: this cache reuses `other`'s link-free entries,
   // and `other` keeps the partner it had. A cache has at most one partner.
   void reuseLinkFreePartsOf(PartCache &other);
+  // Keeps each edge part a core lookup reads fresh for edgeDetail at the same
+  // placement, saving a second read for a reader of many edges' layouts (a
+  // chunk search's carries). Not for off mode, which keeps no entries.
+  void keepEdgeParts() {
+    assert(mode != PartCacheMode::Off && "off mode keeps no entries");
+    keepsEdgeParts = true;
+  }
 
   // The cores of `plan` at `binding`, whose factors `view` holds
   // (leafBindingsView of leafBindingsOf). Each core equals the core of
@@ -226,6 +233,21 @@ public:
                               const LeafBindings &view,
                               const LeafPartsView &cores);
 
+  // One op's part as detail() reads it, for readers of a few ops' slots or
+  // layouts; `view` and `core` are the bindings and core of detail()'s
+  // arguments at `placement`. The stored part's slots and assignment, or
+  // layouts and normal form, are this placement's, but its core fields are
+  // not the core's: take those from the core. Fails as detail() does, without
+  // naming the leaf in checkFailure().
+  FailureOr<const KernelPart *> kernelDetail(size_t index,
+                                             const Placement &placement,
+                                             ViewGetter view,
+                                             const KernelCore &core);
+  // None for an identity edge; `core` is null for one.
+  FailureOr<const std::optional<CollectivePart> *>
+  edgeDetail(size_t index, const Placement &placement, ViewGetter view,
+             const EdgeCore *core);
+
   // Operator lookups answered from the cache, and those that missed it (read
   // fresh, or reused from the partner); both 0 in off mode.
   struct Lookups {
@@ -238,8 +260,9 @@ public:
   uint64_t getMisses() const {
     return kernelLookups.misses + edgeLookups.misses;
   }
-  // Ops detail() read fresh, which a later detail() at the same placement
-  // reuses.
+  // Ops detail(), kernelDetail() or edgeDetail() read fresh, which a later
+  // read at the same placement reuses. Edge parts kept from core lookups
+  // (keepEdgeParts) are not counted.
   uint64_t getDetailReads() const { return detailReads; }
   // Why the last failed read failed, when a check-mode hit differed from its
   // fresh read; such a failure is a fault of the cache, not of the plan.
@@ -287,6 +310,7 @@ private:
   PartKeyFault fault;
   // The cache whose link-free entries this one reuses, if any.
   PartCache *partner = nullptr;
+  bool keepsEdgeParts = false;
   // Indices of the edges distributed-manifest-units built, fixed by the IR.
   llvm::SmallVector<size_t> manifestedEdges;
   // Per PreparedProgram kernel and edge. A std::map, so stored cores never
@@ -297,8 +321,9 @@ private:
   std::vector<KernelCore> kernelScratch;
   std::vector<std::optional<EdgeCore>> edgeScratch;
   // detail()'s level: per PreparedProgram kernel and edge, its part read
-  // fresh, under the placement of its key axes. A kernel's stored part has no
-  // price; detail() takes the price from the core.
+  // fresh, under the placement of its key axes, or kept from an edge's core
+  // read (keepEdgeParts). A kernel's stored part has no price; readers take
+  // the price from the core.
   std::vector<std::map<PlacementKey, KernelPart>> kernelDetails;
   std::vector<std::map<PlacementKey, std::optional<CollectivePart>>>
       edgeDetails;

@@ -176,20 +176,22 @@ struct CarriedChunk {
 // the device bound. A digit no count divides is tested whole.
 //
 // Ordinary kernels and edges are read from the whole parts `parts`, which
-// hold their slots and layouts; a unit's term reads only its core's entry.
+// hold their slots and layouts, or from one op's own part; a unit's term reads
+// only its core's entry.
 class PartCarries {
 public:
   PartCarries(const LeafParts &parts, const DigitProgram &program,
               unsigned maxChunks);
-  // With no whole parts yet: a reader that finds every ordinary kernel's and
-  // edge's carries elsewhere reads them only for a miss (setParts).
+  // With no whole parts: ordinary kernels and edges are read only from their
+  // own parts.
   PartCarries(const DigitProgram &program, unsigned maxChunks);
-  // The whole parts ordinary kernels and edges are read from, which must
-  // outlive this. Set once.
-  void setParts(const LeafParts &parts);
 
   SmallVector<CarriedChunk> kernelChunks(Operation *kernel);
   SmallVector<CarriedChunk> edgeChunks(Operation *collective);
+  // The same, read from the op's part `part`, which is the op's only part
+  // this reads.
+  SmallVector<CarriedChunk> kernelChunks(const KernelPart &part);
+  SmallVector<CarriedChunk> edgeChunks(const CollectivePart &part);
   // The chunks of term `term` of the unit whose core is `core`, at step
   // `step`.
   SmallVector<CarriedChunk> unitTermChunks(const KernelCore &core,

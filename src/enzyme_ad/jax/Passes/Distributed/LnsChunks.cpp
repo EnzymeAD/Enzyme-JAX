@@ -360,7 +360,7 @@ SearchChunks::SearchChunks(const ChunkSearchOptions &options,
                            const DigitProgram &program,
                            const ProgramOrder &order,
                            const PreparedProgram &prepared,
-                           KernelCostQuery &query, const PartCache &cache,
+                           KernelCostQuery &query, PartCache &cache,
                            const Machine &machine, const MemoryAccount &account,
                            PartCacheMode mode, PartKeyFault fault, bool logging)
     : options(options), program(program), order(order), prepared(prepared),
@@ -369,6 +369,8 @@ SearchChunks::SearchChunks(const ChunkSearchOptions &options,
       prices(counters, study) {
   if (logging && options.mode == ChunkMode::Search)
     served.emplace();
+  if (options.mode == ChunkMode::Search && mode != PartCacheMode::Off)
+    cache.keepEdgeParts();
 }
 
 void SearchChunks::surveyStalls(const EventList &events,
@@ -437,11 +439,41 @@ SearchChunks::partKeyOf(unsigned step, const Placement &placement) const {
   llvm_unreachable("unknown step kind");
 }
 
-LogicalResult
-SearchChunks::assignCarries(EventList &events, const LeafPartsView &cores,
-                            const Placement &placement, PartCarries &carries,
-                            function_ref<LogicalResult()> needParts,
-                            function_ref<InFlightDiagnostic()> emitError) {
+FailureOr<SmallVector<CarriedChunk>>
+SearchChunks::readChunks(const Event &event, const LeafPartsView &cores,
+                         const Placement &placement, const LeafBindings &view,
+                         PartCarries &carries, DetailGetter detail) {
+  const ProgramOrder::Step &step = order.steps[event.step];
+  auto getView = [&]() -> const LeafBindings & { return view; };
+  auto failRead = [&]() -> FailureOr<SmallVector<CarriedChunk>> {
+    // A failed part read is not stored, so the whole parts' read meets it
+    // again.
+    [[maybe_unused]] bool wholeFailed = failed(detail());
+    assert(wholeFailed && "the whole parts' read fails where one part's does");
+    return failure();
+  };
+  if (step.kind == ProgramOrder::Step::Kind::Edge) {
+    FailureOr<const std::optional<CollectivePart> *> part = cache.edgeDetail(
+        step.part, placement, getView, cores.edges()[step.part].core);
+    if (failed(part))
+      return failRead();
+    assert(**part && "an identity edge has no event");
+    return carries.edgeChunks(***part);
+  }
+  const KernelCore &core = *cores.kernels()[step.part].core;
+  if (core.cost.unit)
+    return chunksOf(event, order, cores, carries);
+  FailureOr<const KernelPart *> part =
+      cache.kernelDetail(step.part, placement, getView, core);
+  if (failed(part))
+    return failRead();
+  return carries.kernelChunks(**part);
+}
+
+LogicalResult SearchChunks::assignCarries(
+    EventList &events, const LeafPartsView &cores, const Placement &placement,
+    const LeafBindings &view, PartCarries &carries, DetailGetter detail,
+    function_ref<InFlightDiagnostic()> emitError) {
   for (Event &event : events.events) {
     std::optional<PartKey> part = partKeyOf(event.step, placement);
     // `end` and a piece of a communicating term carry nothing (chunksOf).
@@ -450,7 +482,7 @@ SearchChunks::assignCarries(EventList &events, const LeafPartsView &cores,
     const ProgramOrder::Step &step = order.steps[event.step];
     // A unit's terms read their carries from the unit's cache entry; its
     // inner digits are named by the step, so they are keyed by it too. An
-    // ordinary kernel's and an edge's are read from the whole parts.
+    // ordinary kernel's and an edge's are read from its own part.
     const std::optional<CostCache::UnitEntry> *entry =
         step.kind == ProgramOrder::Step::Kind::Kernel
             ? &cores.kernels()[step.part].core->cost.unit
@@ -471,11 +503,12 @@ SearchChunks::assignCarries(EventList &events, const LeafPartsView &cores,
                                event.term ? int64_t(*event.term) : -1,
                                unit ? event.step : 0u);
     auto read = [&]() -> FailureOr<SmallVector<CarriedDigit>> {
-      if (!unit && failed(needParts()))
+      FailureOr<SmallVector<CarriedChunk>> chunks =
+          readChunks(event, cores, placement, view, carries, detail);
+      if (failed(chunks))
         return failure();
       return llvm::map_to_vector(
-          chunksOf(event, order, cores, carries),
-          [](const CarriedChunk &chunk) { return chunk.digit; });
+          *chunks, [](const CarriedChunk &chunk) { return chunk.digit; });
     };
     if (mode == PartCacheMode::Off) {
       FailureOr<SmallVector<CarriedDigit>> fresh = read();
@@ -512,8 +545,8 @@ LogicalResult SearchChunks::withPrices(
     function_ref<InFlightDiagnostic()> emitError,
     function_ref<LogicalResult(ChunkLine &, const EventMemory &)> body) {
   ChunkCounters::Cpu &cpu = counters.cpu;
-  // The whole parts, read on the first lookup the caches can't answer. A
-  // read that failed has emitted why, once.
+  // The whole parts the pricer reads, read when it is first built. A read
+  // that failed has emitted why, once.
   const LeafParts *parts = nullptr;
   bool partsFailed = false;
   auto wholeParts = [&]() -> LogicalResult {
@@ -537,6 +570,10 @@ LogicalResult SearchChunks::withPrices(
     return success();
   };
 
+  // The leaf's bindings, which the carries' and the pricer's reads resolve
+  // slots through.
+  LeafBindings view = leafBindingsView(decisions);
+
   // Carries, and the bytes of each event's tile and those held at its point.
   PartCarries carries(program, options.runs.maxChunks);
   EventMemory memory;
@@ -544,17 +581,7 @@ LogicalResult SearchChunks::withPrices(
   {
     CpuTimer timer(cpu.carries);
     placement = placementOf(program, plan, binding);
-    bool carriesHaveParts = false;
-    auto needParts = [&]() -> LogicalResult {
-      if (carriesHaveParts)
-        return success();
-      if (failed(wholeParts()))
-        return failure();
-      carries.setParts(*parts);
-      carriesHaveParts = true;
-      return success();
-    };
-    if (failed(assignCarries(events, cores, placement, carries, needParts,
+    if (failed(assignCarries(events, cores, placement, view, carries, detail,
                              emitError)))
       return failure();
     memory = eventMemory(account, plan, events);
@@ -562,7 +589,6 @@ LogicalResult SearchChunks::withPrices(
 
   // The pricer reads the whole parts; it is built only for a query the cache
   // can't answer, and its build counts as the query's.
-  LeafBindings view = leafBindingsView(decisions);
   std::optional<ChunkPricer> pricer;
   auto pricerOf = [&]() -> ChunkPricer * {
     if (!pricer) {
