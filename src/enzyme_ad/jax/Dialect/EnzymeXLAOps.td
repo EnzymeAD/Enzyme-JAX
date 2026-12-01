@@ -379,6 +379,119 @@ def StreamToTokenOp : EnzymeXLA_Op<"stream2token", [
   let results = (outs AnyType : $result);
 }
 
+def GPUStreamCreateOp : EnzymeXLA_Op<"gpu_stream_create"> {
+  let summary = "Create a non-blocking GPU stream";
+  let description = [{
+    Returns the stream, or null if a runtime error is pending or creation
+    fails.
+  }];
+  let results = (outs LLVM_AnyPointer:$stream);
+  let assemblyFormat = "attr-dict `:` type($stream)";
+}
+
+def GPUStreamSynchronizeOp : EnzymeXLA_Op<"gpu_stream_synchronize"> {
+  let summary = "Wait until all work on a stream has finished";
+  let description = [{
+    Ignores the runtime status. An error stays pending for the program.
+  }];
+  let arguments = (ins LLVM_AnyPointer:$stream);
+  let assemblyFormat = "$stream attr-dict `:` type($stream)";
+}
+
+def GPUStreamDestroyOp : EnzymeXLA_Op<"gpu_stream_destroy"> {
+  let summary = "Destroy a stream made by gpu_stream_create";
+  let arguments = (ins LLVM_AnyPointer:$stream);
+  let assemblyFormat = "$stream attr-dict `:` type($stream)";
+}
+
+def GPUDeviceSynchronizeOp : EnzymeXLA_Op<"gpu_device_synchronize"> {
+  let summary = "Wait until all work on the device has finished";
+  let description = [{
+    Returns whether the wait succeeded. An error stays pending.
+  }];
+  let results = (outs I1:$ok);
+  let assemblyFormat = "attr-dict";
+}
+
+def GPUGraphCaptureOp : EnzymeXLA_Op<"gpu_graph_capture", [
+  SingleBlockImplicitTerminator<"enzymexla::PolygeistYieldOp">]> {
+  let summary = "Capture the GPU work a region issues to a stream as a graph";
+  let description = [{
+    Runs the region under relaxed capture of `stream` and returns the
+    instantiated graph. `gpu_capture_dependencies` and `gpu_capture_record` in
+    the region set the edges between captured launches. Returns null if ending
+    the capture or instantiation fails, and without running the region if a
+    runtime error is pending or capture cannot begin.
+  }];
+  let arguments = (ins LLVM_AnyPointer:$stream);
+  let results = (outs LLVM_AnyPointer:$graph);
+  let regions = (region SizedRegion<1>:$region);
+  let assemblyFormat = "$stream `:` type($stream) `->` type($graph) $region attr-dict";
+  let hasVerifier = 1;
+  let skipDefaultBuilders = 1;
+  let builders = [OpBuilder<(ins "Value":$stream)>];
+}
+
+def GPUGraphLaunchOp : EnzymeXLA_Op<"gpu_graph_launch"> {
+  let summary = "Run a graph made by gpu_graph_capture on a stream";
+  let description = [{
+    Returns whether the graph was submitted. A pending runtime error skips
+    submission and stays pending. A failed submission clears its own error.
+  }];
+  let arguments = (ins LLVM_AnyPointer:$graph, LLVM_AnyPointer:$stream);
+  let results = (outs I1:$launched);
+  let assemblyFormat = "$graph `,` $stream attr-dict `:` type($graph) `,` type($stream)";
+}
+
+def GPUGraphDestroyOp : EnzymeXLA_Op<"gpu_graph_destroy"> {
+  let summary = "Free a graph made by gpu_graph_capture";
+  let arguments = (ins LLVM_AnyPointer:$graph);
+  let assemblyFormat = "$graph attr-dict `:` type($graph)";
+}
+
+def GPUCaptureDependenciesOp : EnzymeXLA_Op<"gpu_capture_dependencies"> {
+  let summary = "Make the next captured launch depend on recorded nodes only";
+  let description = [{
+    The next launch captured on `stream` depends exactly on `nodes[id]` for the
+    non-negative IDs. `nodes` is a nonempty host array, null where no node is
+    recorded, with an entry for every non-negative ID. A null entry or a failed
+    update makes the enclosing capture return null.
+  }];
+  let arguments = (ins LLVM_AnyPointer:$stream, LLVM_AnyPointer:$nodes,
+                       Variadic<Index>:$ids);
+  let assemblyFormat = [{
+    $stream `,` $nodes `[` $ids `]` attr-dict `:` type($stream) `,` type($nodes)
+  }];
+  let hasVerifier = 1;
+}
+
+def GPUCaptureRecordOp : EnzymeXLA_Op<"gpu_capture_record"> {
+  let summary = "Remember the node of the launch just captured";
+  let description = [{
+    Stores the node of the last launch captured on `stream` in `nodes[id]`. If
+    the capture is not active or does not report exactly one dependency, stores
+    null and makes the enclosing capture return null.
+  }];
+  let arguments = (ins LLVM_AnyPointer:$stream, LLVM_AnyPointer:$nodes,
+                       Index:$id);
+  let assemblyFormat = [{
+    $stream `,` $nodes `[` $id `]` attr-dict `:` type($stream) `,` type($nodes)
+  }];
+  let hasVerifier = 1;
+}
+
+def GPUTryAllocOp : EnzymeXLA_Op<"gpu_try_alloc"> {
+  let summary = "Allocate device memory, or return null";
+  let description = [{
+    Returns `bytes` bytes of device memory, or null if a runtime error is
+    pending or allocation fails. Free it with `gpu.dealloc` on a memref view
+    of the pointer.
+  }];
+  let arguments = (ins Index:$bytes);
+  let results = (outs LLVM_AnyPointer:$ptr);
+  let assemblyFormat = "$bytes attr-dict `:` type($ptr)";
+}
+
 def Memref2PointerOp : EnzymeXLA_Op<"memref2pointer", [
   OffsetViewInterface, Pure
 ]> {

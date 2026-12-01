@@ -226,6 +226,18 @@ extern "C" std::string runLLVMToMLIRRoundTrip(std::string input,
   } else {
       if (options->sortBlockMemory)
         pass_pipeline += ",sort-block-memory";
+      // Run LoopSeam before affine lowering and GPU outlining, while its
+      // affine analysis can still read the kernel bodies. Its cost model gets
+      // the same block size override as GPU lowering.
+      if (const char *loopSeam = getenv("REACTANT_LOOP_SEAM")) {
+        pass_pipeline += ",loop-seam{backend=" + backend;
+        if (const char *bs = getenv("POLYGEIST_GPU_KERNEL_BLOCK_SIZE"))
+          pass_pipeline +=
+              " flat-block-threads=" + std::to_string(std::max(0, atoi(bs)));
+        if (std::string(loopSeam) != "1")
+          pass_pipeline += " " + std::string(loopSeam);
+        pass_pipeline += "}";
+      }
       pass_pipeline += ",lower-aligned-affine-accesses,lower-affine,"
                        "lower-affine-atomic-rmw";
       if (backend == "rocm")
