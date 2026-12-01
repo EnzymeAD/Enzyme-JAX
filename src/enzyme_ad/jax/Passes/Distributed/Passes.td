@@ -2519,6 +2519,75 @@ def TestLnsSimulationPass
   }];
 }
 
+def TestChunkRunsPass
+    : Pass<"distributed-test-chunk-runs", "::mlir::ModuleOp"> {
+  let summary = "Test pass: plans chunk runs at the stalls of a synthetic "
+                "event list and reports them as remarks.";
+  let description = [{
+    Reads an event list, a machine and per-event chunk prices from the
+    module's `distributed.test_chunk_runs` string attribute, times the list
+    with the plan search's rollout, reads its stalls (lns::findStalls) and
+    plans runs at them (lns::planRuns, ChunkRuns.h) with fixed prices. Reports,
+    each as a remark on the module:
+
+      chunk runs @<module name>                      (for a named module)
+      time <t>
+      stall <op> on <event>: E <e> alone <a>[ co-stall <event>]
+      candidate at <op>: <shape>[ fan-in] <digit> k <k> budget <b>
+          items [<event> ...] screen <s>[ g <g>][ unpriced]
+          [ refused by memory][ reach]
+      at <op>: run <r> kept | merged into run <r> | no run
+      run <r> <digit>: [<event>:<count> ...]
+      queries <n>
+
+    with stalls in event order, each stall's candidates and outcome in the
+    order stalls are served, and `queries` the distinct (event, digit) pairs
+    asked for a chunk price. With `expand`, it also expands the runs
+    (lns::expand), times the expanded list and reports:
+
+      expanded time <t>
+      expanded [<event> | <event>#<j> | split(<event>)#<j> | join(<event>) ...]
+
+    The list is statements separated by `;`:
+
+      launch <ns>
+      memory <bandwidth> [factor <f>] [capacity <bytes>]
+      link <name> <bandwidth> [in-flight <n>]
+      op <name> seconds <s> [after <event>,...] [bytes <b>] [chunk <c>]
+          [out <bytes>] [held <bytes>] [section <n>] [carries <digit>,...]
+      event <name> uses <link>:<bytes>,... latency <l> [after <event>]
+          [out <bytes>] [held <bytes>] [carries <digit>,...]
+
+    Bandwidths are bytes per ns, times ns. `launch` is required: the
+    machine's launch latency, the stall threshold. `memory` defaults to an
+    unbounded channel, no memory traffic for events (`factor`, the event
+    memory factor, 0) and no capacity. Each `link` is a physical axis's link
+    under the in-flight rule, at most `n` in flight (no limit without the
+    clause). An `op` is a kernel event: `bytes` its touched bytes, `chunk` its
+    price per chunk at the largest count its digit allows (default its
+    seconds over that count), `section` its section (default 0). An `event`
+    is one collective step. `after` names earlier events: an op's inputs, or
+    an event's one supplier. `out` is the bytes a split or join of the
+    event's tile copies (default 0); `held` the bytes held at its point,
+    checked against `capacity`. A digit is `<axis>@<stride>x<extent>`, axes
+    named freely. A malformed list, a rollout the guard stops, `max-chunks`
+    below 2 or `run-reach` of 0 is an error on the module. The program is left
+    unchanged.
+  }];
+  let options = [
+    Option<"maxChunks", "max-chunks", "unsigned", "8",
+           "The most chunks any event is emitted in">,
+    Option<"runReach", "run-reach", "unsigned", "8",
+           "The most kernel items a candidate takes on one side of its "
+           "collective">,
+    Option<"expand", "expand", "bool", "false",
+           "Also expand the runs, and time and list the expanded events">,
+    Option<"momentsPerActivity", "moments-per-activity", "unsigned", "2000",
+           "The rollouts' guard: moments per activity before a rollout "
+           "fails">,
+  ];
+}
+
 def PrintSegmentPlansPass
     : Pass<"distributed-print-segment-plans", "::mlir::ModuleOp"> {
   let summary = "Debug pass: describes a derivation's segment graph and a "

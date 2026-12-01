@@ -1,0 +1,327 @@
+#ifndef ENZYME_AD_JAX_PASSES_DISTRIBUTED_CHUNKRUNS_H
+#define ENZYME_AD_JAX_PASSES_DISTRIBUTED_CHUNKRUNS_H
+
+// Chunk runs proposed at the stalls of a rollout: where the device waits on a
+// collective, the work beside it is split into chunks along a digit every item
+// carries (CarriedDigit), so the collective's chunks overlap the work's.
+//
+// - Stalls are read from a simulation's start and finish times (findStalls).
+// - At each stall, largest first, candidates of three shapes are grown by
+//   work to a budget: the producer side (the collective's supplier and the
+//   kernels before it), the consumer side (the stalled operator and the
+//   kernels after it), and both. Each is scored by `g`, how much earlier the
+//   device is free after the run in a local model against the simulation's
+//   frozen times (planRuns).
+// - The best candidate becomes a run, or merges into a run of the same class
+//   and chunk digits; no item is ever chunked more than `maxChunks` times.
+// - `expand` turns runs into the sub-events of their chunks, in the order the
+//   IR's chunk expansion emits them (ChunkExpansion.h).
+//
+// Plain C++ over the rollout's event lists, so it is tested on synthetic lists
+// through `distributed-test-chunk-runs`. Times are nanoseconds.
+
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
+
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
+
+#include <cstdint>
+#include <optional>
+#include <set>
+#include <tuple>
+
+namespace mlir::enzyme::distributed::lns {
+
+// The start and finish of every event in one simulation, by event index.
+struct FrozenTimes {
+  llvm::SmallVector<double> start, finish;
+};
+
+// The times of `record`, a rollout of a list of `eventCount` events.
+FrozenTimes frozenTimes(const CostRecord &record, unsigned eventCount);
+
+// An operator that waited on a collective after the operator before it
+// finished at t0.
+struct Stall {
+  // The kernel event that waited.
+  unsigned op;
+  // Its input event that finished last: the last step of a collective's
+  // chain.
+  unsigned input;
+  // Its input that finished second last, when that finished at least the
+  // threshold after t0.
+  std::optional<unsigned> coStall;
+  // E: the operator's start less t0.
+  double seconds;
+  // E_e: what hiding `input` alone can recover, since the operator still
+  // waits for the co-stall whole: finish(input) - max(t0, finish(coStall)).
+  double alone;
+};
+
+// The stalls of `events` as `times` ran them, in event order. The threshold is
+// the machine's launch latency. An operator counts when it waited at least
+// the threshold and its last input
+// - is a collective whose every step carries a digit, and
+// - alone recovers at least the threshold, or has a co-stall whose every
+//   step carries a digit every step of the input carries.
+// An input finishing within the threshold of t0 is not a co-stall, so it
+// changes nothing.
+llvm::SmallVector<Stall> findStalls(const EventList &events,
+                                    const FrozenTimes &times,
+                                    const Machine &machine);
+
+// What planning reads per event: kernel prices whole and in chunks, and the
+// bytes a split or join passes over. Events are indices into the list being
+// planned.
+class ChunkPrices {
+public:
+  virtual ~ChunkPrices() = default;
+  // c1: the kernel's whole price, the work a budget counts.
+  virtual double whole(unsigned event) = 0;
+  // c_K: one chunk of the kernel along `digit` in `largest` chunks, the
+  // largest count the digit allows; none when it has no price, in which case
+  // the event carries nothing for planning.
+  virtual std::optional<double>
+  largestChunk(unsigned event, const CarriedDigit &digit, unsigned largest) = 0;
+  // B: the kernel's memory traffic.
+  virtual double memoryBytes(unsigned event) = 0;
+  // The bytes of the tile the event writes: what a split or join of it copies.
+  virtual double outputBytes(unsigned event) = 0;
+};
+
+// The price of one chunk in `k`, on the chord in 1/k through the whole price
+// `whole` (k = 1) and `largestChunk` at k = `largest`, the latter raised to at
+// least whole / largest.
+double chordPrice(double whole, double largestChunk, unsigned largest,
+                  unsigned k);
+
+// Prices fixed per event, for tests: c1 is a kernel event's own seconds, B its
+// touched bytes, and c_K and the output bytes are set by hand. c_K defaults to
+// c1 / K, the price of a kernel linear in its tile. Counts the distinct
+// (event, digit) pairs asked for c_K.
+class FixedChunkPrices : public ChunkPrices {
+public:
+  explicit FixedChunkPrices(const EventList &events);
+  void setLargestChunk(unsigned event, double seconds);
+  void setOutputBytes(unsigned event, double bytes);
+
+  double whole(unsigned event) override;
+  std::optional<double> largestChunk(unsigned event, const CarriedDigit &digit,
+                                     unsigned largest) override;
+  double memoryBytes(unsigned event) override;
+  double outputBytes(unsigned event) override;
+
+  unsigned queries() const { return asked.size(); }
+
+private:
+  const EventList &events;
+  llvm::SmallVector<std::optional<double>> largest;
+  llvm::SmallVector<double> output;
+  // (event, class kind, class index, class step, stride, extent).
+  std::set<
+      std::tuple<unsigned, unsigned, unsigned, unsigned, uint64_t, uint64_t>>
+      asked;
+};
+
+struct ChunkRunOptions {
+  // The most chunks any event is emitted in.
+  unsigned maxChunks = 8;
+  // The most kernel items a candidate takes on one side of its collective.
+  unsigned runReach = 8;
+};
+
+// Where a candidate takes its work.
+enum class RunShape { Producer, TwoSided, Consumer };
+
+// One way to hide a stall: a digit, a chunk count and the items around the
+// stalled collective.
+struct Candidate {
+  CarriedDigit digit;
+  unsigned k;
+  RunShape shape;
+  // Whether the co-stall's collective is in the run, read chunk by chunk by
+  // the stalled operator.
+  bool fanIn = false;
+  // Kernel items in device order.
+  llvm::SmallVector<unsigned> producer, consumer;
+  // Every step of the stalled collective's chain, and of the co-stall's for
+  // fan-in, rising.
+  llvm::SmallVector<unsigned> collectives;
+  // Every step of the collectives outside the stall that read an item and
+  // carry the digit, joined because that raised `g`, rising.
+  llvm::SmallVector<unsigned> readersJoined;
+  // P1(k) or P2(k), in whole kernel price.
+  double budget;
+  // `g` with kernel chunks at c1 / k, a bound on `g` that needs no c_K.
+  double screen = 0;
+  // `g` at the chord price, when the screen reached the threshold and every
+  // item has a price.
+  std::optional<double> g;
+  // The device time the run adds: its kernel chunks beyond their whole
+  // prices, and its splits and joins.
+  double overhead = 0;
+  // Whether a walk stopped at `runReach` items.
+  bool reachStopped = false;
+  // Whether a kernel item had no c_K.
+  bool unpriced = false;
+  // Whether a split or join would raise the bytes held at its point above
+  // the machine's capacity.
+  bool refusedByMemory = false;
+
+  unsigned itemCount() const;
+};
+
+// A run of chunked events: one digit followed through a connected set of
+// kernel items and collectives, as chunk-lowering's `distributed.chunk`
+// attribute names it (ChunkAttribute.h), but by event.
+struct ChunkRun {
+  CarriedDigit digit;
+  // The chunk digits, major first, as the attribute lists them: each a 2,
+  // since counts are 2, 4 or 8 and every item holds a prefix.
+  llvm::SmallVector<unsigned> extents;
+  // The largest count the digit allows, at which c_K is read.
+  unsigned largest;
+  struct Item {
+    unsigned event;
+    // How many of `extents` the item holds.
+    unsigned held;
+    unsigned count() const { return 1u << held; }
+  };
+  // Rising by event; a collective's every chain step is an item.
+  llvm::SmallVector<Item> items;
+  // The kernel items by stage, the compute between the run's collectives, in
+  // device order.
+  llvm::SmallVector<llvm::SmallVector<unsigned>> stages;
+  // A tile from outside the run that an item reads chunk by chunk: `source`
+  // wrote it, and `reader` is the first item to read it.
+  struct Split {
+    unsigned reader;
+    unsigned source;
+    double bytes;
+  };
+  // An item's tile that something outside the run reads whole.
+  struct Join {
+    unsigned item;
+    double bytes;
+  };
+  llvm::SmallVector<Split> splits;
+  llvm::SmallVector<Join> joins;
+
+  const Item *find(unsigned event) const;
+};
+
+// What happened at one stall.
+struct StallPlan {
+  Stall stall;
+  llvm::SmallVector<Candidate, 0> candidates;
+  enum class Outcome { NoRun, Kept, Merged };
+  Outcome outcome = Outcome::NoRun;
+  // The chosen candidate.
+  std::optional<unsigned> chosen;
+  // With Kept or Merged, the run in RunPlan::runs it ended in.
+  std::optional<unsigned> run;
+};
+
+struct RunPlan {
+  llvm::SmallVector<ChunkRun, 0> runs;
+  // In the order the stalls were served: largest recoverable stall first.
+  llvm::SmallVector<StallPlan, 0> stalls;
+};
+
+// The bytes held at each event's point, and the capacity they must stay
+// within, for the memory-held check; empty `held` checks nothing.
+struct HeldMemory {
+  llvm::ArrayRef<double> held;
+  double capacity = 0;
+};
+
+// Runs for `stalls` (findStalls' of `events` as `times` ran them).
+//
+// Per stall, largest E' first, where E' is E when the co-stall carries a digit
+// of the input's chain (it can join the run) and E_e otherwise: for each digit
+// every step of the input's chain carries and each k in {2, 4, 8} that divides
+// its extent and is at most maxChunks, candidates of each shape, and for a
+// shape with a consumer side, one with the co-stall's chain too when it carries
+// the digit (fan-in, recovering up to E).
+//
+// Growth. Work is c1. With a the chain's transfer alone and L its latency:
+// - one-sided, the budget is P1(k) = min(a, E' k/(k-1)): a side hides at most
+//   (1 - 1/k) min(P, a) of its work P;
+// - two-sided, P2(k) = min(L + a, E') k/(k-1), starting from an item on each
+//   side and taking the next item on the side with less work so far: the
+//   producer side covers the first chunk's transfer and the consumer side the
+//   last's, so together they can hide the whole collective.
+// A walk takes kernels adjacent in device order that carry the digit, read or
+// are read by an item, are in the first item's section (`sections`, per
+// event; empty puts every event in one), and are no item of a run of another
+// digit. It stops at the item whose work crosses the budget, or at runReach.
+// Collectives outside the stall that read an item and carry the digit are
+// added when that raises `g`.
+//
+// Score. `g` is how much earlier the device is free after the run's last
+// kernel item (at the stalled operator's start for a producer-only run), from
+// a recurrence over the run's chunks in emission order against `times`:
+// - kernel chunks run on the device one after another at the chord price,
+//   stretched by the memory floor: max(c(k), (B/k + f V)/M), with V the
+//   bytes the run's chunk transfers move while it runs;
+// - each collective's chunks pass the in-flight rule on their links, at most
+//   the link's count in flight, admitted in release order and served in
+//   admission order, each the whole's step at its latency and bytes / k;
+// - inputs outside the run arrive at their frozen finishes, delayed when they
+//   read a join;
+// - splits and joins are device time, two passes of their bytes over memory;
+// - a collective outside the run released later by a join, whose reader the
+//   recurrence doesn't time, takes its delay off `g`.
+// A candidate is first scored at c1 / k; only those reaching L ask for c_K.
+//
+// Choice. The largest `g` of at least L; among those within L of it, the
+// fewest items, then the smallest k, then the fewer items on its longer side,
+// then the producer side. A candidate whose split or join would hold more than
+// `memory.capacity` at its point is skipped.
+//
+// Merging. A chosen candidate sharing an item with runs of its digit merges
+// with them, a shared item taking the larger count, so no merge exceeds
+// maxChunks. Asserts that every event is an item of at most one run and every
+// count is at most maxChunks.
+RunPlan planRuns(const EventList &events, const FrozenTimes &times,
+                 llvm::ArrayRef<Stall> stalls, ChunkPrices &prices,
+                 const Machine &machine, const ChunkRunOptions &options,
+                 llvm::ArrayRef<unsigned> sections = {},
+                 HeldMemory memory = {});
+
+// `events` with each run's items replaced by their chunks:
+// - a kernel item by `count` kernel events at the chord price and touched
+//   bytes / count, emitted where its group of adjacent items ends: stage by
+//   stage, chunk-major within a stage, an item of fewer chunks taking its
+//   turn every few steps (ChunkExpansion.h);
+// - a collective's step by `count` steps at its latency and volume / count,
+//   each released by the supplier's chunk it reads, or for a collective read
+//   from outside the run, by the split chunk at the collective's own place;
+// - a split by `count` kernel events, each just before its first reader's
+//   chunk, and a join by one kernel event reading every chunk, after a
+//   kernel item's last chunk or before a collective's first reader outside
+//   the run. Each passes its bytes over memory twice.
+// Readers of differently chunked items read the chunks covering theirs,
+// with no event for the regrouping. Sub-events carry no digits.
+struct ExpandedList {
+  EventList events;
+  // Per event of `events`, what it is of the list expanded.
+  struct Origin {
+    enum class Kind { Original, Chunk, Split, Join };
+    Kind kind;
+    // An Original's or Chunk's event, a Split's source, a Join's item.
+    unsigned event;
+    // A Chunk's or Split's chunk of `count`.
+    unsigned chunk;
+    unsigned count;
+  };
+  llvm::SmallVector<Origin> origins;
+};
+ExpandedList expand(const EventList &events, llvm::ArrayRef<ChunkRun> runs,
+                    ChunkPrices &prices, const Machine &machine);
+
+} // namespace mlir::enzyme::distributed::lns
+
+#endif // ENZYME_AD_JAX_PASSES_DISTRIBUTED_CHUNKRUNS_H

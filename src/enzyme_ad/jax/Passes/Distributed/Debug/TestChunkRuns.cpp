@@ -1,0 +1,500 @@
+#include "src/enzyme_ad/jax/Passes/Distributed/ChunkRuns.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
+
+#include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/StringSet.h"
+#include "llvm/Support/Format.h"
+#include "llvm/Support/raw_ostream.h"
+
+#include <cmath>
+
+namespace mlir::enzyme::distributed {
+
+#define GEN_PASS_DEF_TESTCHUNKRUNSPASS
+#include "src/enzyme_ad/jax/Passes/Distributed/Passes.h.inc"
+
+namespace {
+
+constexpr llvm::StringLiteral kEventsAttrName = "distributed.test_chunk_runs";
+
+std::string formatNumber(double value) {
+  std::string text;
+  llvm::raw_string_ostream(text) << llvm::format("%g", value);
+  return text;
+}
+
+/// Reads the event-list grammar of the pass description into an event list,
+/// a machine and fixed chunk prices, keeping the events' and logical axes'
+/// names for the remarks. Every error is emitted on the module.
+class EventListParser {
+public:
+  explicit EventListParser(ModuleOp module) : module(module) {}
+
+  LogicalResult parse(StringRef text) {
+    SmallVector<StringRef> statements;
+    text.split(statements, ';', /*MaxSplit=*/-1, /*KeepEmpty=*/false);
+    for (StringRef statement : statements) {
+      SmallVector<StringRef> tokens;
+      llvm::SplitString(statement, tokens);
+      if (tokens.empty())
+        continue;
+      if (failed(parseStatement(tokens)))
+        return failure();
+    }
+    if (!launch)
+      return fail("expects a 'launch <ns>' statement");
+    buildMachine();
+    return success();
+  }
+
+  lns::EventList events;
+  lns::Machine machine;
+  SmallVector<std::string> names;
+  SmallVector<std::string> axisNames;
+  // Per event: its c_K if given, output bytes, held bytes and section.
+  SmallVector<std::optional<double>> largestChunk;
+  SmallVector<double> outputBytes, held;
+  SmallVector<unsigned> sections;
+
+private:
+  LogicalResult fail(const Twine &message) {
+    module.emitError(message);
+    return failure();
+  }
+
+  LogicalResult parseStatement(ArrayRef<StringRef> tokens) {
+    StringRef keyword = tokens.front();
+    if (keyword == "launch")
+      return parseLaunch(tokens);
+    if (keyword == "memory")
+      return parseMemory(tokens);
+    if (keyword == "link")
+      return parseLink(tokens);
+    if (keyword == "op" || keyword == "event")
+      return parseEvent(tokens);
+    return fail("unknown keyword '" + keyword + "'");
+  }
+
+  LogicalResult parseNumber(StringRef token, double &value) {
+    if (token.getAsDouble(value) || !std::isfinite(value) || value < 0)
+      return fail("'" + token + "' is not a non-negative number");
+    return success();
+  }
+
+  /// `launch <ns>`: the machine's launch latency, the stall threshold.
+  LogicalResult parseLaunch(ArrayRef<StringRef> tokens) {
+    if (tokens.size() != 2)
+      return fail("expected 'launch <ns>'");
+    double value;
+    if (failed(parseNumber(tokens[1], value)))
+      return failure();
+    launch = value;
+    return success();
+  }
+
+  /// `memory <bandwidth> [factor <f>] [capacity <bytes>]`.
+  LogicalResult parseMemory(ArrayRef<StringRef> tokens) {
+    if (tokens.size() < 2 || tokens.size() % 2 != 0)
+      return fail("expected 'memory <bandwidth> [factor <f>] [capacity "
+                  "<bytes>]'");
+    if (failed(parseNumber(tokens[1], memoryBandwidth)))
+      return failure();
+    if (memoryBandwidth <= 0)
+      return fail("memory needs a bandwidth above 0");
+    for (size_t index = 2; index < tokens.size(); index += 2) {
+      double value;
+      if (failed(parseNumber(tokens[index + 1], value)))
+        return failure();
+      if (tokens[index] == "factor")
+        memoryFactor = value;
+      else if (tokens[index] == "capacity")
+        capacity = value;
+      else
+        return fail("unknown keyword '" + tokens[index] + "' in 'memory'");
+    }
+    return success();
+  }
+
+  /// `link <name> <bandwidth> [in-flight <n>]`: one physical axis's link.
+  LogicalResult parseLink(ArrayRef<StringRef> tokens) {
+    std::optional<unsigned> inFlight;
+    if (tokens.size() == 5 && tokens[3] == "in-flight") {
+      unsigned count;
+      if (tokens[4].getAsInteger(10, count) || count == 0)
+        return fail("link '" + tokens[1] +
+                    "' needs a positive integer after 'in-flight', got '" +
+                    tokens[4] + "'");
+      inFlight = count;
+    } else if (tokens.size() != 3) {
+      return fail("expected 'link <name> <bandwidth> [in-flight <n>]'");
+    }
+    double bandwidth;
+    if (failed(parseNumber(tokens[2], bandwidth)))
+      return failure();
+    if (bandwidth <= 0)
+      return fail("link '" + tokens[1] + "' needs a bandwidth above 0");
+    if (!links.try_emplace(tokens[1], bandwidths.size()).second)
+      return fail("link '" + tokens[1] + "' is defined twice");
+    bandwidths.push_back(bandwidth);
+    inFlights.push_back(inFlight);
+    return success();
+  }
+
+  /// `op <name> seconds <s> [clause]...` or
+  /// `event <name> uses <link>:<bytes>,... latency <l> [clause]...`, each
+  /// keyword at most once.
+  LogicalResult parseEvent(ArrayRef<StringRef> tokens) {
+    if (tokens.size() < 2)
+      return fail("expected a name after '" + tokens[0] + "'");
+    StringRef name = tokens[1];
+    bool isKernel = tokens[0] == "op";
+    lns::KernelEvent kernel{0, 0, {}};
+    lns::CommEvent comm{};
+    comm.volume.assign(bandwidths.size(), 0);
+    lns::Event event{0, std::nullopt, kernel};
+    std::optional<double> chunk;
+    double output = 0, heldBytes = 0;
+    unsigned section = 0;
+    llvm::StringSet<> seen;
+    ArrayRef<StringRef> clauses = tokens.drop_front(2);
+    for (; !clauses.empty(); clauses = clauses.drop_front(2)) {
+      StringRef keyword = clauses[0];
+      bool known = keyword == "after" || keyword == "out" ||
+                   keyword == "held" || keyword == "carries" ||
+                   (isKernel && (keyword == "seconds" || keyword == "bytes" ||
+                                 keyword == "chunk" || keyword == "section")) ||
+                   (!isKernel && (keyword == "uses" || keyword == "latency"));
+      if (!known)
+        return fail("unknown keyword '" + keyword + "' in '" + name + "'");
+      if (!seen.insert(keyword).second)
+        return fail("'" + keyword + "' appears twice in '" + name + "'");
+      if (clauses.size() < 2)
+        return fail("expected a value after '" + keyword + "' in '" + name +
+                    "'");
+      StringRef value = clauses[1];
+      double number = 0;
+      bool numeric = keyword != "after" && keyword != "carries" &&
+                     keyword != "uses" && keyword != "section";
+      if (numeric && failed(parseNumber(value, number)))
+        return failure();
+      if (keyword == "seconds") {
+        kernel.seconds = number;
+      } else if (keyword == "bytes") {
+        kernel.touchedBytes = number;
+      } else if (keyword == "chunk") {
+        chunk = number;
+      } else if (keyword == "out") {
+        output = number;
+      } else if (keyword == "held") {
+        heldBytes = number;
+      } else if (keyword == "latency") {
+        comm.latency = std::llround(number);
+      } else if (keyword == "section") {
+        if (value.getAsInteger(10, section))
+          return fail("'" + value + "' is not a section number");
+      } else if (keyword == "uses") {
+        if (failed(parseUses(name, value, comm.volume)))
+          return failure();
+      } else if (keyword == "carries") {
+        if (failed(parseCarries(name, value, event.carries)))
+          return failure();
+      } else if (failed(parseAfter(name, isKernel, value, kernel, comm))) {
+        return failure();
+      }
+    }
+    if (isKernel && !seen.contains("seconds"))
+      return fail("expected 'seconds <s>' in operator '" + name + "'");
+    if (!isKernel &&
+        llvm::all_of(comm.volume, [](double volume) { return volume == 0; }))
+      return fail("event '" + name + "' uses no link");
+    if (!eventIndex.try_emplace(name, events.events.size()).second)
+      return fail("'" + name + "' is defined twice");
+    if (isKernel)
+      event.body = kernel;
+    else
+      event.body = comm;
+    events.events.push_back(std::move(event));
+    names.push_back(name.str());
+    largestChunk.push_back(chunk);
+    outputBytes.push_back(output);
+    held.push_back(heldBytes);
+    sections.push_back(section);
+    return success();
+  }
+
+  LogicalResult parseUses(StringRef name, StringRef list,
+                          std::vector<double> &volume) {
+    SmallVector<StringRef> items;
+    list.split(items, ',');
+    for (StringRef item : items) {
+      auto [linkName, bytesText] = item.split(':');
+      auto link = links.find(linkName);
+      if (link == links.end())
+        return fail("unknown link '" + linkName + "' in '" + name + "'");
+      double bytes;
+      if (failed(parseNumber(bytesText, bytes)))
+        return failure();
+      volume[link->second] = bytes;
+    }
+    return success();
+  }
+
+  /// Digits `<axis>@<stride>x<extent>`, comma-separated; axes are named
+  /// freely and numbered by first appearance.
+  LogicalResult parseCarries(StringRef name, StringRef list,
+                             SmallVectorImpl<lns::CarriedDigit> &carries) {
+    SmallVector<StringRef> items;
+    list.split(items, ',');
+    for (StringRef item : items) {
+      auto [axis, rest] = item.split('@');
+      auto [strideText, extentText] = rest.split('x');
+      uint64_t stride, extent;
+      if (axis.empty() || strideText.getAsInteger(10, stride) ||
+          extentText.getAsInteger(10, extent) || stride == 0 || extent < 2)
+        return fail("'" + item + "' in '" + name +
+                    "' is not a digit <axis>@<stride>x<extent> of extent at "
+                    "least 2");
+      auto [entry, inserted] = axes.try_emplace(axis, axisNames.size());
+      if (inserted)
+        axisNames.push_back(axis.str());
+      carries.push_back({{lns::ChunkClass::Kind::LogicalAxis, entry->second},
+                         stride,
+                         extent});
+    }
+    return success();
+  }
+
+  /// Names already defined are earlier events, so a name not in `eventIndex`
+  /// is unknown or later.
+  LogicalResult parseAfter(StringRef name, bool isKernel, StringRef list,
+                           lns::KernelEvent &kernel, lns::CommEvent &comm) {
+    SmallVector<StringRef> items;
+    list.split(items, ',');
+    if (!isKernel && items.size() > 1)
+      return fail("event '" + name + "' has more than one supplier");
+    for (StringRef item : items) {
+      auto earlier = eventIndex.find(item);
+      if (earlier == eventIndex.end())
+        return fail("'" + name + "' is after '" + item +
+                    "', which is not an earlier event");
+      if (isKernel)
+        kernel.inputs.push_back(earlier->second);
+      else
+        comm.supplier = earlier->second;
+    }
+    return success();
+  }
+
+  /// One link channel per physical axis, then memory; the rest of the
+  /// machine is unused by the rollout and the planner.
+  void buildMachine() {
+    for (auto [axis, bandwidth] : llvm::enumerate(bandwidths)) {
+      machine.channels.push_back({lns::Channel::Kind::Link, bandwidth});
+      machine.axisLink.push_back(axis);
+      machine.roundLatency.push_back(0);
+    }
+    machine.inFlight.assign(inFlights.begin(), inFlights.end());
+    machine.memory = machine.channels.size();
+    machine.channels.push_back({lns::Channel::Kind::Memory, memoryBandwidth});
+    machine.launchLatency = *launch;
+    machine.flops = 1;
+    machine.eventMemoryFactor = memoryFactor;
+    machine.vectorWidth = 1024;
+    if (capacity)
+      machine.capacity = uint64_t(*capacity);
+  }
+
+  ModuleOp module;
+  std::optional<double> launch;
+  double memoryBandwidth = 1e15;
+  double memoryFactor = 0;
+  std::optional<double> capacity;
+  SmallVector<double> bandwidths;
+  SmallVector<std::optional<unsigned>> inFlights;
+  llvm::StringMap<unsigned> links, axes, eventIndex;
+};
+
+struct TestChunkRunsPass
+    : public impl::TestChunkRunsPassBase<TestChunkRunsPass> {
+  using TestChunkRunsPassBase::TestChunkRunsPassBase;
+
+  void runOnOperation() override {
+    ModuleOp module = getOperation();
+    auto text = module->getAttrOfType<StringAttr>(kEventsAttrName);
+    if (!text) {
+      module.emitError() << "expects a '" << kEventsAttrName
+                         << "' string attribute";
+      return signalPassFailure();
+    }
+    if (maxChunks < 2) {
+      module.emitError() << "max-chunks must be at least 2, got "
+                         << unsigned(maxChunks);
+      return signalPassFailure();
+    }
+    if (runReach == 0) {
+      module.emitError("run-reach must be at least 1");
+      return signalPassFailure();
+    }
+    EventListParser parser(module);
+    if (failed(parser.parse(text.getValue())))
+      return signalPassFailure();
+    const lns::EventList &events = parser.events;
+    const lns::Machine &machine = parser.machine;
+    eventNames = parser.names;
+    axisNames = parser.axisNames;
+
+    if (std::optional<StringRef> name = module.getSymName())
+      module.emitRemark() << "chunk runs @" << *name;
+    FailureOr<lns::CostRecord> record = lns::rollout(
+        events, machine, [&] { return module.emitError(); },
+        momentsPerActivity);
+    if (failed(record))
+      return signalPassFailure();
+    module.emitRemark() << "time " << formatNumber(record->time);
+
+    lns::FrozenTimes times = lns::frozenTimes(*record, events.events.size());
+    SmallVector<lns::Stall> stalls = lns::findStalls(events, times, machine);
+    for (const lns::Stall &stall : stalls) {
+      InFlightDiagnostic remark = module.emitRemark();
+      remark << "stall " << nameOf(stall.op) << " on " << nameOf(stall.input)
+             << ": E " << formatNumber(stall.seconds) << " alone "
+             << formatNumber(stall.alone);
+      if (stall.coStall)
+        remark << " co-stall " << nameOf(*stall.coStall);
+    }
+
+    lns::FixedChunkPrices prices(events);
+    for (auto [index, chunk] : llvm::enumerate(parser.largestChunk))
+      if (chunk)
+        prices.setLargestChunk(index, *chunk);
+    for (auto [index, bytes] : llvm::enumerate(parser.outputBytes))
+      prices.setOutputBytes(index, bytes);
+    lns::ChunkRunOptions options;
+    options.maxChunks = maxChunks;
+    options.runReach = runReach;
+    lns::HeldMemory memory;
+    if (machine.capacity) {
+      memory.held = parser.held;
+      memory.capacity = *machine.capacity;
+    }
+    lns::RunPlan plan = lns::planRuns(events, times, stalls, prices, machine,
+                                      options, parser.sections, memory);
+
+    for (const lns::StallPlan &served : plan.stalls) {
+      StringRef op = nameOf(served.stall.op);
+      for (const lns::Candidate &candidate : served.candidates)
+        printCandidate(module, op, candidate);
+      InFlightDiagnostic remark = module.emitRemark();
+      remark << "at " << op << ": ";
+      switch (served.outcome) {
+      case lns::StallPlan::Outcome::NoRun:
+        remark << "no run";
+        break;
+      case lns::StallPlan::Outcome::Kept:
+        remark << "run " << *served.run << " kept";
+        break;
+      case lns::StallPlan::Outcome::Merged:
+        remark << "merged into run " << *served.run;
+        break;
+      }
+    }
+    for (auto [index, run] : llvm::enumerate(plan.runs)) {
+      InFlightDiagnostic remark = module.emitRemark();
+      remark << "run " << index << " " << describe(run.digit) << ": [";
+      llvm::interleave(
+          run.items, remark,
+          [&](const lns::ChunkRun::Item &item) {
+            remark << nameOf(item.event) << ":" << item.count();
+          },
+          " ");
+      remark << "]";
+    }
+    module.emitRemark() << "queries " << prices.queries();
+
+    if (!expand)
+      return;
+    lns::ExpandedList expanded =
+        lns::expand(events, plan.runs, prices, machine);
+    FailureOr<lns::CostRecord> chunked = lns::rollout(
+        expanded.events, machine, [&] { return module.emitError(); },
+        momentsPerActivity);
+    if (failed(chunked))
+      return signalPassFailure();
+    module.emitRemark() << "expanded time " << formatNumber(chunked->time);
+    InFlightDiagnostic remark = module.emitRemark();
+    remark << "expanded [";
+    llvm::interleave(
+        expanded.origins, remark,
+        [&](const lns::ExpandedList::Origin &origin) {
+          using Kind = lns::ExpandedList::Origin::Kind;
+          switch (origin.kind) {
+          case Kind::Original:
+            remark << nameOf(origin.event);
+            break;
+          case Kind::Chunk:
+            remark << nameOf(origin.event) << "#" << origin.chunk;
+            break;
+          case Kind::Split:
+            remark << "split(" << nameOf(origin.event) << ")#" << origin.chunk;
+            break;
+          case Kind::Join:
+            remark << "join(" << nameOf(origin.event) << ")";
+            break;
+          }
+        },
+        " ");
+    remark << "]";
+  }
+
+private:
+  StringRef nameOf(unsigned event) const { return eventNames[event]; }
+
+  std::string describe(const lns::CarriedDigit &digit) const {
+    return axisNames[digit.cls.index] + "@" + std::to_string(digit.stride) +
+           "x" + std::to_string(digit.extent);
+  }
+
+  void printCandidate(ModuleOp module, StringRef op,
+                      const lns::Candidate &candidate) const {
+    InFlightDiagnostic remark = module.emitRemark();
+    remark << "candidate at " << op << ": ";
+    switch (candidate.shape) {
+    case lns::RunShape::Producer:
+      remark << "producer";
+      break;
+    case lns::RunShape::TwoSided:
+      remark << "two-sided";
+      break;
+    case lns::RunShape::Consumer:
+      remark << "consumer";
+      break;
+    }
+    if (candidate.fanIn)
+      remark << " fan-in";
+    remark << " " << describe(candidate.digit) << " k " << candidate.k
+           << " budget " << formatNumber(candidate.budget) << " items [";
+    SmallVector<unsigned> items(candidate.producer);
+    items.append(candidate.consumer);
+    items.append(candidate.collectives);
+    items.append(candidate.readersJoined);
+    llvm::sort(items);
+    llvm::interleave(
+        items, remark, [&](unsigned item) { remark << nameOf(item); }, " ");
+    remark << "] screen " << formatNumber(candidate.screen);
+    if (candidate.g)
+      remark << " g " << formatNumber(*candidate.g);
+    if (candidate.unpriced)
+      remark << " unpriced";
+    if (candidate.refusedByMemory)
+      remark << " refused by memory";
+    if (candidate.reachStopped)
+      remark << " reach";
+  }
+
+  SmallVector<std::string> eventNames, axisNames;
+};
+
+} // namespace
+
+} // namespace mlir::enzyme::distributed
