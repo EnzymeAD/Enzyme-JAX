@@ -1517,7 +1517,7 @@ struct LowerCommMpiSyncOpToJIT : public OpConversionPattern<comm::MpiSyncOp> {
     // scheduled before the wait
     auto barrier = stablehlo::OptimizationBarrierOp::create(
         rewriter, op.getLoc(), ValueRange{buffer, jitOp.getResult(0)});
-    rewriter.replaceOp(op, barrier.getResult(0));
+    rewriter.replaceOp(op, barrier.getResult());
 
     return success();
   }
