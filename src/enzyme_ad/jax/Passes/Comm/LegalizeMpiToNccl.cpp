@@ -165,31 +165,16 @@ struct FoldMpiWaitOp : public OpRewritePattern<comm::MpiWaitOp> {
   }
 };
 
-// Returns the value of a compile-time constant scalar MPI tag, if it is one.
-static std::optional<int64_t> getConstantTag(Value tag) {
-  DenseIntElementsAttr attr;
-  if (!matchPattern(tag, m_Constant(&attr)) || !attr.isSplat())
-    return std::nullopt;
-  return attr.getSplatValue<APInt>().getSExtValue();
-}
-
-// NCCL ignores tags: it pairs the k-th send to a peer with that peer's k-th
-// recv from this rank, in issue order. Within an nccl.group the issue order is
-// free, so stable-sort by tag to recover MPI's tag matching. The sends one rank
-// makes to a given peer and that peer's matching recvs then appear in the same
-// (tag-sorted) order on both sides, without needing the peers to be constant.
-// The sort is stable to preserve MPI's non-overtaking order for equal tags.
-// Fails if there is more than one op to order and some tag isn't constant.
 template <typename OpTy>
 static LogicalResult sortByTag(SmallVectorImpl<OpTy> &ops) {
   if (ops.size() < 2)
     return success();
   SmallVector<std::pair<int64_t, OpTy>> keyed;
   for (OpTy op : ops) {
-    std::optional<int64_t> tag = getConstantTag(op.getTag());
-    if (!tag)
+    DenseIntElementsAttr attr;
+    if (!matchPattern(op.getTag(), m_Constant(&attr)) || !attr.isSplat())
       return failure();
-    keyed.push_back({*tag, op});
+    keyed.push_back({attr.getSplatValue<APInt>().getSExtValue(), op});
   }
   llvm::stable_sort(
       keyed, [](const auto &a, const auto &b) { return a.first < b.first; });
@@ -258,6 +243,9 @@ struct FoldMpiWaitallOp : public OpRewritePattern<comm::MpiWaitallOp> {
                 "communication operations");
     }
 
+    // Since NCCL ignores tags, the order in which isends and irecvs are issued matters.
+    // So we choose a canonical order that all ranks can reach independently: stable-sort 
+    // by tag.
     SmallVector<comm::MpiIsendOp> isends;
     SmallVector<comm::MpiIrecvOp> irecvs;
     for (Operation *producer : orderedProducers) {
