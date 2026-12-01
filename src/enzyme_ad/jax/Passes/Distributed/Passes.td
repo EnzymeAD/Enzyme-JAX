@@ -1986,12 +1986,16 @@ def PrintPlanDigitsPass
     position in the collective's chain, the volume lists the physical axes
     the step moves bytes on, and `after` names the event that supplies the
     data. `carries` lists the digits the event can be chunked along
-    (lns::assignCarries), each `<a>@<stride>x<extent>` for a digit of
-    logical axis <a> at that stride within it, or `u<p>@s<s>x<extent>` for a
-    class private to the unit of step <s>, named by its lowest plan digit
-    <p>. Kernels and edges carry digits under any plan source; among units,
-    only the terms of fixed-plan units carry digits, and not a
-    communicating term's pieces.
+    (lns::assignCarries), each `<name>x<extent>`, or
+    `<read>><written>x<extent>` when the event names the digit differently
+    on the tensor it reads and the one it writes. A name is
+    `<a>@<stride>` for a digit of logical axis <a> at that stride within it,
+    `s<s>.d<d>` for digit <d> of a tensor inside the unit of step <s>, or
+    `s<s>.b<p>.<dim>@<stride>` for a digit of that unit's boundary tensor
+    <p> (inputs, then outputs) that no logical axis of its binding names.
+    Kernels and edges carry digits under any plan source; a unit's terms
+    carry what their plan's pricing recorded, under a fixed plan or a sparse
+    plan that is a chain, and not a communicating term's pieces.
     Times are nanoseconds. A remark `events match the sum of parts`
     follows when the two sums differ by at most half a nanosecond per
     communication event (the rounding of each step's price) plus 1e-9 of the
@@ -2009,8 +2013,8 @@ def PrintPlanDigitsPass
         event <i> <digit>: collective chunk <ns> ns [<step>; ...] whole <ns> ns [<step>; ...]
 
     A kernel event's chunk is its time over the digit's extent; with
-    `chunk-query` the kernel, or the unit's term, is also priced by the cost
-    query lowered at the chunk's placement, and `agrees` says the two agree
+    `chunk-query` the kernel is also priced by the cost query lowered at
+    the chunk's placement, and `agrees` says the two agree
     within a relative 1e-6. The query is the reference: the time over the
     extent is exact only when every op's cost falls by the extent at the
     chunk tile. It is too cheap when an op is paid whole by every chunk (an
@@ -2020,9 +2024,11 @@ def PrintPlanDigitsPass
     communication event's chunk is its collective re-planned at the chunk's
     payload, at the link parameters the whole was priced at, beside the
     whole collective, each step
-    `<kind> in <bytes> out <bytes> <ns> ns`. Asking for a digit the event
-    doesn't carry is an error. A plan whose events are infeasible gets no
-    chunk prices.
+    `<kind> in <bytes> out <bytes> <ns> ns`. A unit's kind term has no
+    chunk query, so its query is rejected. Asking for a digit the event
+    doesn't carry, or for a chunk of a sparse unit's relayout (its plan's
+    layouts aren't kept), is an error. A plan whose events are infeasible
+    gets no chunk prices.
 
     With `chunk-query`, one more remark gives the chord in 1/k that chunk
     runs are planned at (lns::PricedChunkPrices, lns::chordPrice) for each
@@ -2550,13 +2556,14 @@ def TestChunkRunsPass
           items [<event> ...] screen <s>[ g <g>][ unpriced]
           [ refused by memory][ reach]
       at <op>: run <r> kept | merged into run <r> | no run
-      run <r> <digit>: [<event>:<count> ...]
+      run <r> <digit>: [<event>:<count>[(<digit>)] ...]
       queries <n>
 
     with stalls in event order, each stall's candidates and outcome in the
-    order stalls are served, and `queries` the distinct (event, digit) pairs
-    asked for a chunk price. With `expand`, it also expands the runs
-    (lns::expand), times the expanded list and reports:
+    order stalls are served, a run's item with the digit it uses where that
+    isn't the run's (the stalled collective's), and `queries` the distinct
+    (event, digit) pairs asked for a chunk price. With `expand`, it also
+    expands the runs (lns::expand), times the expanded list and reports:
 
       expanded time <t>
       expanded [<event> | <event>#<j> | split(<event>)#<j> | join(<event>) ...]
@@ -2598,10 +2605,13 @@ def TestChunkRunsPass
     is one collective step. `after` names earlier events: an op's inputs, or
     an event's one supplier. `out` is the bytes a split or join of the
     event's tile copies (default 0); `held` the bytes held at its point,
-    checked against `capacity`. A digit is `<axis>@<stride>x<extent>`, axes
-    named freely. A malformed list, a rollout the guard stops, `max-chunks`
-    below 2 or `run-reach` of 0 is an error on the module. The program is left
-    unchanged.
+    checked against `capacity`. A digit is `<name>x<extent>`, or
+    `<read>><written>x<extent>` for one the event reads and writes under
+    different names, a name being `<axis>@<stride>`, axes named freely; a
+    run continues from one event into another that reads it where the
+    first's written name is the second's read name. A malformed list, a
+    rollout the guard stops, `max-chunks` below 2 or `run-reach` of 0 is an
+    error on the module. The program is left unchanged.
   }];
   let options = [
     Option<"maxChunks", "max-chunks", "unsigned", "8",

@@ -25,6 +25,9 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
+
 #include <functional>
 #include <map>
 #include <memory>
@@ -113,39 +116,32 @@ termChunkAt(const GrammarKindEntry &entry, Operation *op,
             const TermAssignment &assignment, PhysicalMeshOp mesh,
             DigitPlace place);
 
-// A digit a unit's term can be chunked along, named within the unit alone. It
-// stands for its lineage class (fixedPlanCarries). assignCarries names the
-// class by the boundary digit it reaches, or keeps it private to the unit when
-// it reaches none or another class shares that name.
-struct UnitChunkDigit {
-  // The lowest plan digit of the class.
-  unsigned lineage;
-  uint64_t extent;
-  // Where the digit sits on each of the term's tensors, at the term's
-  // assignment.
-  TermChunk chunk;
-};
+using TermChunkRecord = CostCache::UnitEntry::TermChunkRecord;
+using TensorDigit = CostCache::UnitEntry::TensorDigit;
 
-// Per term of the fixed plan `plan`, chosen at `contract` (choosePlan) on the
-// physical mesh `mesh`, the digits it can be chunked along, each named by its
-// lineage class:
-// - a relayout term: each digit unheld on both its sides at the same place of
-//   the tensor, which its collective leaves where it is;
-// - any other term: for each of its independentTermChunks, the digit on the
-//   first tensor that has it.
-//
-// A lineage class is one digit of the data followed through the plan: the
-// plan digits that a relayout's dimensions, or another term's paired
-// dimensions, place at the same stride with the same extent. A batch digit is
-// the same plan digit on both sides of a term, so its class runs through the
-// plan.
-//
-// Lineage breaks at a relayout that cuts a digit differently on its two
-// sides: the pieces start classes of their own, and a piece that reaches
-// neither end of the unit is private to it.
-std::vector<std::vector<UnitChunkDigit>>
-fixedPlanCarries(const MaterializedPlan &plan, const TermAssignment &contract,
-                 PhysicalMeshOp mesh);
+// `chunks`, a term's chunks at its assignment, as the term's cache entry
+// records them, each place named by `nameOf` (by whether it is an output, its
+// position, and its place).
+std::vector<TermChunkRecord>
+recordTermChunks(ArrayRef<TermChunk> chunks,
+                 function_ref<TensorDigit(bool isOutput, unsigned position,
+                                          DigitPlace place)>
+                     nameOf);
+
+// Renames the recorded chunks of a chain-shaped plan's `terms` across the
+// relayouts that move nothing. Such a relayout (or a sparse plan's end or
+// handoff) emits no event, so its reader reads its producer's events
+// directly, and the names on the two sides of the relayout must meet:
+// - a term reading one takes the relayout's read name in place of the name
+//   the relayout writes;
+// - for an output end that moves nothing, the nearest term before it that
+//   emits events (through any relayouts that move nothing between them)
+//   takes the end's written name, a boundary digit, in place of the name the
+//   end reads.
+// `producers` gives, per term, the term it reads, none for one reading the
+// unit's operand. A name the relayout doesn't carry stays as it is.
+void nameAcrossStillRelayouts(std::vector<CostCache::UnitEntry::Term> &terms,
+                              ArrayRef<std::optional<unsigned>> producers);
 
 // A digit an event carries, with where the chunk sits in what the event's
 // price is read from:
@@ -162,44 +158,97 @@ struct CarriedChunk {
   std::variant<KernelFactor, TermChunk> source;
 };
 
-// Fills each event's `carries`: the digits along which it can be lowered and
-// priced one chunk at a time, chunk `j` of the event reading and writing chunk
-// `j` of the digit alone (CarriedDigit).
-//
-// A digit is named by its chunk class (ChunkClass): between steps a logical
-// axis, at a stride within it; inside a unit, a lineage class of the unit's
-// plan (fixedPlanCarries), which takes the logical axis of the boundary digit
-// it reaches, or is private to the unit when it reaches none.
-//
-// `events` are boundEvents' of `order` and `parts`, and `program` is
-// DigitProgram::build's of the same module. Per event:
+// What each part of a program carries, read once per op:
 // - an ordinary kernel: for each partitioning slot that is one logical axis
 //   whole, each of its device-local factors along which the kernel is an
-//   independent chunk (kernelChunkRejection);
-// - a unit's term under a fixed plan: the term's fixedPlanCarries, from the
-//   unit's plan chosen again at its contract (nothing the search keeps holds
-//   them), a boundary digit named by the logical axis of the kernel's binding
-//   that holds it, else private to the unit. A name the bindings give to the
-//   boundary digits of two classes (an add of the unit's output with its
-//   input ties them) is no class's, and those classes are private too;
-// - an edge collective's step: each digit both layouts leave unheld at the
-//   same place of the tensor, which the collective's normal form pairs tile
-//   atom to tile atom, when both sides name it by the same logical axis at
-//   the same stride. Every step of one collective's chain carries what the
-//   collective does;
-// - the `end` event and a unit's closing event of no time: nothing.
+//   independent chunk (kernelChunkRejection), named by that axis and the
+//   factor's stride within it;
+// - an edge collective: each digit both layouts leave unheld at the same
+//   place of the tensor (unmovedLocalChunks), when both sides name it by the
+//   same logical axis at the same stride;
+// - a unit's term: the chunks its cache entry records (TermChunkRecord), an
+//   inner digit named by the unit's step and its id, a boundary digit by the
+//   logical axis of the kernel's binding that holds it, or by its place on
+//   the boundary tensor when no logical axis does. A record with no digit on
+//   the term's inputs or on its outputs carries nothing, and a digit the
+//   bindings name twice is carried once.
+//
+// Independence and the chunk mesh are tested at the largest count the digit
+// may be run in within `maxChunks` (chunkCounts), with the digit's major part
+// on the chunk axis, so a long factor is carried when that many chunks fit
+// the device bound. A digit no count divides is tested whole.
+//
+// Ordinary kernels and edges are read from the whole parts `parts`, which
+// hold their slots and layouts; a unit's term reads only its core's entry.
+class PartCarries {
+public:
+  PartCarries(const LeafParts &parts, const DigitProgram &program,
+              unsigned maxChunks);
+
+  SmallVector<CarriedChunk> kernelChunks(Operation *kernel);
+  SmallVector<CarriedChunk> edgeChunks(Operation *collective);
+  // The chunks of term `term` of the unit whose core is `core`, at step
+  // `step`.
+  SmallVector<CarriedChunk> unitTermChunks(const KernelCore &core,
+                                           unsigned term, unsigned step);
+
+  const KernelPart &kernelPart(Operation *op) const { return *kernels.at(op); }
+  const CollectivePart &collectivePart(Operation *op) const {
+    return *collectives.at(op);
+  }
+
+private:
+  SmallVector<CarriedChunk> readKernelChunks(const KernelPart &part);
+  SmallVector<CarriedChunk> readEdgeChunks(const CollectivePart &part);
+  SmallVector<CarriedChunk> readUnitTermChunks(const KernelCore &core,
+                                               unsigned term, unsigned step);
+  std::optional<DigitName>
+  nameBoundaryDigit(DistributedKernelOp kernel,
+                    const CostCache::UnitEntry::BoundaryDigit &digit,
+                    uint64_t extent) const;
+
+  unsigned maxChunks;
+  // The program's mesh, which unit terms' chunk meshes are tested on; read
+  // on first need.
+  PhysicalMeshOp mesh;
+  llvm::DenseMap<Operation *, const KernelPart *> kernels;
+  llvm::DenseMap<Operation *, const CollectivePart *> collectives;
+  llvm::DenseMap<Value, unsigned> axisIndex;
+  llvm::DenseMap<Operation *, SmallVector<CarriedChunk>> kernelMemo, edgeMemo;
+  std::map<std::tuple<const KernelCore *, unsigned, unsigned>,
+           SmallVector<CarriedChunk>>
+      unitMemo;
+};
+
+// The chunks `event`, of a list built by boundEvents from `order` and `parts`,
+// carries (PartCarries). A piece of a communicating term carries nothing, as
+// do the `end` event and a unit's closing event of no time.
+SmallVector<CarriedChunk> chunksOf(const Event &event,
+                                   const ProgramOrder &order,
+                                   const LeafPartsView &parts,
+                                   PartCarries &carries);
+
+// Fills each event's `carries`: the digits along which it can be lowered and
+// priced one chunk at a time, chunk `j` of the event reading and writing chunk
+// `j` of the digit alone (CarriedDigit), each named on the tensor the event
+// reads it on and on the one it writes it on (chunksOf).
+//
+// `events` are boundEvents' of `order` and `parts`, and `carries` reads the
+// whole parts of the same leaf.
 //
 // Known limits:
-// - terms of sparse plans carry nothing;
-// - lineage breaks at a relayout that cuts digits differently on its two
-//   sides (fixedPlanCarries), so a digit can lose its logical axis inside a
-//   unit and be carried there as private.
+// - a unit's term is tested for independence at the digit's whole extent,
+//   as its entry records it;
+// - a term with several inputs is named by the first input that has the
+//   digit.
 void assignCarries(EventList &events, const ProgramOrder &order,
-                   const LeafParts &parts, const DigitProgram &program);
+                   const LeafPartsView &parts, PartCarries &carries);
 
-// `digit` as distributed-print-plan-digits prints it:
-// `<axis>@<stride>x<extent>` for a digit of a logical axis,
-// `u<lineage>@s<step>x<extent>` for a class private to the unit at step <step>.
+// `digit` as distributed-print-plan-digits prints it: `<name>x<extent>` when
+// its two names are equal, else `<read>><written>x<extent>`, a name being
+// `<axis>@<stride>` on a logical axis, `s<step>.d<id>` on a unit's tensor and
+// `s<step>.b<position>.<dimension>@<stride>` on a unit's boundary tensor that
+// no logical axis names.
 std::string describeCarriedDigit(const CarriedDigit &digit);
 
 // One chunk of a kernel event, along a digit it carries.
@@ -224,14 +273,12 @@ struct CollectiveChunkPrice {
 
 using ChunkPrice = std::variant<KernelChunkPrice, CollectiveChunkPrice>;
 
-class CarriesReader;
-
 // The prices of one chunk of a bound plan's events, each along a digit the
 // event carries (assignCarries). They are the input for choosing how many
 // chunks to run an event in; the rollout doesn't read them.
 //
-// Prices are cached per part (a kernel, a unit's term or an edge), class and
-// extent, so every step of a collective's chain shares one price.
+// Prices are cached per part (a kernel, a unit's term or an edge) and digit,
+// so every step of a collective's chain shares one price.
 //
 // The events asked about were built by boundEvents from `order` and `parts`,
 // which `query` priced, and `program` is DigitProgram::build's of the same
@@ -239,13 +286,13 @@ class CarriesReader;
 // bodies are found through it. A collective's chunk is planned at the link
 // parameters its whole was: an edge's at `edgeParams`, those leafParts priced
 // edges at (PreparedProgram::meshParams), and a unit's relayout term's at
-// `query`'s.
+// `query`'s. Carries are read as PartCarries reads them, within `maxChunks`.
 class ChunkPricer {
 public:
   ChunkPricer(KernelCostQuery &query, const ProgramOrder &order,
               const LeafParts &parts, const DigitProgram &program,
               std::function<FailureOr<SlotFactors>(Value)> resolve,
-              MeshCostParams edgeParams);
+              MeshCostParams edgeParams, unsigned maxChunks);
   ~ChunkPricer();
 
   // The price of one chunk of `event` along `digit`, of extent k:
@@ -266,10 +313,16 @@ public:
   // The query is the reference: it prices the chunk as lowered, under any
   // backend.
   //
-  // Fails, with an error emitted, when the event doesn't carry `digit` or the
-  // chunk's collective can't be built. A carried digit's chunk mesh always
-  // fits the device bound (withChunkAxis), and a chunk of a planned
-  // collective is always planned.
+  // Queries are taken at the digit's whole extent, while carries are tested
+  // at the largest count: a kernel whose chunk mesh at the extent exceeds the
+  // device bound gets a rejected query. A unit's kind term has no chunk
+  // query: its query is a rejection too, so its chunks have no price.
+  //
+  // Fails, with an error emitted, when the event doesn't carry `digit`, when
+  // a collective's chunk mesh at the extent exceeds the device bound, when a
+  // sparse unit's relayout chunk is asked for (its plan's layouts aren't
+  // kept), or when the chunk's collective can't be built. A chunk of a
+  // planned collective is always planned.
   FailureOr<ChunkPrice> perChunk(const Event &event, const CarriedDigit &digit,
                                  bool withQuery = false);
 
@@ -278,16 +331,22 @@ private:
                                          const CarriedChunk &chunk);
   FailureOr<CollectiveChunkPrice>
   replanCollectiveChunk(const Event &event, const CarriedChunk &chunk);
+  // The fixed plan of the unit `part`, chosen again at its contract as its
+  // price chose it; null for a unit of another plan source.
+  const MaterializedPlan *fixedPlanOf(const KernelPart &part);
 
   KernelCostQuery &query;
   const ProgramOrder &order;
   std::function<FailureOr<SlotFactors>(Value)> resolve;
   MeshCostParams edgeParams;
-  std::unique_ptr<CarriesReader> reader;
-  // By the part's op, its term (-1 for none), and the digit's class kind,
-  // index and step, stride and extent.
-  using Key = std::tuple<Operation *, int64_t, int, unsigned, unsigned,
-                         uint64_t, uint64_t>;
+  // The parts' view, built once for every event asked about.
+  LeafPartsView parts;
+  PartCarries carries;
+  // A fixed-plan unit's plan, chosen again at its contract, by the unit
+  // kernel: what its relayout terms' chunks are re-planned from.
+  std::map<Operation *, std::unique_ptr<MaterializedPlan>> unitPlans;
+  // By the part's op, its term (-1 for none), and the digit.
+  using Key = std::tuple<Operation *, int64_t, CarriedDigit::Key>;
   std::map<Key, ChunkPrice> prices;
 };
 

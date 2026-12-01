@@ -639,6 +639,14 @@ private:
 
 } // namespace
 
+SmallVector<unsigned> chunkCounts(uint64_t extent, unsigned maxChunks) {
+  SmallVector<unsigned> counts;
+  for (unsigned k : {2u, 4u, 8u})
+    if (k <= maxChunks && extent % k == 0)
+      counts.push_back(k);
+  return counts;
+}
+
 double aloneSeconds(const Machine &machine, const Event &event) {
   if (const auto *kernel = std::get_if<KernelEvent>(&event.body))
     return kernel->seconds;

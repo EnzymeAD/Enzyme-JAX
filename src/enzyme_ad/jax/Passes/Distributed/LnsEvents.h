@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <variant>
 #include <vector>
 
@@ -146,33 +147,94 @@ llvm::SmallVector<unsigned> meshDigitsOf(const Machine &machine,
 CommEvent commEventOf(const Machine &machine, const PrimitiveStep &primitive,
                       unsigned chainIndex, bool irregularStandIn = false);
 
-// A chunk class: one tensor digit followed through the program. Between
-// steps it is a logical axis, the same on every tensor that names it. Inside a
-// unit it is a lineage class of the unit's plan, which is the logical axis of
-// the boundary tensor it reaches, or private to the unit when it reaches none.
+// What a tensor digit's name is relative to:
+// - between steps, and on a unit's boundary tensors, a logical axis, the same
+//   on every tensor that names it;
+// - on a tensor inside a unit, the unit's step and the digit's id there
+//   (CostCache::UnitEntry::TensorDigit::Inner), an opaque label that the
+//   unit's terms sharing the tensor give the digit alike;
+// - on a unit's boundary tensor whose binding holds the digit on no logical
+//   axis, the unit's step and the digit's place there (boundary position and
+//   dimension). Nothing outside the unit has such a name, so a run through
+//   it stays inside the unit.
 struct ChunkClass {
-  enum class Kind { LogicalAxis, UnitPrivate };
+  enum class Kind { LogicalAxis, UnitTensor, UnitBoundary };
   Kind kind;
-  // The logical axis, as an index into DigitProgram::axes; for a private
-  // class, the lowest plan digit of its lineage class
-  // (UnitChunkDigit::lineage, ChunkClasses.h).
+  // The logical axis, as an index into DigitProgram::axes, the digit's id on
+  // the unit's tensor, or its boundary position.
   unsigned index;
-  // For a private class, the unit's step; 0 otherwise.
+  // For a unit's tensor or boundary place, the unit's step; 0 otherwise.
   unsigned step = 0;
+  // For a boundary place, the digit's dimension; 0 otherwise.
+  unsigned dimension = 0;
 
   bool operator==(const ChunkClass &other) const {
-    return kind == other.kind && index == other.index && step == other.step;
+    return kind == other.kind && index == other.index && step == other.step &&
+           dimension == other.dimension;
   }
 };
 
-// A digit of a class that an event can be chunked along: chunk `j` of the
-// event reads and writes chunk `j` of that digit alone (ChunkClasses.h).
-struct CarriedDigit {
+// The name of a digit on one tensor: its class and its stride within a
+// logical axis (1 on a unit's tensor). Names are compared only on the tensor
+// they name, so two digits named alike on different tensors are never
+// confused.
+struct DigitName {
   ChunkClass cls;
-  // The digit's stride within its logical axis; 1 for a private class.
-  uint64_t stride;
-  uint64_t extent;
+  uint64_t stride = 1;
+
+  bool operator==(const DigitName &other) const {
+    return cls == other.cls && stride == other.stride;
+  }
+  bool operator!=(const DigitName &other) const { return !(*this == other); }
 };
+
+// A digit an event can be chunked along: chunk `j` of the event reads and
+// writes chunk `j` of that digit alone (ChunkClasses.h). It is named on the
+// tensor the event reads it on and on the tensor it writes it on. The names
+// are equal for an ordinary kernel, an edge and a kind term inside a unit; a
+// unit's relayout writes a new tensor, and an event at a unit's boundary reads
+// or writes a boundary tensor, so theirs may differ.
+struct CarriedDigit {
+  DigitName read, written;
+  uint64_t extent;
+
+  bool operator==(const CarriedDigit &other) const {
+    return read == other.read && written == other.written &&
+           extent == other.extent;
+  }
+
+  // Its fields as one ordered value, for keying caches by digit.
+  using Key =
+      std::tuple<unsigned, unsigned, unsigned, unsigned, uint64_t, unsigned,
+                 unsigned, unsigned, unsigned, uint64_t, uint64_t>;
+  Key key() const {
+    return {unsigned(read.cls.kind),
+            read.cls.index,
+            read.cls.step,
+            read.cls.dimension,
+            read.stride,
+            unsigned(written.cls.kind),
+            written.cls.index,
+            written.cls.step,
+            written.cls.dimension,
+            written.stride,
+            extent};
+  }
+};
+
+// The chunk counts a digit of `extent` may be run in: those of 2, 4 and 8
+// that divide it and are at most `maxChunks`, rising. Each is a prefix of the
+// digit's chunk digits, a list of 2s; the last is the largest count.
+llvm::SmallVector<unsigned> chunkCounts(uint64_t extent, unsigned maxChunks);
+
+// Whether a run continues from `producer`'s digit into `consumer`'s, where
+// the consumer reads the tensor the producer writes: the producer's name for
+// the digit there is the consumer's, at the same extent.
+inline bool continues(const CarriedDigit &producer,
+                      const CarriedDigit &consumer) {
+  return producer.written == consumer.read &&
+         producer.extent == consumer.extent;
+}
 
 struct Event {
   // The step of ProgramOrder it is part of.

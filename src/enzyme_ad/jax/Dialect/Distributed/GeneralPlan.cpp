@@ -302,22 +302,17 @@ SmallVector<PlanDigit> getInputBatchDigits(const GeneralPlan &plan,
                        roleDims[position]);
 }
 
-TermAssignment
-assignGeneralTerm(const GeneralPlan &plan, GrammarTermOp term,
-                  function_ref<const Holding &(DerivationTensorOp)> holdingOf) {
+SmallVector<PlanView> getGeneralTermViews(const GeneralPlan &plan,
+                                          GrammarTermOp term) {
   const PlanDigits &digits = plan.digits;
   const auto &roleDims = digits.roleDims.find(term)->second;
   int64_t numInputs = term.getInputs().size();
-  TermAssignment assignment;
-  assignment.mesh = plan.mesh;
+  SmallVector<PlanView> views;
   SmallVector<SmallVector<PlanDigit>> inputBatches;
   for (int64_t position = 0; position < numInputs; ++position) {
-    DerivationTensorOp tensor = term.getTensor(/*isOutput=*/false, position);
     SmallVector<PlanDigit> &batch =
         inputBatches.emplace_back(getInputBatchDigits(plan, term, position));
-    assignment.inputs.push_back(
-        layOutTensor(digits, termDimensions(digits, roleDims[position], batch),
-                     holdingOf(tensor), plan.mesh));
+    views.push_back(termDimensions(digits, roleDims[position], batch));
   }
   for (int64_t position = 0, count = term.getOutputs().size(); position < count;
        ++position) {
@@ -333,9 +328,25 @@ assignGeneralTerm(const GeneralPlan &plan, GrammarTermOp term,
     for (PlanDigit digit : own)
       if (!llvm::is_contained(batch, digit))
         batch.push_back(digit);
-    assignment.outputs.push_back(
-        layOutTensor(digits, termDimensions(digits, roles, batch),
-                     holdingOf(tensor), plan.mesh));
+    views.push_back(termDimensions(digits, roles, batch));
+  }
+  return views;
+}
+
+TermAssignment
+assignGeneralTerm(const GeneralPlan &plan, GrammarTermOp term,
+                  function_ref<const Holding &(DerivationTensorOp)> holdingOf) {
+  int64_t numInputs = term.getInputs().size();
+  TermAssignment assignment;
+  assignment.mesh = plan.mesh;
+  for (auto [position, view] :
+       llvm::enumerate(getGeneralTermViews(plan, term))) {
+    bool isOutput = (int64_t)position >= numInputs;
+    DerivationTensorOp tensor =
+        term.getTensor(isOutput, isOutput ? position - numInputs : position);
+    (isOutput ? assignment.outputs : assignment.inputs)
+        .push_back(
+            layOutTensor(plan.digits, view, holdingOf(tensor), plan.mesh));
   }
   return assignment;
 }

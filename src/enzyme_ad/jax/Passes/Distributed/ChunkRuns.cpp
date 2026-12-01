@@ -17,14 +17,43 @@ namespace {
 
 constexpr double kInfinity = std::numeric_limits<double>::infinity();
 
-bool sameDigit(const CarriedDigit &one, const CarriedDigit &other) {
-  return one.cls == other.cls && one.stride == other.stride &&
-         one.extent == other.extent;
+bool carries(const Event &event, const CarriedDigit &digit) {
+  return llvm::is_contained(event.carries, digit);
 }
 
-bool carries(const Event &event, const CarriedDigit &digit) {
-  return llvm::any_of(event.carries, [&](const CarriedDigit &carried) {
-    return sameDigit(carried, digit);
+// The one digit `event` carries that satisfies `matches`; none when no digit
+// does, or when several do: two digits of an event named alike on one tensor
+// (a boundary digit and another the binding names alike, or digits of two
+// inputs) can't tell which the run follows.
+std::optional<CarriedDigit>
+uniqueDigit(const Event &event,
+            function_ref<bool(const CarriedDigit &)> matches) {
+  std::optional<CarriedDigit> found;
+  for (const CarriedDigit &digit : event.carries) {
+    if (!matches(digit))
+      continue;
+    if (found)
+      return std::nullopt;
+    found = digit;
+  }
+  return found;
+}
+
+// The digit of `event`, which reads the tensor a digit `before` is written
+// on, that continues it.
+std::optional<CarriedDigit> digitAfter(const Event &event,
+                                       const CarriedDigit &before) {
+  return uniqueDigit(event, [&](const CarriedDigit &digit) {
+    return continues(before, digit);
+  });
+}
+
+// The digit of `event`, which writes the tensor a digit `after` is read on,
+// that `after` continues.
+std::optional<CarriedDigit> digitBefore(const Event &event,
+                                        const CarriedDigit &after) {
+  return uniqueDigit(event, [&](const CarriedDigit &digit) {
+    return continues(digit, after);
   });
 }
 
@@ -93,6 +122,41 @@ SmallVector<CarriedDigit> commonDigits(const EventList &events,
         }))
       digits.push_back(digit);
   return digits;
+}
+
+// The digit of the co-stall's chain, ending at `coStall`, that continues into
+// the stalled operator `op`'s digit continuing the input's chain digit
+// `digit`: what lets the co-stall join a run of that digit (fan-in).
+std::optional<CarriedDigit> fanInDigit(const EventList &events, unsigned op,
+                                       const CarriedDigit &digit,
+                                       unsigned coStall) {
+  if (isKernel(events.events[coStall]))
+    return std::nullopt;
+  std::optional<CarriedDigit> read = digitAfter(events.events[op], digit);
+  if (!read)
+    return std::nullopt;
+  // As uniqueDigit: two digits continuing into the operator's can't tell
+  // which the run follows.
+  std::optional<CarriedDigit> found;
+  for (const CarriedDigit &other :
+       commonDigits(events, chainEndingAt(events, coStall))) {
+    if (!continues(other, *read))
+      continue;
+    if (found)
+      return std::nullopt;
+    found = other;
+  }
+  return found;
+}
+
+// Whether the co-stall can join a run of some digit of the input's chain.
+bool coStallJoins(const EventList &events, unsigned op, unsigned input,
+                  unsigned coStall) {
+  return llvm::any_of(
+      commonDigits(events, chainEndingAt(events, input)),
+      [&](const CarriedDigit &digit) {
+        return fanInDigit(events, op, digit, coStall).has_value();
+      });
 }
 
 // One chunk of a communication step: the step at its latency, moving
@@ -279,12 +343,13 @@ private:
 
   // Whether item `reader` of run `run` reads the tile of `input`, from
   // outside the run, chunk by chunk through a split: a collective always
-  // does; a kernel does when `input` carries the run's digit, so that its
-  // tile has it.
+  // does; a kernel does when `input` carries a digit the reader's continues,
+  // so that its tile has it.
   bool readsBySplit(unsigned reader, unsigned input, unsigned run) const {
     if (!isKernel(events.events[reader]))
       return true;
-    return carries(events.events[input], runs[run].digit);
+    return digitBefore(events.events[input], runs[run].find(reader)->digit)
+        .has_value();
   }
 
   bool chunksEmitted(unsigned producer, unsigned readerCount,
@@ -827,7 +892,7 @@ void describeRun(ChunkRun &run, const EventList &events,
     const Event &event = events.events[item.event];
     if (const auto *kernel = std::get_if<KernelEvent>(&event.body)) {
       for (unsigned input : kernel->inputs)
-        if (!inRun(input) && carries(events.events[input], run.digit))
+        if (!inRun(input) && digitBefore(events.events[input], item.digit))
           addSplit(item.event, input);
     } else if (std::optional<unsigned> supplier =
                    std::get<CommEvent>(event.body).supplier;
@@ -897,23 +962,15 @@ private:
   }
 
   bool coStallCarries(const Stall &stall) const {
-    if (!stall.coStall || isKernel(events.events[*stall.coStall]))
-      return false;
-    SmallVector<unsigned> chain = chainEndingAt(events, *stall.coStall);
-    SmallVector<CarriedDigit> mine =
-        commonDigits(events, chainEndingAt(events, stall.input));
-    return llvm::any_of(commonDigits(events, chain),
-                        [&](const CarriedDigit &digit) {
-                          return llvm::any_of(mine, [&](const auto &other) {
-                            return sameDigit(digit, other);
-                          });
-                        });
+    return stall.coStall &&
+           coStallJoins(events, stall.op, stall.input, *stall.coStall);
   }
 
-  // Whether `event` may be an item of a run of `digit`: it is no item of a
-  // run of another digit.
+  // Whether `event` may be an item using its carried `digit`: no run uses
+  // another of its digits.
   bool claimable(unsigned event, const CarriedDigit &digit) const {
-    return !claimed[event] || sameDigit(runs[*claimed[event]]->digit, digit);
+    return !claimed[event] ||
+           runs[*claimed[event]]->find(event)->digit == digit;
   }
 
   bool usable(unsigned event, const CarriedDigit &digit) const {
@@ -935,16 +992,6 @@ private:
     return std::nullopt;
   }
 
-  // Whether `event` reads or is read by one of `items`.
-  bool connected(unsigned event, ArrayRef<unsigned> items) const {
-    for (unsigned item : items) {
-      if (llvm::is_contained(readers[event], item) ||
-          llvm::is_contained(readers[item], event))
-        return true;
-    }
-    return false;
-  }
-
   // Whether `kernel` reads a collective outside `items` whose chain one of
   // `items` supplies. Expansion places such a collective after the group of
   // items that releases it, so the kernel's chunks couldn't read it.
@@ -962,15 +1009,42 @@ private:
     return false;
   }
 
-  // The next item a side's walk can take beyond `from`, in direction `step`.
-  std::optional<unsigned> nextItem(unsigned from, int step,
-                                   const CarriedDigit &digit, unsigned section,
-                                   ArrayRef<unsigned> items) const {
-    std::optional<unsigned> next = adjacentKernel(from, step);
-    if (!next || !usable(*next, digit) || sectionOf(*next) != section ||
-        prices.whole(*next) <= 0 || !connected(*next, items))
+  // The digit of `event` that continues every item of `itemDigits` it reads
+  // or is read by, on the tensor between them; none when it is connected to
+  // no item, or no one digit does.
+  std::optional<CarriedDigit>
+  continuingDigit(unsigned event,
+                  const std::map<unsigned, CarriedDigit> &itemDigits) const {
+    bool connectedToItem = false;
+    std::optional<CarriedDigit> found =
+        uniqueDigit(events.events[event], [&](const CarriedDigit &digit) {
+          for (const auto &[item, itemDigit] : itemDigits) {
+            bool readsItem = llvm::is_contained(readers[item], event);
+            bool readByItem = llvm::is_contained(readers[event], item);
+            connectedToItem |= readsItem || readByItem;
+            if ((readsItem && !continues(itemDigit, digit)) ||
+                (readByItem && !continues(digit, itemDigit)))
+              return false;
+          }
+          return true;
+        });
+    if (!connectedToItem)
       return std::nullopt;
-    return next;
+    return found;
+  }
+
+  // The next item a side's walk can take beyond `from`, in direction `step`,
+  // with the digit of it the run would use.
+  std::optional<std::pair<unsigned, CarriedDigit>>
+  nextItem(unsigned from, int step, unsigned section,
+           const std::map<unsigned, CarriedDigit> &itemDigits) const {
+    std::optional<unsigned> next = adjacentKernel(from, step);
+    if (!next || sectionOf(*next) != section || prices.whole(*next) <= 0)
+      return std::nullopt;
+    std::optional<CarriedDigit> digit = continuingDigit(*next, itemDigits);
+    if (!digit || !claimable(*next, *digit))
+      return std::nullopt;
+    return std::make_pair(*next, *digit);
   }
 
   StallPlan serve(const Stall &stall) {
@@ -1028,13 +1102,26 @@ private:
     for (const CarriedDigit &digit : commonDigits(events, chain)) {
       if (!chainUsable(chain, digit))
         continue;
-      bool producerSide = supplier && isKernel(events.events[*supplier]) &&
-                          usable(*supplier, digit) &&
-                          prices.whole(*supplier) > 0;
-      bool consumerSide = usable(stall.op, digit) && prices.whole(stall.op) > 0;
+      // The supplier's digit the chain continues, and the operator's digit
+      // continuing the chain's.
+      std::optional<CarriedDigit> producerDigit, consumerDigit;
+      if (supplier && isKernel(events.events[*supplier]) &&
+          prices.whole(*supplier) > 0)
+        producerDigit = digitBefore(events.events[*supplier], digit);
+      if (producerDigit && !claimable(*supplier, *producerDigit))
+        producerDigit.reset();
+      if (prices.whole(stall.op) > 0)
+        consumerDigit = digitAfter(events.events[stall.op], digit);
+      if (consumerDigit && !claimable(stall.op, *consumerDigit))
+        consumerDigit.reset();
+      bool producerSide = producerDigit.has_value();
+      bool consumerSide = consumerDigit.has_value();
       bool bothSides = producerSide && consumerSide &&
                        sectionOf(*supplier) == sectionOf(stall.op);
-      bool fanIn = !coChain.empty() && chainUsable(coChain, digit);
+      std::optional<CarriedDigit> coDigit;
+      if (!coChain.empty())
+        coDigit = fanInDigit(events, stall.op, digit, *stall.coStall);
+      bool fanIn = coDigit && chainUsable(coChain, *coDigit);
       for (unsigned k : allowedChunkCounts(digit, options.maxChunks)) {
         auto make = [&](RunShape shape, bool withCoStall) {
           RunCandidate candidate;
@@ -1043,12 +1130,23 @@ private:
           candidate.shape = shape;
           candidate.fanIn = withCoStall;
           candidate.collectives.append(chain);
-          if (withCoStall)
+          for (unsigned step : chain)
+            candidate.itemDigits[step] = digit;
+          if (withCoStall) {
             candidate.collectives.append(coChain);
+            for (unsigned step : coChain)
+              candidate.itemDigits[step] = *coDigit;
+          }
           llvm::sort(candidate.collectives);
           double recover = withCoStall ? stall.seconds : stall.alone;
-          grow(candidate, recover, transfer, latency,
-               producerSide ? supplier : std::nullopt, stall.op);
+          std::optional<std::pair<unsigned, CarriedDigit>> producerStart,
+              consumerStart;
+          if (producerSide)
+            producerStart = {*supplier, *producerDigit};
+          if (consumerSide)
+            consumerStart = {stall.op, *consumerDigit};
+          grow(candidate, recover, transfer, latency, producerStart,
+               consumerStart);
           bool hasSides =
               (shape == RunShape::Consumer || !candidate.producer.empty()) &&
               (shape == RunShape::Producer || !candidate.consumer.empty());
@@ -1074,9 +1172,12 @@ private:
     return candidates;
   }
 
-  // Grows `candidate`'s sides by work to its shape's budget (see planRuns).
+  // Grows `candidate`'s sides by work to its shape's budget (see planRuns),
+  // from the side's first item and its digit, `producer` or `consumer`.
   void grow(RunCandidate &candidate, double recover, double transfer,
-            double latency, std::optional<unsigned> supplier, unsigned op) {
+            double latency,
+            std::optional<std::pair<unsigned, CarriedDigit>> producer,
+            std::optional<std::pair<unsigned, CarriedDigit>> consumer) {
     double k = candidate.k;
     bool twoSided = candidate.shape == RunShape::TwoSided;
     candidate.budget = twoSided
@@ -1089,28 +1190,30 @@ private:
       all.append(candidate.collectives);
       return all;
     };
-    auto take = [&](bool producer) -> bool {
+    auto take = [&](bool onProducer) -> bool {
       SmallVector<unsigned> &side =
-          producer ? candidate.producer : candidate.consumer;
-      double &work = producer ? producerWork : consumerWork;
-      std::optional<unsigned> next;
+          onProducer ? candidate.producer : candidate.consumer;
+      double &work = onProducer ? producerWork : consumerWork;
+      std::optional<std::pair<unsigned, CarriedDigit>> next;
       if (side.empty()) {
-        next = producer ? supplier : std::optional<unsigned>(op);
+        next = onProducer ? producer : consumer;
       } else if (side.size() >= options.runReach) {
         candidate.reachStopped = true;
         return false;
       } else {
         unsigned section = sectionOf(side.front());
-        next = nextItem(producer ? side.front() : side.back(),
-                        producer ? -1 : 1, candidate.digit, section, items());
+        next = nextItem(onProducer ? side.front() : side.back(),
+                        onProducer ? -1 : 1, section, candidate.itemDigits);
       }
-      if (!next || readsReleasedCollective(*next, items()))
+      if (!next || readsReleasedCollective(next->first, items()))
         return false;
-      if (producer)
-        side.insert(side.begin(), *next);
+      auto [event, digit] = *next;
+      if (onProducer)
+        side.insert(side.begin(), event);
       else
-        side.push_back(*next);
-      work += prices.whole(*next);
+        side.push_back(event);
+      candidate.itemDigits[event] = digit;
+      work += prices.whole(event);
       return true;
     };
 
@@ -1148,7 +1251,7 @@ private:
     run.largest = allowedChunkCounts(candidate.digit, options.maxChunks).back();
     auto add = [&](ArrayRef<unsigned> events) {
       for (unsigned event : events)
-        run.items.push_back({event, held});
+        run.items.push_back({event, candidate.itemDigits.at(event), held});
     };
     add(candidate.producer);
     add(candidate.consumer);
@@ -1174,10 +1277,14 @@ private:
             llvm::is_contained(candidate.readersJoined, reader))
           continue;
         SmallVector<unsigned> chain = chainStartingAt(events, readers, reader);
-        if (!chainUsable(chain, candidate.digit))
+        std::optional<CarriedDigit> digit =
+            digitAfter(events.events[reader], candidate.itemDigits.at(item));
+        if (!digit || !chainUsable(chain, *digit))
           continue;
         RunCandidate joined = candidate;
         joined.readersJoined.append(chain);
+        for (unsigned step : chain)
+          joined.itemDigits[step] = *digit;
         llvm::sort(joined.readersJoined);
         double screen = localGain(joined, stall, screenPrice).first;
         if (screen > candidate.screen) {
@@ -1195,7 +1302,7 @@ private:
     for (unsigned item :
          llvm::concat<const unsigned>(candidate.producer, candidate.consumer)) {
       std::optional<double> price =
-          prices.largestChunk(item, candidate.digit, largest);
+          prices.largestChunk(item, candidate.itemDigits.at(item), largest);
       if (!price) {
         candidate.unpriced = true;
         return;
@@ -1285,8 +1392,10 @@ private:
     return {gain, overhead};
   }
 
-  // Makes the chosen candidate a run, or merges it into the runs of its
-  // digit it shares an item with, a shared item taking the larger count.
+  // Makes the chosen candidate a run, or merges it into the runs it shares an
+  // item with, a shared item taking the larger count. The walk took a shared
+  // item only by the digit its run uses (claimable), so the runs agree on
+  // it.
   void adopt(StallPlan &result, const RunCandidate &candidate) {
     ChunkRun fresh = runOf(candidate);
     SmallVector<unsigned> sharing;
@@ -1341,6 +1450,8 @@ private:
   static void mergeItem(ChunkRun &run, const ChunkRun::Item &item) {
     for (ChunkRun::Item &existing : run.items)
       if (existing.event == item.event) {
+        assert(existing.digit == item.digit &&
+               "runs merge only through items using the same digit");
         existing.held = std::max(existing.held, item.held);
         return;
       }
@@ -1433,16 +1544,8 @@ SmallVector<Stall> findStalls(const EventList &events, const FrozenTimes &times,
     double alone = times.finish[input] -
                    std::max(t0, coStall ? times.finish[*coStall] : t0);
 
-    bool coStallCarries = false;
-    if (coStall && !isKernel(events.events[*coStall])) {
-      SmallVector<CarriedDigit> others =
-          commonDigits(events, chainEndingAt(events, *coStall));
-      coStallCarries = llvm::any_of(digits, [&](const CarriedDigit &digit) {
-        return llvm::any_of(others, [&](const CarriedDigit &other) {
-          return sameDigit(digit, other);
-        });
-      });
-    }
+    bool coStallCarries =
+        coStall && coStallJoins(events, index, input, *coStall);
     if (alone >= threshold || coStallCarries)
       stalls.push_back({unsigned(index), input, coStall, seconds, alone});
   }
@@ -1458,11 +1561,7 @@ double chainLatency(const EventList &events, unsigned last) {
 
 SmallVector<unsigned> allowedChunkCounts(const CarriedDigit &digit,
                                          unsigned maxChunks) {
-  SmallVector<unsigned> counts;
-  for (unsigned k : {2u, 4u, 8u})
-    if (k <= maxChunks && digit.extent % k == 0)
-      counts.push_back(k);
-  return counts;
+  return chunkCounts(digit.extent, maxChunks);
 }
 
 double flooredLargestChunk(double whole, double largestChunk,
@@ -1495,8 +1594,7 @@ double FixedChunkPrices::whole(unsigned event) {
 std::optional<double> FixedChunkPrices::largestChunk(unsigned event,
                                                      const CarriedDigit &digit,
                                                      unsigned count) {
-  asked.insert({event, unsigned(digit.cls.kind), digit.cls.index,
-                digit.cls.step, digit.stride, digit.extent});
+  asked.insert({event, digit.key()});
   return largest[event] ? *largest[event] : whole(event) / count;
 }
 
@@ -1564,8 +1662,8 @@ ExpandedList expand(const EventList &events, ArrayRef<ChunkRun> runs,
         break;
       case Placed::Kind::Chunk: {
         const ChunkRun &run = runs[*layout.runOf[entry.event]];
-        std::optional<double> largest =
-            prices.largestChunk(entry.event, run.digit, run.largest);
+        std::optional<double> largest = prices.largestChunk(
+            entry.event, run.find(entry.event)->digit, run.largest);
         assert(largest && "a planned item has a chunk price");
         kernel.seconds = chordPrice(prices.whole(entry.event), *largest,
                                     run.largest, entry.count);

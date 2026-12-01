@@ -2,6 +2,7 @@
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/DerivationCache.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/NormalizedCollective.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/ChunkClasses.h"
 
 #include "mlir/Support/DebugStringHelper.h"
 #include <cmath>
@@ -164,6 +165,9 @@ struct SegmentPricer::SkeletonState {
         cuts, pieces;
   };
   SmallVector<TermInfo, 0> terms;
+  // Whether the skeleton's plans are chains the manifest lowers
+  // (getUnitTerms), whose terms record what they can be chunked along.
+  bool chain = false;
   DenseMap<Operation *, unsigned> tensorIndex;
   // Per segment, per joint layout asked about.
   SmallVector<std::map<JointLayout, SegmentFacts>> facts;
@@ -195,6 +199,8 @@ struct SegmentPricer::Atom {
   // For a term priced through its kernel, the term as the kernel is built;
   // null for a relayout and for a term priced alone.
   const UnitTerm *unitTerm = nullptr;
+  // The end; null for a term or a handoff.
+  const SegmentGraph::End *end = nullptr;
 };
 
 SegmentPricer::SegmentPricer(KernelCostQuery &query, AtomLedger &ledger)
@@ -235,9 +241,11 @@ SegmentPricer::SkeletonState &SegmentPricer::stateOf(const DerivationUnit &unit,
     assert(succeeded(key) && "a materialized derivation's terms intern");
     info.key = *key;
   }
-  if (auto unitTerms = getUnitTerms(unit, skeleton))
+  if (auto unitTerms = getUnitTerms(unit, skeleton)) {
+    state->chain = true;
     for (auto [info, unitTerm] : llvm::zip_equal(state->terms, *unitTerms))
       info.unitTerm = std::move(unitTerm);
+  }
   state->facts.resize(skeleton.graph.segments.size());
   return *state;
 }
@@ -399,6 +407,7 @@ SegmentPricer::Atom SegmentPricer::endAtom(const DerivationUnit &unit,
                                            ArrayRef<JointLayout> layouts) {
   auto [contract, held] = endAssignments(unit, skeleton, end, layouts);
   Atom atom;
+  atom.end = &end;
   atom.isRelayout = true;
   atom.assignment.mesh = skeleton.plan.mesh;
   // An input end relays from the contract into the plan, an output end back.
@@ -623,6 +632,7 @@ FailureOr<PricedPlan> SegmentPricer::price(const DerivationUnit &unit,
 
   ++stats.plansPriced;
   MLIRContext *context = unit.op->getContext();
+  const SkeletonState &state = stateOf(unit, skeleton);
   for (const Atom &atom : atoms) {
     // An atom met for the first time is estimated before it is priced, to
     // count where the estimate isn't a lower bound.
@@ -662,6 +672,10 @@ FailureOr<PricedPlan> SegmentPricer::price(const DerivationUnit &unit,
         term.cut = std::move(*cut);
       }
       term.placement = describeSides(atom.assignment);
+      if (state.chain)
+        term.chunks = std::make_shared<
+            const std::vector<CostCache::UnitEntry::TermChunkRecord>>(
+            chunkRecords(unit, skeleton, atom));
     }
   }
   for (const CostCache::UnitEntry::Term &term : priced.terms)
@@ -670,10 +684,73 @@ FailureOr<PricedPlan> SegmentPricer::price(const DerivationUnit &unit,
     std::vector<std::vector<Read>> reads = itemReads(skeleton);
     assert(reads.size() == priced.terms.size() &&
            "a plan's items are its ends and its derivation's terms");
+    // In a chain each item reads one item, or the unit's operand.
+    SmallVector<std::optional<unsigned>> producers;
+    for (const std::vector<Read> &termReads : reads) {
+      std::optional<unsigned> &producer = producers.emplace_back();
+      for (const Read &read : termReads)
+        if (read.kind == Read::Kind::Term)
+          producer = read.index;
+    }
     for (auto [term, termReads] : llvm::zip_equal(priced.terms, reads))
       term.reads = std::move(termReads);
+    if (state.chain)
+      lns::nameAcrossStillRelayouts(priced.terms, producers);
   }
   return priced;
+}
+
+std::vector<CostCache::UnitEntry::TermChunkRecord>
+SegmentPricer::chunkRecords(const DerivationUnit &unit,
+                            const Skeleton &skeleton, const Atom &atom) {
+  using UnitEntry = CostCache::UnitEntry;
+  const TermAssignment &assignment = atom.assignment;
+  if (atom.end) {
+    // An end relays between the contract's boundary tensor and the plan's
+    // boundary tensor node, both over the contract's digits: the contract's
+    // side is named by its place, the plan's by the plan digit there.
+    const SegmentGraph::End &end = *atom.end;
+    unsigned position = end.isOutput
+                            ? unit.contract.inputs.size() + end.position
+                            : end.position;
+    const DenseMap<PlanDigit, DigitPlace> &places =
+        skeleton.boundaryPlaces[position];
+    auto nameOf = [&](bool isOutput, unsigned,
+                      DigitPlace place) -> lns::TensorDigit {
+      const TensorAssignment &tensor =
+          isOutput ? assignment.outputs.front() : assignment.inputs.front();
+      if (isOutput == end.isOutput)
+        return UnitEntry::BoundaryDigit{
+            position, (unsigned)place.dimension,
+            (uint64_t)getDigitWeight(tensor, place)};
+      for (auto [digit, digitPlace] : places)
+        if (digitPlace == place)
+          return UnitEntry::InnerDigit{digit};
+      llvm_unreachable("every digit of a boundary tensor is a plan digit");
+    };
+    return lns::recordTermChunks(
+        lns::unmovedLocalChunks(assignment.inputs.front(),
+                                assignment.outputs.front()),
+        nameOf);
+  }
+
+  GrammarTermOp term = atom.info->term;
+  SmallVector<PlanView> views = getGeneralTermViews(skeleton.plan, term);
+  unsigned numInputs = term.getInputs().size();
+  auto nameOf = [&](bool isOutput, unsigned position,
+                    DigitPlace place) -> lns::TensorDigit {
+    const PlanView &view = views[isOutput ? numInputs + position : position];
+    return UnitEntry::InnerDigit{view[place.dimension][place.digit]};
+  };
+  if (atom.isRelayout)
+    return lns::recordTermChunks(
+        lns::unmovedLocalChunks(assignment.inputs.front(),
+                                assignment.outputs.front()),
+        nameOf);
+  return lns::recordTermChunks(
+      lns::independentTermChunks(*atom.info->entry, term, assignment,
+                                 query.getSetup().mesh),
+      nameOf);
 }
 
 FailureOr<double> SegmentPricer::estimate(const DerivationUnit &unit,

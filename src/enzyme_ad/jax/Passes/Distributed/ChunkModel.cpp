@@ -112,7 +112,7 @@ double runOverhead(const ChunkRun &run, const EventList &events,
       continue;
     double whole = prices.whole(item.event);
     std::optional<double> largest =
-        prices.largestChunk(item.event, run.digit, run.largest);
+        prices.largestChunk(item.event, item.digit, run.largest);
     assert(largest && "a planned item has a chunk price");
     overhead +=
         item.count() * chordPrice(whole, *largest, run.largest, item.count()) -

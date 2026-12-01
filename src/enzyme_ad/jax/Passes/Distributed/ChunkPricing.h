@@ -7,7 +7,7 @@
 //
 // A kernel chunk's price is a chord in 1/k through the kernel's whole price
 // c1 and one query at the largest count K its digit allows (chordPrice), so a
-// part needs one query per class digit, whatever the counts candidates try.
+// part needs one query per carried digit, whatever the counts candidates try.
 // Queries are cached for the life of a search by part key: equal keys price
 // equal chunks, across rollouts and plans. Queries can be expensive (a
 // backend that compiles), so new ones stop once their CPU passes a share of
@@ -46,10 +46,8 @@ public:
   // seconds.
   bool mayQuery(double cpuSoFar) const;
 
-  // A part key with the event's term (-1 for none), and the digit's class
-  // kind, index and step, stride and extent.
-  using Key = std::tuple<PartKey, int64_t, unsigned, unsigned, unsigned,
-                         uint64_t, uint64_t>;
+  // A part key with the event's term (-1 for none), and the digit.
+  using Key = std::tuple<PartKey, int64_t, CarriedDigit::Key>;
   static Key keyOf(PartKey part, const Event &event, const CarriedDigit &digit);
 
   // The answer stored at `key`: one chunk's queried price at the digit's
@@ -111,12 +109,9 @@ private:
   llvm::ArrayRef<double> output;
   double cpuSoFar;
   bool queryFailed = false;
-  // This rollout's answers by event and digit (class kind, index and step,
-  // stride, extent), so a lookup and the counters see each pair once.
-  std::map<
-      std::tuple<unsigned, unsigned, unsigned, unsigned, uint64_t, uint64_t>,
-      std::optional<double>>
-      seen;
+  // This rollout's answers by event and digit, so a lookup and the counters
+  // see each pair once.
+  std::map<std::pair<unsigned, CarriedDigit::Key>, std::optional<double>> seen;
 };
 
 // The bytes of each event's tile and those held at its point, under the legal

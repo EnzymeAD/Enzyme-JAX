@@ -18,6 +18,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/TermLowering.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/UnitPlan.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/ChunkClasses.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/PerDeviceLowering.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/PricingFaults.h"
@@ -110,6 +111,25 @@ CostCache::UnitEntry noDerivationUnit(const ErrorCollector &errors,
                                 : CostCache::UnitEntry::Refusal::None;
   entry.rejection = errors.str();
   return entry;
+}
+
+// The boundary digit of a fixed plan's plan digit `digit` on the unit's input
+// (or output) tensor: its dimension there and its stride within it, the
+// product of the extents of the plan digits minor to it. A fixed plan's unit
+// has one operand, so its output is boundary position 1.
+CostCache::UnitEntry::BoundaryDigit
+fixedBoundaryDigit(const MaterializedPlan &plan, bool isOutput, size_t digit) {
+  for (auto [dimension, digits] :
+       llvm::enumerate(plan.boundaryViews[isOutput])) {
+    uint64_t stride = 1;
+    for (size_t other : llvm::reverse(digits)) {
+      if (other == digit)
+        return {isOutput ? 1u : 0u, (unsigned)dimension, stride};
+      stride *= plan.digitExtents[other];
+    }
+  }
+  llvm_unreachable("a boundary term's digit is a digit of the unit's "
+                   "boundary tensor");
 }
 
 } // namespace
@@ -421,8 +441,9 @@ KernelCostQuery::priceTerms(Operation *op,
   const GrammarRegistry &registry = getGrammarRegistry(op->getContext());
   UnitTerms unitTerms = getUnitTerms(materialized);
   std::vector<CostCache::UnitEntry::Term> terms;
-  for (auto [kind, assignment, planTerm, unitTerm] :
-       llvm::zip_equal(materialized.plan.kinds, materialized.plan.assignments,
+  size_t count = materialized.terms.size();
+  for (auto [index, kind, assignment, planTerm, unitTerm] :
+       llvm::enumerate(materialized.plan.kinds, materialized.plan.assignments,
                        materialized.terms, unitTerms)) {
     CostCache::UnitEntry::Term term{
         kind,
@@ -451,8 +472,35 @@ KernelCostQuery::priceTerms(Operation *op,
         return failure();
       term.cut = std::move(*cut);
     }
+    // A fixed plan is a chain: its first term reads the unit's operand and
+    // its last yields the unit's result, so their digits there are the
+    // boundary tensors'; every other tensor is the plan's own.
+    auto nameOf = [&, index = index](bool isOutput, unsigned,
+                                     DigitPlace place) -> lns::TensorDigit {
+      size_t digit =
+          materialized.termViews[index][isOutput][place.dimension][place.digit];
+      if (isOutput ? index + 1 == count : index == 0)
+        return fixedBoundaryDigit(materialized, isOutput, digit);
+      return CostCache::UnitEntry::InnerDigit{digit};
+    };
+    std::vector<lns::TermChunkRecord> chunks =
+        isRelayout(kind)
+            ? lns::recordTermChunks(
+                  lns::unmovedLocalChunks(assignment.inputs.front(),
+                                          assignment.outputs.front()),
+                  nameOf)
+            : lns::recordTermChunks(
+                  lns::independentTermChunks(*registry.lookup(kind), planTerm,
+                                             assignment, setup.mesh),
+                  nameOf);
+    term.chunks = std::make_shared<const std::vector<lns::TermChunkRecord>>(
+        std::move(chunks));
     terms.push_back(std::move(term));
   }
+  SmallVector<std::optional<unsigned>> producers{std::nullopt};
+  for (unsigned index = 1; index < count; ++index)
+    producers.push_back(index - 1);
+  lns::nameAcrossStillRelayouts(terms, producers);
   return terms;
 }
 

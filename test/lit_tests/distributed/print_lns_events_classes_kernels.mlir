@@ -3,7 +3,7 @@
 
 // The classes hand-written kernels can be chunked along (`carries`) and,
 // under PRICES, one chunk's price along each, with logical axis 0's major
-// digit on the one mesh digit in every case.
+// digit on mesh digit 0 in every case.
 
 // classes_held_swap: a term kernel of a srt_swap of 2 x 4 whose swapped
 // dimension (logical axis 0) is held, so its base case all-gathers the
@@ -85,4 +85,37 @@ module {
     distributed.DistributedYield (%2 : tensor<8xf32>, %4 : tensor<f32>)
   }) : (!axis.factor_group<8>) -> ()
   distributed.PhysicalMesh @mesh2 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+}
+
+// -----
+
+// long_factor_carried_at_largest_count: a negate over logical axis 0 (512),
+// its major digit held, on a mesh of 2^25 devices. Its local factor of 256
+// would need a chunk mesh of 2^33 devices at its whole extent, past the
+// device bound of 2^31 - 1, but at 8 chunks, the largest count, it needs
+// 2^28: the factor is carried. Its chunk is still queried at the whole
+// extent, which the bound refuses.
+// CHECK-LABEL: remark: events{{$}}
+// CHECK-NEXT: event 0: kernel step 0 {{.*}} carries [0@1x256]{{$}}
+// PRICES-LABEL: remark: events{{$}}
+// PRICES-LABEL: remark: chunk prices
+// PRICES-NEXT: event 0 0@1x256: kernel over-k {{[0-9.e+-]+}} query rejected: the chunk is queried at its digit's whole extent, whose chunk mesh exceeds the device bound{{$}}
+module {
+  %a_axis = distributed.LogicalMeshAxes 512 : <512>
+  %a = axis.factor %a_axis : !distributed.logical_mesh_axis<512><512, 1>
+  %slot_a = axis.product (%a : !axis.axis_factor<!distributed.logical_mesh_axis<512>, 512, 1>)
+  "distributed.DistributedFunction"(%slot_a) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, function_type = (tensor<512xf32>) -> tensor<512xf32>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, sym_name = "main"}> ({
+  ^bb0(%arg0: tensor<512xf32>):
+    %0 = distributed.CastGlobalToLocal %arg0 axes (%slot_a : !axis.factor_group<512>) : tensor<512xf32> -> tensor<1xf32>
+    %1 = distributed.DistributedKernel (%0 : tensor<1xf32>) <[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
+      -> (tensor<1xf32>) <[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
+      axes (%slot_a : !axis.factor_group<512>) {
+    ^bb0(%x: tensor<512xf32>):
+      %n = stablehlo.negate %x {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>} : tensor<512xf32>
+      distributed.DistributedYield (%n : tensor<512xf32>)
+    }
+    %2 = distributed.CastLocalToGlobal %1 axes (%slot_a : !axis.factor_group<512>) : tensor<1xf32> -> tensor<512xf32>
+    distributed.DistributedYield (%2 : tensor<512xf32>)
+  }) : (!axis.factor_group<512>) -> ()
+  distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<16777216, 2>, !distributed.physical_comm_axis<2, 1>]
 }

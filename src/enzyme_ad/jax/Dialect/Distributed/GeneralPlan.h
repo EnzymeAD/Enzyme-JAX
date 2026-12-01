@@ -104,6 +104,14 @@ TermAssignment
 assignGeneralTerm(const GeneralPlan &plan, GrammarTermOp term,
                   function_ref<const Holding &(DerivationTensorOp)> holdingOf);
 
+// The dimensions assignGeneralTerm lays `term`'s tensors out over, as plan
+// digits: per tensor position, inputs then outputs, its role dimensions, then
+// one dimension per batch digit. A digit's place (dimension, index) in a view
+// is its place in the tensor's assignment, so a view names each digit of the
+// assignment by its plan digit, whatever the holdings.
+SmallVector<PlanView> getGeneralTermViews(const GeneralPlan &plan,
+                                          GrammarTermOp term);
+
 // The batch digits of `term`'s input `position`, in the input's digit order:
 // the dimensions its assignment lists after its role dimensions
 // (assignGeneralTerm).

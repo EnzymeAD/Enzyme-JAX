@@ -143,8 +143,22 @@ module @negative_unknown_link attributes {distributed.test_chunk_runs = "launch 
 // -----
 
 // A digit is <axis>@<stride>x<extent> with an extent of at least 2.
-// expected-error @below {{'a@1x1' in 'o' is not a digit <axis>@<stride>x<extent> of extent at least 2}}
+// expected-error @below {{'a@1x1' in 'o' is not a digit <axis>@<stride>[><axis>@<stride>]x<extent> of extent at least 2}}
 module @negative_bad_digit attributes {distributed.test_chunk_runs = "launch 1000; op o seconds 1 carries a@1x1"} {
+}
+
+// -----
+
+// A digit's written name, after `>`, is <axis>@<stride> too.
+// expected-error @below {{'a@1>bx8' in 'o' is not a digit <axis>@<stride>[><axis>@<stride>]x<extent> of extent at least 2}}
+module @negative_bad_written_name attributes {distributed.test_chunk_runs = "launch 1000; op o seconds 1 carries a@1>bx8"} {
+}
+
+// -----
+
+// A `>` needs a written name after it.
+// expected-error @below {{'a@1>x8' in 'o' is not a digit <axis>@<stride>[><axis>@<stride>]x<extent> of extent at least 2}}
+module @negative_empty_written_name attributes {distributed.test_chunk_runs = "launch 1000; op o seconds 1 carries a@1>x8"} {
 }
 
 // -----

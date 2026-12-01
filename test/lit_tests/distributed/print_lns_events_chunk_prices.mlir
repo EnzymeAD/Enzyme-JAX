@@ -8,33 +8,21 @@
 // re-planned at the chunk's payload, beside its whole plan.
 
 // chunk_prices_dft_unit: the 64-point fft unit of
-// print_lns_events_classes.mlir. Its first dft term takes 1536 ns, 512 for
-// each of its two transposes and 512 for the fft, so a chunk along axis 1's
-// eight local elements is 192 ns and one along axis 2's bit 768 ns, as the
-// term lowered at either chunk prices it.
-// The twiddle after it takes 7036 ns, and its time over k is off both ways.
-// Along axis 2's bit a chunk is dearer than half (3580): every chunk pays the
-// scalar constants and coordinate decode again. Along the private digit u6 a
-// chunk is cheaper than half (2140): the whole twiddle decodes u6's
-// coordinate per element, which a chunk does once, as scalar arithmetic. The
-// all-to-all after them, re-planned at half its payload along axis 2's bit,
-// is still one all-to-all, of 128 bytes in place of 256.
+// print_lns_events_classes.mlir. A unit's kind term has no chunk query, so
+// its query is rejected and its chord unpriced: it carries nothing for
+// planning. Its first dft term reads axis
+// 1's eight local elements as 1@1 on the unit's input and writes them as the
+// plan's digit s1.d2, which the twiddle after it reads. The all-to-all after
+// them, re-planned at half its payload along axis 2's bit (s1.d3), is still
+// one all-to-all, of 128 bytes in place of 256.
 // CHECK-LABEL: remark: events{{$}}
-// CHECK-NEXT: event 0: kernel step 1 term 0 seconds 1536 {{.*}} carries [1@1x8 2@1x2]{{$}}
-// CHECK-NEXT: event 1: kernel step 1 term 1 seconds 7036 {{.*}} carries [u6@s1x2 1@1x8 2@1x2]{{$}}
+// CHECK-NEXT: event 0: kernel step 1 term 0 seconds 1536 {{.*}} carries [1@1>s1.d2x8 2@1>s1.d3x2]{{$}}
+// CHECK-NEXT: event 1: kernel step 1 term 1 seconds 7036 {{.*}} carries [s1.d6x2 s1.d2x8 s1.d3x2]{{$}}
 // CHECK-LABEL: remark: chunk prices
-// CHECK-NEXT: event 0 1@1x8: kernel over-k 192 query 192 agrees{{$}}
-// CHECK-NEXT: event 0 2@1x2: kernel over-k 768 query 768 agrees{{$}}
-// CHECK-NEXT: event 1 u6@s1x2: kernel over-k 3518 query 2140 differs{{$}}
-// CHECK: event 1 2@1x2: kernel over-k 3518 query 3580 differs{{$}}
-// CHECK: event 2 2@1x2: collective chunk {{[0-9]+}} ns [all-to-all in 128 out 128 {{[0-9]+}} ns] whole {{[0-9]+}} ns [all-to-all in 256 out 256 {{[0-9]+}} ns]{{$}}
-// The chords runs are planned at. Along u6 the query (2140) is below the
-// twiddle's half (3518), so c_K is raised to c1 / K = 3518. Along axis 1's
-// eight elements the query at K = 8 is 988, and c(k) = c1 + (988 - c1)
-// (1 - 1/k) / (7/8) gives 3580 at k = 2 and 1852 at k = 4.
+// CHECK-NEXT: event 0 1@1>s1.d2x8: kernel over-k 192 query rejected: a unit term's chunk is not priced yet{{.*}}
+// CHECK: event 2 s1.d3x2: collective chunk {{[0-9]+}} ns [all-to-all in 128 out 128 {{[0-9]+}} ns] whole {{[0-9]+}} ns [all-to-all in 256 out 256 {{[0-9]+}} ns]{{$}}
 // CHECK-LABEL: remark: chunk chords
-// CHECK: event 1 u6@s1x2: c1 7036 K 2 cK 3518 c(2) 3518{{$}}
-// CHECK-NEXT: event 1 1@1x8: c1 7036 K 8 cK 988 c(2) 3580 c(4) 1852 c(8) 988{{$}}
+// CHECK-NEXT: event 0 1@1>s1.d2x8: c1 1536 K 8 unpriced{{$}}
 func.func @main(%a: tensor<64xcomplex<f32>>) -> tensor<64xcomplex<f32>> {
   %0 = stablehlo.fft %a, type = FFT, length = [64] : (tensor<64xcomplex<f32>>) -> tensor<64xcomplex<f32>>
   return %0 : tensor<64xcomplex<f32>>

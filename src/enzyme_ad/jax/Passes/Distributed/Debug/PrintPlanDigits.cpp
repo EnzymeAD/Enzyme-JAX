@@ -258,7 +258,9 @@ struct PrintPlanDigitsPass
                                              *program, machineOptions());
     lns::EventList list = lns::boundEvents(*order, priced->parts, built);
     if (events) {
-      lns::assignCarries(list, *order, priced->parts, *program);
+      lns::PartCarries carries(priced->parts, *program,
+                               lns::ChunkRunOptions().maxChunks);
+      lns::assignCarries(list, *order, priced->parts, carries);
       printEvents(built, list, priced->parts);
       if (!chunkPrices.empty() &&
           failed(printChunkPrices(list, *order, *priced, *program)))
@@ -470,23 +472,46 @@ struct PrintPlanDigitsPass
     return llvm::join(llvm::map_range(carries, lns::describeCarriedDigit), " ");
   }
 
+  // A digit's name as `carries` prints it, consumed from the front of
+  // `text`, or none when it doesn't start with one.
+  static std::optional<lns::DigitName> parseDigitName(StringRef &text) {
+    lns::DigitName name{{lns::ChunkClass::Kind::LogicalAxis, 0}, 1};
+    if (text.consume_front("s")) {
+      if (text.consumeInteger(10, name.cls.step))
+        return std::nullopt;
+      if (text.consume_front(".d")) {
+        name.cls.kind = lns::ChunkClass::Kind::UnitTensor;
+        if (text.consumeInteger(10, name.cls.index))
+          return std::nullopt;
+        return name;
+      }
+      name.cls.kind = lns::ChunkClass::Kind::UnitBoundary;
+      if (!text.consume_front(".b") ||
+          text.consumeInteger(10, name.cls.index) || !text.consume_front(".") ||
+          text.consumeInteger(10, name.cls.dimension) ||
+          !text.consume_front("@") || text.consumeInteger(10, name.stride))
+        return std::nullopt;
+      return name;
+    }
+    if (text.consumeInteger(10, name.cls.index) || !text.consume_front("@") ||
+        text.consumeInteger(10, name.stride))
+      return std::nullopt;
+    return name;
+  }
+
   // `text`, a digit as `carries` prints it, or none when it isn't one.
   static std::optional<lns::CarriedDigit> parseCarriedDigit(StringRef text) {
-    lns::CarriedDigit digit{{lns::ChunkClass::Kind::LogicalAxis, 0}, 1, 0};
-    bool isPrivate = text.consume_front("u");
-    if (text.consumeInteger(10, digit.cls.index) || !text.consume_front("@"))
+    std::optional<lns::DigitName> read = parseDigitName(text);
+    if (!read)
       return std::nullopt;
-    if (isPrivate) {
-      digit.cls.kind = lns::ChunkClass::Kind::UnitPrivate;
-      if (!text.consume_front("s") || text.consumeInteger(10, digit.cls.step))
-        return std::nullopt;
-    } else if (text.consumeInteger(10, digit.stride)) {
+    std::optional<lns::DigitName> written = read;
+    if (text.consume_front(">") && !(written = parseDigitName(text)))
       return std::nullopt;
-    }
-    if (!text.consume_front("x") || text.consumeInteger(10, digit.extent) ||
+    uint64_t extent;
+    if (!text.consume_front("x") || text.consumeInteger(10, extent) ||
         !text.empty())
       return std::nullopt;
-    return digit;
+    return lns::CarriedDigit{*read, *written, extent};
   }
 
   // The (event, digit) pairs `chunk-prices` asks for among `list`'s events:
@@ -539,7 +564,8 @@ struct PrintPlanDigitsPass
       return failure();
     LeafBindings view = lns::leafBindingsView(priced.decisions);
     lns::ChunkPricer pricer(*priced.query, order, priced.parts, program,
-                            leafResolver(view), *priced.edgeParams);
+                            leafResolver(view), *priced.edgeParams,
+                            lns::ChunkRunOptions().maxChunks);
     // Built in full before the remark is emitted, so a failing perChunk's
     // error isn't reported inside it.
     std::string lines;

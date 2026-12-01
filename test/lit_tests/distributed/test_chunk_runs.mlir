@@ -336,3 +336,74 @@ module @consumer_walk_stops_at_released_collective attributes {distributed.test_
 // CHECK: run 0 a@1x8: [e:8 o:8]{{$}}
 module @duplicate_input_read_once attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 10000; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e,e carries a@1x8; op n seconds 100000 after o"} {
 }
+
+// -----
+
+// A unit's relayout writes a new tensor, so it reads the digit as a@1 and
+// writes it as b@1, and the term after it reads b@1: the two-sided run goes
+// through all three, each item with its own names. The times are those of
+// @two_sided_hides_whole: g = 81000 at k = 8.
+// CHECK-LABEL: chunk runs @unit_relayout_renames
+// CHECK: candidate at o: two-sided a@1>b@1x8 k 8 budget 92571.4 items [p e o] screen 81000 g 81000{{$}}
+// CHECK: run 0 a@1>b@1x8: [p:8(a@1x8) e:8 o:8(b@1x8)]{{$}}
+module @unit_relayout_renames attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 20000 carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1>b@1x8; op o seconds 100000 after e carries b@1x8; op z seconds 10000 after o"} {
+}
+
+// -----
+
+// o carries a digit of e's extent under another name, b@1, so the walk stops
+// at e: only the producer side forms, with the times of
+// @two_sided_hides_whole's (g = 17500), where matching by extent alone would
+// take the two-sided run of g = 81000.
+// CHECK-LABEL: chunk runs @no_run_names_differ
+// CHECK-NOT: candidate at o: {{two-sided|consumer}}
+// CHECK: candidate at o: producer a@1x8 k 8 budget 80000 items [p e] screen 17500 g 17500{{$}}
+// CHECK-NOT: candidate at o: {{two-sided|consumer}}
+// CHECK: run 0 a@1x8: [p:8 e:8]{{$}}
+module @no_run_names_differ attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 20000 carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e carries b@1x8; op z seconds 10000 after o"} {
+}
+
+// -----
+
+// A transpose between two transforms: p and e share a@1, e and o share b@1,
+// as a 2-D DFT's row term, its relayout and its column term do. Each digit
+// gives a one-sided candidate and neither a two-sided one; the consumer side
+// along b (g = 70000) beats the producer side along a (g = 17500).
+// CHECK-LABEL: chunk runs @transform_axis_alternates
+// CHECK-NOT: two-sided
+// CHECK: candidate at o: producer a@1x8 k 8 budget 80000 items [p e] screen 17500 g 17500{{$}}
+// CHECK-NOT: two-sided
+// CHECK: candidate at o: consumer b@1x8 k 8 budget 80000 items [e o] screen 70000 g 70000{{$}}
+// CHECK-NOT: two-sided
+// CHECK: run 0 b@1x8: [e:8 o:8]{{$}}
+module @transform_axis_alternates attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 20000 carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8,b@1x8; op o seconds 100000 after e carries b@1x8; op z seconds 10000 after o"} {
+}
+
+// -----
+
+// A unit's first term t1 reads its input's digit a@1 and writes it as u1@1;
+// its last term t2 reads u2@1 and writes it to the output, which the bindings
+// also name a@1. Nothing carries u1 to u2, so the consumer walk stops at t1,
+// whose budget of 80000 t2 would otherwise fill. At k = 8, t1's chunks of 6250
+// follow e's chunks arriving every 10000 from 21000: t1 ends at 97250 against
+// 141000, g = 43750 (k = 4 gives 37500, k = 2 25000).
+// CHECK-LABEL: chunk runs @boundary_name_twice
+// CHECK: candidate at t1: consumer a@1x8 k 8 budget 80000 items [e t1] screen 43750 g 43750{{$}}
+// CHECK: run 0 a@1x8: [e:8 t1:8(a@1>u1@1x8)]{{$}}
+module @boundary_name_twice attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 10000; event e uses x:80000 latency 1000 after p carries a@1x8; op t1 seconds 50000 after e carries a@1>u1@1x8; op t2 seconds 50000 after t1 carries u2@1>a@1x8; op z seconds 10000 after t2"} {
+}
+
+// -----
+
+// o carries a@1 and b@1. Its run of a (g = 70000 at k = 8) takes it first;
+// z's stall on e2 is along d@1, which q writes from o's b@1, so z's walk from
+// q stops before o, which its run uses by another digit. The times are those
+// of @overlapping_runs_other_class.
+// CHECK-LABEL: chunk runs @merge_needs_same_digit
+// CHECK: at o: run 0 kept
+// CHECK: candidate at z: producer d@1x8 k 8 budget 58285.7 items [q e2] screen 17500 g 17500{{$}}
+// CHECK: at z: run 1 kept
+// CHECK: run 0 a@1x8: [e1:8 o:8]{{$}}
+// CHECK: run 1 d@1x8: [q:8(b@1>d@1x8) e2:8]{{$}}
+module @merge_needs_same_digit attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; op p seconds 10000; event e1 uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e1 carries a@1x8,b@1x8; op q seconds 20000 after o carries b@1>d@1x8; event e2 uses y:80000 latency 1000 after q carries d@1x8; op m seconds 30000; op z seconds 10000 after e2"} {
+}

@@ -12,8 +12,9 @@
 //   kernels after it), and both. Each is scored by `g`, how much earlier the
 //   device is free after the run in a local model against the simulation's
 //   frozen times (planRuns).
-// - The best candidate becomes a run, or merges into a run of the same class
-//   and chunk digits; no item is ever chunked more than `maxChunks` times.
+// - The best candidate becomes a run, or merges into a run that uses the same
+//   carried digit of an item they share; no item is ever chunked more than
+//   `maxChunks` times.
 // - `expand` turns runs into the sub-events of their chunks, in the order the
 //   IR's chunk expansion emits them (ChunkExpansion.h).
 //
@@ -27,9 +28,11 @@
 #include "llvm/ADT/SmallVector.h"
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <set>
 #include <tuple>
+#include <utility>
 
 namespace mlir::enzyme::distributed::lns {
 
@@ -65,8 +68,9 @@ struct Stall {
 // the machine's launch latency. An operator counts when it waited at least
 // the threshold and its last input
 // - is a collective whose every step carries a digit, and
-// - alone recovers at least the threshold, or has a co-stall whose every
-//   step carries a digit every step of the input carries.
+// - alone recovers at least the threshold, or has a co-stall whose chain
+//   carries a digit continuing into a digit of the operator that the input's
+//   chain continues into too (CarriedDigit's names).
 // An input finishing within the threshold of t0 is not a co-stall, so it
 // changes nothing.
 llvm::SmallVector<Stall> findStalls(const EventList &events,
@@ -96,10 +100,8 @@ public:
   virtual double outputBytes(unsigned event) = 0;
 };
 
-// The chunk counts a run of `digit` may take: those in {2, 4, 8} that divide
-// its extent and are at most `maxChunks`, rising. Each is a prefix of the
-// digit's chunk digits, a list of 2s; the last is the largest count, at which
-// c_K is read.
+// The chunk counts a run of `digit` may take (chunkCounts of its extent); the
+// last is the largest count, at which c_K is read.
 llvm::SmallVector<unsigned> allowedChunkCounts(const CarriedDigit &digit,
                                                unsigned maxChunks);
 
@@ -135,10 +137,7 @@ private:
   const EventList &events;
   llvm::SmallVector<std::optional<double>> largest;
   llvm::SmallVector<double> output;
-  // (event, class kind, class index, class step, stride, extent).
-  std::set<
-      std::tuple<unsigned, unsigned, unsigned, unsigned, uint64_t, uint64_t>>
-      asked;
+  std::set<std::pair<unsigned, CarriedDigit::Key>> asked;
 };
 
 struct ChunkRunOptions {
@@ -154,6 +153,7 @@ enum class RunShape { Producer, TwoSided, Consumer };
 // One way to hide a stall: a digit, a chunk count and the items around the
 // stalled collective.
 struct RunCandidate {
+  // The stalled collective's digit.
   CarriedDigit digit;
   unsigned k;
   RunShape shape;
@@ -166,8 +166,12 @@ struct RunCandidate {
   // fan-in, rising.
   llvm::SmallVector<unsigned> collectives;
   // Every step of the collectives outside the stall that read an item and
-  // carry the digit, joined because that raised `g`, rising.
+  // carry a digit continuing the item's, joined because that raised `g`,
+  // rising.
   llvm::SmallVector<unsigned> readersJoined;
+  // Per item, the digit of it the run uses: each continues the digit of the
+  // item it reads, on the tensor between them.
+  std::map<unsigned, CarriedDigit> itemDigits;
   // P1(k) or P2(k), in whole kernel price.
   double budget;
   // `g` with kernel chunks at c1 / k, a bound on `g` that needs no c_K.
@@ -191,8 +195,11 @@ struct RunCandidate {
 
 // A run of chunked events: one digit followed through a connected set of
 // kernel items and collectives, as chunk-lowering's `distributed.chunk`
-// attribute names it (ChunkAttribute.h), but by event.
+// attribute names it (ChunkAttribute.h), but by event. Each item uses one of
+// its carried digits, continuing the digit of each item it reads; all have
+// one extent.
 struct ChunkRun {
+  // The stalled collective's digit.
   CarriedDigit digit;
   // The chunk digits, major first, as the attribute lists them: each a 2,
   // since counts are 2, 4 or 8 and every item holds a prefix.
@@ -201,6 +208,8 @@ struct ChunkRun {
   unsigned largest;
   struct Item {
     unsigned event;
+    // The carried digit of the event the run uses.
+    CarriedDigit digit;
     // How many of `extents` the item holds.
     unsigned held;
     unsigned count() const { return 1u << held; }
@@ -255,12 +264,14 @@ struct HeldMemory {
 
 // Runs for `stalls` (findStalls' of `events` as `times` ran them).
 //
-// Per stall, largest E' first, where E' is E when the co-stall carries a digit
-// of the input's chain (it can join the run) and E_e otherwise: for each digit
-// every step of the input's chain carries and each k in {2, 4, 8} that divides
-// its extent and is at most maxChunks, candidates of each shape, and for a
-// shape with a consumer side, one with the co-stall's chain too when it carries
-// the digit (fan-in, recovering up to E).
+// Per stall, largest E' first, where E' is E when the co-stall can join a run
+// (findStalls) and E_e otherwise: for each digit every step of the input's
+// chain carries and each k in {2, 4, 8} that divides its extent and is at
+// most maxChunks, candidates of each shape, and for a shape with a consumer
+// side, one with the co-stall's chain too when it carries a digit continuing
+// into the operator's (fan-in, recovering up to E). The producer side starts
+// at the chain's supplier with its digit the chain continues, the consumer
+// side at the operator with its digit continuing the chain's.
 //
 // Growth. Work is c1. With a the chain's transfer alone and L its latency:
 // - one-sided, the budget is P1(k) = min(a, E' k/(k-1)): a side hides at most
@@ -269,12 +280,14 @@ struct HeldMemory {
 //   side and taking the next item on the side with less work so far: the
 //   producer side covers the first chunk's transfer and the consumer side the
 //   last's, so together they can hide the whole collective.
-// A walk takes kernels adjacent in device order that carry the digit, read or
-// are read by an item, are in the first item's section (`sections`, per
-// event; empty puts every event in one), and are no item of a run of another
-// digit. It stops at the item whose work crosses the budget, or at runReach.
-// Collectives outside the stall that read an item and carry the digit are
-// added when that raises `g`.
+// A walk takes kernels adjacent in device order that read or are read by an
+// item, are in the first item's section (`sections`, per event; empty puts
+// every event in one), and carry one digit that continues every item they are
+// connected to by name on the tensor between them (`continues`), and that no
+// run of the kernel uses another of its digits. It stops at the item whose
+// work crosses the budget, or at runReach, or at a kernel without such a
+// digit. Collectives outside the stall that read an item and carry a digit
+// continuing the item's are added when that raises `g`.
 //
 // Score. `g` is how much earlier the device is free after the run's last
 // kernel item (at the stalled operator's start for a producer-only run), from
@@ -297,10 +310,10 @@ struct HeldMemory {
 // then the producer side. A candidate whose split or join would hold more than
 // `memory.capacity` at its point is skipped.
 //
-// Merging. A chosen candidate sharing an item with runs of its digit merges
-// with them, a shared item taking the larger count, so no merge exceeds
-// maxChunks. Asserts that every event is an item of at most one run and every
-// count is at most maxChunks.
+// Merging. A chosen candidate sharing an item with runs that use the same
+// digit of that item merges with them, a shared item taking the larger count,
+// so no merge exceeds maxChunks. Asserts that every event is an item of at most
+// one run and every count is at most maxChunks.
 RunPlan planRuns(const EventList &events, const FrozenTimes &times,
                  llvm::ArrayRef<Stall> stalls, ChunkPrices &prices,
                  const Machine &machine, const ChunkRunOptions &options,

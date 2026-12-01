@@ -13,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace mlir {
@@ -126,6 +127,44 @@ public:
       std::vector<Piece> pieces;
       std::vector<Piece::Read> outputs;
     };
+    // A digit of a tensor of the plan, as chunking names it:
+    // - Inner: on a tensor inside the unit, the plan's digit number. It is an
+    //   opaque label, the same on every term that shares the tensor;
+    // - Boundary: on one of the unit's boundary tensors (its position among
+    //   the op's inputs, then outputs), the digit's dimension and its stride
+    //   within it, which the unit kernel's binding names.
+    struct InnerDigit {
+      size_t id;
+
+      bool operator==(const InnerDigit &other) const { return id == other.id; }
+    };
+    struct BoundaryDigit {
+      unsigned position;
+      unsigned dimension;
+      uint64_t stride;
+
+      bool operator==(const BoundaryDigit &other) const {
+        return position == other.position && dimension == other.dimension &&
+               stride == other.stride;
+      }
+    };
+    using TensorDigit = std::variant<InnerDigit, BoundaryDigit>;
+    // One digit a term can be chunked along (lns::independentTermChunks for a
+    // kind term, lns::unmovedLocalChunks for a relayout), at the term's
+    // assignment.
+    struct TermChunkRecord {
+      // Where the chunk sits on one of the term's tensors: its place in the
+      // tensor's assignment, (dimension, digit), and the digit's name.
+      struct Place {
+        int64_t dimension;
+        int64_t digit;
+        TensorDigit name;
+      };
+      int64_t extent;
+      // Per input and per output position, none for a tensor every chunk
+      // reads or writes whole.
+      std::vector<std::optional<Place>> inputs, outputs;
+    };
     // One term of the plan, in IR order.
     struct Term {
       // The plan's term kind.
@@ -168,6 +207,12 @@ public:
       //   plan (addCuts).
       // Null for other terms. Shared so that a cache hit doesn't copy it.
       std::shared_ptr<const Cut> cut;
+      // The digits the term can be chunked along, recorded where the term is
+      // priced with its assignment at hand: a fixed plan's terms, and a
+      // sparse plan's ends, terms and handoffs priced with their steps when
+      // the plan is a chain the manifest lowers. Null otherwise, which
+      // carries nothing. Shared so that a cache hit doesn't copy them.
+      std::shared_ptr<const std::vector<TermChunkRecord>> chunks;
     };
     // Where the plan came from. A sparse unit has no refined key: its plan
     // is `segmentPlan`, and its terms are the plan's ends, terms and handoffs

@@ -241,29 +241,41 @@ private:
     return success();
   }
 
-  /// Digits `<axis>@<stride>x<extent>`, comma-separated; axes are named
-  /// freely and numbered by first appearance.
+  /// Digits `<name>x<extent>` or `<read>><written>x<extent>`, a name being
+  /// `<axis>@<stride>`, comma-separated; axes are named freely and numbered
+  /// by first appearance.
   LogicalResult parseCarries(StringRef name, StringRef list,
                              SmallVectorImpl<lns::CarriedDigit> &carries) {
     SmallVector<StringRef> items;
     list.split(items, ',');
     for (StringRef item : items) {
-      auto [axis, rest] = item.split('@');
-      auto [strideText, extentText] = rest.split('x');
-      uint64_t stride, extent;
-      if (axis.empty() || strideText.getAsInteger(10, stride) ||
-          extentText.getAsInteger(10, extent) || stride == 0 || extent < 2)
+      auto [names, extentText] = item.rsplit('x');
+      auto [readText, writtenText] = names.split('>');
+      std::optional<lns::DigitName> read = parseName(readText);
+      std::optional<lns::DigitName> written =
+          names.contains('>') ? parseName(writtenText) : read;
+      uint64_t extent;
+      if (!read || !written || extentText.getAsInteger(10, extent) ||
+          extent < 2)
         return fail("'" + item + "' in '" + name +
-                    "' is not a digit <axis>@<stride>x<extent> of extent at "
-                    "least 2");
-      auto [entry, inserted] = axes.try_emplace(axis, axisNames.size());
-      if (inserted)
-        axisNames.push_back(axis.str());
-      carries.push_back({{lns::ChunkClass::Kind::LogicalAxis, entry->second},
-                         stride,
-                         extent});
+                    "' is not a digit <axis>@<stride>[><axis>@<stride>]x"
+                    "<extent> of extent at least 2");
+      carries.push_back({*read, *written, extent});
     }
     return success();
+  }
+
+  /// `<axis>@<stride>`, a logical axis's digit, or none when it isn't one.
+  std::optional<lns::DigitName> parseName(StringRef text) {
+    auto [axis, strideText] = text.split('@');
+    uint64_t stride;
+    if (axis.empty() || strideText.getAsInteger(10, stride) || stride == 0)
+      return std::nullopt;
+    auto [entry, inserted] = axes.try_emplace(axis, axisNames.size());
+    if (inserted)
+      axisNames.push_back(axis.str());
+    return lns::DigitName{{lns::ChunkClass::Kind::LogicalAxis, entry->second},
+                          stride};
   }
 
   /// Names already defined are earlier events, so a name not in `eventIndex`
@@ -421,10 +433,13 @@ struct TestChunkRunsPass
     for (auto [index, run] : llvm::enumerate(plan.runs)) {
       InFlightDiagnostic remark = module.emitRemark();
       remark << "run " << index << " " << describe(run.digit) << ": [";
+      // An item's digit is printed only where it isn't the run's.
       llvm::interleave(
           run.items, remark,
           [&](const lns::ChunkRun::Item &item) {
             remark << nameOf(item.event) << ":" << item.count();
+            if (!(item.digit == run.digit))
+              remark << "(" << describe(item.digit) << ")";
           },
           " ");
       remark << "]";
@@ -553,9 +568,16 @@ private:
     return success();
   }
 
+  // As the timeline names it: `<name>x<extent>`, or
+  // `<read>><written>x<extent>` when its names differ.
   std::string describe(const lns::CarriedDigit &digit) const {
-    return axisNames[digit.cls.index] + "@" + std::to_string(digit.stride) +
-           "x" + std::to_string(digit.extent);
+    auto describeName = [&](const lns::DigitName &name) {
+      return axisNames[name.cls.index] + "@" + std::to_string(name.stride);
+    };
+    std::string names = describeName(digit.read);
+    if (digit.written != digit.read)
+      names += ">" + describeName(digit.written);
+    return names + "x" + std::to_string(digit.extent);
   }
 
   void printCandidate(ModuleOp module, StringRef op,

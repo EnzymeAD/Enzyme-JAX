@@ -20,13 +20,7 @@ bool ChunkPriceCache::mayQuery(double cpuSoFar) const {
 
 ChunkPriceCache::Key ChunkPriceCache::keyOf(PartKey part, const Event &event,
                                             const CarriedDigit &digit) {
-  return {std::move(part),
-          event.term ? int64_t(*event.term) : -1,
-          unsigned(digit.cls.kind),
-          digit.cls.index,
-          digit.cls.step,
-          digit.stride,
-          digit.extent};
+  return {std::move(part), event.term ? int64_t(*event.term) : -1, digit.key()};
 }
 
 const std::optional<double> *ChunkPriceCache::find(const Key &key) const {
@@ -76,8 +70,7 @@ std::optional<double> PricedChunkPrices::largestChunk(unsigned event,
 
 std::optional<double> PricedChunkPrices::queried(unsigned event,
                                                  const CarriedDigit &digit) {
-  auto pair = std::make_tuple(event, unsigned(digit.cls.kind), digit.cls.index,
-                              digit.cls.step, digit.stride, digit.extent);
+  auto pair = std::make_pair(event, digit.key());
   if (auto found = seen.find(pair); found != seen.end())
     return found->second;
   ChunkCounters &counters = cache.getCounters();

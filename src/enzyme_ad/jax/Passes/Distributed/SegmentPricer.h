@@ -219,6 +219,15 @@ private:
                                        ArrayRef<JointLayout> layouts,
                                        SmallVectorImpl<Atom> &atoms);
 
+  // The digits `atom` can be chunked along at its assignment, named on its
+  // tensors (CostCache::UnitEntry::TermChunkRecord): a kind term's
+  // independent chunks, and a handoff's or an end's unmoved digits. A plan
+  // digit names a tensor node's digit, and the contract's place names a
+  // digit of a boundary tensor.
+  std::vector<CostCache::UnitEntry::TermChunkRecord>
+  chunkRecords(const DerivationUnit &unit, const Skeleton &skeleton,
+               const Atom &atom);
+
   // The ledger's price of `atom`, if it knows it.
   std::optional<double> known(const Atom &atom);
   // `atom`'s closed-form estimate (the class comment), ignoring the ledger.
