@@ -6,11 +6,20 @@
 // the relayed exclusive totals included. It has its own file because its mesh
 // has two mask digits, so its holdings differ from those of
 // print_segment_plans_price_scan.mlir.
-// Its terms price as print-general-plans prices them at the same holdings, by
-// canonical key and under atom-key=check.
-// CHECK: remark: general plan: derivation block(4 : i64)[base, base, base, base, base, base]
-// CHECK: total [[TERMS:[0-9.]+]]
-// CHECK: segment price: total {{[0-9.]+}} terms [[TERMS]] ends
+// It prices, and its min-sum tables agree with its estimate, by canonical key
+// and under atom-key=check. Its terms that convert no view (the totals, the
+// relayouts and the totals' exclusive scan) price as print-general-plans
+// prices them alone.
+// CHECK: remark: general plan:
+// CHECK: term 1 scan_total cost [[TOTALS:[0-9.]+]]{{$}}
+// CHECK: term 2 relayout cost [[GATHER:[0-9.]+]]{{$}}
+// CHECK: term 3 scan cost [[TOTALS_SCAN:[0-9.]+]]{{$}}
+// CHECK: term 4 relayout cost [[SLICE:[0-9.]+]]{{$}}
+// CHECK: segment price: total {{[0-9.]+}} terms {{[0-9.]+}} ends
+// CHECK: term 1 scan_total cost [[TOTALS]]{{$}}
+// CHECK: term 2 relayout cost [[GATHER]]{{$}}
+// CHECK: term 3 scan cost [[TOTALS_SCAN]]{{$}}
+// CHECK: term 4 relayout cost [[SLICE]]{{$}}
 // CHECK: tables at the plan
 // CHECK: again: total {{[0-9.]+}} first-time atoms 0
 

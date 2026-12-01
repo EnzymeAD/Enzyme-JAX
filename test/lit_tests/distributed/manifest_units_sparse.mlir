@@ -1,10 +1,12 @@
 // Under unit-plans=sparse with no search before it, the pass prices each unit
 // in solve mode as the first answer of a sparse deriver of its own, and lowers
 // that segment plan as a given one. The units are a 16-point fft and a sort of
-// 16 on a 2x2 mesh, held on both mesh digits at both ends. At a budget of one
-// unreplicated tile (unit-budget-doublings=0) no plan holds a whole tensor on
-// one device, so each plan distributes its operator. No plan or price is
-// pinned.
+// 16 on a 2x2 mesh, held on both mesh digits at both ends, and an add scan of
+// 16 held on a mesh of one two-way axis. At a budget of one unreplicated tile
+// (unit-budget-doublings=0) no plan holds a whole tensor on one device, so
+// each plan distributes its operator; the scan's plans keep its scanned
+// dimension cut, so it goes through a derivation whose combine reads two
+// terms. No plan or price is pinned.
 
 // alone: each unit lowers to term kernels, solved here since nothing was
 // cached.
@@ -16,6 +18,12 @@
 // ALONE-LABEL: func.func @sort_held
 // ALONE: distributed.Term
 // ALONE: return
+// ALONE-LABEL: func.func @scan_held
+// ALONE: distributed.Term
+// ALONE: return
+// ALONE_STATS: ManifestUnitsPass
+// ALONE_STATS-NEXT: (S) 0 units-cached
+// ALONE_STATS-NEXT: (S) 1 units-solved
 // ALONE_STATS: ManifestUnitsPass
 // ALONE_STATS-NEXT: (S) 0 units-cached
 // ALONE_STATS-NEXT: (S) 1 units-solved
@@ -26,6 +34,9 @@
 // cached: after a solve-mode price at the same key in the same context, the
 // pass reads the unit level of the cost cache instead of deriving again.
 // RUN: enzymexlamlir-opt --split-input-file --distributed-print-kernel-costs="unit-plans=sparse unit-budget-doublings=0" --distributed-manifest-units="unit-plans=sparse unit-budget-doublings=0" --mlir-pass-statistics --mlir-pass-statistics-display=list %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CACHED
+// CACHED: ManifestUnitsPass
+// CACHED-NEXT: (S) 1 units-cached
+// CACHED-NEXT: (S) 0 units-solved
 // CACHED: ManifestUnitsPass
 // CACHED-NEXT: (S) 1 units-cached
 // CACHED-NEXT: (S) 0 units-solved
@@ -43,6 +54,9 @@
 // PIPELINE: return
 // PIPELINE-LABEL: func.func @sort_held
 // PIPELINE: return
+// PIPELINE-LABEL: func.func @scan_held
+// PIPELINE: return
+// CHECKED: remark: check-lowered-units: unit 0: {{[1-9][0-9]*}} terms compared with their priced plan
 // CHECKED: remark: check-lowered-units: unit 0: {{[1-9][0-9]*}} terms compared with their priced plan
 // CHECKED: remark: check-lowered-units: unit 0: {{[1-9][0-9]*}} terms compared with their priced plan
 
@@ -102,6 +116,30 @@ func.func @sort_held(%g: tensor<16xf32>) -> tensor<16xf32> {
     axes (%s0 : !axis.factor_group<2>, %s1 : !axis.factor_group<2>, %s2 : !axis.factor_group<4>) {
   ^bb0(%arg0: tensor<16xf32>):
     %t = distributed.Term "sort"(%arg0) roles <([i])->([i]) {i=16}> {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>} : (tensor<16xf32>) -> tensor<16xf32>
+    distributed.DistributedYield (%t : tensor<16xf32>)
+  } {distributed.derivation_unit}
+  %y = distributed.CastLocalToGlobal %r axes (%whole : !axis.factor_group<16>) : tensor<1xf32> -> tensor<16xf32>
+  return %y : tensor<16xf32>
+}
+
+// -----
+
+!p0 = !distributed.physical_comm_axis<2, 1>
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!p0]
+func.func @scan_held(%g: tensor<16xf32>) -> tensor<16xf32> {
+  %mesh = distributed.GetPhysicalMeshAxes @mesh : !p0
+  %f0 = axis.factor %mesh : !p0 <2, 1>
+  %s0 = axis.product (%f0 : !axis.axis_factor<!p0, 2, 1>)
+  %l1 = distributed.DeviceLocalAxis 8 : <8>
+  %f1 = axis.factor %l1 : !distributed.device_local_axis<8><8, 1>
+  %s1 = axis.product (%f1 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %whole = axis.product (%f0 : !axis.axis_factor<!p0, 2, 1>, %f1 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %x = distributed.CastGlobalToLocal %g axes (%whole : !axis.factor_group<16>) : tensor<16xf32> -> tensor<1xf32>
+  %r = distributed.DistributedKernel (%x : tensor<1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
+    -> (tensor<1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
+    axes (%s0 : !axis.factor_group<2>, %s1 : !axis.factor_group<8>) {
+  ^bb0(%arg0: tensor<16xf32>):
+    %t = distributed.Term "scan"(%arg0) roles <([i])->([i]) {i=16}> params {monoid = "add"} {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>} : (tensor<16xf32>) -> tensor<16xf32>
     distributed.DistributedYield (%t : tensor<16xf32>)
   } {distributed.derivation_unit}
   %y = distributed.CastLocalToGlobal %r axes (%whole : !axis.factor_group<16>) : tensor<1xf32> -> tensor<16xf32>

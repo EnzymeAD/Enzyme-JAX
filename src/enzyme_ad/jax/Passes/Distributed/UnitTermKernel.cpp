@@ -127,21 +127,26 @@ Value convertView(OpBuilder &builder, Location loc, Value value,
 
 TermSlots buildTermSlots(OpBuilder &builder, Location loc, ValueRange meshAxes,
                          const TermAssignment &assignment,
-                         const std::array<PlanView, 2> &views) {
+                         ArrayRef<PlanView> views) {
   TermSlots result;
   result.slots = assignmentToIR(builder, loc, meshAxes, assignment);
-  for (bool isOutput : {false, true}) {
-    IndexedTensorShardingAttr sharding =
-        (isOutput ? result.slots.outputs : result.slots.inputs)
-            .getShardings()
-            .front();
-    for (auto [dimension, digits] : llvm::enumerate(views[isOutput])) {
+  ArrayRef<IndexedTensorShardingAttr> inputs =
+      result.slots.inputs.getShardings();
+  ArrayRef<IndexedTensorShardingAttr> outputs =
+      result.slots.outputs.getShardings();
+  assert(views.size() == inputs.size() + outputs.size() &&
+         "a term has a view per tensor position");
+  for (auto [sharding, view] : llvm::zip_equal(
+           llvm::concat<const IndexedTensorShardingAttr>(inputs, outputs),
+           views)) {
+    SlotOfDigit &slotOf = result.slotOfDigit.emplace_back();
+    for (auto [dimension, digits] : llvm::enumerate(view)) {
       ArrayRef<int64_t> slots =
           sharding.getDimPartitioningAxes()[dimension].asArrayRef();
       assert(slots.size() == digits.size() &&
              "a term's view has one digit per slot of its dimension");
       for (auto [digit, slot] : llvm::zip_equal(digits, slots))
-        result.slotOfDigit[isOutput][digit] = slot;
+        slotOf[digit] = slot;
     }
   }
   return result;
@@ -149,41 +154,67 @@ TermSlots buildTermSlots(OpBuilder &builder, Location loc, ValueRange meshAxes,
 
 DistributedKernelOp buildTermKernel(OpBuilder &builder, Location loc,
                                     const UnitTerm &unitTerm,
-                                    const TermSlots &slots, Value operand) {
+                                    const TermSlots &slots,
+                                    ValueRange operands) {
   MLIRContext *context = builder.getContext();
   GrammarTermOp term = unitTerm.term;
-  const std::array<PlanView, 2> &views = unitTerm.views;
-  const PlanView &argumentView = unitTerm.argumentView;
-  const PlanView &resultView = unitTerm.resultView;
+  ArrayRef<PlanView> views = unitTerm.views;
   ArrayRef<uint64_t> digitExtents = unitTerm.digitExtents;
+  size_t numInputs = unitTerm.numInputs();
   auto [inputElementTypes, outputElementTypes] = getElementTypes(term);
-  Type inputElementType = inputElementTypes.front();
-  Type outputElementType = outputElementTypes.front();
+  auto elementTypeOf = [&](size_t position) {
+    return position < numInputs ? inputElementTypes[position]
+                                : outputElementTypes[position - numInputs];
+  };
+  // Per tensor position, the sharding of its kernel view, and the global
+  // types of the kernel's arguments and of the term's outputs.
+  SmallVector<IndexedTensorShardingAttr> argumentShardings, resultShardings;
+  SmallVector<Type> resultTypes, argumentTypes, termOutputTypes;
+  for (size_t position = 0; position < views.size(); ++position) {
+    const PlanView &kernelView = unitTerm.kernelView(position);
+    IndexedTensorShardingAttr sharding =
+        getViewSharding(context, kernelView, slots.slotOfDigit[position]);
+    Type elementType = elementTypeOf(position);
+    if (position < numInputs) {
+      argumentShardings.push_back(sharding);
+      argumentTypes.push_back(
+          getViewType(kernelView, digitExtents, elementType));
+      continue;
+    }
+    resultShardings.push_back(sharding);
+    resultTypes.push_back(getSlottedType(kernelView, elementType));
+    termOutputTypes.push_back(
+        getViewType(views[position], digitExtents, elementType));
+  }
 
   auto kernel = DistributedKernelOp::create(
-      builder, loc, TypeRange{getSlottedType(resultView, outputElementType)},
-      ValueRange{operand}, ValueRange(slots.slots.slots),
-      getPerValue(getViewSharding(context, argumentView, slots.slotOfDigit[0])),
-      getPerValue(getViewSharding(context, resultView, slots.slotOfDigit[1])));
+      builder, loc, resultTypes, operands, ValueRange(slots.slots.slots),
+      IndexedTensorShardingPerValueAttr::get(context, argumentShardings),
+      IndexedTensorShardingPerValueAttr::get(context, resultShardings));
 
   OpBuilder::InsertionGuard guard(builder);
-  Type argumentType = getViewType(argumentView, digitExtents, inputElementType);
   Block *body =
-      builder.createBlock(&kernel.getBody(), {}, {argumentType}, {loc});
-  Value input = convertView(builder, loc, body->getArgument(0), argumentView,
-                            views[0], digitExtents, slots.slotOfDigit[0]);
-  auto termOp = TermOp::create(
-      builder, loc,
-      TypeRange{getViewType(views[1], digitExtents, outputElementType)},
-      ValueRange{input}, term.getKindAttr(),
-      getBatchedRoles(term.getRoles(), unitTerm.batchExtents),
-      term.getParamsAttr());
+      builder.createBlock(&kernel.getBody(), {}, argumentTypes,
+                          SmallVector<Location>(argumentTypes.size(), loc));
+  SmallVector<Value> inputs;
+  for (auto [position, argument] : llvm::enumerate(body->getArguments()))
+    inputs.push_back(convertView(
+        builder, loc, argument, unitTerm.argumentViews[position],
+        views[position], digitExtents, slots.slotOfDigit[position]));
+  auto termOp =
+      TermOp::create(builder, loc, termOutputTypes, inputs, term.getKindAttr(),
+                     getBatchedRoles(term.getRoles(), views, digitExtents),
+                     term.getParamsAttr());
   termOp->setAttr(kArgumentShardings, slots.slots.inputs);
   termOp->setAttr(kOutputShardings, slots.slots.outputs);
-  Value output =
-      convertView(builder, loc, termOp.getOutputs().front(), views[1],
-                  resultView, digitExtents, slots.slotOfDigit[1]);
-  DistributedYieldOp::create(builder, loc, TypeRange{}, ValueRange{output});
+  SmallVector<Value> outputs;
+  for (auto [index, output] : llvm::enumerate(termOp.getOutputs())) {
+    size_t position = numInputs + index;
+    outputs.push_back(convertView(builder, loc, output, views[position],
+                                  unitTerm.resultViews[index], digitExtents,
+                                  slots.slotOfDigit[position]));
+  }
+  DistributedYieldOp::create(builder, loc, TypeRange{}, outputs);
   return kernel;
 }
 
@@ -192,23 +223,27 @@ ScratchTermKernel buildScratchTermKernel(PhysicalMeshOp mesh,
                                          const TermAssignment &assignment) {
   Location loc = term.term->getLoc();
   auto [inputElementTypes, outputElementTypes] = getElementTypes(term.term);
-  Type argumentType =
-      getSlottedType(term.argumentView, inputElementTypes.front());
-  Type resultType = getSlottedType(term.resultView, outputElementTypes.front());
+  SmallVector<Type> argumentTypes, resultTypes;
+  for (auto [view, elementType] :
+       llvm::zip_equal(term.argumentViews, inputElementTypes))
+    argumentTypes.push_back(getSlottedType(view, elementType));
+  for (auto [view, elementType] :
+       llvm::zip_equal(term.resultViews, outputElementTypes))
+    resultTypes.push_back(getSlottedType(view, elementType));
 
   OwningOpRef<ModuleOp> module(ModuleOp::create(loc));
   OpBuilder builder = OpBuilder::atBlockBegin(module->getBody());
   auto meshCopy = cast<PhysicalMeshOp>(builder.clone(*mesh));
-  auto function = func::FuncOp::create(
-      builder, loc, "scratch",
-      builder.getFunctionType({argumentType}, {resultType}));
+  auto function =
+      func::FuncOp::create(builder, loc, "scratch",
+                           builder.getFunctionType(argumentTypes, resultTypes));
   builder.setInsertionPointToStart(function.addEntryBlock());
   GetPhysicalMeshAxesOp meshAxes =
       buildGetPhysicalMeshAxes(builder, loc, meshCopy);
   TermSlots slots = buildTermSlots(builder, loc, meshAxes.getResults(),
                                    assignment, term.views);
   DistributedKernelOp kernel =
-      buildTermKernel(builder, loc, term, slots, function.getArgument(0));
+      buildTermKernel(builder, loc, term, slots, function.getArguments());
   func::ReturnOp::create(builder, loc, kernel.getResults());
   return ScratchTermKernel{std::move(module), kernel};
 }

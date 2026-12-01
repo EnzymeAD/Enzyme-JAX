@@ -22,11 +22,11 @@
 // RUN: cat %t.search/scan-*/Candidates/*/info.json | FileCheck %s --check-prefix=PRICED --implicit-check-not='"priced_ok":false'
 // PRICED: "priced_ok":true
 
-// check-parts: a plan whose scan tree isn't a chain can't be manifested yet,
-// which check-parts warns about rather than calling a mismatch; the search
-// still finishes.
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e10, 3.0e10], axis_latencies = [1.0e-6, 2.0e-6]}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --verify-each --distributed-search-strategies="unit-plans=sparse check-parts=all search-rollouts=10 search-seed=1" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNCHECKED --implicit-check-not=mismatch --implicit-check-not=error:
-// UNCHECKED: warning: distributed-search-strategies: check-parts can't check lns candidate {{[0-9]+}} (plan {{.*}}): its units can't be manifested: {{.*}}not yet implemented
+// check-parts: every plan the search checks, the scan trees whose combine
+// reads two terms included, is manifested and lowered, and its lowered parts
+// match its priced ones.
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e10, 3.0e10], axis_latencies = [1.0e-6, 2.0e-6]}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --verify-each --distributed-search-strategies="unit-plans=sparse check-parts=all search-rollouts=10 search-seed=1" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=PARTS --implicit-check-not=mismatch --implicit-check-not="can't check" --implicit-check-not=error:
+// PARTS: remark: distributed-search-strategies: check-parts lowered sums for search candidate uid={{[0-9]+}}
 
 func.func @main(%a: tensor<16x2xf32>) -> tensor<16x2xf32> {
   %0 = distributed.Term "scan"(%a) roles <([i, j])->([i, j]) {i=16, j=2}> params {monoid = "affine"} : (tensor<16x2xf32>) -> tensor<16x2xf32>

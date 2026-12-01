@@ -93,16 +93,22 @@ struct MaterializedPlan {
 struct UnitTerm {
   // The term in its plan's derivation IR.
   GrammarTermOp term;
-  // The views of its input and output: its assignment's dimensions.
-  std::array<PlanView, 2> views;
-  // The views its kernel takes its operand in and yields its result in. The
+  // Per tensor position (inputs, then outputs), the term's view of it: its
+  // assignment's dimensions, role dimensions first.
+  SmallVector<PlanView> views;
+  // The views its kernel takes each operand in and yields each result in. The
   // kernel converts between them and the term's own views by reshapes and
-  // transposes, its glue; a side whose two views agree has none.
-  PlanView argumentView, resultView;
-  // The extents of its batch dimensions (getBatchedRoles).
-  SmallVector<int64_t> batchExtents;
+  // transposes, its glue; a position whose two views agree has none.
+  SmallVector<PlanView> argumentViews, resultViews;
   // The extents of the plan's digits, which the plan owns.
   ArrayRef<uint64_t> digitExtents;
+
+  size_t numInputs() const { return argumentViews.size(); }
+  // The view its kernel takes or yields tensor position `position` in.
+  const PlanView &kernelView(size_t position) const {
+    return position < numInputs() ? argumentViews[position]
+                                  : resultViews[position - numInputs()];
+  }
 };
 
 // Per term of a plan, its unit term; none for a relayout.
@@ -169,25 +175,50 @@ struct PlacedPlan {
   ArrayRef<uint64_t> digitExtents;
 
   size_t numInputEnds() const;
+  // Whether the plan is a chain: one input and one output, and each term has
+  // one input and one output and reads the tensor the term before it writes.
+  bool isChain() const;
 };
 
 // `plan`, choosePlan's chain, as a placed plan, valid while `plan` lives. Its
 // derivation starts and ends at the contract, so its ends move nothing.
 PlacedPlan placeChain(const MaterializedPlan &plan);
 
+// Why the manifest can't lower `plan`'s relayouts, or none when it can. Each
+// of these is refused as not yet implemented, and no registered rule makes
+// one:
+// - a relayout next to another edge: one reading or writing a boundary
+//   tensor, whose end may be an edge, or one reading or read first by another
+//   relayout. Two edges back to back need an anchor between them that
+//   declares the tensor's layout;
+// - a relayout right after another in IR order: a sparse entry lists its
+//   relayouts in order without what each reads, so check-parts couldn't tell
+//   two edges from a run lowerPlan merges into one;
+// - a relayout reading its input in another view than its input node's (two
+//   relayouts reading one tensor in different views): an edge carries no
+//   glue, so it needs a kernel holding only glue.
+// It reads the plan's views and wiring only, so a skeleton's plans share it.
+std::optional<std::string> getRelayoutRejection(const PlacedPlan &plan);
+
 // The unit terms of `plan`'s terms, each taking its inputs in their nodes'
 // views and yielding its outputs in theirs. Reads only the plan's views and
-// wiring, not its assignments. The unit terms are valid while `plan`'s source
+// wiring, not its assignments. `plan`'s relayouts must be lowerable
+// (getRelayoutRejection). The unit terms are valid while `plan`'s source
 // lives.
 UnitTerms getUnitTerms(const PlacedPlan &plan);
 
-// `roles`, the roles of a one-input, one-output term, with one both-sided axis
-// of each of `batchExtents` appended to its axes and, in order, as dimensions
-// after its own on both sides: the roles of the term applied to tensors that
-// carry a batch. A derivation term lists its batch in its assignment, after
-// its role dimensions; a program term (ManifestUnits) lists it in its roles.
+// `roles`, the roles of a term, with its batch as axes of their own: the roles
+// of the term applied to tensors that carry a batch. `views` are the term's
+// views per tensor position (inputs, then outputs), on digits of
+// `digitExtents`; a position's dimensions after its role dimensions are its
+// batch dimensions. Each batch dimension becomes an axis, one per distinct
+// list of digits in order of first appearance, listed as a dimension of every
+// position that carries it. A derivation term lists its batch in its
+// assignment, after its role dimensions; a program term (ManifestUnits) lists
+// it in its roles.
 OperatorAxesAttr getBatchedRoles(OperatorAxesAttr roles,
-                                 ArrayRef<int64_t> batchExtents);
+                                 ArrayRef<PlanView> views,
+                                 ArrayRef<uint64_t> digitExtents);
 
 // Fails, with an error at `errorLocation`, when the base case of `term`'s kind
 // doesn't admit `assignment`. `term` must be of a registered kind.

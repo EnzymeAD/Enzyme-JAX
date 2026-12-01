@@ -8,22 +8,34 @@
 
 // The affine scan of print_general_plans_scan_affine.mlir through block, with
 // nothing held: two segments joined by two handoffs, one each way, and a
-// two-input combine. Its derivation terms price as print-general-plans prices
-// them, and the min-sum tables read at the plan agree with its estimate
-// (the print fails otherwise), by canonical key and under atom-key=check.
-// CHECK: remark: general plan: derivation block(4 : i64)[base, base, base, base, base, base]
-// CHECK: total [[TERMS:[0-9.]+]]
-// CHECK: segment price: total {{[0-9.]+}} terms [[TERMS]] ends
+// two-input combine. The min-sum tables read at the plan agree with its
+// estimate (the print fails otherwise), by canonical key and under
+// atom-key=check. Its terms that convert no view (the relayouts and the
+// totals' exclusive scan) price as print-general-plans prices them alone; the
+// others carry their kernels' glue.
+// CHECK: remark: general plan:
+// CHECK: term 2 relayout cost [[GATHER:[0-9.]+]]{{$}}
+// CHECK: term 3 scan cost [[TOTALS_SCAN:[0-9.]+]]{{$}}
+// CHECK: term 4 relayout cost [[SLICE:[0-9.]+]]{{$}}
+// CHECK: segment price: total {{[0-9.]+}} terms {{[0-9.]+}} ends
+// CHECK: term 2 relayout cost [[GATHER]]{{$}}
+// CHECK: term 3 scan cost [[TOTALS_SCAN]]{{$}}
+// CHECK: term 4 relayout cost [[SLICE]]{{$}}
 // CHECK: tables at the plan
 // CHECK: again: total {{[0-9.]+}} first-time atoms 0
 
 // The same scan with the blocks' top digit (d0) held across segment 0, as
 // print_general_plans_scan_affine.mlir holds it: the combine's relayed totals
-// carry d0 with the blocks, so the segment plan holds them alike and its terms
-// price as the general plan at the same holdings.
-// HELD: remark: general plan: derivation block(4 : i64)[base, base, base, base, base, base]
-// HELD: total [[TERMS:[0-9.]+]]
-// HELD: segment price: total {{[0-9.]+}} terms [[TERMS]] ends
+// carry d0 with the blocks, so the segment plan holds them alike. The same
+// terms as above price alone.
+// HELD: remark: general plan:
+// HELD: term 2 relayout cost [[GATHER:[0-9.]+]]{{$}}
+// HELD: term 3 scan cost [[TOTALS_SCAN:[0-9.]+]]{{$}}
+// HELD: term 4 relayout cost [[SLICE:[0-9.]+]]{{$}}
+// HELD: segment price: total {{[0-9.]+}} terms {{[0-9.]+}} ends
+// HELD: term 2 relayout cost [[GATHER]]{{$}}
+// HELD: term 3 scan cost [[TOTALS_SCAN]]{{$}}
+// HELD: term 4 relayout cost [[SLICE]]{{$}}
 // HELD: tables at the plan
 // HELD: again: total {{[0-9.]+}} first-time atoms 0
 

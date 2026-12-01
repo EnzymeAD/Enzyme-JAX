@@ -156,8 +156,8 @@ struct SegmentPricer::SkeletonState {
     // The tensors' digits don't depend on the holdings, so one serves every
     // plan.
     std::optional<double> allLocalPrice;
-    // The term as its kernel is built, for a term of a skeleton whose plans
-    // the manifest lowers (getUnitTerms); none for a relayout.
+    // The term as its kernel is built (getUnitTerms); none for a relayout
+    // and for a term of a skeleton whose plans the manifest can't lower.
     std::optional<UnitTerm> unitTerm;
     // Its cut and its kernel's pieces at each assignment asked (cutOf,
     // piecesOf), by the assignment printed.

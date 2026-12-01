@@ -786,12 +786,12 @@ void describeTermKernelMismatch(const std::string &name,
 // its segment plan became in the bound program.
 //
 // How entry and manifest line up:
-// - the entry lists the plan's input-end relayout, its terms in plan order
-//   (handoff relayouts among them) and its output-end relayout
-//   (lns::PricedPlan);
+// - the entry lists the plan's input-end relayouts, one per operand, its
+//   terms in plan order (handoff relayouts among them) and its output-end
+//   relayouts, one per result (lns::PricedPlan);
 // - the manifest tags each term kernel and handoff edge with the term's plan
-//   index, the input end's edge with the plan's term count and the output
-//   end's with one more.
+//   index, input end `k`'s edge with the plan's term count plus `k`, and
+//   output end `r`'s with the term count plus the operand count plus `r`.
 //
 // What is checked:
 // - a sparse relayout carries no assignment, so its layouts aren't compared.
@@ -807,13 +807,16 @@ describeSparseUnitMismatch(const KernelPart &leaf,
   auto isRelayoutTerm = [](const CostCache::UnitEntry::Term &term) {
     return isRelayout(term.kind);
   };
-  // A unit's plan is a chain from one input to one output, and its terms
-  // start and end with a term other than a relayout.
-  assert(terms.size() >= 3 && isRelayoutTerm(terms.front()) &&
-         isRelayoutTerm(terms.back()) && !isRelayoutTerm(terms[1]) &&
-         !isRelayoutTerm(terms[terms.size() - 2]) &&
-         "a sparse entry lists one end relayout on each side of its terms");
-  int64_t numPlanTerms = terms.size() - 2;
+  // A sparse entry lists an end relayout per operand, its plan's terms, then
+  // an end relayout per result.
+  DistributedKernelOp unit = leaf.kernel;
+  int64_t numInputEnds = unit.getArguments().size();
+  int64_t numOutputEnds = unit.getNumResults();
+  int64_t numPlanTerms = terms.size() - numInputEnds - numOutputEnds;
+  assert(numPlanTerms > 0 &&
+         llvm::all_of(terms.take_front(numInputEnds), isRelayoutTerm) &&
+         llvm::all_of(terms.take_back(numOutputEnds), isRelayoutTerm) &&
+         "a sparse entry lists an end relayout per operand and per result");
 
   size_t numKernels = 0, numEdges = 0;
   auto multiplicityOf = [&](auto *part, const std::string &name) {
@@ -846,14 +849,18 @@ describeSparseUnitMismatch(const KernelPart &leaf,
           ", priced " + std::to_string(term.latency));
   };
 
-  checkEdge("the input end", terms.front(), numPlanTerms);
+  // An end's edge is tagged after the plan's terms, inputs first.
+  for (int64_t end = 0; end < numInputEnds; ++end)
+    checkEdge("input end " + std::to_string(end), terms[end],
+              numPlanTerms + end);
   for (int64_t index = 0; index < numPlanTerms; ++index) {
-    const CostCache::UnitEntry::Term &term = terms[index + 1];
+    const CostCache::UnitEntry::Term &term = terms[numInputEnds + index];
     std::string name = "term " + std::to_string(index) + " (" + term.kind + ")";
     if (isRelayoutTerm(term)) {
-      // The edge stands for this relayout alone, as a sparse plan places one
-      // relayout between two other terms.
-      assert(!isRelayoutTerm(terms[index + 2]) &&
+      // The edge stands for this relayout alone: a segment plan puts no
+      // relayout right after another (getRelayoutRejection).
+      assert(!(index + 1 < numPlanTerms &&
+               isRelayoutTerm(terms[numInputEnds + index + 1])) &&
              "a sparse plan's relayout run has one relayout");
       checkEdge(name, term, index);
       continue;
@@ -867,7 +874,10 @@ describeSparseUnitMismatch(const KernelPart &leaf,
     multiplicityOf(found->second, name);
     describeTermKernelMismatch(name, term, *found->second, mismatches);
   }
-  checkEdge("the output end", terms.back(), numPlanTerms + 1);
+  for (int64_t end = 0; end < numOutputEnds; ++end)
+    checkEdge("output end " + std::to_string(end),
+              terms[numInputEnds + numPlanTerms + end],
+              numPlanTerms + numInputEnds + end);
   if (numKernels != bound.kernels.size() || numEdges != bound.edges.size())
     mismatches.push_back("the unit's plan became parts that no term stands "
                          "for");

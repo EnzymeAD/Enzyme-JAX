@@ -179,7 +179,8 @@ bool matchesCachedEntry(MLIRContext *context, const MaterializedPlan &plan,
 // to its kernel, or to its relayout's edge, with the item's place moved from
 // the term's output view to its output node's. Fails, with an error at
 // `unit`, when an item names a digit its term can't be chunked along, or a
-// relayout that moves nothing and so builds no edge (verifyUnitChunkItem).
+// relayout that moves nothing and so builds no edge (verifyUnitChunkItem),
+// and for any item on a plan that isn't a chain, which chunking reads as one.
 LogicalResult lowerPlan(DistributedKernelOp unit, int64_t ordinal,
                         PhysicalMeshOp mesh, const PlacedPlan &plan) {
   MLIRContext *context = unit.getContext();
@@ -205,7 +206,12 @@ LogicalResult lowerPlan(DistributedKernelOp unit, int64_t ordinal,
     return isRelayout(plan.terms[term].term);
   };
   std::map<int64_t, ChunkItem> chunks;
-  for (auto &[term, item] : getUnitChunkItems(unit)) {
+  auto unitChunkItems = getUnitChunkItems(unit);
+  if (!unitChunkItems.empty() && !plan.isChain())
+    return unit.emitError() << "not yet implemented: chunking a unit whose "
+                               "derivation isn't a chain of one-input, "
+                               "one-output terms";
+  for (auto &[term, item] : unitChunkItems) {
     if (failed(verifyUnitChunkItem(unit, plan, term, item)))
       return failure();
     assert(!(isRelayoutTerm(term) && term + 1 < (int64_t)numTerms &&
@@ -255,11 +261,10 @@ LogicalResult lowerPlan(DistributedKernelOp unit, int64_t ordinal,
   SmallVector<std::optional<Declaration>> declarations(plan.nodes.size());
   // The edge moving node `from`'s value to the layout `output` declares. An
   // edge reads its input's layout from the op producing it, so `from`'s value
-  // is no edge's: no registered rule puts two edges back to back.
+  // is no edge's: plans put no two edges back to back (getRelayoutRejection).
   auto buildEdgeFrom = [&](unsigned from, const Declaration &output) {
     const std::optional<Declaration> &input = declarations[from];
-    assert(input && "not yet implemented: an edge reading another edge's "
-                    "result");
+    assert(input && "an edge reads no other edge's result");
     return buildEdge(builder, loc, values[from], input->sharding, input->slots,
                      output.sharding, output.slots);
   };
@@ -269,7 +274,7 @@ LogicalResult lowerPlan(DistributedKernelOp unit, int64_t ordinal,
     const PlacedPlan::Node &placedNode = plan.nodes[node];
     assert(!placedNode.readers.empty() &&
            !isRelayoutTerm(placedNode.readers.front().first) &&
-           "not yet implemented: an edge whose result no kernel reads first");
+           "a kernel reads an edge's result first");
     auto [reader, position] = placedNode.readers.front();
     const TermSlots &slots = slotsOf(reader);
     return Declaration{
@@ -294,8 +299,11 @@ LogicalResult lowerPlan(DistributedKernelOp unit, int64_t ordinal,
   for (size_t index = 0; index < numTerms;) {
     const PlacedPlan::Term &term = plan.terms[index];
     if (const std::optional<UnitTerm> &unitTerm = unitTerms[index]) {
-      DistributedKernelOp kernel = buildTermKernel(
-          builder, loc, *unitTerm, slotsOf(index), values[term.nodes[0]]);
+      SmallVector<Value> operands =
+          llvm::map_to_vector(ArrayRef(term.nodes).take_front(term.numInputs()),
+                              [&](unsigned node) { return values[node]; });
+      DistributedKernelOp kernel =
+          buildTermKernel(builder, loc, *unitTerm, slotsOf(index), operands);
       tag(kernel, index);
       passChunk(kernel, index);
       for (size_t position = term.numInputs(); position < term.nodes.size();
@@ -455,8 +463,9 @@ LogicalResult addCuts(Operation *op, CostCache::UnitEntry &entry,
 // that move something. The plan is placed and lowered inside this function
 // because its terms live in its skeleton's derivation IR (PlacedSegmentPlan),
 // which dies on return. Fails, with an error at `op`, when the plan doesn't
-// fit the unit or its derivation isn't a chain, or when `record`'s entry
-// prices the plan otherwise (addCuts).
+// fit the unit or has a relayout the manifest can't lower
+// (getRelayoutRejection), or when `record`'s entry prices the plan otherwise
+// (addCuts).
 //
 // A non-null `record` receives the plan priced with its pieces, as a sparse
 // entry, so that check-lowered-units can compare the unit's lowering with it.

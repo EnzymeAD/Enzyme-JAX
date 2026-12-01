@@ -6,6 +6,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/Verifier.h"
 #include "mlir/Support/DebugStringHelper.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/ScopeExit.h"
@@ -510,6 +511,11 @@ KernelCostQuery::priceUnitTerm(const UnitTerm &term,
                                const TermAssignment &assignment) {
   ScratchTermKernel scratch =
       buildScratchTermKernel(setup.mesh, term, assignment);
+  // The manifest builds the same kernel and verifies it with its term's kind
+  // (the scan family, for one, wants the same batch axes on every position),
+  // so no price goes to a kernel the lowering would refuse.
+  assert(succeeded(mlir::verify(*scratch.module)) &&
+         "a unit term's kernel verifies");
   FailureOr<KernelReading> reading = meshFromKernel(scratch.kernel);
   assert(succeeded(reading) && "slots built from an assignment read back");
   KernelCost cost = price(scratch.kernel, *reading);

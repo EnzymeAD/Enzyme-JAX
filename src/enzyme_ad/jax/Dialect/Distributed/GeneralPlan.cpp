@@ -341,7 +341,7 @@ assignGeneralTerm(const GeneralPlan &plan, GrammarTermOp term,
   assignment.mesh = plan.mesh;
   for (auto [position, view] :
        llvm::enumerate(getGeneralTermViews(plan, term))) {
-    bool isOutput = (int64_t)position >= numInputs;
+    bool isOutput = static_cast<int64_t>(position) >= numInputs;
     DerivationTensorOp tensor =
         term.getTensor(isOutput, isOutput ? position - numInputs : position);
     (isOutput ? assignment.outputs : assignment.inputs)

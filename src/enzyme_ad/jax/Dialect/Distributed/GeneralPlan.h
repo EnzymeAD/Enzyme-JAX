@@ -95,18 +95,18 @@ FailureOr<GeneralPlan> materializeGeneralPlan(Operation *op,
                                               ArrayRef<StepChoice> choices);
 
 // The assignment of `term` of `plan` when each of its tensor nodes is held as
-// `holdingOf` gives. Each tensor position is laid out over its role
-// dimensions, then one dimension per batch digit it carries: in its own digit
-// order on an input, and on an output in the order its inputs carry them,
-// so that a batch digit is at the same place on both sides. With one input
-// and one output this is assignTerm's layout.
+// `holdingOf` gives, each tensor position laid out over its view
+// (getGeneralTermViews). With one input and one output this is assignTerm's
+// layout.
 TermAssignment
 assignGeneralTerm(const GeneralPlan &plan, GrammarTermOp term,
                   function_ref<const Holding &(DerivationTensorOp)> holdingOf);
 
 // The dimensions assignGeneralTerm lays `term`'s tensors out over, as plan
 // digits: per tensor position, inputs then outputs, its role dimensions, then
-// one dimension per batch digit. A digit's place (dimension, index) in a view
+// one dimension per batch digit it carries (in its own digit order on an
+// input, and on an output in the order its inputs carry them, so that a batch
+// digit is at the same place on both sides). A digit's place (dimension, index) in a view
 // is its place in the tensor's assignment, so a view names each digit of the
 // assignment by its plan digit, whatever the holdings.
 SmallVector<PlanView> getGeneralTermViews(const GeneralPlan &plan,

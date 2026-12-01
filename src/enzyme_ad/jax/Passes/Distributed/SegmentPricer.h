@@ -87,9 +87,9 @@ inline constexpr double kSoftBudgetPenalty = 1e12;
 // A term's price is its kernel's, as the manifest builds it for a plan of the
 // skeleton, glue included (getUnitTerms, KernelCostQuery::priceUnitTerm), so
 // two plans that differ only in the views between their terms differ in
-// price. The manifest lowers only a chain of one-input, one-output terms
-// (placeSegmentPlan); the terms of any other skeleton have no kernels and are
-// priced alone (KernelCostQuery::priceKindTerm).
+// price. Only a skeleton whose relayouts the manifest can't lower
+// (getRelayoutRejection; no registered rule makes one) has no kernels, and
+// its terms are priced alone (KernelCostQuery::priceKindTerm).
 //
 // The estimate of an atom the ledger knows is its price. Otherwise:
 // - a term costs its all-local price (the same assignment holding nothing,

@@ -571,6 +571,31 @@ void wireNodes(PlacedPlan &plan, ArrayRef<PlanView> boundaryViews) {
       setView(term.nodes[position], term.views[position]);
   assert(llvm::all_of(hasView, [](bool has) { return has; }) &&
          "every tensor node is a boundary tensor or a term's output");
+
+#ifndef NDEBUG
+  // lowerPlan declares an input end's edge and a relayout's edge over the
+  // first reader of its tensor, and builds an output end's edge after every
+  // term, so such tensors are read and no tensor is both a unit operand and
+  // a unit result.
+  SmallVector<bool> isInput(plan.nodes.size(), false);
+  for (const PlacedPlan::End &end : plan.ends) {
+    if (!end.isOutput) {
+      isInput[end.node] = true;
+      assert(!plan.nodes[end.node].readers.empty() && "a unit operand is read");
+    }
+  }
+  for (const PlacedPlan::End &end : plan.ends)
+    assert(!(end.isOutput && isInput[end.node]) &&
+           "no tensor is both a unit operand and a unit result");
+  for (const PlacedPlan::Term &term : plan.terms)
+    assert((!isRelayout(term.term) ||
+            !plan.nodes[term.nodes[1]].readers.empty() ||
+            llvm::any_of(plan.ends,
+                         [&](const PlacedPlan::End &end) {
+                           return end.isOutput && end.node == term.nodes[1];
+                         })) &&
+           "a relayout's output is read or is a unit result");
+#endif
 }
 
 bool PlacedPlan::End::moves() const {
@@ -579,6 +604,18 @@ bool PlacedPlan::End::moves() const {
 
 size_t PlacedPlan::numInputEnds() const {
   return llvm::count_if(ends, [](const End &end) { return !end.isOutput; });
+}
+
+bool PlacedPlan::isChain() const {
+  if (ends.size() != 2 || numInputEnds() != 1)
+    return false;
+  unsigned current = ends.front().node;
+  for (const Term &term : terms) {
+    if (term.nodes.size() != 2 || term.nodes[0] != current)
+      return false;
+    current = term.nodes[1];
+  }
+  return current == ends.back().node;
 }
 
 PlacedPlan placeChain(const MaterializedPlan &plan) {
@@ -606,39 +643,59 @@ PlacedPlan placeChain(const MaterializedPlan &plan) {
   return placed;
 }
 
+std::optional<std::string> getRelayoutRejection(const PlacedPlan &plan) {
+  SmallVector<bool> isBoundary(plan.nodes.size(), false);
+  for (const PlacedPlan::End &end : plan.ends)
+    isBoundary[end.node] = true;
+  auto isRelayoutTerm = [&](size_t index) {
+    return isRelayout(plan.terms[index].term);
+  };
+  for (auto [index, term] : llvm::enumerate(plan.terms)) {
+    if (!isRelayout(term.term))
+      continue;
+    auto reject = [&, index = index](StringRef what) {
+      return (Twine("not yet implemented: relayout term ") + Twine(index) +
+              " " + what)
+          .str();
+    };
+    unsigned input = term.nodes[0];
+    unsigned output = term.nodes[1];
+    if (isBoundary[input] || isBoundary[output])
+      return reject("reads or writes a boundary tensor, whose end's edge it "
+                    "would meet");
+    if (llvm::any_of(plan.terms, [&](const PlacedPlan::Term &other) {
+          return isRelayout(other.term) && other.nodes[1] == input;
+        }))
+      return reject("reads another relayout's output, whose edge it would "
+                    "meet");
+    if (isRelayoutTerm(plan.nodes[output].readers.front().first))
+      return reject("is read first by another relayout, whose edge it would "
+                    "meet");
+    if (index + 1 < plan.terms.size() && isRelayoutTerm(index + 1))
+      return reject("is followed by another relayout, which check-parts "
+                    "can't tell from one edge of a run");
+    if (plan.nodes[input].view != term.views[0])
+      return reject("reads its input in another view than its input node's, "
+                    "which needs a kernel holding only glue");
+  }
+  return std::nullopt;
+}
+
 UnitTerms getUnitTerms(const PlacedPlan &plan) {
+  assert(!getRelayoutRejection(plan) &&
+         "every relayout reads and writes its nodes in their views");
   UnitTerms unitTerms;
   for (const PlacedPlan::Term &term : plan.terms) {
     if (isRelayout(term.term)) {
-      assert(plan.nodes[term.nodes[0]].view == term.views[0] &&
-             "a relayout reads its input in its input node's view");
       unitTerms.push_back(std::nullopt);
       continue;
     }
-    assert(term.views.size() == 2 &&
-           "not yet implemented: the kernel of a term with several inputs or "
-           "outputs");
-    // The batch dimensions follow the input's role dimensions, and a
-    // one-input, one-output term carries them on both sides.
-    SmallVector<int64_t> batchExtents;
-    size_t numRoleDims = GrammarTermOp(term.term)
-                             .getRoles()
-                             .getMappings(/*isOutput=*/false)[0]
-                             .getDimMappings()
-                             .size();
-    for (ArrayRef<size_t> dimension :
-         ArrayRef(term.views[0]).drop_front(numRoleDims)) {
-      int64_t extent = 1;
-      for (size_t digit : dimension)
-        extent *= plan.digitExtents[digit];
-      batchExtents.push_back(extent);
-    }
-    unitTerms.push_back(UnitTerm{term.term,
-                                 {term.views[0], term.views[1]},
-                                 plan.nodes[term.nodes[0]].view,
-                                 plan.nodes[term.nodes[1]].view,
-                                 std::move(batchExtents),
-                                 plan.digitExtents});
+    UnitTerm unitTerm{term.term, term.views, {}, {}, plan.digitExtents};
+    for (auto [position, node] : llvm::enumerate(term.nodes))
+      (position < term.numInputs() ? unitTerm.argumentViews
+                                   : unitTerm.resultViews)
+          .push_back(plan.nodes[node].view);
+    unitTerms.push_back(std::move(unitTerm));
   }
   return unitTerms;
 }
@@ -1102,22 +1159,37 @@ FailureOr<MaterializedPlan> choosePlan(Operation *op,
 }
 
 OperatorAxesAttr getBatchedRoles(OperatorAxesAttr roles,
-                                 ArrayRef<int64_t> batchExtents) {
+                                 ArrayRef<PlanView> views,
+                                 ArrayRef<uint64_t> digitExtents) {
   SmallVector<int64_t> extents(roles.getAxisExtents());
-  auto withBatch = [&](bool isOutput) {
-    SmallVector<SmallVector<int64_t>> dimensions;
-    for (sdy::DimMappingAttr dimension :
-         roles.getMappings(isOutput)[0].getDimMappings())
-      dimensions.emplace_back(dimension.getFactorIndices());
-    for (size_t batch = 0; batch < batchExtents.size(); ++batch)
-      dimensions.push_back({roles.getNumAxes() + static_cast<int64_t>(batch)});
-    return dimensions;
-  };
-  SmallVector<SmallVector<int64_t>> inputDims = withBatch(false);
-  SmallVector<SmallVector<int64_t>> outputDims = withBatch(true);
-  llvm::append_range(extents, batchExtents);
-  return OperatorAxesAttr::get(roles.getContext(), extents, {inputDims},
-                               {outputDims});
+  // The batch dimensions seen so far, each the digits of one batch axis.
+  SmallVector<ArrayRef<size_t>> batchAxes;
+  std::array<SmallVector<SmallVector<SmallVector<int64_t>>>, 2> dimensions;
+  size_t numInputs = roles.getMappings(/*isOutput=*/false).size();
+  for (auto [position, view] : llvm::enumerate(views)) {
+    bool isOutput = position >= numInputs;
+    sdy::TensorMappingAttr mapping =
+        roles.getMappings(isOutput)[isOutput ? position - numInputs : position];
+    SmallVector<SmallVector<int64_t>> &tensor =
+        dimensions[isOutput].emplace_back();
+    for (sdy::DimMappingAttr dimension : mapping.getDimMappings())
+      tensor.emplace_back(dimension.getFactorIndices());
+    for (ArrayRef<size_t> batch : ArrayRef(view).drop_front(tensor.size())) {
+      auto *found = llvm::find(batchAxes, batch);
+      if (found == batchAxes.end()) {
+        int64_t extent = 1;
+        for (size_t digit : batch)
+          extent *= digitExtents[digit];
+        extents.push_back(extent);
+        batchAxes.push_back(batch);
+        found = std::prev(batchAxes.end());
+      }
+      tensor.push_back({roles.getNumAxes() +
+                        static_cast<int64_t>(found - batchAxes.begin())});
+    }
+  }
+  return OperatorAxesAttr::get(roles.getContext(), extents, dimensions[0],
+                               dimensions[1]);
 }
 
 LogicalResult checkTermAdmits(GrammarTermOp term,

@@ -1,16 +1,12 @@
 // Units distributed-manifest-units refuses under unit-plans=sparse, each an
 // error at the unit or its body op, and options it refuses before any unit is
-// looked at. The splits are a 16-point fft on a 2x2 mesh, an add scan of 16
-// held on a mesh of one two-way axis, and a 12-point fft on a 3x2 mesh that
-// cuts its transformed dimension in an order segment plans don't implement.
+// looked at. The splits are a 16-point fft on a 2x2 mesh and a 12-point fft on
+// a 3x2 mesh that cuts its transformed dimension in an order segment plans
+// don't implement.
 
-// derive: at a budget of one unreplicated tile, the held scan's every plan
-// keeps the scanned dimension cut, so it goes through a derivation whose
-// combine reads two terms, which the manifest can't lower yet. The 12-point
-// fft refuses its contract (as in print_kernel_costs_sparse_refused.mlir).
+// derive: the 12-point fft refuses its contract (as in
+// print_kernel_costs_sparse_refused.mlir).
 // RUN: not enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --distributed-manifest-units="unit-plans=sparse unit-budget-doublings=0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=DERIVE
-// DERIVE-NOT: error
-// DERIVE: error: not yet implemented: lowering a segment plan whose derivation {{.*}} isn't a chain of one-input, one-output terms: term {{[0-9]+}} (scan_combine) has 2 inputs and 1 outputs
 // DERIVE-NOT: error
 // DERIVE: error: distributed-manifest-units: not yet implemented: a segment plan whose input 0 dimension 0 cuts its contract digits and its plan digits in different orders{{$}}
 // DERIVE-NOT: error
@@ -57,26 +53,6 @@ func.func @b16(%x: tensor<1xcomplex<f32>>) -> tensor<1xcomplex<f32>> {
   } {distributed.derivation_unit}
   return %y : tensor<1xcomplex<f32>>
 }
-}
-
-// -----
-
-distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
-func.func @scan_held(%x: tensor<1xf32>) -> tensor<1xf32> {
-  %mesh = distributed.GetPhysicalMeshAxes @mesh : !distributed.physical_comm_axis<2, 1>
-  %f0 = axis.factor %mesh : !distributed.physical_comm_axis<2, 1><2, 1>
-  %s0 = axis.product (%f0 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
-  %l1 = distributed.DeviceLocalAxis 8 : <8>
-  %f1 = axis.factor %l1 : !distributed.device_local_axis<8><8, 1>
-  %s1 = axis.product (%f1 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
-  %r = distributed.DistributedKernel (%x : tensor<1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
-    -> (tensor<1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
-    axes (%s0 : !axis.factor_group<2>, %s1 : !axis.factor_group<8>) {
-  ^bb0(%arg0: tensor<16xf32>):
-    %t = distributed.Term "scan"(%arg0) roles <([i])->([i]) {i=16}> params {monoid = "add"} {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>} : (tensor<16xf32>) -> tensor<16xf32>
-    distributed.DistributedYield (%t : tensor<16xf32>)
-  } {distributed.derivation_unit}
-  return %r : tensor<1xf32>
 }
 
 // -----

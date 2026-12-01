@@ -1,6 +1,5 @@
-// RUN: not enzymexlamlir-opt --split-input-file "--distributed-manifest-units=segment-plan=block,base,base,base,base,base,base|-;-" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SCAN
+// RUN: not enzymexlamlir-opt --split-input-file "--distributed-manifest-units=segment-plan=block,base,base,base,base,base,base|-;-" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CHUNK
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-manifest-units=segment-plan=base|0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SCAN-ADMITS
-// RUN: not enzymexlamlir-opt --split-input-file "--distributed-manifest-units=segment-plan=tblock,base,base|-" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=STENCIL
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-manifest-units=segment-plan=b1,base,b2-break,base,base,base|-,-;-,-" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=OTHER-KIND
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-manifest-units=segment-plan=block,base,base,base,base|7,13" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SEGMENTS
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-manifest-units=segment-plan=block,base,base,base,base|0,13;9,15" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=DFT-ADMITS
@@ -17,12 +16,9 @@
 // the prefix of its case; what a plan does on the other splits isn't checked.
 // The option errors come before any unit.
 
-// SCAN: error: not yet implemented: lowering a segment plan whose derivation block(4 : i64)[base, base, base, base, base, base] isn't a chain of one-input, one-output terms: term 5 (scan_combine) has 2 inputs and 1 outputs
-// SCAN-NEXT: distributed.Term "scan"
+// CHUNK: error: not yet implemented: chunking a unit whose derivation isn't a chain of one-input, one-output terms
 // SCAN-ADMITS: error: the scan term doesn't admit its assignment: (2@0 2 2 2)(2) -> (2@0 2 2 2)(2)
 // SCAN-ADMITS-NEXT: distributed.Term "scan"
-// STENCIL: error: not yet implemented: lowering a segment plan whose derivation tblock(2 : i64)[base, base] isn't a chain of one-input, one-output terms: term 0 (stencil) has 2 inputs and 1 outputs
-// STENCIL-NEXT: distributed.Term "stencil"
 // OTHER-KIND: error: derivation step 0 names rule `b1`, which dft
 // OTHER-KIND-NEXT: stablehlo.fft
 // SEGMENTS: error: the segment plan has 1 layouts, but its derivation has 2 segments
@@ -33,10 +29,11 @@
 // TIES-ALONE: error: distributed-manifest-units: impose-ties goes only with segment-plan, whose skeleton it ties
 // TIES-MALFORMED: error: distributed-manifest-units: malformed impose-ties '0,a': expected classes separated by `;`, each term indices separated by `,`
 
-// For SCAN, the affine scan of 16 through block is no chain: its combine
-// (term 5) reads the relayed totals and the block scan's output.
+// For CHUNK, the affine scan of 16 through block, whose combine reads two
+// terms, with a chunk item on its first term: chunking a unit reads its
+// derivation as a chain.
 distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
-func.func @negative_scan_block_is_no_chain(%x: tensor<1x1xf32>) -> tensor<1x1xf32> {
+func.func @negative_chunk_on_graph_unit(%x: tensor<1x1xf32>) -> tensor<1x1xf32> {
   %l0 = distributed.DeviceLocalAxis 16 : <16>
   %f0 = axis.factor %l0 : !distributed.device_local_axis<16><16, 1>
   %s0 = axis.product (%f0 : !axis.axis_factor<!distributed.device_local_axis<16>, 16, 1>)
@@ -49,7 +46,7 @@ func.func @negative_scan_block_is_no_chain(%x: tensor<1x1xf32>) -> tensor<1x1xf3
   ^bb0(%arg0: tensor<16x2xf32>):
     %t = distributed.Term "scan"(%arg0) roles <([i, j])->([i, j]) {i=16, j=2}> params {monoid = "affine"} {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>} : (tensor<16x2xf32>) -> tensor<16x2xf32>
     distributed.DistributedYield (%t : tensor<16x2xf32>)
-  } {distributed.derivation_unit}
+  } {distributed.derivation_unit, distributed.chunk = [{term = 0, run = 0, dimension = 1, digit = 0, extents = array<i64: 2>, stage = 0, position = 0}]}
   return %r : tensor<1x1xf32>
 }
 
@@ -71,35 +68,6 @@ func.func @negative_scan_base_holds_scanned_digit(%x: tensor<1x1xf32>) -> tensor
   ^bb0(%arg0: tensor<16x2xf32>):
     %t = distributed.Term "scan"(%arg0) roles <([i, j])->([i, j]) {i=16, j=2}> params {monoid = "affine"} {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>} : (tensor<16x2xf32>) -> tensor<16x2xf32>
     distributed.DistributedYield (%t : tensor<16x2xf32>)
-  } {distributed.derivation_unit}
-  return %r : tensor<1x1xf32>
-}
-
-// -----
-
-// For STENCIL, the stencil reads its data and its kernel, so even its blocks
-// are two-input terms.
-!p0 = !distributed.physical_comm_axis<2, 1>
-distributed.PhysicalMesh @mesh device_target "cpu" axes [!p0]
-func.func @negative_stencil_blocks_are_no_chain(%a: tensor<1x1xf32>, %k: tensor<1x1xf32>) -> tensor<1x1xf32> {
-  %l0 = distributed.DeviceLocalAxis 8 : <8>
-  %f0 = axis.factor %l0 : !distributed.device_local_axis<8><8, 1>
-  %s0 = axis.product (%f0 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
-  %l1 = distributed.DeviceLocalAxis 8 : <8>
-  %f1 = axis.factor %l1 : !distributed.device_local_axis<8><8, 1>
-  %s1 = axis.product (%f1 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
-  %l2 = distributed.DeviceLocalAxis 3 : <3>
-  %f2 = axis.factor %l2 : !distributed.device_local_axis<3><3, 1>
-  %s2 = axis.product (%f2 : !axis.axis_factor<!distributed.device_local_axis<3>, 3, 1>)
-  %l3 = distributed.DeviceLocalAxis 3 : <3>
-  %f3 = axis.factor %l3 : !distributed.device_local_axis<3><3, 1>
-  %s3 = axis.product (%f3 : !axis.axis_factor<!distributed.device_local_axis<3>, 3, 1>)
-  %r = distributed.DistributedKernel (%a : tensor<1x1xf32>, %k : tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[2], [3]] : unreduced_axes = []>]>
-    -> (tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
-    axes (%s0 : !axis.factor_group<8>, %s1 : !axis.factor_group<8>, %s2 : !axis.factor_group<3>, %s3 : !axis.factor_group<3>) {
-  ^bb0(%arg0: tensor<8x8xf32>, %arg1: tensor<3x3xf32>):
-    %t = distributed.Term "stencil"(%arg0, %arg1) roles <([i, j], [k, l])->([i, j]) {i=8, j=8, k=3, l=3}> params {radius = 1, steps = 4} {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[2], [3]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>} : (tensor<8x8xf32>, tensor<3x3xf32>) -> tensor<8x8xf32>
-    distributed.DistributedYield (%t : tensor<8x8xf32>)
   } {distributed.derivation_unit}
   return %r : tensor<1x1xf32>
 }

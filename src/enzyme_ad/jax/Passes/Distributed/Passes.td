@@ -534,26 +534,30 @@ def ManifestUnitsPass
       differ from a plan a search in another process priced; a remark at the
       unit says so when a search in this context kept plans under other
       keys, which suggests the unit's key changed after the search. The plan is lowered as a given segment plan
-      is, so a derivation that isn't a chain is an error at the unit's body
-      op; so is, under record-unit-entries, a price, term or assignment of
-      the plan priced again here that differs from its entry's. A unit that
+      is; under record-unit-entries, a price, term or assignment of the plan
+      priced again here that differs from its entry's is an error at the
+      unit's body op. A unit that
       can't be priced is an error at the unit carrying the pricing's errors,
       and so is one whose budget is below its tile (unit-budget-doublings
       below 0).
     - segment-plan (debug): every unit is lowered from the given segment plan
       (`<derivation>|<layout>;...`, as distributed-print-segment-plans reads
       `plan`), placed on the unit's own skeleton (placeSegmentPlan in
-      SegmentPlan.h), and no cache entry is read. Only a derivation that is a
-      chain of one-input, one-output terms lowers: any other is an error at
-      the unit's body op, and so is a plan that doesn't fit the unit. The
-      given plan replaces the plan source, so unit-plans isn't read.
+      SegmentPlan.h), and no cache entry is read. Any derivation lowers,
+      terms with several inputs and tensors with several readers included,
+      except one with a relayout the manifest can't lower yet
+      (getRelayoutRejection in UnitPlan.h; no registered rule makes one): that
+      is an error at the unit's body op, and so is a plan that doesn't fit
+      the unit. The given plan replaces the plan source, so unit-plans isn't
+      read.
       `impose-ties` (test only) builds the skeleton with the same extra tie
       classes as distributed-print-segment-plans, so a plan it prints under
       them reads the same stars here.
 
     Manifested kernels and edges carry distributed.derivation_term =
-    array<i64: unit, term>: a change edge's term is its first relayout's, the
-    enter edge's the number of terms and the leave edge's one more. Runs on
+    array<i64: unit, term>: a change edge's term is its first relayout's,
+    input end k's edge's the number of terms plus k, and output end r's the
+    number of terms plus the number of operands plus r. Runs on
     bound IR (every factor physical or device-local), before
     refine-partitioning-slots.
 
@@ -1207,7 +1211,7 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"memoryRho", "memory-rho", "double", "0.15", "The least rho, the share of the memory channel one link's transfer takes, at which the chunked model runs memory passes. Finite and non-negative. Untuned. Default: 0.15">,
     Option<"memoryDamping", "memory-damping", "double", "0.75", "The share of a memory pass's own memory shares mixed with the shares of the pass before it. In (0, 1]. Untuned. Default: 0.75">,
     Option<"stallCoverage", "stall-coverage", "double", "0.005", "The stall screen: stalls whose collective is off the rollout's critical path are skipped, and the rest served largest first until those left sum below this share of the simulated time; there is no cap on how many are served. In [0, 1). Untuned. Default: 0.005">,
-    Option<"checkParts", "check-parts", "std::string", "\"\"", "Debug check of the search's pricing: for the first N plans evaluated with a feasible record ('all' for every one; empty for none), at each one's record binding, compares the parts the plan was priced from (each kernel's slots and assignment, each edge collective's layouts and normal form) with the same parts read from the plan's IR with its decisions applied and its units manifested. The two readings price through the same cache, so prices are not checked independently. A unit's term kernel must also cost the term's price, which is that kernel's with its glue, within 1e-6 relative (lns::pricesAgree), since under atom keys that price may come from another placement's kernel. A difference fails the search. Units are manifested as the winner's lowering manifests them (unit-plans, unit-budget-doublings); under unit-plans=sparse each checked plan's unit plans are kept in the cost cache for this, as the answer's are, and a unit's relayouts are compared by whether they move something and their cost, not their layouts. A plan whose units the manifest doesn't lower yet (it reports 'not yet implemented', as for a sparse plan that isn't a chain) can't be checked: it draws a warning and stays a candidate. The readings comparison is the hard check; the check also lowers the plan up to and including kernel inlining, sums its kernels' distributed.latency and its collectives' planCollective durations, and remarks the leaf's sums against them with their deltas. The sum delta is only remarked, since the lowering can legitimately change the program the leaf prices: FuseCollectives (which can merge chains), MergeAdjacentTrivialKernels and a boundary chain sunk into its consumer (which can duplicate it). Default: empty">
+    Option<"checkParts", "check-parts", "std::string", "\"\"", "Debug check of the search's pricing: for the first N plans evaluated with a feasible record ('all' for every one; empty for none), at each one's record binding, compares the parts the plan was priced from (each kernel's slots and assignment, each edge collective's layouts and normal form) with the same parts read from the plan's IR with its decisions applied and its units manifested. The two readings price through the same cache, so prices are not checked independently. A unit's term kernel must also cost the term's price, which is that kernel's with its glue, within 1e-6 relative (lns::pricesAgree), since under atom keys that price may come from another placement's kernel. A difference fails the search. Units are manifested as the winner's lowering manifests them (unit-plans, unit-budget-doublings); under unit-plans=sparse each checked plan's unit plans are kept in the cost cache for this, as the answer's are, and a unit's relayouts are compared by whether they move something and their cost, not their layouts. A plan whose units the manifest doesn't lower yet (it reports 'not yet implemented', as for a relayout it can't lower) can't be checked: it draws a warning and stays a candidate. The readings comparison is the hard check; the check also lowers the plan up to and including kernel inlining, sums its kernels' distributed.latency and its collectives' planCollective durations, and remarks the leaf's sums against them with their deltas. The sum delta is only remarked, since the lowering can legitimately change the program the leaf prices: FuseCollectives (which can merge chains), MergeAdjacentTrivialKernels and a boundary chain sunk into its consumer (which can duplicate it). Default: empty">
   ];
 }
 

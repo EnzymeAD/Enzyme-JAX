@@ -312,15 +312,17 @@ AtomKey termAtomKey(KeyId key, const TermDigitRoles &digitRoles,
   std::vector<int64_t> &form = atomKey.form;
   form.push_back(key);
   // Per tensor position, whether the kernel's view of it differs from the
-  // term's: a unit term's input and output.
+  // term's.
   SmallVector<bool, 2> hasGlue(tensors.size(), false);
   form.push_back(unitTerm != nullptr);
   if (unitTerm) {
-    assert(tensors.size() == 2 && "a unit's term has one input and one output");
-    appendKernelView(form, unitTerm->views[0], unitTerm->argumentView);
-    appendKernelView(form, unitTerm->views[1], unitTerm->resultView);
-    hasGlue = {unitTerm->argumentView != unitTerm->views[0],
-               unitTerm->resultView != unitTerm->views[1]};
+    assert(tensors.size() == unitTerm->views.size() &&
+           "a unit term has a view per tensor position");
+    for (auto [position, view] : llvm::enumerate(unitTerm->views)) {
+      const PlanView &kernelView = unitTerm->kernelView(position);
+      appendKernelView(form, view, kernelView);
+      hasGlue[position] = kernelView != view;
+    }
   }
   form.push_back(tensors.size());
   for (const TensorAssignment *tensor : tensors) {

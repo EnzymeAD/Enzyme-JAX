@@ -938,34 +938,6 @@ PlanView getBoundaryView(const Skeleton &skeleton, size_t position) {
   return view;
 }
 
-// Why the manifest lowers no plan of `general`'s derivation, or none when it
-// lowers them: MaterializedPlan and the manifest's lowering assume a chain of
-// one-input, one-output terms with a kernel at each end.
-std::optional<std::string> getChainRejection(const GeneralPlan &general) {
-  std::string rejection;
-  llvm::raw_string_ostream os(rejection);
-  os << "not yet implemented: lowering a segment plan whose derivation "
-     << general.derivationText;
-  for (auto [index, constTerm] : llvm::enumerate(general.terms)) {
-    GrammarTermOp term = constTerm;
-    if (term.getInputs().size() != 1 || term.getOutputs().size() != 1) {
-      os << " isn't a chain of one-input, one-output terms: term " << index
-         << " (" << term.getKind() << ") has " << term.getInputs().size()
-         << " inputs and " << term.getOutputs().size() << " outputs";
-      return rejection;
-    }
-  }
-  // The manifest lowers the end relayouts as edges at the unit's boundary and
-  // relayout terms as edges between kernels, so it needs a kernel at each end
-  // of the chain. No registered rule puts a relayout first or last today.
-  for (GrammarTermOp term : {general.terms.front(), general.terms.back()})
-    if (isRelayout(term)) {
-      os << " starts or ends with a relayout term";
-      return rejection;
-    }
-  return std::nullopt;
-}
-
 // The views and wiring of every plan of `skeleton`: a placed plan without
 // assignments, whose node `index` is the skeleton's tensor node `index`.
 PlacedPlan wireSkeleton(const DerivationUnit &unit, const Skeleton &skeleton) {
@@ -977,10 +949,9 @@ PlacedPlan wireSkeleton(const DerivationUnit &unit, const Skeleton &skeleton) {
   placed.digitExtents = general.digits.extents;
   placed.nodes.resize(general.tensors.size());
   for (GrammarTermOp term : general.terms) {
-    std::array<PlanView, 2> views = getTermViews(general.digits, term);
     PlacedPlan::Term &placedTerm = placed.terms.emplace_back();
     placedTerm.term = term;
-    placedTerm.views = {views[0], views[1]};
+    placedTerm.views = getGeneralTermViews(general, term);
     placedTerm.nodes = getTermTensors(term, tensorIndex);
   }
   SmallVector<PlanView> boundaryViews;
@@ -999,9 +970,10 @@ PlacedPlan wireSkeleton(const DerivationUnit &unit, const Skeleton &skeleton) {
 
 std::optional<UnitTerms> getUnitTerms(const DerivationUnit &unit,
                                       const Skeleton &skeleton) {
-  if (getChainRejection(skeleton.plan))
+  PlacedPlan wired = wireSkeleton(unit, skeleton);
+  if (getRelayoutRejection(wired))
     return std::nullopt;
-  return getUnitTerms(wireSkeleton(unit, skeleton));
+  return getUnitTerms(wired);
 }
 
 FailureOr<PlacedSegmentPlan> placeSegmentPlan(const DerivationUnit &unit,
@@ -1010,25 +982,19 @@ FailureOr<PlacedSegmentPlan> placeSegmentPlan(const DerivationUnit &unit,
   const GeneralPlan &general = skeleton.plan;
   assert(plan.layouts.size() == skeleton.graph.segments.size() &&
          "the plan is one of the skeleton's");
-  if (std::optional<std::string> rejection = getChainRejection(general))
-    return unit.op->emitError() << *rejection;
-
   PlacedSegmentPlan placedSegmentPlan{unit.op, wireSkeleton(unit, skeleton)};
   PlacedPlan &placed = placedSegmentPlan.placed;
-  SmallVector<Holding> holdings = llvm::map_to_vector(
-      llvm::seq<unsigned>(0, general.tensors.size()), [&](unsigned tensor) {
-        return holdingOf(unit, skeleton, tensor, plan.layouts);
-      });
+  if (std::optional<std::string> rejection = getRelayoutRejection(placed))
+    return unit.op->emitError()
+           << *rejection << " (derivation " << general.derivationText << ")";
+  DenseMap<Operation *, Holding> holdings;
+  for (auto [index, tensor] : llvm::enumerate(general.tensors))
+    holdings[tensor] = holdingOf(unit, skeleton, index, plan.layouts);
   for (PlacedPlan::Term &term : placed.terms) {
-    term.assignment.mesh = general.mesh;
-    for (auto [position, view, node] :
-         llvm::enumerate(term.views, term.nodes)) {
-      SmallVector<TensorAssignment> &tensors = position < term.numInputs()
-                                                   ? term.assignment.inputs
-                                                   : term.assignment.outputs;
-      tensors.push_back(
-          layOutTensor(general.digits, view, holdings[node], general.mesh));
-    }
+    term.assignment = assignGeneralTerm(
+        general, term.term, [&](DerivationTensorOp tensor) -> const Holding & {
+          return holdings.find(tensor)->second;
+        });
     if (failed(checkTermAdmits(term.term, term.assignment, unit.op->getLoc())))
       return failure();
   }
