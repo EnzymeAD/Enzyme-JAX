@@ -1460,8 +1460,7 @@ struct LowerCommMpiSyncOpToJIT : public OpConversionPattern<comm::MpiSyncOp> {
       rewriter.setInsertionPointToStart(moduleOp.getBody());
 
       // we are ignoring `MPI_Status` argument for now
-      auto funcType =
-          LLVM::LLVMFunctionType::get(type_void, {type_ptr, type_ptr}, false);
+      auto funcType = LLVM::LLVMFunctionType::get(type_void, {type_ptr}, false);
 
       auto wrapperFunc = LLVM::LLVMFuncOp::create(rewriter, op.getLoc(),
                                                   wrapper_name, funcType);
@@ -1469,23 +1468,6 @@ struct LowerCommMpiSyncOpToJIT : public OpConversionPattern<comm::MpiSyncOp> {
 
       Block *entryBlock = wrapperFunc.addEntryBlock(rewriter);
       rewriter.setInsertionPointToStart(entryBlock);
-
-      // Add function-level memory effects attribute
-      // auto memoryEffectsAttr = rewriter.getArrayAttr(
-      //     {rewriter.getStringAttr("read"), rewriter.getStringAttr("write"),
-      //      rewriter.getStringAttr("allocate"),
-      //      rewriter.getStringAttr("free")});
-      // wrapperFunc->setAttr("enzymexla.memory_effects", memoryEffectsAttr);
-
-      // Add argument-level memory effects attribute
-      // wrapperFunc.setArgAttr(0, "enzymexla.memory_effects",
-      // memoryEffectsAttr);
-
-      // mark the buffer argument as read/write to avoid it being optimized away
-      wrapperFunc.setArgAttr(
-          1, "enzymexla.memory_effects",
-          rewriter.getArrayAttr({rewriter.getStringAttr("read"),
-                                 rewriter.getStringAttr("write")}));
 
       Value arg_request_ptr = entryBlock->getArgument(0);
       Value status_ptr =
@@ -1516,19 +1498,26 @@ struct LowerCommMpiSyncOpToJIT : public OpConversionPattern<comm::MpiSyncOp> {
     auto aliases =
         rewriter.getArrayAttr({stablehlo::OutputOperandAliasAttr::get(
             context, /*outputTupleIndices=*/ArrayRef<int64_t>{},
-            /*operandIndex=*/1,
+            /*operandIndex=*/0,
             /*operandTupleIndices=*/ArrayRef<int64_t>{})});
 
-    replaceWithOrderedJITCall(
-        rewriter, op, TypeRange{buffer.getType()},
+    auto jitOp = mlir::enzymexla::JITCallOp::create(
+        rewriter, op.getLoc(), TypeRange{request.getType()},
         mlir::FlatSymbolRefAttr::get(context, wrapper_name),
-        ValueRange{request, buffer},
+        ValueRange{request},
         /*backend_config=*/rewriter.getStringAttr(""),
         /*operand_layouts=*/nullptr,
         /*arg_attrs=*/nullptr,
         /*res_attrs=*/nullptr,
         /*output_operand_aliases=*/aliases,
         /*xla_side_effect_free=*/nullptr);
+    jitOp->setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
+
+    // tie the buffer to the completed request, so that its uses are not
+    // scheduled before the wait
+    auto barrier = stablehlo::OptimizationBarrierOp::create(
+        rewriter, op.getLoc(), ValueRange{buffer, jitOp.getResult(0)});
+    rewriter.replaceOp(op, barrier.getResult(0));
 
     return success();
   }
@@ -1568,9 +1557,8 @@ struct LowerCommMpiSyncallOpToJIT
       OpBuilder::InsertionGuard guard(rewriter);
       rewriter.setInsertionPointToStart(moduleOp.getBody());
 
-      // the request pointers are followed by the buffer pointers; we are
-      // ignoring `MPI_Status` argument for now
-      SmallVector<Type> argTypes(2 * num_requests, type_ptr);
+      // we are ignoring `MPI_Status` argument for now
+      SmallVector<Type> argTypes(num_requests, type_ptr);
       auto funcType = LLVM::LLVMFunctionType::get(type_void, argTypes, false);
 
       auto wrapperFunc = LLVM::LLVMFuncOp::create(rewriter, op.getLoc(),
@@ -1579,14 +1567,6 @@ struct LowerCommMpiSyncallOpToJIT
 
       Block *entryBlock = wrapperFunc.addEntryBlock(rewriter);
       rewriter.setInsertionPointToStart(entryBlock);
-
-      // mark the buffer arguments as read/write to avoid them being optimized
-      // away
-      auto bufferEffectsAttr = rewriter.getArrayAttr(
-          {rewriter.getStringAttr("read"), rewriter.getStringAttr("write")});
-      for (int32_t i = 0; i < num_requests; ++i)
-        wrapperFunc.setArgAttr(num_requests + i, "enzymexla.memory_effects",
-                               bufferEffectsAttr);
 
       Value count =
           LLVM::ConstantOp::create(rewriter, op.getLoc(), type_i32,
@@ -1631,10 +1611,6 @@ struct LowerCommMpiSyncallOpToJIT
                                LLVM::Linkage::External);
     }
 
-    SmallVector<Value> inputs;
-    llvm::append_range(inputs, adaptor.getRequests());
-    llvm::append_range(inputs, adaptor.getBuffers());
-
     // a single result is aliased with empty `output_tuple_indices`
     SmallVector<Attribute> aliases;
     for (int32_t i = 0; i < num_requests; ++i) {
@@ -1642,19 +1618,29 @@ struct LowerCommMpiSyncallOpToJIT
       if (num_requests > 1)
         outputTupleIndices.push_back(i);
       aliases.push_back(stablehlo::OutputOperandAliasAttr::get(
-          context, outputTupleIndices, /*operandIndex=*/num_requests + i,
-          /*operandTupleIndices=*/ArrayRef<int64_t>{}));
+          context, outputTupleIndices, i, {}));
     }
 
-    replaceWithOrderedJITCall(
-        rewriter, op, TypeRange(op.getAliasedBuffers().getTypes()),
-        mlir::FlatSymbolRefAttr::get(context, wrapper_name), ValueRange(inputs),
+    ValueRange requests = adaptor.getRequests();
+    auto jitOp = mlir::enzymexla::JITCallOp::create(
+        rewriter, op.getLoc(), TypeRange(requests.getTypes()),
+        mlir::FlatSymbolRefAttr::get(context, wrapper_name), requests,
         /*backend_config=*/rewriter.getStringAttr(""),
         /*operand_layouts=*/nullptr,
         /*arg_attrs=*/nullptr,
         /*res_attrs=*/nullptr,
         /*output_operand_aliases=*/rewriter.getArrayAttr(aliases),
         /*xla_side_effect_free=*/nullptr);
+    jitOp->setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
+
+    // tie the buffers to the completed requests, so that their uses are not
+    // scheduled before the wait
+    SmallVector<Value> barrierOperands;
+    llvm::append_range(barrierOperands, adaptor.getBuffers());
+    llvm::append_range(barrierOperands, jitOp.getResults());
+    auto barrier = stablehlo::OptimizationBarrierOp::create(
+        rewriter, op.getLoc(), barrierOperands);
+    rewriter.replaceOp(op, barrier.getResults().take_front(num_requests));
 
     return success();
   }
