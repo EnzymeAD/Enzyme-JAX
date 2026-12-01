@@ -966,67 +966,76 @@ std::optional<std::string> getChainRejection(const GeneralPlan &general) {
   return std::nullopt;
 }
 
+// The views and wiring of every plan of `skeleton`: a placed plan without
+// assignments, whose node `index` is the skeleton's tensor node `index`.
+PlacedPlan wireSkeleton(const DerivationUnit &unit, const Skeleton &skeleton) {
+  const GeneralPlan &general = skeleton.plan;
+  DenseMap<Operation *, unsigned> tensorIndex;
+  for (auto [index, tensor] : llvm::enumerate(general.tensors))
+    tensorIndex[tensor] = index;
+  PlacedPlan placed;
+  placed.digitExtents = general.digits.extents;
+  placed.nodes.resize(general.tensors.size());
+  for (GrammarTermOp term : general.terms) {
+    std::array<PlanView, 2> views = getTermViews(general.digits, term);
+    PlacedPlan::Term &placedTerm = placed.terms.emplace_back();
+    placedTerm.term = term;
+    placedTerm.views = {views[0], views[1]};
+    placedTerm.nodes = getTermTensors(term, tensorIndex);
+  }
+  SmallVector<PlanView> boundaryViews;
+  for (const SegmentGraph::End &end : skeleton.graph.ends) {
+    size_t position = end.isOutput ? unit.contract.inputs.size() + end.position
+                                   : end.position;
+    placed.ends.push_back(
+        PlacedPlan::End{position, end.isOutput, end.tensor, {}, {}});
+    boundaryViews.push_back(getBoundaryView(skeleton, position));
+  }
+  wireNodes(placed, boundaryViews);
+  return placed;
+}
+
 } // namespace
 
 std::optional<UnitTerms> getUnitTerms(const DerivationUnit &unit,
                                       const Skeleton &skeleton) {
-  const GeneralPlan &general = skeleton.plan;
-  if (getChainRejection(general))
+  if (getChainRejection(skeleton.plan))
     return std::nullopt;
-  SmallVector<std::array<PlanView, 2>> termViews;
-  SmallVector<SmallVector<int64_t>> batchExtents;
-  for (GrammarTermOp term : general.terms) {
-    TermViews views = getTermViews(general.digits, term);
-    termViews.push_back(std::move(views.views));
-    batchExtents.push_back(std::move(views.batchExtents));
-  }
-  return getUnitTerms(general.terms, termViews, batchExtents,
-                      {getBoundaryView(skeleton, /*position=*/0),
-                       getBoundaryView(skeleton, unit.contract.inputs.size())},
-                      general.digits.extents);
+  return getUnitTerms(wireSkeleton(unit, skeleton));
 }
 
 FailureOr<PlacedSegmentPlan> placeSegmentPlan(const DerivationUnit &unit,
                                               const Skeleton &skeleton,
                                               const SegmentPlan &plan) {
   const GeneralPlan &general = skeleton.plan;
-  const SegmentGraph &graph = skeleton.graph;
-  assert(plan.layouts.size() == graph.segments.size() &&
+  assert(plan.layouts.size() == skeleton.graph.segments.size() &&
          "the plan is one of the skeleton's");
   if (std::optional<std::string> rejection = getChainRejection(general))
     return unit.op->emitError() << *rejection;
-  // With every term one-input, one-output, the derivation is a chain from
-  // the unit's one input to its one output.
-  assert(general.inputs.size() == 1 && general.outputs.size() == 1 &&
-         graph.ends.size() == 2 && "a chain has one input and one output");
 
-  PlacedSegmentPlan placed;
-  placed.op = unit.op;
-  MaterializedPlan &materialized = placed.materialized;
-  materialized.derivationText = general.derivationText;
-  DenseMap<Operation *, unsigned> tensorIndex;
-  for (auto [index, tensor] : llvm::enumerate(general.tensors))
-    tensorIndex[tensor] = index;
-  auto heldAs = [&](DerivationTensorOp tensor) {
-    return holdingOf(unit, skeleton, tensorIndex.lookup(tensor), plan.layouts);
-  };
-  for (GrammarTermOp term : general.terms)
-    if (failed(assignTerm(unit.op, materialized, general.digits, term,
-                          heldAs(term.getTensor(/*isOutput=*/false, 0)),
-                          heldAs(term.getTensor(/*isOutput=*/true, 0)),
-                          general.mesh)))
+  PlacedSegmentPlan placedSegmentPlan{unit.op, wireSkeleton(unit, skeleton)};
+  PlacedPlan &placed = placedSegmentPlan.placed;
+  SmallVector<Holding> holdings = llvm::map_to_vector(
+      llvm::seq<unsigned>(0, general.tensors.size()), [&](unsigned tensor) {
+        return holdingOf(unit, skeleton, tensor, plan.layouts);
+      });
+  for (PlacedPlan::Term &term : placed.terms) {
+    term.assignment.mesh = general.mesh;
+    for (auto [position, view, node] :
+         llvm::enumerate(term.views, term.nodes)) {
+      SmallVector<TensorAssignment> &tensors = position < term.numInputs()
+                                                   ? term.assignment.inputs
+                                                   : term.assignment.outputs;
+      tensors.push_back(
+          layOutTensor(general.digits, view, holdings[node], general.mesh));
+    }
+    if (failed(checkTermAdmits(term.term, term.assignment, unit.op->getLoc())))
       return failure();
-
-  materialized.digitExtents.assign(general.digits.extents.begin(),
-                                   general.digits.extents.end());
-  materialized.boundaryViews = {
-      getBoundaryView(skeleton, /*position=*/0),
-      getBoundaryView(skeleton, unit.contract.inputs.size())};
-  placed.enter = endAssignments(unit, skeleton, graph.ends[0], plan.layouts);
-  auto [contract, held] =
-      endAssignments(unit, skeleton, graph.ends[1], plan.layouts);
-  placed.leave = {std::move(held), std::move(contract)};
-  return placed;
+  }
+  for (auto [end, graphEnd] : llvm::zip_equal(placed.ends, skeleton.graph.ends))
+    std::tie(end.contract, end.held) =
+        endAssignments(unit, skeleton, graphEnd, plan.layouts);
+  return placedSegmentPlan;
 }
 
 } // namespace mlir::enzyme::distributed

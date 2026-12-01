@@ -205,37 +205,34 @@ FailureOr<SegmentPlan>
 parseSegmentPlan(StringRef text, const Skeleton *skeleton,
                  function_ref<InFlightDiagnostic()> emitError);
 
-// A segment plan placed for the manifest: its terms laid out as lowerPlan
-// reads them, and its end relayouts as (from, to) pairs.
+// A segment plan placed for the manifest (PlacedPlan), its ends at
+// endAssignments.
 //
-// The terms are ops of the skeleton's derivation IR, which
-// `materialized.derivationIR` does not own (it is null). The placed plan is
-// therefore valid only while its skeleton lives. The plan's key and derivation
-// are unset; no reader of a placed segment plan needs them.
+// The terms are ops of the skeleton's derivation IR, so the placed plan is
+// valid only while its skeleton lives.
 struct PlacedSegmentPlan {
   // The unit's op, where errors about the plan are emitted.
   Operation *op = nullptr;
-  MaterializedPlan materialized;
-  std::pair<TensorAssignment, TensorAssignment> enter, leave;
+  PlacedPlan placed;
 };
 
-// The unit terms (getUnitTerms) of every plan of `skeleton`, which a plan's
-// layouts don't change: its terms' views, and the contract's as
-// placeSegmentPlan gives them. None when the manifest lowers no plan of the
-// skeleton (placeSegmentPlan's chain), whose terms then have no kernels. The
-// unit terms are valid while the skeleton lives.
+// The unit terms (getUnitTerms) shared by every plan of `skeleton`: a plan's
+// layouts change neither its terms' views nor its nodes' views, so these match
+// what placeSegmentPlan gives any plan. None when the manifest lowers no plan
+// of the skeleton (it is not a chain), so its terms have no kernels.
+// The unit terms are valid while the skeleton lives.
 std::optional<UnitTerms> getUnitTerms(const DerivationUnit &unit,
                                       const Skeleton &skeleton);
 
-// `plan`, a plan of `skeleton` (parseSegmentPlan), laid out term by term at
-// the holdings it gives each tensor node (holdingOf), with the unit's ends at
-// endAssignments.
+// `plan`, a plan of `skeleton` (parseSegmentPlan), with each term laid out at
+// the holdings it gives the term's tensor nodes (holdingOf), and the unit's
+// ends at endAssignments.
 //
 // Only a chain of one-input, one-output terms that starts and ends with a
-// term other than a relayout is placed, since MaterializedPlan and the
-// manifest's lowering assume one. Fails, with an error at the unit's op, for
-// any other derivation (naming the first term with several inputs or outputs),
-// and for a term that doesn't admit its assignment.
+// term other than a relayout is placed, since the manifest's kernels assume
+// one. Fails, with an error at the unit's op, for any other derivation
+// (naming the first term with several inputs or outputs), and for a term that
+// doesn't admit its assignment.
 FailureOr<PlacedSegmentPlan> placeSegmentPlan(const DerivationUnit &unit,
                                               const Skeleton &skeleton,
                                               const SegmentPlan &plan);

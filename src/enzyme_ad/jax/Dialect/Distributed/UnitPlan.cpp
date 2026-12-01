@@ -482,7 +482,8 @@ PlanView termDimensions(const PlanDigits &digits,
   return dimensions;
 }
 
-TermViews getTermViews(const PlanDigits &digits, GrammarTermOp term) {
+std::array<PlanView, 2> getTermViews(const PlanDigits &digits,
+                                     GrammarTermOp term) {
   DerivationTensorOp input = term.getTensor(/*isOutput=*/false, 0);
   // Batch atoms in the input's order, so that paired dimensions line up.
   const auto &roleDims = digits.roleDims.find(term)->second;
@@ -493,18 +494,8 @@ TermViews getTermViews(const PlanDigits &digits, GrammarTermOp term) {
       digits.tensorAtoms.lookup(input),
       [&](PlanDigit digit) { return !llvm::is_contained(roleAtoms, digit); }));
 
-  TermViews termViews;
-  termViews.views = {termDimensions(digits, roleDims[0], batchAtoms),
-                     termDimensions(digits, roleDims[1], batchAtoms)};
-  for (PlanDigit atom : batchAtoms)
-    termViews.batchExtents.push_back(digits.extents[atom]);
-  for (ArrayRef<PlanDigit> dimension : digits.unitBatchDims) {
-    int64_t extent = 1;
-    for (PlanDigit digit : dimension)
-      extent *= digits.extents[digit];
-    termViews.batchExtents.push_back(extent);
-  }
-  return termViews;
+  return {termDimensions(digits, roleDims[0], batchAtoms),
+          termDimensions(digits, roleDims[1], batchAtoms)};
 }
 
 TensorAssignment layOutTensor(const PlanDigits &digits,
@@ -532,59 +523,124 @@ LogicalResult assignTerm(Operation *op, MaterializedPlan &materialized,
                          const PlanDigits &digits, GrammarTermOp term,
                          const Holding &inputHolding,
                          const Holding &outputHolding, const TermMesh &mesh) {
-  TermViews termViews = getTermViews(digits, term);
+  std::array<PlanView, 2> views = getTermViews(digits, term);
   TermAssignment assignment;
   assignment.mesh = mesh;
   assignment.inputs.push_back(
-      layOutTensor(digits, termViews.views[0], inputHolding, mesh));
+      layOutTensor(digits, views[0], inputHolding, mesh));
   assignment.outputs.push_back(
-      layOutTensor(digits, termViews.views[1], outputHolding, mesh));
+      layOutTensor(digits, views[1], outputHolding, mesh));
   if (failed(checkTermAdmits(term, assignment, op->getLoc())))
     return failure();
 
   materialized.plan.kinds.push_back(term.getKind().str());
   materialized.plan.assignments.push_back(std::move(assignment));
   materialized.terms.push_back(term);
-  materialized.termViews.push_back(std::move(termViews.views));
-  materialized.batchExtents.push_back(std::move(termViews.batchExtents));
+  materialized.termViews.push_back(std::move(views));
   return success();
 }
 
-UnitTerms getUnitTerms(ArrayRef<GrammarTermOp> terms,
-                       ArrayRef<std::array<PlanView, 2>> termViews,
-                       ArrayRef<SmallVector<int64_t>> batchExtents,
-                       const std::array<PlanView, 2> &boundaryViews,
-                       ArrayRef<uint64_t> digitExtents) {
-  size_t numTerms = terms.size();
-  assert(numTerms > 0 && !isRelayout(terms.front()) &&
-         !isRelayout(terms.back()) &&
+void wireNodes(PlacedPlan &plan, ArrayRef<PlanView> boundaryViews) {
+  assert(llvm::all_of(plan.terms,
+                      [](const PlacedPlan::Term &term) {
+                        return term.views.size() == term.nodes.size();
+                      }) &&
+         "a term has a view per tensor position");
+  for (auto [index, term] : llvm::enumerate(plan.terms))
+    for (size_t position = 0; position < term.numInputs(); ++position)
+      plan.nodes[term.nodes[position]].readers.emplace_back(index, position);
+
+  // The rules of PlacedPlan's node view, in order: a node keeps the view of
+  // the first rule that applies to it.
+  SmallVector<bool> hasView(plan.nodes.size(), false);
+  auto setView = [&](unsigned node, const PlanView &view) {
+    if (hasView[node])
+      return;
+    plan.nodes[node].view = view;
+    hasView[node] = true;
+  };
+  for (auto [end, view] : llvm::zip_equal(plan.ends, boundaryViews))
+    setView(end.node, view);
+  for (bool relayoutOutputs : {true, false})
+    for (const PlacedPlan::Term &term : plan.terms)
+      if (isRelayout(term.term))
+        setView(term.nodes[relayoutOutputs], term.views[relayoutOutputs]);
+  for (const PlacedPlan::Term &term : plan.terms)
+    for (size_t position = term.numInputs(); position < term.nodes.size();
+         ++position)
+      setView(term.nodes[position], term.views[position]);
+  assert(llvm::all_of(hasView, [](bool has) { return has; }) &&
+         "every tensor node is a boundary tensor or a term's output");
+}
+
+bool PlacedPlan::End::moves() const {
+  return !sameTensorAssignment(contract, held);
+}
+
+size_t PlacedPlan::numInputEnds() const {
+  return llvm::count_if(ends, [](const End &end) { return !end.isOutput; });
+}
+
+PlacedPlan placeChain(const MaterializedPlan &plan) {
+  size_t numTerms = plan.terms.size();
+  PlacedPlan placed;
+  placed.digitExtents = plan.digitExtents;
+  assert(!isRelayout(plan.terms.front()) && !isRelayout(plan.terms.back()) &&
          "a plan starts and ends with a term other than a relayout");
-  UnitTerms unitTerms;
-  // The view of the value the next kernel takes.
-  PlanView current = boundaryViews[0];
+  // Node 0 is the unit's operand and node `index + 1` term `index`'s output.
+  placed.nodes.resize(numTerms + 1);
   for (size_t index = 0; index < numTerms; ++index) {
-    const std::array<PlanView, 2> &views = termViews[index];
-    if (isRelayout(terms[index])) {
-      assert(views[0] == current && "a relayout's input is in its producer's "
-                                    "view");
-      current = views[1];
+    const std::array<PlanView, 2> &views = plan.termViews[index];
+    placed.terms.push_back(PlacedPlan::Term{
+        plan.terms[index],
+        plan.plan.assignments[index],
+        {views[0], views[1]},
+        {static_cast<unsigned>(index), static_cast<unsigned>(index + 1)}});
+  }
+  const TensorAssignment &input = plan.plan.assignments.front().inputs.front();
+  const TensorAssignment &output = plan.plan.assignments.back().outputs.front();
+  placed.ends = {PlacedPlan::End{0, false, 0, input, input},
+                 PlacedPlan::End{1, true, static_cast<unsigned>(numTerms),
+                                 output, output}};
+  wireNodes(placed, plan.boundaryViews);
+  return placed;
+}
+
+UnitTerms getUnitTerms(const PlacedPlan &plan) {
+  UnitTerms unitTerms;
+  for (const PlacedPlan::Term &term : plan.terms) {
+    if (isRelayout(term.term)) {
+      assert(plan.nodes[term.nodes[0]].view == term.views[0] &&
+             "a relayout reads its input in its input node's view");
       unitTerms.push_back(std::nullopt);
       continue;
     }
-    const PlanView &resultView = index + 1 == numTerms ? boundaryViews[1]
-                                 : isRelayout(terms[index + 1])
-                                     ? termViews[index + 1][0]
-                                     : views[1];
-    unitTerms.push_back(UnitTerm{terms[index], views, current, resultView,
-                                 batchExtents[index], digitExtents});
-    current = resultView;
+    assert(term.views.size() == 2 &&
+           "not yet implemented: the kernel of a term with several inputs or "
+           "outputs");
+    // The batch dimensions follow the input's role dimensions, and a
+    // one-input, one-output term carries them on both sides.
+    SmallVector<int64_t> batchExtents;
+    size_t numRoleDims = GrammarTermOp(term.term)
+                             .getRoles()
+                             .getMappings(/*isOutput=*/false)[0]
+                             .getDimMappings()
+                             .size();
+    for (ArrayRef<size_t> dimension :
+         ArrayRef(term.views[0]).drop_front(numRoleDims)) {
+      int64_t extent = 1;
+      for (size_t digit : dimension)
+        extent *= plan.digitExtents[digit];
+      batchExtents.push_back(extent);
+    }
+    unitTerms.push_back(UnitTerm{term.term,
+                                 {term.views[0], term.views[1]},
+                                 plan.nodes[term.nodes[0]].view,
+                                 plan.nodes[term.nodes[1]].view,
+                                 std::move(batchExtents),
+                                 plan.digitExtents});
   }
   return unitTerms;
-}
-
-UnitTerms getUnitTerms(const MaterializedPlan &plan) {
-  return getUnitTerms(plan.terms, plan.termViews, plan.batchExtents,
-                      plan.boundaryViews, plan.digitExtents);
 }
 
 void finishPlacement(MaterializedPlan &materialized, const PlanDigits &digits,
@@ -634,7 +690,6 @@ LogicalResult placeTermsOnce(Operation *op, MaterializedPlan &materialized,
   materialized.plan.assignments.clear();
   materialized.terms.clear();
   materialized.termViews.clear();
-  materialized.batchExtents.clear();
   drops.clear();
   const TermMesh &mesh = contract.mesh;
   size_t outputPosition = contract.inputs.size();

@@ -150,22 +150,16 @@ PlanView termDimensions(const PlanDigits &digits,
 
 // What assignTerm gives a one-input, one-output `term` whatever its holdings:
 // the views of its input and output (termDimensions, with its batch atoms its
-// input's atoms outside its roles), and the extents of its batch dimensions.
-// Requires `term` to be in `digits.roleDims`.
-struct TermViews {
-  std::array<PlanView, 2> views;
-  SmallVector<int64_t> batchExtents;
-};
-TermViews getTermViews(const PlanDigits &digits, GrammarTermOp term);
+// input's atoms outside its roles). Requires `term` to be in
+// `digits.roleDims`.
+std::array<PlanView, 2> getTermViews(const PlanDigits &digits,
+                                     GrammarTermOp term);
 
-// getUnitTerms of a plan given field by field: its terms in IR order, each
-// with its views and batch extents, the views of its contract's input and
-// output, and its digit extents.
-UnitTerms getUnitTerms(ArrayRef<GrammarTermOp> terms,
-                       ArrayRef<std::array<PlanView, 2>> termViews,
-                       ArrayRef<SmallVector<int64_t>> batchExtents,
-                       const std::array<PlanView, 2> &boundaryViews,
-                       ArrayRef<uint64_t> digitExtents);
+// Completes the wiring of `plan`, whose terms list their views and nodes,
+// whose nodes name their producers and whose ends name their nodes: gives each
+// node its readers and its node view (PlacedPlan), with each end's node in
+// `boundaryViews`' view of the end's position.
+void wireNodes(PlacedPlan &plan, ArrayRef<PlanView> boundaryViews);
 
 // The assignment of a tensor with `dimensions`, holding `holding`.
 TensorAssignment layOutTensor(const PlanDigits &digits,

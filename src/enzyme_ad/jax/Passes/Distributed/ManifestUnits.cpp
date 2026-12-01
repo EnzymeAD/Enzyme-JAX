@@ -104,14 +104,24 @@ DistributedAwait buildEdge(OpBuilder &builder, Location loc, Value input,
       .await;
 }
 
-// The sharding a kernel declares on its one argument.
-IndexedTensorShardingAttr getArgumentSharding(DistributedKernelOp kernel) {
-  return kernel.getArgumentShardings().getShardings().front();
+// How a value between kernels is declared: by the op producing it, whose
+// sharding of it lists slots among the op's partitioning axes. An edge reads
+// its layouts from its neighbours' declarations (buildEdge).
+struct Declaration {
+  IndexedTensorShardingAttr sharding;
+  ValueRange slots;
+};
+
+// How `kernel` declares its argument `position`.
+Declaration declareArgument(DistributedKernelOp kernel, size_t position) {
+  return {kernel.getArgumentShardings().getShardings()[position],
+          kernel.getPartitioningAxes()};
 }
 
-// The sharding a kernel declares on its one result.
-IndexedTensorShardingAttr getResultSharding(DistributedKernelOp kernel) {
-  return kernel.getOutputShardings().getShardings().front();
+// How `kernel` declares its result `position`.
+Declaration declareResult(DistributedKernelOp kernel, size_t position) {
+  return {kernel.getOutputShardings().getShardings()[position],
+          kernel.getPartitioningAxes()};
 }
 
 //===----------------------------------------------------------------------===//
@@ -136,90 +146,70 @@ bool matchesCachedEntry(MLIRContext *context, const MaterializedPlan &plan,
   return true;
 }
 
-// Which of a plan's end relayouts move something: from the unit's operand to
-// its first term's argument layout, and from its last term's result layout to
-// the unit's result. A free slice moves something. A segment plan's first and
-// last layouts may differ from the contract's; a fixed plan's
-// derivation starts and ends at the contract, so it has neither.
-struct EndEdges {
-  bool enter = false;
-  bool leave = false;
-};
-
-// The end edges of a plan whose end relayouts are `enter` and `leave`, each a
-// (from, to) pair.
-EndEdges
-getEndEdges(const std::pair<TensorAssignment, TensorAssignment> &enter,
-            const std::pair<TensorAssignment, TensorAssignment> &leave) {
-  return {!sameTensorAssignment(enter.first, enter.second),
-          !sameTensorAssignment(leave.first, leave.second)};
-}
-
 // Replaces `unit`, the unit numbered `ordinal`, by `plan`, whose slots are
-// built on `mesh`.
+// built on `mesh`. Emits in the order lns::PricedPlan lists the plan's items:
+// input ends, terms in IR order, output ends. Each tensor node is one value,
+// a global tensor in its node view (PlacedPlan).
 //
 // - Each term other than a relayout becomes a kernel over slots built from its
 //   assignment (assignmentToIR), holding the term as a distributed.Term
-//   (buildTermKernel).
-// - Values between kernels are global tensors in their producer's view
-//   (getUnitTerms). Each kernel converts its operand to its term's input view
-//   in its prologue, and its output in its epilogue where the next step needs
-//   another view.
-// - A run of consecutive relayouts becomes one edge collective between the
-//   kernels around it, at the run's input view, from the first relayout's input
-//   layout to the last one's output layout; none when the two agree. A
-//   relayout keeps each dimension's extent, so its output view has the shape
-//   of its input view, and regrouping the output is the next kernel's
-//   prologue.
-// - Each end relayout that `ends` marks becomes an edge at the unit's
-//   boundary view, between the unit's own declaration (its sharding over its
-//   slots) and the first kernel's argument or the last kernel's result.
+//   (buildTermKernel). It reads its input nodes' values, converts each to its
+//   term's view of that input in its prologue, and converts its output to its
+//   node's view in its epilogue.
+// - A relayout becomes an edge collective from its input node's value, as the
+//   value's producer declares it, to the layout its output's readers declare;
+//   none when the relayout moves nothing, whose output is then its input's
+//   value. A run of relayouts, each reading the one before as its only
+//   reader, merges into one edge from the first one's input layout to the
+//   last one's output layout. A relayout keeps each dimension's extent, so its
+//   output view has the shape of its input view.
+// - Each end that moves something becomes an edge at the boundary view,
+//   between the unit's own declaration of the operand or result (its sharding
+//   over its slots) and the boundary node's.
+// An edge into a kernel is declared over its first reader's slots, so that
+// reader's slots are built before the edge.
 //
 // Each kernel and each edge's Await is tagged with the unit's ordinal and its
 // term's index (the first relayout's for an edge), so check-parts can line
-// them up with the unit's priced terms. The enter edge is tagged with the
-// number of terms and the leave edge with one more: they stand for no term.
+// them up with the unit's priced terms. Ends stand for no term: input end `k`
+// is tagged with the number of terms plus `k`, and output end `r` with the
+// number of terms plus the number of inputs plus `r`.
 //
 // A term the unit's chunk attribute names (ChunkAttribute.h) passes its item
 // to its kernel, or to its relayout's edge, with the item's place moved from
-// the term's output view to the view the kernel yields or the edge's output
-// is in. Fails, with an error at `unit`, when an item names a digit its term
-// can't be chunked along, or a relayout that moves nothing and so builds no
-// edge (verifyUnitChunkItem).
+// the term's output view to its output node's. Fails, with an error at
+// `unit`, when an item names a digit its term can't be chunked along, or a
+// relayout that moves nothing and so builds no edge (verifyUnitChunkItem).
 LogicalResult lowerPlan(DistributedKernelOp unit, int64_t ordinal,
-                        PhysicalMeshOp mesh, const MaterializedPlan &plan,
-                        EndEdges ends) {
+                        PhysicalMeshOp mesh, const PlacedPlan &plan) {
   MLIRContext *context = unit.getContext();
   Location loc = unit.getLoc();
-  ArrayRef<std::string> kinds = plan.plan.kinds;
-  size_t numTerms = kinds.size();
-  // Every plan source places a relayout only between two other terms: the
-  // registered rules put one there, and placeSegmentPlan refuses any other
-  // chain. The end edges stand in for relayouts at the ends.
-  assert(!isRelayout(kinds.front()) && !isRelayout(kinds.back()) &&
-         "a plan starts and ends with a term other than a relayout");
-  assert(unit.getArguments().size() == 1 && unit.getNumResults() == 1 &&
-         "a unit's plan is a chain from one input to one output");
-  const std::array<PlanView, 2> &boundary = plan.boundaryViews;
-  // Named so the zipped range outlives the range-for's init statement.
-  const std::array<Value, 2> boundaryValues = {unit.getArguments().front(),
-                                               unit.getResult(0)};
-  for (auto [view, value] : llvm::zip_equal(boundary, boundaryValues)) {
+  size_t numTerms = plan.terms.size();
+  size_t numInputEnds = plan.numInputEnds();
+  assert(unit.getArguments().size() == numInputEnds &&
+         unit.getNumResults() == plan.ends.size() - numInputEnds &&
+         "a unit's plan has an end per operand and per result");
+  for (const PlacedPlan::End &end : plan.ends) {
+    Value value = end.isOutput ? unit.getResult(end.position - numInputEnds)
+                               : unit.getArguments()[end.position];
     Type elementType = cast<RankedTensorType>(value.getType()).getElementType();
-    if (value.getType() != getSlottedType(view, elementType))
+    if (value.getType() !=
+        getSlottedType(plan.nodes[end.node].view, elementType))
       return unit.emitError()
              << "not yet implemented: manifesting a unit whose slots leave "
                 "part of a dimension of type "
              << value.getType() << " uncovered";
   }
 
+  auto isRelayoutTerm = [&](size_t term) {
+    return isRelayout(plan.terms[term].term);
+  };
   std::map<int64_t, ChunkItem> chunks;
   for (auto &[term, item] : getUnitChunkItems(unit)) {
     if (failed(verifyUnitChunkItem(unit, plan, term, item)))
       return failure();
-    // A relayout is always between two other terms (asserted above), so
-    // only its successor can be a relayout.
-    assert(!(isRelayout(kinds[term]) && isRelayout(kinds[term + 1])) &&
+    assert(!(isRelayoutTerm(term) && term + 1 < (int64_t)numTerms &&
+             isRelayoutTerm(term + 1)) &&
            "not yet implemented: a chunk on a relayout of a run of several, "
            "which lowers to one edge (no rule emits such a run)");
     chunks.emplace(term, std::move(item));
@@ -233,45 +223,87 @@ LogicalResult lowerPlan(DistributedKernelOp unit, int64_t ordinal,
         builder.getDenseI64ArrayAttr({ordinal, static_cast<int64_t>(term)}));
   };
   // Passes term `term`'s chunk item, if any, to `built`, which yields the
-  // term's output in view `view`.
-  auto passChunk = [&](Operation *built, size_t term, const PlanView &view) {
+  // term's output in its node's view.
+  auto passChunk = [&](Operation *built, size_t term) {
     auto found = chunks.find(term);
     if (found == chunks.end())
       return;
-    built->setAttr(kChunkAttrName,
-                   buildChunkAttribute(
-                       context, moveChunkPlace(found->second,
-                                               plan.termViews[term][1], view)));
+    const PlacedPlan::Term &placedTerm = plan.terms[term];
+    size_t output = placedTerm.numInputs();
+    built->setAttr(
+        kChunkAttrName,
+        buildChunkAttribute(
+            context,
+            moveChunkPlace(found->second, placedTerm.views[output],
+                           plan.nodes[placedTerm.nodes[output]].view)));
   };
 
   UnitTerms unitTerms = getUnitTerms(plan);
-  Value current = unit.getArguments().front();
-  DistributedKernelOp producer;
-  // The slots of the next kernel, when an edge into it needed them first.
-  std::optional<TermSlots> nextSlots;
-  if (ends.enter) {
-    nextSlots = buildTermSlots(builder, loc, meshAxes.getResults(),
-                               plan.plan.assignments[0], plan.termViews[0]);
-    DistributedAwait await = buildEdge(
-        builder, loc, current, getArgumentSharding(unit),
-        unit.getPartitioningAxes(),
-        getViewSharding(context, boundary[0], nextSlots->slotOfDigit[0]),
-        nextSlots->slots.slots);
-    tag(await, numTerms);
-    current = await.getValue();
+  // Per term, the slots of its kernel once built.
+  SmallVector<std::optional<TermSlots>> termSlots(numTerms);
+  auto slotsOf = [&](size_t term) -> const TermSlots & {
+    std::optional<TermSlots> &slots = termSlots[term];
+    if (!slots)
+      slots =
+          buildTermSlots(builder, loc, meshAxes.getResults(),
+                         plan.terms[term].assignment, unitTerms[term]->views);
+    return *slots;
+  };
+  // Per node, its value once built, and how its producer declares it; none
+  // for an edge's Await, which declares nothing.
+  SmallVector<Value> values(plan.nodes.size());
+  SmallVector<std::optional<Declaration>> declarations(plan.nodes.size());
+  // The edge moving node `from`'s value to the layout `output` declares. An
+  // edge reads its input's layout from the op producing it, so `from`'s value
+  // is no edge's: no registered rule puts two edges back to back.
+  auto buildEdgeFrom = [&](unsigned from, const Declaration &output) {
+    const std::optional<Declaration> &input = declarations[from];
+    assert(input && "not yet implemented: an edge reading another edge's "
+                    "result");
+    return buildEdge(builder, loc, values[from], input->sharding, input->slots,
+                     output.sharding, output.slots);
+  };
+  // How node `node`'s first reader, a kernel, declares it. An edge into the
+  // node is declared over that reader's slots, so they are built here.
+  auto declareForReader = [&](unsigned node) {
+    const PlacedPlan::Node &placedNode = plan.nodes[node];
+    assert(!placedNode.readers.empty() &&
+           !isRelayoutTerm(placedNode.readers.front().first) &&
+           "not yet implemented: an edge whose result no kernel reads first");
+    auto [reader, position] = placedNode.readers.front();
+    const TermSlots &slots = slotsOf(reader);
+    return Declaration{
+        getViewSharding(context, placedNode.view, slots.slotOfDigit[position]),
+        slots.slots.slots};
+  };
+
+  for (const PlacedPlan::End &end : plan.ends) {
+    if (end.isOutput)
+      continue;
+    values[end.node] = unit.getArguments()[end.position];
+    declarations[end.node] = declareArgument(unit, end.position);
+    if (!end.moves())
+      continue;
+    DistributedAwait moved =
+        buildEdgeFrom(end.node, declareForReader(end.node));
+    tag(moved, numTerms + end.position);
+    values[end.node] = moved.getValue();
+    declarations[end.node].reset();
   }
+
   for (size_t index = 0; index < numTerms;) {
+    const PlacedPlan::Term &term = plan.terms[index];
     if (const std::optional<UnitTerm> &unitTerm = unitTerms[index]) {
-      TermSlots slots =
-          nextSlots
-              ? std::move(*nextSlots)
-              : buildTermSlots(builder, loc, meshAxes.getResults(),
-                               plan.plan.assignments[index], unitTerm->views);
-      nextSlots.reset();
-      producer = buildTermKernel(builder, loc, *unitTerm, slots, current);
-      tag(producer, index);
-      passChunk(producer, index, unitTerm->resultView);
-      current = producer.getResult(0);
+      DistributedKernelOp kernel = buildTermKernel(
+          builder, loc, *unitTerm, slotsOf(index), values[term.nodes[0]]);
+      tag(kernel, index);
+      passChunk(kernel, index);
+      for (size_t position = term.numInputs(); position < term.nodes.size();
+           ++position) {
+        size_t result = position - term.numInputs();
+        values[term.nodes[position]] = kernel.getResult(result);
+        declarations[term.nodes[position]] = declareResult(kernel, result);
+      }
       ++index;
       continue;
     }
@@ -279,37 +311,43 @@ LogicalResult lowerPlan(DistributedKernelOp unit, int64_t ordinal,
     // No registered rule emits two relayouts in a row today; a run of them
     // merges into one edge.
     size_t first = index;
-    size_t end = index;
-    while (end < numTerms && isRelayout(kinds[end]))
-      ++end;
-    assert(end < numTerms && "a relayout run ends before the plan does");
-    const TensorAssignment &from = plan.plan.assignments[first].inputs.front();
-    const TensorAssignment &to = plan.plan.assignments[end - 1].outputs.front();
-    const PlanView &edgeView = plan.termViews[end - 1][1];
-    nextSlots = buildTermSlots(builder, loc, meshAxes.getResults(),
-                               plan.plan.assignments[end], plan.termViews[end]);
-    if (!sameTensorAssignment(from, to)) {
-      DistributedAwait await = buildEdge(
-          builder, loc, current, getResultSharding(producer),
-          producer.getPartitioningAxes(),
-          getViewSharding(context, edgeView, nextSlots->slotOfDigit[0]),
-          nextSlots->slots.slots);
-      tag(await, first);
-      passChunk(await, first, edgeView);
-      current = await.getValue();
+    size_t last = index;
+    auto readsOnly = [&](size_t next) {
+      ArrayRef<std::pair<unsigned, unsigned>> readers =
+          plan.nodes[plan.terms[last].nodes[1]].readers;
+      return readers.size() == 1 && readers.front().first == next;
+    };
+    while (last + 1 < numTerms && isRelayoutTerm(last + 1) &&
+           readsOnly(last + 1))
+      ++last;
+    unsigned input = plan.terms[first].nodes[0];
+    unsigned output = plan.terms[last].nodes[1];
+    index = last + 1;
+    if (sameTensorAssignment(plan.terms[first].assignment.inputs.front(),
+                             plan.terms[last].assignment.outputs.front())) {
+      values[output] = values[input];
+      declarations[output] = declarations[input];
+      continue;
     }
-    index = end;
-  }
-  if (ends.leave) {
-    DistributedAwait await =
-        buildEdge(builder, loc, current, getResultSharding(producer),
-                  producer.getPartitioningAxes(), getResultSharding(unit),
-                  unit.getPartitioningAxes());
-    tag(await, numTerms + 1);
-    current = await.getValue();
+    DistributedAwait moved = buildEdgeFrom(input, declareForReader(output));
+    tag(moved, first);
+    passChunk(moved, first);
+    values[output] = moved.getValue();
   }
 
-  unit.getResult(0).replaceAllUsesWith(current);
+  for (const PlacedPlan::End &end : plan.ends) {
+    if (!end.isOutput)
+      continue;
+    size_t result = end.position - numInputEnds;
+    Value value = values[end.node];
+    if (end.moves()) {
+      DistributedAwait moved =
+          buildEdgeFrom(end.node, declareResult(unit, result));
+      tag(moved, numTerms + end.position);
+      value = moved.getValue();
+    }
+    unit.getResult(result).replaceAllUsesWith(value);
+  }
   unit.erase();
   return success();
 }
@@ -344,11 +382,11 @@ getFixedPlan(DistributedKernelOp unit, Operation *op,
 
 // ManifestedUnits::Unit::pricedTerms of a plan whose term `index`, other than
 // a relayout, was priced as the entry's term `index + offset`.
-std::map<int64_t, unsigned> offsetPricedTerms(const MaterializedPlan &plan,
+std::map<int64_t, unsigned> offsetPricedTerms(const PlacedPlan &plan,
                                               unsigned offset) {
   std::map<int64_t, unsigned> priced;
-  for (auto [index, kind] : llvm::enumerate(plan.plan.kinds))
-    if (!isRelayout(kind))
+  for (auto [index, term] : llvm::enumerate(plan.terms))
+    if (!isRelayout(term.term))
       priced[index] = index + offset;
   return priced;
 }
@@ -470,10 +508,9 @@ LogicalResult manifestSegmentPlan(DistributedKernelOp unit, int64_t ordinal,
       record->entry = sparseEntry(*skeleton, *plan, std::move(*priced));
     // The pricer lists the input ends before the derivation's terms.
     record->pricedTerms =
-        offsetPricedTerms(placed->materialized, skeleton->graph.numInputEnds());
+        offsetPricedTerms(placed->placed, skeleton->graph.numInputEnds());
   }
-  return lowerPlan(unit, ordinal, mesh, placed->materialized,
-                   getEndEdges(placed->enter, placed->leave));
+  return lowerPlan(unit, ordinal, mesh, placed->placed);
 }
 
 // The sparse source: the segment plan text that `query`, in solve mode,
@@ -539,11 +576,12 @@ LogicalResult manifestUnit(DistributedKernelOp unit, int64_t ordinal,
       getFixedPlan(unit, op, *contract, setup, meshParams, priced);
   if (failed(plan))
     return failure();
+  PlacedPlan placed = placeChain(*plan);
   if (record && priced) {
     record->entry = std::move(priced);
-    record->pricedTerms = offsetPricedTerms(*plan, 0);
+    record->pricedTerms = offsetPricedTerms(placed, 0);
   }
-  return lowerPlan(unit, ordinal, *mesh, *plan, EndEdges{});
+  return lowerPlan(unit, ordinal, *mesh, placed);
 }
 
 struct ManifestUnitsPass

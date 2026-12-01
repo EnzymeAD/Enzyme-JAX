@@ -207,15 +207,16 @@ LogicalResult verifyChunkItems(ModuleOp module) {
 }
 
 LogicalResult verifyUnitChunkItem(DistributedKernelOp unit,
-                                  const MaterializedPlan &plan, int64_t term,
+                                  const PlacedPlan &plan, int64_t term,
                                   const ChunkItem &item) {
   auto emitTermError = [&] {
     return emitChunkError(unit) << "term " << term << ": ";
   };
-  int64_t numTerms = plan.plan.kinds.size();
+  int64_t numTerms = plan.terms.size();
   if (term >= numTerms)
     return emitTermError() << "the unit's plan has " << numTerms << " terms";
-  const TermAssignment &assignment = plan.plan.assignments[term];
+  GrammarTermOp planTerm = plan.terms[term].term;
+  const TermAssignment &assignment = plan.terms[term].assignment;
   FailureOr<PhysicalMeshOp> mesh =
       resolveSymbolOpFromAttr<PhysicalMeshOp>(unit, assignment.mesh.symbol);
   assert(succeeded(mesh) && "a unit's plan names its PhysicalMesh");
@@ -223,7 +224,7 @@ LogicalResult verifyUnitChunkItem(DistributedKernelOp unit,
           digitRejection(assignment.outputs.front(), item, *mesh))
     return emitTermError() << *rejection;
 
-  StringRef kind = plan.plan.kinds[term];
+  StringRef kind = planTerm.getKind();
   std::optional<std::string> rejection;
   if (isRelayout(kind)) {
     // Such a relayout lowers to no edge and has no rollout event, so an item
@@ -235,7 +236,6 @@ LogicalResult verifyUnitChunkItem(DistributedKernelOp unit,
     rejection = collectiveRejection(assignment.inputs.front(),
                                     assignment.outputs.front(), item.place);
   } else {
-    GrammarTermOp planTerm = plan.terms[term];
     const GrammarKindEntry &entry =
         *getGrammarRegistry(unit.getContext()).lookup(kind);
     std::variant<TermChunk, std::string> chunk = lns::termChunkAt(

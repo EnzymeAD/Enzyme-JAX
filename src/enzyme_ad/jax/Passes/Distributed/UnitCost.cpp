@@ -439,7 +439,8 @@ FailureOr<std::vector<CostCache::UnitEntry::Term>>
 KernelCostQuery::priceTerms(Operation *op,
                             const MaterializedPlan &materialized) {
   const GrammarRegistry &registry = getGrammarRegistry(op->getContext());
-  UnitTerms unitTerms = getUnitTerms(materialized);
+  PlacedPlan placed = placeChain(materialized);
+  UnitTerms unitTerms = getUnitTerms(placed);
   std::vector<CostCache::UnitEntry::Term> terms;
   size_t count = materialized.terms.size();
   for (auto [index, kind, assignment, planTerm, unitTerm] :

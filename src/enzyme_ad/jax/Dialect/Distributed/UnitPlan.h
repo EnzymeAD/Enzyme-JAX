@@ -74,18 +74,15 @@ struct MaterializedPlan {
   // The instance the derivation was materialized into, holding the terms.
   OwningOpRef<func::FuncOp> derivationIR;
 
-  // How the plan is lowered and priced, and how the manifest lays it out as
-  // program tensors (ManifestUnits.cpp).
+  // How the plan is lowered and priced, once placed (placeChain).
   // - Per term, in IR order, alongside `plan`'s kinds and assignments: the
   //   term in the derivation IR, which its kind's base case lowers at its
-  //   assignment; the views of its input and output (the dimensions of its
-  //   assignment's tensors); and the extents of its batch dimensions, which
-  //   follow its role dimensions (getBatchedRoles).
+  //   assignment, and the views of its input and output (the dimensions of
+  //   its assignment's tensors: its role dimensions, then its batch).
   // - The views of the contract's input and output: each contract digit is
   //   the plan digits it stands for, none for a digit of extent 1.
   SmallVector<GrammarTermOp> terms;
   SmallVector<std::array<PlanView, 2>> termViews;
-  SmallVector<SmallVector<int64_t>> batchExtents;
   std::array<PlanView, 2> boundaryViews;
   SmallVector<uint64_t> digitExtents;
 };
@@ -111,19 +108,78 @@ struct UnitTerm {
 // Per term of a plan, its unit term; none for a relayout.
 using UnitTerms = SmallVector<std::optional<UnitTerm>, 0>;
 
-// The unit terms of `plan`. Values between a plan's kernels are tensors in
-// their producer's view:
-// - the first kernel takes the unit's operand in the contract's input view,
-//   and the last yields the contract's output view;
-// - a kernel before a run of relayouts yields the run's input view, at which
-//   the run's edge runs. A relayout keeps each dimension's extent, so the next
-//   kernel takes the run's output view, which can group a dimension's digits
-//   differently from its term's input;
-// - any other kernel yields its term's output view, which the next kernel
-//   takes.
-// `plan` starts and ends with a term other than a relayout, and stays alive
-// while the unit terms are used.
-UnitTerms getUnitTerms(const MaterializedPlan &plan);
+// A plan placed for the manifest: its terms at their assignments and its
+// tensor nodes in their node views, wired by reads. lowerPlan
+// (ManifestUnits.cpp) builds a kernel per term other than a relayout and an
+// edge per relayout and per end that moves something, and pricing builds the
+// same kernels (getUnitTerms).
+//
+// A tensor node is one value between the unit's kernels, a global tensor in
+// its node view, the first of these that applies:
+// - a boundary tensor: the contract's view of its position, since the program
+//   around the unit fixes its type;
+// - the output of a relayout: the relayout's output view;
+// - a tensor a relayout reads: the relayout's input view, since an edge
+//   carries no glue;
+// - any other: its producer's view of that output.
+// Every reader converts the node's value to its own view in its kernel. Node
+// views depend on the derivation alone, not on where the plan holds its
+// tensors, so a term's kernel is a function of its term and its assignment.
+struct PlacedPlan {
+  struct Term {
+    // The term in its plan's derivation IR, and its assignment.
+    GrammarTermOp term;
+    TermAssignment assignment;
+    // Per tensor position (inputs, then outputs): its view (its assignment's
+    // dimensions: its role dimensions, then its batch dimensions), and its
+    // tensor node.
+    SmallVector<PlanView> views;
+    SmallVector<unsigned> nodes;
+
+    size_t numInputs() const { return GrammarTermOp(term).getInputs().size(); }
+  };
+  // A tensor node: a unit operand or a term's output.
+  struct Node {
+    PlanView view;
+    // The terms reading it, with the input position each reads it at, in IR
+    // order.
+    SmallVector<std::pair<unsigned, unsigned>> readers;
+  };
+  // A boundary tensor, which the unit relays from the contract (an input) or
+  // to it (an output). Its relayout moves something when its two sides
+  // differ.
+  struct End {
+    // The boundary position: the inputs, then the outputs.
+    size_t position = 0;
+    bool isOutput = false;
+    unsigned node = 0;
+    // The contract's tensor, and that tensor held as the plan holds the
+    // boundary tensor.
+    TensorAssignment contract, held;
+
+    bool moves() const;
+  };
+  // Terms in derivation IR order, which is a topological order.
+  SmallVector<Term, 0> terms;
+  SmallVector<Node, 0> nodes;
+  // The inputs, then the outputs.
+  SmallVector<End, 0> ends;
+  // The extents of the plan's digits, which the plan's source owns along with
+  // its derivation IR.
+  ArrayRef<uint64_t> digitExtents;
+
+  size_t numInputEnds() const;
+};
+
+// `plan`, choosePlan's chain, as a placed plan, valid while `plan` lives. Its
+// derivation starts and ends at the contract, so its ends move nothing.
+PlacedPlan placeChain(const MaterializedPlan &plan);
+
+// The unit terms of `plan`'s terms, each taking its inputs in their nodes'
+// views and yielding its outputs in theirs. Reads only the plan's views and
+// wiring, not its assignments. The unit terms are valid while `plan`'s source
+// lives.
+UnitTerms getUnitTerms(const PlacedPlan &plan);
 
 // `roles`, the roles of a one-input, one-output term, with one both-sided axis
 // of each of `batchExtents` appended to its axes and, in order, as dimensions

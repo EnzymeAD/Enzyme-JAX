@@ -36,7 +36,7 @@
 
 namespace mlir::enzyme::distributed {
 
-struct MaterializedPlan;
+struct PlacedPlan;
 
 // Emits an error on `op` and fails when `item`, the chunk of `op` (a
 // DistributedKernel that is no derivation unit, or the Await of an edge
@@ -51,7 +51,7 @@ LogicalResult verifyChunkItems(ModuleOp module);
 // `term`, names no term of `plan`, the unit's plan, or a digit that term can't
 // be chunked along.
 LogicalResult verifyUnitChunkItem(DistributedKernelOp unit,
-                                  const MaterializedPlan &plan, int64_t term,
+                                  const PlacedPlan &plan, int64_t term,
                                   const ChunkItem &item);
 
 } // namespace mlir::enzyme::distributed
