@@ -164,7 +164,8 @@ Timeline buildTimeline(const Score &score, const lns::Machine &machine,
     std::optional<unsigned> supplier = latest(waits);
     timeline.firstSuppliers[index] = supplier;
     for (auto [chainIndex, step] : llvm::enumerate(collective.decoded.steps)) {
-      lns::CommEvent comm = lns::commEventOf(machine, step, chainIndex);
+      lns::CommEvent comm = lns::commEventOf(machine, step, chainIndex,
+                                             collective.decoded.irregular);
       comm.supplier = supplier;
       supplier = timeline.events.events.size();
       timeline.collectiveEvents[index].push_back(*supplier);

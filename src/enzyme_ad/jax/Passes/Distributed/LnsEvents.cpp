@@ -219,19 +219,27 @@ std::vector<StepAxes> stepAxes(const ProgramOrder &order,
 }
 
 SmallVector<unsigned> meshDigitsOf(const Machine &machine,
-                                   const PrimitiveStep &primitive) {
+                                   const PrimitiveStep &primitive,
+                                   bool irregularStandIn) {
   SmallVector<unsigned> meshDigits;
   for (const StepAtom &atom : primitive.atoms) {
     axis::FactorCuts cuts = axis::getFactorCuts(atom.extent, atom.stride);
-    [[maybe_unused]] uint64_t covered = 1;
-    for (unsigned meshDigit : llvm::seq<unsigned>(machine.digitLevel.size()))
-      if (machine.digitLevel[meshDigit] == atom.axis &&
-          machine.digitStride[meshDigit] >= cuts.low &&
+    [[maybe_unused]] uint64_t covered = 1, axisExtent = 1;
+    for (unsigned meshDigit : llvm::seq<unsigned>(machine.digitLevel.size())) {
+      if (machine.digitLevel[meshDigit] != atom.axis)
+        continue;
+      axisExtent *= machine.digitPrime[meshDigit];
+      if (machine.digitStride[meshDigit] >= cuts.low &&
           machine.digitStride[meshDigit] < cuts.high) {
         covered *= machine.digitPrime[meshDigit];
         meshDigits.push_back(meshDigit);
       }
-    assert(covered == atom.extent && "a step's atoms align with mesh digits");
+    }
+    assert((irregularStandIn ? atom.stride == 1 && (covered >= atom.extent ||
+                                                    covered == axisExtent)
+                             : covered == atom.extent) &&
+           "a step's atoms align with mesh digits, and an irregular group's "
+           "stand-in reaches its extent or its whole axis");
   }
   llvm::sort(meshDigits);
   meshDigits.erase(std::unique(meshDigits.begin(), meshDigits.end()),
@@ -240,12 +248,12 @@ SmallVector<unsigned> meshDigitsOf(const Machine &machine,
 }
 
 CommEvent commEventOf(const Machine &machine, const PrimitiveStep &primitive,
-                      unsigned chainIndex) {
+                      unsigned chainIndex, bool irregularStandIn) {
   return CommEvent{chainIndex,
                    primitive.kind,
                    primitive.latency,
                    primitive.volume,
-                   meshDigitsOf(machine, primitive),
+                   meshDigitsOf(machine, primitive, irregularStandIn),
                    std::nullopt};
 }
 

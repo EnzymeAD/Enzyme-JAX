@@ -5,11 +5,11 @@
 // RUN: not enzymexlamlir-opt --split-input-file --distributed-score-exported-program=report=%t.missing/report.json %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=REPORT
 
 // distributed-score-exported-program prices a per-device program and prints
-// its JSON report. Every mesh here has 2 devices on one axis, 1 FLOP/ns and
-// 1 byte/ns of memory, and a 1 byte/ns link with 1000 ns rounds and a 5000 ns
-// launch. A unary op on tensor<4xf32> costs 16 + 16 = 32 ns. An all-reduce of
-// 16 bytes over 2 devices is planned at 6016 ns, the footprint
-// distributed-print-primitive-footprints gives for kind=all-reduce
+// its JSON report. Every mesh here but the last case's has 2 devices on one
+// axis, 1 FLOP/ns and 1 byte/ns of memory, and a 1 byte/ns link with 1000 ns
+// rounds and a 5000 ns launch. A unary op on tensor<4xf32> costs 16 + 16 =
+// 32 ns. An all-reduce of 16 bytes over 2 devices is planned at 6016 ns, the
+// footprint distributed-print-primitive-footprints gives for kind=all-reduce
 // payload-bytes=16 extents=2 axes=0 bandwidths=1 latency=1000. The timeline
 // times it alone at 16 ns more: it also moves twice its 16 bytes through the
 // 1 byte/ns memory, which outlasts its 16 ns on the link.
@@ -184,4 +184,28 @@ func.func @layer(%x: tensor<4xf32>) -> tensor<4xf32> {
 func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
   %a = call @layer(%x) : (tensor<4xf32>) -> tensor<4xf32>
   return %a : tensor<4xf32>
+}
+
+// -----
+
+// An irregular group larger than any one axis: groups of 4 on a 2 x 2 x 2
+// mesh that vary on every axis but are no product of digits. It is priced as
+// one atom of 4 devices on its slowest axis, which has 2, and is timed with
+// that whole axis as its digits.
+// CHECK-LABEL: {{^[{]$}}
+// CHECK:          "group_size": 4,
+// CHECK-NEXT:     "irregular": true,
+// CHECK-NEXT:     "kind": "all_reduce",
+// CHECK:          "irregular_collectives": 1,
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 2.0e9, 3.0e9], axis_latencies = [1.0e-6, 1.0e-6, 1.0e-6], launch_latency = 5.0e-6, device_flops = 1.0e9, device_mem_bandwidth = 1.0e9}
+
+func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+  %a = stablehlo.negate %x : tensor<4xf32>
+  %r = "stablehlo.all_reduce"(%a) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 0>, replica_groups = dense<[[0, 3, 5, 6], [1, 2, 4, 7]]> : tensor<2x4xi64>, use_global_device_ids}> ({
+  ^bb0(%l: tensor<f32>, %m: tensor<f32>):
+    %s = stablehlo.add %l, %m : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<4xf32>) -> tensor<4xf32>
+  %b = stablehlo.exponential %r : tensor<4xf32>
+  return %b : tensor<4xf32>
 }

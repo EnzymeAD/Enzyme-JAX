@@ -47,7 +47,8 @@ FailureOr<CollectiveCosts> priceCollectives(ArrayRef<Operation *> ops,
     // The axes the timeline loads: those a step moves bytes on.
     std::set<unsigned> axes;
     for (auto [chainIndex, step] : llvm::enumerate(decoded->steps)) {
-      lns::CommEvent comm = lns::commEventOf(machine, step, chainIndex);
+      lns::CommEvent comm =
+          lns::commEventOf(machine, step, chainIndex, decoded->irregular);
       for (auto [axis, volume] : llvm::enumerate(comm.volume))
         if (volume != 0)
           axes.insert(axis);

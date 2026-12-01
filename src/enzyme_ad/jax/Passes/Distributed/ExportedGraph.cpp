@@ -274,8 +274,9 @@ private:
         groupSet = (int64_t)groupSets.indexOf(llvm::map_to_vector(
             stepGroups(step, axes),
             [&](ArrayRef<int64_t> group) { return decodeGroup(group, axes); }));
-      lns::Event event{0, std::nullopt,
-                       lns::commEventOf(program.machine, step, index)};
+      lns::Event event{
+          0, std::nullopt,
+          lns::commEventOf(program.machine, step, index, decoded.irregular)};
       chain.push_back(llvm::json::Object{
           {"step", (int64_t)index},
           {"kind", toString(step.kind)},

@@ -130,14 +130,21 @@ struct CommEvent {
 // The mesh digits of each atom's physical axis whose strides lie within the
 // atom's [stride, stride * extent), rising. `machine` is built from the mesh
 // the step was planned on.
+//
+// A planned step's atoms align with mesh digits, so each atom's digits are
+// exactly its extent. An exported program's irregular group is priced as one
+// stand-in atom of its size at stride 1 on one axis (decodeHloCommunication),
+// which need not align: with `irregularStandIn` it takes the digits its span
+// reaches, every digit of the axis when the group is larger than the axis.
 llvm::SmallVector<unsigned> meshDigitsOf(const Machine &machine,
-                                         const PrimitiveStep &primitive);
+                                         const PrimitiveStep &primitive,
+                                         bool irregularStandIn = false);
 
 // `primitive` at position `chainIndex` of its plan's chain as a communication
 // event, with no supplier. boundEvents reads each step this way, then sets the
-// supplier to chain them.
+// supplier to chain them. `irregularStandIn` is meshDigitsOf's.
 CommEvent commEventOf(const Machine &machine, const PrimitiveStep &primitive,
-                      unsigned chainIndex);
+                      unsigned chainIndex, bool irregularStandIn = false);
 
 // A chunk class: one tensor digit followed through the program. Between
 // steps it is a logical axis, the same on every tensor that names it. Inside a
