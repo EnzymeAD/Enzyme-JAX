@@ -625,116 +625,128 @@ factorAxisByExtents(::mlir::Value axis, llvm::ArrayRef<int64_t> extents,
   return factors;
 }
 
-// The extents of alignExtents' pieces, for extents all > 1: each piece is a
-// maximal one-to-one piece or a minimal indivisible unit.
+// The extents of alignExtents' pieces under Alignment::MinimalUnits, major
+// first, for extents all > 1.
+//
+// Each piece is a maximal aligned stretch (one extent on each side) or a
+// minimal indivisible unit between two such stretches.
 static llvm::SmallVector<uint64_t>
-computeMappingSplits(ArrayRef<uint64_t> lhsExtents,
-                     ArrayRef<uint64_t> rhsExtents) {
-  llvm::SmallVector<uint64_t> splits;
-  if (lhsExtents.empty() || rhsExtents.empty()) {
-    assert(lhsExtents.empty() == rhsExtents.empty() &&
-           "split inputs must both be empty or both be non-empty");
-    return splits;
-  }
+computePieceExtents(ArrayRef<uint64_t> lhsExtents,
+                    ArrayRef<uint64_t> rhsExtents) {
+  llvm::SmallVector<uint64_t> pieceExtents;
+  uint64_t lastCut = 1;
+  auto cutAt = [&](uint64_t position) {
+    if (position == lastCut)
+      return;
+    assert(position > lastCut && position % lastCut == 0 &&
+           "cuts must come major first and nest");
+    pieceExtents.push_back(position / lastCut);
+    lastCut = position;
+  };
 
-#ifndef NDEBUG
-  auto assertValidExtents = [](ArrayRef<uint64_t> extents) {
-    for (uint64_t extent : extents) {
-      assert(extent > 1 && "split extents must be greater than 1");
+  size_t lhsIdx = 0, rhsIdx = 0;
+  uint64_t lhsStart = 1, rhsStart = 1;
+  while (lhsIdx < lhsExtents.size() && rhsIdx < rhsExtents.size()) {
+    assert(lhsExtents[lhsIdx] > 1 && rhsExtents[rhsIdx] > 1 &&
+           "extent-1 entries are removed before alignment");
+    uint64_t lhsEnd = lhsStart * lhsExtents[lhsIdx];
+    uint64_t rhsEnd = rhsStart * rhsExtents[rhsIdx];
+    // Positions are products of extents counted from the major end. An extent
+    // that starts at position s can be cut exactly at s*d for d dividing its
+    // extent. Where the lhs and rhs extents overlap, both sides can cut at the
+    // multiples of lcm(lhsStart, rhsStart) that divide gcd(lhsEnd, rhsEnd).
+    // - Cutting at the first and last such position makes the stretch between
+    //   them an aligned piece.
+    // - Every common cut position lies in some overlap's range, so a stretch
+    //   between two ranges has none inside it and is a minimal indivisible
+    //   unit.
+    uint64_t low = std::lcm(lhsStart, rhsStart);
+    uint64_t high = std::gcd(lhsEnd, rhsEnd);
+    if (high % low == 0) {
+      cutAt(low);
+      cutAt(high);
     }
-  };
+    // Step past whichever extent ends first, or both when they end together.
+    if (lhsEnd <= rhsEnd) {
+      lhsStart = lhsEnd;
+      ++lhsIdx;
+    }
+    if (rhsEnd <= lhsEnd) {
+      rhsStart = rhsEnd;
+      ++rhsIdx;
+    }
+  }
+  assert(lhsIdx == lhsExtents.size() && rhsIdx == rhsExtents.size() &&
+         "aligned factorings must have equal products");
+  return pieceExtents;
+}
 
-  assertValidExtents(lhsExtents);
-  assertValidExtents(rhsExtents);
-#endif
-
-  struct cursor {
-    size_t pos;         // current subfactor we are working on.
-    uint64_t subfactor; // extent already taken from the current factor
+// The extents of alignExtents' greedy pieces, major first, for extents all
+// > 1. A major-first scan takes the largest digit both sides share while no
+// stretch is open. Otherwise it closes the open stretch at the least common
+// multiple of its two sides when both next extents can supply it, and else
+// grows both sides by their next whole extent.
+static llvm::SmallVector<uint64_t>
+computeGreedyPieceExtents(ArrayRef<uint64_t> lhsExtents,
+                          ArrayRef<uint64_t> rhsExtents) {
+  // A position in one side's extents: the extent and how much of it is taken.
+  struct Cursor {
+    size_t idx = 0;
+    uint64_t taken = 1;
   };
-  cursor leftCursor = {0, 1};
-  cursor rightCursor = {0, 1};
-  // when we "take" a subfactor of given extent, this steps the cursor to
-  // the next
-  auto advanceCursor = [](cursor &c, ArrayRef<uint64_t> extents,
-                          uint64_t size) {
+  auto take = [](Cursor &cursor, ArrayRef<uint64_t> extents, uint64_t size) {
     if (size == 1)
       return;
-    c.subfactor *= size;
-    uint64_t factorSize = extents[c.pos];
-    assert(!(c.subfactor > factorSize) && "Subfactor exceeds factor size");
-    assert(factorSize % c.subfactor == 0 &&
-           "Subfactor does not divide factor size");
-    if (c.subfactor == factorSize) {
-      c.pos++;
-      c.subfactor = 1;
+    cursor.taken *= size;
+    assert(extents[cursor.idx] % cursor.taken == 0 &&
+           "a take must divide the extent's remainder");
+    if (cursor.taken == extents[cursor.idx]) {
+      ++cursor.idx;
+      cursor.taken = 1;
     }
   };
   // An exhausted side offers extent 1.
-  auto getNextExtent = [](cursor &c, ArrayRef<uint64_t> extents) -> uint64_t {
-    if (c.pos == extents.size())
-      return 1;
-    uint64_t factorSize = extents[c.pos];
-    uint64_t remaining = factorSize / c.subfactor;
-    assert(remaining > 1 && "Remaining extent must be greater than 1");
-    return remaining;
+  auto remaining = [](const Cursor &cursor, ArrayRef<uint64_t> extents) {
+    return cursor.idx == extents.size() ? uint64_t(1)
+                                        : extents[cursor.idx] / cursor.taken;
   };
 
-  uint64_t lhsResidual = 1;
-  uint64_t rhsResidual = 1;
-  // Runs until both sides are exhausted: growing an open residual can take
-  // one side's last factor while the other still owes the factor that closes
-  // it, as in 2*3*4 against 4*2*3.
-  while (leftCursor.pos < lhsExtents.size() ||
-         rightCursor.pos < rhsExtents.size()) {
-    uint64_t newRhs = getNextExtent(rightCursor, rhsExtents);
-    uint64_t newLhs = getNextExtent(leftCursor, lhsExtents);
-
-    if (lhsResidual == 1 && rhsResidual == 1) {
-      // No residual axis parts from previously,
-      // so we are aiming for the maximal one-to-one
-      // split
-      uint64_t common = std::gcd(newRhs * rhsResidual, newLhs * lhsResidual);
-      if (common != 1) {
-        splits.push_back(common);
-        advanceCursor(leftCursor, lhsExtents, common);
-        advanceCursor(rightCursor, rhsExtents, common);
-      } else {
-        lhsResidual = newLhs;
-        rhsResidual = newRhs;
-        advanceCursor(leftCursor, lhsExtents, newLhs);
-        advanceCursor(rightCursor, rhsExtents, newRhs);
+  llvm::SmallVector<uint64_t> pieceExtents;
+  Cursor lhs, rhs;
+  uint64_t lhsOpen = 1, rhsOpen = 1;
+  // Runs until both sides are exhausted: an open stretch can take one side's
+  // last extent while the other still owes the extent that closes it, as in
+  // 2*3*4 against 4*2*3.
+  while (lhs.idx < lhsExtents.size() || rhs.idx < rhsExtents.size()) {
+    uint64_t lhsNext = remaining(lhs, lhsExtents);
+    uint64_t rhsNext = remaining(rhs, rhsExtents);
+    if (lhsOpen == 1 && rhsOpen == 1) {
+      uint64_t shared = std::gcd(lhsNext, rhsNext);
+      if (shared != 1) {
+        pieceExtents.push_back(shared);
+        take(lhs, lhsExtents, shared);
+        take(rhs, rhsExtents, shared);
+        continue;
       }
     } else {
-      // residual axis parts from previously,
-      // so we are aiming for the smallest correct split
-      uint64_t lcm = std::lcm(rhsResidual, lhsResidual);
-      uint64_t needFromLhs = lcm / lhsResidual;
-      uint64_t needFromRhs = lcm / rhsResidual;
-      if (newLhs % needFromLhs == 0 && newRhs % needFromRhs == 0) {
-        splits.push_back(lcm);
-        lhsResidual = 1;
-        rhsResidual = 1;
-        advanceCursor(leftCursor, lhsExtents, needFromLhs);
-        advanceCursor(rightCursor, rhsExtents, needFromRhs);
-      } else {
-        // Still cannot find a factor, need to add whole axis
-        // and move on
-        lhsResidual *= newLhs;
-        rhsResidual *= newRhs;
-        advanceCursor(leftCursor, lhsExtents, newLhs);
-        advanceCursor(rightCursor, rhsExtents, newRhs);
+      uint64_t close = std::lcm(lhsOpen, rhsOpen);
+      if (lhsNext % (close / lhsOpen) == 0 &&
+          rhsNext % (close / rhsOpen) == 0) {
+        pieceExtents.push_back(close);
+        take(lhs, lhsExtents, close / lhsOpen);
+        take(rhs, rhsExtents, close / rhsOpen);
+        lhsOpen = rhsOpen = 1;
+        continue;
       }
     }
+    lhsOpen *= lhsNext;
+    rhsOpen *= rhsNext;
+    take(lhs, lhsExtents, lhsNext);
+    take(rhs, rhsExtents, rhsNext);
   }
-
-  assert(leftCursor.pos == lhsExtents.size() &&
-         "Left cursor did not reach end");
-  assert(rightCursor.pos == rhsExtents.size() &&
-         "Right cursor did not reach end");
-  assert(lhsResidual == 1 && "Left residual not fully reduced");
-  assert(rhsResidual == 1 && "Right residual not fully reduced");
-  return splits;
+  assert(lhsOpen == 1 && rhsOpen == 1 &&
+         "aligned factorings must have equal products");
+  return pieceExtents;
 }
 
 // One side of a split plan: for each cut, the slices of `extents` it covers.
@@ -790,7 +802,8 @@ uint64_t ExtentPiece::extent() const {
 }
 
 llvm::SmallVector<ExtentPiece> alignExtents(ArrayRef<uint64_t> lhs,
-                                            ArrayRef<uint64_t> rhs) {
+                                            ArrayRef<uint64_t> rhs,
+                                            Alignment alignment) {
   // The split plan works on extents > 1; slices index back into the inputs.
   auto withoutUnitExtents = [](ArrayRef<uint64_t> extents,
                                llvm::SmallVector<size_t> &indices) {
@@ -806,7 +819,10 @@ llvm::SmallVector<ExtentPiece> alignExtents(ArrayRef<uint64_t> lhs,
   llvm::SmallVector<size_t> lhsIndices, rhsIndices;
   llvm::SmallVector<uint64_t> lhsKept = withoutUnitExtents(lhs, lhsIndices);
   llvm::SmallVector<uint64_t> rhsKept = withoutUnitExtents(rhs, rhsIndices);
-  llvm::SmallVector<uint64_t> cuts = computeMappingSplits(lhsKept, rhsKept);
+  llvm::SmallVector<uint64_t> cuts =
+      alignment == Alignment::MinimalUnits
+          ? computePieceExtents(lhsKept, rhsKept)
+          : computeGreedyPieceExtents(lhsKept, rhsKept);
 
   auto sliceSide = [&](ArrayRef<uint64_t> kept, ArrayRef<size_t> indices) {
     auto slices = computeSplitExtentSlices(kept, cuts);
@@ -903,8 +919,8 @@ bool splitDivisibleMappings(
         return static_cast<uint64_t>(getFactorExtent(f));
       });
     };
-    llvm::SmallVector<ExtentPiece> pieces =
-        alignExtents(extentsOf(*g1_factors), extentsOf(*g2_factors));
+    llvm::SmallVector<ExtentPiece> pieces = alignExtents(
+        extentsOf(*g1_factors), extentsOf(*g2_factors), Alignment::Greedy);
     for (const ExtentPiece &piece : pieces)
       success = success && piece.aligned();
     // All lhs groups are built before any rhs group.
@@ -1472,10 +1488,11 @@ FailureOr<bool> cutGroupAt(const CommonAtoms &atoms,
 // The pieces of `pair` over its sides' atoms at the fixpoint, where every
 // piece border is already an atom border on both sides.
 PairAtomPieces pairPiecesAtFixpoint(const CommonAtoms &atoms,
-                                    const AtomFactorPair &pair) {
+                                    const AtomFactorPair &pair,
+                                    Alignment alignment) {
   auto lhsExtents = atoms.extentsOf(pair.lhs);
   auto rhsExtents = atoms.extentsOf(pair.rhs);
-  PairAtomPieces pieces = alignExtents(lhsExtents, rhsExtents);
+  PairAtomPieces pieces = alignExtents(lhsExtents, rhsExtents, alignment);
 #ifndef NDEBUG
   auto wholeAtoms = [](ArrayRef<SplitExtentSlice> slices,
                        ArrayRef<uint64_t> extents) {
@@ -1489,6 +1506,52 @@ PairAtomPieces pairPiecesAtFixpoint(const CommonAtoms &atoms,
            "a piece border is not an atom border at the fixpoint");
 #endif
   return pieces;
+}
+
+// computeCommonAtomsAndMappingSplits from the factors' own `cuts`, which
+// nest, with pieces aligned by `alignment`. Fails only where piece borders
+// can't be cut on some axis at positions that nest.
+FailureOr<CommonAtoms>
+commonAtomsAtFixpoint(ArrayRef<uint64_t> axisExtents, AxisCuts cuts,
+                      ArrayRef<AtomFactorPair> pairs,
+                      llvm::SmallVector<PairAtomPieces> *pairPieces,
+                      Alignment alignment) {
+  while (true) {
+    FailureOr<CommonAtoms> atoms = applyCuts(axisExtents, cuts);
+    if (failed(atoms))
+      return failure();
+    bool changed = false;
+    for (const auto &[lhs, rhs] : pairs) {
+      auto lhsExtents = atoms->extentsOf(lhs);
+      auto rhsExtents = atoms->extentsOf(rhs);
+      if (lhsExtents == rhsExtents)
+        continue;
+      assert(llvm::product_of(lhsExtents) == llvm::product_of(rhsExtents) &&
+             "a pair's sides must have equal extent products");
+      // The pieces of the pair's index space that both sides must break at.
+      // Their borders, as strides, are where each side needs a cut. Nothing
+      // is cut inside a piece, so once every border is an atom border the
+      // pair adds no cuts even if a piece is indivisible.
+      auto pieceExtents = llvm::map_to_vector(
+          alignExtents(lhsExtents, rhsExtents, alignment),
+          [](const ExtentPiece &piece) { return piece.extent(); });
+      llvm::SmallVector<uint64_t> bounds = digitStrides(pieceExtents);
+      for (const AtomFactorGroup *group : {&lhs, &rhs}) {
+        FailureOr<bool> groupAdded = cutGroupAt(*atoms, *group, bounds, cuts);
+        if (failed(groupAdded))
+          return failure();
+        changed |= *groupAdded;
+      }
+    }
+    if (changed)
+      continue;
+    if (pairPieces) {
+      pairPieces->clear();
+      for (const AtomFactorPair &pair : pairs)
+        pairPieces->push_back(pairPiecesAtFixpoint(*atoms, pair, alignment));
+    }
+    return atoms;
+  }
 }
 } // namespace
 
@@ -1511,43 +1574,29 @@ FailureOr<CommonAtoms> computeCommonAtomsAndMappingSplits(
     for (const AtomFactorGroup *group : {&lhs, &rhs})
       for (const AtomFactor &factor : *group)
         addFactorCuts(cuts, factor);
+  // These failures don't depend on how the pairs are aligned.
+  auto extentProduct = [](const AtomFactorGroup &group) {
+    uint64_t product = 1;
+    for (const AtomFactor &factor : group)
+      product *= factor.extent;
+    return product;
+  };
+  if (failed(applyCuts(axisExtents, cuts)) ||
+      llvm::any_of(pairs, [&](const AtomFactorPair &pair) {
+        return extentProduct(pair.lhs) != extentProduct(pair.rhs);
+      }))
+    return failure();
 
-  while (true) {
-    FailureOr<CommonAtoms> atoms = applyCuts(axisExtents, cuts);
-    if (failed(atoms))
-      return failure();
-    bool changed = false;
-    for (const auto &[lhs, rhs] : pairs) {
-      auto lhsExtents = atoms->extentsOf(lhs);
-      auto rhsExtents = atoms->extentsOf(rhs);
-      if (lhsExtents == rhsExtents)
-        continue;
-      if (llvm::product_of(lhsExtents) != llvm::product_of(rhsExtents))
-        return failure();
-      // The pieces of the pair's index space that both sides must break at.
-      // Their borders, as strides, are where each side needs a cut. Nothing
-      // is cut inside a piece, so once every border is an atom border the
-      // pair adds no cuts even if a piece is indivisible.
-      auto pieceExtents = llvm::map_to_vector(
-          alignExtents(lhsExtents, rhsExtents),
-          [](const ExtentPiece &piece) { return piece.extent(); });
-      llvm::SmallVector<uint64_t> bounds = digitStrides(pieceExtents);
-      for (const AtomFactorGroup *group : {&lhs, &rhs}) {
-        FailureOr<bool> groupAdded = cutGroupAt(*atoms, *group, bounds, cuts);
-        if (failed(groupAdded))
-          return failure();
-        changed |= *groupAdded;
-      }
-    }
-    if (changed)
-      continue;
-    if (pairPieces) {
-      pairPieces->clear();
-      for (const AtomFactorPair &pair : pairs)
-        pairPieces->push_back(pairPiecesAtFixpoint(*atoms, pair));
-    }
+  // Minimal units can cut one axis at borders that don't nest, as the pair
+  // [M6, a2, b4] -> [c2, d4, M6] cuts M at stride 3 on the lhs and at stride
+  // 2 on the rhs. Greedy pieces are unions of minimal ones and need fewer
+  // cuts, so they are tried for every pair when minimal units fail.
+  FailureOr<CommonAtoms> atoms = commonAtomsAtFixpoint(
+      axisExtents, cuts, pairs, pairPieces, Alignment::MinimalUnits);
+  if (succeeded(atoms))
     return atoms;
-  }
+  return commonAtomsAtFixpoint(axisExtents, std::move(cuts), pairs, pairPieces,
+                               Alignment::Greedy);
 }
 
 FailureOr<CollectedAtoms> collectAtoms(ArrayRef<ValueRange> factorLists) {

@@ -321,25 +321,43 @@ struct ExtentPiece {
   uint64_t extent() const;
 };
 
+// Where alignExtents ends an indivisible unit. Aligned pieces are kept whole
+// under both: 4 against 4 is one aligned 4.
+enum class Alignment {
+  // At the first position after its start that both sides can cut at, so
+  // each indivisible unit is minimal.
+  MinimalUnits,
+  // Once both sides' next whole extents can close it, so a unit may take in
+  // digits the sides share after it: 3*8 against 2*2*6 is one indivisible 24.
+  // Its pieces are unions of MinimalUnits' and need fewer cuts. A caller that
+  // sees every cut on an axis falls back to it when minimal units cut one axis
+  // at borders that don't nest.
+  Greedy,
+};
+
 // Aligns two factorings (extents major-first, equal products) of one index
-// space, major-first:
-// - borders where one side's divides the other's become piece boundaries;
-// - pieces are otherwise as coarse as possible (maximal one-to-one);
-// - a stretch between incompatible borders is one indivisible piece, as
-//   2*3 against 3*2.
+// space into pieces, major-first. Each piece is
+// - aligned: one digit of both sides, as coarse as it can be; or
+// - an indivisible unit: a stretch with no position inside it that both
+//   sides can cut at, as 2*3 against 3*2.
+// Under Alignment::MinimalUnits 3*8 against 2*2*6 is an indivisible 12 (3*4
+// against 2*2*3) and then an aligned 2.
 // Extent-1 entries cover no digits and appear in no piece.
-llvm::SmallVector<ExtentPiece> alignExtents(llvm::ArrayRef<uint64_t> lhs,
-                                            llvm::ArrayRef<uint64_t> rhs);
+llvm::SmallVector<ExtentPiece>
+alignExtents(llvm::ArrayRef<uint64_t> lhs, llvm::ArrayRef<uint64_t> rhs,
+             Alignment alignment = Alignment::MinimalUnits);
 
 // The stride of each digit of a major-first factoring: the product of the
 // extents minor to it.
 llvm::SmallVector<uint64_t> digitStrides(llvm::ArrayRef<uint64_t> extents);
 
 // Splits each lhs/rhs factor-group mapping pair into maximal one-to-one
-// submappings where possible, and minimal indivisible units where not possible.
-// The outputs are always populated with the computed split mapping. The return
-// value is true only if every produced mapping pair is fully atomic on both
-// sides.
+// submappings where possible, and indivisible units where not possible
+// (alignExtents with Alignment::Greedy). The map alone doesn't show the cuts
+// the mesh and reduction groups make, so minimal units could lock in cuts that
+// collective atomization later can't nest with them. The outputs are always
+// populated with the computed split mapping. The return value is true only if
+// every produced mapping pair is fully atomic on both sides.
 bool splitDivisibleMappings(
     llvm::ArrayRef<::mlir::TypedValue<FactorGroupType>> lhs,
     llvm::ArrayRef<::mlir::TypedValue<FactorGroupType>> rhs,
@@ -511,11 +529,12 @@ inline bool hasIndivisiblePiece(llvm::ArrayRef<PairAtomPieces> pairPieces) {
 //
 // The two requirements interact, since cutting an atom to line up one pair
 // can break another pair or force more cuts elsewhere. Cuts are only ever
-// added, so this iterates to the coarsest basis satisfying both. Fails when
-// that basis does not exist: the cuts on some axis do not nest, or a pair's
-// sides have unequal extent products or can't be cut to match. When
-// `pairPieces` is given it receives every pair's pieces at the fixpoint, in
-// pair order.
+// added, so this iterates to the coarsest basis satisfying both. The pieces
+// are aligned with Alignment::MinimalUnits, or, when their cuts on some axis
+// don't nest, with Alignment::Greedy for every pair. Fails when the factors'
+// own cuts on some axis do not nest, when a pair's sides have unequal extent
+// products, or when neither alignment's cuts nest. When `pairPieces` is given
+// it receives every pair's pieces at the fixpoint, in pair order.
 ::mlir::FailureOr<CommonAtoms> computeCommonAtomsAndMappingSplits(
     llvm::ArrayRef<uint64_t> axisExtents, llvm::ArrayRef<AtomFactorPair> pairs,
     llvm::ArrayRef<AtomFactor> otherFactors = {},

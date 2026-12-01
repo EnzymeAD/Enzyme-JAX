@@ -445,6 +445,12 @@ void pairTiedDigits(const GeneralPlan &plan,
 // dimensions in order, any other term's aligned dimensions
 // (alignedDimensionsOf). Two aligned dimensions join their digits where
 // alignExtents cuts them one to one.
+//
+// Known limit: this reads Alignment::MinimalUnits, while collective
+// atomization falls back to Alignment::Greedy for a collective whose minimal
+// units cut a mesh axis at borders that don't nest. The lineage can then join
+// a digit that the emitted collective keeps inside an indivisible piece, so
+// the search prices that digit as free when it isn't. The IR stays correct.
 SmallVector<PlanDigit> readLineage(const GeneralPlan &plan) {
   const PlanDigits &digits = plan.digits;
   DisjointSets lineage(digits.extents.size());

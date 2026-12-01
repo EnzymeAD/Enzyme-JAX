@@ -100,6 +100,36 @@ TEST(AlignExtentsTest, IndivisibleStretch) {
   EXPECT_EQ(alignedFlags(mixed), (std::vector<bool>{false, true}));
 }
 
+// An indivisible unit ends at the first position both sides can cut at, so a
+// digit the sides share after it stays an aligned piece: 3*8 against 2*2*6 is
+// 3*4 against 2*2*3, then a shared 2.
+TEST(AlignExtentsTest, IndivisibleUnitIsMinimal) {
+  auto pieces = alignExtents(Extents{3, 8}, Extents{2, 2, 6});
+  EXPECT_EQ(pieceExtents(pieces), (Extents{12, 2}));
+  EXPECT_EQ(alignedFlags(pieces), (std::vector<bool>{false, true}));
+  EXPECT_EQ(sliceList(pieces[0].lhs), (SliceList{{0, 3, 1}, {1, 4, 2}}));
+  EXPECT_EQ(sliceList(pieces[0].rhs),
+            (SliceList{{0, 2, 1}, {1, 2, 1}, {2, 3, 2}}));
+  EXPECT_EQ(sliceList(pieces[1].lhs), (SliceList{{1, 2, 1}}));
+  EXPECT_EQ(sliceList(pieces[1].rhs), (SliceList{{2, 2, 1}}));
+
+  // The same with a shared 4, and with a unit whose rhs 6 is cut as 3*2:
+  // 9*2 against 2*3*3, then a shared 2.
+  EXPECT_EQ(pieceExtents(alignExtents(Extents{4, 12}, Extents{3, 2, 8})),
+            (Extents{12, 4}));
+  EXPECT_EQ(pieceExtents(alignExtents(Extents{9, 4}, Extents{2, 3, 6})),
+            (Extents{18, 2}));
+
+  // Shared digits on both sides of a unit, and two shared digits in a row that
+  // lie in different rhs extents.
+  auto between = alignExtents(Extents{2, 4, 6}, Extents{6, 2, 4});
+  EXPECT_EQ(pieceExtents(between), (Extents{2, 12, 2}));
+  EXPECT_EQ(alignedFlags(between), (std::vector<bool>{true, false, true}));
+  auto trailing = alignExtents(Extents{2, 2, 12}, Extents{3, 8, 2});
+  EXPECT_EQ(pieceExtents(trailing), (Extents{12, 2, 2}));
+  EXPECT_EQ(alignedFlags(trailing), (std::vector<bool>{false, true, true}));
+}
+
 // Empty factorings have nothing to align.
 TEST(AlignExtentsTest, Empty) {
   EXPECT_TRUE(alignExtents(Extents{}, Extents{}).empty());

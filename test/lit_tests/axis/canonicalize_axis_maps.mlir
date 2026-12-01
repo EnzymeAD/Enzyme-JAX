@@ -286,3 +286,74 @@ module @map_2_2_2_3_to_3_8 {
   %h = distributed.Collective %input : tensor<24xf32> on %mesh_empty : !axis.factor_group<1> to tensor<24xf32> on %mesh_empty : !axis.factor_group<1> reduces () maps %m : !axis.map
   %v = distributed.Await %h : !distributed.asynch_handle<tensor<24xf32>> -> tensor<24xf32>
 }
+
+// -----
+
+// The 6-device axis M on both sides of a pair, [M6, a2, b4] -> [c2, d4, M6].
+// The map is split into its greedy pieces, 2 | 24. Minimal units (2 | 12 | 2)
+// would cut M at stride 3 on the lhs and at stride 2 on the rhs, which don't
+// nest.
+// CHECK-LABEL: module @map_shared_axis_greedy
+// CHECK: %[[L0:.*]] = axis.product ({{.*}} : !axis.axis_factor<!distributed.physical_comm_axis<6, 1>, 2, 3>)
+// CHECK: %[[L1:.*]] = axis.product ({{.*}} : !axis.axis_factor<!distributed.physical_comm_axis<6, 1>, 3, 1>, {{.*}}, {{.*}})
+// CHECK: %[[R0:.*]] = axis.product ({{.*}} : !axis.axis_factor<!axis.shape_axis<tensor<4x2xf32>, 1>, 2, 1>)
+// CHECK: %[[R1:.*]] = axis.product ({{.*}}, {{.*}} : !axis.axis_factor<!distributed.physical_comm_axis<6, 1>, 6, 1>)
+// CHECK: %[[MAP:.*]] = axis.map %[[L0]], %[[L1]] to %[[R0]], %[[R1]] : [!axis.factor_group<2>, !axis.factor_group<24>] [!axis.factor_group<2>, !axis.factor_group<24>]
+// CHECK: maps %[[MAP]] : !axis.map
+module @map_shared_axis_greedy {
+  distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<6, 1>]
+  func.func @main() { return }
+  %p = distributed.GetPhysicalMeshAxes @mesh : !distributed.physical_comm_axis<6, 1>
+  %p6 = axis.factor %p : !distributed.physical_comm_axis<6, 1> <6, 1>
+  %mesh = axis.product (%p6 : !axis.axis_factor<!distributed.physical_comm_axis<6, 1>, 6, 1>)
+  %in0 = axis.getaxis tensor<2x4xf32> 0
+  %in1 = axis.getaxis tensor<2x4xf32> 1
+  %a = axis.factor %in0 : !axis.shape_axis<tensor<2x4xf32>, 0> <2, 1>
+  %b = axis.factor %in1 : !axis.shape_axis<tensor<2x4xf32>, 1> <4, 1>
+  %lhs = axis.product (%p6 : !axis.axis_factor<!distributed.physical_comm_axis<6, 1>, 6, 1>, %a : !axis.axis_factor<!axis.shape_axis<tensor<2x4xf32>, 0>, 2, 1>, %b : !axis.axis_factor<!axis.shape_axis<tensor<2x4xf32>, 1>, 4, 1>)
+  %out0 = axis.getaxis tensor<4x2xf32> 0
+  %out1 = axis.getaxis tensor<4x2xf32> 1
+  %d = axis.factor %out0 : !axis.shape_axis<tensor<4x2xf32>, 0> <4, 1>
+  %c = axis.factor %out1 : !axis.shape_axis<tensor<4x2xf32>, 1> <2, 1>
+  %rhs = axis.product (%c : !axis.axis_factor<!axis.shape_axis<tensor<4x2xf32>, 1>, 2, 1>, %d : !axis.axis_factor<!axis.shape_axis<tensor<4x2xf32>, 0>, 4, 1>, %p6 : !axis.axis_factor<!distributed.physical_comm_axis<6, 1>, 6, 1>)
+  %map = axis.map %lhs to %rhs : [!axis.factor_group<48>] [!axis.factor_group<48>]
+  %local = tensor.empty() : tensor<2x4xf32>
+  %h = distributed.Collective %local : tensor<2x4xf32> on %mesh : !axis.factor_group<6> to tensor<4x2xf32> on %mesh : !axis.factor_group<6> reduces () maps %map : !axis.map
+  %v = distributed.Await %h : !distributed.asynch_handle<tensor<4x2xf32>> -> tensor<4x2xf32>
+}
+
+// -----
+
+// The pair [a3, M12] -> [b2, c2, d9] stays one indivisible 36. Its minimal
+// units (12 | 3) would cut the 12-device axis M at stride 3, which doesn't nest
+// with the cut at stride 4 that the collective's mesh group makes and the map
+// doesn't show.
+// CHECK-LABEL: module @map_mesh_cut_elsewhere_greedy
+// CHECK: axis.map {{.*}} : [!axis.factor_group<36>, {{.*}}] [!axis.factor_group<36>, {{.*}}]
+module @map_mesh_cut_elsewhere_greedy {
+  distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<12, 1>]
+  func.func @main() { return }
+  %p = distributed.GetPhysicalMeshAxes @mesh : !distributed.physical_comm_axis<12, 1>
+  %p12 = axis.factor %p : !distributed.physical_comm_axis<12, 1> <12, 1>
+  %p3 = axis.factor %p : !distributed.physical_comm_axis<12, 1> <3, 4>
+  %p4 = axis.factor %p : !distributed.physical_comm_axis<12, 1> <4, 1>
+  %mesh = axis.product (%p3 : !axis.axis_factor<!distributed.physical_comm_axis<12, 1>, 3, 4>, %p4 : !axis.axis_factor<!distributed.physical_comm_axis<12, 1>, 4, 1>)
+  %in0 = axis.getaxis tensor<3x12xf32> 0
+  %in1 = axis.getaxis tensor<3x12xf32> 1
+  %e = axis.factor %in1 : !axis.shape_axis<tensor<3x12xf32>, 1> <12, 1>
+  %a = axis.factor %in0 : !axis.shape_axis<tensor<3x12xf32>, 0> <3, 1>
+  %lhs = axis.product (%a : !axis.axis_factor<!axis.shape_axis<tensor<3x12xf32>, 0>, 3, 1>, %p12 : !axis.axis_factor<!distributed.physical_comm_axis<12, 1>, 12, 1>)
+  %out0 = axis.getaxis tensor<2x2x9xf32> 0
+  %out1 = axis.getaxis tensor<2x2x9xf32> 1
+  %out2 = axis.getaxis tensor<2x2x9xf32> 2
+  %b = axis.factor %out0 : !axis.shape_axis<tensor<2x2x9xf32>, 0> <2, 1>
+  %c = axis.factor %out1 : !axis.shape_axis<tensor<2x2x9xf32>, 1> <2, 1>
+  %d = axis.factor %out2 : !axis.shape_axis<tensor<2x2x9xf32>, 2> <9, 1>
+  %rhs = axis.product (%b : !axis.axis_factor<!axis.shape_axis<tensor<2x2x9xf32>, 0>, 2, 1>, %c : !axis.axis_factor<!axis.shape_axis<tensor<2x2x9xf32>, 1>, 2, 1>, %d : !axis.axis_factor<!axis.shape_axis<tensor<2x2x9xf32>, 2>, 9, 1>)
+  %lhs1 = axis.product (%e : !axis.axis_factor<!axis.shape_axis<tensor<3x12xf32>, 1>, 12, 1>)
+  %rhs1 = axis.product (%p12 : !axis.axis_factor<!distributed.physical_comm_axis<12, 1>, 12, 1>)
+  %map = axis.map %lhs, %lhs1 to %rhs, %rhs1 : [!axis.factor_group<36>, !axis.factor_group<12>] [!axis.factor_group<36>, !axis.factor_group<12>]
+  %local = tensor.empty() : tensor<3x12xf32>
+  %h = distributed.Collective %local : tensor<3x12xf32> on %mesh : !axis.factor_group<12> to tensor<2x2x9xf32> on %mesh : !axis.factor_group<12> reduces () maps %map : !axis.map
+  %v = distributed.Await %h : !distributed.asynch_handle<tensor<2x2x9xf32>> -> tensor<2x2x9xf32>
+}

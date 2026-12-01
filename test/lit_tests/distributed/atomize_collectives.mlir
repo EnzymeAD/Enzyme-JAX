@@ -442,17 +442,21 @@ module @whole_local_digit {
 
 // -----
 
-// Local digits (2,3,48) with minor-first strides 1/2/6 do not chain, so in1 and out0 keep three atoms and the pair against 16*18 has indivisible pieces.
+// Local digits (2,3,48) do not chain, so in1 and out0 keep their three digits
+// and the pair against 16*18 has indivisible pieces, each followed by an
+// aligned minor 6.
 // CHECK-LABEL: module @no_merge_unchained_run
 // REMARK: remark: mesh0: 2, 4, 2
-// REMARK-NEXT: in0: 18
-// REMARK-NEXT: in1: 48, 3, 2
-// REMARK-NEXT: out0: 48, 3, 2
-// REMARK-NEXT: out1: 18
-// REMARK-NEXT: pair0: mesh0.0 -> out0.2
-// REMARK-NEXT: pair1: mesh0.1, mesh0.2, in0.0 -> out0.1, out0.0
-// REMARK-NEXT: pair2: in1.2 -> mesh0.0
-// REMARK-NEXT: pair3: in1.1, in1.0 -> mesh0.1, mesh0.2, out1.0
+// REMARK-NEXT: in0: 3, 6
+// REMARK-NEXT: in1: 8, 6, 3, 2
+// REMARK-NEXT: out0: 8, 6, 3, 2
+// REMARK-NEXT: out1: 3, 6
+// REMARK-NEXT: pair0: mesh0.0 -> out0.3
+// REMARK-NEXT: pair1: mesh0.1, mesh0.2, in0.0 -> out0.2, out0.0
+// REMARK-NEXT: pair2: in0.1 -> out0.1
+// REMARK-NEXT: pair3: in1.3 -> mesh0.0
+// REMARK-NEXT: pair4: in1.2, in1.0 -> mesh0.1, mesh0.2, out1.0
+// REMARK-NEXT: pair5: in1.1 -> out1.1
 module @no_merge_unchained_run {
   distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<16, 1>]
   func.func @main() { return }
@@ -630,23 +634,29 @@ module @merge_only_chained_part_of_side {
 
 // -----
 
-// A mesh digit of 4 against local digits of 3 gives two indivisible 144-pieces, each kept whole, while the mesh axis keeps atoms 2, 4, 2.
+// A mesh digit of 4 against local digits of 3 gives two indivisible 12-pieces,
+// each kept whole and followed by an aligned minor 12, while the mesh axis
+// keeps atoms 2, 4, 2.
 // CHECK-LABEL: module @piece_mesh_digit_between_local_digits
-// CHECK-DAG: %[[MAP:[0-9]+]] = axis.map %[[L0:[0-9]+]], %[[L1:[0-9]+]], %[[L2:[0-9]+]], %[[L3:[0-9]+]] to %[[R0:[0-9]+]], %[[R1:[0-9]+]], %[[R2:[0-9]+]], %[[R3:[0-9]+]] : [!axis.factor_group<2>, !axis.factor_group<144>, !axis.factor_group<2>, !axis.factor_group<144>] [!axis.factor_group<2>, !axis.factor_group<144>, !axis.factor_group<2>, !axis.factor_group<144>]
-// CHECK-DAG: %[[L1]] = axis.product (%{{[0-9]+}} : !axis.axis_factor<!distributed.physical_comm_axis<16, 1>, 4, 2>, %{{[0-9]+}} : !axis.axis_factor<!axis.shape_axis<tensor<36x144xf32>, 0>, 36, 1>)
-// CHECK-DAG: %[[R1]] = axis.product (%{{[0-9]+}} : !axis.axis_factor<!axis.shape_axis<tensor<144x36xf32>, 0>, 3, 24>, %{{[0-9]+}} : !axis.axis_factor<!distributed.physical_comm_axis<16, 1>, 2, 1>, %{{[0-9]+}} : !axis.axis_factor<!axis.shape_axis<tensor<144x36xf32>, 0>, 24, 1>)
-// CHECK-DAG: %[[L3]] = axis.product (%{{[0-9]+}} : !axis.axis_factor<!axis.shape_axis<tensor<36x144xf32>, 1>, 3, 24>, %{{[0-9]+}} : !axis.axis_factor<!distributed.physical_comm_axis<16, 1>, 2, 1>, %{{[0-9]+}} : !axis.axis_factor<!axis.shape_axis<tensor<36x144xf32>, 1>, 24, 1>)
-// CHECK-DAG: %[[R3]] = axis.product (%{{[0-9]+}} : !axis.axis_factor<!distributed.physical_comm_axis<16, 1>, 4, 2>, %{{[0-9]+}} : !axis.axis_factor<!axis.shape_axis<tensor<144x36xf32>, 1>, 36, 1>)
+// CHECK-DAG: %[[MAP:[0-9]+]] = axis.map %[[L0:[0-9]+]], %[[L1:[0-9]+]], %[[L2:[0-9]+]], %[[L3:[0-9]+]], %[[L4:[0-9]+]], %[[L5:[0-9]+]] to %[[R0:[0-9]+]], %[[R1:[0-9]+]], %[[R2:[0-9]+]], %[[R3:[0-9]+]], %[[R4:[0-9]+]], %[[R5:[0-9]+]] : [!axis.factor_group<2>, !axis.factor_group<12>, !axis.factor_group<12>, !axis.factor_group<2>, !axis.factor_group<12>, !axis.factor_group<12>] [!axis.factor_group<2>, !axis.factor_group<12>, !axis.factor_group<12>, !axis.factor_group<2>, !axis.factor_group<12>, !axis.factor_group<12>]
+// CHECK-DAG: %[[L1]] = axis.product (%{{[0-9]+}} : !axis.axis_factor<!distributed.physical_comm_axis<16, 1>, 4, 2>, %{{[0-9]+}} : !axis.axis_factor<!axis.shape_axis<tensor<36x144xf32>, 0>, 3, 12>)
+// CHECK-DAG: %[[R1]] = axis.product (%{{[0-9]+}} : !axis.axis_factor<!axis.shape_axis<tensor<144x36xf32>, 0>, 3, 24>, %{{[0-9]+}} : !axis.axis_factor<!distributed.physical_comm_axis<16, 1>, 2, 1>, %{{[0-9]+}} : !axis.axis_factor<!axis.shape_axis<tensor<144x36xf32>, 0>, 2, 12>)
+// CHECK-DAG: %[[L2]] = axis.product (%{{[0-9]+}} : !axis.axis_factor<!axis.shape_axis<tensor<36x144xf32>, 0>, 12, 1>)
+// CHECK-DAG: %[[R2]] = axis.product (%{{[0-9]+}} : !axis.axis_factor<!axis.shape_axis<tensor<144x36xf32>, 0>, 12, 1>)
+// CHECK-DAG: %[[L4]] = axis.product (%{{[0-9]+}} : !axis.axis_factor<!axis.shape_axis<tensor<36x144xf32>, 1>, 3, 24>, %{{[0-9]+}} : !axis.axis_factor<!distributed.physical_comm_axis<16, 1>, 2, 1>, %{{[0-9]+}} : !axis.axis_factor<!axis.shape_axis<tensor<36x144xf32>, 1>, 2, 12>)
+// CHECK-DAG: %[[R4]] = axis.product (%{{[0-9]+}} : !axis.axis_factor<!distributed.physical_comm_axis<16, 1>, 4, 2>, %{{[0-9]+}} : !axis.axis_factor<!axis.shape_axis<tensor<144x36xf32>, 1>, 3, 12>)
 // CHECK-DAG: distributed.Collective %{{[0-9]+}} : tensor<36x144xf32> on %{{[0-9]+}} : <16> to tensor<144x36xf32> on %{{[0-9]+}} : <16> reduces () maps %[[MAP]] : !axis.map
 // REMARK: remark: mesh0: 2, 4, 2
-// REMARK-NEXT: in0: 36
-// REMARK-NEXT: in1: 2, 3, 24
-// REMARK-NEXT: out0: 2, 3, 24
-// REMARK-NEXT: out1: 36
+// REMARK-NEXT: in0: 3, 12
+// REMARK-NEXT: in1: 2, 3, 2, 12
+// REMARK-NEXT: out0: 2, 3, 2, 12
+// REMARK-NEXT: out1: 3, 12
 // REMARK-NEXT: pair0: mesh0.0 -> out0.0
 // REMARK-NEXT: pair1: mesh0.1, in0.0 -> out0.1, mesh0.2, out0.2
-// REMARK-NEXT: pair2: in1.0 -> mesh0.0
-// REMARK-NEXT: pair3: in1.1, mesh0.2, in1.2 -> mesh0.1, out1.0
+// REMARK-NEXT: pair2: in0.1 -> out0.3
+// REMARK-NEXT: pair3: in1.0 -> mesh0.0
+// REMARK-NEXT: pair4: in1.1, mesh0.2, in1.2 -> mesh0.1, out1.0
+// REMARK-NEXT: pair5: in1.3 -> out1.1
 module @piece_mesh_digit_between_local_digits {
   distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<16, 1>]
   func.func @main() { return }
@@ -719,4 +729,40 @@ module @cuts_do_not_nest {
   %local = tensor.empty() : tensor<1xf32>
   %h = distributed.Collective %local : tensor<1xf32> on %mesh : !axis.factor_group<6> to tensor<3xf32> on %mesh : !axis.factor_group<6> reduces () maps %map : !axis.map
   %v = distributed.Await %h : !distributed.asynch_handle<tensor<3xf32>> -> tensor<3xf32>
+}
+
+// -----
+
+// One 6-device axis M on both sides of a pair, [M6, a2, b4] -> [c2, d4, M6].
+// Minimal units (2 | 12 | 2) would cut M at stride 3 on the lhs and at
+// stride 2 on the rhs, which don't nest, so the pair is cut into its greedy
+// pieces (2 | 24) and M keeps atoms 2, 3.
+// CHECK-LABEL: module @greedy_pieces_when_minimal_units_do_not_nest
+// REMARK: remark: mesh0: 2, 3
+// REMARK-NEXT: in0: 2
+// REMARK-NEXT: in1: 4
+// REMARK-NEXT: out0: 4
+// REMARK-NEXT: out1: 2
+// REMARK-NEXT: pair0: mesh0.0 -> out1.0
+// REMARK-NEXT: pair1: mesh0.1, in0.0, in1.0 -> out0.0, mesh0.0, mesh0.1
+module @greedy_pieces_when_minimal_units_do_not_nest {
+  distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<6, 1>]
+  func.func @main() { return }
+  %p = distributed.GetPhysicalMeshAxes @mesh : !distributed.physical_comm_axis<6, 1>
+  %p6 = axis.factor %p : !distributed.physical_comm_axis<6, 1> <6, 1>
+  %mesh = axis.product (%p6 : !axis.axis_factor<!distributed.physical_comm_axis<6, 1>, 6, 1>)
+  %in0 = axis.getaxis tensor<2x4xf32> 0
+  %in1 = axis.getaxis tensor<2x4xf32> 1
+  %a = axis.factor %in0 : !axis.shape_axis<tensor<2x4xf32>, 0> <2, 1>
+  %b = axis.factor %in1 : !axis.shape_axis<tensor<2x4xf32>, 1> <4, 1>
+  %lhs = axis.product (%p6 : !axis.axis_factor<!distributed.physical_comm_axis<6, 1>, 6, 1>, %a : !axis.axis_factor<!axis.shape_axis<tensor<2x4xf32>, 0>, 2, 1>, %b : !axis.axis_factor<!axis.shape_axis<tensor<2x4xf32>, 1>, 4, 1>)
+  %out0 = axis.getaxis tensor<4x2xf32> 0
+  %out1 = axis.getaxis tensor<4x2xf32> 1
+  %d = axis.factor %out0 : !axis.shape_axis<tensor<4x2xf32>, 0> <4, 1>
+  %c = axis.factor %out1 : !axis.shape_axis<tensor<4x2xf32>, 1> <2, 1>
+  %rhs = axis.product (%c : !axis.axis_factor<!axis.shape_axis<tensor<4x2xf32>, 1>, 2, 1>, %d : !axis.axis_factor<!axis.shape_axis<tensor<4x2xf32>, 0>, 4, 1>, %p6 : !axis.axis_factor<!distributed.physical_comm_axis<6, 1>, 6, 1>)
+  %map = axis.map %lhs to %rhs : [!axis.factor_group<48>] [!axis.factor_group<48>]
+  %local = tensor.empty() : tensor<2x4xf32>
+  %h = distributed.Collective %local : tensor<2x4xf32> on %mesh : !axis.factor_group<6> to tensor<4x2xf32> on %mesh : !axis.factor_group<6> reduces () maps %map : !axis.map
+  %v = distributed.Await %h : !distributed.asynch_handle<tensor<4x2xf32>> -> tensor<4x2xf32>
 }

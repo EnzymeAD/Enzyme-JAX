@@ -500,18 +500,27 @@ module @indivisible_piece {
 
 // -----
 
-// A mesh digit of 4 between local digits of 3 forms two indivisible pieces of extent 144, and its in and out roles name different pieces. The tile-to-tile atom keeps its own unit; each piece's input mesh digit is gathered next to the piece's local digit (mesh0.1 before in0.0, mesh0.2 between in1.1 and in1.2), which relabels the piece, and each output mesh digit's slice waits for the gather of its piece's input mesh digit. With grouped steps (the default) all three mesh digits, the tile-to-tile one included, are one all-gather over the axis followed by three slices (15221 against 22110 for an all-to-all, two gathers and two slices).
+// A mesh digit of 4 between local digits of 3 forms two indivisible pieces of
+// extent 12 (4*3 against 3*2*2), each followed by a shared minor 12.
+// - The in and out roles of the mesh digit name different pieces.
+// - The tile-to-tile atom keeps its own unit.
+// - Each piece's input mesh digit is gathered next to the piece's local digit
+//   (mesh0.1 before in0.0, mesh0.2 between in1.1 and in1.2), which relabels
+//   the piece; each output mesh digit's slice waits for that gather.
+// - With grouped steps (the default) all three mesh digits, the tile-to-tile
+//   one included, are one all-gather over the axis followed by three slices
+//   (15221 against 22110 for an all-to-all, two gathers and two slices).
 // CHECK: mesh0.0: extent 2 stride 8 in tile(out0.0) out tile(in1.0) => tile-to-tile
 // CHECK-NEXT: mesh0.1: extent 4 stride 2 in piece(0)[0] out piece(1)[0] => piece
 // CHECK-NEXT: mesh0.2: extent 2 stride 1 in piece(1)[1] out piece(0)[1] => piece
-// CHECK: piece0: extent 144 lhs mesh0.1, in0.0 rhs out0.1, mesh0.2, out0.2
-// CHECK-NEXT: piece1: extent 144 lhs in1.1, mesh0.2, in1.2 rhs mesh0.1, out1.0
-// CHAIN: piece1: extent 144 lhs in1.1, mesh0.2, in1.2 rhs mesh0.1, out1.0
+// CHECK: piece0: extent 12 lhs mesh0.1, in0.0 rhs out0.1, mesh0.2, out0.2
+// CHECK-NEXT: piece1: extent 12 lhs in1.1, mesh0.2, in1.2 rhs mesh0.1, out1.0
+// CHAIN: piece1: extent 12 lhs in1.1, mesh0.2, in1.2 rhs mesh0.1, out1.0
 // CHAIN: chain: 4 steps
 // CHAIN-NEXT: step 0: all-gather
 // CHAIN-NEXT: atoms: axis0.0(x2) axis0.1(x4) axis0.2(x2)
 // CHAIN: relabel piece0 from dims 1, 2
-// CHAIN-NEXT: relabel piece1 from dims 5, 6, 7
+// CHAIN-NEXT: relabel piece1 from dims 6, 7, 8
 // CHAIN-NEXT: step 1: local-slice
 // CHAIN-NEXT: atoms: axis0.0(x2)
 // CHAIN: step 2: local-slice
