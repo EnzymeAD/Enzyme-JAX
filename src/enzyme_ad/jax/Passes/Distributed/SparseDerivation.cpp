@@ -984,7 +984,7 @@ std::optional<unsigned> SparseDeriver::addSkeleton(Shape &shape,
 }
 
 FailureOr<SparseDeriver::Shape *>
-SparseDeriver::shapeOf(const DerivationUnit &unit) {
+SparseDeriver::seededShape(const DerivationUnit &unit) {
   KeyId key = operatorKeyOf(unit);
   std::unique_ptr<Shape> &shape = shapes[shapeTextOf(unit, key)];
   MLIRContext *context = unit.op->getContext();
@@ -1013,14 +1013,47 @@ SparseDeriver::shapeOf(const DerivationUnit &unit) {
     addSeeds(*witnesses);
     shape->masksSeeded.insert(std::move(mask));
   }
-  if (shape->skeletons.empty()) {
-    // Every seed shares the unit's boundaries, so the base seed's refusal
-    // says why; building it again reports it.
-    (void)buildSkeleton(unit, shape->mesh, {StepChoice{}});
-    return unit.op->emitError() << "not yet implemented: every skeleton of "
-                                   "the unit is refused";
-  }
   return shape.get();
+}
+
+FailureOr<SparseDeriver::Shape *>
+SparseDeriver::shapeOf(const DerivationUnit &unit) {
+  FailureOr<Shape *> shape = seededShape(unit);
+  if (failed(shape) || !(*shape)->skeletons.empty())
+    return shape;
+  // Every seed shares the unit's boundaries, so the base seed's refusal says
+  // why; building it again reports it.
+  (void)buildSkeleton(unit, (*shape)->mesh, {StepChoice{}});
+  return unit.op->emitError() << "not yet implemented: every skeleton of "
+                                 "the unit is refused";
+}
+
+FailureOr<std::optional<std::string>>
+SparseDeriver::refusal(const DerivationUnit &unit) {
+  FailureOr<Shape *> shape = seededShape(unit);
+  if (failed(shape))
+    return failure();
+  if (!(*shape)->skeletons.empty())
+    return std::optional<std::string>();
+  // Every seed shares the unit's boundaries, so the base seed's failure says
+  // why.
+  bool unexpressible = false;
+  std::string reason;
+  {
+    ScopedDiagnosticHandler capture(unit.op->getContext(),
+                                    [&](Diagnostic &diagnostic) {
+                                      if (reason.empty())
+                                        reason = diagnostic.str();
+                                      return success();
+                                    });
+    (void)buildSkeleton(unit, (*shape)->mesh, {StepChoice{}}, {},
+                        &unexpressible);
+  }
+  if (!unexpressible) {
+    (void)shapeOf(unit);
+    return failure();
+  }
+  return std::optional<std::string>(std::move(reason));
 }
 
 namespace {

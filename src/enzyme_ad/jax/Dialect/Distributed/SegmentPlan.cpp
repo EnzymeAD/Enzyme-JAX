@@ -204,7 +204,8 @@ namespace {
 
 // Fills `skeleton.boundaryPlaces`: each boundary dimension's contract digits
 // line up one to one with its plan digits, the atoms of its operator axes'
-// roots (both are cut to primes, major-first).
+// roots (both are cut to primes, major-first). Fails, with an error, where a
+// dimension cuts the two in different orders.
 LogicalResult readBoundaryPlaces(const DerivationUnit &unit,
                                  Skeleton &skeleton) {
   const GeneralPlan &plan = skeleton.plan;
@@ -618,7 +619,8 @@ TermAssignment getReplicatedContract(Operation *op, PhysicalMeshOp mesh) {
 FailureOr<Skeleton> buildSkeleton(const DerivationUnit &unit,
                                   PhysicalMeshOp mesh,
                                   ArrayRef<StepChoice> choices,
-                                  ArrayRef<SmallVector<unsigned>> imposedTies) {
+                                  ArrayRef<SmallVector<unsigned>> imposedTies,
+                                  bool *unexpressible) {
   FailureOr<GeneralPlan> plan = materializeGeneralPlan(unit.op, mesh, choices);
   if (failed(plan))
     return failure();
@@ -636,8 +638,11 @@ FailureOr<Skeleton> buildSkeleton(const DerivationUnit &unit,
   for (auto [index, digit] : llvm::enumerate(general.mesh.digits))
     if (digit.extent >= 2)
       general.maskDigits.push_back(index);
-  if (failed(readBoundaryPlaces(unit, skeleton)))
+  if (failed(readBoundaryPlaces(unit, skeleton))) {
+    if (unexpressible)
+      *unexpressible = true;
     return failure();
+  }
   skeleton.frozenDigits = llvm::map_to_vector(
       unit.frozen,
       [&](const std::optional<BoundaryPlace> &frozen)

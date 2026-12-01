@@ -1,5 +1,6 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -7,6 +8,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ChunkClasses.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/PricingFaults.h"
 
 namespace mlir::enzyme::distributed {
 
@@ -93,6 +95,13 @@ struct PrintKernelCostsPass
       getOperation().emitError() << *optionsError;
       return signalPassFailure();
     }
+    if (!forcePricingFault.empty() && (forcePricingFault != "sparse-reprice" ||
+                                       *source != UnitPlans::Sparse)) {
+      getOperation().emitError()
+          << "force-pricing-fault='" << forcePricingFault
+          << "': expected 'sparse-reprice', under unit-plans=sparse";
+      return signalPassFailure();
+    }
     SmallVector<DistributedKernelOp> kernels;
     getOperation()->walk(
         [&](DistributedKernelOp kernel) { kernels.push_back(kernel); });
@@ -104,6 +113,17 @@ struct PrintKernelCostsPass
 
     KernelCostQuery query(*setup, dumpKernelModulesTo, *source, checkUnitPrices,
                           sparse);
+    // The setup's fault record outlives the pass, so the forced check is
+    // cleared on the way out.
+    std::shared_ptr<PricingFaults> faults;
+    if (!forcePricingFault.empty()) {
+      faults = getPricingFaults(*setup);
+      faults->setForcedFault(PricingCheck::SparseReprice);
+    }
+    llvm::scope_exit unforce([&] {
+      if (faults)
+        faults->setForcedFault(std::nullopt);
+    });
     bool ok = true;
     for (DistributedKernelOp kernel : kernels) {
       FailureOr<KernelReading> reading = meshFromKernel(kernel);

@@ -7,12 +7,12 @@
 // derive: at a budget of one unreplicated tile, the held scan's every plan
 // keeps the scanned dimension cut, so it goes through a derivation whose
 // combine reads two terms, which the manifest can't lower yet. The 12-point
-// fft has no sparse plan at all (as in print_kernel_costs_sparse_unimplemented.mlir).
+// fft refuses its contract (as in print_kernel_costs_sparse_refused.mlir).
 // RUN: not enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --distributed-manifest-units="unit-plans=sparse unit-budget-doublings=0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=DERIVE
 // DERIVE-NOT: error
 // DERIVE: error: not yet implemented: lowering a segment plan whose derivation {{.*}} isn't a chain of one-input, one-output terms: term {{[0-9]+}} (scan_combine) has 2 inputs and 1 outputs
 // DERIVE-NOT: error
-// DERIVE: error: distributed-manifest-units: the unit's sparse plan can't be derived: {{.*}}not yet implemented: every skeleton of the unit is refused
+// DERIVE: error: distributed-manifest-units: not yet implemented: a segment plan whose input 0 dimension 0 cuts its contract digits and its plan digits in different orders
 // DERIVE-NOT: error
 
 // below_tile: a budget below the unit's tile refuses it, an error at the

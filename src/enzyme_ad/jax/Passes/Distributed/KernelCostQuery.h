@@ -528,11 +528,13 @@ private:
   //   at the largest boundary tensor's tile at the contract.
   // - Widening: while no plan fits, the byte budget doubles, up to its
   //   largest value, where finding none is a fault.
-  // - Refusal: only with negative budget doublings, a budget below the unit's
-  //   tile, which no layout fits; the entry is rejected and refused. A
-  //   contract getDerivationUnit can't express is refused too, by the
-  //   callers that read the derivation unit (noDerivationUnit in
-  //   UnitCost.cpp).
+  // - Refusal: the entry is rejected and refused where the unit can't plan:
+  //   - with negative budget doublings, a budget below the unit's tile, which
+  //     no layout fits;
+  //   - a contract whose boundaries no skeleton can cut
+  //     (SparseDeriver::refusal);
+  //   - a contract getDerivationUnit can't express, refused by the callers
+  //     that read the derivation unit (noDerivationUnit in UnitCost.cpp).
   // The entry's terms are the answer's plan priced again with its relayouts'
   // steps. Fails, with errors emitted, when the deriver fails, no plan fits
   // even the largest budget, or the terms' price disagrees with the archived
@@ -542,9 +544,9 @@ private:
                                              lns::SparseArchive *archive);
   // sparseUnit, whose every failure is a fault of the pricing rather than a
   // property of the unit: the unit has a derivation unit, so a case the
-  // deriver doesn't implement fails loudly too. A failure its source didn't
-  // note as a pricing fault of the setup is noted here, with `errors`' text,
-  // so that no caller caches it as a rejection.
+  // deriver doesn't implement fails loudly too, unless sparseUnit refuses it.
+  // A failure its source didn't note as a pricing fault of the setup is noted
+  // here, with `errors`' text, so that no caller caches it as a rejection.
   FailureOr<CostCache::UnitEntry>
   sparseUnitOrFault(Operation *op, const DerivationUnit &unit,
                     lns::SparseArchive *archive, const ErrorCollector &errors);

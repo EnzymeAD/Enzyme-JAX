@@ -665,8 +665,8 @@ FailureOr<Evaluator::Priced> Evaluator::price(PartCache &cache,
   // part that can't be priced for another reason, which is a bad candidate
   // and takes precedence. Under the fixed plan every unit rejection is a
   // refusal. Under the sparse deriver only UnitEntry::refused is: a budget
-  // below the unit's tile, or a contract getDerivationUnit can't express. A
-  // plan that doesn't fit its budget widens it instead.
+  // below the unit's tile, or a contract segment plans can't express. A plan
+  // that doesn't fit its budget widens it instead.
   bool fixedUnits = query.getUnitPlans() == UnitPlans::Fixed;
   if (priced.parts) {
     for (const LeafPartsView::Kernel &kernel : priced.parts->kernels()) {

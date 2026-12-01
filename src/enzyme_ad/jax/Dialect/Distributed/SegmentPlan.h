@@ -132,17 +132,21 @@ struct Skeleton {
 // The derivation of `unit` that `choices` spell (materializeGeneralPlan), on
 // `mesh`, read as segments. `imposedTies` are tie classes of terms beside the
 // rules' own, for tests of ties across a relayout. Fails, with an error at
-// the unit's op, as materializeGeneralPlan does, for an imposed tie naming a
-// term out of range, a relayout or terms of different keys, for two tied
-// occurrences of a rule step with different derivations, and for a boundary
-// dimension whose contract digits and plan digits are cut in different orders
-// (as 2*3 against 3*2).
+// the unit's op:
+// - as materializeGeneralPlan does;
+// - for an imposed tie naming a term out of range, a relayout or terms of
+//   different keys, and for two tied occurrences of a rule step with
+//   different derivations;
+// - for a boundary dimension whose contract digits and plan digits are cut in
+//   different orders (as 2*3 against 3*2). This sets `*unexpressible` when it
+//   is given, since segment plans can't express the unit's contract.
 //
 // Takes the context's DerivationCache, so the caller must not hold it.
 FailureOr<Skeleton>
 buildSkeleton(const DerivationUnit &unit, PhysicalMeshOp mesh,
               ArrayRef<StepChoice> choices,
-              ArrayRef<SmallVector<unsigned>> imposedTies = {});
+              ArrayRef<SmallVector<unsigned>> imposedTies = {},
+              bool *unexpressible = nullptr);
 
 // Tie classes to impose beside the rules' (buildSkeleton's `imposedTies`),
 // written as classes separated by `;`, each its term indices separated by `,`.

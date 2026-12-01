@@ -196,9 +196,9 @@ public:
     // empty.
     std::string rejection;
     // Set on a rejected sparse unit that can't plan at its contract: its
-    // budget is below its unreplicated tile, so no layout fits, or
-    // getDerivationUnit can't express the contract. This is a refusal,
-    // distinct from a price that failed.
+    // budget is below its unreplicated tile, so no layout fits, or segment
+    // plans can't express the contract. This is a refusal, distinct from a
+    // price that failed.
     bool refused = false;
   };
 

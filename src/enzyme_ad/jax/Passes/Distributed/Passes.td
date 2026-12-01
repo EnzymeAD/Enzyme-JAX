@@ -1534,7 +1534,8 @@ def PrintKernelCostsPass
     Option<"unitPlans", "unit-plans", "std::string", "\"sparse\"", "Where a derivation unit's plan comes from: 'fixed' or 'sparse' (see distributed-search-strategies). Under 'sparse' each unit is priced by the first answer of a sparse deriver of its own at the mesh's own links, within unit-budget-doublings; the remark names its segment plan. Default: sparse">,
     Option<"checkUnitPrices", "check-unit-prices", "bool", "false", "Under unit-plans=sparse, check each unit's price against its segment plan priced afresh, a difference failing the unit's pricing. Default: false">,
     Option<"unitBudgetDoublings", "unit-budget-doublings", "int", "1", "Under unit-plans=sparse: a unit's byte budget is its unreplicated tile times 2^r, floored and widened as in distributed-search-strategies; below 0 every unit refuses. Within -62 to 62. Default: 1">,
-    Option<"dumpKernelModulesTo", "dump-kernel-modules-to", "std::string", "\"\"", "If non-empty, write each kernel module lowered on a cache miss, simplified, as a new file under this directory (see KernelCostQuery). Default: \"\"">
+    Option<"dumpKernelModulesTo", "dump-kernel-modules-to", "std::string", "\"\"", "If non-empty, write each kernel module lowered on a cache miss, simplified, as a new file under this directory (see KernelCostQuery). Default: \"\"">,
+    Option<"forcePricingFault", "force-pricing-fault", "std::string", "\"\"", "Debug only, for tests that a pricing fault is never cached as a unit's rejection. Under unit-plans=sparse, 'sparse-reprice' forces every unit's archived plan, priced again, to disagree with its archived price (as in distributed-search-strategies). Default: empty (none)">
   ];
   let statistics = [
     Statistic<"numKernelQueryHits", "kernel-query-hits",

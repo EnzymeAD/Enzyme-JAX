@@ -428,7 +428,8 @@ public:
   // A plan is infeasible only when one of its units refuses it:
   // - under a fixed unit plan, a unit whose fixed plan refuses its contract;
   // - under UnitPlans::Sparse, a unit whose budget is below its tile, or whose
-  //   contract getDerivationUnit can't express.
+  //   contract segment plans can't express (getDerivationUnit, or a boundary
+  //   no skeleton can cut).
   // Any other part that can't be priced, or a plan whose parts check-parts
   // finds different from its IR (checkPlanParts), is a bad candidate: it fails
   // the evaluation with an error naming the plan's uid. A binding the walk
