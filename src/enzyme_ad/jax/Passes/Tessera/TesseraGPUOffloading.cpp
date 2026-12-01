@@ -87,8 +87,8 @@ struct TesseraGPUOffloadingPass
         continue;
       rewriter.setInsertionPoint(call);
       FailureOr<LLVM::LLVMFuncOp> sizeFn = LLVM::lookupOrCreateFn(
-          rewriter, module, (name.getValue() + "_bytes").str(),
-          sizeTypes, rewriter.getI64Type());
+          rewriter, module, (name.getValue() + "_bytes").str(), sizeTypes,
+          rewriter.getI64Type());
       if (failed(sizeFn))
         return;
       SmallVector<Value> sizeArgs{LLVM::ConstantOp::create(
@@ -148,7 +148,8 @@ struct TesseraGPUOffloadingPass
     getOperation()->walk([&](GuardOp guard) { guards.push_back(guard); });
     for (GuardOp guard : guards) {
       // find the tessera.calls in the then regions
-      for (tessera::CallOp call : llvm::to_vector(guard.getThenRegion().getOps<tessera::CallOp>()))
+      for (tessera::CallOp call :
+           llvm::to_vector(guard.getThenRegion().getOps<tessera::CallOp>()))
         insertCopies(rewriter, call);
     }
   }
