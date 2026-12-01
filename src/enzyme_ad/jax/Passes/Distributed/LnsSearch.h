@@ -654,8 +654,7 @@ private:
   double memoryBuildSeconds = 0;
   bool memoryCheck = false;
   // The setup's pricing-fault record, and how many faults it kept before
-  // this search; null unless units are priced under
-  // UnitPlans::Sparse.
+  // this search; null unless units are priced under UnitPlans::Sparse.
   std::shared_ptr<PricingFaults> faultSource;
   size_t faultsBefore = 0;
   std::optional<ForcedFault> forcedFault;

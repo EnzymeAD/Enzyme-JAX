@@ -13,14 +13,13 @@
 namespace mlir::enzyme::distributed {
 
 // Context-wide state that belongs to one cost setup (backend, target and mesh),
-// created on first use and kept for the life of the context, beside the
-// CostCache it builds on. A setup is identified by a string of the values that
-// determine it, never by the address of the op it was read from: a search
-// clones its module, and addresses of destroyed modules are reused.
+// created on first use and kept for the life of the context. A setup is
+// identified by a string of the values that determine it, never by the address
+// of the op it was read from: a search clones its module, and addresses of
+// destroyed modules are reused.
 //
 // The state is type-erased so that this header does not depend on what the
-// passes keep (a pricing-fault record). The dialect owns the states and
-// declares them after the caches they refer to, so they are destroyed first.
+// passes keep (a pricing-fault record).
 class SetupStates {
 public:
   // The state under `key`, made by `create` when there is none yet.

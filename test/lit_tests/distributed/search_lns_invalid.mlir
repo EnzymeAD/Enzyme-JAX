@@ -1,10 +1,6 @@
 // Malformed search options are errors, and options the chosen unit plans
 // ignore draw one warning listing them.
 
-// The search prices units under their fixed plans or the sparse deriver only.
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=explored" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EXPLORED_UNITS
-// EXPLORED_UNITS: error: distributed-search-strategies: unknown unit-plans 'explored' (known: fixed, sparse)
-
 // An unknown unit-plans source.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=cheapest" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_UNIT_PLANS
 // UNKNOWN_UNIT_PLANS: error: distributed-search-strategies: unknown unit-plans 'cheapest' (known: fixed, sparse)

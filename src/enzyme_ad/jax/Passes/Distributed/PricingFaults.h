@@ -24,11 +24,11 @@ enum class PricingCheck {
 class PricingFaults {
 public:
   // Faults of the setup's pricing, in the order found: failures that say the
-  // pricing is wrong rather than the thing priced infeasible. They come from
-  //  - KeyReduction::Check in the atom ledgers of the setup;
-  //  - a sparse unit's failures once it has a derivation unit, its re-price
-  //    disagreeing with its archived price among them
-  //    (KernelCostQuery::sparseUnitOrFault).
+  // pricing is wrong rather than the thing priced infeasible. They come from:
+  // - KeyReduction::Check in the atom ledgers of the setup;
+  // - a sparse unit's failures once it has a derivation unit, its re-price
+  //   disagreeing with its archived price among them
+  //   (KernelCostQuery::sparseUnitOrFault).
   // A fault fails its price like any other pricing failure, and is kept here
   // for the life of the context, so that no caller can lose it by swallowing
   // the failure: a search fails once the count has moved since it started
@@ -57,9 +57,9 @@ private:
   std::optional<PricingCheck> forcedFault;
 };
 
-// The pricing-fault record of `setup`'s mesh by value, made on first use and
-// kept for the life of the context, so searches that clone their module share
-// one record per mesh.
+// The pricing-fault record of `setup`, identified by its backend, target and
+// mesh by value, made on first use and kept for the life of the context, so
+// searches that clone their module share one record per setup.
 std::shared_ptr<PricingFaults> getPricingFaults(const CostSetup &setup);
 
 } // namespace mlir::enzyme::distributed

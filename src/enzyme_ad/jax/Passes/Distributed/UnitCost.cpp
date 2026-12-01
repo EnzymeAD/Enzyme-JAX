@@ -206,10 +206,10 @@ KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
     if (pricingFaultCount() == faultsBefore)
       cache.insertUnit(*key, *entry);
   }
-  // The check runs on every sparse unit priced in solve mode, cache hits
-  // included, unless it was refused and so has no segment plan. A failure is
-  // reported without being cached, since it indicates a bug in the pricing
-  // rather than a property of the unit, and is also kept (checkFailure).
+  // The check runs on every sparse unit priced in solve mode that has a
+  // segment plan, cache hits included. A failure is reported without being
+  // cached, since it indicates a bug in the pricing rather than a property of
+  // the unit, and is also kept (checkFailure).
   bool checkFailed = false;
   if (checkUnitPrices && entry->segmentPlan &&
       failed(checkSparseUnit(op, *contract, *entry))) {

@@ -29,14 +29,13 @@ def DistributedDialect : Dialect {
     // whole context.
     CostCache &getCostCache();
     // The per-setup state of the passes (pricing-fault records), keyed by the
-    // setup's values, beside the cost cache they build on.
+    // setup's values.
     SetupStates &getSetupStates();
 
   private:
     std::unique_ptr<GrammarRegistry> grammarRegistry;
     std::unique_ptr<DerivationCache> derivationCache;
     std::unique_ptr<CostCache> costCache;
-    // Declared last: its states refer to the caches above.
     std::unique_ptr<SetupStates> setupStates;
 
   public:
