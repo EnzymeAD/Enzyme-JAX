@@ -202,27 +202,76 @@ FailureOr<DerivationUnit> getDerivationUnit(Operation *op,
 
 namespace {
 
-// Fills `skeleton.boundaryPlaces`: each boundary dimension's contract digits
-// line up one to one with its plan digits, the atoms of its operator axes'
-// roots (both are cut to primes, major-first). Fails, with an error, where a
-// dimension cuts the two in different orders.
+// The digits of `tensor`'s dimension `dimension`, recut to `planExtents` (its
+// plan digits, major-first) on each stretch the two cut in different orders
+// that no unit of the skeleton's shape can hold, as 5*3 against 3*5. Such a
+// stretch indexes the same local block whichever order cuts it.
+//
+// A digit can be held only by a mesh digit of its own extent, so a stretch
+// with no digit of a mask digit's extent (`maskExtents`) and no held digit
+// (a frozen one) is unheld in every unit that shares the skeleton: the recut
+// depends only on what the shape fixes. Both sides are cut to primes, so a
+// stretch has as many digits on each side, every digit keeps its index, and
+// the digits outside a stretch keep their strides.
+SmallVector<int64_t> recutUnheldStretches(const TensorAssignment &tensor,
+                                          int64_t dimension,
+                                          ArrayRef<uint64_t> planExtents,
+                                          ArrayRef<int64_t> maskExtents) {
+  SmallVector<int64_t> extents = tensor.dims[dimension];
+  SmallVector<uint64_t> contractExtents(extents.begin(), extents.end());
+  auto mayBeHeld = [&](const axis::SplitExtentSlice &slice) {
+    int64_t index = slice.extentIdx;
+    return llvm::is_contained(maskExtents, extents[index]) ||
+           getHoldingMeshDigit(tensor, DigitPlace{dimension, index});
+  };
+  for (const axis::ExtentPiece &piece :
+       axis::alignExtents(contractExtents, planExtents)) {
+    if (piece.aligned() || llvm::any_of(piece.lhs, mayBeHeld))
+      continue;
+    assert(piece.lhs.size() == piece.rhs.size() &&
+           "a stretch of primes has as many digits on both sides");
+    for (auto [contractSlice, planSlice] :
+         llvm::zip_equal(piece.lhs, piece.rhs))
+      extents[contractSlice.extentIdx] = planExtents[planSlice.extentIdx];
+  }
+  return extents;
+}
+
+// Fills `skeleton.boundaryDims` and `skeleton.boundaryPlaces`: each boundary
+// dimension's contract digits, recut where no unit can hold them
+// (recutUnheldStretches), line up one to one with its plan digits, the atoms
+// of its operator axes' roots (both are cut to primes, major-first). Fails,
+// with an error, where a dimension cuts the two in different orders on a
+// stretch a unit may hold.
 LogicalResult readBoundaryPlaces(const DerivationUnit &unit,
                                  Skeleton &skeleton) {
   const GeneralPlan &plan = skeleton.plan;
   size_t numInputs = unit.contract.inputs.size();
+  SmallVector<int64_t> maskExtents =
+      llvm::map_to_vector(unit.maskDigits, [&](size_t meshDigit) {
+        return unit.contract.mesh.digits[meshDigit].extent;
+      });
   for (size_t position = 0, count = getNumBoundaries(unit.contract);
        position < count; ++position) {
     const TensorAssignment &tensor = getBoundary(unit.contract, position);
+    assert(tensor.localOrder ==
+               getNaturalLocalOrder(tensor.dims, tensor.layout) &&
+           "a unit's unheld digits of a dimension are one local run");
+    SmallVector<SmallVector<int64_t>> &dims =
+        skeleton.boundaryDims.emplace_back();
     DenseMap<PlanDigit, DigitPlace> &places =
         skeleton.boundaryPlaces.emplace_back();
-    for (auto [dimension, extents] : llvm::enumerate(tensor.dims)) {
+    for (int64_t dimension = 0, rank = tensor.dims.size(); dimension < rank;
+         ++dimension) {
       SmallVector<PlanDigit> digits;
       for (int64_t axis :
            getDimensionAxes(plan.operatorRoles, numInputs, position, dimension))
         llvm::append_range(digits, plan.digits.rootAtoms[axis]);
-      SmallVector<uint64_t> contractExtents(extents.begin(), extents.end());
       SmallVector<uint64_t> digitExtents = llvm::map_to_vector(
           digits, [&](PlanDigit digit) { return plan.digits.extents[digit]; });
+      SmallVector<int64_t> &extents = dims.emplace_back(
+          recutUnheldStretches(tensor, dimension, digitExtents, maskExtents));
+      SmallVector<uint64_t> contractExtents(extents.begin(), extents.end());
       for (const axis::ExtentPiece &piece :
            axis::alignExtents(contractExtents, digitExtents)) {
         if (!piece.aligned() ||
@@ -234,9 +283,8 @@ LogicalResult readBoundaryPlaces(const DerivationUnit &unit,
                  << dimension
                  << " cuts its contract digits and its plan digits in "
                     "different orders";
-        places[digits[piece.rhs.front().extentIdx]] =
-            DigitPlace{static_cast<int64_t>(dimension),
-                       static_cast<int64_t>(piece.lhs.front().extentIdx)};
+        places[digits[piece.rhs.front().extentIdx]] = DigitPlace{
+            dimension, static_cast<int64_t>(piece.lhs.front().extentIdx)};
       }
     }
   }
@@ -722,7 +770,8 @@ endAssignments(const DerivationUnit &unit, const Skeleton &skeleton,
                const SegmentGraph::End &end, ArrayRef<JointLayout> layouts) {
   size_t position =
       end.isOutput ? unit.contract.inputs.size() + end.position : end.position;
-  const TensorAssignment &contract = getBoundary(unit.contract, position);
+  TensorAssignment contract = getBoundary(unit.contract, position);
+  contract.dims = skeleton.boundaryDims[position];
   TensorAssignment held = contract;
   for (size_t meshDigit : unit.maskDigits)
     held.layout[meshDigit] = std::nullopt;
@@ -866,19 +915,18 @@ parseSegmentPlan(StringRef text, const Skeleton *skeleton,
 
 namespace {
 
-// The view of the contract's tensor at boundary `position`: each contract
-// digit as the plan digit it is (Skeleton::boundaryPlaces), none for a digit
-// of extent 1.
-PlanView getBoundaryView(const DerivationUnit &unit, const Skeleton &skeleton,
-                         size_t position) {
-  const TensorAssignment &tensor = getBoundary(unit.contract, position);
+// The view of the contract's tensor at boundary `position` as the skeleton
+// cuts it (Skeleton::boundaryDims): each digit as the plan digit it is
+// (Skeleton::boundaryPlaces), none for a digit of extent 1.
+PlanView getBoundaryView(const Skeleton &skeleton, size_t position) {
+  ArrayRef<SmallVector<int64_t>> dims = skeleton.boundaryDims[position];
   SmallVector<SmallVector<std::optional<PlanDigit>>> byPlace;
-  for (ArrayRef<int64_t> extents : tensor.dims)
+  for (ArrayRef<int64_t> extents : dims)
     byPlace.emplace_back(extents.size(), std::nullopt);
   for (auto [digit, place] : skeleton.boundaryPlaces[position])
     byPlace[place.dimension][place.digit] = digit;
   PlanView view;
-  for (auto [extents, digits] : llvm::zip_equal(tensor.dims, byPlace)) {
+  for (auto [extents, digits] : llvm::zip_equal(dims, byPlace)) {
     SmallVector<size_t> &dimension = view.emplace_back();
     for (auto [extent, digit] : llvm::zip_equal(extents, digits)) {
       assert((digit || extent == 1) &&
@@ -932,11 +980,10 @@ std::optional<UnitTerms> getUnitTerms(const DerivationUnit &unit,
     termViews.push_back(std::move(views.views));
     batchExtents.push_back(std::move(views.batchExtents));
   }
-  return getUnitTerms(
-      general.terms, termViews, batchExtents,
-      {getBoundaryView(unit, skeleton, /*position=*/0),
-       getBoundaryView(unit, skeleton, unit.contract.inputs.size())},
-      general.digits.extents);
+  return getUnitTerms(general.terms, termViews, batchExtents,
+                      {getBoundaryView(skeleton, /*position=*/0),
+                       getBoundaryView(skeleton, unit.contract.inputs.size())},
+                      general.digits.extents);
 }
 
 FailureOr<PlacedSegmentPlan> placeSegmentPlan(const DerivationUnit &unit,
@@ -973,8 +1020,8 @@ FailureOr<PlacedSegmentPlan> placeSegmentPlan(const DerivationUnit &unit,
   materialized.digitExtents.assign(general.digits.extents.begin(),
                                    general.digits.extents.end());
   materialized.boundaryViews = {
-      getBoundaryView(unit, skeleton, /*position=*/0),
-      getBoundaryView(unit, skeleton, unit.contract.inputs.size())};
+      getBoundaryView(skeleton, /*position=*/0),
+      getBoundaryView(skeleton, unit.contract.inputs.size())};
   placed.enter = endAssignments(unit, skeleton, graph.ends[0], plan.layouts);
   auto [contract, held] =
       endAssignments(unit, skeleton, graph.ends[1], plan.layouts);

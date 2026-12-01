@@ -120,8 +120,15 @@ struct Skeleton {
   SegmentGraph graph;
   // As DerivationUnit::maskDigits.
   SmallVector<size_t> maskDigits;
+  // Per boundary position, the dims of the unit's contract tensor as the
+  // skeleton cuts it: each stretch that the plan digits cut in another order
+  // and that no unit of the skeleton's shape can hold recut to them, as 5*3 to
+  // 3*5. A stretch has as many digits either way, so every digit keeps its
+  // index and a unit's held digits keep their places (DerivationUnit::cells
+  // and frozen apply unchanged).
+  SmallVector<SmallVector<SmallVector<int64_t>>> boundaryDims;
   // Per boundary position, per plan digit of its tensor, the contract digit
-  // it is.
+  // it is, on `boundaryDims`.
   SmallVector<DenseMap<PlanDigit, DigitPlace>> boundaryPlaces;
   // Per mesh digit, for a frozen one (DerivationUnit::frozen), the plan digit
   // of the batch digit it holds. No star that has one of these digits may be
@@ -138,8 +145,10 @@ struct Skeleton {
 //   different keys, and for two tied occurrences of a rule step with
 //   different derivations;
 // - for a boundary dimension whose contract digits and plan digits are cut in
-//   different orders (as 2*3 against 3*2). This sets `*unexpressible` when it
-//   is given, since segment plans can't express the unit's contract.
+//   different orders on a stretch a unit may hold (as 2*3 against 3*2 on a
+//   mesh with a digit of 2 or 3). This sets `*unexpressible` when it is
+//   given, since segment plans can't express the unit's contract. Other
+//   stretches are recut to the plan's order (Skeleton::boundaryDims).
 //
 // Takes the context's DerivationCache, so the caller must not hold it.
 FailureOr<Skeleton>
@@ -172,7 +181,8 @@ Holding holdingOf(const DerivationUnit &unit, const Skeleton &skeleton,
                   unsigned tensor, ArrayRef<JointLayout> layouts);
 
 // The two sides of `end`'s relayout: the contract's tensor at the end's
-// position, and that tensor held as the boundary tensor is under `layouts`.
+// position as the skeleton cuts it (Skeleton::boundaryDims), and that tensor
+// held as the boundary tensor is under `layouts`.
 // An input end relays from the first to the second, an output end back.
 std::pair<TensorAssignment, TensorAssignment>
 endAssignments(const DerivationUnit &unit, const Skeleton &skeleton,

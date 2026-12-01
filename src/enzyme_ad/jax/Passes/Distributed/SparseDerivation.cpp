@@ -1014,8 +1014,8 @@ SparseDeriver::shapeOf(const DerivationUnit &unit) {
     shape->masksSeeded.insert(std::move(mask));
   }
   if (shape->skeletons.empty()) {
-    // Every seed shares the unit's boundaries, so the base seed's refusal
-    // says why; building it again reports it.
+    // Every seed is refused, the base seed among them; building it again
+    // reports its refusal as the unit's.
     (void)buildSkeleton(unit, shape->mesh, {StepChoice{}});
     return unit.op->emitError() << "not yet implemented: every skeleton of "
                                    "the unit is refused";
@@ -1031,8 +1031,8 @@ std::optional<std::string> SparseDeriver::refusal(const DerivationUnit &unit) {
       !found->second->masksSeeded.count(maskKeyOf(unit).cells) ||
       !found->second->skeletons.empty())
     return std::nullopt;
-  // Every seed shares the unit's boundaries, so the base seed's failure says
-  // why.
+  // Every seed is refused, the base seed among them; its failure is reported
+  // as the unit's.
   bool unexpressible = false;
   std::string reason;
   {
