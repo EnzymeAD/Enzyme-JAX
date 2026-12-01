@@ -16,9 +16,8 @@ std::string formatPrice(double price) {
   return llvm::formatv("{0:f3}", price).str();
 }
 
-// `form` without its tile atoms relabelled tile to tile, as CollectiveMemo's
-// masks leave them out (maskFromNormalized). Such a relabelling is device
-// local and free, but its extents are the tensor's other digits, which a
+// `form` without its tile atoms relabelled tile to tile. Such a relabelling is
+// device local and free, but its extents are the tensor's other digits, which a
 // relayout's key doesn't record: kept, they would belong to the first
 // relayout of the form, and the decomposer reads the input tile's element
 // count off them, which another payload of the form needn't be a multiple

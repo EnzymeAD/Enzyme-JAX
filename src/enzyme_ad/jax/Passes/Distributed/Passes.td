@@ -1471,57 +1471,6 @@ def PrintCollectivePlanPass
   }];
 }
 
-def CheckCollectiveMemoPass
-    : Pass<"distributed-check-collective-memo", "::mlir::ModuleOp"> {
-  let summary = "Debug pass: compares the collective memo's price with the "
-                "decomposer's on every atomic collective.";
-  let description = [{
-    For each distributed.Collective that normalizes (run
-    distributed-atomize-collectives first), plans it with the exact
-    decomposer at the physical mesh's cost parameters, prices the same
-    collective through the collective memo (see Dialect/Distributed/
-    CollectiveMemo.h), and compares the two. A collective whose memo price
-    differs from the plan's by more than `tolerance`, relatively, gets a
-    remark with both prices and the relative error. With report-all, every
-    collective gets a remark with its canonical key, the class that priced it
-    (frontier or greedy), both prices and the relative error. The IR is left
-    unchanged.
-
-    Frontiers are memoised in the context's CostCache, so a mask seen before is
-    a hit, which -mlir-pass-statistics counts along with the frontier sizes.
-  }];
-  let dependentDialects = [
-    "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect"
-  ];
-  let options = [
-    Option<"tolerance", "tolerance", "double", "0.001",
-           "Relative error above which a collective is reported as a "
-           "mismatch">,
-    Option<"reportAll", "report-all", "bool", "false",
-           "Report every collective, not only mismatches">,
-  ];
-  let statistics = [
-    Statistic<"numChecked", "collectives-checked",
-              "Collectives priced by both the decomposer and the memo">,
-    Statistic<"numFrontierClass", "frontier-class",
-              "Collectives priced from a frontier">,
-    Statistic<"numGreedyClass", "greedy-class",
-              "Collectives priced by the greedy orderer">,
-    Statistic<"numMismatches", "mismatches",
-              "Collectives whose memo price is off by more than the tolerance">,
-    Statistic<"numMemoHits", "memo-hits",
-              "Frontier lookups answered by the cache">,
-    Statistic<"numMemoBuilds", "memo-builds",
-              "Frontiers built because the cache had none">,
-    Statistic<"numBuiltPlans", "built-frontier-plans",
-              "Plans summed over the frontiers built">,
-    Statistic<"largestFrontier", "largest-frontier",
-              "Plans of the largest frontier built">,
-    Statistic<"numUnplannable", "unplannable",
-              "Collectives that did not normalize or plan">
-  ];
-}
-
 def PrintGrammarOperatorsPass
     : Pass<"distributed-print-grammar-operators", "::mlir::ModuleOp"> {
   let summary = "Debug pass: reports each op's grammar operator description "

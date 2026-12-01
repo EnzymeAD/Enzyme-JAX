@@ -2,7 +2,6 @@
 #define ENZYME_AD_JAX_DIALECT_DISTRIBUTED_COST_CACHE_H
 
 #include "CollectiveCost.h"
-#include "CollectiveFrontier.h"
 
 #include "mlir/IR/MLIRContext.h"
 #include "llvm/ADT/StringMap.h"
@@ -220,18 +219,6 @@ public:
   std::optional<CollectiveEntry> lookupCollective(llvm::StringRef key);
   void insertCollective(llvm::StringRef key, CollectiveEntry entry);
 
-  // Collective memo level: the frontier of symbolic plans of an identity-free
-  // collective mask (see CollectiveMemo.h), under the mask's canonical key and
-  // the cost target of the memo that built it. The frontier does not depend on
-  // the payload or on any one binding, so every collective with this key
-  // shares it. A lookup returns null when nothing is stored; an insert returns
-  // the stored entry (the first insert wins).
-  std::shared_ptr<const Frontier>
-  lookupCollectiveFrontier(llvm::StringRef target, llvm::StringRef key);
-  std::shared_ptr<const Frontier>
-  insertCollectiveFrontier(llvm::StringRef target, llvm::StringRef key,
-                           Frontier frontier);
-
   // Unit level: a key over a unit's fingerprint, its contract with its mesh
   // digits' identity, the backend, target, mesh cost parameters and plan
   // source, to its plan and price. Mesh identity stays in the key: a plan's
@@ -309,7 +296,6 @@ private:
   Level<StructuralEntry> structural;
   Level<AnnotatedKernel> annotated;
   Level<CollectiveEntry> collectives;
-  Level<std::shared_ptr<const Frontier>> collectiveFrontiers;
   Level<UnitEntry> units;
   std::atomic<size_t> searchAnswersKept = 0;
   std::mutex recordsMutex;
