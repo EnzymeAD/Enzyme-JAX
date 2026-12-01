@@ -8,6 +8,7 @@
 // module to price a unit's term (KernelCostQuery::priceUnitTerm), so the glue
 // priced is the glue emitted.
 
+#include "src/enzyme_ad/jax/Dialect/Distributed/ChunkAxis.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/UnitPlan.h"
@@ -62,6 +63,23 @@ struct ScratchTermKernel {
 ScratchTermKernel buildScratchTermKernel(PhysicalMeshOp mesh,
                                          const UnitTerm &term,
                                          const TermAssignment &assignment);
+
+// One chunk of `count` of the kernel buildScratchTermKernel builds for `term`
+// at `assignment`, along `chunk`'s digit, on `chunkMesh` (withChunkAxis of the
+// assignment's mesh at `count`): the glue and the term as the manifest builds
+// them, with the digit's major part of extent `count` held on the chunk axis
+// on every tensor that has it.
+//
+// The chunk digit is one plan digit, named alike on the term's input and
+// output (asserted). It is split into its major part and the rest in every
+// view of the term, so the glue's reshapes and transposes move the rest as
+// they moved the whole digit, and the assignment is split the same way
+// (chunkTermAssignmentAt). One plan digit then holds one slot, the chunk
+// axis's, on both sides of the term.
+ScratchTermKernel buildScratchTermChunk(PhysicalMeshOp chunkMesh,
+                                        const UnitTerm &term,
+                                        const TermAssignment &assignment,
+                                        const TermChunk &chunk, int64_t count);
 
 } // namespace mlir::enzyme::distributed
 

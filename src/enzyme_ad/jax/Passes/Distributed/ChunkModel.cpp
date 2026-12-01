@@ -157,6 +157,25 @@ SmallVector<bool> realizedRuns(const EventList &events, const RunPlan &plan,
 
 } // namespace
 
+void ChunkStudy::addPair(unsigned counts, bool cached, bool refused,
+                         std::optional<double> width) {
+  ++pairs;
+  ++legalCounts[counts];
+  cachedModules += cached;
+  refusedAtCount += refused;
+  if (!width)
+    return;
+  widths.push_back(*width);
+  negativeWidths += *width < 0;
+}
+
+ChunkStudy *chunkStudyUnderLogging(bool searchLogging, ChunkStudy &owned) {
+#ifndef NDEBUG
+  searchLogging = true;
+#endif
+  return searchLogging ? &owned : nullptr;
+}
+
 double memoryRho(const Machine &machine) {
   double rho = 0;
   double memoryBandwidth = machine.channels[machine.memory].capacity;
@@ -166,59 +185,94 @@ double memoryRho(const Machine &machine) {
   return rho;
 }
 
+MemoryPasses::MemoryPasses(const EventList &events, ArrayRef<ChunkRun> runs,
+                           ChunkPrices &prices, const Machine &machine,
+                           const ChunkModelOptions &options)
+    : original(&events), machine(machine), options(options) {
+  assert(!events.infeasible && "a chunked model times a feasible list");
+  ModelPace floor;
+  if (!runs.empty()) {
+    current.expanded = expand(events, runs, prices, machine);
+    floor = floorPace(*current.expanded, machine, floorBytes, draws);
+  }
+  running = options.memoryPasses > 1 && memoryRho(machine) >= options.memoryRho;
+  current.record =
+      criticalPathModel(list(), machine, floor, running ? &spans : nullptr);
+  current.passTimes.push_back(current.record.time);
+  if (!running)
+    return;
+  timeline = timelineOf(list(), machine);
+  share.assign(list().events.size(), 1.0);
+}
+
+const EventList &MemoryPasses::list() const {
+  return current.expanded ? current.expanded->events : *original;
+}
+
+bool MemoryPasses::canAdvance() const {
+  return running && current.passTimes.size() < options.memoryPasses;
+}
+
+bool MemoryPasses::settledAt(unsigned pass) const {
+  assert(pass < current.passTimes.size() && "the pass was taken");
+  // The first stretched pass is not compared with the floor-paced one before
+  // it: they are paced differently, so a small move between them doesn't say
+  // the shares settled.
+  if (pass < 2)
+    return false;
+  double before = current.passTimes[pass - 1];
+  return std::abs(current.passTimes[pass] - before) <
+         options.memorySettled * before;
+}
+
+void MemoryPasses::advance() {
+  assert(canAdvance() && "a pass within the limit");
+  SmallVector<double> stretch;
+  for (auto [index, read] : llvm::enumerate(memoryShares(timeline, spans))) {
+    share[index] = options.memoryDamping * read +
+                   (1 - options.memoryDamping) * share[index];
+    stretch.push_back(1.0 / std::max(share[index], kLeastShare));
+  }
+  spans.clear();
+  current.record =
+      criticalPathModel(list(), machine, ModelPace{stretch, {}, {}}, &spans);
+  current.passTimes.push_back(current.record.time);
+}
+
 ChunkModel chunkedModel(const EventList &events, ArrayRef<ChunkRun> runs,
                         ChunkPrices &prices, const Machine &machine,
                         const ChunkModelOptions &options) {
-  assert(!events.infeasible && "a chunked model times a feasible list");
-  ChunkModel model;
-  SmallVector<double> floorBytes;
-  SmallVector<bool> draws;
-  ModelPace floor;
-  if (!runs.empty()) {
-    model.expanded = expand(events, runs, prices, machine);
-    floor = floorPace(*model.expanded, machine, floorBytes, draws);
-  }
-  const EventList &list = model.expanded ? model.expanded->events : events;
-
-  bool passes =
-      options.memoryPasses > 1 && memoryRho(machine) >= options.memoryRho;
-  SmallVector<ModelSpan> spans;
-  model.record =
-      criticalPathModel(list, machine, floor, passes ? &spans : nullptr);
-  model.passTimes.push_back(model.record.time);
-  if (!passes)
-    return model;
-
-  Timeline timeline = timelineOf(list, machine);
-  SmallVector<double> share(list.events.size(), 1.0), stretch;
-  for (unsigned pass = 1; pass < options.memoryPasses; ++pass) {
-    stretch.clear();
-    for (auto [index, read] : llvm::enumerate(memoryShares(timeline, spans))) {
-      share[index] = options.memoryDamping * read +
-                     (1 - options.memoryDamping) * share[index];
-      stretch.push_back(1.0 / std::max(share[index], kLeastShare));
-    }
-    spans.clear();
-    bool last = pass + 1 == options.memoryPasses;
-    double before = model.record.time;
-    model.record = criticalPathModel(list, machine, ModelPace{stretch, {}, {}},
-                                     last ? nullptr : &spans);
-    model.passTimes.push_back(model.record.time);
-    // The first stretched pass is not compared with the floor-paced one
-    // before it: they are paced differently, so a small move between them
-    // doesn't say the shares settled.
-    if (pass > 1 &&
-        std::abs(model.record.time - before) < options.memorySettled * before)
+  MemoryPasses passes(events, runs, prices, machine, options);
+  while (passes.canAdvance()) {
+    passes.advance();
+    if (passes.settledAt(passes.taken() - 1))
       break;
   }
-  return model;
+  return passes.take();
+}
+
+unsigned settleTogether(MemoryPasses &first, MemoryPasses &second) {
+  unsigned pass = 0;
+  while (true) {
+    bool firstTaken = pass + 1 < first.taken() || first.canAdvance();
+    bool secondTaken = pass + 1 < second.taken() || second.canAdvance();
+    if (!firstTaken || !secondTaken)
+      return pass + 1;
+    ++pass;
+    if (pass == first.taken())
+      first.advance();
+    if (pass == second.taken())
+      second.advance();
+    if (first.settledAt(pass) && second.settledAt(pass))
+      return pass + 1;
+  }
 }
 
 FailureOr<ChunkedRollout>
 chunkedRollout(const EventList &events, const Machine &machine,
                ChunkPrices &prices, const ChunkRolloutOptions &options,
                function_ref<InFlightDiagnostic()> emitError,
-               ChunkCounters *counters) {
+               ChunkCounters *counters, ChunkStudy *study) {
   ChunkedRollout result;
   FailureOr<CostRecord> record =
       rollout(events, machine, emitError, options.momentsPerActivity);
@@ -238,25 +292,34 @@ chunkedRollout(const EventList &events, const Machine &machine,
   result.dropped.assign(proposed, false);
   result.kept.assign(proposed, false);
   if (proposed != 0) {
-    result.without = chunkedModel(events, {}, prices, machine, options.model);
-    result.with =
-        chunkedModel(events, result.plan.runs, prices, machine, options.model);
+    MemoryPasses without(events, {}, prices, machine, options.model);
+    MemoryPasses with(events, result.plan.runs, prices, machine, options.model);
+    result.memoryPasses = settleTogether(without, with);
+    result.with = with.take();
     SmallVector<bool> realized = realizedRuns(
-        events, result.plan, prices, machine, *result.without, *result.with);
+        events, result.plan, prices, machine, without.model(), *result.with);
     SmallVector<ChunkRun, 0> kept;
     for (auto [index, run] : llvm::enumerate(result.plan.runs)) {
       result.dropped[index] = !realized[index];
       if (realized[index])
         kept.push_back(run);
     }
-    if (kept.empty())
-      result.with = result.without;
-    else if (kept.size() != proposed)
-      result.with = chunkedModel(events, kept, prices, machine, options.model);
+    // The re-take steps against M(no runs)'s recorded passes, taking more of
+    // them where it needs, so that T_est reads both at one pass.
+    if (kept.empty()) {
+      result.memoryPasses = without.taken();
+      result.with = without.model();
+    } else if (kept.size() != proposed) {
+      MemoryPasses retaken(events, kept, prices, machine, options.model);
+      result.memoryPasses = settleTogether(without, retaken);
+      result.with = retaken.take();
+    }
+    result.without = without.take();
+    if (study)
+      ++study->memoryPasses[result.memoryPasses];
 
     double plainTime = result.record.time;
-    double estimate =
-        plainTime - (result.without->record.time - result.with->record.time);
+    double estimate = plainTime - (result.withoutTime() - result.withTime());
     if (!kept.empty() && estimate < plainTime) {
       result.record.time = estimate;
       result.record.runs.assign(kept.begin(), kept.end());

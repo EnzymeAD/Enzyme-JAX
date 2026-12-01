@@ -973,6 +973,15 @@ private:
            runs[*claimed[event]]->find(event)->digit == digit;
   }
 
+  // Whether the kernel `event` may be an item using its carried `digit`:
+  // claimable, and carried at the digit's largest count.
+  bool takes(unsigned event, const CarriedDigit &digit) const {
+    if (!claimable(event, digit))
+      return false;
+    SmallVector<unsigned> counts = allowedChunkCounts(digit, options.maxChunks);
+    return counts.empty() || prices.carriesAt(event, digit, counts.back());
+  }
+
   bool usable(unsigned event, const CarriedDigit &digit) const {
     return carries(events.events[event], digit) && claimable(event, digit);
   }
@@ -1042,7 +1051,7 @@ private:
     if (!next || sectionOf(*next) != section || prices.whole(*next) <= 0)
       return std::nullopt;
     std::optional<CarriedDigit> digit = continuingDigit(*next, itemDigits);
-    if (!digit || !claimable(*next, *digit))
+    if (!digit || !takes(*next, *digit))
       return std::nullopt;
     return std::make_pair(*next, *digit);
   }
@@ -1108,11 +1117,11 @@ private:
       if (supplier && isKernel(events.events[*supplier]) &&
           prices.whole(*supplier) > 0)
         producerDigit = digitBefore(events.events[*supplier], digit);
-      if (producerDigit && !claimable(*supplier, *producerDigit))
+      if (producerDigit && !takes(*supplier, *producerDigit))
         producerDigit.reset();
       if (prices.whole(stall.op) > 0)
         consumerDigit = digitAfter(events.events[stall.op], digit);
-      if (consumerDigit && !claimable(stall.op, *consumerDigit))
+      if (consumerDigit && !takes(stall.op, *consumerDigit))
         consumerDigit.reset();
       bool producerSide = producerDigit.has_value();
       bool consumerSide = consumerDigit.has_value();
@@ -1152,7 +1161,7 @@ private:
               (shape == RunShape::Producer || !candidate.consumer.empty());
           if (candidate.budget <= 0 || !hasSides)
             return;
-          score(candidate, stall, latency);
+          score(candidate, stall);
           candidates.push_back(std::move(candidate));
         };
         if (producerSide)
@@ -1261,13 +1270,27 @@ private:
     return run;
   }
 
-  // Scores `candidate` (see planRuns): readers join under the screen, then
-  // the screen, then, past it, `g` at the chord price.
-  void score(RunCandidate &candidate, const Stall &stall, double latency) {
-    auto screenPrice = [&](unsigned event, unsigned count) {
-      return prices.whole(event) / count;
+  // Scores `candidate` (see planRuns) at the chord price: its kernel items'
+  // chunk prices first, then readers join where that raises `g`.
+  void score(RunCandidate &candidate, const Stall &stall) {
+    unsigned largest =
+        allowedChunkCounts(candidate.digit, options.maxChunks).back();
+    llvm::DenseMap<unsigned, double> chunkPrice;
+    for (unsigned item :
+         llvm::concat<const unsigned>(candidate.producer, candidate.consumer)) {
+      std::optional<double> price =
+          prices.largestChunk(item, candidate.itemDigits.at(item), largest);
+      if (!price) {
+        candidate.unpriced = true;
+        return;
+      }
+      chunkPrice[item] = *price;
+    }
+    auto chord = [&](unsigned event, unsigned count) {
+      return chordPrice(prices.whole(event), chunkPrice.lookup(event), largest,
+                        count);
     };
-    candidate.screen = localGain(candidate, stall, screenPrice).first;
+    double best = localGain(candidate, stall, chord).first;
     SmallVector<unsigned> kernels(candidate.producer);
     kernels.append(candidate.consumer);
     for (unsigned item : kernels) {
@@ -1286,33 +1309,13 @@ private:
         for (unsigned step : chain)
           joined.itemDigits[step] = *digit;
         llvm::sort(joined.readersJoined);
-        double screen = localGain(joined, stall, screenPrice).first;
-        if (screen > candidate.screen) {
+        double gain = localGain(joined, stall, chord).first;
+        if (gain > best) {
           candidate = std::move(joined);
-          candidate.screen = screen;
+          best = gain;
         }
       }
     }
-    if (candidate.screen < latency)
-      return;
-
-    unsigned largest =
-        allowedChunkCounts(candidate.digit, options.maxChunks).back();
-    llvm::DenseMap<unsigned, double> chunkPrice;
-    for (unsigned item :
-         llvm::concat<const unsigned>(candidate.producer, candidate.consumer)) {
-      std::optional<double> price =
-          prices.largestChunk(item, candidate.itemDigits.at(item), largest);
-      if (!price) {
-        candidate.unpriced = true;
-        return;
-      }
-      chunkPrice[item] = *price;
-    }
-    auto chord = [&](unsigned event, unsigned count) {
-      return chordPrice(prices.whole(event), chunkPrice.lookup(event), largest,
-                        count);
-    };
     auto [gain, overhead] = localGain(candidate, stall, chord);
     candidate.g = gain;
     candidate.overhead = overhead;
@@ -1564,15 +1567,16 @@ SmallVector<unsigned> allowedChunkCounts(const CarriedDigit &digit,
   return chunkCounts(digit.extent, maxChunks);
 }
 
-double flooredLargestChunk(double whole, double largestChunk,
-                           unsigned largest) {
-  return std::max(largestChunk, whole / largest);
-}
-
 double chordPrice(double whole, double largestChunk, unsigned largest,
                   unsigned k) {
-  double atLargest = flooredLargestChunk(whole, largestChunk, largest);
-  return whole + (atLargest - whole) * (1.0 - 1.0 / k) / (1.0 - 1.0 / largest);
+  if (k == largest)
+    return largestChunk;
+  return whole +
+         (largestChunk - whole) * (1.0 - 1.0 / k) / (1.0 - 1.0 / largest);
+}
+
+double chordWidth(double whole, double largestChunk, unsigned largest) {
+  return largest * largestChunk / whole - 1.0;
 }
 
 FixedChunkPrices::FixedChunkPrices(const EventList &events)
@@ -1591,11 +1595,23 @@ double FixedChunkPrices::whole(unsigned event) {
   return std::get<KernelEvent>(events.events[event].body).seconds;
 }
 
+void FixedChunkPrices::setRefusedAtCount(unsigned event,
+                                         const CarriedDigit &digit) {
+  refused.insert({event, digit.key()});
+}
+
 std::optional<double> FixedChunkPrices::largestChunk(unsigned event,
                                                      const CarriedDigit &digit,
                                                      unsigned count) {
   asked.insert({event, digit.key()});
+  if (refused.count({event, digit.key()}))
+    return std::nullopt;
   return largest[event] ? *largest[event] : whole(event) / count;
+}
+
+bool FixedChunkPrices::carriesAt(unsigned event, const CarriedDigit &digit,
+                                 unsigned) {
+  return !refused.count({event, digit.key()});
 }
 
 double FixedChunkPrices::memoryBytes(unsigned event) {

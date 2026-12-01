@@ -521,6 +521,119 @@ KernelCostQuery::priceUnitTerm(const UnitTerm &term,
   return cost;
 }
 
+KernelCost KernelCostQuery::priceUnitTermChunk(const UnitTerm &term,
+                                               const TermAssignment &assignment,
+                                               const TermChunk &chunk,
+                                               unsigned count) {
+  FailureOr<OwningOpRef<PhysicalMeshOp>> chunkMesh =
+      withChunkAxis(setup.mesh, count);
+  assert(succeeded(chunkMesh) && "the chunk mesh fits the device bound");
+  ScratchTermKernel scratch =
+      buildScratchTermChunk(**chunkMesh, term, assignment, chunk, count);
+  FailureOr<KernelReading> reading = meshFromKernel(scratch.kernel);
+  assert(succeeded(reading) && "slots built from an assignment read back");
+  return price(scratch.kernel, *reading, /*fingerprint=*/nullptr, **chunkMesh);
+}
+
+UnitLayout::UnitLayout() = default;
+UnitLayout::UnitLayout(UnitLayout &&) = default;
+UnitLayout::~UnitLayout() = default;
+
+const MaterializedPlan &UnitLayout::plan() const {
+  return fixed ? *fixed : placed->materialized;
+}
+
+std::pair<TermAssignment, Type>
+UnitLayout::relayoutAt(unsigned entryTerm) const {
+  const MaterializedPlan &laidOut = plan();
+  unsigned count = laidOut.terms.size();
+  auto endAt = [&](const std::pair<TensorAssignment, TensorAssignment> &end,
+                   Type elementType) {
+    return std::make_pair(TermAssignment{laidOut.plan.assignments.front().mesh,
+                                         {end.first},
+                                         {end.second}},
+                          elementType);
+  };
+  if (entryTerm < entryOffset) {
+    assert(placed && "only a sparse plan has ends");
+    return endAt(placed->enter,
+                 getElementTypes(laidOut.terms.front()).first.front());
+  }
+  unsigned index = entryTerm - entryOffset;
+  if (index >= count) {
+    assert(placed && "only a sparse plan has ends");
+    return endAt(placed->leave,
+                 getElementTypes(laidOut.terms.back()).second.front());
+  }
+  assert(isRelayout(laidOut.plan.kinds[index]) && "the term is a relayout");
+  return {laidOut.plan.assignments[index],
+          getElementTypes(laidOut.terms[index]).first.front()};
+}
+
+UnitLayout layOutUnitAgain(DistributedKernelOp kernel,
+                           const KernelReading &reading,
+                           const CostCache::UnitEntry &entry) {
+  Operation *op = &kernel.getBody().front().front();
+  FailureOr<TermAssignment> contract = assignmentFromIR(op, reading);
+  assert(succeeded(contract) && "a priced unit's contract reads");
+  UnitLayout layout;
+  if (entry.source == CostCache::UnitEntry::Source::Fixed) {
+    FailureOr<MaterializedPlan> chosen = choosePlan(op, *contract);
+    assert(succeeded(chosen) && "a priced unit's fixed plan is chosen again");
+    layout.fixed = std::make_unique<MaterializedPlan>(std::move(*chosen));
+  } else {
+    // As the manifest places the sparse source's plan: a skeleton of the
+    // plan's derivation, with no imposed ties, and its layouts placed on it.
+    assert(entry.segmentPlan && "a priced sparse unit keeps its plan's text");
+    StringRef text = *entry.segmentPlan;
+    auto emitError = [&] { return op->emitError(); };
+    FailureOr<DerivationUnit> unit = getDerivationUnit(op, *contract);
+    assert(succeeded(unit) && "a priced sparse unit has a derivation unit");
+    layout.unit = std::make_unique<DerivationUnit>(std::move(*unit));
+    FailureOr<SegmentPlan> derivation =
+        parseSegmentPlan(text, nullptr, emitError);
+    assert(succeeded(derivation) && "a priced plan's text parses");
+    FailureOr<Skeleton> skeleton = buildSkeleton(
+        *layout.unit, getAssignmentMesh(layout.unit->op, layout.unit->contract),
+        derivation->choices);
+    assert(succeeded(skeleton) && "a priced plan's skeleton is built again");
+    layout.skeleton = std::make_unique<Skeleton>(std::move(*skeleton));
+    FailureOr<SegmentPlan> plan =
+        parseSegmentPlan(text, layout.skeleton.get(), emitError);
+    assert(succeeded(plan) && "a priced plan's text parses on its skeleton");
+    FailureOr<PlacedSegmentPlan> placed =
+        placeSegmentPlan(*layout.unit, *layout.skeleton, *plan);
+    assert(succeeded(placed) && "a sparse plan whose terms carry is a chain");
+    layout.placed = std::make_unique<PlacedSegmentPlan>(std::move(*placed));
+    layout.entryOffset = layout.skeleton->graph.numInputEnds();
+  }
+  layout.terms = getUnitTerms(layout.plan());
+#ifndef NDEBUG
+  const MaterializedPlan &laidOut = layout.plan();
+  // A fixed plan's entry lists its terms alone; a sparse plan's lists its
+  // input ends before them and its output ends after.
+  if (layout.fixed)
+    assert(laidOut.plan.key == entry.key &&
+           laidOut.plan.frontierIndex == entry.frontierIndex &&
+           entry.terms.size() == laidOut.plan.kinds.size() &&
+           "the fixed plan chosen again is the one the unit was priced by");
+  else
+    assert(entry.terms.size() ==
+               layout.skeleton->graph.ends.size() + laidOut.plan.kinds.size() &&
+           "a sparse entry lists the plan's ends and terms");
+  for (auto [index, kind, assignment] :
+       llvm::enumerate(laidOut.plan.kinds, laidOut.plan.assignments)) {
+    const CostCache::UnitEntry::Term &term =
+        entry.terms[layout.entryIndex(index)];
+    assert(term.kind == kind &&
+           term.assignment == mlir::debugString(printTermAssignment(
+                                  op->getContext(), assignment)) &&
+           "the plan laid out again is the one the unit was priced by");
+  }
+#endif
+  return layout;
+}
+
 FailureOr<double> KernelCostQuery::priceRelayout(
     const TensorAssignment &from, const TensorAssignment &to,
     const TermMesh &termMesh, Type elementType, Operation *op,

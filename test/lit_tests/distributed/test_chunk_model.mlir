@@ -1,5 +1,4 @@
 // RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs=model=true 2>&1 >/dev/null | FileCheck %s
-// RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs="model=true memory-passes=12" 2>&1 >/dev/null | FileCheck %s --check-prefix=SETTLE
 
 // The estimate of a plan's time with chunk runs (ChunkModel.h): the
 // critical-path model with and without the runs, M(runs) and M(no runs),
@@ -132,15 +131,13 @@ module @memory_passes_below_rho attributes {distributed.test_chunk_runs = "launc
 // The measured case whose memory passes cycle without damping: the run's
 // consumer item o is memory-bound, so its chunks and e's chunk transfers
 // share memory. Taken undamped, the shares of one pass reverse those of the
-// pass before, and M(runs) alternates between two times. Damped, the
-// default 5 passes bring the estimate within 1% of the expanded rollout, and
-// given 12 the passes stop before the limit once one moves the time by less
-// than 0.1%.
+// pass before, and M(runs) alternates between two times. Damped, the passes
+// stop before the limit of 12, once one moves the time by less than 0.1%,
+// with the estimate within 1% of the expanded rollout.
 // CHECK-LABEL: chunk runs @memory_passes_damped_settle
 // CHECK: model rho 1 memory passes on
+// CHECK: model without {{[0-9.e+]+}} with {{[0-9.e+]+}} passes {{\[([0-9.e+]+ ){1,10}[0-9.e+]+\]$}}
 // CHECK: expanded {{[0-9.e+]+}} error {{-?0\.[0-9]+}}% plain error
-// SETTLE-LABEL: chunk runs @memory_passes_damped_settle
-// SETTLE: model without {{[0-9.e+]+}} with {{[0-9.e+]+}} passes {{\[([0-9.e+]+ ){1,10}[0-9.e+]+\]$}}
 module @memory_passes_damped_settle attributes {distributed.test_chunk_runs = "launch 6000; memory 3000 factor 2; link x 1500 in-flight 2; op p seconds 10000; event e uses x:600000000 latency 6000 after p carries a@1x8; op o seconds 400000 bytes 1200000000 after e carries a@1x8; op z seconds 1 after o"} {
 }
 
@@ -156,4 +153,31 @@ module @memory_passes_damped_settle attributes {distributed.test_chunk_runs = "l
 // CHECK-NOT: dropped run
 // CHECK: estimate keeps no runs
 module @not_on_critical_path attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link w 1 in-flight 2; op s seconds 1000; event h uses w:400000 latency 1000 after s; op p seconds 10000; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e chunk 13000 carries a@1x8; op z seconds 10000 after o,h"} {
+}
+
+// -----
+
+// The two models' passes taken in step. On @memory_passes_damped_settle's
+// timeline M(no runs) moves no transfer beside o and settles at once (its
+// third take equals its second), while M(runs) needs eight takes. Each alone
+// would stop at its own pass; together both run to the first pass at which
+// both have settled, so the estimate reads them at one pass.
+// CHECK-LABEL: chunk runs @memory_passes_lockstep
+// CHECK: model passes read 8 without [816001 816001 816001 816001 816001 816001 816001 816001] with {{\[([0-9.e+]+ ){7}[0-9.e+]+\]$}}
+module @memory_passes_lockstep attributes {distributed.test_chunk_runs = "launch 6000; memory 3000 factor 2; link x 1500 in-flight 2; op p seconds 10000; event e uses x:600000000 latency 6000 after p carries a@1x8; op o seconds 400000 bytes 1200000000 after e carries a@1x8; op z seconds 1 after o"} {
+}
+
+// -----
+
+// A dropped run's re-take stays in step with M(no runs). Two stalls at rho =
+// 1: @memory_passes_fast_link's consumer run at o, and a producer run at r
+// whose chunks of q cost 35000 at 8, so at 2 its kernel adds more device time
+// than o's start gains, and the run is dropped. M(runs) is taken again
+// without it, stepping against M(no runs)'s passes, and both are read at one
+// pass.
+// CHECK-LABEL: chunk runs @memory_passes_retake_lockstep
+// CHECK: run 0 b@1x8: [q:2 f:2]{{$}}
+// CHECK: model passes read 7 without {{\[([0-9.e+]+ ){6}[0-9.e+]+\]}} with {{\[([0-9.e+]+ ){6}[0-9.e+]+\]$}}
+// CHECK: dropped run 0
+module @memory_passes_retake_lockstep attributes {distributed.test_chunk_runs = "launch 6000; memory 3000 factor 2; link x 1500 in-flight 2; link y 1 in-flight 2; op p seconds 10000; event e uses x:600000000 latency 6000 after p carries a@1x8; op w seconds 200000 bytes 600000000; op o seconds 400000 after e carries a@1x8; op q seconds 100000 chunk 35000 carries b@1x8; event f uses y:80000 latency 6000 after q carries b@1x8; op r seconds 10000 after f; op z seconds 1 after o,r"} {
 }

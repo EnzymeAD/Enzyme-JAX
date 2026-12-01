@@ -94,6 +94,12 @@ public:
   // the event carries nothing for planning.
   virtual std::optional<double>
   largestChunk(unsigned event, const CarriedDigit &digit, unsigned largest) = 0;
+  // Whether the kernel event `event` carries `digit` in `largest` chunks. A
+  // unit's term is recorded as carrying a digit its kind's base case admits
+  // whole; one whose base case refuses the digit's major part at `largest`
+  // doesn't carry it, so a run's walk stops before it.
+  virtual bool carriesAt(unsigned event, const CarriedDigit &digit,
+                         unsigned largest) = 0;
   // B: the kernel's memory traffic.
   virtual double memoryBytes(unsigned event) = 0;
   // The bytes of the tile the event writes: what a split or join of it copies.
@@ -105,29 +111,37 @@ public:
 llvm::SmallVector<unsigned> allowedChunkCounts(const CarriedDigit &digit,
                                                unsigned maxChunks);
 
-// c_K as the chord reads it: `largestChunk`, one chunk's price in `largest`,
-// raised to at least whole / largest, since cutting a kernel never makes its
-// total cheaper. Every chunk price passes through here.
-double flooredLargestChunk(double whole, double largestChunk, unsigned largest);
-
 // The price of one chunk in `k`, on the chord in 1/k through the whole price
-// `whole` (k = 1) and flooredLargestChunk at k = `largest`.
+// `whole` (k = 1) and `largestChunk`, one chunk's price in `largest`. The
+// chord is taken as exact, and `largestChunk` as queried: a backend may price
+// a chunk below whole / largest (a smaller kernel can run more efficiently
+// than its share of the larger), and that price is kept.
 double chordPrice(double whole, double largestChunk, unsigned largest,
                   unsigned k);
 
+// The chord's width, largest * largestChunk / whole - 1: the device time
+// running `largest` chunks adds, as a fraction of the whole. `whole` must be
+// positive. The width may be negative, when the chunks together cost less
+// than the whole. Logged, never decided on.
+double chordWidth(double whole, double largestChunk, unsigned largest);
+
 // Prices fixed per event, for tests: c1 is a kernel event's own seconds, B its
 // touched bytes, and c_K and the output bytes are set by hand. c_K defaults to
-// c1 / K, the price of a kernel linear in its tile. Counts the distinct
+// c1 / K, the price of a kernel linear in its tile. A pair set as refused at
+// its largest count is not carried and has no price. Counts the distinct
 // (event, digit) pairs asked for c_K.
 class FixedChunkPrices : public ChunkPrices {
 public:
   explicit FixedChunkPrices(const EventList &events);
   void setLargestChunk(unsigned event, double seconds);
   void setOutputBytes(unsigned event, double bytes);
+  void setRefusedAtCount(unsigned event, const CarriedDigit &digit);
 
   double whole(unsigned event) override;
   std::optional<double> largestChunk(unsigned event, const CarriedDigit &digit,
                                      unsigned largest) override;
+  bool carriesAt(unsigned event, const CarriedDigit &digit,
+                 unsigned largest) override;
   double memoryBytes(unsigned event) override;
   double outputBytes(unsigned event) override;
 
@@ -138,6 +152,7 @@ private:
   llvm::SmallVector<std::optional<double>> largest;
   llvm::SmallVector<double> output;
   std::set<std::pair<unsigned, CarriedDigit::Key>> asked;
+  std::set<std::pair<unsigned, CarriedDigit::Key>> refused;
 };
 
 struct ChunkRunOptions {
@@ -174,10 +189,7 @@ struct RunCandidate {
   std::map<unsigned, CarriedDigit> itemDigits;
   // P1(k) or P2(k), in whole kernel price.
   double budget;
-  // `g` with kernel chunks at c1 / k, a bound on `g` that needs no c_K.
-  double screen = 0;
-  // `g` at the chord price, when the screen reached the threshold and every
-  // item has a price.
+  // `g` at the chord price, when every kernel item has a price.
   std::optional<double> g;
   // The device time the run adds: its kernel chunks beyond their whole
   // prices, and its splits and joins.
@@ -303,7 +315,6 @@ struct HeldMemory {
 // - splits and joins are device time, two passes of their bytes over memory;
 // - a collective outside the run released later by a join, whose reader the
 //   recurrence doesn't time, takes its delay off `g`.
-// A candidate is first scored at c1 / k; only those reaching L ask for c_K.
 //
 // Choice. The largest `g` of at least L; among those within L of it, the
 // fewest items, then the smallest k, then the fewer items on its longer side,

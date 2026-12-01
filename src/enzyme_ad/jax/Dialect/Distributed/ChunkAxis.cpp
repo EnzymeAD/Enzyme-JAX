@@ -155,6 +155,13 @@ TermChunk splitChunkDigits(TermAssignment &assignment, const TermChunk &chunk,
   return major;
 }
 
+TermAssignment chunkTermAssignmentAt(TermAssignment assignment,
+                                     const TermChunk &chunk, int64_t count,
+                                     size_t chunkAxis) {
+  TermChunk major = splitChunkDigits(assignment, chunk, count);
+  return chunkTermAssignment(assignment, major, chunkAxis);
+}
+
 Value buildChunkPartitionId(OpBuilder &builder, Location loc, Value partitionId,
                             int64_t count, int64_t index) {
   auto type = cast<RankedTensorType>(partitionId.getType());

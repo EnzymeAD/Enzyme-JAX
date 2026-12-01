@@ -213,4 +213,49 @@ ScratchTermKernel buildScratchTermKernel(PhysicalMeshOp mesh,
   return ScratchTermKernel{std::move(module), kernel};
 }
 
+ScratchTermKernel buildScratchTermChunk(PhysicalMeshOp chunkMesh,
+                                        const UnitTerm &term,
+                                        const TermAssignment &assignment,
+                                        const TermChunk &chunk, int64_t count) {
+  // The plan digit the chunk holds, read through the term's own views.
+  std::optional<size_t> digit;
+  auto readDigit = [&](const PlanView &view,
+                       ArrayRef<std::optional<DigitPlace>> places) {
+    for (const std::optional<DigitPlace> &place : places) {
+      if (!place)
+        continue;
+      size_t named = view[place->dimension][place->digit];
+      assert((!digit || *digit == named) &&
+             "a term's chunk is one plan digit on every tensor");
+      digit = named;
+    }
+  };
+  readDigit(term.views[0], chunk.inputs);
+  readDigit(term.views[1], chunk.outputs);
+  assert(digit && "a term's chunk has a place");
+  assert((int64_t)term.digitExtents[*digit] == chunk.extent &&
+         "the chunk is its digit whole");
+
+  UnitTerm split = term;
+  SmallVector<uint64_t> extents(term.digitExtents);
+  if (count != chunk.extent) {
+    // The rest follows the major part in its dimension, as splitChunkDigits
+    // places it.
+    size_t rest = extents.size();
+    extents[*digit] = count;
+    extents.push_back(chunk.extent / count);
+    for (PlanView *view : {&split.views[0], &split.views[1],
+                           &split.argumentView, &split.resultView})
+      for (SmallVector<size_t> &dimension : *view)
+        if (auto found = llvm::find(dimension, *digit);
+            found != dimension.end())
+          dimension.insert(std::next(found), rest);
+  }
+  split.digitExtents = extents;
+  return buildScratchTermKernel(
+      chunkMesh, split,
+      chunkTermAssignmentAt(assignment, chunk, count,
+                            *getChunkAxis(chunkMesh)));
+}
+
 } // namespace mlir::enzyme::distributed

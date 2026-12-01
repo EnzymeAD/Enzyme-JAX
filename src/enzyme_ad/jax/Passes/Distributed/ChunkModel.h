@@ -22,6 +22,7 @@
 #include "llvm/ADT/SmallVector.h"
 
 #include <cstdint>
+#include <map>
 #include <optional>
 
 namespace mlir::enzyme::distributed::lns {
@@ -40,9 +41,46 @@ struct ChunkCounters {
   uint64_t cacheHits = 0;
   // Kernel items, once a rollout per event and digit, that carried nothing
   // for want of a price: the query was refused or failed, now or in an
-  // earlier rollout, or the budget had run out.
+  // earlier rollout.
   uint64_t refusedUnpriced = 0;
+  // Units whose plan was laid out again for their terms' chunk queries, and
+  // the CPU seconds that took (also in querySeconds).
+  uint64_t unitLayouts = 0;
+  double layoutSeconds = 0;
 };
+
+// The chunk-price study's counters, which check that chords taken as exact
+// and chunk prices read on one rung hold up. They are kept only under the
+// search's debug logging (chunkStudyUnderLogging), so a search that doesn't
+// log pays nothing for them.
+struct ChunkStudy {
+  // U: the distinct (kernel, chunk digit) pairs queried.
+  uint64_t pairs = 0;
+  // Pairs by how many chunk counts their digit allows.
+  std::map<unsigned, uint64_t> legalCounts;
+  // Queries whose chunk module the cost cache already held. A term kernel
+  // cut at its collectives is priced piece by piece and counts as held only
+  // when the cut as a whole is, so this undercounts them.
+  uint64_t cachedModules = 0;
+  // Each priced pair's chord width (chordWidth) where its whole has a
+  // positive price, and how many are negative.
+  llvm::SmallVector<double> widths;
+  uint64_t negativeWidths = 0;
+  // Unit terms' chunks the kind's base case refused at the largest count,
+  // though it admitted the whole digit: those carries are dropped.
+  uint64_t refusedAtCount = 0;
+  // chunkedRollouts by the memory passes their models took.
+  std::map<unsigned, uint64_t> memoryPasses;
+
+  // Records one queried pair whose digit allows `counts` chunk counts, with
+  // its width when it was priced.
+  void addPair(unsigned counts, bool cached, bool refused,
+               std::optional<double> width);
+};
+
+// The study a search keeps: `owned` when the search logs (`searchLogging`) or
+// in a build with assertions, else none.
+ChunkStudy *chunkStudyUnderLogging(bool searchLogging, ChunkStudy &owned);
 
 // rho: the largest eventMemoryFactor * bandwidth / memory bandwidth over the
 // machine's links, the share of the memory channel one link's transfer takes.
@@ -50,7 +88,7 @@ double memoryRho(const Machine &machine);
 
 struct ChunkModelOptions {
   // The most times the model is taken when the memory passes run.
-  unsigned memoryPasses = 5;
+  unsigned memoryPasses = 12;
   // The least rho at which they run.
   double memoryRho = 0.15;
   // The fraction of a pass's own memory shares mixed with the shares of the
@@ -78,18 +116,65 @@ struct ChunkModel {
 // chunk transfers move (ModelPace::floorBytes: B / k of its kernel's bytes,
 // at most what memory carries in the chunk's price).
 //
-// When memoryRho(machine) reaches `options.memoryRho`, the model is taken up
-// to `options.memoryPasses` times, stopping once a pass moves its time by less
-// than `options.memorySettled`. Each pass after the first is paced by the
-// memory shares of the one before: on each span of constant activity there,
-// the running kernel and the moving transfers share memory as the rollout
-// shares it (shareRates, water-filling), and each event's time is stretched
-// by the inverse of its share, its mean share over its spans damped toward
-// the share the pass before used (`memoryDamping`). Those passes replace the
-// floor.
+// When memoryRho(machine) reaches `options.memoryRho`, the model is taken
+// again in memory passes, up to `options.memoryPasses` takes in all. Each pass
+// is paced by the memory shares of the one before: on each span of constant
+// activity there, the running kernel and the moving transfers share memory as
+// the rollout shares it (shareRates, water-filling), and each event's time is
+// stretched by the inverse of its share, its mean share over its spans damped
+// toward the share the pass before used (`memoryDamping`). The first take is
+// paced by the floor alone; each later take by the shares.
+//
+// The passes are taken one at a time, so that two models can be stepped
+// together (settleTogether).
+class MemoryPasses {
+public:
+  MemoryPasses(const EventList &events, llvm::ArrayRef<ChunkRun> runs,
+               ChunkPrices &prices, const Machine &machine,
+               const ChunkModelOptions &options);
+
+  // Whether another pass may be taken: the passes run on this machine and
+  // fewer than `memoryPasses` takes were made.
+  bool canAdvance() const;
+  // Takes the next pass.
+  void advance();
+  // The takes made so far, the first the model with the floor alone.
+  unsigned taken() const { return current.passTimes.size(); }
+  // Whether take `pass` moved the time by less than `memorySettled` of the
+  // take before it. Never at the first two takes, which are paced
+  // differently.
+  bool settledAt(unsigned pass) const;
+
+  const ChunkModel &model() const { return current; }
+  ChunkModel take() { return std::move(current); }
+
+private:
+  const EventList &list() const;
+
+  const EventList *original;
+  const Machine &machine;
+  const ChunkModelOptions &options;
+  ChunkModel current;
+  bool running = false;
+  llvm::SmallVector<double> floorBytes;
+  llvm::SmallVector<bool> draws;
+  Timeline timeline;
+  llvm::SmallVector<double> share;
+  llvm::SmallVector<ModelSpan> spans;
+};
+
+// One model alone (MemoryPasses), its passes stopping at the first that
+// settles or at the limit.
 ChunkModel chunkedModel(const EventList &events, llvm::ArrayRef<ChunkRun> runs,
                         ChunkPrices &prices, const Machine &machine,
                         const ChunkModelOptions &options);
+
+// Steps `first` and `second` through their passes together, reusing the takes
+// either already made, until the first pass past the second at which both
+// settled, or until either may take no more. Returns the takes T_est reads
+// both at. A difference of two models read at different passes would carry
+// their unequal residues into the estimate.
+unsigned settleTogether(MemoryPasses &first, MemoryPasses &second);
 
 struct ChunkRolloutOptions {
   ChunkRunOptions runs;
@@ -113,6 +198,12 @@ struct ChunkedRollout {
   // The models without runs and with the runs not dropped; none when no run
   // was proposed.
   std::optional<ChunkModel> without, with;
+  // The takes both models are read at (settleTogether); `without` may hold
+  // more.
+  unsigned memoryPasses = 0;
+
+  double withoutTime() const { return without->passTimes[memoryPasses - 1]; }
+  double withTime() const { return with->passTimes[memoryPasses - 1]; }
 };
 
 // Simulates `events`, proposes runs at the stalls (findStalls, planRuns) and
@@ -124,13 +215,15 @@ struct ChunkedRollout {
 //   A merged run stays when one of its stalls passes. With any dropped,
 //   M(runs) is taken again without them;
 // - T_est = T_sim - (M(no runs) - M(runs)), and T_est >= T_sim keeps none.
+// The two models' memory passes are taken in step (settleTogether).
 // Fails, with an error from `emitError`, where rollout does. Adds its CPU
-// past the simulation to `counters`, when given.
+// past the simulation to `counters`, and its pass count to `study`, when
+// given.
 FailureOr<ChunkedRollout>
 chunkedRollout(const EventList &events, const Machine &machine,
                ChunkPrices &prices, const ChunkRolloutOptions &options,
                function_ref<InFlightDiagnostic()> emitError,
-               ChunkCounters *counters = nullptr);
+               ChunkCounters *counters = nullptr, ChunkStudy *study = nullptr);
 
 } // namespace mlir::enzyme::distributed::lns
 

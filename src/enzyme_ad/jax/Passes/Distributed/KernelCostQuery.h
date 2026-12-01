@@ -11,6 +11,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/NormalizedCollective.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/UnitPlan.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ShardyKernelLowering.h"
 
 #include <memory>
@@ -23,6 +24,9 @@ struct DerivationUnit;
 class PricingFaults;
 struct TermPieces;
 struct MaterializedPlan;
+struct PlacedSegmentPlan;
+struct Skeleton;
+struct TermChunk;
 struct UnitTerm;
 namespace lns {
 class SparseArchive;
@@ -299,6 +303,46 @@ double minimumMovePrice(const MeshCostParams &params);
 // - Sparse, search mode: its answer from the search's archive.
 // All but search mode go through the unit level of the cache.
 //
+// A priced unit's plan laid out again as the manifest lays it out, from its
+// cache entry: the fixed plan chosen again at the unit's contract
+// (choosePlan), or the sparse plan's text placed again (parseSegmentPlan,
+// placeSegmentPlan). It gives each term's op, assignment and views, which the
+// entry doesn't keep, so that one term can be priced at another placement.
+struct UnitLayout {
+  UnitLayout();
+  UnitLayout(UnitLayout &&);
+  ~UnitLayout();
+
+  // The plan's terms in manifest order. For a sparse plan they are ops of
+  // the skeleton's derivation IR, which `skeleton` keeps alive.
+  const MaterializedPlan &plan() const;
+  // The entry's index of the plan's term `index`: a sparse entry lists the
+  // plan's input ends before its terms.
+  unsigned entryIndex(unsigned index) const { return index + entryOffset; }
+  // The relayout at the entry's term `entryTerm` (a plan relayout, or a sparse
+  // plan's end) as a one-input, one-output assignment, and the element type it
+  // moves.
+  std::pair<TermAssignment, Type> relayoutAt(unsigned entryTerm) const;
+
+  // One of these holds the plan.
+  std::unique_ptr<MaterializedPlan> fixed;
+  std::unique_ptr<DerivationUnit> unit;
+  std::unique_ptr<Skeleton> skeleton;
+  std::unique_ptr<PlacedSegmentPlan> placed;
+  // getUnitTerms of the plan.
+  UnitTerms terms;
+  unsigned entryOffset = 0;
+};
+
+// The plan of the derivation unit `kernel`, whose slots `reading` gives and
+// whose cache entry is `entry`, laid out again (UnitLayout). The entry must be
+// priced, from a fixed plan or from a sparse plan the manifest can lower (a
+// chain): asserted, as is, in builds with assertions, that the layout's terms
+// are the entry's, kind and printed assignment alike.
+UnitLayout layOutUnitAgain(DistributedKernelOp kernel,
+                           const KernelReading &reading,
+                           const CostCache::UnitEntry &entry);
+
 // Needs the func, axis, distributed, stablehlo and Shardy dialects loaded.
 class KernelCostQuery {
 public:
@@ -430,6 +474,16 @@ public:
   // the kernel can't be priced.
   FailureOr<KernelCost> priceUnitTerm(const UnitTerm &term,
                                       const TermAssignment &assignment);
+
+  // One chunk of `count` of the kernel priceUnitTerm prices for `term` at
+  // `assignment`, along `chunk`'s digit: the term's kernel with its glue,
+  // built at the chunked assignment on a chunk mesh (buildScratchTermChunk)
+  // and priced there as `price` prices a chunk. The chunk mesh must fit the
+  // device bound (fitsChunkAxis) and the kind's base case must admit the
+  // chunk's placement; neither is checked here. A rejection is the cost's.
+  KernelCost priceUnitTermChunk(const UnitTerm &term,
+                                const TermAssignment &assignment,
+                                const TermChunk &chunk, unsigned count);
 
   // The prices of `materialized`'s terms, the plan of the unit whose body op is
   // `op`, in IR order: a relayout through priceRelayout with its steps, any

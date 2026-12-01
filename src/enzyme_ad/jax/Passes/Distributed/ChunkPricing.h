@@ -5,15 +5,16 @@
 // through ChunkPricer (ChunkClasses.h), and the bytes a run's splits and joins
 // copy and hold, read from the memory account (LnsMemory.h).
 //
-// A kernel chunk's price is a chord in 1/k through the kernel's whole price
-// c1 and one query at the largest count K its digit allows (chordPrice), so a
-// part needs one query per carried digit, whatever the counts candidates try.
+// A kernel chunk's price is the chord in 1/k (chordPrice) along the kernel's
+// chunk line: the whole kernel c1 and its chunk at the largest count K its
+// digit allows within max-chunks, c_K. Both ends are read on one rung of the
+// cost ladder (ChunkLine), so a chunk is never judged against a whole priced
+// by another model, and the chord is taken as exact. c_K is used as queried:
+// a backend may price a chunk below c1 / K, and that price is kept.
+//
+// A part needs one query per carried digit, whatever counts candidates try.
 // Queries are cached for the life of a search by part key: equal keys price
-// equal chunks, across rollouts and plans. Queries can be expensive (a
-// backend that compiles), so new ones stop once their CPU passes a share of
-// the search's; an item without a price then carries nothing, which refuses
-// its runs rather than guessing a price that would steer the search toward
-// stalls.
+// equal chunks, across rollouts and plans.
 
 #include "src/enzyme_ad/jax/Passes/Distributed/ChunkClasses.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ChunkModel.h"
@@ -22,96 +23,164 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPartCache.h"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallVector.h"
 
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <tuple>
 
 namespace mlir::enzyme::distributed::lns {
 
-// A search's chunk queries: each answer by part key, term and digit, and the
-// budget for new ones. Counts its queries, their CPU seconds and its hits in
-// `counters`.
+// A search's chunk queries: each answer by part key, term, digit and count,
+// and each unit's plan laid out again by the unit's part key. Counts its
+// queries, their CPU seconds and its hits in `counters`, and the study's
+// figures in `study` when there is one.
 class ChunkPriceCache {
 public:
-  // New queries stop once their CPU seconds pass `queryShare` of the
-  // search's CPU so far, and at least `leastSeconds`.
-  explicit ChunkPriceCache(ChunkCounters &counters, double queryShare = 0.10,
-                           double leastSeconds = 10.0);
+  explicit ChunkPriceCache(ChunkCounters &counters,
+                           ChunkStudy *study = nullptr);
 
-  // Whether a new query may start once the search has used `cpuSoFar` CPU
-  // seconds.
-  bool mayQuery(double cpuSoFar) const;
+  // A part key with the event's term (-1 for none), the digit and the count.
+  using Key = std::tuple<PartKey, int64_t, CarriedDigit::Key, unsigned>;
+  static Key keyOf(PartKey part, const Event &event, const CarriedDigit &digit,
+                   unsigned count);
 
-  // A part key with the event's term (-1 for none), and the digit.
-  using Key = std::tuple<PartKey, int64_t, CarriedDigit::Key>;
-  static Key keyOf(PartKey part, const Event &event, const CarriedDigit &digit);
+  // One query's answer: the chunk's price, none when the backend refused it,
+  // the kind's base case refused the chunk at its count (`refusedAtCount`),
+  // or the query failed with an error. Every answer is kept, so that no later
+  // rollout runs the query again.
+  struct Answer {
+    std::optional<double> price;
+    bool refusedAtCount = false;
+  };
+  // The answer stored at `key`; null when nothing is stored.
+  const Answer *find(const Key &key) const;
+  void store(Key key, Answer answer, double seconds);
 
-  // The answer stored at `key`: one chunk's queried price at the digit's
-  // extent, none when the backend refused it or the query failed with an
-  // error, so that no later rollout runs it again. Null when nothing is
-  // stored.
-  const std::optional<double> *find(const Key &key) const;
-  void store(Key key, std::optional<double> price, double seconds);
+  // The plan of the unit whose part key is `part` laid out again, by `build`
+  // on first need. Its seconds count as query seconds.
+  const UnitLayout &layout(const PartKey &part,
+                           function_ref<std::unique_ptr<UnitLayout>()> build);
 
   ChunkCounters &getCounters() { return counters; }
+  ChunkStudy *getStudy() { return study; }
 
 private:
   ChunkCounters &counters;
-  double queryShare;
-  double leastSeconds;
-  std::map<Key, std::optional<double>> answers;
+  ChunkStudy *study;
+  std::map<Key, Answer> answers;
+  std::map<PartKey, std::unique_ptr<UnitLayout>> layouts;
 };
 
-// The ChunkPrices of one rollout, priced through the cost backend.
-// - c1 is a kernel event's seconds, and B its touched bytes.
-// - c_K is read from the query at the digit's own extent E, through the
-//   cache: when E is above the largest count K, the chord through c1 and the
-//   query gives c_K at K. ChunkPricer queries at the digit's extent, and a
-//   digit of an extent above max-chunks is chunked by a prefix of it.
-// - A tile's bytes are given per event (eventMemory).
+// Where a chunk line's two ends come from: one rung of the cost ladder, or a
+// model of a backend that streams.
+class ChunkLine {
+public:
+  // The whole kernel and its chunk at the largest count, both on one rung.
+  struct Ends {
+    double whole;
+    double largestChunk;
+  };
+  virtual ~ChunkLine() = default;
+  // The ends of kernel event `event`'s line along `digit` at `largest`
+  // chunks; none when the chunk has no price, so the event carries nothing
+  // for planning.
+  virtual std::optional<Ends> ends(unsigned event, const CarriedDigit &digit,
+                                   unsigned largest) = 0;
+  // Whether the line exists: false when the kernel's base case refuses the
+  // chunk at `largest` (ChunkPrices::carriesAt).
+  virtual bool carriesAt(unsigned event, const CarriedDigit &digit,
+                         unsigned largest) {
+    return true;
+  }
+};
+
+// Both ends on the mesh's own cost backend, the one rung there is. A tiered
+// backend with cheaper rungs would take this line's place, pricing both ends
+// of a chunk line on its cheapest rung. The whole is the event's own price,
+// which that backend gave, so the ratio applied to it is 1. The chunk is one
+// query at the largest count, through the cache.
+//
 // The pricer and part keys are read on first need: the pricer only for a
 // query the cache can't answer.
-class PricedChunkPrices : public ChunkPrices {
+class SingleRungLine : public ChunkLine {
 public:
   // `pricer` gives a ChunkPricer of the parts `events` were built from, and
   // `partKey` each kernel event's part key, which names the part's op as well
   // as what its price reads, since the cache holds every op's answers.
-  // `outputBytes` is per event. `cpuSoFar` is the search's CPU seconds when
-  // the rollout began.
-  PricedChunkPrices(const EventList &events, ChunkPriceCache &cache,
-                    std::function<ChunkPricer &()> pricer,
-                    std::function<PartKey(unsigned event)> partKey,
-                    llvm::ArrayRef<double> outputBytes, double cpuSoFar);
+  SingleRungLine(const EventList &events, ChunkPriceCache &cache,
+                 std::function<ChunkPricer &()> pricer,
+                 std::function<PartKey(unsigned event)> partKey);
 
-  double whole(unsigned event) override;
-  std::optional<double> largestChunk(unsigned event, const CarriedDigit &digit,
-                                     unsigned largest) override;
-  double memoryBytes(unsigned event) override;
-  double outputBytes(unsigned event) override;
+  std::optional<Ends> ends(unsigned event, const CarriedDigit &digit,
+                           unsigned largest) override;
+  bool carriesAt(unsigned event, const CarriedDigit &digit,
+                 unsigned largest) override;
 
   // Whether a query failed with an error emitted. A refusal by the backend
   // is not a failure.
   bool queryFailedWithError() const { return queryFailed; }
 
 private:
-  // One chunk's queried price at `digit`'s extent through the cache; none
-  // when it is refused or the budget has run out.
-  std::optional<double> queried(unsigned event, const CarriedDigit &digit);
+  // The chunk's query in `largest` through the cache.
+  ChunkPriceCache::Answer queried(unsigned event, const CarriedDigit &digit,
+                                  unsigned largest);
 
   const EventList &events;
   ChunkPriceCache &cache;
   std::function<ChunkPricer &()> pricer;
   std::function<PartKey(unsigned event)> partKey;
-  llvm::ArrayRef<double> output;
-  double cpuSoFar;
   bool queryFailed = false;
   // This rollout's answers by event and digit, so a lookup and the counters
   // see each pair once.
-  std::map<std::pair<unsigned, CarriedDigit::Key>, std::optional<double>> seen;
+  std::map<std::pair<unsigned, CarriedDigit::Key>, ChunkPriceCache::Answer>
+      seen;
+};
+
+// The line of a backend that streams a kernel by itself (overlap=backend,
+// Neuron): the program emits no chunk, so nothing is queried, and a chunk's
+// kernel time is the whole's share, c1 / K at the far end, which the chord
+// carries to c1 / k at every count. This models the backend's own streaming
+// until multi-chip Neuron calibration can price its chunks; until then it
+// can't show a kernel that subdividing harms.
+class WholeShareLine : public ChunkLine {
+public:
+  explicit WholeShareLine(const EventList &events) : events(events) {}
+
+  std::optional<Ends> ends(unsigned event, const CarriedDigit &digit,
+                           unsigned largest) override;
+
+private:
+  const EventList &events;
+};
+
+// The ChunkPrices of one rollout:
+// - c1 is a kernel event's seconds, and B its touched bytes;
+// - c_K is c1 times the ratio of `line`'s two ends, the chunk to the whole on
+//   one rung;
+// - a tile's bytes are given per event (eventMemory).
+class PricedChunkPrices : public ChunkPrices {
+public:
+  // `outputBytes` is per event.
+  PricedChunkPrices(const EventList &events, ChunkLine &line,
+                    llvm::ArrayRef<double> outputBytes);
+
+  double whole(unsigned event) override;
+  std::optional<double> largestChunk(unsigned event, const CarriedDigit &digit,
+                                     unsigned largest) override;
+  bool carriesAt(unsigned event, const CarriedDigit &digit,
+                 unsigned largest) override;
+  double memoryBytes(unsigned event) override;
+  double outputBytes(unsigned event) override;
+
+private:
+  const EventList &events;
+  ChunkLine &line;
+  llvm::ArrayRef<double> output;
 };
 
 // The bytes of each event's tile and those held at its point, under the legal

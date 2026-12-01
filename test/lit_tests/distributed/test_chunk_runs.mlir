@@ -15,10 +15,23 @@
 // starts at 116000 against 186000: g = 70000 = (1 - 1/8) a.
 // CHECK-LABEL: chunk runs @producer_side_small_supplier
 // CHECK: stall o on e: E 81000 alone 81000{{$}}
-// CHECK: candidate at o: producer a@1x8 k 8 budget 80000 items [q p e] screen 70000 g 70000{{$}}
+// CHECK: candidate at o: producer a@1x8 k 8 budget 80000 items [q p e] g 70000{{$}}
 // CHECK: at o: run 0 kept
 // CHECK: run 0 a@1x8: [q:8 p:8 e:8]{{$}}
 module @producer_side_small_supplier attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op r seconds 10000 carries a@1x8; op q seconds 90000 after r carries a@1x8; op p seconds 5000 after q carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e"} {
+}
+
+// -----
+
+// The same list with q's base case refusing a@1x8's chunk at 8: q doesn't
+// carry the digit for a run, so the producer walk takes p and stops before
+// q, where it would otherwise mark the candidate unpriced. p alone hides
+// (1 - 1/k) of its 5000: g = 4375 at k = 8, and k = 4 (3750) is within L of
+// it.
+// CHECK-LABEL: chunk runs @refused_at_count_drops_carry
+// CHECK: candidate at o: producer a@1x8 k 8 budget 80000 items [p e] g 4375{{$}}
+// CHECK: run 0 a@1x8: [p:4 e:4]{{$}}
+module @refused_at_count_drops_carry attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op r seconds 10000 carries a@1x8; op q seconds 90000 after r carries a@1x8 refused a@1x8; op p seconds 5000 after q carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e"} {
 }
 
 // -----
@@ -28,7 +41,7 @@ module @producer_side_small_supplier attributes {distributed.test_chunk_runs = "
 // o's chunks of 12500 follow the chunks arriving every 10000 from 21000:
 // o ends at 121000 against 191000, g = 70000.
 // CHECK-LABEL: chunk runs @consumer_side_enough_work
-// CHECK: candidate at o: consumer a@1x8 k 8 budget 80000 items [e o] screen 70000 g 70000{{$}}
+// CHECK: candidate at o: consumer a@1x8 k 8 budget 80000 items [e o] g 70000{{$}}
 // CHECK: at o: run 0 kept
 // CHECK: run 0 a@1x8: [e:8 o:8]{{$}}
 // EXPAND-LABEL: chunk runs @consumer_side_enough_work
@@ -46,8 +59,8 @@ module @consumer_side_enough_work attributes {distributed.test_chunk_runs = "lau
 // smaller count, take k = 4 on o and n.
 // CHECK-LABEL: chunk runs @partly_hidden
 // CHECK: stall o on e: E 41000 alone 41000{{$}}
-// CHECK: candidate at o: consumer a@1x8 k 4 budget 54666.7 items [e o n] screen 41000 g 41000{{$}}
-// CHECK: candidate at o: consumer a@1x8 k 8 budget 46857.1 items [e o n] screen 41000 g 41000{{$}}
+// CHECK: candidate at o: consumer a@1x8 k 4 budget 54666.7 items [e o n] g 41000{{$}}
+// CHECK: candidate at o: consumer a@1x8 k 8 budget 46857.1 items [e o n] g 41000{{$}}
 // CHECK: at o: run 0 kept
 // CHECK: run 0 a@1x8: [e:4 o:4 n:4]{{$}}
 module @partly_hidden attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 10000; event e uses x:80000 latency 1000 after p carries a@1x8; op m seconds 40000; op o seconds 30000 after e carries a@1x8; op n seconds 30000 after o carries a@1x8; op n2 seconds 30000 after n carries a@1x8"} {
@@ -61,8 +74,8 @@ module @partly_hidden attributes {distributed.test_chunk_runs = "launch 1000; li
 // ends e at 90000 when m does. Fewest items take k = 8 without u1.
 // CHECK-LABEL: chunk runs @budget_stops_at_work
 // CHECK: stall o on e: E 21000 alone 21000{{$}}
-// CHECK: candidate at o: producer a@1x8 k 4 budget 28000 items [u1 u2 u3 u4 u5 e] screen 21000 g 21000{{$}}
-// CHECK: candidate at o: producer a@1x8 k 8 budget 24000 items [u2 u3 u4 u5 e] screen 21000 g 21000{{$}}
+// CHECK: candidate at o: producer a@1x8 k 4 budget 28000 items [u1 u2 u3 u4 u5 e] g 21000{{$}}
+// CHECK: candidate at o: producer a@1x8 k 8 budget 24000 items [u2 u3 u4 u5 e] g 21000{{$}}
 // CHECK: at o: run 0 kept
 // CHECK: run 0 a@1x8: [u2:8 u3:8 u4:8 u5:8 e:8]{{$}}
 module @budget_stops_at_work attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op u1 seconds 6000 carries a@1x8; op u2 seconds 6000 after u1 carries a@1x8; op u3 seconds 6000 after u2 carries a@1x8; op u4 seconds 6000 after u3 carries a@1x8; op u5 seconds 6000 after u4 carries a@1x8; event e uses x:80000 latency 1000 after u5 carries a@1x8; op m seconds 60000; op o seconds 10000 after e"} {
@@ -73,7 +86,7 @@ module @budget_stops_at_work attributes {distributed.test_chunk_runs = "launch 1
 // Producer work of three times a: one side hides at most (1 - 1/k) a, so the
 // budget is a and p (80000) alone reaches it. At k = 8, g = 70000.
 // CHECK-LABEL: chunk runs @one_sided_cap
-// CHECK: candidate at o: producer a@1x8 k 8 budget 80000 items [p e] screen 70000 g 70000{{$}}
+// CHECK: candidate at o: producer a@1x8 k 8 budget 80000 items [p e] g 70000{{$}}
 // CHECK: at o: run 0 kept
 // CHECK: run 0 a@1x8: [p:8 e:8]{{$}}
 module @one_sided_cap attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op q1 seconds 80000 carries a@1x8; op q2 seconds 80000 after q1 carries a@1x8; op p seconds 80000 after q2 carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 10000 after e"} {
@@ -86,9 +99,9 @@ module @one_sided_cap attributes {distributed.test_chunk_runs = "launch 1000; li
 // chunks of 12500 run from 20000 to 120000 against 201000: g = 81000 = L + a,
 // above the one-sided cap of 70000 that the consumer side alone reaches.
 // CHECK-LABEL: chunk runs @two_sided_hides_whole
-// CHECK: candidate at o: producer a@1x8 k 8 budget 80000 items [p e] screen 17500 g 17500{{$}}
-// CHECK: candidate at o: two-sided a@1x8 k 8 budget 92571.4 items [p e o] screen 81000 g 81000{{$}}
-// CHECK: candidate at o: consumer a@1x8 k 8 budget 80000 items [e o] screen 70000 g 70000{{$}}
+// CHECK: candidate at o: producer a@1x8 k 8 budget 80000 items [p e] g 17500{{$}}
+// CHECK: candidate at o: two-sided a@1x8 k 8 budget 92571.4 items [p e o] g 81000{{$}}
+// CHECK: candidate at o: consumer a@1x8 k 8 budget 80000 items [e o] g 70000{{$}}
 // CHECK: at o: run 0 kept
 // CHECK: run 0 a@1x8: [p:8 e:8 o:8]{{$}}
 module @two_sided_hides_whole attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 20000 carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e carries a@1x8; op z seconds 10000 after o"} {
@@ -102,7 +115,7 @@ module @two_sided_hides_whole attributes {distributed.test_chunk_runs = "launch 
 // never q. It hides the whole collective, g = 81000, as does k = 4 with one
 // item more.
 // CHECK-LABEL: chunk runs @two_sided_grows_by_work
-// CHECK: candidate at o: two-sided a@1x8 k 8 budget 92571.4 items [p e o n1 n2 n3] screen 81000 g 81000{{$}}
+// CHECK: candidate at o: two-sided a@1x8 k 8 budget 92571.4 items [p e o n1 n2 n3] g 81000{{$}}
 // CHECK: at o: run 0 kept
 // CHECK: run 0 a@1x8: [p:8 e:8 o:8 n1:8 n2:8 n3:8]{{$}}
 module @two_sided_grows_by_work attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op q seconds 60000 carries a@1x8; op p seconds 60000 after q carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 10000 after e carries a@1x8; op n1 seconds 10000 after o carries a@1x8; op n2 seconds 10000 after n1 carries a@1x8; op n3 seconds 10000 after n2 carries a@1x8; op n4 seconds 10000 after n3 carries a@1x8"} {
@@ -115,7 +128,7 @@ module @two_sided_grows_by_work attributes {distributed.test_chunk_runs = "launc
 // into one run through both collectives.
 // CHECK-LABEL: chunk runs @through_one_class
 // CHECK: at o: run 0 kept
-// CHECK: candidate at z: producer a@1x8 k 8 budget 80000 items [o e2] screen 70000 g 70000{{$}}
+// CHECK: candidate at z: producer a@1x8 k 8 budget 80000 items [o e2] g 70000{{$}}
 // CHECK: at z: merged into run 0
 // CHECK: run 0 a@1x8: [e1:8 o:8 e2:8]{{$}}
 module @through_one_class attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; op p seconds 10000; event e1 uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e1 carries a@1x8; event e2 uses y:80000 latency 1000 after o carries a@1x8; op z seconds 100000 after e2"} {
@@ -127,7 +140,7 @@ module @through_one_class attributes {distributed.test_chunk_runs = "launch 1000
 // served before o's (81000) and takes o along b (g = 78750 at k = 8). o's
 // stall then finds its only item claimed by another class: no run.
 // CHECK-LABEL: chunk runs @two_classes_larger_stall_first
-// CHECK: candidate at z: producer b@1x8 k 8 budget 90000 items [o e2] screen 78750 g 78750{{$}}
+// CHECK: candidate at z: producer b@1x8 k 8 budget 90000 items [o e2] g 78750{{$}}
 // CHECK: at z: run 0 kept
 // CHECK-NOT: remark: candidate at o
 // CHECK: at o: no run
@@ -144,7 +157,7 @@ module @two_classes_larger_stall_first attributes {distributed.test_chunk_runs =
 // after the time without a run. g = -10000 at every k: no run.
 // CHECK-LABEL: chunk runs @fan_out_join_loses
 // CHECK: stall o on e: E 101000 alone 40000 co-stall y{{$}}
-// CHECK: candidate at o: producer a@1x8 k 8 budget 45714.3 items [p e] screen -10000{{$}}
+// CHECK: candidate at o: producer a@1x8 k 8 budget 45714.3 items [p e] g -10000{{$}}
 // CHECK: at o: no run
 // CHECK-NOT: remark: run 0
 module @fan_out_join_loses attributes {distributed.test_chunk_runs = "launch 1000; memory 1000; link x 1 in-flight 2; link w 1 in-flight 2; op p seconds 300000 out 25000000 carries a@1x8; event e uses x:100000 latency 1000 after p carries a@1x8; event y uses w:60000 latency 1000 after p; op o seconds 10000 after e,y"} {
@@ -156,7 +169,7 @@ module @fan_out_join_loses attributes {distributed.test_chunk_runs = "launch 100
 // join, and both streams leave with p's chunks. At k = 8, e's last chunk
 // arrives at 313500: g = 401000 - 313500 = 87500.
 // CHECK-LABEL: chunk runs @fan_out_both_carry
-// CHECK: candidate at o: producer a@1x8 k 8 budget 45714.3 items [p e y] screen 87500 g 87500{{$}}
+// CHECK: candidate at o: producer a@1x8 k 8 budget 45714.3 items [p e y] g 87500{{$}}
 // CHECK: at o: run 0 kept
 // CHECK: run 0 a@1x8: [p:8 e:8 y:8]{{$}}
 module @fan_out_both_carry attributes {distributed.test_chunk_runs = "launch 1000; memory 1000; link x 1 in-flight 2; link w 1 in-flight 2; op p seconds 300000 out 25000000 carries a@1x8; event e uses x:100000 latency 1000 after p carries a@1x8; event y uses w:60000 latency 1000 after p carries a@1x8; op o seconds 10000 after e,y"} {
@@ -168,7 +181,7 @@ module @fan_out_both_carry attributes {distributed.test_chunk_runs = "launch 100
 // the consumer side is scored as for one input (g = 70000 at k = 8).
 // CHECK-LABEL: chunk runs @co_stall_early
 // CHECK: stall o on e: E 81000 alone 81000{{$}}
-// CHECK: candidate at o: consumer a@1x8 k 8 budget 80000 items [e o] screen 70000 g 70000{{$}}
+// CHECK: candidate at o: consumer a@1x8 k 8 budget 80000 items [e o] g 70000{{$}}
 // CHECK: run 0 a@1x8: [e:8 o:8]{{$}}
 module @co_stall_early attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link w 1 in-flight 2; op s seconds 5000; event early uses w:2000 latency 1000 after s; op p seconds 10000; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e,early carries a@1x8"} {
 }
@@ -180,8 +193,8 @@ module @co_stall_early attributes {distributed.test_chunk_runs = "launch 1000; l
 // k. The smallest count is taken.
 // CHECK-LABEL: chunk runs @co_stall_caps_gain
 // CHECK: stall o on e: E 71000 alone 10000 co-stall late{{$}}
-// CHECK: candidate at o: consumer a@1x8 k 2 budget 20000 items [e o] screen 10000 g 10000{{$}}
-// CHECK: candidate at o: consumer a@1x8 k 8 budget 11428.6 items [e o] screen 10000 g 10000{{$}}
+// CHECK: candidate at o: consumer a@1x8 k 2 budget 20000 items [e o] g 10000{{$}}
+// CHECK: candidate at o: consumer a@1x8 k 8 budget 11428.6 items [e o] g 10000{{$}}
 // CHECK: run 0 a@1x8: [e:2 o:2]{{$}}
 module @co_stall_caps_gain attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link w 1 in-flight 2; op p seconds 10000; event e uses x:80000 latency 1000 after p carries a@1x8; op s seconds 10000; event late uses w:60000 latency 1000 after s; op o seconds 100000 after e,late carries a@1x8"} {
 }
@@ -202,8 +215,8 @@ module @co_stall_caps_gain_below_latency attributes {distributed.test_chunk_runs
 // run from 28500 to 128500 against 191000, g = 62500, beyond the gap of 10000
 // the plain consumer side recovers.
 // CHECK-LABEL: chunk runs @fan_in_both_carry
-// CHECK: candidate at o: consumer a@1x8 k 8 budget 11428.6 items [e o] screen 10000 g 10000{{$}}
-// CHECK: candidate at o: consumer fan-in a@1x8 k 8 budget 80000 items [e late o] screen 62500 g 62500{{$}}
+// CHECK: candidate at o: consumer a@1x8 k 8 budget 11428.6 items [e o] g 10000{{$}}
+// CHECK: candidate at o: consumer fan-in a@1x8 k 8 budget 80000 items [e late o] g 62500{{$}}
 // CHECK: run 0 a@1x8: [e:8 late:8 o:8]{{$}}
 module @fan_in_both_carry attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link w 1 in-flight 2; op p seconds 10000; event e uses x:80000 latency 1000 after p carries a@1x8; op s seconds 10000; event late uses w:60000 latency 1000 after s carries a@1x8; op o seconds 100000 after e,late carries a@1x8"} {
 }
@@ -211,27 +224,14 @@ module @fan_in_both_carry attributes {distributed.test_chunk_runs = "launch 1000
 // -----
 
 // c_K = 22500 at K = 8 (an input every chunk reads whole): c(4) = 33571.4 and
-// c(2) = 55714.3. At k = 8 o's chunks take 180000 in all and g = -10000,
-// though the screen at c1 / 8 promised 70000; k = 2 (g = 28571.4) beats k = 4
-// (25714.3).
+// c(2) = 55714.3. At k = 8 o's chunks take 180000 in all and g = -10000;
+// k = 2 (g = 28571.4) beats k = 4 (25714.3).
 // CHECK-LABEL: chunk runs @weights_read_whole
-// CHECK: candidate at o: consumer a@1x8 k 2 budget 80000 items [e o] screen 40000 g 28571.4{{$}}
-// CHECK: candidate at o: consumer a@1x8 k 4 budget 80000 items [e o] screen 60000 g 25714.3{{$}}
-// CHECK: candidate at o: consumer a@1x8 k 8 budget 80000 items [e o] screen 70000 g -10000{{$}}
+// CHECK: candidate at o: consumer a@1x8 k 2 budget 80000 items [e o] g 28571.4{{$}}
+// CHECK: candidate at o: consumer a@1x8 k 4 budget 80000 items [e o] g 25714.3{{$}}
+// CHECK: candidate at o: consumer a@1x8 k 8 budget 80000 items [e o] g -10000{{$}}
 // CHECK: run 0 a@1x8: [e:2 o:2]{{$}}
 module @weights_read_whole attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 10000; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e chunk 22500 carries a@1x8; op n seconds 1000 after o"} {
-}
-
-// -----
-
-// Two stalls: p (1000) hides under 1000 of o's stall at every k, so its
-// candidates fail the screen and ask no chunk price; r's consumer side passes
-// and asks one.
-// CHECK-LABEL: chunk runs @screen_skips_query
-// CHECK: candidate at o: producer a@1x8 k 8 budget 80000 items [p e] screen 875{{$}}
-// CHECK: candidate at r: consumer a@1x8 k 8 budget 80000 items [f r] screen 70000 g 70000{{$}}
-// CHECK: queries 1{{$}}
-module @screen_skips_query attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; op p seconds 1000 carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 10000 after e; op q seconds 10000; event f uses y:80000 latency 1000 after q carries a@1x8; op r seconds 100000 after f carries a@1x8"} {
 }
 
 // -----
@@ -242,7 +242,7 @@ module @screen_skips_query attributes {distributed.test_chunk_runs = "launch 100
 // leaves at 150000 and arrives at 161000, when e did whole. g = 0 at every
 // k, where the closed form without the floor gives 70000 at k = 8.
 // CHECK-LABEL: chunk runs @memory_floor_refuses
-// CHECK: candidate at o: producer a@1x8 k 8 budget 80000 items [p e] screen 0{{$}}
+// CHECK: candidate at o: producer a@1x8 k 8 budget 80000 items [p e] g 0{{$}}
 // CHECK: at o: no run
 module @memory_floor_refuses attributes {distributed.test_chunk_runs = "launch 1000; memory 100 factor 1; link x 100 in-flight 2; op p seconds 80000 bytes 8000000 carries a@1x8; event e uses x:8000000 latency 1000 after p carries a@1x8; op o seconds 10000 after e"} {
 }
@@ -252,7 +252,7 @@ module @memory_floor_refuses attributes {distributed.test_chunk_runs = "launch 1
 // z reads p whole, so chunking p joins it: 1000 bytes more where 9500 of
 // 10000 are held. The run (g = 70000) is refused.
 // CHECK-LABEL: chunk runs @memory_held_refuses
-// CHECK: candidate at o: producer a@1x8 k 8 budget 80000 items [p e] screen 70000 g 70000 refused by memory{{$}}
+// CHECK: candidate at o: producer a@1x8 k 8 budget 80000 items [p e] g 70000 refused by memory{{$}}
 // CHECK: at o: no run
 module @memory_held_refuses attributes {distributed.test_chunk_runs = "launch 1000; memory 1000 capacity 10000; link x 1 in-flight 2; op p seconds 80000 out 1000 held 9500 carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 10000 after e; op z seconds 1000 after p"} {
 }
@@ -264,7 +264,7 @@ module @memory_held_refuses attributes {distributed.test_chunk_runs = "launch 10
 // so takes 4. They merge into one run, o keeping 8 chunks and e2 at 4.
 // CHECK-LABEL: chunk runs @overlapping_runs_cap
 // CHECK: at o: run 0 kept
-// CHECK: candidate at z: producer a@1x8 k 4 budget 68000 items [o e2] screen 51000 g 51000{{$}}
+// CHECK: candidate at z: producer a@1x8 k 4 budget 68000 items [o e2] g 51000{{$}}
 // CHECK: at z: merged into run 0
 // CHECK: run 0 a@1x8: [e1:8 o:8 e2:4]{{$}}
 // EXPAND-LABEL: chunk runs @overlapping_runs_cap
@@ -278,7 +278,7 @@ module @overlapping_runs_cap attributes {distributed.test_chunk_runs = "launch 1
 // o, which o's run of a holds, so o stays in one run.
 // CHECK-LABEL: chunk runs @overlapping_runs_other_class
 // CHECK: at o: run 0 kept
-// CHECK: candidate at z: producer b@1x8 k 8 budget 58285.7 items [q e2] screen 17500 g 17500{{$}}
+// CHECK: candidate at z: producer b@1x8 k 8 budget 58285.7 items [q e2] g 17500{{$}}
 // CHECK: at z: run 1 kept
 // CHECK: run 0 a@1x8: [e1:8 o:8]{{$}}
 // CHECK: run 1 b@1x8: [q:8 e2:8]{{$}}
@@ -308,7 +308,7 @@ module @stall_below_latency attributes {distributed.test_chunk_runs = "launch 10
 // -----
 
 // A stall of 3000 beside chunks that each cost 20000 at k = 8 (about 8600 more
-// than c1 / k): the screen passes, but every count adds more than it hides.
+// than c1 / k): every count adds more than it hides.
 // CHECK-LABEL: chunk runs @launch_exceeds_gain
 // CHECK: stall o on e: E 3000 alone 3000{{$}}
 // CHECK: at o: no run
@@ -322,7 +322,7 @@ module @launch_exceeds_gain attributes {distributed.test_chunk_runs = "launch 10
 // c would follow o's group, after k's chunks, so the consumer walk stops
 // before k, though o (10000) leaves the budget unmet. g = 8750 at k = 8.
 // CHECK-LABEL: chunk runs @consumer_walk_stops_at_released_collective
-// CHECK: candidate at o: consumer a@1x8 k 8 budget 80000 items [e o] screen 8750 g 8750{{$}}
+// CHECK: candidate at o: consumer a@1x8 k 8 budget 80000 items [e o] g 8750{{$}}
 // CHECK: run 0 a@1x8: [e:8 o:8]{{$}}
 module @consumer_walk_stops_at_released_collective attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link w 1 in-flight 2; op p seconds 10000; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 10000 after e carries a@1x8; event c uses w:5000 latency 1000 after o; op k seconds 100000 after o,c carries a@1x8"} {
 }
@@ -344,7 +344,7 @@ module @duplicate_input_read_once attributes {distributed.test_chunk_runs = "lau
 // through all three, each item with its own names. The times are those of
 // @two_sided_hides_whole: g = 81000 at k = 8.
 // CHECK-LABEL: chunk runs @unit_relayout_renames
-// CHECK: candidate at o: two-sided a@1>b@1x8 k 8 budget 92571.4 items [p e o] screen 81000 g 81000{{$}}
+// CHECK: candidate at o: two-sided a@1>b@1x8 k 8 budget 92571.4 items [p e o] g 81000{{$}}
 // CHECK: run 0 a@1>b@1x8: [p:8(a@1x8) e:8 o:8(b@1x8)]{{$}}
 module @unit_relayout_renames attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 20000 carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1>b@1x8; op o seconds 100000 after e carries b@1x8; op z seconds 10000 after o"} {
 }
@@ -357,7 +357,7 @@ module @unit_relayout_renames attributes {distributed.test_chunk_runs = "launch 
 // take the two-sided run of g = 81000.
 // CHECK-LABEL: chunk runs @no_run_names_differ
 // CHECK-NOT: candidate at o: {{two-sided|consumer}}
-// CHECK: candidate at o: producer a@1x8 k 8 budget 80000 items [p e] screen 17500 g 17500{{$}}
+// CHECK: candidate at o: producer a@1x8 k 8 budget 80000 items [p e] g 17500{{$}}
 // CHECK-NOT: candidate at o: {{two-sided|consumer}}
 // CHECK: run 0 a@1x8: [p:8 e:8]{{$}}
 module @no_run_names_differ attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 20000 carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e carries b@1x8; op z seconds 10000 after o"} {
@@ -371,9 +371,9 @@ module @no_run_names_differ attributes {distributed.test_chunk_runs = "launch 10
 // along b (g = 70000) beats the producer side along a (g = 17500).
 // CHECK-LABEL: chunk runs @transform_axis_alternates
 // CHECK-NOT: two-sided
-// CHECK: candidate at o: producer a@1x8 k 8 budget 80000 items [p e] screen 17500 g 17500{{$}}
+// CHECK: candidate at o: producer a@1x8 k 8 budget 80000 items [p e] g 17500{{$}}
 // CHECK-NOT: two-sided
-// CHECK: candidate at o: consumer b@1x8 k 8 budget 80000 items [e o] screen 70000 g 70000{{$}}
+// CHECK: candidate at o: consumer b@1x8 k 8 budget 80000 items [e o] g 70000{{$}}
 // CHECK-NOT: two-sided
 // CHECK: run 0 b@1x8: [e:8 o:8]{{$}}
 module @transform_axis_alternates attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 20000 carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8,b@1x8; op o seconds 100000 after e carries b@1x8; op z seconds 10000 after o"} {
@@ -388,7 +388,7 @@ module @transform_axis_alternates attributes {distributed.test_chunk_runs = "lau
 // follow e's chunks arriving every 10000 from 21000: t1 ends at 97250 against
 // 141000, g = 43750 (k = 4 gives 37500, k = 2 25000).
 // CHECK-LABEL: chunk runs @boundary_name_twice
-// CHECK: candidate at t1: consumer a@1x8 k 8 budget 80000 items [e t1] screen 43750 g 43750{{$}}
+// CHECK: candidate at t1: consumer a@1x8 k 8 budget 80000 items [e t1] g 43750{{$}}
 // CHECK: run 0 a@1x8: [e:8 t1:8(a@1>u1@1x8)]{{$}}
 module @boundary_name_twice attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 10000; event e uses x:80000 latency 1000 after p carries a@1x8; op t1 seconds 50000 after e carries a@1>u1@1x8; op t2 seconds 50000 after t1 carries u2@1>a@1x8; op z seconds 10000 after t2"} {
 }
@@ -401,7 +401,7 @@ module @boundary_name_twice attributes {distributed.test_chunk_runs = "launch 10
 // of @overlapping_runs_other_class.
 // CHECK-LABEL: chunk runs @merge_needs_same_digit
 // CHECK: at o: run 0 kept
-// CHECK: candidate at z: producer d@1x8 k 8 budget 58285.7 items [q e2] screen 17500 g 17500{{$}}
+// CHECK: candidate at z: producer d@1x8 k 8 budget 58285.7 items [q e2] g 17500{{$}}
 // CHECK: at z: run 1 kept
 // CHECK: run 0 a@1x8: [e1:8 o:8]{{$}}
 // CHECK: run 1 d@1x8: [q:8(b@1>d@1x8) e2:8]{{$}}

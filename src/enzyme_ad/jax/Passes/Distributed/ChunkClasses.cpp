@@ -462,27 +462,6 @@ PhysicalMeshOp meshNamed(Operation *op, FlatSymbolRefAttr symbol) {
   return *mesh;
 }
 
-#ifndef NDEBUG
-// Whether `plan` is the fixed plan `unit` records: the same refined key and
-// frontier string, and term by term the same kind and printed assignment, as
-// KernelCostQuery::priceTerms records them.
-bool isPricedPlan(const MaterializedPlan &plan,
-                  const CostCache::UnitEntry &unit, MLIRContext *context) {
-  if (plan.plan.key != unit.key ||
-      plan.plan.frontierIndex != unit.frontierIndex ||
-      plan.plan.kinds.size() != unit.terms.size())
-    return false;
-  return llvm::all_of(
-      llvm::zip_equal(unit.terms, plan.plan.kinds, plan.plan.assignments),
-      [&](auto entry) {
-        auto [term, kind, assignment] = entry;
-        return term.kind == kind &&
-               term.assignment ==
-                   mlir::debugString(printTermAssignment(context, assignment));
-      });
-}
-#endif
-
 // The first of `places` that holds the chunk, or null.
 const TermChunkRecord::Place *
 firstPlace(ArrayRef<std::optional<TermChunkRecord::Place>> places) {
@@ -1120,6 +1099,16 @@ void assignCarries(EventList &events, const ProgramOrder &order,
         [](const CarriedChunk &chunk) { return chunk.digit; });
 }
 
+InFlightDiagnostic emitNotCarried(Operation *op, const CarriedDigit &digit,
+                                  ArrayRef<CarriedDigit> carried) {
+  return op->emitError() << "the event doesn't carry "
+                         << describeCarriedDigit(digit) << "; it carries ["
+                         << llvm::join(
+                                llvm::map_range(carried, describeCarriedDigit),
+                                " ")
+                         << "]";
+}
+
 std::string describeCarriedDigit(const CarriedDigit &digit) {
   std::string names = describeName(digit.read);
   if (digit.written != digit.read)
@@ -1137,11 +1126,34 @@ ChunkPricer::ChunkPricer(KernelCostQuery &query, const ProgramOrder &order,
 
 ChunkPricer::~ChunkPricer() = default;
 
+bool ChunkPricer::readsUnitLayout(const Event &event) const {
+  return event.term.has_value();
+}
+
+std::unique_ptr<UnitLayout> ChunkPricer::layOutUnit(const Event &event) const {
+  const KernelPart &part = carries.kernelPart(order.steps[event.step].op);
+  return std::make_unique<UnitLayout>(
+      layOutUnitAgain(part.kernel, readingOf(part), *part.cost.unit));
+}
+
+const UnitLayout &ChunkPricer::layoutOf(const Event &event,
+                                        const UnitLayout *given) {
+  if (given)
+    return *given;
+  std::unique_ptr<UnitLayout> &layout = unitLayouts[order.steps[event.step].op];
+  if (!layout)
+    layout = layOutUnit(event);
+  return *layout;
+}
+
 FailureOr<ChunkPrice> ChunkPricer::perChunk(const Event &event,
                                             const CarriedDigit &digit,
-                                            bool withQuery) {
+                                            unsigned count,
+                                            const UnitLayout *layout) {
   LLVM_DEBUG(llvm::dbgs() << "perChunk: an event of step " << event.step
-                          << " along " << describeCarriedDigit(digit) << "\n");
+                          << " along " << describeCarriedDigit(digit) << " in "
+                          << count << "\n");
+  assert(digit.extent % count == 0 && "a chunk count divides its digit");
   const ProgramOrder::Step &step = order.steps[event.step];
   SmallVector<CarriedChunk> chunks = chunksOf(event, order, parts, carries);
   auto isDigit = [&](const CarriedChunk &carried) {
@@ -1154,90 +1166,84 @@ FailureOr<ChunkPrice> ChunkPricer::perChunk(const Event &event,
          "an event carries a digit once");
   const CarriedChunk *chunk = llvm::find_if(chunks, isDigit);
   if (chunk == chunks.end())
-    return step.op->emitError()
-           << "the event doesn't carry " << describeCarriedDigit(digit)
-           << "; it carries ["
-           << llvm::join(llvm::map_range(chunks,
-                                         [](const CarriedChunk &carried) {
-                                           return describeCarriedDigit(
-                                               carried.digit);
-                                         }),
-                         " ")
-           << "]";
+    return emitNotCarried(
+        step.op, digit,
+        llvm::map_to_vector(
+            chunks, [](const CarriedChunk &carried) { return carried.digit; }));
 
-  Key key{step.op, event.term ? (int64_t)*event.term : -1, digit.key()};
+  Key key{step.op, event.term ? (int64_t)*event.term : -1, digit.key(), count};
   auto found = prices.find(key);
-  if (found == prices.end()) {
-    std::optional<ChunkPrice> price;
-    if (const auto *kernel = std::get_if<KernelEvent>(&event.body)) {
-      price = KernelChunkPrice{kernel->seconds / (double)digit.extent,
-                               std::nullopt};
-    } else {
-      FailureOr<CollectiveChunkPrice> replanned =
-          replanCollectiveChunk(event, *chunk);
-      if (failed(replanned))
-        return failure();
-      price = std::move(*replanned);
-    }
-    found = prices.emplace(key, std::move(*price)).first;
-  }
-  auto *kernel = std::get_if<KernelChunkPrice>(&found->second);
-  if (kernel && withQuery && !kernel->queried) {
-    FailureOr<KernelCost> queried = queryKernelChunk(event, *chunk);
-    if (failed(queried))
+  if (found != prices.end())
+    return found->second;
+  ChunkPrice price;
+  if (std::holds_alternative<KernelEvent>(event.body)) {
+    price = queryKernelChunk(event, *chunk, count, layout);
+  } else {
+    FailureOr<CollectiveChunkPrice> replanned =
+        replanCollectiveChunk(event, *chunk, count, layout);
+    if (failed(replanned))
       return failure();
-    kernel->queried = std::move(*queried);
+    price = std::move(*replanned);
   }
-  return found->second;
+  return prices.emplace(key, std::move(price)).first->second;
 }
 
-FailureOr<KernelCost> ChunkPricer::queryKernelChunk(const Event &event,
-                                                    const CarriedChunk &chunk) {
-  const auto *factor = std::get_if<CarriedChunk::KernelFactor>(&chunk.source);
-  // TODO(real chunk prices): price a unit term's chunk as its kernel, glue
-  // included, on the chunk mesh, at the largest count.
-  if (!factor)
-    return KernelCost{std::nullopt,
-                      "a unit term's chunk is not priced yet: its query is "
-                      "its kernel's, glue included, which isn't built",
-                      /*cached=*/false};
-  // TODO(real chunk prices): query at the largest count, as carries are
-  // tested.
+KernelChunkPrice ChunkPricer::queryKernelChunk(const Event &event,
+                                               const CarriedChunk &chunk,
+                                               unsigned count,
+                                               const UnitLayout *layout) {
+  // Carries were tested on a chunk mesh at the largest count, which is at
+  // least `count`.
   PhysicalMeshOp mesh = query.getSetup().mesh;
-  if (!fitsChunkAxis(mesh, chunk.digit.extent))
-    return KernelCost{std::nullopt,
-                      "the chunk is queried at its digit's whole extent, "
-                      "whose chunk mesh exceeds the device bound",
-                      /*cached=*/false};
-  FailureOr<OwningOpRef<PhysicalMeshOp>> chunkMesh =
-      withChunkAxis(mesh, chunk.digit.extent);
-  assert(succeeded(chunkMesh) && "a chunk mesh within the bound is built");
-  const KernelPart &part = carries.kernelPart(order.steps[event.step].op);
-  KernelReading onChunkAxis = readingOnChunkAxis(readingOf(part), factor->slot,
-                                                 factor->factor, **chunkMesh);
-  return query.price(part.kernel, onChunkAxis, /*fingerprint=*/nullptr,
-                     **chunkMesh);
+  assert(fitsChunkAxis(mesh, count) && "a carried digit's chunk mesh fits");
+  if (const auto *factor =
+          std::get_if<CarriedChunk::KernelFactor>(&chunk.source)) {
+    FailureOr<OwningOpRef<PhysicalMeshOp>> chunkMesh =
+        withChunkAxis(mesh, count);
+    assert(succeeded(chunkMesh) && "a chunk mesh within the bound is built");
+    const KernelPart &part = carries.kernelPart(order.steps[event.step].op);
+    KernelReading onChunkAxis = readingOnChunkAxis(
+        readingOf(part), factor->slot, factor->factor, **chunkMesh);
+    return {query.price(part.kernel, onChunkAxis, /*fingerprint=*/nullptr,
+                        **chunkMesh),
+            count};
+  }
+
+  const UnitLayout &laidOut = layoutOf(event, layout);
+  unsigned index = *event.term - laidOut.entryOffset;
+  const UnitTerm &term = *laidOut.terms[index];
+  const TermAssignment &assignment = laidOut.plan().plan.assignments[index];
+  const TermChunk &termChunk = std::get<TermChunk>(chunk.source);
+  const GrammarKindEntry *entry = getGrammarRegistry(term.term->getContext())
+                                      .lookup(laidOut.plan().plan.kinds[index]);
+  assert(entry && "a plan's terms are of registered kinds");
+  if (entry->admits && !entry->admits(term.term, chunkTermAssignmentAt(
+                                                     assignment, termChunk,
+                                                     count, chunkAxisOf(mesh))))
+    return {KernelCost{std::nullopt,
+                       "its base case doesn't admit the chunk's major part",
+                       /*cached=*/false},
+            count, /*refusedAtCount=*/true};
+  return {query.priceUnitTermChunk(term, assignment, termChunk, count), count};
 }
 
 FailureOr<CollectiveChunkPrice>
 ChunkPricer::replanCollectiveChunk(const Event &event,
-                                   const CarriedChunk &chunk) {
+                                   const CarriedChunk &chunk, unsigned count,
+                                   const UnitLayout *layout) {
   Operation *op = order.steps[event.step].op;
   // The collective's two layouts and link parameters, as its whole price
-  // built them: a unit's relayout term at its (fixed) plan's assignment and
-  // the query's parameters, an edge at its part's layouts, with the reduction
-  // it carries, and the program's parameters.
+  // built them: a unit's relayout (a plan relayout, or a sparse plan's end)
+  // at its plan's assignment and the query's parameters, an edge at its
+  // part's layouts, with the reduction it carries, and the program's
+  // parameters.
   TermAssignment whole;
   Type elementType;
   std::optional<RelayoutReduction> reduction;
   const MeshCostParams *params = &query.getMeshParams();
   if (event.term) {
-    const MaterializedPlan *plan = fixedPlanOf(carries.kernelPart(op));
-    if (!plan)
-      return op->emitError() << "a chunk of a sparse unit's relayout can't "
-                                "be re-planned: its plan's layouts aren't kept";
-    whole = plan->plan.assignments[*event.term];
-    elementType = getElementTypes(plan->terms[*event.term]).first.front();
+    std::tie(whole, elementType) =
+        layoutOf(event, layout).relayoutAt(*event.term);
   } else {
     const CollectivePart &part = carries.collectivePart(op);
     params = &edgeParams;
@@ -1253,17 +1259,14 @@ ChunkPricer::replanCollectiveChunk(const Event &event,
     }
   }
 
-  // Fails, with an error, when the chunk mesh at the whole extent exceeds
-  // the device bound.
   FailureOr<OwningOpRef<PhysicalMeshOp>> chunkMesh =
-      withChunkAxis(query.getSetup().mesh, chunk.digit.extent);
-  if (failed(chunkMesh))
-    return failure();
+      withChunkAxis(query.getSetup().mesh, count);
+  assert(succeeded(chunkMesh) && "a carried digit's chunk mesh fits");
   size_t chunkAxis = *getChunkAxis(**chunkMesh);
   // The chunk digit is appended as the last mesh digit, so the reduction's
   // digit indices stay valid.
-  TermAssignment chunked =
-      chunkTermAssignment(whole, std::get<TermChunk>(chunk.source), chunkAxis);
+  TermAssignment chunked = chunkTermAssignmentAt(
+      whole, std::get<TermChunk>(chunk.source), count, chunkAxis);
   FailureOr<std::optional<NormalizedCollective>> form = collectiveFromLayouts(
       **chunkMesh, chunked.mesh, chunked.inputs.front(),
       chunked.outputs.front(), elementType, op->getLoc(), reduction);
@@ -1281,25 +1284,6 @@ ChunkPricer::replanCollectiveChunk(const Event &event,
   // tile atoms less the chunk digit's, and the whole was planned.
   assert(priced.cost && "a chunk of a planned collective is planned");
   return CollectiveChunkPrice{(double)*priced.cost, std::move(priced.steps)};
-}
-
-const MaterializedPlan *ChunkPricer::fixedPlanOf(const KernelPart &part) {
-  const CostCache::UnitEntry &unit = *part.cost.unit;
-  if (unit.source != CostCache::UnitEntry::Source::Fixed)
-    return nullptr;
-  std::unique_ptr<MaterializedPlan> &plan = unitPlans[part.kernel];
-  if (plan)
-    return plan.get();
-  DistributedKernelOp kernel = part.kernel;
-  Operation *op = &kernel.getBody().front().front();
-  FailureOr<TermAssignment> contract = assignmentFromIR(op, readingOf(part));
-  assert(succeeded(contract) && "a priced unit's contract reads");
-  FailureOr<MaterializedPlan> chosen = choosePlan(op, *contract);
-  assert(succeeded(chosen) && "a priced unit's fixed plan is chosen again");
-  assert(isPricedPlan(*chosen, unit, op->getContext()) &&
-         "the plan chosen again is the one the unit was priced by");
-  plan = std::make_unique<MaterializedPlan>(std::move(*chosen));
-  return plan.get();
 }
 
 } // namespace mlir::enzyme::distributed::lns

@@ -91,6 +91,13 @@ TermAssignment chunkTermAssignment(const TermAssignment &assignment,
 TermChunk splitChunkDigits(TermAssignment &assignment, const TermChunk &chunk,
                            int64_t count);
 
+// One chunk of `count` along `chunk`'s digit: `assignment` with the digit
+// split at `count` (splitChunkDigits) and its major part held on the chunk
+// axis `chunkAxis` (chunkTermAssignment).
+TermAssignment chunkTermAssignmentAt(TermAssignment assignment,
+                                     const TermChunk &chunk, int64_t count,
+                                     size_t chunkAxis);
+
 // The partition id chunk `index` of `count` runs with, `id·count + index`,
 // from the device's `partitionId`, built at `builder`.
 Value buildChunkPartitionId(OpBuilder &builder, Location loc, Value partitionId,

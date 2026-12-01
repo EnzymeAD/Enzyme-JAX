@@ -3,45 +3,141 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/Debug.h"
 
 #include <algorithm>
 #include <cassert>
 #include <variant>
 
+#define DEBUG_TYPE "distributed-chunk-pricing"
+
 namespace mlir::enzyme::distributed::lns {
 
-ChunkPriceCache::ChunkPriceCache(ChunkCounters &counters, double queryShare,
-                                 double leastSeconds)
-    : counters(counters), queryShare(queryShare), leastSeconds(leastSeconds) {}
-
-bool ChunkPriceCache::mayQuery(double cpuSoFar) const {
-  return counters.querySeconds < std::max(leastSeconds, queryShare * cpuSoFar);
-}
+ChunkPriceCache::ChunkPriceCache(ChunkCounters &counters, ChunkStudy *study)
+    : counters(counters), study(study) {}
 
 ChunkPriceCache::Key ChunkPriceCache::keyOf(PartKey part, const Event &event,
-                                            const CarriedDigit &digit) {
-  return {std::move(part), event.term ? int64_t(*event.term) : -1, digit.key()};
+                                            const CarriedDigit &digit,
+                                            unsigned count) {
+  return {std::move(part), event.term ? int64_t(*event.term) : -1, digit.key(),
+          count};
 }
 
-const std::optional<double> *ChunkPriceCache::find(const Key &key) const {
+const ChunkPriceCache::Answer *ChunkPriceCache::find(const Key &key) const {
   auto found = answers.find(key);
   return found == answers.end() ? nullptr : &found->second;
 }
 
-void ChunkPriceCache::store(Key key, std::optional<double> price,
-                            double seconds) {
+void ChunkPriceCache::store(Key key, Answer answer, double seconds) {
   ++counters.queries;
   counters.querySeconds += seconds;
-  answers.emplace(std::move(key), price);
+  answers.emplace(std::move(key), answer);
 }
 
-PricedChunkPrices::PricedChunkPrices(
-    const EventList &events, ChunkPriceCache &cache,
-    std::function<ChunkPricer &()> pricer,
-    std::function<PartKey(unsigned event)> partKey,
-    ArrayRef<double> outputBytes, double cpuSoFar)
+const UnitLayout &
+ChunkPriceCache::layout(const PartKey &part,
+                        function_ref<std::unique_ptr<UnitLayout>()> build) {
+  std::unique_ptr<UnitLayout> &layout = layouts[part];
+  if (!layout) {
+    double start = processSeconds();
+    layout = build();
+    double seconds = processSeconds() - start;
+    LLVM_DEBUG(llvm::dbgs()
+               << "unit layout: laid out again in " << seconds << " s\n");
+    ++counters.unitLayouts;
+    counters.layoutSeconds += seconds;
+    counters.querySeconds += seconds;
+  }
+  return *layout;
+}
+
+SingleRungLine::SingleRungLine(const EventList &events, ChunkPriceCache &cache,
+                               std::function<ChunkPricer &()> pricer,
+                               std::function<PartKey(unsigned event)> partKey)
     : events(events), cache(cache), pricer(std::move(pricer)),
-      partKey(std::move(partKey)), output(outputBytes), cpuSoFar(cpuSoFar) {}
+      partKey(std::move(partKey)) {}
+
+std::optional<ChunkLine::Ends> SingleRungLine::ends(unsigned event,
+                                                    const CarriedDigit &digit,
+                                                    unsigned largest) {
+  std::optional<double> chunk = queried(event, digit, largest).price;
+  if (!chunk)
+    return std::nullopt;
+  return Ends{std::get<KernelEvent>(events.events[event].body).seconds, *chunk};
+}
+
+bool SingleRungLine::carriesAt(unsigned event, const CarriedDigit &digit,
+                               unsigned largest) {
+  return !queried(event, digit, largest).refusedAtCount;
+}
+
+ChunkPriceCache::Answer SingleRungLine::queried(unsigned event,
+                                                const CarriedDigit &digit,
+                                                unsigned largest) {
+  auto pair = std::make_pair(event, digit.key());
+  if (auto found = seen.find(pair); found != seen.end())
+    return found->second;
+  ChunkCounters &counters = cache.getCounters();
+  // A chunk refused at its count drops the item's carry; it is not an item
+  // without a price.
+  auto remember = [&](ChunkPriceCache::Answer answer) {
+    if (!answer.price && !answer.refusedAtCount)
+      ++counters.refusedUnpriced;
+    seen.emplace(pair, answer);
+    return answer;
+  };
+
+  const Event &whole = events.events[event];
+  PartKey part = partKey(event);
+  ChunkPriceCache::Key key =
+      ChunkPriceCache::keyOf(part, whole, digit, largest);
+  if (const ChunkPriceCache::Answer *stored = cache.find(key)) {
+    ++counters.cacheHits;
+    return remember(*stored);
+  }
+
+  const UnitLayout *layout = nullptr;
+  if (pricer().readsUnitLayout(whole))
+    layout = &cache.layout(part, [&] { return pricer().layOutUnit(whole); });
+  double start = processSeconds();
+  FailureOr<ChunkPrice> price =
+      pricer().perChunk(whole, digit, largest, layout);
+  double seconds = processSeconds() - start;
+  if (failed(price)) {
+    queryFailed = true;
+    cache.store(std::move(key), {}, seconds);
+    return remember({});
+  }
+  const KernelChunkPrice &chunk = std::get<KernelChunkPrice>(*price);
+  const std::optional<double> &latency = chunk.queried.latency;
+  ChunkPriceCache::Answer answer{latency, chunk.refusedAtCount};
+  cache.store(std::move(key), answer, seconds);
+  if (ChunkStudy *study = cache.getStudy()) {
+    double c1 = std::get<KernelEvent>(whole.body).seconds;
+    study->addPair(allowedChunkCounts(digit, largest).size(),
+                   chunk.queried.cached, chunk.refusedAtCount,
+                   latency && c1 > 0 ? std::optional<double>(
+                                           chordWidth(c1, *latency, largest))
+                                     : std::nullopt);
+  }
+  return remember(answer);
+}
+
+std::optional<ChunkLine::Ends> WholeShareLine::ends(unsigned event,
+                                                    const CarriedDigit &digit,
+                                                    unsigned largest) {
+  double whole = std::get<KernelEvent>(events.events[event].body).seconds;
+  return Ends{whole, whole / largest};
+}
+
+PricedChunkPrices::PricedChunkPrices(const EventList &events, ChunkLine &line,
+                                     ArrayRef<double> outputBytes)
+    : events(events), line(line), output(outputBytes) {}
+
+bool PricedChunkPrices::carriesAt(unsigned event, const CarriedDigit &digit,
+                                  unsigned largest) {
+  return line.carriesAt(event, digit, largest);
+}
 
 double PricedChunkPrices::whole(unsigned event) {
   return std::get<KernelEvent>(events.events[event].body).seconds;
@@ -60,50 +156,15 @@ std::optional<double> PricedChunkPrices::largestChunk(unsigned event,
                                                       unsigned largest) {
   assert(digit.extent % largest == 0 &&
          "the largest count is a prefix of the digit");
-  std::optional<double> atExtent = queried(event, digit);
-  if (!atExtent)
+  std::optional<ChunkLine::Ends> ends = line.ends(event, digit, largest);
+  if (!ends)
     return std::nullopt;
-  if (digit.extent == largest)
-    return *atExtent;
-  return chordPrice(whole(event), *atExtent, digit.extent, largest);
-}
-
-std::optional<double> PricedChunkPrices::queried(unsigned event,
-                                                 const CarriedDigit &digit) {
-  auto pair = std::make_pair(event, digit.key());
-  if (auto found = seen.find(pair); found != seen.end())
-    return found->second;
-  ChunkCounters &counters = cache.getCounters();
-  auto remember = [&](std::optional<double> price) {
-    if (!price)
-      ++counters.refusedUnpriced;
-    seen.emplace(pair, price);
-    return price;
-  };
-
-  const Event &whole = events.events[event];
-  ChunkPriceCache::Key key =
-      ChunkPriceCache::keyOf(partKey(event), whole, digit);
-  if (const std::optional<double> *stored = cache.find(key)) {
-    ++counters.cacheHits;
-    return remember(*stored);
-  }
-  if (!cache.mayQuery(cpuSoFar))
-    return remember(std::nullopt);
-
-  double start = processSeconds();
-  FailureOr<ChunkPrice> price = pricer().perChunk(whole, digit, true);
-  double seconds = processSeconds() - start;
-  if (failed(price)) {
-    queryFailed = true;
-    cache.store(std::move(key), std::nullopt, seconds);
-    return remember(std::nullopt);
-  }
-  const std::optional<KernelCost> &cost =
-      std::get<KernelChunkPrice>(*price).queried;
-  assert(cost && "a kernel chunk priced with the query holds it");
-  cache.store(std::move(key), cost->latency, seconds);
-  return remember(cost->latency);
+  // The chunk-to-whole ratio on the line's rung, applied to the whole's own
+  // price; the chunk itself when the line's whole is that price.
+  double own = whole(event);
+  if (ends->whole == own)
+    return ends->largestChunk;
+  return ends->largestChunk * (own / ends->whole);
 }
 
 EventMemory eventMemory(const MemoryAccount &account, const Plan &plan,

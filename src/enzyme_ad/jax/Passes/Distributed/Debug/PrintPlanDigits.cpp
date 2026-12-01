@@ -69,8 +69,9 @@ struct PrintPlanDigitsPass
       moduleOp.emitError() << "chunk-prices needs events";
       return signalPassFailure();
     }
-    if (chunkQuery && chunkPrices.empty()) {
-      moduleOp.emitError() << "chunk-query needs chunk-prices";
+    if (chunkOverlap != "emit" && chunkOverlap != "backend") {
+      moduleOp.emitError() << "unknown chunk-overlap '" << chunkOverlap
+                           << "' (known: emit, backend)";
       return signalPassFailure();
     }
     // Reads only the function bodies, so it does not need the digit program.
@@ -325,12 +326,15 @@ struct PrintPlanDigitsPass
   // - UnitPlans::Fixed, by their fixed plans;
   // - UnitPlans::Sparse, by first answers in solve mode, each price checked
   //   afresh from its plan text (check-unit-prices).
+  // A non-empty `dumpTo` writes each kernel module it lowers there.
   static std::unique_ptr<KernelCostQuery>
-  buildQuery(const PreparedProgram &prepared, UnitPlans units) {
+  buildQuery(const PreparedProgram &prepared, UnitPlans units,
+             StringRef dumpTo = "") {
     if (units == UnitPlans::Sparse)
-      return std::make_unique<KernelCostQuery>(
-          prepared.setup, "", UnitPlans::Sparse, /*checkUnitPrices=*/true);
-    return std::make_unique<KernelCostQuery>(prepared.setup);
+      return std::make_unique<KernelCostQuery>(prepared.setup, dumpTo,
+                                               UnitPlans::Sparse,
+                                               /*checkUnitPrices=*/true);
+    return std::make_unique<KernelCostQuery>(prepared.setup, dumpTo);
   }
 
   // With `atMedianLink`, edges and units' relayout terms are priced with every
@@ -350,9 +354,11 @@ struct PrintPlanDigitsPass
     if (atMedianLink) {
       *prepared = lns::preparedAtMedianLink(std::move(*prepared));
       priced.query = std::make_unique<KernelCostQuery>(
-          prepared->setup, prepared->meshParams, "", unitPlanSource());
+          prepared->setup, prepared->meshParams, dumpKernelModulesTo,
+          unitPlanSource());
     } else {
-      priced.query = buildQuery(*prepared, unitPlanSource());
+      priced.query =
+          buildQuery(*prepared, unitPlanSource(), dumpKernelModulesTo);
     }
     LeafBindings view = lns::leafBindingsView(priced.decisions);
     FailureOr<LeafParts> parts =
@@ -547,9 +553,9 @@ struct PrintPlanDigitsPass
     return requests;
   }
 
-  // Remarks one chunk's price for each event and digit `chunk-prices` asks
-  // for, with each collective's whole plan beside its chunk's. Fails, with
-  // an error, where perChunk does.
+  // Remarks one chunk's price at the largest count each requested digit
+  // allows, then the chords chunk runs are planned at, and the chunk-price
+  // study's counters. Fails, with an error, where perChunk does.
   LogicalResult printChunkPrices(const lns::EventList &list,
                                  const lns::ProgramOrder &order,
                                  PricedLeaf &priced,
@@ -562,63 +568,96 @@ struct PrintPlanDigitsPass
         parseChunkRequests(list);
     if (failed(requests))
       return failure();
+    unsigned maxChunks = lns::ChunkRunOptions().maxChunks;
+    bool backendStreams = chunkOverlap == "backend";
     LeafBindings view = lns::leafBindingsView(priced.decisions);
     lns::ChunkPricer pricer(*priced.query, order, priced.parts, program,
-                            leafResolver(view), *priced.edgeParams,
-                            lns::ChunkRunOptions().maxChunks);
+                            leafResolver(view), *priced.edgeParams, maxChunks);
+    lns::ChunkCounters counters;
+    lns::ChunkStudy owned;
+    // This pass is itself a debug log, so it keeps the study as a logged
+    // search does.
+    lns::ChunkStudy *study =
+        lns::chunkStudyUnderLogging(/*searchLogging=*/true, owned);
+    // One cache for both remarks, so each unit is laid out once.
+    lns::ChunkPriceCache cache(counters, study);
+    auto partKey = [&](unsigned event) {
+      return lns::PartKey{list.events[event].step};
+    };
     // Built in full before the remark is emitted, so a failing perChunk's
     // error isn't reported inside it.
     std::string lines;
     llvm::raw_string_ostream os(lines);
     for (auto [index, digit] : *requests) {
       const lns::Event &event = list.events[index];
-      FailureOr<lns::ChunkPrice> price =
-          pricer.perChunk(event, digit, chunkQuery);
-      if (failed(price))
-        return failure();
+      if (!llvm::is_contained(event.carries, digit))
+        return lns::emitNotCarried(order.steps[event.step].op, digit,
+                                   event.carries);
+      SmallVector<unsigned> counts = lns::allowedChunkCounts(digit, maxChunks);
       os << "\n  event " << index << " " << lns::describeCarriedDigit(digit)
          << ": ";
+      bool isKernel = std::holds_alternative<lns::KernelEvent>(event.body);
+      if (counts.empty()) {
+        os << (isKernel ? "kernel" : "collective") << " no count";
+        continue;
+      }
+      unsigned largest = counts.back();
+      if (isKernel && backendStreams) {
+        os << "kernel K " << largest << " not queried";
+        continue;
+      }
+      const UnitLayout *layout = nullptr;
+      if (pricer.readsUnitLayout(event))
+        layout = &cache.layout(partKey(index),
+                               [&] { return pricer.layOutUnit(event); });
+      FailureOr<lns::ChunkPrice> price =
+          pricer.perChunk(event, digit, largest, layout);
+      if (failed(price))
+        return failure();
       if (const auto *kernel = std::get_if<lns::KernelChunkPrice>(&*price)) {
-        os << "kernel over-k " << formatDouble("%.6g", kernel->overChunks);
-        if (!kernel->queried)
-          continue;
-        if (!kernel->queried->latency) {
-          os << " query rejected: " << kernel->queried->rejection;
-          continue;
-        }
-        double queried = *kernel->queried->latency;
-        os << " query " << formatDouble("%.6g", queried)
-           << (relativelyAgree(kernel->overChunks, queried) ? " agrees"
-                                                            : " differs");
+        os << "kernel K " << kernel->count;
+        if (kernel->refusedAtCount)
+          os << " refused at K: " << kernel->queried.rejection;
+        else if (!kernel->queried.latency)
+          os << " query rejected: " << kernel->queried.rejection;
+        else
+          os << " query " << formatDouble("%.6g", *kernel->queried.latency);
         continue;
       }
       const auto &collective = std::get<lns::CollectiveChunkPrice>(*price);
       auto [wholeLatency, wholeSteps] =
           wholeCollective(priced.parts, order.steps[event.step].op, event.term);
-      os << "collective chunk " << formatDouble("%.6g", collective.latency)
-         << " ns [" << formatSteps(*collective.steps) << "] whole "
+      os << "collective K " << largest << " chunk "
+         << formatDouble("%.6g", collective.latency) << " ns ["
+         << formatSteps(*collective.steps) << "] whole "
          << formatDouble("%.6g", wholeLatency) << " ns ["
          << formatSteps(*wholeSteps) << "]";
     }
     getOperation().emitRemark() << "chunk prices" << lines;
-    if (chunkQuery)
-      return printChunkChords(list, *requests, pricer);
-    return success();
+    return printChunkChords(list, *requests, pricer, cache, partKey);
   }
 
   // Remarks the chord each requested kernel event's chunks are planned at
   // (lns::PricedChunkPrices): c1, c_K at the largest count K the digit allows
-  // under the default max-chunks, and c(k) at each count allowed.
+  // under the default max-chunks, the chord's width, and c(k) at each count
+  // allowed. Under `chunk-overlap=backend` c_K is the whole's share. Then the
+  // study's counters over the chords' queries, through `cache`, whose part
+  // keys are `partKey`'s.
   LogicalResult
   printChunkChords(const lns::EventList &list,
                    ArrayRef<std::pair<unsigned, lns::CarriedDigit>> requests,
-                   lns::ChunkPricer &pricer) {
-    lns::ChunkCounters counters;
-    lns::ChunkPriceCache cache(counters);
-    lns::PricedChunkPrices prices(
+                   lns::ChunkPricer &pricer, lns::ChunkPriceCache &cache,
+                   function_ref<lns::PartKey(unsigned)> partKey) {
+    lns::ChunkCounters &counters = cache.getCounters();
+    lns::ChunkStudy *study = cache.getStudy();
+    lns::SingleRungLine queried(
         list, cache, [&]() -> lns::ChunkPricer & { return pricer; },
-        [&](unsigned event) { return lns::PartKey{list.events[event].step}; },
-        /*outputBytes=*/{}, /*cpuSoFar=*/0);
+        [&](unsigned event) { return partKey(event); });
+    lns::WholeShareLine share(list);
+    lns::ChunkLine &line = chunkOverlap == "backend"
+                               ? static_cast<lns::ChunkLine &>(share)
+                               : queried;
+    lns::PricedChunkPrices prices(list, line, /*outputBytes=*/{});
     unsigned maxChunks = lns::ChunkRunOptions().maxChunks;
     std::string lines;
     llvm::raw_string_ostream os(lines);
@@ -638,26 +677,30 @@ struct PrintPlanDigitsPass
         os << " unpriced";
         continue;
       }
-      os << " cK "
-         << formatDouble("%.6g",
-                         lns::flooredLargestChunk(whole, *atLargest, largest));
+      os << " cK " << formatDouble("%.6g", *atLargest) << " w ";
+      if (whole > 0)
+        os << formatDouble("%.6g", lns::chordWidth(whole, *atLargest, largest));
+      else
+        os << "none";
       for (unsigned k : counts)
         os << " c(" << k << ") "
            << formatDouble("%.6g",
                            lns::chordPrice(whole, *atLargest, largest, k));
     }
-    if (prices.queryFailedWithError())
+    if (queried.queryFailedWithError())
       return failure();
     getOperation().emitRemark() << "chunk chords" << lines;
+    std::string counts;
+    llvm::raw_string_ostream countsStream(counts);
+    for (auto [legal, pairs] : study->legalCounts)
+      countsStream << " " << legal << ":" << pairs;
+    getOperation().emitRemark()
+        << "chunk study pairs " << study->pairs << " legal counts ["
+        << StringRef(counts).ltrim() << "] cached " << study->cachedModules
+        << " widths " << study->widths.size() << " negative "
+        << study->negativeWidths << " refused at K " << study->refusedAtCount
+        << " layouts " << counters.unitLayouts;
     return success();
-  }
-
-  // Whether two prices agree within 1e-6 of the larger. lns::pricesAgree's
-  // absolute floor of 1e-6 ns would make the check vacuous for prices below
-  // about 1e-5 ns, which a fast mesh's kernels have.
-  static bool relativelyAgree(double first, double second) {
-    return std::abs(first - second) <=
-           1e-6 * std::max(std::abs(first), std::abs(second));
   }
 
   // The price and plan steps of the collective of `op`: an edge's part, or

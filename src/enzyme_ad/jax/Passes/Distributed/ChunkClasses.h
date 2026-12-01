@@ -37,10 +37,6 @@
 #include <variant>
 #include <vector>
 
-namespace mlir::enzyme::distributed {
-struct MaterializedPlan;
-} // namespace mlir::enzyme::distributed
-
 namespace mlir::enzyme::distributed::lns {
 
 // Why `chunk` is not an independent chunk of the term of `entry` with `roles`
@@ -251,16 +247,28 @@ void assignCarries(EventList &events, const ProgramOrder &order,
 // no logical axis names.
 std::string describeCarriedDigit(const CarriedDigit &digit);
 
-// One chunk of a kernel event, along a digit it carries.
+// The error, at the event's op `op`, that a chunk was asked for along
+// `digit`, which the event doesn't carry; it carries `carried`.
+InFlightDiagnostic emitNotCarried(Operation *op, const CarriedDigit &digit,
+                                  ArrayRef<CarriedDigit> carried);
+
+// One chunk of a kernel event in `count` chunks, along a digit it carries.
 struct KernelChunkPrice {
-  // The event's time over the chunk count, k (ChunkPricer::perChunk says
-  // when it is exact).
-  double overChunks;
-  // On request, the cost query at the chunk's placement: the kernel lowered
-  // on its chunk mesh (ChunkAxis.h). For an ordinary kernel it shares its
-  // structural key with the kernel holding that digit on a mesh digit, so a
-  // search that priced that placement already holds it.
-  std::optional<KernelCost> queried;
+  // The cost query at the chunk's placement: the kernel lowered on its chunk
+  // mesh (ChunkAxis.h) with the digit's major part of extent `count` on the
+  // chunk axis. A unit term's is the term's kernel with its glue, as the
+  // manifest builds it (KernelCostQuery::priceUnitTermChunk), so it and the
+  // term's whole price are prices of one kernel. An ordinary kernel's chunk
+  // shares its structural key with the kernel holding that digit on a mesh
+  // digit, so a search that priced that placement already holds it.
+  KernelCost queried;
+  unsigned count;
+  // Whether the kind's base case refuses a unit term's chunk at `count`. A
+  // term's chunks are recorded where its base case admits the whole digit on
+  // the chunk axis; one that refuses its major part isn't priced, and the
+  // event doesn't carry that digit for planning. A digit admitted at `count`
+  // but not whole is never carried at all.
+  bool refusedAtCount = false;
 };
 
 // One chunk of a communication event's collective, along a digit it carries:
@@ -274,11 +282,12 @@ struct CollectiveChunkPrice {
 using ChunkPrice = std::variant<KernelChunkPrice, CollectiveChunkPrice>;
 
 // The prices of one chunk of a bound plan's events, each along a digit the
-// event carries (assignCarries). They are the input for choosing how many
-// chunks to run an event in; the rollout doesn't read them.
+// event carries (assignCarries), in a given count of chunks. They are the
+// input for choosing how many chunks to run an event in; the rollout doesn't
+// read them.
 //
-// Prices are cached per part (a kernel, a unit's term or an edge) and digit,
-// so every step of a collective's chain shares one price.
+// Prices are cached per part (a kernel, a unit's term or an edge), digit and
+// count, so every step of a collective's chain shares one price.
 //
 // The events asked about were built by boundEvents from `order` and `parts`,
 // which `query` priced, and `program` is DigitProgram::build's of the same
@@ -295,45 +304,43 @@ public:
               MeshCostParams edgeParams, unsigned maxChunks);
   ~ChunkPricer();
 
-  // The price of one chunk of `event` along `digit`, of extent k:
-  // - a kernel event: its time over k, and with `withQuery` the cost query at
-  //   the chunk's placement;
-  // - a communication event: its collective's layouts with the digit held on
-  //   a chunk axis, the collective built between them and priced without its
-  //   chunk-axis atoms (withoutChunkAxis), which is the collective at the
-  //   chunk's payload on the real mesh.
+  // Whether a price of `event` reads its unit's plan laid out again: a unit's
+  // term or relayout.
+  bool readsUnitLayout(const Event &event) const;
+  // The plan of `event`'s unit laid out again (layOutUnitAgain), for a caller
+  // that keeps layouts longer than this pricer (by part key, across
+  // rollouts).
+  std::unique_ptr<UnitLayout> layOutUnit(const Event &event) const;
+
+  // The price of one chunk of `event` along `digit` in `count` chunks, which
+  // must divide the digit's extent and be at most the count carries were
+  // tested at:
+  // - a kernel event: the cost query at the chunk's placement;
+  // - a communication event: its collective's layouts with the digit's major
+  //   part held on a chunk axis, the collective built between them and priced
+  //   without its chunk-axis atoms (withoutChunkAxis), which is the
+  //   collective at the chunk's payload on the real mesh.
   //
-  // A kernel's time over k is exact only when every op's cost falls by k at
-  // the chunk tile. Otherwise it is
-  // - too cheap when an op is paid whole by every chunk: an init value every
-  //   chunk reads, or the latency of a term kernel's collective;
-  // - too dear when an op shrinks or vanishes at the chunk tile: the chunk
-  //   digit's per-element index decode becomes scalar arithmetic, and a
-  //   transpose of the tile becomes a reshape.
-  // The query is the reference: it prices the chunk as lowered, under any
-  // backend.
+  // A unit's term or relayout reads its plan from `layout`
+  // (readsUnitLayout), or, when it is null, from a layout this pricer makes
+  // and keeps by the unit's op.
   //
-  // Queries are taken at the digit's whole extent, while carries are tested
-  // at the largest count: a kernel whose chunk mesh at the extent exceeds the
-  // device bound gets a rejected query. A unit's kind term has no chunk
-  // query: its query is a rejection too, so its chunks have no price.
-  //
-  // Fails, with an error emitted, when the event doesn't carry `digit`, when
-  // a collective's chunk mesh at the extent exceeds the device bound, when a
-  // sparse unit's relayout chunk is asked for (its plan's layouts aren't
-  // kept), or when the chunk's collective can't be built. A chunk of a
-  // planned collective is always planned.
+  // Fails, with an error emitted, when the event doesn't carry `digit`, or
+  // when the chunk's collective can't be built. A chunk of a planned
+  // collective is always planned.
   FailureOr<ChunkPrice> perChunk(const Event &event, const CarriedDigit &digit,
-                                 bool withQuery = false);
+                                 unsigned count,
+                                 const UnitLayout *layout = nullptr);
 
 private:
-  FailureOr<KernelCost> queryKernelChunk(const Event &event,
-                                         const CarriedChunk &chunk);
+  KernelChunkPrice queryKernelChunk(const Event &event,
+                                    const CarriedChunk &chunk, unsigned count,
+                                    const UnitLayout *layout);
   FailureOr<CollectiveChunkPrice>
-  replanCollectiveChunk(const Event &event, const CarriedChunk &chunk);
-  // The fixed plan of the unit `part`, chosen again at its contract as its
-  // price chose it; null for a unit of another plan source.
-  const MaterializedPlan *fixedPlanOf(const KernelPart &part);
+  replanCollectiveChunk(const Event &event, const CarriedChunk &chunk,
+                        unsigned count, const UnitLayout *layout);
+  // `given`, or the layout of `event`'s unit this pricer keeps.
+  const UnitLayout &layoutOf(const Event &event, const UnitLayout *given);
 
   KernelCostQuery &query;
   const ProgramOrder &order;
@@ -342,11 +349,10 @@ private:
   // The parts' view, built once for every event asked about.
   LeafPartsView parts;
   PartCarries carries;
-  // A fixed-plan unit's plan, chosen again at its contract, by the unit
-  // kernel: what its relayout terms' chunks are re-planned from.
-  std::map<Operation *, std::unique_ptr<MaterializedPlan>> unitPlans;
-  // By the part's op, its term (-1 for none), and the digit.
-  using Key = std::tuple<Operation *, int64_t, CarriedDigit::Key>;
+  // Layouts by the unit kernel, for callers that keep none.
+  std::map<Operation *, std::unique_ptr<UnitLayout>> unitLayouts;
+  // By the part's op, its term (-1 for none), the digit and the count.
+  using Key = std::tuple<Operation *, int64_t, CarriedDigit::Key, unsigned>;
   std::map<Key, ChunkPrice> prices;
 };
 

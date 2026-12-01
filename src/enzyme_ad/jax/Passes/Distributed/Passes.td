@@ -2005,43 +2005,45 @@ def PrintPlanDigitsPass
     the remark `events infeasible: <reason>` instead.
 
     With `chunk-prices` (which needs `events`), one more remark gives the
-    price of one chunk of each requested event along a digit it carries
-    (lns::ChunkPricer::perChunk):
+    price of one chunk of each requested event along a digit it carries, at
+    the largest count K of 2, 4 and 8 that divides the digit's extent within
+    the default max-chunks of 8 (lns::ChunkPricer::perChunk):
 
       chunk prices
-        event <i> <digit>: kernel over-k <ns>[ query <ns> agrees|differs | query rejected: <reason>]
-        event <i> <digit>: collective chunk <ns> ns [<step>; ...] whole <ns> ns [<step>; ...]
+        event <i> <digit>: kernel K <K> query <ns> | query rejected: <reason> | refused at K: <reason> | not queried
+        event <i> <digit>: collective K <K> chunk <ns> ns [<step>; ...] whole <ns> ns [<step>; ...]
+        event <i> <digit>: kernel|collective no count
 
-    A kernel event's chunk is its time over the digit's extent; with
-    `chunk-query` the kernel is also priced by the cost query lowered at
-    the chunk's placement, and `agrees` says the two agree
-    within a relative 1e-6. The query is the reference: the time over the
-    extent is exact only when every op's cost falls by the extent at the
-    chunk tile. It is too cheap when an op is paid whole by every chunk (an
-    init value, a communicating term's latency) and too dear when an op
-    shrinks or vanishes at the chunk tile (the chunk digit's per-element
-    index decode becomes scalar, a transpose becomes a reshape). A
-    communication event's chunk is its collective re-planned at the chunk's
-    payload, at the link parameters the whole was priced at, beside the
-    whole collective, each step
-    `<kind> in <bytes> out <bytes> <ns> ns`. A unit's kind term has no
-    chunk query, so its query is rejected. Asking for a digit the event
-    doesn't carry, or for a chunk of a sparse unit's relayout (its plan's
-    layouts aren't kept), is an error. A plan whose events are infeasible
-    gets no chunk prices.
+    A kernel event's chunk is the cost query lowered at the chunk's
+    placement, the digit's major part of extent K on a chunk axis: an
+    ordinary kernel's chunk mesh, or a unit term's kernel with its glue as
+    the manifest builds it. `refused at K` is a unit term whose kind's base
+    case admits the whole digit but not its major part, which then carries
+    nothing for planning. Under `chunk-overlap=backend` nothing is queried.
+    A communication event's chunk is its collective re-planned at the
+    chunk's payload, at the link parameters the whole was priced at, beside
+    the whole collective, each step `<kind> in <bytes> out <bytes> <ns> ns`;
+    a unit's relayouts and a sparse plan's ends are read from the unit's
+    plan laid out again. Asking for a digit the event doesn't carry is an
+    error. A plan whose events are infeasible gets no chunk prices.
 
-    With `chunk-query`, one more remark gives the chord in 1/k that chunk
-    runs are planned at (lns::PricedChunkPrices, lns::chordPrice) for each
-    requested kernel event whose digit allows a count of 2, 4 or 8 under the
-    default max-chunks of 8:
+    Two more remarks follow: the chord in 1/k that chunk runs are planned
+    at (lns::PricedChunkPrices, lns::chordPrice) for each requested kernel
+    event whose digit allows a count, and the chunk-price study's counters
+    (lns::ChunkStudy) over those chords' queries:
 
       chunk chords
-        event <i> <digit>: c1 <ns> K <K> cK <ns> c(<k>) <ns> ...
+        event <i> <digit>: c1 <ns> K <K> cK <ns> w <width> c(<k>) <ns> ...
         event <i> <digit>: c1 <ns> K <K> unpriced
+      chunk study pairs <n> legal counts [<counts>:<pairs> ...] cached <n> widths <n> negative <n> refused at K <n> layouts <n>
 
-    `c1` is the event's whole price and `cK` one chunk's at the largest count
-    K, the query's raised to at least c1 / K; `unpriced` when the query is
-    rejected. Each allowed count k gets its chord price c(k).
+    `c1` is the event's whole price and `cK` one chunk's at K, as queried,
+    or c1 / K under `chunk-overlap=backend`; `w` is K cK / c1 - 1, which may
+    be negative, or `none` when c1 is 0; `unpriced` when the query is
+    rejected or refused. Each allowed count k gets its chord price c(k). The study counts the
+    distinct (event, digit) pairs queried, by how many counts their digit
+    allows; queries whose module the cost cache held; widths, and the
+    negative ones; chunks refused at K; and units laid out again.
 
     With `memory` (which needs a legal `plan`, else it is an error), one more
     remark on the module gives what one device holds under the plan
@@ -2279,9 +2281,16 @@ def PrintPlanDigitsPass
            "digits they carry: `all` for every digit of every event, or "
            "comma-separated `<event>:<digit>` with the digit as `carries` "
            "prints it. Empty reports none.">,
-    Option<"chunkQuery", "chunk-query", "bool", "false",
-           "With `chunk-prices`, also price each kernel event's chunk by the "
-           "cost query at the chunk's placement.">,
+    Option<"chunkOverlap", "chunk-overlap", "std::string", "\"emit\"",
+           "How a chunk's kernel time is read for `chunk-prices`' chords: "
+           "`emit` queries the chunk the program would emit, `backend` takes "
+           "the whole's share, as a backend that streams by itself "
+           "(overlap=backend) is modelled, and queries nothing.">,
+    Option<"dumpKernelModulesTo", "dump-kernel-modules-to", "std::string",
+           "\"\"",
+           "If non-empty, write each kernel module lowered on a cache miss, "
+           "simplified, as a new file under this directory (see "
+           "KernelCostQuery).">,
     Option<"rollout", "rollout", "bool", "false",
            "Report the time of the bound plan of `plan` and `binding` when "
            "one device runs its events, beside its sum of parts and its "
@@ -2553,7 +2562,7 @@ def TestChunkRunsPass
       time <t>
       stall <op> on <event>: E <e> alone <a>[ co-stall <event>]
       candidate at <op>: <shape>[ fan-in] <digit> k <k> budget <b>
-          items [<event> ...] screen <s>[ g <g>][ unpriced]
+          items [<event> ...][ g <g>][ unpriced]
           [ refused by memory][ reach]
       at <op>: run <r> kept | merged into run <r> | no run
       run <r> <digit>: [<event>:<count>[(<digit>)] ...]
@@ -2573,14 +2582,18 @@ def TestChunkRunsPass
 
       model rho <rho> memory passes on|off
       model without <M0> with <M1> passes [<time> ...]
+      model passes read <n> without [<time> ...] with [<time> ...]
       plain model without <P0> with <P1>
       dropped run <r>                                 (per run dropped)
       estimate <T_est> | estimate keeps no runs
       plain estimate <T_sim - (P0 - P1)>
       expanded <S1> error <%> plain error <%> model gap <M1 - S1>
 
-    `passes` lists each pass's time of M1, and `plain` is the model without
-    memory passes. M1, P1 and S1 are taken with the runs not dropped, S1 by
+    `passes` lists each pass's time of M1. The two models' passes are taken
+    in step, and `passes read` gives the pass both are read at, with each
+    model's pass times (M0 may hold more, taken before runs were dropped).
+    `plain` is the model without memory passes. M1, P1 and S1 are taken with
+    the runs not dropped, S1 by
     the rollout of their expanded list; the errors are the estimates' against
     S1 in percent, and the gap is in whole ns.
 
@@ -2591,6 +2604,7 @@ def TestChunkRunsPass
       link <name> <bandwidth> [in-flight <n>]
       op <name> seconds <s> [after <event>,...] [bytes <b>] [chunk <c>]
           [out <bytes>] [held <bytes>] [section <n>] [carries <digit>,...]
+          [refused <digit>,...]
       event <name> uses <link>:<bytes>,... latency <l> [after <event>]
           [out <bytes>] [held <bytes>] [carries <digit>,...]
 
@@ -2601,7 +2615,9 @@ def TestChunkRunsPass
     under the in-flight rule, at most `n` in flight (no limit without the
     clause). An `op` is a kernel event: `bytes` its touched bytes, `chunk` its
     price per chunk at the largest count its digit allows (default its
-    seconds over that count), `section` its section (default 0). An `event`
+    seconds over that count), `refused` the carried digits whose chunk at
+    that count its base case refuses (so it doesn't carry them for a run),
+    `section` its section (default 0). An `event`
     is one collective step. `after` names earlier events: an op's inputs, or
     an event's one supplier. `out` is the bytes a split or join of the
     event's tile copies (default 0); `held` the bytes held at its point,
@@ -2627,7 +2643,7 @@ def TestChunkRunsPass
     Option<"model", "model", "bool", "false",
            "Plan through lns::chunkedRollout and report its estimate against "
            "the expanded runs' rollout">,
-    Option<"memoryPasses", "memory-passes", "unsigned", "5",
+    Option<"memoryPasses", "memory-passes", "unsigned", "12",
            "With `model`, the most times the model is taken when the memory "
            "passes run">,
     Option<"memoryRho", "memory-rho", "double", "0.15",

@@ -53,8 +53,10 @@ public:
   lns::Machine machine;
   SmallVector<std::string> names;
   SmallVector<std::string> axisNames;
-  // Per event: its c_K if given, output bytes, held bytes and section.
+  // Per event: its c_K if given, the digits refused at their largest count,
+  // output bytes, held bytes and section.
   SmallVector<std::optional<double>> largestChunk;
+  SmallVector<SmallVector<lns::CarriedDigit>> refused;
   SmallVector<double> outputBytes, held;
   SmallVector<unsigned> sections;
 
@@ -155,6 +157,7 @@ private:
     comm.volume.assign(bandwidths.size(), 0);
     lns::Event event{0, std::nullopt, kernel};
     std::optional<double> chunk;
+    SmallVector<lns::CarriedDigit> refusedDigits;
     double output = 0, heldBytes = 0;
     unsigned section = 0;
     llvm::StringSet<> seen;
@@ -164,7 +167,8 @@ private:
       bool known = keyword == "after" || keyword == "out" ||
                    keyword == "held" || keyword == "carries" ||
                    (isKernel && (keyword == "seconds" || keyword == "bytes" ||
-                                 keyword == "chunk" || keyword == "section")) ||
+                                 keyword == "chunk" || keyword == "section" ||
+                                 keyword == "refused")) ||
                    (!isKernel && (keyword == "uses" || keyword == "latency"));
       if (!known)
         return fail("unknown keyword '" + keyword + "' in '" + name + "'");
@@ -176,7 +180,8 @@ private:
       StringRef value = clauses[1];
       double number = 0;
       bool numeric = keyword != "after" && keyword != "carries" &&
-                     keyword != "uses" && keyword != "section";
+                     keyword != "uses" && keyword != "section" &&
+                     keyword != "refused";
       if (numeric && failed(parseNumber(value, number)))
         return failure();
       if (keyword == "seconds") {
@@ -200,6 +205,9 @@ private:
       } else if (keyword == "carries") {
         if (failed(parseCarries(name, value, event.carries)))
           return failure();
+      } else if (keyword == "refused") {
+        if (failed(parseCarries(name, value, refusedDigits)))
+          return failure();
       } else if (failed(parseAfter(name, isKernel, value, kernel, comm))) {
         return failure();
       }
@@ -218,6 +226,7 @@ private:
     events.events.push_back(std::move(event));
     names.push_back(name.str());
     largestChunk.push_back(chunk);
+    refused.push_back(std::move(refusedDigits));
     outputBytes.push_back(output);
     held.push_back(heldBytes);
     sections.push_back(section);
@@ -381,6 +390,9 @@ struct TestChunkRunsPass
     for (auto [index, chunk] : llvm::enumerate(parser.largestChunk))
       if (chunk)
         prices.setLargestChunk(index, *chunk);
+    for (auto [index, digits] : llvm::enumerate(parser.refused))
+      for (const lns::CarriedDigit &digit : digits)
+        prices.setRefusedAtCount(index, digit);
     for (auto [index, bytes] : llvm::enumerate(parser.outputBytes))
       prices.setOutputBytes(index, bytes);
     lns::ChunkRunOptions options;
@@ -519,16 +531,29 @@ private:
     bool passes = memoryPasses > 1 && rho >= memoryRho;
     module.emitRemark() << "model rho " << formatNumber(rho)
                         << " memory passes " << (passes ? "on" : "off");
-    double without = chunked.without->record.time;
-    double with = chunked.with->record.time;
+    double without = chunked.withoutTime();
+    double with = chunked.withTime();
+    auto printTimes = [](InFlightDiagnostic &remark, ArrayRef<double> times) {
+      remark << "[";
+      llvm::interleave(
+          times, remark, [&](double time) { remark << formatNumber(time); },
+          " ");
+      remark << "]";
+    };
     {
       InFlightDiagnostic remark = module.emitRemark();
       remark << "model without " << formatNumber(without) << " with "
-             << formatNumber(with) << " passes [";
-      llvm::interleave(
-          chunked.with->passTimes, remark,
-          [&](double time) { remark << formatNumber(time); }, " ");
-      remark << "]";
+             << formatNumber(with) << " passes ";
+      printTimes(remark, chunked.with->passTimes);
+    }
+    {
+      // M(no runs) may hold passes beyond those read when a re-take after
+      // dropped runs settled earlier.
+      InFlightDiagnostic remark = module.emitRemark();
+      remark << "model passes read " << chunked.memoryPasses << " without ";
+      printTimes(remark, chunked.without->passTimes);
+      remark << " with ";
+      printTimes(remark, chunked.with->passTimes);
     }
     module.emitRemark() << "plain model without "
                         << formatNumber(plainWithout.record.time) << " with "
@@ -606,7 +631,7 @@ private:
     llvm::sort(items);
     llvm::interleave(
         items, remark, [&](unsigned item) { remark << nameOf(item); }, " ");
-    remark << "] screen " << formatNumber(candidate.screen);
+    remark << "]";
     if (candidate.g)
       remark << " g " << formatNumber(*candidate.g);
     if (candidate.unpriced)
