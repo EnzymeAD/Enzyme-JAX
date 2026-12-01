@@ -1,9 +1,16 @@
 // RUN: enzymexlamlir-opt %s -tessera-gpu-offloading | FileCheck %s
 
+// Each call's copies are sized by its C wrapper's <name>_bytes function, which
+// is declared once at the start of the module.
+// CHECK: llvm.func @gpu_mm_bytes(i32, !llvm.ptr, !llvm.ptr, i32) -> i64
 module {
   tessera.define private @gpu.available() -> i32 attributes {argModes = [], pure = true}
   tessera.define private @lib.f(!llvm.ptr) attributes {argModes = [unit], pure = false}
+  // With no C name there is no _bytes function to size copies with, so calls
+  // to @gpu.f get none and the merge tests below see only the merging.
   tessera.define private @gpu.f(!llvm.ptr) attributes {argModes = [unit], devModes = [#tessera.dir<inout>], pure = false}
+  tessera.define private @lib.mm(!llvm.ptr, !llvm.ptr, i32) attributes {argModes = [unit, unit, unit], pure = false}
+  tessera.define private @gpu.mm(!llvm.ptr, !llvm.ptr, i32) attributes {argModes = [unit, unit, unit], devModes = [#tessera.dir<in>, #tessera.dir<out>, unit], pure = false, tessera.original_name = "gpu_mm"}
   tessera.define private @lib.g(!llvm.ptr, i64) attributes {argModes = [unit, unit], pure = false}
   tessera.define private @big.g(!llvm.ptr, i64) attributes {argModes = [unit, unit], pure = false}
   tessera.define private @lib.foo(f32) -> f32 attributes {argModes = [unit], pure = false}
@@ -172,5 +179,70 @@ module {
     }
     %6 = llvm.fadd %0, %3 : f32
     llvm.return %6 : f32
+  }
+
+  // Each device argument is sized and copied to the device before the call,
+  // which then takes the device pointer. After the call, a dev=out (or inout)
+  // argument is copied back, and every copy is freed. dev=out copies in too,
+  // since the copy back covers the gaps between lines. The non-device argument
+  // and the CPU branch are left alone.
+  // CHECK-LABEL: llvm.func @copies
+  // CHECK: tessera.guard "gpu.available() != 0"
+  // CHECK-NEXT: %[[I0:.*]] = llvm.mlir.constant(0 : i32) : i32
+  // CHECK-NEXT: %[[BA:.*]] = llvm.call @gpu_mm_bytes(%[[I0]], %arg0, %arg1, %arg2) : (i32, !llvm.ptr, !llvm.ptr, i32) -> i64
+  // CHECK-NEXT: %[[DA:.*]] = tessera.to_device %arg0, %[[BA]] : (!llvm.ptr, i64) -> !llvm.ptr
+  // CHECK-NEXT: %[[I1:.*]] = llvm.mlir.constant(1 : i32) : i32
+  // CHECK-NEXT: %[[BC:.*]] = llvm.call @gpu_mm_bytes(%[[I1]], %arg0, %arg1, %arg2) : (i32, !llvm.ptr, !llvm.ptr, i32) -> i64
+  // CHECK-NEXT: %[[DC:.*]] = tessera.to_device %arg1, %[[BC]] : (!llvm.ptr, i64) -> !llvm.ptr
+  // CHECK-NEXT: tessera.call @gpu.mm(%[[DA]], %[[DC]], %arg2)
+  // CHECK-NEXT: tessera.from_device %arg1, %[[DC]], %[[BC]] : !llvm.ptr, !llvm.ptr, i64
+  // CHECK-NEXT: tessera.free_device %[[DC]] : !llvm.ptr
+  // CHECK-NEXT: tessera.free_device %[[DA]] : !llvm.ptr
+  // CHECK-NEXT: tessera.yield
+  // CHECK-NEXT: } else {
+  // CHECK-NEXT: tessera.call @lib.mm(%arg0, %arg1, %arg2)
+  // CHECK-NEXT: tessera.yield
+  llvm.func @copies(%a: !llvm.ptr, %c: !llvm.ptr, %n: i32) {
+    tessera.guard "gpu.available() != 0" args(%a, %c, %n) {argNames = ["a", "c", "n"]} : (!llvm.ptr, !llvm.ptr, i32) -> () {
+      tessera.call @gpu.mm(%a, %c, %n) : (!llvm.ptr, !llvm.ptr, i32) -> ()
+      tessera.yield
+    } else {
+      tessera.call @lib.mm(%a, %c, %n) : (!llvm.ptr, !llvm.ptr, i32) -> ()
+      tessera.yield
+    }
+    llvm.return
+  }
+
+  // Copies are inserted after merging, and each call still makes its own round
+  // trip: the second call copies %c back in rather than reusing the first
+  // call's device copy.
+  // CHECK-LABEL: llvm.func @merged_copies
+  // CHECK: tessera.guard "gpu.available() != 0"
+  // CHECK-NOT: tessera.guard
+  // CHECK: tessera.call @gpu.mm
+  // CHECK-NEXT: tessera.from_device %arg1
+  // CHECK: tessera.to_device %arg1
+  // CHECK: tessera.call @gpu.mm
+  // CHECK-NEXT: tessera.from_device %arg1
+  // CHECK: } else {
+  // CHECK-NEXT: tessera.call @lib.mm(%arg0, %arg1, %arg2)
+  // CHECK-NEXT: tessera.call @lib.mm(%arg0, %arg1, %arg2)
+  // CHECK-NEXT: tessera.yield
+  llvm.func @merged_copies(%a: !llvm.ptr, %c: !llvm.ptr, %n: i32) {
+    tessera.guard "gpu.available() != 0" args(%a, %c, %n) {argNames = ["a", "c", "n"]} : (!llvm.ptr, !llvm.ptr, i32) -> () {
+      tessera.call @gpu.mm(%a, %c, %n) : (!llvm.ptr, !llvm.ptr, i32) -> ()
+      tessera.yield
+    } else {
+      tessera.call @lib.mm(%a, %c, %n) : (!llvm.ptr, !llvm.ptr, i32) -> ()
+      tessera.yield
+    }
+    tessera.guard "gpu.available() != 0" args(%a, %c, %n) {argNames = ["a", "c", "n"]} : (!llvm.ptr, !llvm.ptr, i32) -> () {
+      tessera.call @gpu.mm(%a, %c, %n) : (!llvm.ptr, !llvm.ptr, i32) -> ()
+      tessera.yield
+    } else {
+      tessera.call @lib.mm(%a, %c, %n) : (!llvm.ptr, !llvm.ptr, i32) -> ()
+      tessera.yield
+    }
+    llvm.return
   }
 }

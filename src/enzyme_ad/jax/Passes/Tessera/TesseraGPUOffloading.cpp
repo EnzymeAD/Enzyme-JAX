@@ -70,6 +70,8 @@ struct TesseraGPUOffloadingPass
     ModuleOp module = call->getParentOfType<ModuleOp>();
     auto callee = SymbolTable::lookupSymbolIn(module, calleeAttr);
     auto define = dyn_cast_or_null<tessera::DefineOp>(callee);
+    if (!define)
+      return;
     auto name = define->getAttrOfType<StringAttr>("tessera.original_name");
     if (!name)
       return;
@@ -85,8 +87,10 @@ struct TesseraGPUOffloadingPass
         continue;
       rewriter.setInsertionPoint(call);
       FailureOr<LLVM::LLVMFuncOp> sizeFn = LLVM::lookupOrCreateFn(
-          rewriter, call->getParentOfType<ModuleOp>(),
-          (name.getValue() + "_bytes").str(), sizeTypes, rewriter.getI64Type());
+          rewriter, module, (name.getValue() + "_bytes").str(),
+          sizeTypes, rewriter.getI64Type());
+      if (failed(sizeFn))
+        return;
       SmallVector<Value> sizeArgs{LLVM::ConstantOp::create(
           rewriter, loc, i32, rewriter.getI32IntegerAttr(i))};
       llvm::append_range(sizeArgs, host);
@@ -116,22 +120,22 @@ struct TesseraGPUOffloadingPass
     for (GuardOp guard : guards) {
       if (eraseable.contains(guard))
         continue;
-      SmallVector<Operation *> memorylessOps;
+      SmallVector<Operation *> effectFreeOps;
       bool guardChain = true;
       Operation *curr = guard->getNextNode();
       while (guardChain && curr) {
         if (auto guardNext = dyn_cast<GuardOp>(curr)) {
           if (canMerge(guard, guardNext)) {
-            for (Operation *op : memorylessOps)
+            for (Operation *op : effectFreeOps)
               op->moveBefore(guard);
-            memorylessOps.clear();
+            effectFreeOps.clear();
             mergeGuards(rewriter, guard, guardNext);
             eraseable.insert(guardNext);
           } else {
             guardChain = false;
           }
         } else if (isMemoryEffectFree(curr)) {
-          memorylessOps.push_back(curr);
+          effectFreeOps.push_back(curr);
         } else {
           guardChain = false;
         }
@@ -144,14 +148,8 @@ struct TesseraGPUOffloadingPass
     getOperation()->walk([&](GuardOp guard) { guards.push_back(guard); });
     for (GuardOp guard : guards) {
       // find the tessera.calls in the then regions
-      Region &thenRegion = guard.getThenRegion();
-      for (Block &b : thenRegion) {
-        for (Operation &op : b) {
-          if (auto call = dyn_cast<tessera::CallOp>(op)) {
-            insertCopies(rewriter, call);
-          }
-        }
-      }
+      for (tessera::CallOp call : llvm::to_vector(guard.getThenRegion().getOps<tessera::CallOp>()))
+        insertCopies(rewriter, call);
     }
   }
 };
