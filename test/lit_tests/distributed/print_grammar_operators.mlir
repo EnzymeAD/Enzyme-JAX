@@ -49,6 +49,76 @@ func.func @reshape(%a: tensor<4x8xf32>) -> tensor<32xf32> {
 
 // -----
 
+// A reshape whose shapes share a leading 2 and a trailing 3, with the middle
+// regrouped (5*2 against 2*5). The shared digits are parallel axes on both
+// tensors; each regrouped digit is a local axis of its own tensor.
+// CHECK: remark: grammar sdy.stablehlo.reshape axes #distributed.operator_axes<([ij, kn])->([il, mn]) {i=2, j=5, k=2, l=2, m=5, n=3}> signature [parallel, local, local, local, local, parallel]
+// CANON: remark: grammar sdy.stablehlo.reshape axes #distributed.operator_axes<([ij, kn])->([il, mn])
+// CANON-NEXT: canonical: axes #distributed.operator_axes<([ij, kl])->([im, nl]) {i=2, j=5, k=2, l=3, m=2, n=5}> signature [parallel, local, local, parallel, local, local]
+func.func @reshape_coprime(%a: tensor<10x6xf32>) -> tensor<4x15xf32> {
+  %0 = stablehlo.reshape %a : (tensor<10x6xf32>) -> tensor<4x15xf32>
+  return %0 : tensor<4x15xf32>
+}
+
+// -----
+
+// Size-1 dimensions are local axes of their own; the 8 is parallel.
+// CHECK: remark: grammar sdy.stablehlo.reshape axes #distributed.operator_axes<({{\[}}[[UNIT:[a-z]]], [[EIGHT:[a-z]]], [[OTHER_UNIT:[a-z]]]])->({{\[}}[[EIGHT]]])
+// CHECK-SAME: signature [parallel, local, local]
+func.func @reshape_unit_dimensions(%a: tensor<1x8x1xf32>) -> tensor<8xf32> {
+  %0 = stablehlo.reshape %a : (tensor<1x8x1xf32>) -> tensor<8xf32>
+  return %0 : tensor<8xf32>
+}
+
+// -----
+
+// Two regrouped stretches with a shared digit between them.
+// CHECK: remark: grammar sdy.stablehlo.reshape axes #distributed.operator_axes<([ij, k, no, p])->([il, m, nq, r]) {i=2, j=3, k=5, l=5, m=3, n=2, o=3, p=5, q=5, r=3}> signature [parallel, local, local, local, local, parallel, local, local, local, local]
+func.func @reshape_coprime_twice(%a: tensor<6x5x6x5xf32>) -> tensor<10x3x10x3xf32> {
+  %0 = stablehlo.reshape %a : (tensor<6x5x6x5xf32>) -> tensor<10x3x10x3xf32>
+  return %0 : tensor<10x3x10x3xf32>
+}
+
+// -----
+
+// A regrouped stretch ends where both shapes can be cut, so the digit they
+// share after it (the trailing 2 of 3x8 against 2x2x6) is parallel.
+// CHECK: remark: grammar sdy.stablehlo.reshape axes #distributed.operator_axes<([i, jn])->([k, l, mn]) {i=3, j=4, k=2, l=2, m=3, n=2}> signature [local, local, local, local, local, parallel]
+func.func @reshape_regrouped_then_shared(%a: tensor<3x8xf32>) -> tensor<2x2x6xf32> {
+  %0 = stablehlo.reshape %a : (tensor<3x8xf32>) -> tensor<2x2x6xf32>
+  return %0 : tensor<2x2x6xf32>
+}
+
+// -----
+
+// No shared digit: every axis is local.
+// CHECK: remark: grammar sdy.stablehlo.reshape axes #distributed.operator_axes<([i, j])->([k, l]) {i=2, j=3, k=3, l=2}> signature [local, local, local, local]
+func.func @negative_reshape_no_shared_digit(%a: tensor<2x3xf32>) -> tensor<3x2xf32> {
+  %0 = stablehlo.reshape %a : (tensor<2x3xf32>) -> tensor<3x2xf32>
+  return %0 : tensor<3x2xf32>
+}
+
+// -----
+
+// A rule on the op that isn't custom is Shardy's registry output, and the
+// reshape's own rule replaces it.
+// CHECK: remark: grammar sdy.stablehlo.reshape axes #distributed.operator_axes<([ij, kn])->([il, mn]) {i=2, j=5, k=2, l=2, m=5, n=3}> signature [parallel, local, local, local, local, parallel]
+func.func @reshape_registry_rule_on_op(%a: tensor<10x6xf32>) -> tensor<4x15xf32> {
+  %0 = stablehlo.reshape %a {sdy.sharding_rule = #sdy.op_sharding_rule<([ij, lm])->([ij, km]) {i=2, j=5, k=5, l=2, m=3} need_replication={k, l} permutation={j}>} : (tensor<10x6xf32>) -> tensor<4x15xf32>
+  return %0 : tensor<4x15xf32>
+}
+
+// -----
+
+// A custom rule on the op is the frontend's, and is kept.
+// CHECK: remark: grammar sdy.stablehlo.reshape axes #distributed.operator_axes<([i, j])->([k, l]) {i=10, j=6, k=4, l=15}> signature [parallel, parallel, parallel, parallel]
+func.func @reshape_custom_rule_on_op(%a: tensor<10x6xf32>) -> tensor<4x15xf32> {
+  %0 = stablehlo.reshape %a {sdy.sharding_rule = #sdy.op_sharding_rule<([i, j])->([k, l]) {i=10, j=6, k=4, l=15}, custom>} : (tensor<10x6xf32>) -> tensor<4x15xf32>
+  return %0 : tensor<4x15xf32>
+}
+
+// -----
+
 // A transpose permutes which dimension each axis is on. Canonicalized, the
 // operand's axes come first and the permutation moves to the result.
 // CHECK: remark: grammar sdy.stablehlo.transpose axes #distributed.operator_axes<([j, i])->([i, j]) {i=8, j=4}> signature [parallel, parallel]

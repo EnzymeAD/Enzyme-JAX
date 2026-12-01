@@ -312,14 +312,15 @@ replicateDataMovingFactors(::mlir::Operation *op,
 // whole, though Shardy's rule lets them be sharded:
 // - an rng_bit_generator's output, since every device would draw the same
 //   numbers from the one replicated state;
-// - those a lowering-only base case names (GrammarKindEntry::wholeFactors),
-//   such as a solver's problem dimensions.
+// - those named by `entry`, the op's lowering-only base case (null if it has
+//   none), through GrammarKindEntry::wholeFactors, such as a solver's problem
+//   dimensions.
 //
 // Shardy also lists CompactWyHelper and InvertDiagBlocks{Lower,Upper}Triangular
 // as pointwise, but their operand layouts aren't documented in Shardy, XLA or
 // JAX, so their rules are left as Shardy builds them.
 static ::llvm::SmallVector<int64_t>
-getWholeTensorFactors(::mlir::Operation *op,
+getWholeTensorFactors(::mlir::Operation *op, const GrammarKindEntry *entry,
                       ::mlir::sdy::OpShardingRuleAttr rule) {
   if (isa<::mlir::stablehlo::RngBitGeneratorOp>(op)) {
     ::llvm::SmallVector<int64_t> factors;
@@ -330,8 +331,6 @@ getWholeTensorFactors(::mlir::Operation *op,
           factors.push_back(factor);
     return factors;
   }
-  const GrammarKindEntry *entry =
-      getGrammarRegistry(op->getContext()).lookupLoweringOnlyEntry(op);
   if (entry && entry->wholeFactors)
     return entry->wholeFactors(op, rule);
   return {};
@@ -354,6 +353,26 @@ classifyReduceAndRestrictRule(::mlir::stablehlo::ReduceOp reduceOp,
   return kind;
 }
 
+// `op`'s rule before the restrictions getOrSynthesizeOpShardingRule applies,
+// from the first source that has one:
+// - a custom rule on the op: the frontend's statement about this op, which
+//   Shardy reads the same way;
+// - `entry`, the op's lowering-only base case, when it builds the rule itself
+//   (GrammarKindEntry::shardingRule);
+// - Shardy: a rule left on the op, else its registry's.
+// A rule on the op that isn't custom is Shardy's registry output, so the
+// entry's rule comes before it.
+static ::mlir::sdy::OpShardingRuleAttr
+getBaseShardingRule(::mlir::Operation *op, const GrammarKindEntry *entry) {
+  auto ruleOnOp = op->getAttrOfType<::mlir::sdy::OpShardingRuleAttr>(
+      ::mlir::sdy::kShardingRuleAttr);
+  if (ruleOnOp && ruleOnOp.isCustom())
+    return ruleOnOp;
+  if (entry && entry->shardingRule)
+    return entry->shardingRule(op);
+  return ::mlir::sdy::getOrCreateShardingRule(op);
+}
+
 OpShardingRuleAndReductionKind
 getOrSynthesizeOpShardingRule(::mlir::Operation *op) {
   // Calls, collectives and local/global boundary ops (casts, anchors,
@@ -371,11 +390,14 @@ getOrSynthesizeOpShardingRule(::mlir::Operation *op) {
   if (isa<TermOp>(op))
     return {};
 
-  // First check the Shardy rule registry. Shardy's rule only says which
-  // factors are reductions; how partial results are combined comes from the
-  // op itself. A reduce combines with its own body (max, min, ...), every
-  // other op with a reduction factor (dot_general's contraction) sums.
-  if (auto shardingRule = ::mlir::sdy::getOrCreateShardingRule(op)) {
+  const GrammarKindEntry *entry =
+      getGrammarRegistry(op->getContext()).lookupLoweringOnlyEntry(op);
+
+  // The rule only says which factors are reductions. How partial results are
+  // combined comes from the op: a reduce uses its own body (max, min, ...),
+  // and every other op with a reduction factor (dot_general's contraction)
+  // sums.
+  if (auto shardingRule = getBaseShardingRule(op, entry)) {
     // TODO: shard gather and scatter once rule-based lowering handles them.
     //
     // Shardy lowers a gather or scatter whose indexed operand dimension is
@@ -399,7 +421,7 @@ getOrSynthesizeOpShardingRule(::mlir::Operation *op) {
     shardingRule = replicateDataMovingFactors(op, shardingRule);
     // Nor can an rng_bit_generator's output or a solver's matrices.
     if (::llvm::SmallVector<int64_t> whole =
-            getWholeTensorFactors(op, shardingRule);
+            getWholeTensorFactors(op, entry, shardingRule);
         !whole.empty())
       shardingRule = replicateFactors(shardingRule, whole);
     ::mlir::stablehlo::ReduceOpKind reductionKind =

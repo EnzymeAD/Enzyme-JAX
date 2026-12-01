@@ -657,6 +657,13 @@ struct GrammarKindEntry {
   std::function<SmallVector<int64_t>(Operation *op,
                                      sdy::OpShardingRuleAttr rule)>
       wholeFactors;
+  // For a lowering-only entry: builds `op`'s sharding rule in place of the one
+  // Shardy's registry gives it (getOrSynthesizeOpShardingRule lists the order
+  // of sources). If the function itself is null, Shardy's rule is used. If it
+  // returns a null rule, Shardy's registry is not asked: the op gets
+  // getOrSynthesizeOpShardingRule's synthetic rule where it has one
+  // (constants, iota, reduce) and is otherwise left undescribed.
+  std::function<sdy::OpShardingRuleAttr(Operation *op)> shardingRule;
   // Reads a frontend's tag of this kind, a `stablehlo.composite` named
   // `enzyme.distributed.<kind>` whose version distributed-import-operators
   // has checked, into the term it imports as, or declines it with the
@@ -795,16 +802,18 @@ public:
   ArrayRef<GrammarRecognizer> getRecognizers() const { return recognizers; }
 
   // Registers a base case that only the per-device lowering knows, for an op
-  // the search describes through its Shardy rule.
+  // the search describes through a sharding rule in Shardy's form.
   //
-  // Recognizing the op must not change that description, so this is not a
-  // registered kind or recognizer:
+  // The entry is not a registered kind or recognizer:
   // - no recognize() or term can name the entry;
   // - the entry has no base signature and is never priced;
-  // - `recognizes` picks the ops the entry lowers, and the entry sets `admits`,
-  //   `admitsRejection` and `lower`, `needsBaseCase` when some ops that hold a
-  //   mesh digit are left to Shardy, and `wholeFactors` when Shardy's rule
-  //   lets the op be sharded along dimensions it can't run block by block.
+  // - `recognizes` picks the ops the entry lowers;
+  // - `admits`, `admitsRejection` and `lower` give its lowering;
+  // - `needsBaseCase` is set when some ops holding a mesh digit are left to
+  //   Shardy;
+  // - `wholeFactors` is set when Shardy's rule lets the op be sharded along
+  //   dimensions it can't run block by block;
+  // - `shardingRule` is set when the entry builds the op's rule itself.
   using LoweringOnlyRecognizer = std::function<bool(Operation *op)>;
   void registerLoweringOnlyEntry(LoweringOnlyRecognizer recognizes,
                                  GrammarKindEntry entry);

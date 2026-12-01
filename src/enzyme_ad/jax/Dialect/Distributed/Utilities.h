@@ -237,8 +237,10 @@ resolvePhysicalMesh(::mlir::Operation *from, ::mlir::FlatSymbolRefAttr symbol,
 filterOutReplicationFactors(
     TypedValueArrayRef<::mlir::enzyme::axis::AxisFactorType> factors);
 
-// Try the normal Shardy sharding rule registry first, and fall back to a
-// synthetic rule for ops that do not have an explicit sharding rule.
+// An op's sharding rule in Shardy's form, with the kind of reduction its
+// reduction factors perform. The rule is a custom rule on the op, else the one
+// its lowering-only base case builds, else Shardy's. Ops none of these covers
+// get a synthetic rule.
 struct OpShardingRuleAndReductionKind {
   OpShardingRuleAndReductionKind() = default;
   OpShardingRuleAndReductionKind(
