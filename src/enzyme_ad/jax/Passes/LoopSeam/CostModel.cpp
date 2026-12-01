@@ -302,8 +302,8 @@ SmallVector<RowGroup> rowGroups(const Kernel &k, ArrayRef<unsigned> accesses) {
     bool found = false;
     for (auto [gi, g] : llvm::enumerate(groups)) {
       if (keys[gi] != std::make_pair(a.base, a.write) || !g.form.linear ||
-          !f.linear || g.form.coeff != f.coeff ||
-          g.form.nested != f.nested || g.form.elemBytes != f.elemBytes)
+          !f.linear || g.form.coeff != f.coeff || g.form.nested != f.nested ||
+          g.form.elemBytes != f.elemBytes)
         continue;
       g.csts.push_back(f.cst);
       found = true;
@@ -371,9 +371,8 @@ double rowSectors(const RowGroup &g, int64_t x0, int64_t n, int64_t s) {
 
 /// The byte range [lo, hi) of a linear form over dimensions of extents
 /// `cells`, and the share of it that its sectors of `s` bytes cover.
-std::tuple<int64_t, int64_t, double> formRange(const CellForm &f,
-                                               ArrayRef<int64_t> cells,
-                                               int64_t s) {
+std::tuple<int64_t, int64_t, double>
+formRange(const CellForm &f, ArrayRef<int64_t> cells, int64_t s) {
   int64_t lo = f.cst, hi = f.cst + f.elemBytes, pitch = 0;
   for (auto [d, coeff] : llvm::enumerate(f.coeff)) {
     int64_t span = coeff * (cells[d] - 1);
@@ -682,19 +681,17 @@ double missShare(const Target &t, double live);
 double sourceDramBytes(const LoopInfo &L, const Target &t) {
   if (stateFitsInL2(L, t))
     return 0;
-  double bytes =
-      uniqueBytes(L, t, [](unsigned, bool store) { return store; });
+  double bytes = uniqueBytes(L, t, [](unsigned, bool store) { return store; });
   unsigned m = L.kernels.size();
   SmallVector<double> footprint(m);
   for (unsigned j = 0; j < m; ++j)
-    footprint[j] =
-        uniqueBytes(L, t, [](unsigned, bool) { return true; }, j);
+    footprint[j] = uniqueBytes(
+        L, t, [](unsigned, bool) { return true; }, j);
   SmallVector<std::optional<unsigned>> touched(L.bases.size());
   for (unsigned j = 0; j < m; ++j) {
     for (unsigned base = 0; base < L.bases.size(); ++base) {
       double loads = uniqueBytes(
-          L, t, [&](unsigned b, bool store) { return b == base && !store; },
-          j);
+          L, t, [&](unsigned b, bool store) { return b == base && !store; }, j);
       if (loads <= 0)
         continue;
       double share = 1;
@@ -723,8 +720,7 @@ void addKernel(const Target &t, const Kernel &k, Load &w) {
   w.blocks += blocks;
   w.warpInstr += blocks * warpsPerBlock * instrPerInstance(t, k);
   double resident =
-      std::min<double>(t.threadsPerSM / threads, t.blocksPerSM) *
-      warpsPerBlock;
+      std::min<double>(t.threadsPerSM / threads, t.blocksPerSM) * warpsPerBlock;
   w.inflight =
       std::min(w.inflight, t.sms * resident * loadsPerThread(k) * 128.0);
   w.streams = std::max(w.streams, streamsOf(k));
@@ -746,7 +742,8 @@ Load kernelLoad(const LoopInfo &L, const Target &t, unsigned j) {
   Load w;
   w.l2Bytes = sourceL2Bytes(L, t, j);
   if (!stateFitsInL2(L, t))
-    w.dramBytes = uniqueBytes(L, t, [](unsigned, bool) { return true; }, j);
+    w.dramBytes = uniqueBytes(
+        L, t, [](unsigned, bool) { return true; }, j);
   w.inflight = std::numeric_limits<double>::infinity();
   addKernel(t, L.kernels[j], w);
   return w;
@@ -763,8 +760,7 @@ double chainUs(const Target &t, const Kernel &k) {
 double chainExcessUs(const LoopInfo &L, const Target &t) {
   double excess = 0;
   for (auto [j, k] : llvm::enumerate(L.kernels))
-    excess +=
-        std::max(0.0, chainUs(t, k) - loadUs(t, kernelLoad(L, t, j)));
+    excess += std::max(0.0, chainUs(t, k) - loadUs(t, kernelLoad(L, t, j)));
   return excess;
 }
 
@@ -776,9 +772,8 @@ Load bandLoad(const LoopInfo &L, const Target &t, const TemporalPlan &p,
   w.l2Bytes = bandKernelL2Bytes(L, t, p);
   double warpsPerBlock = (p.threads + 31) / 32;
   w.blocks = tiles / p.k;
-  w.warpInstr =
-      w.blocks * warpsPerBlock * bandKernelPasses(p, billing) *
-      instrPerInstance(t, k);
+  w.warpInstr = w.blocks * warpsPerBlock * bandKernelPasses(p, billing) *
+                instrPerInstance(t, k);
   w.inflight = t.sms * bandKernelBlocksPerSM(L, t, p) * warpsPerBlock *
                loadsPerThread(k) * 128.0;
   w.streams = streamsOf(k);
@@ -975,9 +970,9 @@ double skewedCost(const LoopInfo &L, const Target &t, const Skewed &k,
 
 /// One logical iteration of the source kernels as `launches` stream launches.
 double sourceOrderUs(const LoopInfo &L, const Target &t, double launches) {
-  return std::max(launches * t.launchUs,
-                  loadUs(t, sourceLoad(L, t)) + chainExcessUs(L, t) +
-                      launches * t.launchGapUs);
+  return std::max(launches * t.launchUs, loadUs(t, sourceLoad(L, t)) +
+                                             chainExcessUs(L, t) +
+                                             launches * t.launchGapUs);
 }
 
 /// A device copy of `bytes`, which reads and writes them once.
@@ -1045,9 +1040,9 @@ double temporalWholeUs(const LoopInfo &L, const Target &t,
     blocks *= (tp.cellExt[d] + tp.tile[d] - 1) / tp.tile[d];
   Load w = bandLoad(L, t, tp, blocks, PassBilling::AsEmitted);
   w.dramBytes = fits ? 0 : unique / tp.k;
-  double exec = std::max(
-      loadUs(t, w),
-      aloneUs(L, t, tp, blocks, fits, PassBilling::AsEmitted) / tp.k);
+  double exec =
+      std::max(loadUs(t, w),
+               aloneUs(L, t, tp, blocks, fits, PassBilling::AsEmitted) / tp.k);
   if (t.launchGapUs > 0)
     return std::max(exec + t.launchGapUs / tp.k, t.launchUs / tp.k);
   return exec + t.launchUs / tp.k;
@@ -1103,10 +1098,10 @@ SpeculationParts speculationParts(const LoopInfo &L, const Target &t,
     }
     // In a replayed graph each launch waits for the one before it.
     if (sp.wholeGraph)
-      s.iterUs = std::max(m * t.graphNodeUs,
-                          loadUs(t, sourceLoad(L, t)) + chainExcessUs(L, t) +
-                              m * (t.graphNodeLatencyUs +
-                                   t.graphEdgeLatencyUs));
+      s.iterUs =
+          std::max(m * t.graphNodeUs,
+                   loadUs(t, sourceLoad(L, t)) + chainExcessUs(L, t) +
+                       m * (t.graphNodeLatencyUs + t.graphEdgeLatencyUs));
     return s;
   }
   s.iterUs = arrangementUs(slabView(L), t, plan);
@@ -1212,7 +1207,7 @@ bool mlir::enzyme::loopseam::plainBandsOverSlabs(const LoopInfo &L,
 
 /// The one-time cost of capturing a speculative band into a graph.
 static double speculativeCaptureUs(const LoopInfo &L, const Target &t,
-                            const Plan &plan) {
+                                   const Plan &plan) {
   const LaunchPlan &p = plan.arrangement;
   const SpeculationPlan *sp = plan.speculation();
   // Over the whole domain, a chain of the band's launches.
@@ -1304,8 +1299,8 @@ RunCost mlir::enzyme::loopseam::estimateRun(const LoopInfo &L, const Target &t,
         double others =
             graph ? estimateCost(L, t, plainBands(plan)) : plan.costUs;
         r.fixedUs +=
-            h * std::max(0.0,
-                         estimateCost(L, t, plainBands(plan, false)) - others);
+            h *
+            std::max(0.0, estimateCost(L, t, plainBands(plan, false)) - others);
       }
     }
     // setupUs is two captures, one per entry buffer.

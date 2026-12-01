@@ -30,8 +30,8 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/raw_ostream.h"
 
-#include <memory>
 #include <array>
+#include <memory>
 #include <optional>
 #include <string>
 #include <variant>
@@ -405,7 +405,7 @@ struct Target {
   double launchUs = 0;       // stream launch overhead
   /// Gap between stream kernels when the host launches ahead, 0 if unmeasured.
   double launchGapUs = 0;
-  double graphNodeUs = 0;    // per node of a replayed graph
+  double graphNodeUs = 0; // per node of a replayed graph
   /// One-time graph costs, fixed (stream creation and synchronization), per
   /// launch (capture, record and upload) and per edge (instantiation).
   double graphFixedUs = 0;
@@ -1028,8 +1028,7 @@ StringRef verdictName(Verdict v);
 // Legality.cpp
 /// Validates a plan, appending to plan.violations and recording plan.check.
 void checkPlan(const LoopInfo &loop, const Target &target, Plan &plan,
-               SupplyCache *cache = nullptr,
-               bool evidence = true);
+               SupplyCache *cache = nullptr, bool evidence = true);
 
 // LoopSeamPass.cpp
 /// The candidates `options` allows, the original program first.

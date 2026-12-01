@@ -286,8 +286,7 @@ struct Realizer {
 
   /// Speculative band q from entry buffer `cur`, by rule 3.
   Segment speculativeBand(int64_t q, int64_t t0, int64_t len, Buf cur) {
-    Buf other =
-        s.checkpointRotation ? (cur == Buf::A ? Buf::C : Buf::A) : cur;
+    Buf other = s.checkpointRotation ? (cur == Buf::A ? Buf::C : Buf::A) : cur;
     Segment seg;
     seg.kind = Segment::Speculative;
     seg.t0 = t0;
@@ -410,8 +409,8 @@ struct Realizer {
       add(std::move(seg));
       int64_t end = end0 + (stop - 1) * stride;
       if (atEnd && observed(end)) {
-        atEnd(end, stop - i > 1 ? copy(piece, stop - i - 1)
-                                : r.segments.back());
+        atEnd(end,
+              stop - i > 1 ? copy(piece, stop - i - 1) : r.segments.back());
         singles = std::max<int64_t>(0, s.publishDelay);
       }
       i = stop;
@@ -589,9 +588,9 @@ struct Realizer {
     seg.kind = Segment::Speculative;
     seg.t0 = 1;
     seg.t1 = len;
-    seg.name = ("speculative band 0 after its first iteration [1, " +
-                Twine(len) + ")")
-                   .str();
+    seg.name =
+        ("speculative band 0 after its first iteration [1, " + Twine(len) + ")")
+            .str();
     reads(seg, Buf::B, Buf::A, 1, "its first iteration");
     Buf other = s.checkpointRotation ? Buf::C : Buf::A;
     for (int64_t v = 2; v <= len; ++v)
@@ -791,8 +790,8 @@ mlir::enzyme::loopseam::checkCounts(const LoopInfo &L, const Plan &plan,
   llvm::erase_if(periods, [](int64_t q) { return q <= 0; });
   llvm::sort(periods);
   periods.erase(std::unique(periods.begin(), periods.end()), periods.end());
-  std::optional<int64_t> n = llvm::checkedMul<int64_t>(
-      4 * (int64_t)periods.size(), *D + 1);
+  std::optional<int64_t> n =
+      llvm::checkedMul<int64_t>(4 * (int64_t)periods.size(), *D + 1);
   if (n)
     n = llvm::checkedAdd<int64_t>(*n, *D);
   if (!n)
@@ -932,8 +931,8 @@ uint64_t mlir::enzyme::loopseam::planKey(const Plan &plan) {
   };
   const Candidate &c = plan.sigma;
   add({(int)c.iota, c.slabRows, c.threads, c.k, c.band, c.backpressure,
-       (int)c.protocol, c.slabOrder, c.unboundedAsked, c.speculative,
-       c.horizon, plan.original});
+       (int)c.protocol, c.slabOrder, c.unboundedAsked, c.speculative, c.horizon,
+       plan.original});
   list(c.tile);
   const StateChoices &s = plan.state;
   add({s.hostEvery, (int)s.publish, s.publishDelay, (int)s.unwritten,

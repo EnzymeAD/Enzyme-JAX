@@ -334,8 +334,8 @@ void LoopEmitter::launchSource(OpBuilder &b, const LaunchPlan &p, unsigned j,
   one(eb, p.slabRows);
 }
 
-void LoopEmitter::emitCarryReadback(OpBuilder &b,
-                                    const CarryReadback &readback, Value source) {
+void LoopEmitter::emitCarryReadback(OpBuilder &b, const CarryReadback &readback,
+                                    Value source) {
   auto copy = cast<enzymexla::MemcpyOp>(readback.op);
   IRMapping map;
   Value view = enzymexla::Pointer2MemrefOp::create(
@@ -470,12 +470,13 @@ void LoopEmitter::emitBand(OpBuilder &b, const LaunchPlan &p, Value t0,
   note("kernels after the slabs of a step");
   // The iteration whose last slab ran in this wave, if any.
   Value done = wa.sub(wLoop.getInductionVar(), wa.idx(m - 1 + nslab - 1));
-  Value whole = wa.cmp(arith::CmpIPredicate::eq,
-                       wa.rems(done, wa.idx(m)), wa.idx(0));
+  Value whole =
+      wa.cmp(arith::CmpIPredicate::eq, wa.rems(done, wa.idx(m)), wa.idx(0));
   Value ended = wa.divs(done, wa.idx(m));
   auto finished = scf::IfOp::create(
       wb, loc,
-      wa.allOf({wa.ge(done, wa.idx(0)), whole, wa.lt(ended, bandIters)}), false);
+      wa.allOf({wa.ge(done, wa.idx(0)), whole, wa.lt(ended, bandIters)}),
+      false);
   OpBuilder fb(finished.thenBlock()->getTerminator());
   Arith fa{fb, loc};
   Value tIndex = fa.add(t0, ended);
@@ -493,9 +494,9 @@ void LoopEmitter::emitBand(OpBuilder &b, const LaunchPlan &p, Value t0,
         deps.push_back(fa.add(fa.mul(phase, fa.idx(nslab)), fa.idx(nslab - 1)));
       }
     } else {
-      deps.push_back(fa.add(fa.idx(sinkBase),
-                            fa.add(fa.mul(ended, fa.idx(sinks)),
-                                   fa.idx(j - 1 - m))));
+      deps.push_back(
+          fa.add(fa.idx(sinkBase),
+                 fa.add(fa.mul(ended, fa.idx(sinks)), fa.idx(j - 1 - m))));
     }
     enzymexla::GPUCaptureDependenciesOp::create(fb, loc, stream, table, deps);
     launch(fb, j, tIndex, Value(), stream);
@@ -506,8 +507,8 @@ void LoopEmitter::emitBand(OpBuilder &b, const LaunchPlan &p, Value t0,
   }
 }
 
-Value LoopEmitter::captureBand(OpBuilder &b, const LaunchPlan &p,
-                               Value stream, SlabLaunch launch) {
+Value LoopEmitter::captureBand(OpBuilder &b, const LaunchPlan &p, Value stream,
+                               SlabLaunch launch) {
   auto ptr = LLVM::LLVMPointerType::get(ctx);
   Arith ca{b, loc};
   unsigned total = L.kernels.size();
@@ -589,8 +590,8 @@ LogicalResult LoopEmitter::emitSkewedSteps(OpBuilder &b, const LaunchPlan &p,
     Value done = enzymexla::GPUDeviceSynchronizeOp::create(sb, loc, i1);
     scf::YieldOp::create(sb, loc, done);
     OpBuilder eb = OpBuilder::atBlockEnd(sync.elseBlock());
-    scf::YieldOp::create(eb, loc, arith::ConstantIntOp::create(eb, loc, 0, 1)
-                                      .getResult());
+    scf::YieldOp::create(
+        eb, loc, arith::ConstantIntOp::create(eb, loc, 0, 1).getResult());
     haveStream = sync.getResult(0);
     auto drop = scf::IfOp::create(
         b, loc, a.andi(haveCreated, negate(b, haveStream)), false);

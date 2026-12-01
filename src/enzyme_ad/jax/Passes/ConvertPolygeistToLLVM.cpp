@@ -3805,8 +3805,7 @@ private:
     Location loc = op.getLoc();
     Value launched = unlessPending(b, loc, i1(), [&](OpBuilder &x) {
       Value ok = isZero(
-          x, loc,
-          call(x, loc, "GraphLaunch", {op.getGraph(), op.getStream()}));
+          x, loc, call(x, loc, "GraphLaunch", {op.getGraph(), op.getStream()}));
       Value failed = LLVM::XOrOp::create(x, loc, ok, cst(x, loc, i1(), 1));
       when(x, loc, failed,
            [&](OpBuilder &w) { call(w, loc, "GetLastError", {}); });

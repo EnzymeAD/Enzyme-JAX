@@ -188,7 +188,8 @@ LogicalResult LoopEmitter::emitTemporalSteps(OpBuilder &b, const Plan &plan) {
     return emitTemporalCycles(b, plan);
   if (r.skewed && (p.layersPerSlab <= 0 || r.slabs < 1))
     return failure();
-  note(r.skewed ? "temporal kernel over tile layers" : "temporal kernel, whole domain");
+  note(r.skewed ? "temporal kernel over tile layers"
+                : "temporal kernel, whole domain");
   Arith a{b, loc};
   Value k = a.idx(tp.k);
   Value bands = arith::DivUIOp::create(b, loc, a.sub(T, a.idx(s.tailSteps)), k);
@@ -205,7 +206,8 @@ LogicalResult LoopEmitter::emitTemporalSteps(OpBuilder &b, const Plan &plan) {
     emitCarryReadback(ob, readback, buffer);
   };
   if (plan.readback)
-    note("publish the carry from its current representation at each host readback");
+    note("publish the carry from its current representation at each host "
+         "readback");
   bool built = true;
   auto launch = [&](OpBuilder &x, unsigned, Value band, Value slab,
                     Value stream) {

@@ -294,8 +294,7 @@ FailureOr<SmallVector<Value>> LoopEmitter::emitSpeculation(OpBuilder &b,
       int64_t span = spanOf(L, base);
       int64_t baseLo = L.byteRange[base].first;
       Value offset = xa.sub(xa.mul(slot, xa.idx(span)), xa.idx(baseLo));
-      map.map(L.bases[base],
-              moved(x, buffer, offset, L.bases[base].getType()));
+      map.map(L.bases[base], moved(x, buffer, offset, L.bases[base].getType()));
     }
   };
   auto launchFrom = [&](Value origin, const Rotation *rotation) {
@@ -528,8 +527,8 @@ FailureOr<SmallVector<Value>> LoopEmitter::emitSpeculation(OpBuilder &b,
     {
       OpBuilder cb = OpBuilder::atBlockEnd(capture.thenBlock());
       Value created = enzymexla::GPUStreamCreateOp::create(cb, loc, ptr);
-      Value haveStream = LLVM::ICmpOp::create(cb, loc, LLVM::ICmpPredicate::ne,
-                                              created, null);
+      Value haveStream =
+          LLVM::ICmpOp::create(cb, loc, LLVM::ICmpPredicate::ne, created, null);
       auto captured = scf::IfOp::create(cb, loc, TypeRange{ptr}, haveStream,
                                         /*withElseRegion=*/true);
       {
@@ -674,11 +673,11 @@ FailureOr<SmallVector<Value>> LoopEmitter::emitSpeculation(OpBuilder &b,
     }
   // Rule 6.
   {
-    auto back = scf::IfOp::create(
-        b, loc,
-        LLVM::ICmpOp::create(b, loc, LLVM::ICmpPredicate::ne,
-                             bands.getResult(4), P[0]),
-        false);
+    auto back =
+        scf::IfOp::create(b, loc,
+                          LLVM::ICmpOp::create(b, loc, LLVM::ICmpPredicate::ne,
+                                               bands.getResult(4), P[0]),
+                          false);
     OpBuilder kb(back.thenBlock()->getTerminator());
     Arith ka{kb, loc};
     copy(kb, bytesAt(kb, P[0], lo), scratchView, ka.idx(ckBytes));

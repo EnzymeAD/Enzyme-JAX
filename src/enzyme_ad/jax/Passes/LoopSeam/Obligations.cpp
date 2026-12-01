@@ -153,8 +153,8 @@ void mlir::enzyme::loopseam::dischargeObligation(CheckResult &r, StringRef key,
       o->guards.push_back(g);
 }
 
-void mlir::enzyme::loopseam::obligationsFor(const LoopInfo &L,
-                                            const Plan &plan, CheckResult &r) {
+void mlir::enzyme::loopseam::obligationsFor(const LoopInfo &L, const Plan &plan,
+                                            CheckResult &r) {
   r.clear(r.evidence);
   r.obligations.reserve(32);
   auto add = [&](StringRef key, const char *what,
@@ -442,15 +442,14 @@ void simulate(const LoopInfo &L, const Realization &r,
         step(copyAt(i), true);
     }
     if (seg.kind != Segment::CopyBack && !seg.discarded)
-      spans.push_back(
-          {seg.t0, n > 1 ? seg.t0 + n * seg.stride : seg.t1});
+      spans.push_back({seg.t0, n > 1 ? seg.t0 + n * seg.stride : seg.t1});
     for (const Publication &p : seg.publishes) {
       StringRef key = keys::Observe;
       std::string after = n > 1 ? copyAt(n - 1).name : seg.name;
       if (!p.emitted) {
         fail(key, Verdict::ConstructionUnsupported,
-             T + ver(p.version) + " would be published after " + after +
-                 ": " + p.why,
+             T + ver(p.version) + " would be published after " + after + ": " +
+                 p.why,
              p.use);
         continue;
       }
@@ -465,8 +464,8 @@ void simulate(const LoopInfo &L, const Realization &r,
         else
           fail(key, Verdict::RequirementUnsupplied,
                T + "the host point after " + after + " reads " +
-                   bufName(p.buf) + ", which holds " +
-                   ver(at(p.buf).content) + ", not " + ver(p.version),
+                   bufName(p.buf) + ", which holds " + ver(at(p.buf).content) +
+                   ", not " + ver(p.version),
                p.use);
       }
       delivered.push_back({p.rank, p.version, after});
@@ -554,8 +553,8 @@ void simulate(const LoopInfo &L, const Realization &r,
         if (seg.discarded || !(seg.t0 < v && v < end))
           continue;
         if (n == 1)
-          inside = ": it lies inside " + seg.name +
-                   ", where no host point can sit";
+          inside =
+              ": it lies inside " + seg.name + ", where no host point can sit";
         else if ((v - seg.t0) % seg.stride)
           inside = ": it lies inside " +
                    copyOf(L, r, seg, (v - seg.t0) / seg.stride).name +
@@ -588,31 +587,31 @@ uint64_t realizationKey(const Plan &plan) {
   const LaunchPlan &p = plan.arrangement;
   const TemporalPlan *tp = plan.temporal();
   const SpeculationPlan *sp = plan.speculation();
-  int64_t v[] = {(int)plan.sigma.iota,
-                 p.skewed,
-                 (int)p.protocol,
-                 p.band,
-                 p.slabRows > 0,
-                 tp ? tp->k : 0,
-                 sp ? sp->horizon : 0,
-                 (bool)plan.readback,
-                 s.hostEvery,
-                 (int)s.publish,
-                 s.publishDelay,
-                 (int)s.unwritten,
-                 s.outputToOther,
-                 s.tailSteps,
-                 s.evenBands,
-                 s.cycle,
-                 s.cycleBands,
-                 s.checkpointRotation,
-                 s.reversePublish,
-                 s.firstAlone,
-                 sp && ((p.skewed && p.protocol == Protocol::Graph) ||
-                        sp->wholeGraph)
-                     ? sp->captureAfter
-                     : -1,
-                 sp && p.skewed && sp->plainOverSlabs};
+  int64_t v[] = {
+      (int)plan.sigma.iota,
+      p.skewed,
+      (int)p.protocol,
+      p.band,
+      p.slabRows > 0,
+      tp ? tp->k : 0,
+      sp ? sp->horizon : 0,
+      (bool)plan.readback,
+      s.hostEvery,
+      (int)s.publish,
+      s.publishDelay,
+      (int)s.unwritten,
+      s.outputToOther,
+      s.tailSteps,
+      s.evenBands,
+      s.cycle,
+      s.cycleBands,
+      s.checkpointRotation,
+      s.reversePublish,
+      s.firstAlone,
+      sp && ((p.skewed && p.protocol == Protocol::Graph) || sp->wholeGraph)
+          ? sp->captureAfter
+          : -1,
+      sp && p.skewed && sp->plainOverSlabs};
   uint64_t key = 0x9e3779b97f4a7c15ull;
   for (int64_t x : v) {
     key ^= (uint64_t)x * 0xff51afd7ed558ccdull;
@@ -647,8 +646,7 @@ bool checkRealization(const LoopInfo &L, const Plan &plan,
   const LaunchPlan &p = plan.arrangement;
   const SpeculationPlan *sp = plan.speculation();
   int64_t needed = 0;
-  std::optional<SmallVector<int64_t, 0>> counts =
-      checkCounts(L, plan, &needed);
+  std::optional<SmallVector<int64_t, 0>> counts = checkCounts(L, plan, &needed);
   if (!counts) {
     found.push_back(
         {keys::Template, std::nullopt, Verdict::ConstructionUnsupported,

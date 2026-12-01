@@ -189,8 +189,8 @@ static void applyCaptureOption(Plan &plan, const Options &o) {
     if (o.captureAfter >= 0)
       sp->captureAfter = o.captureAfter;
     const LaunchPlan &p = plan.arrangement;
-    sp->plainOverSlabs = o.plainBands == "slabs" && p.skewed &&
-                         p.protocol == Protocol::Graph;
+    sp->plainOverSlabs =
+        o.plainBands == "slabs" && p.skewed && p.protocol == Protocol::Graph;
   }
 }
 
@@ -780,8 +780,8 @@ static std::string describeChoice(const RunTimeChoice &c) {
   else if (firstWin == lastLoss + 1)
     os << " (the chosen plan from T = " << firstWin << " on)";
   else
-    os << " (the chosen plan first at T = " << firstWin
-       << ", at every T from " << lastLoss + 1 << " on)";
+    os << " (the chosen plan first at T = " << firstWin << ", at every T from "
+       << lastLoss + 1 << " on)";
   return s;
 }
 
@@ -1031,15 +1031,17 @@ static void dropDeadBranches(Block &block) {
       continue;
     }
     auto ifOp = dyn_cast<scf::IfOp>(&op);
-    auto cond = ifOp ? dyn_cast_or_null<BoolAttr>(constantOf(ifOp.getCondition()))
-                     : BoolAttr();
+    auto cond =
+        ifOp ? dyn_cast_or_null<BoolAttr>(constantOf(ifOp.getCondition()))
+             : BoolAttr();
     if (!cond) {
       for (Region &r : op.getRegions())
         for (Block &inner : r)
           dropDeadBranches(inner);
       continue;
     }
-    Region &live = cond.getValue() ? ifOp.getThenRegion() : ifOp.getElseRegion();
+    Region &live =
+        cond.getValue() ? ifOp.getThenRegion() : ifOp.getElseRegion();
     if (!live.empty()) {
       Block &from = live.front();
       dropDeadBranches(from);
@@ -1085,10 +1087,11 @@ Value LoopEmitter::runCost(OpBuilder &b, const RunCost &r) {
   Value inBands = a.mul(q, K);
   Value rest = a.sub(T, inBands);
   Value banded = a.cmp(arith::CmpIPredicate::ugt, q, a.idx(0));
-  Value total = arith::AddFOp::create(
-      b, loc, num(r.fixedUs), a.select(banded, num(r.setupUs), num(0)));
+  Value total = arith::AddFOp::create(b, loc, num(r.fixedUs),
+                                      a.select(banded, num(r.setupUs), num(0)));
   total = arith::AddFOp::create(
-      b, loc, total, arith::MulFOp::create(b, loc, real(inBands), num(r.bandUs)));
+      b, loc, total,
+      arith::MulFOp::create(b, loc, real(inBands), num(r.bandUs)));
   return arith::AddFOp::create(
       b, loc, total, arith::MulFOp::create(b, loc, real(rest), num(r.restUs)));
 }
@@ -1404,10 +1407,9 @@ struct TestLoopSeamAnalysisPass
         const RunCost &r = s.choice->planRun;
         llvm::outs() << "    one-time cost: "
                      << llvm::format("%.0f", r.fixedUs + r.setupUs)
-                     << " us; per iteration "
-                     << llvm::format("%.1f", r.bandUs) << " us in full bands of "
-                     << r.bandIters << ", " << llvm::format("%.1f", r.restUs)
-                     << " us outside\n";
+                     << " us; per iteration " << llvm::format("%.1f", r.bandUs)
+                     << " us in full bands of " << r.bandIters << ", "
+                     << llvm::format("%.1f", r.restUs) << " us outside\n";
         llvm::outs() << "    instead: " << describeChoice(*s.choice) << "\n";
       }
     }
@@ -1450,8 +1452,8 @@ struct LoopSeamPass : public enzyme::impl::LoopSeamPassBase<LoopSeamPass> {
                        : p.original && !s.plan ? "chosen"
                                                : "-";
       RunCost r = estimateRun(L, t, p, plans.front());
-      os << "plan\t" << loop << "\t" << role << "\t" << p.options()
-         << "\t" << llvm::format("%.4f", p.costUs) << "\t"
+      os << "plan\t" << loop << "\t" << role << "\t" << p.options() << "\t"
+         << llvm::format("%.4f", p.costUs) << "\t"
          << llvm::format("%.2f", r.fixedUs) << "\t"
          << llvm::format("%.2f", r.setupUs) << "\t" << r.lead << "\t"
          << r.bandIters << "\t" << llvm::format("%.4f", r.bandUs) << "\t"
@@ -1576,17 +1578,16 @@ struct LoopSeamPass : public enzyme::impl::LoopSeamPassBase<LoopSeamPass> {
         llvm::raw_fd_ostream os(report, ec, llvm::sys::fs::OF_Append);
         if (ec)
           return;
-        int64_t legal = llvm::count_if(plans, [](const Plan &p) {
-          return p.legal() && !p.original;
-        });
+        int64_t legal = llvm::count_if(
+            plans, [](const Plan &p) { return p.legal() && !p.original; });
         os << what << "\t" << loopName << "\t" << plan << "\t" << detail
            << "\n";
-        os << "time\t" << loopName << "\trecover_ms="
-           << llvm::format("%.2f", ms(t0, t1)) << "\tcandidates="
-           << plans.size() - 1 << "\tlegal=" << legal << "\tplan_ms="
-           << llvm::format("%.2f", ms(t1, t2)) << "\tselect_ms="
-           << llvm::format("%.2f", ms(t2, t3)) << "\temit_ms="
-           << llvm::format("%.2f", ms(t3, t4)) << "\n";
+        os << "time\t" << loopName
+           << "\trecover_ms=" << llvm::format("%.2f", ms(t0, t1))
+           << "\tcandidates=" << plans.size() - 1 << "\tlegal=" << legal
+           << "\tplan_ms=" << llvm::format("%.2f", ms(t1, t2))
+           << "\tselect_ms=" << llvm::format("%.2f", ms(t2, t3))
+           << "\temit_ms=" << llvm::format("%.2f", ms(t3, t4)) << "\n";
       };
       const Plan *chosen = s.plan;
       const RunTimeChoice *choice = s.choice ? &*s.choice : nullptr;

@@ -113,8 +113,7 @@ public:
                     SlabLaunch launch);
   /// A SlabLaunch for source kernels; `bases` and `rotation` go to cloneLaunch.
   void launchSource(OpBuilder &b, const LaunchPlan &p, unsigned j, Value tIndex,
-                    Value slab, Value stream,
-                    const IRMapping *bases = nullptr,
+                    Value slab, Value stream, const IRMapping *bases = nullptr,
                     const Rotation *rotation = nullptr);
   /// Schedules temporal kernels, then emits the remaining source iterations.
   LogicalResult emitTemporalSteps(OpBuilder &b, const Plan &plan);
@@ -147,11 +146,11 @@ public:
   LoopInfo &L;
   MLIRContext *ctx;
   Location loc;
-  Value P[2];      // the state buffers, outside the loop
-  Value tripCount; // do-while trip count computed outside the loop
+  Value P[2];       // the state buffers, outside the loop
+  Value tripCount;  // do-while trip count computed outside the loop
   Value countValid; // nonempty source loop with representable iteration counts
-  Value H;         // host iterations (index)
-  Value T;         // logical iterations (index)
+  Value H;          // host iterations (index)
+  Value T;          // logical iterations (index)
   Region *body = nullptr;
   Value records, scratch; // decision records and checkpoint, null if not taken
   /// Speculative skewed bands use `records` for the readback base and store

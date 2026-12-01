@@ -178,9 +178,9 @@ bool isPrivateSlot(Value slot) {
 
 /// Functions an error report may call.
 bool isOutputCall(StringRef f) {
-  static constexpr StringLiteral names[] = {
-      "printf", "fprintf", "puts",   "fputs", "putchar",
-      "fputc",  "fwrite",  "fflush", "perror"};
+  static constexpr StringLiteral names[] = {"printf", "fprintf", "puts",
+                                            "fputs",  "putchar", "fputc",
+                                            "fwrite", "fflush",  "perror"};
   return llvm::is_contained(names, f);
 }
 bool isErrorText(StringRef f) {
@@ -1399,8 +1399,8 @@ private:
     };
     DenseSet<Value> clean;
     ReportInputs in{fixed, isError, decide, readable};
-    return errorPathOf(std::next(w->getIterator()), w->getBlock()->end(),
-                       clean, in) == ErrorPath::Exits;
+    return errorPathOf(std::next(w->getIterator()), w->getBlock()->end(), clean,
+                       in) == ErrorPath::Exits;
   }
 
   LogicalResult recoverFor() {
@@ -1869,9 +1869,8 @@ private:
         return failed(recoverCarryReadback(copy)) ? WalkResult::interrupt()
                                                   : WalkResult::advance();
       if (isHostOutput(op) && L.errorQueries.empty() &&
-          llvm::all_of(op->getOperands(), [&](Value v) {
-            return hostValueOnly(v, *body);
-          })) {
+          llvm::all_of(op->getOperands(),
+                       [&](Value v) { return hostValueOnly(v, *body); })) {
         L.hostOutputs.push_back(op);
         L.hostOutputWhen.push_back(outputWhen(op, *body));
         return WalkResult::advance();
@@ -2159,8 +2158,7 @@ private:
       return std::nullopt;
     Operation *owner = arg.getOwner()->getParentOp();
     if (!owner || owner == k.par.getOperation() ||
-        !owner->isProperAncestor(op) ||
-        !k.par->isProperAncestor(owner))
+        !owner->isProperAncestor(op) || !k.par->isProperAncestor(owner))
       return std::nullopt;
     if (auto f = dyn_cast<affine::AffineForOp>(owner))
       if (v == f.getInductionVar())
@@ -2257,8 +2255,8 @@ private:
           continue;
         }
         nestedIVs.push_back(operand);
-        a.nested.push_back({coeffs[i] * a.elemBytes,
-                            loopSteps(loop->first, loop->second, k)});
+        a.nested.push_back(
+            {coeffs[i] * a.elemBytes, loopSteps(loop->first, loop->second, k)});
       }
       a.cst = cst * a.elemBytes;
     }
