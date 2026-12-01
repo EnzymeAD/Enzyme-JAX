@@ -65,11 +65,13 @@ struct TesseraGPUOffloadingPass
 
   struct Buffer {
     Value bytes;          // largest size any call uses
+    Value dev;            // the device copy, set by placeCopies
     bool written = false; // whether any call writes it
     SmallVector<std::pair<CallOp, unsigned>> uses; // operands to switch
   };
 
-  static void insertCopies(RewriterBase &rewriter, GuardOp guard, CallOp call, llvm::MapVector<Value, Buffer> &buffers) {
+  static void collectBuffers(RewriterBase &rewriter, GuardOp guard, CallOp call,
+                             llvm::MapVector<Value, Buffer> &buffers) {
     auto calleeAttr = call.getCalleeAttr();
     if (!calleeAttr)
       return;
@@ -112,26 +114,83 @@ struct TesseraGPUOffloadingPass
     }
   }
 
+  static void insertCopiesAroundCall(RewriterBase &rewriter, CallOp call) {
+    auto calleeAttr = call.getCalleeAttr();
+    if (!calleeAttr)
+      return;
+    ModuleOp module = call->getParentOfType<ModuleOp>();
+    auto callee = SymbolTable::lookupSymbolIn(module, calleeAttr);
+    auto define = dyn_cast_or_null<tessera::DefineOp>(callee);
+    if (!define)
+      return;
+    auto name = define->getAttrOfType<StringAttr>("tessera.original_name");
+    if (!name)
+      return;
+    Location loc = call.getLoc();
+    Type i32 = rewriter.getI32Type();
+    SmallVector<Value> host(call.getOperands());
+    SmallVector<Type> sizeTypes{i32};
+    llvm::append_range(sizeTypes, call.getOperandTypes());
+
+    for (unsigned i = 0, e = host.size(); i < e; ++i) {
+      std::optional<ArgDirection> dir = define.getDevMode(i);
+      if (!dir)
+        continue;
+      rewriter.setInsertionPoint(call);
+      FailureOr<LLVM::LLVMFuncOp> sizeFn = LLVM::lookupOrCreateFn(
+          rewriter, module, (name.getValue() + "_bytes").str(), sizeTypes,
+          rewriter.getI64Type());
+      if (failed(sizeFn))
+        return;
+      SmallVector<Value> sizeArgs{LLVM::ConstantOp::create(
+          rewriter, loc, i32, rewriter.getI32IntegerAttr(i))};
+      llvm::append_range(sizeArgs, host);
+      Value bytes =
+          LLVM::CallOp::create(rewriter, loc, *sizeFn, sizeArgs).getResult();
+      Value dev =
+          ToDeviceOp::create(rewriter, loc, host[i].getType(), host[i], bytes);
+      rewriter.modifyOpInPlace(call, [&] { call->setOperand(i, dev); });
+
+      rewriter.setInsertionPointAfter(call);
+      if (*dir != ArgDirection::in) {
+        FromDeviceOp from =
+            FromDeviceOp::create(rewriter, loc, host[i], dev, bytes);
+        rewriter.setInsertionPointAfter(from);
+      }
+
+      FreeDeviceOp::create(rewriter, loc, dev);
+    }
+  }
+
   static void placeCopies(RewriterBase &rewriter, GuardOp guard, llvm::MapVector<Value, Buffer> &buffers) {
     Block &body = guard.getThenRegion().front();
     Location loc = guard.getLoc();
     rewriter.setInsertionPointToStart(&body);
-    SmallVector<Value> devs;
     for (auto &[host, buf] : buffers) {
       Value dev = ToDeviceOp::create(rewriter, loc, host.getType(), host, buf.bytes);
-      for (auto [call, i] : buf.uses) {
-        CallOp callarg = call;
-        unsigned usearg = i;
-        rewriter.modifyOpInPlace(call, [&] { callarg->setOperand(usearg, dev); });
+      buf.dev = dev;
+      for (auto &use : buf.uses) {
+        rewriter.modifyOpInPlace(
+            use.first, [&] { use.first->setOperand(use.second, dev); });
       }
-      devs.push_back(dev);
     }
     rewriter.setInsertionPoint(body.getTerminator());
-    for (auto [dev, entry] : llvm::zip(devs, buffers))
-      if (entry.second.written)
-        FromDeviceOp::create(rewriter, loc, entry.first, dev, entry.second.bytes);
-    for (Value dev : devs)
-      FreeDeviceOp::create(rewriter, loc, dev);
+    for (auto &[host, buf] : buffers) {
+      if (buf.written)
+        FromDeviceOp::create(rewriter, loc, host, buf.dev, buf.bytes);
+      FreeDeviceOp::create(rewriter, loc, buf.dev);
+    }
+  }
+
+  // Whether every call operand in the guard's then region is defined outside
+  // it, so sizes can be computed before the guard.
+  static bool sizesComputableBefore(GuardOp guard) {
+    Region &region = guard.getThenRegion();
+    for (CallOp call : region.getOps<CallOp>())
+      for (Value v : call.getOperands())
+        if (region.isAncestor(v.getParentRegion()))
+          return false;
+    return true;
   }
 
   static void requireProfitable(RewriterBase &rewriter, GuardOp guard, const llvm::MapVector<Value, Buffer> &buffers) {
@@ -191,11 +250,19 @@ struct TesseraGPUOffloadingPass
     guards.clear();
     getOperation()->walk([&](GuardOp guard) { guards.push_back(guard); });
     for (GuardOp guard : guards) {
-      llvm::MapVector<Value, Buffer> buffers;
-      for (CallOp call : llvm::to_vector(guard.getThenRegion().getOps<CallOp>()))
-        insertCopies(rewriter, guard, call, buffers);
-      placeCopies(rewriter, guard, buffers);
-      requireProfitable(rewriter, guard, buffers);
+      auto callOps = llvm::to_vector(guard.getThenRegion().getOps<CallOp>());
+      if (sizesComputableBefore(guard)) {
+        llvm::MapVector<Value, Buffer> buffers;
+        for (CallOp call : callOps)
+          collectBuffers(rewriter, guard, call, buffers);
+        if (buffers.empty())
+          continue;
+        placeCopies(rewriter, guard, buffers);
+        requireProfitable(rewriter, guard, buffers);
+      } else {
+        for (CallOp call : callOps)
+          insertCopiesAroundCall(rewriter, call);
+      }
     }
   }
 };
