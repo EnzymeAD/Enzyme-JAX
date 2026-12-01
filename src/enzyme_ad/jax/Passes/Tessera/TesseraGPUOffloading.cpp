@@ -58,6 +58,7 @@ struct TesseraGPUOffloadingPass
     rewriter.inlineBlockBefore(&from.front(), &dst, dst.end());
   }
 
+  // Merge the "then" regions and the "else" regions when merging guards.
   static void mergeGuards(RewriterBase &rewriter, GuardOp guard, GuardOp next) {
     appendRegion(rewriter, guard.getThenRegion(), next.getThenRegion());
     appendRegion(rewriter, guard.getElseRegion(), next.getElseRegion());
@@ -70,6 +71,7 @@ struct TesseraGPUOffloadingPass
     SmallVector<std::pair<CallOp, unsigned>> uses; // operands to switch
   };
 
+  // Keep track of arguments of a call that need buffers on the device.
   static void collectBuffers(RewriterBase &rewriter, GuardOp guard, CallOp call,
                              llvm::MapVector<Value, Buffer> &buffers) {
     auto calleeAttr = call.getCalleeAttr();
@@ -114,6 +116,8 @@ struct TesseraGPUOffloadingPass
     }
   }
 
+  // If some argument needed for a size computation cannot be computed before
+  // the region, put copies directly around call instead of around region.
   static void insertCopiesAroundCall(RewriterBase &rewriter, CallOp call) {
     auto calleeAttr = call.getCalleeAttr();
     if (!calleeAttr)
@@ -162,12 +166,18 @@ struct TesseraGPUOffloadingPass
     }
   }
 
-  static void placeCopies(RewriterBase &rewriter, GuardOp guard, llvm::MapVector<Value, Buffer> &buffers) {
+  // Insert copies for each buffer in a region. If a buffer is used multiple
+  // times, only allocate once, with the maximum number of bytes needed for that
+  // buffer within the regions. To_device ops come first, before the calls, and
+  // from_device and free_device come after the calls.
+  static void placeCopies(RewriterBase &rewriter, GuardOp guard,
+                          llvm::MapVector<Value, Buffer> &buffers) {
     Block &body = guard.getThenRegion().front();
     Location loc = guard.getLoc();
     rewriter.setInsertionPointToStart(&body);
     for (auto &[host, buf] : buffers) {
-      Value dev = ToDeviceOp::create(rewriter, loc, host.getType(), host, buf.bytes);
+      Value dev =
+          ToDeviceOp::create(rewriter, loc, host.getType(), host, buf.bytes);
       buf.dev = dev;
       for (auto &use : buf.uses) {
         rewriter.modifyOpInPlace(
@@ -193,15 +203,19 @@ struct TesseraGPUOffloadingPass
     return true;
   }
 
-  static void requireProfitable(RewriterBase &rewriter, GuardOp guard, const llvm::MapVector<Value, Buffer> &buffers) {
+  // Add gpu.profitable condition to guard, passing in the total bytes of all
+  // buffers.
+  static void requireProfitable(RewriterBase &rewriter, GuardOp guard,
+                                const llvm::MapVector<Value, Buffer> &buffers) {
     Location loc = guard.getLoc();
     rewriter.setInsertionPoint(guard);
     Value total = LLVM::ConstantOp::create(rewriter, loc, rewriter.getI64Type(),
-                                          rewriter.getI64IntegerAttr(0));
+                                           rewriter.getI64IntegerAttr(0));
     for (auto &[host, buf] : buffers) {
       total = LLVM::AddOp::create(rewriter, loc, total, buf.bytes); // copied in
       if (buf.written)
-        total = LLVM::AddOp::create(rewriter, loc, total, buf.bytes); // and back
+        total =
+            LLVM::AddOp::create(rewriter, loc, total, buf.bytes); // and back
     }
 
     rewriter.modifyOpInPlace(guard, [&] {
