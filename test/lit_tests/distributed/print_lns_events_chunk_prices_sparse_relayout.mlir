@@ -3,9 +3,11 @@
 // A chunk of a sparse unit's relayout is re-planned from the unit's plan laid
 // out again from its text, as the manifest lays it out. The 2 x 16 fft of
 // print_lns_events_classes.mlir's term_carries_own_batch has an all-gather
-// between its two terms that carries digits: along each, at 2 chunks, it
-// gathers half the bytes. The terms' chunks are their kernels' on the chunk
-// mesh, read from the same layout, which is made once.
+// between its two terms that carries digits; it is the handoff between the
+// plan's two segments. Along each digit, at 2 chunks, it gathers half the
+// bytes. The
+// terms' chunks are their kernels' on the chunk mesh, read from the same
+// layout, which is made once.
 // CHECK-LABEL: remark: events{{$}}
 // CHECK: event 1: all-gather step 1 term 2 {{.*}} carries [s1.d4>s1.d2x2 {{.*}}]{{$}}
 // CHECK-LABEL: remark: chunk prices

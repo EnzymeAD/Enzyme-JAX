@@ -24,6 +24,12 @@
 // CHECK: candidate at 3: two-sided 0@1x64 k 8 budget {{[0-9.e+]+}} items [1 2 3] g {{-?[0-9.e+]+}}{{$}}
 // CHECK: at 3: {{run 0 kept|no run}}{{$}}
 // CHECK: T_sim {{[0-9.e+]+}} T_est {{[0-9.e+]+}}{{$}}
+// With chunks-judge (the JUDGE lines of each case), the runs the estimate
+// kept are judged as the search judges its finalists: the judged time, the
+// rounds simulated and the kept runs pruned.
+// JUDGE-LABEL: remark: chunks{{$}}
+// JUDGE: T_sim {{[0-9.e+]+}} T_est {{[0-9.e+]+}}{{$}}
+// JUDGE-NEXT: judged {{[0-9.e+]+}} rounds {{[0-3]}} pruned [{{[0-9 ]*}}]{{$}}
 // NONE-LABEL: remark: chunks: overlap none{{$}}
 func.func @main(%a: tensor<64x512xf32>, %b: tensor<64xf32>) -> tensor<64xf32> {
   %zero = stablehlo.constant dense<0.0> : tensor<f32>
@@ -47,6 +53,9 @@ func.func @main(%a: tensor<64x512xf32>, %b: tensor<64xf32>) -> tensor<64xf32> {
 // CHECK: candidate at 3: two-sided s1.d2x8 k 2 budget {{[0-9.e+]+}} items [0 1 2 3 4] g {{-?[0-9.e+]+}}{{$}}
 // CHECK: run 0 s1.d2x8: [0:{{[248]}}(1@1>s1.d2x8) 1:{{[248]}} 2:{{[248]}}{{.*}}] {{kept|dropped|not kept}}{{$}}
 // CHECK: T_sim {{[0-9.e+]+}} T_est {{[0-9.e+]+}}{{$}}
+// JUDGE-LABEL: remark: chunks{{$}}
+// JUDGE: T_sim {{[0-9.e+]+}} T_est {{[0-9.e+]+}}{{$}}
+// JUDGE-NEXT: judged {{[0-9.e+]+}} rounds {{[0-3]}} pruned [{{[0-9 ]*}}]{{$}}
 // NONE-LABEL: remark: chunks: overlap none{{$}}
 func.func @main(%a: tensor<64xcomplex<f32>>) -> tensor<64xcomplex<f32>> {
   %0 = stablehlo.fft %a, type = FFT, length = [64] : (tensor<64xcomplex<f32>>) -> tensor<64xcomplex<f32>>
@@ -67,6 +76,9 @@ func.func @main(%a: tensor<64xcomplex<f32>>) -> tensor<64xcomplex<f32>> {
 // CHECK-NEXT: candidate at 3: consumer 0@1x64 k 2 budget {{[0-9.e+]+}} items [2 3] g {{-?[0-9.e+]+}}{{$}}
 // CHECK-NOT: items [{{[0-9 ]*}}4]
 // CHECK: at 3:
+// JUDGE-LABEL: remark: chunks{{$}}
+// JUDGE: T_sim {{[0-9.e+]+}} T_est {{[0-9.e+]+}}{{$}}
+// JUDGE-NEXT: judged {{[0-9.e+]+}} rounds {{[0-3]}} pruned [{{[0-9 ]*}}]{{$}}
 // NONE-LABEL: remark: chunks: overlap none{{$}}
 func.func private @tail(%x: tensor<64xf32>, %a: tensor<64x512xf32>) -> tensor<64x512xf32> {
   %0 = stablehlo.broadcast_in_dim %x, dims = [0] : (tensor<64xf32>) -> tensor<64x512xf32>
@@ -84,12 +96,6 @@ func.func @main(%a: tensor<64x512xf32>, %b: tensor<64xf32>) -> tensor<64x512xf32
 }
 
 // NEEDS_ROLLOUT: error: chunks needs rollout
-
-// With chunks-judge, the runs the estimate kept are judged as the search
-// judges its finalists: the judged time, the rounds simulated and
-// the kept runs pruned.
-// JUDGE: T_sim {{[0-9.e+]+}} T_est {{[0-9.e+]+}}{{$}}
-// JUDGE-NEXT: judged {{[0-9.e+]+}} rounds {{[0-3]}} pruned [{{[0-9 ]*}}]{{$}}
 
 // NEEDS_CHUNKS: error: chunks-judge needs chunks
 // NEEDS_CHUNKS_WRITE: error: chunks-write needs chunks
