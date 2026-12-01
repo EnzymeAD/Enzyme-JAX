@@ -61,3 +61,20 @@ func.func @main(%x: tensor<4096xf32>) -> tensor<4096xf32> {
   %r:2 = "stablehlo.recv"(%s) {channel_handle = #stablehlo.channel_handle<handle = 2, type = 1>, is_host_transfer = false} : (!stablehlo.token) -> (tensor<4096xf32>, !stablehlo.token)
   return %r#0 : tensor<4096xf32>
 }
+
+// -----
+
+// A composite in the entry is not scheduled: its instruction would carry no
+// tag.
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9], axis_latencies = [1.0e-6], launch_latency = 5.0e-6, device_flops = 1.0e9, device_mem_bandwidth = 1.0e12}
+
+func.func private @decomposition(%x: tensor<4096xf32>) -> tensor<4096xf32> {
+  %a = stablehlo.negate %x : tensor<4096xf32>
+  return %a : tensor<4096xf32>
+}
+
+func.func @main(%x: tensor<4096xf32>) -> tensor<4096xf32> {
+  // expected-error @below {{distributed-schedule-exported-program doesn't support stablehlo.composite}}
+  %a = stablehlo.composite "test.op" %x {decomposition = @decomposition} : (tensor<4096xf32>) -> tensor<4096xf32>
+  return %a : tensor<4096xf32>
+}

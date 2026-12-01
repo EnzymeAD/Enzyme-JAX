@@ -1,12 +1,12 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/HloScheduling/HloRoundTrip.h"
 
+#include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
+
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
-#include "mlir/IR/SymbolTable.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/ErrorHandling.h"
 
@@ -93,28 +93,20 @@ FailureOr<std::unique_ptr<xla::HloModule>> convertToAsyncHlo(func::FuncOp entry,
                                                              unsigned devices) {
   MLIRContext *context = entry.getContext();
 
-  // A module of the entry alone, named main (the exporter's entry name), with
-  // the source module's mhlo attributes and the symbols the entry names other
-  // than functions, such as the sdy.mesh a collective's replica groups name.
+  // A module of the entry, named main (the exporter's entry name), with the
+  // source module's mhlo attributes and the symbols the entry names, such as
+  // a custom_call's called computations or the sdy.mesh a collective's
+  // replica groups name.
   ModuleOp source = entry->getParentOfType<ModuleOp>();
   OwningOpRef<ModuleOp> copy = ModuleOp::create(entry.getLoc());
   for (NamedAttribute attribute : source->getAttrs())
     if (attribute.getName().strref().starts_with("mhlo."))
       (*copy)->setAttr(attribute.getName(), attribute.getValue());
-  SymbolTable sourceSymbols(source);
-  llvm::SmallPtrSet<Operation *, 4> copied;
-  if (std::optional<SymbolTable::UseRange> uses =
-          SymbolTable::getSymbolUses(entry.getOperation()))
-    for (const SymbolTable::SymbolUse &use : *uses) {
-      Operation *symbol =
-          sourceSymbols.lookup(use.getSymbolRef().getRootReference());
-      if (symbol && !isa<func::FuncOp>(symbol) && copied.insert(symbol).second)
-        copy->push_back(symbol->clone());
-    }
   func::FuncOp main = entry.clone();
   main.setSymName("main");
   main.setPublic();
   copy->push_back(main);
+  copyReferencedSymbols(*copy, {main}, entry);
   for (auto [tag, op] : llvm::enumerate(taggedOps(main)))
     op->setLoc(
         NameLoc::get(StringAttr::get(context, Twine(kTagPrefix) + Twine(tag))));

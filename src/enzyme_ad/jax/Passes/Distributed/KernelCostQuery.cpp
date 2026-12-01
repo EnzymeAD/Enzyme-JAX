@@ -281,6 +281,9 @@ FailureOr<ScratchKernel> buildScratchKernel(PhysicalMeshOp mesh,
   auto clone = cast<DistributedKernelOp>(builder.clone(*kernel, mapping));
   for (auto [result, type] : llvm::zip_equal(clone.getResults(), resultTypes))
     result.setType(type);
+  // The kernel names the program's symbols; the mesh axes and slots built
+  // around it name the mesh clone, which may be another mesh of the same name.
+  copyReferencedSymbols(*module, {clone}, kernel);
   builder.create<func::ReturnOp>(loc, clone.getResults());
   return ScratchKernel{std::move(module), clone};
 }

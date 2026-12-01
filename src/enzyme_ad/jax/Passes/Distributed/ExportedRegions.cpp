@@ -4,6 +4,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/CostBackend.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/CostCache.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweredCommunication.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/DistributedToStablehlo.h"
 
 #include "mlir/Analysis/SliceAnalysis.h"
@@ -312,6 +313,7 @@ OwningOpRef<ModuleOp> buildRegionModule(const ExportedRegion &region,
   SmallVector<Value> results = llvm::map_to_vector(
       region.outputs, [&](Value value) { return mapping.lookup(value); });
   builder.create<func::ReturnOp>(loc, results);
+  copyReferencedSymbols(*module, {kernel}, region.ops.front());
   return module;
 }
 

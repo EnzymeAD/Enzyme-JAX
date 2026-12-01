@@ -99,13 +99,17 @@ LogicalResult writeReport(const llvm::json::Value &report, StringRef path,
   return success();
 }
 
-// Emits an error at each op of `entry` this pass can't schedule: send and
-// recv, which XLA's exporter already makes asynchronous, so they would not
-// get the start and done this pass's cost model and write-back expect.
+// Emits an error at each op of `entry` this pass can't schedule:
+//   - send and recv, which XLA's exporter already makes asynchronous, so they
+//     would not get the start and done this pass's cost model and write-back
+//     expect;
+//   - composite, which the exporter emits as a call without the op's
+//     metadata, so no instruction would carry its tag. Inlining the
+//     decomposition instead would schedule ops the entry doesn't have.
 LogicalResult diagnoseUnschedulable(func::FuncOp entry) {
   bool failed = false;
   entry.walk([&](Operation *op) {
-    if (!isa<stablehlo::SendOp, stablehlo::RecvOp>(op))
+    if (!isa<stablehlo::SendOp, stablehlo::RecvOp, stablehlo::CompositeOp>(op))
       return;
     op->emitError() << "distributed-schedule-exported-program doesn't support "
                     << op->getName();

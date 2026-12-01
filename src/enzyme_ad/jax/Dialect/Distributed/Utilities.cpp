@@ -8,12 +8,14 @@
 #include "mlir/Dialect/Utils/IndexingUtils.h"
 #include "mlir/IR/AttrTypeSubElements.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/Transforms/RegionUtils.h"
 #include "shardy/dialect/sdy/ir/dialect.h"
 #include "shardy/dialect/sdy/ir/utils.h"
 #include "shardy/dialect/sdy/transforms/propagation/op_sharding_rule_builder.h"
 #include "shardy/dialect/sdy/transforms/propagation/op_sharding_rule_registry.h"
 #include "stablehlo/dialect/StablehloOps.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SetVector.h"
 
 #include <functional>
@@ -743,7 +745,90 @@ LogicalResult cloneCapturedDefinition(OpBuilder &builder, IRMapping &mapping,
   return success();
 }
 
-FailureOr<ModuleOp> buildKernelBodyModule(DistributedKernelOp kernelOp) {
+// Calls `visit` on `op` and on each op nested in it that sees the symbols of
+// the table holding `op`: the walk doesn't enter a nested symbol table, whose
+// ops name its own symbols.
+static void forEachOpInScope(Operation *op,
+                             function_ref<void(Operation *)> visit) {
+  op->walk<WalkOrder::PreOrder>([&](Operation *nested) {
+    visit(nested);
+    return nested->hasTrait<OpTrait::SymbolTable>() ? WalkResult::skip()
+                                                    : WalkResult::advance();
+  });
+}
+
+// Calls `fn` with the root name of each symbol reference in the attributes of
+// the ops forEachOpInScope visits. Only the root is a symbol of the enclosing
+// table, so a reference's nested names (@other::@x) are skipped.
+static void forEachReferencedName(Operation *op,
+                                  function_ref<void(StringAttr)> fn) {
+  forEachOpInScope(op, [&](Operation *nested) {
+    nested->getAttrDictionary().walk<WalkOrder::PreOrder>(
+        [&](SymbolRefAttr ref) {
+          fn(ref.getRootReference());
+          return WalkResult::skip();
+        });
+  });
+}
+
+// Points each symbol reference in `ops`, within the scope forEachOpInScope
+// gives, whose root `newNames` maps at the mapped name. Each reference is
+// rewritten once, so a new name that is also an old one isn't redirected
+// twice.
+static void
+renameSymbolReferences(ArrayRef<Operation *> ops,
+                       const DenseMap<StringAttr, StringAttr> &newNames) {
+  if (newNames.empty())
+    return;
+  AttrTypeReplacer replacer;
+  replacer.addReplacement(
+      [&](SymbolRefAttr ref)
+          -> std::optional<std::pair<Attribute, WalkResult>> {
+        Attribute replacement = ref;
+        auto it = newNames.find(ref.getRootReference());
+        if (it != newNames.end())
+          replacement =
+              SymbolRefAttr::get(it->second, ref.getNestedReferences());
+        return std::make_pair(replacement, WalkResult::skip());
+      });
+  for (Operation *op : ops)
+    forEachOpInScope(op, [&](Operation *nested) {
+      replacer.replaceElementsIn(nested, /*replaceAttrs=*/true,
+                                 /*replaceLocs=*/false,
+                                 /*replaceTypes=*/false);
+    });
+}
+
+void copyReferencedSymbols(ModuleOp module, ArrayRef<Operation *> roots,
+                           Operation *source) {
+  // Built on the first name, since most cut modules name no symbol.
+  std::optional<SymbolTable> programSymbols, moduleSymbols;
+  llvm::DenseSet<StringAttr> seen;
+  DenseMap<StringAttr, StringAttr> newNames;
+  SmallVector<Operation *> scanned(roots), worklist(roots);
+  while (!worklist.empty()) {
+    forEachReferencedName(worklist.pop_back_val(), [&](StringAttr name) {
+      if (!seen.insert(name).second)
+        return;
+      if (!programSymbols) {
+        programSymbols.emplace(SymbolTable::getNearestSymbolTable(source));
+        moduleSymbols.emplace(module);
+      }
+      Operation *symbol = programSymbols->lookup(name);
+      if (!symbol)
+        return;
+      Operation *copy = symbol->clone();
+      if (StringAttr copyName = moduleSymbols->insert(copy); copyName != name)
+        newNames[name] = copyName;
+      worklist.push_back(copy);
+      scanned.push_back(copy);
+    });
+  }
+  renameSymbolReferences(scanned, newNames);
+}
+
+FailureOr<ModuleOp> buildKernelBodyModule(DistributedKernelOp kernelOp,
+                                          bool copySymbols) {
   OpBuilder builder(kernelOp.getContext());
   auto module = ModuleOp::create(kernelOp.getLoc());
 
@@ -783,7 +868,75 @@ FailureOr<ModuleOp> buildKernelBodyModule(DistributedKernelOp kernelOp) {
   }
 
   builder.create<func::ReturnOp>(kernelOp.getLoc(), results);
+  if (copySymbols)
+    copyReferencedSymbols(module, {func}, kernelOp);
   return module;
+}
+
+// Step 2 of spliceKernelBodyModule: copies the functions of patchedModule
+// other than @kernel into the module containing kernelOp, whose body is
+// already @kernel's.
+static void spliceSiblingFunctions(DistributedKernelOp kernelOp,
+                                   ModuleOp patchedModule) {
+  SmallVector<func::FuncOp> siblings = llvm::filter_to_vector(
+      patchedModule.getOps<func::FuncOp>(),
+      [](func::FuncOp fn) { return fn.getSymName() != "kernel"; });
+  if (siblings.empty())
+    return;
+
+  // DistributedKernelOp is only ever created inside a module in this
+  // pipeline (buildDistributedSearchLoweringPipeline runs on a ModuleOp),
+  // so this is an invariant to assert, not a case to fail on.
+  auto containingModule = kernelOp->getParentOfType<ModuleOp>();
+  assert(containingModule &&
+         "DistributedKernelOp expected to live inside a module");
+  SymbolTable containingSymbols(containingModule);
+
+  // A sibling equal to the containing module's function of its name is
+  // usually the copy buildKernelBodyModule made of that function, so it binds
+  // to that function instead of being inserted again. It can do so only while
+  // every sibling it names binds too: an inserted one may be renamed, and then
+  // the references to it change.
+  llvm::DenseSet<StringAttr> names, reused;
+  for (func::FuncOp sibling : siblings) {
+    names.insert(sibling.getSymNameAttr());
+    auto existing =
+        containingSymbols.lookup<func::FuncOp>(sibling.getSymNameAttr());
+    if (existing &&
+        OperationEquivalence::isEquivalentTo(
+            sibling, existing, OperationEquivalence::Flags::IgnoreLocations))
+      reused.insert(sibling.getSymNameAttr());
+  }
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (func::FuncOp sibling : siblings) {
+      if (!reused.contains(sibling.getSymNameAttr()))
+        continue;
+      bool namesInserted = false;
+      forEachReferencedName(sibling, [&](StringAttr name) {
+        namesInserted |= names.contains(name) && !reused.contains(name);
+      });
+      if (namesInserted) {
+        reused.erase(sibling.getSymNameAttr());
+        changed = true;
+      }
+    }
+  }
+
+  // Siblings are inserted first and references rewritten afterwards in one
+  // simultaneous pass: an inserted sibling's new name (@x_1) may equal another
+  // sibling's original name.
+  DenseMap<StringAttr, StringAttr> newNames;
+  SmallVector<Operation *> rewritten = llvm::map_to_vector(
+      kernelOp.getBody().front(), [](Operation &op) { return &op; });
+  for (func::FuncOp sibling : siblings) {
+    if (reused.contains(sibling.getSymNameAttr()))
+      continue;
+    Operation *clone = sibling->clone();
+    newNames[sibling.getSymNameAttr()] = containingSymbols.insert(clone);
+    rewritten.push_back(clone);
+  }
+  renameSymbolReferences(rewritten, newNames);
 }
 
 LogicalResult spliceKernelBodyModule(DistributedKernelOp kernelOp,
@@ -837,53 +990,7 @@ LogicalResult spliceKernelBodyModule(DistributedKernelOp kernelOp,
       patchedReturn.getOperands(), [&](Value v) { return mapping.lookup(v); });
   builder.create<DistributedYieldOp>(kernelOp.getLoc(), yieldOperands);
 
-  auto siblings = llvm::make_filter_range(
-      patchedModule.getOps<func::FuncOp>(),
-      [&](func::FuncOp fn) { return fn != patchedKernelFn; });
-  if (siblings.empty())
-    return success();
-
-  // DistributedKernelOp is only ever created inside a module in this
-  // pipeline (buildDistributedSearchLoweringPipeline runs on a ModuleOp),
-  // so this is an invariant to assert, not a case to fail on.
-  auto containingModule = kernelOp->getParentOfType<ModuleOp>();
-  assert(containingModule &&
-         "DistributedKernelOp expected to live inside a module");
-  SymbolTable containingSymbols(containingModule);
-
-  // Siblings are inserted first and references rewritten afterwards in one
-  // simultaneous pass: an inserted sibling's new name (@x_1) may equal another
-  // sibling's original name, so rewriting per sibling would redirect uses
-  // twice.
-  llvm::DenseMap<StringAttr, StringAttr> newNames;
-  SmallVector<Operation *> clones;
-  for (func::FuncOp patchedFn : siblings) {
-    Operation *clone = patchedFn->clone();
-    newNames[patchedFn.getSymNameAttr()] = containingSymbols.insert(clone);
-    clones.push_back(clone);
-  }
-
-  // Only a reference's root names a sibling. Skipping a reference's sub
-  // elements keeps a nested reference (@other::@x) from being rewritten.
-  AttrTypeReplacer replacer;
-  replacer.addReplacement(
-      [&](SymbolRefAttr ref)
-          -> std::optional<std::pair<Attribute, WalkResult>> {
-        Attribute replacement = ref;
-        auto it = newNames.find(ref.getRootReference());
-        if (it != newNames.end())
-          replacement =
-              SymbolRefAttr::get(it->second, ref.getNestedReferences());
-        return std::make_pair(replacement, WalkResult::skip());
-      });
-  for (Operation &op : kernelBody)
-    replacer.recursivelyReplaceElementsIn(&op, /*replaceAttrs=*/true,
-                                          /*replaceLocs=*/false,
-                                          /*replaceTypes=*/false);
-  for (Operation *clone : clones)
-    replacer.recursivelyReplaceElementsIn(clone, /*replaceAttrs=*/true,
-                                          /*replaceLocs=*/false,
-                                          /*replaceTypes=*/false);
+  spliceSiblingFunctions(kernelOp, patchedModule);
   return success();
 }
 

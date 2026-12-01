@@ -912,7 +912,8 @@ lowerKernelBodyThroughShardy(DistributedKernelOp kernelOp,
   // from the kernel body's block-arg and yield types rather than the kernel
   // op's operand and result types, so a second run over the lowered body is
   // idempotent.
-  FailureOr<ModuleOp> shardyModuleOrFailure = buildKernelBodyModule(kernelOp);
+  FailureOr<ModuleOp> shardyModuleOrFailure =
+      buildKernelBodyModule(kernelOp, /*copySymbols=*/false);
   if (failed(shardyModuleOrFailure))
     return failure();
   ModuleOp shardyModule = *shardyModuleOrFailure;

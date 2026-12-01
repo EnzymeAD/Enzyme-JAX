@@ -44,8 +44,10 @@ struct CostTarget {
 // Single-device kernel latency for one kind of device.
 //
 // The input is the module buildKernelBodyModule builds from a kernel: one
-// func.func @kernel at local shapes, holding plain StableHLO. annotate
-// rewrites it in place so that afterwards:
+// func.func @kernel at local shapes, holding plain StableHLO, and copies of
+// the program's symbols its ops name. annotate leaves the copies alone, so
+// that splicing binds them to the program's symbols again, and rewrites
+// @kernel in place so that afterwards:
 //   - @kernel keeps its signature;
 //   - every top-level op of @kernel except the terminator carries
 //     kLatencyAttrName;

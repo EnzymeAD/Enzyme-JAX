@@ -150,7 +150,8 @@ void walkIssueOrder(const RegionCut &cut,
                         std::optional<unsigned> issuedAfter)>
                         addCollective);
 
-// The @kernel module of `region`, built in `context`. The caller owns it.
+// The @kernel module of `region`, built in `context`, with the symbols its ops
+// name (copyReferencedSymbols). The caller owns it.
 OwningOpRef<ModuleOp> buildRegionModule(const ExportedRegion &region,
                                         MLIRContext *context);
 

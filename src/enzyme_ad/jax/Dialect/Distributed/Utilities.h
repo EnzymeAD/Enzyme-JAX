@@ -355,6 +355,19 @@ IndexedTensorShardingAttr buildEmptyShardingForType(::mlir::MLIRContext *ctx,
                                               ::mlir::Value value,
                                               ::mlir::Operation *errorAnchor);
 
+// Makes `module`, which holds ops cut from a larger program, self-contained:
+// copies into it the symbols that `roots` name, such as a composite's
+// decomposition, a custom_call's called_computations or a mesh, and then the
+// symbols those copies name. Names are resolved in the nearest symbol table of
+// `source`, an op of the program.
+//
+// Every name in `roots` means the program's symbol, never one `module` holds
+// already, such as a generated @kernel or @main. A copy whose name is taken is
+// renamed, and the references to it in `roots` and in the copies follow.
+void copyReferencedSymbols(::mlir::ModuleOp module,
+                           ::mlir::ArrayRef<::mlir::Operation *> roots,
+                           ::mlir::Operation *source);
+
 // Builds a standalone module containing one func.func ("kernel") whose
 // signature and body mirror kernelOp's body block: argument types from the
 // block's own arguments, result types from its DistributedYield operands,
@@ -376,10 +389,15 @@ IndexedTensorShardingAttr buildEmptyShardingForType(::mlir::MLIRContext *ctx,
 // defining op to clone, which happens for an outer block argument and should
 // not occur for a well-formed kernel body.
 //
+// With copySymbols, the module also holds copies of the symbols the body
+// names (copyReferencedSymbols), so it verifies on its own. Without it the
+// body's references name the program's symbols: Shardy's passes expect a
+// module whose only function is the entry, or one with a @main.
+//
 // On success the caller owns the returned module and is responsible for
 // erasing it.
 ::mlir::FailureOr<::mlir::ModuleOp>
-buildKernelBodyModule(DistributedKernelOp kernelOp);
+buildKernelBodyModule(DistributedKernelOp kernelOp, bool copySymbols = true);
 
 // The inverse of buildKernelBodyModule: splices a rewritten kernel module
 // back into kernelOp. patchedModule is expected to follow the same "kernel"
@@ -391,18 +409,21 @@ buildKernelBodyModule(DistributedKernelOp kernelOp);
 //      kernelOp's existing block arguments, and its func.return becomes a
 //      DistributedYieldOp with the same (remapped) operands.
 //   2. Every other top-level function in patchedModule is copied into the
-//      module containing kernelOp, as a new top-level sibling.
+//      module containing kernelOp, as a new top-level sibling, except one
+//      equal to the containing module's function of its name, such as a copy
+//      buildKernelBodyModule made: it binds to that function instead, unless
+//      it names a sibling that is copied.
+//
+// Since a rewriter names its helper functions the same way for every kernel
+// it rewrites, splicing more than one kernel into the same module collides on
+// those names; each sibling is inserted through the containing module's
+// SymbolTable, which renames on conflict, and every reference to it within
+// the body spliced in step 1 and within the inserted siblings is rewritten to
+// match. An unrelated pre-existing symbol of the same name elsewhere in the
+// module is never touched.
 //
 // patchedModule is untouched by this call (its functions are cloned, not
 // moved) -- the caller still owns it and is responsible for erasing it.
-//
-// Since a rewriter names these helper functions the same way for every
-// kernel it rewrites, splicing more than one kernel into the same module
-// collides on those names; each sibling is inserted through the containing
-// module's SymbolTable, which auto-renames on conflict, and every reference
-// to it within the body spliced in step 1 and within the inserted siblings is
-// rewritten to match. An unrelated pre-existing symbol of the same name
-// elsewhere in the module is never touched.
 //
 // patchedModule is a boundary input that MLIR's own verifier does not shape-
 // check against this ABI, so this validates it and fails cleanly (with a
