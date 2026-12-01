@@ -116,7 +116,8 @@ std::optional<AxisDigit> getAxisDigit(OperatorAxesAttr roles, size_t numInputs,
 } // namespace
 
 FailureOr<DerivationUnit> getDerivationUnit(Operation *op,
-                                            const TermAssignment &contract) {
+                                            const TermAssignment &contract,
+                                            bool *unexpressible) {
   FailureOr<TypedDescription> described = describe(op);
   if (failed(described))
     return failure();
@@ -153,13 +154,16 @@ FailureOr<DerivationUnit> getDerivationUnit(Operation *op,
       if (!place)
         continue;
       held[position] = getAxisDigit(roles, numInputs, position, tensor, *place);
-      if (!held[position])
+      if (!held[position]) {
+        if (unexpressible)
+          *unexpressible = true;
         return op->emitError()
                << "not yet implemented: a segment plan over a unit whose mesh "
                   "digit "
                << meshDigit << " holds a digit of "
                << getBoundaryName(numInputs, position)
                << " that isn't a digit of one operator axis";
+      }
       if (!batchPosition && llvm::is_contained(batchAxes, held[position]->axis))
         batchPosition = position;
     }
@@ -177,7 +181,9 @@ FailureOr<DerivationUnit> getDerivationUnit(Operation *op,
       bool consistent =
           held[position] ? *held[position] == batch
                          : !carriesAxis(roles, numInputs, position, batch.axis);
-      if (!consistent)
+      if (!consistent) {
+        if (unexpressible)
+          *unexpressible = true;
         return op->emitError()
                << "not yet implemented: a segment plan over a unit whose mesh "
                   "digit "
@@ -185,6 +191,7 @@ FailureOr<DerivationUnit> getDerivationUnit(Operation *op,
                << getBoundaryName(numInputs, *batchPosition)
                << " but not the same digit on "
                << getBoundaryName(numInputs, position);
+      }
     }
     unit.frozen[meshDigit] = BoundaryPlace{
         *batchPosition,

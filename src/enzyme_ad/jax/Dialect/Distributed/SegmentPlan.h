@@ -50,12 +50,16 @@ struct DerivationUnit {
 };
 
 // The unit of `op` at `contract` (assignmentFromIR of `op`, or any assignment
-// of its tensors). Fails, with an error at `op`, for an op of no registered
-// kind, a held digit that straddles two operator axes, and a mesh digit that
-// holds a batch digit on one boundary tensor but something else on another
-// that carries the batch axis.
+// of its tensors). Fails, with an error at `op`, for:
+// - an op of no registered kind;
+// - a contract segment plans can't express: a held digit that straddles two
+//   operator axes, or a mesh digit that holds a batch digit on one boundary
+//   tensor but something else on another that carries the batch axis. These
+//   set `*unexpressible` when it is given, since they are the contract's
+//   rather than the operator's.
 FailureOr<DerivationUnit> getDerivationUnit(Operation *op,
-                                            const TermAssignment &contract);
+                                            const TermAssignment &contract,
+                                            bool *unexpressible = nullptr);
 
 // A contract of `op` that holds nothing, on `mesh`'s axes: each tensor with
 // one digit per dimension. What a bare operator is derived at.

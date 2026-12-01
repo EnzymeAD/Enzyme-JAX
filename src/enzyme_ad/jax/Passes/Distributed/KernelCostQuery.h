@@ -551,7 +551,10 @@ private:
   // - Widening: while no plan fits, the byte budget doubles, up to its
   //   largest value, where finding none is a fault.
   // - Refusal: only with negative budget doublings, a budget below the unit's
-  //   tile, which no layout fits; the entry is rejected and refused.
+  //   tile, which no layout fits; the entry is rejected and refused. A
+  //   contract getDerivationUnit can't express is refused too, by the
+  //   callers that read the derivation unit (noDerivationUnit in
+  //   UnitCost.cpp).
   // The entry's terms are the answer's plan priced again with its relayouts'
   // steps. Fails, with errors emitted, when the deriver fails, no plan fits
   // even the largest budget, or the terms' price disagrees with the archived
@@ -568,8 +571,9 @@ private:
   sparseUnitOrFault(Operation *op, const DerivationUnit &unit,
                     lns::SparseArchive *archive, const ErrorCollector &errors);
   // sparseUnitOrFault in solve mode for the unit whose body op `op` reads
-  // `contract`. Fails, with errors emitted, also when it has no derivation
-  // unit, which is a property of the unit and no fault.
+  // `contract`. With no derivation unit it gives a rejected entry, refused
+  // when the contract is the cause, since either is a property of the unit
+  // and no fault.
   FailureOr<CostCache::UnitEntry>
   solveSparseUnit(Operation *op, const TermAssignment &contract,
                   const ErrorCollector &errors);

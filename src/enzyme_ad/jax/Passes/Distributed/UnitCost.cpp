@@ -100,6 +100,21 @@ FailureOr<const lns::ArchiveEntry *> widenedAnswer(lns::SparseArchive &archive,
   }
 }
 
+// The entry of a sparse unit whose derivation unit getDerivationUnit failed to
+// build, with `errors`' text. When the contract is what it can't express
+// (`unexpressible`, such as a held digit that straddles two operator axes),
+// the unit can't plan at that contract, so it refuses it, as it refuses a
+// budget below its tile. An operator with no derivation unit at any contract
+// is a plain rejection: a bad part to the search.
+CostCache::UnitEntry noDerivationUnit(const ErrorCollector &errors,
+                                      bool unexpressible) {
+  CostCache::UnitEntry entry;
+  entry.source = CostCache::UnitEntry::Source::Sparse;
+  entry.refused = unexpressible;
+  entry.rejection = errors.str();
+  return entry;
+}
+
 } // namespace
 
 FailureOr<std::string>
@@ -147,15 +162,19 @@ KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
   }
   bool searchMode = unitPlans == UnitPlans::Sparse && sparse.archive;
   if (succeeded(contract) && searchMode) {
-    // A unit that has no derivation unit is rejected as a bad part. Once it
-    // has one, every failure of sparseUnit is a fault of the pricing
-    // (sparseUnitOrFault), as is a failed check under `checkUnitPrices`; the
-    // search fails on either (TermPricer::pricingFaults, checkFailure), and
-    // the entry is rejected, never cached.
-    FailureOr<DerivationUnit> unit = getDerivationUnit(op, *contract);
-    FailureOr<CostCache::UnitEntry> priced = failure();
-    if (succeeded(unit))
-      priced = sparseUnitOrFault(op, *unit, sparse.archive, errors);
+    // A unit with no derivation unit is rejected, or refused when its
+    // contract is the cause (noDerivationUnit). Once it has one, every
+    // failure of sparseUnit is a fault of the pricing (sparseUnitOrFault), as
+    // is a failed check under `checkUnitPrices`; the search fails on either
+    // (TermPricer::pricingFaults, checkFailure), and the entry is rejected,
+    // never cached.
+    bool unexpressible = false;
+    FailureOr<DerivationUnit> unit =
+        getDerivationUnit(op, *contract, &unexpressible);
+    FailureOr<CostCache::UnitEntry> priced =
+        succeeded(unit) ? sparseUnitOrFault(op, *unit, sparse.archive, errors)
+                        : FailureOr<CostCache::UnitEntry>(
+                              noDerivationUnit(errors, unexpressible));
     bool checkFailed = succeeded(priced) && checkUnitPrices &&
                        priced->segmentPlan &&
                        failed(checkSparseUnit(op, *contract, *priced));
@@ -322,9 +341,11 @@ void KernelCostQuery::keepSparseAnswer(DistributedKernelOp kernel,
 FailureOr<CostCache::UnitEntry>
 KernelCostQuery::solveSparseUnit(Operation *op, const TermAssignment &contract,
                                  const ErrorCollector &errors) {
-  FailureOr<DerivationUnit> unit = getDerivationUnit(op, contract);
+  bool unexpressible = false;
+  FailureOr<DerivationUnit> unit =
+      getDerivationUnit(op, contract, &unexpressible);
   if (failed(unit))
-    return failure();
+    return noDerivationUnit(errors, unexpressible);
   return sparseUnitOrFault(op, *unit, /*archive=*/nullptr, errors);
 }
 

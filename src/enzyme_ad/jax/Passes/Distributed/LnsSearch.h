@@ -424,13 +424,14 @@ public:
   // out, then, with `walk`, walked from there by mcpWalk. `plan` must be
   // legal.
   //
-  // A plan is infeasible only when a unit refuses it: a unit its fixed plan
-  // refuses is part of it, or under UnitPlans::Sparse a unit whose budget is
-  // below its tile. Any other part that can't be priced, a sparse unit without
-  // a derivation unit included, makes a bad candidate, which fails the
-  // evaluation with an error naming the plan's uid. A plan whose parts
-  // check-parts finds differ from its IR (checkPlanParts) is a bad candidate
-  // too. A binding the walk rates is classified the same way.
+  // A plan is infeasible only when one of its units refuses it:
+  // - under a fixed unit plan, a unit whose fixed plan refuses its contract;
+  // - under UnitPlans::Sparse, a unit whose budget is below its tile, or whose
+  //   contract getDerivationUnit can't express.
+  // Any other part that can't be priced, or a plan whose parts check-parts
+  // finds different from its IR (checkPlanParts), is a bad candidate: it fails
+  // the evaluation with an error naming the plan's uid. A binding the walk
+  // rates is classified the same way.
   //
   // Under a capacity, every feasible record the plan's rollouts give, its
   // walk's included, has the account's overflow, which is the same at every
