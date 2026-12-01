@@ -556,9 +556,12 @@ struct CreateParallelOps : public OpRewritePattern<enzymexla::GPUWrapperOp> {
 #if 1
 struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
   bool emitAlternatives;
-  explicit SplitParallelOp(MLIRContext *context, bool emitAlternatives)
+  /// Block size to split with, or 0 to pick one automatically.
+  unsigned fixedBlockSize;
+  explicit SplitParallelOp(MLIRContext *context, bool emitAlternatives,
+                           unsigned fixedBlockSize)
       : OpRewritePattern<enzymexla::GPUWrapperOp>(context),
-        emitAlternatives(emitAlternatives) {}
+        emitAlternatives(emitAlternatives), fixedBlockSize(fixedBlockSize) {}
   const char *PATTERN = "split-parallel-op";
 
   // TODO this should differ from arch to arch
@@ -688,15 +691,14 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
     };
 
     enzymexla::AlternativesOp alternativesOp = nullptr;
-    if (char *blockSizeStr = getenv("POLYGEIST_GPU_KERNEL_BLOCK_SIZE")) {
+    if (fixedBlockSize != 0) {
       alternativesOp = enzymexla::AlternativesOp::create(rewriter, loc, 1);
       alternativesOp->setAttr("alternatives.type",
                               rewriter.getStringAttr("gpu_kernel"));
-      llvm::errs() << "Emitting kernel with " << atoi(blockSizeStr)
-                   << " threads\n";
-      emitAlternative(atoi(blockSizeStr), alternativesOp);
+      emitAlternative(fixedBlockSize, alternativesOp);
       if (curRegion == 0) {
-        llvm::errs() << " Failed to make kernel with exact dimension\n";
+        LLVM_DEBUG(DBGS() << "block size " << fixedBlockSize
+                          << " does not split the kernel, falling back\n");
         emitSingleFallback(alternativesOp);
       }
       alternativesOp->setAttr("alternatives.descs",
@@ -2371,7 +2373,8 @@ struct ConvertParallelToGPU1Pass
         CreateParallelOps,
         ParallelizeBlockOps
         >(&getContext());
-      patterns.insert<SplitParallelOp>(&getContext(), emitAlternatives);
+      patterns.insert<SplitParallelOp>(&getContext(), emitAlternatives,
+                                       blockSize);
       // clang-format on
     };
     auto runNormalization = [&]() {
