@@ -916,11 +916,15 @@ public:
   Planner(const EventList &events, const FrozenTimes &times,
           ChunkPrices &prices, const Machine &machine,
           const ChunkRunOptions &options, ArrayRef<unsigned> sections,
-          HeldMemory memory)
+          HeldMemory memory, ArrayRef<ChunkRun> seed)
       : events(events), times(times), prices(prices), machine(machine),
         options(options), sections(sections), memory(memory),
         readers(readersOf(events)) {
     claimed.assign(events.events.size(), std::nullopt);
+    for (const ChunkRun &run : seed) {
+      runs.push_back(run);
+      claim(runs.size() - 1);
+    }
   }
 
   RunPlan plan(ArrayRef<Stall> stalls) {
@@ -1406,6 +1410,7 @@ private:
   // it.
   void adopt(StallPlan &result, const RunCandidate &candidate) {
     ChunkRun fresh = runOf(candidate);
+    fresh.leastGain = lns::chainLatency(events, result.stall.input);
     SmallVector<unsigned> sharing;
     for (const ChunkRun::Item &item : fresh.items)
       if (claimed[item.event] &&
@@ -1421,11 +1426,14 @@ private:
     }
 
     ChunkRun merged = *runs[sharing.front()];
-    for (unsigned other : ArrayRef<unsigned>(sharing).drop_front())
+    for (unsigned other : ArrayRef<unsigned>(sharing).drop_front()) {
       for (const ChunkRun::Item &item : runs[other]->items)
         mergeItem(merged, item);
+      merged.leastGain = std::min(merged.leastGain, runs[other]->leastGain);
+    }
     for (const ChunkRun::Item &item : fresh.items)
       mergeItem(merged, item);
+    merged.leastGain = std::min(merged.leastGain, fresh.leastGain);
     // Skip a merge in which an item reads a collective that another item
     // releases but that is not itself in the run.
     SmallVector<unsigned> mergedEvents;
@@ -1502,6 +1510,30 @@ private:
 
 } // namespace
 
+FrozenTimes collapseTimes(const ExpandedList &expanded,
+                          const CostRecord &record, unsigned originalCount) {
+  using Kind = ExpandedList::Origin::Kind;
+  FrozenTimes subEvents = frozenTimes(record, expanded.events.events.size());
+  FrozenTimes times;
+  times.start.assign(originalCount, kInfinity);
+  times.finish.assign(originalCount, -kInfinity);
+  times.critical.assign(originalCount, false);
+  for (auto [index, origin] : llvm::enumerate(expanded.origins)) {
+    if (origin.kind == Kind::Split)
+      continue;
+    unsigned event = origin.event;
+    // A join finishes after its item's last chunk, so it only moves the
+    // finish.
+    if (origin.kind != Kind::Join)
+      times.start[event] = std::min(times.start[event], subEvents.start[index]);
+    times.finish[event] =
+        std::max(times.finish[event], subEvents.finish[index]);
+    if (subEvents.critical[index])
+      times.critical[event] = true;
+  }
+  return times;
+}
+
 FrozenTimes frozenTimes(const CostRecord &record, unsigned eventCount) {
   FrozenTimes times;
   times.start.assign(eventCount, 0);
@@ -1569,37 +1601,49 @@ SmallVector<Stall> findStalls(const EventList &events, const FrozenTimes &times,
 }
 
 ScreenedStalls screenStalls(ArrayRef<Stall> stalls, double plainTime,
-                            double coverage) {
+                            std::optional<double> coverage,
+                            function_ref<double(const Stall &)> leastCost) {
   using Outcome = ScreenedStalls::Outcome;
   ScreenedStalls screened;
   screened.outcomes.assign(stalls.size(), Outcome::OffCritical);
-  SmallVector<unsigned> critical;
+  SmallVector<unsigned> taken;
   double left = 0;
   for (auto [index, stall] : llvm::enumerate(stalls))
-    if (stall.critical) {
-      critical.push_back(index);
+    if (!coverage || stall.critical) {
+      taken.push_back(index);
       left += stall.recoverable;
     }
-  llvm::stable_sort(critical, [&](unsigned one, unsigned other) {
+  llvm::stable_sort(taken, [&](unsigned one, unsigned other) {
     return stalls[one].recoverable > stalls[other].recoverable;
   });
-  double share = coverage * plainTime;
-  for (unsigned index : critical) {
-    if (left < share) {
+  double share = coverage ? *coverage * plainTime : 0;
+  for (unsigned index : taken) {
+    const Stall &stall = stalls[index];
+    if (coverage && left < share) {
       screened.outcomes[index] = Outcome::BelowCoverage;
       continue;
     }
+    left -= stall.recoverable;
+    if (stall.recoverable <= leastCost(stall)) {
+      screened.outcomes[index] = Outcome::Insignificant;
+      continue;
+    }
     screened.outcomes[index] = Outcome::Served;
-    screened.served.push_back(stalls[index]);
-    left -= stalls[index].recoverable;
+    screened.served.push_back(stall);
   }
   return screened;
+}
+
+unsigned ScreenedStalls::count(Outcome outcome) const {
+  return llvm::count(outcomes, outcome);
 }
 
 StringRef describeOutcome(ScreenedStalls::Outcome outcome) {
   switch (outcome) {
   case ScreenedStalls::Outcome::Served:
     return "served";
+  case ScreenedStalls::Outcome::Insignificant:
+    return "insignificant";
   case ScreenedStalls::Outcome::OffCritical:
     return "off critical";
   case ScreenedStalls::Outcome::BelowCoverage:
@@ -1653,6 +1697,62 @@ double chainLatency(const EventList &events, unsigned last) {
   for (unsigned step : chainEndingAt(events, last))
     latency += std::get<CommEvent>(events.events[step].body).latency;
   return latency;
+}
+
+double leastRunCost(const EventList &events, const Stall &stall,
+                    ChunkPrices &prices, const Machine &machine,
+                    const ChunkRunOptions &options,
+                    ArrayRef<unsigned> sections) {
+  auto sectionOf = [&](unsigned event) {
+    return sections.empty() ? 0u : sections[event];
+  };
+  double memoryBandwidth = machine.channels[machine.memory].capacity;
+  SmallVector<unsigned> chain = chainEndingAt(events, stall.input);
+  std::optional<unsigned> supplier = chainSupplier(events, chain.front());
+  bool supplierIsKernel = supplier && isKernel(events.events[*supplier]);
+  // The device time the kernel `event` adds in 2 chunks along `digit`; none
+  // when it can't start a run.
+  auto itemOverhead =
+      [&](unsigned event,
+          std::optional<CarriedDigit> digit) -> std::optional<double> {
+    if (!digit || sectionOf(event) != sectionOf(stall.op) ||
+        prices.whole(event) <= 0)
+      return std::nullopt;
+    SmallVector<unsigned> counts =
+        allowedChunkCounts(*digit, options.maxChunks);
+    if (counts.empty() || !prices.carriesAt(event, *digit, counts.back()))
+      return std::nullopt;
+    std::optional<double> largest =
+        prices.largestChunk(event, *digit, counts.back());
+    if (!largest)
+      return std::nullopt;
+    double whole = prices.whole(event);
+    return 2 * chordPrice(whole, *largest, counts.back(), 2) - whole;
+  };
+  auto copy = [&](unsigned event) {
+    return 2 * prices.outputBytes(event) / memoryBandwidth;
+  };
+
+  std::optional<double> least;
+  auto consider = [&](double overhead) {
+    least = least ? std::min(*least, overhead) : overhead;
+  };
+  for (const CarriedDigit &digit : commonDigits(events, chain)) {
+    std::optional<double> producer =
+        supplierIsKernel
+            ? itemOverhead(*supplier,
+                           digitBefore(events.events[*supplier], digit))
+            : std::nullopt;
+    std::optional<double> consumer =
+        itemOverhead(stall.op, digitAfter(events.events[stall.op], digit));
+    if (producer)
+      consider(*producer + copy(stall.input));
+    if (consumer)
+      consider(*consumer + (supplier ? copy(*supplier) : 0.0));
+    if (producer && consumer)
+      consider(*producer + *consumer);
+  }
+  return chainLatency(events, stall.input) + std::max(0.0, least.value_or(0));
 }
 
 SmallVector<unsigned> allowedChunkCounts(const CarriedDigit &digit,
@@ -1725,12 +1825,22 @@ const ChunkRun::Item *ChunkRun::find(unsigned event) const {
   return nullptr;
 }
 
+bool ChunkRun::sameItems(const ChunkRun &other) const {
+  return llvm::equal(
+      items, other.items, [](const Item &one, const Item &another) {
+        return one.event == another.event && one.digit == another.digit &&
+               one.held == another.held;
+      });
+}
+
 RunPlan planRuns(const EventList &events, const FrozenTimes &times,
                  ArrayRef<Stall> stalls, ChunkPrices &prices,
                  const Machine &machine, const ChunkRunOptions &options,
-                 ArrayRef<unsigned> sections, HeldMemory memory) {
+                 ArrayRef<unsigned> sections, HeldMemory memory,
+                 ArrayRef<ChunkRun> seed) {
   assert(!events.infeasible && "runs are planned on a feasible list");
-  return Planner(events, times, prices, machine, options, sections, memory)
+  return Planner(events, times, prices, machine, options, sections, memory,
+                 seed)
       .plan(stalls);
 }
 

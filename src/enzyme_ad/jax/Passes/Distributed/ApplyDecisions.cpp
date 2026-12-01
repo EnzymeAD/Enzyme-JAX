@@ -4,6 +4,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 
 #include "mlir/Pass/PassManager.h"
+#include "llvm/ADT/MapVector.h"
 
 namespace mlir::enzyme::distributed {
 using namespace mlir::enzyme::axis;
@@ -39,12 +40,41 @@ private:
   // of duplicating it. Serves the same role originalToCloned serves for the
   // disposable-clone case.
   IRMapping inPlaceSplices;
+  // In place only: the chunk run items to write, and the most chunks any
+  // may take.
+  std::vector<ChunkWrite> chunks;
+  unsigned maxChunks;
 
   ApplyPartialDecisions(AxisDecisions decisions,
                         std::shared_ptr<const void> keepAlive,
-                        IRMapping *originalToCloned)
+                        IRMapping *originalToCloned,
+                        std::vector<ChunkWrite> chunks = {},
+                        unsigned maxChunks = 0)
       : decisions(std::move(decisions)), keepAlive(std::move(keepAlive)),
-        originalToCloned(originalToCloned) {}
+        originalToCloned(originalToCloned), chunks(std::move(chunks)),
+        maxChunks(maxChunks) {}
+
+  // Writes `chunks` on their ops, a unit's items gathered into one array.
+  // Written before the factors change, which leaves the ops in place.
+  void writeChunks() {
+    MLIRContext *context = &getContext();
+    llvm::MapVector<Operation *, SmallVector<std::pair<int64_t, ChunkItem>>>
+        unitItems;
+    for (const ChunkWrite &write : chunks) {
+      assert(write.item.count() <= maxChunks &&
+             "no item is chunked more than max-chunks times");
+      if (write.term) {
+        unitItems[write.target].push_back({*write.term, write.item});
+        continue;
+      }
+      assert(!write.target->hasAttr(kChunkAttrName) &&
+             "an op is an item of one run");
+      write.target->setAttr(kChunkAttrName,
+                            buildChunkAttribute(context, write.item));
+    }
+    for (auto &[unit, items] : unitItems)
+      unit->setAttr(kChunkAttrName, buildUnitChunkAttribute(context, items));
+  }
 
   // Resolves a Value from the module the decisions were made against to its
   // counterpart in the module this pass is actually rewriting.
@@ -97,14 +127,16 @@ public:
   }
 
   static std::unique_ptr<ApplyPartialDecisions>
-  createInPlace(AxisDecisions decisions,
-                std::shared_ptr<const void> keepAlive) {
-    return std::unique_ptr<ApplyPartialDecisions>(new ApplyPartialDecisions(
-        std::move(decisions), std::move(keepAlive), nullptr));
+  createInPlace(AxisDecisions decisions, std::shared_ptr<const void> keepAlive,
+                std::vector<ChunkWrite> chunks, unsigned maxChunks) {
+    return std::unique_ptr<ApplyPartialDecisions>(
+        new ApplyPartialDecisions(std::move(decisions), std::move(keepAlive),
+                                  nullptr, std::move(chunks), maxChunks));
   }
 
   void runOnOperation() override {
     ModuleOp targetModule = getOperation();
+    writeChunks();
     OpBuilder builder(&getContext());
     builder.setInsertionPointToStart(targetModule.getBody());
 
@@ -184,11 +216,11 @@ createApplyDecisionsPass(AxisDecisions decisions,
                                        std::move(keepAlive), originalToCloned);
 }
 
-std::unique_ptr<Pass>
-createApplyDecisionsInPlacePass(AxisDecisions decisions,
-                                std::shared_ptr<const void> keepAlive) {
-  return ApplyPartialDecisions::createInPlace(std::move(decisions),
-                                              std::move(keepAlive));
+std::unique_ptr<Pass> createApplyDecisionsInPlacePass(
+    AxisDecisions decisions, std::shared_ptr<const void> keepAlive,
+    std::vector<ChunkWrite> chunks, unsigned maxChunks) {
+  return ApplyPartialDecisions::createInPlace(
+      std::move(decisions), std::move(keepAlive), std::move(chunks), maxChunks);
 }
 
 OwningOpRef<ModuleOp>

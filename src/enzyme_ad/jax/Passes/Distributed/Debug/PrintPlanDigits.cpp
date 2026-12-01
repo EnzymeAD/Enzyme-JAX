@@ -19,6 +19,8 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/SectionSchedule.h"
 
+#include "mlir/Pass/PassManager.h"
+
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/Format.h"
@@ -104,6 +106,14 @@ struct PrintPlanDigitsPass
     }
     if (chunks && !rollout) {
       moduleOp.emitError() << "chunks needs rollout";
+      return signalPassFailure();
+    }
+    if (chunksJudge && !chunks) {
+      moduleOp.emitError() << "chunks-judge needs chunks";
+      return signalPassFailure();
+    }
+    if (chunksWrite && !chunks) {
+      moduleOp.emitError() << "chunks-write needs chunks";
       return signalPassFailure();
     }
     if (heuristics && (plan.empty() || binding.empty())) {
@@ -290,16 +300,29 @@ struct PrintPlanDigitsPass
     if (rollout)
       printRollout(*program, *order, *parsedPlan, *parsedBinding, built, list,
                    *record, priced->parts);
+    std::vector<ChunkWrite> writes;
     if (chunks &&
         failed(printChunks(*program, *order, *parsedPlan, built, list, *record,
-                           *priced, /*carriesAssigned=*/events)))
+                           *priced, /*carriesAssigned=*/events, writes)))
       return signalPassFailure();
+    // The decisions and runs are written once every report has read the
+    // program as given, and only when every report succeeded.
+    auto writeChunks = [&] {
+      if (!chunksWrite)
+        return;
+      OpPassManager applyPm(ModuleOp::getOperationName());
+      applyPm.addPass(createApplyDecisionsInPlacePass(
+          priced->decisions, priced->factors, std::move(writes),
+          lns::ChunkRunOptions().maxChunks));
+      if (failed(runPipeline(applyPm, moduleOp)))
+        signalPassFailure();
+    };
     if (heuristics &&
         failed(printHeuristics(*program, *order, *parsedPlan, *parsedBinding,
                                built, list, *record)))
       return signalPassFailure();
     if (!estimates)
-      return;
+      return writeChunks();
     FailureOr<std::unique_ptr<EstimateSetup>> setup = buildEstimateSetup(
         *program, *order, *parsedPlan, *parsedBinding, built, list, *record);
     if (failed(setup))
@@ -313,6 +336,7 @@ struct PrintPlanDigitsPass
         return signalPassFailure();
     } else if (!repair.empty() && failed(printRepair(**setup)))
       return signalPassFailure();
+    writeChunks();
   }
 
   // A bound plan written as the factors of each logical axis and priced as a
@@ -1039,13 +1063,15 @@ struct PrintPlanDigitsPass
 
   // Remarks the chunk runs the plan search estimates the rollout `record` of
   // `list`, the bound plan `given`'s events, with (lns::estimateRollout), at
-  // the search's default chunk options. Fails where a chunk query fails with
-  // an error, or where the memory account can't be built.
+  // the search's default chunk options. Under chunks-write, sets `writes` to
+  // the runs to write (lns::chunkWrites). Fails where a chunk query fails
+  // with an error, or where the memory account can't be built.
   LogicalResult printChunks(const lns::DigitProgram &program,
                             const lns::ProgramOrder &order,
                             const lns::Plan &given, const lns::Machine &built,
                             lns::EventList &list, const lns::CostRecord &record,
-                            PricedLeaf &priced, bool carriesAssigned) {
+                            PricedLeaf &priced, bool carriesAssigned,
+                            std::vector<ChunkWrite> &writes) {
     ModuleOp moduleOp = getOperation();
     // printRollout reported why the plan doesn't run.
     if (record.infeasible)
@@ -1079,10 +1105,20 @@ struct PrintPlanDigitsPass
     lns::ChunkLine &line = built.overlap == lns::Overlap::Backend
                                ? static_cast<lns::ChunkLine &>(share)
                                : queried;
-    lns::ChunkedRollout estimated = lns::estimateRollout(
-        list, order, record, built, line, &memory, options, &counters);
+    lns::ChunkedRollout estimated =
+        lns::estimateRollout(list, order, record, built, line, &memory, options,
+                             options.screenCoverage(), &counters);
     if (queried.queryFailedWithError())
       return failure();
+    std::optional<lns::JudgedRuns> judged;
+    if (chunksJudge) {
+      FailureOr<lns::JudgedRuns> result = lns::judgeRollout(
+          list, order, record, estimated.record.runs, built, line, &memory,
+          options, [&] { return moduleOp.emitError(); }, &counters);
+      if (failed(result) || queried.queryFailedWithError())
+        return failure();
+      judged = std::move(*result);
+    }
 
     auto eventName = [](unsigned event) { return std::to_string(event); };
     InFlightDiagnostic remark = moduleOp.emitRemark();
@@ -1098,7 +1134,7 @@ struct PrintPlanDigitsPass
              << formatDouble("%.6g", stall.recoverable);
       if (stall.coStall)
         remark << " co-stall " << *stall.coStall;
-      remark << " " << lns::describeOutcome(estimated.screen->outcomes[index]);
+      remark << " " << lns::describeOutcome(estimated.screen.outcomes[index]);
     }
     for (const lns::StallPlan &served : estimated.plan.stalls) {
       for (const lns::RunCandidate &candidate : served.candidates)
@@ -1137,6 +1173,21 @@ struct PrintPlanDigitsPass
     }
     remark << "\n  T_sim " << formatDouble("%.6g", record.time) << " T_est "
            << formatDouble("%.6g", estimated.record.time);
+    if (chunksWrite && built.overlap == lns::Overlap::Emit)
+      writes = lns::chunkWrites(
+          list, judged ? judged->runs : estimated.record.runs, order, program,
+          priced.parts, options.runs.maxChunks);
+    if (!judged)
+      return success();
+    // The runs judged are those the estimate kept, numbered as kept.
+    remark << "\n  judged " << formatDouble("%.6g", judged->time) << " rounds "
+           << judged->rounds.size() << " pruned [";
+    SmallVector<unsigned> pruned;
+    for (auto [index, isPruned] : llvm::enumerate(judged->pruned))
+      if (isPruned)
+        pruned.push_back(index);
+    llvm::interleave(pruned, remark, " ");
+    remark << "]";
     return success();
   }
 

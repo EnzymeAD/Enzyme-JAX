@@ -418,7 +418,8 @@ public:
   //
   // Under chunks=search on a mesh whose overlap isn't none, each plan's
   // record binding is estimated with chunk runs once its walk ends
-  // (SearchChunks), and the plan ranks by that estimate.
+  // (SearchChunks), and the plan ranks by that estimate. Under chunks other
+  // than off on such a mesh, finalists can be judged (judgeFinalist).
   static FailureOr<std::unique_ptr<Evaluator>>
   build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
         PartCacheMode partCacheMode, const UnitPricing &units = {},
@@ -528,6 +529,28 @@ public:
   const std::optional<std::string> &getLoggingRoot() const {
     return loggingRoot;
   }
+  // The search's chunk options.
+  const ChunkSearchOptions &getChunkOptions() const { return chunkOptions; }
+  // Whether the search's best plans are judged with chunk runs at its end:
+  // under chunks other than off, on a mesh whose overlap isn't none.
+  bool judgesFinalists() const { return chunks != nullptr; }
+  // The plans judged at the end of the search: the best `count` feasible
+  // plans by record, then the best by simulated time (CostRecord::plainTime)
+  // when it isn't among them, each ordering less overflow first and ties
+  // broken by uid.
+  std::vector<const Scored *> finalists(unsigned count) const;
+  // A finalist judged with chunk runs (SearchChunks::judgeFinalist), on its
+  // events re-read at its record binding, which keep their carries.
+  struct JudgedFinalist {
+    EventList events;
+    JudgedRuns judged;
+  };
+  // Judges the feasible `scored`; judgesFinalists must hold. Re-reading its
+  // events charges `counters`' parts and events. Fails, with an error
+  // emitted, where SearchChunks::judgeFinalist does or the parts can't be
+  // read.
+  FailureOr<JudgedFinalist> judgeFinalist(const Scored &scored,
+                                          Counters &counters);
   // The factors the decisions read, which must outlive them.
   std::shared_ptr<LeafFactors> getFactors() const { return factors; }
   // The infeasibility of the first infeasible plan rolled out, if any.
@@ -693,9 +716,24 @@ public:
 
   // The best plan met, infeasible if every plan was. Fails on an engine fault
   // or a bad candidate, with the error emitted.
+  //
+  // When the evaluator judges finalists and a plan is feasible, the
+  // finalists are then judged with chunk runs, and the answer is the one of
+  // least overflow, then least judged time, ties broken by uid: a copy of its
+  // Scored whose record holds the judged time and runs (getJudged). The plan
+  // best by simulated time is a finalist, so the answer's judged time is
+  // never above that plan's simulated time.
   FailureOr<const Scored *> run();
 
   const Counters &getCounters() const { return counters; }
+
+  // The answer as judged, with the events its runs are on; none when no
+  // finalists were judged.
+  struct JudgedAnswer {
+    Scored scored;
+    Evaluator::JudgedFinalist finalist;
+  };
+  const std::optional<JudgedAnswer> &getJudged() const { return judged; }
 
 private:
   // Hooks.
@@ -850,6 +888,8 @@ private:
   FailureOr<const Scored *> evaluateEntry(const Plan &plan);
   // A uniform draw in [low, high].
   unsigned uniform(unsigned low, unsigned high);
+  // Judges the finalists and keeps the answer in `judged` (see run).
+  FailureOr<const Scored *> judgeFinalists();
 
   Settings settings;
   Evaluator &evaluator;
@@ -874,6 +914,7 @@ private:
   Counters counters;
   const Scored *current = nullptr;
   const Scored *best = nullptr;
+  std::optional<JudgedAnswer> judged;
 };
 
 // The winner of a search, ready for createApplyDecisionsInPlacePass.
@@ -882,10 +923,16 @@ struct LnsWinner {
   // Owns the detached factors `decisions` read.
   std::shared_ptr<const void> keepAlive;
   Counters counters;
-  // The winning plan as evaluated: its uid names its candidate log.
+  // The winning plan as evaluated: its uid names its candidate log. Judged
+  // with chunk runs, its record holds the judged time and runs.
   Scored scored;
   // The machine's memory capacity, if any.
   std::optional<uint64_t> capacity;
+  // The winner's chunk run items, for createApplyDecisionsInPlacePass, and
+  // the most chunks any may take. Empty unless the mesh's backend overlaps
+  // the chunks the program emits.
+  std::vector<ChunkWrite> chunkWrites;
+  unsigned maxChunks = 0;
 };
 
 struct LnsOptions {
@@ -920,13 +967,18 @@ struct LnsOptions {
 //     (`destroys`: `used` and `unavailable`; `repairs`: `used`);
 //   - the gains estimated (`estimates`: `gains` and `unpriceable`).
 //
-// Under chunks other than off with chunk runs estimated, `lns` adds `chunks`:
-// the chunk price queries run (`queries`), the answers read from their cache
-// (`cache_hits`) and the units laid out again for them (`unit_layouts`), with
-// the chunk-price study under `prices`: the distinct (kernel, chunk digit)
-// pairs queried (`pairs`), the pairs by legal chunk counts (`legal_counts`),
-// the queries whose module the cost cache held (`cached_modules`), each
-// priced chord's width (`widths`) and the negative ones
+// Under chunks other than off on a mesh whose overlap isn't none, `lns` adds
+// `chunks`: the chunk price queries run (`queries`), the answers read from
+// their cache (`cache_hits`), the units laid out again for them
+// (`unit_layouts`), the stalls found insignificant
+// (`insignificant_stalls`) and the runs finalists' judging left out because
+// they can't be written (`unwritable_runs`); under chunk-estimate=check, the
+// estimates' gaps to the first round's simulated time and to the judged time
+// (`check`: `first_round` and `judged`, each (T_est - T) / T); with the
+// chunk-price study under `prices`: the distinct (kernel, chunk digit) pairs
+// queried (`pairs`), the pairs by legal chunk counts (`legal_counts`), the
+// queries whose module the cost cache held (`cached_modules`), each priced
+// chord's width (`widths`) and the negative ones
 // (`negative_widths`), the carries refused at the largest count
 // (`refused_at_count`) and the estimates by memory passes (`memory_passes`);
 // and

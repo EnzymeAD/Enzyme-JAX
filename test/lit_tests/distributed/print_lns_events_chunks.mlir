@@ -1,6 +1,9 @@
 // RUN: enzymexlamlir-opt --split-input-file --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e9, device_mem_bandwidth = 1.0e9, axis_bandwidths = [1.0e7, 1.0e7], overlap = \"emit\"}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=1 binding=0 rollout=true chunks=true event-memory-factor=0 unit-plans=fixed" %s -o /dev/null 2>&1 | FileCheck %s
 // RUN: enzymexlamlir-opt --split-input-file --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e9, device_mem_bandwidth = 1.0e9, axis_bandwidths = [1.0e7, 1.0e7]}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=1 binding=0 rollout=true chunks=true event-memory-factor=0 unit-plans=fixed" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=NONE
 // RUN: not enzymexlamlir-opt --split-input-file --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --distributed-print-plan-digits="plan=1 binding=0 chunks=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=NEEDS_ROLLOUT
+// RUN: enzymexlamlir-opt --split-input-file --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e9, device_mem_bandwidth = 1.0e9, axis_bandwidths = [1.0e7, 1.0e7], overlap = \"emit\"}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=1 binding=0 rollout=true chunks=true chunks-judge=true event-memory-factor=0 unit-plans=fixed" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=JUDGE
+// RUN: not enzymexlamlir-opt --split-input-file --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --distributed-print-plan-digits="plan=1 binding=0 rollout=true chunks-judge=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=NEEDS_CHUNKS
+// RUN: not enzymexlamlir-opt --split-input-file --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --distributed-print-plan-digits="plan=1 binding=0 rollout=true chunks-write=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=NEEDS_CHUNKS_WRITE
 
 // The chunk runs the plan search estimates a bound plan with, on a mesh whose
 // backend overlaps the chunks the program emits: the carried digits, the
@@ -81,3 +84,12 @@ func.func @main(%a: tensor<64x512xf32>, %b: tensor<64xf32>) -> tensor<64x512xf32
 }
 
 // NEEDS_ROLLOUT: error: chunks needs rollout
+
+// With chunks-judge, the runs the estimate kept are judged as the search
+// judges its finalists: the judged time, the rounds simulated and
+// the kept runs pruned.
+// JUDGE: T_sim {{[0-9.e+]+}} T_est {{[0-9.e+]+}}{{$}}
+// JUDGE-NEXT: judged {{[0-9.e+]+}} rounds {{[0-3]}} pruned [{{[0-9 ]*}}]{{$}}
+
+// NEEDS_CHUNKS: error: chunks-judge needs chunks
+// NEEDS_CHUNKS_WRITE: error: chunks-write needs chunks

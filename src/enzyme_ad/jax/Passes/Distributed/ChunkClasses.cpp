@@ -1126,6 +1126,19 @@ std::string describeCarriedDigit(const CarriedDigit &digit) {
   return names + "x" + std::to_string(digit.extent);
 }
 
+std::optional<DigitPlace>
+PartCarries::outputPlace(Operation *op, const CarriedChunk &chunk) const {
+  if (const auto *factor =
+          std::get_if<CarriedChunk::KernelFactor>(&chunk.source)) {
+    const KernelPart &part = kernelPart(op);
+    DistributedKernelOp kernel = part.kernel;
+    return getFactorDigit(readingOf(part),
+                          kernel.getOutputShardings().getShardings().front(),
+                          KernelSlotFactor{factor->slot, factor->factor});
+  }
+  return std::get<TermChunk>(chunk.source).outputs.front();
+}
+
 ChunkPricer::ChunkPricer(KernelCostQuery &query, const ProgramOrder &order,
                          const LeafParts &parts, const DigitProgram &program,
                          std::function<FailureOr<SlotFactors>(Value)> resolve,

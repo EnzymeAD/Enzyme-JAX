@@ -195,6 +195,14 @@ public:
   SmallVector<CarriedChunk> unitTermChunks(const KernelCore &core,
                                            unsigned term, unsigned step);
 
+  // Where `chunk`, one of the op `op`'s chunks, sits on the op's first
+  // output, as a `distributed.chunk` item names it (ChunkAttribute.h): an
+  // ordinary kernel's slot factor at its place on result 0, or a term's or
+  // collective's place on its output. None for a kernel whose result 0
+  // doesn't list the factor, which an item can't name.
+  std::optional<DigitPlace> outputPlace(Operation *op,
+                                        const CarriedChunk &chunk) const;
+
   const KernelPart &kernelPart(Operation *op) const {
     assert(hasParts && "an ordinary kernel is read from the whole parts");
     return *kernels.at(op);

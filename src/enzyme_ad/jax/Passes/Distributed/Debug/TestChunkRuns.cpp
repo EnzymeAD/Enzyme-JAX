@@ -358,6 +358,10 @@ struct TestChunkRunsPass
       module.emitError("run-reach must be at least 1");
       return signalPassFailure();
     }
+    if (judge && !model) {
+      module.emitError("judge needs model");
+      return signalPassFailure();
+    }
     if (!(stallCoverage >= 0 && stallCoverage < 1)) {
       module.emitError() << "stall-coverage must be in [0, 1), got "
                          << formatNumber(stallCoverage);
@@ -411,15 +415,15 @@ struct TestChunkRunsPass
     lns::RunPlan plan;
     std::optional<lns::ChunkedRollout> estimated;
     std::optional<lns::ScreenedStalls> screened;
+    lns::ChunkRolloutOptions rolloutOptions;
+    rolloutOptions.runs = options;
+    rolloutOptions.model = modelOptions();
+    rolloutOptions.sections = parser.sections;
+    rolloutOptions.memory = memory;
+    rolloutOptions.momentsPerActivity = momentsPerActivity;
+    if (screen)
+      rolloutOptions.stallCoverage = stallCoverage;
     if (model) {
-      lns::ChunkRolloutOptions rolloutOptions;
-      rolloutOptions.runs = options;
-      rolloutOptions.model = modelOptions();
-      rolloutOptions.sections = parser.sections;
-      rolloutOptions.memory = memory;
-      rolloutOptions.momentsPerActivity = momentsPerActivity;
-      if (screen)
-        rolloutOptions.stallCoverage = stallCoverage;
       FailureOr<lns::ChunkedRollout> result =
           lns::chunkedRollout(events, machine, prices, rolloutOptions,
                               [&] { return module.emitError(); });
@@ -427,10 +431,15 @@ struct TestChunkRunsPass
         return signalPassFailure();
       estimated = std::move(*result);
       plan = estimated->plan;
-      screened = estimated->screen;
+      if (screen)
+        screened = estimated->screen;
     } else {
       if (screen)
-        screened = lns::screenStalls(stalls, record->time, stallCoverage);
+        screened = lns::screenStalls(
+            stalls, record->time, stallCoverage, [&](const lns::Stall &stall) {
+              return lns::leastRunCost(events, stall, prices, machine, options,
+                                       parser.sections);
+            });
       plan = lns::planRuns(events, times, screened ? screened->served : stalls,
                            prices, machine, options, parser.sections, memory);
     }
@@ -457,24 +466,20 @@ struct TestChunkRunsPass
         break;
       }
     }
-    for (auto [index, run] : llvm::enumerate(plan.runs)) {
-      InFlightDiagnostic remark = module.emitRemark();
-      remark << "run " << index << " " << describe(run.digit) << ": [";
-      // An item's digit is printed only where it isn't the run's.
-      llvm::interleave(
-          run.items, remark,
-          [&](const lns::ChunkRun::Item &item) {
-            remark << nameOf(item.event) << ":" << item.count();
-            if (!(item.digit == run.digit))
-              remark << "(" << describe(item.digit) << ")";
-          },
-          " ");
-      remark << "]";
-    }
+    for (auto [index, run] : llvm::enumerate(plan.runs))
+      printRun(module.emitRemark() << "run " << index << " ", run);
     module.emitRemark() << "queries " << prices.queries();
     if (estimated && failed(printModel(module, events, machine, prices,
                                        *estimated, record->time)))
       return signalPassFailure();
+    if (judge) {
+      FailureOr<lns::JudgedRuns> judged =
+          lns::judge(events, *record, estimated->record.runs, machine, prices,
+                     rolloutOptions, [&] { return module.emitError(); });
+      if (failed(judged))
+        return signalPassFailure();
+      printJudged(module, estimated->record.runs, *judged);
+    }
 
     if (!expand)
       return;
@@ -513,6 +518,39 @@ struct TestChunkRunsPass
 
 private:
   StringRef nameOf(unsigned event) const { return eventNames[event]; }
+
+  // Appends `run` to `remark` as `<digit>: [<event>:<count>[(<digit>)] ...]`,
+  // an item's digit printed only where it isn't the run's.
+  void printRun(InFlightDiagnostic &&remark, const lns::ChunkRun &run) const {
+    remark << describe(run.digit) << ": [";
+    llvm::interleave(
+        run.items, remark,
+        [&](const lns::ChunkRun::Item &item) {
+          remark << nameOf(item.event) << ":" << item.count();
+          if (!(item.digit == run.digit))
+            remark << "(" << describe(item.digit) << ")";
+        },
+        " ");
+    remark << "]";
+  }
+
+  // Reports what judging `proposed`, the estimate's runs, found.
+  void printJudged(ModuleOp module, ArrayRef<lns::ChunkRun> proposed,
+                   const lns::JudgedRuns &judged) const {
+    for (auto [index, pruned] : llvm::enumerate(judged.pruned))
+      if (pruned)
+        printRun(module.emitRemark() << "judge pruned ", proposed[index]);
+    for (auto [round, simulated] : llvm::enumerate(judged.rounds)) {
+      module.emitRemark() << "round " << round + 1 << " time "
+                          << formatNumber(simulated.time);
+      for (auto [index, run] : llvm::enumerate(simulated.runs))
+        printRun(module.emitRemark()
+                     << "round " << round + 1 << " run " << index << " ",
+                 run);
+    }
+    module.emitRemark() << "judged " << formatNumber(judged.time) << " runs "
+                        << judged.runs.size();
+  }
 
   lns::ChunkModelOptions modelOptions() const {
     lns::ChunkModelOptions options;

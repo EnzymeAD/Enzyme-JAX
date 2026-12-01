@@ -22,6 +22,7 @@
 #include "llvm/ADT/SmallVector.h"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 
@@ -45,7 +46,8 @@ struct ChunkCounters {
     // The models with and without runs, their memory passes, and dropping
     // unrealized runs.
     double model = 0;
-    // Judging finalists; 0 while no finalists are judged.
+    // Judging runs (judge): pruning, the expanded rollouts and the
+    // proposals of later rounds.
     double judge = 0;
 
     double total() const {
@@ -66,6 +68,17 @@ struct ChunkCounters {
   // the CPU seconds that took (also in cpu.queries).
   uint64_t unitLayouts = 0;
   double layoutSeconds = 0;
+  // Stalls not served because no run there could gain more than it costs
+  // (screenStalls' Insignificant).
+  uint64_t insignificantStalls = 0;
+  // Runs left out of finalists' judging because they can't be written (an
+  // op another call instance's run writes, or an item that names no digit
+  // of its op's output).
+  uint64_t unwritableRuns = 0;
+  // Under chunk-estimate=check, per estimate judged: (T_est - T) / T with T
+  // the first round's simulated time, when a round ran, and with T the
+  // judged time.
+  llvm::SmallVector<double> firstRoundGaps, judgedGaps;
 };
 
 // The chunk-price study's counters, which check that chords taken as exact
@@ -195,7 +208,7 @@ struct ChunkRolloutOptions {
   ChunkRunOptions runs;
   ChunkModelOptions model;
   // The stall screen's share of the simulated time (screenStalls); none
-  // serves every stall found.
+  // serves every significant stall found.
   std::optional<double> stallCoverage;
   // Per event, its section (planRuns); empty puts every event in one.
   llvm::ArrayRef<unsigned> sections;
@@ -209,10 +222,9 @@ struct ChunkedRollout {
   // As rollout's, with `runs` the runs kept, `time` T_est with them and
   // `plainTime` T_sim. With no run kept, `time` is T_sim.
   CostRecord record;
-  // The stalls found, in event order, and what the screen made of them when
-  // there was one.
+  // The stalls found, in event order, and what the screen made of them.
   llvm::SmallVector<Stall> stalls;
-  std::optional<ScreenedStalls> screen;
+  ScreenedStalls screen;
   // The runs proposed, and what happened at each stall served.
   RunPlan plan;
   // Per run of `plan`: dropped as unrealized, or kept in the record.
@@ -229,8 +241,8 @@ struct ChunkedRollout {
 };
 
 // Proposes runs at the stalls of `simulated`, the feasible rollout of
-// `events` (findStalls, then screenStalls under `options.stallCoverage`, then
-// planRuns), and estimates the plan's time with them:
+// `events` (findStalls, then screenStalls, with `options.stallCoverage` when
+// set, then planRuns), and estimates the plan's time with them:
 // - a run is dropped as unrealized when, in M(runs), its stalled operator
 //   starts earlier by less than the stall's L (chainLatency) plus the run's
 //   device overhead at the chord price ((k - 1) beta per kernel item, and its
@@ -256,6 +268,69 @@ chunkedRollout(const EventList &events, const Machine &machine,
                ChunkPrices &prices, const ChunkRolloutOptions &options,
                function_ref<InFlightDiagnostic()> emitError,
                ChunkCounters *counters = nullptr, ChunkStudy *study = nullptr);
+
+// Per run of `runs`, whether it is pruned. Runs are pruned one at a time:
+// among the runs still kept, the one whose removal raises M(runs) least goes,
+// as long as that rise is below its least gain (ChunkRun::leastGain); each
+// pass judges every kept run against the others, the two models' memory
+// passes taken in step (settleTogether). One at a time, so that of two runs
+// that recover the same stall, one stays. M(runs) is whole-plan, so this
+// catches a run whose gain other runs make redundant, or that a critical path
+// elsewhere absorbs.
+llvm::SmallVector<bool> pruneRuns(const EventList &events,
+                                  llvm::ArrayRef<ChunkRun> runs,
+                                  ChunkPrices &prices, const Machine &machine,
+                                  const ChunkModelOptions &options);
+
+// The most rounds judge simulates.
+inline constexpr unsigned kJudgeRounds = 3;
+
+// What judging a plan's runs found.
+struct JudgedRuns {
+  // The fastest round's simulated time, or T_sim when no round beat it.
+  double time = 0;
+  // That round's runs; none when T_sim stands.
+  llvm::SmallVector<ChunkRun, 0> runs;
+  // Per run proposed and kept writable, whether pruneRuns pruned it.
+  llvm::SmallVector<bool> pruned;
+  // Each round simulated, in order: its runs and their expanded rollout's
+  // time.
+  struct Round {
+    llvm::SmallVector<ChunkRun, 0> runs;
+    double time;
+  };
+  llvm::SmallVector<Round, 0> rounds;
+};
+
+// The runs of a list that can be kept, in order; empty when every run can.
+using WritableRuns =
+    std::function<llvm::SmallVector<ChunkRun, 0>(llvm::ArrayRef<ChunkRun>)>;
+
+// Judges `proposed`, runs on `events` (from estimateChunks of `simulated`,
+// their plain, feasible rollout), by simulating them:
+// - runs are first pruned (pruneRuns);
+// - each round expands the plan's own events with its runs (expand) and
+//   simulates them. A round that isn't faster than the best so far, T_sim to
+//   begin with, keeps that best and ends the judging;
+// - the next round's runs are planned on `events` at the round's times read
+//   back onto them (collapseTimes), at every significant stall found there
+//   (screenStalls without a coverage), seeded with the round's runs
+//   (planRuns). A stall a run hides is gone from those times, so seeding
+//   keeps its run; and since `events` carry the digits and their chunks
+//   don't, no proposal chunks a chunk. Judging ends when the runs don't
+//   change, or after kJudgeRounds rounds.
+// With `writable`, only the runs it keeps are simulated, before pruning and
+// after each round's planning, so the judged time is that of runs that can
+// be written. Adds its CPU, less its chunk queries, to `counters`' judge
+// part, and the stalls found insignificant to its count. Fails, with an error
+// from `emitError`, when an expanded rollout's guard stops it, which is a fault
+// of the simulation.
+FailureOr<JudgedRuns>
+judge(const EventList &events, const CostRecord &simulated,
+      llvm::ArrayRef<ChunkRun> proposed, const Machine &machine,
+      ChunkPrices &prices, const ChunkRolloutOptions &options,
+      function_ref<InFlightDiagnostic()> emitError,
+      ChunkCounters *counters = nullptr, WritableRuns writable = {});
 
 } // namespace mlir::enzyme::distributed::lns
 

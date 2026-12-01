@@ -1,11 +1,16 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsChunks.h"
 
+#include "src/enzyme_ad/jax/Passes/Distributed/ChunkExpansion.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/Debug.h"
 
 #include <cassert>
+#include <set>
 #include <variant>
+
+#define DEBUG_TYPE "lns-chunks"
 
 namespace mlir::enzyme::distributed::lns {
 
@@ -33,31 +38,320 @@ std::optional<double> ChunkSearchOptions::screenCoverage() const {
   return stallCoverage;
 }
 
+namespace {
+
+// What estimating or judging one rollout of `events` reads: its prices and
+// the rollout options, from the search's.
+struct RolloutChunks {
+  RolloutChunks(const EventList &events, const ProgramOrder &order,
+                const Machine &machine, ChunkLine &line,
+                const EventMemory *memory, const ChunkSearchOptions &search,
+                std::optional<double> coverage)
+      : prices(events, line,
+               memory ? ArrayRef<double>(memory->outputBytes)
+                      : ArrayRef<double>()) {
+    // A run stays within one call instance: ProgramOrder unrolls calls into
+    // device order, but a callee's body is shared by its calls.
+    sections = llvm::map_to_vector(events.events, [&](const Event &event) {
+      return order.steps[event.step].call;
+    });
+    options.runs = search.runs;
+    options.model = search.model;
+    options.stallCoverage = coverage;
+    options.sections = sections;
+    if (memory && machine.capacity)
+      options.memory = HeldMemory{memory->held, double(*machine.capacity)};
+  }
+
+  SmallVector<unsigned> sections;
+  PricedChunkPrices prices;
+  ChunkRolloutOptions options;
+};
+
+// The number of plan ends a sparse unit's entry lists before its terms: each
+// reads one of the unit's operands, which no term reads directly.
+unsigned inputEnds(const CostCache::UnitEntry &entry) {
+  if (entry.source != CostCache::UnitEntry::Source::Sparse)
+    return 0;
+  using Read = CostCache::UnitEntry::Read;
+  unsigned count = 0;
+  for (const CostCache::UnitEntry::Term &term : entry.terms) {
+    if (!term.reads || term.reads->size() != 1 ||
+        term.reads->front().kind != Read::Kind::Operand)
+      break;
+    ++count;
+  }
+  return count;
+}
+
+// Whether entry term `term` of a sparse unit is one of its plan's ends: an
+// input end, or an output end, which no other term reads.
+bool isSparseEnd(const CostCache::UnitEntry &entry, unsigned term) {
+  if (entry.source != CostCache::UnitEntry::Source::Sparse)
+    return false;
+  if (term < inputEnds(entry))
+    return true;
+  using Read = CostCache::UnitEntry::Read;
+  return llvm::none_of(
+      entry.terms, [&](const CostCache::UnitEntry::Term &other) {
+        return other.reads &&
+               llvm::is_contained(*other.reads, Read{Read::Kind::Term, term});
+      });
+}
+
+// The Await of `collective`, among its handle's users.
+Operation *awaitOf(Operation *collective) {
+  for (Operation *user :
+       cast<DistributedCollectiveOp>(collective).getAsyncHandle().getUsers())
+    if (isa<DistributedAwait>(user))
+      return user;
+  llvm_unreachable("an edge collective is awaited");
+}
+
+// The ops reading `value`, through the anchors that restate its layout.
+SmallVector<Operation *> readersThroughAnchors(Value value) {
+  SmallVector<Operation *> readers;
+  for (Operation *user : value.getUsers()) {
+    if (auto anchor = dyn_cast<AnchorPartitioningOp>(user))
+      llvm::append_range(readers, readersThroughAnchors(anchor.getResult()));
+    else
+      readers.push_back(user);
+  }
+  return readers;
+}
+
+// Adds to `writes`, a run's items, one for each of the program's identity
+// edges (`identityOps`, their collectives) between two of its items. An
+// identity edge moves nothing, so it has no event and the run's events read
+// across it; per-device lowering expands the IR, where the edge still sits
+// between them, and needs it in the run to pass the chunks on.
+//
+// - An edge reading an item, or an identity edge given one, takes that
+//   item, with a position of its own: its layouts are the item's output
+//   layout on both sides, so the digit's place is the same. A unit's item is
+//   the one of the term that writes its result (`unitResults`, the unit and
+//   that term's manifested index), when the run holds it.
+// - Edges are added while one reads an item, then dropped while one has no
+//   reader in the run (an item, or the collective of an item's Await), so a
+//   chain of identity edges is kept only where it leads back into the run.
+void addIdentityEdgeItems(
+    std::vector<ChunkWrite> &writes, ArrayRef<Operation *> identityOps,
+    SmallVectorImpl<int64_t> &nextPosition,
+    ArrayRef<std::pair<Operation *, int64_t>> unitResults) {
+  // The item of `op`: its write, or for a unit the write of its last term.
+  auto itemOf = [&](Operation *op) -> const ChunkWrite * {
+    const ChunkWrite *found = nullptr;
+    for (const ChunkWrite &write : writes)
+      if (write.target == op && (!found || write.term > found->term))
+        found = &write;
+    return found;
+  };
+  // The item an edge reading `op`'s result takes: `op`'s own, or for a unit
+  // the item of the term that writes its result, none when that term isn't
+  // in the run.
+  auto resultItemOf = [&](Operation *op) -> const ChunkWrite * {
+    const ChunkWrite *item = itemOf(op);
+    if (!item || !item->term)
+      return item;
+    return llvm::is_contained(unitResults, std::make_pair(op, *item->term))
+               ? item
+               : nullptr;
+  };
+  auto readsInRun = [&](Operation *reader) {
+    if (itemOf(reader))
+      return true;
+    return isa<DistributedCollectiveOp>(reader) && itemOf(awaitOf(reader));
+  };
+  size_t itemWrites = writes.size();
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (Operation *identity : identityOps) {
+      Operation *await = awaitOf(identity);
+      if (itemOf(await))
+        continue;
+      Value input = throughAnchors(
+          cast<DistributedCollectiveOp>(identity).getInputObject());
+      Operation *source = input.getDefiningOp();
+      const ChunkWrite *producer = source ? resultItemOf(source) : nullptr;
+      if (!producer)
+        continue;
+      ChunkItem item = producer->item;
+      writes.push_back({await, std::nullopt, std::move(item)});
+      changed = true;
+    }
+  }
+  changed = true;
+  while (changed) {
+    changed = false;
+    for (size_t index = itemWrites; index < writes.size(); ++index) {
+      if (llvm::any_of(
+              readersThroughAnchors(writes[index].target->getResult(0)),
+              readsInRun))
+        continue;
+      writes.erase(writes.begin() + index);
+      changed = true;
+      break;
+    }
+  }
+  for (ChunkWrite &write : llvm::drop_begin(writes, itemWrites))
+    write.item.position = nextPosition[write.item.stage]++;
+}
+
+} // namespace
+
 ChunkedRollout estimateRollout(const EventList &events,
                                const ProgramOrder &order,
                                const CostRecord &simulated,
                                const Machine &machine, ChunkLine &line,
                                const EventMemory *memory,
                                const ChunkSearchOptions &options,
+                               std::optional<double> coverage,
                                ChunkCounters *counters, ChunkStudy *study) {
-  // A run stays within one call instance: ProgramOrder unrolls calls into
-  // device order, but a callee's body is shared by its calls.
-  SmallVector<unsigned> sections =
-      llvm::map_to_vector(events.events, [&](const Event &event) {
-        return order.steps[event.step].call;
-      });
-  PricedChunkPrices prices(events, line,
-                           memory ? ArrayRef<double>(memory->outputBytes)
-                                  : ArrayRef<double>());
-  ChunkRolloutOptions rolloutOptions;
-  rolloutOptions.runs = options.runs;
-  rolloutOptions.model = options.model;
-  rolloutOptions.stallCoverage = options.screenCoverage();
-  rolloutOptions.sections = sections;
-  if (memory && machine.capacity)
-    rolloutOptions.memory = HeldMemory{memory->held, double(*machine.capacity)};
-  return estimateChunks(events, simulated, machine, prices, rolloutOptions,
-                        counters, study);
+  RolloutChunks chunks(events, order, machine, line, memory, options, coverage);
+  return estimateChunks(events, simulated, machine, chunks.prices,
+                        chunks.options, counters, study);
+}
+
+FailureOr<JudgedRuns>
+judgeRollout(const EventList &events, const ProgramOrder &order,
+             const CostRecord &simulated, ArrayRef<ChunkRun> proposed,
+             const Machine &machine, ChunkLine &line, const EventMemory *memory,
+             const ChunkSearchOptions &options,
+             function_ref<InFlightDiagnostic()> emitError,
+             ChunkCounters *counters, WritableRuns writable) {
+  RolloutChunks chunks(events, order, machine, line, memory, options,
+                       std::nullopt);
+  return judge(events, simulated, proposed, machine, chunks.prices,
+               chunks.options, emitError, counters, writable);
+}
+
+std::vector<ChunkWrite> chunkWrites(const EventList &events,
+                                    ArrayRef<ChunkRun> runs,
+                                    const ProgramOrder &order,
+                                    const DigitProgram &program,
+                                    const LeafParts &parts, unsigned maxChunks,
+                                    SmallVectorImpl<bool> *writtenRuns) {
+  if (writtenRuns)
+    writtenRuns->assign(runs.size(), false);
+  LeafPartsView view(parts);
+  PartCarries carries(parts, program, maxChunks);
+  SmallVector<Operation *> identityOps;
+  for (const ProgramOrder::Step &step : order.steps)
+    if (step.kind == ProgramOrder::Step::Kind::Edge &&
+        llvm::is_contained(parts.identityEdges, step.part) &&
+        !llvm::is_contained(identityOps, step.op))
+      identityOps.push_back(step.op);
+  std::vector<ChunkWrite> writes;
+  // The ops written, with a unit's term.
+  std::set<std::pair<Operation *, int64_t>> written;
+  int64_t runIndex = 0;
+  for (auto [proposedIndex, run] : llvm::enumerate(runs)) {
+    llvm::DenseMap<unsigned, int64_t> stageOf;
+    for (auto [stage, kernels] : llvm::enumerate(run.stages))
+      for (unsigned kernel : kernels)
+        stageOf[kernel] = stage;
+    // The stage of a collective step: its chain's supplying kernel's.
+    auto collectiveStage = [&](unsigned step) {
+      std::optional<unsigned> supplier = step;
+      while (supplier &&
+             std::holds_alternative<CommEvent>(events.events[*supplier].body))
+        supplier = std::get<CommEvent>(events.events[*supplier].body).supplier;
+      if (supplier && stageOf.count(*supplier))
+        return stageOf.lookup(*supplier);
+      return int64_t(run.stages.size()) - 1;
+    };
+    SmallVector<int64_t> nextPosition =
+        llvm::map_to_vector(run.stages, [](const auto &kernels) {
+          return int64_t(kernels.size());
+        });
+
+    std::vector<ChunkWrite> runWrites;
+    std::set<std::pair<Operation *, int64_t>> runTargets;
+    SmallVector<std::pair<Operation *, int64_t>> unitResults;
+    bool writable = true;
+    for (const ChunkRun::Item &item : run.items) {
+      const Event &event = events.events[item.event];
+      const ProgramOrder::Step &step = order.steps[event.step];
+      Operation *target = step.kind == ProgramOrder::Step::Kind::Edge
+                              ? awaitOf(step.op)
+                              : step.op;
+      std::optional<int64_t> term;
+      if (event.term) {
+        const CostCache::UnitEntry &entry =
+            *view.kernels()[step.part].core->cost.unit;
+        term = int64_t(*event.term) - int64_t(inputEnds(entry));
+        assert(*term >= 0 && "an input end carries nothing to write");
+        // A fixed plan's last term writes the unit's result. A sparse plan
+        // ends with an output end, whose term carries nothing here.
+        if (entry.source == CostCache::UnitEntry::Source::Fixed &&
+            *event.term + 1 == entry.terms.size())
+          unitResults.push_back({target, *term});
+      }
+      std::pair<Operation *, int64_t> key{target, term ? *term : -1};
+      if (written.count(key)) {
+        writable = false;
+        break;
+      }
+      // Every step of a collective's chain is an item; the op's item is
+      // written once.
+      if (!runTargets.insert(key).second) {
+        assert(llvm::any_of(runWrites,
+                            [&](const ChunkWrite &write) {
+                              return write.target == target &&
+                                     write.term == term &&
+                                     write.item.count() == item.count();
+                            }) &&
+               "every step of a chain holds one count");
+        continue;
+      }
+      const CarriedChunk *chunk = nullptr;
+      SmallVector<CarriedChunk> chunks = chunksOf(event, order, view, carries);
+      for (const CarriedChunk &candidate : chunks)
+        if (candidate.digit == item.digit)
+          chunk = &candidate;
+      assert(chunk && "an item uses a digit its event carries");
+      std::optional<DigitPlace> place = carries.outputPlace(step.op, *chunk);
+      if (!place) {
+        writable = false;
+        break;
+      }
+      ChunkItem chunkItem{runIndex, *place,
+                          SmallVector<int64_t>(run.extents.begin(),
+                                               run.extents.begin() + item.held),
+                          0, 0};
+      if (auto found = stageOf.find(item.event); found != stageOf.end()) {
+        chunkItem.stage = found->second;
+        chunkItem.position = llvm::find(run.stages[found->second], item.event) -
+                             run.stages[found->second].begin();
+      } else {
+        chunkItem.stage = collectiveStage(item.event);
+        chunkItem.position = nextPosition[chunkItem.stage]++;
+      }
+      runWrites.push_back({target, term, std::move(chunkItem)});
+    }
+    if (writable) {
+      size_t itemWrites = runWrites.size();
+      addIdentityEdgeItems(runWrites, identityOps, nextPosition, unitResults);
+      for (const ChunkWrite &write : llvm::drop_begin(runWrites, itemWrites)) {
+        writable &= !written.count({write.target, -1});
+        runTargets.insert({write.target, -1});
+      }
+    }
+    if (!writable) {
+      LLVM_DEBUG(llvm::dbgs()
+                 << "chunk writes: run of " << describeCarriedDigit(run.digit)
+                 << " left out: an op is written already, or an "
+                    "item names no digit of its output\n");
+      continue;
+    }
+    written.insert(runTargets.begin(), runTargets.end());
+    llvm::append_range(writes, std::move(runWrites));
+    ++runIndex;
+    if (writtenRuns)
+      (*writtenRuns)[proposedIndex] = true;
+  }
+  return writes;
 }
 
 SearchChunks::SearchChunks(const ChunkSearchOptions &options,
@@ -105,8 +399,19 @@ SearchChunks::assignCarries(EventList &events, const LeafPartsView &cores,
     // A unit's terms read their carries from the unit's cache entry; its
     // inner digits are named by the step, so they are keyed by it too. An
     // ordinary kernel's and an edge's are read from the whole parts.
-    bool unit = step.kind == ProgramOrder::Step::Kind::Kernel &&
-                cores.kernels()[step.part].core->cost.unit;
+    const std::optional<CostCache::UnitEntry> *entry =
+        step.kind == ProgramOrder::Step::Kind::Kernel
+            ? &cores.kernels()[step.part].core->cost.unit
+            : nullptr;
+    bool unit = entry && entry->has_value();
+    // The manifest can't pass an item to the edges a sparse unit's ends
+    // lower to, so under overlap=emit they carry nothing. Under
+    // overlap=backend nothing is written, so they may still be estimated.
+    if (unit && event.term && machine.overlap == Overlap::Emit &&
+        isSparseEnd(**entry, *event.term)) {
+      event.carries.clear();
+      continue;
+    }
     // The op's kind and index, without its core key.
     if (fault == PartKeyFault::Carries)
       part->resize(2);
@@ -148,13 +453,12 @@ SearchChunks::assignCarries(EventList &events, const LeafPartsView &cores,
   return success();
 }
 
-FailureOr<ChunkedRollout>
-SearchChunks::estimate(const Plan &plan, ArrayRef<unsigned> binding,
-                       const AxisDecisions &decisions,
-                       const LeafPartsView &cores, EventList &events,
-                       const CostRecord &simulated, DetailGetter detail,
-                       function_ref<InFlightDiagnostic()> emitError) {
-  assert(!simulated.infeasible && "only a feasible rollout is estimated");
+LogicalResult SearchChunks::withPrices(
+    const Plan &plan, ArrayRef<unsigned> binding,
+    const AxisDecisions &decisions, const LeafPartsView &cores,
+    EventList &events, DetailGetter detail,
+    function_ref<InFlightDiagnostic()> emitError,
+    function_ref<LogicalResult(ChunkLine &, const EventMemory &)> body) {
   ChunkCounters::Cpu &cpu = counters.cpu;
   // The whole parts, read on the first lookup the caches can't answer. A
   // read that failed has emitted why, once.
@@ -226,12 +530,102 @@ SearchChunks::estimate(const Plan &plan, ArrayRef<unsigned> binding,
   ChunkLine &line = machine.overlap == Overlap::Backend
                         ? static_cast<ChunkLine &>(share)
                         : queried;
-  ChunkedRollout estimated =
-      estimateRollout(events, order, simulated, machine, line, &memory, options,
-                      &counters, study);
+  LogicalResult result = body(line, memory);
   if (queried.queryFailedWithError())
     return failure();
-  return estimated;
+  return result;
+}
+
+FailureOr<ChunkedRollout>
+SearchChunks::estimate(const Plan &plan, ArrayRef<unsigned> binding,
+                       const AxisDecisions &decisions,
+                       const LeafPartsView &cores, EventList &events,
+                       const CostRecord &simulated, DetailGetter detail,
+                       function_ref<InFlightDiagnostic()> emitError) {
+  assert(!simulated.infeasible && "only a feasible rollout is estimated");
+  std::optional<ChunkedRollout> estimated;
+  auto body = [&](ChunkLine &line, const EventMemory &memory) -> LogicalResult {
+    estimated =
+        estimateRollout(events, order, simulated, machine, line, &memory,
+                        options, options.screenCoverage(), &counters, study);
+    if (options.estimate != ChunkEstimate::Check)
+      return success();
+    FailureOr<JudgedRuns> judged =
+        judgeRollout(events, order, simulated, estimated->record.runs, machine,
+                     line, &memory, options, emitError, &counters);
+    if (failed(judged))
+      return failure();
+    double estimate = estimated->record.time;
+    if (!judged->rounds.empty()) {
+      double first = judged->rounds.front().time;
+      counters.firstRoundGaps.push_back((estimate - first) / first);
+    }
+    counters.judgedGaps.push_back((estimate - judged->time) / judged->time);
+    LLVM_DEBUG(llvm::dbgs() << "chunk-estimate=check: T_est " << estimate
+                            << " judged " << judged->time << " in "
+                            << judged->rounds.size() << " rounds\n");
+    return success();
+  };
+  if (failed(withPrices(plan, binding, decisions, cores, events, detail,
+                        emitError, body)))
+    return failure();
+  return std::move(*estimated);
+}
+
+FailureOr<SearchChunks::Judged>
+SearchChunks::judgeFinalist(const Plan &plan, ArrayRef<unsigned> binding,
+                            const AxisDecisions &decisions,
+                            const LeafPartsView &cores, EventList &events,
+                            const CostRecord &simulated, DetailGetter detail,
+                            function_ref<InFlightDiagnostic()> emitError) {
+  assert(!simulated.infeasible && simulated.runs.empty() &&
+         "a finalist is judged from its plain, feasible rollout");
+  std::optional<Judged> result;
+  auto body = [&](ChunkLine &line, const EventMemory &memory) -> LogicalResult {
+    ChunkedRollout proposed =
+        estimateRollout(events, order, simulated, machine, line, &memory,
+                        options, std::nullopt, &counters, study);
+    // Under overlap=emit only the runs that can be written are judged, so
+    // the judged time is that of the program written.
+    FailureOr<const LeafParts *> parts = failure();
+    if (machine.overlap == Overlap::Emit) {
+      parts = detail();
+      if (failed(parts))
+        return failure();
+    }
+    // The proposals' unwritable runs are counted; later rounds' are not, as
+    // they repeat them.
+    bool proposals = true;
+    auto writable = [&](ArrayRef<ChunkRun> runs) {
+      SmallVector<bool> written;
+      chunkWrites(events, runs, order, program, **parts, options.runs.maxChunks,
+                  &written);
+      SmallVector<ChunkRun, 0> kept;
+      for (auto [run, isWritten] : llvm::zip_equal(runs, written)) {
+        if (isWritten)
+          kept.push_back(run);
+        else if (proposals)
+          ++counters.unwritableRuns;
+      }
+      proposals = false;
+      return kept;
+    };
+    // Every run proposed is judged, those the model dropped included: the
+    // simulation, not the model, decides.
+    FailureOr<JudgedRuns> judged =
+        judgeRollout(events, order, simulated, proposed.plan.runs, machine,
+                     line, &memory, options, emitError, &counters,
+                     machine.overlap == Overlap::Emit ? WritableRuns(writable)
+                                                      : WritableRuns());
+    if (failed(judged))
+      return failure();
+    result = Judged{std::move(proposed), std::move(*judged)};
+    return success();
+  };
+  if (failed(withPrices(plan, binding, decisions, cores, events, detail,
+                        emitError, body)))
+    return failure();
+  return std::move(*result);
 }
 
 } // namespace mlir::enzyme::distributed::lns

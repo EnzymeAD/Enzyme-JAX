@@ -335,7 +335,14 @@ LogicalResult writeLnsMainInfo(
     lns["chunks"] = llvm::json::Object{
         {"queries", static_cast<int64_t>(chunks->queries)},
         {"cache_hits", static_cast<int64_t>(chunks->cacheHits)},
-        {"unit_layouts", static_cast<int64_t>(chunks->unitLayouts)}};
+        {"unit_layouts", static_cast<int64_t>(chunks->unitLayouts)},
+        {"insignificant_stalls",
+         static_cast<int64_t>(chunks->insignificantStalls)},
+        {"unwritable_runs", static_cast<int64_t>(chunks->unwritableRuns)}};
+    if (!chunks->judgedGaps.empty())
+      (*lns.getObject("chunks"))["check"] = llvm::json::Object{
+          {"first_round", llvm::json::Array(chunks->firstRoundGaps)},
+          {"judged", llvm::json::Array(chunks->judgedGaps)}};
     if (study) {
       // Keyed by count: legal chunk counts per pair, and memory passes per
       // estimate.
@@ -642,12 +649,13 @@ Evaluator::build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
       std::move(*order), std::move(machine), dumpKernelModulesTo, partCacheMode,
       units, partsCheck, partKeyFault));
   evaluator->memoryCheck = memory.check;
-  // Plans are estimated with chunk runs under chunks=search on a mesh whose
-  // backend overlaps them; the runs read the account for the bytes their
-  // splits and joins copy.
-  bool estimatesChunks = chunks.mode == ChunkMode::Search &&
-                         evaluator->machine.overlap != Overlap::None;
-  if (evaluator->machine.capacity || memory.check || estimatesChunks) {
+  // Plans are estimated with chunk runs under chunks=search, and finalists
+  // judged under chunks other than off, on a mesh whose backend overlaps
+  // them; the runs read the account for the bytes their splits and joins
+  // copy.
+  bool usesChunks = chunks.mode != ChunkMode::Off &&
+                    evaluator->machine.overlap != Overlap::None;
+  if (evaluator->machine.capacity || memory.check || usesChunks) {
     CpuTimer timer(evaluator->memoryBuildSeconds);
     FailureOr<MemoryAccount> account = MemoryAccount::build(
         module, evaluator->order, evaluator->program, evaluator->axesOfSteps);
@@ -655,10 +663,8 @@ Evaluator::build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
       return failure();
     evaluator->memoryAccount = std::move(*account);
   }
-  // Under chunks=winner nothing is estimated in the search: only finalists
-  // propose runs, and no finalists are judged.
   evaluator->chunkOptions = chunks;
-  if (estimatesChunks)
+  if (usesChunks)
     evaluator->chunks = std::make_unique<SearchChunks>(
         evaluator->chunkOptions, evaluator->program, evaluator->order,
         evaluator->prepared, evaluator->query, evaluator->partCache,
@@ -897,7 +903,7 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
   // the candidate once its log is written, unless reading its parts failed,
   // which fails it at once.
   bool estimateFailed = false;
-  if (chunks && scored.feasible()) {
+  if (chunks && chunkOptions.mode == ChunkMode::Search && scored.feasible()) {
     FailureOr<ChunkedRollout> estimated = chunks->estimate(
         plan, scored.binding, record->decisions, *record->parts, record->events,
         scored.record, readRecordParts,
@@ -992,6 +998,73 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
       firstInfeasible = scored.record.infeasible;
   }
   return &memo.emplace(std::move(id), std::move(scored)).first->second;
+}
+
+std::vector<const Scored *> Evaluator::finalists(unsigned count) const {
+  std::vector<const Scored *> feasible;
+  for (const Scored &scored : llvm::make_second_range(memo))
+    if (scored.feasible())
+      feasible.push_back(&scored);
+  auto byRecord = [](const Scored *one, const Scored *other) {
+    return std::tie(one->record.overflow, one->record.time, one->uid) <
+           std::tie(other->record.overflow, other->record.time, other->uid);
+  };
+  auto byPlainTime = [](const Scored *one, const Scored *other) {
+    return std::tie(one->record.overflow, one->record.plainTime, one->uid) <
+           std::tie(other->record.overflow, other->record.plainTime,
+                    other->uid);
+  };
+  llvm::sort(feasible, byRecord);
+  std::vector<const Scored *> chosen(
+      feasible.begin(),
+      feasible.begin() + std::min<size_t>(count, feasible.size()));
+  auto plainBest = llvm::min_element(feasible, byPlainTime);
+  if (plainBest != feasible.end() && !llvm::is_contained(chosen, *plainBest))
+    chosen.push_back(*plainBest);
+  return chosen;
+}
+
+FailureOr<Evaluator::JudgedFinalist>
+Evaluator::judgeFinalist(const Scored &scored, Counters &counters) {
+  assert(chunks && scored.feasible() && "a feasible plan is judged");
+  FailureOr<Priced> priced = price(partCache, scored.plan, scored.binding,
+                                   counters.cpu.parts, counters.cpu.events);
+  if (failed(priced))
+    return failure();
+  // The plan's simulated rollout, without the runs its estimate had.
+  CostRecord plain = scored.record;
+  plain.time = plain.plainTime;
+  plain.runs.clear();
+  assert(priced->events.events.size() ==
+             plain.ops.size() + plain.events.size() &&
+         "the events re-read are those the record was rolled out from");
+  std::optional<LeafParts> parts;
+  auto readParts = [&]() -> FailureOr<const LeafParts *> {
+    if (!parts) {
+      FailureOr<LeafParts> read =
+          detail(partCache, scored.plan, scored.binding, *priced);
+      if (failed(read))
+        return failure();
+      parts = std::move(*read);
+    }
+    return &*parts;
+  };
+  auto emitJudgeError = [&] {
+    InFlightDiagnostic diagnostic = mlir::emitError(module.getLoc());
+    diagnostic << "distributed-search-strategies: judging lns candidate "
+               << scored.uid << ": ";
+    return diagnostic;
+  };
+  FailureOr<SearchChunks::Judged> judged = chunks->judgeFinalist(
+      scored.plan, scored.binding, priced->decisions, *priced->parts,
+      priced->events, plain, readParts, emitJudgeError);
+  if (failed(judged))
+    return failure();
+  LLVM_DEBUG(llvm::dbgs() << "lns finalist uid " << scored.uid << ": T_sim "
+                          << plain.time << ", record " << scored.record.time
+                          << ", judged " << judged->judged.time << " with "
+                          << judged->judged.runs.size() << " runs\n");
+  return JudgedFinalist{std::move(priced->events), std::move(judged->judged)};
 }
 
 bool Evaluator::met(const Plan &plan) const {
@@ -1706,7 +1779,29 @@ FailureOr<const Scored *> SearchCore::run() {
                  << "; best uid " << best->uid << "\n");
     }
   }
+  if (evaluator.judgesFinalists() && best->feasible())
+    return judgeFinalists();
   return best;
+}
+
+FailureOr<const Scored *> SearchCore::judgeFinalists() {
+  auto rank = [](const Scored &scored) {
+    return std::make_tuple(scored.record.overflow, scored.record.time,
+                           scored.uid);
+  };
+  for (const Scored *finalist :
+       evaluator.finalists(evaluator.getChunkOptions().finalists)) {
+    FailureOr<Evaluator::JudgedFinalist> found =
+        evaluator.judgeFinalist(*finalist, counters);
+    if (failed(found))
+      return failure();
+    Scored scored = *finalist;
+    scored.record.time = found->judged.time;
+    scored.record.runs = found->judged.runs;
+    if (!judged || rank(scored) < rank(judged->scored))
+      judged = JudgedAnswer{std::move(scored), std::move(*found)};
+  }
+  return &judged->scored;
 }
 
 //===----------------------------------------------------------------------===//
@@ -1739,17 +1834,30 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
   // Search mode doesn't write the unit level of the cost cache, so they are
   // kept there for distributed-manifest-units.
   std::optional<llvm::json::Array> winnerUnits;
-  if (options.units.plans == UnitPlans::Sparse && feasible) {
+  // The answer's runs are written only where the program emits its chunks.
+  const std::optional<SearchCore::JudgedAnswer> &judged = core.getJudged();
+  bool writesChunks = feasible && judged &&
+                      !judged->finalist.judged.runs.empty() &&
+                      (*evaluator)->getMachine().overlap == Overlap::Emit;
+  std::vector<ChunkWrite> chunkWrites;
+  if ((options.units.plans == UnitPlans::Sparse && feasible) || writesChunks) {
     FailureOr<LeafParts> parts = (*evaluator)->answerParts(**answer);
     if (failed(parts))
       return failure();
-    (*evaluator)->keepSparseAnswers(**answer, *parts);
-    winnerUnits.emplace();
-    for (const KernelPart &part : parts->kernels)
-      if (part.cost.unit)
-        if (std::optional<llvm::json::Object> unit =
-                winnerUnitToJson(part, *part.cost.unit))
-          winnerUnits->push_back(std::move(*unit));
+    if (writesChunks)
+      chunkWrites = lns::chunkWrites(
+          judged->finalist.events, judged->finalist.judged.runs,
+          (*evaluator)->getOrder(), (*evaluator)->getProgram(), *parts,
+          options.chunks.runs.maxChunks);
+    if (options.units.plans == UnitPlans::Sparse && feasible) {
+      (*evaluator)->keepSparseAnswers(**answer, *parts);
+      winnerUnits.emplace();
+      for (const KernelPart &part : parts->kernels)
+        if (part.cost.unit)
+          if (std::optional<llvm::json::Object> unit =
+                  winnerUnitToJson(part, *part.cost.unit))
+            winnerUnits->push_back(std::move(*unit));
+    }
   }
   if (const std::optional<std::string> &root = (*evaluator)->getLoggingRoot()) {
     std::chrono::duration<double> wall =
@@ -1776,7 +1884,12 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
            "overflows the device memory capacity by "
         << overflow << " bytes";
   return LnsWinner{(*evaluator)->decisions(**answer),
-                   (*evaluator)->getFactors(), counters, **answer, capacity};
+                   (*evaluator)->getFactors(),
+                   counters,
+                   **answer,
+                   capacity,
+                   std::move(chunkWrites),
+                   options.chunks.runs.maxChunks};
 }
 
 } // namespace mlir::enzyme::distributed::lns

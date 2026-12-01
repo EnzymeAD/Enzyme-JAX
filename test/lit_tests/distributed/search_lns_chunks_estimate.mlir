@@ -10,10 +10,11 @@
 // which runs it takes are the search's; these cases check what it reports and
 // how its carry cache is checked.
 
-// The info log reports chunking's queries and the chunk-price study, and its
-// CPU in six parts.
-// INFO: "chunks":{"cache_hits":{{[0-9]+}},"prices":{"cached_modules":{{[0-9]+}},"legal_counts":{{{.*}}},"memory_passes":{{{.*}}},"negative_widths":{{[0-9]+}},"pairs":{{[0-9]+}},"refused_at_count":{{[0-9]+}},"widths":[{{.*}}]},"queries":{{[0-9]+}},"unit_layouts":{{[0-9]+}}}
-// INFO: "cpu_seconds":{{{.*}}"chunks":{"carries":{{[0-9.e+-]+}},"choice":{{[0-9.e+-]+}},"judge":0,"model":{{[0-9.e+-]+}},"queries":{{[0-9.e+-]+}},"stalls":{{[0-9.e+-]+}},"total":{{[0-9.e+-]+}}}
+// The info log reports chunking's queries, the stalls found insignificant,
+// the runs left out as unwritable and the chunk-price study, and its CPU in
+// six parts.
+// INFO: "chunks":{"cache_hits":{{[0-9]+}},"insignificant_stalls":{{[0-9]+}},"prices":{"cached_modules":{{[0-9]+}},"legal_counts":{{{.*}}},"memory_passes":{{{.*}}},"negative_widths":{{[0-9]+}},"pairs":{{[0-9]+}},"refused_at_count":{{[0-9]+}},"widths":[{{.*}}]},"queries":{{[0-9]+}},"unit_layouts":{{[0-9]+}},"unwritable_runs":{{[0-9]+}}}
+// INFO: "cpu_seconds":{{{.*}}"chunks":{"carries":{{[0-9.e+-]+}},"choice":{{[0-9.e+-]+}},"judge":{{[0-9.e+-]+}},"model":{{[0-9.e+-]+}},"queries":{{[0-9.e+-]+}},"stalls":{{[0-9.e+-]+}},"total":{{[0-9.e+-]+}}}
 
 // Under the debug-only carries fault a carry is reused from another
 // placement of its op, and part-cache=check's fresh read catches it. The

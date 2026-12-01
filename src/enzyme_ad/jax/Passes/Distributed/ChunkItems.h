@@ -10,14 +10,17 @@
 // The digit, at the item's place on its first output, must be
 // - a digit of that tensor, held by no mesh digit;
 // - of an extent the chunk count divides (the chunks are its major part);
-// - small enough that a chunk mesh at its extent fits the device bound
-//   (fitsChunkAxis);
+// - in few enough chunks that a chunk mesh of the item's count fits the
+//   device bound (fitsChunkAxis);
 // - one the item is an independent chunk along, by the rules of
-//   ChunkClasses.h, at the digit's whole extent:
+//   ChunkClasses.h, with the chunk axis holding the digit's major part in the
+//   item's count, as the item is lowered and as the plan search tests a
+//   carry at its largest count:
 //   - an ordinary kernel: kernelChunkRejection, the digit being a device-local
 //     factor of one of its slots;
 //   - a term kernel (isTermKernel) or a unit's term: termChunkAt, at the
-//     term's own output place of the digit;
+//     term's own output place of the digit, and its kind's base case
+//     admitting the major part (chunkTermAssignmentAt);
 //   - an edge collective or a unit's relayout: a digit its two layouts leave
 //     unheld at the same place (unmovedLocalChunks); a unit's relayout that
 //     moves nothing is refused, since it builds no edge.

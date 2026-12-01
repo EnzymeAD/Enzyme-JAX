@@ -1,14 +1,18 @@
 #ifndef ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSCHUNKS_H
 #define ENZYME_AD_JAX_PASSES_DISTRIBUTED_LNSCHUNKS_H
 
-// Chunk runs in the plan search (ChunkRuns.h, ChunkModel.h): the options, and
-// what one search keeps to estimate its plans with runs at their stalls.
+// Chunk runs in the plan search (ChunkRuns.h, ChunkModel.h): the options,
+// what one search keeps to estimate and judge its plans with runs at their
+// stalls, and the winner's runs as `distributed.chunk` items.
 //
 // The walk compares a plan's bindings by their simulated times alone; each
 // plan's record binding is then estimated once with runs (SearchChunks), and
-// the plan ranks by that estimate. Carries and chunk prices are read by part
-// key, so a rollout whose stalls touch parts met before reads nothing.
+// the plan ranks by that estimate. At the end of the search the best plans
+// are judged by simulating their runs, and the best judged plan is the
+// answer. Carries and chunk prices are read by part key, so a rollout whose
+// stalls touch parts met before reads nothing.
 
+#include "src/enzyme_ad/jax/Passes/Distributed/ApplyDecisions.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/AxisDecisions.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ChunkClasses.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ChunkModel.h"
@@ -32,10 +36,10 @@ namespace mlir::enzyme::distributed::lns {
 enum class ChunkMode {
   // No runs anywhere.
   Off,
-  // Only the finalists propose runs. No finalists are judged, so rollouts
-  // stay plain and nothing is proposed.
+  // Rollouts stay plain; only the finalists propose runs, and are judged.
   Winner,
-  // Every plan's record binding is estimated with runs.
+  // Every plan's record binding is estimated with runs, and the finalists
+  // are judged.
   Search,
 };
 
@@ -46,8 +50,9 @@ std::optional<ChunkMode> parseChunkMode(llvm::StringRef text);
 enum class ChunkEstimate {
   // Plans rank by the model's estimate, after the stall screen.
   Model,
-  // As Model, with no stall screen. Rollouts are not judged as finalists are;
-  // this only drops the screen.
+  // As Model, with no stall screen, and every estimate is judged as
+  // finalists are, its gaps to the judged times logged. Plans still rank by
+  // the estimate.
   Check,
 };
 
@@ -57,8 +62,8 @@ std::optional<ChunkEstimate> parseChunkEstimate(llvm::StringRef text);
 // The search's chunk options. The defaults are untuned.
 struct ChunkSearchOptions {
   ChunkMode mode = ChunkMode::Off;
-  // The best plans judged at the end of the search. Read once finalists are
-  // judged.
+  // The best plans by record judged at the end of the search, besides the
+  // best by simulated time.
   unsigned finalists = 4;
   ChunkEstimate estimate = ChunkEstimate::Model;
   ChunkRunOptions runs;
@@ -73,10 +78,11 @@ struct ChunkSearchOptions {
 
 // T_est of one simulated rollout of `events` (estimateChunks), with chunk
 // prices from `line` and tile bytes from `memory` (eventMemory; null for
-// none, so splits and joins copy nothing). The memory-held check runs only
-// under the machine's capacity. `events` carry their digits (assignCarries).
-// Shared by the search and distributed-print-plan-digits, so both estimate a
-// plan alike.
+// none, so splits and joins copy nothing), and the stall screen at
+// `coverage` (none screens for significance alone). The memory-held check
+// runs only under the machine's capacity. `events` carry their digits
+// (assignCarries). Shared by the search and distributed-print-plan-digits,
+// so both estimate a plan alike.
 // A run's items stay in one call instance of `order`, which `events` were
 // built from.
 ChunkedRollout
@@ -84,7 +90,40 @@ estimateRollout(const EventList &events, const ProgramOrder &order,
                 const CostRecord &simulated, const Machine &machine,
                 ChunkLine &line, const EventMemory *memory,
                 const ChunkSearchOptions &options,
+                std::optional<double> coverage,
                 ChunkCounters *counters = nullptr, ChunkStudy *study = nullptr);
+
+// `proposed`, runs on `events` from estimateRollout of `simulated`, judged
+// (judge) with the same prices and options, and `writable` when given. Fails,
+// with an error from `emitError`, where judge does.
+FailureOr<JudgedRuns>
+judgeRollout(const EventList &events, const ProgramOrder &order,
+             const CostRecord &simulated, llvm::ArrayRef<ChunkRun> proposed,
+             const Machine &machine, ChunkLine &line, const EventMemory *memory,
+             const ChunkSearchOptions &options,
+             function_ref<InFlightDiagnostic()> emitError,
+             ChunkCounters *counters = nullptr, WritableRuns writable = {});
+
+// The `distributed.chunk` items of `runs`, on `events`, the answer's events
+// with their carries, read from `parts`, the answer's whole parts. Per item:
+// - its op: an ordinary kernel's, the Await of an edge's collective (one
+//   item for every step of its chain), or a derivation unit with its plan
+//   term: the entry's index less the input ends a sparse plan lists first;
+// - its place: the digit it uses on its op's first output;
+// - its run, renumbered densely; its extents, the run's first `held`;
+// - its stage: a kernel's in the run, a collective's that of the kernel
+//   item supplying its chain, or the run's last stage when none does;
+// - its position: a kernel's within its stage, and the collectives of a
+//   stage after its kernels, in device order.
+// Each identity edge between two items of a run takes an item too
+// (addIdentityEdgeItems). A callee's ops are shared by its call instances, so
+// a run whose op an earlier run already wrote, or an item can't name, is left
+// out whole; `writtenRuns`, when given, says per run whether it was written.
+std::vector<ChunkWrite>
+chunkWrites(const EventList &events, llvm::ArrayRef<ChunkRun> runs,
+            const ProgramOrder &order, const DigitProgram &program,
+            const LeafParts &parts, unsigned maxChunks,
+            llvm::SmallVectorImpl<bool> *writtenRuns = nullptr);
 
 // What one search keeps to estimate its plans with chunk runs: carries and
 // chunk prices by part key, each unit's plan laid out again once, and the
@@ -120,17 +159,48 @@ public:
   // an error emitted, when a part's detail can't be read, a chunk query fails
   // with an error, or under part-cache=check a cached carry differs from a
   // fresh read.
+  //
+  // Under chunk-estimate=check, the estimate's runs are also judged, and its
+  // gaps to the judged times kept in the counters.
   FailureOr<ChunkedRollout>
   estimate(const Plan &plan, llvm::ArrayRef<unsigned> binding,
            const AxisDecisions &decisions, const LeafPartsView &cores,
            EventList &events, const CostRecord &simulated, DetailGetter detail,
            function_ref<InFlightDiagnostic()> emitError);
 
+  // A finalist judged: the runs proposed at every significant stall of
+  // `simulated`, its plain rollout, with no screen, every one of them then
+  // judged (those the model would drop too). Under overlap=emit only the
+  // runs that can be written are judged (chunkWrites), so the judged time
+  // is the written program's. The
+  // arguments are as estimate's. Fails, with an error emitted, where
+  // estimate or judge does.
+  struct Judged {
+    ChunkedRollout proposed;
+    JudgedRuns judged;
+  };
+  FailureOr<Judged> judgeFinalist(const Plan &plan,
+                                  llvm::ArrayRef<unsigned> binding,
+                                  const AxisDecisions &decisions,
+                                  const LeafPartsView &cores, EventList &events,
+                                  const CostRecord &simulated,
+                                  DetailGetter detail,
+                                  function_ref<InFlightDiagnostic()> emitError);
+
   const ChunkCounters &getCounters() const { return counters; }
   // The chunk-price study; null unless the search logs.
   const ChunkStudy *getStudy() const { return study; }
 
 private:
+  // Reads `events`' carries and tile bytes and builds their chunk line (as
+  // estimate's arguments), then runs `body` with them. Fails where `body`
+  // does, or where a read or a chunk query fails with an error.
+  LogicalResult withPrices(
+      const Plan &plan, llvm::ArrayRef<unsigned> binding,
+      const AxisDecisions &decisions, const LeafPartsView &cores,
+      EventList &events, DetailGetter detail,
+      function_ref<InFlightDiagnostic()> emitError,
+      function_ref<LogicalResult(ChunkLine &, const EventMemory &)> body);
   // Fills each event's carries, from the cache or through `carries`, always
   // through `carries` under part-cache=off.
   // `needParts` gives `carries` the whole parts before an ordinary kernel's

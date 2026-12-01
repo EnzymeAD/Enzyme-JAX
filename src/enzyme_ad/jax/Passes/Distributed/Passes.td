@@ -1159,10 +1159,10 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"unitBudgetDoublings", "unit-budget-doublings", "int", "1", "unit-plans=sparse: a unit's byte budget per device is its unreplicated tile times 2^r, a stand-in for a device's capacity, floored at what the unit is handed and widened until its deriver has a plan (Main/info.json's lns.units.widened counts the doublings); below 0 every unit refuses and the plan is infeasible. Within -62 to 62. Untuned. Default: 1">,
     Option<"forcePartKeyFault", "force-part-key-fault", "std::string", "\"\"", "Debug only, for tests of how a part-cache difference fails the search: 'kernel' or 'edge' leaves the key axis of highest index out of the key of every kernel's or every edge's core, so that a hit may be stale. It needs a comparison of cores with fresh reads, else it is an error: part-cache=check, which compares every hit, or part-cache=on or positional with a candidate log (set-distributed-logging), memory-check or check-parts, whose detail reads compare each record's cores. 'carries' keys the chunk carries the search caches (chunks=search) by the op alone, so that a carry from another placement is reused; it needs part-cache=check, which compares every cached carry with a fresh read, and chunks=search, else it is an error. Default: none">,
     Option<"forcePricingFault", "force-pricing-fault", "std::string", "\"\"", "Debug only, for tests of how a pricing fault fails the search. Under unit-plans=sparse: forces every comparison of one pricing check to disagree, as if the pricing were wrong: 'atom-key' (the derivers' atom ledgers, with atom-key=check also given) or 'sparse-reprice' (a unit's archived plan priced again against its archived price). A suffix '@start', '@candidate' or '@estimate' confines it to the start bindings' assignments, the candidates' parts or the gain estimates; a comparison made and memoized in an earlier phase is not made again, so a confined check reaches only the comparisons first made in its phase. A check that can never fire is an error: its plans or mode not given, or a phase the search's other options leave without unit prices ('@start' under binding-start=first-fit, '@estimate' without an opportunity destroy, a greedy or regret repair). Any fault fails the search. Default: empty (none)">,
-    Option<"chunks", "chunks", "std::string", "\"off\"", "Chunk runs at the stalls of a plan's rollout, where the device waits on a collective: the work beside it is split into chunks along a digit every item carries, so the collective's chunks overlap the work's. off: none. search: each plan's record binding is estimated once its binding walk ends, by the critical-path model with and without the runs proposed at its stalls (T_est = T_sim - (M(no runs) - M(runs))), and the plan ranks by that estimate; the walk compares bindings by their simulated times alone. winner: only the best plans at the end of the search propose runs; until finalists are judged it estimates nothing. Nothing is chunked on a mesh whose overlap is none or absent. Where plans are estimated with runs the memory account is built, for the bytes splits and joins copy. A run's items stay in one call instance. Main/info.json's lns.chunks counts the chunk price queries and their cache hits, with the chunk-price study under lns.chunks.prices, and lns.cpu_seconds.chunks gives chunking's CPU by part. Default: off">,
-    Option<"chunkFinalists", "chunk-finalists", "unsigned", "4", "The best plans judged with their chunk runs at the end of the search; read once finalists are judged. Must be positive. Untuned. Default: 4">,
+    Option<"chunks", "chunks", "std::string", "\"off\"", "Chunk runs at the stalls of a plan's rollout, where the device waits on a collective: the work beside it is split into chunks along a digit every item carries, so the collective's chunks overlap the work's. off: none. search: each plan's record binding is estimated once its binding walk ends, by the critical-path model with and without the runs proposed at its stalls (T_est = T_sim - (M(no runs) - M(runs))), and the plan ranks by that estimate; the walk compares bindings by their simulated times alone. winner: plans rank by their simulated times, and only the finalists propose runs. Under search and winner, the finalists (chunk-finalists) are judged once the search ends: runs proposed at every stall of the plan's rollout, pruned, then simulated in up to three rounds, each re-proposing at the stalls left, seeded with the round's runs; the answer is the finalist of least judged time, its runs written as distributed.chunk items when the mesh's overlap is emit (not under backend, whose program emits no chunk). A stall is served only when its recoverable time exceeds what the cheapest run there could cost. Nothing is chunked on a mesh whose overlap is none or absent. Where runs are proposed the memory account is built, for the bytes splits and joins copy. A run's items stay in one call instance. Main/info.json's lns.chunks counts the chunk price queries, their cache hits and the stalls found insignificant, with the chunk-price study under lns.chunks.prices, and lns.cpu_seconds.chunks gives chunking's CPU by part. Default: off">,
+    Option<"chunkFinalists", "chunk-finalists", "unsigned", "4", "The best plans by record judged with chunk runs at the end of the search, besides the best plan by simulated time when it isn't among them. Must be positive. Untuned. Default: 4">,
     Option<"runReach", "run-reach", "unsigned", "8", "The most kernel items a chunk run's candidate takes on one side of its collective, a safety bound on the walk. Must be positive. Default: 8">,
-    Option<"chunkEstimate", "chunk-estimate", "std::string", "\"model\"", "How chunk runs are estimated under chunks=search. model: the stall screen, then the model. check: every stall, with no screen; judging every rollout as finalists are judged comes with the finalists. Default: model">,
+    Option<"chunkEstimate", "chunk-estimate", "std::string", "\"model\"", "How chunk runs are estimated under chunks=search. model: the stall screen, then the model. check: every significant stall, with no coverage screen, and every estimate judged as finalists are, its gaps to the first round's and the judged time logged in Main/info.json's lns.chunks.check; plans still rank by the estimate. Default: model">,
     Option<"memoryPasses", "memory-passes", "unsigned", "12", "The most times the chunked model is taken when its memory passes run (on a machine whose links can fill its memory channel, memory-rho). Must be positive. Untuned. Default: 12">,
     Option<"memoryRho", "memory-rho", "double", "0.15", "The least rho, the share of the memory channel one link's transfer takes, at which the chunked model runs memory passes. Finite and non-negative. Untuned. Default: 0.15">,
     Option<"memoryDamping", "memory-damping", "double", "0.75", "The share of a memory pass's own memory shares mixed with the shares of the pass before it. In (0, 1]. Untuned. Default: 0.75">,
@@ -2149,6 +2149,22 @@ def PrintPlanDigitsPass
     `chunks: overlap none` instead; under `backend` a chunk's kernel time is
     the whole's share, with nothing queried.
 
+    With `chunks-judge` (which needs `chunks`), the runs the estimate kept are
+    judged as the plan search judges its finalists (lns::judgeRollout: pruned,
+    then simulated in rounds), and one more line ends the remark:
+
+        judged <t> rounds <n> pruned [<run> ...]
+
+    with the judged time (T_sim when no round beat it), the rounds simulated
+    and the kept runs pruned, numbered in the order they were kept.
+
+    With `chunks-write` (which needs `chunks`), the bound plan's decisions are
+    applied to the module and its runs written as `distributed.chunk` items
+    (lns::chunkWrites), as the plan search writes its winner: the judged runs
+    under `chunks-judge`, else those the estimate kept. Nothing is written
+    under `backend`. This is the one case in which the pass changes the
+    program.
+
     With `heuristics` (which needs a legal `plan` and a `binding`, else it is
     an error), the rollout's record gives the credit and blame of each sharded
     digit (lns::creditAndBlame), as the plan search's blamed destroy ranks
@@ -2331,6 +2347,14 @@ def PrintPlanDigitsPass
            "With `rollout`, also estimate the rollout with chunk runs at its "
            "stalls, as the plan search's chunks=search does, and report "
            "them.">,
+    Option<"chunksWrite", "chunks-write", "bool", "false",
+           "With `chunks`, also apply the bound plan's decisions and write its "
+           "runs as distributed.chunk items, as the plan search writes its "
+           "winner.">,
+    Option<"chunksJudge", "chunks-judge", "bool", "false",
+           "With `chunks`, also judge the runs the estimate kept, as the plan "
+           "search judges its finalists, and report the judged time and the "
+           "runs pruned.">,
     Option<"heuristics", "heuristics", "bool", "false",
            "Report the credit, blame and net score of each sharded digit of "
            "the bound plan of `plan` and `binding`, and each kernel step's "
@@ -2662,18 +2686,32 @@ def TestChunkRunsPass
     different names, a name being `<axis>@<stride>`, axes named freely; a
     run continues from one event into another that reads it where the
     first's written name is the second's read name. A malformed list, a
-    rollout the guard stops, `max-chunks` below 2, `run-reach` of 0 or a
-    `stall-coverage` outside [0, 1) is an error on the module. The program is
-    left unchanged.
+    rollout the guard stops, `max-chunks` below 2, `run-reach` of 0, a
+    `stall-coverage` outside [0, 1) or `judge` without `model` is an error on
+    the module. The program is left unchanged.
 
     With `screen`, the stalls are screened before planning
-    (lns::screenStalls: those off the critical path skipped, the rest served
-    largest E' first until those left sum below `stall-coverage` of the time),
-    and after the stalls, per stall in event order:
+    (lns::screenStalls: those off the critical path skipped, the rest taken
+    largest E' first until those left sum below `stall-coverage` of the time,
+    and each taken served when its E' exceeds what the cheapest run there
+    could cost, lns::leastRunCost), and after the stalls, per stall in event
+    order:
 
-      screen <op>: served | off critical | below coverage
+      screen <op>: served | insignificant | off critical | below coverage
 
-    Only the stalls served are planned. Without `screen` every stall is.
+    Only the stalls served are planned. Without `screen` every stall is, except
+    that under `model` the insignificant ones are not.
+
+    With `judge` (which needs `model`), the estimate's runs are judged by
+    simulating them in rounds (lns::judge, ChunkModel.h), and it reports:
+
+      judge pruned <digit>: [<event>:<count> ...]     (per run pruned)
+      round <r> time <t>                              (per round simulated)
+      round <r> run <j> <digit>: [<event>:<count> ...]
+      judged <t> runs <n>
+
+    `judged` is the fastest round's time, or the rollout's when no round beat
+    it, with that round's run count.
   }];
   let options = [
     Option<"maxChunks", "max-chunks", "unsigned", "8",
@@ -2700,6 +2738,9 @@ def TestChunkRunsPass
     Option<"stallCoverage", "stall-coverage", "double", "0.005",
            "With `screen`, the share of the time below which the stalls "
            "left are not served; in [0, 1)">,
+    Option<"judge", "judge", "bool", "false",
+           "With `model`, also judge the estimate's runs by simulating them "
+           "in rounds (lns::judge)">,
   ];
 }
 

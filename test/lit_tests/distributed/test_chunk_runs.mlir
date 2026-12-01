@@ -453,3 +453,32 @@ module @screen_coverage attributes {distributed.test_chunk_runs = "launch 1000; 
 // SCREEN-DAG: at o6:
 module @screen_no_count_cap attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 10000 carries a@1x8; event e1 uses x:1000 latency 1000 after p carries a@1x8; op o1 seconds 10000 after e1 carries a@1x8; event e2 uses x:1000 latency 1000 after o1 carries a@1x8; op o2 seconds 10000 after e2 carries a@1x8; event e3 uses x:1000 latency 1000 after o2 carries a@1x8; op o3 seconds 10000 after e3 carries a@1x8; event e4 uses x:1000 latency 1000 after o3 carries a@1x8; op o4 seconds 10000 after e4 carries a@1x8; event e5 uses x:1000 latency 1000 after o4 carries a@1x8; op o5 seconds 10000 after e5 carries a@1x8; event e6 uses x:1000 latency 1000 after o5 carries a@1x8; op o6 seconds 10000 after e6 carries a@1x8"} {
 }
+
+// -----
+
+// A stall is served only when its E' exceeds what the cheapest run there
+// could cost. o waits 2500 on e, above the stall threshold of 1000, but every
+// run there costs more: L is 1000, and in 2 chunks p adds 2 c(2) - c1 =
+// 4285.7 (c1 10000, c_8 5000) and o adds 20000 (c1 100000, c_8 30000), so the
+// least, a producer-side run with no split or join, costs 5285.7.
+// SCREEN-LABEL: chunk runs @screen_insignificant_stall
+// SCREEN: stall o on e: E 2500 alone 2500{{$}}
+// SCREEN: screen o: insignificant{{$}}
+// SCREEN-NOT: candidate at o
+// SCREEN-NOT: run 0
+// SCREEN: queries
+module @screen_insignificant_stall attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 10000 chunk 5000 carries a@1x8; event e uses x:1500 latency 1000 after p carries a@1x8; op o seconds 100000 chunk 30000 after e carries a@1x8"} {
+}
+
+// -----
+
+// A stall is the wait the simulation measures, which can be less than the
+// collective's time: e moves for 81000, but q, which doesn't read it, runs for
+// 80500 meanwhile, so o starts 500 after q, below the threshold, and no stall
+// is found.
+// CHECK-LABEL: chunk runs @hidden_collective_not_stall
+// CHECK: time 191000{{$}}
+// CHECK-NOT: stall o
+// CHECK: queries 0{{$}}
+module @hidden_collective_not_stall attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 10000 carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op q seconds 80500 carries a@1x8; op o seconds 100000 after e,q carries a@1x8"} {
+}

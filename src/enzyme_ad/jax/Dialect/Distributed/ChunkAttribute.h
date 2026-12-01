@@ -83,6 +83,12 @@ InFlightDiagnostic emitChunkError(Operation *op);
 // The attribute of `item` on a kernel or an Await.
 DictionaryAttr buildChunkAttribute(MLIRContext *context, const ChunkItem &item);
 
+// The attribute of a derivation unit whose plan terms `items` chunks, each
+// item with the index of its term, in the order given.
+ArrayAttr
+buildUnitChunkAttribute(MLIRContext *context,
+                        ArrayRef<std::pair<int64_t, ChunkItem>> items);
+
 } // namespace mlir::enzyme::distributed
 
 #endif // ENZYME_AD_JAX_DIALECT_DISTRIBUTED_CHUNK_ATTRIBUTE_H

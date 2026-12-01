@@ -49,12 +49,28 @@ std::optional<std::string> digitRejection(const TensorAssignment &output,
        << " doesn't divide";
     return reason;
   }
-  if (!fitsChunkAxis(mesh, extent)) {
-    os << "has extent " << extent
-       << ", too large for a chunk axis on the mesh's devices";
+  if (!fitsChunkAxis(mesh, item.count())) {
+    os << "in " << item.count()
+       << " chunks needs a chunk axis too large for the mesh's devices";
     return reason;
   }
   return std::nullopt;
+}
+
+// Why the base case of `entry`, the kind of the term `op` at `assignment`,
+// doesn't admit `chunk`'s major part in `count` chunks on a chunk axis of
+// `mesh`, or none when it does. termChunkAt tests the chunk whole; the item
+// holds only its major part.
+std::optional<std::string>
+countRejection(const GrammarKindEntry &entry, Operation *op,
+               const TermAssignment &assignment, PhysicalMeshOp mesh,
+               const TermChunk &chunk, int64_t count) {
+  if (!entry.admits ||
+      entry.admits(op, chunkTermAssignmentAt(assignment, chunk, count,
+                                             getPhysicalAxes(mesh).size())))
+    return std::nullopt;
+  return "its base case doesn't admit the chunk's major part in " +
+         std::to_string(count) + " chunks";
 }
 
 // Why a collective from layout `input` to layout `output` doesn't leave the
@@ -81,9 +97,8 @@ std::optional<std::string> ordinaryKernelRejection(const KernelReading &reading,
   if (!factor)
     return std::string("the digit is the dimension's remainder, which no "
                        "slot of the kernel holds");
-  int64_t extent = reading.slots[factor->slot][factor->factor].extent;
   FailureOr<OwningOpRef<PhysicalMeshOp>> chunkMesh =
-      withChunkAxis(mesh, extent);
+      withChunkAxis(mesh, item.count());
   assert(succeeded(chunkMesh) && "digitRejection checks the device bound");
   return lns::kernelChunkRejection(
       reading,
@@ -118,7 +133,12 @@ std::optional<std::string> termKernelRejection(const KernelReading &reading,
   std::variant<TermChunk, std::string> chunk =
       lns::termChunkAt(*entry, term, term.getRoles(), term.getParamsAttr(),
                        *assignment, mesh, *termPlace);
-  if (auto *rejection = std::get_if<std::string>(&chunk))
+  std::optional<std::string> rejection =
+      std::holds_alternative<std::string>(chunk)
+          ? std::get<std::string>(chunk)
+          : countRejection(*entry, term, *assignment, mesh,
+                           std::get<TermChunk>(chunk), item.count());
+  if (rejection)
     return "`" + term.getKind().str() + "`: " + *rejection;
   return std::nullopt;
 }
@@ -216,12 +236,16 @@ LogicalResult verifyUnitChunkItem(DistributedKernelOp unit,
                                     assignment.outputs.front(), item.place);
   } else {
     GrammarTermOp planTerm = plan.terms[term];
+    const GrammarKindEntry &entry =
+        *getGrammarRegistry(unit.getContext()).lookup(kind);
     std::variant<TermChunk, std::string> chunk = lns::termChunkAt(
-        *getGrammarRegistry(unit.getContext()).lookup(kind), planTerm,
-        planTerm.getRoles(), planTerm.getParamsAttr(), assignment, *mesh,
-        item.place);
+        entry, planTerm, planTerm.getRoles(), planTerm.getParamsAttr(),
+        assignment, *mesh, item.place);
     if (auto *reason = std::get_if<std::string>(&chunk))
       rejection = *reason;
+    else
+      rejection = countRejection(entry, planTerm, assignment, *mesh,
+                                 std::get<TermChunk>(chunk), item.count());
   }
   if (rejection)
     return emitTermError() << "the `" << kind

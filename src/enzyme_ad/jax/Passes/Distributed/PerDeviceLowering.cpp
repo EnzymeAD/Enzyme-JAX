@@ -2394,7 +2394,7 @@ private:
   //   sharding must list the digit's slot, for its places to be followed.
 
   // A chunk mesh of `count` for an item on `mesh`. verifyChunkItem checked the
-  // device bound at the digit's extent, which the count divides.
+  // device bound at the count.
   static std::shared_ptr<OwningOpRef<PhysicalMeshOp>>
   buildChunkMesh(PhysicalMeshOp mesh, int64_t count) {
     FailureOr<OwningOpRef<PhysicalMeshOp>> chunkMesh =

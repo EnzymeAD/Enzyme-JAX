@@ -191,6 +191,19 @@ DictionaryAttr buildChunkAttribute(MLIRContext *context,
   });
 }
 
+ArrayAttr
+buildUnitChunkAttribute(MLIRContext *context,
+                        ArrayRef<std::pair<int64_t, ChunkItem>> items) {
+  Builder builder(context);
+  SmallVector<Attribute> entries;
+  for (const auto &[term, item] : items) {
+    NamedAttrList fields(buildChunkAttribute(context, item));
+    fields.set(kTermField, builder.getI64IntegerAttr(term));
+    entries.push_back(fields.getDictionary(context));
+  }
+  return builder.getArrayAttr(entries);
+}
+
 InFlightDiagnostic emitChunkError(Operation *op) {
   return op->emitError() << "'" << kChunkAttrName << "': ";
 }

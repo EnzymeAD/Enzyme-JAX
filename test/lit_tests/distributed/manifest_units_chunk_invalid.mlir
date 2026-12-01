@@ -162,8 +162,8 @@ module {
 
 // -----
 
-// negative_device_bound: on a mesh of 2^30 devices, a chunk axis at the
-// digit's extent of 8 would number more devices than a mesh may.
+// negative_device_bound: on a mesh of 2^30 devices, a chunk axis of the
+// item's 2 chunks would number more devices than a mesh may.
 module {
   distributed.PhysicalMesh @mesh2 device_target "cpu" axes [!distributed.physical_comm_axis<1073741824, 1>]
   func.func @negative_device_bound(%x: tensor<1x1xf32>) -> tensor<1x1xf32> {
@@ -175,7 +175,34 @@ module {
     %l1 = distributed.DeviceLocalAxis 8 : <8>
     %g1 = axis.factor %l1 : !distributed.device_local_axis<8><8, 1>
     %s1 = axis.product (%g1 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
-  // expected-error@+1 {{'distributed.chunk': digit 0 of dimension 1 of the first output has extent 8, too large for a chunk axis on the mesh's devices}}
+  // expected-error@+1 {{'distributed.chunk': digit 0 of dimension 1 of the first output in 2 chunks needs a chunk axis too large for the mesh's devices}}
+    %y = distributed.DistributedKernel (%x : tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+      -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+      axes (%s0 : !axis.factor_group<4>, %s1 : !axis.factor_group<8>) {
+    ^bb0(%arg: tensor<4x8xf32>):
+      %r = stablehlo.negate %arg {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>} : tensor<4x8xf32>
+      distributed.DistributedYield (%r : tensor<4x8xf32>)
+    } {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 2>, stage = 0, position = 0}}
+    return %y : tensor<1x1xf32>
+  }
+}
+
+// -----
+
+// ok_device_bound_at_count: on a mesh of 2^28 devices, a chunk axis at the
+// digit's extent of 8 would number more devices than a mesh may, but one of
+// the item's 2 chunks fits: the item is checked at its count.
+module {
+  distributed.PhysicalMesh @mesh2 device_target "cpu" axes [!distributed.physical_comm_axis<268435456, 1>]
+  func.func @ok_device_bound_at_count(%x: tensor<1x1xf32>) -> tensor<1x1xf32> {
+    %mesh = distributed.GetPhysicalMeshAxes @mesh2 : !distributed.physical_comm_axis<268435456, 1>
+    %f0 = axis.factor %mesh : !distributed.physical_comm_axis<268435456, 1><2, 1>
+    %l0 = distributed.DeviceLocalAxis 2 : <2>
+    %g0 = axis.factor %l0 : !distributed.device_local_axis<2><2, 1>
+    %s0 = axis.product (%f0 : !axis.axis_factor<!distributed.physical_comm_axis<268435456, 1>, 2, 1>, %g0 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+    %l1 = distributed.DeviceLocalAxis 8 : <8>
+    %g1 = axis.factor %l1 : !distributed.device_local_axis<8><8, 1>
+    %s1 = axis.product (%g1 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
     %y = distributed.DistributedKernel (%x : tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
       -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
       axes (%s0 : !axis.factor_group<4>, %s1 : !axis.factor_group<8>) {

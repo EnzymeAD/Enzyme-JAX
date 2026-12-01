@@ -1,4 +1,5 @@
 // RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs=model=true 2>&1 >/dev/null | FileCheck %s
+// RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs="model=true judge=true memory-passes=1" 2>&1 >/dev/null | FileCheck %s --check-prefix=JUDGE
 
 // The estimate of a plan's time with chunk runs (ChunkModel.h): the
 // critical-path model with and without the runs, M(runs) and M(no runs),
@@ -180,4 +181,70 @@ module @memory_passes_lockstep attributes {distributed.test_chunk_runs = "launch
 // CHECK: model passes read 7 without {{\[([0-9.e+]+ ){6}[0-9.e+]+\]}} with {{\[([0-9.e+]+ ){6}[0-9.e+]+\]$}}
 // CHECK: dropped run 0
 module @memory_passes_retake_lockstep attributes {distributed.test_chunk_runs = "launch 6000; memory 3000 factor 2; link x 1500 in-flight 2; link y 1 in-flight 2; op p seconds 10000; event e uses x:600000000 latency 6000 after p carries a@1x8; op w seconds 200000 bytes 600000000; op o seconds 400000 after e carries a@1x8; op q seconds 100000 chunk 35000 carries b@1x8; event f uses y:80000 latency 6000 after q carries b@1x8; op r seconds 10000 after f; op z seconds 1 after o,r"} {
+}
+
+// -----
+
+// Judging (the JUDGE run, with the plain model) re-proposes in rounds,
+// seeded with the round before. In the rollout o1 stalls on e1, and its run
+// moves the work after o1 earlier, so q's collective f is released while c
+// still holds link y: in round 1's simulation o2 stalls on f, after the chunks
+// of o1. Round 2 keeps round 1's run, adds one at o2 on the plan's own
+// events, and every item stays within 8 chunks.
+// JUDGE-LABEL: chunk runs @rounds_keep_cap
+// JUDGE: round 1 time [[ROUND1:[0-9.e+]+]]{{$}}
+// JUDGE: round 1 run 0 a@1x8: [p1:{{[248]}} e1:{{[248]}} o1:{{[248]}}]{{$}}
+// JUDGE: round 2 time {{[0-9.e+]+}}{{$}}
+// JUDGE: round 2 run 0 a@1x8: [p1:{{[248]}} e1:{{[248]}} o1:{{[248]}}]{{$}}
+// JUDGE: round 2 run 1 a@1x8: [f:{{[248]}} o2:{{[248]}}]{{$}}
+// JUDGE: judged {{[0-9.e+]+}} runs 2{{$}}
+module @rounds_keep_cap attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; op p0 seconds 1000 carries a@1x8; event c uses y:180000 latency 1000 after p0 carries a@1x8; op p1 seconds 10000 carries a@1x8; event e1 uses x:80000 latency 1000 after p1 carries a@1x8; op o1 seconds 100000 after e1 carries a@1x8; op q seconds 20000 after o1 carries a@1x8; event f uses y:30000 latency 1000 after q carries a@1x8; op r seconds 31000 carries a@1x8; op o2 seconds 50000 after f carries a@1x8; op z seconds 1000 after c,o2"} {
+}
+
+// -----
+
+// No round beats the rollout: judging falls back to it. Memory is shared as
+// in @memory_passes_fast_link, and c, which w releases, ends 4000 after o. The
+// plain model shares nothing, sees o wait 200000 on e and c end early, and
+// keeps the run; in the simulation the run moves o earlier, but c sets the
+// time, so round 1 is no faster.
+// JUDGE-LABEL: chunk runs @judge_falls_back
+// JUDGE: time [[TSIM:[0-9.e+]+]]{{$}}
+// JUDGE: run 0 a@1x8: [e:{{[248]}} o:{{[248]}}]{{$}}
+// JUDGE: estimate {{[0-9.e+]+}}{{$}}
+// JUDGE: round 1 time [[TSIM]]{{$}}
+// JUDGE-NOT: round 2
+// JUDGE: judged [[TSIM]] runs 0{{$}}
+module @judge_falls_back attributes {distributed.test_chunk_runs = "launch 6000; memory 3000 factor 2; link x 1500 in-flight 2; link y 100 in-flight 2; op p seconds 10000; event e uses x:600000000 latency 6000 after p carries a@1x8; op w seconds 200000 bytes 600000000; event c uses y:41000000 latency 6000 after w; op o seconds 400000 after e carries a@1x8; op z seconds 1 after o,c"} {
+}
+
+// -----
+
+// A run whose removal raises M(runs) by less than its least gain is pruned before the
+// rounds. Both stalls get a run that moves their operator earlier, but z
+// waits on c past o2 either way, so only the run at o1 moves the time. The
+// pruned run's stall is back in round 1's times, and round 2 adds it again,
+// but that round is no faster, so round 1's runs are judged.
+// JUDGE-LABEL: chunk runs @judge_prunes
+// JUDGE: judge pruned a@1x8: [q:8 e2:8 o2:8]{{$}}
+// JUDGE: round 1 time [[ROUND1:[0-9.e+]+]]{{$}}
+// JUDGE: round 1 run 0 a@1x8: [p:8 e1:8 o1:8]{{$}}
+// JUDGE: judged [[ROUND1]] runs 1{{$}}
+module @judge_prunes attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; link w 1 in-flight 2; op p0 seconds 1000; event c uses w:223000 latency 6000 after p0; op q seconds 10000 carries a@1x8; event e2 uses y:80000 latency 1000 after q carries a@1x8; op o2 seconds 100000 after e2 carries a@1x8; op z seconds 1000 after o2,c; op p seconds 10000 carries a@1x8; event e1 uses x:80000 latency 1000 after p carries a@1x8; op o1 seconds 100000 after e1 carries a@1x8"} {
+}
+
+// -----
+
+// Two runs that recover the same time: each moves the chain's end 78750
+// earlier, but z also waits on c, which ends 1000 before z could start with
+// either run. Removing either one alone raises M(runs) by nothing, so pruning
+// takes them one at a time: the first goes, and the second, now needed,
+// stays.
+// JUDGE-LABEL: chunk runs @judge_prunes_one_of_redundant
+// JUDGE: time [[TSIM:[0-9.e+]+]]{{$}}
+// JUDGE: judge pruned a@1x8:
+// JUDGE-NOT: judge pruned
+// JUDGE: round 1 time [[ROUND1:[0-9.e+]+]]{{$}}
+// JUDGE: judged [[ROUND1]] runs 1{{$}}
+module @judge_prunes_one_of_redundant attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; link w 1 in-flight 2; op p0 seconds 1000; event c uses w:338000 latency 6000 after p0; op q seconds 10000 carries a@1x8; event e2 uses y:80000 latency 1000 after q carries a@1x8; op o2 seconds 100000 after e2 carries a@1x8; op p seconds 10000 carries a@1x8; event e1 uses x:80000 latency 1000 after p carries a@1x8; op o1 seconds 100000 after e1 carries a@1x8; op z seconds 1000 after o1,c"} {
 }

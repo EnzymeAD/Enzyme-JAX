@@ -3,12 +3,15 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/Debug.h"
 
 #include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <limits>
 #include <variant>
+
+#define DEBUG_TYPE "chunk-model"
 
 namespace mlir::enzyme::distributed::lns {
 
@@ -155,6 +158,44 @@ SmallVector<bool> realizedRuns(const EventList &events, const RunPlan &plan,
   return realized;
 }
 
+// Adds the process time from its construction to its destruction to
+// `total`, less the chunk queries `cpu` counted meanwhile, which are their
+// own part.
+class QueryFreeTimer {
+public:
+  QueryFreeTimer(double &total, const ChunkCounters::Cpu &cpu)
+      : total(total), cpu(cpu), start(processSeconds()),
+        queriesBefore(cpu.queries) {}
+  ~QueryFreeTimer() {
+    total += processSeconds() - start - (cpu.queries - queriesBefore);
+  }
+
+private:
+  double &total;
+  const ChunkCounters::Cpu &cpu;
+  double start;
+  double queriesBefore;
+};
+
+// screenStalls of `stalls`, with each stall's least cost read from `prices`.
+ScreenedStalls screenSignificant(const EventList &events,
+                                 ArrayRef<Stall> stalls, double plainTime,
+                                 std::optional<double> coverage,
+                                 ChunkPrices &prices, const Machine &machine,
+                                 const ChunkRolloutOptions &options) {
+  return screenStalls(stalls, plainTime, coverage, [&](const Stall &stall) {
+    return leastRunCost(events, stall, prices, machine, options.runs,
+                        options.sections);
+  });
+}
+
+bool sameRuns(ArrayRef<ChunkRun> one, ArrayRef<ChunkRun> other) {
+  return llvm::equal(one, other,
+                     [](const ChunkRun &run, const ChunkRun &another) {
+                       return run.sameItems(another);
+                     });
+}
+
 } // namespace
 
 void ChunkStudy::addPair(unsigned counts, bool cached, bool refused,
@@ -273,23 +314,24 @@ ChunkedRollout estimateChunks(const EventList &events,
   ChunkedRollout result;
   result.record = simulated;
 
+  // The screen and planning ask for chunk prices, whose queries are their own
+  // part.
   FrozenTimes times;
   {
-    CpuTimer timer(cpu.stalls);
+    QueryFreeTimer timer(cpu.stalls, cpu);
     times = frozenTimes(simulated, events.events.size());
     result.stalls = findStalls(events, times, machine);
-    if (options.stallCoverage)
-      result.screen =
-          screenStalls(result.stalls, simulated.time, *options.stallCoverage);
+    result.screen =
+        screenSignificant(events, result.stalls, simulated.time,
+                          options.stallCoverage, prices, machine, options);
   }
+  if (counters)
+    counters->insignificantStalls +=
+        result.screen.count(ScreenedStalls::Outcome::Insignificant);
   {
-    // Planning asks for chunk prices, whose queries are their own part.
-    double queriesBefore = cpu.queries;
-    double start = processSeconds();
-    result.plan = planRuns(
-        events, times, result.screen ? result.screen->served : result.stalls,
-        prices, machine, options.runs, options.sections, options.memory);
-    cpu.choice += processSeconds() - start - (cpu.queries - queriesBefore);
+    QueryFreeTimer timer(cpu.choice, cpu);
+    result.plan = planRuns(events, times, result.screen.served, prices, machine,
+                           options.runs, options.sections, options.memory);
   }
 
   CpuTimer timer(cpu.model);
@@ -351,6 +393,104 @@ chunkedRollout(const EventList &events, const Machine &machine,
   }
   return estimateChunks(events, *record, machine, prices, options, counters,
                         study);
+}
+
+SmallVector<bool> pruneRuns(const EventList &events, ArrayRef<ChunkRun> runs,
+                            ChunkPrices &prices, const Machine &machine,
+                            const ChunkModelOptions &options) {
+  SmallVector<bool> pruned(runs.size(), false);
+  auto keptRuns = [&](std::optional<unsigned> without) {
+    SmallVector<ChunkRun, 0> kept;
+    for (auto [index, run] : llvm::enumerate(runs))
+      if (!pruned[index] && index != without)
+        kept.push_back(run);
+    return kept;
+  };
+  while (true) {
+    MemoryPasses all(events, keptRuns(std::nullopt), prices, machine, options);
+    // The kept run whose removal raises M(runs) least, among those it raises
+    // by less than their least gain.
+    std::optional<std::pair<double, unsigned>> least;
+    for (unsigned index = 0; index < runs.size(); ++index) {
+      if (pruned[index])
+        continue;
+      MemoryPasses without(events, keptRuns(index), prices, machine, options);
+      unsigned passes = settleTogether(all, without);
+      double rise = without.model().passTimes[passes - 1] -
+                    all.model().passTimes[passes - 1];
+      if (rise < runs[index].leastGain && (!least || rise < least->first))
+        least = {rise, index};
+    }
+    if (!least)
+      return pruned;
+    pruned[least->second] = true;
+  }
+}
+
+FailureOr<JudgedRuns> judge(const EventList &events,
+                            const CostRecord &simulated,
+                            ArrayRef<ChunkRun> proposed, const Machine &machine,
+                            ChunkPrices &prices,
+                            const ChunkRolloutOptions &options,
+                            function_ref<InFlightDiagnostic()> emitError,
+                            ChunkCounters *counters, WritableRuns writable) {
+  assert(!simulated.infeasible && simulated.runs.empty() &&
+         "runs are judged against a plain, feasible rollout");
+  ChunkCounters unused;
+  ChunkCounters &counted = counters ? *counters : unused;
+  QueryFreeTimer timer(counted.cpu.judge, counted.cpu);
+  unsigned eventCount = events.events.size();
+
+  auto keep = [&](ArrayRef<ChunkRun> runs) {
+    return writable ? writable(runs) : SmallVector<ChunkRun, 0>(runs);
+  };
+  JudgedRuns judged;
+  judged.time = simulated.time;
+  SmallVector<ChunkRun, 0> kept = keep(proposed);
+  judged.pruned = pruneRuns(events, kept, prices, machine, options.model);
+  SmallVector<ChunkRun, 0> current;
+  for (auto [run, pruned] : llvm::zip_equal(kept, judged.pruned))
+    if (!pruned)
+      current.push_back(run);
+
+  for (unsigned round = 0; round < kJudgeRounds && !current.empty(); ++round) {
+    ExpandedList expanded = expand(events, current, prices, machine);
+    FailureOr<CostRecord> record = rollout(expanded.events, machine, emitError,
+                                           options.momentsPerActivity);
+    if (failed(record))
+      return failure();
+    judged.rounds.push_back({current, record->time});
+    if (record->time >= judged.time)
+      break;
+    judged.time = record->time;
+    judged.runs = current;
+    if (round + 1 == kJudgeRounds)
+      break;
+
+    FrozenTimes times = collapseTimes(expanded, *record, eventCount);
+    SmallVector<Stall> stalls = findStalls(events, times, machine);
+    ScreenedStalls screened = screenSignificant(
+        events, stalls, record->time, std::nullopt, prices, machine, options);
+    counted.insignificantStalls +=
+        screened.count(ScreenedStalls::Outcome::Insignificant);
+    RunPlan next =
+        planRuns(events, times, screened.served, prices, machine, options.runs,
+                 options.sections, options.memory, current);
+    LLVM_DEBUG({
+      llvm::dbgs() << "judge round " << round + 1 << ": time " << record->time
+                   << ", runs next " << next.runs.size() << "; stalls";
+      for (const StallPlan &served : next.stalls)
+        llvm::dbgs() << " " << served.stall.op << " on " << served.stall.input
+                     << " E' " << served.stall.recoverable << " ("
+                     << (served.run ? "run" : "no run") << ")";
+      llvm::dbgs() << "\n";
+    });
+    SmallVector<ChunkRun, 0> nextRuns = keep(next.runs);
+    if (sameRuns(nextRuns, current))
+      break;
+    current = std::move(nextRuns);
+  }
+  return judged;
 }
 
 } // namespace mlir::enzyme::distributed::lns

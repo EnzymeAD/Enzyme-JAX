@@ -506,7 +506,8 @@ struct DistributedSearchStrategiesPass
 
     if (dumpBest) {
       // Under unit-plans=sparse, the lowering reads the plans the search kept
-      // for its answer.
+      // for its answer. The clone takes only the decisions: the
+      // answer's chunk run items name the original module's ops.
       UnitLoweringOptions units{unitPlans, unitBudgetDoublings};
       bool pipelineOk;
       OwningOpRef<ModuleOp> clonedModule =
@@ -528,7 +529,8 @@ struct DistributedSearchStrategiesPass
 
     OpPassManager applyPm(ModuleOp::getOperationName());
     applyPm.addPass(createApplyDecisionsInPlacePass(
-        std::move(winner->decisions), std::move(winner->keepAlive)));
+        std::move(winner->decisions), std::move(winner->keepAlive),
+        std::move(winner->chunkWrites), winner->maxChunks));
     if (failed(runPipeline(applyPm, moduleOp)))
       return signalPassFailure();
     // The winner's own lowering writes its IR checkpoints under its uid.

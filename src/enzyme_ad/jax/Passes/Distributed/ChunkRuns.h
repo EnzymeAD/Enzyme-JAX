@@ -51,6 +51,17 @@ struct FrozenTimes {
 // The times of `record`, a rollout of a list of `eventCount` events.
 FrozenTimes frozenTimes(const CostRecord &record, unsigned eventCount);
 
+struct ExpandedList;
+
+// The times of the `originalCount` events `expanded` was expanded from, read
+// from `record`, its rollout: an event in chunks starts with its first chunk
+// and finishes with its last, or with its join when its tile is joined. An
+// event is critical when it, one of its chunks or its join is. Stalls read
+// from these times are on the list's own events, so runs proposed at them
+// chunk no sub-event.
+FrozenTimes collapseTimes(const ExpandedList &expanded,
+                          const CostRecord &record, unsigned originalCount);
+
 // An operator that waited on a collective after the operator before it
 // finished at t0.
 struct Stall {
@@ -88,26 +99,35 @@ llvm::SmallVector<Stall> findStalls(const EventList &events,
                                     const FrozenTimes &times,
                                     const Machine &machine);
 
-// Which stalls a search serves, cheapest cut first:
+// Which stalls are served. Every stall must be significant: its E' must
+// exceed `leastCost` of it (leastRunCost), what the cheapest run there could
+// cost, since no run recovers more than its E'. With a `coverage`, as in a
+// search, two cuts come first, cheapest first:
 // - a stall whose collective, and co-stall that can join a run, are off the
 //   simulation's critical path is skipped: a later operator waits on something
 //   a run there doesn't move, and absorbs the gain;
-// - the rest are served largest E' first, until the stalls left sum to less
-//   than `coverage` of `plainTime`, the simulated time. No run recovers more
-//   than its E', so the estimate loses at most that share of the time.
+// - the rest are taken largest E' first, until the stalls left sum to less
+//   than `coverage` of `plainTime`, the simulated time, so the estimate loses
+//   at most that share of the time. Significance is tested only on the
+//   stalls taken, which planning would price anyway.
 // No count caps the stalls served: one large stall is served however many
 // small ones follow it, and many large ones are all served.
 struct ScreenedStalls {
-  enum class Outcome { Served, OffCritical, BelowCoverage };
+  enum class Outcome { Served, Insignificant, OffCritical, BelowCoverage };
   // The stalls served, largest E' first, ties in event order.
   llvm::SmallVector<Stall> served;
   // Per stall screened, in its order.
   llvm::SmallVector<Outcome> outcomes;
-};
-ScreenedStalls screenStalls(llvm::ArrayRef<Stall> stalls, double plainTime,
-                            double coverage);
 
-// "served", "off critical" or "below coverage", as the debug passes print it.
+  unsigned count(Outcome outcome) const;
+};
+ScreenedStalls
+screenStalls(llvm::ArrayRef<Stall> stalls, double plainTime,
+             std::optional<double> coverage,
+             llvm::function_ref<double(const Stall &)> leastCost);
+
+// "served", "insignificant", "off critical" or "below coverage", as the debug
+// passes print it.
 llvm::StringRef describeOutcome(ScreenedStalls::Outcome outcome);
 
 // L: the summed latencies of the collective chain ending at the
@@ -138,6 +158,30 @@ public:
   // The bytes of the tile the event writes: what a split or join of it copies.
   virtual double outputBytes(unsigned event) = 0;
 };
+
+struct ChunkRunOptions;
+
+// The least any run at `stall` could cost, which its gain must exceed: L, the
+// stalled chain's latency, which a run's `g` must reach, plus the device
+// overhead of the smallest run of each shape there, in 2 chunks, the least
+// over the shapes and the chain's digits:
+// - producer only: the supplier's chunks beyond its whole price, and the join
+//   of the collective's output, which the operator reads whole;
+// - consumer only: the operator's chunks beyond its whole price, and the
+//   split of the supplier's output, which the collective reads in chunks;
+// - two-sided: both kernels' chunks beyond their whole prices, with no split
+//   or join forced.
+// A shape counts only where planning could start it (the kernel carries the
+// digit at its largest count, has a price and is in the operator's section).
+// The overhead is taken as 0 when it is negative or no shape counts. Items
+// deeper in a run add their own overhead, so a longer run costs more, as long
+// as no chord there has a negative width. Claims by other runs are ignored,
+// which only lowers the bound. Reads chunk prices for the two kernels, as
+// planning does for every candidate.
+double leastRunCost(const EventList &events, const Stall &stall,
+                    ChunkPrices &prices, const Machine &machine,
+                    const ChunkRunOptions &options,
+                    llvm::ArrayRef<unsigned> sections = {});
 
 // The chunk counts a run of `digit` may take (chunkCounts of its extent); the
 // last is the largest count, at which c_K is read.
@@ -251,6 +295,9 @@ struct ChunkRun {
   llvm::SmallVector<unsigned> extents;
   // The largest count the digit allows, at which c_K is read.
   unsigned largest;
+  // The least L (chainLatency) among the stalls the run serves: the least
+  // gain it must make to stay (pruneRuns).
+  double leastGain = 0;
   struct Item {
     unsigned event;
     // The carried digit of the event the run uses.
@@ -280,6 +327,9 @@ struct ChunkRun {
   llvm::SmallVector<Join> joins;
 
   const Item *find(unsigned event) const;
+  // Whether `other` has the same items, each using the same digit and
+  // holding as many chunk digits.
+  bool sameItems(const ChunkRun &other) const;
 };
 
 // What happened at one stall.
@@ -371,11 +421,16 @@ struct HeldMemory {
 // digit of that item merges with them, a shared item taking the larger count,
 // so no merge exceeds maxChunks. Asserts that every event is an item of at most
 // one run and every count is at most maxChunks.
+//
+// Seeding. The runs of `seed` (on `events`, as an earlier planning left
+// them) are there before the first stall: they claim their items, and a
+// candidate sharing an item with one merges into it as above. Every seeded
+// item stays in the result, so planning only adds to the seed.
 RunPlan planRuns(const EventList &events, const FrozenTimes &times,
                  llvm::ArrayRef<Stall> stalls, ChunkPrices &prices,
                  const Machine &machine, const ChunkRunOptions &options,
-                 llvm::ArrayRef<unsigned> sections = {},
-                 HeldMemory memory = {});
+                 llvm::ArrayRef<unsigned> sections = {}, HeldMemory memory = {},
+                 llvm::ArrayRef<ChunkRun> seed = {});
 
 // `events` with each run's items replaced by their chunks:
 // - a kernel item by `count` kernel events at the chord price and touched
