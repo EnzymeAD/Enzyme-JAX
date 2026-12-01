@@ -61,11 +61,16 @@ Machine Machine::build(PhysicalMeshOp mesh, const DigitProgram &program,
   if (!machine.capacity)
     if (std::optional<uint64_t> capacity = mesh.getDeviceMemoryCapacity())
       machine.capacity = capacity;
-  // The mesh's verifier admits only these.
-  machine.overlap = llvm::StringSwitch<Overlap>(mesh.getOverlap().value_or(""))
-                        .Case("emit", Overlap::Emit)
+  // An absent overlap is emit: every backend we target overlaps independent
+  // work but doesn't stream a collective's dependent tiles by itself, so
+  // chunking supplies the overlap.
+  llvm::StringRef overlap = mesh.getOverlap().value_or("emit");
+  assert((overlap == "none" || overlap == "emit" || overlap == "backend") &&
+         "the mesh's verifier admits only none, emit and backend");
+  machine.overlap = llvm::StringSwitch<Overlap>(overlap)
+                        .Case("none", Overlap::None)
                         .Case("backend", Overlap::Backend)
-                        .Default(Overlap::None);
+                        .Default(Overlap::Emit);
   return machine;
 }
 

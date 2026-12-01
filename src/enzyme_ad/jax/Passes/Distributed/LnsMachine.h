@@ -91,7 +91,8 @@ struct Machine {
   // Bytes one device holds: MachineOptions::capacity, else the mesh's
   // device_memory_capacity; unset when neither gives one.
   std::optional<uint64_t> capacity;
-  // The mesh's overlap, None when it gives none.
+  // The mesh's overlap; build reads an absent one as Emit. A Machine filled in
+  // by hand keeps None.
   Overlap overlap = Overlap::None;
 
   // `program` is DigitProgram::build's for the module holding `mesh`.

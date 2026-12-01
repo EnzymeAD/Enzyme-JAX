@@ -49,7 +49,7 @@ def PhysicalMeshOp
         `emit`: it overlaps what the program emits as chunks, so the search
         prices and writes chunk runs. `backend`: it streams by itself, so the
         search prices runs as its model of that streaming and writes none.
-        Absent means `none`.
+        Absent means `emit`.
   }];
   let arguments = (ins SymbolNameAttr : $sym_name, StrAttr : $device_target,
                      ArrayAttr : $axes, // array of physical axis types.
