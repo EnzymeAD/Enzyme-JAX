@@ -19,10 +19,28 @@
 
 namespace mlir::enzyme::distributed {
 
+// A term input laid out along the data: its dimension i lies along the
+// data's dimension dataDimensions[i], with the same extent. The term gives
+// it the data's axes on those dimensions, in the data's order.
+struct AlignedInput {
+  Value value;
+  SmallVector<int64_t> dataDimensions;
+};
+
+// A result of the replaced op that is nonzero for each element of the
+// output's dimensions other than `reducedDimensions` where the output holds
+// a value that isn't finite along those. The term has no such output; the
+// import computes it from the term's output when the result is used.
+struct NonFiniteStatus {
+  unsigned result;
+  SmallVector<int64_t> reducedDimensions;
+};
+
 // A term to build in place of an op: `kind` applied to `data`, whose
 // dimensions `ownDimensions` are the kind's own, in the kind's order, and
-// whose other dimensions are batch. A stencil also has its `kernel`, which
-// is already laid out as the kind spells it.
+// whose other dimensions are batch. Its inputs are the data, then the
+// `aligned` inputs. A stencil also has its `kernel`, which is already laid
+// out as the kind spells it. The term's output replaces the op's result 0.
 struct TermRequest {
   StringRef kind;
   Value data;
@@ -32,6 +50,8 @@ struct TermRequest {
   // A scan from the back: the term's data and output are reversed along the
   // scanned dimension.
   bool reverse = false;
+  SmallVector<AlignedInput> aligned;
+  std::optional<NonFiniteStatus> status;
 };
 
 // Whether an op is taken as a term, or declined with the condition it fails.

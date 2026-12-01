@@ -1,5 +1,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/LocalTile.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/OperatorImport.h"
+#include "src/enzyme_ad/jax/Dialect/Ops.h"
 
 #include "stablehlo/dialect/StablehloOps.h"
 
@@ -311,6 +313,48 @@ FailureOr<SmallVector<Value>> tridiagonalLower(LoweringContext &context,
   return SmallVector<Value>{backward[0]};
 }
 
+// enzymexla.linalg.tridiagonal_solve as a tridiagonal: diagonals [..., m]
+// and right-hand sides B [..., m, nrhs], the system along B's dimension
+// rank - 2. Each diagonal's dimension i lies along B's dimension i, so the
+// columns are the one dimension the diagonals lack. `info`, nonzero for the
+// systems that could not be solved, is the solution's finiteness over the
+// system and column dimensions, as upstream's loop lowering of the op computes
+// it. The op's verifier relates the shapes; this checks what the kind needs
+// beyond them.
+std::optional<Reading> matchTridiagonalSolve(Operation *op) {
+  auto solve = dyn_cast<enzymexla::TridiagonalSolveOp>(op);
+  if (!solve)
+    return std::nullopt;
+  for (Type type :
+       llvm::concat<const Type>(op->getOperandTypes(), op->getResultTypes()))
+    if (!cast<RankedTensorType>(type).hasStaticShape())
+      return decline("its operands and results are statically shaped "
+                     "tensors");
+  auto rhsType = cast<RankedTensorType>(solve.getB().getType());
+  Type element = rhsType.getElementType();
+  if (!isFloatOrComplexFloat(element))
+    return decline(Twine("its elements are floats or complex floats, found ") +
+                   printType(element));
+  if (cast<RankedTensorType>(solve.getDl().getType()).getElementType() !=
+      element)
+    return decline("its diagonals' element type differs from the right-hand "
+                   "side's");
+  if (rhsType.getNumElements() == 0)
+    return decline("it solves no system");
+  int64_t rank = rhsType.getRank();
+  TermRequest request{"tridiagonal",
+                      solve.getB(),
+                      Value(),
+                      {rank - 2},
+                      /*params=*/nullptr};
+  SmallVector<int64_t> diagonalDimensions =
+      llvm::to_vector(llvm::seq<int64_t>(0, rank - 1));
+  for (Value diagonal : {solve.getDl(), solve.getD(), solve.getDu()})
+    request.aligned.push_back({diagonal, diagonalDimensions});
+  request.status = NonFiniteStatus{1, {rank - 2, rank - 1}};
+  return take(std::move(request));
+}
+
 } // namespace
 
 void registerTridiagonalKind(GrammarRegistry &registry) {
@@ -323,6 +367,7 @@ void registerTridiagonalKind(GrammarRegistry &registry) {
       "laid out as the right-hand side, and the diagonals as the "
       "right-hand side along the dimensions they share";
   entry.lower = tridiagonalLower;
+  entry.matchOperation = matchTridiagonalSolve;
   registry.registerEntry("tridiagonal", std::move(entry));
 }
 

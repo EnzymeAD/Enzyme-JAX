@@ -77,13 +77,23 @@ def ImportDistributedOperatorsPass
         carry as both, and an unused carry. `is_reverse` is a reverse scan.
         Matching it here keeps chlo-legalize-to-stablehlo from turning it
         into a sequential while loop.
+      - an enzymexla.linalg.tridiagonal_solve of statically shaped float or
+        complex float tensors as a tridiagonal: B's dimension rank - 2 is
+        the system dimension, its last the right-hand-side columns, and the
+        rest batch. The term solves without pivoting, as the op's loop
+        lowering does, where LAPACK's gtsv would pivot: it agrees with a
+        pivoting solve on diagonally dominant and symmetric positive
+        definite systems, and may fail on others. A used `info` becomes
+        whether the solution is finite over each system's rows and columns,
+        computed after the term; an unused one is dropped.
     An op that resembles a kind but fails a condition is warned about,
     naming the condition, and left as it is: any other stablehlo.sort, a
     chlo.scan of several inputs or whose body adds its input and carry, and
     a reduce_window with an add body whose window spans a whole dimension
-    padded along it. Other ops stay silent: cumprod's, cummax's and
-    cummin's scans and reduce_windows, and a full window without padding,
-    which is a reduction such as a global pool.
+    padded along it, and a tridiagonal_solve of dynamic shapes, other
+    element types or no systems. Other ops stay silent: cumprod's, cummax's
+    and cummin's scans and reduce_windows, and a full window without
+    padding, which is a reduction such as a global pool.
 
     Rejected with a diagnostic: a declined tag whose decomposition has no
     body or more than one block, which can't be cloned in place.

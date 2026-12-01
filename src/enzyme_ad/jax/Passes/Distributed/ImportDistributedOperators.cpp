@@ -249,8 +249,10 @@ struct BuiltTerm {
 // layout ops around it (readThroughLayout) as long as they keep the kind's
 // dimensions, and its batch dimensions take the order they have in what it
 // reads. Each of the data's dimensions is one operator axis, shared with the
-// output; the kernel's dimensions are axes of their own. Appends the ops it
-// read through to `readOps`.
+// output. An aligned input takes the axes of the data's dimensions it lies
+// along, in the data's order, and is read through its own layout ops; the
+// kernel's dimensions are axes of their own. Appends the ops it read through
+// to `readOps`.
 BuiltTerm buildTerm(OpBuilder &builder, Location loc,
                     const TermRequest &request,
                     SmallVectorImpl<Operation *> &readOps) {
@@ -297,6 +299,33 @@ BuiltTerm buildTerm(OpBuilder &builder, Location loc,
     dataDims.push_back({axis});
   SmallVector<SmallVector<SmallVector<int64_t>>> inputDims{dataDims};
   SmallVector<Value> inputs{data};
+  // An aligned input's dimensions carry the labels of the data's dimensions
+  // they lie along, and it is read through its own layout ops.
+  for (const AlignedInput &aligned : request.aligned) {
+    SmallVector<int64_t> labels;
+    for (int64_t dimension : aligned.dataDimensions)
+      labels.push_back(dataLabels[dimension]);
+    LayoutView alignedView = readThroughLayout(
+        aligned.value,
+        [&](const LayoutView &view) {
+          return llvm::all_of(llvm::enumerate(labels), [&](auto label) {
+            return label.value() < 0 || view.sourceOf[label.index()] >= 0;
+          });
+        },
+        readOps);
+    auto alignedType = cast<RankedTensorType>(alignedView.source.getType());
+    SmallVector<int64_t> alignedLabels(alignedType.getRank(), -1);
+    for (auto [dimension, source] : llvm::enumerate(alignedView.sourceOf))
+      if (source >= 0)
+        alignedLabels[source] = labels[dimension];
+    SmallVector<SmallVector<int64_t>> &dims = inputDims.emplace_back();
+    for (int64_t label : llvm::to_vector(llvm::make_filter_range(
+             labels, [](int64_t label) { return label >= 0; })))
+      dims.push_back({label});
+    llvm::sort(dims);
+    inputs.push_back(
+        layOutForTerm(builder, loc, alignedView.source, alignedLabels, numOwn));
+  }
   if (request.kernel) {
     SmallVector<SmallVector<int64_t>> &kernelDims = inputDims.emplace_back();
     for (int64_t size :
@@ -316,6 +345,62 @@ BuiltTerm buildTerm(OpBuilder &builder, Location loc,
   if (request.reverse)
     output = reverseFirstDimension(builder, loc, output);
   return {output, std::move(dataLabels), numOwn};
+}
+
+// The status `status` describes, of type `type`, from the term's output:
+// whether every element along the reduced dimensions is finite, negated and
+// converted to the status's element type, in the status's layout.
+Value buildNonFiniteStatus(OpBuilder &builder, Location loc,
+                           const BuiltTerm &built,
+                           const NonFiniteStatus &status,
+                           RankedTensorType type) {
+  Value output = built.output;
+  auto outputType = cast<RankedTensorType>(output.getType());
+  Value finite;
+  if (isa<ComplexType>(outputType.getElementType())) {
+    Value real = builder.create<stablehlo::RealOp>(loc, output);
+    Value imaginary = builder.create<stablehlo::ImagOp>(loc, output);
+    Value realFinite = builder.create<stablehlo::IsFiniteOp>(loc, real);
+    Value imaginaryFinite =
+        builder.create<stablehlo::IsFiniteOp>(loc, imaginary);
+    finite = builder.create<stablehlo::AndOp>(loc, realFinite, imaginaryFinite);
+  } else {
+    finite = builder.create<stablehlo::IsFiniteOp>(loc, output);
+  }
+
+  // The term's dimensions are its labels in order; reduce those of the
+  // reduced data dimensions, and label the status's by the rest.
+  SmallVector<int64_t> reduced;
+  for (int64_t dimension : status.reducedDimensions)
+    if (int64_t label = built.dataLabels[dimension]; label >= 0)
+      reduced.push_back(label);
+  llvm::sort(reduced);
+  SmallVector<int64_t> statusLabels;
+  for (auto [dimension, label] : llvm::enumerate(built.dataLabels))
+    if (!llvm::is_contained(status.reducedDimensions,
+                            static_cast<int64_t>(dimension)))
+      statusLabels.push_back(label);
+
+  auto scalarType = RankedTensorType::get({}, builder.getI1Type());
+  Value initial = builder.create<stablehlo::ConstantOp>(
+      loc, DenseElementsAttr::get(scalarType, true));
+  auto reduce = builder.create<stablehlo::ReduceOp>(
+      loc, ValueRange{finite}, ValueRange{initial},
+      builder.getDenseI64ArrayAttr(reduced));
+  {
+    OpBuilder::InsertionGuard guard(builder);
+    Block *body = builder.createBlock(&reduce.getBody(), {},
+                                      {scalarType, scalarType}, {loc, loc});
+    Value both = builder.create<stablehlo::AndOp>(loc, body->getArgument(0),
+                                                  body->getArgument(1));
+    builder.create<stablehlo::ReturnOp>(loc, both);
+  }
+  Value failed = builder.create<stablehlo::NotOp>(loc, reduce.getResult(0));
+  auto failedType = cast<RankedTensorType>(failed.getType());
+  Value converted = builder.create<stablehlo::ConvertOp>(
+      loc, failedType.clone(type.getElementType()), failed);
+  return restoreFromTerm(builder, loc, converted, type, statusLabels,
+                         built.numOwn);
 }
 
 // Replaces `op` with the term `request` describes. When the op's result has a
@@ -347,6 +432,13 @@ void replaceWithTerm(Operation *op, const TermRequest &request,
     result.replaceAllUsesWith(restoreFromTerm(
         builder, loc, built.output, cast<RankedTensorType>(result.getType()),
         built.dataLabels, built.numOwn));
+  }
+  if (request.status) {
+    Value status = op->getResult(request.status->result);
+    if (!status.use_empty())
+      status.replaceAllUsesWith(
+          buildNonFiniteStatus(builder, loc, built, *request.status,
+                               cast<RankedTensorType>(status.getType())));
   }
   erased.push_back(op);
   op->erase();

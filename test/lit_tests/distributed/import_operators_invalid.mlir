@@ -388,3 +388,51 @@ func.func @negative_chlo_scan_cumprod_silent(%arg0: tensor<16xf32>) -> tensor<16
   } : (tensor<16xf32>, tensor<f32>) -> (tensor<16xf32>, tensor<f32>)
   return %1#0 : tensor<16xf32>
 }
+
+// -----
+
+// A tridiagonal_solve of dynamic shapes.
+// CHECK-LABEL: func.func @negative_tridiagonal_dynamic
+// CHECK: enzymexla.linalg.tridiagonal_solve
+// CHECK-NOT: distributed.Term
+func.func @negative_tridiagonal_dynamic(%dl: tensor<?xf32>, %d: tensor<?xf32>, %du: tensor<?xf32>, %b: tensor<?x1xf32>) -> tensor<?x1xf32> {
+  // expected-warning @+1 {{not imported as a distributed tridiagonal: its operands and results are statically shaped tensors}}
+  %x, %info = enzymexla.linalg.tridiagonal_solve %dl, %d, %du, %b : (tensor<?xf32>, tensor<?xf32>, tensor<?xf32>, tensor<?x1xf32>) -> (tensor<?x1xf32>, tensor<i32>)
+  return %x : tensor<?x1xf32>
+}
+
+// -----
+
+// A tridiagonal_solve of integers.
+// CHECK-LABEL: func.func @negative_tridiagonal_integer
+// CHECK: enzymexla.linalg.tridiagonal_solve
+// CHECK-NOT: distributed.Term
+func.func @negative_tridiagonal_integer(%dl: tensor<8xi32>, %d: tensor<8xi32>, %du: tensor<8xi32>, %b: tensor<8x1xi32>) -> tensor<8x1xi32> {
+  // expected-warning @+1 {{not imported as a distributed tridiagonal: its elements are floats or complex floats, found i32}}
+  %x, %info = enzymexla.linalg.tridiagonal_solve %dl, %d, %du, %b : (tensor<8xi32>, tensor<8xi32>, tensor<8xi32>, tensor<8x1xi32>) -> (tensor<8x1xi32>, tensor<i32>)
+  return %x : tensor<8x1xi32>
+}
+
+// -----
+
+// A tridiagonal_solve with real diagonals and a complex right-hand side.
+// CHECK-LABEL: func.func @negative_tridiagonal_mixed_elements
+// CHECK: enzymexla.linalg.tridiagonal_solve
+// CHECK-NOT: distributed.Term
+func.func @negative_tridiagonal_mixed_elements(%dl: tensor<8xf32>, %d: tensor<8xf32>, %du: tensor<8xf32>, %b: tensor<8x1xcomplex<f32>>) -> tensor<8x1xcomplex<f32>> {
+  // expected-warning @+1 {{not imported as a distributed tridiagonal: its diagonals' element type differs from the right-hand side's}}
+  %x, %info = enzymexla.linalg.tridiagonal_solve %dl, %d, %du, %b : (tensor<8xf32>, tensor<8xf32>, tensor<8xf32>, tensor<8x1xcomplex<f32>>) -> (tensor<8x1xcomplex<f32>>, tensor<i32>)
+  return %x : tensor<8x1xcomplex<f32>>
+}
+
+// -----
+
+// A tridiagonal_solve with no systems.
+// CHECK-LABEL: func.func @negative_tridiagonal_empty
+// CHECK: enzymexla.linalg.tridiagonal_solve
+// CHECK-NOT: distributed.Term
+func.func @negative_tridiagonal_empty(%dl: tensor<0x8xf32>, %d: tensor<0x8xf32>, %du: tensor<0x8xf32>, %b: tensor<0x8x1xf32>) -> tensor<0x8x1xf32> {
+  // expected-warning @+1 {{not imported as a distributed tridiagonal: it solves no system}}
+  %x, %info = enzymexla.linalg.tridiagonal_solve %dl, %d, %du, %b : (tensor<0x8xf32>, tensor<0x8xf32>, tensor<0x8xf32>, tensor<0x8x1xf32>) -> (tensor<0x8x1xf32>, tensor<0xi32>)
+  return %x : tensor<0x8x1xf32>
+}
