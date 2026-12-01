@@ -1,241 +1,11 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/TermPricer.h"
 
-#include "mlir/Support/DebugStringHelper.h"
-
-#include <cmath>
-
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
-#include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Structure.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/SetupStates.h"
-#include "src/enzyme_ad/jax/Dialect/Distributed/UnitPlan.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 
 namespace mlir::enzyme::distributed {
-
-void appendTermMeshDigits(std::vector<int64_t> &key, const TermMesh &mesh) {
-  key.push_back(mesh.digits.size());
-  for (const MeshDigit &digit : mesh.digits)
-    llvm::append_range(key, ArrayRef<int64_t>{static_cast<int64_t>(digit.axis),
-                                              digit.stride, digit.extent});
-}
-
-void appendTensorAssignment(std::vector<int64_t> &key,
-                            const TensorAssignment &tensor) {
-  key.push_back(tensor.dims.size());
-  for (ArrayRef<int64_t> extents : tensor.dims) {
-    key.push_back(extents.size());
-    llvm::append_range(key, extents);
-  }
-  key.push_back(tensor.layout.size());
-  for (std::optional<DigitPlace> place : tensor.layout) {
-    key.push_back(place ? place->dimension : -1);
-    key.push_back(place ? place->digit : -1);
-  }
-  key.push_back(tensor.localOrder.size());
-  for (ArrayRef<DigitPlace> places : tensor.localOrder) {
-    key.push_back(places.size());
-    for (DigitPlace place : places) {
-      key.push_back(place.dimension);
-      key.push_back(place.digit);
-    }
-  }
-}
-
-std::vector<int64_t> flattenTermAssignment(const TermAssignment &assignment) {
-  std::vector<int64_t> flattened;
-  appendTermMeshDigits(flattened, assignment.mesh);
-  for (ArrayRef<TensorAssignment> tensors :
-       {ArrayRef(assignment.inputs), ArrayRef(assignment.outputs)}) {
-    flattened.push_back(tensors.size());
-    for (const TensorAssignment &tensor : tensors)
-      appendTensorAssignment(flattened, tensor);
-  }
-  return flattened;
-}
-
-TermPricer::PositionalKey
-TermPricer::positionalKeyOf(KeyId key, const TermAssignment &assignment) {
-  return {key, assignment.mesh.symbol.getAsOpaquePointer(),
-          flattenTermAssignment(assignment)};
-}
-
-std::string TermPricer::textKeyOf(MLIRContext *context, KeyId key,
-                                  const TermAssignment &assignment) const {
-  const CostSetup &setup = query.getSetup();
-  return sha256Hex("term " + std::to_string(key) + "\n" +
-                   mlir::debugString(printTermAssignment(context, assignment)) +
-                   "\n" + setup.backend->name().str() + "\n" +
-                   setup.target.cacheKey() + "\n" + meshStridesKey(setup));
-}
-
-TermPricer::TermPricer(CostSetup setup, llvm::StringRef dumpKernelModulesTo)
-    : query(std::move(setup), dumpKernelModulesTo) {}
-
-TermAssignment
-TermPricer::allLocalAssignment(const PropagationKey &key,
-                               ArrayRef<int64_t> batchExtents) const {
-  const CostSetup &setup = query.getSetup();
-  TermAssignment assignment;
-  assignment.mesh.symbol =
-      FlatSymbolRefAttr::get(PhysicalMeshOp(setup.mesh).getSymNameAttr());
-  for (auto [axis, type] : llvm::enumerate(getPhysicalAxes(setup.mesh)))
-    assignment.mesh.digits.push_back(
-        MeshDigit{axis, /*stride=*/1, static_cast<int64_t>(type.getExtent())});
-
-  OperatorAxesAttr roles = key.getRoles();
-  auto layOut = [&](sdy::TensorMappingAttr mapping) {
-    TensorAssignment tensor;
-    for (sdy::DimMappingAttr dimension : mapping.getDimMappings()) {
-      SmallVector<int64_t> &digits = tensor.dims.emplace_back();
-      for (int64_t axis : dimension.getFactorIndices())
-        digits.push_back(roles.getAxisExtents()[axis]);
-    }
-    for (int64_t extent : batchExtents)
-      tensor.dims.push_back({extent});
-    tensor.layout.assign(assignment.mesh.digits.size(), std::nullopt);
-    tensor.localOrder = getNaturalLocalOrder(tensor.dims, tensor.layout);
-    return tensor;
-  };
-  for (sdy::TensorMappingAttr mapping : roles.getMappings(/*isResult=*/false))
-    assignment.inputs.push_back(layOut(mapping));
-  for (sdy::TensorMappingAttr mapping : roles.getMappings(/*isResult=*/true))
-    assignment.outputs.push_back(layOut(mapping));
-  return assignment;
-}
-
-TermAssignment TermPricer::holdingBatchDigit(const PropagationKey &key,
-                                             size_t meshDigit) const {
-  SmallVector<PhysicalCommAxisType> axes =
-      getPhysicalAxes(query.getSetup().mesh);
-  assert(meshDigit < axes.size() && "the mesh has no such digit");
-  int64_t extent = axes[meshDigit].getExtent();
-  TermAssignment assignment = allLocalAssignment(key, {extent});
-  for (TensorAssignment &tensor :
-       llvm::concat<TensorAssignment>(assignment.inputs, assignment.outputs)) {
-    int64_t batchDimension = tensor.dims.size() - 1;
-    tensor.layout[meshDigit] = DigitPlace{batchDimension, 0};
-    tensor.localOrder = getNaturalLocalOrder(tensor.dims, tensor.layout);
-  }
-  return assignment;
-}
-
-std::optional<TermAssignment>
-TermPricer::holdingRoleDigit(const PropagationKey &key,
-                             size_t meshDigit) const {
-  SmallVector<PhysicalCommAxisType> axes =
-      getPhysicalAxes(query.getSetup().mesh);
-  assert(meshDigit < axes.size() && "the mesh has no such digit");
-  TermAssignment assignment = allLocalAssignment(key);
-  size_t roleDimensions = assignment.inputs.front().dims.size();
-  for (size_t dimension = 0; dimension < roleDimensions; ++dimension) {
-    ArrayRef<int64_t> digits = assignment.inputs.front().dims[dimension];
-    for (size_t digit = 0; digit < digits.size(); ++digit) {
-      if (digits[digit] != axes[meshDigit].getExtent())
-        continue;
-      for (TensorAssignment &tensor : llvm::concat<TensorAssignment>(
-               assignment.inputs, assignment.outputs)) {
-        tensor.layout[meshDigit] = DigitPlace{static_cast<int64_t>(dimension),
-                                              static_cast<int64_t>(digit)};
-        tensor.localOrder = getNaturalLocalOrder(tensor.dims, tensor.layout);
-      }
-      return assignment;
-    }
-  }
-  return std::nullopt;
-}
-
-Pricer TermPricer::allLocalPricer() {
-  const CostSetup &setup = query.getSetup();
-  std::string identity = "all-local\n" + termPricerKey(setup);
-  auto failure = std::make_shared<std::string>();
-  return Pricer{
-      std::move(identity),
-      [this, failure](DerivationCache::Access &derivation, KeyId key) -> Cost {
-        if (derivation.expander.key(key).getKind() == kRelayoutKind)
-          return 0;
-        FailureOr<double> price = priceAllLocal(derivation, key);
-        if (succeeded(price) && std::isfinite(*price))
-          return *price;
-        if (failure->empty()) {
-          llvm::raw_string_ostream os(*failure);
-          os << "the all-local price of ";
-          derivation.expander.key(key).print(os);
-          os << " is not finite or can't be taken";
-        }
-        return 0;
-      },
-      failure};
-}
-
-FailureOr<double> TermPricer::priceAllLocal(DerivationCache::Access &derivation,
-                                            KeyId key,
-                                            std::optional<Location> loc) {
-  return price(derivation, key,
-               allLocalAssignment(derivation.expander.key(key)), loc);
-}
-
-FailureOr<double> TermPricer::price(DerivationCache::Access &derivation,
-                                    KeyId id, const TermAssignment &assignment,
-                                    std::optional<Location> maybeLoc) {
-  const PropagationKey &key = derivation.expander.key(id);
-  MLIRContext *context = key.getKind().getContext();
-  Location loc = maybeLoc.value_or(UnknownLoc::get(context));
-  if (isRelayout(key.getKind()))
-    return emitError(loc) << "relayout terms are priced by the collective memo";
-  auto latencyOf = [&](const CostCache::TermEntry &entry) -> FailureOr<double> {
-    if (!entry.latency)
-      return emitError(loc) << "term can't be priced: " << entry.rejection;
-    return *entry.latency;
-  };
-  PositionalKey positional = positionalKeyOf(id, assignment);
-  auto priced = pricedTerms.find(positional);
-  if (priced != pricedTerms.end()) {
-    assert(priced->second.textKey == textKeyOf(context, id, assignment) &&
-           "a term's memo key covers everything its text key prints");
-    return latencyOf(priced->second.entry);
-  }
-
-  PricedTerm memoized;
-  memoized.entry = priceOwn(key, id, assignment);
-#ifndef NDEBUG
-  memoized.textKey = textKeyOf(context, id, assignment);
-#endif
-  auto inserted =
-      pricedTerms.emplace(std::move(positional), std::move(memoized)).first;
-  return latencyOf(inserted->second.entry);
-}
-
-CostCache::TermEntry TermPricer::priceOwn(const PropagationKey &key, KeyId id,
-                                          const TermAssignment &assignment) {
-  MLIRContext *context = key.getKind().getContext();
-  CostCache &cache = getCostCache(context);
-  std::string cacheKey = textKeyOf(context, id, assignment);
-  if (std::optional<CostCache::TermEntry> entry = cache.lookupTerm(cacheKey))
-    return *entry;
-  CostCache::TermEntry computed;
-  ErrorCollector errors(context, "the term can't be priced");
-  FailureOr<double> latency = [&]() -> FailureOr<double> {
-    const GrammarKindEntry *kind =
-        getGrammarRegistry(context).lookup(key.getKind().getValue());
-    if (!kind)
-      return emitError(UnknownLoc::get(context))
-             << "kind " << key.getKind() << " is not registered";
-
-    Instance instance = buildInstance(key.getSpec());
-    if (failed(checkTermAdmits(instance.term, assignment,
-                               UnknownLoc::get(context))))
-      return failure();
-    return query.priceKindTerm(*kind, instance.term, assignment,
-                               /*dumpStem=*/"term-" + std::to_string(id));
-  }();
-  if (succeeded(latency))
-    computed.latency = *latency;
-  else
-    computed.rejection = errors.str();
-  cache.insertTerm(cacheKey, computed);
-  return computed;
-}
 
 LogicalResult TermPricer::emitPricingFault(Location loc, std::string message) {
   mlir::emitError(loc) << message;
@@ -243,6 +13,10 @@ LogicalResult TermPricer::emitPricingFault(Location loc, std::string message) {
   return failure();
 }
 
+namespace {
+// The values that identify a setup's pricing, as the unit cache's key lists
+// them: backend, target, mesh shape and bandwidths, id strides and axis
+// extents.
 std::string termPricerKey(const CostSetup &setup) {
   PhysicalMeshOp mesh = setup.mesh;
   std::string key = setup.backend->name().str() + "\n" +
@@ -253,39 +27,16 @@ std::string termPricerKey(const CostSetup &setup) {
     key += " " + std::to_string(axis.getExtent());
   return key;
 }
-
-namespace {
-// A TermPricer with the module that holds the clone of the mesh it prices on.
-// The module is declared first so it outlives the pricer.
-struct OwnedTermPricer {
-  OwnedTermPricer(const CostSetup &setup, llvm::StringRef dumpKernelModulesTo)
-      : module(ModuleOp::create(
-            UnknownLoc::get(PhysicalMeshOp(setup.mesh).getContext()))),
-        pricer(cloneInto(*module, setup), dumpKernelModulesTo) {}
-
-  static CostSetup cloneInto(ModuleOp module, const CostSetup &setup) {
-    OpBuilder builder = OpBuilder::atBlockBegin(module.getBody());
-    CostSetup owned = setup;
-    owned.mesh = cast<PhysicalMeshOp>(builder.clone(*setup.mesh));
-    return owned;
-  }
-
-  OwningOpRef<ModuleOp> module;
-  TermPricer pricer;
-};
 } // namespace
 
-std::shared_ptr<TermPricer> getTermPricer(const CostSetup &setup,
-                                          llvm::StringRef dumpKernelModulesTo) {
+std::shared_ptr<TermPricer> getTermPricer(const CostSetup &setup) {
   std::string key = "term pricer\n" + termPricerKey(setup);
   std::shared_ptr<void> state =
       getSetupStates(PhysicalMeshOp(setup.mesh).getContext())
-          .getOrCreate(key, [&]() -> std::shared_ptr<void> {
-            return std::make_shared<OwnedTermPricer>(setup,
-                                                     dumpKernelModulesTo);
+          .getOrCreate(key, []() -> std::shared_ptr<void> {
+            return std::make_shared<TermPricer>();
           });
-  auto *owned = static_cast<OwnedTermPricer *>(state.get());
-  return std::shared_ptr<TermPricer>(state, &owned->pricer);
+  return std::static_pointer_cast<TermPricer>(state);
 }
 
 } // namespace mlir::enzyme::distributed

@@ -75,13 +75,6 @@ void CostCache::keepSearchAnswer(llvm::StringRef key, UnitEntry entry) {
   ++searchAnswersKept;
 }
 
-std::optional<CostCache::TermEntry> CostCache::lookupTerm(llvm::StringRef key) {
-  return terms.lookup(key);
-}
-void CostCache::insertTerm(llvm::StringRef key, TermEntry entry) {
-  terms.insert(key, std::move(entry));
-}
-
 namespace {
 template <typename Record>
 std::optional<Record> takeRecord(std::map<Operation *, Record> &records,

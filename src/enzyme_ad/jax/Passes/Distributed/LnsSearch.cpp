@@ -534,13 +534,11 @@ Evaluator::Evaluator(ModuleOp module, DigitProgram program,
       forcedFault(units.forcedFault) {
   partCache.shareLinkFreeParts(medianPartCache);
   if (units.plans == UnitPlans::Sparse) {
-    faultSource = getTermPricer(this->prepared.setup,
-                                /*dumpKernelModulesTo=*/"");
+    faultSource = getTermPricer(this->prepared.setup);
     faultsBefore = faultSource->pricingFaults().size();
     // The median query differs only in its links, so its pricing's faults
     // land in the same list.
-    assert(getTermPricer(medianPrepared.setup, /*dumpKernelModulesTo=*/"") ==
-               faultSource &&
+    assert(getTermPricer(medianPrepared.setup) == faultSource &&
            "both queries price through the setup's one TermPricer");
   }
   assert((!forcedFault || faultSource) &&

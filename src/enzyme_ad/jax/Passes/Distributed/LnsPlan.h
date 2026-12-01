@@ -56,9 +56,9 @@ struct MeshDigit {
   // The class is the physical axis.
   unsigned linkClass;
   // The digit's index in refineToPrimeMesh's mesh for a contract of one digit
-  // per physical axis (TermPricer::allLocalAssignment's). That mesh keeps an
-  // extent-1 digit for each extent-1 physical axis, which has no MeshDigit
-  // here, so the two index spaces differ on meshes with such axes.
+  // per physical axis, each whole. That mesh keeps an extent-1 digit for each
+  // extent-1 physical axis, which has no MeshDigit here, so the two index
+  // spaces differ on meshes with such axes.
   unsigned termMeshIndex;
 };
 

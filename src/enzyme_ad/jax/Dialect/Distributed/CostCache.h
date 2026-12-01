@@ -203,14 +203,6 @@ public:
     bool refused = false;
   };
 
-  // A key's base term priced at one assignment (TermPricer.h), or why it
-  // couldn't be. Exactly one is set.
-  struct TermEntry {
-    // Nanoseconds.
-    std::optional<double> latency;
-    std::string rejection;
-  };
-
   // Structural kernel level: a key over a kernel's fingerprint, canonical
   // slots, backend and target, to its text key or rejection.
   std::optional<StructuralEntry> lookupStructural(llvm::StringRef key);
@@ -255,11 +247,6 @@ public:
   // whose entry a later solve-mode query finds not kept by a search, while
   // this is nonzero, likely had its key changed after the search.
   size_t numSearchAnswersKept() const { return searchAnswersKept; }
-
-  // Term level: a key over a propagation key and a base-case assignment of it,
-  // the backend and the target, to the base case's price (TermPricer).
-  std::optional<TermEntry> lookupTerm(llvm::StringRef key);
-  void insertTerm(llvm::StringRef key, TermEntry entry);
 
   // What check-lowered-units keeps about a module, from one pass to a later
   // one on the same module, in two records keyed by the module's address,
@@ -324,7 +311,6 @@ private:
   Level<CollectiveEntry> collectives;
   Level<std::shared_ptr<const Frontier>> collectiveFrontiers;
   Level<UnitEntry> units;
-  Level<TermEntry> terms;
   std::atomic<size_t> searchAnswersKept = 0;
   std::mutex recordsMutex;
   std::map<Operation *, ManifestedUnits> manifested;

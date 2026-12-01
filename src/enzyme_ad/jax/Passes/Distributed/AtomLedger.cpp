@@ -46,7 +46,7 @@ AtomLedger::AtomLedger(KernelCostQuery &query, AtomKeyOptions options)
 
 TermPricer &AtomLedger::faultSource() {
   if (!termPricer)
-    termPricer = getTermPricer(query.getSetup(), /*dumpKernelModulesTo=*/"");
+    termPricer = getTermPricer(query.getSetup());
   return *termPricer;
 }
 

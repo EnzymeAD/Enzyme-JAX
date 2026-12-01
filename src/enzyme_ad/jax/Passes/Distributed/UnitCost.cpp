@@ -231,7 +231,7 @@ KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
 
 TermPricer &KernelCostQuery::getFaultSource() {
   if (!faultSource)
-    faultSource = getTermPricer(setup, /*dumpKernelModulesTo=*/"");
+    faultSource = getTermPricer(setup);
   return *faultSource;
 }
 
