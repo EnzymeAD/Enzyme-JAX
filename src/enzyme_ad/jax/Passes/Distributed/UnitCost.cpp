@@ -319,22 +319,20 @@ KernelCostQuery::sparseUnit(Operation *op, const DerivationUnit &unit,
     ownArchive = std::make_unique<lns::SparseArchive>(*ownDeriver);
     archive = ownArchive.get();
   }
-  // A contract no skeleton can cut refuses the unit, as a budget below its
-  // tile does.
-  FailureOr<std::optional<std::string>> refusal =
-      archive->getDeriver().refusal(unit);
-  if (failed(refusal))
-    return failure();
-  if (*refusal) {
-    entry.refusal = CostCache::UnitEntry::Refusal::Contract;
-    entry.rejection = std::move(**refusal);
-    return entry;
-  }
   lns::PathBudget budget = lns::tileBudget(unit, sparse.budgetDoublings);
   FailureOr<const lns::ArchiveEntry *> answer =
       widenedAnswer(*archive, unit, budget, sparseStats.widenings);
-  if (failed(answer))
+  if (failed(answer)) {
+    // A contract no skeleton can cut fails the answer, but it is the unit's
+    // refusal, as a budget below its tile is.
+    if (std::optional<std::string> refusal =
+            archive->getDeriver().refusal(unit)) {
+      entry.refusal = CostCache::UnitEntry::Refusal::Contract;
+      entry.rejection = std::move(*refusal);
+      return entry;
+    }
     return failure();
+  }
   ++sparseStats.answers;
 
   // The archived entry keeps the price alone; the terms, with their

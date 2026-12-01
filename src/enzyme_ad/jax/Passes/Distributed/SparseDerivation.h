@@ -175,12 +175,13 @@ public:
                                                     unsigned skeleton,
                                                     const PathBudget &budget);
 
-  // Why the unit has no skeleton: every one cuts a boundary dimension's
-  // contract digits and plan digits in different orders, so segment plans
-  // can't express its contract and the unit refuses it. None when the unit
-  // has a skeleton. Fails, with errors emitted, when seeding fails or the
-  // skeletons are refused for another reason.
-  FailureOr<std::optional<std::string>> refusal(const DerivationUnit &unit);
+  // For a unit whose answer failed: why, when it failed because every
+  // skeleton cuts a boundary dimension's contract digits and plan digits in
+  // different orders, so segment plans can't express the unit's contract and
+  // the unit refuses it. None when the answer failed before every seed of
+  // the unit's mask was tried, the unit has a skeleton, or its skeletons are
+  // refused for another reason.
+  std::optional<std::string> refusal(const DerivationUnit &unit);
 
   // The unit's seeds in rank order (see the file comment). The ranking
   // reads default plans, so it depends on `budget`.
@@ -204,11 +205,8 @@ private:
   struct Shape;
   class Search;
 
-  // The unit's shape, its seeds added for the unit's mask. Fails, with
-  // errors emitted, also when it has no skeleton.
+  // The unit's shape, its seeds added for the unit's mask.
   FailureOr<Shape *> shapeOf(const DerivationUnit &unit);
-  // shapeOf, but a shape with no skeleton is returned.
-  FailureOr<Shape *> seededShape(const DerivationUnit &unit);
   // The index of the skeleton `choices` spell in `shape`, built and added if
   // new; none when buildSkeleton refuses it (its diagnostics dropped). Only
   // seeds are ranked; other skeletons are reached by moves.

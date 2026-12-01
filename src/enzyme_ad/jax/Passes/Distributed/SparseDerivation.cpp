@@ -984,7 +984,7 @@ std::optional<unsigned> SparseDeriver::addSkeleton(Shape &shape,
 }
 
 FailureOr<SparseDeriver::Shape *>
-SparseDeriver::seededShape(const DerivationUnit &unit) {
+SparseDeriver::shapeOf(const DerivationUnit &unit) {
   KeyId key = operatorKeyOf(unit);
   std::unique_ptr<Shape> &shape = shapes[shapeTextOf(unit, key)];
   MLIRContext *context = unit.op->getContext();
@@ -1013,28 +1013,24 @@ SparseDeriver::seededShape(const DerivationUnit &unit) {
     addSeeds(*witnesses);
     shape->masksSeeded.insert(std::move(mask));
   }
+  if (shape->skeletons.empty()) {
+    // Every seed shares the unit's boundaries, so the base seed's refusal
+    // says why; building it again reports it.
+    (void)buildSkeleton(unit, shape->mesh, {StepChoice{}});
+    return unit.op->emitError() << "not yet implemented: every skeleton of "
+                                   "the unit is refused";
+  }
   return shape.get();
 }
 
-FailureOr<SparseDeriver::Shape *>
-SparseDeriver::shapeOf(const DerivationUnit &unit) {
-  FailureOr<Shape *> shape = seededShape(unit);
-  if (failed(shape) || !(*shape)->skeletons.empty())
-    return shape;
-  // Every seed shares the unit's boundaries, so the base seed's refusal says
-  // why; building it again reports it.
-  (void)buildSkeleton(unit, (*shape)->mesh, {StepChoice{}});
-  return unit.op->emitError() << "not yet implemented: every skeleton of "
-                                 "the unit is refused";
-}
-
-FailureOr<std::optional<std::string>>
-SparseDeriver::refusal(const DerivationUnit &unit) {
-  FailureOr<Shape *> shape = seededShape(unit);
-  if (failed(shape))
-    return failure();
-  if (!(*shape)->skeletons.empty())
-    return std::optional<std::string>();
+std::optional<std::string> SparseDeriver::refusal(const DerivationUnit &unit) {
+  // Only a shape seeded for the unit's mask has had every seed tried; a
+  // failure before that (frontierSeeds) is a fault, not a refusal.
+  auto found = shapes.find(shapeTextOf(unit, operatorKeyOf(unit)));
+  if (found == shapes.end() || !found->second ||
+      !found->second->masksSeeded.count(maskKeyOf(unit).cells) ||
+      !found->second->skeletons.empty())
+    return std::nullopt;
   // Every seed shares the unit's boundaries, so the base seed's failure says
   // why.
   bool unexpressible = false;
@@ -1046,14 +1042,12 @@ SparseDeriver::refusal(const DerivationUnit &unit) {
                                         reason = diagnostic.str();
                                       return success();
                                     });
-    (void)buildSkeleton(unit, (*shape)->mesh, {StepChoice{}}, {},
+    (void)buildSkeleton(unit, found->second->mesh, {StepChoice{}}, {},
                         &unexpressible);
   }
-  if (!unexpressible) {
-    (void)shapeOf(unit);
-    return failure();
-  }
-  return std::optional<std::string>(std::move(reason));
+  if (!unexpressible)
+    return std::nullopt;
+  return reason;
 }
 
 namespace {
