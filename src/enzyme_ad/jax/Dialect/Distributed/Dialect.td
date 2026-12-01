@@ -28,26 +28,14 @@ def DistributedDialect : Dialect {
     // The memo of backend kernel costs and collective costs shared by the
     // whole context.
     CostCache &getCostCache();
-    // The per-key structure memo of the lowering search, used under the
-    // derivation cache's access.
-    StructureCache &getStructureCache();
-    // The legality table of the lowering search's explore keys, used under the
-    // derivation cache's access.
-    Legality &getLegality();
-    // The per-key charge frontiers of the lowering search, used under the
-    // derivation cache's access.
-    ChargeCache &getChargeCache();
-    // The per-setup state of the passes (explorers), keyed by the setup's
-    // values, beside the cost cache they build on.
+    // The per-setup state of the passes (pricing-fault records), keyed by the
+    // setup's values, beside the cost cache they build on.
     SetupStates &getSetupStates();
 
   private:
     std::unique_ptr<GrammarRegistry> grammarRegistry;
     std::unique_ptr<DerivationCache> derivationCache;
     std::unique_ptr<CostCache> costCache;
-    std::unique_ptr<StructureCache> structureCache;
-    std::unique_ptr<Legality> legality;
-    std::unique_ptr<ChargeCache> chargeCache;
     // Declared last: its states refer to the caches above.
     std::unique_ptr<SetupStates> setupStates;
 

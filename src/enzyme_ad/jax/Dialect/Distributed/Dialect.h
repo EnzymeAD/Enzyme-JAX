@@ -41,12 +41,6 @@ class GrammarRegistry;
 class DerivationCache;
 // Defined in CostCache.h.
 class CostCache;
-// Defined in LoweringSearch/Structure.h.
-class StructureCache;
-// Defined in LoweringSearch/Legality.h.
-class Legality;
-// Defined in LoweringSearch/Charges.h.
-class ChargeCache;
 // Defined in SetupStates.h.
 class SetupStates;
 } // namespace mlir::enzyme::distributed

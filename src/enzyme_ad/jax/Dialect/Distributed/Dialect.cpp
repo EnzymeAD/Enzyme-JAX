@@ -8,9 +8,6 @@
 #include "GrammarKinds/GrammarKinds.h"
 #include "GrammarRegistry.h"
 #include "LoweredCommunication.h"
-#include "LoweringSearch/Charges.h"
-#include "LoweringSearch/Legality.h"
-#include "LoweringSearch/Structure.h"
 #include "SetupStates.h"
 
 #include "mlir/Interfaces/FoldInterfaces.h"
@@ -175,9 +172,6 @@ void mlir::enzyme::distributed::DistributedDialect::initialize() {
   registerBuiltinGrammarEntries(*grammarRegistry);
   derivationCache = std::make_unique<DerivationCache>(getContext());
   costCache = std::make_unique<CostCache>();
-  structureCache = std::make_unique<StructureCache>();
-  legality = std::make_unique<Legality>();
-  chargeCache = std::make_unique<ChargeCache>(*structureCache);
   setupStates = std::make_unique<SetupStates>();
 }
 
@@ -199,21 +193,6 @@ mlir::enzyme::distributed::DistributedDialect::getCostCache() {
 mlir::enzyme::distributed::SetupStates &
 mlir::enzyme::distributed::DistributedDialect::getSetupStates() {
   return *setupStates;
-}
-
-mlir::enzyme::distributed::StructureCache &
-mlir::enzyme::distributed::DistributedDialect::getStructureCache() {
-  return *structureCache;
-}
-
-mlir::enzyme::distributed::Legality &
-mlir::enzyme::distributed::DistributedDialect::getLegality() {
-  return *legality;
-}
-
-mlir::enzyme::distributed::ChargeCache &
-mlir::enzyme::distributed::DistributedDialect::getChargeCache() {
-  return *chargeCache;
 }
 
 static mlir::LogicalResult verifySlotConflicts(mlir::Operation *op,

@@ -4,7 +4,6 @@
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/DerivationCache.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
-#include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Structure.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/AtomKeys.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/AtomLedger.h"
