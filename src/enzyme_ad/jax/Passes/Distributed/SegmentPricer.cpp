@@ -67,6 +67,16 @@ int64_t localBytes(const TensorAssignment &tensor, Type elementType) {
          elementBytesOf(elementType);
 }
 
+// Whether a mesh digit holding `fromPlace` on `from` and `toPlace` on `to`
+// holds one digit of the tensor on both: the same dimension at the same
+// stride, its extent being the mesh digit's. Equal places aren't enough when
+// the two sides factor a dimension differently, as a relayout's may.
+bool holdsSameDigit(const TensorAssignment &from, DigitPlace fromPlace,
+                    const TensorAssignment &to, DigitPlace toPlace) {
+  return fromPlace.dimension == toPlace.dimension &&
+         getDigitWeight(from, fromPlace) == getDigitWeight(to, toPlace);
+}
+
 // `tensor` with nothing held on any mesh digit.
 TensorAssignment allLocal(TensorAssignment tensor) {
   llvm::fill(tensor.layout, std::nullopt);
@@ -460,9 +470,11 @@ FailureOr<double> SegmentPricer::closedForm(const Atom &atom) {
     const TensorAssignment &from = assignment.inputs.front();
     const TensorAssignment &to = assignment.outputs.front();
     SmallVector<size_t> paying;
-    for (auto [meshDigit, place] : llvm::enumerate(from.layout))
-      if (place && to.layout[meshDigit] != place)
+    for (auto [meshDigit, place] : llvm::enumerate(from.layout)) {
+      std::optional<DigitPlace> toPlace = to.layout[meshDigit];
+      if (place && !(toPlace && holdsSameDigit(from, *place, to, *toPlace)))
         paying.push_back(meshDigit);
+    }
     return communicationEstimate(params, assignment.mesh, paying,
                                  localBytes(from, atom.elementType) / 2.0);
   }

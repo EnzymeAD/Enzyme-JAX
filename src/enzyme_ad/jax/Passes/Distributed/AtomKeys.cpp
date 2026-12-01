@@ -403,11 +403,16 @@ AtomKey termAtomKey(KeyId key, const TermDigitRoles &digitRoles,
   return atomKey;
 }
 
+bool hasRelayoutAtomKey(const TensorAssignment &from,
+                        const TensorAssignment &to) {
+  return from.dims == to.dims;
+}
+
 AtomKey relayoutAtomKey(const TensorAssignment &from,
                         const TensorAssignment &to, const TermMesh &termMesh,
                         Type elementType, const LinkClasses &linkClasses,
                         const AtomKeyOptions &options) {
-  assert(from.dims == to.dims &&
+  assert(hasRelayoutAtomKey(from, to) &&
          "a relayout key's tensors have one factoring on both sides");
   bool labels = reduces(options.batchLabels);
   // Per mesh digit, whether its status is free; a slice is not (see the

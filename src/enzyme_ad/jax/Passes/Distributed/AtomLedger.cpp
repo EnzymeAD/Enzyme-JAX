@@ -137,6 +137,11 @@ FailureOr<double> AtomLedger::priceRelayout(
     const TermMesh &termMesh, Type elementType, Operation *op,
     std::shared_ptr<const std::vector<PrimitiveStep>> *steps) {
   firstCheckFailure.reset();
+  // Nothing is kept for an unkeyed relayout, so every request builds its form.
+  if (!hasRelayoutAtomKey(from, to)) {
+    ++stats.relayoutFormMisses;
+    return query.priceRelayout(from, to, termMesh, elementType, op, steps);
+  }
   const MeshCostParams &params = query.getMeshParams();
   LinkClasses linkClasses = linkClassesOf(params, termMesh);
   AtomKey key =
@@ -267,6 +272,8 @@ std::optional<double> AtomLedger::knownRelayout(const TensorAssignment &from,
                                                 const TensorAssignment &to,
                                                 const TermMesh &termMesh,
                                                 Type elementType) const {
+  if (!hasRelayoutAtomKey(from, to))
+    return std::nullopt;
   AtomKey key =
       relayoutAtomKey(from, to, termMesh, elementType,
                       linkClassesOf(query.getMeshParams(), termMesh), options);

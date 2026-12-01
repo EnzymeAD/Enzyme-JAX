@@ -202,6 +202,14 @@ AtomKey relayoutAtomKey(const TensorAssignment &from,
                         Type elementType, const LinkClasses &linkClasses,
                         const AtomKeyOptions &options = {});
 
+// Whether relayoutAtomKey can key a relayout from `from` to `to`: only when
+// both sides have one factoring, since the key names a digit by its place. The
+// relayout kind also relays between two factorings of a dimension, as a nested
+// fft split's 3*2 against 2*3, where one place names different digits on the
+// two sides.
+bool hasRelayoutAtomKey(const TensorAssignment &from,
+                        const TensorAssignment &to);
+
 // One mask digit of a unit: the mesh digit it is, and the positions the
 // contract's input and output hold on it, if any.
 struct MaskDigitCell {

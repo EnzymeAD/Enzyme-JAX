@@ -27,6 +27,10 @@ namespace mlir::enzyme::distributed::lns {
 //   again: the decomposer may choose another algorithm at another payload,
 //   so a price is never scaled.
 //
+// A relayout between two factorings of its tensor (relayoutAtomKey keys one
+// factoring) has no key: it is priced from its own form on every request and
+// is never known.
+//
 // A kept form leaves out the tile atoms a relayout only relabels tile to
 // tile (withoutLocalRelabels in AtomLedger.cpp).
 //
@@ -66,7 +70,8 @@ public:
       std::shared_ptr<const std::vector<PrimitiveStep>> *steps = nullptr);
 
   // The price already kept for this atom's canonical key, if any: what
-  // priceTerm or priceRelayout would return without pricing anything.
+  // priceTerm or priceRelayout would return without pricing anything. None
+  // for a relayout without a key.
   std::optional<double> knownTerm(const GrammarKindEntry &entry,
                                   GrammarTermOp term, KeyId key,
                                   const TermAssignment &assignment,
@@ -76,8 +81,8 @@ public:
                                       const TermMesh &termMesh,
                                       Type elementType) const;
 
-  // First-time work by atom type, and the requests answered from the ledger
-  // and compared under Check.
+  // First-time work by atom type, every form an unkeyed relayout builds, and
+  // the requests answered from the ledger and compared under Check.
   struct Stats {
     size_t termMisses = 0;
     size_t relayoutFormMisses = 0;

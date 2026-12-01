@@ -75,7 +75,8 @@ FailureOr<KeyedTerm> keyOf(GrammarTermOp term, const TermAssignment &assignment,
   lns::LinkClasses linkClasses =
       lns::linkClassesOf(meshCostParamsFromPhysicalMesh(mesh), assignment.mesh);
   if (term.getKind() == kRelayoutKind) {
-    if (assignment.inputs.front().dims != assignment.outputs.front().dims)
+    if (!lns::hasRelayoutAtomKey(assignment.inputs.front(),
+                                 assignment.outputs.front()))
       return term.emitError() << "a relayout is keyed only between tensors "
                                  "factored alike, but its input and output "
                                  "dims differ";
