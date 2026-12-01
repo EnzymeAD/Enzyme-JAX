@@ -1083,9 +1083,7 @@ llvm::json::Value partsToJson(const LeafParts &parts) {
                                            {"latency", term.latency}});
       entry["terms"] = std::move(terms);
       using Source = CostCache::UnitEntry::Source;
-      entry["source"] = unit.source == Source::Fixed      ? "fixed"
-                        : unit.source == Source::Explored ? "explored"
-                                                          : "sparse";
+      entry["source"] = unit.source == Source::Fixed ? "fixed" : "sparse";
       if (unit.segmentPlan) {
         entry["plan"] = *unit.segmentPlan;
         entry["peak_replication"] = static_cast<int64_t>(unit.peakReplication);

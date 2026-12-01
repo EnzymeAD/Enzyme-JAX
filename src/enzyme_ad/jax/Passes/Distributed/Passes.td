@@ -546,9 +546,6 @@ def ManifestUnitsPass
     - Before a unit is lowered, its items are checked against its plan: an
       item that names no term, a digit its term can't be chunked along, or a
       relayout that moves nothing (it builds no edge) is an error at the unit.
-
-    With unit-plans=explored, the units were priced from explore frontiers,
-    which this pass cannot lower: any unit is an error.
   }];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
@@ -556,7 +553,7 @@ def ManifestUnitsPass
     "mlir::sdy::SdyDialect"
   ];
   let options = [
-    Option<"unitPlans", "unit-plans", "std::string", "\"sparse\"", "Where the units' plans come from: 'fixed' (choosePlan), 'explored' (explore frontiers, which this pass cannot lower) or 'sparse' (each unit's segment plan: the plan search's answer when it ran in this context, else the unit's first answer). Default: sparse">,
+    Option<"unitPlans", "unit-plans", "std::string", "\"sparse\"", "Where the units' plans come from: 'fixed' (choosePlan) or 'sparse' (each unit's segment plan: the plan search's answer when it ran in this context, else the unit's first answer). Default: sparse">,
     Option<"unitBudgetDoublings", "unit-budget-doublings", "int", "1", "Under unit-plans=sparse: a unit's byte budget is its unreplicated tile times 2^r, floored and widened as in distributed-search-strategies; below 0 every unit refuses, an error. Within -62 to 62. Default: 1">,
     Option<"segmentPlan", "segment-plan", "std::string", "\"\"", "Debug: lower every unit from this segment plan, in formatSegmentPlan's form (e.g. 'block,base,base,base,base|7,13;9,15'), instead of its plan source, so unit-plans isn't read. Default: empty (off)">,
     Option<"imposeTies", "impose-ties", "std::string", "\"\"", "Test only, with segment-plan: tie classes beside the rules' for the plan's skeleton, as distributed-print-segment-plans takes them (classes separated by `;`, each term indices separated by `,`), so that a plan it prints under them lowers as printed. Default: empty (none)">,
@@ -1557,9 +1554,9 @@ def PrintKernelCostsPass
     Prices each distributed.DistributedKernel through KernelCostQuery, which
     lowers the kernel alone, as distributed-per-device-lowering would, and
     sums the cost backend's latencies of its ops. One remark per kernel:
-    `kernel cost <nanoseconds> slots <canonical slots>` (with ` plan fixed`,
-    ` plan explored` or ` plan sparse <plan>` after the slots for a
-    derivation unit, the sparse plan in formatSegmentPlan's form), where the
+    `kernel cost <nanoseconds> slots <canonical slots>` (with ` plan fixed`
+    or ` plan sparse <plan>` after the slots for a derivation unit, the
+    sparse plan in formatSegmentPlan's form), where the
     canonical slots are the part of the kernel's slots that its lowering
     depends on (see canonicalSlots in KernelCostQuery.h). A kernel that can't
     be lowered is an error carrying the lowering's own diagnostics, and fails
@@ -1585,8 +1582,8 @@ def PrintKernelCostsPass
     "mlir::sdy::SdyDialect"
   ];
   let options = [
-    Option<"unitPlans", "unit-plans", "std::string", "\"sparse\"", "Where a derivation unit's plan comes from: 'fixed', 'explored' (the cheapest plan of its explore key at the contract's binding) or 'sparse' (see distributed-search-strategies for the others). Under 'sparse' each unit is priced by the first answer of a sparse deriver of its own at the mesh's own links, within unit-budget-doublings; the remark names its segment plan. Default: sparse">,
-    Option<"checkUnitPrices", "check-unit-prices", "bool", "false", "Under unit-plans=explored or sparse, check each unit's price against its plan priced part by part, a difference failing the unit's pricing; under sparse, its segment plan priced afresh. Default: false">,
+    Option<"unitPlans", "unit-plans", "std::string", "\"sparse\"", "Where a derivation unit's plan comes from: 'fixed' or 'sparse' (see distributed-search-strategies). Under 'sparse' each unit is priced by the first answer of a sparse deriver of its own at the mesh's own links, within unit-budget-doublings; the remark names its segment plan. Default: sparse">,
+    Option<"checkUnitPrices", "check-unit-prices", "bool", "false", "Under unit-plans=sparse, check each unit's price against its segment plan priced afresh, a difference failing the unit's pricing. Default: false">,
     Option<"unitBudgetDoublings", "unit-budget-doublings", "int", "1", "Under unit-plans=sparse: a unit's byte budget is its unreplicated tile times 2^r, floored and widened as in distributed-search-strategies; below 0 every unit refuses. Within -62 to 62. Default: 1">,
     Option<"dumpKernelModulesTo", "dump-kernel-modules-to", "std::string", "\"\"", "If non-empty, write each kernel module lowered on a cache miss, simplified, as a new file under this directory (see KernelCostQuery). Default: \"\"">
   ];

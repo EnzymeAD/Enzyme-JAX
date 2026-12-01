@@ -256,9 +256,7 @@ struct DistributedSearchStrategiesPass
                 "'all' or a count, got '"
              << checkParts << "'";
     std::optional<UnitPlans> unitPlansSource = parseUnitPlans(unitPlans);
-    // parseUnitPlans also knows explored, which only the print passes and
-    // distributed-manifest-units read.
-    if (!unitPlansSource || *unitPlansSource == UnitPlans::Explored)
+    if (!unitPlansSource)
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown unit-plans '"
              << unitPlans << "' (known: fixed, sparse)";

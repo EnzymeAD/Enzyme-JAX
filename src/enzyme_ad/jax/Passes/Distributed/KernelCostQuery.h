@@ -19,7 +19,6 @@
 
 namespace mlir::enzyme::distributed {
 
-class UnitExplorer;
 struct DerivationUnit;
 class TermPricer;
 struct TermPieces;
@@ -171,16 +170,13 @@ enum class UnitPlans {
   // The fixed plan (choosePlan): the unit's first string that dominates its
   // contract, its terms priced one by one.
   Fixed,
-  // The cheapest plan of the unit's explore key at the contract's binding
-  // (lookup). distributed-manifest-units cannot lower such a plan.
-  Explored,
   // The unit's mask priced by the sparse deriver over segment plans
   // (SparseUnitOptions, SparseDerivation.h): from a search's archive, or as a
   // first answer of a deriver of its own.
   Sparse,
 };
 
-// `unit-plans` option values: "fixed", "explored" and "sparse".
+// `unit-plans` option values: "fixed" and "sparse".
 // Returns nullopt for any other text.
 std::optional<UnitPlans> parseUnitPlans(llvm::StringRef text);
 
@@ -298,7 +294,6 @@ double minimumMovePrice(const MeshCostParams &params);
 // A kernel marked as a derivation unit is priced from its plan instead
 // (priceUnit):
 // - Fixed: its fixed plan;
-// - Explored: the cheapest explored plan at the unit's binding;
 // - Sparse, solve mode: the plan a search in the same context kept under its
 //   key (keepSparseAnswer), else its first answer from a deriver of its own;
 // - Sparse, search mode: its answer from the search's archive.
@@ -308,10 +303,10 @@ double minimumMovePrice(const MeshCostParams &params);
 class KernelCostQuery {
 public:
   // A non-empty `dumpKernelModulesTo` has each kernel lowered on a cache miss
-  // written there (dumpKernelModule). `checkUnitPrices` has each explored
-  // unit's price and each sparse unit's checked against its plan priced part
-  // by part, which fails the unit's pricing on a difference. Collectives are
-  // priced at the mesh's own cost parameters (meshCostParamsFromPhysicalMesh).
+  // written there (dumpKernelModule). `checkUnitPrices` has each sparse
+  // unit's price checked against its plan priced part by part, which fails
+  // the unit's pricing on a difference. Collectives are priced at the mesh's
+  // own cost parameters (meshCostParamsFromPhysicalMesh).
   // `sparse` is read under UnitPlans::Sparse.
   explicit KernelCostQuery(CostSetup setup,
                            llvm::StringRef dumpKernelModulesTo = "",
@@ -321,9 +316,7 @@ public:
   // As above, with collectives priced at `meshParams` instead, which has one
   // entry per physical axis of the setup's mesh. Fixed unit cache keys carry
   // the parameters, so units priced at different ones never share an entry;
-  // sparse units are priced by a deriver at them. Explored plans aren't
-  // offered: exploring a unit prices it at the mesh's own parameters whatever
-  // the query's, so its entry would be keyed by parameters it wasn't priced at.
+  // sparse units are priced by a deriver at them.
   KernelCostQuery(CostSetup setup, MeshCostParams meshParams,
                   llvm::StringRef dumpKernelModulesTo = "",
                   UnitPlans unitPlans = UnitPlans::Fixed,
@@ -519,9 +512,8 @@ private:
 
   // The cost of the derivation unit `kernel`: its plan at the contract its
   // body op reads at `reading` (choosePlan), its terms priced one by one and
-  // summed. Under UnitPlans::Explored, exploreUnit prices the unit instead;
-  // under UnitPlans::Sparse, sparseUnit does, in search mode bypassing the
-  // unit level of the cache.
+  // summed. Under UnitPlans::Sparse, sparseUnit prices the unit instead, in
+  // search mode bypassing the unit level of the cache.
   //
   // A term other than a relayout costs what its kernel does once the unit is
   // manifested (priceUnitTerm); a relayout is the collective between its two
@@ -529,20 +521,6 @@ private:
   // is cached as rejected with the errors raised (UnitCost.cpp).
   KernelCost priceUnit(DistributedKernelOp kernel, const KernelReading &reading,
                        const KernelFingerprint *fingerprint);
-  // The unit whose body op is `op` priced by explore: its key at `contract`
-  // looked up (unitQuery, lookup), with the key's opinion read from `reading`,
-  // the unit kernel's slots. Fails with errors emitted when the lookup does, so
-  // the unit is cached as rejected and a repeat reports the same error without
-  // exploring again.
-  FailureOr<CostCache::UnitEntry> exploreUnit(Operation *op,
-                                              const TermAssignment &contract,
-                                              const KernelReading &reading);
-  // The debug check of an explored unit's price (`checkUnitPrices`): the
-  // query's digit map against the contract, and the price against the chosen
-  // plan priced part by part at the unit's binding. Emits errors on failure.
-  LogicalResult checkExploredUnit(Operation *op, const TermAssignment &contract,
-                                  const KernelReading &reading,
-                                  const CostCache::UnitEntry &entry);
   // The unit `unit`, whose body op is `op`, priced by the sparse deriver:
   // `archive`'s answer for it, or in solve mode (null `archive`) the first
   // answer of a deriver and archive built for it alone.
@@ -603,8 +581,6 @@ private:
   bool checkUnitPrices;
   SparseUnitOptions sparse;
   KernelModuleSimplifier simplifier;
-  // Built on the first explored unit.
-  UnitExplorer *explorer = nullptr;
   SparseStats sparseStats;
   std::optional<std::string> firstCheckFailure;
   // getFaultSource's TermPricer.

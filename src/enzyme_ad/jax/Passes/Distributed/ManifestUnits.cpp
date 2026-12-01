@@ -563,7 +563,7 @@ struct ManifestUnitsPass
     if (!source) {
       emitError(getOperation().getLoc())
           << "distributed-manifest-units: unknown unit-plans '" << unitPlans
-          << "' (known: fixed, explored, sparse)";
+          << "' (known: fixed, sparse)";
       return signalPassFailure();
     }
     std::optional<GivenSegmentPlan> givenSegmentPlan;
@@ -614,12 +614,6 @@ struct ManifestUnitsPass
       return signalPassFailure();
     if (units.empty())
       return;
-    if (*source == UnitPlans::Explored) {
-      emitError(units.front().getLoc())
-          << "distributed-manifest-units: the units were priced from explored "
-             "plans, which this pass cannot lower yet";
-      return signalPassFailure();
-    }
     FailureOr<CostSetup> setup = resolveCostSetup(getOperation());
     if (failed(setup))
       return signalPassFailure();

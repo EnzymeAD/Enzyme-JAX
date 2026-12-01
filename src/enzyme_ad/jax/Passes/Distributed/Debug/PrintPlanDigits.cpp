@@ -59,7 +59,7 @@ struct PrintPlanDigitsPass
       return signalPassFailure();
     }
     std::optional<UnitPlans> source = parseUnitPlans(unitPlans);
-    if (source != UnitPlans::Fixed && source != UnitPlans::Sparse) {
+    if (!source) {
       moduleOp.emitError() << "unknown unit-plans '" << unitPlans
                            << "' (known: fixed, sparse)";
       return signalPassFailure();

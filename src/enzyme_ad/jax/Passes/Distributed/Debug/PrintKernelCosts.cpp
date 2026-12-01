@@ -67,8 +67,6 @@ std::string planText(const CostCache::UnitEntry &unit) {
   switch (unit.source) {
   case CostCache::UnitEntry::Source::Fixed:
     return " plan fixed";
-  case CostCache::UnitEntry::Source::Explored:
-    return " plan explored";
   case CostCache::UnitEntry::Source::Sparse:
     return " plan sparse " + *unit.segmentPlan;
   }
@@ -82,8 +80,8 @@ struct PrintKernelCostsPass
   void runOnOperation() override {
     std::optional<UnitPlans> source = parseUnitPlans(unitPlans);
     if (!source) {
-      getOperation().emitError() << "unknown unit-plans '" << unitPlans
-                                 << "' (known: fixed, explored, sparse)";
+      getOperation().emitError()
+          << "unknown unit-plans '" << unitPlans << "' (known: fixed, sparse)";
       return signalPassFailure();
     }
     // Solve mode: no archive.

@@ -21,7 +21,6 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/PerDeviceLowering.h"
-#include "src/enzyme_ad/jax/Passes/Distributed/UnitExplorer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -322,8 +321,6 @@ double lns::processSeconds() {
 std::optional<UnitPlans> parseUnitPlans(llvm::StringRef text) {
   if (text == "fixed")
     return UnitPlans::Fixed;
-  if (text == "explored")
-    return UnitPlans::Explored;
   if (text == "sparse")
     return UnitPlans::Sparse;
   return std::nullopt;
@@ -345,10 +342,7 @@ KernelCostQuery::KernelCostQuery(CostSetup setup, MeshCostParams meshParams,
     : setup(std::move(setup)), meshParams(std::move(meshParams)),
       dumpKernelModulesTo(dumpKernelModulesTo.str()), unitPlans(unitPlans),
       checkUnitPrices(false), sparse(sparse),
-      simplifier(this->setup.mesh.getContext()) {
-  assert(unitPlans != UnitPlans::Explored &&
-         "explored plans are priced at the mesh's own parameters");
-}
+      simplifier(this->setup.mesh.getContext()) {}
 
 FailureOr<std::string> KernelCostQuery::lower(DistributedKernelOp kernel,
                                               const KernelReading &reading,

@@ -15,7 +15,6 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/ComputeCost.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweredCommunication.h"
-#include "src/enzyme_ad/jax/Dialect/Distributed/LoweringSearch/Lookup.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/TermLowering.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/UnitPlan.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
@@ -23,7 +22,6 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/PerDeviceLowering.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/SparseDerivation.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/TermPricer.h"
-#include "src/enzyme_ad/jax/Passes/Distributed/UnitExplorer.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/UnitTermKernel.h"
 
 #include <algorithm>
@@ -65,8 +63,6 @@ std::string unitPlansKey(UnitPlans unitPlans, const SparseUnitOptions &sparse) {
   switch (unitPlans) {
   case UnitPlans::Fixed:
     return "fixed";
-  case UnitPlans::Explored:
-    return "explored";
   case UnitPlans::Sparse:
     return "sparse budget doublings " + std::to_string(sparse.budgetDoublings);
   }
@@ -204,24 +200,17 @@ KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,
     // cached; the setup keeps the fault for the search to fail on.
     size_t faultsBefore = pricingFaultCount();
     FailureOr<CostCache::UnitEntry> planned =
-        unitPlans == UnitPlans::Explored ? exploreUnit(op, *contract, reading)
-        : unitPlans == UnitPlans::Sparse
-            ? solveSparseUnit(op, *contract, errors)
-            : planUnit(op, *contract);
+        unitPlans == UnitPlans::Sparse ? solveSparseUnit(op, *contract, errors)
+                                       : planUnit(op, *contract);
     entry = succeeded(planned) ? std::move(*planned) : rejected();
     if (pricingFaultCount() == faultsBefore)
       cache.insertUnit(*key, *entry);
   }
-  // The check runs on every explored unit and every sparse unit priced in
-  // solve mode, cache hits included:
-  // - an explored unit has an explore key;
-  // - a sparse unit has a segment plan, unless it was refused.
-  // A failure is reported without being cached, since it indicates a bug in
-  // the pricing rather than a property of the unit. A sparse unit's failure is
-  // also kept (checkFailure).
+  // The check runs on every sparse unit priced in solve mode, cache hits
+  // included, unless it was refused and so has no segment plan. A failure is
+  // reported without being cached, since it indicates a bug in the pricing
+  // rather than a property of the unit, and is also kept (checkFailure).
   bool checkFailed = false;
-  if (checkUnitPrices && entry->exploreKey)
-    checkFailed = failed(checkExploredUnit(op, *contract, reading, *entry));
   if (checkUnitPrices && entry->segmentPlan &&
       failed(checkSparseUnit(op, *contract, *entry))) {
     checkFailed = true;
@@ -254,62 +243,6 @@ size_t KernelCostQuery::pricingFaultCount() {
   if (!pricingChecked())
     return 0;
   return getFaultSource().pricingFaults().size();
-}
-
-FailureOr<CostCache::UnitEntry>
-KernelCostQuery::exploreUnit(Operation *op, const TermAssignment &contract,
-                             const KernelReading &reading) {
-  MLIRContext *context = op->getContext();
-  // Explore's mesh digits are prime, as the fixed plan's are.
-  TermAssignment primeContract = refineToPrimeMesh(contract);
-  warnNonPowerOfTwoDigits(op, contract);
-  if (!explorer)
-    explorer = &UnitExplorer::get(setup, dumpKernelModulesTo);
-  // The access is held across the query and the lookup, which explore under it.
-  // Nothing called from here may take another access.
-  DerivationCache::Access derivation = getDerivationCache(context).use();
-  FailureOr<UnitQuery> query =
-      unitQuery(derivation, op, primeContract, &reading);
-  if (failed(query))
-    return failure();
-  ExploreCache &cache = explorer->getCache();
-  FailureOr<Lookup> found = lookup(cache, derivation, *query, op->getLoc());
-  if (failed(found)) {
-    // The lookup's own error names the key; the contract it read is the
-    // unit's.
-    op->emitError() << "pricing the unit by explore failed at the contract "
-                    << query->contractText;
-    return failure();
-  }
-
-  CostCache::UnitEntry entry;
-  entry.source = CostCache::UnitEntry::Source::Explored;
-  entry.exploreKey = std::make_shared<const ExploreKey>(std::move(query->key));
-  entry.exploreEntry = found->entry;
-  entry.latency = found->price;
-  return entry;
-}
-
-LogicalResult KernelCostQuery::checkExploredUnit(
-    Operation *op, const TermAssignment &contract, const KernelReading &reading,
-    const CostCache::UnitEntry &entry) {
-  TermAssignment primeContract = refineToPrimeMesh(contract);
-  if (!explorer)
-    explorer = &UnitExplorer::get(setup, dumpKernelModulesTo);
-  DerivationCache::Access derivation =
-      getDerivationCache(op->getContext()).use();
-  FailureOr<UnitQuery> query =
-      unitQuery(derivation, op, primeContract, &reading);
-  if (failed(query))
-    return failure();
-  ExploreCache &cache = explorer->getCache();
-  // Present already unless the entry came from an explorer that is gone.
-  if (failed(cache.explore(derivation, query->key, op->getLoc())))
-    return failure();
-  if (failed(checkUnitQueryDigits(*query, primeContract, op)))
-    return failure();
-  return cache.checkEntryPrice(query->key, *entry.exploreEntry, query->binding,
-                               query->volume, *entry.latency, op->getLoc());
 }
 
 void KernelCostQuery::setSparseArchive(lns::SparseArchive &archive) {

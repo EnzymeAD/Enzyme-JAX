@@ -22,9 +22,6 @@ class Operation;
 
 namespace mlir::enzyme::distributed {
 
-// Defined in LoweringSearch/ExploreKey.h, which this header doesn't include.
-struct ExploreKey;
-
 // Exact, context-wide memo of what a cost backend and the collective cost model
 // returned, so the search and the annotate pass price an identical kernel or
 // collective once. It holds values only: plain strings, numbers and collective
@@ -173,18 +170,11 @@ public:
       // Null for other terms. Shared so that a cache hit doesn't copy it.
       std::shared_ptr<const Cut> cut;
     };
-    // Where the plan came from. An explored unit has no terms and no refined
-    // key: its plan is entry `exploreEntry` of the frontier of `exploreKey`,
-    // and `latency` is that entry's price at the unit's binding. A sparse
-    // unit has no refined key either: its plan is `segmentPlan`, and its
-    // terms are the plan's ends, terms and handoffs (lns::PricedPlan).
-    enum class Source { Fixed, Explored, Sparse };
+    // Where the plan came from. A sparse unit has no refined key: its plan
+    // is `segmentPlan`, and its terms are the plan's ends, terms and handoffs
+    // (lns::PricedPlan).
+    enum class Source { Fixed, Sparse };
     Source source = Source::Fixed;
-    // The canonical explore key of an explored unit, in the context's
-    // DerivationCache.
-    std::shared_ptr<const ExploreKey> exploreKey;
-    // The index of the chosen entry in that key's frontier.
-    std::optional<size_t> exploreEntry;
     // The plan's refined key in the context's DerivationCache and the index
     // of its string in the key's frontier, which give its derivation
     // (ParetoDerivationEngine::derivation); no index for the base string,
@@ -200,9 +190,8 @@ public:
     // device, on a tensor of its plan other than its ends (lns::PricedPlan).
     size_t peakReplication = 0;
     int64_t peakBytes = 0;
-    // The plan's price: the sum of the terms' latencies for a fixed or sparse
-    // plan, the frontier entry's price for an explored one. Empty when
-    // the unit was rejected.
+    // The plan's price: the sum of the terms' latencies. Empty when the unit
+    // was rejected.
     std::optional<double> latency;
     // Why the unit has no plan or no price; set exactly when `latency` is
     // empty.
