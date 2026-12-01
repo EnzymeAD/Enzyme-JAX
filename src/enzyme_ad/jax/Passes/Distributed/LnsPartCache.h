@@ -109,12 +109,15 @@ using PartKey = std::vector<unsigned>;
 PartKey kernelKey(const DigitProgram &program, llvm::ArrayRef<unsigned> keyAxes,
                   const Placement &placement);
 
-// The debug-only fault of a key (force-part-key-fault): the key of every op of
-// the kind leaves out its key axis of highest index, so that a check-mode read
-// meets a stale hit.
-enum class PartKeyFault { None, Kernel, Edge };
+// The debug-only fault of a key (force-part-key-fault), so that a check-mode
+// read meets a stale hit:
+// - Kernel, Edge: the key of every op of the kind leaves out its key axis of
+//   highest index;
+// - Carries: the chunk carries a search caches by part key (SearchChunks) are
+//   keyed by the op alone, leaving out its core key.
+enum class PartKeyFault { None, Kernel, Edge, Carries };
 
-// "" (none), "kernel" or "edge"; nullopt for any other text.
+// "" (none), "kernel", "edge" or "carries"; nullopt for any other text.
 std::optional<PartKeyFault> parsePartKeyFault(llvm::StringRef text);
 
 // The `part-cache` option of distributed-search-strategies.

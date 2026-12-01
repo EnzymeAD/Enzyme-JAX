@@ -37,6 +37,17 @@ bool pricesAgree(double first, double second);
 
 // The process's CPU seconds so far (llvm::TimeRecord).
 double processSeconds();
+
+// Adds the process time from its construction to its destruction to `total`.
+class CpuTimer {
+public:
+  explicit CpuTimer(double &total) : total(total), start(processSeconds()) {}
+  ~CpuTimer() { total += processSeconds() - start; }
+
+private:
+  double &total;
+  double start;
+};
 } // namespace lns
 
 // The mesh a module's kernels are costed on, and the backend and target that

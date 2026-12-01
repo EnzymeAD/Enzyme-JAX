@@ -28,17 +28,6 @@ namespace mlir::enzyme::distributed::lns {
 
 namespace {
 
-// Adds the process time from its construction to its destruction to `total`.
-class CpuTimer {
-public:
-  explicit CpuTimer(double &total) : total(total), start(processSeconds()) {}
-  ~CpuTimer() { total += processSeconds() - start; }
-
-private:
-  double &total;
-  double start;
-};
-
 std::string describe(const Scored &scored) {
   if (scored.screened)
     return "uid " + std::to_string(scored.uid) + " plan " +
@@ -276,7 +265,8 @@ LogicalResult writeLnsMainInfo(
     const std::optional<std::pair<SparseQueryStats, SparseQueryStats>>
         &sparseStats,
     const std::optional<llvm::json::Array> &winnerUnits, bool accountsMemory,
-    std::optional<uint64_t> capacity, double cpuTotal, double wallSeconds) {
+    std::optional<uint64_t> capacity, const ChunkCounters *chunks,
+    const ChunkStudy *study, double cpuTotal, double wallSeconds) {
   auto stringOrNull = [&](llvm::StringRef name) {
     auto value = module->getAttrOfType<StringAttr>(name);
     return value ? llvm::json::Value(value.getValue())
@@ -340,6 +330,37 @@ LogicalResult writeLnsMainInfo(
   }
   if (winnerUnits)
     (*info.getObject("lns"))["winner_units"] = llvm::json::Array(*winnerUnits);
+  if (chunks) {
+    llvm::json::Object &lns = *info.getObject("lns");
+    lns["chunks"] = llvm::json::Object{
+        {"queries", static_cast<int64_t>(chunks->queries)},
+        {"cache_hits", static_cast<int64_t>(chunks->cacheHits)},
+        {"unit_layouts", static_cast<int64_t>(chunks->unitLayouts)}};
+    if (study) {
+      // Keyed by count: legal chunk counts per pair, and memory passes per
+      // estimate.
+      auto byCount = [](const std::map<unsigned, uint64_t> &counts) {
+        llvm::json::Object object;
+        for (auto [count, number] : counts)
+          object[std::to_string(count)] = static_cast<int64_t>(number);
+        return object;
+      };
+      (*lns.getObject("chunks"))["prices"] = llvm::json::Object{
+          {"pairs", static_cast<int64_t>(study->pairs)},
+          {"legal_counts", byCount(study->legalCounts)},
+          {"cached_modules", static_cast<int64_t>(study->cachedModules)},
+          {"widths", llvm::json::Array(study->widths)},
+          {"negative_widths", static_cast<int64_t>(study->negativeWidths)},
+          {"refused_at_count", static_cast<int64_t>(study->refusedAtCount)},
+          {"memory_passes", byCount(study->memoryPasses)}};
+    }
+    const ChunkCounters::Cpu &cpu = chunks->cpu;
+    (*lns.getObject("cpu_seconds"))["chunks"] =
+        llvm::json::Object{{"carries", cpu.carries}, {"stalls", cpu.stalls},
+                           {"choice", cpu.choice},   {"queries", cpu.queries},
+                           {"model", cpu.model},     {"judge", cpu.judge},
+                           {"total", cpu.total()}};
+  }
   if (accountsMemory) {
     llvm::json::Object &lns = *info.getObject("lns");
     lns["memory"] = llvm::json::Object{
@@ -598,7 +619,7 @@ FailureOr<std::unique_ptr<Evaluator>>
 Evaluator::build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
                  PartCacheMode partCacheMode, const UnitPricing &units,
                  const PartsCheck &partsCheck, const MemoryOptions &memory,
-                 PartKeyFault partKeyFault) {
+                 PartKeyFault partKeyFault, const ChunkSearchOptions &chunks) {
   FailureOr<DigitProgram> program = DigitProgram::build(module);
   if (failed(program))
     return failure();
@@ -621,7 +642,12 @@ Evaluator::build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
       std::move(*order), std::move(machine), dumpKernelModulesTo, partCacheMode,
       units, partsCheck, partKeyFault));
   evaluator->memoryCheck = memory.check;
-  if (evaluator->machine.capacity || memory.check) {
+  // Plans are estimated with chunk runs under chunks=search on a mesh whose
+  // backend overlaps them; the runs read the account for the bytes their
+  // splits and joins copy.
+  bool estimatesChunks = chunks.mode == ChunkMode::Search &&
+                         evaluator->machine.overlap != Overlap::None;
+  if (evaluator->machine.capacity || memory.check || estimatesChunks) {
     CpuTimer timer(evaluator->memoryBuildSeconds);
     FailureOr<MemoryAccount> account = MemoryAccount::build(
         module, evaluator->order, evaluator->program, evaluator->axesOfSteps);
@@ -629,6 +655,15 @@ Evaluator::build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
       return failure();
     evaluator->memoryAccount = std::move(*account);
   }
+  // Under chunks=winner nothing is estimated in the search: only finalists
+  // propose runs, and no finalists are judged.
+  evaluator->chunkOptions = chunks;
+  if (estimatesChunks)
+    evaluator->chunks = std::make_unique<SearchChunks>(
+        evaluator->chunkOptions, evaluator->program, evaluator->order,
+        evaluator->prepared, evaluator->query, evaluator->partCache,
+        evaluator->machine, *evaluator->memoryAccount, partCacheMode,
+        partKeyFault, evaluator->loggingRoot.has_value());
   return evaluator;
 }
 
@@ -780,7 +815,7 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
   // The walk reads its ratings' parts with the same classification as the
   // start: a refused binding rates infinite and a bad one fails the search. An
   // infeasible start, or a plan without groups, is not walked.
-  const Priced *record = &start;
+  Priced *record = &start;
   std::optional<Priced> walked;
   if (walk && !plan.groups.empty() && !startRecord->infeasible) {
     // cpu.walk is the walk's time less its rollouts' simulation.
@@ -838,17 +873,48 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
   if (record->parts)
     scored.sumOfParts = sumLeafCost(*record->parts);
 
-  // The record's full parts, which memory-check, check-parts and the candidate
-  // log read. Their CPU time is counted as logging.
-  bool checksParts = partsCheck.plans > 0 && scored.feasible();
+  // The record's full parts, read once for whichever needs them first: the
+  // chunk estimate, memory-check, check-parts or the candidate log. A read
+  // that failed has emitted why and isn't tried again.
   std::optional<LeafParts> recordParts;
+  bool recordPartsFailed = false;
+  auto readRecordParts = [&]() -> FailureOr<const LeafParts *> {
+    if (!recordParts && !recordPartsFailed) {
+      FailureOr<LeafParts> parts =
+          detail(partCache, plan, scored.binding, *record);
+      if (succeeded(parts))
+        recordParts = std::move(*parts);
+      else
+        recordPartsFailed = true;
+    }
+    if (recordPartsFailed)
+      return failure();
+    return &*recordParts;
+  };
+
+  // The record binding estimated with chunk runs at its stalls; the walk
+  // compared bindings by their simulated times alone. A failed estimate fails
+  // the candidate once its log is written, unless reading its parts failed,
+  // which fails it at once.
+  bool estimateFailed = false;
+  if (chunks && scored.feasible()) {
+    FailureOr<ChunkedRollout> estimated = chunks->estimate(
+        plan, scored.binding, record->decisions, *record->parts, record->events,
+        scored.record, readRecordParts,
+        [&] { return mlir::emitError(module.getLoc()); });
+    if (failed(estimated))
+      estimateFailed = true;
+    else
+      scored.record = std::move(estimated->record);
+  }
+
+  // The parts memory-check, check-parts and the candidate log read. Their
+  // CPU time is counted as logging.
+  bool checksParts = partsCheck.plans > 0 && scored.feasible();
   if (record->parts && (memoryCheck || checksParts || loggingRoot)) {
     CpuTimer timer(counters.cpu.logging);
-    FailureOr<LeafParts> parts =
-        detail(partCache, plan, scored.binding, *record);
-    if (failed(parts))
+    if (failed(readRecordParts()))
       return failure();
-    recordParts = std::move(*parts);
   }
 
   if (memoryCheck && recordParts) {
@@ -882,7 +948,7 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
     if (failed(writeLnsCandidateLog(
             module, *loggingRoot, scored, record->decisions,
             recordParts ? &*recordParts : nullptr, record->readError, progress,
-            memoryAccount.has_value())))
+            accountsMemory())))
       return failure();
   }
 
@@ -901,6 +967,8 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
     }
     return failure();
   };
+  if (estimateFailed)
+    return failOutright();
   // The errors are on a bare location, since an op-based error would attach
   // the whole module as a note.
   if (start.badReason) {
@@ -1651,7 +1719,7 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
   auto wallStart = std::chrono::steady_clock::now();
   FailureOr<std::unique_ptr<Evaluator>> evaluator = Evaluator::build(
       module, options.dumpKernelModulesTo, options.partCache, options.units,
-      options.partsCheck, options.memory, options.partKeyFault);
+      options.partsCheck, options.memory, options.partKeyFault, options.chunks);
   if (failed(evaluator))
     return failure();
   SearchCore core(options.settings, **evaluator);
@@ -1664,7 +1732,7 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
     return failure();
   Counters counters = core.getCounters();
   counters.cpu.memory += (*evaluator)->getMemoryBuildSeconds();
-  bool accountsMemory = (*evaluator)->getMemoryAccount().has_value();
+  bool accountsMemory = (*evaluator)->accountsMemory();
   std::optional<uint64_t> capacity = (*evaluator)->getMachine().capacity;
   bool feasible = (*answer)->feasible();
   // The answer's units as the sparse deriver priced them in the search.
@@ -1690,8 +1758,9 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
             module, *root, (*evaluator)->getProgram().axes.size(), **answer,
             options.settings, counters, (*evaluator)->getPartCache(),
             (*evaluator)->getMedianPartCache(), (*evaluator)->getSparseStats(),
-            winnerUnits, accountsMemory, capacity, processSeconds() - cpuStart,
-            wall.count())))
+            winnerUnits, accountsMemory, capacity,
+            (*evaluator)->getChunkCounters(), (*evaluator)->getChunkStudy(),
+            processSeconds() - cpuStart, wall.count())))
       return failure();
   }
   if (!feasible) {

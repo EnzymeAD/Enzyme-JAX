@@ -31,7 +31,7 @@
 
 // An unknown forced part key fault.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="part-cache=check force-part-key-fault=slot" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_PART_KEY_FAULT
-// UNKNOWN_PART_KEY_FAULT: error: distributed-search-strategies: unknown force-part-key-fault 'slot' (known: kernel, edge)
+// UNKNOWN_PART_KEY_FAULT: error: distributed-search-strategies: unknown force-part-key-fault 'slot' (known: kernel, edge, carries)
 
 // A forced part key fault that nothing compares with a fresh read is an
 // error: under part-cache=on or positional with no candidate log,

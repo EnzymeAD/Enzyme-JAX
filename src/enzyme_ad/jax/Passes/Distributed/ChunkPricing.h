@@ -63,6 +63,11 @@ public:
 
   // The plan of the unit whose part key is `part` laid out again, by `build`
   // on first need. Its seconds count as query seconds.
+  //
+  // A layout points at its unit's body op (DerivationUnit::op,
+  // PlacedSegmentPlan::op), so the ops of the program the layouts were built
+  // from must outlive the cache. The search's parts read the ops of its
+  // prepared program, which live as long as the search (SearchChunks).
   const UnitLayout &layout(const PartKey &part,
                            function_ref<std::unique_ptr<UnitLayout>()> build);
 
@@ -109,11 +114,12 @@ public:
 // query the cache can't answer.
 class SingleRungLine : public ChunkLine {
 public:
-  // `pricer` gives a ChunkPricer of the parts `events` were built from, and
-  // `partKey` each kernel event's part key, which names the part's op as well
-  // as what its price reads, since the cache holds every op's answers.
+  // `pricer` gives a ChunkPricer of the parts `events` were built from, or
+  // null, with an error emitted, when those parts can't be read; `partKey`
+  // gives each kernel event's part key, which names the part's op as well as
+  // what its price reads, since the cache holds every op's answers.
   SingleRungLine(const EventList &events, ChunkPriceCache &cache,
-                 std::function<ChunkPricer &()> pricer,
+                 std::function<ChunkPricer *()> pricer,
                  std::function<PartKey(unsigned event)> partKey);
 
   std::optional<Ends> ends(unsigned event, const CarriedDigit &digit,
@@ -121,8 +127,8 @@ public:
   bool carriesAt(unsigned event, const CarriedDigit &digit,
                  unsigned largest) override;
 
-  // Whether a query failed with an error emitted. A refusal by the backend
-  // is not a failure.
+  // Whether a query, or reading the parts for one, failed with an error
+  // emitted. A refusal by the backend is not a failure.
   bool queryFailedWithError() const { return queryFailed; }
 
 private:
@@ -132,7 +138,7 @@ private:
 
   const EventList &events;
   ChunkPriceCache &cache;
-  std::function<ChunkPricer &()> pricer;
+  std::function<ChunkPricer *()> pricer;
   std::function<PartKey(unsigned event)> partKey;
   bool queryFailed = false;
   // This rollout's answers by event and digit, so a lookup and the counters

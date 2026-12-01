@@ -47,6 +47,17 @@ struct Link {
   double roundLatency;
 };
 
+// How the backend overlaps a collective with the work beside it (the mesh's
+// `overlap`).
+enum class Overlap {
+  // It doesn't: no chunk runs.
+  None,
+  // It overlaps the chunks the program emits.
+  Emit,
+  // It streams by itself; the program emits no chunk.
+  Backend,
+};
+
 struct Machine {
   // The link of each physical axis in axis order, then memory. Shared
   // channels are not modelled, as the mesh declares none.
@@ -80,6 +91,8 @@ struct Machine {
   // Bytes one device holds: MachineOptions::capacity, else the mesh's
   // device_memory_capacity; unset when neither gives one.
   std::optional<uint64_t> capacity;
+  // The mesh's overlap, None when it gives none.
+  Overlap overlap = Overlap::None;
 
   // `program` is DigitProgram::build's for the module holding `mesh`.
   static Machine build(PhysicalMeshOp mesh, const DigitProgram &program,

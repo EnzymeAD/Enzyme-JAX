@@ -6,6 +6,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/ChunkPricing.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsAssignment.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsChunks.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEstimates.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
@@ -99,6 +100,10 @@ struct PrintPlanDigitsPass
     }
     if (rollout && (plan.empty() || binding.empty())) {
       moduleOp.emitError() << "rollout needs a plan and a binding";
+      return signalPassFailure();
+    }
+    if (chunks && !rollout) {
+      moduleOp.emitError() << "chunks needs rollout";
       return signalPassFailure();
     }
     if (heuristics && (plan.empty() || binding.empty())) {
@@ -285,6 +290,10 @@ struct PrintPlanDigitsPass
     if (rollout)
       printRollout(*program, *order, *parsedPlan, *parsedBinding, built, list,
                    *record, priced->parts);
+    if (chunks &&
+        failed(printChunks(*program, *order, *parsedPlan, built, list, *record,
+                           *priced, /*carriesAssigned=*/events)))
+      return signalPassFailure();
     if (heuristics &&
         failed(printHeuristics(*program, *order, *parsedPlan, *parsedBinding,
                                built, list, *record)))
@@ -574,13 +583,11 @@ struct PrintPlanDigitsPass
     lns::ChunkPricer pricer(*priced.query, order, priced.parts, program,
                             leafResolver(view), *priced.edgeParams, maxChunks);
     lns::ChunkCounters counters;
-    lns::ChunkStudy owned;
     // This pass is itself a debug log, so it keeps the study as a logged
     // search does.
-    lns::ChunkStudy *study =
-        lns::chunkStudyUnderLogging(/*searchLogging=*/true, owned);
+    lns::ChunkStudy study;
     // One cache for both remarks, so each unit is laid out once.
-    lns::ChunkPriceCache cache(counters, study);
+    lns::ChunkPriceCache cache(counters, &study);
     auto partKey = [&](unsigned event) {
       return lns::PartKey{list.events[event].step};
     };
@@ -651,7 +658,7 @@ struct PrintPlanDigitsPass
     lns::ChunkCounters &counters = cache.getCounters();
     lns::ChunkStudy *study = cache.getStudy();
     lns::SingleRungLine queried(
-        list, cache, [&]() -> lns::ChunkPricer & { return pricer; },
+        list, cache, [&]() -> lns::ChunkPricer * { return &pricer; },
         [&](unsigned event) { return partKey(event); });
     lns::WholeShareLine share(list);
     lns::ChunkLine &line = chunkOverlap == "backend"
@@ -1028,6 +1035,109 @@ struct PrintPlanDigitsPass
                          : record.time < parts                    ? "is below"
                                                                   : "is above";
     moduleOp.emitRemark() << "rollout " << relation << " the sum of parts";
+  }
+
+  // Remarks the chunk runs the plan search estimates the rollout `record` of
+  // `list`, the bound plan `given`'s events, with (lns::estimateRollout), at
+  // the search's default chunk options. Fails where a chunk query fails with
+  // an error, or where the memory account can't be built.
+  LogicalResult printChunks(const lns::DigitProgram &program,
+                            const lns::ProgramOrder &order,
+                            const lns::Plan &given, const lns::Machine &built,
+                            lns::EventList &list, const lns::CostRecord &record,
+                            PricedLeaf &priced, bool carriesAssigned) {
+    ModuleOp moduleOp = getOperation();
+    // printRollout reported why the plan doesn't run.
+    if (record.infeasible)
+      return success();
+    if (built.overlap == lns::Overlap::None) {
+      moduleOp.emitRemark() << "chunks: overlap none";
+      return success();
+    }
+    lns::ChunkSearchOptions options;
+    options.mode = lns::ChunkMode::Search;
+    if (!carriesAssigned) {
+      lns::PartCarries carries(priced.parts, program, options.runs.maxChunks);
+      lns::assignCarries(list, order, priced.parts, carries);
+    }
+    FailureOr<lns::MemoryAccount> account = lns::MemoryAccount::build(
+        moduleOp, order, program, lns::stepAxes(order, program));
+    if (failed(account))
+      return failure();
+    lns::EventMemory memory = lns::eventMemory(*account, given, list);
+
+    LeafBindings view = lns::leafBindingsView(priced.decisions);
+    lns::ChunkPricer pricer(*priced.query, order, priced.parts, program,
+                            leafResolver(view), *priced.edgeParams,
+                            options.runs.maxChunks);
+    lns::ChunkCounters counters;
+    lns::ChunkPriceCache cache(counters);
+    lns::SingleRungLine queried(
+        list, cache, [&]() -> lns::ChunkPricer * { return &pricer; },
+        [&](unsigned event) { return lns::PartKey{list.events[event].step}; });
+    lns::WholeShareLine share(list);
+    lns::ChunkLine &line = built.overlap == lns::Overlap::Backend
+                               ? static_cast<lns::ChunkLine &>(share)
+                               : queried;
+    lns::ChunkedRollout estimated = lns::estimateRollout(
+        list, order, record, built, line, &memory, options, &counters);
+    if (queried.queryFailedWithError())
+      return failure();
+
+    auto eventName = [](unsigned event) { return std::to_string(event); };
+    InFlightDiagnostic remark = moduleOp.emitRemark();
+    remark << "chunks";
+    for (auto [index, event] : llvm::enumerate(list.events))
+      if (!event.carries.empty())
+        remark << "\n  event " << index << ": carries ["
+               << formatCarries(event.carries) << "]";
+    for (auto [index, stall] : llvm::enumerate(estimated.stalls)) {
+      remark << "\n  stall " << stall.op << " on " << stall.input << ": E "
+             << formatDouble("%.6g", stall.seconds) << " alone "
+             << formatDouble("%.6g", stall.alone) << " recoverable "
+             << formatDouble("%.6g", stall.recoverable);
+      if (stall.coStall)
+        remark << " co-stall " << *stall.coStall;
+      remark << " " << lns::describeOutcome(estimated.screen->outcomes[index]);
+    }
+    for (const lns::StallPlan &served : estimated.plan.stalls) {
+      for (const lns::RunCandidate &candidate : served.candidates)
+        remark << "\n  candidate at " << served.stall.op << ": "
+               << lns::describeCandidate(candidate, eventName,
+                                         lns::describeCarriedDigit);
+      remark << "\n  at " << served.stall.op << ": ";
+      switch (served.outcome) {
+      case lns::StallPlan::Outcome::NoRun:
+        remark << "no run";
+        break;
+      case lns::StallPlan::Outcome::Kept:
+        remark << "run " << *served.run << " kept";
+        break;
+      case lns::StallPlan::Outcome::Merged:
+        remark << "merged into run " << *served.run;
+        break;
+      }
+    }
+    for (unsigned index = 0; index < estimated.plan.runs.size(); ++index) {
+      const lns::ChunkRun &run = estimated.plan.runs[index];
+      remark << "\n  run " << index << " "
+             << lns::describeCarriedDigit(run.digit) << ": [";
+      llvm::interleave(
+          run.items, remark,
+          [&](const lns::ChunkRun::Item &item) {
+            remark << item.event << ":" << item.count();
+            if (!(item.digit == run.digit))
+              remark << "(" << lns::describeCarriedDigit(item.digit) << ")";
+          },
+          " ");
+      remark << "] "
+             << (estimated.kept[index]      ? "kept"
+                 : estimated.dropped[index] ? "dropped"
+                                            : "not kept");
+    }
+    remark << "\n  T_sim " << formatDouble("%.6g", record.time) << " T_est "
+           << formatDouble("%.6g", estimated.record.time);
+    return success();
   }
 
   // Remarks the credit, blame and net score of each sharded digit of the

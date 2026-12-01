@@ -5,6 +5,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/CheckParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsChunks.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEstimates.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
@@ -410,15 +411,20 @@ public:
   // checked against their IR (checkPlanParts).
   //
   // The machine's capacity is `memory.capacity`, else the mesh's. Under a
-  // capacity or memory-check the memory account is built too, failing with
-  // its errors.
+  // capacity, memory-check or chunk estimates (below) the memory account is
+  // built too, failing with its errors.
   //
   // `partKeyFault` is the part caches' debug-only key fault.
+  //
+  // Under chunks=search on a mesh whose overlap isn't none, each plan's
+  // record binding is estimated with chunk runs once its walk ends
+  // (SearchChunks), and the plan ranks by that estimate.
   static FailureOr<std::unique_ptr<Evaluator>>
   build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
         PartCacheMode partCacheMode, const UnitPricing &units = {},
         const PartsCheck &partsCheck = {}, const MemoryOptions &memory = {},
-        PartKeyFault partKeyFault = PartKeyFault::None);
+        PartKeyFault partKeyFault = PartKeyFault::None,
+        const ChunkSearchOptions &chunks = {});
 
   // The plan's record: from the memo if the plan was met before (by planId),
   // else bound by `bind` (the start binding), priced part by part and rolled
@@ -508,6 +514,17 @@ public:
   }
   // CPU seconds spent building the memory account.
   double getMemoryBuildSeconds() const { return memoryBuildSeconds; }
+  // Whether the search accounts for memory: under a capacity or memory-check.
+  // The account may also be built for chunk runs alone.
+  bool accountsMemory() const { return machine.capacity || memoryCheck; }
+  // What estimating plans with chunk runs cost; none unless they are.
+  const ChunkCounters *getChunkCounters() const {
+    return chunks ? &chunks->getCounters() : nullptr;
+  }
+  // The chunk-price study, kept only under a logging root; none otherwise.
+  const ChunkStudy *getChunkStudy() const {
+    return chunks ? chunks->getStudy() : nullptr;
+  }
   const std::optional<std::string> &getLoggingRoot() const {
     return loggingRoot;
   }
@@ -660,6 +677,9 @@ private:
   size_t faultsBefore = 0;
   std::optional<ForcedFault> forcedFault;
   std::optional<PricingPhase> phase;
+  ChunkSearchOptions chunkOptions;
+  // Reads the members above, so it is declared last and destroyed first.
+  std::unique_ptr<SearchChunks> chunks;
 };
 
 // One search run: a single current plan, and moves drawn uniformly among the
@@ -876,6 +896,7 @@ struct LnsOptions {
   UnitPricing units;
   PartsCheck partsCheck;
   MemoryOptions memory;
+  ChunkSearchOptions chunks;
 };
 
 // Searches `module`'s plans and returns the best one's decisions. Fails, with
@@ -898,6 +919,19 @@ struct LnsOptions {
 //   - the uses of every built destroy and repair kind, enabled or not
 //     (`destroys`: `used` and `unavailable`; `repairs`: `used`);
 //   - the gains estimated (`estimates`: `gains` and `unpriceable`).
+//
+// Under chunks other than off with chunk runs estimated, `lns` adds `chunks`:
+// the chunk price queries run (`queries`), the answers read from their cache
+// (`cache_hits`) and the units laid out again for them (`unit_layouts`), with
+// the chunk-price study under `prices`: the distinct (kernel, chunk digit)
+// pairs queried (`pairs`), the pairs by legal chunk counts (`legal_counts`),
+// the queries whose module the cost cache held (`cached_modules`), each
+// priced chord's width (`widths`) and the negative ones
+// (`negative_widths`), the carries refused at the largest count
+// (`refused_at_count`) and the estimates by memory passes (`memory_passes`);
+// and
+// `cpu_seconds.chunks`, chunking's CPU in disjoint parts (`carries`,
+// `stalls`, `choice`, `queries`, `model`, `judge`) and their `total`.
 //
 // Under a memory capacity or memory-check `lns` adds `memory`: the
 // `capacity` (null under memory-check alone), the plans memory-check compared

@@ -358,6 +358,11 @@ struct TestChunkRunsPass
       module.emitError("run-reach must be at least 1");
       return signalPassFailure();
     }
+    if (!(stallCoverage >= 0 && stallCoverage < 1)) {
+      module.emitError() << "stall-coverage must be in [0, 1), got "
+                         << formatNumber(stallCoverage);
+      return signalPassFailure();
+    }
     EventListParser parser(module);
     if (failed(parser.parse(text.getValue())))
       return signalPassFailure();
@@ -405,6 +410,7 @@ struct TestChunkRunsPass
     }
     lns::RunPlan plan;
     std::optional<lns::ChunkedRollout> estimated;
+    std::optional<lns::ScreenedStalls> screened;
     if (model) {
       lns::ChunkRolloutOptions rolloutOptions;
       rolloutOptions.runs = options;
@@ -412,6 +418,8 @@ struct TestChunkRunsPass
       rolloutOptions.sections = parser.sections;
       rolloutOptions.memory = memory;
       rolloutOptions.momentsPerActivity = momentsPerActivity;
+      if (screen)
+        rolloutOptions.stallCoverage = stallCoverage;
       FailureOr<lns::ChunkedRollout> result =
           lns::chunkedRollout(events, machine, prices, rolloutOptions,
                               [&] { return module.emitError(); });
@@ -419,10 +427,17 @@ struct TestChunkRunsPass
         return signalPassFailure();
       estimated = std::move(*result);
       plan = estimated->plan;
+      screened = estimated->screen;
     } else {
-      plan = lns::planRuns(events, times, stalls, prices, machine, options,
-                           parser.sections, memory);
+      if (screen)
+        screened = lns::screenStalls(stalls, record->time, stallCoverage);
+      plan = lns::planRuns(events, times, screened ? screened->served : stalls,
+                           prices, machine, options, parser.sections, memory);
     }
+    if (screened)
+      for (auto [stall, outcome] : llvm::zip_equal(stalls, screened->outcomes))
+        module.emitRemark() << "screen " << nameOf(stall.op) << ": "
+                            << lns::describeOutcome(outcome);
 
     for (const lns::StallPlan &served : plan.stalls) {
       StringRef op = nameOf(served.stall.op);
@@ -607,39 +622,11 @@ private:
 
   void printCandidate(ModuleOp module, StringRef op,
                       const lns::RunCandidate &candidate) const {
-    InFlightDiagnostic remark = module.emitRemark();
-    remark << "candidate at " << op << ": ";
-    switch (candidate.shape) {
-    case lns::RunShape::Producer:
-      remark << "producer";
-      break;
-    case lns::RunShape::TwoSided:
-      remark << "two-sided";
-      break;
-    case lns::RunShape::Consumer:
-      remark << "consumer";
-      break;
-    }
-    if (candidate.fanIn)
-      remark << " fan-in";
-    remark << " " << describe(candidate.digit) << " k " << candidate.k
-           << " budget " << formatNumber(candidate.budget) << " items [";
-    SmallVector<unsigned> items(candidate.producer);
-    items.append(candidate.consumer);
-    items.append(candidate.collectives);
-    items.append(candidate.readersJoined);
-    llvm::sort(items);
-    llvm::interleave(
-        items, remark, [&](unsigned item) { remark << nameOf(item); }, " ");
-    remark << "]";
-    if (candidate.g)
-      remark << " g " << formatNumber(*candidate.g);
-    if (candidate.unpriced)
-      remark << " unpriced";
-    if (candidate.refusedByMemory)
-      remark << " refused by memory";
-    if (candidate.reachStopped)
-      remark << " reach";
+    module.emitRemark()
+        << "candidate at " << op << ": "
+        << lns::describeCandidate(
+               candidate, [&](unsigned event) { return nameOf(event).str(); },
+               [&](const lns::CarriedDigit &digit) { return describe(digit); });
   }
 
   SmallVector<std::string> eventNames, axisNames;

@@ -30,7 +30,7 @@ const ChunkPriceCache::Answer *ChunkPriceCache::find(const Key &key) const {
 
 void ChunkPriceCache::store(Key key, Answer answer, double seconds) {
   ++counters.queries;
-  counters.querySeconds += seconds;
+  counters.cpu.queries += seconds;
   answers.emplace(std::move(key), answer);
 }
 
@@ -46,13 +46,13 @@ ChunkPriceCache::layout(const PartKey &part,
                << "unit layout: laid out again in " << seconds << " s\n");
     ++counters.unitLayouts;
     counters.layoutSeconds += seconds;
-    counters.querySeconds += seconds;
+    counters.cpu.queries += seconds;
   }
   return *layout;
 }
 
 SingleRungLine::SingleRungLine(const EventList &events, ChunkPriceCache &cache,
-                               std::function<ChunkPricer &()> pricer,
+                               std::function<ChunkPricer *()> pricer,
                                std::function<PartKey(unsigned event)> partKey)
     : events(events), cache(cache), pricer(std::move(pricer)),
       partKey(std::move(partKey)) {}
@@ -96,12 +96,20 @@ ChunkPriceCache::Answer SingleRungLine::queried(unsigned event,
     return remember(*stored);
   }
 
+  // A pricer that can't be built has emitted why. No query ran, so the
+  // answer is neither kept in the cache nor counted as unpriced.
+  ChunkPricer *chunkPricer = pricer();
+  if (!chunkPricer) {
+    queryFailed = true;
+    return seen.emplace(pair, ChunkPriceCache::Answer{}).first->second;
+  }
   const UnitLayout *layout = nullptr;
-  if (pricer().readsUnitLayout(whole))
-    layout = &cache.layout(part, [&] { return pricer().layOutUnit(whole); });
+  if (chunkPricer->readsUnitLayout(whole))
+    layout =
+        &cache.layout(part, [&] { return chunkPricer->layOutUnit(whole); });
   double start = processSeconds();
   FailureOr<ChunkPrice> price =
-      pricer().perChunk(whole, digit, largest, layout);
+      chunkPricer->perChunk(whole, digit, largest, layout);
   double seconds = processSeconds() - start;
   if (failed(price)) {
     queryFailed = true;

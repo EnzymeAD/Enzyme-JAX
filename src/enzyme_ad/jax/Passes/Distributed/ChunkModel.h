@@ -28,14 +28,33 @@
 namespace mlir::enzyme::distributed::lns {
 
 // What chunk runs cost a search, for its info log. A search keeps one and
-// passes it to every chunkedRollout and ChunkPriceCache (ChunkPricing.h).
+// passes it to every estimate and ChunkPriceCache (ChunkPricing.h).
 struct ChunkCounters {
-  // CPU seconds of chunkedRollout beyond its simulation: the stalls, the
-  // planning (queries included) and the models.
-  double cpuSeconds = 0;
-  // Chunk price queries run, failed ones included, and their CPU seconds.
+  // CPU seconds of chunking beyond the simulation, in disjoint parts.
+  struct Cpu {
+    // Each event's carries and the bytes of its tile: the placement, the
+    // carry lookups and the whole parts a miss reads.
+    double carries = 0;
+    // Reading and screening the stalls.
+    double stalls = 0;
+    // Planning runs, less its queries.
+    double choice = 0;
+    // Chunk price queries, units laid out again for them, and the whole
+    // parts their pricer reads.
+    double queries = 0;
+    // The models with and without runs, their memory passes, and dropping
+    // unrealized runs.
+    double model = 0;
+    // Judging finalists; 0 while no finalists are judged.
+    double judge = 0;
+
+    double total() const {
+      return carries + stalls + choice + queries + model + judge;
+    }
+  } cpu;
+  // Chunk price queries run, failed ones included; their CPU seconds are
+  // cpu.queries.
   uint64_t queries = 0;
-  double querySeconds = 0;
   // Chunk prices read from the cache by part key, at most once a rollout per
   // event and digit.
   uint64_t cacheHits = 0;
@@ -44,15 +63,15 @@ struct ChunkCounters {
   // earlier rollout.
   uint64_t refusedUnpriced = 0;
   // Units whose plan was laid out again for their terms' chunk queries, and
-  // the CPU seconds that took (also in querySeconds).
+  // the CPU seconds that took (also in cpu.queries).
   uint64_t unitLayouts = 0;
   double layoutSeconds = 0;
 };
 
 // The chunk-price study's counters, which check that chords taken as exact
-// and chunk prices read on one rung hold up. They are kept only under the
-// search's debug logging (chunkStudyUnderLogging), so a search that doesn't
-// log pays nothing for them.
+// and chunk prices read on one rung hold up. A search keeps them only under
+// its logging root, whose info log reports them (SearchChunks), so a search
+// that doesn't log pays nothing for them.
 struct ChunkStudy {
   // U: the distinct (kernel, chunk digit) pairs queried.
   uint64_t pairs = 0;
@@ -77,10 +96,6 @@ struct ChunkStudy {
   void addPair(unsigned counts, bool cached, bool refused,
                std::optional<double> width);
 };
-
-// The study a search keeps: `owned` when the search logs (`searchLogging`) or
-// in a build with assertions, else none.
-ChunkStudy *chunkStudyUnderLogging(bool searchLogging, ChunkStudy &owned);
 
 // rho: the largest eventMemoryFactor * bandwidth / memory bandwidth over the
 // machine's links, the share of the memory channel one link's transfer takes.
@@ -179,6 +194,9 @@ unsigned settleTogether(MemoryPasses &first, MemoryPasses &second);
 struct ChunkRolloutOptions {
   ChunkRunOptions runs;
   ChunkModelOptions model;
+  // The stall screen's share of the simulated time (screenStalls); none
+  // serves every stall found.
+  std::optional<double> stallCoverage;
   // Per event, its section (planRuns); empty puts every event in one.
   llvm::ArrayRef<unsigned> sections;
   // The bytes held at each event's point, for the memory-held check.
@@ -191,7 +209,11 @@ struct ChunkedRollout {
   // As rollout's, with `runs` the runs kept, `time` T_est with them and
   // `plainTime` T_sim. With no run kept, `time` is T_sim.
   CostRecord record;
-  // The runs proposed, and what happened at each stall.
+  // The stalls found, in event order, and what the screen made of them when
+  // there was one.
+  llvm::SmallVector<Stall> stalls;
+  std::optional<ScreenedStalls> screen;
+  // The runs proposed, and what happened at each stall served.
   RunPlan plan;
   // Per run of `plan`: dropped as unrealized, or kept in the record.
   llvm::SmallVector<bool> dropped, kept;
@@ -206,8 +228,9 @@ struct ChunkedRollout {
   double withTime() const { return with->passTimes[memoryPasses - 1]; }
 };
 
-// Simulates `events`, proposes runs at the stalls (findStalls, planRuns) and
-// estimates the plan's time with them:
+// Proposes runs at the stalls of `simulated`, the feasible rollout of
+// `events` (findStalls, then screenStalls under `options.stallCoverage`, then
+// planRuns), and estimates the plan's time with them:
 // - a run is dropped as unrealized when, in M(runs), its stalled operator
 //   starts earlier by less than the stall's L (chainLatency) plus the run's
 //   device overhead at the chord price ((k - 1) beta per kernel item, and its
@@ -215,10 +238,19 @@ struct ChunkedRollout {
 //   A merged run stays when one of its stalls passes. With any dropped,
 //   M(runs) is taken again without them;
 // - T_est = T_sim - (M(no runs) - M(runs)), and T_est >= T_sim keeps none.
-// The two models' memory passes are taken in step (settleTogether).
-// Fails, with an error from `emitError`, where rollout does. Adds its CPU
-// past the simulation to `counters`, and its pass count to `study`, when
-// given.
+// The two models' memory passes are taken in step (settleTogether). With no
+// run proposed, neither model is taken. Adds its CPU to `counters`' parts, and
+// its pass count to `study`, when given.
+ChunkedRollout estimateChunks(const EventList &events,
+                              const CostRecord &simulated,
+                              const Machine &machine, ChunkPrices &prices,
+                              const ChunkRolloutOptions &options,
+                              ChunkCounters *counters = nullptr,
+                              ChunkStudy *study = nullptr);
+
+// Simulates `events` and estimates the plan with runs (estimateChunks); an
+// infeasible list keeps its infeasible record. Fails, with an error from
+// `emitError`, where rollout does.
 FailureOr<ChunkedRollout>
 chunkedRollout(const EventList &events, const Machine &machine,
                ChunkPrices &prices, const ChunkRolloutOptions &options,

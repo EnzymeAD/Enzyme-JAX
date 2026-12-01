@@ -16,6 +16,7 @@
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/Path.h"
 
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -276,7 +277,7 @@ struct DistributedSearchStrategiesPass
     if (!lns::parsePartKeyFault(forcePartKeyFault))
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown force-part-key-fault '"
-             << forcePartKeyFault << "' (known: kernel, edge)";
+             << forcePartKeyFault << "' (known: kernel, edge, carries)";
     // A key fault shows only where a hit is compared with a fresh read: on
     // every hit in check mode, and in on and positional mode at each record
     // binding detail() reads for the candidate log, memory-check or
@@ -285,6 +286,18 @@ struct DistributedSearchStrategiesPass
     // detail() compares a kernel's canonical slots, not its price, so there it
     // catches a stale derivation unit or term kernel only where the dropped
     // axis changes the canonical slots.
+    // A carries fault shows only where chunk carries are cached and every hit
+    // is compared: chunks=search under part-cache=check. An unknown chunks
+    // mode is reported below.
+    std::optional<lns::ChunkMode> chunkMode = lns::parseChunkMode(chunks);
+    if (*lns::parsePartKeyFault(forcePartKeyFault) ==
+            lns::PartKeyFault::Carries &&
+        chunkMode &&
+        (*lns::parsePartCacheMode(partCache) != lns::PartCacheMode::Check ||
+         *chunkMode != lns::ChunkMode::Search))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: force-part-key-fault=carries "
+                "is unchecked: it needs part-cache=check and chunks=search";
     if (*lns::parsePartKeyFault(forcePartKeyFault) != lns::PartKeyFault::None) {
       lns::PartCacheMode mode = *lns::parsePartCacheMode(partCache);
       bool readsDetail =
@@ -342,6 +355,38 @@ struct DistributedSearchStrategiesPass
              << "distributed-search-strategies: destroy-fraction must be in "
                 "(0, 1], got "
              << general(destroyFraction);
+    if (!lns::parseChunkMode(chunks))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: unknown chunks '" << chunks
+             << "' (known: off, winner, search)";
+    if (!lns::parseChunkEstimate(chunkEstimate))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: unknown chunk-estimate '"
+             << chunkEstimate << "' (known: model, check)";
+    if (chunkFinalists == 0)
+      return moduleOp.emitError() << "distributed-search-strategies: "
+                                     "chunk-finalists must be positive";
+    if (runReach == 0)
+      return moduleOp.emitError()
+             << "distributed-search-strategies: run-reach must be positive";
+    if (memoryPasses == 0)
+      return moduleOp.emitError()
+             << "distributed-search-strategies: memory-passes must be positive";
+    if (!(std::isfinite(memoryRho) && memoryRho >= 0))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: memory-rho must be finite and "
+                "non-negative, got "
+             << general(memoryRho);
+    if (!(memoryDamping > 0 && memoryDamping <= 1))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: memory-damping must be in "
+                "(0, 1], got "
+             << general(memoryDamping);
+    if (!(stallCoverage >= 0 && stallCoverage < 1))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: stall-coverage must be in "
+                "[0, 1), got "
+             << general(stallCoverage);
     std::string error;
     if (!lns::parseDestroyKinds(lnsDestroys, error))
       return moduleOp.emitError()
@@ -427,6 +472,14 @@ struct DistributedSearchStrategiesPass
     options.settings.memoryMargin = memoryMargin;
     options.settings.memoryRepair = *lns::parseMemoryRepair(memoryRepair);
     options.settings.pressureBandShare = pressureBandShare;
+    options.chunks.mode = *lns::parseChunkMode(chunks);
+    options.chunks.finalists = chunkFinalists;
+    options.chunks.estimate = *lns::parseChunkEstimate(chunkEstimate);
+    options.chunks.runs.runReach = runReach;
+    options.chunks.model.memoryPasses = memoryPasses;
+    options.chunks.model.memoryRho = memoryRho;
+    options.chunks.model.memoryDamping = memoryDamping;
+    options.chunks.stallCoverage = stallCoverage;
     // The clones' units are manifested as the winner's lowering manifests
     // them.
     options.partsCheck.options = PartsCheckOptions{

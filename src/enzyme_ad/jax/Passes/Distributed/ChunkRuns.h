@@ -25,12 +25,15 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
 
 #include <cstdint>
 #include <map>
 #include <optional>
 #include <set>
+#include <string>
 #include <tuple>
 #include <utility>
 
@@ -38,9 +41,11 @@ namespace mlir::enzyme::distributed::lns {
 
 struct CostRecord;
 
-// The start and finish of every event in one simulation, by event index.
+// The start and finish of every event in one simulation, by event index, and
+// whether it is on the simulation's critical path.
 struct FrozenTimes {
   llvm::SmallVector<double> start, finish;
+  llvm::SmallVector<bool> critical;
 };
 
 // The times of `record`, a rollout of a list of `eventCount` events.
@@ -62,6 +67,12 @@ struct Stall {
   // E_e: what hiding `input` alone can recover, since the operator still
   // waits for the co-stall whole: finish(input) - max(t0, finish(coStall)).
   double alone;
+  // E', what a run at the stall can recover: E when the co-stall can join a
+  // run (its chain carries a digit continuing into the operator's), else E_e.
+  double recoverable;
+  // Whether `input`, or a co-stall that can join a run, is on the
+  // simulation's critical path.
+  bool critical;
 };
 
 // The stalls of `events` as `times` ran them, in event order. The threshold is
@@ -76,6 +87,28 @@ struct Stall {
 llvm::SmallVector<Stall> findStalls(const EventList &events,
                                     const FrozenTimes &times,
                                     const Machine &machine);
+
+// Which stalls a search serves, cheapest cut first:
+// - a stall whose collective, and co-stall that can join a run, are off the
+//   simulation's critical path is skipped: a later operator waits on something
+//   a run there doesn't move, and absorbs the gain;
+// - the rest are served largest E' first, until the stalls left sum to less
+//   than `coverage` of `plainTime`, the simulated time. No run recovers more
+//   than its E', so the estimate loses at most that share of the time.
+// No count caps the stalls served: one large stall is served however many
+// small ones follow it, and many large ones are all served.
+struct ScreenedStalls {
+  enum class Outcome { Served, OffCritical, BelowCoverage };
+  // The stalls served, largest E' first, ties in event order.
+  llvm::SmallVector<Stall> served;
+  // Per stall screened, in its order.
+  llvm::SmallVector<Outcome> outcomes;
+};
+ScreenedStalls screenStalls(llvm::ArrayRef<Stall> stalls, double plainTime,
+                            double coverage);
+
+// "served", "off critical" or "below coverage", as the debug passes print it.
+llvm::StringRef describeOutcome(ScreenedStalls::Outcome outcome);
 
 // L: the summed latencies of the collective chain ending at the
 // communication event `last`, the least gain a run at its stall must make.
@@ -261,6 +294,16 @@ struct StallPlan {
   std::optional<unsigned> run;
 };
 
+// `candidate` as the debug passes print it:
+//   <shape>[ fan-in] <digit> k <k> budget <b> items [<event> ...][ g <g>]
+//       [ unpriced][ refused by memory][ reach]
+// with its items rising, each named by `eventName`, and the digit by
+// `digitName`.
+std::string describeCandidate(
+    const RunCandidate &candidate,
+    llvm::function_ref<std::string(unsigned)> eventName,
+    llvm::function_ref<std::string(const CarriedDigit &)> digitName);
+
 struct RunPlan {
   llvm::SmallVector<ChunkRun, 0> runs;
   // In the order the stalls were served: largest recoverable stall first.
@@ -276,14 +319,14 @@ struct HeldMemory {
 
 // Runs for `stalls` (findStalls' of `events` as `times` ran them).
 //
-// Per stall, largest E' first, where E' is E when the co-stall can join a run
-// (findStalls) and E_e otherwise: for each digit every step of the input's
-// chain carries and each k in {2, 4, 8} that divides its extent and is at
-// most maxChunks, candidates of each shape, and for a shape with a consumer
-// side, one with the co-stall's chain too when it carries a digit continuing
-// into the operator's (fan-in, recovering up to E). The producer side starts
-// at the chain's supplier with its digit the chain continues, the consumer
-// side at the operator with its digit continuing the chain's.
+// Per stall, largest E' first (Stall::recoverable): for each digit every step
+// of the input's chain carries and each k in {2, 4, 8} that divides its
+// extent and is at most maxChunks, candidates of each shape, and for a shape
+// with a consumer side, one with the co-stall's chain too when it carries a
+// digit continuing into the operator's (fan-in, recovering up to E). The
+// producer side starts at the chain's supplier with its digit the chain
+// continues, the consumer side at the operator with its digit continuing the
+// chain's.
 //
 // Growth. Work is c1. With a the chain's transfer alone and L its latency:
 // - one-sided, the budget is P1(k) = min(a, E' k/(k-1)): a side hides at most
@@ -292,9 +335,12 @@ struct HeldMemory {
 //   side and taking the next item on the side with less work so far: the
 //   producer side covers the first chunk's transfer and the consumer side the
 //   last's, so together they can hide the whole collective.
+// Every item of a candidate is in the stalled operator's section
+// (`sections`, per event; empty puts every event in one): the stalled chain,
+// the supplier, the co-stall's chain, the walks and the readers joined, so a
+// run never crosses a call boundary.
 // A walk takes kernels adjacent in device order that read or are read by an
-// item, are in the first item's section (`sections`, per event; empty puts
-// every event in one), and carry one digit that continues every item they are
+// item, and carry one digit that continues every item they are
 // connected to by name on the tensor between them (`continues`), and that no
 // run of the kernel uses another of its digits. It stops at the item whose
 // work crosses the budget, or at runReach, or at a kernel without such a

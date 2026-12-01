@@ -1,5 +1,6 @@
 // RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs 2>&1 >/dev/null | FileCheck %s
 // RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs=expand=true 2>&1 >/dev/null | FileCheck %s --check-prefix=EXPAND
+// RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs=screen=true 2>&1 >/dev/null | FileCheck %s --check-prefix=SCREEN
 
 // Chunk runs planned at the stalls of synthetic event lists (ChunkRuns.h).
 // Unless a case says otherwise: links of 1 B/ns with 2 collectives in flight,
@@ -406,4 +407,49 @@ module @boundary_name_twice attributes {distributed.test_chunk_runs = "launch 10
 // CHECK: run 0 a@1x8: [e1:8 o:8]{{$}}
 // CHECK: run 1 d@1x8: [q:8(b@1>d@1x8) e2:8]{{$}}
 module @merge_needs_same_digit attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; op p seconds 10000; event e1 uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e1 carries a@1x8,b@1x8; op q seconds 20000 after o carries b@1>d@1x8; event e2 uses y:80000 latency 1000 after q carries d@1x8; op m seconds 30000; op z seconds 10000 after e2"} {
+}
+
+// -----
+
+// The screen skips a stall whose collective is off the critical path: o
+// waits on e, but z waits on h until long after, so the path runs through h
+// and a run at o's stall would only move work z absorbs.
+// SCREEN-LABEL: chunk runs @screen_not_critical
+// SCREEN: stall o on e:
+// SCREEN: screen o: off critical{{$}}
+// SCREEN-NOT: candidate at o
+// SCREEN-NOT: run 0
+// SCREEN: queries 0{{$}}
+module @screen_not_critical attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link w 1 in-flight 2; op s seconds 1000; event h uses w:400000 latency 1000 after s; op p seconds 10000; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e carries a@1x8; op z seconds 10000 after o,h"} {
+}
+
+// -----
+
+// Stalls are served largest first until those left sum below 0.5% of the
+// time. T is 1.215e6, so the share is 6075: o's stall (81000) is
+// served, and once it is, q's and r's (2000 each, 4000 together) are left.
+// SCREEN-LABEL: chunk runs @screen_coverage
+// SCREEN-DAG: screen o: served{{$}}
+// SCREEN-DAG: screen q: below coverage{{$}}
+// SCREEN-DAG: screen r: below coverage{{$}}
+// SCREEN: at o: run 0 kept
+// SCREEN-NOT: at q:
+// SCREEN-NOT: at r:
+module @screen_coverage attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 10000 carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e carries a@1x8; event f uses x:1000 latency 1000 after o carries a@1x8; op q seconds 10000 after f carries a@1x8; event g uses x:1000 latency 1000 after q carries a@1x8; op r seconds 10000 after g carries a@1x8; op z seconds 1000000 after r"} {
+}
+
+// -----
+
+// There is no cap on how many stalls are served: six stalls of 2000 each
+// against a share of 410 are all served, the last one too.
+// SCREEN-LABEL: chunk runs @screen_no_count_cap
+// SCREEN: screen o1: served{{$}}
+// SCREEN: screen o2: served{{$}}
+// SCREEN: screen o3: served{{$}}
+// SCREEN: screen o4: served{{$}}
+// SCREEN: screen o5: served{{$}}
+// SCREEN: screen o6: served{{$}}
+// SCREEN-DAG: at o1:
+// SCREEN-DAG: at o6:
+module @screen_no_count_cap attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 10000 carries a@1x8; event e1 uses x:1000 latency 1000 after p carries a@1x8; op o1 seconds 10000 after e1 carries a@1x8; event e2 uses x:1000 latency 1000 after o1 carries a@1x8; op o2 seconds 10000 after e2 carries a@1x8; event e3 uses x:1000 latency 1000 after o2 carries a@1x8; op o3 seconds 10000 after e3 carries a@1x8; event e4 uses x:1000 latency 1000 after o3 carries a@1x8; op o4 seconds 10000 after e4 carries a@1x8; event e5 uses x:1000 latency 1000 after o4 carries a@1x8; op o5 seconds 10000 after e5 carries a@1x8; event e6 uses x:1000 latency 1000 after o5 carries a@1x8; op o6 seconds 10000 after e6 carries a@1x8"} {
 }

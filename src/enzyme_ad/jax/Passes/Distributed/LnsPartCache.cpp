@@ -131,6 +131,8 @@ std::optional<PartKeyFault> parsePartKeyFault(llvm::StringRef text) {
     return PartKeyFault::Kernel;
   if (text == "edge")
     return PartKeyFault::Edge;
+  if (text == "carries")
+    return PartKeyFault::Carries;
   return std::nullopt;
 }
 

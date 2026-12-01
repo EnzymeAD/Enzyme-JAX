@@ -1157,8 +1157,16 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"checkUnitPrices", "check-unit-prices", "bool", "false", "Debug check under unit-plans=sparse: each unit the search prices at the mesh's own links is compared with its plan text priced afresh with positional atom keys, and a difference fails the search. Default: false">,
     Option<"atomKey", "atom-key", "std::string", "\"on\"", "unit-plans=sparse: how the sparse derivers' atom ledgers key the terms and relayouts they price (lns::AtomKeyOptions): 'on' shares one price per canonical key, 'off' keys atoms by position, and 'check' also prices every atom a canonical key answered by its positional key and fails the search on any difference. 'check' changes only the search's time; 'off' can also change which first answers the derivers find (it keys the archives' answers and the estimates the derivers choose layouts by), and so the result. Default: on">,
     Option<"unitBudgetDoublings", "unit-budget-doublings", "int", "1", "unit-plans=sparse: a unit's byte budget per device is its unreplicated tile times 2^r, a stand-in for a device's capacity, floored at what the unit is handed and widened until its deriver has a plan (Main/info.json's lns.units.widened counts the doublings); below 0 every unit refuses and the plan is infeasible. Within -62 to 62. Untuned. Default: 1">,
-    Option<"forcePartKeyFault", "force-part-key-fault", "std::string", "\"\"", "Debug only, for tests of how a part-cache difference fails the search: 'kernel' or 'edge' leaves the key axis of highest index out of the key of every kernel's or every edge's core, so that a hit may be stale. It needs a comparison of cores with fresh reads, else it is an error: part-cache=check, which compares every hit, or part-cache=on or positional with a candidate log (set-distributed-logging), memory-check or check-parts, whose detail reads compare each record's cores. Default: none">,
+    Option<"forcePartKeyFault", "force-part-key-fault", "std::string", "\"\"", "Debug only, for tests of how a part-cache difference fails the search: 'kernel' or 'edge' leaves the key axis of highest index out of the key of every kernel's or every edge's core, so that a hit may be stale. It needs a comparison of cores with fresh reads, else it is an error: part-cache=check, which compares every hit, or part-cache=on or positional with a candidate log (set-distributed-logging), memory-check or check-parts, whose detail reads compare each record's cores. 'carries' keys the chunk carries the search caches (chunks=search) by the op alone, so that a carry from another placement is reused; it needs part-cache=check, which compares every cached carry with a fresh read, and chunks=search, else it is an error. Default: none">,
     Option<"forcePricingFault", "force-pricing-fault", "std::string", "\"\"", "Debug only, for tests of how a pricing fault fails the search. Under unit-plans=sparse: forces every comparison of one pricing check to disagree, as if the pricing were wrong: 'atom-key' (the derivers' atom ledgers, with atom-key=check also given) or 'sparse-reprice' (a unit's archived plan priced again against its archived price). A suffix '@start', '@candidate' or '@estimate' confines it to the start bindings' assignments, the candidates' parts or the gain estimates; a comparison made and memoized in an earlier phase is not made again, so a confined check reaches only the comparisons first made in its phase. A check that can never fire is an error: its plans or mode not given, or a phase the search's other options leave without unit prices ('@start' under binding-start=first-fit, '@estimate' without an opportunity destroy, a greedy or regret repair). Any fault fails the search. Default: empty (none)">,
+    Option<"chunks", "chunks", "std::string", "\"off\"", "Chunk runs at the stalls of a plan's rollout, where the device waits on a collective: the work beside it is split into chunks along a digit every item carries, so the collective's chunks overlap the work's. off: none. search: each plan's record binding is estimated once its binding walk ends, by the critical-path model with and without the runs proposed at its stalls (T_est = T_sim - (M(no runs) - M(runs))), and the plan ranks by that estimate; the walk compares bindings by their simulated times alone. winner: only the best plans at the end of the search propose runs; until finalists are judged it estimates nothing. Nothing is chunked on a mesh whose overlap is none or absent. Where plans are estimated with runs the memory account is built, for the bytes splits and joins copy. A run's items stay in one call instance. Main/info.json's lns.chunks counts the chunk price queries and their cache hits, with the chunk-price study under lns.chunks.prices, and lns.cpu_seconds.chunks gives chunking's CPU by part. Default: off">,
+    Option<"chunkFinalists", "chunk-finalists", "unsigned", "4", "The best plans judged with their chunk runs at the end of the search; read once finalists are judged. Must be positive. Untuned. Default: 4">,
+    Option<"runReach", "run-reach", "unsigned", "8", "The most kernel items a chunk run's candidate takes on one side of its collective, a safety bound on the walk. Must be positive. Default: 8">,
+    Option<"chunkEstimate", "chunk-estimate", "std::string", "\"model\"", "How chunk runs are estimated under chunks=search. model: the stall screen, then the model. check: every stall, with no screen; judging every rollout as finalists are judged comes with the finalists. Default: model">,
+    Option<"memoryPasses", "memory-passes", "unsigned", "12", "The most times the chunked model is taken when its memory passes run (on a machine whose links can fill its memory channel, memory-rho). Must be positive. Untuned. Default: 12">,
+    Option<"memoryRho", "memory-rho", "double", "0.15", "The least rho, the share of the memory channel one link's transfer takes, at which the chunked model runs memory passes. Finite and non-negative. Untuned. Default: 0.15">,
+    Option<"memoryDamping", "memory-damping", "double", "0.75", "The share of a memory pass's own memory shares mixed with the shares of the pass before it. In (0, 1]. Untuned. Default: 0.75">,
+    Option<"stallCoverage", "stall-coverage", "double", "0.005", "The stall screen: stalls whose collective is off the rollout's critical path are skipped, and the rest served largest first until those left sum below this share of the simulated time; there is no cap on how many are served. In [0, 1). Untuned. Default: 0.005">,
     Option<"checkParts", "check-parts", "std::string", "\"\"", "Debug check of the search's pricing: for the first N plans evaluated with a feasible record ('all' for every one; empty for none), at each one's record binding, compares the parts the plan was priced from (each kernel's slots and assignment, each edge collective's layouts and normal form) with the same parts read from the plan's IR with its decisions applied and its units manifested. The two readings price through the same cache, so prices are not checked independently. A unit's term kernel must also cost the term's price, which is that kernel's with its glue, within 1e-6 relative (lns::pricesAgree), since under atom keys that price may come from another placement's kernel. A difference fails the search. Units are manifested as the winner's lowering manifests them (unit-plans, unit-budget-doublings); under unit-plans=sparse each checked plan's unit plans are kept in the cost cache for this, as the answer's are, and a unit's relayouts are compared by whether they move something and their cost, not their layouts. A plan whose units the manifest doesn't lower yet (it reports 'not yet implemented', as for a sparse plan that isn't a chain) can't be checked: it draws a warning and stays a candidate. The readings comparison is the hard check; the check also lowers the plan up to and including kernel inlining, sums its kernels' distributed.latency and its collectives' planCollective durations, and remarks the leaf's sums against them with their deltas. The sum delta is only remarked, since the lowering can legitimately change the program the leaf prices: FuseCollectives (which can merge chains), MergeAdjacentTrivialKernels and a boundary chain sunk into its consumer (which can duplicate it). Default: empty">
   ];
 }
@@ -2117,6 +2125,30 @@ def PrintPlanDigitsPass
     time with the sum of parts, within the tolerance of `events`' check. An
     infeasible plan gives the remark `rollout infeasible: <reason>` instead.
 
+    With `chunks` (which needs `rollout`), the rollout is estimated with chunk
+    runs at its stalls as distributed-search-strategies' chunks=search
+    estimates a plan's record binding, at its default options
+    (lns::estimateRollout), and one more remark gives what that did:
+
+      chunks
+        event <i>: carries [<digit> ...]
+        stall <op> on <event>: E <e> alone <a> recoverable <r>[ co-stall <event>] <outcome>
+        candidate at <op>: <shape>[ fan-in] <digit> k <k> budget <b> items [<event> ...][ g <g>]...
+        at <op>: run <r> kept | merged into run <r> | no run
+        run <r> <digit>: [<event>:<count>[(<digit>)] ...] kept | dropped | not kept
+        T_sim <t> T_est <t>
+
+    Events are by index, and only those that carry a digit are listed, each
+    digit as `carries` prints it. Stalls are in event order, each with the
+    stall screen's outcome (`served`, `off critical` or `below coverage`);
+    candidates and outcomes are of the stalls served, in the
+    order they are served, as distributed-test-chunk-runs prints them. A run
+    is `dropped` when the model finds it unrealized, and `not kept` when the
+    estimate with the runs is not below T_sim. Times print to six significant
+    digits. A mesh with no `overlap`, or overlap `none`, gives the remark
+    `chunks: overlap none` instead; under `backend` a chunk's kernel time is
+    the whole's share, with nothing queried.
+
     With `heuristics` (which needs a legal `plan` and a `binding`, else it is
     an error), the rollout's record gives the credit and blame of each sharded
     digit (lns::creditAndBlame), as the plan search's blamed destroy ranks
@@ -2295,6 +2327,10 @@ def PrintPlanDigitsPass
            "Report the time of the bound plan of `plan` and `binding` when "
            "one device runs its events, beside its sum of parts and its "
            "critical-path model.">,
+    Option<"chunks", "chunks", "bool", "false",
+           "With `rollout`, also estimate the rollout with chunk runs at its "
+           "stalls, as the plan search's chunks=search does, and report "
+           "them.">,
     Option<"heuristics", "heuristics", "bool", "false",
            "Report the credit, blame and net score of each sharded digit of "
            "the bound plan of `plan` and `binding`, and each kernel step's "
@@ -2626,8 +2662,18 @@ def TestChunkRunsPass
     different names, a name being `<axis>@<stride>`, axes named freely; a
     run continues from one event into another that reads it where the
     first's written name is the second's read name. A malformed list, a
-    rollout the guard stops, `max-chunks` below 2 or `run-reach` of 0 is an
-    error on the module. The program is left unchanged.
+    rollout the guard stops, `max-chunks` below 2, `run-reach` of 0 or a
+    `stall-coverage` outside [0, 1) is an error on the module. The program is
+    left unchanged.
+
+    With `screen`, the stalls are screened before planning
+    (lns::screenStalls: those off the critical path skipped, the rest served
+    largest E' first until those left sum below `stall-coverage` of the time),
+    and after the stalls, per stall in event order:
+
+      screen <op>: served | off critical | below coverage
+
+    Only the stalls served are planned. Without `screen` every stall is.
   }];
   let options = [
     Option<"maxChunks", "max-chunks", "unsigned", "8",
@@ -2648,6 +2694,12 @@ def TestChunkRunsPass
            "passes run">,
     Option<"memoryRho", "memory-rho", "double", "0.15",
            "With `model`, the least rho at which the memory passes run">,
+    Option<"screen", "screen", "bool", "false",
+           "Screen the stalls before planning (lns::screenStalls), as the "
+           "plan search does">,
+    Option<"stallCoverage", "stall-coverage", "double", "0.005",
+           "With `screen`, the share of the time below which the stalls "
+           "left are not served; in [0, 1)">,
   ];
 }
 

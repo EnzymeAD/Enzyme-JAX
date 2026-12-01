@@ -28,6 +28,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 
+#include <cassert>
 #include <functional>
 #include <map>
 #include <memory>
@@ -180,6 +181,12 @@ class PartCarries {
 public:
   PartCarries(const LeafParts &parts, const DigitProgram &program,
               unsigned maxChunks);
+  // With no whole parts yet: a reader that finds every ordinary kernel's and
+  // edge's carries elsewhere reads them only for a miss (setParts).
+  PartCarries(const DigitProgram &program, unsigned maxChunks);
+  // The whole parts ordinary kernels and edges are read from, which must
+  // outlive this. Set once.
+  void setParts(const LeafParts &parts);
 
   SmallVector<CarriedChunk> kernelChunks(Operation *kernel);
   SmallVector<CarriedChunk> edgeChunks(Operation *collective);
@@ -188,8 +195,12 @@ public:
   SmallVector<CarriedChunk> unitTermChunks(const KernelCore &core,
                                            unsigned term, unsigned step);
 
-  const KernelPart &kernelPart(Operation *op) const { return *kernels.at(op); }
+  const KernelPart &kernelPart(Operation *op) const {
+    assert(hasParts && "an ordinary kernel is read from the whole parts");
+    return *kernels.at(op);
+  }
   const CollectivePart &collectivePart(Operation *op) const {
+    assert(hasParts && "an edge is read from the whole parts");
     return *collectives.at(op);
   }
 
@@ -204,6 +215,7 @@ private:
                     uint64_t extent) const;
 
   unsigned maxChunks;
+  bool hasParts = false;
   // The program's mesh, which unit terms' chunk meshes are tested on; read
   // on first need.
   PhysicalMeshOp mesh;

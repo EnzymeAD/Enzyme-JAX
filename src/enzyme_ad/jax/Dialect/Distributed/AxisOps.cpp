@@ -132,6 +132,13 @@ LogicalResult PhysicalMeshOp::verify() {
       capacity && capacity.getInt() <= 0) {
     return emitOpError() << "requires device_memory_capacity to be positive";
   }
+  if (std::optional<StringRef> overlap = getOverlap();
+      overlap && *overlap != "none" && *overlap != "emit" &&
+      *overlap != "backend") {
+    return emitOpError()
+           << "requires overlap to be none, emit or backend, got '" << *overlap
+           << "'";
+  }
 
   return success();
 }

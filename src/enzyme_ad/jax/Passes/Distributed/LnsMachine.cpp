@@ -5,6 +5,7 @@
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
+#include "llvm/ADT/StringSwitch.h"
 
 #include <cassert>
 #include <cmath>
@@ -60,6 +61,11 @@ Machine Machine::build(PhysicalMeshOp mesh, const DigitProgram &program,
   if (!machine.capacity)
     if (std::optional<uint64_t> capacity = mesh.getDeviceMemoryCapacity())
       machine.capacity = capacity;
+  // The mesh's verifier admits only these.
+  machine.overlap = llvm::StringSwitch<Overlap>(mesh.getOverlap().value_or(""))
+                        .Case("emit", Overlap::Emit)
+                        .Case("backend", Overlap::Backend)
+                        .Default(Overlap::None);
   return machine;
 }
 

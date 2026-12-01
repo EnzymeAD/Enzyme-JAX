@@ -844,13 +844,23 @@ void nameAcrossStillRelayouts(std::vector<CostCache::UnitEntry::Term> &terms,
 
 PartCarries::PartCarries(const LeafParts &parts, const DigitProgram &program,
                          unsigned maxChunks)
+    : PartCarries(program, maxChunks) {
+  setParts(parts);
+}
+
+PartCarries::PartCarries(const DigitProgram &program, unsigned maxChunks)
     : maxChunks(maxChunks) {
+  for (auto [index, axis] : llvm::enumerate(program.axes))
+    axisIndex[axis.value] = index;
+}
+
+void PartCarries::setParts(const LeafParts &parts) {
+  assert(!hasParts && "the whole parts are set once");
+  hasParts = true;
   for (const KernelPart &part : parts.kernels)
     kernels[part.kernel] = &part;
   for (const CollectivePart &part : parts.collectives)
     collectives[part.collective] = &part;
-  for (auto [index, axis] : llvm::enumerate(program.axes))
-    axisIndex[axis.value] = index;
 }
 
 SmallVector<CarriedChunk> PartCarries::kernelChunks(Operation *kernel) {

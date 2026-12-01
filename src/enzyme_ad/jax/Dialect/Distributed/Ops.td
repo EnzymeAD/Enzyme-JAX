@@ -44,6 +44,12 @@ def PhysicalMeshOp
       - device_mem_bandwidth: peak local memory bytes/s of one device.
       - device_memory_capacity: bytes one device holds, an I64 above 0. The
         plan search ranks plans that exceed it after those that fit.
+      - overlap: how the backend overlaps a collective with the work beside
+        it. `none`: it doesn't, and the plan search proposes no chunk runs.
+        `emit`: it overlaps what the program emits as chunks, so the search
+        prices and writes chunk runs. `backend`: it streams by itself, so the
+        search prices runs as its model of that streaming and writes none.
+        Absent means `none`.
   }];
   let arguments = (ins SymbolNameAttr : $sym_name, StrAttr : $device_target,
                      ArrayAttr : $axes, // array of physical axis types.
@@ -54,6 +60,7 @@ def PhysicalMeshOp
                      OptionalAttr<F64Attr> : $device_flops,
                      OptionalAttr<F64Attr> : $device_mem_bandwidth,
                      OptionalAttr<I64Attr> : $device_memory_capacity,
+                     OptionalAttr<StrAttr> : $overlap,
                      OptionalAttr<StrAttr> : $sym_visibility
   );
   let assemblyFormat =

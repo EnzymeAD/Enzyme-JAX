@@ -169,13 +169,6 @@ void ChunkStudy::addPair(unsigned counts, bool cached, bool refused,
   negativeWidths += *width < 0;
 }
 
-ChunkStudy *chunkStudyUnderLogging(bool searchLogging, ChunkStudy &owned) {
-#ifndef NDEBUG
-  searchLogging = true;
-#endif
-  return searchLogging ? &owned : nullptr;
-}
-
 double memoryRho(const Machine &machine) {
   double rho = 0;
   double memoryBandwidth = machine.channels[machine.memory].capacity;
@@ -268,68 +261,96 @@ unsigned settleTogether(MemoryPasses &first, MemoryPasses &second) {
   }
 }
 
+ChunkedRollout estimateChunks(const EventList &events,
+                              const CostRecord &simulated,
+                              const Machine &machine, ChunkPrices &prices,
+                              const ChunkRolloutOptions &options,
+                              ChunkCounters *counters, ChunkStudy *study) {
+  assert(!simulated.infeasible && simulated.runs.empty() &&
+         "runs are estimated on a plain, feasible rollout");
+  ChunkCounters unused;
+  ChunkCounters::Cpu &cpu = counters ? counters->cpu : unused.cpu;
+  ChunkedRollout result;
+  result.record = simulated;
+
+  FrozenTimes times;
+  {
+    CpuTimer timer(cpu.stalls);
+    times = frozenTimes(simulated, events.events.size());
+    result.stalls = findStalls(events, times, machine);
+    if (options.stallCoverage)
+      result.screen =
+          screenStalls(result.stalls, simulated.time, *options.stallCoverage);
+  }
+  {
+    // Planning asks for chunk prices, whose queries are their own part.
+    double queriesBefore = cpu.queries;
+    double start = processSeconds();
+    result.plan = planRuns(
+        events, times, result.screen ? result.screen->served : result.stalls,
+        prices, machine, options.runs, options.sections, options.memory);
+    cpu.choice += processSeconds() - start - (cpu.queries - queriesBefore);
+  }
+
+  CpuTimer timer(cpu.model);
+  unsigned proposed = result.plan.runs.size();
+  result.dropped.assign(proposed, false);
+  result.kept.assign(proposed, false);
+  if (proposed == 0)
+    return result;
+  MemoryPasses without(events, {}, prices, machine, options.model);
+  MemoryPasses with(events, result.plan.runs, prices, machine, options.model);
+  result.memoryPasses = settleTogether(without, with);
+  result.with = with.take();
+  SmallVector<bool> realized = realizedRuns(
+      events, result.plan, prices, machine, without.model(), *result.with);
+  SmallVector<ChunkRun, 0> kept;
+  for (auto [index, run] : llvm::enumerate(result.plan.runs)) {
+    result.dropped[index] = !realized[index];
+    if (realized[index])
+      kept.push_back(run);
+  }
+  // The re-take steps against M(no runs)'s recorded passes, taking more of
+  // them where it needs, so that T_est reads both at one pass.
+  if (kept.empty()) {
+    result.memoryPasses = without.taken();
+    result.with = without.model();
+  } else if (kept.size() != proposed) {
+    MemoryPasses retaken(events, kept, prices, machine, options.model);
+    result.memoryPasses = settleTogether(without, retaken);
+    result.with = retaken.take();
+  }
+  result.without = without.take();
+  if (study)
+    ++study->memoryPasses[result.memoryPasses];
+
+  double plainTime = result.record.time;
+  double estimate = plainTime - (result.withoutTime() - result.withTime());
+  if (!kept.empty() && estimate < plainTime) {
+    result.record.time = estimate;
+    result.record.runs.assign(kept.begin(), kept.end());
+    for (auto [index, isRealized] : llvm::enumerate(realized))
+      result.kept[index] = isRealized;
+  }
+  return result;
+}
+
 FailureOr<ChunkedRollout>
 chunkedRollout(const EventList &events, const Machine &machine,
                ChunkPrices &prices, const ChunkRolloutOptions &options,
                function_ref<InFlightDiagnostic()> emitError,
                ChunkCounters *counters, ChunkStudy *study) {
-  ChunkedRollout result;
   FailureOr<CostRecord> record =
       rollout(events, machine, emitError, options.momentsPerActivity);
   if (failed(record))
     return failure();
-  result.record = std::move(*record);
-  if (result.record.infeasible)
+  if (record->infeasible) {
+    ChunkedRollout result;
+    result.record = std::move(*record);
     return result;
-
-  double cpuStart = processSeconds();
-  unsigned count = events.events.size();
-  FrozenTimes times = frozenTimes(result.record, count);
-  SmallVector<Stall> stalls = findStalls(events, times, machine);
-  result.plan = planRuns(events, times, stalls, prices, machine, options.runs,
-                         options.sections, options.memory);
-  unsigned proposed = result.plan.runs.size();
-  result.dropped.assign(proposed, false);
-  result.kept.assign(proposed, false);
-  if (proposed != 0) {
-    MemoryPasses without(events, {}, prices, machine, options.model);
-    MemoryPasses with(events, result.plan.runs, prices, machine, options.model);
-    result.memoryPasses = settleTogether(without, with);
-    result.with = with.take();
-    SmallVector<bool> realized = realizedRuns(
-        events, result.plan, prices, machine, without.model(), *result.with);
-    SmallVector<ChunkRun, 0> kept;
-    for (auto [index, run] : llvm::enumerate(result.plan.runs)) {
-      result.dropped[index] = !realized[index];
-      if (realized[index])
-        kept.push_back(run);
-    }
-    // The re-take steps against M(no runs)'s recorded passes, taking more of
-    // them where it needs, so that T_est reads both at one pass.
-    if (kept.empty()) {
-      result.memoryPasses = without.taken();
-      result.with = without.model();
-    } else if (kept.size() != proposed) {
-      MemoryPasses retaken(events, kept, prices, machine, options.model);
-      result.memoryPasses = settleTogether(without, retaken);
-      result.with = retaken.take();
-    }
-    result.without = without.take();
-    if (study)
-      ++study->memoryPasses[result.memoryPasses];
-
-    double plainTime = result.record.time;
-    double estimate = plainTime - (result.withoutTime() - result.withTime());
-    if (!kept.empty() && estimate < plainTime) {
-      result.record.time = estimate;
-      result.record.runs.assign(kept.begin(), kept.end());
-      for (auto [index, isRealized] : llvm::enumerate(realized))
-        result.kept[index] = isRealized;
-    }
   }
-  if (counters)
-    counters->cpuSeconds += processSeconds() - cpuStart;
-  return result;
+  return estimateChunks(events, *record, machine, prices, options, counters,
+                        study);
 }
 
 } // namespace mlir::enzyme::distributed::lns

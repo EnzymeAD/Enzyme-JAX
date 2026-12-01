@@ -100,3 +100,18 @@ module {
   // expected-error @+1 {{requires device_memory_capacity to be positive}}
   distributed.PhysicalMesh @m device_target "gpu" axes [!distributed.physical_comm_axis<2, 1>] {device_memory_capacity = -1}
 }
+
+// -----
+
+// The backend's overlap roundtrips.
+module {
+  // CHECK: distributed.PhysicalMesh @overlap device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {overlap = "emit"}
+  distributed.PhysicalMesh @overlap device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {overlap = "emit"}
+}
+
+// -----
+
+module {
+  // expected-error @+1 {{requires overlap to be none, emit or backend, got 'sometimes'}}
+  distributed.PhysicalMesh @m device_target "gpu" axes [!distributed.physical_comm_axis<2, 1>] {overlap = "sometimes"}
+}

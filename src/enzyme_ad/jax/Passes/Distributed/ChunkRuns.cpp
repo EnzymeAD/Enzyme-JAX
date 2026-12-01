@@ -2,7 +2,9 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/MathExtras.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
 #include <cassert>
@@ -925,7 +927,7 @@ public:
     RunPlan result;
     SmallVector<std::pair<double, unsigned>> order;
     for (auto [index, stall] : llvm::enumerate(stalls))
-      order.push_back({recoverable(stall), index});
+      order.push_back({stall.recoverable, index});
     llvm::stable_sort(order, [](const auto &one, const auto &other) {
       return one.first > other.first;
     });
@@ -953,17 +955,6 @@ private:
 
   unsigned sectionOf(unsigned event) const {
     return sections.empty() ? 0 : sections[event];
-  }
-
-  // E', the stall a candidate can recover: E when the co-stall can join a
-  // run, else E_e.
-  double recoverable(const Stall &stall) const {
-    return coStallCarries(stall) ? stall.seconds : stall.alone;
-  }
-
-  bool coStallCarries(const Stall &stall) const {
-    return stall.coStall &&
-           coStallJoins(events, stall.op, stall.input, *stall.coStall);
   }
 
   // Whether `event` may be an item using its carried `digit`: no run uses
@@ -1098,9 +1089,21 @@ private:
     return transfer;
   }
 
+  // Whether every event of `group` is in `section`.
+  bool inSection(ArrayRef<unsigned> group, unsigned section) const {
+    return llvm::all_of(
+        group, [&](unsigned event) { return sectionOf(event) == section; });
+  }
+
+  // Every item of a candidate is in the stalled operator's section, so no run
+  // crosses a call boundary: the stalled chain, the supplier, the co-stall's
+  // chain for fan-in, each side's walk and each reader joined.
   SmallVector<RunCandidate, 0> candidatesFor(const Stall &stall) {
     SmallVector<RunCandidate, 0> candidates;
+    unsigned section = sectionOf(stall.op);
     SmallVector<unsigned> chain = chainEndingAt(events, stall.input);
+    if (!inSection(chain, section))
+      return candidates;
     double transfer = chainTransfer(stall.input);
     double latency = lns::chainLatency(events, stall.input);
     std::optional<unsigned> supplier = chainSupplier(events, chain.front());
@@ -1115,7 +1118,7 @@ private:
       // continuing the chain's.
       std::optional<CarriedDigit> producerDigit, consumerDigit;
       if (supplier && isKernel(events.events[*supplier]) &&
-          prices.whole(*supplier) > 0)
+          sectionOf(*supplier) == section && prices.whole(*supplier) > 0)
         producerDigit = digitBefore(events.events[*supplier], digit);
       if (producerDigit && !takes(*supplier, *producerDigit))
         producerDigit.reset();
@@ -1125,12 +1128,12 @@ private:
         consumerDigit.reset();
       bool producerSide = producerDigit.has_value();
       bool consumerSide = consumerDigit.has_value();
-      bool bothSides = producerSide && consumerSide &&
-                       sectionOf(*supplier) == sectionOf(stall.op);
+      bool bothSides = producerSide && consumerSide;
       std::optional<CarriedDigit> coDigit;
       if (!coChain.empty())
         coDigit = fanInDigit(events, stall.op, digit, *stall.coStall);
-      bool fanIn = coDigit && chainUsable(coChain, *coDigit);
+      bool fanIn = coDigit && inSection(coChain, section) &&
+                   chainUsable(coChain, *coDigit);
       for (unsigned k : allowedChunkCounts(digit, options.maxChunks)) {
         auto make = [&](RunShape shape, bool withCoStall) {
           RunCandidate candidate;
@@ -1300,6 +1303,8 @@ private:
             llvm::is_contained(candidate.readersJoined, reader))
           continue;
         SmallVector<unsigned> chain = chainStartingAt(events, readers, reader);
+        if (!inSection(chain, sectionOf(stall.op)))
+          continue;
         std::optional<CarriedDigit> digit =
             digitAfter(events.events[reader], candidate.itemDigits.at(item));
         if (!digit || !chainUsable(chain, *digit))
@@ -1501,6 +1506,9 @@ FrozenTimes frozenTimes(const CostRecord &record, unsigned eventCount) {
   FrozenTimes times;
   times.start.assign(eventCount, 0);
   times.finish.assign(eventCount, 0);
+  times.critical.assign(eventCount, false);
+  for (unsigned event : record.criticalPath)
+    times.critical[event] = true;
   for (const OpRecord &op : record.ops) {
     times.start[op.event] = op.start;
     times.finish[op.event] = op.finish;
@@ -1549,10 +1557,95 @@ SmallVector<Stall> findStalls(const EventList &events, const FrozenTimes &times,
 
     bool coStallCarries =
         coStall && coStallJoins(events, index, input, *coStall);
+    // On a tie the critical path may run through the co-stall; a run that
+    // takes it in (fan-in) moves that path too.
+    bool critical =
+        times.critical[input] || (coStallCarries && times.critical[*coStall]);
     if (alone >= threshold || coStallCarries)
-      stalls.push_back({unsigned(index), input, coStall, seconds, alone});
+      stalls.push_back({unsigned(index), input, coStall, seconds, alone,
+                        coStallCarries ? seconds : alone, critical});
   }
   return stalls;
+}
+
+ScreenedStalls screenStalls(ArrayRef<Stall> stalls, double plainTime,
+                            double coverage) {
+  using Outcome = ScreenedStalls::Outcome;
+  ScreenedStalls screened;
+  screened.outcomes.assign(stalls.size(), Outcome::OffCritical);
+  SmallVector<unsigned> critical;
+  double left = 0;
+  for (auto [index, stall] : llvm::enumerate(stalls))
+    if (stall.critical) {
+      critical.push_back(index);
+      left += stall.recoverable;
+    }
+  llvm::stable_sort(critical, [&](unsigned one, unsigned other) {
+    return stalls[one].recoverable > stalls[other].recoverable;
+  });
+  double share = coverage * plainTime;
+  for (unsigned index : critical) {
+    if (left < share) {
+      screened.outcomes[index] = Outcome::BelowCoverage;
+      continue;
+    }
+    screened.outcomes[index] = Outcome::Served;
+    screened.served.push_back(stalls[index]);
+    left -= stalls[index].recoverable;
+  }
+  return screened;
+}
+
+StringRef describeOutcome(ScreenedStalls::Outcome outcome) {
+  switch (outcome) {
+  case ScreenedStalls::Outcome::Served:
+    return "served";
+  case ScreenedStalls::Outcome::OffCritical:
+    return "off critical";
+  case ScreenedStalls::Outcome::BelowCoverage:
+    return "below coverage";
+  }
+  llvm_unreachable("unknown screen outcome");
+}
+
+std::string
+describeCandidate(const RunCandidate &candidate,
+                  function_ref<std::string(unsigned)> eventName,
+                  function_ref<std::string(const CarriedDigit &)> digitName) {
+  std::string text;
+  llvm::raw_string_ostream os(text);
+  switch (candidate.shape) {
+  case RunShape::Producer:
+    os << "producer";
+    break;
+  case RunShape::TwoSided:
+    os << "two-sided";
+    break;
+  case RunShape::Consumer:
+    os << "consumer";
+    break;
+  }
+  if (candidate.fanIn)
+    os << " fan-in";
+  os << " " << digitName(candidate.digit) << " k " << candidate.k << " budget "
+     << llvm::format("%g", candidate.budget) << " items [";
+  SmallVector<unsigned> items(candidate.producer);
+  items.append(candidate.consumer);
+  items.append(candidate.collectives);
+  items.append(candidate.readersJoined);
+  llvm::sort(items);
+  llvm::interleave(
+      items, os, [&](unsigned item) { os << eventName(item); }, " ");
+  os << "]";
+  if (candidate.g)
+    os << " g " << llvm::format("%g", *candidate.g);
+  if (candidate.unpriced)
+    os << " unpriced";
+  if (candidate.refusedByMemory)
+    os << " refused by memory";
+  if (candidate.reachStopped)
+    os << " reach";
+  return text;
 }
 
 double chainLatency(const EventList &events, unsigned last) {
