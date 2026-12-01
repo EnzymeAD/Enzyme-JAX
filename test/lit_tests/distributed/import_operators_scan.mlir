@@ -120,3 +120,117 @@ func.func @chlo_scan_complex(%arg0: tensor<16xcomplex<f32>>) -> tensor<16xcomple
   } : (tensor<16xcomplex<f32>>, tensor<complex<f32>>) -> (tensor<16xcomplex<f32>>, tensor<complex<f32>>)
   return %1#0 : tensor<16xcomplex<f32>>
 }
+
+// -----
+
+// Reactant's interface transposes: a field laid out (z, y, x) is reversed
+// into the op's order, scanned along its last dimension (z), and reversed
+// back. The term reads the field as it is and its output replaces the
+// restoring transpose, so no transpose is left.
+// CHECK-LABEL: func.func @read_through_reverse_all
+// CHECK-SAME: (%[[X:.*]]: tensor<8x16x4xf32>)
+// CHECK-NOT: stablehlo.transpose
+// CHECK: %[[S:.*]] = distributed.Term "scan"(%[[X]]) roles <([i, j, k])->([i, j, k]) {i=8, j=16, k=4}>
+// CHECK-NOT: stablehlo.transpose
+// CHECK: return %[[S]]
+func.func @read_through_reverse_all(%x: tensor<8x16x4xf32>) -> tensor<8x16x4xf32> {
+  %t = stablehlo.transpose %x, dims = [2, 1, 0] : (tensor<8x16x4xf32>) -> tensor<4x16x8xf32>
+  %init = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  %0 = "stablehlo.reduce_window"(%t, %init) <{padding = dense<[[0, 0], [0, 0], [7, 0]]> : tensor<3x2xi64>, window_dimensions = array<i64: 1, 1, 8>}> ({
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<4x16x8xf32>, tensor<f32>) -> tensor<4x16x8xf32>
+  %r = stablehlo.transpose %0, dims = [2, 1, 0] : (tensor<4x16x8xf32>) -> tensor<8x16x4xf32>
+  return %r : tensor<8x16x4xf32>
+}
+
+// -----
+
+// JAX's jnp.moveaxis of the scanned dimension to the last place and back: no
+// transpose is left.
+// CHECK-LABEL: func.func @read_through_moveaxis
+// CHECK-SAME: (%[[X:.*]]: tensor<16x4x8xf32>)
+// CHECK-NOT: stablehlo.transpose
+// CHECK: %[[S:.*]] = distributed.Term "scan"(%[[X]]) roles <([i, j, k])->([i, j, k]) {i=16, j=4, k=8}>
+// CHECK-NOT: stablehlo.transpose
+// CHECK: return %[[S]]
+func.func @read_through_moveaxis(%x: tensor<16x4x8xf32>) -> tensor<16x4x8xf32> {
+  %t = stablehlo.transpose %x, dims = [1, 2, 0] : (tensor<16x4x8xf32>) -> tensor<4x8x16xf32>
+  %init = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  %0 = "stablehlo.reduce_window"(%t, %init) <{padding = dense<[[0, 0], [0, 0], [15, 0]]> : tensor<3x2xi64>, window_dimensions = array<i64: 1, 1, 16>}> ({
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<4x8x16xf32>, tensor<f32>) -> tensor<4x8x16xf32>
+  %r = stablehlo.transpose %0, dims = [2, 0, 1] : (tensor<4x8x16xf32>) -> tensor<16x4x8xf32>
+  return %r : tensor<16x4x8xf32>
+}
+
+// -----
+
+// A transpose read through that has another user stays for that user, and a
+// result with more than one user is restored to the op's layout.
+// CHECK-LABEL: func.func @read_through_shared_transpose
+// CHECK-SAME: (%[[X:.*]]: tensor<16x4xf32>)
+// CHECK: %[[T:.*]] = stablehlo.transpose %[[X]], dims = [1, 0]
+// CHECK: %[[S:.*]] = distributed.Term "scan"(%[[X]]) roles <([i, j])->([i, j]) {i=16, j=4}>
+// CHECK: %[[R:.*]] = stablehlo.transpose %[[S]], dims = [1, 0]
+// CHECK: stablehlo.negate %[[R]]
+// CHECK: return %[[T]], %[[R]]
+func.func @read_through_shared_transpose(%x: tensor<16x4xf32>) -> (tensor<4x16xf32>, tensor<4x16xf32>, tensor<4x16xf32>) {
+  %t = stablehlo.transpose %x, dims = [1, 0] : (tensor<16x4xf32>) -> tensor<4x16xf32>
+  %init = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  %0 = "stablehlo.reduce_window"(%t, %init) <{padding = dense<[[0, 0], [15, 0]]> : tensor<2x2xi64>, window_dimensions = array<i64: 1, 16>}> ({
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<4x16xf32>, tensor<f32>) -> tensor<4x16xf32>
+  %n = stablehlo.negate %0 : tensor<4x16xf32>
+  return %t, %0, %n : tensor<4x16xf32>, tensor<4x16xf32>, tensor<4x16xf32>
+}
+
+// -----
+
+// A broadcast_in_dim that permutes and inserts a dimension of extent 1, and
+// the complex of a value's real and imaginary parts, are read through too:
+// the term reads the field directly.
+// CHECK-LABEL: func.func @read_through_unit_broadcast
+// CHECK-SAME: (%[[X:.*]]: tensor<8x16xcomplex<f32>>)
+// CHECK-NOT: stablehlo.broadcast_in_dim
+// CHECK-NOT: stablehlo.transpose
+// CHECK: %[[S:.*]] = distributed.Term "scan"(%[[X]]) roles <([i, j])->([i, j]) {i=8, j=16}>
+// CHECK: %[[A:.*]] = stablehlo.reshape %[[S]] : (tensor<8x16xcomplex<f32>>) -> tensor<8x16x1xcomplex<f32>>
+// CHECK: %[[R:.*]] = stablehlo.transpose %[[A]], dims = [1, 0, 2]
+// CHECK: return %[[R]]
+func.func @read_through_unit_broadcast(%x: tensor<8x16xcomplex<f32>>) -> tensor<16x8x1xcomplex<f32>> {
+  %t = stablehlo.broadcast_in_dim %x, dims = [1, 0] : (tensor<8x16xcomplex<f32>>) -> tensor<16x8x1xcomplex<f32>>
+  %re = stablehlo.real %t : (tensor<16x8x1xcomplex<f32>>) -> tensor<16x8x1xf32>
+  %im = stablehlo.imag %t : (tensor<16x8x1xcomplex<f32>>) -> tensor<16x8x1xf32>
+  %c = stablehlo.complex %re, %im : tensor<16x8x1xcomplex<f32>>
+  %init = stablehlo.constant dense<(0.000000e+00,0.000000e+00)> : tensor<complex<f32>>
+  %0 = "stablehlo.reduce_window"(%c, %init) <{padding = dense<[[0, 0], [7, 0], [0, 0]]> : tensor<3x2xi64>, window_dimensions = array<i64: 1, 8, 1>}> ({
+  ^bb0(%a: tensor<complex<f32>>, %b: tensor<complex<f32>>):
+    %s = stablehlo.add %a, %b : tensor<complex<f32>>
+    stablehlo.return %s : tensor<complex<f32>>
+  }) : (tensor<16x8x1xcomplex<f32>>, tensor<complex<f32>>) -> tensor<16x8x1xcomplex<f32>>
+  return %0 : tensor<16x8x1xcomplex<f32>>
+}
+
+// -----
+
+// A broadcast that adds elements is not read through.
+// CHECK-LABEL: func.func @no_read_through_broadcast
+// CHECK: %[[B:.*]] = stablehlo.broadcast_in_dim
+// CHECK: %[[T:.*]] = stablehlo.transpose %[[B]], dims = [1, 0]
+// CHECK: distributed.Term "scan"(%[[T]])
+func.func @no_read_through_broadcast(%x: tensor<16xf32>) -> tensor<4x16xf32> {
+  %t = stablehlo.broadcast_in_dim %x, dims = [1] : (tensor<16xf32>) -> tensor<4x16xf32>
+  %init = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  %0 = "stablehlo.reduce_window"(%t, %init) <{padding = dense<[[0, 0], [15, 0]]> : tensor<2x2xi64>, window_dimensions = array<i64: 1, 16>}> ({
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<4x16xf32>, tensor<f32>) -> tensor<4x16xf32>
+  return %0 : tensor<4x16xf32>
+}

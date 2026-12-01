@@ -42,9 +42,19 @@ def ImportDistributedOperatorsPass
     and the result.
 
     A taken tag becomes a Term with the kind's dimensions first and batch
-    after, in their original order, between transposes and reshapes that
-    drop and restore the batch dimensions of extent 1. A reverse scan is a
-    scan between two reverses. A declined tag is warned about, naming the
+    after, between transposes and reshapes that drop and restore the batch
+    dimensions of extent 1. A reverse scan is a scan between two reverses.
+
+    Every imported op's data is read through the layout ops in front of it,
+    as long as they keep the kind's dimensions: a stablehlo.transpose, a
+    stablehlo.broadcast_in_dim that keeps its operand's element count (it
+    only permutes and inserts dimensions of extent 1), and the complex of
+    the real and imaginary parts of one value. The batch dimensions keep the
+    order they have in what is read. When the op's result has a single
+    stablehlo.transpose user, the term's output is restored into that
+    transpose's layout and replaces it. Layout ops left unused are erased.
+    So a frontend's transposes into an op's interface order and back leave
+    no glue of their own. A declined tag is warned about, naming the
     condition it fails, and its decomposition's body is cloned in its place.
     A decomposition left without uses is erased, so no tag reaches the
     distributed passes. The op's sdy.sharding is not carried over:

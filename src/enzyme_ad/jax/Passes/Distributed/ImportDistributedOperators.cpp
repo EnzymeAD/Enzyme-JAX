@@ -8,6 +8,13 @@
 // it fails. This pass finds the ops, builds the terms and reports the
 // declines: buildTerm lays the data out as the kind spells it, with the
 // kind's dimensions first and batch after.
+//
+// Frontends transpose an operand into an op's interface order, and its result
+// back, though the program's own layout may already suit the kind. The term
+// therefore reads its data through the transposes and pure layout broadcasts
+// in front of it, and its output is restored straight into the layout of a
+// single transpose after the op, so that the two layout changes compose
+// rather than stack.
 
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 
@@ -21,9 +28,11 @@
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/SetVector.h"
 
+#include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/LocalTile.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 
+#include <map>
 #include <optional>
 #include <string>
 
@@ -80,31 +89,208 @@ Value reverseFirstDimension(OpBuilder &builder, Location loc, Value value) {
       loc, value.getType(), value, builder.getDenseI64ArrayAttr({0}));
 }
 
-// Builds the term `request` describes, before `op`, and returns its output in
-// the layout of `request.data`. The term's data has the kind's dimensions
-// first and then the batch dimensions in their original order, without those
-// of extent 1, which carry nothing to distribute. Each of its dimensions is
-// one operator axis, shared with the output; the kernel's dimensions are
-// axes of their own.
-Value buildTerm(OpBuilder &builder, Location loc, const TermRequest &request) {
-  auto dataType = cast<RankedTensorType>(request.data.getType());
-  SmallVector<int64_t> permutation(request.ownDimensions);
-  for (int64_t dimension = 0; dimension < dataType.getRank(); ++dimension)
-    if (!llvm::is_contained(request.ownDimensions, dimension))
-      permutation.push_back(dimension);
-  SmallVector<int64_t> transposedShape =
-      applyPermutation(dataType.getShape(), permutation);
-  int64_t numOwn = request.ownDimensions.size();
-  SmallVector<int64_t> termShape(ArrayRef(transposedShape).take_front(numOwn));
-  for (int64_t size : ArrayRef(transposedShape).drop_front(numOwn))
-    if (size != 1)
-      termShape.push_back(size);
+// A value read through the layout ops a frontend wraps an operator's operands
+// in to meet its interface: `source` holds the value's elements, and the
+// value's dimension d is source dimension sourceOf[d], or -1 for an inserted
+// dimension of extent 1.
+struct LayoutView {
+  Value source;
+  SmallVector<int64_t> sourceOf;
+};
 
-  Value data = transposeBy(builder, loc, request.data, permutation);
-  data = reshapeTo(builder, loc, data, termShape);
+// The view through `value`'s defining op when that op only moves elements:
+// a transpose; a broadcast_in_dim that keeps its operand's element count, so
+// it only permutes and inserts dimensions of extent 1; or the complex of the
+// real and imaginary parts of one value. Appends the ops read through to
+// `readOps`.
+std::optional<LayoutView> readLayoutOp(Value value,
+                                       SmallVectorImpl<Operation *> &readOps) {
+  Operation *op = value.getDefiningOp();
+  if (!op)
+    return std::nullopt;
+  if (auto transpose = dyn_cast<stablehlo::TransposeOp>(op)) {
+    readOps.push_back(op);
+    return LayoutView{transpose.getOperand(),
+                      llvm::to_vector(transpose.getPermutation())};
+  }
+  if (auto broadcast = dyn_cast<stablehlo::BroadcastInDimOp>(op)) {
+    auto operandType = cast<RankedTensorType>(broadcast.getOperand().getType());
+    auto resultType = cast<RankedTensorType>(broadcast.getType());
+    if (!operandType.hasStaticShape() || !resultType.hasStaticShape() ||
+        operandType.getNumElements() != resultType.getNumElements())
+      return std::nullopt;
+    SmallVector<int64_t> sourceOf(resultType.getRank(), -1);
+    for (auto [source, dimension] :
+         llvm::enumerate(broadcast.getBroadcastDimensions()))
+      sourceOf[dimension] = source;
+    readOps.push_back(op);
+    return LayoutView{broadcast.getOperand(), std::move(sourceOf)};
+  }
+  if (auto complex = dyn_cast<stablehlo::ComplexOp>(op)) {
+    auto real = complex.getLhs().getDefiningOp<stablehlo::RealOp>();
+    auto imaginary = complex.getRhs().getDefiningOp<stablehlo::ImagOp>();
+    // real and imag also take a float tensor, whose complex isn't a layout of
+    // it, so the source must itself be complex.
+    if (!real || !imaginary || real.getOperand() != imaginary.getOperand() ||
+        getElementTypeOrSelf(real.getOperand()) !=
+            getElementTypeOrSelf(complex.getType()))
+      return std::nullopt;
+    readOps.append({op, real, imaginary});
+    int64_t rank = cast<RankedTensorType>(value.getType()).getRank();
+    return LayoutView{real.getOperand(),
+                      llvm::to_vector(llvm::seq<int64_t>(0, rank))};
+  }
+  return std::nullopt;
+}
+
+// `value` read through layout ops (readLayoutOp) for as long as `keeps`
+// accepts the view, which must keep every dimension `value` needs whole.
+// Appends the ops read through to `readOps`, nearest first.
+LayoutView readThroughLayout(Value value,
+                             function_ref<bool(const LayoutView &)> keeps,
+                             SmallVectorImpl<Operation *> &readOps) {
+  int64_t rank = cast<RankedTensorType>(value.getType()).getRank();
+  LayoutView view{value, llvm::to_vector(llvm::seq<int64_t>(0, rank))};
+  while (true) {
+    SmallVector<Operation *> stepOps;
+    std::optional<LayoutView> step = readLayoutOp(view.source, stepOps);
+    if (!step)
+      return view;
+    LayoutView composed{step->source, {}};
+    for (int64_t source : view.sourceOf)
+      composed.sourceOf.push_back(source < 0 ? -1 : step->sourceOf[source]);
+    if (!keeps(composed))
+      return view;
+    view = std::move(composed);
+    llvm::append_range(readOps, stepOps);
+  }
+}
+
+// The order a tensor is arranged in, around a term, when its dimension d
+// carries term dimension labels[d], or none (-1) for a dimension of extent 1:
+// the kind's own dimensions (labels below `numOwn`) first, in label order,
+// then the batch dimensions in label order. An unlabeled dimension stays
+// right after the batch dimension it follows in the tensor, or before every
+// batch dimension when it follows none. When a tensor's batch labels rise
+// along it, this keeps its batch dimensions in their order.
+SmallVector<int64_t> arrangeByLabels(ArrayRef<int64_t> labels, int64_t numOwn) {
+  SmallVector<int64_t> own;
+  // Groups of a batch dimension and the unlabeled ones after it, keyed by
+  // its label; the group keyed -1 holds those before any batch dimension.
+  std::map<int64_t, SmallVector<int64_t>> groups;
+  int64_t group = -1;
+  for (auto [dimension, label] : llvm::enumerate(labels)) {
+    if (label >= 0 && label < numOwn) {
+      own.push_back(dimension);
+      continue;
+    }
+    if (label >= 0)
+      group = label;
+    groups[group].push_back(dimension);
+  }
+  llvm::sort(
+      own, [&](int64_t lhs, int64_t rhs) { return labels[lhs] < labels[rhs]; });
+  SmallVector<int64_t> order(own);
+  for (auto &[key, dimensions] : groups)
+    llvm::append_range(order, dimensions);
+  return order;
+}
+
+// `value` transposed by `permutation` and then reshaped to `shape`, as one
+// reshape when the transpose moves only dimensions of extent 1.
+Value transposeThenReshape(OpBuilder &builder, Location loc, Value value,
+                           ArrayRef<int64_t> permutation,
+                           ArrayRef<int64_t> shape) {
+  auto type = cast<RankedTensorType>(value.getType());
+  if (!movesOnlyUnitDimensions(type.getShape(), permutation))
+    value = transposeBy(builder, loc, value, permutation);
+  return reshapeTo(builder, loc, value, shape);
+}
+
+// `value`, whose dimensions carry `labels`, laid out as the term reads it: its
+// labeled dimensions in arrangeByLabels's order, without the unlabeled ones.
+Value layOutForTerm(OpBuilder &builder, Location loc, Value value,
+                    ArrayRef<int64_t> labels, int64_t numOwn) {
+  auto type = cast<RankedTensorType>(value.getType());
+  SmallVector<int64_t> order = arrangeByLabels(labels, numOwn);
+  SmallVector<int64_t> shape;
+  for (int64_t dimension : order)
+    if (labels[dimension] >= 0)
+      shape.push_back(type.getDimSize(dimension));
+  return transposeThenReshape(builder, loc, value, order, shape);
+}
+
+// The inverse of layOutForTerm: `value`, the term's layout of a tensor of
+// type `type` whose dimensions carry `labels`, restored to that type.
+Value restoreFromTerm(OpBuilder &builder, Location loc, Value value,
+                      RankedTensorType type, ArrayRef<int64_t> labels,
+                      int64_t numOwn) {
+  SmallVector<int64_t> order = arrangeByLabels(labels, numOwn);
+  SmallVector<int64_t> arranged = applyPermutation(type.getShape(), order);
+  SmallVector<int64_t> inverse = invertPermutationVector(order);
+  if (movesOnlyUnitDimensions(arranged, inverse))
+    return reshapeTo(builder, loc, value, type.getShape());
+  value = reshapeTo(builder, loc, value, arranged);
+  return transposeBy(builder, loc, value, inverse);
+}
+
+// A term built for a request: its output in the term's layout, and the term
+// dimension each of the request data's dimensions carries (labels, as for
+// arrangeByLabels).
+struct BuiltTerm {
+  Value output;
+  SmallVector<int64_t> dataLabels;
+  int64_t numOwn;
+};
+
+// Builds the term `request` describes, before `op`. The term's data has the
+// kind's dimensions first and then the batch dimensions, without those of
+// extent 1, which carry nothing to distribute. The data is read through the
+// layout ops around it (readThroughLayout) as long as they keep the kind's
+// dimensions, and its batch dimensions take the order they have in what it
+// reads. Each of the data's dimensions is one operator axis, shared with the
+// output; the kernel's dimensions are axes of their own. Appends the ops it
+// read through to `readOps`.
+BuiltTerm buildTerm(OpBuilder &builder, Location loc,
+                    const TermRequest &request,
+                    SmallVectorImpl<Operation *> &readOps) {
+  auto dataType = cast<RankedTensorType>(request.data.getType());
+  int64_t numOwn = request.ownDimensions.size();
+  LayoutView view = readThroughLayout(
+      request.data,
+      [&](const LayoutView &view) {
+        return llvm::all_of(request.ownDimensions, [&](int64_t dimension) {
+          return view.sourceOf[dimension] >= 0;
+        });
+      },
+      readOps);
+
+  // Labels: the kind's dimensions first, then the batch dimensions of
+  // extent above 1 in the order of their source dimensions.
+  SmallVector<int64_t> dataLabels(dataType.getRank(), -1);
+  for (auto [index, dimension] : llvm::enumerate(request.ownDimensions))
+    dataLabels[dimension] = index;
+  SmallVector<int64_t> batch;
+  for (int64_t dimension = 0; dimension < dataType.getRank(); ++dimension)
+    if (dataLabels[dimension] < 0 && dataType.getDimSize(dimension) != 1)
+      batch.push_back(dimension);
+  llvm::stable_sort(batch, [&](int64_t lhs, int64_t rhs) {
+    return view.sourceOf[lhs] < view.sourceOf[rhs];
+  });
+  for (auto [index, dimension] : llvm::enumerate(batch))
+    dataLabels[dimension] = numOwn + index;
+  auto sourceType = cast<RankedTensorType>(view.source.getType());
+  SmallVector<int64_t> sourceLabels(sourceType.getRank(), -1);
+  for (auto [dimension, source] : llvm::enumerate(view.sourceOf))
+    if (source >= 0)
+      sourceLabels[source] = dataLabels[dimension];
+
+  Value data = layOutForTerm(builder, loc, view.source, sourceLabels, numOwn);
   if (request.reverse)
     data = reverseFirstDimension(builder, loc, data);
 
+  ArrayRef<int64_t> termShape =
+      cast<RankedTensorType>(data.getType()).getShape();
   SmallVector<int64_t> extents(termShape);
   SmallVector<SmallVector<int64_t>> dataDims;
   for (int64_t axis = 0; axis < static_cast<int64_t>(termShape.size()); ++axis)
@@ -129,16 +315,59 @@ Value buildTerm(OpBuilder &builder, Location loc, const TermRequest &request) {
   Value output = term.getOutputs().front();
   if (request.reverse)
     output = reverseFirstDimension(builder, loc, output);
-  output = reshapeTo(builder, loc, output, transposedShape);
-  return transposeBy(builder, loc, output,
-                     invertPermutationVector(permutation));
+  return {output, std::move(dataLabels), numOwn};
 }
 
-void replaceWithTerm(Operation *op, const TermRequest &request) {
+// Replaces `op` with the term `request` describes. When the op's result has a
+// single transpose user, the restoring transpose is composed with it and
+// replaces that user. Ops read through that are left unused are erased.
+// Appends every erased op to `erased`.
+void replaceWithTerm(Operation *op, const TermRequest &request,
+                     SmallVectorImpl<Operation *> &erased) {
   OpBuilder builder(op);
-  Value output = buildTerm(builder, op->getLoc(), request);
-  op->getResult(0).replaceAllUsesWith(output);
+  Location loc = op->getLoc();
+  SmallVector<Operation *> readOps;
+  BuiltTerm built = buildTerm(builder, loc, request, readOps);
+
+  Value result = op->getResult(0);
+  auto transpose =
+      result.hasOneUse()
+          ? dyn_cast<stablehlo::TransposeOp>(*result.getUsers().begin())
+          : stablehlo::TransposeOp();
+  if (transpose) {
+    SmallVector<int64_t> labels;
+    for (int64_t dimension : transpose.getPermutation())
+      labels.push_back(built.dataLabels[dimension]);
+    Value restored = restoreFromTerm(builder, loc, built.output,
+                                     transpose.getType(), labels, built.numOwn);
+    transpose.replaceAllUsesWith(restored);
+    erased.push_back(transpose);
+    transpose.erase();
+  } else {
+    result.replaceAllUsesWith(restoreFromTerm(
+        builder, loc, built.output, cast<RankedTensorType>(result.getType()),
+        built.dataLabels, built.numOwn));
+  }
+  erased.push_back(op);
   op->erase();
+  // Inputs' read-through chains can share ops, as when two operands sit
+  // behind one transpose, so each op is visited once. A chain lists users
+  // before their operands, but another input's chain may list a shared op
+  // ahead of its users, so sweep until no op is left unused.
+  llvm::SetVector<Operation *> pending(readOps.begin(), readOps.end());
+  bool erasedAny = true;
+  while (erasedAny) {
+    erasedAny = false;
+    for (Operation *read : pending.takeVector()) {
+      if (!read->use_empty()) {
+        pending.insert(read);
+        continue;
+      }
+      erased.push_back(read);
+      read->erase();
+      erasedAny = true;
+    }
+  }
 }
 
 //===----------------------------------------------------------------------===//
@@ -196,7 +425,8 @@ LogicalResult importTags(ModuleOp module) {
     decompositions.insert(decomposition);
     Reading reading = readTag(op);
     if (reading.request) {
-      replaceWithTerm(op, *reading.request);
+      SmallVector<Operation *> erased;
+      replaceWithTerm(op, *reading.request, erased);
       continue;
     }
     op.emitWarning() << "declined the " << op.getName()
@@ -233,11 +463,15 @@ void importMatches(ModuleOp module) {
     if (const GrammarKindEntry *entry = registry.lookup(kind);
         entry->matchOperation)
       matchers.push_back({kind, entry});
-  // Every op is collected before any is replaced: the walk is post-order, so
-  // replacing an op never erases one still to be matched.
+  // Every op is collected, in post-order, before any is replaced. Replacing an
+  // op can also erase the transpose after it, which is still a candidate, and
+  // the layout ops before it, so erased candidates are skipped.
   SmallVector<Operation *> candidates;
   module.walk([&](Operation *op) { candidates.push_back(op); });
+  llvm::SmallPtrSet<Operation *, 8> erased;
   for (Operation *op : candidates) {
+    if (erased.contains(op))
+      continue;
     for (auto [index, matcher] : llvm::enumerate(matchers)) {
       auto [kind, entry] = matcher;
       std::optional<Reading> reading = entry->matchOperation(op);
@@ -248,9 +482,11 @@ void importMatches(ModuleOp module) {
                              return other.second->matchOperation(op);
                            }) &&
              "two kinds' matchers answer for one op");
-      if (reading->request)
-        replaceWithTerm(op, *reading->request);
-      else
+      if (reading->request) {
+        SmallVector<Operation *> replaced;
+        replaceWithTerm(op, *reading->request, replaced);
+        erased.insert(replaced.begin(), replaced.end());
+      } else
         op->emitWarning() << "not imported as a distributed " << kind << ": "
                           << reading->declineReason;
       break;

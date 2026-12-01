@@ -41,13 +41,14 @@ func.func private @sort_reference(%x: tensor<16x4xi32>) -> tensor<16x4xi32> {
 
 // -----
 
-// A batch dimension of extent 1 is reshaped away and back.
+// A batch dimension of extent 1 is reshaped away and back. Moving it after
+// the sorted dimension moves no element, so no transpose is emitted.
 // CHECK-LABEL: func.func @sort_unit_batch
-// CHECK: %[[T:.*]] = stablehlo.transpose %{{.*}}, dims = [1, 0] : (tensor<1x16xi32>) -> tensor<16x1xi32>
-// CHECK: %[[D:.*]] = stablehlo.reshape %[[T]] : (tensor<16x1xi32>) -> tensor<16xi32>
+// CHECK-NOT: stablehlo.transpose
+// CHECK: %[[D:.*]] = stablehlo.reshape %{{.*}} : (tensor<1x16xi32>) -> tensor<16xi32>
 // CHECK: %[[S:.*]] = distributed.Term "sort"(%[[D]]) roles <([i])->([i]) {i=16}>
-// CHECK: %[[A:.*]] = stablehlo.reshape %[[S]] : (tensor<16xi32>) -> tensor<16x1xi32>
-// CHECK: %[[R:.*]] = stablehlo.transpose %[[A]], dims = [1, 0] : (tensor<16x1xi32>) -> tensor<1x16xi32>
+// CHECK: %[[R:.*]] = stablehlo.reshape %[[S]] : (tensor<16xi32>) -> tensor<1x16xi32>
+// CHECK-NOT: stablehlo.transpose
 // CHECK: return %[[R]]
 func.func @sort_unit_batch(%x: tensor<1x16xi32>) -> tensor<1x16xi32> {
   %0 = stablehlo.composite "enzyme.distributed.sort" %x {composite_attributes = {dimension = 1 : i64}, decomposition = @sort_reference} : (tensor<1x16xi32>) -> tensor<1x16xi32>
