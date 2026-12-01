@@ -64,3 +64,48 @@ func.func @stencil_batch_sharding_crosses(%a: tensor<64x4xf32> {sdy.sharding = #
   %1 = stablehlo.negate %0 : tensor<64x4xf32>
   return %1 : tensor<64x4xf32>
 }
+
+// -----
+
+// A tridiagonal's batch dimension passes its sharding to the term's result
+// and on to the negate.
+// CHECK-LABEL: func.func @tridiagonal_batch_sharding_crosses
+// CHECK: distributed.Term "tridiagonal"
+// CHECK-SAME: sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>]>
+// CHECK: stablehlo.negate {{.*}}<@mesh, [{}, {"x"}]>
+sdy.mesh @mesh = <["x"=2, "y"=2]>
+func.func @tridiagonal_batch_sharding_crosses(%b: tensor<8x4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"x"}]>}, %d: tensor<8x4xf32>) -> tensor<8x4xf32> {
+  %0 = distributed.Term "tridiagonal"(%b, %d, %d, %d) roles <([i, j], [i, j], [i, j], [i, j])->([i, j]) {i=8, j=4}> : (tensor<8x4xf32>, tensor<8x4xf32>, tensor<8x4xf32>, tensor<8x4xf32>) -> tensor<8x4xf32>
+  %1 = stablehlo.negate %0 : tensor<8x4xf32>
+  return %1 : tensor<8x4xf32>
+}
+
+// -----
+
+// A sharding on a tridiagonal's system dimension stays on the input side.
+// CHECK-LABEL: func.func @tridiagonal_system_sharding_stops
+// CHECK: distributed.Term "tridiagonal"
+// CHECK-NOT: {"x"}
+// CHECK: return
+sdy.mesh @mesh = <["x"=2, "y"=2]>
+func.func @tridiagonal_system_sharding_stops(%b: tensor<8x4xf32>, %d: tensor<8x4xf32>) -> tensor<8x4xf32> {
+  %n = stablehlo.negate %b {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} : tensor<8x4xf32>
+  %0 = distributed.Term "tridiagonal"(%n, %d, %d, %d) roles <([i, j], [i, j], [i, j], [i, j])->([i, j]) {i=8, j=4}> : (tensor<8x4xf32>, tensor<8x4xf32>, tensor<8x4xf32>, tensor<8x4xf32>) -> tensor<8x4xf32>
+  %1 = stablehlo.negate %0 : tensor<8x4xf32>
+  return %1 : tensor<8x4xf32>
+}
+
+// -----
+
+// A sharding on the right-hand side's column dimension, which the diagonals
+// don't carry, passes to the result.
+// CHECK-LABEL: func.func @tridiagonal_column_sharding_crosses
+// CHECK: distributed.Term "tridiagonal"
+// CHECK-SAME: sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}, {"y"}]>]>
+// CHECK: stablehlo.negate {{.*}}<@mesh, [{}, {}, {"y"}]>
+sdy.mesh @mesh = <["x"=2, "y"=2]>
+func.func @tridiagonal_column_sharding_crosses(%b: tensor<8x4x2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}, {"y"}]>}, %d: tensor<8x4xf32>) -> tensor<8x4x2xf32> {
+  %0 = distributed.Term "tridiagonal"(%b, %d, %d, %d) roles <([i, j, k], [i, j], [i, j], [i, j])->([i, j, k]) {i=8, j=4, k=2}> : (tensor<8x4x2xf32>, tensor<8x4xf32>, tensor<8x4xf32>, tensor<8x4xf32>) -> tensor<8x4x2xf32>
+  %1 = stablehlo.negate %0 : tensor<8x4x2xf32>
+  return %1 : tensor<8x4x2xf32>
+}

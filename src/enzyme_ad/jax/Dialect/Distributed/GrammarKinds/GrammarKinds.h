@@ -63,6 +63,10 @@ DictionaryAttr getScanParams(MLIRContext *context, bool affine, bool exclusive);
 // Whether the scan family computes on elements of `type` (Scan.cpp).
 bool isScannable(Type type);
 
+// Registers the `tridiagonal` kind, an unpivoted tridiagonal solve
+// (Tridiagonal.cpp).
+void registerTridiagonalKind(GrammarRegistry &registry);
+
 // Registers the `relayout` kind (Relayout.cpp).
 void registerRelayoutKind(GrammarRegistry &registry);
 

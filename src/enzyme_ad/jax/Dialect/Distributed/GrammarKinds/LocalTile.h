@@ -86,6 +86,12 @@ inline SmallVector<DigitPlace> getLocalDigits(const TensorAssignment &tensor) {
   return digits;
 }
 
+// Whether `tensor`'s local tile is in natural order (getNaturalLocalOrder):
+// one local dimension per dimension, its unheld digits in digit order.
+inline bool inNaturalOrder(const TensorAssignment &tensor) {
+  return tensor.localOrder == getNaturalLocalOrder(tensor.dims, tensor.layout);
+}
+
 // `tensor` with each local digit as its own local dimension, in local order:
 // the tile a local program reshapes to one dimension per digit.
 TensorAssignment withDigitPerLocalDimension(const TensorAssignment &tensor);

@@ -446,3 +446,65 @@ func.func @negative_scale_element_type(%arg: !distributed.tensor<f32>) -> !distr
 // expected-error@below {{expected exactly one grammar term with a distributed.term_assignment attribute, found 0}}
 module {
 }
+
+// -----
+
+// A tridiagonal solves whole systems, so its base case doesn't admit a mesh
+// digit holding the system dimension.
+!a8 = !distributed.logical_mesh_axis<8>
+!a4 = !distributed.logical_mesh_axis<4>
+!f8 = !axis.axis_factor<!a8, 8, 1>
+!f4 = !axis.axis_factor<!a4, 4, 1>
+distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]
+func.func @negative_tridiagonal_system_held(%arg: !distributed.tensor<f32>) -> !distributed.tensor<f32> {
+  %a = distributed.LogicalMeshAxes 8 : !a8
+  %b = distributed.LogicalMeshAxes 4 : !a4
+  %af = axis.factor %a : !distributed.logical_mesh_axis<8><8, 1>
+  %bf = axis.factor %b : !distributed.logical_mesh_axis<4><4, 1>
+  %ai = axis.product(%af : !f8)
+  %bi = axis.product(%bf : !f4)
+  %x = distributed.Tensor axes(%af : !f8, %bf : !f4) : !distributed.tensor<f32>
+  // expected-error@+1 {{the kind's base case does not admit this assignment}}
+  %t = distributed.GrammarTerm "tridiagonal"(%x, %x, %x, %x) axes(%ai : !axis.factor_group<8>, %bi : !axis.factor_group<4>) roles <([i, j], [i, j], [i, j], [i, j])->([i, j]) {i=8, j=4}> {distributed.term_assignment = {
+      mesh = @physical_mesh,
+      digits = [array<i64: 0, 1, 2>, array<i64: 1, 1, 2>],
+      inputs = [{dims = [array<i64: 2, 4>, array<i64: 2, 2>], layout = [array<i64: 0, 0>, array<i64: 1, 0>]},
+                {dims = [array<i64: 2, 4>, array<i64: 2, 2>], layout = [array<i64: 0, 0>, array<i64: 1, 0>]},
+                {dims = [array<i64: 2, 4>, array<i64: 2, 2>], layout = [array<i64: 0, 0>, array<i64: 1, 0>]},
+                {dims = [array<i64: 2, 4>, array<i64: 2, 2>], layout = [array<i64: 0, 0>, array<i64: 1, 0>]}],
+      outputs = [{dims = [array<i64: 2, 4>, array<i64: 2, 2>], layout = [array<i64: 0, 0>, array<i64: 1, 0>]}]}}
+      : (!distributed.tensor<f32>, !distributed.tensor<f32>, !distributed.tensor<f32>, !distributed.tensor<f32>) -> !distributed.term_output
+  %y = distributed.Tensor of %t axes(%af : !f8, %bf : !f4) : !distributed.tensor<f32>
+  return %y : !distributed.tensor<f32>
+}
+
+// -----
+
+// A tridiagonal's diagonal held on another mesh digit than the right-hand
+// side along their shared batch dimension doesn't line up with its tile.
+!a8 = !distributed.logical_mesh_axis<8>
+!a4 = !distributed.logical_mesh_axis<4>
+!f8 = !axis.axis_factor<!a8, 8, 1>
+!f4 = !axis.axis_factor<!a4, 4, 1>
+distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]
+func.func @negative_tridiagonal_diagonal_held_apart(%arg: !distributed.tensor<f32>) -> !distributed.tensor<f32> {
+  %a = distributed.LogicalMeshAxes 8 : !a8
+  %b = distributed.LogicalMeshAxes 4 : !a4
+  %af = axis.factor %a : !distributed.logical_mesh_axis<8><8, 1>
+  %bf = axis.factor %b : !distributed.logical_mesh_axis<4><4, 1>
+  %ai = axis.product(%af : !f8)
+  %bi = axis.product(%bf : !f4)
+  %x = distributed.Tensor axes(%af : !f8, %bf : !f4) : !distributed.tensor<f32>
+  // expected-error@+1 {{the kind's base case does not admit this assignment}}
+  %t = distributed.GrammarTerm "tridiagonal"(%x, %x, %x, %x) axes(%ai : !axis.factor_group<8>, %bi : !axis.factor_group<4>) roles <([i, j], [i, j], [i, j], [i, j])->([i, j]) {i=8, j=4}> {distributed.term_assignment = {
+      mesh = @physical_mesh,
+      digits = [array<i64: 0, 1, 2>, array<i64: 1, 1, 2>],
+      inputs = [{dims = [array<i64: 8>, array<i64: 2, 2>], layout = [array<i64: 1, 0>, array<i64>]},
+                {dims = [array<i64: 8>, array<i64: 2, 2>], layout = [array<i64>, array<i64: 1, 0>]},
+                {dims = [array<i64: 8>, array<i64: 2, 2>], layout = [array<i64: 1, 0>, array<i64>]},
+                {dims = [array<i64: 8>, array<i64: 2, 2>], layout = [array<i64: 1, 0>, array<i64>]}],
+      outputs = [{dims = [array<i64: 8>, array<i64: 2, 2>], layout = [array<i64: 1, 0>, array<i64>]}]}}
+      : (!distributed.tensor<f32>, !distributed.tensor<f32>, !distributed.tensor<f32>, !distributed.tensor<f32>) -> !distributed.term_output
+  %y = distributed.Tensor of %t axes(%af : !f8, %bf : !f4) : !distributed.tensor<f32>
+  return %y : !distributed.tensor<f32>
+}

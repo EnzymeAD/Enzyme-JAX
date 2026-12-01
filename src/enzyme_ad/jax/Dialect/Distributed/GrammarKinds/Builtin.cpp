@@ -9,6 +9,7 @@ void registerBuiltinGrammarEntries(GrammarRegistry &registry) {
   registerSortKinds(registry);
   registerStencilKind(registry);
   registerScanKinds(registry);
+  registerTridiagonalKind(registry);
   registerReshapeKind(registry);
   registerConstantKind(registry);
   registerIotaKind(registry);

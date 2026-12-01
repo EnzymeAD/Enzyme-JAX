@@ -226,12 +226,6 @@ bool heldAlike(const TensorAssignment &from, int64_t fromDimension,
   return true;
 }
 
-// Whether `tensor`'s local tile is in natural order (getNaturalLocalOrder),
-// one local dimension per dimension, as totalLower and combineLower read it.
-bool inNaturalOrder(const TensorAssignment &tensor) {
-  return tensor.localOrder == getNaturalLocalOrder(tensor.dims, tensor.layout);
-}
-
 bool scanAdmits(Operation *op, const TermAssignment &assignment) {
   auto [roles, params] = getRolesAndParams(op);
   const TensorAssignment &tensor = assignment.inputs[0];
