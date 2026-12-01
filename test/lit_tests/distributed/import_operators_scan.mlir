@@ -234,3 +234,52 @@ func.func @no_read_through_broadcast(%x: tensor<16xf32>) -> tensor<4x16xf32> {
   }) : (tensor<4x16xf32>, tensor<f32>) -> tensor<4x16xf32>
   return %0 : tensor<4x16xf32>
 }
+
+// -----
+
+// The complex of a value's real and imaginary parts, each behind the same
+// broadcast_in_dim, as Reactant writes a laid-out complex field: read
+// through, so the term reads the field and no transpose is left.
+// CHECK-LABEL: func.func @read_through_parts_laid_out
+// CHECK-SAME: (%[[X:.*]]: tensor<8x16xcomplex<f32>>)
+// CHECK-NOT: stablehlo.real
+// CHECK-NOT: stablehlo.transpose
+// CHECK: %[[S:.*]] = distributed.Term "scan"(%[[X]]) roles <([i, j])->([i, j]) {i=8, j=16}>
+// CHECK-NOT: stablehlo.transpose
+// CHECK: return %[[S]]
+func.func @read_through_parts_laid_out(%x: tensor<8x16xcomplex<f32>>) -> tensor<8x16xcomplex<f32>> {
+  %re = stablehlo.real %x : (tensor<8x16xcomplex<f32>>) -> tensor<8x16xf32>
+  %im = stablehlo.imag %x : (tensor<8x16xcomplex<f32>>) -> tensor<8x16xf32>
+  %tre = stablehlo.broadcast_in_dim %re, dims = [1, 0] : (tensor<8x16xf32>) -> tensor<16x8xf32>
+  %tim = stablehlo.broadcast_in_dim %im, dims = [1, 0] : (tensor<8x16xf32>) -> tensor<16x8xf32>
+  %c = stablehlo.complex %tre, %tim : tensor<16x8xcomplex<f32>>
+  %init = stablehlo.constant dense<(0.000000e+00,0.000000e+00)> : tensor<complex<f32>>
+  %0 = "stablehlo.reduce_window"(%c, %init) <{padding = dense<[[0, 0], [7, 0]]> : tensor<2x2xi64>, window_dimensions = array<i64: 1, 8>}> ({
+  ^bb0(%a: tensor<complex<f32>>, %b: tensor<complex<f32>>):
+    %s = stablehlo.add %a, %b : tensor<complex<f32>>
+    stablehlo.return %s : tensor<complex<f32>>
+  }) : (tensor<16x8xcomplex<f32>>, tensor<complex<f32>>) -> tensor<16x8xcomplex<f32>>
+  %r = stablehlo.transpose %0, dims = [1, 0] : (tensor<16x8xcomplex<f32>>) -> tensor<8x16xcomplex<f32>>
+  return %r : tensor<8x16xcomplex<f32>>
+}
+
+// -----
+
+// Parts laid out by different transposes are not one value laid out: the
+// complex is not read through.
+// CHECK-LABEL: func.func @no_read_through_parts_apart
+// CHECK: %[[C:.*]] = stablehlo.complex
+// CHECK: distributed.Term "scan"(%[[C]])
+func.func @no_read_through_parts_apart(%x: tensor<8x8xcomplex<f32>>) -> tensor<8x8xcomplex<f32>> {
+  %re = stablehlo.real %x : (tensor<8x8xcomplex<f32>>) -> tensor<8x8xf32>
+  %im = stablehlo.imag %x : (tensor<8x8xcomplex<f32>>) -> tensor<8x8xf32>
+  %tre = stablehlo.transpose %re, dims = [1, 0] : (tensor<8x8xf32>) -> tensor<8x8xf32>
+  %c = stablehlo.complex %tre, %im : tensor<8x8xcomplex<f32>>
+  %init = stablehlo.constant dense<(0.000000e+00,0.000000e+00)> : tensor<complex<f32>>
+  %0 = "stablehlo.reduce_window"(%c, %init) <{padding = dense<[[7, 0], [0, 0]]> : tensor<2x2xi64>, window_dimensions = array<i64: 8, 1>}> ({
+  ^bb0(%a: tensor<complex<f32>>, %b: tensor<complex<f32>>):
+    %s = stablehlo.add %a, %b : tensor<complex<f32>>
+    stablehlo.return %s : tensor<complex<f32>>
+  }) : (tensor<8x8xcomplex<f32>>, tensor<complex<f32>>) -> tensor<8x8xcomplex<f32>>
+  return %0 : tensor<8x8xcomplex<f32>>
+}

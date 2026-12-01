@@ -98,11 +98,16 @@ struct LayoutView {
   SmallVector<int64_t> sourceOf;
 };
 
+LayoutView readThroughLayout(Value value,
+                             function_ref<bool(const LayoutView &)> keeps,
+                             SmallVectorImpl<Operation *> &readOps);
+
 // The view through `value`'s defining op when that op only moves elements:
 // a transpose; a broadcast_in_dim that keeps its operand's element count, so
 // it only permutes and inserts dimensions of extent 1; or the complex of the
-// real and imaginary parts of one value. Appends the ops read through to
-// `readOps`.
+// real and imaginary parts of one value, each read through the same layout
+// ops. Appends the ops read through to `readOps`, each before the ops it
+// reads.
 std::optional<LayoutView> readLayoutOp(Value value,
                                        SmallVectorImpl<Operation *> &readOps) {
   Operation *op = value.getDefiningOp();
@@ -127,18 +132,29 @@ std::optional<LayoutView> readLayoutOp(Value value,
     return LayoutView{broadcast.getOperand(), std::move(sourceOf)};
   }
   if (auto complex = dyn_cast<stablehlo::ComplexOp>(op)) {
-    auto real = complex.getLhs().getDefiningOp<stablehlo::RealOp>();
-    auto imaginary = complex.getRhs().getDefiningOp<stablehlo::ImagOp>();
+    // Each part may sit behind the same layout ops, as when a frontend lays
+    // out the real and imaginary parts apart.
+    SmallVector<Operation *> realOps, imaginaryOps;
+    LayoutView realView = readThroughLayout(
+        complex.getLhs(), [](const LayoutView &) { return true; }, realOps);
+    LayoutView imaginaryView = readThroughLayout(
+        complex.getRhs(), [](const LayoutView &) { return true; },
+        imaginaryOps);
+    auto real = realView.source.getDefiningOp<stablehlo::RealOp>();
+    auto imaginary = imaginaryView.source.getDefiningOp<stablehlo::ImagOp>();
     // real and imag also take a float tensor, whose complex isn't a layout of
     // it, so the source must itself be complex.
     if (!real || !imaginary || real.getOperand() != imaginary.getOperand() ||
+        realView.sourceOf != imaginaryView.sourceOf ||
         getElementTypeOrSelf(real.getOperand()) !=
             getElementTypeOrSelf(complex.getType()))
       return std::nullopt;
-    readOps.append({op, real, imaginary});
-    int64_t rank = cast<RankedTensorType>(value.getType()).getRank();
-    return LayoutView{real.getOperand(),
-                      llvm::to_vector(llvm::seq<int64_t>(0, rank))};
+    readOps.push_back(op);
+    llvm::append_range(readOps, realOps);
+    readOps.push_back(real);
+    llvm::append_range(readOps, imaginaryOps);
+    readOps.push_back(imaginary);
+    return LayoutView{real.getOperand(), std::move(realView.sourceOf)};
   }
   return std::nullopt;
 }
