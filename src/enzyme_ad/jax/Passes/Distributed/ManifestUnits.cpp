@@ -481,18 +481,22 @@ LogicalResult manifestSegmentPlan(DistributedKernelOp unit, int64_t ordinal,
 // context it is the search's answer, which the search keeps under the unit's
 // key; otherwise it is the unit's first answer, which the query caches.
 // `cached` says which. Fails, with an error at the unit, when the unit can't
-// be priced or its budget (`budgetDoublings` below 0) is below its tile.
-// `priced` receives the entry.
+// be priced or refuses its contract; a refusal for a budget below its tile
+// (`budgetDoublings` below 0) names the budget doublings. `priced` receives
+// the entry.
 FailureOr<std::string>
 getSparsePlan(DistributedKernelOp unit, const KernelReading &reading,
               KernelCostQuery &query, int budgetDoublings, bool &cached,
               std::optional<CostCache::UnitEntry> &priced) {
   KernelCost cost = query.price(unit, reading);
   assert(cost.unit && "a derivation unit's price carries its entry");
-  if (cost.unit->refused)
-    return unit.emitError()
-           << "distributed-manifest-units: " << cost.rejection
-           << " (unit-budget-doublings=" << budgetDoublings << ")";
+  if (cost.unit->refused()) {
+    InFlightDiagnostic error =
+        unit.emitError() << "distributed-manifest-units: " << cost.rejection;
+    if (cost.unit->refusal == CostCache::UnitEntry::Refusal::Budget)
+      error << " (unit-budget-doublings=" << budgetDoublings << ")";
+    return error;
+  }
   if (!cost.latency)
     return unit.emitError()
            << "distributed-manifest-units: the unit's sparse plan can't be "

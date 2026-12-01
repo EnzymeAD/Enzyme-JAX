@@ -8,7 +8,7 @@
 // RUN: not enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --distributed-print-kernel-costs="unit-plans=sparse" --mlir-pass-statistics --mlir-pass-statistics-display=list %s -o /dev/null 2>&1 | FileCheck %s
 
 // distributed-manifest-units reports it as the unit's refusal, not as a plan
-// that can't be derived.
+// that can't be derived, and doesn't name the budget, which isn't the cause.
 // RUN: not enzymexlamlir-opt --split-input-file --mlir-print-op-on-diagnostic=false --distributed-manifest-units="unit-plans=sparse" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=MANIFEST
 // MANIFEST-NOT: can't be derived
 
@@ -19,7 +19,7 @@
 // CHECK: error: kernel can't be priced: {{.*}}not yet implemented: a segment plan over a unit whose mesh digit 0 holds a batch digit on input 0 but not the same digit on output 0
 // CHECK: 1 kernel-query-hits
 // CHECK: 1 kernel-query-misses
-// MANIFEST: error: distributed-manifest-units: {{.*}}not yet implemented: a segment plan over a unit whose mesh digit 0 holds a batch digit on input 0 but not the same digit on output 0
+// MANIFEST: error: distributed-manifest-units: {{.*}}not yet implemented: a segment plan over a unit whose mesh digit 0 holds a batch digit on input 0 but not the same digit on output 0{{$}}
 // MANIFEST-NOT: can't be derived
 
 !p0 = !distributed.physical_comm_axis<2, 4>
@@ -77,7 +77,7 @@ func.func @refused_batch_digit_differs_on_output(%x: tensor<1x1x1xcomplex<f32>>)
 // CHECK: error: kernel can't be priced: {{.*}}not yet implemented: a segment plan whose input 0 dimension 0 cuts its contract digits and its plan digits in different orders
 // CHECK: 1 kernel-query-hits
 // CHECK: 1 kernel-query-misses
-// MANIFEST: error: distributed-manifest-units: {{.*}}not yet implemented: a segment plan whose input 0 dimension 0 cuts its contract digits and its plan digits in different orders
+// MANIFEST: error: distributed-manifest-units: {{.*}}not yet implemented: a segment plan whose input 0 dimension 0 cuts its contract digits and its plan digits in different orders{{$}}
 // MANIFEST-NOT: can't be derived
 
 !p0 = !distributed.physical_comm_axis<3, 2>

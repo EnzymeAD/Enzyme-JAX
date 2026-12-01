@@ -12,7 +12,7 @@
 // DERIVE-NOT: error
 // DERIVE: error: not yet implemented: lowering a segment plan whose derivation {{.*}} isn't a chain of one-input, one-output terms: term {{[0-9]+}} (scan_combine) has 2 inputs and 1 outputs
 // DERIVE-NOT: error
-// DERIVE: error: distributed-manifest-units: not yet implemented: a segment plan whose input 0 dimension 0 cuts its contract digits and its plan digits in different orders
+// DERIVE: error: distributed-manifest-units: not yet implemented: a segment plan whose input 0 dimension 0 cuts its contract digits and its plan digits in different orders{{$}}
 // DERIVE-NOT: error
 
 // below_tile: a budget below the unit's tile refuses it, an error at the

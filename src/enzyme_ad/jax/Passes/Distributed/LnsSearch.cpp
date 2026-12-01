@@ -664,7 +664,7 @@ FailureOr<Evaluator::Priced> Evaluator::price(PartCache &cache,
   // The parts tell a refused unit, which makes the plan infeasible, from a
   // part that can't be priced for another reason, which is a bad candidate
   // and takes precedence. Under the fixed plan every unit rejection is a
-  // refusal. Under the sparse deriver only UnitEntry::refused is: a budget
+  // refusal. Under the sparse deriver only UnitEntry::refused() is: a budget
   // below the unit's tile, or a contract segment plans can't express. A plan
   // that doesn't fit its budget widens it instead.
   bool fixedUnits = query.getUnitPlans() == UnitPlans::Fixed;
@@ -675,7 +675,7 @@ FailureOr<Evaluator::Priced> Evaluator::price(PartCache &cache,
         continue;
       std::string reason = "kernel at " + debugString(part.kernel->getLoc()) +
                            " can't be priced: " + part.cost.rejection;
-      if (part.cost.unit && (fixedUnits || part.cost.unit->refused)) {
+      if (part.cost.unit && (fixedUnits || part.cost.unit->refused())) {
         if (!refusal)
           refusal = std::move(reason);
       } else if (!priced.badReason) {

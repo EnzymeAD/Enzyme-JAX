@@ -195,11 +195,17 @@ public:
     // Why the unit has no plan or no price; set exactly when `latency` is
     // empty.
     std::string rejection;
-    // Set on a rejected sparse unit that can't plan at its contract: its
-    // budget is below its unreplicated tile, so no layout fits, or segment
-    // plans can't express the contract. This is a refusal, distinct from a
-    // price that failed.
-    bool refused = false;
+    // Why a rejected sparse unit can't plan at its contract, if that is why
+    // it was rejected. This is a refusal, distinct from a price that failed.
+    enum class Refusal {
+      None,
+      // Its budget is below its unreplicated tile, so no layout fits.
+      Budget,
+      // Segment plans can't express the contract.
+      Contract,
+    };
+    Refusal refusal = Refusal::None;
+    bool refused() const { return refusal != Refusal::None; }
   };
 
   // Structural kernel level: a key over a kernel's fingerprint, canonical

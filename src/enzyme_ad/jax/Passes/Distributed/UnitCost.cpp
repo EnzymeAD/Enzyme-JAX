@@ -106,7 +106,8 @@ CostCache::UnitEntry noDerivationUnit(const ErrorCollector &errors,
                                       bool unexpressible) {
   CostCache::UnitEntry entry;
   entry.source = CostCache::UnitEntry::Source::Sparse;
-  entry.refused = unexpressible;
+  entry.refusal = unexpressible ? CostCache::UnitEntry::Refusal::Contract
+                                : CostCache::UnitEntry::Refusal::None;
   entry.rejection = errors.str();
   return entry;
 }
@@ -300,7 +301,7 @@ KernelCostQuery::sparseUnit(Operation *op, const DerivationUnit &unit,
   entry.source = CostCache::UnitEntry::Source::Sparse;
   // Below the unit's unreplicated tile no layout fits.
   if (sparse.budgetDoublings < 0) {
-    entry.refused = true;
+    entry.refusal = CostCache::UnitEntry::Refusal::Budget;
     entry.rejection = "the unit's budget of 2^" +
                       std::to_string(sparse.budgetDoublings) +
                       " times its unreplicated tile fits no layout";
@@ -325,7 +326,7 @@ KernelCostQuery::sparseUnit(Operation *op, const DerivationUnit &unit,
   if (failed(refusal))
     return failure();
   if (*refusal) {
-    entry.refused = true;
+    entry.refusal = CostCache::UnitEntry::Refusal::Contract;
     entry.rejection = std::move(**refusal);
     return entry;
   }
