@@ -458,26 +458,6 @@ def FreeDeviceOp : TesseraOp<"free_device", [DeclareOpInterfaceMethods<MemoryEff
   let assemblyFormat = "$dev attr-dict `:` type($dev)";
 }
 
-//===----------------------------------------------------------------------===//
-// EquivalenceOp
-//===----------------------------------------------------------------------===//
-
-def EquivalenceOp : TesseraOp<"equivalent_to", [Pure, NoTerminator]> {
-  let summary = "equivalence operation";
-  let description = [{
-    The 'tessera.equivalent_to' operation is region containing functions that
-    are all equivalent to one another, matching CPU routines with GPU routines.
-    It also contains variants, such as functions that perform the same operation
-    but on different kinds of arguments, like symmetric vs non-symmetric matrices.
-  }];
-
-  let arguments = (ins);
-  let results = (outs);
-  let regions = (region SizedRegion<1>:$body);
-
-  let assemblyFormat = "$body attr-dict";
-}
-
 def ShapeOp : TesseraOp<"shape", [Pure]> {
   let summary = "describe data shape";
   let arguments = (ins
