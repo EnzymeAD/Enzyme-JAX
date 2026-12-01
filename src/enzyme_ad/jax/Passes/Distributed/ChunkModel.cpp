@@ -464,11 +464,19 @@ FailureOr<JudgedRuns> judge(const EventList &events,
       break;
     judged.time = record->time;
     judged.runs = current;
-    if (round + 1 == kJudgeRounds)
+    bool lastRound = round + 1 == kJudgeRounds;
+    if (lastRound && !options.largestStall)
       break;
-
     FrozenTimes times = collapseTimes(expanded, *record, eventCount);
     SmallVector<Stall> stalls = findStalls(events, times, machine);
+    if (options.largestStall) {
+      judged.largestStall = 0;
+      for (const Stall &stall : stalls)
+        judged.largestStall = std::max(*judged.largestStall, stall.seconds);
+    }
+    if (lastRound)
+      break;
+
     ScreenedStalls screened = screenSignificant(
         events, stalls, record->time, std::nullopt, prices, machine, options);
     counted.insignificantStalls +=

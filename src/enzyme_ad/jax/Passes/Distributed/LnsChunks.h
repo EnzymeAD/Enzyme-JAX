@@ -25,6 +25,7 @@
 
 #include "llvm/ADT/StringRef.h"
 
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <tuple>
@@ -94,15 +95,17 @@ estimateRollout(const EventList &events, const ProgramOrder &order,
                 ChunkCounters *counters = nullptr, ChunkStudy *study = nullptr);
 
 // `proposed`, runs on `events` from estimateRollout of `simulated`, judged
-// (judge) with the same prices and options, and `writable` when given. Fails,
-// with an error from `emitError`, where judge does.
+// (judge) with the same prices and options, and `writable` when given;
+// `largestStall` reads the fastest round's largest stall. Fails, with an
+// error from `emitError`, where judge does.
 FailureOr<JudgedRuns>
 judgeRollout(const EventList &events, const ProgramOrder &order,
              const CostRecord &simulated, llvm::ArrayRef<ChunkRun> proposed,
              const Machine &machine, ChunkLine &line, const EventMemory *memory,
              const ChunkSearchOptions &options,
              function_ref<InFlightDiagnostic()> emitError,
-             ChunkCounters *counters = nullptr, WritableRuns writable = {});
+             ChunkCounters *counters = nullptr, WritableRuns writable = {},
+             bool largestStall = false);
 
 // The `distributed.chunk` items of `runs`, on `events`, the answer's events
 // with their carries, read from `parts`, the answer's whole parts. Per item:
@@ -125,6 +128,30 @@ chunkWrites(const EventList &events, llvm::ArrayRef<ChunkRun> runs,
             const LeafParts &parts, unsigned maxChunks,
             llvm::SmallVectorImpl<bool> *writtenRuns = nullptr);
 
+// The stalls served in a search's estimates (SearchChunks::estimate), by
+// where the stalled collective sits: in a sparse unit's end, in another event
+// of a unit, or outside units. A search keeps it only under chunks=search and
+// its logging root, whose info log reports it. Times are the rollout's
+// nanoseconds.
+struct ServedStalls {
+  struct Bucket {
+    // The stalls served and the sum of their E' (Stall::recoverable).
+    uint64_t stalls = 0;
+    double recoverable = 0;
+    // Over the stalls a candidate was chosen at: the sum of its `g`, and how
+    // many chose each chunk count.
+    double gain = 0;
+    std::map<unsigned, uint64_t> counts;
+  };
+  Bucket sparseEnd, insideUnit, outside;
+  // Every stall whose collective is in a sparse unit's end, served or not,
+  // and the sum of their E'. Under overlap=emit those ends carry nothing, so
+  // none is served; these bound from below what chunking them could
+  // recover, as with no carried digit no co-stall joins (E' is E_e).
+  uint64_t sparseEndStalls = 0;
+  double sparseEndRecoverable = 0;
+};
+
 // What one search keeps to estimate its plans with chunk runs: carries and
 // chunk prices by part key, each unit's plan laid out again once, and the
 // counters of what that cost.
@@ -140,8 +167,9 @@ public:
   // part-cache=check (`mode`) each carry read from the cache is compared with
   // a fresh read, and under part-cache=off, the reference, carries are always
   // read fresh. Under the debug-only PartKeyFault::Carries, carries are keyed
-  // by the op alone. `logging` keeps the chunk-price study, which the
-  // search's info log reports.
+  // by the op alone. `logging` keeps the chunk-price study, the stalls served
+  // (under chunks=search) and the finalists' largest stalls after their runs,
+  // which the search's info log reports.
   SearchChunks(const ChunkSearchOptions &options, const DigitProgram &program,
                const ProgramOrder &order, const PreparedProgram &prepared,
                KernelCostQuery &query, const PartCache &cache,
@@ -190,6 +218,9 @@ public:
   const ChunkCounters &getCounters() const { return counters; }
   // The chunk-price study; null unless the search logs.
   const ChunkStudy *getStudy() const { return study; }
+  // The stalls its estimates served; none unless the search estimates with
+  // runs and logs.
+  const std::optional<ServedStalls> &getServedStalls() const { return served; }
 
 private:
   // Reads `events`' carries and tile bytes and builds their chunk line (as
@@ -209,6 +240,11 @@ private:
                               const Placement &placement, PartCarries &carries,
                               function_ref<LogicalResult()> needParts,
                               function_ref<InFlightDiagnostic()> emitError);
+  // Adds the stalls `estimated` served, and every stall in a sparse unit's
+  // end of its rollout `simulated`, to `served`.
+  void surveyStalls(const EventList &events, const LeafPartsView &cores,
+                    const CostRecord &simulated,
+                    const ChunkedRollout &estimated);
   // The part key of the op of `step`'s kind and index, at `placement`; none
   // for `end`.
   std::optional<PartKey> partKeyOf(unsigned step,
@@ -227,6 +263,7 @@ private:
   ChunkCounters counters;
   ChunkStudy ownedStudy;
   ChunkStudy *study;
+  std::optional<ServedStalls> served;
   ChunkPriceCache prices;
   // Carried digits by part key, and for a unit's term by its kernel's part
   // key, the term and the step.

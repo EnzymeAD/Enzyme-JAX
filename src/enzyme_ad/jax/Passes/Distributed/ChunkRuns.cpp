@@ -1553,7 +1553,7 @@ FrozenTimes frozenTimes(const CostRecord &record, unsigned eventCount) {
 }
 
 SmallVector<Stall> findStalls(const EventList &events, const FrozenTimes &times,
-                              const Machine &machine) {
+                              const Machine &machine, bool carriedOnly) {
   assert(!events.infeasible && "stalls are read from a run of a feasible list");
   double threshold = machine.launchLatency;
   SmallVector<Stall> stalls;
@@ -1579,7 +1579,7 @@ SmallVector<Stall> findStalls(const EventList &events, const FrozenTimes &times,
       continue;
     SmallVector<CarriedDigit> digits =
         commonDigits(events, chainEndingAt(events, input));
-    if (digits.empty())
+    if (carriedOnly && digits.empty())
       continue;
     std::optional<unsigned> coStall;
     if (inputs.size() > 1 && times.finish[inputs[1]] - t0 >= threshold)

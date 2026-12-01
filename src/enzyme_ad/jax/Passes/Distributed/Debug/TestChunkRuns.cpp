@@ -421,6 +421,7 @@ struct TestChunkRunsPass
     rolloutOptions.sections = parser.sections;
     rolloutOptions.memory = memory;
     rolloutOptions.momentsPerActivity = momentsPerActivity;
+    rolloutOptions.largestStall = judge;
     if (screen)
       rolloutOptions.stallCoverage = stallCoverage;
     if (model) {
@@ -550,6 +551,9 @@ private:
     }
     module.emitRemark() << "judged " << formatNumber(judged.time) << " runs "
                         << judged.runs.size();
+    if (judged.largestStall)
+      module.emitRemark() << "judged largest stall "
+                          << formatNumber(*judged.largestStall);
   }
 
   lns::ChunkModelOptions modelOptions() const {

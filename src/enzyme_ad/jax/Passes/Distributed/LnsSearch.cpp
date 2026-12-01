@@ -255,9 +255,67 @@ winnerUnitToJson(const KernelPart &part, const CostCache::UnitEntry &unit) {
   return entry;
 }
 
+// The stalls served in the search's estimates as Main/info.json's
+// `lns.chunks.units` lists them: per bucket, the stalls, the sum of their E',
+// the sum of the chosen candidates' g, and the chosen chunk counts. Times
+// here and in chunkWinnerToJson are the rollout's nanoseconds.
+llvm::json::Object servedStallsToJson(const ServedStalls &served) {
+  auto bucketToJson = [](const ServedStalls::Bucket &bucket) {
+    llvm::json::Object counts;
+    for (auto [count, number] : bucket.counts)
+      counts[std::to_string(count)] = static_cast<int64_t>(number);
+    return llvm::json::Object{{"stalls", static_cast<int64_t>(bucket.stalls)},
+                              {"recoverable", bucket.recoverable},
+                              {"gain", bucket.gain},
+                              {"counts", std::move(counts)}};
+  };
+  llvm::json::Object sparseEnd = bucketToJson(served.sparseEnd);
+  sparseEnd["all_stalls"] = static_cast<int64_t>(served.sparseEndStalls);
+  sparseEnd["all_recoverable"] = served.sparseEndRecoverable;
+  return llvm::json::Object{{"sparse_end", std::move(sparseEnd)},
+                            {"inside_unit", bucketToJson(served.insideUnit)},
+                            {"outside", bucketToJson(served.outside)}};
+}
+
+// The judged answer as Main/info.json's `lns.chunks.winner` lists it, to show
+// how much of its plain rollout's stalls its runs claw back:
+// - its simulated and judged times, and the runs written (`writtenRuns`;
+//   none under overlap=backend, which writes none);
+// - over its plain rollout's stalls, as findStalls reads them (only those on a
+//   collective whose chain carries a digit): the E' of those whose
+//   collective a run holds, the sum of their E, and the largest E;
+// - the largest stall after, at the judged runs' best round (JudgedRuns::
+//   largestStall), or the largest before when no round won;
+// - the finalist best by simulated time, and whether it is the answer.
+llvm::json::Object chunkWinnerToJson(const SearchCore::JudgedAnswer &judged,
+                                     unsigned writtenRuns) {
+  assert(judged.plainBest && "finalists are judged only when one is feasible");
+  const JudgedRuns &runs = judged.finalist.judged;
+  double served = 0, stalled = 0, largest = 0;
+  for (const Stall &stall : judged.finalist.stalls) {
+    stalled += stall.seconds;
+    largest = std::max(largest, stall.seconds);
+    if (llvm::any_of(runs.runs, [&](const ChunkRun &run) {
+          return run.find(stall.input);
+        }))
+      served += stall.recoverable;
+  }
+  return llvm::json::Object{
+      {"t_sim", judged.scored.record.plainTime},
+      {"judged", judged.scored.record.time},
+      {"runs", static_cast<int64_t>(writtenRuns)},
+      {"served_stall_seconds", served},
+      {"stall_seconds", stalled},
+      {"largest_stall_before", largest},
+      {"largest_stall_after", runs.largestStall.value_or(largest)},
+      {"plain_best_t_sim", judged.plainBest->record.plainTime},
+      {"plain_best_won", judged.plainBest->uid == judged.scored.uid}};
+}
+
 // Writes <root>/Main/info.json once the search has ended. Under sparse unit
 // plans, `lns.units` holds the main and median queries' counters
-// (sparseQueryStatsToJson).
+// (sparseQueryStatsToJson). `chunkWinner` is the judged answer's
+// (chunkWinnerToJson), when finalists were judged.
 LogicalResult writeLnsMainInfo(
     ModuleOp module, llvm::StringRef root, unsigned numLogicalAxes,
     const Scored &answer, const Settings &settings, const Counters &counters,
@@ -266,7 +324,9 @@ LogicalResult writeLnsMainInfo(
         &sparseStats,
     const std::optional<llvm::json::Array> &winnerUnits, bool accountsMemory,
     std::optional<uint64_t> capacity, const ChunkCounters *chunks,
-    const ChunkStudy *study, double cpuTotal, double wallSeconds) {
+    const ChunkStudy *study, const ServedStalls *servedStalls,
+    std::optional<llvm::json::Object> chunkWinner, double cpuTotal,
+    double wallSeconds) {
   auto stringOrNull = [&](llvm::StringRef name) {
     auto value = module->getAttrOfType<StringAttr>(name);
     return value ? llvm::json::Value(value.getValue())
@@ -361,12 +421,16 @@ LogicalResult writeLnsMainInfo(
           {"refused_at_count", static_cast<int64_t>(study->refusedAtCount)},
           {"memory_passes", byCount(study->memoryPasses)}};
     }
+    if (servedStalls)
+      (*lns.getObject("chunks"))["units"] = servedStallsToJson(*servedStalls);
+    if (chunkWinner)
+      (*lns.getObject("chunks"))["winner"] = std::move(*chunkWinner);
     const ChunkCounters::Cpu &cpu = chunks->cpu;
     (*lns.getObject("cpu_seconds"))["chunks"] =
         llvm::json::Object{{"carries", cpu.carries}, {"stalls", cpu.stalls},
                            {"choice", cpu.choice},   {"queries", cpu.queries},
                            {"model", cpu.model},     {"judge", cpu.judge},
-                           {"total", cpu.total()}};
+                           {"logging", cpu.logging}, {"total", cpu.total()}};
   }
   if (accountsMemory) {
     llvm::json::Object &lns = *info.getObject("lns");
@@ -1000,7 +1064,7 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
   return &memo.emplace(std::move(id), std::move(scored)).first->second;
 }
 
-std::vector<const Scored *> Evaluator::finalists(unsigned count) const {
+Evaluator::Finalists Evaluator::finalists(unsigned count) const {
   std::vector<const Scored *> feasible;
   for (const Scored &scored : llvm::make_second_range(memo))
     if (scored.feasible())
@@ -1019,9 +1083,11 @@ std::vector<const Scored *> Evaluator::finalists(unsigned count) const {
       feasible.begin(),
       feasible.begin() + std::min<size_t>(count, feasible.size()));
   auto plainBest = llvm::min_element(feasible, byPlainTime);
-  if (plainBest != feasible.end() && !llvm::is_contained(chosen, *plainBest))
+  if (plainBest == feasible.end())
+    return {std::move(chosen), nullptr};
+  if (!llvm::is_contained(chosen, *plainBest))
     chosen.push_back(*plainBest);
-  return chosen;
+  return {std::move(chosen), *plainBest};
 }
 
 FailureOr<Evaluator::JudgedFinalist>
@@ -1064,7 +1130,8 @@ Evaluator::judgeFinalist(const Scored &scored, Counters &counters) {
                           << plain.time << ", record " << scored.record.time
                           << ", judged " << judged->judged.time << " with "
                           << judged->judged.runs.size() << " runs\n");
-  return JudgedFinalist{std::move(priced->events), std::move(judged->judged)};
+  return JudgedFinalist{std::move(priced->events), std::move(judged->judged),
+                        std::move(judged->proposed.stalls)};
 }
 
 bool Evaluator::met(const Plan &plan) const {
@@ -1789,8 +1856,9 @@ FailureOr<const Scored *> SearchCore::judgeFinalists() {
     return std::make_tuple(scored.record.overflow, scored.record.time,
                            scored.uid);
   };
-  for (const Scored *finalist :
-       evaluator.finalists(evaluator.getChunkOptions().finalists)) {
+  Evaluator::Finalists finalists =
+      evaluator.finalists(evaluator.getChunkOptions().finalists);
+  for (const Scored *finalist : finalists.plans) {
     FailureOr<Evaluator::JudgedFinalist> found =
         evaluator.judgeFinalist(*finalist, counters);
     if (failed(found))
@@ -1799,7 +1867,8 @@ FailureOr<const Scored *> SearchCore::judgeFinalists() {
     scored.record.time = found->judged.time;
     scored.record.runs = found->judged.runs;
     if (!judged || rank(scored) < rank(judged->scored))
-      judged = JudgedAnswer{std::move(scored), std::move(*found)};
+      judged = JudgedAnswer{std::move(scored), std::move(*found),
+                            finalists.plainBest};
   }
   return &judged->scored;
 }
@@ -1840,6 +1909,7 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
                       !judged->finalist.judged.runs.empty() &&
                       (*evaluator)->getMachine().overlap == Overlap::Emit;
   std::vector<ChunkWrite> chunkWrites;
+  SmallVector<bool> writtenRuns;
   if ((options.units.plans == UnitPlans::Sparse && feasible) || writesChunks) {
     FailureOr<LeafParts> parts = (*evaluator)->answerParts(**answer);
     if (failed(parts))
@@ -1848,7 +1918,7 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
       chunkWrites = lns::chunkWrites(
           judged->finalist.events, judged->finalist.judged.runs,
           (*evaluator)->getOrder(), (*evaluator)->getProgram(), *parts,
-          options.chunks.runs.maxChunks);
+          options.chunks.runs.maxChunks, &writtenRuns);
     if (options.units.plans == UnitPlans::Sparse && feasible) {
       (*evaluator)->keepSparseAnswers(**answer, *parts);
       winnerUnits.emplace();
@@ -1862,12 +1932,16 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
   if (const std::optional<std::string> &root = (*evaluator)->getLoggingRoot()) {
     std::chrono::duration<double> wall =
         std::chrono::steady_clock::now() - wallStart;
+    std::optional<llvm::json::Object> chunkWinner;
+    if (judged)
+      chunkWinner = chunkWinnerToJson(*judged, llvm::count(writtenRuns, true));
     if (failed(writeLnsMainInfo(
             module, *root, (*evaluator)->getProgram().axes.size(), **answer,
             options.settings, counters, (*evaluator)->getPartCache(),
             (*evaluator)->getMedianPartCache(), (*evaluator)->getSparseStats(),
             winnerUnits, accountsMemory, capacity,
             (*evaluator)->getChunkCounters(), (*evaluator)->getChunkStudy(),
+            (*evaluator)->getServedStalls(), std::move(chunkWinner),
             processSeconds() - cpuStart, wall.count())))
       return failure();
   }

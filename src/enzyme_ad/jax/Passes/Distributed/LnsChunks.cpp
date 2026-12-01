@@ -219,9 +219,11 @@ judgeRollout(const EventList &events, const ProgramOrder &order,
              const Machine &machine, ChunkLine &line, const EventMemory *memory,
              const ChunkSearchOptions &options,
              function_ref<InFlightDiagnostic()> emitError,
-             ChunkCounters *counters, WritableRuns writable) {
+             ChunkCounters *counters, WritableRuns writable,
+             bool largestStall) {
   RolloutChunks chunks(events, order, machine, line, memory, options,
                        std::nullopt);
+  chunks.options.largestStall = largestStall;
   return judge(events, simulated, proposed, machine, chunks.prices,
                chunks.options, emitError, counters, writable);
 }
@@ -364,7 +366,57 @@ SearchChunks::SearchChunks(const ChunkSearchOptions &options,
     : options(options), program(program), order(order), prepared(prepared),
       query(query), cache(cache), machine(machine), account(account),
       mode(mode), fault(fault), study(logging ? &ownedStudy : nullptr),
-      prices(counters, study) {}
+      prices(counters, study) {
+  if (logging && options.mode == ChunkMode::Search)
+    served.emplace();
+}
+
+void SearchChunks::surveyStalls(const EventList &events,
+                                const LeafPartsView &cores,
+                                const CostRecord &simulated,
+                                const ChunkedRollout &estimated) {
+  CpuTimer timer(counters.cpu.logging);
+  // The unit entry of an event of a unit's term, else null.
+  auto unitOf = [&](const Event &event) -> const CostCache::UnitEntry * {
+    if (!event.term)
+      return nullptr;
+    const ProgramOrder::Step &step = order.steps[event.step];
+    assert(step.kind == ProgramOrder::Step::Kind::Kernel &&
+           cores.kernels()[step.part].core->cost.unit &&
+           "a term's event is of a unit's kernel");
+    return &*cores.kernels()[step.part].core->cost.unit;
+  };
+  auto atSparseEnd = [&](unsigned collective) {
+    const Event &event = events.events[collective];
+    const CostCache::UnitEntry *unit = unitOf(event);
+    return unit && isSparseEnd(*unit, *event.term);
+  };
+  for (const StallPlan &plan : estimated.plan.stalls) {
+    unsigned input = plan.stall.input;
+    ServedStalls::Bucket &bucket = atSparseEnd(input) ? served->sparseEnd
+                                   : unitOf(events.events[input])
+                                       ? served->insideUnit
+                                       : served->outside;
+    ++bucket.stalls;
+    bucket.recoverable += plan.stall.recoverable;
+    if (!plan.chosen)
+      continue;
+    const RunCandidate &chosen = plan.candidates[*plan.chosen];
+    assert(chosen.g && "a chosen candidate has a gain");
+    bucket.gain += *chosen.g;
+    ++bucket.counts[chosen.k];
+  }
+  // Under overlap=emit a sparse end carries nothing, so only a search for
+  // stalls that need no carried digit finds them.
+  FrozenTimes times = frozenTimes(simulated, events.events.size());
+  for (const Stall &stall :
+       findStalls(events, times, machine, /*carriedOnly=*/false)) {
+    if (!atSparseEnd(stall.input))
+      continue;
+    ++served->sparseEndStalls;
+    served->sparseEndRecoverable += stall.recoverable;
+  }
+}
 
 std::optional<PartKey>
 SearchChunks::partKeyOf(unsigned step, const Placement &placement) const {
@@ -548,6 +600,8 @@ SearchChunks::estimate(const Plan &plan, ArrayRef<unsigned> binding,
     estimated =
         estimateRollout(events, order, simulated, machine, line, &memory,
                         options, options.screenCoverage(), &counters, study);
+    if (served)
+      surveyStalls(events, cores, simulated, *estimated);
     if (options.estimate != ChunkEstimate::Check)
       return success();
     FailureOr<JudgedRuns> judged =
@@ -616,7 +670,8 @@ SearchChunks::judgeFinalist(const Plan &plan, ArrayRef<unsigned> binding,
         judgeRollout(events, order, simulated, proposed.plan.runs, machine,
                      line, &memory, options, emitError, &counters,
                      machine.overlap == Overlap::Emit ? WritableRuns(writable)
-                                                      : WritableRuns());
+                                                      : WritableRuns(),
+                     /*largestStall=*/study != nullptr);
     if (failed(judged))
       return failure();
     result = Judged{std::move(proposed), std::move(*judged)};

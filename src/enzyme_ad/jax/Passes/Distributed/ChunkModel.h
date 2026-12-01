@@ -49,6 +49,9 @@ struct ChunkCounters {
     // Judging runs (judge): pruning, the expanded rollouts and the
     // proposals of later rounds.
     double judge = 0;
+    // The stall survey only the info log reports (ServedStalls), kept out of
+    // the total so that it compares with an unlogged search's.
+    double logging = 0;
 
     double total() const {
       return carries + stalls + choice + queries + model + judge;
@@ -214,6 +217,9 @@ struct ChunkRolloutOptions {
   llvm::ArrayRef<unsigned> sections;
   // The bytes held at each event's point, for the memory-held check.
   HeldMemory memory;
+  // Whether judge reads its fastest round's largest stall
+  // (JudgedRuns::largestStall), which only logs report.
+  bool largestStall = false;
   unsigned momentsPerActivity = kDefaultMomentsPerActivity;
 };
 
@@ -291,6 +297,10 @@ struct JudgedRuns {
   double time = 0;
   // That round's runs; none when T_sim stands.
   llvm::SmallVector<ChunkRun, 0> runs;
+  // The largest stall E (Stall::seconds) found on `events` at that round's
+  // collapsed times, as judge reads the stalls it plans at; 0 when none is
+  // found. None when T_sim stands or the options didn't ask for it.
+  std::optional<double> largestStall;
   // Per run proposed and kept writable, whether pruneRuns pruned it.
   llvm::SmallVector<bool> pruned;
   // Each round simulated, in order: its runs and their expanded rollout's
@@ -318,7 +328,8 @@ using WritableRuns =
 //   (planRuns). A stall a run hides is gone from those times, so seeding
 //   keeps its run; and since `events` carry the digits and their chunks
 //   don't, no proposal chunks a chunk. Judging ends when the runs don't
-//   change, or after kJudgeRounds rounds.
+//   change, or after kJudgeRounds rounds. Under `options.largestStall`, the
+//   fastest round's largest stall is read from those times too.
 // With `writable`, only the runs it keeps are simulated, before pruning and
 // after each round's planning, so the judged time is that of runs that can
 // be written. Adds its CPU, less its chunk queries, to `counters`' judge

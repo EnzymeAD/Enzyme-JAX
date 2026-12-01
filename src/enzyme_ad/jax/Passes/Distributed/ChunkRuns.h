@@ -94,10 +94,12 @@ struct Stall {
 //   carries a digit continuing into a digit of the operator that the input's
 //   chain continues into too (CarriedDigit's names).
 // An input finishing within the threshold of t0 is not a co-stall, so it
-// changes nothing.
+// changes nothing. Without `carriedOnly`, the input's chain need carry no
+// digit, which only a survey of stalls no run can serve wants.
 llvm::SmallVector<Stall> findStalls(const EventList &events,
                                     const FrozenTimes &times,
-                                    const Machine &machine);
+                                    const Machine &machine,
+                                    bool carriedOnly = true);
 
 // Which stalls are served. Every stall must be significant: its E' must
 // exceed `leastCost` of it (leastRunCost), what the cheapest run there could

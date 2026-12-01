@@ -33,11 +33,15 @@ module @model_pair_consumer attributes {distributed.test_chunk_runs = "launch 10
 // A two-step chain on two links, chunked from its producer to its reader in
 // 4: p's chunks of 15000 release e1's and e2's chunks of 1000 + 10000 each, so
 // e2's last chunk lands at 82000 and o's chunks of 25000 run from 60000 to
-// 160000, against 242000 whole.
+// 160000, against 242000 whole. Judged, o's stall of 82000 is gone: its first
+// chunk starts as p's last ends.
 // CHECK-LABEL: chunk runs @model_two_step_chain
 // CHECK: run 0 a@1x8: [p:4 e1:4 e2:4 o:4]{{$}}
 // CHECK: model without 242000 with 160000 passes [160000]{{$}}
 // CHECK: expanded 160000 error {{.*}} model gap {{-?0$}}
+// JUDGE-LABEL: chunk runs @model_two_step_chain
+// JUDGE: judged 160000 runs 1{{$}}
+// JUDGE: judged largest stall 0{{$}}
 module @model_two_step_chain attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; op p seconds 60000 carries a@1x8; event e1 uses x:40000 latency 1000 after p carries a@1x8; event e2 uses y:40000 latency 1000 after e1 carries a@1x8; op o seconds 100000 after e2 carries a@1x8"} {
 }
 
@@ -215,6 +219,7 @@ module @rounds_keep_cap attributes {distributed.test_chunk_runs = "launch 1000; 
 // JUDGE: round 1 time [[TSIM]]{{$}}
 // JUDGE-NOT: round 2
 // JUDGE: judged [[TSIM]] runs 0{{$}}
+// JUDGE-NOT: judged largest stall
 module @judge_falls_back attributes {distributed.test_chunk_runs = "launch 6000; memory 3000 factor 2; link x 1500 in-flight 2; link y 100 in-flight 2; op p seconds 10000; event e uses x:600000000 latency 6000 after p carries a@1x8; op w seconds 200000 bytes 600000000; event c uses y:41000000 latency 6000 after w; op o seconds 400000 after e carries a@1x8; op z seconds 1 after o,c"} {
 }
 
@@ -224,12 +229,15 @@ module @judge_falls_back attributes {distributed.test_chunk_runs = "launch 6000;
 // rounds. Both stalls get a run that moves their operator earlier, but z
 // waits on c past o2 either way, so only the run at o1 moves the time. The
 // pruned run's stall is back in round 1's times, and round 2 adds it again,
-// but that round is no faster, so round 1's runs are judged.
+// but that round is no faster, so round 1's runs are judged. Their largest
+// stall is that one, unchanged: o2 waits from q's end at 11000 until e2's at
+// 92000.
 // JUDGE-LABEL: chunk runs @judge_prunes
 // JUDGE: judge pruned a@1x8: [q:8 e2:8 o2:8]{{$}}
 // JUDGE: round 1 time [[ROUND1:[0-9.e+]+]]{{$}}
 // JUDGE: round 1 run 0 a@1x8: [p:8 e1:8 o1:8]{{$}}
 // JUDGE: judged [[ROUND1]] runs 1{{$}}
+// JUDGE: judged largest stall 81000{{$}}
 module @judge_prunes attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; link w 1 in-flight 2; op p0 seconds 1000; event c uses w:223000 latency 6000 after p0; op q seconds 10000 carries a@1x8; event e2 uses y:80000 latency 1000 after q carries a@1x8; op o2 seconds 100000 after e2 carries a@1x8; op z seconds 1000 after o2,c; op p seconds 10000 carries a@1x8; event e1 uses x:80000 latency 1000 after p carries a@1x8; op o1 seconds 100000 after e1 carries a@1x8"} {
 }
 

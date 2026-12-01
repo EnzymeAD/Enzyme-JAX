@@ -526,6 +526,12 @@ public:
   const ChunkStudy *getChunkStudy() const {
     return chunks ? chunks->getStudy() : nullptr;
   }
+  // The stalls served in the search's estimates, kept only under a logging
+  // root; none otherwise.
+  const ServedStalls *getServedStalls() const {
+    return chunks && chunks->getServedStalls() ? &*chunks->getServedStalls()
+                                               : nullptr;
+  }
   const std::optional<std::string> &getLoggingRoot() const {
     return loggingRoot;
   }
@@ -537,13 +543,20 @@ public:
   // The plans judged at the end of the search: the best `count` feasible
   // plans by record, then the best by simulated time (CostRecord::plainTime)
   // when it isn't among them, each ordering less overflow first and ties
-  // broken by uid.
-  std::vector<const Scored *> finalists(unsigned count) const;
+  // broken by uid. `plainBest` is that best by simulated time; null when no
+  // plan is feasible.
+  struct Finalists {
+    std::vector<const Scored *> plans;
+    const Scored *plainBest = nullptr;
+  };
+  Finalists finalists(unsigned count) const;
   // A finalist judged with chunk runs (SearchChunks::judgeFinalist), on its
-  // events re-read at its record binding, which keep their carries.
+  // events re-read at its record binding, which keep their carries, and the
+  // stalls of its plain rollout (findStalls).
   struct JudgedFinalist {
     EventList events;
     JudgedRuns judged;
+    llvm::SmallVector<Stall> stalls;
   };
   // Judges the feasible `scored`; judgesFinalists must hold. Re-reading its
   // events charges `counters`' parts and events. Fails, with an error
@@ -727,11 +740,12 @@ public:
 
   const Counters &getCounters() const { return counters; }
 
-  // The answer as judged, with the events its runs are on; none when no
-  // finalists were judged.
+  // The answer as judged, with the events its runs are on, and the finalist
+  // best by simulated time; none when no finalists were judged.
   struct JudgedAnswer {
     Scored scored;
     Evaluator::JudgedFinalist finalist;
+    const Scored *plainBest = nullptr;
   };
   const std::optional<JudgedAnswer> &getJudged() const { return judged; }
 
