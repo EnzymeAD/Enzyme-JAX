@@ -77,6 +77,15 @@ struct ChunkCounters {
   // Stalls not served because no run there could gain more than it costs
   // (screenStalls' Insignificant).
   uint64_t insignificantStalls = 0;
+  // Under chunk-refine=credited: the plans credited, those whose credited
+  // time would beat the best estimated plan's and so were estimated, and the
+  // rest. The served-stall survey and chunk-estimate=check's gaps cover the
+  // plans estimated only.
+  struct Refine {
+    uint64_t plans = 0;
+    uint64_t triggered = 0;
+    uint64_t skipped = 0;
+  } refine;
   // Runs left out of finalists' judging because they can't be written (an
   // op another call instance's run writes, or an item that names no digit
   // of its op's output).

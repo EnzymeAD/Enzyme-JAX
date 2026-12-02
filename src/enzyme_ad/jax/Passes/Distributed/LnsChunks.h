@@ -60,13 +60,30 @@ enum class ChunkEstimate {
 // "model" or "check"; nullopt for any other text.
 std::optional<ChunkEstimate> parseChunkEstimate(llvm::StringRef text);
 
+// The `chunk-refine` option: which plans chunks=search estimates with runs.
+enum class ChunkRefine {
+  // Every plan's record binding, ranking by its estimate; no credit is read.
+  Always,
+  // A plan's record binding is credited first (creditedRollout), and
+  // estimated only when its credited time would beat the best estimated
+  // plan's; a plan not estimated ranks by its credited time.
+  Credited,
+  // Parsed but not yet supported.
+  Check,
+};
+
+// "always", "credited" or "check"; nullopt for any other text.
+std::optional<ChunkRefine> parseChunkRefine(llvm::StringRef text);
+llvm::StringRef describeChunkRefine(ChunkRefine refine);
+
 // The search's chunk options. The defaults are untuned.
 struct ChunkSearchOptions {
   ChunkMode mode = ChunkMode::Off;
   // The best plans by record judged at the end of the search, besides the
-  // best by simulated time.
+  // best refined plan and the best by simulated time.
   unsigned finalists = 4;
   ChunkEstimate estimate = ChunkEstimate::Model;
+  ChunkRefine refine = ChunkRefine::Always;
   ChunkRunOptions runs;
   ChunkModelOptions model;
   // The stall screen's share of the simulated time (screenStalls).
@@ -198,6 +215,23 @@ public:
            EventList &events, const CostRecord &simulated, DetailGetter detail,
            function_ref<InFlightDiagnostic()> emitError);
 
+  // Under chunk-refine=credited: the credited time of `simulated`, the
+  // plain rollout of `events` (creditedRollout), and its estimate as
+  // estimate's when `refines` takes that time, in one read of `events`'
+  // carries. Counts the plan in the refine counters. The arguments are as
+  // estimate's, and it fails where estimate does.
+  struct Credited {
+    double creditedTime;
+    std::optional<ChunkedRollout> estimated;
+  };
+  FailureOr<Credited>
+  creditThenEstimate(const Plan &plan, llvm::ArrayRef<unsigned> binding,
+                     const AxisDecisions &decisions, const LeafPartsView &cores,
+                     EventList &events, const CostRecord &simulated,
+                     DetailGetter detail,
+                     function_ref<InFlightDiagnostic()> emitError,
+                     function_ref<bool(double creditedTime)> refines);
+
   // A finalist judged: the runs proposed at every significant stall of
   // `simulated`, its plain rollout, with no screen, every one of them then
   // judged (those the model would drop too). Under overlap=emit only the
@@ -225,6 +259,15 @@ public:
   const std::optional<ServedStalls> &getServedStalls() const { return served; }
 
 private:
+  // estimate's body, on the chunk line and tile bytes withPrices built:
+  // the estimate into `estimated`, with its stall survey, and under
+  // chunk-estimate=check its judging.
+  LogicalResult estimateWith(ChunkLine &line, const EventMemory &memory,
+                             const LeafPartsView &cores,
+                             const EventList &events,
+                             const CostRecord &simulated,
+                             function_ref<InFlightDiagnostic()> emitError,
+                             std::optional<ChunkedRollout> &estimated);
   // Reads `events`' carries and tile bytes and builds their chunk line (as
   // estimate's arguments), then runs `body` with them. Fails where `body`
   // does, or where a read or a chunk query fails with an error.

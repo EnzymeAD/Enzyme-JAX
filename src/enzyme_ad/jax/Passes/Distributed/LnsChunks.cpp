@@ -5,6 +5,7 @@
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/ErrorHandling.h"
 
 #include <cassert>
 #include <set>
@@ -30,6 +31,28 @@ std::optional<ChunkEstimate> parseChunkEstimate(llvm::StringRef text) {
   if (text == "check")
     return ChunkEstimate::Check;
   return std::nullopt;
+}
+
+std::optional<ChunkRefine> parseChunkRefine(llvm::StringRef text) {
+  if (text == "always")
+    return ChunkRefine::Always;
+  if (text == "credited")
+    return ChunkRefine::Credited;
+  if (text == "check")
+    return ChunkRefine::Check;
+  return std::nullopt;
+}
+
+llvm::StringRef describeChunkRefine(ChunkRefine refine) {
+  switch (refine) {
+  case ChunkRefine::Always:
+    return "always";
+  case ChunkRefine::Credited:
+    return "credited";
+  case ChunkRefine::Check:
+    return "check";
+  }
+  llvm_unreachable("unknown chunk-refine mode");
 }
 
 std::optional<double> ChunkSearchOptions::screenCoverage() const {
@@ -614,6 +637,36 @@ LogicalResult SearchChunks::withPrices(
   return result;
 }
 
+LogicalResult
+SearchChunks::estimateWith(ChunkLine &line, const EventMemory &memory,
+                           const LeafPartsView &cores, const EventList &events,
+                           const CostRecord &simulated,
+                           function_ref<InFlightDiagnostic()> emitError,
+                           std::optional<ChunkedRollout> &estimated) {
+  estimated =
+      estimateRollout(events, order, simulated, machine, line, &memory, options,
+                      options.screenCoverage(), &counters, study);
+  if (served)
+    surveyStalls(events, cores, simulated, *estimated);
+  if (options.estimate != ChunkEstimate::Check)
+    return success();
+  FailureOr<JudgedRuns> judged =
+      judgeRollout(events, order, simulated, estimated->record.runs, machine,
+                   line, &memory, options, emitError, &counters);
+  if (failed(judged))
+    return failure();
+  double estimate = estimated->record.time;
+  if (!judged->rounds.empty()) {
+    double first = judged->rounds.front().time;
+    counters.firstRoundGaps.push_back((estimate - first) / first);
+  }
+  counters.judgedGaps.push_back((estimate - judged->time) / judged->time);
+  LLVM_DEBUG(llvm::dbgs() << "chunk-estimate=check: T_est " << estimate
+                          << " judged " << judged->time << " in "
+                          << judged->rounds.size() << " rounds\n");
+  return success();
+}
+
 FailureOr<ChunkedRollout>
 SearchChunks::estimate(const Plan &plan, ArrayRef<unsigned> binding,
                        const AxisDecisions &decisions,
@@ -622,34 +675,45 @@ SearchChunks::estimate(const Plan &plan, ArrayRef<unsigned> binding,
                        function_ref<InFlightDiagnostic()> emitError) {
   assert(!simulated.infeasible && "only a feasible rollout is estimated");
   std::optional<ChunkedRollout> estimated;
-  auto body = [&](ChunkLine &line, const EventMemory &memory) -> LogicalResult {
-    estimated =
-        estimateRollout(events, order, simulated, machine, line, &memory,
-                        options, options.screenCoverage(), &counters, study);
-    if (served)
-      surveyStalls(events, cores, simulated, *estimated);
-    if (options.estimate != ChunkEstimate::Check)
-      return success();
-    FailureOr<JudgedRuns> judged =
-        judgeRollout(events, order, simulated, estimated->record.runs, machine,
-                     line, &memory, options, emitError, &counters);
-    if (failed(judged))
-      return failure();
-    double estimate = estimated->record.time;
-    if (!judged->rounds.empty()) {
-      double first = judged->rounds.front().time;
-      counters.firstRoundGaps.push_back((estimate - first) / first);
-    }
-    counters.judgedGaps.push_back((estimate - judged->time) / judged->time);
-    LLVM_DEBUG(llvm::dbgs() << "chunk-estimate=check: T_est " << estimate
-                            << " judged " << judged->time << " in "
-                            << judged->rounds.size() << " rounds\n");
-    return success();
+  auto body = [&](ChunkLine &line, const EventMemory &memory) {
+    return estimateWith(line, memory, cores, events, simulated, emitError,
+                        estimated);
   };
   if (failed(withPrices(plan, binding, decisions, cores, events, detail,
                         emitError, body)))
     return failure();
   return std::move(*estimated);
+}
+
+FailureOr<SearchChunks::Credited> SearchChunks::creditThenEstimate(
+    const Plan &plan, ArrayRef<unsigned> binding,
+    const AxisDecisions &decisions, const LeafPartsView &cores,
+    EventList &events, const CostRecord &simulated, DetailGetter detail,
+    function_ref<InFlightDiagnostic()> emitError,
+    function_ref<bool(double creditedTime)> refines) {
+  assert(!simulated.infeasible && simulated.runs.empty() &&
+         "a plain, feasible rollout is credited");
+  Credited result;
+  auto body = [&](ChunkLine &line, const EventMemory &memory) -> LogicalResult {
+    RolloutChunks chunks(events, order, machine, line, &memory, options,
+                         std::nullopt);
+    result.creditedTime =
+        creditedRollout(events, simulated, machine, chunks.prices,
+                        chunks.options, &counters)
+            .time;
+    ++counters.refine.plans;
+    if (!refines(result.creditedTime)) {
+      ++counters.refine.skipped;
+      return success();
+    }
+    ++counters.refine.triggered;
+    return estimateWith(line, memory, cores, events, simulated, emitError,
+                        result.estimated);
+  };
+  if (failed(withPrices(plan, binding, decisions, cores, events, detail,
+                        emitError, body)))
+    return failure();
+  return result;
 }
 
 FailureOr<SearchChunks::Judged>

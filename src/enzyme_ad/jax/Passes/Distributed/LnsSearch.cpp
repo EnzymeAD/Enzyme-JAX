@@ -319,7 +319,8 @@ llvm::json::Object chunkWinnerToJson(const SearchCore::JudgedAnswer &judged,
 // (chunkWinnerToJson), when finalists were judged. `schedule` counts what the
 // greedy rollout order did, and is null under the list order.
 // `winnerSchedule` is the answer's schedule under schedule-winner, and
-// `writesOrder` whether it is written into the IR.
+// `writesOrder` whether it is written into the IR. `refine` is the
+// chunk-refine mode when plans are estimated with runs.
 LogicalResult writeLnsMainInfo(
     ModuleOp module, llvm::StringRef root, unsigned numLogicalAxes,
     const Scored &answer, const Settings &settings, const Counters &counters,
@@ -328,7 +329,8 @@ LogicalResult writeLnsMainInfo(
         &sparseStats,
     const std::optional<llvm::json::Array> &winnerUnits, bool accountsMemory,
     std::optional<uint64_t> capacity, const ChunkCounters *chunks,
-    const ChunkStudy *study, const ServedStalls *servedStalls,
+    std::optional<ChunkRefine> refine, const ChunkStudy *study,
+    const ServedStalls *servedStalls,
     std::optional<llvm::json::Object> chunkWinner,
     const ScheduleCounts *schedule, const WinnerSchedule *winnerSchedule,
     bool writesOrder, double cpuTotal, double wallSeconds) {
@@ -454,7 +456,14 @@ LogicalResult writeLnsMainInfo(
         llvm::json::Object{{"carries", cpu.carries}, {"stalls", cpu.stalls},
                            {"choice", cpu.choice},   {"queries", cpu.queries},
                            {"model", cpu.model},     {"judge", cpu.judge},
-                           {"logging", cpu.logging}, {"total", cpu.total()}};
+                           {"credit", cpu.credit},   {"logging", cpu.logging},
+                           {"total", cpu.total()}};
+    if (refine && *refine != ChunkRefine::Always)
+      (*lns.getObject("chunks"))["refine"] = llvm::json::Object{
+          {"mode", describeChunkRefine(*refine)},
+          {"plans", static_cast<int64_t>(chunks->refine.plans)},
+          {"triggered", static_cast<int64_t>(chunks->refine.triggered)},
+          {"skipped", static_cast<int64_t>(chunks->refine.skipped)}};
   }
   if (accountsMemory) {
     llvm::json::Object &lns = *info.getObject("lns");
@@ -1131,20 +1140,54 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
     return &*recordParts;
   };
 
-  // The record binding estimated with chunk runs at its stalls; the walk
-  // compared bindings by their simulated times alone. A failed estimate fails
-  // the candidate once its log is written, unless reading its parts failed,
-  // which fails it at once.
+  // The record binding refined, estimated with chunk runs at its stalls; the
+  // walk compared bindings by their simulated times alone. Under
+  // chunk-refine=credited it is credited first and refined only when its
+  // credited time would beat the best refined plan's. That is a heuristic:
+  // T_opt bounds T_est from below only where the credits are optimistic
+  // (creditedRollout), so a plan skipped could have won. A failed estimate
+  // fails the candidate once its log is written, unless reading its parts
+  // failed, which fails it at once.
   bool estimateFailed = false;
   if (chunks && chunkOptions.mode == ChunkMode::Search && scored.feasible()) {
-    FailureOr<ChunkedRollout> estimated = chunks->estimate(
-        plan, scored.binding, record->decisions, *record->parts, record->events,
-        scored.record, readRecordParts,
-        [&] { return mlir::emitError(module.getLoc()); });
-    if (failed(estimated))
-      estimateFailed = true;
-    else
+    auto emitEstimateError = [&] { return mlir::emitError(module.getLoc()); };
+    std::optional<ChunkedRollout> estimated;
+    if (chunkOptions.refine == ChunkRefine::Credited) {
+      auto refines = [&](double creditedTime) {
+        return !bestRefined || std::make_pair(scored.record.overflow,
+                                              creditedTime) < *bestRefined;
+      };
+      FailureOr<SearchChunks::Credited> credited = chunks->creditThenEstimate(
+          plan, scored.binding, record->decisions, *record->parts,
+          record->events, scored.record, readRecordParts, emitEstimateError,
+          refines);
+      if (failed(credited)) {
+        estimateFailed = true;
+      } else {
+        scored.record.creditedTime = credited->creditedTime;
+        estimated = std::move(credited->estimated);
+      }
+    } else {
+      FailureOr<ChunkedRollout> refined = chunks->estimate(
+          plan, scored.binding, record->decisions, *record->parts,
+          record->events, scored.record, readRecordParts, emitEstimateError);
+      if (failed(refined))
+        estimateFailed = true;
+      else
+        estimated = std::move(*refined);
+    }
+    if (estimated) {
+      double creditedTime = scored.record.creditedTime;
       scored.record = std::move(estimated->record);
+      scored.record.creditedTime = creditedTime;
+      scored.record.refined = true;
+      if (chunkOptions.refine == ChunkRefine::Credited) {
+        auto refined =
+            std::make_pair(scored.record.overflow, scored.record.time);
+        if (!bestRefined || refined < *bestRefined)
+          bestRefined = refined;
+      }
+    }
   }
 
   // The parts memory-check, check-parts and the candidate log read. Their
@@ -1239,8 +1282,10 @@ Evaluator::Finalists Evaluator::finalists(unsigned count) const {
     if (scored.feasible())
       feasible.push_back(&scored);
   auto byRecord = [](const Scored *one, const Scored *other) {
-    return std::tie(one->record.overflow, one->record.time, one->uid) <
-           std::tie(other->record.overflow, other->record.time, other->uid);
+    return std::make_tuple(one->record.overflow, one->record.rankTime(),
+                           one->uid) < std::make_tuple(other->record.overflow,
+                                                       other->record.rankTime(),
+                                                       other->uid);
   };
   auto byPlainTime = [](const Scored *one, const Scored *other) {
     return std::tie(one->record.overflow, one->record.plainTime, one->uid) <
@@ -1251,6 +1296,13 @@ Evaluator::Finalists Evaluator::finalists(unsigned count) const {
   std::vector<const Scored *> chosen(
       feasible.begin(),
       feasible.begin() + std::min<size_t>(count, feasible.size()));
+  // `feasible` is sorted by record, and a refined plan ranks by its refined
+  // time, so the first refined one is the best.
+  auto bestRefinedPlan = llvm::find_if(
+      feasible, [](const Scored *scored) { return scored->record.refined; });
+  if (bestRefinedPlan != feasible.end() &&
+      !llvm::is_contained(chosen, *bestRefinedPlan))
+    chosen.push_back(*bestRefinedPlan);
   auto plainBest = llvm::min_element(feasible, byPlainTime);
   if (plainBest == feasible.end())
     return {std::move(chosen), nullptr};
@@ -1528,6 +1580,7 @@ FailureOr<const Scored *> SearchCore::screen(const Plan &child,
   standIn.screened = true;
   standIn.record.time = std::numeric_limits<double>::infinity();
   standIn.record.plainTime = std::numeric_limits<double>::infinity();
+  standIn.record.creditedTime = std::numeric_limits<double>::infinity();
   standIn.record.overflow = overflow;
   standIn.accountOverflow = overflow;
   standIn.rollouts = 0;
@@ -2048,6 +2101,7 @@ FailureOr<const Scored *> SearchCore::judgeFinalists() {
     Scored scored = *finalist;
     scored.record.time = found->judged.time;
     scored.record.runs = found->judged.runs;
+    scored.record.refined = true;
     if (!judged || rank(scored) < rank(judged->scored))
       judged = JudgedAnswer{std::move(scored), std::move(*found),
                             finalists.plainBest};
@@ -2134,14 +2188,17 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
     std::optional<llvm::json::Object> chunkWinner;
     if (judged)
       chunkWinner = chunkWinnerToJson(*judged, llvm::count(writtenRuns, true));
+    std::optional<ChunkRefine> chunkRefine;
+    if (options.chunks.mode == ChunkMode::Search)
+      chunkRefine = options.chunks.refine;
     if (failed(writeLnsMainInfo(
             module, *root, (*evaluator)->getProgram().axes.size(), **answer,
             options.settings, counters, (*evaluator)->getPartCache(),
             (*evaluator)->getMedianPartCache(), (*evaluator)->getSparseStats(),
             winnerUnits, accountsMemory, capacity,
-            (*evaluator)->getChunkCounters(), (*evaluator)->getChunkStudy(),
-            (*evaluator)->getServedStalls(), std::move(chunkWinner),
-            (*evaluator)->getScheduleCounts(),
+            (*evaluator)->getChunkCounters(), chunkRefine,
+            (*evaluator)->getChunkStudy(), (*evaluator)->getServedStalls(),
+            std::move(chunkWinner), (*evaluator)->getScheduleCounts(),
             winnerSchedule ? &*winnerSchedule : nullptr, writesOrder,
             processSeconds() - cpuStart, wall.count())))
       return failure();

@@ -371,6 +371,19 @@ struct DistributedSearchStrategiesPass
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown chunk-estimate '"
              << chunkEstimate << "' (known: model, check)";
+    std::optional<lns::ChunkRefine> refine = lns::parseChunkRefine(chunkRefine);
+    if (!refine)
+      return moduleOp.emitError()
+             << "distributed-search-strategies: unknown chunk-refine '"
+             << chunkRefine << "' (known: always, credited, check)";
+    if (*refine == lns::ChunkRefine::Check)
+      return moduleOp.emitError() << "distributed-search-strategies: "
+                                     "chunk-refine=check is not supported yet";
+    if (*refine != lns::ChunkRefine::Always &&
+        *lns::parseChunkMode(chunks) != lns::ChunkMode::Search)
+      return moduleOp.emitError()
+             << "distributed-search-strategies: chunk-refine=" << chunkRefine
+             << " needs chunks=search";
     if (chunkFinalists == 0)
       return moduleOp.emitError() << "distributed-search-strategies: "
                                      "chunk-finalists must be positive";
@@ -485,6 +498,7 @@ struct DistributedSearchStrategiesPass
     options.chunks.mode = *lns::parseChunkMode(chunks);
     options.chunks.finalists = chunkFinalists;
     options.chunks.estimate = *lns::parseChunkEstimate(chunkEstimate);
+    options.chunks.refine = *lns::parseChunkRefine(chunkRefine);
     options.chunks.runs.runReach = runReach;
     options.chunks.model.memoryPasses = memoryPasses;
     options.chunks.model.memoryRho = memoryRho;

@@ -13,6 +13,9 @@
 // RUN: rm -rf %t.logs
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh2 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e9, device_mem_bandwidth = 1.0e9, axis_bandwidths = [1.0e7], overlap = \"emit\"}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --set-distributed-logging="root=%t.logs module-name=chunkcheck" --distributed-search-strategies="chunks=search chunk-estimate=check search-rollouts=40 unit-plans=fixed" %s -o /dev/null
 // RUN: cat %t.logs/chunkcheck-*/Main/info.json | FileCheck %s --check-prefix=CHECKMODE
+// RUN: rm -rf %t.refine
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh2 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e9, device_mem_bandwidth = 1.0e9, axis_bandwidths = [1.0e7], overlap = \"emit\"}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --set-distributed-logging="root=%t.refine module-name=refine" --distributed-search-strategies="chunks=search chunk-refine=credited search-rollouts=40 unit-plans=fixed" --distributed-manifest-units=unit-plans=fixed --refine-partitioning-slots --distributed-per-device-lowering=check-lowered-units=true --mlir-pass-statistics --mlir-pass-statistics-display=list %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CREDITED --implicit-check-not=error
+// RUN: cat %t.refine/refine-*/Main/info.json | FileCheck %s --check-prefix=REFINE
 
 // Chunk runs written and lowered, on one mesh axis of 2 devices whose links
 // move 10 bytes per microsecond and whose backend overlaps the chunks the
@@ -45,6 +48,13 @@
 
 // chunk-estimate=check judges every estimate and logs its gaps.
 // CHECKMODE: "check":{"first_round":[{{.*}}],"judged":[{{.*}}]}
+
+// chunk-refine=credited credits each plan and estimates only those whose
+// credited time beats the best estimated plan's: the search completes, its
+// answer lowers, and every plan credited was either estimated or skipped.
+// CREDITED: chunk-items-checked
+// REFINE: "refine":{"mode":"credited","plans":[[#PLANS:]],"skipped":[[#SKIPPED:]],
+// REFINE-SAME: "triggered":[[#PLANS-SKIPPED]]}
 func.func @main(%x: tensor<256x512xf32>, %w: tensor<512x64xf32>) -> tensor<256x256xf32> {
   %a = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0] : (tensor<256x512xf32>, tensor<512x64xf32>) -> tensor<256x64xf32>
   %s = stablehlo.dot_general %a, %a, contracting_dims = [1] x [1] : (tensor<256x64xf32>, tensor<256x64xf32>) -> tensor<256x256xf32>

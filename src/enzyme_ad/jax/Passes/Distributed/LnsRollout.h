@@ -56,7 +56,7 @@ struct CostRecord {
   // plan.
   double time = 0;
   // Bytes beyond the device's capacity. UINT64_MAX for an infeasible plan, so
-  // `better` (overflow, then time) ranks it after every feasible one. A
+  // `better` (overflow, then rankTime) ranks it after every feasible one. A
   // rollout leaves a feasible record at 0; under a memory capacity the plan
   // search sets the plan's memory overflow (LnsMemory.h).
   uint64_t overflow = 0;
@@ -74,9 +74,18 @@ struct CostRecord {
   // The simulated time of the plan without runs: `time` itself, unless
   // `runs` hold, when `time` is the estimate with them.
   double plainTime = 0;
+  // T_opt, the time its stalls' credits give the plan (creditedRollout,
+  // ChunkModel.h); a rollout sets it to `time`.
+  double creditedTime = 0;
+  // Whether `time` and `runs` were refined: an estimate with runs (T_est),
+  // or a judged time.
+  bool refined = false;
+
+  // What the plan ranks by: its refined time, else its credited time.
+  double rankTime() const { return refined ? time : creditedTime; }
 };
 
-// Less overflow first, then less time.
+// Less overflow first, then less rankTime.
 bool better(const CostRecord &a, const CostRecord &b);
 
 // Simulates `events` on `machine`. Each kernel event is an operator running at

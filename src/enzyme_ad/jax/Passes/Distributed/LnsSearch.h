@@ -461,8 +461,11 @@ public:
   //
   // Under chunks=search on a mesh whose overlap isn't none, each plan's
   // record binding is estimated with chunk runs once its walk ends
-  // (SearchChunks), and the plan ranks by that estimate. Under chunks other
-  // than off on such a mesh, finalists can be judged (judgeFinalist).
+  // (SearchChunks), and the plan ranks by that estimate; under
+  // chunk-refine=credited only those whose credited time would beat the best
+  // estimated plan's are, and the others rank by their credited time
+  // (CostRecord::rankTime). Under chunks other than off on such a mesh,
+  // finalists can be judged (judgeFinalist).
   static FailureOr<std::unique_ptr<Evaluator>>
   build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
         PartCacheMode partCacheMode, const UnitPricing &units = {},
@@ -599,10 +602,11 @@ public:
   // under chunks other than off, on a mesh whose overlap isn't none.
   bool judgesFinalists() const { return chunks != nullptr; }
   // The plans judged at the end of the search: the best `count` feasible
-  // plans by record, then the best by simulated time (CostRecord::plainTime)
-  // when it isn't among them, each ordering less overflow first and ties
-  // broken by uid. `plainBest` is that best by simulated time; null when no
-  // plan is feasible.
+  // plans by record (CostRecord::rankTime), then the best refined plan and
+  // the best by simulated time (CostRecord::plainTime) when they aren't among
+  // them, each ordering less overflow first and ties broken by uid.
+  // `plainBest` is that best by simulated time; null when no plan is
+  // feasible.
   struct Finalists {
     std::vector<const Scored *> plans;
     const Scored *plainBest = nullptr;
@@ -785,6 +789,10 @@ private:
   std::optional<ForcedFault> forcedFault;
   std::optional<PricingPhase> phase;
   ChunkSearchOptions chunkOptions;
+  // The least overflow and refined time among the feasible plans refined so
+  // far, which under chunk-refine=credited a plan's credited time must beat
+  // for it to be refined; kept only in that mode.
+  std::optional<std::pair<uint64_t, double>> bestRefined;
   RolloutOrder rolloutOrder = RolloutOrder::List;
   ScheduleCounts scheduleCounts;
   // The tile of each step and the bytes the device has for tiles, under the
@@ -1093,7 +1101,10 @@ struct LnsOptions {
 // (`refused_at_count`) and the estimates by memory passes (`memory_passes`);
 // and
 // `cpu_seconds.chunks`, chunking's CPU in disjoint parts (`carries`,
-// `stalls`, `choice`, `queries`, `model`, `judge`) and their `total`.
+// `stalls`, `choice`, `queries`, `model`, `judge`, `credit`) and their
+// `total`. Under chunk-refine other than always, `lns.chunks.refine` gives
+// the `mode`, the plans credited (`plans`), those estimated (`triggered`) and
+// the rest (`skipped`).
 //
 // Under a memory capacity or memory-check `lns` adds `memory`: the
 // `capacity` (null under memory-check alone), the plans memory-check compared

@@ -71,7 +71,8 @@ Activity commActivity(const CommEvent &comm, const Machine &machine) {
 } // namespace
 
 bool better(const CostRecord &a, const CostRecord &b) {
-  return std::tie(a.overflow, a.time) < std::tie(b.overflow, b.time);
+  return std::make_tuple(a.overflow, a.rankTime()) <
+         std::make_tuple(b.overflow, b.rankTime());
 }
 
 Timeline timelineOf(const EventList &events, const Machine &machine) {
@@ -98,6 +99,7 @@ FailureOr<CostRecord> rollout(const EventList &events, const Machine &machine,
   if (events.infeasible) {
     record.time = std::numeric_limits<double>::infinity();
     record.plainTime = record.time;
+    record.creditedTime = record.time;
     record.overflow = std::numeric_limits<uint64_t>::max();
     record.infeasible = events.infeasible;
     return record;
@@ -126,6 +128,7 @@ FailureOr<CostRecord> rollout(const EventList &events, const Machine &machine,
   // over as they are.
   record.time = result.time;
   record.plainTime = result.time;
+  record.creditedTime = result.time;
   for (auto [index, event] : llvm::enumerate(events.events)) {
     if (const auto *kernel = std::get_if<KernelEvent>(&event.body))
       record.ops.push_back({unsigned(index), result.start[index],
