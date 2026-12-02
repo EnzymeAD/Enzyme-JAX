@@ -6,7 +6,7 @@ func.func @main(%buffer: tensor<4xf64>, %dst: tensor<i32>,
       (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.request
   comm.mpi.send %buffer, %dst, %tag, %comm :
       tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm
-  comm.mpi.wait %request : !comm.mpi.request
+  %synced = comm.mpi.wait %request, %buffer : tensor<4xf64>
   return
 }
 

@@ -294,17 +294,28 @@ struct LowerCommMpiWaitOpToStablehlo
   LogicalResult
   matchAndRewrite(comm::MpiWaitOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    rewriter.replaceOpWithNewOp<stablehlo::CustomCallOp>(
-        op, TypeRange{}, ValueRange{adaptor.getRequest()},
-        rewriter.getStringAttr("MpiWait"),
+    auto request = adaptor.getRequest();
+    auto aliases = rewriter.getArrayAttr(
+        {stablehlo::OutputOperandAliasAttr::get(op->getContext(), {}, 0, {})});
+
+    auto callOp = stablehlo::CustomCallOp::create(
+        rewriter, op.getLoc(), TypeRange{request.getType()},
+        ValueRange{request}, rewriter.getStringAttr("MpiWait"),
         /*has_side_effect=*/rewriter.getBoolAttr(true),
         /*backend_config=*/nullptr,
         /*api_version=*/nullptr,
         /*called_computations=*/nullptr,
         /*operand_layouts=*/nullptr,
         /*result_layouts=*/nullptr,
-        /*output_operand_aliases=*/nullptr,
+        /*output_operand_aliases=*/aliases,
         /*result_tilings*/ nullptr);
+
+    // tie the buffer to the completed request, so that its uses are not
+    // scheduled before the wait
+    auto barrier = stablehlo::OptimizationBarrierOp::create(
+        rewriter, op.getLoc(),
+        ValueRange{adaptor.getBuffer(), callOp.getResult(0)});
+    rewriter.replaceOp(op, barrier.getResults().front());
 
     return success();
   }
@@ -317,8 +328,21 @@ struct LowerCommMpiWaitallOpToStablehlo
   LogicalResult
   matchAndRewrite(comm::MpiWaitallOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    rewriter.replaceOpWithNewOp<stablehlo::CustomCallOp>(
-        op, TypeRange{}, ValueRange{adaptor.getRequests()},
+    ValueRange requests = adaptor.getRequests();
+    int64_t num_requests = requests.size();
+
+    // a single result is aliased with empty `output_tuple_indices`
+    SmallVector<Attribute> aliases;
+    for (int64_t i = 0; i < num_requests; ++i) {
+      SmallVector<int64_t> outputTupleIndices;
+      if (num_requests > 1)
+        outputTupleIndices.push_back(i);
+      aliases.push_back(stablehlo::OutputOperandAliasAttr::get(
+          op->getContext(), outputTupleIndices, i, {}));
+    }
+
+    auto callOp = stablehlo::CustomCallOp::create(
+        rewriter, op.getLoc(), TypeRange(requests.getTypes()), requests,
         rewriter.getStringAttr("MpiWaitall"),
         /*has_side_effect=*/rewriter.getBoolAttr(true),
         /*backend_config=*/nullptr,
@@ -326,8 +350,17 @@ struct LowerCommMpiWaitallOpToStablehlo
         /*called_computations=*/nullptr,
         /*operand_layouts=*/nullptr,
         /*result_layouts=*/nullptr,
-        /*output_operand_aliases=*/nullptr,
+        /*output_operand_aliases=*/rewriter.getArrayAttr(aliases),
         /*result_tilings*/ nullptr);
+
+    // tie the buffers to the completed requests, so that their uses are not
+    // scheduled before the wait
+    SmallVector<Value> barrierOperands;
+    llvm::append_range(barrierOperands, adaptor.getBuffers());
+    llvm::append_range(barrierOperands, callOp.getResults());
+    auto barrier = stablehlo::OptimizationBarrierOp::create(
+        rewriter, op.getLoc(), barrierOperands);
+    rewriter.replaceOp(op, barrier.getResults().take_front(num_requests));
 
     return success();
   }

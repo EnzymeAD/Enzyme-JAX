@@ -109,16 +109,33 @@ def MpiIrecvOp : Comm_Op<"mpi.irecv", []> {
   let assemblyFormat = "operands attr-dict `:` functional-type(operands, results)";
 }
 
-def MpiWaitOp : Comm_Op<"mpi.wait", []> {
-  let summary = "Equivalent to `MPI_Wait`";
-  let arguments = (ins MpiRequest : $request);
-  let assemblyFormat = "operands attr-dict `:` type(operands)";
+def MpiWaitOp : Comm_Op<"mpi.wait", [AllTypesMatch<["buffer", "aliasedBuffer"]>]> {
+  let summary = "Equivalent to `MPI_Wait` but aliases the input buffer to the output buffer";
+  let description = [{
+    It takes an input buffer and a request, and produces an output buffer that aliases the input buffer.
+    This is required for guarding the use of the buffer after the wait, since using or freeing the buffer is not guaranteed to be valid before the wait operation.
+  }];
+  let arguments = (ins
+    MpiRequest : $request,
+    AnyTensor : $buffer
+  );
+  let results = (outs AnyTensor : $aliasedBuffer);
+  let assemblyFormat = "$request `,` $buffer attr-dict `:` type($buffer)";
 }
 
-def MpiWaitallOp : Comm_Op<"mpi.waitall", []> {
-  let summary = "Equivalent to `MPI_Waitall`";
-  let arguments = (ins Variadic<MpiRequest> : $requests);
-  let assemblyFormat = "operands attr-dict `:` type(operands)";
+def MpiWaitallOp : Comm_Op<"mpi.waitall", [SameVariadicOperandSize, AllTypesMatch<["buffers", "aliasedBuffers"]>]> {
+  let summary = "Equivalent to `MPI_Waitall` but aliases the input buffers to the output buffers";
+  let description = [{
+    It takes multiple input buffers and requests, and produces multiple output buffers that alias the input buffers.
+    This is required for guarding the use of the buffers after the wait, since using or freeing the buffers is not guaranteed to be valid before the wait operation.
+  }];
+  let arguments = (ins
+    Variadic<MpiRequest> : $requests,
+    Variadic<AnyTensor> : $buffers
+  );
+  let results = (outs Variadic<AnyTensor> : $aliasedBuffers);
+  let assemblyFormat = "`requests` `=` `(` $requests `)` `,` `buffers` `=` `(` $buffers `)` attr-dict `:` type($buffers)";
+  let hasVerifier = 1;
 }
 
 def MpiAllreduceOp : Comm_Op<"mpi.allreduce", [AllTypesMatch<["sendbuf", "recvbuf"]>]> {
