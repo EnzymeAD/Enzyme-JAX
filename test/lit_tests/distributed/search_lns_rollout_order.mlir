@@ -1,5 +1,7 @@
 // RUN: rm -rf %t.dir && mkdir -p %t.dir
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=greedymod" --verify-each --distributed-search-strategies="search-rollouts=20 rollout-order=greedy" %s -o /dev/null
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=nowinner" --verify-each --distributed-search-strategies="search-rollouts=20 rollout-order=greedy schedule-winner=false" %s -o /dev/null
+// RUN: cat %t.dir/nowinner-*/Main/info.json | FileCheck %s --check-prefix=NO_WINNER
 // RUN: cat %t.dir/greedymod-*/Main/info.json | FileCheck %s
 // RUN: test $(sed -n 's/.*"schedule":{[^}]*"passes":\([0-9]*\).*/\1/p' %t.dir/greedymod-*/Main/info.json) -le $((4 * $(sed -n 's/.*"schedule":{[^}]*"lists":\([0-9]*\).*/\1/p' %t.dir/greedymod-*/Main/info.json)))
 // RUN: test $(( $(sed -n 's/.*"schedule":{[^}]*"lists":\([0-9]*\).*/\1/p' %t.dir/greedymod-*/Main/info.json) + $(sed -n 's/.*"schedule":{[^}]*"reused":\([0-9]*\).*/\1/p' %t.dir/greedymod-*/Main/info.json) )) -ge $(sed -n 's/.*"rollouts":\([0-9]*\).*/\1/p' %t.dir/greedymod-*/Main/info.json)
@@ -17,6 +19,9 @@
 // are otherwise matched loosely.
 // CHECK: "cpu_seconds":{{{.*}}"schedule":{{[-+.e0-9]+}},
 // CHECK-SAME: "schedule":{"held":{{[0-9]+}},"lists":{{[1-9][0-9]*}},"moved":{{[0-9]+}},"pairs_broken":{{[0-9]+}},"passes":{{[1-9][0-9]*}},"reused":{{[0-9]+}}}
+
+// Without schedule-winner the answer's schedule is neither written nor logged.
+// NO_WINNER-NOT: "winner_schedule"
 
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>

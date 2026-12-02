@@ -67,6 +67,20 @@ enum class StartBinding {
 // "assignment" or "first-fit"; nullopt for any other text.
 std::optional<StartBinding> parseStartBinding(llvm::StringRef text);
 
+// The answer's schedule: each function body's order (bodyOrders), and what
+// it does to the answer's list order.
+struct WinnerSchedule {
+  std::vector<BodyOrder> order;
+  // Measured only when asked: the rollout's and the model's times of the
+  // list in the schedule's order, its kernels moved and producer-consumer
+  // pairs broken (OrderMoves), and its chains held (Schedule::holds).
+  double rolloutTime = 0;
+  double modelTime = 0;
+  unsigned moved = 0;
+  unsigned held = 0;
+  unsigned pairsBroken = 0;
+};
+
 // The order a plan's events are rolled out in.
 enum class RolloutOrder {
   // As the program lists them.
@@ -536,11 +550,13 @@ public:
   // `events` in the rollout order, the order a record at `binding` indexes.
   FailureOr<EventList> recordEvents(const Plan &plan,
                                     llvm::ArrayRef<unsigned> binding);
-  // The feasible `scored`'s schedule as each function body's order
-  // (bodyOrders), whatever the rollout order: the list-order events at its
-  // record binding, scheduled, or the schedule its rollouts kept. Fails where
-  // reading the events does.
-  FailureOr<std::vector<BodyOrder>> winnerOrder(const Scored &scored);
+  // The feasible `scored`'s schedule, whatever the rollout order: the
+  // list-order events at its record binding, scheduled, or the schedule its
+  // rollouts kept. With `measure`, also rolls the scheduled list out, its
+  // simulation timed in `simulationCpu`. Fails where reading the events or
+  // the rollout does.
+  FailureOr<WinnerSchedule> winnerSchedule(const Scored &scored, bool measure,
+                                           double &simulationCpu);
 
   const DigitProgram &getProgram() const { return program; }
   const ProgramOrder &getOrder() const { return order; }
@@ -1087,6 +1103,14 @@ struct LnsOptions {
 // `pressure_relief_steps`, `pressure_evictions`, `pressure_fit`,
 // `pressure_stalls`, `moves_in_band`), with `cpu_seconds.memory`. Each
 // candidate log then has the record's `overflow`, null when infeasible.
+//
+// Under schedule-winner `lns` adds `winner_schedule`, the answer's schedule:
+// the rollout's and the model's times of its list in that order
+// (`rollout_time`, `model_time`, ns), its kernels moved (`moved`), chains held
+// (`held`) and producer-consumer pairs broken (`pairs_broken`), and whether it
+// is handed to the IR write (`written`; not for chunk runs planned on list
+// order, and a callee whose calls hold collectives differently keeps its own
+// order even then).
 //
 // Under rollout-order=greedy or greedy-walk `lns` adds `schedule`:
 // - `lists`: the event lists scheduled, each binding rolled out once and,

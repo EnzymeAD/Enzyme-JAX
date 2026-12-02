@@ -318,6 +318,8 @@ llvm::json::Object chunkWinnerToJson(const SearchCore::JudgedAnswer &judged,
 // (sparseQueryStatsToJson). `chunkWinner` is the judged answer's
 // (chunkWinnerToJson), when finalists were judged. `schedule` counts what the
 // greedy rollout order did, and is null under the list order.
+// `winnerSchedule` is the answer's schedule under schedule-winner, and
+// `writesOrder` whether it is written into the IR.
 LogicalResult writeLnsMainInfo(
     ModuleOp module, llvm::StringRef root, unsigned numLogicalAxes,
     const Scored &answer, const Settings &settings, const Counters &counters,
@@ -328,7 +330,8 @@ LogicalResult writeLnsMainInfo(
     std::optional<uint64_t> capacity, const ChunkCounters *chunks,
     const ChunkStudy *study, const ServedStalls *servedStalls,
     std::optional<llvm::json::Object> chunkWinner,
-    const ScheduleCounts *schedule, double cpuTotal, double wallSeconds) {
+    const ScheduleCounts *schedule, const WinnerSchedule *winnerSchedule,
+    bool writesOrder, double cpuTotal, double wallSeconds) {
   auto stringOrNull = [&](llvm::StringRef name) {
     auto value = module->getAttrOfType<StringAttr>(name);
     return value ? llvm::json::Value(value.getValue())
@@ -392,6 +395,14 @@ LogicalResult writeLnsMainInfo(
   }
   if (winnerUnits)
     (*info.getObject("lns"))["winner_units"] = llvm::json::Array(*winnerUnits);
+  if (winnerSchedule)
+    (*info.getObject("lns"))["winner_schedule"] = llvm::json::Object{
+        {"rollout_time", winnerSchedule->rolloutTime},
+        {"model_time", winnerSchedule->modelTime},
+        {"moved", static_cast<int64_t>(winnerSchedule->moved)},
+        {"held", static_cast<int64_t>(winnerSchedule->held)},
+        {"pairs_broken", static_cast<int64_t>(winnerSchedule->pairsBroken)},
+        {"written", writesOrder}};
   if (schedule) {
     llvm::json::Object &lns = *info.getObject("lns");
     lns["schedule"] = llvm::json::Object{
@@ -876,7 +887,9 @@ Schedule Evaluator::scheduleOf(const Plan &plan, const EventList &events) {
   return lns::schedule(events, machine, options);
 }
 
-FailureOr<std::vector<BodyOrder>> Evaluator::winnerOrder(const Scored &scored) {
+FailureOr<WinnerSchedule> Evaluator::winnerSchedule(const Scored &scored,
+                                                    bool measure,
+                                                    double &simulationCpu) {
   FailureOr<EventList> listed = events(scored.plan, scored.binding);
   if (failed(listed))
     return failure();
@@ -885,7 +898,25 @@ FailureOr<std::vector<BodyOrder>> Evaluator::winnerOrder(const Scored &scored) {
   Schedule schedule = found != schedules.end()
                           ? found->second
                           : scheduleOf(scored.plan, *listed);
-  return bodyOrders(order, *listed, schedule);
+  WinnerSchedule result;
+  result.order = bodyOrders(order, *listed, schedule);
+  if (!measure)
+    return result;
+  EventList ordered = scheduledList(*listed, schedule).events;
+  FailureOr<CostRecord> record = [&] {
+    CpuTimer timer(simulationCpu);
+    return rollout(ordered, machine,
+                   [&] { return mlir::emitError(module.getLoc()); });
+  }();
+  if (failed(record))
+    return failure();
+  OrderMoves moves = orderMoves(*listed, schedule.order);
+  result.rolloutTime = record->time;
+  result.modelTime = criticalPathModel(ordered, machine).time;
+  result.moved = moves.moved;
+  result.held = schedule.holds.size();
+  result.pairsBroken = moves.pairsBroken;
+  return result;
 }
 
 EventList Evaluator::scheduled(const Plan &plan,
@@ -2076,6 +2107,22 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
             winnerUnits->push_back(std::move(*unit));
     }
   }
+  // Runs planned on list order are written as their items stand in the IR,
+  // so the order they were planned in stays.
+  std::optional<WinnerSchedule> winnerSchedule;
+  bool writesOrder =
+      !(writesChunks && options.rolloutOrder == RolloutOrder::List);
+  // The schedule is measured for the log alone.
+  bool logs = (*evaluator)->getLoggingRoot().has_value();
+  if (options.scheduleWinner && feasible && (writesOrder || logs)) {
+    FailureOr<WinnerSchedule> scheduled =
+        (*evaluator)
+            ->winnerSchedule(**answer, /*measure=*/logs,
+                             counters.cpu.simulation);
+    if (failed(scheduled))
+      return failure();
+    winnerSchedule = std::move(*scheduled);
+  }
   if (const std::optional<std::string> &root = (*evaluator)->getLoggingRoot()) {
     std::chrono::duration<double> wall =
         std::chrono::steady_clock::now() - wallStart;
@@ -2089,8 +2136,9 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
             winnerUnits, accountsMemory, capacity,
             (*evaluator)->getChunkCounters(), (*evaluator)->getChunkStudy(),
             (*evaluator)->getServedStalls(), std::move(chunkWinner),
-            (*evaluator)->getScheduleCounts(), processSeconds() - cpuStart,
-            wall.count())))
+            (*evaluator)->getScheduleCounts(),
+            winnerSchedule ? &*winnerSchedule : nullptr, writesOrder,
+            processSeconds() - cpuStart, wall.count())))
       return failure();
   }
   if (!feasible) {
@@ -2105,17 +2153,9 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
         << "distributed-search-strategies: the plan search's answer "
            "overflows the device memory capacity by "
         << overflow << " bytes";
-  // Runs planned on list order are written as their items stand in the IR,
-  // so the order they were planned in stays.
   std::vector<BodyOrder> order;
-  if (options.scheduleWinner &&
-      !(writesChunks && options.rolloutOrder == RolloutOrder::List)) {
-    FailureOr<std::vector<BodyOrder>> scheduled =
-        (*evaluator)->winnerOrder(**answer);
-    if (failed(scheduled))
-      return failure();
-    order = std::move(*scheduled);
-  }
+  if (winnerSchedule && writesOrder)
+    order = std::move(winnerSchedule->order);
   return LnsWinner{(*evaluator)->decisions(**answer),
                    (*evaluator)->getFactors(),
                    counters,
