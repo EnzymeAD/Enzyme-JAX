@@ -179,6 +179,15 @@ bool coStallJoins(const EventList &events, unsigned op, unsigned input,
       });
 }
 
+// Whether the co-stall of the operator `op`, whose last input is `input`, can
+// join a run there: a collective chain no schedule held that carries a digit
+// continuing into the operator's (coStallJoins).
+bool coStallCanJoin(const EventList &events, unsigned op, unsigned input,
+                    unsigned coStall) {
+  return !isKernel(events.events[coStall]) && !isHeldChain(events, coStall) &&
+         coStallJoins(events, op, input, coStall);
+}
+
 // One chunk of a communication step: the step at its latency, moving
 // 1 / count of its volume.
 CommEvent chunkOf(const CommEvent &comm, unsigned count) {
@@ -961,10 +970,11 @@ struct SideItem {
   CarriedDigit digit;
 };
 
-// Whether `event` may be an item using its carried `digit`. Planning refuses
-// an item another run uses by a different digit; a walk without one takes
-// any.
-using Claimable = function_ref<bool(unsigned event, const CarriedDigit &digit)>;
+// Whether a walk may take `event` using its carried `digit`, beyond what
+// every walk checks. Planning admits a kernel no other run uses by another
+// digit and that carries the digit at its largest count; a walk without one
+// takes any.
+using Admits = function_ref<bool(unsigned event, const CarriedDigit &digit)>;
 
 // What every side walk on a list reads, and the steps of the walk.
 //
@@ -991,12 +1001,8 @@ struct WalkContext {
     return std::nullopt;
   }
 
-  // Whether the kernel `event` may be an item using its carried `digit`:
-  // claimable, and carried at the digit's largest count.
-  bool takes(unsigned event, const CarriedDigit &digit,
-             Claimable claimable) const {
-    if (claimable && !claimable(event, digit))
-      return false;
+  // Whether the kernel `event` carries `digit` at the digit's largest count.
+  bool carriedAtLargest(unsigned event, const CarriedDigit &digit) const {
     SmallVector<unsigned> counts = allowedChunkCounts(digit, options.maxChunks);
     return counts.empty() || prices.carriesAt(event, digit, counts.back());
   }
@@ -1018,70 +1024,87 @@ struct WalkContext {
     return false;
   }
 
+  // Whether `event` reads or is read by an item of `itemDigits`.
+  bool
+  connectedToItems(unsigned event,
+                   const std::map<unsigned, CarriedDigit> &itemDigits) const {
+    return llvm::any_of(llvm::make_first_range(itemDigits), [&](unsigned item) {
+      return llvm::is_contained(readers[item], event) ||
+             llvm::is_contained(readers[event], item);
+    });
+  }
+
   // The digit of `event` that continues every item of `itemDigits` it reads
   // or is read by, on the tensor between them; none when it is connected to
   // no item, or no one digit does.
   std::optional<CarriedDigit>
   continuingDigit(unsigned event,
                   const std::map<unsigned, CarriedDigit> &itemDigits) const {
-    bool connectedToItem = false;
-    std::optional<CarriedDigit> found =
-        uniqueDigit(events.events[event], [&](const CarriedDigit &digit) {
-          for (const auto &[item, itemDigit] : itemDigits) {
-            bool readsItem = llvm::is_contained(readers[item], event);
-            bool readByItem = llvm::is_contained(readers[event], item);
-            connectedToItem |= readsItem || readByItem;
-            if ((readsItem && !continues(itemDigit, digit)) ||
-                (readByItem && !continues(digit, itemDigit)))
-              return false;
-          }
-          return true;
-        });
-    if (!connectedToItem)
+    if (!connectedToItems(event, itemDigits))
       return std::nullopt;
-    return found;
+    return uniqueDigit(events.events[event], [&](const CarriedDigit &digit) {
+      for (const auto &[item, itemDigit] : itemDigits) {
+        if (llvm::is_contained(readers[item], event) &&
+            !continues(itemDigit, digit))
+          return false;
+        if (llvm::is_contained(readers[event], item) &&
+            !continues(digit, itemDigit))
+          return false;
+      }
+      return true;
+    });
   }
 
-  // The first item of `side` at `stall` for the chain's digit `chainDigit`:
-  // the chain's supplier with its digit the chain continues, in the
-  // operator's section, or the operator with its digit continuing the
-  // chain's. None when that kernel has no price or no such digit it takes.
-  std::optional<SideItem> start(const Stall &stall, Side side,
+  // The first item of `side` for the digit `chainDigit` of the collective
+  // chain ending at `chainEnd`, which the kernel `op` reads: the chain's
+  // supplier with its digit the chain continues, in the operator's section,
+  // or the operator with its digit continuing the chain's. None when that
+  // kernel has no price or no such digit it is admitted by.
+  std::optional<SideItem> start(unsigned op, unsigned chainEnd, Side side,
                                 const CarriedDigit &chainDigit,
-                                Claimable claimable) const {
+                                Admits admits) const {
     unsigned event;
     std::optional<CarriedDigit> digit;
     if (side == Side::Producer) {
       std::optional<unsigned> supplier =
-          chainSupplier(events, chainEndingAt(events, stall.input).front());
+          chainSupplier(events, chainEndingAt(events, chainEnd).front());
       if (!supplier || !isKernel(events.events[*supplier]) ||
-          sectionOf(*supplier) != sectionOf(stall.op) ||
-          prices.whole(*supplier) <= 0)
+          sectionOf(*supplier) != sectionOf(op) || prices.whole(*supplier) <= 0)
         return std::nullopt;
       event = *supplier;
       digit = digitBefore(events.events[event], chainDigit);
     } else {
-      if (prices.whole(stall.op) <= 0)
+      if (prices.whole(op) <= 0)
         return std::nullopt;
-      event = stall.op;
+      event = op;
       digit = digitAfter(events.events[event], chainDigit);
     }
-    if (!digit || !takes(event, *digit, claimable))
+    if (!digit || (admits && !admits(event, *digit)))
       return std::nullopt;
     return SideItem{event, *digit};
+  }
+
+  // The kernel a walk on `side` meets after `from`, when it is in `section`
+  // and has a price.
+  std::optional<unsigned> neighbour(unsigned from, Side side,
+                                    unsigned section) const {
+    std::optional<unsigned> next =
+        adjacentKernel(from, side == Side::Producer ? -1 : 1);
+    if (!next || sectionOf(*next) != section || prices.whole(*next) <= 0)
+      return std::nullopt;
+    return next;
   }
 
   // The item a walk on `side` can take after `from`, in `section`.
   std::optional<SideItem>
   nextItem(unsigned from, Side side, unsigned section,
            const std::map<unsigned, CarriedDigit> &itemDigits,
-           Claimable claimable) const {
-    std::optional<unsigned> next =
-        adjacentKernel(from, side == Side::Producer ? -1 : 1);
-    if (!next || sectionOf(*next) != section || prices.whole(*next) <= 0)
+           Admits admits) const {
+    std::optional<unsigned> next = neighbour(from, side, section);
+    if (!next)
       return std::nullopt;
     std::optional<CarriedDigit> digit = continuingDigit(*next, itemDigits);
-    if (!digit || !takes(*next, *digit, claimable))
+    if (!digit || (admits && !admits(*next, *digit)))
       return std::nullopt;
     return SideItem{*next, *digit};
   }
@@ -1092,7 +1115,7 @@ struct WalkContext {
 //
 // The walk takes the adjacent kernel beyond its last item while that kernel
 // is in the first item's section, has a price, carries one digit continuing
-// every item it is connected to (`itemDigits`) and takes that digit, and
+// every item it is connected to (`itemDigits`) and is admitted by it, and
 // reads no collective an item releases. It stops at `runReach` items.
 //
 // `itemDigits` holds the run's items so far, the stalled chain's steps among
@@ -1101,11 +1124,11 @@ struct WalkContext {
 // items too.
 class SideWalk {
 public:
-  // `claimable` is held by reference and must outlive the walk.
+  // `admits` is held by reference and must outlive the walk.
   SideWalk(const WalkContext &context, Side side, std::optional<SideItem> start,
-           std::map<unsigned, CarriedDigit> &itemDigits, Claimable claimable)
+           std::map<unsigned, CarriedDigit> &itemDigits, Admits admits)
       : context(context), side(side), first(start), itemDigits(itemDigits),
-        claimable(claimable) {}
+        admits(admits) {}
 
   // Takes the side's next item; none when the walk stops there. A stopped
   // walk asked again checks the same kernel again.
@@ -1116,12 +1139,14 @@ public:
     }
     std::optional<SideItem> item =
         last ? context.nextItem(*last, side, context.sectionOf(first->event),
-                                itemDigits, claimable)
+                                itemDigits, admits)
              : first;
     if (!item ||
         context.readsReleasedCollective(
-            item->event, llvm::to_vector(llvm::make_first_range(itemDigits))))
+            item->event, llvm::to_vector(llvm::make_first_range(itemDigits)))) {
+      stoppedShort = true;
       return std::nullopt;
+    }
     itemDigits[item->event] = item->digit;
     last = item->event;
     ++taken;
@@ -1131,16 +1156,36 @@ public:
   // Whether the walk stopped at `runReach` items.
   bool stoppedAtReach() const { return reachStopped; }
 
+  // Once `next` stopped the walk short of `runReach`, the kernel it stopped
+  // at when that kernel has no dataflow link to any item yet carries a digit
+  // of the walk's extent. Digit names are per tensor, so such a kernel can't
+  // continue the walk's digit by name, but it would split as finely.
+  std::optional<unsigned> unlinkedNeighbour() const {
+    if (!last || !stoppedShort)
+      return std::nullopt;
+    std::optional<unsigned> next =
+        context.neighbour(*last, side, context.sectionOf(first->event));
+    if (!next || context.connectedToItems(*next, itemDigits) ||
+        llvm::none_of(context.events.events[*next].carries,
+                      [&](const CarriedDigit &digit) {
+                        return digit.extent == first->digit.extent;
+                      }))
+      return std::nullopt;
+    return next;
+  }
+
 private:
   const WalkContext &context;
   Side side;
   std::optional<SideItem> first;
   std::map<unsigned, CarriedDigit> &itemDigits;
-  Claimable claimable;
+  Admits admits;
   // The item taken last, and how many were taken.
   std::optional<unsigned> last;
   unsigned taken = 0;
+  // Whether `next` stopped at `runReach`, or before it.
   bool reachStopped = false;
+  bool stoppedShort = false;
 };
 
 //===----------------------------------------------------------------------===//
@@ -1207,10 +1252,11 @@ private:
            runs[*claimed[event]]->find(event)->digit == digit;
   }
 
-  // The claim check of a planning walk.
-  auto claims() const {
+  // What a planning walk admits: a kernel `claimable` by the digit and
+  // carrying it at its largest count.
+  auto takes() const {
     return [this](unsigned event, const CarriedDigit &digit) {
-      return claimable(event, digit);
+      return claimable(event, digit) && walks.carriedAtLargest(event, digit);
     };
   }
 
@@ -1288,9 +1334,9 @@ private:
       if (!chainUsable(chain, digit))
         continue;
       std::optional<SideItem> producerStart =
-          walks.start(stall, Side::Producer, digit, claims());
+          walks.start(stall.op, stall.input, Side::Producer, digit, takes());
       std::optional<SideItem> consumerStart =
-          walks.start(stall, Side::Consumer, digit, claims());
+          walks.start(stall.op, stall.input, Side::Consumer, digit, takes());
       bool producerSide = producerStart.has_value();
       bool consumerSide = consumerStart.has_value();
       bool bothSides = producerSide && consumerSide;
@@ -1354,11 +1400,11 @@ private:
                            ? std::min(latency + transfer, recover) * k / (k - 1)
                            : std::min(transfer, recover * k / (k - 1));
     double producerWork = 0, consumerWork = 0;
-    auto claimCheck = claims();
+    auto admits = takes();
     SideWalk producerWalk(walks, Side::Producer, producer, candidate.itemDigits,
-                          claimCheck);
+                          admits);
     SideWalk consumerWalk(walks, Side::Consumer, consumer, candidate.itemDigits,
-                          claimCheck);
+                          admits);
     auto take = [&](bool onProducer) -> bool {
       SideWalk &walk = onProducer ? producerWalk : consumerWalk;
       std::optional<SideItem> item = walk.next();
@@ -1734,9 +1780,8 @@ SmallVector<Stall> findStalls(const EventList &events, const FrozenTimes &times,
                           std::max(t0, coStall ? times.finish[*coStall] : t0);
     double alone = std::min(chainSeconds(events, machine, input), afterCoStall);
 
-    bool coStallCarries = coStall && !isKernel(events.events[*coStall]) &&
-                          !isHeldChain(events, *coStall) &&
-                          coStallJoins(events, index, input, *coStall);
+    bool coStallCarries =
+        coStall && coStallCanJoin(events, index, input, *coStall);
     // On a tie the critical path may run through the co-stall; a run that
     // takes it in (fan-in) moves that path too.
     bool critical =
@@ -1901,6 +1946,158 @@ double leastRunCost(const EventList &events, const Stall &stall,
       consider(*producer + *consumer);
   }
   return chainLatency(events, stall.input) + std::max(0.0, least.value_or(0));
+}
+
+namespace {
+
+// One side of a credited chain: its items in walk order, their summed whole
+// price, and the unlinked kernel its walk stopped at.
+struct CreditSide {
+  SmallVector<unsigned> items;
+  double work = 0;
+  std::optional<unsigned> unlinked;
+};
+
+// Walks both sides of the chain `chain` (rising), read by `op`, on its digit
+// `digit`, prefix then suffix: as a two-sided candidate grows, the next item
+// goes to the open side with less work, and the sides share their items, so
+// a kernel linked to either side's items must continue them. A side closes
+// when its walk stops or its work reaches `cap`.
+//
+// Planning's claims and refusals at the largest count are not checked: a
+// refusal is read by a chunk price query, which a credit avoids, so the
+// credit is optimistic past a refused kernel.
+std::pair<CreditSide, CreditSide>
+walkCreditSides(const WalkContext &walks, unsigned op, ArrayRef<unsigned> chain,
+                const CarriedDigit &digit, double cap) {
+  std::map<unsigned, CarriedDigit> itemDigits;
+  for (unsigned step : chain)
+    itemDigits[step] = digit;
+  auto walkOf = [&](Side side) {
+    return SideWalk(
+        walks, side,
+        walks.start(op, chain.back(), side, digit, /*admits=*/nullptr),
+        itemDigits, /*admits=*/nullptr);
+  };
+  SideWalk prefixWalk = walkOf(Side::Producer);
+  SideWalk suffixWalk = walkOf(Side::Consumer);
+  CreditSide prefix, suffix;
+  bool prefixOpen = cap > 0, suffixOpen = cap > 0;
+  while (prefixOpen || suffixOpen) {
+    bool onPrefix = prefixOpen && (!suffixOpen || prefix.work <= suffix.work);
+    SideWalk &walk = onPrefix ? prefixWalk : suffixWalk;
+    CreditSide &side = onPrefix ? prefix : suffix;
+    bool &open = onPrefix ? prefixOpen : suffixOpen;
+    std::optional<SideItem> item = walk.next();
+    if (!item) {
+      side.unlinked = walk.unlinkedNeighbour();
+      open = false;
+      continue;
+    }
+    side.items.push_back(item->event);
+    side.work += walks.prices.whole(item->event);
+    open = side.work < cap;
+  }
+  return {std::move(prefix), std::move(suffix)};
+}
+
+// The best credit of the chain ending at `chainEnd`, read by the stalled
+// `stall.op` and exposed for `exposure`, over the chain's digits: the most
+// credit, then the most work walked. Adds the chosen digit's unlinked stops
+// to `counters`. None when no digit allows a count or the chain leaves the
+// operator's section.
+std::optional<StallCredit> creditChain(const WalkContext &walks,
+                                       const Stall &stall, unsigned chainEnd,
+                                       double exposure,
+                                       CreditCounters &counters) {
+  const EventList &events = walks.events;
+  SmallVector<unsigned> chain = chainEndingAt(events, chainEnd);
+  unsigned section = walks.sectionOf(stall.op);
+  if (llvm::any_of(chain, [&](unsigned step) {
+        return walks.sectionOf(step) != section;
+      }))
+    return std::nullopt;
+  double latency = lns::chainLatency(events, chainEnd);
+  std::optional<StallCredit> best;
+  std::optional<unsigned> bestUnlinked[2];
+  for (const CarriedDigit &digit : commonDigits(events, chain)) {
+    SmallVector<unsigned> counts =
+        allowedChunkCounts(digit, walks.options.maxChunks);
+    if (counts.empty())
+      continue;
+    double k = counts.back();
+    // A side hides at most (1 - 1/K) of its work, so work past
+    // exposure K/(K-1) hides nothing more.
+    double cap = exposure * k / (k - 1);
+    auto [prefix, suffix] = walkCreditSides(walks, stall.op, chain, digit, cap);
+    double hidden = (1 - 1 / k) * (prefix.work + suffix.work);
+    double credit = std::max(0.0, std::min(exposure, hidden) - latency);
+    if (best &&
+        std::make_pair(credit, prefix.work + suffix.work) <=
+            std::make_pair(best->credit, best->prefixWork + best->suffixWork))
+      continue;
+    std::reverse(prefix.items.begin(), prefix.items.end());
+    best = StallCredit{stall,        chainEnd,    digit,        counts.back(),
+                       prefix.items, prefix.work, suffix.items, suffix.work,
+                       exposure,     latency,     credit};
+    bestUnlinked[0] = prefix.unlinked;
+    bestUnlinked[1] = suffix.unlinked;
+  }
+  for (std::optional<unsigned> unlinked : bestUnlinked)
+    if (unlinked) {
+      ++counters.unlinkedStops;
+      counters.unlinkedWork += walks.prices.whole(*unlinked);
+    }
+  return best;
+}
+
+} // namespace
+
+StallCredits stallCredits(const EventList &events, const FrozenTimes &times,
+                          ArrayRef<Stall> stalls, ChunkPrices &prices,
+                          const Machine &machine,
+                          const ChunkRunOptions &options,
+                          ArrayRef<unsigned> sections) {
+  SmallVector<SmallVector<unsigned>> readers = readersOf(events);
+  WalkContext walks{events, readers, sections, prices, options};
+  StallCredits result;
+  auto add = [&](const Stall &stall, unsigned chainEnd, double exposure) {
+    std::optional<StallCredit> credit =
+        creditChain(walks, stall, chainEnd, exposure, result.counters);
+    if (credit && credit->credit > 0)
+      result.credits.push_back(std::move(*credit));
+  };
+  for (const Stall &stall : stalls) {
+    assert(!isHeldChain(events, stall.input) &&
+           "a held input has no stall (findStalls with carriedOnly)");
+    // The last input is exposed after the co-stall finishes, as findStalls
+    // caps it (E_e); a co-stall that can join a run is exposed from t0.
+    add(stall, stall.input, stall.alone);
+    if (stall.coStall &&
+        coStallCanJoin(events, stall.op, stall.input, *stall.coStall)) {
+      double t0 = times.start[stall.op] - stall.seconds;
+      add(stall, *stall.coStall,
+          std::min(chainSeconds(events, machine, *stall.coStall),
+                   times.finish[*stall.coStall] - t0));
+    }
+  }
+
+  // Chains crediting a shared kernel count its hiding more than once.
+  for (auto [index, one] : llvm::enumerate(result.credits))
+    for (const StallCredit &other :
+         ArrayRef<StallCredit>(result.credits).drop_front(index + 1)) {
+      auto shares = [&](ArrayRef<unsigned> items) {
+        return llvm::any_of(items, [&](unsigned item) {
+          return llvm::is_contained(other.prefix, item) ||
+                 llvm::is_contained(other.suffix, item);
+        });
+      };
+      if (shares(one.prefix) || shares(one.suffix)) {
+        ++result.counters.sharedPairs;
+        result.counters.sharedCredit += std::min(one.credit, other.credit);
+      }
+    }
+  return result;
 }
 
 SmallVector<unsigned> allowedChunkCounts(const CarriedDigit &digit,

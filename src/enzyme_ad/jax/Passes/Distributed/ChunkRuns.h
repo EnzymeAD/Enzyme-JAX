@@ -441,6 +441,76 @@ RunPlan planRuns(const EventList &events, const FrozenTimes &times,
                  llvm::ArrayRef<unsigned> sections = {}, HeldMemory memory = {},
                  llvm::ArrayRef<ChunkRun> seed = {});
 
+// What a run at one stalled chain could hide, read from list order without
+// planning or chunk prices: the credit a search can take off a plain
+// rollout's time.
+struct StallCredit {
+  Stall stall;
+  // The last step of the credited chain: the stall's input, or its co-stall.
+  unsigned chainEnd;
+  // The chain's digit credited, and K, the largest count it allows.
+  CarriedDigit digit;
+  unsigned k;
+  // The kernels of each side in list order, and their summed whole prices.
+  llvm::SmallVector<unsigned> prefix;
+  double prefixWork;
+  llvm::SmallVector<unsigned> suffix;
+  double suffixWork;
+  // E', the chain's exposure, and L, its latency.
+  double exposure;
+  double latency;
+  // max(0, min(E', (1 - 1/K) (prefixWork + suffixWork)) - L).
+  double credit;
+};
+
+// What crediting found beyond the credits.
+struct CreditCounters {
+  // Over every stalled chain with a digit, credited or not, on its chosen
+  // digit: side walks stopped at an adjacent kernel with no dataflow link to
+  // the sides' items that carries a digit of the walk's extent, and those
+  // kernels' summed whole prices.
+  uint64_t unlinkedStops = 0;
+  double unlinkedWork = 0;
+  // Pairs of credited chains whose sides share a kernel, which then counts
+  // in both, and the smaller credit of each pair summed: a pairwise bound on
+  // what the shared kernels count twice.
+  uint64_t sharedPairs = 0;
+  double sharedCredit = 0;
+};
+
+struct StallCredits {
+  // In stall order, a stall's input before its co-stall; only credits above
+  // 0.
+  llvm::SmallVector<StallCredit, 0> credits;
+  CreditCounters counters;
+};
+
+// The credits of `stalls` (findStalls' of `events` as `times` ran them, with
+// `carriedOnly`).
+//
+// Chains. Each stall's input chain is credited at its exposure E_e
+// (Stall::alone), capped after a co-stall even when that co-stall was held.
+// A co-stall that can join a run (a chain no schedule held, carrying a digit
+// continuing into the operator's) is credited as a chain of its own, at
+// min(its own time, its finish - t0). A stall whose input was held has none
+// (findStalls).
+//
+// Sides. For each digit every step of a chain carries, with K the largest
+// count it allows, the side walks of planRuns run from the chain's supplier
+// back (prefix) and from the operator forward (suffix), growing as a
+// two-sided candidate does, each until its work reaches E' K/(K-1) or
+// runReach. The chain is the only item they start from, and no claims or
+// refusals at K stop them, so a credit is optimistic past a refused kernel.
+// Adjacency is in the list's order, so kernels between the supplier and the
+// operator, which already overlap the collective, are on neither side, and a
+// kernel placed before the supplier with no link to it ends the prefix. The
+// digit of most credit is taken, then of most work.
+StallCredits stallCredits(const EventList &events, const FrozenTimes &times,
+                          llvm::ArrayRef<Stall> stalls, ChunkPrices &prices,
+                          const Machine &machine,
+                          const ChunkRunOptions &options,
+                          llvm::ArrayRef<unsigned> sections = {});
+
 // `events` with each run's items replaced by their chunks:
 // - a kernel item by `count` kernel events at the chord price and touched
 //   bytes / count, emitted where its group of adjacent items ends: stage by

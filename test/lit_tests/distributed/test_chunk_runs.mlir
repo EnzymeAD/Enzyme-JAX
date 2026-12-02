@@ -1,6 +1,7 @@
 // RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs 2>&1 >/dev/null | FileCheck %s
 // RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs=expand=true 2>&1 >/dev/null | FileCheck %s --check-prefix=EXPAND
 // RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs=screen=true 2>&1 >/dev/null | FileCheck %s --check-prefix=SCREEN
+// RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs=credits=true 2>&1 >/dev/null | FileCheck %s --check-prefix=CREDIT
 
 // Chunk runs planned at the stalls of synthetic event lists (ChunkRuns.h).
 // Unless a case says otherwise: links of 1 B/ns with 2 collectives in flight,
@@ -548,4 +549,139 @@ module @issue_point_on_a_chunked_kernel attributes {distributed.test_chunk_runs 
 // EXPAND: expanded time 285750{{$}}
 // EXPAND: expanded [s q#0 p#0 e#0 q#1 p#1 e#1 q#2 p#2 e#2 q#3 p#3 e#3 q#4 p#4 e#4 q#5 p#5 e#5 q#6 p#6 e#6 q#7 p#7 e#7 h join(e) o f]{{$}}
 module @held_chain_inside_a_group attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; op s seconds 1000; op q seconds 90000 carries a@1x8; event h uses y:150000 latency 0 after s issue q; op p seconds 50000 after q carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 1000 after e carries a@1x8; op f seconds 1000 after h,o"} {
+}
+
+// -----
+
+// Stall credits (lns::stallCredits): what a run at a stalled chain could hide,
+// max(0, min(E', (1 - 1/K) (P_prefix + P_suffix)) - L), with each side walked
+// to E' K/(K-1). Here L = 1000 and a chain alone takes 81000.
+
+// A prefix alone: o carries no digit, so only the producer side counts. The
+// walk takes p, q and r (55000 in all, under the cap of 92571) and ends at
+// the list's start: 7/8 * 55000 - 1000 = 47125.
+// CREDIT-LABEL: chunk runs @credit_prefix_only
+// CREDIT: credit o on e: a@1x8 k 8 prefix [r q p] 55000 suffix [] 0 exposure 81000 latency 1000 credit 47125{{$}}
+// CREDIT: credit counters unlinked 0 work 0 shared 0 credit 0{{$}}
+module @credit_prefix_only attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op r seconds 10000 carries a@1x8; op q seconds 40000 after r carries a@1x8; op p seconds 5000 after q carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e"} {
+}
+
+// -----
+
+// Both sides: p (20000) and o (100000, crossing the cap alone, so z is never
+// reached) hide 7/8 * 120000 = 105000, capped at the exposure of 81000:
+// 81000 - 1000 = 80000.
+// CREDIT-LABEL: chunk runs @credit_two_sided_capped_by_exposure
+// CREDIT: credit o on e: a@1x8 k 8 prefix [p] 20000 suffix [o] 100000 exposure 81000 latency 1000 credit 80000{{$}}
+module @credit_two_sided_capped_by_exposure attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 20000 carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e carries a@1x8; op z seconds 10000 after o carries a@1x8"} {
+}
+
+// -----
+
+// Too little work: p hides 7/8 * 1000 = 875, under L, so the chain has no
+// credit.
+// CREDIT-LABEL: chunk runs @no_credit_below_latency
+// CREDIT-NOT: credit o on
+// CREDIT: credit counters unlinked 0 work 0 shared 0 credit 0{{$}}
+module @no_credit_below_latency attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 1000 carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e"} {
+}
+
+// -----
+
+// The sides share their items: z reads the prefix's p, not o, yet continues
+// p's digit, so the suffix takes it after o. The suffix (10000) has less work
+// than the prefix (20000), so it grows first: 7/8 * 90000 - 1000 = 77750.
+// CREDIT-LABEL: chunk runs @credit_shares_items_across_sides
+// CREDIT: credit o on e: a@1x8 k 8 prefix [p] 20000 suffix [o z] 70000 exposure 81000 latency 1000 credit 77750{{$}}
+// CREDIT: credit counters unlinked 0 work 0 shared 0 credit 0{{$}}
+module @credit_shares_items_across_sides attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 20000 carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 10000 after e carries a@1x8; op z seconds 60000 after p carries a@1x8"} {
+}
+
+// -----
+
+// A refusal at the largest count doesn't stop a credit's walk, as reading it
+// takes a chunk price query: q is taken though its base case refuses a@1x8
+// at 8 (planning's run stops at p). 7/8 * 95000 caps at 81000: 80000.
+// CREDIT-LABEL: chunk runs @credit_ignores_refusal_at_count
+// CREDIT: credit o on e: a@1x8 k 8 prefix [q p] 95000 suffix [] 0 exposure 81000 latency 1000 credit 80000{{$}}
+module @credit_ignores_refusal_at_count attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op r seconds 10000 carries a@1x8; op q seconds 90000 after r carries a@1x8 refused a@1x8; op p seconds 5000 after q carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e"} {
+}
+
+// -----
+
+// p reads r, whose digit b@1x8 has another name than p's a@1x8, so no digit
+// of r continues p's and the prefix ends at p: 7/8 * 10000 - 1000 = 7750. r
+// is linked to p, so the walk's stop is not unlinked.
+// CREDIT-LABEL: chunk runs @credit_stops_at_unnamed_digit
+// CREDIT: credit o on e: a@1x8 k 8 prefix [p] 10000 suffix [] 0 exposure 81000 latency 1000 credit 7750{{$}}
+// CREDIT: credit counters unlinked 0 work 0 shared 0 credit 0{{$}}
+module @credit_stops_at_unnamed_digit attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op r seconds 40000 carries b@1x8; op p seconds 10000 after r carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e"} {
+}
+
+// -----
+
+// A schedule's held chain has no stall, so no credit.
+// CREDIT-LABEL: chunk runs @no_credit_held_chain
+// CREDIT-NOT: credit o on
+// CREDIT: credit counters unlinked 0 work 0 shared 0 credit 0{{$}}
+module @no_credit_held_chain attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 10000 carries a@1x8; op q seconds 1000; event e uses x:80000 latency 1000 after p issue q carries a@1x8; op o seconds 100000 after e carries a@1x8"} {
+}
+
+// -----
+
+// A held co-stall: late is issued after s2 and finishes at 82000, after t0 =
+// 21000, so e's exposure is the 9000 after it, and late, though it carries the
+// digit, is credited nothing. e's suffix o hides 87500: 9000 - 1000 = 8000.
+// CREDIT-LABEL: chunk runs @credit_held_co_stall_bounds
+// CREDIT: credit o on e: a@1x8 k 8 prefix [] 0 suffix [o] 100000 exposure 9000 latency 1000 credit 8000{{$}}
+// CREDIT-NOT: credit o on late
+module @credit_held_co_stall_bounds attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link w 1 in-flight 2; op p seconds 10000; event e uses x:80000 latency 1000 after p carries a@1x8; op s seconds 10000; op s2 seconds 1000; event late uses w:60000 latency 1000 after s issue s2 carries a@1x8; op o seconds 100000 after e,late carries a@1x8"} {
+}
+
+// -----
+
+// K is the largest count the digit allows: a@1x4 allows 4, so p's 20000
+// hides 3/4 of it, 15000 - 1000 = 14000 (16500 at 8).
+// CREDIT-LABEL: chunk runs @credit_takes_largest_count
+// CREDIT: credit o on e: a@1x4 k 4 prefix [p] 20000 suffix [] 0 exposure 81000 latency 1000 credit 14000{{$}}
+module @credit_takes_largest_count attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 20000 carries a@1x4; event e uses x:80000 latency 1000 after p carries a@1x4; op o seconds 100000 after e"} {
+}
+
+// -----
+
+// A scheduled list: f was placed before the supplier p and g between p and o.
+// g runs beside e already (t0 = 65000, E' = 76000) and is on neither side;
+// f has no link to p, so the prefix ends at p, never reaching q, and the
+// stop is unlinked (f carries a digit of extent 8; its 20000 is lost). The
+// suffix takes o and n: 7/8 * 70000 - 1000 = 60250.
+// CREDIT-LABEL: chunk runs @credit_stops_at_schedule_filler
+// CREDIT: credit o on e: a@1x8 k 8 prefix [p] 10000 suffix [o n] 60000 exposure 76000 latency 1000 credit 60250{{$}}
+// CREDIT: credit counters unlinked 1 work 20000 shared 0 credit 0{{$}}
+module @credit_stops_at_schedule_filler attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op q seconds 30000 carries a@1x8; op f seconds 20000 carries c@1x8; op p seconds 10000 after q carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op g seconds 5000 carries a@1x8; op o seconds 20000 after e carries a@1x8; op n seconds 40000 after o carries a@1x8"} {
+}
+
+// -----
+
+// p supplies e1 and e2, whose readers both stall: both prefixes take p and q
+// (50000, hiding 43750). o1's credit is 42750; o2's exposure is 39000 (t0 =
+// 132000, e2 finishing at 171000), so 38000. The pair shares p and q, and the
+// smaller credit, 38000, is what they may count twice.
+// CREDIT-LABEL: chunk runs @credit_shared_supplier_counted
+// CREDIT: credit o1 on e1: a@1x8 k 8 prefix [q p] 50000 suffix [] 0 exposure 81000 latency 1000 credit 42750{{$}}
+// CREDIT: credit o2 on e2: a@1x8 k 8 prefix [q p] 50000 suffix [] 0 exposure 39000 latency 1000 credit 38000{{$}}
+// CREDIT: credit counters unlinked 0 work 0 shared 1 credit 38000{{$}}
+module @credit_shared_supplier_counted attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; op q seconds 10000 carries a@1x8; op p seconds 40000 after q carries a@1x8; event e1 uses x:80000 latency 1000 after p carries a@1x8; event e2 uses y:120000 latency 1000 after p carries a@1x8; op o1 seconds 1000 after e1; op o2 seconds 1000 after e2"} {
+}
+
+// -----
+
+// Fan-in: late can join a run at o, so each chain is credited at its own
+// exposure. t0 = 20000; e is exposed for the 10000 after late, late for
+// min(61000, 81000 - 20000) = 61000. Both suffixes take o (hiding 87500):
+// e 9000, late 60000, the pair sharing o.
+// CREDIT-LABEL: chunk runs @credit_fan_in_both_chains
+// CREDIT: credit o on e: a@1x8 k 8 prefix [] 0 suffix [o] 100000 exposure 10000 latency 1000 credit 9000{{$}}
+// CREDIT: credit o on late: a@1x8 k 8 prefix [] 0 suffix [o] 100000 exposure 61000 latency 1000 credit 60000{{$}}
+// CREDIT: credit counters unlinked 0 work 0 shared 1 credit 9000{{$}}
+module @credit_fan_in_both_chains attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link w 1 in-flight 2; op p seconds 10000; event e uses x:80000 latency 1000 after p carries a@1x8; op s seconds 10000; event late uses w:60000 latency 1000 after s carries a@1x8; op o seconds 100000 after e,late carries a@1x8"} {
 }

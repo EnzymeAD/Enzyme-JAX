@@ -2825,6 +2825,13 @@ def TestChunkRunsPass
     `judged` is the fastest round's time, or the rollout's when no round beat
     it, with that round's run count, and the largest stall found on the
     events at that round's collapsed times.
+
+    With `credits`, the stalls' credits (lns::stallCredits, of every stall
+    found) follow the stalls, per credited chain and then their counters:
+
+      credit <op> on <event>: <digit> k <K> prefix [<event> ...] <work>
+          suffix [<event> ...] <work> exposure <E'> latency <L> credit <c>
+      credit counters unlinked <n> work <w> shared <n> credit <c>
   }];
   let options = [
     Option<"maxChunks", "max-chunks", "unsigned", "8",
@@ -2854,6 +2861,8 @@ def TestChunkRunsPass
     Option<"judge", "judge", "bool", "false",
            "With `model`, also judge the estimate's runs by simulating them "
            "in rounds (lns::judge)">,
+    Option<"credits", "credits", "bool", "false",
+           "Also report each stalled chain's credit (lns::stallCredits)">,
   ];
 }
 

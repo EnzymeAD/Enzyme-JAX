@@ -92,6 +92,10 @@ struct TestChunkRunsPass
     lns::ChunkRunOptions options;
     options.maxChunks = maxChunks;
     options.runReach = runReach;
+    if (credits)
+      printCredits(module,
+                   lns::stallCredits(events, times, stalls, prices, machine,
+                                     options, parser.sections));
     lns::HeldMemory memory;
     if (machine.capacity) {
       memory.held = parser.held;
@@ -204,6 +208,34 @@ struct TestChunkRunsPass
 
 private:
   StringRef nameOf(unsigned event) const { return eventNames[event]; }
+
+  void printCredits(ModuleOp module, const lns::StallCredits &credits) const {
+    auto printItems = [&](InFlightDiagnostic &remark,
+                          ArrayRef<unsigned> items) {
+      remark << "[";
+      llvm::interleave(
+          items, remark, [&](unsigned item) { remark << nameOf(item); }, " ");
+      remark << "]";
+    };
+    for (const lns::StallCredit &credit : credits.credits) {
+      InFlightDiagnostic remark = module.emitRemark();
+      remark << "credit " << nameOf(credit.stall.op) << " on "
+             << nameOf(credit.chainEnd) << ": " << describe(credit.digit)
+             << " k " << credit.k << " prefix ";
+      printItems(remark, credit.prefix);
+      remark << " " << formatNumber(credit.prefixWork) << " suffix ";
+      printItems(remark, credit.suffix);
+      remark << " " << formatNumber(credit.suffixWork) << " exposure "
+             << formatNumber(credit.exposure) << " latency "
+             << formatNumber(credit.latency) << " credit "
+             << formatNumber(credit.credit);
+    }
+    const lns::CreditCounters &counters = credits.counters;
+    module.emitRemark() << "credit counters unlinked " << counters.unlinkedStops
+                        << " work " << formatNumber(counters.unlinkedWork)
+                        << " shared " << counters.sharedPairs << " credit "
+                        << formatNumber(counters.sharedCredit);
+  }
 
   // Appends `run` to `remark` as `<digit>: [<event>:<count>[(<digit>)] ...]`,
   // an item's digit printed only where it isn't the run's.
