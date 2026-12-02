@@ -243,9 +243,9 @@ struct FoldMpiWaitallOp : public OpRewritePattern<comm::MpiWaitallOp> {
                 "communication operations");
     }
 
-    // Since NCCL ignores tags, the order in which isends and irecvs are issued matters.
-    // So we choose a canonical order that all ranks can reach independently: stable-sort 
-    // by tag.
+    // Since NCCL ignores tags, the order in which isends and irecvs are issued
+    // matters. So we choose a canonical order that all ranks can reach
+    // independently: stable-sort by tag.
     SmallVector<comm::MpiIsendOp> isends;
     SmallVector<comm::MpiIrecvOp> irecvs;
     for (Operation *producer : orderedProducers) {
