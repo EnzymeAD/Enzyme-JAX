@@ -17,7 +17,7 @@ void addManifestUnitsPass(OpPassManager &pm, const UnitLoweringOptions &units) {
 
 void buildDistributedSearchPipelineBeforeCollectiveLowering(
     OpPassManager &pm, llvm::StringRef dumpKernelModulesTo,
-    const UnitLoweringOptions &units) {
+    const UnitLoweringOptions &units, bool checkOrder) {
   // Replaces derivation units by their plans' term kernels and edges, which
   // the slot refinement and the per-device lowering then treat like any other.
   addManifestUnitsPass(pm, units);
@@ -104,6 +104,11 @@ void buildDistributedSearchPipelineBeforeCollectiveLowering(
   latencyOptions.dumpKernelModulesTo = dumpKernelModulesTo.str();
   pm.addPass(createAnnotateKernelLatencyPass(latencyOptions));
 
+  // The last point where kernels and collectives stand as the search ordered
+  // them; inlining dissolves the kernels and lowering replaces the
+  // collectives in place.
+  if (checkOrder)
+    pm.addPass(createCheckOrderPass());
   // Kernel inlining dissolves the kernel wrappers into the surrounding block,
   // leaving each op with its distributed.latency.
   pm.addPass(createInlineKernelsPass());
@@ -122,9 +127,10 @@ void buildDistributedSearchPipelineBeforeCollectiveLowering(
 
 void buildDistributedSearchLoweringPipeline(OpPassManager &pm,
                                             llvm::StringRef dumpKernelModulesTo,
-                                            const UnitLoweringOptions &units) {
+                                            const UnitLoweringOptions &units,
+                                            bool checkOrder) {
   buildDistributedSearchPipelineBeforeCollectiveLowering(
-      pm, dumpKernelModulesTo, units);
+      pm, dumpKernelModulesTo, units, checkOrder);
   pm.addPass(createLowerCollectivesPass());
   {
     DumpDistributedLoggingCheckpointPassOptions checkpointOptions;
@@ -165,6 +171,13 @@ struct DistributedSearchLoweringPipelineOptions
           "check-lowered-units), and report the term collectives fused or "
           "dropped after it."),
       llvm::cl::init(false)};
+  Option<bool> checkOrder{
+      *this, "check-order",
+      llvm::cl::desc("Debug check: fail when the kernels and collectives "
+                     "distributed-search-strategies numbered with tag-order "
+                     "no longer come in its order before kernel inlining "
+                     "(distributed-check-order)."),
+      llvm::cl::init(false)};
 };
 } // namespace
 
@@ -178,8 +191,8 @@ void registerDistributedSearchLoweringPipeline() {
         buildDistributedSearchLoweringPipeline(
             pm, options.dumpKernelModulesTo,
             UnitLoweringOptions{options.unitPlans, options.budgetDoublings,
-                                options.segmentPlan,
-                                options.checkLoweredUnits});
+                                options.segmentPlan, options.checkLoweredUnits},
+            options.checkOrder);
       });
 }
 

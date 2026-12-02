@@ -786,6 +786,23 @@ def PerDeviceLoweringPass
   }];
 }
 
+def CheckOrderPass : Pass<"distributed-check-order", "::mlir::ModuleOp"> {
+  let summary = "Checks that the kernels and collectives the plan search "
+                "numbered still come in its order.";
+  let dependentDialects = ["enzyme::distributed::DistributedDialect"];
+  let description = [{
+    Runs in distributed-search-lowering-pipeline with check-order, before
+    distributed-inline-kernels dissolves the kernels. In each distributed
+    function body, the ops carrying distributed.order (written by
+    distributed-search-strategies' tag-order) must come in rising order; each
+    one out of place is an error on it and fails the pass. A relaid
+    collective and a merged kernel keep the tag of what they replace; other
+    ops a pass made anew (fused collectives, a unit's terms, chunk copies)
+    carry none and are not checked. A remark per body gives the tagged ops
+    checked.
+  }];
+}
+
 def ReportLoweredUnitsPass
     : Pass<"distributed-report-lowered-units", "::mlir::ModuleOp"> {
   let summary = "Reports how many of each unit's term collectives the "
@@ -1137,6 +1154,8 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"logProgress", "log-progress", "bool", "false", "Log one line of the search's counters once it ends. Default: false">,
     Option<"memoryCapacity", "memory-capacity", "uint64_t", "0", "Bytes one device holds, in place of the physical mesh's device_memory_capacity; 0 keeps the mesh's. Under a capacity each plan's record carries its overflow: the bytes past the capacity at the fullest point of its memory account (main's arguments throughout, each kernel's results until their last reader, the output of each edge that moves data from the first point after the edge to its last use), and plans that overflow less rank first, then by time. log-progress then logs a memory line, and Main/info.json gains lns.memory. Default: 0">,
     Option<"rolloutOrder", "rollout-order", "std::string", "\"list\"", "The order a plan's events are rolled out in. list: as the program lists them. greedy: their greedy schedule (LnsSchedule.h): a kernel waiting on communication lets a ready kernel among the next 16 run first, a collective chain with slack is held while a more urgent chain needs its links, and holds that delay the device are shortened over up to four model passes, the fastest kept. The walk still rates bindings by the model of their list order, and only the bindings rolled out are scheduled. greedy-walk: as greedy, and the walk rates bindings by the model of their schedule. Under a memory capacity, kernels are moved only within the memory account's budget. A call instance's kernels are not moved across its border. Chunk runs are planned on the scheduled events, and no held chain is chunked; their split and join bytes are still checked against the memory account's points in program order. Main/info.json's lns.schedule counts what the schedules did, with lns.cpu_seconds.schedule. Default: list">,
+    Option<"scheduleWinner", "schedule-winner", "bool", "true", "Write the answer's greedy schedule into its IR, whatever rollout-order is: each function body's kernels in the schedule's order, each collective as early as its operands allow, and a collective the schedule held after the kernel it is issued after. A callee called more than once takes its first call's order, or keeps its own when its calls hold collectives differently. Under rollout-order=list, an answer whose chunk runs are written keeps list order, the order its runs were planned in. Default: true">,
+    Option<"tagOrder", "tag-order", "bool", "false", "With schedule-winner, number each written body's kernels and collectives (on their awaits) in their new order (distributed.order), for the search lowering pipeline's check-order. Default: false">,
     Option<"memoryScreen", "memory-screen", "std::string", "\"dominance\"", "Which children a search under a memory capacity rolls out. dominance: not a child whose memory account overflows more than the current plan's record, which would lose to it whatever its time; it is answered by a stand-in that loses every comparison, and checked again if met again. The search makes the same moves as with off for as long as both run, each screened child saving its rollouts, so under a finite search-rollouts it makes more moves. Check-parts and the bad-candidate error see only the plans rolled out, so they can meet different plans than with off. off: every child. Ignored without a capacity. log-progress's memory line and Main/info.json's lns.memory count the plans screened, those screened again when met again, and those rolled out after screening. Default: dominance">,
     Option<"memoryEntry", "memory-entry", "std::string", "\"fit\"", "How a search under a memory capacity picks its start and restart plans. fit: the start plan is nothing sharded if its memory account fits, else, as every restart's plan, an entry plan: random plans, each relieved toward (1 - memory-margin) of the capacity by placing digits (one axis, or two axes an edge relates, into a group, evicting the group's members in conflict with them) that lower the summed excess the most; the first that fits the capacity, else the one of least excess. It draws entry-draws plans, or one after an entry plan none of whose draws fit, until a draw fits again. off: as without a capacity. Ignored without a capacity. log-progress's memory line and Main/info.json's lns.memory count the entry plans that fit and don't, their draws, relief steps and evictions, and log-progress gives the start plan. Default: fit">,
     Option<"entryDraws", "entry-draws", "unsigned", "4", "The most random plans an entry plan draws (memory-entry=fit). Must be positive. Untuned. Default: 4">,
@@ -2155,12 +2174,18 @@ def PrintPlanDigitsPass
     - `cpu` is one schedule and one rollout of the list, each the least of
       five runs.
 
-    Kernels are not moved between call instances, and a kernel is moved only
-    within the memory budget (each event's tile from the memory account; the
-    machine's capacity, from the option or else the mesh, less the bytes the
-    account's least point holds). `schedule-window`,
+    Kernels are not moved between call instances, and under a capacity a
+    kernel is moved only within the memory budget (each event's tile from the
+    memory account; the machine's capacity, from the option or else the mesh,
+    less the bytes the account's least point holds). `schedule-window`,
     `schedule-fill-threshold` and `schedule-feedback-passes` set the
     schedule's options.
+
+    With `schedule-write`, the schedule is also written into the IR once every
+    report has read the program, as distributed-search-strategies'
+    schedule-winner writes its answer's, with the kernels and collectives
+    numbered as tag-order numbers them. It can't be combined with
+    chunks-write, whose runs are planned on list order.
 
     With `chunks` (which needs `rollout`), the rollout is estimated with chunk
     runs at its stalls as distributed-search-strategies' chunks=search
@@ -2383,6 +2408,11 @@ def PrintPlanDigitsPass
     Option<"scheduleRollout", "schedule-rollout", "bool", "false",
            "With `rollout`, also schedule the bound plan's events and report "
            "the schedule and its times.">,
+    Option<"scheduleWrite", "schedule-write", "bool", "false",
+           "With `schedule-rollout`, also write the schedule into the IR as "
+           "distributed-search-strategies' schedule-winner writes its "
+           "answer's, numbering the kernels and collectives as tag-order "
+           "does.">,
     Option<"scheduleWindow", "schedule-window", "unsigned", "16",
            "With `schedule-rollout`, how many list positions past a waiting "
            "kernel a kernel run in its place may come from.">,

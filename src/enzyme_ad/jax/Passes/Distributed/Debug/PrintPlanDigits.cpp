@@ -115,6 +115,16 @@ struct PrintPlanDigitsPass
       moduleOp.emitError() << "schedule-rollout needs rollout";
       return signalPassFailure();
     }
+    if (scheduleWrite && !scheduleRollout) {
+      moduleOp.emitError() << "schedule-write needs schedule-rollout";
+      return signalPassFailure();
+    }
+    // Runs are planned on list order and written as their items stand.
+    if (scheduleWrite && chunksWrite) {
+      moduleOp.emitError() << "schedule-write and chunks-write can't be "
+                              "combined";
+      return signalPassFailure();
+    }
     if (chunksJudge && !chunks) {
       moduleOp.emitError() << "chunks-judge needs chunks";
       return signalPassFailure();
@@ -307,8 +317,10 @@ struct PrintPlanDigitsPass
     if (rollout)
       printRollout(*program, *order, *parsedPlan, *parsedBinding, built, list,
                    *record, priced->parts);
-    if (scheduleRollout && failed(printSchedule(*program, *order, *parsedPlan,
-                                                built, list, *record)))
+    std::vector<BodyOrder> bodyWrites;
+    if (scheduleRollout &&
+        failed(printSchedule(*program, *order, *parsedPlan, built, list,
+                             *record, bodyWrites)))
       return signalPassFailure();
     std::vector<ChunkWrite> writes;
     if (chunks &&
@@ -318,6 +330,9 @@ struct PrintPlanDigitsPass
     // The decisions and runs are written once every report has read the
     // program as given, and only when every report succeeded.
     auto writeChunks = [&] {
+      for (const BodyOrder &body : bodyWrites)
+        if (failed(applyBodyOrder(body, /*tag=*/true)))
+          return signalPassFailure();
       if (!chunksWrite)
         return;
       OpPassManager applyPm(ModuleOp::getOperationName());
@@ -1078,7 +1093,8 @@ struct PrintPlanDigitsPass
                               const lns::ProgramOrder &order,
                               const lns::Plan &given, const lns::Machine &built,
                               const lns::EventList &list,
-                              const lns::CostRecord &record) {
+                              const lns::CostRecord &record,
+                              std::vector<BodyOrder> &bodyWrites) {
     ModuleOp moduleOp = getOperation();
     // printRollout reported why the plan doesn't run.
     if (record.infeasible)
@@ -1096,14 +1112,16 @@ struct PrintPlanDigitsPass
     options.fillThreshold = scheduleFillThreshold;
     options.feedbackPasses = scheduleFeedbackPasses;
     options.instances = instances;
-    options.tileBytes = memory.outputBytes;
-    // heldPeak counts no bytes every point holds, so neither does the budget.
-    // The account's least point stands in for those bytes: at least main's
+    // As in the search, the memory budget binds only under a capacity.
+    // heldPeak counts no bytes every point holds, so neither does the budget:
+    // the account's least point stands in for those bytes, at least main's
     // arguments, so the budget errs low.
     SmallVector<double> pointHeld = account->held(given);
-    if (built.capacity && !pointHeld.empty())
+    if (built.capacity && !pointHeld.empty()) {
+      options.tileBytes = memory.outputBytes;
       options.capacity =
           double(*built.capacity) - *llvm::min_element(pointHeld);
+    }
 
     // The least CPU of a few runs, in microseconds: one run of the small
     // programs is too short to time alone.
@@ -1181,6 +1199,8 @@ struct PrintPlanDigitsPass
            << " account "
            << nanoseconds(pointHeld.empty() ? 0
                                             : *llvm::max_element(pointHeld));
+    if (scheduleWrite)
+      bodyWrites = lns::bodyOrders(order, list, scheduled);
     remark << "\n  cpu schedule " << llvm::formatv("{0:F1}", scheduleCpu).str()
            << " us rollout " << llvm::formatv("{0:F1}", rolloutCpu).str()
            << " us";

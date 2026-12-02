@@ -49,6 +49,7 @@
 
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/SectionSchedule.h"
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
@@ -81,8 +82,9 @@ struct ScheduleOptions {
   std::optional<double> capacity;
   // Per event, its call instance (ProgramOrder::Step::call); empty when all
   // events are in one. No kernel runs in the place of a kernel of another
-  // instance, and a chain is held only when its readers are in its instance,
-  // so nothing the schedule decides crosses a call's border.
+  // instance, or of one before a call it would pass over, and a chain is held
+  // only when its readers are in its instance and is issued only after a
+  // kernel of it, so nothing the schedule decides crosses a call's border.
   llvm::ArrayRef<unsigned> instances;
 };
 
@@ -150,6 +152,15 @@ struct OrderMoves {
   unsigned pairsBroken = 0;
 };
 OrderMoves orderMoves(const EventList &events, llvm::ArrayRef<unsigned> order);
+
+// The order `schedule` of `events`, bound from `order`, gives each function
+// body, to write into the IR (applyBodyOrder). A body has one order, so a
+// callee called more than once takes its first call instance's; a body whose
+// instances hold their collectives differently keeps list order and is left
+// out. A unit's kernel takes the place of its first event.
+std::vector<BodyOrder> bodyOrders(const ProgramOrder &order,
+                                  const EventList &events,
+                                  const Schedule &schedule);
 
 // The most bytes held while one kernel event of `events` runs, in list order,
 // beyond what every point holds (main's arguments). `outputBytes` gives each

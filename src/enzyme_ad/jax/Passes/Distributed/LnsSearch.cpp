@@ -841,17 +841,7 @@ EventList Evaluator::inRolloutOrder(const Plan &plan,
   return scheduled(plan, binding, std::move(events));
 }
 
-EventList Evaluator::scheduled(const Plan &plan,
-                               llvm::ArrayRef<unsigned> binding,
-                               EventList events, bool keep) {
-  CpuTimer timer(scheduleCounts.cpu);
-  // A binding is scheduled once: its record is read again after a walk, for
-  // judging and for heuristics, and its schedule is the same each time.
-  auto key = std::make_pair(planId(plan), Binding(binding));
-  if (auto found = schedules.find(key); found != schedules.end()) {
-    ++scheduleCounts.reused;
-    return scheduledList(events, found->second).events;
-  }
+Schedule Evaluator::scheduleOf(const Plan &plan, const EventList &events) {
   SmallVector<unsigned> instances;
   for (const Event &event : events.events)
     instances.push_back(order.steps[event.step].call);
@@ -883,7 +873,33 @@ EventList Evaluator::scheduled(const Plan &plan,
     options.tileBytes = tiles;
     options.capacity = planTiles->capacity;
   }
-  Schedule schedule = lns::schedule(events, machine, options);
+  return lns::schedule(events, machine, options);
+}
+
+FailureOr<std::vector<BodyOrder>> Evaluator::winnerOrder(const Scored &scored) {
+  FailureOr<EventList> listed = events(scored.plan, scored.binding);
+  if (failed(listed))
+    return failure();
+  assert(!listed->infeasible && "only a feasible winner is ordered");
+  auto found = schedules.find({planId(scored.plan), scored.binding});
+  Schedule schedule = found != schedules.end()
+                          ? found->second
+                          : scheduleOf(scored.plan, *listed);
+  return bodyOrders(order, *listed, schedule);
+}
+
+EventList Evaluator::scheduled(const Plan &plan,
+                               llvm::ArrayRef<unsigned> binding,
+                               EventList events, bool keep) {
+  CpuTimer timer(scheduleCounts.cpu);
+  // A binding is scheduled once: its record is read again after a walk, for
+  // judging and for heuristics, and its schedule is the same each time.
+  auto key = std::make_pair(planId(plan), Binding(binding));
+  if (auto found = schedules.find(key); found != schedules.end()) {
+    ++scheduleCounts.reused;
+    return scheduledList(events, found->second).events;
+  }
+  Schedule schedule = scheduleOf(plan, events);
   OrderMoves moves = orderMoves(events, schedule.order);
   ++scheduleCounts.lists;
   scheduleCounts.passes += schedule.passes.size();
@@ -2089,13 +2105,25 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
         << "distributed-search-strategies: the plan search's answer "
            "overflows the device memory capacity by "
         << overflow << " bytes";
+  // Runs planned on list order are written as their items stand in the IR,
+  // so the order they were planned in stays.
+  std::vector<BodyOrder> order;
+  if (options.scheduleWinner &&
+      !(writesChunks && options.rolloutOrder == RolloutOrder::List)) {
+    FailureOr<std::vector<BodyOrder>> scheduled =
+        (*evaluator)->winnerOrder(**answer);
+    if (failed(scheduled))
+      return failure();
+    order = std::move(*scheduled);
+  }
   return LnsWinner{(*evaluator)->decisions(**answer),
                    (*evaluator)->getFactors(),
                    counters,
                    **answer,
                    capacity,
                    std::move(chunkWrites),
-                   options.chunks.runs.maxChunks};
+                   options.chunks.runs.maxChunks,
+                   std::move(order)};
 }
 
 } // namespace mlir::enzyme::distributed::lns

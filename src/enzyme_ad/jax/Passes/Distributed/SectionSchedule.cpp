@@ -4,6 +4,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 
+#include "mlir/IR/Builders.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 
 #include "llvm/ADT/BitVector.h"
@@ -11,6 +12,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
 
 #include <algorithm>
 #include <cassert>
@@ -255,7 +257,8 @@ ScheduleMeasure measure(const SectionGraph &graph, ArrayRef<unsigned> order) {
   return result;
 }
 
-void apply(Block &block, const SectionGraph &graph, ArrayRef<unsigned> order) {
+void apply(Block &block, const SectionGraph &graph, ArrayRef<unsigned> order,
+           ArrayRef<std::pair<Operation *, Operation *>> heldAfter) {
   assert(order.size() == graph.sections.size() &&
          "an order places every section");
   // The glue ops in block order, and per glue op how many distinct defining
@@ -273,26 +276,37 @@ void apply(Block &block, const SectionGraph &graph, ArrayRef<unsigned> order) {
   };
   SmallVector<unsigned> unplacedDefinitions(glue.size());
   llvm::DenseMap<Operation *, SmallVector<unsigned>> glueUsers;
-  for (auto [index, op] : llvm::enumerate(glue))
+  llvm::DenseMap<Operation *, unsigned> glueIndex;
+  for (auto [index, op] : llvm::enumerate(glue)) {
+    glueIndex[op] = index;
     for (Operation *definition : definitionsIn(op)) {
       ++unplacedDefinitions[index];
       glueUsers[definition].push_back(index);
     }
+  }
+  SmallVector<bool> held(glue.size(), false);
+  for (auto [op, section] : heldAfter) {
+    assert(isSection(section) && "a held collective follows a section");
+    unsigned index = glueIndex.at(op);
+    held[index] = true;
+    ++unplacedDefinitions[index];
+    glueUsers[section].push_back(index);
+  }
 
   // After each placement, the glue it makes ready goes right after it, along
-  // with any glue that placing that glue makes ready, lowest block index
-  // first.
+  // with any glue that placing that glue makes ready: glue not held first,
+  // then lowest block index first.
   SmallVector<Operation *> sequence;
-  std::priority_queue<unsigned, std::vector<unsigned>, std::greater<unsigned>>
-      readyGlue;
+  using Ready = std::pair<bool, unsigned>;
+  std::priority_queue<Ready, std::vector<Ready>, std::greater<Ready>> readyGlue;
   auto release = [&](Operation *placed) {
     for (unsigned user : glueUsers.lookup(placed))
       if (--unplacedDefinitions[user] == 0)
-        readyGlue.push(user);
+        readyGlue.push({held[user], user});
   };
   auto placeReadyGlue = [&] {
     while (!readyGlue.empty()) {
-      Operation *op = glue[readyGlue.top()];
+      Operation *op = glue[readyGlue.top().second];
       readyGlue.pop();
       sequence.push_back(op);
       release(op);
@@ -300,7 +314,7 @@ void apply(Block &block, const SectionGraph &graph, ArrayRef<unsigned> order) {
   };
   for (unsigned index : llvm::seq<unsigned>(glue.size()))
     if (unplacedDefinitions[index] == 0)
-      readyGlue.push(index);
+      readyGlue.push({held[index], index});
   placeReadyGlue();
   for (unsigned section : order) {
     sequence.push_back(graph.sections[section]);
@@ -316,6 +330,37 @@ void apply(Block &block, const SectionGraph &graph, ArrayRef<unsigned> order) {
 #ifndef NDEBUG
   assertBlockOrderValid(block);
 #endif
+}
+
+LogicalResult applyBodyOrder(const BodyOrder &order, bool tag) {
+  FailureOr<SectionGraph> graph = SectionGraph::build(*order.block);
+  if (failed(graph))
+    return failure();
+  llvm::DenseMap<Operation *, unsigned> sectionIndex;
+  for (auto [index, section] : llvm::enumerate(graph->sections))
+    sectionIndex[section] = index;
+  llvm::SmallPtrSet<Operation *, 16> listed(order.kernels.begin(),
+                                            order.kernels.end());
+  SmallVector<unsigned> sections;
+  auto next = order.kernels.begin();
+  for (auto [index, section] : llvm::enumerate(graph->sections)) {
+    if (!listed.contains(section)) {
+      sections.push_back(index);
+      continue;
+    }
+    sections.push_back(sectionIndex.at(*next));
+    ++next;
+  }
+  assert(next == order.kernels.end() && "the order lists the body's kernels");
+  apply(*order.block, *graph, sections, order.held);
+  if (!tag)
+    return success();
+  Builder builder(order.block->getParentOp()->getContext());
+  int64_t position = 0;
+  for (Operation &op : order.block->without_terminator())
+    if (isa<DistributedKernelOp, DistributedAwait>(op))
+      op.setAttr(kOrderAttrName, builder.getI64IntegerAttr(position++));
+  return success();
 }
 
 } // namespace mlir::enzyme::distributed

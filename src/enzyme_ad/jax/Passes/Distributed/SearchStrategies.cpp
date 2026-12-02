@@ -316,6 +316,10 @@ struct DistributedSearchStrategiesPass
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown binding-start '"
              << bindingStart << "' (known: assignment, first-fit)";
+    if (tagOrder && !scheduleWinner)
+      return moduleOp.emitError()
+             << "distributed-search-strategies: tag-order needs "
+                "schedule-winner";
     if (!lns::parseRolloutOrder(rolloutOrder))
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown rollout-order '"
@@ -472,6 +476,7 @@ struct DistributedSearchStrategiesPass
     options.memory.check = memoryCheck;
     options.settings.memoryScreen = *lns::parseMemoryScreen(memoryScreen);
     options.rolloutOrder = *lns::parseRolloutOrder(rolloutOrder);
+    options.scheduleWinner = scheduleWinner;
     options.settings.memoryEntry = *lns::parseMemoryEntry(memoryEntry);
     options.settings.entryDraws = entryDraws;
     options.settings.memoryMargin = memoryMargin;
@@ -538,6 +543,11 @@ struct DistributedSearchStrategiesPass
         std::move(winner->chunkWrites), winner->maxChunks));
     if (failed(runPipeline(applyPm, moduleOp)))
       return signalPassFailure();
+    // Applying decisions leaves the kernels and collectives in place, so the
+    // order's ops are still the module's.
+    for (const BodyOrder &order : winner->order)
+      if (failed(applyBodyOrder(order, tagOrder)))
+        return signalPassFailure();
     // The winner's own lowering writes its IR checkpoints under its uid.
     if (loggingRoot)
       moduleOp->setAttr(

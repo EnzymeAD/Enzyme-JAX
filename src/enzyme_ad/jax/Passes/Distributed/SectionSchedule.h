@@ -7,6 +7,7 @@
 #include "mlir/Support/LLVM.h"
 
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
 
 #include <optional>
 
@@ -102,7 +103,26 @@ ScheduleMeasure measure(const SectionGraph &graph, ArrayRef<unsigned> order);
 // - `order` must be a topological order of `graph` (as listSchedule gives).
 //   Given that, every use follows its definition afterwards, even if the
 //   block's uses did not beforehand.
-void apply(Block &block, const SectionGraph &graph, ArrayRef<unsigned> order);
+// - Each (glue op, section) of `heldAfter`, a collective a schedule held,
+//   also waits for that section, and goes after the glue made ready with it.
+void apply(Block &block, const SectionGraph &graph, ArrayRef<unsigned> order,
+           ArrayRef<std::pair<Operation *, Operation *>> heldAfter = {});
+
+// A schedule's order of one function body: its kernels in the order to run
+// them, and each collective it held with the kernel it is issued after.
+struct BodyOrder {
+  Block *block;
+  SmallVector<Operation *> kernels;
+  SmallVector<std::pair<Operation *, Operation *>> held;
+};
+
+// Writes `order` into its body: the listed kernels take the places of the
+// kernels the body lists, in their order, so a call keeps its place and a
+// kernel not listed keeps its own; glue goes as early as its operands allow
+// (apply), a held collective after its issue kernel. With `tag`, numbers the
+// body's kernels and collectives' awaits in their new order
+// (kOrderAttrName). Fails, with an error, where SectionGraph::build does.
+LogicalResult applyBodyOrder(const BodyOrder &order, bool tag);
 
 } // namespace mlir::enzyme::distributed
 

@@ -536,6 +536,11 @@ public:
   // `events` in the rollout order, the order a record at `binding` indexes.
   FailureOr<EventList> recordEvents(const Plan &plan,
                                     llvm::ArrayRef<unsigned> binding);
+  // The feasible `scored`'s schedule as each function body's order
+  // (bodyOrders), whatever the rollout order: the list-order events at its
+  // record binding, scheduled, or the schedule its rollouts kept. Fails where
+  // reading the events does.
+  FailureOr<std::vector<BodyOrder>> winnerOrder(const Scored &scored);
 
   const DigitProgram &getProgram() const { return program; }
   const ProgramOrder &getOrder() const { return order; }
@@ -696,6 +701,9 @@ private:
   // and with `keep` a new one is kept, as for every binding rolled out.
   EventList scheduled(const Plan &plan, llvm::ArrayRef<unsigned> binding,
                       EventList events, bool keep = true);
+  // The greedy schedule of `plan`'s list-order `events`, read at a capacity
+  // as `scheduled` reads it.
+  Schedule scheduleOf(const Plan &plan, const EventList &events);
 
   Evaluator(ModuleOp module, DigitProgram program,
             std::shared_ptr<LeafFactors> factors, PreparedProgram prepared,
@@ -1006,6 +1014,10 @@ struct LnsWinner {
   // the chunks the program emits.
   std::vector<ChunkWrite> chunkWrites;
   unsigned maxChunks = 0;
+  // The winner's schedule as each function body's order (bodyOrders), to
+  // write with applyBodyOrder; empty without scheduleWinner, or when chunk
+  // runs planned on list order are written.
+  std::vector<BodyOrder> order;
 };
 
 struct LnsOptions {
@@ -1018,6 +1030,9 @@ struct LnsOptions {
   MemoryOptions memory;
   ChunkSearchOptions chunks;
   RolloutOrder rolloutOrder = RolloutOrder::List;
+  // Whether the answer's IR takes its schedule's order, whatever the rollout
+  // order.
+  bool scheduleWinner = true;
 };
 
 // Searches `module`'s plans and returns the best one's decisions. Fails, with

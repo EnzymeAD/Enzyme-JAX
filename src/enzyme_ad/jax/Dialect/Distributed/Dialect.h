@@ -100,6 +100,11 @@ inline constexpr llvm::StringLiteral kSlotConflictsAttrName =
 // among the module's units, after any unit an earlier run tagged.
 inline constexpr llvm::StringLiteral kDerivationTermAttrName =
     "distributed.derivation_term";
+
+// The place of a kernel, or of a collective (on its Await, as above), in its
+// function body's order as distributed-search-strategies wrote it with
+// tag-order; distributed-check-order checks that the lowering kept it.
+inline constexpr llvm::StringLiteral kOrderAttrName = "distributed.order";
 } // namespace mlir::enzyme::distributed
 
 #endif // ENZYME_AD_JAX_DIALECT_DISTRIBUTED_DIALECT_H

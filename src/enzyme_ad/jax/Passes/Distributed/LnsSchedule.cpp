@@ -3,11 +3,14 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
 
 #include <algorithm>
 #include <cassert>
 #include <limits>
+#include <map>
 #include <tuple>
 #include <variant>
 
@@ -405,8 +408,11 @@ private:
     std::tuple<double, bool, unsigned> best;
     for (unsigned at = front + 1; at < end; ++at) {
       unsigned kernel = facts.kernels[at];
+      // A kernel past a call's border, or past a call within this instance,
+      // stays on its side of it.
+      if (facts.instanceOf(kernel) != facts.instanceOf(waiting))
+        break;
       if (started[at] || !isReady(at, state) ||
-          facts.instanceOf(kernel) != facts.instanceOf(waiting) ||
           wait < options.fillThreshold * facts.secondsOf(kernel) ||
           (memory && memory->heldDuring(kernel) > *facts.budget * (1 + 1e-12)))
         continue;
@@ -748,6 +754,50 @@ OrderMoves orderMoves(const EventList &events, llvm::ArrayRef<unsigned> order) {
       ++moves.pairsBroken;
   }
   return moves;
+}
+
+std::vector<BodyOrder> bodyOrders(const ProgramOrder &order,
+                                  const EventList &events,
+                                  const Schedule &schedule) {
+  // Per body, per call instance: its kernels in schedule order and its holds.
+  struct Instance {
+    SmallVector<Operation *> kernels;
+    llvm::SmallPtrSet<Operation *, 16> seen;
+    SmallVector<std::pair<Operation *, Operation *>> held;
+  };
+  llvm::MapVector<Block *, std::map<unsigned, Instance>> bodies;
+  auto stepOf = [&](unsigned event) -> const ProgramOrder::Step & {
+    return order.steps[events.events[event].step];
+  };
+  for (unsigned kernel : schedule.order) {
+    const ProgramOrder::Step &step = stepOf(kernel);
+    if (step.kind != ProgramOrder::Step::Kind::Kernel)
+      continue;
+    Instance &instance = bodies[step.op->getBlock()][step.call];
+    if (instance.seen.insert(step.op).second)
+      instance.kernels.push_back(step.op);
+  }
+  for (const ScheduleHold &hold : schedule.holds) {
+    if (!hold.issueAfter)
+      continue;
+    const ProgramOrder::Step &collective = stepOf(hold.head);
+    assert(collective.kind == ProgramOrder::Step::Kind::Edge &&
+           "only an edge's chain is held");
+    bodies[collective.op->getBlock()][collective.call].held.push_back(
+        {collective.op, stepOf(*hold.issueAfter).op});
+  }
+  std::vector<BodyOrder> result;
+  for (auto &[block, instances] : bodies) {
+    for (auto &[call, instance] : instances)
+      llvm::sort(instance.held);
+    const Instance &first = instances.begin()->second;
+    if (llvm::any_of(instances, [&](const auto &entry) {
+          return entry.second.held != first.held;
+        }))
+      continue;
+    result.push_back({block, first.kernels, first.held});
+  }
+  return result;
 }
 
 double heldPeak(const EventList &events, llvm::ArrayRef<double> outputBytes) {

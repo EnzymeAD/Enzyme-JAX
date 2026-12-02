@@ -2344,6 +2344,11 @@ private:
       if (failed(relaid))
         return false;
       moved = *relaid;
+      // The relaid collective keeps its place in the search's order
+      // (distributed-check-order).
+      if (Attribute order = await->getAttr(kOrderAttrName))
+        if (auto built = moved.getDefiningOp<DistributedAwait>())
+          built->setAttr(kOrderAttrName, order);
     }
     await.getValue().replaceAllUsesWith(moved);
 

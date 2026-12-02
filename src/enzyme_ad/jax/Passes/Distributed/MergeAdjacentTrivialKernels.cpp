@@ -248,6 +248,12 @@ struct MergeAdjacentTrivialKernels
         IndexedTensorShardingPerValueAttr::get(ctx, argumentShardings),
         IndexedTensorShardingPerValueAttr::get(ctx, outputShardings));
 
+    // The merged kernel keeps the first's place in the search's order
+    // (distributed-check-order); the two were adjacent, so the order holds.
+    if (Attribute order = first->getAttr(kOrderAttrName)
+                              ? first->getAttr(kOrderAttrName)
+                              : second->getAttr(kOrderAttrName))
+      merged->setAttr(kOrderAttrName, order);
     Block *mergedBlock = new Block();
     merged.getBody().push_back(mergedBlock);
     for (Value operand : mergedOperands) {

@@ -74,17 +74,17 @@ void addManifestUnitsPass(OpPassManager &pm, const UnitLoweringOptions &units);
 // inlining and collective lowering.
 //
 // `dumpKernelModulesTo` is forwarded to AnnotateKernelLatency, and `units` to
-// ManifestUnits.
+// ManifestUnits. With `checkOrder`, CheckOrder runs before kernel inlining.
 void buildDistributedSearchLoweringPipeline(
     OpPassManager &pm, llvm::StringRef dumpKernelModulesTo = "",
-    const UnitLoweringOptions &units = {});
+    const UnitLoweringOptions &units = {}, bool checkOrder = false);
 
 // The prefix of that pipeline that stops before collective lowering: kernels
 // are inlined and carry their distributed.latency, and collectives are still
 // abstract, so each can be priced by planCollective.
 void buildDistributedSearchPipelineBeforeCollectiveLowering(
     OpPassManager &pm, llvm::StringRef dumpKernelModulesTo = "",
-    const UnitLoweringOptions &units = {});
+    const UnitLoweringOptions &units = {}, bool checkOrder = false);
 
 void registerDistributedSearchLoweringPipeline();
 
