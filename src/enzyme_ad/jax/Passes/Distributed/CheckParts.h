@@ -48,7 +48,7 @@ std::optional<size_t> parsePartsToCheck(llvm::StringRef text);
 //   program the parts price (see remarkLoweredSums), so the sums can differ.
 //
 // A candidate whose units the manifest doesn't lower yet (its error says "not
-// yet implemented", as for a sparse plan that isn't a chain) can't be checked:
+// yet implemented", as for a relayout it can't lower) can't be checked:
 // `unchecked` then says why, and nothing was compared.
 struct PartsCheckOutcome {
   std::string mismatch;

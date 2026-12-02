@@ -265,6 +265,8 @@ ScratchTermKernel buildScratchTermChunk(PhysicalMeshOp chunkMesh,
       digit = named;
     }
   };
+  assert(term.numInputs() == 1 && term.resultViews.size() == 1 &&
+         "a chunked term has one input and one output");
   readDigit(term.views[0], chunk.inputs);
   readDigit(term.views[1], chunk.outputs);
   assert(digit && "a term's chunk has a place");
@@ -279,12 +281,13 @@ ScratchTermKernel buildScratchTermChunk(PhysicalMeshOp chunkMesh,
     size_t rest = extents.size();
     extents[*digit] = count;
     extents.push_back(chunk.extent / count);
-    for (PlanView *view : {&split.views[0], &split.views[1],
-                           &split.argumentView, &split.resultView})
-      for (SmallVector<size_t> &dimension : *view)
-        if (auto found = llvm::find(dimension, *digit);
-            found != dimension.end())
-          dimension.insert(std::next(found), rest);
+    for (SmallVector<PlanView> *views :
+         {&split.views, &split.argumentViews, &split.resultViews})
+      for (PlanView &view : *views)
+        for (SmallVector<size_t> &dimension : view)
+          if (auto found = llvm::find(dimension, *digit);
+              found != dimension.end())
+            dimension.insert(std::next(found), rest);
   }
   split.digitExtents = extents;
   return buildScratchTermKernel(

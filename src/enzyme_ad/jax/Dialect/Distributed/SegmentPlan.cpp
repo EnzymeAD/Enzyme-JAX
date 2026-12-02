@@ -976,6 +976,10 @@ std::optional<UnitTerms> getUnitTerms(const DerivationUnit &unit,
   return getUnitTerms(wired);
 }
 
+bool isChainSkeleton(const DerivationUnit &unit, const Skeleton &skeleton) {
+  return wireSkeleton(unit, skeleton).isChain();
+}
+
 FailureOr<PlacedSegmentPlan> placeSegmentPlan(const DerivationUnit &unit,
                                               const Skeleton &skeleton,
                                               const SegmentPlan &plan) {

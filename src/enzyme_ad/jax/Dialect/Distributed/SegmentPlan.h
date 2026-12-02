@@ -225,6 +225,10 @@ struct PlacedSegmentPlan {
 std::optional<UnitTerms> getUnitTerms(const DerivationUnit &unit,
                                       const Skeleton &skeleton);
 
+// Whether every plan of `skeleton` is a chain (PlacedPlan::isChain): its
+// wiring is the skeleton's alone.
+bool isChainSkeleton(const DerivationUnit &unit, const Skeleton &skeleton);
+
 // `plan`, a plan of `skeleton` (parseSegmentPlan), with each term laid out at
 // the holdings it gives the term's tensor nodes (holdingOf,
 // assignGeneralTerm), and the unit's ends at endAssignments. The derivation

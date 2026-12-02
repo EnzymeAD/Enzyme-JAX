@@ -166,7 +166,8 @@ struct SegmentPricer::SkeletonState {
   };
   SmallVector<TermInfo, 0> terms;
   // Whether the skeleton's plans are chains the manifest lowers
-  // (getUnitTerms), whose terms record what they can be chunked along.
+  // (getUnitTerms, isChainSkeleton), whose terms record what they can be
+  // chunked along; chunking reads only chains.
   bool chain = false;
   DenseMap<Operation *, unsigned> tensorIndex;
   // Per segment, per joint layout asked about.
@@ -242,7 +243,7 @@ SegmentPricer::SkeletonState &SegmentPricer::stateOf(const DerivationUnit &unit,
     info.key = *key;
   }
   if (auto unitTerms = getUnitTerms(unit, skeleton)) {
-    state->chain = true;
+    state->chain = isChainSkeleton(unit, skeleton);
     for (auto [info, unitTerm] : llvm::zip_equal(state->terms, *unitTerms))
       info.unitTerm = std::move(unitTerm);
   }
