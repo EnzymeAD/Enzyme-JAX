@@ -546,35 +546,50 @@ UnitLayout::UnitLayout() = default;
 UnitLayout::UnitLayout(UnitLayout &&) = default;
 UnitLayout::~UnitLayout() = default;
 
-const MaterializedPlan &UnitLayout::plan() const {
-  return fixed ? *fixed : placed->materialized;
+const PlacedPlan &UnitLayout::plan() const {
+  return fixed ? placedFixed : placed->placed;
 }
+
+namespace {
+
+// The element type of `plan`'s tensor node `node`, as a term reading or
+// writing it declares it.
+Type nodeElementType(const PlacedPlan &plan, unsigned node) {
+  for (const PlacedPlan::Term &term : plan.terms)
+    for (auto [position, termNode] : llvm::enumerate(term.nodes)) {
+      if (termNode != node)
+        continue;
+      auto [inputs, outputs] = getElementTypes(term.term);
+      return position < term.numInputs() ? inputs[position]
+                                         : outputs[position - term.numInputs()];
+    }
+  llvm_unreachable("every tensor node is read or written by a term");
+}
+
+} // namespace
 
 std::pair<TermAssignment, Type>
 UnitLayout::relayoutAt(unsigned entryTerm) const {
-  const MaterializedPlan &laidOut = plan();
+  const PlacedPlan &laidOut = plan();
   unsigned count = laidOut.terms.size();
-  auto endAt = [&](const std::pair<TensorAssignment, TensorAssignment> &end,
-                   Type elementType) {
-    return std::make_pair(TermAssignment{laidOut.plan.assignments.front().mesh,
-                                         {end.first},
-                                         {end.second}},
-                          elementType);
-  };
-  if (entryTerm < entryOffset) {
+  // A sparse entry lists the plan's input ends, its terms, then its output
+  // ends, as the placed plan lists its ends.
+  std::optional<size_t> endIndex;
+  if (entryTerm < entryOffset)
+    endIndex = entryTerm;
+  else if (entryTerm - entryOffset >= count)
+    endIndex = entryTerm - count;
+  if (endIndex) {
     assert(placed && "only a sparse plan has ends");
-    return endAt(placed->enter,
-                 getElementTypes(laidOut.terms.front()).first.front());
+    const PlacedPlan::End &end = laidOut.ends[*endIndex];
+    const TensorAssignment &from = end.isOutput ? end.held : end.contract;
+    const TensorAssignment &to = end.isOutput ? end.contract : end.held;
+    return {TermAssignment{laidOut.terms.front().assignment.mesh, {from}, {to}},
+            nodeElementType(laidOut, end.node)};
   }
-  unsigned index = entryTerm - entryOffset;
-  if (index >= count) {
-    assert(placed && "only a sparse plan has ends");
-    return endAt(placed->leave,
-                 getElementTypes(laidOut.terms.back()).second.front());
-  }
-  assert(isRelayout(laidOut.plan.kinds[index]) && "the term is a relayout");
-  return {laidOut.plan.assignments[index],
-          getElementTypes(laidOut.terms[index]).first.front()};
+  const PlacedPlan::Term &term = laidOut.terms[entryTerm - entryOffset];
+  assert(isRelayout(term.term) && "the term is a relayout");
+  return {term.assignment, getElementTypes(term.term).first.front()};
 }
 
 UnitLayout layOutUnitAgain(DistributedKernelOp kernel,
@@ -588,6 +603,7 @@ UnitLayout layOutUnitAgain(DistributedKernelOp kernel,
     FailureOr<MaterializedPlan> chosen = choosePlan(op, *contract);
     assert(succeeded(chosen) && "a priced unit's fixed plan is chosen again");
     layout.fixed = std::make_unique<MaterializedPlan>(std::move(*chosen));
+    layout.placedFixed = placeChain(*layout.fixed);
   } else {
     // As the manifest places the sparse source's plan: a skeleton of the
     // plan's derivation, with no imposed ties, and its layouts placed on it.
@@ -610,31 +626,29 @@ UnitLayout layOutUnitAgain(DistributedKernelOp kernel,
     assert(succeeded(plan) && "a priced plan's text parses on its skeleton");
     FailureOr<PlacedSegmentPlan> placed =
         placeSegmentPlan(*layout.unit, *layout.skeleton, *plan);
-    assert(succeeded(placed) && "a sparse plan whose terms carry is a chain");
+    assert(succeeded(placed) && "a priced sparse plan is placed again");
     layout.placed = std::make_unique<PlacedSegmentPlan>(std::move(*placed));
     layout.entryOffset = layout.skeleton->graph.numInputEnds();
   }
   layout.terms = getUnitTerms(layout.plan());
 #ifndef NDEBUG
-  const MaterializedPlan &laidOut = layout.plan();
+  const PlacedPlan &laidOut = layout.plan();
   // A fixed plan's entry lists its terms alone; a sparse plan's lists its
   // input ends before them and its output ends after.
   if (layout.fixed)
-    assert(laidOut.plan.key == entry.key &&
-           laidOut.plan.frontierIndex == entry.frontierIndex &&
-           entry.terms.size() == laidOut.plan.kinds.size() &&
+    assert(layout.fixed->plan.key == entry.key &&
+           layout.fixed->plan.frontierIndex == entry.frontierIndex &&
+           entry.terms.size() == laidOut.terms.size() &&
            "the fixed plan chosen again is the one the unit was priced by");
   else
-    assert(entry.terms.size() ==
-               layout.skeleton->graph.ends.size() + laidOut.plan.kinds.size() &&
+    assert(entry.terms.size() == laidOut.ends.size() + laidOut.terms.size() &&
            "a sparse entry lists the plan's ends and terms");
-  for (auto [index, kind, assignment] :
-       llvm::enumerate(laidOut.plan.kinds, laidOut.plan.assignments)) {
-    const CostCache::UnitEntry::Term &term =
+  for (auto [index, term] : llvm::enumerate(laidOut.terms)) {
+    const CostCache::UnitEntry::Term &priced =
         entry.terms[layout.entryIndex(index)];
-    assert(term.kind == kind &&
-           term.assignment == mlir::debugString(printTermAssignment(
-                                  op->getContext(), assignment)) &&
+    assert(priced.kind == GrammarTermOp(term.term).getKind() &&
+           priced.assignment == mlir::debugString(printTermAssignment(
+                                    op->getContext(), term.assignment)) &&
            "the plan laid out again is the one the unit was priced by");
   }
 #endif

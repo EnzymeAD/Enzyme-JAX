@@ -324,9 +324,9 @@ struct UnitLayout {
   UnitLayout(UnitLayout &&);
   ~UnitLayout();
 
-  // The plan's terms in manifest order. For a sparse plan they are ops of
-  // the skeleton's derivation IR, which `skeleton` keeps alive.
-  const MaterializedPlan &plan() const;
+  // The plan as the manifest places it. For a sparse plan its terms are ops
+  // of the skeleton's derivation IR, which `skeleton` keeps alive.
+  const PlacedPlan &plan() const;
   // The entry's index of the plan's term `index`: a sparse entry lists the
   // plan's input ends before its terms.
   unsigned entryIndex(unsigned index) const { return index + entryOffset; }
@@ -335,8 +335,11 @@ struct UnitLayout {
   // moves.
   std::pair<TermAssignment, Type> relayoutAt(unsigned entryTerm) const;
 
-  // One of these holds the plan.
+  // One of these holds the plan: a fixed plan with its placed form
+  // (placeChain), which reads it, or a sparse plan's unit, skeleton and
+  // placed plan.
   std::unique_ptr<MaterializedPlan> fixed;
+  PlacedPlan placedFixed;
   std::unique_ptr<DerivationUnit> unit;
   std::unique_ptr<Skeleton> skeleton;
   std::unique_ptr<PlacedSegmentPlan> placed;
@@ -347,8 +350,8 @@ struct UnitLayout {
 
 // The plan of the derivation unit `kernel`, whose slots `reading` gives and
 // whose cache entry is `entry`, laid out again (UnitLayout). The entry must be
-// priced, from a fixed plan or from a sparse plan the manifest can lower (a
-// chain): asserted, as is, in builds with assertions, that the layout's terms
+// priced, from a fixed plan or from a sparse plan the manifest can lower:
+// asserted, as is, in builds with assertions, that the layout's terms
 // are the entry's, kind and printed assignment alike.
 UnitLayout layOutUnitAgain(DistributedKernelOp kernel,
                            const KernelReading &reading,

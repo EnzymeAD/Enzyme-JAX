@@ -1234,10 +1234,11 @@ KernelChunkPrice ChunkPricer::queryKernelChunk(const Event &event,
   const UnitLayout &laidOut = layoutOf(event, layout);
   unsigned index = *event.term - laidOut.entryOffset;
   const UnitTerm &term = *laidOut.terms[index];
-  const TermAssignment &assignment = laidOut.plan().plan.assignments[index];
+  const TermAssignment &assignment = laidOut.plan().terms[index].assignment;
   const TermChunk &termChunk = std::get<TermChunk>(chunk.source);
-  const GrammarKindEntry *entry = getGrammarRegistry(term.term->getContext())
-                                      .lookup(laidOut.plan().plan.kinds[index]);
+  const GrammarKindEntry *entry =
+      getGrammarRegistry(term.term->getContext())
+          .lookup(GrammarTermOp(term.term).getKind());
   assert(entry && "a plan's terms are of registered kinds");
   if (entry->admits && !entry->admits(term.term, chunkTermAssignmentAt(
                                                      assignment, termChunk,
