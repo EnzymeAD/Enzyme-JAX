@@ -310,6 +310,99 @@ replicateDataMovingFactors(::mlir::Operation *op,
   return replicateFactors(rule, factors);
 }
 
+// The operand dimensions a gather reads at positions its indices give: the
+// collapsed ones, and indexed ones the slice doesn't cover whole.
+static ::llvm::SmallVector<int64_t>
+getIndexedDimensions(::mlir::stablehlo::GatherOp gather) {
+  ::mlir::stablehlo::GatherDimensionNumbersAttr dimensionNumbers =
+      gather.getDimensionNumbers();
+  ::llvm::SmallVector<int64_t> indexed(
+      dimensionNumbers.getCollapsedSliceDims());
+  ::llvm::ArrayRef<int64_t> operandShape =
+      gather.getOperand().getType().getShape();
+  for (int64_t dimension : dimensionNumbers.getStartIndexMap())
+    if (gather.getSliceSizes()[dimension] != operandShape[dimension])
+      indexed.push_back(dimension);
+  return indexed;
+}
+
+// The input dimensions a scatter writes at positions its indices give: the
+// inserted ones, and indexed ones the update window doesn't cover whole. Every
+// input and update has the same shape, so the first ones stand for all.
+static ::llvm::SmallVector<int64_t>
+getIndexedDimensions(::mlir::stablehlo::ScatterOp scatter) {
+  ::mlir::stablehlo::ScatterDimensionNumbersAttr dimensionNumbers =
+      scatter.getScatterDimensionNumbers();
+  ::llvm::SmallVector<int64_t> indexed(
+      dimensionNumbers.getInsertedWindowDims());
+  ::llvm::ArrayRef<int64_t> inputShape =
+      cast<RankedTensorType>(scatter.getInputs().front().getType()).getShape();
+  ::llvm::ArrayRef<int64_t> updateShape =
+      cast<RankedTensorType>(scatter.getUpdates().front().getType()).getShape();
+  // The input dimensions that are neither inserted nor batching map in order
+  // to the update window dimensions.
+  ::llvm::ArrayRef<int64_t> windowDims = dimensionNumbers.getUpdateWindowDims();
+  int64_t window = 0;
+  for (int64_t dimension : ::llvm::seq<int64_t>(0, inputShape.size())) {
+    if (::llvm::is_contained(dimensionNumbers.getInsertedWindowDims(),
+                             dimension) ||
+        ::llvm::is_contained(dimensionNumbers.getInputBatchingDims(),
+                             dimension))
+      continue;
+    int64_t updateDimension = windowDims[window++];
+    if (::llvm::is_contained(dimensionNumbers.getScatterDimsToOperandDims(),
+                             dimension) &&
+        updateShape[updateDimension] != inputShape[dimension])
+      indexed.push_back(dimension);
+  }
+  return indexed;
+}
+
+// `rule` with the factors of a gather's or scatter's indexed operand
+// dimensions, and its reduction factors, made need-replication.
+//
+// Shardy's lowering of these factors reads the device's position:
+// - a held indexed dimension shifts the indices by the device's offset, and a
+//   gather also masks the rows the device doesn't own (a scatter relies on
+//   out-of-bounds updates being dropped);
+// - a gather's held reduction factor (an operand dimension sliced to 1) keeps
+//   only the device that owns the slice;
+// - a scatter's held reduction factor (its index batch dimension) fills every
+//   device but one with the combiner's identity.
+// Those positions are right only on a contiguous layout over a mesh numbered
+// row-major, and the per-device lowering hands Shardy other layouts too. The
+// factors left shardable (whole offset or update window dimensions, index
+// batch and explicit batch dimensions, except a scatter's index batch) need
+// no position.
+//
+// The indexed dimensions come from the op's dimension numbers rather than the
+// rule's factor types, so a custom rule can't open them. The scatter's index
+// batch and partially sliced non-indexed dimensions stay closed through the
+// factor types of Shardy's own rule.
+static ::mlir::sdy::OpShardingRuleAttr
+replicateIndexedFactors(::mlir::Operation *op,
+                        ::mlir::sdy::OpShardingRuleAttr rule) {
+  ::llvm::SmallVector<int64_t> indexed;
+  if (auto gather = dyn_cast<::mlir::stablehlo::GatherOp>(op))
+    indexed = getIndexedDimensions(gather);
+  else if (auto scatter = dyn_cast<::mlir::stablehlo::ScatterOp>(op))
+    indexed = getIndexedDimensions(scatter);
+  else
+    return rule;
+  // The gather's operand and the scatter's first input are operand 0.
+  ::llvm::SmallVector<int64_t> factors;
+  ::mlir::sdy::TensorMappingAttr mapping = rule.getOperandMapping(0);
+  for (int64_t dimension : indexed)
+    for (int64_t factor :
+         mapping.getDimMappings()[dimension].getFactorIndices())
+      if (rule.isReductionFactor(factor) || rule.isPassThroughFactor(factor))
+        factors.push_back(factor);
+  ::llvm::append_range(factors, rule.getReductionFactors());
+  if (factors.empty())
+    return rule;
+  return replicateFactors(rule, factors);
+}
+
 // The pass-through factors of `rule` on dimensions that `op` computes over as a
 // whole, though Shardy's rule lets them be sharded:
 // - an rng_bit_generator's output, since every device would draw the same
@@ -402,27 +495,11 @@ getOrSynthesizeOpShardingRule(::mlir::Operation *op) {
   // and every other op with a reduction factor (dot_general's contraction)
   // sums.
   if (auto shardingRule = getBaseShardingRule(op, entry)) {
-    // TODO: shard gather and scatter once rule-based lowering handles them.
-    //
-    // Shardy lowers a gather or scatter whose indexed operand dimension is
-    // sharded by masking local indices, which needs index constants of the
-    // index element type and asserts on i32 indices. Making every factor
-    // need-replication means the op runs on whole tensors. With
-    // local-edge-breaks (the default) the axis analysis breaks at its edges,
-    // so that doesn't localize its neighbours.
-    if (runsUnsharded(op)) {
-      SmallVector<int64_t> allFactors =
-          llvm::to_vector(llvm::seq<int64_t>(0, shardingRule.getNumFactors()));
-      shardingRule = ::mlir::sdy::OpShardingRuleAttr::get(
-          op->getContext(), shardingRule.getFactorSizes(),
-          shardingRule.getOperandMappings(), shardingRule.getResultMappings(),
-          /*reduction_factors=*/{}, /*need_replication_factors=*/allFactors,
-          /*permutation_factors=*/{}, /*blocked_propagation_factors=*/{},
-          shardingRule.isCustom());
-    }
     // A pad or dynamic_update_slice can't run block by block along a
     // dimension it moves data along.
     shardingRule = replicateDataMovingFactors(op, shardingRule);
+    // Nor can a gather or scatter along a dimension it indexes.
+    shardingRule = replicateIndexedFactors(op, shardingRule);
     // Nor can an rng_bit_generator's output or a solver's matrices.
     if (::llvm::SmallVector<int64_t> whole =
             getWholeTensorFactors(op, entry, shardingRule);
@@ -529,10 +606,6 @@ getOrSynthesizeOpShardingRule(::mlir::Operation *op) {
     return reductionBody.get();
   }
   return buildSyntheticReductionBody(reductionKind, elementType, reductionBody);
-}
-
-bool runsUnsharded(::mlir::Operation *op) {
-  return isa<::mlir::stablehlo::GatherOp, ::mlir::stablehlo::ScatterOp>(op);
 }
 
 bool isReshardPoint(::mlir::Operation *op) {
