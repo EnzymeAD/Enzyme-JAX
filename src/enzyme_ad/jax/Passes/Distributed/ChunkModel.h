@@ -52,9 +52,14 @@ struct ChunkCounters {
     // Crediting stalls (creditedRollout): the stalls, their credits and the
     // two models.
     double credit = 0;
-    // The stall survey only the info log reports (ServedStalls), kept out of
-    // the total so that it compares with an unlogged search's.
+    // The stall survey only the info log reports (ServedStalls), and the
+    // credits' logged parts, kept out of the total so that it compares with
+    // an unlogged search's.
     double logging = 0;
+    // Under chunk-refine=check, the estimates of the plans credited mode
+    // would skip, kept out of the total so that it compares with credited
+    // mode's.
+    double check = 0;
 
     double total() const {
       return carries + stalls + choice + queries + model + judge + credit;
@@ -77,15 +82,53 @@ struct ChunkCounters {
   // Stalls not served because no run there could gain more than it costs
   // (screenStalls' Insignificant).
   uint64_t insignificantStalls = 0;
-  // Under chunk-refine=credited: the plans credited, those whose credited
-  // time would beat the best estimated plan's and so were estimated, and the
-  // rest. The served-stall survey and chunk-estimate=check's gaps cover the
-  // plans estimated only.
+  // Under chunk-refine=credited or check: the plans credited, those whose
+  // credited time would beat the best estimated plan's and so were
+  // estimated, and the rest. Under credited, the served-stall survey,
+  // chunk-estimate=check's gaps and the query counts cover the plans
+  // estimated only; under check they cover every plan.
   struct Refine {
     uint64_t plans = 0;
     uint64_t triggered = 0;
     uint64_t skipped = 0;
   } refine;
+  // What the credit logs report (lns.chunks.credit), kept only under
+  // logging with chunk-refine=credited or check.
+  struct CreditLog {
+    // Declared so that std::optional can build it within ChunkCounters.
+    CreditLog() {}
+    // Per plan credited and estimated: T_opt, T_est, whether a credited
+    // chain's lead saved less than its credit, and the memory-share
+    // variant of T_opt (CreditedRollout::memoryTime).
+    struct Plan {
+      double creditedTime;
+      double estimate;
+      bool lossy;
+      std::optional<double> memoryTime;
+    };
+    llvm::SmallVector<Plan, 0> plans;
+    // Under chunk-refine=check, the skipped plans whose estimate beat the
+    // best refined plan's at the same overflow when they were met, with the
+    // largest and summed relative gaps by which they beat it, and the least
+    // estimate of a skipped plan.
+    uint64_t skippedBetter = 0;
+    double largestSkippedGap = 0;
+    double summedSkippedGap = 0;
+    std::optional<double> bestSkippedEstimate;
+    // Summed over the plans credited (CreditedRollout, CreditCounters).
+    uint64_t lossyChains = 0;
+    double leadLoss = 0;
+    uint64_t unlinkedStops = 0;
+    double unlinkedWork = 0;
+    uint64_t sharedPairs = 0;
+    double sharedCredit = 0;
+    double heldStallSeconds = 0;
+    // The machine's memoryRho, and the least rho at which memory passes run
+    // (ChunkModelOptions::memoryRho).
+    double rho = 0;
+    double memoryRho = 0;
+  };
+  std::optional<CreditLog> creditLog;
   // Runs left out of finalists' judging because they can't be written (an
   // op another call instance's run writes, or an item that names no digit
   // of its op's output).
@@ -297,6 +340,22 @@ struct CreditedRollout {
   // M_0 and M_credit, the plain model without and with the credits; none
   // when no chain has a credit, so no model was taken.
   std::optional<double> plainModel, creditedModel;
+
+  // What only the logs read, taken under `detailed`:
+  // - the credited chains whose lead saved less than their credit, and the
+  //   credit unsaved summed. A lead saves its reader at most the reader's
+  //   own time, and nothing where the kernel before it or another input
+  //   holds it;
+  // - T_opt with each credit scaled by max(0, 1 - rho) (memoryRho): a
+  //   kernel overlapping a transfer that takes rho of the memory channel
+  //   runs at most at 1 - rho of its pace where memory bounds it. Kept out
+  //   of every ranking;
+  // - the summed E of the stalls whose last input is a held chain, which
+  //   no credit serves.
+  unsigned lossyChains = 0;
+  double leadLoss = 0;
+  std::optional<double> memoryTime;
+  double heldStallSeconds = 0;
 };
 
 // T_opt of `simulated`, the plain, feasible rollout of `events`: what the
@@ -326,12 +385,14 @@ struct CreditedRollout {
 // T_sim and no model is taken. `events` is the list the rollout timed, a
 // schedule's list with its issue points included, and both models time it
 // in its order, so a credit never moves a kernel or a hold. Adds its CPU to
-// `counters`' credit part, when given.
+// `counters`' credit part, when given, and the `detailed` parts' to its
+// logging part.
 CreditedRollout creditedRollout(const EventList &events,
                                 const CostRecord &simulated,
                                 const Machine &machine, ChunkPrices &prices,
                                 const ChunkRolloutOptions &options,
-                                ChunkCounters *counters = nullptr);
+                                ChunkCounters *counters = nullptr,
+                                bool detailed = false);
 
 // Per run of `runs`, whether it is pruned. Runs are pruned one at a time:
 // among the runs still kept, the one whose removal raises M(runs) least goes,

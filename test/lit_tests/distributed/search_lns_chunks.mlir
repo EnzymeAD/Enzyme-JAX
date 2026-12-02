@@ -16,6 +16,10 @@
 // RUN: rm -rf %t.refine
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh2 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e9, device_mem_bandwidth = 1.0e9, axis_bandwidths = [1.0e7], overlap = \"emit\"}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --set-distributed-logging="root=%t.refine module-name=refine" --distributed-search-strategies="chunks=search chunk-refine=credited search-rollouts=40 unit-plans=fixed" --distributed-manifest-units=unit-plans=fixed --refine-partitioning-slots --distributed-per-device-lowering=check-lowered-units=true --mlir-pass-statistics --mlir-pass-statistics-display=list %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CREDITED --implicit-check-not=error
 // RUN: cat %t.refine/refine-*/Main/info.json | FileCheck %s --check-prefix=REFINE
+// RUN: rm -rf %t.check
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh2 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e9, device_mem_bandwidth = 1.0e9, axis_bandwidths = [1.0e7], overlap = \"emit\"}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --set-distributed-logging="root=%t.check module-name=check" --distributed-search-strategies="chunks=search chunk-refine=check search-rollouts=40 unit-plans=fixed" --distributed-manifest-units=unit-plans=fixed --refine-partitioning-slots --distributed-per-device-lowering=check-lowered-units=true --mlir-pass-statistics --mlir-pass-statistics-display=list %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CREDITED --implicit-check-not=error
+// RUN: cat %t.check/check-*/Main/info.json | FileCheck %s --check-prefix=CHECKREFINE
+// RUN: cat %t.check/check-*/Candidates/1/info.json | FileCheck %s --check-prefix=CHECKCANDIDATE
 
 // Chunk runs written and lowered, on one mesh axis of 2 devices whose links
 // move 10 bytes per microsecond and whose backend overlaps the chunks the
@@ -55,6 +59,20 @@
 // CREDITED: chunk-items-checked
 // REFINE: "refine":{"mode":"credited","plans":[[#PLANS:]],"skipped":[[#SKIPPED:]],
 // REFINE-SAME: "triggered":[[#PLANS-SKIPPED]]}
+
+// chunk-refine=check takes credited's path but estimates every plan, and
+// logs what crediting saw: the gap quantiles are numbers, every plan
+// credited was triggered or skipped, the rankings name a plan, and each
+// candidate gives its credited time.
+// CHECKREFINE: "credit":{"answer_time":{{[0-9.e+-]+}},"best_skipped_estimate":{{[0-9.e+-]+|null}},
+// CHECKREFINE-SAME: "gap":{"estimate_below_credited":{{[0-9]+}},"max":{{[0-9.e+-]+}},"median":{{[0-9.e+-]+}},"p95":{{[0-9.e+-]+}},"plans":{{[1-9][0-9]*}}},
+// CHECKREFINE-SAME: "rankings":{"credited":{"time":{{[0-9.e+-]+}},"uid":{{[0-9]+}}},"estimated":{"time":{{[0-9.e+-]+}},"uid":{{[0-9]+}}},"mixed":{"time":{{[0-9.e+-]+}},"uid":{{[0-9]+}}}},
+// CHECKREFINE-SAME: "skipped_better":{"largest_gap":{{[0-9.e+-]+}},"plans":{{[0-9]+}},"summed_gap":{{[0-9.e+-]+}}}
+// CHECKREFINE: "refine":{"mode":"check","plans":[[#CHECKPLANS:]],"skipped":[[#CHECKSKIPPED:]],
+// CHECKREFINE-SAME: "triggered":[[#CHECKPLANS-CHECKSKIPPED]]}
+// CHECKREFINE: "cpu_seconds":{{.*}}"chunks":{"carries":{{[0-9.e+-]+}},"check":{{[0-9.e+-]+}}
+// CHECKCANDIDATE: "credited_time":{{[0-9.e+-]+}}
+// CHECKCANDIDATE: "refined":{{true|false}}
 func.func @main(%x: tensor<256x512xf32>, %w: tensor<512x64xf32>) -> tensor<256x256xf32> {
   %a = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0] : (tensor<256x512xf32>, tensor<512x64xf32>) -> tensor<256x64xf32>
   %s = stablehlo.dot_general %a, %a, contracting_dims = [1] x [1] : (tensor<256x64xf32>, tensor<256x64xf32>) -> tensor<256x256xf32>

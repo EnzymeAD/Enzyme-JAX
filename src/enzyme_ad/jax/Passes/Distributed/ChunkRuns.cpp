@@ -1793,6 +1793,16 @@ SmallVector<Stall> findStalls(const EventList &events, const FrozenTimes &times,
   return stalls;
 }
 
+double heldStallSeconds(const EventList &events, const FrozenTimes &times,
+                        const Machine &machine) {
+  double seconds = 0;
+  for (const Stall &stall :
+       findStalls(events, times, machine, /*carriedOnly=*/false))
+    if (isHeldChain(events, stall.input))
+      seconds += stall.seconds;
+  return seconds;
+}
+
 ScreenedStalls screenStalls(ArrayRef<Stall> stalls, double plainTime,
                             std::optional<double> coverage,
                             function_ref<double(const Stall &)> leastCost) {

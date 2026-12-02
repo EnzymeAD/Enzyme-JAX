@@ -68,7 +68,10 @@ enum class ChunkRefine {
   // estimated only when its credited time would beat the best estimated
   // plan's; a plan not estimated ranks by its credited time.
   Credited,
-  // Parsed but not yet supported.
+  // As Credited for the search's path: a plan credited mode would skip
+  // keeps its plain record and ranks by its credited time. But every plan is
+  // estimated, so the credit logs (lns.chunks.credit) can say what skipping
+  // missed.
   Check,
 };
 
@@ -215,13 +218,17 @@ public:
            EventList &events, const CostRecord &simulated, DetailGetter detail,
            function_ref<InFlightDiagnostic()> emitError);
 
-  // Under chunk-refine=credited: the credited time of `simulated`, the
-  // plain rollout of `events` (creditedRollout), and its estimate as
-  // estimate's when `refines` takes that time, in one read of `events`'
-  // carries. Counts the plan in the refine counters. The arguments are as
-  // estimate's, and it fails where estimate does.
+  // Under chunk-refine=credited or check: the credited time of `simulated`,
+  // the plain rollout of `events` (creditedRollout), whether it triggers a
+  // refinement, beating `bestRefined` (overflow, then time; none when no
+  // plan was refined), and the estimate as estimate's when it triggers, or
+  // under check mode always. Counts the plan in the refine counters and,
+  // under logging or check mode, the credit log. One read of `events`'
+  // carries serves both. The other arguments are as estimate's, and it fails
+  // where estimate does.
   struct Credited {
     double creditedTime;
+    bool triggered;
     std::optional<ChunkedRollout> estimated;
   };
   FailureOr<Credited>
@@ -230,7 +237,7 @@ public:
                      EventList &events, const CostRecord &simulated,
                      DetailGetter detail,
                      function_ref<InFlightDiagnostic()> emitError,
-                     function_ref<bool(double creditedTime)> refines);
+                     std::optional<std::pair<uint64_t, double>> bestRefined);
 
   // A finalist judged: the runs proposed at every significant stall of
   // `simulated`, its plain rollout, with no screen, every one of them then
@@ -259,6 +266,14 @@ public:
   const std::optional<ServedStalls> &getServedStalls() const { return served; }
 
 private:
+  // Adds a plan credited, `credited`, to the credit log's sums.
+  void logCredit(const CreditedRollout &credited);
+  // Adds the estimate in `result` of a plan credited, `credited`, to the
+  // credit log: its gap and, when it was skipped, whether it beat
+  // `bestRefined`; `overflow` is the plan's.
+  void logEstimate(const CreditedRollout &credited, const Credited &result,
+                   uint64_t overflow,
+                   std::optional<std::pair<uint64_t, double>> bestRefined);
   // estimate's body, on the chunk line and tile bytes withPrices built:
   // the estimate into `estimated`, with its stall survey, and under
   // chunk-estimate=check its judging.

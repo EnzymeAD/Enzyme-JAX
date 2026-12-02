@@ -139,6 +139,12 @@ screenStalls(llvm::ArrayRef<Stall> stalls, double plainTime,
 // passes print it.
 llvm::StringRef describeOutcome(ScreenedStalls::Outcome outcome);
 
+// The summed E (Stall::seconds) of the stalls of `events` as `times` ran
+// them whose last input is a chain a schedule held: those findStalls leaves
+// out, as the chain had slack.
+double heldStallSeconds(const EventList &events, const FrozenTimes &times,
+                        const Machine &machine);
+
 // L: the summed latencies of the collective chain ending at the
 // communication event `last`, the least gain a run at its stall must make.
 double chainLatency(const EventList &events, unsigned last);

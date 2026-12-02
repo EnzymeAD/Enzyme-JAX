@@ -217,6 +217,9 @@ struct Scored {
   // no binding or parts, and a record holding only its account's overflow.
   // It is neither feasible nor infeasible, and loses to both.
   bool screened = false;
+  // Under chunk-refine=check, the estimate of a plan credited mode would not
+  // have refined, which it doesn't rank by.
+  std::optional<double> skippedEstimate;
 
   bool feasible() const { return !screened && !record.infeasible; }
 };
@@ -612,6 +615,11 @@ public:
     const Scored *plainBest = nullptr;
   };
   Finalists finalists(unsigned count) const;
+  // Under chunk-refine other than always, the best feasible plan by each
+  // ranking, as `{uid, time}` keyed `credited` (by its credited time alone),
+  // `mixed` (by rankTime, the search's) and, under check, `estimated` (by
+  // its estimate, kept aside or refined); none when no plan is feasible.
+  std::optional<llvm::json::Object> creditRankings() const;
   // A finalist judged with chunk runs (SearchChunks::judgeFinalist), on its
   // events re-read at its record binding, which keep their carries, and the
   // stalls of its plain rollout (findStalls).
@@ -790,8 +798,8 @@ private:
   std::optional<PricingPhase> phase;
   ChunkSearchOptions chunkOptions;
   // The least overflow and refined time among the feasible plans refined so
-  // far, which under chunk-refine=credited a plan's credited time must beat
-  // for it to be refined; kept only in that mode.
+  // far, which under chunk-refine=credited or check a plan's credited time
+  // must beat for it to be refined; kept only in those modes.
   std::optional<std::pair<uint64_t, double>> bestRefined;
   RolloutOrder rolloutOrder = RolloutOrder::List;
   ScheduleCounts scheduleCounts;
@@ -1104,7 +1112,30 @@ struct LnsOptions {
 // `stalls`, `choice`, `queries`, `model`, `judge`, `credit`) and their
 // `total`. Under chunk-refine other than always, `lns.chunks.refine` gives
 // the `mode`, the plans credited (`plans`), those estimated (`triggered`) and
-// the rest (`skipped`).
+// the rest (`skipped`). Under chunk-refine=check, `cpu_seconds.chunks.check`
+// is the CPU of the estimates credited mode would skip, outside the total.
+// Under chunk-refine=credited or check, `lns.chunks.credit` gives:
+// - `gap`: (T_opt - T_est) / T_est over the plans estimated, as `plans`,
+//   `median`, `p95` and `max`, and `estimate_below_credited`, how many had
+//   T_est below T_opt; `gap_lossy` and `gap_lossless` split it by whether a
+//   credited chain's lead saved less than its credit; `memory_gap` is the
+//   gap of T_opt with each credit scaled by 1 - rho, over the plans with a
+//   credit;
+// - `rho` (memoryRho) and `memory_rho`, the memory passes' threshold, with
+//   `memory_bound` whether rho reaches it;
+// - `lead_loss`: the credited chains whose lead lost credit (`chains`) and
+//   the credit lost (`seconds`); `unlinked`: the side walks' unlinked stops
+//   and their kernels' work; `shared`: the pairs of credited chains sharing
+//   a kernel and their smaller credits; `held_stall_seconds`, the summed E
+//   of stalls whose last input is a held chain;
+// - `answer_time`, the answer's time, and `rankings`, the best plan by
+//   T_opt alone (`credited`), by the search's ranking (`mixed`) and under
+//   check by T_est alone (`estimated`), each `uid` and `time`;
+// - under check, `skipped_better`, the skipped plans whose estimate beat the
+//   best refined plan's at the same overflow when they were met (`plans`)
+//   and the largest and summed relative gaps by which they did, and
+//   `best_skipped_estimate`, the least estimate of a skipped plan.
+// Each candidate log then has the plan's `credited_time` and `refined`.
 //
 // Under a memory capacity or memory-check `lns` adds `memory`: the
 // `capacity` (null under memory-check alone), the plans memory-check compared

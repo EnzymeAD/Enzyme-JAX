@@ -392,6 +392,12 @@ SearchChunks::SearchChunks(const ChunkSearchOptions &options,
       prices(counters, study) {
   if (logging && options.mode == ChunkMode::Search)
     served.emplace();
+  if (logging && options.mode == ChunkMode::Search &&
+      options.refine != ChunkRefine::Always) {
+    counters.creditLog.emplace();
+    counters.creditLog->rho = lns::memoryRho(machine);
+    counters.creditLog->memoryRho = options.model.memoryRho;
+  }
   if (options.mode == ChunkMode::Search && mode != PartCacheMode::Off)
     cache.keepEdgeParts();
 }
@@ -690,30 +696,85 @@ FailureOr<SearchChunks::Credited> SearchChunks::creditThenEstimate(
     const AxisDecisions &decisions, const LeafPartsView &cores,
     EventList &events, const CostRecord &simulated, DetailGetter detail,
     function_ref<InFlightDiagnostic()> emitError,
-    function_ref<bool(double creditedTime)> refines) {
+    std::optional<std::pair<uint64_t, double>> bestRefined) {
   assert(!simulated.infeasible && simulated.runs.empty() &&
          "a plain, feasible rollout is credited");
+  bool check = options.refine == ChunkRefine::Check;
   Credited result;
   auto body = [&](ChunkLine &line, const EventMemory &memory) -> LogicalResult {
     RolloutChunks chunks(events, order, machine, line, &memory, options,
                          std::nullopt);
-    result.creditedTime =
-        creditedRollout(events, simulated, machine, chunks.prices,
-                        chunks.options, &counters)
-            .time;
+    CreditedRollout credited = creditedRollout(
+        events, simulated, machine, chunks.prices, chunks.options, &counters,
+        counters.creditLog.has_value());
+    result.creditedTime = credited.time;
+    result.triggered =
+        !bestRefined ||
+        std::make_pair(simulated.overflow, credited.time) < *bestRefined;
     ++counters.refine.plans;
-    if (!refines(result.creditedTime)) {
-      ++counters.refine.skipped;
+    ++(result.triggered ? counters.refine.triggered : counters.refine.skipped);
+    if (counters.creditLog)
+      logCredit(credited);
+    if (!result.triggered && !check)
       return success();
+    // Check mode's estimates of the plans credited mode skips are its own
+    // cost: their CPU leaves the parts the total sums for the check part.
+    // Their other counts stay, and the chunk prices they cache serve later
+    // plans, so check mode's total compares with credited mode's only
+    // roughly. A query error in such an estimate fails the search, as it
+    // would under always.
+    ChunkCounters::Cpu before = counters.cpu;
+    if (failed(estimateWith(line, memory, cores, events, simulated, emitError,
+                            result.estimated)))
+      return failure();
+    if (!result.triggered) {
+      double logging = counters.cpu.logging;
+      double spent = counters.cpu.total() - before.total();
+      counters.cpu = before;
+      counters.cpu.logging = logging;
+      counters.cpu.check += spent;
     }
-    ++counters.refine.triggered;
-    return estimateWith(line, memory, cores, events, simulated, emitError,
-                        result.estimated);
+    if (counters.creditLog)
+      logEstimate(credited, result, simulated.overflow, bestRefined);
+    return success();
   };
   if (failed(withPrices(plan, binding, decisions, cores, events, detail,
                         emitError, body)))
     return failure();
   return result;
+}
+
+void SearchChunks::logCredit(const CreditedRollout &credited) {
+  ChunkCounters::CreditLog &log = *counters.creditLog;
+  const CreditCounters &walks = credited.credits.counters;
+  log.lossyChains += credited.lossyChains;
+  log.leadLoss += credited.leadLoss;
+  log.unlinkedStops += walks.unlinkedStops;
+  log.unlinkedWork += walks.unlinkedWork;
+  log.sharedPairs += walks.sharedPairs;
+  log.sharedCredit += walks.sharedCredit;
+  log.heldStallSeconds += credited.heldStallSeconds;
+}
+
+void SearchChunks::logEstimate(
+    const CreditedRollout &credited, const Credited &result, uint64_t overflow,
+    std::optional<std::pair<uint64_t, double>> bestRefined) {
+  ChunkCounters::CreditLog &log = *counters.creditLog;
+  double estimate = result.estimated->record.time;
+  log.plans.push_back({result.creditedTime, estimate, credited.lossyChains > 0,
+                       credited.memoryTime});
+  if (result.triggered)
+    return;
+  if (!log.bestSkippedEstimate || estimate < *log.bestSkippedEstimate)
+    log.bestSkippedEstimate = estimate;
+  // A skipped plan beat the best refined one when, at its overflow, its
+  // estimate is the less.
+  if (overflow == bestRefined->first && estimate < bestRefined->second) {
+    double gap = (bestRefined->second - estimate) / bestRefined->second;
+    ++log.skippedBetter;
+    log.largestSkippedGap = std::max(log.largestSkippedGap, gap);
+    log.summedSkippedGap += gap;
+  }
 }
 
 FailureOr<SearchChunks::Judged>

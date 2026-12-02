@@ -376,9 +376,6 @@ struct DistributedSearchStrategiesPass
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown chunk-refine '"
              << chunkRefine << "' (known: always, credited, check)";
-    if (*refine == lns::ChunkRefine::Check)
-      return moduleOp.emitError() << "distributed-search-strategies: "
-                                     "chunk-refine=check is not supported yet";
     if (*refine != lns::ChunkRefine::Always &&
         *lns::parseChunkMode(chunks) != lns::ChunkMode::Search)
       return moduleOp.emitError()

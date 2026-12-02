@@ -7,14 +7,12 @@
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="chunks=search chunk-estimate=judge" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_ESTIMATE
 // UNKNOWN_ESTIMATE: error: distributed-search-strategies: unknown chunk-estimate 'judge' (known: model, check)
 
-// An unknown chunk-refine mode, one other than always without chunks=search,
-// and check, which is not supported yet.
+// An unknown chunk-refine mode, and one other than always without
+// chunks=search.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="chunks=search chunk-refine=never" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_REFINE
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="chunks=winner chunk-refine=credited" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=REFINE_NEEDS_SEARCH
-// RUN: not enzymexlamlir-opt --distributed-search-strategies="chunks=search chunk-refine=check" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=REFINE_CHECK
 // UNKNOWN_REFINE: error: distributed-search-strategies: unknown chunk-refine 'never' (known: always, credited, check)
 // REFINE_NEEDS_SEARCH: error: distributed-search-strategies: chunk-refine=credited needs chunks=search
-// REFINE_CHECK: error: distributed-search-strategies: chunk-refine=check is not supported yet
 
 // Counts that must be positive.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="chunks=winner chunk-finalists=0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=NO_FINALISTS

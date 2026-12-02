@@ -105,11 +105,13 @@ llvm::SmallString<128> candidateLogDir(llvm::StringRef root, unsigned uid) {
 //    one included, by searchBetter (less overflow first under a capacity), null
 //    while none is feasible;
 //  - under a memory account, `overflow`, null when infeasible.
-LogicalResult
-writeLnsCandidateLog(ModuleOp module, llvm::StringRef root,
-                     const Scored &scored, const AxisDecisions &decisions,
-                     const LeafParts *parts, llvm::StringRef readError,
-                     const SearchProgress &progress, bool accountsMemory) {
+LogicalResult writeLnsCandidateLog(ModuleOp module, llvm::StringRef root,
+                                   const Scored &scored,
+                                   const AxisDecisions &decisions,
+                                   const LeafParts *parts,
+                                   llvm::StringRef readError,
+                                   const SearchProgress &progress,
+                                   bool accountsMemory, bool logsCredit) {
   llvm::SmallString<128> candidateDir = candidateLogDir(root, scored.uid);
   if (auto ec = llvm::sys::fs::create_directories(candidateDir))
     return module.emitError()
@@ -157,6 +159,10 @@ writeLnsCandidateLog(ModuleOp module, llvm::StringRef root,
         {"communication_time", scored.sumOfParts.collectives},
         {"total_time", scored.sumOfParts.total()},
         {"rollout_time", scored.record.time}};
+  if (logsCredit && scored.feasible()) {
+    info["credited_time"] = scored.record.creditedTime;
+    info["refined"] = scored.record.refined;
+  }
 
   llvm::SmallString<128> infoPath(candidateDir);
   llvm::sys::path::append(infoPath, "info.json");
@@ -313,6 +319,76 @@ llvm::json::Object chunkWinnerToJson(const SearchCore::JudgedAnswer &judged,
       {"plain_best_won", judged.plainBest->uid == judged.scored.uid}};
 }
 
+// The plans' count, then the median, p95 and largest of `values` by nearest
+// rank; null quantiles for none.
+llvm::json::Object quantilesToJson(SmallVector<double> values) {
+  llvm::sort(values);
+  auto at = [&](double share) -> llvm::json::Value {
+    if (values.empty())
+      return nullptr;
+    return values[size_t(std::ceil(share * values.size())) - 1];
+  };
+  return llvm::json::Object{{"plans", static_cast<int64_t>(values.size())},
+                            {"median", at(0.5)},
+                            {"p95", at(0.95)},
+                            {"max", at(1)}};
+}
+
+// lns.chunks.credit (see LnsSearch.h's info log): `log`, against the
+// answer's time `answerTime`, with `rankings`; the skipped plans' keys only
+// under `check`.
+llvm::json::Object creditLogToJson(const ChunkCounters::CreditLog &log,
+                                   double answerTime, bool check,
+                                   std::optional<llvm::json::Object> rankings) {
+  // (T_opt - T_est) / T_est per plan estimated, by whether a credited
+  // chain's lead lost part of its credit, and of the memory-share variant.
+  SmallVector<double> gaps, lossy, lossless, memory;
+  int64_t estimateBelow = 0;
+  for (const ChunkCounters::CreditLog::Plan &plan : log.plans) {
+    if (plan.estimate <= 0)
+      continue;
+    double gap = (plan.creditedTime - plan.estimate) / plan.estimate;
+    gaps.push_back(gap);
+    (plan.lossy ? lossy : lossless).push_back(gap);
+    estimateBelow += plan.estimate < plan.creditedTime;
+    if (plan.memoryTime)
+      memory.push_back((*plan.memoryTime - plan.estimate) / plan.estimate);
+  }
+  llvm::json::Object gap = quantilesToJson(gaps);
+  gap["estimate_below_credited"] = estimateBelow;
+  llvm::json::Object credit{
+      {"gap", std::move(gap)},
+      {"gap_lossy", quantilesToJson(lossy)},
+      {"gap_lossless", quantilesToJson(lossless)},
+      {"memory_gap", quantilesToJson(memory)},
+      {"rho", log.rho},
+      {"memory_rho", log.memoryRho},
+      {"memory_bound", log.rho >= log.memoryRho},
+      {"lead_loss",
+       llvm::json::Object{{"chains", static_cast<int64_t>(log.lossyChains)},
+                          {"seconds", log.leadLoss}}},
+      {"unlinked",
+       llvm::json::Object{{"stops", static_cast<int64_t>(log.unlinkedStops)},
+                          {"work", log.unlinkedWork}}},
+      {"shared",
+       llvm::json::Object{{"pairs", static_cast<int64_t>(log.sharedPairs)},
+                          {"credit", log.sharedCredit}}},
+      {"held_stall_seconds", log.heldStallSeconds},
+      {"answer_time", answerTime}};
+  if (check) {
+    credit["skipped_better"] =
+        llvm::json::Object{{"plans", static_cast<int64_t>(log.skippedBetter)},
+                           {"largest_gap", log.largestSkippedGap},
+                           {"summed_gap", log.summedSkippedGap}};
+    credit["best_skipped_estimate"] =
+        log.bestSkippedEstimate ? llvm::json::Value(*log.bestSkippedEstimate)
+                                : llvm::json::Value(nullptr);
+  }
+  if (rankings)
+    credit["rankings"] = std::move(*rankings);
+  return credit;
+}
+
 // Writes <root>/Main/info.json once the search has ended. Under sparse unit
 // plans, `lns.units` holds the main and median queries' counters
 // (sparseQueryStatsToJson). `chunkWinner` is the judged answer's
@@ -320,7 +396,9 @@ llvm::json::Object chunkWinnerToJson(const SearchCore::JudgedAnswer &judged,
 // greedy rollout order did, and is null under the list order.
 // `winnerSchedule` is the answer's schedule under schedule-winner, and
 // `writesOrder` whether it is written into the IR. `refine` is the
-// chunk-refine mode when plans are estimated with runs.
+// chunk-refine mode when plans are estimated with runs, and
+// `creditRankings` the best plan by each ranking under one other than always
+// (Evaluator::creditRankings).
 LogicalResult writeLnsMainInfo(
     ModuleOp module, llvm::StringRef root, unsigned numLogicalAxes,
     const Scored &answer, const Settings &settings, const Counters &counters,
@@ -329,7 +407,8 @@ LogicalResult writeLnsMainInfo(
         &sparseStats,
     const std::optional<llvm::json::Array> &winnerUnits, bool accountsMemory,
     std::optional<uint64_t> capacity, const ChunkCounters *chunks,
-    std::optional<ChunkRefine> refine, const ChunkStudy *study,
+    std::optional<ChunkRefine> refine,
+    std::optional<llvm::json::Object> creditRankings, const ChunkStudy *study,
     const ServedStalls *servedStalls,
     std::optional<llvm::json::Object> chunkWinner,
     const ScheduleCounts *schedule, const WinnerSchedule *winnerSchedule,
@@ -464,6 +543,12 @@ LogicalResult writeLnsMainInfo(
           {"plans", static_cast<int64_t>(chunks->refine.plans)},
           {"triggered", static_cast<int64_t>(chunks->refine.triggered)},
           {"skipped", static_cast<int64_t>(chunks->refine.skipped)}};
+    if (refine == ChunkRefine::Check)
+      (*lns.getObject("cpu_seconds")->getObject("chunks"))["check"] = cpu.check;
+    if (chunks->creditLog)
+      (*lns.getObject("chunks"))["credit"] = creditLogToJson(
+          *chunks->creditLog, answer.record.time, refine == ChunkRefine::Check,
+          std::move(creditRankings));
   }
   if (accountsMemory) {
     llvm::json::Object &lns = *info.getObject("lns");
@@ -1142,30 +1227,33 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
 
   // The record binding refined, estimated with chunk runs at its stalls; the
   // walk compared bindings by their simulated times alone. Under
-  // chunk-refine=credited it is credited first and refined only when its
-  // credited time would beat the best refined plan's. That is a heuristic:
-  // T_opt bounds T_est from below only where the credits are optimistic
-  // (creditedRollout), so a plan skipped could have won. A failed estimate
-  // fails the candidate once its log is written, unless reading its parts
-  // failed, which fails it at once.
+  // chunk-refine=credited or check it is credited first and refined only
+  // when its credited time would beat the best refined plan's. That is a
+  // heuristic: T_opt bounds T_est from below only where the credits are
+  // optimistic (creditedRollout), so a plan skipped could have won. A failed
+  // estimate fails the candidate once its log is written, unless reading its
+  // parts failed, which fails it at once.
   bool estimateFailed = false;
   if (chunks && chunkOptions.mode == ChunkMode::Search && scored.feasible()) {
     auto emitEstimateError = [&] { return mlir::emitError(module.getLoc()); };
+    // Under check mode every plan is estimated, but a plan credited mode
+    // would skip keeps its plain record, ranking by its credited time, so
+    // the search takes credited mode's path; its estimate is kept aside.
     std::optional<ChunkedRollout> estimated;
-    if (chunkOptions.refine == ChunkRefine::Credited) {
-      auto refines = [&](double creditedTime) {
-        return !bestRefined || std::make_pair(scored.record.overflow,
-                                              creditedTime) < *bestRefined;
-      };
+    bool credits = chunkOptions.refine != ChunkRefine::Always;
+    if (credits) {
       FailureOr<SearchChunks::Credited> credited = chunks->creditThenEstimate(
           plan, scored.binding, record->decisions, *record->parts,
           record->events, scored.record, readRecordParts, emitEstimateError,
-          refines);
+          bestRefined);
       if (failed(credited)) {
         estimateFailed = true;
       } else {
         scored.record.creditedTime = credited->creditedTime;
-        estimated = std::move(credited->estimated);
+        if (credited->triggered)
+          estimated = std::move(credited->estimated);
+        else if (credited->estimated)
+          scored.skippedEstimate = credited->estimated->record.time;
       }
     } else {
       FailureOr<ChunkedRollout> refined = chunks->estimate(
@@ -1181,7 +1269,7 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
       scored.record = std::move(estimated->record);
       scored.record.creditedTime = creditedTime;
       scored.record.refined = true;
-      if (chunkOptions.refine == ChunkRefine::Credited) {
+      if (credits) {
         auto refined =
             std::make_pair(scored.record.overflow, scored.record.time);
         if (!bestRefined || refined < *bestRefined)
@@ -1230,7 +1318,9 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
     if (failed(writeLnsCandidateLog(
             module, *loggingRoot, scored, record->decisions,
             recordParts ? &*recordParts : nullptr, record->readError, progress,
-            accountsMemory())))
+            accountsMemory(),
+            chunks && chunkOptions.mode == ChunkMode::Search &&
+                chunkOptions.refine != ChunkRefine::Always)))
       return failure();
   }
 
@@ -1309,6 +1399,48 @@ Evaluator::Finalists Evaluator::finalists(unsigned count) const {
   if (!llvm::is_contained(chosen, *plainBest))
     chosen.push_back(*plainBest);
   return {std::move(chosen), *plainBest};
+}
+
+std::optional<llvm::json::Object> Evaluator::creditRankings() const {
+  if (chunkOptions.mode != ChunkMode::Search ||
+      chunkOptions.refine == ChunkRefine::Always)
+    return std::nullopt;
+  // The least (overflow, time, uid) by `timeOf`, over the feasible plans it
+  // gives a time.
+  auto bestBy = [&](function_ref<std::optional<double>(const Scored &)> timeOf)
+      -> std::optional<llvm::json::Object> {
+    std::optional<std::tuple<uint64_t, double, unsigned>> best;
+    for (const Scored &scored : llvm::make_second_range(memo)) {
+      std::optional<double> time =
+          scored.feasible() ? timeOf(scored) : std::nullopt;
+      if (!time)
+        continue;
+      auto key = std::make_tuple(scored.record.overflow, *time, scored.uid);
+      if (!best || key < *best)
+        best = key;
+    }
+    if (!best)
+      return std::nullopt;
+    return llvm::json::Object{{"uid", static_cast<int64_t>(std::get<2>(*best))},
+                              {"time", std::get<1>(*best)}};
+  };
+  std::optional<llvm::json::Object> credited =
+      bestBy([](const Scored &scored) { return scored.record.creditedTime; });
+  if (!credited)
+    return std::nullopt;
+  llvm::json::Object rankings{{"credited", std::move(*credited)},
+                              {"mixed", *bestBy([](const Scored &scored) {
+                                 return scored.record.rankTime();
+                               })}};
+  if (chunkOptions.refine == ChunkRefine::Check)
+    if (std::optional<llvm::json::Object> estimated =
+            bestBy([](const Scored &scored) -> std::optional<double> {
+              if (scored.record.refined)
+                return scored.record.time;
+              return scored.skippedEstimate;
+            }))
+      rankings["estimated"] = std::move(*estimated);
+  return rankings;
 }
 
 FailureOr<Evaluator::JudgedFinalist>
@@ -2197,8 +2329,9 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
             (*evaluator)->getMedianPartCache(), (*evaluator)->getSparseStats(),
             winnerUnits, accountsMemory, capacity,
             (*evaluator)->getChunkCounters(), chunkRefine,
-            (*evaluator)->getChunkStudy(), (*evaluator)->getServedStalls(),
-            std::move(chunkWinner), (*evaluator)->getScheduleCounts(),
+            (*evaluator)->creditRankings(), (*evaluator)->getChunkStudy(),
+            (*evaluator)->getServedStalls(), std::move(chunkWinner),
+            (*evaluator)->getScheduleCounts(),
             winnerSchedule ? &*winnerSchedule : nullptr, writesOrder,
             processSeconds() - cpuStart, wall.count())))
       return failure();

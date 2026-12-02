@@ -395,44 +395,93 @@ chunkedRollout(const EventList &events, const Machine &machine,
                         study);
 }
 
+namespace {
+
+// The time each credit's lead saved its reader in `credited`, M_credit's
+// record: the reader would start once the kernel before it and its inputs
+// had finished, and ends at most its own seconds sooner.
+double leadSaving(const EventList &events, const ModelRecord &credited,
+                  unsigned reader) {
+  const auto &kernel = std::get<KernelEvent>(events.events[reader].body);
+  double ready = 0;
+  for (unsigned before = reader; before-- > 0;)
+    if (std::holds_alternative<KernelEvent>(events.events[before].body)) {
+      ready = credited.finish[before];
+      break;
+    }
+  for (unsigned input : kernel.inputs)
+    ready = std::max(ready, credited.finish[input]);
+  return std::clamp(ready - credited.start[reader], 0.0, kernel.seconds);
+}
+
+} // namespace
+
 CreditedRollout creditedRollout(const EventList &events,
                                 const CostRecord &simulated,
                                 const Machine &machine, ChunkPrices &prices,
                                 const ChunkRolloutOptions &options,
-                                ChunkCounters *counters) {
+                                ChunkCounters *counters, bool detailed) {
   assert(!simulated.infeasible && simulated.runs.empty() &&
          "stalls are credited on a plain, feasible rollout");
   ChunkCounters unused;
   ChunkCounters::Cpu &cpu = counters ? counters->cpu : unused.cpu;
-  QueryFreeTimer timer(cpu.credit, cpu);
   CreditedRollout result;
   result.time = simulated.time;
-  FrozenTimes times = frozenTimes(simulated, events.events.size());
-  result.credits =
-      stallCredits(events, times, findStalls(events, times, machine), prices,
-                   machine, options.runs, options.sections);
-  if (result.credits.credits.empty())
+  FrozenTimes times;
+  SmallVector<ModelPace::Lead> leads;
+  std::optional<ModelRecord> credited;
+  {
+    QueryFreeTimer timer(cpu.credit, cpu);
+    times = frozenTimes(simulated, events.events.size());
+    result.credits =
+        stallCredits(events, times, findStalls(events, times, machine), prices,
+                     machine, options.runs, options.sections);
+    if (!result.credits.credits.empty()) {
+      // Each credit lets its chain's reader start ahead of the chain by the
+      // credit. The chain keeps its whole time on its links, as a run's
+      // chunks do, so collectives queued behind it are not moved.
+      for (const StallCredit &credit : result.credits.credits)
+        leads.push_back({credit.stall.op, credit.chainEnd, credit.credit});
+      // Both models are plain, without memory passes. Where a link's
+      // transfer can fill the memory channel (memoryRho at or above
+      // options.model.memoryRho), the kernels' memory floor and the
+      // transfers' traffic slow a run, so the credit is optimistic there.
+      // Should credited times stray far from judged rollouts on such
+      // machines, take both models through MemoryPasses in step, as
+      // estimateChunks does.
+      double plain = criticalPathModel(events, machine).time;
+      ModelPace pace;
+      pace.leads = leads;
+      credited = criticalPathModel(events, machine, pace);
+      result.plainModel = plain;
+      result.creditedModel = credited->time;
+      result.time =
+          std::min(simulated.time, simulated.time - (plain - credited->time));
+    }
+  }
+  if (!detailed)
     return result;
 
-  // Each credit lets its chain's reader start ahead of the chain by the
-  // credit. The chain keeps its whole time on its links, as a run's chunks
-  // do, so collectives queued behind it are not moved.
-  SmallVector<ModelPace::Lead> leads;
-  for (const StallCredit &credit : result.credits.credits)
-    leads.push_back({credit.stall.op, credit.chainEnd, credit.credit});
-  // Both models are plain, without memory passes. Where a link's transfer can
-  // fill the memory channel (memoryRho at or above options.model.memoryRho),
-  // the kernels' memory floor and the transfers' traffic slow a run, so the
-  // credit is optimistic there. Should credited times stray far from judged
-  // rollouts on such machines, take both models through MemoryPasses in step,
-  // as estimateChunks does.
-  double plain = criticalPathModel(events, machine).time;
-  ModelPace pace;
-  pace.leads = leads;
-  double credited = criticalPathModel(events, machine, pace).time;
-  result.plainModel = plain;
-  result.creditedModel = credited;
-  result.time = std::min(simulated.time, simulated.time - (plain - credited));
+  CpuTimer timer(cpu.logging);
+  result.heldStallSeconds = heldStallSeconds(events, times, machine);
+  if (!credited)
+    return result;
+  for (const StallCredit &credit : result.credits.credits) {
+    double loss =
+        credit.credit - leadSaving(events, *credited, credit.stall.op);
+    if (loss > 1e-9 * simulated.time) {
+      ++result.lossyChains;
+      result.leadLoss += loss;
+    }
+  }
+  double share = std::max(0.0, 1 - memoryRho(machine));
+  for (ModelPace::Lead &lead : leads)
+    lead.seconds *= share;
+  ModelPace memoryPace;
+  memoryPace.leads = leads;
+  double memoryCredited = criticalPathModel(events, machine, memoryPace).time;
+  result.memoryTime = std::min(
+      simulated.time, simulated.time - (*result.plainModel - memoryCredited));
   return result;
 }
 
