@@ -107,7 +107,7 @@ module {
 // CHECK-NEXT:    %c = stablehlo.constant dense<-93> : tensor<185xi64>
 // CHECK-NEXT:    %cst_1 = stablehlo.constant dense<708422877652.48376> : tensor<185xf64>
 // CHECK-NEXT:    %c_2 = stablehlo.constant {enzymexla.non_negative = [#enzymexla.guaranteed<NOTGUARANTEED>]} dense<-91> : tensor<185xi64>
-// CHECK-NEXT:    %cst_3 = stablehlo.constant {enzymexla.no_nan = [#enzymexla.guaranteed<GUARANTEED>]} dense<5.000000e-01> : tensor<185xf64>
+// CHECK-NEXT:    %cst_3 = stablehlo.constant dense<5.000000e-01> : tensor<185xf64>
 // CHECK-NEXT:    %c_4 = stablehlo.constant {enzymexla.non_negative = [#enzymexla.guaranteed<NOTGUARANTEED>]} dense<-92> : tensor<185xi64>
 // CHECK-NEXT:    %0 = stablehlo.iota dim = 0 {enzymexla.non_negative = [#enzymexla.guaranteed<GUARANTEED>]} : tensor<185xi64>
 // CHECK-NEXT:    %1 = stablehlo.add %0, %c_4 {enzymexla.non_negative = [#enzymexla.guaranteed<NOTGUARANTEED>]} : tensor<185xi64>

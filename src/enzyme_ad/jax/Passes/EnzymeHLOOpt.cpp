@@ -28873,6 +28873,29 @@ struct NotSelectSimplify
   }
 };
 
+// Returns true if not(cmp(a, b, dir)) == cmp(a, b, negated dir) for all
+// inputs. This fails only for a FLOAT LT/LE/GT/GE comparison that contains a
+// NaN since comparisons with NaN are always false.
+static bool canNegateComparison(stablehlo::CompareOp cmp,
+                                bool allowOnFloatingPointMath,
+                                PatternRewriter &rewriter) {
+  auto lhsTy = cmp.getLhs().getType();
+  if (!isa<FloatType>(getElementTypeOrSelf(lhsTy)))
+    return true;
+
+  auto cmpType = cmp.getCompareType();
+  if (cmpType && (*cmpType == stablehlo::ComparisonType::TOTALORDER ||
+                  *cmpType == stablehlo::ComparisonType::WEAKORDER))
+    return true;
+
+  auto dir = cmp.getComparisonDirection();
+  if (dir == stablehlo::ComparisonDirection::EQ ||
+      dir == stablehlo::ComparisonDirection::NE)
+    return true;
+
+  return canApplyNoNanPattern(allowOnFloatingPointMath, lhsTy, cmp, rewriter);
+}
+
 struct NotCompare
     : public NoNanCheckedOpRewritePattern<stablehlo::NotOp, NotCompare> {
   using NoNanCheckedOpRewritePattern::NoNanCheckedOpRewritePattern;
@@ -28886,22 +28909,8 @@ struct NotCompare
     if (!llvm::hasSingleElement(cmp->getUsers()))
       return failure();
 
-    auto dir = cmp.getComparisonDirection();
-    auto elemTy = getElementTypeOrSelf(cmp.getLhs().getType());
-    if (isa<FloatType>(elemTy)) {
-      auto cmpType = cmp.getCompareType();
-      bool totalOrder =
-          cmpType && *cmpType == stablehlo::ComparisonType::TOTALORDER;
-      bool weakOrder =
-          cmpType && *cmpType == stablehlo::ComparisonType::WEAKORDER;
-      if (!totalOrder && !weakOrder &&
-          dir != stablehlo::ComparisonDirection::EQ &&
-          dir != stablehlo::ComparisonDirection::NE &&
-          !allowOnFloatingPointMath &&
-          !(guaranteedNoNanResult(cmp.getLhs(), rewriter) &&
-            guaranteedNoNanResult(cmp.getRhs(), rewriter)))
-        return failure();
-    }
+    if (!canNegateComparison(cmp, allowOnFloatingPointMath, rewriter))
+      return failure();
 
     rewriter.replaceOpWithNewOp<stablehlo::CompareOp>(
         op, cmp.getLhs(), cmp.getRhs(),
@@ -28933,21 +28942,12 @@ struct CommonCompareExpressionRewrite
                  : *t;
     };
 
-    auto dir = op.getComparisonDirection();
+    if (!canNegateComparison(op, allowOnFloatingPointMath, rewriter))
+      return failure();
+
     bool isFloat = isa<FloatType>(getElementTypeOrSelf(lhs.getType()));
     auto opCmpType = floatCmpType(op);
-    if (isFloat) {
-      if (opCmpType != stablehlo::ComparisonType::TOTALORDER &&
-          opCmpType != stablehlo::ComparisonType::WEAKORDER &&
-          dir != stablehlo::ComparisonDirection::EQ &&
-          dir != stablehlo::ComparisonDirection::NE &&
-          !allowOnFloatingPointMath &&
-          !(guaranteedNoNanResult(lhs, rewriter) &&
-            guaranteedNoNanResult(rhs, rewriter)))
-        return failure();
-    }
-
-    auto negDir = negatedComparisonDirection(dir);
+    auto negDir = negatedComparisonDirection(op.getComparisonDirection());
 
     // Check for equivalent users for the value with the fewest other users to
     // check. For ease here we simplify just checking if not constant (since

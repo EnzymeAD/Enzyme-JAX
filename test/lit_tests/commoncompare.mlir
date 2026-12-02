@@ -14,7 +14,7 @@ func.func @main(%arg0: tensor<f32>, %arg1: tensor<f32>, %arg2: tensor<f32>, %arg
 }
 
 // NAN:  func.func @main(%arg0: tensor<f32>, %arg1: tensor<f32>, %arg2: tensor<f32>, %arg3: tensor<f32>) -> (tensor<f32>, tensor<f32>) {
-// NAN-NEXT:    %0 = stablehlo.compare LT, %arg0, %arg2 : (tensor<f32>, tensor<f32>) -> tensor<i1>
+// NAN-NEXT:    %0 = stablehlo.compare LT, %arg0, %arg2 {enzymexla.no_nan = [#enzymexla.guaranteed<NOTGUARANTEED>]} : (tensor<f32>, tensor<f32>) -> tensor<i1>
 // NAN-NEXT:    %1 = stablehlo.select %0, %arg3, %arg1 : tensor<i1>, tensor<f32>
 // NAN-NEXT:    %2 = stablehlo.maximum %arg0, %arg2 : tensor<f32>
 // NAN-NEXT:    return %1, %2 : tensor<f32>, tensor<f32>
@@ -65,11 +65,17 @@ func.func @mixed(%arg0: tensor<f32>, %arg1: tensor<f32>) -> (tensor<i1>, tensor<
   return %0, %1 : tensor<i1>, tensor<i1>
 }
 
-// CHECK:  func.func @mixed(%arg0: tensor<f32>, %arg1: tensor<f32>) -> (tensor<i1>, tensor<i1>) {
-// CHECK-NEXT:    %0 = stablehlo.compare GE, %arg0, %arg1 : (tensor<f32>, tensor<f32>) -> tensor<i1>
-// CHECK-NEXT:    %1 = stablehlo.compare LT, %arg0, %arg1, TOTALORDER : (tensor<f32>, tensor<f32>) -> tensor<i1>
-// CHECK-NEXT:    return %0, %1 : tensor<i1>, tensor<i1>
-// CHECK-NEXT:  }
+// NAN:  func.func @mixed(%arg0: tensor<f32>, %arg1: tensor<f32>) -> (tensor<i1>, tensor<i1>) {
+// NAN-NEXT:    %0 = stablehlo.compare GE, %arg0, %arg1 {enzymexla.no_nan = [#enzymexla.guaranteed<NOTGUARANTEED>]} : (tensor<f32>, tensor<f32>) -> tensor<i1>
+// NAN-NEXT:    %1 = stablehlo.compare LT, %arg0, %arg1, TOTALORDER : (tensor<f32>, tensor<f32>) -> tensor<i1>
+// NAN-NEXT:    return %0, %1 : tensor<i1>, tensor<i1>
+// NAN-NEXT:  }
+
+// NONAN:  func.func @mixed(%arg0: tensor<f32>, %arg1: tensor<f32>) -> (tensor<i1>, tensor<i1>) {
+// NONAN-NEXT:    %0 = stablehlo.compare GE, %arg0, %arg1 : (tensor<f32>, tensor<f32>) -> tensor<i1>
+// NONAN-NEXT:    %1 = stablehlo.compare LT, %arg0, %arg1, TOTALORDER : (tensor<f32>, tensor<f32>) -> tensor<i1>
+// NONAN-NEXT:    return %0, %1 : tensor<i1>, tensor<i1>
+// NONAN-NEXT:  }
 
 func.func @explicit_float(%arg0: tensor<f32>, %arg1: tensor<f32>) -> (tensor<i1>, tensor<i1>) {
   %0 = stablehlo.compare  EQ, %arg0, %arg1 : (tensor<f32>, tensor<f32>) -> tensor<i1>
@@ -118,7 +124,7 @@ func.func @nonan_operands(%arg0: tensor<i32>, %arg1: tensor<i32>) -> (tensor<i1>
 // NAN:  func.func @nonan_operands(%arg0: tensor<i32>, %arg1: tensor<i32>) -> (tensor<i1>, tensor<i1>) {
 // NAN-NEXT:    %0 = stablehlo.convert %arg0 {enzymexla.no_nan = [#enzymexla.guaranteed<GUARANTEED>]} : (tensor<i32>) -> tensor<f32>
 // NAN-NEXT:    %1 = stablehlo.convert %arg1 {enzymexla.no_nan = [#enzymexla.guaranteed<GUARANTEED>]} : (tensor<i32>) -> tensor<f32>
-// NAN-NEXT:    %2 = stablehlo.compare GE, %0, %1 : (tensor<f32>, tensor<f32>) -> tensor<i1>
+// NAN-NEXT:    %2 = stablehlo.compare GE, %0, %1 {enzymexla.no_nan = [#enzymexla.guaranteed<GUARANTEED>]} : (tensor<f32>, tensor<f32>) -> tensor<i1>
 // NAN-NEXT:    %3 = stablehlo.not %2 : tensor<i1>
 // NAN-NEXT:    return %2, %3 : tensor<i1>, tensor<i1>
 // NAN-NEXT:  }
