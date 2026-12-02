@@ -275,7 +275,8 @@ struct PrintSegmentPlansPass
     for (auto [index, tensor] : llvm::enumerate(plan.tensors))
       tensorIndex[tensor] = index;
     // Per tensor node, its readers other than relayouts, and per plan digit
-    // whether each can hold it.
+    // of a reader's role dimensions whether it can hold it; a reader can hold
+    // any other digit, a batch digit.
     struct Reader {
       unsigned term;
       DenseMap<PlanDigit, bool> canHold;
@@ -321,7 +322,9 @@ struct PrintSegmentPlansPass
            plan.digits.tensorAtoms.lookup(plan.tensors[tensor]))
         if (llvm::any_of(tensorReaders,
                          [&](const Reader &reader) {
-                           return reader.canHold.lookup(digit);
+                           auto found = reader.canHold.find(digit);
+                           return found == reader.canHold.end() ||
+                                  found->second;
                          }) &&
             llvm::any_of(tensorReaders, [&](const Reader &reader) {
               auto found = reader.canHold.find(digit);

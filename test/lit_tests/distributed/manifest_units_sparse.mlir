@@ -4,9 +4,10 @@
 // 16 on a 2x2 mesh, held on both mesh digits at both ends, and an add scan of
 // 16 held on a mesh of one two-way axis. At a budget of one unreplicated tile
 // (unit-budget-doublings=0) no plan holds a whole tensor on one device, so
-// each plan distributes its operator; the scan's plans keep its scanned
-// dimension cut, so it goes through a derivation whose combine reads two
-// terms. No plan or price is pinned.
+// each plan distributes its operator; the scan's first answer is expected to
+// keep its scanned dimension cut, going through a derivation whose combine
+// reads two terms, though nothing checks which plan it is. No plan or price is
+// pinned.
 
 // alone: each unit lowers to term kernels, solved here since nothing was
 // cached.

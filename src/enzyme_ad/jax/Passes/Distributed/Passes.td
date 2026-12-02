@@ -498,8 +498,8 @@ def RefinePartitioningSlotsPass
 def ManifestUnitsPass
     : Pass<"distributed-manifest-units", "::mlir::ModuleOp"> {
   let summary = "Replaces each derivation unit by its plan: one kernel per "
-                "term other than a relayout, one edge collective per run of "
-                "relayouts and one per end relayout that moves something.";
+                "term other than a relayout, one edge collective per "
+                "relayout and one per end relayout that moves something.";
   let description = [{
     For each distributed.DistributedKernel marked distributed.derivation_unit,
     reads the contract of its body op from the kernel's slots, takes its plan
@@ -514,8 +514,8 @@ def ManifestUnitsPass
       kernel, its result to the unit's output view. The unit's price for
       the term is this kernel's price, glue included
       (KernelCostQuery::priceUnitTerm);
-    - each run of consecutive relayouts becomes one edge collective between
-      the kernels around it, or nothing when its two layouts agree;
+    - each relayout becomes one edge collective between the kernels around
+      it, or nothing when its two layouts agree;
     - each end relayout that moves something (a free slice included) becomes
       an edge between the unit's own declaration and the first kernel's
       argument (enter) or the last kernel's result (leave).
@@ -555,7 +555,7 @@ def ManifestUnitsPass
       them reads the same stars here.
 
     Manifested kernels and edges carry distributed.derivation_term =
-    array<i64: unit, term>: a change edge's term is its first relayout's,
+    array<i64: unit, term>: a change edge's term is its relayout's,
     input end k's edge's the number of terms plus k, and output end r's the
     number of terms plus the number of operands plus r. Runs on
     bound IR (every factor physical or device-local), before

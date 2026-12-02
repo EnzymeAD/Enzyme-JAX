@@ -647,9 +647,6 @@ std::optional<std::string> getRelayoutRejection(const PlacedPlan &plan) {
   SmallVector<bool> isBoundary(plan.nodes.size(), false);
   for (const PlacedPlan::End &end : plan.ends)
     isBoundary[end.node] = true;
-  auto isRelayoutTerm = [&](size_t index) {
-    return isRelayout(plan.terms[index].term);
-  };
   for (auto [index, term] : llvm::enumerate(plan.terms)) {
     if (!isRelayout(term.term))
       continue;
@@ -670,9 +667,6 @@ std::optional<std::string> getRelayoutRejection(const PlacedPlan &plan) {
           return isRelayout(other.term) && other.nodes[1] == input;
         }))
       return reject("reads another relayout's output, whose edge it would "
-                    "meet");
-    if (isRelayoutTerm(plan.nodes[output].readers.front().first))
-      return reject("is read first by another relayout, whose edge it would "
                     "meet");
     if (plan.nodes[input].view != term.views[0])
       return reject("reads its input in another view than its input node's, "

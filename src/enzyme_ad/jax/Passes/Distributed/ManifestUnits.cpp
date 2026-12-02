@@ -1,5 +1,5 @@
 // Replaces each derivation unit by its plan in program form: one kernel per
-// term other than a relayout, one edge collective per run of relayouts and one
+// term other than a relayout, one edge collective per relayout and one
 // per end relayout that moves something.
 
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
@@ -159,10 +159,9 @@ bool matchesCachedEntry(MLIRContext *context, const MaterializedPlan &plan,
 // - A relayout becomes an edge collective from its input node's value, as the
 //   value's producer declares it, to the layout its output's readers declare;
 //   none when the relayout moves nothing, whose output is then its input's
-//   value. A run of relayouts, each reading the one before as its only
-//   reader, merges into one edge from the first one's input layout to the
-//   last one's output layout. A relayout keeps each dimension's extent, so its
-//   output view has the shape of its input view.
+//   value. Each relayout is its own edge, since no relayout reads another's
+//   output (getRelayoutRejection). A relayout keeps each dimension's extent,
+//   so its output view has the shape of its input view.
 // - Each end that moves something becomes an edge at the boundary view,
 //   between the unit's own declaration of the operand or result (its sharding
 //   over its slots) and the boundary node's.
@@ -170,7 +169,7 @@ bool matchesCachedEntry(MLIRContext *context, const MaterializedPlan &plan,
 // reader's slots are built before the edge.
 //
 // Each kernel and each edge's Await is tagged with the unit's ordinal and its
-// term's index (the first relayout's for an edge), so check-parts can line
+// term's index (its relayout's for an edge), so check-parts can line
 // them up with the unit's priced terms. Ends stand for no term: input end `k`
 // is tagged with the number of terms plus `k`, and output end `r` with the
 // number of terms plus the number of inputs plus `r`.
@@ -214,10 +213,12 @@ LogicalResult lowerPlan(DistributedKernelOp unit, int64_t ordinal,
   for (auto &[term, item] : unitChunkItems) {
     if (failed(verifyUnitChunkItem(unit, plan, term, item)))
       return failure();
-    assert(!(isRelayoutTerm(term) && term + 1 < (int64_t)numTerms &&
-             isRelayoutTerm(term + 1)) &&
-           "not yet implemented: a chunk on a relayout of a run of several, "
-           "which lowers to one edge (no rule emits such a run)");
+    assert((!isRelayoutTerm(term) ||
+            llvm::none_of(plan.nodes[plan.terms[term].nodes[1]].readers,
+                          [&](const std::pair<unsigned, unsigned> &reader) {
+                            return isRelayoutTerm(reader.first);
+                          })) &&
+           "each relayout is its own edge, which takes its chunk");
     chunks.emplace(term, std::move(item));
   }
 
@@ -296,7 +297,7 @@ LogicalResult lowerPlan(DistributedKernelOp unit, int64_t ordinal,
     declarations[end.node].reset();
   }
 
-  for (size_t index = 0; index < numTerms;) {
+  for (size_t index = 0; index < numTerms; ++index) {
     const PlacedPlan::Term &term = plan.terms[index];
     if (const std::optional<UnitTerm> &unitTerm = unitTerms[index]) {
       SmallVector<Value> operands =
@@ -312,35 +313,20 @@ LogicalResult lowerPlan(DistributedKernelOp unit, int64_t ordinal,
         values[term.nodes[position]] = kernel.getResult(result);
         declarations[term.nodes[position]] = declareResult(kernel, result);
       }
-      ++index;
       continue;
     }
 
-    // A run of relayouts, each the only reader of the one before, merges
-    // into one edge. No registered rule makes one, and a segment plan with
-    // one is refused (getRelayoutRejection).
-    size_t first = index;
-    size_t last = index;
-    auto readsOnly = [&](size_t next) {
-      ArrayRef<std::pair<unsigned, unsigned>> readers =
-          plan.nodes[plan.terms[last].nodes[1]].readers;
-      return readers.size() == 1 && readers.front().first == next;
-    };
-    while (last + 1 < numTerms && isRelayoutTerm(last + 1) &&
-           readsOnly(last + 1))
-      ++last;
-    unsigned input = plan.terms[first].nodes[0];
-    unsigned output = plan.terms[last].nodes[1];
-    index = last + 1;
-    if (sameTensorAssignment(plan.terms[first].assignment.inputs.front(),
-                             plan.terms[last].assignment.outputs.front())) {
+    unsigned input = term.nodes[0];
+    unsigned output = term.nodes[1];
+    if (sameTensorAssignment(term.assignment.inputs.front(),
+                             term.assignment.outputs.front())) {
       values[output] = values[input];
       declarations[output] = declarations[input];
       continue;
     }
     DistributedAwait moved = buildEdgeFrom(input, declareForReader(output));
-    tag(moved, first);
-    passChunk(moved, first);
+    tag(moved, index);
+    passChunk(moved, index);
     values[output] = moved.getValue();
   }
 

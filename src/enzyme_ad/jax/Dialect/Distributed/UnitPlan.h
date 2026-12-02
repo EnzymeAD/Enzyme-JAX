@@ -188,8 +188,8 @@ PlacedPlan placeChain(const MaterializedPlan &plan);
 // of these is refused as not yet implemented, and no registered rule makes
 // one:
 // - a relayout next to another edge: one reading or writing a boundary
-//   tensor, whose end may be an edge, or one reading or read first by another
-//   relayout. Two edges back to back need an anchor between them that
+//   tensor, whose end may be an edge, or one reading another relayout's
+//   output. Two edges back to back need an anchor between them that
 //   declares the tensor's layout, and two relayouts merged into one edge
 //   would cost other than the two relayouts the segment pricer prices;
 // - a relayout reading its input in another view than its input node's (two

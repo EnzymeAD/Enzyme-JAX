@@ -106,9 +106,9 @@ assignGeneralTerm(const GeneralPlan &plan, GrammarTermOp term,
 // digits: per tensor position, inputs then outputs, its role dimensions, then
 // one dimension per batch digit it carries (in its own digit order on an
 // input, and on an output in the order its inputs carry them, so that a batch
-// digit is at the same place on both sides). A digit's place (dimension, index) in a view
-// is its place in the tensor's assignment, so a view names each digit of the
-// assignment by its plan digit, whatever the holdings.
+// digit is at the same place on both sides). A digit's place (dimension, index)
+// in a view is its place in the tensor's assignment, so a view names each digit
+// of the assignment by its plan digit, whatever the holdings.
 SmallVector<PlanView> getGeneralTermViews(const GeneralPlan &plan,
                                           GrammarTermOp term);
 
