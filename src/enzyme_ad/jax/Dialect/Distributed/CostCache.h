@@ -183,11 +183,12 @@ public:
       // A relayout's collective plan (CollectiveEntry::steps); null for
       // other terms and for a relayout that moves nothing.
       std::shared_ptr<const std::vector<PrimitiveStep>> steps;
-      // What the term waits on, set for a sparse plan, whose derivation may
-      // read several operands or branch; empty for a term that reads nothing.
-      // Either every term of a plan has reads or none does. None for a
-      // chain: each term reads the one before it, the first the unit's
-      // operand.
+      // What the term reads, set for a sparse plan, whose derivation may
+      // read several operands or branch: one read per term input, in input
+      // order, so a producer that feeds two inputs is listed twice; an end
+      // relayout reads its one tensor. Either every term of a plan has reads
+      // or none does. None for a chain: each term reads the one before it,
+      // the first the unit's operand.
       std::optional<std::vector<Read>> reads;
       // The pieces of a kind term's kernel, glue included, as the per-device
       // lowering emits them (KernelCost::pieces). Their latencies sum to

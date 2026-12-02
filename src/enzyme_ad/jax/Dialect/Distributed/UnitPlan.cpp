@@ -660,6 +660,9 @@ std::optional<std::string> getRelayoutRejection(const PlacedPlan &plan) {
     };
     unsigned input = term.nodes[0];
     unsigned output = term.nodes[1];
+    // Two edges back to back. No current rule puts a relayout next to an end
+    // or another relayout; lowering one needs an anchor between the edges,
+    // or, for a run, a price of the merged edge from the segment pricer.
     if (isBoundary[input] || isBoundary[output])
       return reject("reads or writes a boundary tensor, whose end's edge it "
                     "would meet");
@@ -671,9 +674,6 @@ std::optional<std::string> getRelayoutRejection(const PlacedPlan &plan) {
     if (isRelayoutTerm(plan.nodes[output].readers.front().first))
       return reject("is read first by another relayout, whose edge it would "
                     "meet");
-    if (index + 1 < plan.terms.size() && isRelayoutTerm(index + 1))
-      return reject("is followed by another relayout, which check-parts "
-                    "can't tell from one edge of a run");
     if (plan.nodes[input].view != term.views[0])
       return reject("reads its input in another view than its input node's, "
                     "which needs a kernel holding only glue");

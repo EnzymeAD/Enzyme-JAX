@@ -316,8 +316,9 @@ LogicalResult lowerPlan(DistributedKernelOp unit, int64_t ordinal,
       continue;
     }
 
-    // No registered rule emits two relayouts in a row today; a run of them
-    // merges into one edge.
+    // A run of relayouts, each the only reader of the one before, merges
+    // into one edge. No registered rule makes one, and a segment plan with
+    // one is refused (getRelayoutRejection).
     size_t first = index;
     size_t last = index;
     auto readsOnly = [&](size_t next) {

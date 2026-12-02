@@ -190,10 +190,8 @@ PlacedPlan placeChain(const MaterializedPlan &plan);
 // - a relayout next to another edge: one reading or writing a boundary
 //   tensor, whose end may be an edge, or one reading or read first by another
 //   relayout. Two edges back to back need an anchor between them that
-//   declares the tensor's layout;
-// - a relayout right after another in IR order: a sparse entry lists its
-//   relayouts in order without what each reads, so check-parts couldn't tell
-//   two edges from a run lowerPlan merges into one;
+//   declares the tensor's layout, and two relayouts merged into one edge
+//   would cost other than the two relayouts the segment pricer prices;
 // - a relayout reading its input in another view than its input node's (two
 //   relayouts reading one tensor in different views): an edge carries no
 //   glue, so it needs a kernel holding only glue.

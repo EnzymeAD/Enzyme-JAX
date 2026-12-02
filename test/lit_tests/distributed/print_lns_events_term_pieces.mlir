@@ -131,18 +131,23 @@ module {
 
 // -----
 
-// sparse_pieces: under a sparse plan, a communicating term's permute waits only on its run piece, and, alone, the events take its price.
-// A stencil of 16 on 2 devices whose sparse plan holds the stencil term. Its
-// mesh's axis is slow, 1 MB/s, so that one halo permute costs less than
-// gathering the data to make the stencil local:
-// - a run piece slicing the device's first and last slabs, and the permute
-//   carrying both, which waits only on that run;
-// - the work that reads no received slab, a piece of its own;
+// sparse_pieces: under a sparse plan, a communicating term's pieces wait only on what they read, and, alone, the events take its price.
+// A stencil of 16 on 2 devices whose sparse plan holds the stencil term, its
+// data and filter made by two kernels. Its mesh's axis is slow, 1 MB/s, so
+// that one halo permute costs less than gathering the data to make the
+// stencil local:
+// - a run piece slicing the device's first and last slabs, which waits on
+//   the data's kernel alone, and the permute carrying both, which waits only
+//   on that run;
+// - the work that reads no received slab, a piece of its own, which waits on
+//   the filter's kernel alone;
 // - the run reading the permute.
-// SPARSE: {{.*}}:[[@LINE+6]]:1: remark: events{{$}}
-// SPARSE: event [[FIRST:[0-9]+]]: kernel step [[STEP:[0-9]+]] term [[TERM:[0-9]+]] piece 0
+// SPARSE: {{.*}}:[[@LINE+8]]:1: remark: events{{$}}
+// SPARSE-NEXT: event [[DATA:[0-9]+]]: kernel step {{[0-9]+}} seconds
+// SPARSE-NEXT: event [[FILTER:[0-9]+]]: kernel step {{[0-9]+}} seconds
+// SPARSE-NEXT: event [[FIRST:[0-9]+]]: kernel step [[STEP:[0-9]+]] term [[TERM:[0-9]+]] piece 0 {{.*}} inputs {{\[}}[[DATA]]{{\]}}
 // SPARSE-NEXT: event [[RECEIVED:[0-9]+]]: permute step [[STEP]] term [[TERM]] piece 1 chain 0 {{.*}} after [[FIRST]] carries
-// SPARSE-NEXT: event [[INDEPENDENT:[0-9]+]]: kernel step [[STEP]] term [[TERM]] piece 2
+// SPARSE-NEXT: event [[INDEPENDENT:[0-9]+]]: kernel step [[STEP]] term [[TERM]] piece 2 {{.*}} inputs {{\[}}[[FILTER]]{{\]}}
 // SPARSE-NEXT: kernel step [[STEP]] term [[TERM]] piece 3 {{.*}} inputs {{\[}}[[RECEIVED]] [[INDEPENDENT]] [[FIRST]]{{\]}}
 // SPARSE: remark: events match the sum of parts
 module {
@@ -298,8 +303,7 @@ module {
 // sparse_pieces' stencil of 16 on 2 devices outside any unit, its data and
 // filter made by two kernels: the run slicing the halo slabs waits on the
 // data's producer alone, and the work that reads no received slab on the
-// filter's alone. A unit's piece waits on both, since a sparse plan doesn't
-// say which input each read feeds.
+// filter's alone, as a sparse unit's pieces do (sparse_pieces).
 // CHECK-LABEL: remark: events{{$}}
 // CHECK-NEXT: event [[DATA:[0-9]+]]: kernel step {{[0-9]+}} seconds
 // CHECK-NEXT: event [[FILTER:[0-9]+]]: kernel step {{[0-9]+}} seconds

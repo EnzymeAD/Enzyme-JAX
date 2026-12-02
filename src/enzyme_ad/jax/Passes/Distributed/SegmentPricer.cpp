@@ -18,8 +18,8 @@ using Read = CostCache::UnitEntry::Read;
 
 // Per item of a plan of `skeleton`, in PricedPlan's order, what it reads:
 // - an input end, the unit's operand at its position;
-// - a term, the items producing its input tensor nodes: a term's output, or
-//   the input end of a boundary input;
+// - a term, per input in input order, the item producing that input's tensor
+//   node: a term's output, or the input end of a boundary input;
 // - an output end, the item producing its boundary tensor.
 // They depend on the derivation alone, not on the layouts.
 std::vector<std::vector<Read>> itemReads(const Skeleton &skeleton) {
@@ -51,11 +51,8 @@ std::vector<std::vector<Read>> itemReads(const Skeleton &skeleton) {
   };
   for (GrammarTermOp term : plan.terms) {
     std::vector<Read> &termReads = reads.emplace_back();
-    for (Value input : term.getInputs()) {
-      Read read = producerOf(input.getDefiningOp());
-      if (!llvm::is_contained(termReads, read))
-        termReads.push_back(read);
-    }
+    for (Value input : term.getInputs())
+      termReads.push_back(producerOf(input.getDefiningOp()));
   }
   for (const SegmentGraph::End &end : graph.ends)
     if (end.isOutput)

@@ -417,10 +417,9 @@ private:
   //   sum.
   //
   // A unit term's pieces name its kernel's operands as their term inputs. A
-  // sparse plan's term records its reads without saying which input each
-  // feeds, so a unit passes the same events for every term input; a chain's
-  // term has one. A term kernel's operands each wait on their own producer,
-  // so a piece waits only on the operands it reads.
+  // sparse plan's term records one read per input, and a term kernel's
+  // operands each have their own producer, so either way a piece waits only
+  // on the inputs it reads; a fixed plan's term has one input.
   SmallVector<SmallVector<unsigned>>
   addTermPieces(unsigned step, std::optional<unsigned> term,
                 const CostCache::UnitEntry::Cut &cut,
@@ -548,8 +547,10 @@ private:
     return std::nullopt;
   }
 
-  // The events of `unit`'s terms, each waiting on what its reads name: the
-  // output events of an operand's producer result or of an earlier term.
+  // The events of `unit`'s terms, each input of a term waiting on what its
+  // read names: the output events of an operand's producer result or of an
+  // earlier term. A term's pieces wait per input (addTermPieces); a term of
+  // one event waits on all its inputs.
   // Returns, per result of the kernel, the events of the output end of the
   // op result it yields: a sparse plan's last terms are its output ends, one
   // per op result in result order (lns::PricedPlan), which no term reads. So
@@ -565,38 +566,39 @@ private:
     llvm::BitVector isRead(unit.terms.size());
     for (auto [term, entry] : llvm::enumerate(unit.terms)) {
       assert(entry.reads && "a plan's terms all name their reads, or none");
-      SmallVector<unsigned> waits;
-      auto waitOn = [&](ArrayRef<unsigned> events) {
-        for (unsigned event : events)
-          if (!llvm::is_contained(waits, event))
-            waits.push_back(event);
-      };
+      // Per input, the events it waits on.
+      SmallVector<SmallVector<unsigned>> inputWaits;
       for (const CostCache::UnitEntry::Read &read : *entry.reads) {
         if (read.kind == CostCache::UnitEntry::Read::Kind::Term) {
           assert(read.index < term && "a term reads earlier terms");
-          waitOn(termOutputs[read.index]);
+          inputWaits.push_back(termOutputs[read.index]);
           isRead.set(read.index);
           continue;
         }
         unsigned operand =
             cast<BlockArgument>(op->getOperand(read.index)).getArgNumber();
         const Producer &producer = step.inputs[step.operandInputs[operand]];
-        if (!producer.isProgramInput())
-          waitOn(outputs[*producer.step][producer.result]);
+        inputWaits.push_back(producer.isProgramInput()
+                                 ? SmallVector<unsigned>()
+                                 : outputs[*producer.step][producer.result]);
       }
       if (isRelayout(entry.kind)) {
+        assert(inputWaits.size() == 1 && "a relayout reads one tensor");
         termOutputs.push_back(
-            addChain(index, term, entry.steps, std::move(waits)));
+            addChain(index, term, entry.steps, inputWaits.front()));
         continue;
       }
       if (hasPieceEvents(entry.pieces)) {
-        termOutputs.push_back(joinEvents(addTermPieces(
-            index, term, *entry.pieces,
-            [&](unsigned) -> ArrayRef<unsigned> { return waits; })));
+        termOutputs.push_back(
+            joinEvents(addTermPieces(index, term, *entry.pieces,
+                                     [&](unsigned input) -> ArrayRef<unsigned> {
+                                       return inputWaits[input];
+                                     })));
         continue;
       }
       termOutputs.push_back({addEvent(
-          index, term, KernelEvent{entry.latency, bytes, std::move(waits)})});
+          index, term,
+          KernelEvent{entry.latency, bytes, joinEvents(inputWaits)})});
     }
     unsigned numResults = op->getNumResults();
     assert(numResults <= termOutputs.size() &&

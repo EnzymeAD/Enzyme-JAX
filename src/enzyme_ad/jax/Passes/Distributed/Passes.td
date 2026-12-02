@@ -2949,13 +2949,19 @@ def PrintSegmentPlansPass
         end output <p> = tensor <n>: segment <s> contract [<cell> ...]
         tie [<t> ...]
         lineage [d<id> ...]
+        fan-out tensor <n>: terms [<t> ...] disagree on [d<id> ...]
 
     Terms and tensor nodes are numbered as distributed-print-general-plans
     numbers them. A `star` line lists a star that joins several plan digits,
     one entry per tensor of its segment (`-` where it has none); an end's
     `contract` lists, per mask digit, the contract digit it holds there as
     `<dimension>.<digit>`, or `-`; `lineage` lists each lineage class of
-    several digits.
+    several digits. A `fan-out` line names a tensor node read by several
+    terms other than relayouts whose base cases disagree on some of its
+    digits: one reader can hold the digit's dimension, another reads it
+    whole. The node has one holding, so where a rule wants its readers to
+    differ it puts a relayout on the stricter read; the line shows a fan-out
+    with no such break.
 
     With `plan` (`<derivation>|<layout>;...`, formatSegmentPlan's form), the
     remark goes on:

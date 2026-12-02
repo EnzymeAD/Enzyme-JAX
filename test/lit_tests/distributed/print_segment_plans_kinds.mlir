@@ -18,6 +18,8 @@
 // SORT-NEXT: handoff term 2: segment 0 -> segment 1
 // SORT-NEXT: end input 0 = tensor 0: segment 0
 // SORT-NEXT: end output 0 = tensor 4: segment 1
+// Each tensor has one reader, so there is no fan-out.
+// SORT-NOT: fan-out
 
 // The affine scan of 16 through block: the blocks' totals relay out to the
 // exclusive scan's segment and its result relays back, so two segments are
@@ -31,6 +33,11 @@
 // SCAN-NEXT: handoff term 4: segment 1 -> segment 0
 // SCAN-NEXT: end input 0 = tensor 0: segment 0
 // SCAN-NEXT: end output 0 = tensor 6: segment 0
+// The blocks (tensor 1) are read by the totals' scan (term 1), which reads
+// the digits within a block whole, and by the combine (term 5), which can
+// hold them, with no relayout on either read: the fan-out lint names them.
+// SCAN: fan-out tensor 1: terms [1 5] disagree on [d{{[0-9]+.*}}]
+// SCAN-NOT: fan-out
 // The combine's two inputs, the blocks (tensor 1) and the relayed exclusive
 // totals (tensor 5), carry the blocks' top digit as one star, so a layout
 // holding it holds both alike.
@@ -47,6 +54,8 @@
 // STENCIL: end input 0 = tensor 0: segment 0
 // STENCIL-NEXT: end input 1 = tensor 1: segment 0
 // STENCIL-NEXT: end output 0 = tensor 3: segment 0
+// Both blocks read the data and the kernel alike, so no fan-out disagrees.
+// STENCIL-NOT: fan-out
 
 distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
 func.func @sort_relayout_is_the_handoff(%a: tensor<8xf32>) -> tensor<8xf32> {

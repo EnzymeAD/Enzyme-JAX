@@ -858,10 +858,7 @@ describeSparseUnitMismatch(const KernelPart &leaf,
     std::string name = "term " + std::to_string(index) + " (" + term.kind + ")";
     if (isRelayoutTerm(term)) {
       // The edge stands for this relayout alone: a segment plan puts no
-      // relayout right after another (getRelayoutRejection).
-      assert(!(index + 1 < numPlanTerms &&
-               isRelayoutTerm(terms[numInputEnds + index + 1])) &&
-             "a sparse plan's relayout run has one relayout");
+      // relayout next to another edge (getRelayoutRejection).
       checkEdge(name, term, index);
       continue;
     }

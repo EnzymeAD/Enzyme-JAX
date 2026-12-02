@@ -141,6 +141,7 @@ struct PrintSegmentPlansPass
     std::string text;
     llvm::raw_string_ostream remark(text);
     describeGraph(remark, *unit, *skeleton);
+    describeFanOut(remark, *skeleton);
     if (!plan.empty()) {
       FailureOr<SegmentPlan> parsed =
           parseSegmentPlan(plan, &*skeleton, emitError);
@@ -255,6 +256,88 @@ struct PrintSegmentPlansPass
       llvm::interleave(
           found->second, remark,
           [&](PlanDigit digit) { remark << "d" << digit; }, " ");
+      remark << "]";
+    }
+  }
+
+  // `fan-out tensor ...`: per tensor node that two terms other than relayouts
+  // read, the plan digits their base cases disagree on, one reader able to
+  // hold the digit's dimension and another reading it whole. The node has one
+  // holding, so both readers take the stricter: a rule that wants them to
+  // differ puts a relayout on the stricter read, and a line here shows a
+  // fan-out with no such break. A role dimension can be held when every
+  // operator axis it maps to is base-shardable; a batch digit can be held by
+  // every reader.
+  void describeFanOut(raw_ostream &remark, const Skeleton &skeleton) {
+    const GeneralPlan &plan = skeleton.plan;
+    const GrammarRegistry &registry = getGrammarRegistry(&getContext());
+    DenseMap<Operation *, unsigned> tensorIndex;
+    for (auto [index, tensor] : llvm::enumerate(plan.tensors))
+      tensorIndex[tensor] = index;
+    // Per tensor node, its readers other than relayouts, and per plan digit
+    // whether each can hold it.
+    struct Reader {
+      unsigned term;
+      DenseMap<PlanDigit, bool> canHold;
+    };
+    SmallVector<SmallVector<Reader>> readers(plan.tensors.size());
+    for (auto [index, planTerm] : llvm::enumerate(plan.terms)) {
+      GrammarTermOp term = planTerm;
+      if (isRelayout(term.getKind()))
+        continue;
+      OperatorAxesAttr roles = term.getRoles();
+      BaseSignature signature =
+          registry.lookup(term.getKind())
+              ->getBaseSignature(roles, term.getParamsAttr());
+      const auto &roleDims = plan.digits.roleDims.find(term)->second;
+      for (auto [position, input] : llvm::enumerate(term.getInputs())) {
+        // A term reading the tensor at several inputs is one reader, which
+        // can hold a digit only where every one of those reads can.
+        SmallVector<Reader> &tensorReaders =
+            readers[tensorIndex.lookup(input.getDefiningOp())];
+        if (tensorReaders.empty() || tensorReaders.back().term != index)
+          tensorReaders.push_back(Reader{static_cast<unsigned>(index), {}});
+        Reader &reader = tensorReaders.back();
+        for (auto [dimension, mapping] :
+             llvm::enumerate(roles.getMappings(/*isResult=*/false)[position]
+                                 .getDimMappings())) {
+          bool canHold =
+              llvm::all_of(mapping.getFactorIndices(), [&](int64_t axis) {
+                return signature.axes[axis].isBaseShardable();
+              });
+          for (PlanDigit digit : roleDims[position][dimension]) {
+            auto [found, inserted] = reader.canHold.try_emplace(digit, canHold);
+            if (!inserted)
+              found->second &= canHold;
+          }
+        }
+      }
+    }
+    for (auto [tensor, tensorReaders] : llvm::enumerate(readers)) {
+      if (tensorReaders.size() < 2)
+        continue;
+      SmallVector<PlanDigit> disagreed;
+      for (PlanDigit digit :
+           plan.digits.tensorAtoms.lookup(plan.tensors[tensor]))
+        if (llvm::any_of(tensorReaders,
+                         [&](const Reader &reader) {
+                           return reader.canHold.lookup(digit);
+                         }) &&
+            llvm::any_of(tensorReaders, [&](const Reader &reader) {
+              auto found = reader.canHold.find(digit);
+              return found != reader.canHold.end() && !found->second;
+            }))
+          disagreed.push_back(digit);
+      if (disagreed.empty())
+        continue;
+      remark << "\n  fan-out tensor " << tensor << ": terms "
+             << formatIndices(llvm::map_range(
+                    tensorReaders,
+                    [](const Reader &reader) { return reader.term; }))
+             << " disagree on [";
+      llvm::interleave(
+          disagreed, remark, [&](PlanDigit digit) { remark << "d" << digit; },
+          " ");
       remark << "]";
     }
   }
