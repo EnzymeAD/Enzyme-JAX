@@ -46,6 +46,7 @@ Activity commActivity(const CommEvent &comm, const Machine &machine) {
   Activity activity;
   activity.latency = comm.latency;
   activity.supplier = comm.supplier;
+  activity.issueAfter = comm.issueAfter;
   double largestVolume = 0;
   for (auto [axis, volume] : llvm::enumerate(comm.volume)) {
     if (volume == 0)
@@ -157,6 +158,7 @@ public:
     heldBehind.assign(count, std::nullopt);
     previousKernel.assign(count, std::nullopt);
     done.assign(count, false);
+    gatesLeft.assign(count, 0);
     latencyEnd.assign(count, 0);
     left.assign(count, 0);
     memoryRate.assign(count, 0);
@@ -185,9 +187,17 @@ public:
           left[index] > 0)
         memoryRate[index] =
             machine.eventMemoryFactor * largestVolume / left[index];
-      if (comm.supplier)
-        dependents[*comm.supplier].push_back(index);
-      else
+      assert(
+          (!comm.issueAfter || (*comm.issueAfter < index &&
+                                std::holds_alternative<KernelEvent>(
+                                    events.events[*comm.issueAfter].body))) &&
+          "an issue point is an earlier kernel event");
+      for (std::optional<unsigned> releaser : {comm.supplier, comm.issueAfter})
+        if (releaser) {
+          dependents[*releaser].push_back(index);
+          ++gatesLeft[index];
+        }
+      if (gatesLeft[index] == 0)
         gate.release(index, 0, links[index]);
     }
   }
@@ -230,7 +240,8 @@ private:
     ++doneCount;
     gate.leave(links[index]);
     for (unsigned dependent : dependents[index])
-      gate.release(dependent, t, links[dependent]);
+      if (--gatesLeft[dependent] == 0)
+        gate.release(dependent, t, links[dependent]);
   }
 
   bool kernelFinished() const {
@@ -388,8 +399,11 @@ private:
   // kernels while it moves.
   SmallVector<double> latencyEnd, left, memoryRate;
   SmallVector<SmallVector<unsigned>> links;
-  // Per event, the communication events it supplies.
+  // Per event, the communication events it supplies or is the issue point
+  // of, and per communication event, how many of its supplier and issue
+  // point have not finished.
   SmallVector<SmallVector<unsigned>> dependents;
+  SmallVector<unsigned> gatesLeft;
   // The kernel events in order, the next to start and the one running.
   SmallVector<unsigned> kernels;
   size_t nextKernel = 0;
@@ -463,9 +477,16 @@ ModelRecord criticalPathModel(const EventList &events, const Machine &machine,
           reach(input);
     } else if (timing.heldBehind[index]) {
       reach(*timing.heldBehind[index]);
-    } else if (std::optional<unsigned> supplier =
-                   std::get<CommEvent>(event.body).supplier) {
-      reach(*supplier);
+    } else {
+      // What released it: its supplier, or its issue point if that finished
+      // later.
+      const CommEvent &comm = std::get<CommEvent>(event.body);
+      std::optional<unsigned> releaser = comm.supplier;
+      if (comm.issueAfter && (!releaser || model.finish[*comm.issueAfter] >
+                                               model.finish[*releaser]))
+        releaser = comm.issueAfter;
+      if (releaser)
+        reach(*releaser);
     }
   }
   for (unsigned index = 0; index < count; ++index)

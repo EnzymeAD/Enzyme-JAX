@@ -2596,13 +2596,16 @@ def TestLnsSimulationPass
       link <name> <capacity> [in-flight <n>]
       op <name> seconds <s> [uses <channel>:<bytes>,...] [after <name>,...]
       event <name> [latency <l>] uses <channel>:<bytes>,... [after <name>]
+          [issue <name>]
 
     Capacities are in bytes per ns, seconds and latencies in ns. A `channel`
     is shared by its users; a `link` serves events under the in-flight rule
     (LnsSimulation.h), at most `n` in flight (no limit without the clause),
     and operators can't use it. Operators run in statement order; `after`
     names earlier activities: what an operator waits on, or an event's one
-    supplier. A malformed timeline, or a simulation the guard stops, is an
+    supplier. `issue` names an earlier operator, the event's issue point: it
+    is released once both its supplier and that operator have finished. A
+    malformed timeline, or a simulation the guard stops, is an
     error on the module. The program is left unchanged.
   }];
 }
@@ -2744,6 +2747,35 @@ def TestChunkRunsPass
            "With `model`, also judge the estimate's runs by simulating them "
            "in rounds (lns::judge)">,
   ];
+}
+
+def TestLnsSchedulePass
+    : Pass<"distributed-test-lns-schedule", "::mlir::ModuleOp"> {
+  let summary = "Test pass: times a synthetic event list with the plan "
+                "search's critical-path model and rollout, and reports the "
+                "times as remarks.";
+  let description = [{
+    Reads an event list and a machine from the module's
+    `distributed.test_events` string attribute, in
+    distributed-test-chunk-runs' grammar, where an event may also take
+
+      issue <op>
+
+    naming an earlier op, its issue point (lns::CommEvent::issueAfter): the
+    event is released once both its supplier and that op have finished.
+    Times the list with lns::criticalPathModel and lns::rollout and reports,
+    each as a remark on the module:
+
+      events @<module name>                          (for a named module)
+      model <time> rollout <time>
+      model critical [<event> ...] rollout critical [<event> ...]
+      <event>: model <start> <finish> rollout <start> <finish>
+
+    with each timing's critical path in list order, and a line per event in
+    list order. A communication event starts when it is admitted. A malformed
+    list or a rollout the guard stops is an error on the module. The program
+    is left unchanged.
+  }];
 }
 
 def PrintSegmentPlansPass

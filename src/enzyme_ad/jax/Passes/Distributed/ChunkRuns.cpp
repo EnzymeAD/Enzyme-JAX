@@ -1857,6 +1857,12 @@ RunPlan planRuns(const EventList &events, const FrozenTimes &times,
 ExpandedList expand(const EventList &events, ArrayRef<ChunkRun> runs,
                     ChunkPrices &prices, const Machine &machine) {
   assert(!events.infeasible && "runs are expanded on a feasible list");
+  assert(llvm::none_of(events.events,
+                       [](const Event &event) {
+                         const auto *comm = std::get_if<CommEvent>(&event.body);
+                         return comm && comm->issueAfter;
+                       }) &&
+         "not yet implemented: expanding a list with issue points");
   SmallVector<SmallVector<unsigned>> readers = readersOf(events);
   RunLayout layout(events, runs, readers, prices);
   layout.build(0, events.events.size());

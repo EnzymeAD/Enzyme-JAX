@@ -10,9 +10,10 @@
 //   ending its latency) and are worked out afresh at each moment.
 // - Operators run one at a time in timeline order; an operator starts once the
 //   one before it and everything it waits on have finished. Events run in the
-//   background: an event is released when its supplier has finished, or at
-//   time 0 if it has none. Once admitted (below) it starts: it waits out its
-//   latency using nothing, then moves its bytes.
+//   background: an event is released once its supplier and its issue point
+//   (an operator it is held behind, if any) have finished, or at time 0 if it
+//   has neither. Once admitted (below) it starts: it waits out its latency
+//   using nothing, then moves its bytes.
 // - The in-flight rule, on links (channels marked as such, one per physical
 //   axis in the rollout):
 //   - a link holds at most its count of events in flight (admitted and not
@@ -83,8 +84,13 @@ struct Activity {
   llvm::SmallVector<Use> uses;
   /// Activities an operator waits on before it starts (its inputs).
   llvm::SmallVector<unsigned> waitsOn;
-  /// The activity an event waits on before it starts; none releases it at 0.
+  /// The activity an event waits on before it starts. An event with neither
+  /// a supplier nor an issue point is released at 0.
   std::optional<unsigned> supplier;
+  /// The event's issue point: an operator it is also held behind, so it is
+  /// released only once both have finished. It comes before the event in
+  /// statement order, as a supplier does.
+  std::optional<unsigned> issueAfter;
 };
 
 /// How a channel serves the activities using it.
@@ -96,8 +102,8 @@ struct Service {
   std::optional<unsigned> inFlight;
 };
 
-/// Activities refer to each other by index. A supplier and everything an
-/// operator waits on come before it in `activities`.
+/// Activities refer to each other by index. A supplier, an issue point and
+/// everything an operator waits on come before it in `activities`.
 struct Timeline {
   /// Bytes per ns, per channel.
   llvm::SmallVector<double> capacity;
@@ -178,7 +184,8 @@ struct SimResult {
   /// Lost time goes, at each moment:
   /// - while the operator waits on inputs, equally to each input not done,
   ///   each followed to the event it really waits on: from an event not yet
-  ///   released back to its supplier, and from an event queued for a place,
+  ///   released back to its supplier (its issue point, an earlier operator,
+  ///   has finished), and from an event queued for a place,
   ///   or past its latency but not served, to the event holding the link it
   ///   waits for;
   /// - while a full channel holds it below its alone rate, to the running
@@ -190,7 +197,8 @@ struct SimResult {
   /// Per activity, whether it is on the critical path: from the last
   /// operator back through the events each operator last waited on (or the
   /// operator before it, if it never waited), and from each event to the
-  /// event it last waited behind for a link, or else to its supplier.
+  /// event it last waited behind for a link, or else to whichever of its
+  /// supplier and issue point released it (the later to finish).
   llvm::SmallVector<bool> critical;
   /// Set when the guard stops the simulation; the times are then meaningless.
   std::optional<std::string> failure;

@@ -235,3 +235,27 @@ module attributes {distributed.test_timeline = "link x 100 in-flight 1; link y 1
 // CHECK: remark: e3: start 0 finish 9{{$}}
 module attributes {distributed.test_timeline = "link l 100; event e0 latency 5 uses l:100; event e1 latency 5 uses l:100; event e2 latency 5 uses l:100; event e3 latency 5 uses l:100; op o seconds 0 after e0,e1,e2,e3"} {
 }
+
+// -----
+
+// issue_point_releases_at_later_of_two: e's supplier p finishes at 10 but its
+// issue point q at 30, so e moves 30..40 rather than 10..20, and r waits 10 on
+// it. The critical path runs from e back to q, which released it.
+// CHECK-LABEL: remark: time 45{{$}}
+// CHECK: remark: e: start 30 finish 40{{$}}
+// CHECK: remark: r: start 40 finish 45 delay 10{{$}}
+// CHECK: remark: critical [p q e r]{{$}}
+module attributes {distributed.test_timeline = "link l 10 in-flight 2; op p seconds 10; op q seconds 20; event e uses l:100 after p issue q; op r seconds 5 after e"} {
+}
+
+// -----
+
+// issue_point_before_supplier_changes_nothing: q finishes at 10, before e's
+// supplier p at 30, so e is released at 30 as without an issue point, and the
+// critical path runs from e back to p.
+// CHECK-LABEL: remark: time 45{{$}}
+// CHECK: remark: e: start 30 finish 40{{$}}
+// CHECK: remark: r: start 40 finish 45 delay 10{{$}}
+// CHECK: remark: critical [q p e r]{{$}}
+module attributes {distributed.test_timeline = "link l 10 in-flight 2; op q seconds 10; op p seconds 20; event e uses l:100 after p issue q; op r seconds 5 after e"} {
+}

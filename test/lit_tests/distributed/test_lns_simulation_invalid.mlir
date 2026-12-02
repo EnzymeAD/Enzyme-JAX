@@ -196,3 +196,17 @@ module attributes {distributed.test_timeline = "link l 100 in-flight"} {
 // expected-error @below {{operator 'o' uses link 'l'; only events use links}}
 module attributes {distributed.test_timeline = "link l 100; op o seconds 1 uses l:10"} {
 }
+
+// -----
+
+// issue_not_an_operator: an event's issue point is an earlier operator.
+// expected-error @below {{event 'e' is issued after 'd', which is not an earlier operator}}
+module attributes {distributed.test_timeline = "link l 100; event d uses l:10; event e uses l:10 issue d"} {
+}
+
+// -----
+
+// issue_on_operator: only events take an issue point.
+// expected-error @below {{unknown keyword 'issue' in 'r'}}
+module attributes {distributed.test_timeline = "op o seconds 1; op r seconds 1 issue o"} {
+}

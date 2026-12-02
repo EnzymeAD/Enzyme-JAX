@@ -112,11 +112,11 @@ struct ModelRecord {
 // each event taking its time alone (aloneSeconds) once it runs:
 //  - a kernel event starts once the kernel event before it and every event it
 //    reads have finished;
-//  - a communication event is released once its supplier has finished, or at
-//    0 for a program input, and admitted as in the rollout (FlightGate). Past
-//    its latency it moves only while it holds every link it uses: at each
-//    moment, in admission order, an event past its latency takes its links if
-//    none is taken yet.
+//  - a communication event is released once its supplier and its issue point
+//    (CommEvent::issueAfter) have finished, or at 0 if it has neither, and
+//    admitted as in the rollout (FlightGate). Past its latency it moves only
+//    while it holds every link it uses: at each moment, in admission order,
+//    an event past its latency takes its links if none is taken yet.
 // Against the rollout:
 //  - the model equals it wherever memory never fills while activities share
 //    it and no event moves on several links, since there the rollout's links,
@@ -129,7 +129,8 @@ struct ModelRecord {
 //  - from a kernel event to the kernel before it and to each input that
 //    finished at its start, unless it started at 0;
 //  - from a communication event to the event it last waited behind for a
-//    link, if it ever waited, else to its supplier.
+//    link, if it ever waited, else to what released it: its supplier, or its
+//    issue point if that finished later.
 ModelRecord criticalPathModel(const EventList &events, const Machine &machine);
 
 // Adjustments to criticalPathModel's times, per event of the list it times.

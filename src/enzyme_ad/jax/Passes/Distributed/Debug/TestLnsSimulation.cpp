@@ -124,7 +124,7 @@ private:
     for (; !clauses.empty(); clauses = clauses.drop_front(2)) {
       StringRef keyword = clauses[0];
       if (keyword != "uses" && keyword != "after" &&
-          (activity.isOperator || keyword != "latency"))
+          (activity.isOperator || (keyword != "latency" && keyword != "issue")))
         return fail("unknown keyword '" + keyword + "' in '" + name + "'");
       if (!seenKeywords.insert(keyword).second)
         return fail("'" + keyword + "' appears twice in '" + name + "'");
@@ -139,6 +139,9 @@ private:
           return fail("event '" + name + "' has negative latency");
       } else if (keyword == "uses") {
         if (failed(parseUses(name, activity.isOperator, value, activity.uses)))
+          return failure();
+      } else if (keyword == "issue") {
+        if (failed(parseIssue(name, value, activity)))
           return failure();
       } else if (failed(parseAfter(name, value, activity))) {
         return failure();
@@ -194,6 +197,18 @@ private:
       else
         activity.supplier = earlier->second;
     }
+    return success();
+  }
+
+  /// An event's issue point: an earlier operator.
+  LogicalResult parseIssue(StringRef name, StringRef operatorName,
+                           lns::Activity &activity) {
+    auto earlier = activityIndex.find(operatorName);
+    if (earlier == activityIndex.end() ||
+        !timeline.activities[earlier->second].isOperator)
+      return fail("event '" + name + "' is issued after '" + operatorName +
+                  "', which is not an earlier operator");
+    activity.issueAfter = earlier->second;
     return success();
   }
 

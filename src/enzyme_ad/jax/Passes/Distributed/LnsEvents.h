@@ -126,6 +126,10 @@ struct CommEvent {
   // The event that supplies its data: the step before it in the chain, else
   // what the collective or term reads; none for a program input.
   std::optional<unsigned> supplier;
+  // The kernel event it is issued after, when a schedule holds it past its
+  // supplier: it is released once both have finished. An earlier event; none
+  // in boundEvents' lists.
+  std::optional<unsigned> issueAfter = {};
 };
 
 // The mesh digits of each atom's physical axis whose strides lie within the

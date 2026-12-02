@@ -177,6 +177,10 @@ public:
           links[index].push_back(use.channel);
       assert((!activity.isOperator || links[index].empty()) &&
              "operators use no link");
+      assert((!activity.issueAfter ||
+              (*activity.issueAfter < index &&
+               timeline.activities[*activity.issueAfter].isOperator)) &&
+             "an issue point is an earlier operator");
       if (activity.isOperator) {
         if (!operators.empty())
           previousOperator[index] = operators.back();
@@ -301,9 +305,9 @@ private:
         changed = true;
       }
       for (unsigned index : extractIf(pending, [&](unsigned index) {
-             std::optional<unsigned> supplier =
-                 timeline.activities[index].supplier;
-             return !supplier || isDone(*supplier);
+             const Activity &activity = timeline.activities[index];
+             return (!activity.supplier || isDone(*activity.supplier)) &&
+                    (!activity.issueAfter || isDone(*activity.issueAfter));
            })) {
         state[index] = State::Queued;
         gate.release(index, t, links[index]);
@@ -409,7 +413,11 @@ private:
     while (true) {
       if (state[input] == State::Pending) {
         assert(timeline.activities[input].supplier &&
-               "an event without a supplier is released at 0");
+               "an event without a supplier is released by its issue point, "
+               "which has run");
+        assert((!timeline.activities[input].issueAfter ||
+                isDone(*timeline.activities[input].issueAfter)) &&
+               "an event's issue point runs before the operators after it");
         input = *timeline.activities[input].supplier;
       } else if (std::optional<unsigned> holder = waitingBehind(input)) {
         input = *holder;
@@ -529,8 +537,8 @@ private:
   /// Marks the critical path back from the last operator: an operator to
   /// the events it last waited on, or to the operator before it if it never
   /// waited; an event to the event it last waited behind for a link, or else
-  /// to its supplier. An event without a supplier that never waited starts
-  /// at 0, so the path ends there.
+  /// to what released it (releasedBy). An event released at 0 that never
+  /// waited starts at 0, so the path ends there.
   void markCriticalPath() {
     if (operators.empty())
       return;
@@ -544,14 +552,25 @@ private:
       if (!activity.isOperator) {
         if (heldBehind[index])
           pendingMarks.push_back(*heldBehind[index]);
-        else if (activity.supplier)
-          pendingMarks.push_back(*activity.supplier);
+        else if (std::optional<unsigned> releaser = releasedBy(activity))
+          pendingMarks.push_back(*releaser);
       } else if (!lastCulprits[index].empty()) {
         llvm::append_range(pendingMarks, lastCulprits[index]);
       } else if (previousOperator[index]) {
         pendingMarks.push_back(*previousOperator[index]);
       }
     }
+  }
+
+  /// Of an event's supplier and issue point, the one that finished last,
+  /// whose finish released it; none for an event released at 0.
+  std::optional<unsigned> releasedBy(const Activity &activity) const {
+    if (!activity.supplier || !activity.issueAfter)
+      return activity.supplier ? activity.supplier : activity.issueAfter;
+    return result.finish[*activity.issueAfter] >
+                   result.finish[*activity.supplier]
+               ? activity.issueAfter
+               : activity.supplier;
   }
 
   void recordDelays() {

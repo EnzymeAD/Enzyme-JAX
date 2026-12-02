@@ -450,7 +450,9 @@ RunPlan planRuns(const EventList &events, const FrozenTimes &times,
 //   kernel item's last chunk or before a collective's first reader outside
 //   the run. Each passes its bytes over memory twice.
 // Readers of differently chunked items read the chunks covering theirs,
-// with no event for the regrouping. Sub-events carry no digits.
+// with no event for the regrouping. Sub-events carry no digits. `events`
+// has no issue points (CommEvent::issueAfter); expanding them is not
+// implemented.
 struct ExpandedList {
   EventList events;
   // Per event of `events`, what it is of the list expanded.
