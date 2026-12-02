@@ -5362,7 +5362,8 @@ struct ConvertPolygeistToLLVMPass
       });
     }
     if (StringRef(gpuTarget).starts_with("xla") || gpuTarget == "cpu") {
-      const char *toErase[] = {"cudaGetLastError", "cudaDeviceSynchronize"};
+      constexpr llvm::StringLiteral toErase[] = {
+          "cudaGetLastError", "cudaPeekAtLastError", "cudaDeviceSynchronize"};
       m->walk([=](LLVM::CallOp call) {
         if (auto callee = call.getCallee()) {
           for (auto e : toErase) {

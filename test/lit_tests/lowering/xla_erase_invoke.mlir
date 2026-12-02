@@ -6,6 +6,7 @@
 // declaration for the LLVM translator to trip over.
 module {
   llvm.func @cudaGetLastError() -> i32
+  llvm.func @cudaPeekAtLastError() -> i32
   llvm.func @cudaThreadSynchronize() -> i32
   llvm.func @__gxx_personality_v0(...) -> i32
   llvm.func @sync() attributes {personality = @__gxx_personality_v0} {
@@ -30,6 +31,10 @@ module {
     %one = llvm.mlir.constant(1 : i32) : i32
     llvm.return %one : i32
   }
+  llvm.func @peek() -> i32 {
+    %e = llvm.call @cudaPeekAtLastError() : () -> i32
+    llvm.return %e : i32
+  }
 }
 
 // An invoked cudaThreadSynchronize has no used result: it reduces to a plain
@@ -44,3 +49,8 @@ module {
 // CHECK: llvm.br ^[[FWD:.+]]{{$}}
 // CHECK: ^[[FWD]]:
 // CHECK: llvm.br ^{{.+}}(%[[Z]] : i32)
+
+// CHECK-LABEL: llvm.func @peek(
+// CHECK-NOT: cudaPeekAtLastError
+// CHECK: %[[ZP:.+]] = llvm.mlir.zero : i32
+// CHECK: llvm.return %[[ZP]] : i32
