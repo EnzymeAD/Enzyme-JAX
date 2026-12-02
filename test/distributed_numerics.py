@@ -46,6 +46,7 @@ from distributed_test_utils import (
     assert_all_close,
     build_export_pipeline_argv,
     build_reference_pipeline_argv,
+    device_rank_argument_index,
     export_shardy_module,
     exported_collective_kinds,
     run_exported,
@@ -263,6 +264,12 @@ MESHES = {
     "cheap_collectives": PHYSICAL_MESH_16_CHEAP_COLLECTIVES,
 }
 
+# Workloads also run with each device's rank read from an argument
+# (--distributed-rank-argument), one per emitter of stablehlo.partition_id in
+# their exports: Shardy's offset table for a sharded constant, and a base
+# case's decoding of the device's mesh coordinates.
+RANK_ARGUMENT_WORKLOADS = ("constant_sharded", "fft_1d_frozen")
+
 
 def named_shardings(specs):
     return tuple(NamedSharding(MESH, spec) for spec in specs)
@@ -270,6 +277,20 @@ def named_shardings(specs):
 
 def main_signature(text):
     return next(line for line in text.splitlines() if "func.func public @main" in line)
+
+
+def export_workload(workload):
+    """`workload` as Shardy-annotated StableHLO, its main declaring the
+    workload's layouts when it has them."""
+    avals = [jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in workload.arguments]
+    if workload.argument_specs is None:
+        return export_shardy_module(workload.fn, *avals)
+    return export_shardy_module(
+        workload.fn,
+        *avals,
+        in_shardings=named_shardings(workload.argument_specs),
+        out_shardings=named_shardings(workload.result_specs),
+    )
 
 
 def concrete_inputs(arguments, index_bound=0, seed=0):
@@ -721,24 +742,14 @@ class DistributedNumericsTest(parameterized.TestCase):
     )
     def test_matches_unsharded_reference(self, workload_name, mesh_name):
         workload = WORKLOADS[workload_name]
-        avals = [
-            jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in workload.arguments
-        ]
+        text = export_workload(workload)
         frozen = workload.argument_specs is not None
         if frozen:
-            text = export_shardy_module(
-                workload.fn,
-                *avals,
-                in_shardings=named_shardings(workload.argument_specs),
-                out_shardings=named_shardings(workload.result_specs),
-            )
             # Every declared layout reaches main, where the pipeline freezes it.
             self.assertEqual(
                 main_signature(text).count("sdy.sharding = "),
                 len(workload.argument_specs) + len(workload.result_specs),
             )
-        else:
-            text = export_shardy_module(workload.fn, *avals)
         dump_dir = os.environ.get("DISTRIBUTED_NUMERICS_DUMP_DIR")
 
         export = run_through_cli_pipeline(
@@ -764,6 +775,32 @@ class DistributedNumericsTest(parameterized.TestCase):
         assert_all_close(
             actual, expected, TOLERANCE, TOLERANCE, context=f"Exported {kinds}."
         )
+
+    @parameterized.named_parameters((name, name) for name in RANK_ARGUMENT_WORKLOADS)
+    def test_rank_argument_matches_reference(self, workload_name):
+        """The export with its partition_ids replaced by a rank argument, which
+        run_exported feeds, computes what the reference does."""
+        workload = WORKLOADS[workload_name]
+        text = export_workload(workload)
+        mesh = MESHES["default_costs"]
+        export = run_through_cli_pipeline(
+            text,
+            lambda path: build_export_pipeline_argv(path, rank_argument=True),
+            mesh,
+        )
+        self.assertIsNotNone(
+            device_rank_argument_index(export),
+            "the export reads no partition_id, so the case doesn't test the rank",
+        )
+        self.assertNotIn("stablehlo.partition_id", export)
+
+        inputs = concrete_inputs(workload.arguments, workload.index_bound)
+        expected = run_reference(
+            run_through_cli_pipeline(text, build_reference_pipeline_argv, mesh),
+            inputs,
+        )
+        actual = run_exported(export, inputs)
+        assert_all_close(actual, expected, TOLERANCE, TOLERANCE)
 
     @parameterized.named_parameters((name, name) for name in PLANNED_UNITS)
     def test_planned_unit_matches_reference(self, name):

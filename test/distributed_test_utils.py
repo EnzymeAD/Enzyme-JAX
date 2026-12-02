@@ -153,11 +153,16 @@ def search_pipeline_prefix(
 
 
 def build_export_pipeline_argv(
-    physical_mesh_config_path, whole_program=False, search_rollouts=None
+    physical_mesh_config_path,
+    whole_program=False,
+    search_rollouts=None,
+    rank_argument=False,
 ):
     """The search, then the winner's finalized lowering and its export as a
     global-shaped StableHLO entry that XLA compiles with SPMD partitioning.
-    The lowering takes DISTRIBUTED_LOWERING_OPTIONS (search_pipeline_prefix)."""
+    The lowering takes DISTRIBUTED_LOWERING_OPTIONS (search_pipeline_prefix).
+    With `rank_argument`, the export reads each device's rank from an argument
+    instead of stablehlo.partition_id (see run_exported)."""
     lowering_options = os.environ.get("DISTRIBUTED_LOWERING_OPTIONS", "").split()
     lowering = "--distributed-search-lowering-pipeline"
     if lowering_options:
@@ -167,6 +172,7 @@ def build_export_pipeline_argv(
     ) + [
         lowering,
         "--distributed-to-stablehlo",
+        *(["--distributed-rank-argument"] if rank_argument else []),
     ]
 
 
@@ -260,7 +266,10 @@ def run_reference(reference_text, flat_inputs):
 def run_exported(export_text, flat_inputs, num_devices=NUM_DEVICES):
     """Compiles a distributed export with SPMD partitioning over
     `num_devices` CPU devices, places each global input with the sharding the
-    executable expects for it, and returns the global results."""
+    executable expects for it, and returns the global results.
+
+    An argument of @main marked distributed.device_rank is not one of
+    `flat_inputs`: it is fed iota(num_devices), so device i reads rank i."""
     devices = jax.devices("cpu")[:num_devices]
     assert len(devices) == num_devices, (
         f"need {num_devices} CPU devices, have {len(devices)}; set "
@@ -276,6 +285,11 @@ def run_exported(export_text, flat_inputs, num_devices=NUM_DEVICES):
     # The export carries mhlo.sharding attributes, which GSPMD reads.
     options.executable_build_options.use_shardy_partitioner = False
     executable = devices[0].client.compile_and_load(export_text, device_list, options)
+
+    flat_inputs = list(flat_inputs)
+    rank_index = device_rank_argument_index(export_text)
+    if rank_index is not None:
+        flat_inputs.insert(rank_index, np.arange(num_devices, dtype=np.uint32))
 
     def sharding(proto):
         return GSPMDSharding(tuple(devices), xla_client.HloSharding.from_proto(proto))
@@ -300,18 +314,34 @@ def run_exported(export_text, flat_inputs, num_devices=NUM_DEVICES):
     ]
 
 
+def _find_main(module):
+    return next(
+        op
+        for op in module.body.operations
+        if "sym_name" in op.attributes
+        and ir.StringAttr(op.attributes["sym_name"]).value == "main"
+    )
+
+
 def _main_result_shapes(export_text):
     """The global result shapes of the export's @main."""
     with mlir.make_ir_context():
-        module = ir.Module.parse(export_text)
-        main = next(
-            op
-            for op in module.body.operations
-            if "sym_name" in op.attributes
-            and ir.StringAttr(op.attributes["sym_name"]).value == "main"
-        )
+        main = _find_main(ir.Module.parse(export_text))
         signature = ir.FunctionType(ir.TypeAttr(main.attributes["function_type"]).value)
         return [tuple(ir.RankedTensorType(t).shape) for t in signature.results]
+
+
+def device_rank_argument_index(export_text):
+    """The index of @main's argument marked distributed.device_rank, which
+    distributed-rank-argument adds, or None."""
+    with mlir.make_ir_context():
+        main = _find_main(ir.Module.parse(export_text))
+        if "arg_attrs" not in main.attributes:
+            return None
+        for index, attrs in enumerate(ir.ArrayAttr(main.attributes["arg_attrs"])):
+            if "distributed.device_rank" in ir.DictAttr(attrs):
+                return index
+        return None
 
 
 def exported_collective_kinds(export_text):
