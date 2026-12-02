@@ -53,6 +53,7 @@ struct TestLnsSchedulePass
     options.window = window;
     options.fillThreshold = fillThreshold;
     options.feedbackPasses = feedbackPasses;
+    options.steps = parser.steps;
     options.tileBytes = parser.outputBytes;
     if (parser.machine.capacity)
       options.capacity = double(*parser.machine.capacity);

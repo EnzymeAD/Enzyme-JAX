@@ -64,7 +64,9 @@ private:
         unsigned callee = instances.size();
         instances.push_back({call, instance});
         calls[{instance, call}] = callee;
+        ++callBorders;
         walkBody(cast<DistributedFunctionOp>(call.resolveCallable()), callee);
+        ++callBorders;
       }
     }
   }
@@ -72,6 +74,7 @@ private:
   void addStep(Step::Kind kind, Operation *op, unsigned instance,
                ValueRange operands) {
     Step step{kind, op, instance, {}, {}};
+    step.callBorders = callBorders;
     for (Value operand : operands) {
       Producer producer = producerOf(operand, instance);
       auto found = llvm::find(step.inputs, producer);
@@ -123,6 +126,8 @@ private:
   }
 
   SmallVector<Instance> instances;
+  // The call borders passed so far (Step::callBorders).
+  unsigned callBorders = 0;
   // (call instance, kernel or collective) to its step index.
   llvm::DenseMap<std::pair<unsigned, Operation *>, unsigned> steps;
   // (caller instance, call) to the instance it opened.

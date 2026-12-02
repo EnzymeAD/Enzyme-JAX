@@ -117,6 +117,8 @@ LogicalResult EventListParser::parseEvent(ArrayRef<StringRef> tokens) {
   SmallVector<lns::CarriedDigit> refusedDigits;
   double output = 0, heldBytes = 0;
   unsigned section = 0;
+  // Default steps lie past any a test writes, so each stays alone.
+  unsigned step = (1u << 30) + events.events.size();
   llvm::StringSet<> seen;
   ArrayRef<StringRef> clauses = tokens.drop_front(2);
   for (; !clauses.empty(); clauses = clauses.drop_front(2)) {
@@ -125,6 +127,7 @@ LogicalResult EventListParser::parseEvent(ArrayRef<StringRef> tokens) {
                  keyword == "carries" ||
                  (isKernel && (keyword == "seconds" || keyword == "bytes" ||
                                keyword == "chunk" || keyword == "section" ||
+                               (issuePoints && keyword == "step") ||
                                keyword == "refused")) ||
                  (!isKernel && (keyword == "uses" || keyword == "latency" ||
                                 (issuePoints && keyword == "issue")));
@@ -138,7 +141,8 @@ LogicalResult EventListParser::parseEvent(ArrayRef<StringRef> tokens) {
     double number = 0;
     bool numeric = keyword != "after" && keyword != "carries" &&
                    keyword != "uses" && keyword != "section" &&
-                   keyword != "refused" && keyword != "issue";
+                   keyword != "refused" && keyword != "issue" &&
+                   keyword != "step";
     if (numeric && failed(parseNumber(value, number)))
       return failure();
     if (keyword == "seconds") {
@@ -153,6 +157,9 @@ LogicalResult EventListParser::parseEvent(ArrayRef<StringRef> tokens) {
       heldBytes = number;
     } else if (keyword == "latency") {
       comm.latency = std::llround(number);
+    } else if (keyword == "step") {
+      if (value.getAsInteger(10, step))
+        return fail("'" + value + "' is not a step number");
     } else if (keyword == "section") {
       if (value.getAsInteger(10, section))
         return fail("'" + value + "' is not a section number");
@@ -195,6 +202,7 @@ LogicalResult EventListParser::parseEvent(ArrayRef<StringRef> tokens) {
   outputBytes.push_back(output);
   held.push_back(heldBytes);
   sections.push_back(section);
+  steps.push_back(step);
   return success();
 }
 

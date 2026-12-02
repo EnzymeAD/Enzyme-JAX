@@ -80,12 +80,19 @@ struct ScheduleOptions {
   // holds a kernel back.
   llvm::ArrayRef<double> tileBytes;
   std::optional<double> capacity;
-  // Per event, its call instance (ProgramOrder::Step::call); empty when all
-  // events are in one. No kernel runs in the place of a kernel of another
-  // instance, or of one before a call it would pass over, and a chain is held
-  // only when its readers are in its instance and is issued only after a
-  // kernel of it, so nothing the schedule decides crosses a call's border.
-  llvm::ArrayRef<unsigned> instances;
+  // Per event, its segment (scheduleGrouping); empty when all events are in
+  // one.
+  // A segment's kernels lie between the same two call borders, so no kernel
+  // runs in the place of a kernel of another segment, a chain is held only
+  // when its readers are in its segment, and it is issued only after a kernel
+  // of it: nothing the schedule decides crosses a call.
+  llvm::ArrayRef<unsigned> segments;
+  // Per event, the step it is part of (Event::step); empty when each event
+  // is its own. A step's kernel events become one kernel op in the IR, at the
+  // place of the first of them to run, so a kernel event runs in another's
+  // place only once every input its step reads from outside has finished,
+  // and a held chain is never issued after an event of a step that reads it.
+  llvm::ArrayRef<unsigned> steps;
 };
 
 // A chain R3 held, by its head (the event whose supplier is a kernel event or
@@ -152,6 +159,19 @@ struct OrderMoves {
   unsigned pairsBroken = 0;
 };
 OrderMoves orderMoves(const EventList &events, llvm::ArrayRef<unsigned> order);
+
+// Per event of `events`, bound from `order`, its segment and its step
+// (ScheduleOptions::segments and ::steps). A segment's events lie between
+// the same two borders: every DistributedCallOp is one where it opens and
+// one where it returns, also one whose callee runs no kernel, and so is a
+// kernel step with no kernel event (a unit of relayouts alone, or of none),
+// which the IR keeps in its place.
+struct ScheduleGrouping {
+  llvm::SmallVector<unsigned> segments;
+  llvm::SmallVector<unsigned> steps;
+};
+ScheduleGrouping scheduleGrouping(const ProgramOrder &order,
+                                  const EventList &events);
 
 // The order `schedule` of `events`, bound from `order`, gives each function
 // body, to write into the IR (applyBodyOrder). A body has one order, so a

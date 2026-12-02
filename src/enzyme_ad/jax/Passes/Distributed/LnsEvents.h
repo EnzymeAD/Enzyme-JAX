@@ -65,6 +65,10 @@ struct ProgramOrder {
     // PreparedProgram::edges, of the module the order was built from; 0 for
     // the `end` step.
     unsigned part = 0;
+    // The call borders the walk had passed before the step: each
+    // DistributedCallOp is one where it opens and one where it returns, also
+    // one whose callee has no step, so steps on either side of a call differ.
+    unsigned callBorders = 0;
   };
 
   // In device order. The last step is `end`, which reads main's returned

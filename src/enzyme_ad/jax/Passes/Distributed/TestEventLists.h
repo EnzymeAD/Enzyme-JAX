@@ -40,6 +40,9 @@ public:
   SmallVector<SmallVector<lns::CarriedDigit>> refused;
   SmallVector<double> outputBytes, held;
   SmallVector<unsigned> sections;
+  // Per event, the step it is part of: its `step` (an op's, with issue
+  // points), else one of its own.
+  SmallVector<unsigned> steps;
 
 private:
   LogicalResult fail(const Twine &message);

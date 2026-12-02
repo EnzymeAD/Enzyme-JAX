@@ -2864,7 +2864,10 @@ def TestLnsSchedulePass
 
       issue <op>
 
-    naming an earlier op, its issue point (lns::CommEvent::issueAfter): the
+    and an op may also take `step <n>`, the step it is part of (by default
+    one of its own): ops sharing a step stand for one kernel op with several
+    events, as a unit's terms do. `issue` names an earlier op, an event's
+    issue point (lns::CommEvent::issueAfter): the
     event is released once both its supplier and that op have finished.
     Times the list with lns::criticalPathModel and lns::rollout and reports,
     each as a remark on the module:

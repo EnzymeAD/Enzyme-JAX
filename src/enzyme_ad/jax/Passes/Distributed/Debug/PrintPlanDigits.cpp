@@ -1099,9 +1099,7 @@ struct PrintPlanDigitsPass
     // printRollout reported why the plan doesn't run.
     if (record.infeasible)
       return success();
-    SmallVector<unsigned> instances;
-    for (const lns::Event &event : list.events)
-      instances.push_back(order.steps[event.step].call);
+    lns::ScheduleGrouping grouping = lns::scheduleGrouping(order, list);
     FailureOr<lns::MemoryAccount> account = lns::MemoryAccount::build(
         moduleOp, order, program, lns::stepAxes(order, program));
     if (failed(account))
@@ -1111,7 +1109,8 @@ struct PrintPlanDigitsPass
     options.window = scheduleWindow;
     options.fillThreshold = scheduleFillThreshold;
     options.feedbackPasses = scheduleFeedbackPasses;
-    options.instances = instances;
+    options.segments = grouping.segments;
+    options.steps = grouping.steps;
     // As in the search, the memory budget binds only under a capacity.
     // heldPeak counts no bytes every point holds, so neither does the budget:
     // the account's least point stands in for those bytes, at least main's

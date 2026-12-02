@@ -34,13 +34,13 @@ func.func @sink_chain_in_order(%arg0: tensor<2x4xf32>, %arg1: tensor<2x8xf32>) -
 
 // -----
 
-// Glue on a collective's operand, and an op that also reads other values, stay where they are.
-// CHECK-LABEL: func.func @no_sink_operand_glue_or_mixed_reads
+// Glue on a collective's operand stays, and so does compute on a collective's result (an add).
+// CHECK-LABEL: func.func @no_sink_operand_glue_or_result_compute
 // CHECK: stablehlo.reshape %arg0
 // CHECK-NEXT: "stablehlo.all_gather"
 // CHECK-NEXT: stablehlo.add
 // CHECK-NEXT: stablehlo.exponential
-func.func @no_sink_operand_glue_or_mixed_reads(%arg0: tensor<4x2xf32>, %arg1: tensor<4x4xf32>) -> (tensor<4x4xf32>, tensor<4x4xf32>) {
+func.func @no_sink_operand_glue_or_result_compute(%arg0: tensor<4x2xf32>, %arg1: tensor<4x4xf32>) -> (tensor<4x4xf32>, tensor<4x4xf32>) {
   %0 = stablehlo.reshape %arg0 : (tensor<4x2xf32>) -> tensor<2x4xf32>
   %1 = "stablehlo.all_gather"(%0) {all_gather_dim = 0 : i64, replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>} : (tensor<2x4xf32>) -> tensor<4x4xf32>
   %2 = stablehlo.add %1, %arg1 : tensor<4x4xf32>

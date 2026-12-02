@@ -795,8 +795,13 @@ private:
     double capacity;
   };
   std::optional<PlanTiles> planTiles;
-  // The decisions of each binding scheduled and kept, by plan and binding.
-  std::map<std::pair<PlanId, Binding>, Schedule> schedules;
+  // The decisions of each binding scheduled and kept, by plan and binding,
+  // with the length of the list they were made for, checked on reuse.
+  struct KeptSchedule {
+    size_t events;
+    Schedule schedule;
+  };
+  std::map<std::pair<PlanId, Binding>, KeptSchedule> schedules;
   // Reads the members above, so it is declared last and destroyed first.
   std::unique_ptr<SearchChunks> chunks;
 };

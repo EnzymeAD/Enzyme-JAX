@@ -853,11 +853,10 @@ EventList Evaluator::inRolloutOrder(const Plan &plan,
 }
 
 Schedule Evaluator::scheduleOf(const Plan &plan, const EventList &events) {
-  SmallVector<unsigned> instances;
-  for (const Event &event : events.events)
-    instances.push_back(order.steps[event.step].call);
+  ScheduleGrouping grouping = scheduleGrouping(order, events);
   ScheduleOptions options;
-  options.instances = instances;
+  options.segments = grouping.segments;
+  options.steps = grouping.steps;
   // Under a capacity, the scheduler reads the account's tiles and the
   // capacity less the bytes held at the account's least point. Both depend on
   // the plan alone, so they are read once for the bindings of one plan.
@@ -895,8 +894,11 @@ FailureOr<WinnerSchedule> Evaluator::winnerSchedule(const Scored &scored,
     return failure();
   assert(!listed->infeasible && "only a feasible winner is ordered");
   auto found = schedules.find({planId(scored.plan), scored.binding});
+  assert((found == schedules.end() ||
+          found->second.events == listed->events.size()) &&
+         "a kept schedule is applied to the list it was made for");
   Schedule schedule = found != schedules.end()
-                          ? found->second
+                          ? found->second.schedule
                           : scheduleOf(scored.plan, *listed);
   WinnerSchedule result;
   result.order = bodyOrders(order, *listed, schedule);
@@ -927,8 +929,10 @@ EventList Evaluator::scheduled(const Plan &plan,
   // judging and for heuristics, and its schedule is the same each time.
   auto key = std::make_pair(planId(plan), Binding(binding));
   if (auto found = schedules.find(key); found != schedules.end()) {
+    assert(found->second.events == events.events.size() &&
+           "a kept schedule is applied to the list it was made for");
     ++scheduleCounts.reused;
-    return scheduledList(events, found->second).events;
+    return scheduledList(events, found->second.schedule).events;
   }
   Schedule schedule = scheduleOf(plan, events);
   OrderMoves moves = orderMoves(events, schedule.order);
@@ -941,7 +945,8 @@ EventList Evaluator::scheduled(const Plan &plan,
   if (keep) {
     // The passes' records are only counted, so only the decisions are kept.
     schedule.passes.clear();
-    schedules.emplace(std::move(key), std::move(schedule));
+    schedules.emplace(std::move(key),
+                      KeptSchedule{events.events.size(), std::move(schedule)});
   }
   return list;
 }

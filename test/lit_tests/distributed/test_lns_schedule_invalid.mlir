@@ -18,3 +18,10 @@ module attributes {distributed.test_events = "launch 1000; link x 1; event d use
 // expected-error @below {{unknown keyword 'issue' in 'r'}}
 module attributes {distributed.test_events = "launch 1000; link x 1; op o seconds 1; op r seconds 1 issue o"} {
 }
+
+// -----
+
+// A step is a number.
+// expected-error @below {{'seven' is not a step number}}
+module attributes {distributed.test_events = "launch 1000; link x 1; op o seconds 1 step seven"} {
+}

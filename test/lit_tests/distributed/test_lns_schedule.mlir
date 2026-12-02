@@ -168,3 +168,21 @@ module @bite_on_own_reader attributes {distributed.test_events = "launch 1000; l
 // CHECK-NOT: remark: hold
 module @tie_keeps_later_pass attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; link k 1 in-flight 2; event z uses k:157500 latency 0; op p seconds 10000; event g uses x:40000,y:40000 latency 0 after p; event w uses y:100000 latency 0 after p; op q seconds 1000; event u uses x:5000 latency 0 after q; op r seconds 1000 after u; op c seconds 100000 after r; op t seconds 1000 after g; op z2 seconds 1000 after w"} {
 }
+
+// -----
+
+// A kernel event fills a wait only once its whole step can follow what it reads: k1 consumes p but k2 of its step reads kp, so kp goes first.
+// CHECK-LABEL: events @filler_waits_for_its_whole_step
+// CHECK: chosen pass 0 order [p kp k1 k2 r]{{$}}
+module @filler_waits_for_its_whole_step attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; op p seconds 10000; event c uses x:50000 latency 1000 after p; op r seconds 10000 after c; op kp seconds 5000; op k1 seconds 5000 after p step 9; op k2 seconds 5000 after kp,k1 step 9"} {
+}
+
+// -----
+
+// A step reading a held chain doesn't start before the chain's issue: q's step also holds q2, a reader of g, so g goes at once rather than after r.
+// CHECK-LABEL: events @reading_step_waits_for_held_chain
+// CHECK: pass 0 model {{.*}} held 0 allowances [] bites []{{$}}
+// CHECK-NOT: hold g
+// CHECK: chosen pass 0 order [p q q2 t r s]{{$}}
+module @reading_step_waits_for_held_chain attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; op p seconds 10000; event g uses x:40000 latency 0 after p; op q seconds 1000 step 7; event u uses x:5000 latency 0 after q; op r seconds 10000 after u; op s seconds 100000 after r; op q2 seconds 1000 after g step 7; op t seconds 1000 after g"} {
+}

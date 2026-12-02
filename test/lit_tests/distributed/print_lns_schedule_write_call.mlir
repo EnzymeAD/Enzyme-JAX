@@ -1,10 +1,10 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e9], device_flops = 1.0e12, device_mem_bandwidth = 1.0e15}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true kernel-order=source" --cse --canonicalize --distributed-print-plan-digits="plan=2:1,4 binding=0 rollout=true schedule-rollout=true schedule-write=true" %s -o - 2>&1 | FileCheck %s
 
 // print_lns_schedule_write.mlir's program with a call between the
-// exponential and the large dot: the schedule still holds dot0's all-reduce,
-// but the large dot stays after the call, as no kernel passes over a call.
+// exponential and the large dot: the call is a border, so the large dot stays
+// after it, and dot0's all-reduce, read only past the call, is not held.
 // CHECK: moved 0 of 6
-// CHECK: holds [{{[0-9]+}} after {{[0-9]+}}: {{[0-9]+}}]
+// CHECK: holds []{{$}}
 // CHECK: stablehlo.exponential
 // CHECK: distributed.DistributedCall @callee
 // CHECK: tensor<1024x1024xf32>

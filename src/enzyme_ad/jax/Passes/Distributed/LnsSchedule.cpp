@@ -3,6 +3,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -153,6 +154,12 @@ public:
         for (unsigned input : std::get<KernelEvent>(event.body).inputs)
           if (!isKernel(events.events[input]))
             noteReader(chains[head[input]], index);
+    // What each step's kernel events read from outside the step.
+    for (unsigned kernel : kernels)
+      for (unsigned input :
+           std::get<KernelEvent>(events.events[kernel].body).inputs)
+        if (!isKernel(events.events[input]) || stepOf(input) != stepOf(kernel))
+          stepInputs[stepOf(kernel)].push_back(input);
     for (auto [index, event] : llvm::enumerate(events.events)) {
       if (isKernel(event) || head[index] != index)
         continue;
@@ -198,9 +205,12 @@ public:
     double slack = kInfinity;
     // Whether R3 may hold it at all.
     bool holdable = false;
-    // The call instance of its first event.
-    unsigned instance = 0;
-    bool readersInInstance = true;
+    // The segment of its first event, and whether its kernel readers are all
+    // in it.
+    unsigned segment = 0;
+    bool readersInSegment = true;
+    // The steps of its kernel readers.
+    llvm::SmallDenseSet<unsigned, 4> readerSteps;
     // Its events, rising.
     llvm::SmallVector<unsigned, 2> events;
   };
@@ -208,8 +218,11 @@ public:
   double secondsOf(unsigned kernel) const {
     return std::get<KernelEvent>(events.events[kernel].body).seconds;
   }
-  unsigned instanceOf(unsigned event) const {
-    return options.instances.empty() ? 0 : options.instances[event];
+  unsigned segmentOf(unsigned event) const {
+    return options.segments.empty() ? 0 : options.segments[event];
+  }
+  unsigned stepOf(unsigned event) const {
+    return options.steps.empty() ? event : options.steps[event];
   }
   bool sharesLink(const Chain &lhs, const Chain &rhs) const {
     return llvm::any_of(lhs.links, [&](unsigned link) {
@@ -231,6 +244,8 @@ public:
   // The heads of the chains on some link with a kernel supplier, by their
   // supplier's position.
   llvm::SmallVector<unsigned> bySupplier;
+  // Per step, the inputs its kernel events read from outside it.
+  llvm::DenseMap<unsigned, llvm::SmallVector<unsigned>> stepInputs;
   // R2's budget, with tiles: the larger of the capacity and list order's
   // peak, so that in the common case a schedule overflows no more than list
   // order does.
@@ -241,7 +256,7 @@ private:
     const CommEvent &comm = commOf(events.events[index]);
     chain.events.push_back(index);
     if (head[index] == index)
-      chain.instance = instanceOf(index);
+      chain.segment = segmentOf(index);
     chain.time += aloneSeconds(machine, events.events[index]);
     for (auto [axis, volume] : llvm::enumerate(comm.volume)) {
       unsigned link = machine.axisLink[axis];
@@ -251,10 +266,11 @@ private:
   }
 
   void noteReader(Chain &chain, unsigned reader) {
+    chain.readerSteps.insert(stepOf(reader));
     unsigned at = position[reader];
     if (!chain.firstReader || at < *chain.firstReader)
       chain.firstReader = at;
-    chain.readersInInstance &= instanceOf(reader) == chain.instance;
+    chain.readersInSegment &= segmentOf(reader) == chain.segment;
   }
 
   // Only an edge's chain is held (a unit's relayout and a term kernel's
@@ -263,7 +279,7 @@ private:
   bool isHoldable(unsigned index, const Chain &chain) const {
     const Event &event = events.events[index];
     return !event.term && !event.piece && !chain.links.empty() &&
-           chain.time > 0 && chain.firstReader && chain.readersInInstance &&
+           chain.time > 0 && chain.firstReader && chain.readersInSegment &&
            chain.slack >= chain.time;
   }
 };
@@ -290,7 +306,7 @@ public:
     if (front == facts.kernels.size())
       return std::nullopt;
     std::optional<unsigned> pick;
-    if (isReady(front, state))
+    if (isReady(front, state) && !readsHeld(facts.kernels[front]))
       pick = front;
     else
       pick = filler(state);
@@ -324,7 +340,11 @@ public:
     if (chainHead != event)
       return false;
     const ScheduleFacts::Chain &chain = facts.chains[event];
+    // A chain read by a step already started can't go after a later kernel.
     if (!chain.holdable || allowance[event] <= 0 ||
+        llvm::any_of(
+            chain.readerSteps,
+            [&](unsigned step) { return startedSteps.contains(step); }) ||
         nextNeed(event) >= chain.time) {
       releaseChain(event);
       return false;
@@ -338,16 +358,15 @@ public:
              const ModelState &state,
              SmallVectorImpl<unsigned> &issued) override {
     llvm::erase_if(holding, [&](unsigned chainHead) {
-      // A chain goes only after a kernel of its own call instance, so its
-      // issue point never crosses a call's border. Stuck, it goes after the
-      // last kernel run there; the rebuilt list then releases it at that
-      // kernel's finish, no later than the model did.
-      unsigned instance = facts.chains[chainHead].instance;
+      // A chain goes only after a kernel of its own segment, so its issue
+      // point never crosses a call's border, and never after an event of a
+      // step reading it, as the step's kernel op would then come before the
+      // chain it reads.
       if (!stuck && (!due(chainHead, state) ||
-                     (finished && facts.instanceOf(*finished) != instance)))
+                     (finished && !mayIssueAfter(chainHead, *finished))))
         return false;
       held[chainHead] = state.now - holdStart[chainHead];
-      issueAfter[chainHead] = stuck ? lastRunIn.lookup(instance) : finished;
+      issueAfter[chainHead] = stuck ? stuckIssuePoint(chainHead) : finished;
       releaseChain(chainHead);
       issued.push_back(chainHead);
       return true;
@@ -378,11 +397,53 @@ private:
     return held[chainHead] != kInfinity && held[chainHead] > 0;
   }
 
+  bool mayIssueAfter(unsigned chainHead, unsigned kernel) const {
+    const ScheduleFacts::Chain &chain = facts.chains[chainHead];
+    return facts.segmentOf(kernel) == chain.segment &&
+           !chain.readerSteps.contains(facts.stepOf(kernel));
+  }
+
+  // Where a chain issued with nothing else left to happen goes: after the
+  // last kernel run in its segment, if that ran after its supplier and may
+  // take it; else after its supplier, as list order has it. The rebuilt list
+  // then releases it no later than the model did.
+  std::optional<unsigned> stuckIssuePoint(unsigned chainHead) const {
+    std::optional<unsigned> last =
+        lastRunInSegment.lookup(facts.chains[chainHead].segment);
+    std::optional<unsigned> supplier =
+        commOf(facts.events.events[chainHead]).supplier;
+    if (!last || !mayIssueAfter(chainHead, *last) ||
+        (supplier && isKernel(facts.events.events[*supplier]) &&
+         runAt.lookup(*last) < runAt.lookup(*supplier)))
+      return supplier;
+    return last;
+  }
+
   void releaseChain(unsigned chainHead) {
     released[chainHead] = true;
     if (memory)
       for (unsigned event : facts.chains[chainHead].events)
         memory->release(event);
+  }
+
+  // Whether every input `kernel`'s step reads from outside has finished, so
+  // its kernel op, placed at the first of its events to run, follows all it
+  // reads.
+  bool stepReady(unsigned kernel, const ModelState &state) const {
+    if (startedSteps.contains(facts.stepOf(kernel)))
+      return true;
+    auto found = facts.stepInputs.find(facts.stepOf(kernel));
+    return found == facts.stepInputs.end() ||
+           llvm::all_of(found->second,
+                        [&](unsigned input) { return state.done[input]; });
+  }
+
+  // Whether `kernel`'s step reads a chain still held: the step's kernel op
+  // goes where its first event runs, so it must wait for the chain's issue.
+  bool readsHeld(unsigned kernel) const {
+    return llvm::any_of(holding, [&](unsigned chainHead) {
+      return facts.chains[chainHead].readerSteps.contains(facts.stepOf(kernel));
+    });
   }
 
   bool isReady(unsigned at, const ModelState &state) const {
@@ -408,11 +469,11 @@ private:
     std::tuple<double, bool, unsigned> best;
     for (unsigned at = front + 1; at < end; ++at) {
       unsigned kernel = facts.kernels[at];
-      // A kernel past a call's border, or past a call within this instance,
-      // stays on its side of it.
-      if (facts.instanceOf(kernel) != facts.instanceOf(waiting))
+      // A kernel past a call's border stays on its side of it.
+      if (facts.segmentOf(kernel) != facts.segmentOf(waiting))
         break;
-      if (started[at] || !isReady(at, state) ||
+      if (started[at] || !isReady(at, state) || !stepReady(kernel, state) ||
+          readsHeld(kernel) ||
           wait < options.fillThreshold * facts.secondsOf(kernel) ||
           (memory && memory->heldDuring(kernel) > *facts.budget * (1 + 1e-12)))
         continue;
@@ -455,7 +516,9 @@ private:
     unsigned kernel = facts.kernels[at];
     order.push_back(kernel);
     lastRun = kernel;
-    lastRunIn[facts.instanceOf(kernel)] = kernel;
+    lastRunInSegment[facts.segmentOf(kernel)] = kernel;
+    startedSteps.insert(facts.stepOf(kernel));
+    runAt[kernel] = order.size() - 1;
     if (memory)
       memory->run(kernel);
     if (at != front) {
@@ -511,7 +574,11 @@ private:
   bool due(unsigned chainHead, const ModelState &state) const {
     const ScheduleFacts::Chain &chain = facts.chains[chainHead];
     double slack = workBefore(*chain.firstReader) - chain.time;
-    return slack <= facts.options.holdMargin * chain.time ||
+    // The front waiting on the chain ends the hold.
+    bool frontReads =
+        front < facts.kernels.size() &&
+        chain.readerSteps.contains(facts.stepOf(facts.kernels[front]));
+    return frontReads || slack <= facts.options.holdMargin * chain.time ||
            state.now - holdStart[chainHead] >=
                allowance[chainHead] * (1 - 1e-12) ||
            nextNeed(chainHead) >= chain.time;
@@ -555,8 +622,12 @@ private:
   unsigned front = 0;
   llvm::SmallVector<unsigned> startedAhead;
   std::optional<unsigned> lastRun;
-  // Per call instance, the kernel event run last there.
-  llvm::DenseMap<unsigned, std::optional<unsigned>> lastRunIn;
+  // The steps some kernel event of which has started.
+  llvm::DenseSet<unsigned> startedSteps;
+  // Per kernel event run, its place in the run order.
+  llvm::DenseMap<unsigned, unsigned> runAt;
+  // Per segment, the kernel event run last there.
+  llvm::DenseMap<unsigned, std::optional<unsigned>> lastRunInSegment;
   // Per event, whether it was released (a held chain's head once issued),
   // and per head held, when its hold began.
   llvm::SmallVector<bool> released;
@@ -754,6 +825,44 @@ OrderMoves orderMoves(const EventList &events, llvm::ArrayRef<unsigned> order) {
       ++moves.pairsBroken;
   }
   return moves;
+}
+
+ScheduleGrouping scheduleGrouping(const ProgramOrder &order,
+                                  const EventList &events) {
+  llvm::DenseSet<unsigned> withKernelEvents;
+  for (const Event &event : events.events)
+    if (isKernel(event))
+      withKernelEvents.insert(event.step);
+  // Per step, the kernel steps before it with no kernel event, events or
+  // not: the IR keeps each in its place, so each is a border.
+  SmallVector<unsigned> bordersBefore;
+  unsigned borders = 0;
+  for (auto [index, step] : llvm::enumerate(order.steps)) {
+    bordersBefore.push_back(borders);
+    if (step.kind == ProgramOrder::Step::Kind::Kernel &&
+        !withKernelEvents.contains(index))
+      ++borders;
+  }
+  // An event starts a segment when a border lies between it and the event
+  // before, or when it enters or leaves the events of a border step.
+  ScheduleGrouping grouping;
+  unsigned segment = 0;
+  std::optional<std::tuple<unsigned, unsigned, std::optional<unsigned>>>
+      previous;
+  for (const Event &event : events.events) {
+    const ProgramOrder::Step &step = order.steps[event.step];
+    bool border = step.kind == ProgramOrder::Step::Kind::Kernel &&
+                  !withKernelEvents.contains(event.step);
+    std::tuple<unsigned, unsigned, std::optional<unsigned>> key = {
+        step.callBorders, bordersBefore[event.step],
+        border ? std::optional<unsigned>(event.step) : std::nullopt};
+    if (previous && key != *previous)
+      ++segment;
+    previous = key;
+    grouping.segments.push_back(segment);
+    grouping.steps.push_back(event.step);
+  }
+  return grouping;
 }
 
 std::vector<BodyOrder> bodyOrders(const ProgramOrder &order,
