@@ -47,6 +47,10 @@
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="binding-start=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_BINDING_START
 // UNKNOWN_BINDING_START: error: distributed-search-strategies: unknown binding-start 'sometimes' (known: assignment, first-fit)
 
+// An unknown rollout order.
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="rollout-order=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_ROLLOUT_ORDER
+// UNKNOWN_ROLLOUT_ORDER: error: distributed-search-strategies: unknown rollout-order 'sometimes' (known: list, greedy, greedy-walk)
+
 // An unknown memory screen.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="memory-screen=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_MEMORY_SCREEN
 // UNKNOWN_MEMORY_SCREEN: error: distributed-search-strategies: unknown memory-screen 'sometimes' (known: dominance, off)

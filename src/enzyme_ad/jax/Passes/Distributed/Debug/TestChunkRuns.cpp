@@ -52,7 +52,7 @@ struct TestChunkRunsPass
                          << formatNumber(stallCoverage);
       return signalPassFailure();
     }
-    EventListParser parser(module, /*issuePoints=*/false);
+    EventListParser parser(module, /*issuePoints=*/true);
     if (failed(parser.parse(text.getValue())))
       return signalPassFailure();
     const lns::EventList &events = parser.events;

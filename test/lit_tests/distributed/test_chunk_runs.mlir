@@ -512,3 +512,40 @@ module @stall_capped_by_own_chain_two_steps attributes {distributed.test_chunk_r
 // CHECK: queries 0{{$}}
 module @hidden_collective_not_stall attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 10000 carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op q seconds 80500 carries a@1x8; op o seconds 100000 after e,q carries a@1x8"} {
 }
+
+// -----
+
+// A schedule's held chain (an issue point on its head) had slack, so its stall is not served.
+// CHECK-LABEL: chunk runs @held_chain_not_a_stall
+// CHECK: time 192000{{$}}
+// CHECK-NOT: stall o
+// CHECK: queries 0{{$}}
+module @held_chain_not_a_stall attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 10000 carries a@1x8; op q seconds 1000; event e uses x:80000 latency 1000 after p issue q carries a@1x8; op o seconds 100000 after e carries a@1x8"} {
+}
+
+// -----
+
+// Expansion keeps a held chain's issue point: h is released when z finishes at 155000, not at r's finish, so f waits for it until 305000.
+// EXPAND-LABEL: chunk runs @expansion_keeps_issue_point
+// EXPAND: expanded time 306000{{$}}
+// EXPAND: expanded [r q p split(p)#0 e#0 split(p)#1 e#1 z h o#0 o#1 join(o) f]{{$}}
+module @expansion_keeps_issue_point attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; op r seconds 10000 carries a@1x8; op q seconds 90000 after r carries a@1x8; op p seconds 5000 after q carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op z seconds 50000; event h uses y:150000 latency 0 after r issue z; op o seconds 100000 after e carries a@1x8; op f seconds 1000 after h,o"} {
+}
+
+// -----
+
+// A held chain issued after a chunked kernel goes after its last chunk: h is released when o#7 finishes at 113250, so f waits for it until 263250.
+// EXPAND-LABEL: chunk runs @issue_point_on_a_chunked_kernel
+// EXPAND: expanded time 264250{{$}}
+// EXPAND: expanded [s p#0 e#0 p#1 e#1 p#2 e#2 p#3 e#3 p#4 e#4 p#5 e#5 p#6 e#6 p#7 e#7 o#0 o#1 o#2 o#3 o#4 o#5 o#6 o#7 join(o) h n f]{{$}}
+module @issue_point_on_a_chunked_kernel attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; op s seconds 1000; op p seconds 10000 carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e carries a@1x8; event h uses y:150000 latency 0 after s issue o; op n seconds 100000 after o carries a@1x8; op f seconds 1000 after h,n"} {
+}
+
+// -----
+
+// A held chain between two kernels of one chunked group, issued after the first, follows the group: h goes after q#7, which finishes at 134750.
+// EXPAND-LABEL: chunk runs @held_chain_inside_a_group
+// EXPAND: expanded time 285750{{$}}
+// EXPAND: expanded [s q#0 p#0 e#0 q#1 p#1 e#1 q#2 p#2 e#2 q#3 p#3 e#3 q#4 p#4 e#4 q#5 p#5 e#5 q#6 p#6 e#6 q#7 p#7 e#7 h join(e) o f]{{$}}
+module @held_chain_inside_a_group attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; op s seconds 1000; op q seconds 90000 carries a@1x8; event h uses y:150000 latency 0 after s issue q; op p seconds 50000 after q carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 1000 after e carries a@1x8; op f seconds 1000 after h,o"} {
+}

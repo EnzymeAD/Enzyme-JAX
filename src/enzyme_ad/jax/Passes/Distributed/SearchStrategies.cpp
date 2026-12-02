@@ -316,6 +316,10 @@ struct DistributedSearchStrategiesPass
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown binding-start '"
              << bindingStart << "' (known: assignment, first-fit)";
+    if (!lns::parseRolloutOrder(rolloutOrder))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: unknown rollout-order '"
+             << rolloutOrder << "' (known: list, greedy, greedy-walk)";
     if (!lns::parseMemoryScreen(memoryScreen))
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown memory-screen '"
@@ -467,6 +471,7 @@ struct DistributedSearchStrategiesPass
       options.memory.capacity = memoryCapacity;
     options.memory.check = memoryCheck;
     options.settings.memoryScreen = *lns::parseMemoryScreen(memoryScreen);
+    options.rolloutOrder = *lns::parseRolloutOrder(rolloutOrder);
     options.settings.memoryEntry = *lns::parseMemoryEntry(memoryEntry);
     options.settings.entryDraws = entryDraws;
     options.settings.memoryMargin = memoryMargin;

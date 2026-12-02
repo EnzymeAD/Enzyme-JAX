@@ -95,6 +95,14 @@ SmallVector<unsigned> chainEndingAt(const EventList &events, unsigned last) {
   return chain;
 }
 
+// Whether the collective chain ending at `last` was held by a schedule: its
+// first step has an issue point. A held chain had slack, so no run serves it.
+bool isHeldChain(const EventList &events, unsigned last) {
+  return std::get<CommEvent>(
+             events.events[chainEndingAt(events, last).front()].body)
+      .issueAfter.has_value();
+}
+
 // The own time of the collective chain ending at `last`: each step's
 // aloneSeconds, as if nothing else used its links.
 double chainSeconds(const EventList &events, const Machine &machine,
@@ -214,9 +222,10 @@ struct Placed {
   unsigned count = 1;
   // Whether it is a communication event (an Original or a Chunk).
   bool communication = false;
-  // A kernel's inputs; a communication event's supplier, if any.
+  // A kernel's inputs; a communication event's supplier and issue point, if
+  // any.
   SmallVector<Ref> inputs;
-  std::optional<Ref> supplier;
+  std::optional<Ref> supplier, issueAfter;
   // A split's or join's whole tile.
   double bytes = 0;
 };
@@ -240,6 +249,9 @@ public:
     emitted.assign(count, false);
     for (auto [index, run] : llvm::enumerate(runs)) {
       for (const ChunkRun::Item &item : run.items) {
+        assert((isKernel(events.events[item.event]) ||
+                !isHeldChain(events, item.event)) &&
+               "a held chain is not chunked");
         runOf[item.event] = index;
         countOf[item.event] = item.count();
         chunks[item.event].assign(item.count(), std::nullopt);
@@ -308,6 +320,16 @@ private:
     return {false, event};
   }
 
+  // `kernel` as an issue point: its placed Original, or the last of its
+  // chunks when it is an item of a run, emitted before what it releases.
+  Ref lastRef(unsigned kernel) {
+    if (originalOf[kernel])
+      return {true, *originalOf[kernel]};
+    if (runOf[kernel] && chunks[kernel].back())
+      return {true, *chunks[kernel].back()};
+    return {false, kernel};
+  }
+
   void placeJoin(unsigned item) {
     const ChunkRun::Join *join = joinFor(item);
     assert(join && "an item read whole outside its run has a join");
@@ -329,9 +351,11 @@ private:
         entry.inputs.push_back(wholeRef(input));
     } else {
       entry.communication = true;
-      if (std::optional<unsigned> supplier =
-              std::get<CommEvent>(event.body).supplier)
-        entry.supplier = wholeRef(*supplier);
+      const CommEvent &comm = std::get<CommEvent>(event.body);
+      if (comm.supplier)
+        entry.supplier = wholeRef(*comm.supplier);
+      if (comm.issueAfter)
+        entry.issueAfter = lastRef(*comm.issueAfter);
     }
     originalOf[index] = place(std::move(entry));
   }
@@ -446,14 +470,17 @@ private:
 
     // Communication between the group's kernels that no group item releases
     // goes first, at its place; what a group item releases, through any
-    // steps of its chain, follows the group.
+    // steps of its chain or as a held chain's issue point, follows the group.
     SmallVector<unsigned> after;
     for (unsigned index = first + 1; index < last; ++index) {
       if (emitted[index] || isKernel(events.events[index]))
         continue;
-      std::optional<unsigned> supplier =
-          chainSupplier(events, chainEndingAt(events, index).front());
-      bool released = supplier && llvm::is_contained(group, *supplier);
+      unsigned head = chainEndingAt(events, index).front();
+      std::optional<unsigned> supplier = chainSupplier(events, head);
+      std::optional<unsigned> issueAfter =
+          std::get<CommEvent>(events.events[head].body).issueAfter;
+      bool released = (supplier && llvm::is_contained(group, *supplier)) ||
+                      (issueAfter && llvm::is_contained(group, *issueAfter));
       if (runOf[index] && !released) {
         for (unsigned chunk = 0; chunk < countOf[index]; ++chunk)
           emitCommChunk(index, chunk);
@@ -808,11 +835,14 @@ private:
     const auto &comm = std::get<CommEvent>(events.events[entry.event].body);
     if (entry.kind == Placed::Kind::Original) {
       // Outside the run: its frozen time, delayed as far as a join delays
-      // what it reads.
+      // what it reads, or the run delays its issue point.
       double shift = 0;
-      if (entry.supplier && entry.supplier->placed) {
-        unsigned supplier = placed[entry.supplier->index].event;
-        shift = std::max(0.0, ready(*entry.supplier) - times.finish[supplier]);
+      for (const std::optional<Ref> &releaser :
+           {entry.supplier, entry.issueAfter}) {
+        if (!releaser || !releaser->placed)
+          continue;
+        unsigned event = placed[releaser->index].event;
+        shift = std::max(shift, ready(*releaser) - times.finish[event]);
       }
       start[index] = times.start[entry.event] + shift;
       finish[index] = times.finish[entry.event] + shift;
@@ -1119,7 +1149,8 @@ private:
     double latency = lns::chainLatency(events, stall.input);
     std::optional<unsigned> supplier = chainSupplier(events, chain.front());
     SmallVector<unsigned> coChain;
-    if (stall.coStall && !isKernel(events.events[*stall.coStall]))
+    if (stall.coStall && !isKernel(events.events[*stall.coStall]) &&
+        !isHeldChain(events, *stall.coStall))
       coChain = chainEndingAt(events, *stall.coStall);
 
     for (const CarriedDigit &digit : commonDigits(events, chain)) {
@@ -1314,7 +1345,9 @@ private:
             llvm::is_contained(candidate.readersJoined, reader))
           continue;
         SmallVector<unsigned> chain = chainStartingAt(events, readers, reader);
-        if (!inSection(chain, sectionOf(stall.op)))
+        // A held chain had slack, so no run takes it.
+        if (!inSection(chain, sectionOf(stall.op)) ||
+            isHeldChain(events, reader))
           continue;
         std::optional<CarriedDigit> digit =
             digitAfter(events.events[reader], candidate.itemDigits.at(item));
@@ -1582,7 +1615,8 @@ SmallVector<Stall> findStalls(const EventList &events, const FrozenTimes &times,
       return times.finish[one] > times.finish[other];
     });
     unsigned input = inputs.front();
-    if (isKernel(events.events[input]))
+    if (isKernel(events.events[input]) ||
+        (carriedOnly && isHeldChain(events, input)))
       continue;
     SmallVector<CarriedDigit> digits =
         commonDigits(events, chainEndingAt(events, input));
@@ -1597,8 +1631,9 @@ SmallVector<Stall> findStalls(const EventList &events, const FrozenTimes &times,
                           std::max(t0, coStall ? times.finish[*coStall] : t0);
     double alone = std::min(chainSeconds(events, machine, input), afterCoStall);
 
-    bool coStallCarries =
-        coStall && coStallJoins(events, index, input, *coStall);
+    bool coStallCarries = coStall && !isKernel(events.events[*coStall]) &&
+                          !isHeldChain(events, *coStall) &&
+                          coStallJoins(events, index, input, *coStall);
     // On a tie the critical path may run through the co-stall; a run that
     // takes it in (fan-in) moves that path too.
     bool critical =
@@ -1857,12 +1892,6 @@ RunPlan planRuns(const EventList &events, const FrozenTimes &times,
 ExpandedList expand(const EventList &events, ArrayRef<ChunkRun> runs,
                     ChunkPrices &prices, const Machine &machine) {
   assert(!events.infeasible && "runs are expanded on a feasible list");
-  assert(llvm::none_of(events.events,
-                       [](const Event &event) {
-                         const auto *comm = std::get_if<CommEvent>(&event.body);
-                         return comm && comm->issueAfter;
-                       }) &&
-         "not yet implemented: expanding a list with issue points");
   SmallVector<SmallVector<unsigned>> readers = readersOf(events);
   RunLayout layout(events, runs, readers, prices);
   layout.build(0, events.events.size());
@@ -1888,6 +1917,9 @@ ExpandedList expand(const EventList &events, ArrayRef<ChunkRun> runs,
       comm.supplier.reset();
       if (entry.supplier)
         comm.supplier = index(*entry.supplier);
+      comm.issueAfter.reset();
+      if (entry.issueAfter)
+        comm.issueAfter = index(*entry.issueAfter);
       event.body = comm;
     } else {
       KernelEvent kernel;

@@ -1136,6 +1136,7 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"disableVerifier", "disable-verifier", "bool", "true", "Disable the MLIR verifier when binding decisions onto, and running the internal lowering pipeline on, candidate clones (dump-best and check-parts), for runtime reasons. Default: true">,
     Option<"logProgress", "log-progress", "bool", "false", "Log one line of the search's counters once it ends. Default: false">,
     Option<"memoryCapacity", "memory-capacity", "uint64_t", "0", "Bytes one device holds, in place of the physical mesh's device_memory_capacity; 0 keeps the mesh's. Under a capacity each plan's record carries its overflow: the bytes past the capacity at the fullest point of its memory account (main's arguments throughout, each kernel's results until their last reader, the output of each edge that moves data from the first point after the edge to its last use), and plans that overflow less rank first, then by time. log-progress then logs a memory line, and Main/info.json gains lns.memory. Default: 0">,
+    Option<"rolloutOrder", "rollout-order", "std::string", "\"list\"", "The order a plan's events are rolled out in. list: as the program lists them. greedy: their greedy schedule (LnsSchedule.h): a kernel waiting on communication lets a ready kernel among the next 16 run first, a collective chain with slack is held while a more urgent chain needs its links, and holds that delay the device are shortened over up to four model passes, the fastest kept. The walk still rates bindings by the model of their list order, and only the bindings rolled out are scheduled. greedy-walk: as greedy, and the walk rates bindings by the model of their schedule. Under a memory capacity, kernels are moved only within the memory account's budget. A call instance's kernels are not moved across its border. Chunk runs are planned on the scheduled events, and no held chain is chunked; their split and join bytes are still checked against the memory account's points in program order. Main/info.json's lns.schedule counts what the schedules did, with lns.cpu_seconds.schedule. Default: list">,
     Option<"memoryScreen", "memory-screen", "std::string", "\"dominance\"", "Which children a search under a memory capacity rolls out. dominance: not a child whose memory account overflows more than the current plan's record, which would lose to it whatever its time; it is answered by a stand-in that loses every comparison, and checked again if met again. The search makes the same moves as with off for as long as both run, each screened child saving its rollouts, so under a finite search-rollouts it makes more moves. Check-parts and the bad-candidate error see only the plans rolled out, so they can meet different plans than with off. off: every child. Ignored without a capacity. log-progress's memory line and Main/info.json's lns.memory count the plans screened, those screened again when met again, and those rolled out after screening. Default: dominance">,
     Option<"memoryEntry", "memory-entry", "std::string", "\"fit\"", "How a search under a memory capacity picks its start and restart plans. fit: the start plan is nothing sharded if its memory account fits, else, as every restart's plan, an entry plan: random plans, each relieved toward (1 - memory-margin) of the capacity by placing digits (one axis, or two axes an edge relates, into a group, evicting the group's members in conflict with them) that lower the summed excess the most; the first that fits the capacity, else the one of least excess. It draws entry-draws plans, or one after an entry plan none of whose draws fit, until a draw fits again. off: as without a capacity. Ignored without a capacity. log-progress's memory line and Main/info.json's lns.memory count the entry plans that fit and don't, their draws, relief steps and evictions, and log-progress gives the start plan. Default: fit">,
     Option<"entryDraws", "entry-draws", "unsigned", "4", "The most random plans an entry plan draws (memory-entry=fit). Must be positive. Untuned. Default: 4">,
@@ -2718,7 +2719,7 @@ def TestChunkRunsPass
           [out <bytes>] [held <bytes>] [section <n>] [carries <digit>,...]
           [refused <digit>,...]
       event <name> uses <link>:<bytes>,... latency <l> [after <event>]
-          [out <bytes>] [held <bytes>] [carries <digit>,...]
+          [issue <op>] [out <bytes>] [held <bytes>] [carries <digit>,...]
 
     Bandwidths are bytes per ns, times ns. `launch` is required: the
     machine's launch latency, the stall threshold. `memory` defaults to an
@@ -2731,7 +2732,10 @@ def TestChunkRunsPass
     that count its base case refuses (so it doesn't carry them for a run),
     `section` its section (default 0). An `event`
     is one collective step. `after` names earlier events: an op's inputs, or
-    an event's one supplier. `out` is the bytes a split or join of the
+    an event's one supplier. `issue` names an earlier op, the event's issue
+    point (lns::CommEvent::issueAfter), as a schedule's held chain has: it is
+    released once both have finished, and a stall on its chain is not served.
+    `out` is the bytes a split or join of the
     event's tile copies (default 0); `held` the bytes held at its point,
     checked against `capacity`. A digit is `<name>x<extent>`, or
     `<read>><written>x<extent>` for one the event reads and writes under

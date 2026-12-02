@@ -99,6 +99,10 @@ struct Stall {
 // An input finishing within the threshold of t0 is not a co-stall, so it
 // changes nothing. Without `carriedOnly`, the input's chain need carry no
 // digit, which only a survey of stalls no run can serve wants.
+//
+// A chain a schedule held (an issue point on its first step) had slack, so it
+// is never a co-stall, and under `carriedOnly` an operator whose last input is
+// held has no stall. Without `carriedOnly` the survey still sees held inputs.
 llvm::SmallVector<Stall> findStalls(const EventList &events,
                                     const FrozenTimes &times,
                                     const Machine &machine,
@@ -450,9 +454,10 @@ RunPlan planRuns(const EventList &events, const FrozenTimes &times,
 //   kernel item's last chunk or before a collective's first reader outside
 //   the run. Each passes its bytes over memory twice.
 // Readers of differently chunked items read the chunks covering theirs,
-// with no event for the regrouping. Sub-events carry no digits. `events`
-// has no issue points (CommEvent::issueAfter); expanding them is not
-// implemented.
+// with no event for the regrouping. Sub-events carry no digits. A held
+// chain's head keeps its issue point (CommEvent::issueAfter), its kernel's
+// last chunk standing for a chunked kernel; a held chain is never chunked
+// (findStalls).
 struct ExpandedList {
   EventList events;
   // Per event of `events`, what it is of the list expanded.

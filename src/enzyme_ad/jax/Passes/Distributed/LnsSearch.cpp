@@ -2,6 +2,7 @@
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsAssignment.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsSchedule.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsWalk.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/SearchLogging.h"
 
@@ -315,7 +316,8 @@ llvm::json::Object chunkWinnerToJson(const SearchCore::JudgedAnswer &judged,
 // Writes <root>/Main/info.json once the search has ended. Under sparse unit
 // plans, `lns.units` holds the main and median queries' counters
 // (sparseQueryStatsToJson). `chunkWinner` is the judged answer's
-// (chunkWinnerToJson), when finalists were judged.
+// (chunkWinnerToJson), when finalists were judged. `schedule` counts what the
+// greedy rollout order did, and is null under the list order.
 LogicalResult writeLnsMainInfo(
     ModuleOp module, llvm::StringRef root, unsigned numLogicalAxes,
     const Scored &answer, const Settings &settings, const Counters &counters,
@@ -325,8 +327,8 @@ LogicalResult writeLnsMainInfo(
     const std::optional<llvm::json::Array> &winnerUnits, bool accountsMemory,
     std::optional<uint64_t> capacity, const ChunkCounters *chunks,
     const ChunkStudy *study, const ServedStalls *servedStalls,
-    std::optional<llvm::json::Object> chunkWinner, double cpuTotal,
-    double wallSeconds) {
+    std::optional<llvm::json::Object> chunkWinner,
+    const ScheduleCounts *schedule, double cpuTotal, double wallSeconds) {
   auto stringOrNull = [&](llvm::StringRef name) {
     auto value = module->getAttrOfType<StringAttr>(name);
     return value ? llvm::json::Value(value.getValue())
@@ -390,6 +392,17 @@ LogicalResult writeLnsMainInfo(
   }
   if (winnerUnits)
     (*info.getObject("lns"))["winner_units"] = llvm::json::Array(*winnerUnits);
+  if (schedule) {
+    llvm::json::Object &lns = *info.getObject("lns");
+    lns["schedule"] = llvm::json::Object{
+        {"lists", static_cast<int64_t>(schedule->lists)},
+        {"passes", static_cast<int64_t>(schedule->passes)},
+        {"moved", static_cast<int64_t>(schedule->moved)},
+        {"held", static_cast<int64_t>(schedule->held)},
+        {"pairs_broken", static_cast<int64_t>(schedule->pairsBroken)},
+        {"reused", static_cast<int64_t>(schedule->reused)}};
+    (*lns.getObject("cpu_seconds"))["schedule"] = schedule->cpu;
+  }
   if (chunks) {
     llvm::json::Object &lns = *info.getObject("lns");
     lns["chunks"] = llvm::json::Object{
@@ -560,6 +573,16 @@ std::optional<StartBinding> parseStartBinding(llvm::StringRef text) {
   return std::nullopt;
 }
 
+std::optional<RolloutOrder> parseRolloutOrder(llvm::StringRef text) {
+  if (text == "list")
+    return RolloutOrder::List;
+  if (text == "greedy")
+    return RolloutOrder::Greedy;
+  if (text == "greedy-walk")
+    return RolloutOrder::GreedyWalk;
+  return std::nullopt;
+}
+
 std::optional<MemoryScreen> parseMemoryScreen(llvm::StringRef text) {
   if (text == "dominance")
     return MemoryScreen::Dominance;
@@ -690,7 +713,8 @@ FailureOr<std::unique_ptr<Evaluator>>
 Evaluator::build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
                  PartCacheMode partCacheMode, const UnitPricing &units,
                  const PartsCheck &partsCheck, const MemoryOptions &memory,
-                 PartKeyFault partKeyFault, const ChunkSearchOptions &chunks) {
+                 PartKeyFault partKeyFault, const ChunkSearchOptions &chunks,
+                 RolloutOrder rolloutOrder) {
   FailureOr<DigitProgram> program = DigitProgram::build(module);
   if (failed(program))
     return failure();
@@ -713,6 +737,7 @@ Evaluator::build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
       std::move(*order), std::move(machine), dumpKernelModulesTo, partCacheMode,
       units, partsCheck, partKeyFault));
   evaluator->memoryCheck = memory.check;
+  evaluator->rolloutOrder = rolloutOrder;
   // Plans are estimated with chunk runs under chunks=search, and finalists
   // judged under chunks other than off, on a mesh whose backend overlaps
   // them; the runs read the account for the bytes their splits and joins
@@ -808,6 +833,72 @@ FailureOr<Evaluator::Priced> Evaluator::price(PartCache &cache,
   return priced;
 }
 
+EventList Evaluator::inRolloutOrder(const Plan &plan,
+                                    llvm::ArrayRef<unsigned> binding,
+                                    EventList events) {
+  if (rolloutOrder == RolloutOrder::List || events.infeasible)
+    return events;
+  return scheduled(plan, binding, std::move(events));
+}
+
+EventList Evaluator::scheduled(const Plan &plan,
+                               llvm::ArrayRef<unsigned> binding,
+                               EventList events, bool keep) {
+  CpuTimer timer(scheduleCounts.cpu);
+  // A binding is scheduled once: its record is read again after a walk, for
+  // judging and for heuristics, and its schedule is the same each time.
+  auto key = std::make_pair(planId(plan), Binding(binding));
+  if (auto found = schedules.find(key); found != schedules.end()) {
+    ++scheduleCounts.reused;
+    return scheduledList(events, found->second).events;
+  }
+  SmallVector<unsigned> instances;
+  for (const Event &event : events.events)
+    instances.push_back(order.steps[event.step].call);
+  ScheduleOptions options;
+  options.instances = instances;
+  // Under a capacity, the scheduler reads the account's tiles and the
+  // capacity less the bytes held at the account's least point. Both depend on
+  // the plan alone, so they are read once for the bindings of one plan.
+  SmallVector<double> tiles;
+  if (memoryAccount && machine.capacity) {
+    PlanId id = planId(plan);
+    if (!planTiles || !(planTiles->plan == id)) {
+      SmallVector<double> pointHeld = memoryAccount->held(plan);
+      planTiles = PlanTiles{
+          id, {}, double(*machine.capacity) - *llvm::min_element(pointHeld)};
+    }
+    // Bindings may differ in which steps have events, so a step first met
+    // here is read now.
+    if (llvm::any_of(events.events, [&](const Event &event) {
+          return !planTiles->byStep.count(event.step);
+        })) {
+      EventMemory memory = eventMemory(*memoryAccount, plan, events);
+      for (auto [event, bytes] :
+           llvm::zip_equal(events.events, memory.outputBytes))
+        planTiles->byStep.try_emplace(event.step, bytes);
+    }
+    for (const Event &event : events.events)
+      tiles.push_back(planTiles->byStep.lookup(event.step));
+    options.tileBytes = tiles;
+    options.capacity = planTiles->capacity;
+  }
+  Schedule schedule = lns::schedule(events, machine, options);
+  OrderMoves moves = orderMoves(events, schedule.order);
+  ++scheduleCounts.lists;
+  scheduleCounts.passes += schedule.passes.size();
+  scheduleCounts.moved += moves.moved;
+  scheduleCounts.held += schedule.holds.size();
+  scheduleCounts.pairsBroken += moves.pairsBroken;
+  EventList list = scheduledList(events, schedule).events;
+  if (keep) {
+    // The passes' records are only counted, so only the decisions are kept.
+    schedule.passes.clear();
+    schedules.emplace(std::move(key), std::move(schedule));
+  }
+  return list;
+}
+
 FailureOr<LeafParts> Evaluator::detail(PartCache &cache, const Plan &plan,
                                        llvm::ArrayRef<unsigned> binding,
                                        const Priced &priced) {
@@ -874,6 +965,16 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
   if (failed(pricedStart))
     return failure();
   Priced &start = *pricedStart;
+  // Under greedy the walk rates bindings by their list order's model, its
+  // start's included.
+  std::optional<EventList> listedStart;
+  if (rolloutOrder == RolloutOrder::Greedy)
+    listedStart = start.events;
+  {
+    CpuTimer timer(counters.cpu.events);
+    start.events =
+        inRolloutOrder(plan, scored.binding, std::move(start.events));
+  }
   // A bad candidate is rolled out as infeasible too, so that its log is
   // written before the search fails.
   FailureOr<CostRecord> startRecord = rollOut(start.events);
@@ -904,8 +1005,13 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
         if (failed(priced))
           return failure();
         Priced &trial = *priced;
-        if (!trial.badReason)
+        if (!trial.badReason) {
+          // Ratings read the list order unless the walk is scheduled too.
+          if (rolloutOrder == RolloutOrder::GreedyWalk)
+            return scheduled(plan, binding, std::move(trial.events),
+                             /*keep=*/false);
           return std::move(trial.events);
+        }
         InFlightDiagnostic diagnostic = mlir::emitError(module.getLoc());
         diagnostic << "distributed-search-strategies: lns candidate "
                    << scored.uid << " (plan " << formatGroups(plan.groups)
@@ -914,10 +1020,16 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
         diagnostic << "]: " << *trial.badReason;
         return failure();
       };
-      auto rollOutTrial = [&](llvm::ArrayRef<unsigned>, const EventList &events)
-          -> FailureOr<CostRecord> { return rollOut(events); };
-      result = mcpWalk(program, machine, plan, scored.binding, start.events,
-                       *startRecord, WalkHooks{priceTrial, rollOutTrial});
+      auto rollOutTrial =
+          [&](llvm::ArrayRef<unsigned> binding,
+              const EventList &events) -> FailureOr<CostRecord> {
+        if (rolloutOrder != RolloutOrder::Greedy)
+          return rollOut(events);
+        return rollOut(inRolloutOrder(plan, binding, EventList(events)));
+      };
+      result = mcpWalk(program, machine, plan, scored.binding,
+                       listedStart ? *listedStart : start.events, *startRecord,
+                       WalkHooks{priceTrial, rollOutTrial});
     }
     counters.cpu.walk += walkCpu - (counters.cpu.simulation - simulationBefore);
     if (failed(result))
@@ -936,6 +1048,11 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
                 counters.cpu.events);
       if (failed(recordPriced))
         return failure();
+      {
+        CpuTimer timer(counters.cpu.events);
+        recordPriced->events = inRolloutOrder(plan, scored.binding,
+                                              std::move(recordPriced->events));
+      }
       walked = std::move(*recordPriced);
       record = &*walked;
     }
@@ -1097,6 +1214,11 @@ Evaluator::judgeFinalist(const Scored &scored, Counters &counters) {
                                    counters.cpu.parts, counters.cpu.events);
   if (failed(priced))
     return failure();
+  {
+    CpuTimer timer(counters.cpu.events);
+    priced->events =
+        inRolloutOrder(scored.plan, scored.binding, std::move(priced->events));
+  }
   // The plan's simulated rollout, without the runs its estimate had.
   CostRecord plain = scored.record;
   plain.time = plain.plainTime;
@@ -1193,6 +1315,14 @@ FailureOr<EventList> Evaluator::events(const Plan &plan,
   if (failed(priced))
     return failure();
   return std::move(priced->events);
+}
+
+FailureOr<EventList> Evaluator::recordEvents(const Plan &plan,
+                                             llvm::ArrayRef<unsigned> binding) {
+  FailureOr<EventList> listed = events(plan, binding);
+  if (failed(listed))
+    return failure();
+  return inRolloutOrder(plan, binding, std::move(*listed));
 }
 
 FailureOr<LeafParts> Evaluator::answerParts(const Scored &scored) {
@@ -1883,7 +2013,8 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
   auto wallStart = std::chrono::steady_clock::now();
   FailureOr<std::unique_ptr<Evaluator>> evaluator = Evaluator::build(
       module, options.dumpKernelModulesTo, options.partCache, options.units,
-      options.partsCheck, options.memory, options.partKeyFault, options.chunks);
+      options.partsCheck, options.memory, options.partKeyFault, options.chunks,
+      options.rolloutOrder);
   if (failed(evaluator))
     return failure();
   SearchCore core(options.settings, **evaluator);
@@ -1942,7 +2073,8 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
             winnerUnits, accountsMemory, capacity,
             (*evaluator)->getChunkCounters(), (*evaluator)->getChunkStudy(),
             (*evaluator)->getServedStalls(), std::move(chunkWinner),
-            processSeconds() - cpuStart, wall.count())))
+            (*evaluator)->getScheduleCounts(), processSeconds() - cpuStart,
+            wall.count())))
       return failure();
   }
   if (!feasible) {

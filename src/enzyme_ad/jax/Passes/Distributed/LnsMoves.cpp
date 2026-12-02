@@ -196,7 +196,8 @@ FailureOr<Heuristics> heuristics(Evaluator &evaluator, const Scored &scored,
                                  llvm::ArrayRef<double> unsharded) {
   assert(!scored.record.infeasible &&
          "only a feasible plan has credit and blame");
-  FailureOr<EventList> events = evaluator.events(scored.plan, scored.binding);
+  FailureOr<EventList> events =
+      evaluator.recordEvents(scored.plan, scored.binding);
   if (failed(events))
     return failure();
   return creditAndBlame(evaluator.getOrder(), evaluator.getStepAxes(),

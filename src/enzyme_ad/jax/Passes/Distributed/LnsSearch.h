@@ -14,6 +14,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPartCache.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsSchedule.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/PricingFaults.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/SparseDerivation.h"
 
@@ -65,6 +66,34 @@ enum class StartBinding {
 
 // "assignment" or "first-fit"; nullopt for any other text.
 std::optional<StartBinding> parseStartBinding(llvm::StringRef text);
+
+// The order a plan's events are rolled out in.
+enum class RolloutOrder {
+  // As the program lists them.
+  List,
+  // Their greedy schedule (LnsSchedule.h), for the bindings rolled out; the
+  // walk rates bindings by the model of their list order.
+  Greedy,
+  // As Greedy, and the walk rates bindings by the model of their schedule.
+  GreedyWalk,
+};
+
+std::optional<RolloutOrder> parseRolloutOrder(llvm::StringRef text);
+
+// What the greedy rollout order did: the event lists it scheduled and, summed
+// over them, model passes, kernels moved, chains held and producer-consumer
+// pairs broken; the lists it put in a schedule kept from before; and its CPU
+// seconds, which the events, walk and heuristics seconds include.
+struct ScheduleCounts {
+  unsigned lists = 0;
+  // Lists in a binding's kept schedule, scheduled before.
+  unsigned reused = 0;
+  unsigned passes = 0;
+  unsigned moved = 0;
+  unsigned held = 0;
+  unsigned pairsBroken = 0;
+  double cpu = 0;
+};
 
 // Which children a search under a memory capacity rolls out.
 enum class MemoryScreen {
@@ -425,7 +454,8 @@ public:
         PartCacheMode partCacheMode, const UnitPricing &units = {},
         const PartsCheck &partsCheck = {}, const MemoryOptions &memory = {},
         PartKeyFault partKeyFault = PartKeyFault::None,
-        const ChunkSearchOptions &chunks = {});
+        const ChunkSearchOptions &chunks = {},
+        RolloutOrder rolloutOrder = RolloutOrder::List);
 
   // The plan's record: from the memo if the plan was met before (by planId),
   // else bound by `bind` (the start binding), priced part by part and rolled
@@ -503,6 +533,9 @@ public:
   // emitted, only on a part-cache=check difference.
   FailureOr<EventList> events(const Plan &plan,
                               llvm::ArrayRef<unsigned> binding);
+  // `events` in the rollout order, the order a record at `binding` indexes.
+  FailureOr<EventList> recordEvents(const Plan &plan,
+                                    llvm::ArrayRef<unsigned> binding);
 
   const DigitProgram &getProgram() const { return program; }
   const ProgramOrder &getOrder() const { return order; }
@@ -531,6 +564,10 @@ public:
   const ServedStalls *getServedStalls() const {
     return chunks && chunks->getServedStalls() ? &*chunks->getServedStalls()
                                                : nullptr;
+  }
+  // What the greedy rollout order did; none under the list order.
+  const ScheduleCounts *getScheduleCounts() const {
+    return rolloutOrder == RolloutOrder::List ? nullptr : &scheduleCounts;
   }
   const std::optional<std::string> &getLoggingRoot() const {
     return loggingRoot;
@@ -649,6 +686,16 @@ private:
   FailureOr<LeafParts> detail(PartCache &cache, const Plan &plan,
                               llvm::ArrayRef<unsigned> binding,
                               const Priced &priced);
+  // The bound `events` of `plan` in the rollout order: as listed, or in
+  // their greedy schedule's order (`scheduled`).
+  EventList inRolloutOrder(const Plan &plan, llvm::ArrayRef<unsigned> binding,
+                           EventList events);
+  // The feasible bound `events` of `plan` in their greedy schedule's order,
+  // counted in scheduleCounts. Under a capacity, the moves keep within the
+  // memory account's tiles. `binding` keys the schedule: one kept is reused,
+  // and with `keep` a new one is kept, as for every binding rolled out.
+  EventList scheduled(const Plan &plan, llvm::ArrayRef<unsigned> binding,
+                      EventList events, bool keep = true);
 
   Evaluator(ModuleOp module, DigitProgram program,
             std::shared_ptr<LeafFactors> factors, PreparedProgram prepared,
@@ -714,6 +761,18 @@ private:
   std::optional<ForcedFault> forcedFault;
   std::optional<PricingPhase> phase;
   ChunkSearchOptions chunkOptions;
+  RolloutOrder rolloutOrder = RolloutOrder::List;
+  ScheduleCounts scheduleCounts;
+  // The tile of each step and the bytes the device has for tiles, under the
+  // plan last scheduled.
+  struct PlanTiles {
+    PlanId plan;
+    llvm::DenseMap<unsigned, double> byStep;
+    double capacity;
+  };
+  std::optional<PlanTiles> planTiles;
+  // The decisions of each binding scheduled and kept, by plan and binding.
+  std::map<std::pair<PlanId, Binding>, Schedule> schedules;
   // Reads the members above, so it is declared last and destroyed first.
   std::unique_ptr<SearchChunks> chunks;
 };
@@ -958,6 +1017,7 @@ struct LnsOptions {
   PartsCheck partsCheck;
   MemoryOptions memory;
   ChunkSearchOptions chunks;
+  RolloutOrder rolloutOrder = RolloutOrder::List;
 };
 
 // Searches `module`'s plans and returns the best one's decisions. Fails, with
@@ -1012,6 +1072,18 @@ struct LnsOptions {
 // `pressure_relief_steps`, `pressure_evictions`, `pressure_fit`,
 // `pressure_stalls`, `moves_in_band`), with `cpu_seconds.memory`. Each
 // candidate log then has the record's `overflow`, null when infeasible.
+//
+// Under rollout-order=greedy or greedy-walk `lns` adds `schedule`:
+// - `lists`: the event lists scheduled, each binding rolled out once and,
+//   under greedy-walk, each binding the walk rates;
+// - `reused`: the lists put in a schedule kept from before, such as records
+//   read again for the walk's answer, judging and heuristics, or a rated
+//   binding rolled out under greedy-walk;
+// - summed over the lists scheduled: model passes (`passes`), kernels moved
+//   (`moved`), chains held (`held`) and producer-consumer pairs broken
+//   (`pairs_broken`);
+// - `cpu_seconds.schedule`, which the events, walk and heuristics seconds
+//   include.
 //
 // An answer that overflows the capacity is warned about on the module.
 //
