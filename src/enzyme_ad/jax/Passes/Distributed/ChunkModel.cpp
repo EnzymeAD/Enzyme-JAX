@@ -397,11 +397,14 @@ chunkedRollout(const EventList &events, const Machine &machine,
 
 namespace {
 
-// The time each credit's lead saved its reader in `credited`, M_credit's
-// record: the reader would start once the kernel before it and its inputs
-// had finished, and ends at most its own seconds sooner.
-double leadSaving(const EventList &events, const ModelRecord &credited,
-                  unsigned reader) {
+// The part of `reader`'s lead in `credited`, the credited model's record,
+// that the reader cap removes.
+// Without its leads, the reader would start once the kernel before it and
+// its inputs had finished (`ready`); with them it starts `ready - start`
+// earlier, but ends no earlier than `ready`, so of that lead it saves at most
+// its own seconds.
+double readerCap(const EventList &events, const ModelRecord &credited,
+                 unsigned reader) {
   const auto &kernel = std::get<KernelEvent>(events.events[reader].body);
   double ready = 0;
   for (unsigned before = reader; before-- > 0;)
@@ -411,7 +414,7 @@ double leadSaving(const EventList &events, const ModelRecord &credited,
     }
   for (unsigned input : kernel.inputs)
     ready = std::max(ready, credited.finish[input]);
-  return std::clamp(ready - credited.start[reader], 0.0, kernel.seconds);
+  return std::max(0.0, ready - credited.start[reader] - kernel.seconds);
 }
 
 } // namespace
@@ -466,12 +469,26 @@ CreditedRollout creditedRollout(const EventList &events,
   result.heldStallSeconds = heldStallSeconds(events, times, machine);
   if (!credited)
     return result;
+  // Each credit's realized lead is how far before its chain's end the
+  // reader started; the rest of the credit was held. The reader cap is the
+  // reader's, once however many chains lead it.
+  double tolerance = 1e-9 * simulated.time;
+  SmallVector<unsigned> readers;
   for (const StallCredit &credit : result.credits.credits) {
-    double loss =
-        credit.credit - leadSaving(events, *credited, credit.stall.op);
-    if (loss > 1e-9 * simulated.time) {
-      ++result.lossyChains;
-      result.leadLoss += loss;
+    double realized = std::clamp(credited->finish[credit.chainEnd] -
+                                     credited->start[credit.stall.op],
+                                 0.0, credit.credit);
+    if (credit.credit - realized > tolerance) {
+      ++result.heldChains;
+      result.heldLoss += credit.credit - realized;
+    }
+    if (llvm::is_contained(readers, credit.stall.op))
+      continue;
+    readers.push_back(credit.stall.op);
+    double cap = readerCap(events, *credited, credit.stall.op);
+    if (cap > tolerance) {
+      ++result.readerCapReaders;
+      result.readerCapLoss += cap;
     }
   }
   double share = std::max(0.0, 1 - memoryRho(machine));

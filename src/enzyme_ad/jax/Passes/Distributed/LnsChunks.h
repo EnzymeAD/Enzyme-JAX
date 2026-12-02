@@ -223,9 +223,9 @@ public:
   // refinement, beating `bestRefined` (overflow, then time; none when no
   // plan was refined), and the estimate as estimate's when it triggers, or
   // under check mode always. Counts the plan in the refine counters and,
-  // under logging or check mode, the credit log. One read of `events`'
-  // carries serves both. The other arguments are as estimate's, and it fails
-  // where estimate does.
+  // under logging, the credit log. One read of `events`' carries serves
+  // both. The other arguments are as estimate's, and it fails where estimate
+  // does.
   struct Credited {
     double creditedTime;
     bool triggered;

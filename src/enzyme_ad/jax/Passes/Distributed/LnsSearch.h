@@ -1117,17 +1117,22 @@ struct LnsOptions {
 // Under chunk-refine=credited or check, `lns.chunks.credit` gives:
 // - `gap`: (T_opt - T_est) / T_est over the plans estimated, as `plans`,
 //   `median`, `p95` and `max`, and `estimate_below_credited`, how many had
-//   T_est below T_opt; `gap_lossy` and `gap_lossless` split it by whether a
-//   credited chain's lead saved less than its credit; `memory_gap` is the
-//   gap of T_opt with each credit scaled by 1 - rho, over the plans with a
-//   credit;
+//   T_est below T_opt; `gap_capped` and `gap_uncapped` split it by whether
+//   the reader cap took part of a credit, plans with no credit among the
+//   uncapped; `memory_gap` is the gap of T_opt with each credit scaled by
+//   1 - rho, over the plans with a credit;
 // - `rho` (memoryRho) and `memory_rho`, the memory passes' threshold, with
 //   `memory_bound` whether rho reaches it;
-// - `lead_loss`: the credited chains whose lead lost credit (`chains`) and
-//   the credit lost (`seconds`); `unlinked`: the side walks' unlinked stops
-//   and their kernels' work; `shared`: the pairs of credited chains sharing
-//   a kernel and their smaller credits; `held_stall_seconds`, the summed E
-//   of stalls whose last input is a held chain;
+// - `lead_loss`: the credit the leads didn't save, in two parts:
+//   - `held`: the `chains` whose reader started less than their credit
+//     before the chain's end, held by the kernel before it, another input
+//     or M_0's timing, and the credit not saved (`seconds`);
+//   - `reader_cap`: the `readers` that ended no earlier than their inputs,
+//     and the lead they couldn't use (`seconds`);
+// - `unlinked`: the side walks' unlinked stops and their kernels' work;
+//   `shared`: the pairs of credited chains sharing a kernel and their
+//   smaller credits; `held_stall_seconds`, the summed E of stalls whose last
+//   input is a held chain;
 // - `answer_time`, the answer's time, and `rankings`, the best plan by
 //   T_opt alone (`credited`), by the search's ranking (`mixed`) and under
 //   check by T_est alone (`estimated`), each `uid` and `time`;

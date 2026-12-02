@@ -97,13 +97,13 @@ struct ChunkCounters {
   struct CreditLog {
     // Declared so that std::optional can build it within ChunkCounters.
     CreditLog() {}
-    // Per plan credited and estimated: T_opt, T_est, whether a credited
-    // chain's lead saved less than its credit, and the memory-share
-    // variant of T_opt (CreditedRollout::memoryTime).
+    // Per plan credited and estimated: T_opt, T_est, whether the reader cap
+    // took part of a credit, and the memory-share variant of T_opt
+    // (CreditedRollout::memoryTime).
     struct Plan {
       double creditedTime;
       double estimate;
-      bool lossy;
+      bool readerCapped;
       std::optional<double> memoryTime;
     };
     llvm::SmallVector<Plan, 0> plans;
@@ -116,8 +116,10 @@ struct ChunkCounters {
     double summedSkippedGap = 0;
     std::optional<double> bestSkippedEstimate;
     // Summed over the plans credited (CreditedRollout, CreditCounters).
-    uint64_t lossyChains = 0;
-    double leadLoss = 0;
+    uint64_t heldChains = 0;
+    double heldLoss = 0;
+    uint64_t readerCapReaders = 0;
+    double readerCapLoss = 0;
     uint64_t unlinkedStops = 0;
     double unlinkedWork = 0;
     uint64_t sharedPairs = 0;
@@ -342,18 +344,22 @@ struct CreditedRollout {
   std::optional<double> plainModel, creditedModel;
 
   // What only the logs read, taken under `detailed`:
-  // - the credited chains whose lead saved less than their credit, and the
-  //   credit unsaved summed. A lead saves its reader at most the reader's
-  //   own time, and nothing where the kernel before it or another input
-  //   holds it;
+  // - the credit the leads didn't save, in two parts. The held part, with
+  //   the chains it touched: the reader started less than the credit before
+  //   the chain's end, as the kernel before it, another input (fan-in) or
+  //   M_0's timing differing from the rollout's held it. The reader cap's,
+  //   with the readers it touched: a reader ends no earlier than its
+  //   inputs, so its leads save at most its own time;
   // - T_opt with each credit scaled by max(0, 1 - rho) (memoryRho): a
   //   kernel overlapping a transfer that takes rho of the memory channel
   //   runs at most at 1 - rho of its pace where memory bounds it. Kept out
   //   of every ranking;
   // - the summed E of the stalls whose last input is a held chain, which
   //   no credit serves.
-  unsigned lossyChains = 0;
-  double leadLoss = 0;
+  unsigned heldChains = 0;
+  double heldLoss = 0;
+  unsigned readerCapReaders = 0;
+  double readerCapLoss = 0;
   std::optional<double> memoryTime;
   double heldStallSeconds = 0;
 };

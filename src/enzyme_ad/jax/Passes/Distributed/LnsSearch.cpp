@@ -340,16 +340,18 @@ llvm::json::Object quantilesToJson(SmallVector<double> values) {
 llvm::json::Object creditLogToJson(const ChunkCounters::CreditLog &log,
                                    double answerTime, bool check,
                                    std::optional<llvm::json::Object> rankings) {
-  // (T_opt - T_est) / T_est per plan estimated, by whether a credited
-  // chain's lead lost part of its credit, and of the memory-share variant.
-  SmallVector<double> gaps, lossy, lossless, memory;
+  // (T_opt - T_est) / T_est per plan estimated, by whether the reader cap
+  // took part of a credit, and of the memory-share variant.
+  SmallVector<double> gaps, capped, uncapped, memory;
   int64_t estimateBelow = 0;
   for (const ChunkCounters::CreditLog::Plan &plan : log.plans) {
+    // T_est has no lower bound (a plan of no time estimates 0), and the
+    // gap is relative to it.
     if (plan.estimate <= 0)
       continue;
     double gap = (plan.creditedTime - plan.estimate) / plan.estimate;
     gaps.push_back(gap);
-    (plan.lossy ? lossy : lossless).push_back(gap);
+    (plan.readerCapped ? capped : uncapped).push_back(gap);
     estimateBelow += plan.estimate < plan.creditedTime;
     if (plan.memoryTime)
       memory.push_back((*plan.memoryTime - plan.estimate) / plan.estimate);
@@ -358,15 +360,21 @@ llvm::json::Object creditLogToJson(const ChunkCounters::CreditLog &log,
   gap["estimate_below_credited"] = estimateBelow;
   llvm::json::Object credit{
       {"gap", std::move(gap)},
-      {"gap_lossy", quantilesToJson(lossy)},
-      {"gap_lossless", quantilesToJson(lossless)},
+      {"gap_capped", quantilesToJson(capped)},
+      {"gap_uncapped", quantilesToJson(uncapped)},
       {"memory_gap", quantilesToJson(memory)},
       {"rho", log.rho},
       {"memory_rho", log.memoryRho},
       {"memory_bound", log.rho >= log.memoryRho},
       {"lead_loss",
-       llvm::json::Object{{"chains", static_cast<int64_t>(log.lossyChains)},
-                          {"seconds", log.leadLoss}}},
+       llvm::json::Object{
+           {"reader_cap",
+            llvm::json::Object{
+                {"readers", static_cast<int64_t>(log.readerCapReaders)},
+                {"seconds", log.readerCapLoss}}},
+           {"held",
+            llvm::json::Object{{"chains", static_cast<int64_t>(log.heldChains)},
+                               {"seconds", log.heldLoss}}}}},
       {"unlinked",
        llvm::json::Object{{"stops", static_cast<int64_t>(log.unlinkedStops)},
                           {"work", log.unlinkedWork}}},

@@ -747,8 +747,10 @@ FailureOr<SearchChunks::Credited> SearchChunks::creditThenEstimate(
 void SearchChunks::logCredit(const CreditedRollout &credited) {
   ChunkCounters::CreditLog &log = *counters.creditLog;
   const CreditCounters &walks = credited.credits.counters;
-  log.lossyChains += credited.lossyChains;
-  log.leadLoss += credited.leadLoss;
+  log.heldChains += credited.heldChains;
+  log.heldLoss += credited.heldLoss;
+  log.readerCapReaders += credited.readerCapReaders;
+  log.readerCapLoss += credited.readerCapLoss;
   log.unlinkedStops += walks.unlinkedStops;
   log.unlinkedWork += walks.unlinkedWork;
   log.sharedPairs += walks.sharedPairs;
@@ -761,8 +763,8 @@ void SearchChunks::logEstimate(
     std::optional<std::pair<uint64_t, double>> bestRefined) {
   ChunkCounters::CreditLog &log = *counters.creditLog;
   double estimate = result.estimated->record.time;
-  log.plans.push_back({result.creditedTime, estimate, credited.lossyChains > 0,
-                       credited.memoryTime});
+  log.plans.push_back({result.creditedTime, estimate,
+                       credited.readerCapReaders > 0, credited.memoryTime});
   if (result.triggered)
     return;
   if (!log.bestSkippedEstimate || estimate < *log.bestSkippedEstimate)
