@@ -132,6 +132,9 @@ void buildDistributedSearchLoweringPipeline(OpPassManager &pm,
   buildDistributedSearchPipelineBeforeCollectiveLowering(
       pm, dumpKernelModulesTo, units, checkOrder);
   pm.addPass(createLowerCollectivesPass());
+  // The collectives' result-side glue waits at its consumer, as the rollout
+  // times a collective's wait.
+  pm.addPass(createSinkCollectiveGluePass());
   {
     DumpDistributedLoggingCheckpointPassOptions checkpointOptions;
     checkpointOptions.checkpointName = "03-final";

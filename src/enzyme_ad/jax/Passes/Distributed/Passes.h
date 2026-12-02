@@ -71,7 +71,7 @@ void addManifestUnitsPass(OpPassManager &pm, const UnitLoweringOptions &units);
 // takes the candidate from physical-axis sharding down through per-kernel local
 // lowering (RefinePartitioningSlots, then PerDeviceLowering), kernel-body
 // cleanup, collective fusion/atomization, AnnotateKernelLatency, kernel
-// inlining and collective lowering.
+// inlining, collective lowering and sinking the collectives' result-side glue.
 //
 // `dumpKernelModulesTo` is forwarded to AnnotateKernelLatency, and `units` to
 // ManifestUnits. With `checkOrder`, CheckOrder runs before kernel inlining.

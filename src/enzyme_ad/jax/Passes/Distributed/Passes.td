@@ -786,6 +786,26 @@ def PerDeviceLoweringPass
   }];
 }
 
+def SinkCollectiveGluePass
+    : Pass<"distributed-sink-collective-glue", "::mlir::ModuleOp"> {
+  let summary = "Moves the glue on lowered collectives' results to just "
+                "before its first consumer.";
+  let description = [{
+    Runs at the end of distributed-search-lowering-pipeline, after
+    distributed-lower-collectives. In each block, an op is result-side glue
+    when it only rearranges data (a reshape, transpose, bitcast, slice,
+    dynamic slice or concatenate, not inlined kernel compute, which carries
+    distributed.latency) and reads the result of a StableHLO communication op
+    or of other such glue in the block; its other operands, such as a
+    slice's indices, are defined before it. Each is moved to just before its
+    first user in the block, so an executor that runs the program in order
+    waits for a collective where its result is first used, as the plan
+    search's rollout times it, rather than right after the collective. A
+    chain of glue keeps its order. Glue on a collective's operand, and
+    everything else, stays where it is.
+  }];
+}
+
 def CheckOrderPass : Pass<"distributed-check-order", "::mlir::ModuleOp"> {
   let summary = "Checks that the kernels and collectives the plan search "
                 "numbered still come in its order.";
