@@ -45,37 +45,47 @@ struct DiscardUnreferencedLinkoncePass
 
   void runOnOperation() override {
     Operation *root = getOperation();
-    SmallVector<LLVM::LLVMFuncOp> candidates;
-    for (Region &region : root->getRegions())
-      for (Block &block : region)
-        for (LLVM::LLVMFuncOp func : block.getOps<LLVM::LLVMFuncOp>())
-          if (!func.isExternal() && isDiscardableLinkage(func.getLinkage()))
-            candidates.push_back(func);
+    DenseMap<StringAttr, LLVM::LLVMFuncOp> candidates;
+    SmallVector<LLVM::LLVMFuncOp> candidateList;
+    SmallVector<Operation *, 16> worklist;
 
-    // Erasing one definition can leave another unreferenced.
-    while (!candidates.empty()) {
-      DenseSet<StringAttr> usedSymbols;
-      for (Region &region : root->getRegions()) {
-        std::optional<SymbolTable::UseRange> uses =
-            SymbolTable::getSymbolUses(&region);
-        if (!uses)
-          return;
-        for (const SymbolTable::SymbolUse &use : *uses)
-          usedSymbols.insert(use.getSymbolRef().getRootReference());
+    for (Region &region : root->getRegions()) {
+      for (Block &block : region) {
+        for (Operation &op : block) {
+          if (auto func = dyn_cast<LLVM::LLVMFuncOp>(&op);
+              func && !func.isExternal() &&
+              isDiscardableLinkage(func.getLinkage())) {
+            candidates.try_emplace(func.getSymNameAttr(), func);
+            candidateList.push_back(func);
+          } else {
+            worklist.push_back(&op);
+          }
+        }
       }
-
-      SmallVector<LLVM::LLVMFuncOp> dead;
-      llvm::erase_if(candidates, [&](LLVM::LLVMFuncOp func) {
-        if (usedSymbols.contains(func.getSymNameAttr()))
-          return false;
-        dead.push_back(func);
-        return true;
-      });
-      if (dead.empty())
-        break;
-      for (LLVM::LLVMFuncOp func : dead)
-        func.erase();
     }
+    if (candidateList.empty())
+      return;
+
+    // Single-pass mark-and-sweep from non-discardable roots: O(N) regardless of
+    // dead-chain depth, and also reclaims unreachable recursive linkonce
+    // cycles.
+    DenseSet<Operation *> liveCandidates;
+    while (!worklist.empty()) {
+      Operation *op = worklist.pop_back_val();
+      std::optional<SymbolTable::UseRange> uses =
+          SymbolTable::getSymbolUses(op);
+      if (!uses)
+        return;
+      for (const SymbolTable::SymbolUse &use : *uses) {
+        auto it = candidates.find(use.getSymbolRef().getRootReference());
+        if (it != candidates.end() && liveCandidates.insert(it->second).second)
+          worklist.push_back(it->second);
+      }
+    }
+
+    for (LLVM::LLVMFuncOp func : candidateList)
+      if (!liveCandidates.contains(func))
+        func.erase();
   }
 };
 } // namespace
