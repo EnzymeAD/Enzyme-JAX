@@ -150,6 +150,54 @@ struct ModelPace {
   llvm::ArrayRef<bool> drawsMemory;
 };
 
+// What a ModelDispatch sees of criticalPathModel's timing. Per event, in
+// event order.
+struct ModelState {
+  double now;
+  // Whether it has finished, and when.
+  llvm::ArrayRef<bool> done;
+  llvm::ArrayRef<double> finish;
+  // For a communication event: when it was released, whether it has been
+  // admitted, when its latency ends once it is, and the nanoseconds of
+  // transfer it has left.
+  llvm::ArrayRef<double> released;
+  llvm::ArrayRef<bool> admitted;
+  llvm::ArrayRef<double> latencyEnd;
+  llvm::ArrayRef<double> left;
+};
+
+// The decisions a schedule makes while criticalPathModel times it (the
+// rollout's scheduler, LnsSchedule.h). Without one, the device runs the
+// kernel events in list order, and each communication event is released once
+// its supplier and its issue point have finished.
+class ModelDispatch {
+public:
+  virtual ~ModelDispatch() = default;
+  // The kernel event to start now that the device is free, or none to leave
+  // it idle. Every event it reads has finished.
+  virtual std::optional<unsigned> nextKernel(const ModelState &state) = 0;
+  // Kernel event `kernel` starts now, after the device sat idle since
+  // `idleSince`.
+  virtual void startAfterIdle(unsigned kernel, double idleSince,
+                              const ModelState &state) = 0;
+  // Whether to hold communication event `event`, due for release now. A held
+  // event is released when `issue` hands it back.
+  virtual bool hold(unsigned event, const ModelState &state) = 0;
+  // Appends the held events to release now: at time 0, with no `finished`,
+  // and after each kernel event finishes. With `stuck`, nothing else can
+  // happen, and at least one must go. Those released go after any event
+  // released at the same moment.
+  virtual void issue(std::optional<unsigned> finished, bool stuck,
+                     const ModelState &state,
+                     llvm::SmallVectorImpl<unsigned> &issued) = 0;
+  // Communication event `event` waits for a link for the first time, behind
+  // `holder` (the event the critical path follows from it), with `inFlight`
+  // the events in flight on its links.
+  virtual void firstWait(unsigned event, unsigned holder,
+                         llvm::ArrayRef<unsigned> inFlight,
+                         const ModelState &state) = 0;
+};
+
 // A stretch of a model's timing during which the same kernel event runs and
 // the same communication events move, all at constant pace.
 struct ModelSpan {
@@ -159,11 +207,14 @@ struct ModelSpan {
 };
 
 // criticalPathModel under `pace`. With `spans`, also appends the timing's
-// spans in time order, those in which nothing runs or moves left out.
-ModelRecord
-criticalPathModel(const EventList &events, const Machine &machine,
-                  const ModelPace &pace,
-                  llvm::SmallVectorImpl<ModelSpan> *spans = nullptr);
+// spans in time order, those in which nothing runs or moves left out. With
+// `dispatch`, the kernel order and the holds are its decisions, and the
+// critical path follows the kernel events in the order they ran and a held
+// event back to the kernel it was issued after.
+ModelRecord criticalPathModel(const EventList &events, const Machine &machine,
+                              const ModelPace &pace,
+                              llvm::SmallVectorImpl<ModelSpan> *spans = nullptr,
+                              ModelDispatch *dispatch = nullptr);
 
 // The rollout's timeline of `events` on `machine`: activity i is event i,
 // a kernel event an operator moving its touched bytes through memory (at most

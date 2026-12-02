@@ -15,6 +15,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPartCache.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsSchedule.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsWalk.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/SectionSchedule.h"
@@ -27,7 +28,9 @@
 #include "llvm/Support/FormatVariadic.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <set>
 #include <variant>
@@ -106,6 +109,10 @@ struct PrintPlanDigitsPass
     }
     if (chunks && !rollout) {
       moduleOp.emitError() << "chunks needs rollout";
+      return signalPassFailure();
+    }
+    if (scheduleRollout && !rollout) {
+      moduleOp.emitError() << "schedule-rollout needs rollout";
       return signalPassFailure();
     }
     if (chunksJudge && !chunks) {
@@ -300,6 +307,9 @@ struct PrintPlanDigitsPass
     if (rollout)
       printRollout(*program, *order, *parsedPlan, *parsedBinding, built, list,
                    *record, priced->parts);
+    if (scheduleRollout && failed(printSchedule(*program, *order, *parsedPlan,
+                                                built, list, *record)))
+      return signalPassFailure();
     std::vector<ChunkWrite> writes;
     if (chunks &&
         failed(printChunks(*program, *order, *parsedPlan, built, list, *record,
@@ -1059,6 +1069,114 @@ struct PrintPlanDigitsPass
                          : record.time < parts                    ? "is below"
                                                                   : "is above";
     moduleOp.emitRemark() << "rollout " << relation << " the sum of parts";
+  }
+
+  // Remarks the greedy schedule (lns::schedule) of `list`, the bound plan
+  // `given`'s events, against `record`, their rollout in list order. Fails
+  // where the memory account can't be built or a rollout fails.
+  LogicalResult printSchedule(const lns::DigitProgram &program,
+                              const lns::ProgramOrder &order,
+                              const lns::Plan &given, const lns::Machine &built,
+                              const lns::EventList &list,
+                              const lns::CostRecord &record) {
+    ModuleOp moduleOp = getOperation();
+    // printRollout reported why the plan doesn't run.
+    if (record.infeasible)
+      return success();
+    SmallVector<unsigned> instances;
+    for (const lns::Event &event : list.events)
+      instances.push_back(order.steps[event.step].call);
+    lns::ScheduleOptions options;
+    options.window = scheduleWindow;
+    options.fillThreshold = scheduleFillThreshold;
+    options.feedbackPasses = scheduleFeedbackPasses;
+    options.instances = instances;
+
+    // The least CPU of a few runs, in microseconds: one run of the small
+    // programs is too short to time alone.
+    constexpr unsigned kTimingRuns = 5;
+    auto leastMicroseconds = [&](auto &&work) {
+      double least = std::numeric_limits<double>::infinity();
+      for (unsigned run = 0; run < kTimingRuns; ++run) {
+        auto begin = std::chrono::steady_clock::now();
+        work();
+        std::chrono::duration<double, std::micro> spent =
+            std::chrono::steady_clock::now() - begin;
+        least = std::min(least, spent.count());
+      }
+      return least;
+    };
+    lns::Schedule scheduled;
+    double scheduleCpu = leastMicroseconds(
+        [&] { scheduled = lns::schedule(list, built, options); });
+    double rolloutCpu = leastMicroseconds([&] {
+      (void)lns::rollout(list, built, [&] { return moduleOp.emitError(); });
+    });
+    lns::ScheduledList scheduledList = lns::scheduledList(list, scheduled);
+    FailureOr<lns::CostRecord> timed = lns::rollout(
+        scheduledList.events, built, [&] { return moduleOp.emitError(); });
+    if (failed(timed))
+      return failure();
+
+    FailureOr<lns::MemoryAccount> account = lns::MemoryAccount::build(
+        moduleOp, order, program, lns::stepAxes(order, program));
+    if (failed(account))
+      return failure();
+    lns::EventMemory memory = lns::eventMemory(*account, given, list);
+    SmallVector<double> scheduledBytes;
+    for (unsigned original : scheduledList.original)
+      scheduledBytes.push_back(memory.outputBytes[original]);
+    SmallVector<double> held = account->held(given);
+
+    auto nanoseconds = [](double value) { return std::llround(value); };
+    InFlightDiagnostic remark = moduleOp.emitRemark();
+    remark
+        << "schedule rollout " << nanoseconds(record.time) << " ns -> "
+        << nanoseconds(timed->time) << " ns ("
+        << llvm::formatv("{0:F2}", (timed->time / record.time - 1) * 100).str()
+        << "%), model " << nanoseconds(lns::criticalPathModel(list, built).time)
+        << " ns -> "
+        << nanoseconds(lns::criticalPathModel(scheduledList.events, built).time)
+        << " ns";
+    SmallVector<std::string> passes;
+    for (const lns::SchedulePass &pass : scheduled.passes) {
+      double bitten = 0;
+      for (auto [head, bite] : pass.bites)
+        bitten += bite;
+      passes.push_back(std::to_string(nanoseconds(pass.modelTime)) + " held " +
+                       std::to_string(pass.held) + " biting " +
+                       std::to_string(pass.bites.size()) + " bites " +
+                       std::to_string(nanoseconds(bitten)));
+    }
+    remark << "\n  passes [" << llvm::join(passes, ", ") << "] chosen "
+           << scheduled.chosen;
+    lns::OrderMoves moves = lns::orderMoves(list, scheduled.order);
+    remark << "\n  moved " << moves.moved << " of " << scheduled.order.size()
+           << ", largest move " << moves.largestMove << ", pairs broken "
+           << moves.pairsBroken << " of " << moves.pairs;
+    remark << "\n  holds [";
+    llvm::interleave(
+        scheduled.holds, remark,
+        [&](const lns::ScheduleHold &hold) {
+          remark << hold.head << " after ";
+          if (hold.issueAfter)
+            remark << *hold.issueAfter;
+          else
+            remark << "supplier";
+          remark << ": " << nanoseconds(hold.held);
+        },
+        " ");
+    remark << "]";
+    remark << "\n  held bytes peak list "
+           << nanoseconds(lns::heldPeak(list, memory.outputBytes))
+           << " scheduled "
+           << nanoseconds(lns::heldPeak(scheduledList.events, scheduledBytes))
+           << " account "
+           << nanoseconds(held.empty() ? 0 : *llvm::max_element(held));
+    remark << "\n  cpu schedule " << llvm::formatv("{0:F1}", scheduleCpu).str()
+           << " us rollout " << llvm::formatv("{0:F1}", rolloutCpu).str()
+           << " us";
+    return success();
   }
 
   // Remarks the chunk runs the plan search estimates the rollout `record` of

@@ -1,6 +1,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/ErrorHandling.h"
 
 #include <algorithm>
 #include <cassert>
@@ -144,12 +145,14 @@ namespace {
 // The forward pass of criticalPathModel: a moment-by-moment timing in which
 // kernel events run alone, one after another, and communication events pass
 // the in-flight rule's admission (FlightGate), wait out their latency, then
-// move while they hold every link they use. Times are paced by ModelPace.
+// move while they hold every link they use. Times are paced by ModelPace,
+// and a ModelDispatch, if any, orders the kernel events and holds events.
 class ModelTiming {
 public:
   ModelTiming(const EventList &events, const Machine &machine,
-              const ModelPace &pace, SmallVectorImpl<ModelSpan> *spans)
-      : events(events), pace(pace), spans(spans),
+              const ModelPace &pace, SmallVectorImpl<ModelSpan> *spans,
+              ModelDispatch *dispatch)
+      : events(events), pace(pace), spans(spans), dispatch(dispatch),
         memoryBandwidth(machine.channels[machine.memory].capacity),
         gate(flightLimits(machine)) {
     unsigned count = events.events.size();
@@ -158,6 +161,9 @@ public:
     heldBehind.assign(count, std::nullopt);
     previousKernel.assign(count, std::nullopt);
     done.assign(count, false);
+    admitted.assign(count, false);
+    issuedAfter.assign(count, std::nullopt);
+    releasedAt.assign(count, 0);
     gatesLeft.assign(count, 0);
     latencyEnd.assign(count, 0);
     left.assign(count, 0);
@@ -165,11 +171,8 @@ public:
     links.resize(count);
     dependents.resize(count);
     taker.resize(machine.channels.size());
-    std::optional<unsigned> lastKernel;
     for (auto [index, event] : llvm::enumerate(events.events)) {
       if (std::holds_alternative<KernelEvent>(event.body)) {
-        previousKernel[index] = lastKernel;
-        lastKernel = index;
         kernels.push_back(index);
         continue;
       }
@@ -198,15 +201,23 @@ public:
           ++gatesLeft[index];
         }
       if (gatesLeft[index] == 0)
-        gate.release(index, 0, links[index]);
+        releasedFirst.push_back(index);
     }
   }
 
   void run() {
+    for (unsigned index : releasedFirst)
+      release(index);
+    issueHeld(std::nullopt, /*stuck=*/false);
     while (true) {
       settle();
       if (doneCount == events.events.size())
         return;
+      // Only held events are left to unblock the device.
+      if (dispatch && !runningKernel && flying.empty()) {
+        issueHeld(std::nullopt, /*stuck=*/true);
+        continue;
+      }
       serve();
       advance();
     }
@@ -218,8 +229,12 @@ public:
   // Per communication event, the event it last waited behind for a link, if
   // it ever did.
   SmallVector<std::optional<unsigned>> heldBehind;
-  // Per kernel event, the kernel event before it.
+  // Per kernel event, the kernel event run before it.
   SmallVector<std::optional<unsigned>> previousKernel;
+  // Per communication event the dispatch held, the kernel event it was
+  // issued after, which may be none: issued at time 0, or while nothing else
+  // could happen.
+  SmallVector<std::optional<std::optional<unsigned>>> issuedAfter;
 
 private:
   static SmallVector<std::optional<unsigned>>
@@ -234,6 +249,10 @@ private:
     return pace.stretch.empty() ? 1.0 : pace.stretch[index];
   }
 
+  ModelState state() const {
+    return {t, done, finish, releasedAt, admitted, latencyEnd, left};
+  }
+
   void markDone(unsigned index) {
     done[index] = true;
     finish[index] = t;
@@ -241,7 +260,64 @@ private:
     gate.leave(links[index]);
     for (unsigned dependent : dependents[index])
       if (--gatesLeft[dependent] == 0)
-        gate.release(dependent, t, links[dependent]);
+        release(dependent);
+  }
+
+  // Releases communication event `index` now, unless the dispatch holds it.
+  // An event the dispatch issues goes after those released at the same
+  // moment.
+  void release(unsigned index, bool issued = false) {
+    if (dispatch && !issued && dispatch->hold(index, state()))
+      return;
+    releasedAt[index] = t;
+    gate.release(index, t, links[index], /*late=*/issued);
+  }
+
+  void issueHeld(std::optional<unsigned> finished, bool stuck) {
+    if (!dispatch)
+      return;
+    SmallVector<unsigned> issued;
+    dispatch->issue(finished, stuck, state(), issued);
+    // An assert alone would leave a release build looping on the same
+    // moment.
+    if (stuck && issued.empty())
+      llvm::report_fatal_error(
+          "nothing can happen: the model is stuck with nothing held");
+    for (unsigned index : issued) {
+      issuedAfter[index] = finished;
+      release(index, /*issued=*/true);
+    }
+  }
+
+  // The kernel event to start now, if any: the dispatch's, else the next in
+  // list order once its inputs have finished.
+  std::optional<unsigned> nextToStart() {
+    if (dispatch)
+      return dispatch->nextKernel(state());
+    unsigned index = kernels[startedKernels];
+    const auto &kernel = std::get<KernelEvent>(events.events[index].body);
+    if (llvm::all_of(kernel.inputs,
+                     [&](unsigned input) { return done[input]; }))
+      return index;
+    return std::nullopt;
+  }
+
+  // The events in flight on any of `index`'s links.
+  SmallVector<unsigned> inFlightBeside(unsigned index) const {
+    SmallVector<unsigned> beside;
+    for (unsigned other : flying)
+      if (other != index && llvm::any_of(links[other], [&](unsigned link) {
+            return llvm::is_contained(links[index], link);
+          }))
+        beside.push_back(other);
+    return beside;
+  }
+
+  // Records that `index` waits behind `holder` for a link now.
+  void noteWait(unsigned index, unsigned holder) {
+    if (dispatch && !heldBehind[index])
+      dispatch->firstWait(index, holder, inFlightBeside(index), state());
+    heldBehind[index] = holder;
   }
 
   bool kernelFinished() const {
@@ -254,6 +330,8 @@ private:
     const auto &kernel = std::get<KernelEvent>(events.events[index].body);
     double seconds = kernel.seconds * stretchOf(index);
     start[index] = t;
+    previousKernel[index] = lastStarted;
+    lastStarted = index;
     runningKernel = index;
     floored =
         !pace.floorBytes.empty() && pace.floorBytes[index] > 0 && seconds > 0;
@@ -275,8 +353,10 @@ private:
     while (changed) {
       changed = false;
       if (runningKernel && kernelFinished()) {
-        markDone(*runningKernel);
+        unsigned finished = *runningKernel;
+        markDone(finished);
         runningKernel.reset();
+        issueHeld(finished, /*stuck=*/false);
         changed = true;
       }
       llvm::erase_if(flying, [&](unsigned index) {
@@ -286,20 +366,23 @@ private:
         changed = true;
         return true;
       });
-      if (!runningKernel && nextKernel < kernels.size()) {
-        unsigned index = kernels[nextKernel];
-        const auto &kernel = std::get<KernelEvent>(events.events[index].body);
-        if (llvm::all_of(kernel.inputs,
-                         [&](unsigned input) { return done[input]; })) {
-          ++nextKernel;
-          startKernel(index);
+      if (!runningKernel && startedKernels < kernels.size()) {
+        if (std::optional<unsigned> index = nextToStart()) {
+          if (dispatch && idleSince)
+            dispatch->startAfterIdle(*index, *idleSince, state());
+          idleSince.reset();
+          ++startedKernels;
+          startKernel(*index);
           changed = true;
+        } else if (!idleSince) {
+          idleSince = t;
         }
       }
       if (changed)
         continue;
       for (unsigned index : gate.admit()) {
         start[index] = t;
+        admitted[index] = true;
         latencyEnd[index] =
             t + std::get<CommEvent>(events.events[index].body).latency;
         flying.push_back(index);
@@ -321,7 +404,7 @@ private:
       const unsigned *taken = llvm::find_if(
           links[index], [&](unsigned link) { return taker[link].has_value(); });
       if (taken != links[index].end()) {
-        heldBehind[index] = taker[*taken];
+        noteWait(index, *taker[*taken]);
         continue;
       }
       for (unsigned link : links[index])
@@ -338,8 +421,8 @@ private:
     for (auto [queued, wait] : llvm::zip_equal(gate.queued(), gate.waits())) {
       assert((!wait.fullLink || holder[*wait.fullLink]) &&
              "a full link has an event in flight");
-      heldBehind[queued.activity] =
-          wait.fullLink ? *holder[*wait.fullLink] : *wait.earlier;
+      noteWait(queued.activity,
+               wait.fullLink ? *holder[*wait.fullLink] : *wait.earlier);
     }
     if (runningKernel && floored) {
       double drawn = 0;
@@ -391,9 +474,17 @@ private:
   const EventList &events;
   const ModelPace &pace;
   SmallVectorImpl<ModelSpan> *spans;
+  ModelDispatch *dispatch;
   double memoryBandwidth;
   FlightGate gate;
   SmallVector<bool> done;
+  // Per communication event, whether it was admitted and when it was
+  // released.
+  SmallVector<bool> admitted;
+  SmallVector<double> releasedAt;
+  // The communication events with nothing to wait for, released at time 0
+  // once run() starts.
+  SmallVector<unsigned> releasedFirst;
   // Per communication event: when its latency ends, its transfer seconds
   // left, the links it uses, and the bytes per ns it draws from floored
   // kernels while it moves.
@@ -404,10 +495,13 @@ private:
   // point have not finished.
   SmallVector<SmallVector<unsigned>> dependents;
   SmallVector<unsigned> gatesLeft;
-  // The kernel events in order, the next to start and the one running.
+  // The kernel events in list order, how many have started, the one started
+  // last, the one running, and since when the device has sat idle.
   SmallVector<unsigned> kernels;
-  size_t nextKernel = 0;
+  size_t startedKernels = 0;
+  std::optional<unsigned> lastStarted;
   std::optional<unsigned> runningKernel;
+  std::optional<double> idleSince;
   // For a floored running kernel: its seconds of work left at full pace, its
   // memory bytes per ns at full pace, and this moment's pace.
   bool floored = false;
@@ -429,7 +523,8 @@ ModelRecord criticalPathModel(const EventList &events, const Machine &machine) {
 
 ModelRecord criticalPathModel(const EventList &events, const Machine &machine,
                               const ModelPace &pace,
-                              SmallVectorImpl<ModelSpan> *spans) {
+                              SmallVectorImpl<ModelSpan> *spans,
+                              ModelDispatch *dispatch) {
   ModelRecord model;
   if (events.infeasible) {
     model.time = std::numeric_limits<double>::infinity();
@@ -437,7 +532,7 @@ ModelRecord criticalPathModel(const EventList &events, const Machine &machine,
   }
 
   unsigned count = events.events.size();
-  ModelTiming timing(events, machine, pace, spans);
+  ModelTiming timing(events, machine, pace, spans, dispatch);
   timing.run();
   model.start = timing.start;
   model.finish = timing.finish;
@@ -477,6 +572,11 @@ ModelRecord criticalPathModel(const EventList &events, const Machine &machine,
           reach(input);
     } else if (timing.heldBehind[index]) {
       reach(*timing.heldBehind[index]);
+    } else if (std::optional<std::optional<unsigned>> issuer =
+                   timing.issuedAfter[index]) {
+      // A held event goes back to the kernel it was issued after.
+      if (*issuer)
+        reach(**issuer);
     } else {
       // What released it: its supplier, or its issue point if that finished
       // later.

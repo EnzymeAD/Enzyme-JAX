@@ -1,4 +1,5 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsSchedule.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/TestEventLists.h"
 
@@ -40,6 +41,73 @@ struct TestLnsSchedulePass
     if (failed(
             reportTimes(module, parser.events, parser.machine, parser.names)))
       return signalPassFailure();
+    if (schedule && failed(reportSchedule(module, parser)))
+      return signalPassFailure();
+  }
+
+  // The list's schedule, and the list's times and held bytes in that order.
+  LogicalResult reportSchedule(ModuleOp module, const EventListParser &parser) {
+    const lns::EventList &events = parser.events;
+    ArrayRef<std::string> names = parser.names;
+    lns::ScheduleOptions options;
+    options.window = window;
+    options.fillThreshold = fillThreshold;
+    options.feedbackPasses = feedbackPasses;
+    lns::Schedule scheduled = lns::schedule(events, parser.machine, options);
+    lns::Schedule again = lns::schedule(events, parser.machine, options);
+    if (again.order != scheduled.order ||
+        again.holds.size() != scheduled.holds.size())
+      return module.emitError("the schedule differs between two runs on the "
+                              "list");
+
+    auto namedList = [&](ArrayRef<std::pair<unsigned, double>> entries) {
+      SmallVector<std::string> items;
+      for (auto [event, value] : entries)
+        items.push_back(names[event] + ": " + formatNumber(value));
+      return llvm::join(items, " ");
+    };
+    for (auto [index, pass] : llvm::enumerate(scheduled.passes))
+      module.emitRemark() << "pass " << index << " model "
+                          << formatNumber(pass.modelTime) << " held "
+                          << pass.held << " allowances ["
+                          << namedList(pass.allowances) << "] bites ["
+                          << namedList(pass.bites) << "]";
+    SmallVector<StringRef> order;
+    for (unsigned kernel : scheduled.order)
+      order.push_back(names[kernel]);
+    module.emitRemark() << "chosen pass " << scheduled.chosen << " order ["
+                        << llvm::join(order, " ") << "]";
+    for (const lns::ScheduleHold &hold : scheduled.holds) {
+      InFlightDiagnostic remark = module.emitRemark();
+      remark << "hold " << names[hold.head];
+      if (hold.issueAfter)
+        remark << " after " << names[*hold.issueAfter];
+      remark << ": " << formatNumber(hold.held);
+    }
+    lns::OrderMoves moves = lns::orderMoves(events, scheduled.order);
+    module.emitRemark() << "moves " << moves.moved << " largest "
+                        << moves.largestMove << " pairs broken "
+                        << moves.pairsBroken << " of " << moves.pairs;
+
+    lns::ScheduledList list = lns::scheduledList(events, scheduled);
+    FailureOr<lns::CostRecord> record = lns::rollout(
+        list.events, parser.machine, [&] { return module.emitError(); });
+    if (failed(record))
+      return failure();
+    module.emitRemark()
+        << "scheduled model "
+        << formatNumber(
+               lns::criticalPathModel(list.events, parser.machine).time)
+        << " rollout " << formatNumber(record->time);
+    SmallVector<double> scheduledBytes;
+    for (unsigned original : list.original)
+      scheduledBytes.push_back(parser.outputBytes[original]);
+    module.emitRemark()
+        << "held peak list "
+        << formatNumber(lns::heldPeak(events, parser.outputBytes))
+        << " scheduled "
+        << formatNumber(lns::heldPeak(list.events, scheduledBytes));
+    return success();
   }
 
   // The list's model and rollout times, and each event's.

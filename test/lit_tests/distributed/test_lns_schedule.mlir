@@ -1,8 +1,12 @@
-// RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-lns-schedule 2>&1 >/dev/null | FileCheck %s
+// RUN: enzymexlamlir-opt %s --split-input-file --mlir-print-op-on-diagnostic=false --distributed-test-lns-schedule=schedule=true 2>&1 >/dev/null | FileCheck %s
+// RUN: enzymexlamlir-opt %s --split-input-file --mlir-print-op-on-diagnostic=false --distributed-test-lns-schedule="schedule=true window=2" 2>&1 >/dev/null | FileCheck %s --check-prefix=WINDOW
+// RUN: enzymexlamlir-opt %s --split-input-file --mlir-print-op-on-diagnostic=false --distributed-test-lns-schedule="schedule=true feedback-passes=0" 2>&1 >/dev/null | FileCheck %s --check-prefix=DEADLINE
+// RUN: enzymexlamlir-opt %s --split-input-file --mlir-print-op-on-diagnostic=false --distributed-test-lns-schedule="schedule=true feedback-passes=1" 2>&1 >/dev/null | FileCheck %s --check-prefix=CAP
 
-// Synthetic event lists timed by the critical-path model and the rollout.
-// Unless a case says otherwise: links of 1 B/ns, memory unbounded and events
-// drawing none of it, so the model and the rollout time alike.
+// Synthetic event lists timed by the critical-path model and the rollout, and
+// scheduled (LnsSchedule.h). Unless a case says otherwise: links of 1 B/ns,
+// memory unbounded and events drawing none of it, so the model and the
+// rollout time alike.
 
 // An issue point finishing after the supplier releases the event: q ends at 30000, p at 10000.
 // CHECK-LABEL: events @issue_point_releases_at_later_of_two
@@ -29,4 +33,100 @@ module @issue_point_before_supplier_changes_nothing attributes {distributed.test
 // CHECK-LABEL: events @issue_point_on_program_input
 // CHECK: e: model 10000 21000 rollout 10000 21000{{$}}
 module @issue_point_on_program_input attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; op q seconds 10000; event e uses x:10000 latency 1000 issue q; op r seconds 5000 after e"} {
+}
+
+// -----
+
+// R1: a ready kernel runs in a blocked kernel's wait, and its tile raises the held peak.
+// CHECK-LABEL: events @fills_a_stall
+// CHECK: model 91000 rollout 91000{{$}}
+// CHECK: pass 0 model 71000 held 0 allowances [] bites []{{$}}
+// CHECK-NOT: pass 1
+// CHECK: chosen pass 0 order [p f r]{{$}}
+// CHECK: moves 2 largest 1 pairs broken 0 of 0{{$}}
+// CHECK: scheduled model 71000 rollout 71000{{$}}
+// CHECK: held peak list 200 scheduled 350{{$}}
+module @fills_a_stall attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; op p seconds 10000 out 100; event e uses x:50000 latency 1000 after p out 50; op r seconds 10000 after e; op f seconds 20000 out 200"} {
+}
+
+// -----
+
+// R1 keeps list order where nothing waits.
+// CHECK-LABEL: events @no_move_when_nothing_stalls
+// CHECK: order [p f r]{{$}}
+// CHECK: moves 0 largest 0 pairs broken 0 of 0{{$}}
+module @no_move_when_nothing_stalls attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; op p seconds 10000; event e uses x:1000 latency 1000 after p; op f seconds 20000; op r seconds 10000 after e"} {
+}
+
+// -----
+
+// R1 fills a wait with a consumer of the kernel just run (c reads p) before an earlier filler.
+// CHECK-LABEL: events @consumer_first
+// CHECK: order [p c f r]{{$}}
+module @consumer_first attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; op p seconds 10000; event e uses x:50000 latency 1000 after p; op r seconds 10000 after e; op f seconds 5000; op c seconds 5000 after p"} {
+}
+
+// -----
+
+// R1 takes a filler only from within the window: f is 3 positions past r.
+// CHECK-LABEL: events @window_bounds_the_move
+// CHECK: order [p f r a b]{{$}}
+// WINDOW-LABEL: events @window_bounds_the_move
+// WINDOW: order [p r a b f]{{$}}
+module @window_bounds_the_move attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; op p seconds 10000; event e uses x:50000 latency 1000 after p; op r seconds 10000 after e; op a seconds 1000 after r; op b seconds 1000 after r; op f seconds 20000"} {
+}
+
+// -----
+
+// R3 holds a long chain with slack (g) for a short urgent one (u) on its link, and the hold doesn't bite.
+// CHECK-LABEL: events @holds_for_a_gap
+// CHECK: model 166000 rollout 166000{{$}}
+// CHECK: pass 0 model 127000 held 1 allowances [] bites []{{$}}
+// CHECK-NOT: pass 1
+// CHECK: hold g after q: 1000{{$}}
+// CHECK: scheduled model 127000 rollout 127000{{$}}
+module @holds_for_a_gap attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; op p seconds 10000; event g uses x:40000 latency 0 after p; op q seconds 1000; event u uses x:5000 latency 0 after q; op r seconds 10000 after u; op s seconds 100000 after r; op t seconds 1000 after g"} {
+}
+
+// -----
+
+// R3 holds no chain with less slack than its own time (g has 30000 against 40000).
+// CHECK-LABEL: events @no_hold_without_slack
+// CHECK: pass 0 model {{.*}} held 0 allowances [] bites []{{$}}
+// CHECK-NOT: remark: hold
+module @no_hold_without_slack attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; op p seconds 10000; event g uses x:40000 latency 0 after p; op q seconds 1000; event u uses x:5000 latency 0 after q; op r seconds 10000 after u; op s seconds 59000 after r; op t seconds 1000 after g"} {
+}
+
+// -----
+
+// A held chain issued at its deadline bites another chain's reader; feedback halves, then removes, its hold.
+// DEADLINE-LABEL: events @deadline_hold_bites_another_chain
+// DEADLINE: pass 0 model 134000 held 1 allowances [] bites [g: 28000]{{$}}
+// DEADLINE-NOT: pass 1
+// DEADLINE: hold g after a: 24000{{$}}
+// CHECK-LABEL: events @deadline_hold_bites_another_chain
+// CHECK: pass 0 model 134000 held 1 allowances [] bites [g: 28000]{{$}}
+// CHECK: pass 1 model 134000 held 1 allowances [g: 12000] bites [g: 28000]{{$}}
+// CHECK: pass 2 model 110000 held 0 allowances [g: 0] bites []{{$}}
+// CHECK-NOT: pass 3
+// CHECK: chosen pass 2 order
+// CHECK-NOT: remark: hold
+// CHECK: scheduled model 110000 rollout 110000{{$}}
+// CAP-LABEL: events @deadline_hold_bites_another_chain
+// CAP: pass 0 model 134000 held 1 allowances [] bites [g: 28000]{{$}}
+// CAP: pass 1 model 110000 held 0 allowances [g: 0] bites []{{$}}
+module @deadline_hold_bites_another_chain attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; op p seconds 10000; event g uses x:40000 latency 0 after p; op a seconds 24000; op q seconds 1000; event u uses x:5000 latency 0 after q; op r seconds 10000 after u; op s seconds 45000 after r; op t seconds 1000 after g"} {
+}
+
+// -----
+
+// A held chain that makes its own reader wait bites, yet the faster held pass stays the schedule.
+// CHECK-LABEL: events @bite_on_own_reader
+// CHECK: pass 0 model 151000 held 1 allowances [] bites [g: 1000]{{$}}
+// CHECK: pass 1 model 151000 held 1 allowances [g: 500] bites [g: 1000]{{$}}
+// CHECK: pass 2 model 157000 held 0 allowances [g: 0] bites []{{$}}
+// CHECK: chosen pass 0 order
+// CHECK: hold g after q: 1000{{$}}
+// CHECK: scheduled model 151000 rollout 151000{{$}}
+module @bite_on_own_reader attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; op p seconds 10000; event g uses x:40000,y:40000 latency 0 after p; event w uses y:100000 latency 0 after p; op q seconds 1000; event u uses x:5000 latency 0 after q; op r seconds 1000 after u; op c seconds 100000 after r; op t seconds 1000 after g; op z seconds 1000 after w"} {
 }

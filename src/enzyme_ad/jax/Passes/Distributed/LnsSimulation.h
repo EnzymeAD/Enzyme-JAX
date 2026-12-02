@@ -122,13 +122,15 @@ public:
   explicit FlightGate(llvm::ArrayRef<std::optional<unsigned>> limits);
 
   /// Queues `activity`, released at `time`, which needs a place on each of
-  /// `links` (channel indices).
-  void release(unsigned activity, double time, llvm::ArrayRef<unsigned> links);
+  /// `links` (channel indices). A `late` activity queues after those released
+  /// at the same time that are not.
+  void release(unsigned activity, double time, llvm::ArrayRef<unsigned> links,
+               bool late = false);
 
   /// Admits the queued activities that can go now, in release order (ties by
-  /// activity): one goes when each of its links has a free place and no
-  /// activity queued before it still waits for one of them. Returns them in
-  /// admission order.
+  /// lateness, then activity): one goes when each of its links has a free place
+  /// and no activity queued before it still waits for one of them. Returns them
+  /// in admission order.
   llvm::SmallVector<unsigned> admit();
 
   /// Frees the places of a finished activity on `links`.
@@ -140,6 +142,7 @@ public:
   struct Queued {
     unsigned activity;
     double released;
+    bool late;
     llvm::SmallVector<unsigned> links;
   };
 

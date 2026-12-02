@@ -619,12 +619,12 @@ FlightGate::FlightGate(llvm::ArrayRef<std::optional<unsigned>> limits)
     : limits(limits), flying(limits.size(), 0) {}
 
 void FlightGate::release(unsigned activity, double time,
-                         llvm::ArrayRef<unsigned> links) {
-  Queued entry{activity, time, llvm::SmallVector<unsigned>(links)};
+                         llvm::ArrayRef<unsigned> links, bool late) {
+  Queued entry{activity, time, late, llvm::SmallVector<unsigned>(links)};
   auto *position =
       llvm::upper_bound(queue, entry, [](const Queued &lhs, const Queued &rhs) {
-        return std::tie(lhs.released, lhs.activity) <
-               std::tie(rhs.released, rhs.activity);
+        return std::tie(lhs.released, lhs.late, lhs.activity) <
+               std::tie(rhs.released, rhs.late, rhs.activity);
       });
   queue.insert(position, std::move(entry));
 }

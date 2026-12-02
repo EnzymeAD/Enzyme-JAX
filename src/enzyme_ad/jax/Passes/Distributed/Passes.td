@@ -2125,6 +2125,39 @@ def PrintPlanDigitsPass
     time with the sum of parts, within the tolerance of `events`' check. An
     infeasible plan gives the remark `rollout infeasible: <reason>` instead.
 
+    With `schedule-rollout` (which needs `rollout`), the bound plan's events
+    are also scheduled (lns::schedule, LnsSchedule.h: kernels moved into
+    waits, collectives held for gaps, with urgency feedback), the list is
+    timed again in that order, and one more remark gives:
+
+      schedule rollout <ns> ns -> <ns> ns (<percent>%), model <ns> ns -> <ns> ns
+        passes [<ns> held <n> biting <n> bites <ns>, ...] chosen <i>
+        moved <n> of <kernels>, largest move <n>, pairs broken <n> of <n>
+        holds [<event> after <op>|supplier: <ns> ...]
+        held bytes peak list <bytes> scheduled <bytes> account <bytes>
+        cpu schedule <us> us rollout <us> us
+
+    where:
+    - the first line gives the rollout's and the model's times of the list
+      order and of the scheduled order;
+    - `passes` gives per model pass its time, the chains it held, and the
+      chains whose holds bit with the idle time traced to them; `chosen` is
+      the pass whose decisions are the schedule;
+    - `moved` is how far the kernel order departs from list order
+      (lns::orderMoves);
+    - `holds` gives each chain held in the chosen pass by its head, the kernel
+      event it was issued after (or `supplier`) and how long;
+    - `held bytes` is the most bytes one device holds while a kernel event
+      runs, beyond main's arguments, in each order (lns::heldPeak, each
+      event's tile from the memory account, lns::eventMemory), beside the
+      account's own peak at the plan;
+    - `cpu` is one schedule and one rollout of the list, each the least of
+      five runs.
+
+    Kernels are not moved between call instances. `schedule-window`,
+    `schedule-fill-threshold` and `schedule-feedback-passes` set the
+    schedule's options.
+
     With `chunks` (which needs `rollout`), the rollout is estimated with chunk
     runs at its stalls as distributed-search-strategies' chunks=search
     estimates a plan's record binding, at its default options
@@ -2343,6 +2376,19 @@ def PrintPlanDigitsPass
            "Report the time of the bound plan of `plan` and `binding` when "
            "one device runs its events, beside its sum of parts and its "
            "critical-path model.">,
+    Option<"scheduleRollout", "schedule-rollout", "bool", "false",
+           "With `rollout`, also schedule the bound plan's events and report "
+           "the schedule and its times.">,
+    Option<"scheduleWindow", "schedule-window", "unsigned", "16",
+           "With `schedule-rollout`, how many list positions past a waiting "
+           "kernel a kernel run in its place may come from.">,
+    Option<"scheduleFillThreshold", "schedule-fill-threshold", "double", "0",
+           "With `schedule-rollout`, the least share of a kernel's time that "
+           "the wait it fills must last; 0 for none.">,
+    Option<"scheduleFeedbackPasses", "schedule-feedback-passes", "unsigned",
+           "3",
+           "With `schedule-rollout`, the most model passes after the "
+           "first.">,
     Option<"chunks", "chunks", "bool", "false",
            "With `rollout`, also estimate the rollout with chunk runs at its "
            "stalls, as the plan search's chunks=search does, and report "
@@ -2752,8 +2798,8 @@ def TestChunkRunsPass
 def TestLnsSchedulePass
     : Pass<"distributed-test-lns-schedule", "::mlir::ModuleOp"> {
   let summary = "Test pass: times a synthetic event list with the plan "
-                "search's critical-path model and rollout, and reports the "
-                "times as remarks.";
+                "search's critical-path model and rollout, schedules it, and "
+                "reports the times and the schedule as remarks.";
   let description = [{
     Reads an event list and a machine from the module's
     `distributed.test_events` string attribute, in
@@ -2772,10 +2818,44 @@ def TestLnsSchedulePass
       <event>: model <start> <finish> rollout <start> <finish>
 
     with each timing's critical path in list order, and a line per event in
-    list order. A communication event starts when it is admitted. A malformed
-    list or a rollout the guard stops is an error on the module. The program
-    is left unchanged.
+    list order. A communication event starts when it is admitted.
+
+    With `schedule`, it also schedules the list (lns::schedule,
+    LnsSchedule.h) and reports:
+
+      pass <i> model <time> held <n> allowances [<event>: <ns> ...]
+          bites [<event>: <ns> ...]
+      chosen pass <i> order [<op> ...]
+      hold <event>[ after <op>]: <ns>
+      moves <moved> largest <distance> pairs broken <broken> of <pairs>
+      scheduled model <time> rollout <time>
+      held peak list <bytes> scheduled <bytes>
+
+    with a `pass` line per model pass, its hold allowances and bites by chain
+    head; the pass whose decisions are the schedule (the fastest by the
+    model) and its kernel order; a `hold` line per chain held in that pass,
+    with the op it was issued after unless that is its supplier, and how long
+    it was held; how far the order departs from list order (lns::orderMoves);
+    the times of the list in scheduled order (lns::scheduledList); and the
+    peak bytes held in list and scheduled order (lns::heldPeak), each event's
+    tile being its `out`. A schedule that differs between two runs on the
+    list is an error.
+
+    A malformed list or a rollout the guard stops is an error on the module.
+    The program is left unchanged.
   }];
+  let options = [
+    Option<"schedule", "schedule", "bool", "false",
+           "Also schedule the list and report the schedule">,
+    Option<"window", "window", "unsigned", "16",
+           "With `schedule`, how many list positions past a waiting kernel "
+           "a kernel run in its place may come from">,
+    Option<"fillThreshold", "fill-threshold", "double", "0",
+           "With `schedule`, the least share of a kernel's time that the "
+           "wait it fills must last; 0 for none">,
+    Option<"feedbackPasses", "feedback-passes", "unsigned", "3",
+           "With `schedule`, the most model passes after the first">,
+  ];
 }
 
 def PrintSegmentPlansPass
