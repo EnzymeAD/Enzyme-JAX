@@ -15,9 +15,10 @@
 // RUN: sed 's/distributed.logging_root = "[^"]*"//' %t.second.mlir > %t.second.module
 // RUN: diff %t.first.module %t.second.module
 
-// Main/info.json, its CPU and wall-clock seconds aside.
-// RUN: sed -E 's/"cpu_seconds":\{[^{}]*(\{[^{}]*\}[^{}]*)*\}//; s/"wall_seconds":[0-9.e+-]+//' %t.first/repro-*/Main/info.json > %t.first.counters
-// RUN: sed -E 's/"cpu_seconds":\{[^{}]*(\{[^{}]*\}[^{}]*)*\}//; s/"wall_seconds":[0-9.e+-]+//' %t.second/repro-*/Main/info.json > %t.second.counters
+// Main/info.json, its CPU and wall-clock seconds aside, and the convergence
+// trace's CPU and elapsed seconds and peak memory.
+// RUN: sed -E 's/"cpu_seconds":\{[^{}]*(\{[^{}]*\}[^{}]*)*\}//; s/"wall_seconds":[0-9.e+-]+//; s/"(cpu_seconds|elapsed_seconds|peak_resident_bytes)":([0-9.e+-]+|null)//g' %t.first/repro-*/Main/info.json > %t.first.counters
+// RUN: sed -E 's/"cpu_seconds":\{[^{}]*(\{[^{}]*\}[^{}]*)*\}//; s/"wall_seconds":[0-9.e+-]+//; s/"(cpu_seconds|elapsed_seconds|peak_resident_bytes)":([0-9.e+-]+|null)//g' %t.second/repro-*/Main/info.json > %t.second.counters
 // RUN: diff %t.first.counters %t.second.counters
 
 // The counters compared hold the derivers' work and the winner's units.

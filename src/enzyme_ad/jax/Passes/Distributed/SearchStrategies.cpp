@@ -37,6 +37,34 @@ using namespace mlir::enzyme::axis;
 // refer to.
 namespace {
 
+// log-progress's convergence lines, one per change of the best plan
+// (lns::ConvergenceTrace). They hold only what a seed fixes, so that two
+// runs' logs can be compared whole. The effort's times and memory are left to
+// Main/info.json, as are the episodes' bests: a search that has met every
+// plan restarts thousands of times.
+static void logConvergenceTrace(const lns::ConvergenceTrace &trace,
+                                bool accountsMemory) {
+  for (auto [index, change] : llvm::enumerate(trace.bests)) {
+    const lns::ConvergenceTrace::Standing &standing = change.standing;
+    const lns::ConvergenceTrace::Effort &effort = change.effort;
+    llvm::errs() << "distributed-search-strategies: lns best " << index + 1
+                 << ": " << lns::describeBestSource(change.source) << ", uid "
+                 << standing.uid << ", ";
+    if (!standing.time) {
+      llvm::errs() << "infeasible";
+    } else {
+      llvm::errs() << "time " << llvm::format("%g", *standing.time) << " ns";
+      if (accountsMemory)
+        llvm::errs() << ", overflow " << standing.overflow << " B";
+    }
+    if (change.gain)
+      llvm::errs() << ", gain " << llvm::format("%g", *change.gain);
+    llvm::errs() << ", after " << effort.moves << " moves, " << effort.rollouts
+                 << " rollouts, " << effort.plans << " plans, "
+                 << effort.restarts << " restarts\n";
+  }
+}
+
 // Writes <loggingRoot>/Main/logical_axes.json: every logical/device-local
 // axis in the module, keyed by a distributed.logging_id that this walk mints
 // and stamps on each axis op.
@@ -613,6 +641,7 @@ struct DistributedSearchStrategiesPass
                        << ", violation " << *violation;
         llvm::errs() << "\n";
       }
+      logConvergenceTrace(winner->trace, winner->capacity || memoryCheck);
     }
   }
 
