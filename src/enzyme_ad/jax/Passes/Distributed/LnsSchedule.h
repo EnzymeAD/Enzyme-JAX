@@ -14,6 +14,12 @@
 //   next `window` in list order instead, a direct consumer of the kernel it
 //   just ran first. This is Graham's list scheduling, with the consumer
 //   tie-break as a cluster edge keeping producer-consumer pairs adjacent.
+// - R2, memory, given each event's tile: a kernel run in another's place
+//   must keep the bytes held (heldPeak's model) within the budget, the larger
+//   of the capacity and list order's peak, so a schedule overflows no more
+//   than list order in the common case; nothing guarantees it. Once more than
+//   half the budget is held, the kernels that could run rank by the bytes
+//   they free less those they define (integrated prepass scheduling).
 // - R3, collectives: a chain is issued when its supplier finishes, as in list
 //   order, except that a chain whose static slack is at least its time alone
 //   is held while a chain with less slack than that time needs one of its
@@ -28,20 +34,18 @@
 //   that chain's bite. A chain that bit may next be held for half as long as
 //   it was; a hold ends only at a kernel finish and may overrun its
 //   allowance, and the overrun comes off the next allowance too. The pass is
-//   run again until a pass's bites sum under
-//   `biteStop` of its model time or `feedbackPasses` more passes have run;
-//   entering the last, a chain that still bites is not held at all.
-//   Allowances only shrink, so a chain's fixed point is list-order behaviour.
-//   The schedule is the fastest pass by the model, which need not be the
+//   run again until a pass's bites sum under `biteStop` of its model time or
+//   `feedbackPasses` more passes have run; entering the last, a chain that
+//   still bites is not held at all. Allowances only shrink, so a chain's
+//   fixed point is list-order behaviour.
+// - The schedule is the fastest pass by the model, which need not be the
 //   last: a bite says a hold cost some kernel time, not that it lost overall.
+//   Of passes tied, the later is taken, as it holds less.
 //
 // Forecasts. R3 reads a static clock: the work left in list order before a
 // position, from prefix sums of kernel time. A chain's time alone is the sum
 // of its events' times alone, and it is taken to hold all its links for that
 // time. Feedback corrects what these forecasts get wrong.
-//
-// There is no R2: kernels taken out of order are not held to a memory budget,
-// only measured (heldPeak).
 
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
@@ -69,6 +73,12 @@ struct ScheduleOptions {
   // only when that one's wait, as far as it can be told then, is at least
   // this share of the kernel's time. 0 for none.
   double fillThreshold = 0;
+  // R2: per event, its tile in bytes (EventMemory::outputBytes), and the
+  // bytes the device has for tiles: its capacity less what every point holds
+  // (main's arguments), as heldPeak counts neither. Without tiles, nothing
+  // holds a kernel back.
+  llvm::ArrayRef<double> tileBytes;
+  std::optional<double> capacity;
   // Per event, its call instance (ProgramOrder::Step::call); empty when all
   // events are in one. No kernel runs in the place of a kernel of another
   // instance, and a chain is held only when its readers are in its instance,
@@ -93,8 +103,8 @@ struct SchedulePass {
   // The hold allowances the pass ran under, by head, rising; a chain not
   // listed may be held without limit.
   llvm::SmallVector<std::pair<unsigned, double>> allowances;
-  // The chains held in the pass for some time.
-  unsigned held = 0;
+  // The chains held in the pass for some time, heads rising.
+  llvm::SmallVector<ScheduleHold> holds;
   // The chains whose holds bit, by head, rising, with the idle nanoseconds
   // traced to each.
   llvm::SmallVector<std::pair<unsigned, double>> bites;
@@ -110,8 +120,8 @@ struct Schedule {
 };
 
 // The schedule of the feasible `events` on `machine`: the decisions of the
-// pass of least model time, the earliest of those tied. Feedback only steers
-// the passes; list order is not a candidate.
+// pass of least model time, the latest of those tied. No pass falls back to
+// list order.
 Schedule schedule(const EventList &events, const Machine &machine,
                   const ScheduleOptions &options = {});
 

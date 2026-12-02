@@ -1086,11 +1086,24 @@ struct PrintPlanDigitsPass
     SmallVector<unsigned> instances;
     for (const lns::Event &event : list.events)
       instances.push_back(order.steps[event.step].call);
+    FailureOr<lns::MemoryAccount> account = lns::MemoryAccount::build(
+        moduleOp, order, program, lns::stepAxes(order, program));
+    if (failed(account))
+      return failure();
+    lns::EventMemory memory = lns::eventMemory(*account, given, list);
     lns::ScheduleOptions options;
     options.window = scheduleWindow;
     options.fillThreshold = scheduleFillThreshold;
     options.feedbackPasses = scheduleFeedbackPasses;
     options.instances = instances;
+    options.tileBytes = memory.outputBytes;
+    // heldPeak counts no bytes every point holds, so neither does the budget.
+    // The account's least point stands in for those bytes: at least main's
+    // arguments, so the budget errs low.
+    SmallVector<double> pointHeld = account->held(given);
+    if (built.capacity && !pointHeld.empty())
+      options.capacity =
+          double(*built.capacity) - *llvm::min_element(pointHeld);
 
     // The least CPU of a few runs, in microseconds: one run of the small
     // programs is too short to time alone.
@@ -1118,15 +1131,9 @@ struct PrintPlanDigitsPass
     if (failed(timed))
       return failure();
 
-    FailureOr<lns::MemoryAccount> account = lns::MemoryAccount::build(
-        moduleOp, order, program, lns::stepAxes(order, program));
-    if (failed(account))
-      return failure();
-    lns::EventMemory memory = lns::eventMemory(*account, given, list);
     SmallVector<double> scheduledBytes;
     for (unsigned original : scheduledList.original)
       scheduledBytes.push_back(memory.outputBytes[original]);
-    SmallVector<double> held = account->held(given);
 
     auto nanoseconds = [](double value) { return std::llround(value); };
     InFlightDiagnostic remark = moduleOp.emitRemark();
@@ -1144,7 +1151,7 @@ struct PrintPlanDigitsPass
       for (auto [head, bite] : pass.bites)
         bitten += bite;
       passes.push_back(std::to_string(nanoseconds(pass.modelTime)) + " held " +
-                       std::to_string(pass.held) + " biting " +
+                       std::to_string(pass.holds.size()) + " biting " +
                        std::to_string(pass.bites.size()) + " bites " +
                        std::to_string(nanoseconds(bitten)));
     }
@@ -1172,7 +1179,8 @@ struct PrintPlanDigitsPass
            << " scheduled "
            << nanoseconds(lns::heldPeak(scheduledList.events, scheduledBytes))
            << " account "
-           << nanoseconds(held.empty() ? 0 : *llvm::max_element(held));
+           << nanoseconds(pointHeld.empty() ? 0
+                                            : *llvm::max_element(pointHeld));
     remark << "\n  cpu schedule " << llvm::formatv("{0:F1}", scheduleCpu).str()
            << " us rollout " << llvm::formatv("{0:F1}", rolloutCpu).str()
            << " us";

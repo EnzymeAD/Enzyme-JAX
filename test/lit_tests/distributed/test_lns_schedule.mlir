@@ -37,7 +37,7 @@ module @issue_point_on_program_input attributes {distributed.test_events = "laun
 
 // -----
 
-// R1: a ready kernel runs in a blocked kernel's wait, and its tile raises the held peak.
+// R1: a ready kernel runs in a blocked kernel's wait.
 // CHECK-LABEL: events @fills_a_stall
 // CHECK: model 91000 rollout 91000{{$}}
 // CHECK: pass 0 model 71000 held 0 allowances [] bites []{{$}}
@@ -45,8 +45,33 @@ module @issue_point_on_program_input attributes {distributed.test_events = "laun
 // CHECK: chosen pass 0 order [p f r]{{$}}
 // CHECK: moves 2 largest 1 pairs broken 0 of 0{{$}}
 // CHECK: scheduled model 71000 rollout 71000{{$}}
+module @fills_a_stall attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; op p seconds 10000; event e uses x:50000 latency 1000 after p; op r seconds 10000 after e; op f seconds 20000"} {
+}
+
+// -----
+
+// R2: a filler that would hold more than list order's peak (350 against 200) is passed over.
+// CHECK-LABEL: events @budget_blocks_a_filler
+// CHECK: chosen pass 0 order [p r f]{{$}}
+// CHECK: held peak list 200 scheduled 200{{$}}
+module @budget_blocks_a_filler attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; op p seconds 10000 out 100; event e uses x:50000 latency 1000 after p out 50; op r seconds 10000 after e; op f seconds 20000 out 200"} {
+}
+
+// -----
+
+// R2: a capacity above list order's peak is the budget, so the same filler runs.
+// CHECK-LABEL: events @capacity_allows_a_filler
+// CHECK: chosen pass 0 order [p f r]{{$}}
 // CHECK: held peak list 200 scheduled 350{{$}}
-module @fills_a_stall attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; op p seconds 10000 out 100; event e uses x:50000 latency 1000 after p out 50; op r seconds 10000 after e; op f seconds 20000 out 200"} {
+module @capacity_allows_a_filler attributes {distributed.test_events = "launch 1000; memory 1e15 capacity 400; link x 1 in-flight 2; op p seconds 10000 out 100; event e uses x:50000 latency 1000 after p out 50; op r seconds 10000 after e; op f seconds 20000 out 200"} {
+}
+
+// -----
+
+// R2: above half the budget, the filler freeing a's 300 bytes goes before an earlier one freeing none.
+// CHECK-LABEL: events @pressure_ranks_by_bytes
+// CHECK: chosen pass 0 order [a p f2 f1 r]{{$}}
+module @pressure_ranks_by_bytes attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; op a seconds 1000 out 300; op p seconds 10000; event e uses x:50000 latency 1000 after p; op r seconds 10000 after e; op f1 seconds 5000; op f2 seconds 5000 after a"} {
 }
 
 // -----
@@ -83,7 +108,7 @@ module @window_bounds_the_move attributes {distributed.test_events = "launch 100
 // CHECK: model 166000 rollout 166000{{$}}
 // CHECK: pass 0 model 127000 held 1 allowances [] bites []{{$}}
 // CHECK-NOT: pass 1
-// CHECK: hold g after q: 1000{{$}}
+// CHECK: remark: hold g after q: 1000{{$}}
 // CHECK: scheduled model 127000 rollout 127000{{$}}
 module @holds_for_a_gap attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; op p seconds 10000; event g uses x:40000 latency 0 after p; op q seconds 1000; event u uses x:5000 latency 0 after q; op r seconds 10000 after u; op s seconds 100000 after r; op t seconds 1000 after g"} {
 }
@@ -103,7 +128,8 @@ module @no_hold_without_slack attributes {distributed.test_events = "launch 1000
 // DEADLINE-LABEL: events @deadline_hold_bites_another_chain
 // DEADLINE: pass 0 model 134000 held 1 allowances [] bites [g: 28000]{{$}}
 // DEADLINE-NOT: pass 1
-// DEADLINE: hold g after a: 24000{{$}}
+// DEADLINE: pass 0 hold g after a: 24000{{$}}
+// DEADLINE: remark: hold g after a: 24000{{$}}
 // CHECK-LABEL: events @deadline_hold_bites_another_chain
 // CHECK: pass 0 model 134000 held 1 allowances [] bites [g: 28000]{{$}}
 // CHECK: pass 1 model 134000 held 1 allowances [g: 12000] bites [g: 28000]{{$}}
@@ -125,8 +151,20 @@ module @deadline_hold_bites_another_chain attributes {distributed.test_events = 
 // CHECK: pass 0 model 151000 held 1 allowances [] bites [g: 1000]{{$}}
 // CHECK: pass 1 model 151000 held 1 allowances [g: 500] bites [g: 1000]{{$}}
 // CHECK: pass 2 model 157000 held 0 allowances [g: 0] bites []{{$}}
-// CHECK: chosen pass 0 order
-// CHECK: hold g after q: 1000{{$}}
+// CHECK: chosen pass 1 order
+// CHECK: remark: hold g after q: 1000{{$}}
 // CHECK: scheduled model 151000 rollout 151000{{$}}
 module @bite_on_own_reader attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; op p seconds 10000; event g uses x:40000,y:40000 latency 0 after p; event w uses y:100000 latency 0 after p; op q seconds 1000; event u uses x:5000 latency 0 after q; op r seconds 1000 after u; op c seconds 100000 after r; op t seconds 1000 after g; op z seconds 1000 after w"} {
+}
+
+// -----
+
+// Of passes tied by the model, the later, holding less, is the schedule: z's transfer sets the time of all three.
+// CHECK-LABEL: events @tie_keeps_later_pass
+// CHECK: model 158000 rollout 158000{{$}}
+// CHECK: pass 0 model 157500 held 1 allowances [] bites [g: 1000]{{$}}
+// CHECK: pass 2 model 157500 held 0 allowances [g: 0] bites []{{$}}
+// CHECK: chosen pass 2 order
+// CHECK-NOT: remark: hold
+module @tie_keeps_later_pass attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; link k 1 in-flight 2; event z uses k:157500 latency 0; op p seconds 10000; event g uses x:40000,y:40000 latency 0 after p; event w uses y:100000 latency 0 after p; op q seconds 1000; event u uses x:5000 latency 0 after q; op r seconds 1000 after u; op c seconds 100000 after r; op t seconds 1000 after g; op z2 seconds 1000 after w"} {
 }

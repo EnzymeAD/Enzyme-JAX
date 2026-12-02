@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cassert>
 #include <limits>
+#include <tuple>
 #include <variant>
 
 namespace mlir::enzyme::distributed::lns {
@@ -31,6 +32,92 @@ bool isKernel(const Event &event) {
 const CommEvent &commOf(const Event &event) {
   return std::get<CommEvent>(event.body);
 }
+
+// The bytes one device holds as kernel events run in some order, under
+// heldPeak's model: a kernel event's tile from its run through its last kernel
+// reader's, direct or through a chain; a communication event's tile, if a
+// kernel reads it, from the first kernel event run after it is released
+// through its last reader's.
+class HeldBytes {
+public:
+  HeldBytes(const EventList &events, llvm::ArrayRef<double> tiles)
+      : tiles(tiles) {
+    unsigned count = events.events.size();
+    readersLeft.assign(count, 0);
+    readByKernel.assign(count, false);
+    reads.resize(count);
+    for (auto [reader, event] : llvm::enumerate(events.events)) {
+      if (!isKernel(event))
+        continue;
+      llvm::SmallVector<unsigned> &held = reads[reader];
+      for (unsigned input : std::get<KernelEvent>(event.body).inputs) {
+        unsigned root = input;
+        if (!isKernel(events.events[input])) {
+          held.push_back(input);
+          readByKernel[input] = true;
+          for (std::optional<unsigned> up = input; up;
+               up = commOf(events.events[*up]).supplier) {
+            root = *up;
+            if (isKernel(events.events[*up]))
+              break;
+          }
+        }
+        if (isKernel(events.events[root]))
+          held.push_back(root);
+      }
+      llvm::sort(held);
+      held.erase(llvm::unique(held), held.end());
+      for (unsigned buffer : held)
+        ++readersLeft[buffer];
+    }
+  }
+
+  // Communication event `event` is released: its tile is held from the next
+  // kernel event run.
+  void release(unsigned event) {
+    if (readByKernel[event])
+      pending += tiles[event];
+  }
+
+  // The bytes held while `kernel` runs, if it runs next.
+  double heldDuring(unsigned kernel) const {
+    return live + pending + tiles[kernel];
+  }
+
+  // The bytes `kernel` frees, if it runs next, less those it defines.
+  double netFreed(unsigned kernel) const {
+    double freed = readersLeft[kernel] == 0 ? tiles[kernel] : 0;
+    for (unsigned buffer : reads[kernel])
+      if (readersLeft[buffer] == 1)
+        freed += tiles[buffer];
+    return freed - tiles[kernel];
+  }
+
+  // The bytes held between kernel events.
+  double held() const { return live + pending; }
+
+  void run(unsigned kernel) {
+    live = heldDuring(kernel);
+    pending = 0;
+    peak = std::max(peak, live);
+    for (unsigned buffer : reads[kernel])
+      if (--readersLeft[buffer] == 0)
+        live -= tiles[buffer];
+    if (readersLeft[kernel] == 0)
+      live -= tiles[kernel];
+  }
+
+  double peak = 0;
+
+private:
+  llvm::ArrayRef<double> tiles;
+  // Per event, its kernel readers not yet run; per communication event,
+  // whether a kernel event reads it; per kernel event, the tiles it reads.
+  llvm::SmallVector<unsigned> readersLeft;
+  llvm::SmallVector<bool> readByKernel;
+  llvm::SmallVector<llvm::SmallVector<unsigned>> reads;
+  double live = 0, pending = 0;
+};
 
 // What the rules read that no decision changes, computed once per schedule.
 class ScheduleFacts {
@@ -86,6 +173,12 @@ public:
     llvm::stable_sort(bySupplier, [&](unsigned lhs, unsigned rhs) {
       return *chains[lhs].supplierPosition < *chains[rhs].supplierPosition;
     });
+    assert((options.tileBytes.empty() ||
+            options.tileBytes.size() == events.events.size()) &&
+           "one tile per event");
+    if (!options.tileBytes.empty())
+      budget = std::max(options.capacity.value_or(0),
+                        heldPeak(events, options.tileBytes));
   }
 
   // A chain of communication events, by its head.
@@ -105,6 +198,8 @@ public:
     // The call instance of its first event.
     unsigned instance = 0;
     bool readersInInstance = true;
+    // Its events, rising.
+    llvm::SmallVector<unsigned, 2> events;
   };
 
   double secondsOf(unsigned kernel) const {
@@ -133,10 +228,15 @@ public:
   // The heads of the chains on some link with a kernel supplier, by their
   // supplier's position.
   llvm::SmallVector<unsigned> bySupplier;
+  // R2's budget, with tiles: the larger of the capacity and list order's
+  // peak, so that in the common case a schedule overflows no more than list
+  // order does.
+  std::optional<double> budget;
 
 private:
   void addToChain(unsigned index, Chain &chain) {
     const CommEvent &comm = commOf(events.events[index]);
+    chain.events.push_back(index);
     if (head[index] == index)
       chain.instance = instanceOf(index);
     chain.time += aloneSeconds(machine, events.events[index]);
@@ -172,6 +272,8 @@ public:
   SchedulePassDispatch(const ScheduleFacts &facts,
                        llvm::ArrayRef<double> allowance)
       : facts(facts), allowance(allowance) {
+    if (facts.budget)
+      memory.emplace(facts.events, facts.options.tileBytes);
     unsigned count = facts.events.events.size();
     started.assign(facts.kernels.size(), false);
     released.assign(count, false);
@@ -221,7 +323,7 @@ public:
     const ScheduleFacts::Chain &chain = facts.chains[event];
     if (!chain.holdable || allowance[event] <= 0 ||
         nextNeed(event) >= chain.time) {
-      released[event] = true;
+      releaseChain(event);
       return false;
     }
     holding.push_back(event);
@@ -243,7 +345,7 @@ public:
         return false;
       held[chainHead] = state.now - holdStart[chainHead];
       issueAfter[chainHead] = stuck ? lastRunIn.lookup(instance) : finished;
-      released[chainHead] = true;
+      releaseChain(chainHead);
       issued.push_back(chainHead);
       return true;
     });
@@ -273,6 +375,13 @@ private:
     return held[chainHead] != kInfinity && held[chainHead] > 0;
   }
 
+  void releaseChain(unsigned chainHead) {
+    released[chainHead] = true;
+    if (memory)
+      for (unsigned event : facts.chains[chainHead].events)
+        memory->release(event);
+  }
+
   bool isReady(unsigned at, const ModelState &state) const {
     return llvm::all_of(
         std::get<KernelEvent>(facts.events.events[facts.kernels[at]].body)
@@ -281,32 +390,37 @@ private:
   }
 
   // R1: the first ready kernel among the next `window` positions past the
-  // waiting one, a direct consumer of the kernel just run first.
+  // waiting one, a direct consumer of the kernel just run first. Under R2 a
+  // kernel that would hold more than the budget is passed over, and once more
+  // than half the budget is held, the kernel freeing the most bytes less
+  // those it defines goes first.
   std::optional<unsigned> filler(const ModelState &state) const {
     const ScheduleOptions &options = facts.options;
     unsigned waiting = facts.kernels[front];
     double wait = options.fillThreshold > 0 ? waitOf(waiting, state) : 0;
+    bool pressed = memory && memory->held() > *facts.budget / 2;
     unsigned end = std::min<size_t>(facts.kernels.size(),
                                     size_t(front) + 1 + options.window);
     std::optional<unsigned> pick;
-    bool pickConsumes = false;
+    std::tuple<double, bool, unsigned> best;
     for (unsigned at = front + 1; at < end; ++at) {
       unsigned kernel = facts.kernels[at];
       if (started[at] || !isReady(at, state) ||
           facts.instanceOf(kernel) != facts.instanceOf(waiting) ||
-          wait < options.fillThreshold * facts.secondsOf(kernel))
+          wait < options.fillThreshold * facts.secondsOf(kernel) ||
+          (memory && memory->heldDuring(kernel) > *facts.budget * (1 + 1e-12)))
         continue;
       bool consumes =
           lastRun &&
           llvm::is_contained(
               std::get<KernelEvent>(facts.events.events[kernel].body).inputs,
               *lastRun);
-      if (!pick || (consumes && !pickConsumes)) {
+      std::tuple<double, bool, unsigned> key = {
+          pressed ? -memory->netFreed(kernel) : 0.0, !consumes, at};
+      if (!pick || key < best) {
         pick = at;
-        pickConsumes = consumes;
+        best = key;
       }
-      if (consumes)
-        break;
     }
     return pick;
   }
@@ -336,6 +450,8 @@ private:
     order.push_back(kernel);
     lastRun = kernel;
     lastRunIn[facts.instanceOf(kernel)] = kernel;
+    if (memory)
+      memory->run(kernel);
     if (at != front) {
       startedAhead.push_back(at);
       return;
@@ -443,6 +559,8 @@ private:
   llvm::SmallVector<unsigned> holding;
   // Per communication event, what it first waited behind for a link.
   llvm::SmallVector<std::optional<unsigned>> blockedBy;
+  // The bytes held, under R2.
+  std::optional<HeldBytes> memory;
 };
 
 } // namespace
@@ -468,21 +586,20 @@ Schedule schedule(const EventList &events, const Machine &machine,
       bitten += bite;
     }
     llvm::sort(record.bites);
-    llvm::SmallVector<ScheduleHold> holds;
     for (auto [chainHead, time] : llvm::enumerate(dispatch.held)) {
       if (time == kInfinity || time <= 0)
         continue;
-      ++record.held;
       std::optional<unsigned> issueAfter = dispatch.issueAfter[chainHead];
       if (issueAfter == commOf(events.events[chainHead]).supplier)
         issueAfter.reset();
-      holds.push_back({unsigned(chainHead), issueAfter, time});
+      record.holds.push_back({unsigned(chainHead), issueAfter, time});
     }
-    // Feedback only steers the passes; the schedule is the fastest of them.
-    if (pass == 0 || model.time < result.passes[result.chosen].modelTime) {
+    // Feedback only steers the passes; the schedule is the fastest of them,
+    // the later on a tie as it holds less.
+    if (pass == 0 || model.time <= result.passes[result.chosen].modelTime) {
       result.chosen = pass;
       result.order = std::move(dispatch.order);
-      result.holds = std::move(holds);
+      result.holds = record.holds;
     }
     if (bitten < options.biteStop * model.time ||
         pass == options.feedbackPasses)
@@ -634,46 +751,14 @@ OrderMoves orderMoves(const EventList &events, llvm::ArrayRef<unsigned> order) {
 }
 
 double heldPeak(const EventList &events, llvm::ArrayRef<double> outputBytes) {
-  unsigned count = events.events.size();
-  // Per event, its kernel position in the list (a communication event's is
-  // the first kernel event after it), and the last position reading it, back
-  // through chains.
-  llvm::SmallVector<unsigned> at(count, 0);
-  llvm::SmallVector<std::optional<unsigned>> lastRead(count);
-  unsigned kernels = 0;
-  for (auto [index, event] : llvm::enumerate(events.events))
-    at[index] = isKernel(event) ? kernels++ : kernels;
-  llvm::SmallVector<bool> readByKernel(count, false);
+  HeldBytes memory(events, outputBytes);
   for (auto [index, event] : llvm::enumerate(events.events)) {
-    if (!isKernel(event))
-      continue;
-    for (unsigned input : std::get<KernelEvent>(event.body).inputs) {
-      readByKernel[input] = true;
-      // A kernel's result is held while a chain carrying it is read.
-      for (std::optional<unsigned> source = input; source;) {
-        lastRead[*source] = std::max(lastRead[*source].value_or(0), at[index]);
-        if (isKernel(events.events[*source]))
-          break;
-        source = commOf(events.events[*source]).supplier;
-      }
-    }
+    if (isKernel(event))
+      memory.run(index);
+    else
+      memory.release(index);
   }
-  llvm::SmallVector<double> change(kernels + 1, 0);
-  for (auto [index, event] : llvm::enumerate(events.events)) {
-    if (!isKernel(event) && !readByKernel[index])
-      continue;
-    if (at[index] >= kernels)
-      continue;
-    unsigned last = std::max(at[index], lastRead[index].value_or(at[index]));
-    change[at[index]] += outputBytes[index];
-    change[last + 1] -= outputBytes[index];
-  }
-  double held = 0, peak = 0;
-  for (unsigned position = 0; position < kernels; ++position) {
-    held += change[position];
-    peak = std::max(peak, held);
-  }
-  return peak;
+  return memory.peak;
 }
 
 } // namespace mlir::enzyme::distributed::lns

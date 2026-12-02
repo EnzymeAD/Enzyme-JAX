@@ -53,6 +53,9 @@ struct TestLnsSchedulePass
     options.window = window;
     options.fillThreshold = fillThreshold;
     options.feedbackPasses = feedbackPasses;
+    options.tileBytes = parser.outputBytes;
+    if (parser.machine.capacity)
+      options.capacity = double(*parser.machine.capacity);
     lns::Schedule scheduled = lns::schedule(events, parser.machine, options);
     lns::Schedule again = lns::schedule(events, parser.machine, options);
     if (again.order != scheduled.order ||
@@ -66,24 +69,29 @@ struct TestLnsSchedulePass
         items.push_back(names[event] + ": " + formatNumber(value));
       return llvm::join(items, " ");
     };
-    for (auto [index, pass] : llvm::enumerate(scheduled.passes))
+    auto describeHold = [&](const lns::ScheduleHold &hold) {
+      std::string text = names[hold.head];
+      if (hold.issueAfter)
+        text += " after " + names[*hold.issueAfter];
+      return text + ": " + formatNumber(hold.held);
+    };
+    for (auto [index, pass] : llvm::enumerate(scheduled.passes)) {
       module.emitRemark() << "pass " << index << " model "
                           << formatNumber(pass.modelTime) << " held "
-                          << pass.held << " allowances ["
+                          << pass.holds.size() << " allowances ["
                           << namedList(pass.allowances) << "] bites ["
                           << namedList(pass.bites) << "]";
+      for (const lns::ScheduleHold &hold : pass.holds)
+        module.emitRemark()
+            << "pass " << index << " hold " << describeHold(hold);
+    }
     SmallVector<StringRef> order;
     for (unsigned kernel : scheduled.order)
       order.push_back(names[kernel]);
     module.emitRemark() << "chosen pass " << scheduled.chosen << " order ["
                         << llvm::join(order, " ") << "]";
-    for (const lns::ScheduleHold &hold : scheduled.holds) {
-      InFlightDiagnostic remark = module.emitRemark();
-      remark << "hold " << names[hold.head];
-      if (hold.issueAfter)
-        remark << " after " << names[*hold.issueAfter];
-      remark << ": " << formatNumber(hold.held);
-    }
+    for (const lns::ScheduleHold &hold : scheduled.holds)
+      module.emitRemark() << "hold " << describeHold(hold);
     lns::OrderMoves moves = lns::orderMoves(events, scheduled.order);
     module.emitRemark() << "moves " << moves.moved << " largest "
                         << moves.largestMove << " pairs broken "

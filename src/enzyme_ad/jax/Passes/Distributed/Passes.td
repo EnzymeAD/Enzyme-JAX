@@ -2154,7 +2154,10 @@ def PrintPlanDigitsPass
     - `cpu` is one schedule and one rollout of the list, each the least of
       five runs.
 
-    Kernels are not moved between call instances. `schedule-window`,
+    Kernels are not moved between call instances, and a kernel is moved only
+    within the memory budget (each event's tile from the memory account; the
+    machine's capacity, from the option or else the mesh, less the bytes the
+    account's least point holds). `schedule-window`,
     `schedule-fill-threshold` and `schedule-feedback-passes` set the
     schedule's options.
 
@@ -2825,6 +2828,7 @@ def TestLnsSchedulePass
 
       pass <i> model <time> held <n> allowances [<event>: <ns> ...]
           bites [<event>: <ns> ...]
+      pass <i> hold <event>[ after <op>]: <ns>
       chosen pass <i> order [<op> ...]
       hold <event>[ after <op>]: <ns>
       moves <moved> largest <distance> pairs broken <broken> of <pairs>
@@ -2832,13 +2836,15 @@ def TestLnsSchedulePass
       held peak list <bytes> scheduled <bytes>
 
     with a `pass` line per model pass, its hold allowances and bites by chain
-    head; the pass whose decisions are the schedule (the fastest by the
-    model) and its kernel order; a `hold` line per chain held in that pass,
+    head, and a `pass ... hold` line per chain it held; the pass whose
+    decisions are the schedule (the fastest by the model, the later of those
+    tied) and its kernel order; a `hold` line per chain held in that pass,
     with the op it was issued after unless that is its supplier, and how long
     it was held; how far the order departs from list order (lns::orderMoves);
     the times of the list in scheduled order (lns::scheduledList); and the
-    peak bytes held in list and scheduled order (lns::heldPeak), each event's
-    tile being its `out`. A schedule that differs between two runs on the
+    peak bytes held in list and scheduled order (lns::heldPeak). Each event's
+    tile is its `out`, and the schedule keeps within the budget its tiles and
+    `memory`'s capacity set. A schedule that differs between two runs on the
     list is an error.
 
     A malformed list or a rollout the guard stops is an error on the module.
