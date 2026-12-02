@@ -212,8 +212,9 @@ def ConvertMainToDistributedFunctionPass
            "Keep a local operator digit apart from the non-local tensor digit "
            "it meets at an edge, instead of making the tensor's whole class "
            "local, so the tensor stays sharded and materialization gathers "
-           "it at the edge. Without it, an op that runs unsharded (gather, "
-           "scatter) localizes every dimension it meets. Records "
+           "it at the edge. Without it, an op digit that must stay whole (a "
+           "gather's indexed table dimension, an rng_bit_generator's output) "
+           "localizes every dimension it meets. Records "
            "distributed.local_edge_breaks on the module for the later axis "
            "analyses, like derive-operators">,
     Option<"verifyShardingCoverage", "verify-sharding-coverage", "bool",
@@ -1175,7 +1176,7 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"dumpKernelModulesTo", "dump-kernel-modules-to", "std::string", "\"\"", "If non-empty, write each kernel the search lowers to price it, as a standalone module of its per-device body, under this directory. A kernel already priced for another plan is not lowered again, so it is written once. Useful for measuring how many distinct kernel shapes a real search actually visits. Default: \"\"">,
     Option<"dumpBest", "dump-best", "bool", "false", "Print the lowered IR of the best search candidate, with its rollout time and sum of part prices, for debugging. Default: false">,
     Option<"disableVerifier", "disable-verifier", "bool", "true", "Disable the MLIR verifier when binding decisions onto, and running the internal lowering pipeline on, candidate clones (dump-best and check-parts), for runtime reasons. Default: true">,
-    Option<"logProgress", "log-progress", "bool", "false", "Log one line of the search's counters once it ends. Default: false">,
+    Option<"logProgress", "log-progress", "bool", "false", "Log one line of the search's counters once it ends, then its convergence trace: a line per change of the best plan (the start plan, a move's child or a restart plan) with the time the search ranks it by, its overflow under a capacity or memory-check, its relative gain over the previous best when both are feasible with equal overflow, and the moves, rollouts, plans and restarts until then. When finalists are judged, a last finish line gives the answer as judged: it may repeat the last best's uid and carries the whole budget's effort, so a reader of the effort at the last improvement skips it. Whenever a logging root is set, whether or not log-progress is, Main/info.json holds the same trace as lns.best_trace, whose entries also give the CPU and elapsed seconds, the keys the sparse archives hold under unit-plans=sparse and the peak resident memory where the platform reports it, and the best plan of each episode between restarts as lns.episodes. Default: false">,
     Option<"memoryCapacity", "memory-capacity", "uint64_t", "0", "Bytes one device holds, in place of the physical mesh's device_memory_capacity; 0 keeps the mesh's. Under a capacity each plan's record carries its overflow: the bytes past the capacity at the fullest point of its memory account (main's arguments throughout, each kernel's results until their last reader, the output of each edge that moves data from the first point after the edge to its last use), and plans that overflow less rank first, then by time. log-progress then logs a memory line, and Main/info.json gains lns.memory. Default: 0">,
     Option<"rolloutOrder", "rollout-order", "std::string", "\"list\"", "The order a plan's events are rolled out in. list: as the program lists them. greedy: their greedy schedule (LnsSchedule.h): a kernel waiting on communication lets a ready kernel among the next 16 run first, a collective chain with slack is held while a more urgent chain needs its links, and holds that delay the device are shortened over up to four model passes, the fastest kept. The walk still rates bindings by the model of their list order, and only the bindings rolled out are scheduled. greedy-walk: as greedy, and the walk rates bindings by the model of their schedule. Under a memory capacity, kernels are moved only within the memory account's budget. A call instance's kernels are not moved across its border. Chunk runs are planned on the scheduled events, and no held chain is chunked; their split and join bytes are still checked against the memory account's points in program order. Main/info.json's lns.schedule counts what the schedules did, with lns.cpu_seconds.schedule. Default: list">,
     Option<"scheduleWinner", "schedule-winner", "bool", "true", "Write the answer's greedy schedule into its IR, whatever rollout-order is: each function body's kernels in the schedule's order, each collective as early as its operands allow, and a collective the schedule held after the kernel it is issued after. A callee called more than once takes its first call's order, or keeps its own when its calls hold collectives differently. Under rollout-order=list, an answer whose chunk runs are written keeps list order, the order its runs were planned in. Default: true">,
@@ -3221,6 +3222,42 @@ def DistributedRankArgumentPass
     the rank that @main_per_device doesn't reach through func.call or that
     something other than such a func.call references, or a partition_id
     beside an existing rank argument.
+  }];
+}
+
+def LowerFftToDotPass
+    : Pass<"distributed-lower-fft-to-dot", "::mlir::ModuleOp"> {
+  let summary = "Lowers stablehlo.fft to real dot_generals against constant "
+                "DFT matrices.";
+  let dependentDialects = ["mlir::stablehlo::StablehloDialect"];
+  let options = [
+    Option<"blockSize", "block-size", "int64_t", "128",
+           "The longest 1-D transform done as one dense stage, whose "
+           "matrices are at most block-size squared; longer ones are split "
+           "four-step with N1 at most this. Default: 128">,
+    Option<"split", "split", "std::string", "\"largest-first\"",
+           "How a length above block-size is split into N1 * N2: "
+           "'largest-first' (N1 the largest divisor at most block-size) or "
+           "'balanced' (N1 the divisor nearest the L-th root of N among those "
+           "keeping the fewest levels L). Default: largest-first">,
+  ];
+  let description = [{
+    For backends without an FFT or complex types (Trainium), run on the
+    device-local program after partitioning. Every stablehlo.fft in the
+    module, inside a function or not (FFT, IFFT, RFFT, IRFFT, over 1 to 3
+    dimensions, with any batch), becomes one 1-D transform per transformed
+    dimension:
+    - at most block-size: real dot_generals of the (real, imaginary) halves
+      against host-computed cosine and sine matrices, 2 for a real input and
+      4 for a complex one, every other dimension free;
+    - above: four-step Cooley-Tukey, a dense stage, a twiddle multiply and a
+      recursive stage, then a transpose and reshape into frequency order.
+    The result is wrapped back in stablehlo.complex (IRFFT: the real half).
+    Every fft is checked before any is rewritten. One the lowering cannot
+    take is an error and the module is left unchanged: a dynamic shape, an
+    element type other than f32 or f64, FFT or IFFT operand dimensions that
+    differ from fft_length, a zero length, or a length with a prime factor
+    above block-size.
   }];
 }
 
