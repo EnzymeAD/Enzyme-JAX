@@ -3190,4 +3190,38 @@ def PrintSparseDerivationPass
   ];
 }
 
+def DistributedRankArgumentPass
+    : Pass<"distributed-rank-argument", "::mlir::ModuleOp"> {
+  let summary = "Replaces an export's partition_id with a rank argument.";
+  let dependentDialects = [
+    "mlir::func::FuncDialect", "stablehlo::StablehloDialect"
+  ];
+  let description = [{
+    Runs on the output of distributed-to-stablehlo, for backends that reject
+    stablehlo.partition_id and stablehlo.replica_id. Each device's rank comes
+    in as data instead:
+
+    - The public @main takes a trailing tensor<Nxui32>, N being
+      mhlo.num_partitions, with mhlo.sharding "{devices=[N]<=[N]}". It enters
+      @main_per_device through custom_call @Sharding and
+      @SPMDFullToShardShape, as every other argument does.
+    - @main_per_device takes it as a trailing tensor<1xui32> and reshapes it
+      once to the scalar that replaces every partition_id it reaches. Both
+      arguments carry the unit attribute distributed.device_rank; an
+      executor feeds iota(N), so device i gets [i].
+    - Each callee that reads the rank, directly, in a nested region or
+      through its own callees, takes the scalar as a trailing argument, and
+      each func.call of it passes the scalar on.
+    - replica_id becomes the constant 0.
+
+    A module without partition_id gets no argument, so the pass is
+    idempotent. Input it can't take is a diagnostic: no @main_per_device
+    called once from @main (a bare per-device @main is not supported), no
+    positive mhlo.num_partitions, more than one replica, a function reading
+    the rank that @main_per_device doesn't reach through func.call or that
+    something other than such a func.call references, or a partition_id
+    beside an existing rank argument.
+  }];
+}
+
 #endif // ENZYME_AD_JAX_DISTRIBUTED_PASSES

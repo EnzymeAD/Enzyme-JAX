@@ -1,4 +1,5 @@
 // RUN: enzymexlamlir-opt --split-input-file --distributed-to-stablehlo %s | FileCheck %s --implicit-check-not=distributed --implicit-check-not=axis --implicit-check-not=sdy
+// RUN: enzymexlamlir-opt --split-input-file --distributed-to-stablehlo --distributed-rank-argument %s | FileCheck %s --check-prefix=RANK
 
 // distributed-to-stablehlo turns a lowered distributed program into a global-shaped
 // public @main over the private per-device @main_per_device. Each argument's
@@ -93,6 +94,16 @@ module {
 // CHECK-SAME: tensor<4x16xf32>) -> tensor<4x4xf32>
 // CHECK: %[[CALLEE_RESULT:.*]] = call @f(%{{.*}}) : (tensor<4x4xf32>) -> tensor<4x4xf32>
 // CHECK: return %[[CALLEE_RESULT]]
+// The export composes with distributed-rank-argument: the partition_id that
+// picks the device's slice reads the rank argument instead.
+// RANK: func.func @main({{.*}}: tensor<8xui32> {distributed.device_rank, mhlo.sharding = "{devices=[8]<=[8]}"})
+// RANK: call @main_per_device(%{{.*}}, %{{.*}})
+// RANK: func.func private @main_per_device({{.*}}, %[[RANK:[^:]*]]: tensor<1xui32> {distributed.device_rank})
+// RANK-NEXT: %[[ID:.*]] = stablehlo.reshape %[[RANK]]
+// RANK-NOT: partition_id
+// RANK: stablehlo.convert %[[ID]]
+// RANK-NOT: partition_id
+// RANK: module attributes
 module {
   %0 = axis.factor %37#0 : !distributed.physical_comm_axis<2, 4><2, 1>
   %1 = axis.factor %37#1 : !distributed.physical_comm_axis<4, 1><4, 1>
