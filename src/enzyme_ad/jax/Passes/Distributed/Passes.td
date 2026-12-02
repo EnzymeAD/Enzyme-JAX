@@ -212,8 +212,9 @@ def ConvertMainToDistributedFunctionPass
            "Keep a local operator digit apart from the non-local tensor digit "
            "it meets at an edge, instead of making the tensor's whole class "
            "local, so the tensor stays sharded and materialization gathers "
-           "it at the edge. Without it, an op that runs unsharded (gather, "
-           "scatter) localizes every dimension it meets. Records "
+           "it at the edge. Without it, an op digit that must stay whole (a "
+           "gather's indexed table dimension, an rng_bit_generator's output) "
+           "localizes every dimension it meets. Records "
            "distributed.local_edge_breaks on the module for the later axis "
            "analyses, like derive-operators">,
     Option<"verifyShardingCoverage", "verify-sharding-coverage", "bool",
@@ -3188,6 +3189,42 @@ def PrintSparseDerivationPass
     Option<"atomKey", "atom-key", "std::string", "\"on\"",
            "The ledger's key reductions: `on`, `off` or `check`">,
   ];
+}
+
+def LowerFftToDotPass
+    : Pass<"distributed-lower-fft-to-dot", "::mlir::ModuleOp"> {
+  let summary = "Lowers stablehlo.fft to real dot_generals against constant "
+                "DFT matrices.";
+  let dependentDialects = ["mlir::stablehlo::StablehloDialect"];
+  let options = [
+    Option<"blockSize", "block-size", "int64_t", "128",
+           "The longest 1-D transform done as one dense stage, whose "
+           "matrices are at most block-size squared; longer ones are split "
+           "four-step with N1 at most this. Default: 128">,
+    Option<"split", "split", "std::string", "\"largest-first\"",
+           "How a length above block-size is split into N1 * N2: "
+           "'largest-first' (N1 the largest divisor at most block-size) or "
+           "'balanced' (N1 the divisor nearest the L-th root of N among those "
+           "keeping the fewest levels L). Default: largest-first">,
+  ];
+  let description = [{
+    For backends without an FFT or complex types (Trainium), run on the
+    device-local program after partitioning. Every stablehlo.fft in the
+    module, inside a function or not (FFT, IFFT, RFFT, IRFFT, over 1 to 3
+    dimensions, with any batch), becomes one 1-D transform per transformed
+    dimension:
+    - at most block-size: real dot_generals of the (real, imaginary) halves
+      against host-computed cosine and sine matrices, 2 for a real input and
+      4 for a complex one, every other dimension free;
+    - above: four-step Cooley-Tukey, a dense stage, a twiddle multiply and a
+      recursive stage, then a transpose and reshape into frequency order.
+    The result is wrapped back in stablehlo.complex (IRFFT: the real half).
+    Every fft is checked before any is rewritten. One the lowering cannot
+    take is an error and the module is left unchanged: a dynamic shape, an
+    element type other than f32 or f64, FFT or IFFT operand dimensions that
+    differ from fft_length, a zero length, or a length with a prime factor
+    above block-size.
+  }];
 }
 
 #endif // ENZYME_AD_JAX_DISTRIBUTED_PASSES
