@@ -154,12 +154,29 @@ public:
         for (unsigned input : std::get<KernelEvent>(event.body).inputs)
           if (!isKernel(events.events[input]))
             noteReader(chains[head[input]], index);
-    // What each step's kernel events read from outside the step.
-    for (unsigned kernel : kernels)
+    // What each step's kernel events read from outside the step. A step's
+    // own communication (a unit's relayouts, a term kernel's pieces) counts
+    // through the event that supplies its chain, when that lies outside.
+    for (auto [at, kernel] : llvm::enumerate(kernels))
+      stepKernels[stepOf(kernel)].push_back(at);
+    for (unsigned kernel : kernels) {
+      unsigned step = stepOf(kernel);
       for (unsigned input :
-           std::get<KernelEvent>(events.events[kernel].body).inputs)
-        if (!isKernel(events.events[input]) || stepOf(input) != stepOf(kernel))
-          stepInputs[stepOf(kernel)].push_back(input);
+           std::get<KernelEvent>(events.events[kernel].body).inputs) {
+        std::optional<unsigned> source = input;
+        while (source && !isKernel(events.events[*source]) &&
+               stepOf(*source) == step) {
+          // An issue point outside the step must run before it, too.
+          std::optional<unsigned> issueAfter =
+              commOf(events.events[*source]).issueAfter;
+          if (issueAfter && stepOf(*issueAfter) != step)
+            stepInputs[step].push_back(*issueAfter);
+          source = commOf(events.events[*source]).supplier;
+        }
+        if (source && stepOf(*source) != step)
+          stepInputs[step].push_back(*source);
+      }
+    }
     for (auto [index, event] : llvm::enumerate(events.events)) {
       if (isKernel(event) || head[index] != index)
         continue;
@@ -244,6 +261,8 @@ public:
   // The heads of the chains on some link with a kernel supplier, by their
   // supplier's position.
   llvm::SmallVector<unsigned> bySupplier;
+  // Per step, the list positions of its kernel events, rising.
+  llvm::DenseMap<unsigned, llvm::SmallVector<unsigned, 2>> stepKernels;
   // Per step, the inputs its kernel events read from outside it.
   llvm::DenseMap<unsigned, llvm::SmallVector<unsigned>> stepInputs;
   // R2's budget, with tiles: the larger of the capacity and list order's
@@ -306,10 +325,19 @@ public:
     if (front == facts.kernels.size())
       return std::nullopt;
     std::optional<unsigned> pick;
-    if (isReady(front, state) && !readsHeld(facts.kernels[front]))
+    if (isReady(front, state) && !readsHeld(facts.kernels[front])) {
       pick = front;
-    else
+    } else if (openStep) {
+      // A step started out of order fills with its own events until it ends,
+      // as its kernel op runs them together in the IR.
+      for (unsigned at : facts.stepKernels.lookup(*openStep))
+        if (!started[at] && isReady(at, state)) {
+          pick = at;
+          break;
+        }
+    } else {
       pick = filler(state);
+    }
     if (!pick)
       return std::nullopt;
     start(*pick);
@@ -517,7 +545,12 @@ private:
     order.push_back(kernel);
     lastRun = kernel;
     lastRunInSegment[facts.segmentOf(kernel)] = kernel;
-    startedSteps.insert(facts.stepOf(kernel));
+    unsigned step = facts.stepOf(kernel);
+    startedSteps.insert(step);
+    unsigned &left =
+        stepKernelsLeft.try_emplace(step, facts.stepKernels.lookup(step).size())
+            .first->second;
+    openStep = --left > 0 ? std::optional<unsigned>(step) : std::nullopt;
     runAt[kernel] = order.size() - 1;
     if (memory)
       memory->run(kernel);
@@ -622,6 +655,10 @@ private:
   unsigned front = 0;
   llvm::SmallVector<unsigned> startedAhead;
   std::optional<unsigned> lastRun;
+  // Per step started, its kernel events not yet started, and the step whose
+  // kernel events have started but not all.
+  llvm::DenseMap<unsigned, unsigned> stepKernelsLeft;
+  std::optional<unsigned> openStep;
   // The steps some kernel event of which has started.
   llvm::DenseSet<unsigned> startedSteps;
   // Per kernel event run, its place in the run order.

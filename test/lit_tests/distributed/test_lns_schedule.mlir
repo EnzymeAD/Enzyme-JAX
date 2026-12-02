@@ -186,3 +186,36 @@ module @filler_waits_for_its_whole_step attributes {distributed.test_events = "l
 // CHECK: chosen pass 0 order [p q q2 t r s]{{$}}
 module @reading_step_waits_for_held_chain attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; op p seconds 10000; event g uses x:40000 latency 0 after p; op q seconds 1000 step 7; event u uses x:5000 latency 0 after q; op r seconds 10000 after u; op s seconds 100000 after r; op q2 seconds 1000 after g step 7; op t seconds 1000 after g"} {
 }
+
+// -----
+
+// A step's own communication doesn't keep it from filling: kc is of k1's step, so k1 runs in r's wait, and k2 follows before anything else fills.
+// CHECK-LABEL: events @unit_with_own_communication_fills
+// CHECK: chosen pass 0 order [p k1 k2 f r]{{$}}
+module @unit_with_own_communication_fills attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; op p seconds 10000; event c0 uses x:50000 latency 1000 after p; op r seconds 10000 after c0; op k1 seconds 5000 after p step 9; event kc uses y:1000 latency 0 after k1 step 9; op k2 seconds 5000 after kc step 9; op f seconds 20000"} {
+}
+
+// -----
+
+// A step's own communication supplied from outside counts as that supplier: kc of k1's step reads o, so o goes first.
+// CHECK-LABEL: events @unit_communication_from_outside_waits
+// CHECK: chosen pass 0 order [p o k1 k2 r]{{$}}
+module @unit_communication_from_outside_waits attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; op p seconds 10000; event c0 uses x:50000 latency 1000 after p; op r seconds 10000 after c0; op o seconds 5000; op k1 seconds 5000 after p step 9; event kc uses y:1000 latency 0 after o step 9; op k2 seconds 5000 after kc,k1 step 9"} {
+}
+
+// -----
+
+// A chain read by a step already started is not held: q2 is of q's step, which ran first.
+// CHECK-LABEL: events @step_reading_a_chain_is_not_held_once_started
+// CHECK: pass 0 model {{.*}} held 0 allowances [] bites []{{$}}
+// CHECK-NOT: hold g
+module @step_reading_a_chain_is_not_held_once_started attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; op q seconds 1000 step 7; op p seconds 10000; event g uses x:40000 latency 0 after p; op w seconds 1000; event u uses x:5000 latency 0 after w; op r seconds 10000 after u; op s seconds 100000 after r; op q2 seconds 1000 after g step 7"} {
+}
+
+// -----
+
+// The control: with q on its own step, g is held for u.
+// CHECK-LABEL: events @held_chain_control
+// CHECK: pass 0 hold g after w: 1000{{$}}
+module @held_chain_control attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; op q seconds 1000; op p seconds 10000; event g uses x:40000 latency 0 after p; op w seconds 1000; event u uses x:5000 latency 0 after w; op r seconds 10000 after u; op s seconds 100000 after r; op q2 seconds 1000 after g"} {
+}

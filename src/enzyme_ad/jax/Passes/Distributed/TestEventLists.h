@@ -24,7 +24,8 @@ namespace mlir::enzyme::distributed {
 class EventListParser {
 public:
   /// With `issuePoints`, an event may also take `issue <op>`: its issue point
-  /// (lns::CommEvent::issueAfter), an earlier op.
+  /// (lns::CommEvent::issueAfter), an earlier op; and an op or event may take
+  /// `step <n>`, kept in `steps` for the passes that read it.
   EventListParser(ModuleOp module, bool issuePoints)
       : module(module), issuePoints(issuePoints) {}
 
@@ -40,8 +41,8 @@ public:
   SmallVector<SmallVector<lns::CarriedDigit>> refused;
   SmallVector<double> outputBytes, held;
   SmallVector<unsigned> sections;
-  // Per event, the step it is part of: its `step` (an op's, with issue
-  // points), else one of its own.
+  // Per event, the step it is part of: its `step` (with issue points), else
+  // one of its own.
   SmallVector<unsigned> steps;
 
 private:

@@ -89,9 +89,13 @@ struct ScheduleOptions {
   llvm::ArrayRef<unsigned> segments;
   // Per event, the step it is part of (Event::step); empty when each event
   // is its own. A step's kernel events become one kernel op in the IR, at the
-  // place of the first of them to run, so a kernel event runs in another's
-  // place only once every input its step reads from outside has finished,
-  // and a held chain is never issued after an event of a step that reads it.
+  // place of the first of them to run, so:
+  // - a kernel event runs in another's place only once every input its step
+  //   reads from outside has finished, its own communication counting
+  //   through the events outside the step that supply and issue it;
+  // - a step started out of order fills waits only with its own events
+  //   until it ends;
+  // - a held chain is never issued after an event of a step that reads it.
   llvm::ArrayRef<unsigned> steps;
 };
 

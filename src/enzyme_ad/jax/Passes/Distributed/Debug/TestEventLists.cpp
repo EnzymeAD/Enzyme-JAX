@@ -127,10 +127,11 @@ LogicalResult EventListParser::parseEvent(ArrayRef<StringRef> tokens) {
                  keyword == "carries" ||
                  (isKernel && (keyword == "seconds" || keyword == "bytes" ||
                                keyword == "chunk" || keyword == "section" ||
-                               (issuePoints && keyword == "step") ||
                                keyword == "refused")) ||
-                 (!isKernel && (keyword == "uses" || keyword == "latency" ||
-                                (issuePoints && keyword == "issue")));
+                 (isKernel && issuePoints && keyword == "step") ||
+                 (!isKernel &&
+                  (keyword == "uses" || keyword == "latency" ||
+                   (issuePoints && (keyword == "issue" || keyword == "step"))));
     if (!known)
       return fail("unknown keyword '" + keyword + "' in '" + name + "'");
     if (!seen.insert(keyword).second)

@@ -2780,7 +2780,8 @@ def TestChunkRunsPass
     price per chunk at the largest count its digit allows (default its
     seconds over that count), `refused` the carried digits whose chunk at
     that count its base case refuses (so it doesn't carry them for a run),
-    `section` its section (default 0). An `event`
+    `section` its section (default 0). An op or event's `step`, accepted with
+    `issue`, is ignored here. An `event`
     is one collective step. `after` names earlier events: an op's inputs, or
     an event's one supplier. `issue` names an earlier op, the event's issue
     point (lns::CommEvent::issueAfter), as a schedule's held chain has: it is
@@ -2864,9 +2865,10 @@ def TestLnsSchedulePass
 
       issue <op>
 
-    and an op may also take `step <n>`, the step it is part of (by default
-    one of its own): ops sharing a step stand for one kernel op with several
-    events, as a unit's terms do. `issue` names an earlier op, an event's
+    and an op or event may also take `step <n>`, the step it is part of (by
+    default one of its own): ops sharing a step stand for one kernel op with
+    several events, as a unit's terms do, and an event of that step for its
+    own communication. `issue` names an earlier op, an event's
     issue point (lns::CommEvent::issueAfter): the
     event is released once both its supplier and that op have finished.
     Times the list with lns::criticalPathModel and lns::rollout and reports,
