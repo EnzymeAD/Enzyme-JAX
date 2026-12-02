@@ -1,5 +1,6 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/ErrorHandling.h"
 
@@ -155,6 +156,12 @@ public:
       : events(events), pace(pace), spans(spans), dispatch(dispatch),
         memoryBandwidth(machine.channels[machine.memory].capacity),
         gate(flightLimits(machine)) {
+    assert((pace.leads.empty() || (!dispatch && !spans)) &&
+           "leads are taken in list order, without spans");
+    for (const ModelPace::Lead &edge : pace.leads) {
+      double &lead = leadOf[{edge.reader, edge.input}];
+      lead = std::max(lead, edge.seconds);
+    }
     unsigned count = events.events.size();
     start.assign(count, 0);
     finish.assign(count, 0);
@@ -324,19 +331,34 @@ private:
     return floored ? kernelWork <= 0 : finish[*runningKernel] <= t;
   }
 
-  // Starts kernel event `index` at `t`. A floored kernel's finish is known
-  // only once it is reached, as its pace follows the traffic beside it.
+  // When kernel event `index`, ready at `t`, starts under its leads
+  // (ModelPace::leads): once the kernel before it has finished and each input
+  // has, less the input's lead. In list order the device sat idle since the
+  // kernel before it finished, so the start may lie before `t`.
+  double ledStart(unsigned index, const KernelEvent &kernel) const {
+    double begin = lastStarted ? finish[*lastStarted] : 0;
+    for (unsigned input : kernel.inputs)
+      begin = std::max(begin, finish[input] - leadOf.lookup({index, input}));
+    return begin;
+  }
+
+  // Starts kernel event `index` at `t`, or earlier under a lead. A floored
+  // kernel's finish is known only once it is reached, as its pace follows the
+  // traffic beside it.
   void startKernel(unsigned index) {
     const auto &kernel = std::get<KernelEvent>(events.events[index].body);
     double seconds = kernel.seconds * stretchOf(index);
-    start[index] = t;
+    double begin = pace.leads.empty() ? t : ledStart(index, kernel);
+    start[index] = begin;
     previousKernel[index] = lastStarted;
     lastStarted = index;
     runningKernel = index;
     floored =
         !pace.floorBytes.empty() && pace.floorBytes[index] > 0 && seconds > 0;
+    assert((!floored || pace.leads.empty()) && "a floored kernel has no lead");
     if (!floored) {
-      finish[index] = t + seconds;
+      // A led kernel can't finish before the input it read ahead of.
+      finish[index] = std::max(t, begin + seconds);
       return;
     }
     kernelWork = seconds;
@@ -473,6 +495,8 @@ private:
 
   const EventList &events;
   const ModelPace &pace;
+  // The largest lead on each (reader, input) edge.
+  llvm::DenseMap<std::pair<unsigned, unsigned>, double> leadOf;
   SmallVectorImpl<ModelSpan> *spans;
   ModelDispatch *dispatch;
   double memoryBandwidth;

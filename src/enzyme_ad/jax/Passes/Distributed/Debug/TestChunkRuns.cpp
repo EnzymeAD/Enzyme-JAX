@@ -92,10 +92,25 @@ struct TestChunkRunsPass
     lns::ChunkRunOptions options;
     options.maxChunks = maxChunks;
     options.runReach = runReach;
-    if (credits)
+    if (credits && !model)
       printCredits(module,
                    lns::stallCredits(events, times, stalls, prices, machine,
                                      options, parser.sections));
+    if (credits && model) {
+      lns::ChunkRolloutOptions creditOptions;
+      creditOptions.runs = options;
+      creditOptions.sections = parser.sections;
+      lns::CreditedRollout credited =
+          lns::creditedRollout(events, *record, machine, prices, creditOptions);
+      printCredits(module, credited.credits);
+      if (credited.plainModel)
+        module.emitRemark()
+            << "credit models without " << formatNumber(*credited.plainModel)
+            << " with " << formatNumber(*credited.creditedModel);
+      else
+        module.emitRemark() << "credit models none";
+      module.emitRemark() << "credited time " << formatNumber(credited.time);
+    }
     lns::HeldMemory memory;
     if (machine.capacity) {
       memory.held = parser.held;

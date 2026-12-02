@@ -395,6 +395,47 @@ chunkedRollout(const EventList &events, const Machine &machine,
                         study);
 }
 
+CreditedRollout creditedRollout(const EventList &events,
+                                const CostRecord &simulated,
+                                const Machine &machine, ChunkPrices &prices,
+                                const ChunkRolloutOptions &options,
+                                ChunkCounters *counters) {
+  assert(!simulated.infeasible && simulated.runs.empty() &&
+         "stalls are credited on a plain, feasible rollout");
+  ChunkCounters unused;
+  ChunkCounters::Cpu &cpu = counters ? counters->cpu : unused.cpu;
+  QueryFreeTimer timer(cpu.credit, cpu);
+  CreditedRollout result;
+  result.time = simulated.time;
+  FrozenTimes times = frozenTimes(simulated, events.events.size());
+  result.credits =
+      stallCredits(events, times, findStalls(events, times, machine), prices,
+                   machine, options.runs, options.sections);
+  if (result.credits.credits.empty())
+    return result;
+
+  // Each credit lets its chain's reader start ahead of the chain by the
+  // credit. The chain keeps its whole time on its links, as a run's chunks
+  // do, so collectives queued behind it are not moved.
+  SmallVector<ModelPace::Lead> leads;
+  for (const StallCredit &credit : result.credits.credits)
+    leads.push_back({credit.stall.op, credit.chainEnd, credit.credit});
+  // Both models are plain, without memory passes. Where a link's transfer can
+  // fill the memory channel (memoryRho at or above options.model.memoryRho),
+  // the kernels' memory floor and the transfers' traffic slow a run, so the
+  // credit is optimistic there. Should credited times stray far from judged
+  // rollouts on such machines, take both models through MemoryPasses in step,
+  // as estimateChunks does.
+  double plain = criticalPathModel(events, machine).time;
+  ModelPace pace;
+  pace.leads = leads;
+  double credited = criticalPathModel(events, machine, pace).time;
+  result.plainModel = plain;
+  result.creditedModel = credited;
+  result.time = std::min(simulated.time, simulated.time - (plain - credited));
+  return result;
+}
+
 SmallVector<bool> pruneRuns(const EventList &events, ArrayRef<ChunkRun> runs,
                             ChunkPrices &prices, const Machine &machine,
                             const ChunkModelOptions &options) {

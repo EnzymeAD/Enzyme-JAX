@@ -49,12 +49,15 @@ struct ChunkCounters {
     // Judging runs (judge): pruning, the expanded rollouts and the
     // proposals of later rounds.
     double judge = 0;
+    // Crediting stalls (creditedRollout): the stalls, their credits and the
+    // two models.
+    double credit = 0;
     // The stall survey only the info log reports (ServedStalls), kept out of
     // the total so that it compares with an unlogged search's.
     double logging = 0;
 
     double total() const {
-      return carries + stalls + choice + queries + model + judge;
+      return carries + stalls + choice + queries + model + judge + credit;
     }
   } cpu;
   // Chunk price queries run, failed ones included; their CPU seconds are
@@ -274,6 +277,52 @@ chunkedRollout(const EventList &events, const Machine &machine,
                ChunkPrices &prices, const ChunkRolloutOptions &options,
                function_ref<InFlightDiagnostic()> emitError,
                ChunkCounters *counters = nullptr, ChunkStudy *study = nullptr);
+
+// T_opt, with the credits and the two models it was read from.
+struct CreditedRollout {
+  // T_opt: T_sim less what the credits save the plain model, never above
+  // T_sim.
+  double time = 0;
+  // The credits of every stall of the rollout (stallCredits).
+  StallCredits credits;
+  // M_0 and M_credit, the plain model without and with the credits; none
+  // when no chain has a credit, so no model was taken.
+  std::optional<double> plainModel, creditedModel;
+};
+
+// T_opt of `simulated`, the plain, feasible rollout of `events`: what the
+// plan could take with chunk runs, from the stalls' credits (stallCredits)
+// instead of planned runs.
+//
+// In M_credit, the plain critical-path model, each credited chain's reader
+// (the stalled operator) may start up to the credit before the chain
+// finishes, never before its other inputs or the kernel before it
+// (ModelPace::leads); for fan-in, each chain leads its own input. The chain
+// keeps its whole time on its links, as a run's chunks do. So the credits
+// pass through the plan's dependences: a credit off the critical path saves
+// nothing, two chains into one operator save only what the later allows, and
+// collectives queued behind a credited chain on its links don't move.
+//
+// Where T_opt is optimistic:
+// - a lead hiding the suffix's work assumes the reader can start on partial
+//   data, as its chunks do;
+// - a kernel on the sides of two credited chains hides work for both, by up
+//   to the credits' sharedCredit;
+// - the models take no memory passes (creditedRollout's body).
+// Where it is pessimistic: a reader ends no earlier than its input, so a
+// lead saves at most the reader's own time, and a prefix credit, which in a
+// run moves the chain itself earlier, moves only its reader.
+//
+// T_opt = T_sim - (M_0 - M_credit), at most T_sim. With no credit, T_opt is
+// T_sim and no model is taken. `events` is the list the rollout timed, a
+// schedule's list with its issue points included, and both models time it
+// in its order, so a credit never moves a kernel or a hold. Adds its CPU to
+// `counters`' credit part, when given.
+CreditedRollout creditedRollout(const EventList &events,
+                                const CostRecord &simulated,
+                                const Machine &machine, ChunkPrices &prices,
+                                const ChunkRolloutOptions &options,
+                                ChunkCounters *counters = nullptr);
 
 // Per run of `runs`, whether it is pruned. Runs are pruned one at a time:
 // among the runs still kept, the one whose removal raises M(runs) least goes,

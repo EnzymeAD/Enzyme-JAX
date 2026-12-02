@@ -1,5 +1,6 @@
 // RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs=model=true 2>&1 >/dev/null | FileCheck %s
 // RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs="model=true judge=true memory-passes=1" 2>&1 >/dev/null | FileCheck %s --check-prefix=JUDGE
+// RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs="model=true credits=true" 2>&1 >/dev/null | FileCheck %s --check-prefix=CREDIT
 
 // The estimate of a plan's time with chunk runs (ChunkModel.h): the
 // critical-path model with and without the runs, M(runs) and M(no runs),
@@ -255,4 +256,99 @@ module @judge_prunes attributes {distributed.test_chunk_runs = "launch 1000; lin
 // JUDGE: round 1 time [[ROUND1:[0-9.e+]+]]{{$}}
 // JUDGE: judged [[ROUND1]] runs 1{{$}}
 module @judge_prunes_one_of_redundant attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; link w 1 in-flight 2; op p0 seconds 1000; event c uses w:338000 latency 6000 after p0; op q seconds 10000 carries a@1x8; event e2 uses y:80000 latency 1000 after q carries a@1x8; op o2 seconds 100000 after e2 carries a@1x8; op p seconds 10000 carries a@1x8; event e1 uses x:80000 latency 1000 after p carries a@1x8; op o1 seconds 100000 after e1 carries a@1x8; op z seconds 1000 after o1,c"} {
+}
+
+// -----
+
+// Credited time (lns::creditedRollout): T_opt = T_sim - (M_0 - M_credit),
+// each credited chain's reader starting up to the credit ahead of the chain
+// in M_credit. Here the plain model times as the rollout does.
+
+// One critical stall: the prefix p, q, r gives e a credit of 47125
+// (test_chunk_runs.mlir's @credit_prefix_only). e ends at 136000, so o
+// starts at 88875 and ends 47125 earlier: 236000 - 47125 = 188875.
+// CREDIT-LABEL: chunk runs @credit_model_single_stall
+// CREDIT: credit o on e: {{.*}} credit 47125{{$}}
+// CREDIT: credit models without 236000 with 188875{{$}}
+// CREDIT: credited time 188875{{$}}
+module @credit_model_single_stall attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op r seconds 10000 carries a@1x8; op q seconds 40000 after r carries a@1x8; op p seconds 5000 after q carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e"} {
+}
+
+// -----
+
+// Two stalls in series on one path: o (40000) is e1's suffix and e2's prefix,
+// each credit 7/8 * 40000 - 1000 = 34000. o starts at 57000, 34000 before e1
+// ends, and ends at 97000; e2 then ends at 178000, and z starts at 144000 and
+// ends at 244000: the credits add, 312000 - 68000.
+// CREDIT-LABEL: chunk runs @credit_model_series_add
+// CREDIT: credit o on e1: {{.*}} credit 34000{{$}}
+// CREDIT: credit z on e2: {{.*}} credit 34000{{$}}
+// CREDIT: credit models without 312000 with 244000{{$}}
+// CREDIT: credited time 244000{{$}}
+module @credit_model_series_add attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; op p seconds 10000; event e1 uses x:80000 latency 1000 after p carries a@1x8; op o seconds 40000 after e1 carries a@1x8; event e2 uses y:80000 latency 1000 after o carries a@1x8; op z seconds 100000 after e2"} {
+}
+
+// -----
+
+// The credited stall at o is off the critical path: f waits for h, issued
+// at 1000 and moving until 401000, so o finishing 47125 earlier saves
+// nothing. M_0 = M_credit = T_sim = 402000.
+// CREDIT-LABEL: chunk runs @credit_off_critical_absorbed
+// CREDIT: credit o on e: {{.*}} credit 47125{{$}}
+// CREDIT: credit models without 402000 with 402000{{$}}
+// CREDIT: credited time 402000{{$}}
+module @credit_off_critical_absorbed attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; op s seconds 1000; event h uses y:400000 latency 0 after s; op r seconds 10000 carries a@1x8; op q seconds 40000 after r carries a@1x8; op p seconds 5000 after q carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e; op f seconds 1000 after h,o"} {
+}
+
+// -----
+
+// Fan-in: e's credit is 9000 and late's 60000 (test_chunk_runs.mlir's
+// @credit_fan_in_both_chains). Each leads its own input: e (ending at 91000)
+// lets o start at 82000, late (ending at 81000) at 21000, and o starts at the
+// later, so only e's credit counts: 191000 - 9000 = 182000.
+// CREDIT-LABEL: chunk runs @credit_fan_in_both_chains_model
+// CREDIT: credit o on e: {{.*}} credit 9000{{$}}
+// CREDIT: credit o on late: {{.*}} credit 60000{{$}}
+// CREDIT: credit models without 191000 with 182000{{$}}
+// CREDIT: credited time 182000{{$}}
+module @credit_fan_in_both_chains_model attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link w 1 in-flight 2; op p seconds 10000; event e uses x:80000 latency 1000 after p carries a@1x8; op s seconds 10000; event late uses w:60000 latency 1000 after s carries a@1x8; op o seconds 100000 after e,late carries a@1x8"} {
+}
+
+// -----
+
+// A chain step in two credited chains, and readers shorter than their leads:
+// n stalls on e1 alone and o on the chain e1, e2 (L = 2000); both prefixes
+// are p, credits 16500 and 15500. Each lead is on its reader's own edge and
+// e1 keeps its link time, so e2 still ends at 182000. A reader ends no
+// earlier than its input: n ends with e1 at 101000, and o, starting at
+// 166500, with e2 at 182000, so o's lead saves its own 10000 of its 15500.
+// CREDIT-LABEL: chunk runs @credit_model_chain_in_two_credits
+// CREDIT: credit n on e1: {{.*}} credit 16500{{$}}
+// CREDIT: credit o on e2: {{.*}} credit 15500{{$}}
+// CREDIT: credit models without 192000 with 182000{{$}}
+// CREDIT: credited time 182000{{$}}
+module @credit_model_chain_in_two_credits attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; op p seconds 20000 carries a@1x8; event e1 uses x:80000 latency 1000 after p carries a@1x8; event e2 uses y:80000 latency 1000 after e1 carries a@1x8; op n seconds 10000 after e1; op o seconds 10000 after e2"} {
+}
+
+// -----
+
+// A credited chain keeps its link time: e and f share link x, e moving first
+// (11000 to 91000) and f after it (91000 to 171000), then g on y until
+// 372000. e's credit of 80000 lets o start at 11000, but f still waits for
+// e's whole transfer, so z ends at 373000 with or without the credit.
+// CREDIT-LABEL: chunk runs @credit_keeps_link_busy
+// CREDIT: credit o on e: {{.*}} credit 80000{{$}}
+// CREDIT: credit models without 373000 with 373000{{$}}
+// CREDIT: credited time 373000{{$}}
+module @credit_keeps_link_busy attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; op p seconds 10000; event e uses x:80000 latency 1000 after p carries a@1x8; event f uses x:80000 latency 1000 after p; event g uses y:200000 latency 1000 after f; op o seconds 100000 after e carries a@1x8; op z seconds 1000 after g,o"} {
+}
+
+// -----
+
+// No chain has a credit (p hides 875, under L), so no model is taken and
+// T_opt is T_sim, 182000.
+// CREDIT-LABEL: chunk runs @no_credit_no_model
+// CREDIT: credit models none{{$}}
+// CREDIT: credited time 182000{{$}}
+module @no_credit_no_model attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 1000 carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e"} {
 }

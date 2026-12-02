@@ -148,6 +148,19 @@ struct ModelPace {
   // Per event, whether its traffic counts against floored kernels while it
   // moves: eventMemoryFactor times its largest volume, at its pace.
   llvm::ArrayRef<bool> drawsMemory;
+  // Input edges a kernel event may start ahead of: `reader` may start up to
+  // `seconds` before its input `input` finishes, never before the kernel
+  // before it or its other inputs finish, and it finishes no earlier than
+  // `input`. Of several leads on one edge, the largest holds. The early start
+  // fills device time that sat idle, so leads are taken only in list order:
+  // without a dispatch, spans or floored kernels. The critical path steps
+  // back from a led kernel to its led input as to any other.
+  struct Lead {
+    unsigned reader;
+    unsigned input;
+    double seconds;
+  };
+  llvm::ArrayRef<Lead> leads;
 };
 
 // What a ModelDispatch sees of criticalPathModel's timing. Per event, in

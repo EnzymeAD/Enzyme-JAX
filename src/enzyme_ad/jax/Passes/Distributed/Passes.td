@@ -2832,6 +2832,13 @@ def TestChunkRunsPass
       credit <op> on <event>: <digit> k <K> prefix [<event> ...] <work>
           suffix [<event> ...] <work> exposure <E'> latency <L> credit <c>
       credit counters unlinked <n> work <w> shared <n> credit <c>
+
+    With `model` too, the time the credits give the plain rollout
+    (lns::creditedRollout, T_opt) follows, with the two plain models it is
+    read from, or `none` when no chain has a credit and no model is taken:
+
+      credit models without <M_0> with <M_credit> | credit models none
+      credited time <T_opt>
   }];
   let options = [
     Option<"maxChunks", "max-chunks", "unsigned", "8",
@@ -2862,7 +2869,8 @@ def TestChunkRunsPass
            "With `model`, also judge the estimate's runs by simulating them "
            "in rounds (lns::judge)">,
     Option<"credits", "credits", "bool", "false",
-           "Also report each stalled chain's credit (lns::stallCredits)">,
+           "Also report each stalled chain's credit (lns::stallCredits), "
+           "and with `model` the credited time (lns::creditedRollout)">,
   ];
 }
 
