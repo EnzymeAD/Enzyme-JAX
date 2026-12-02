@@ -948,92 +948,57 @@ void describeRun(ChunkRun &run, const EventList &events,
 }
 
 //===----------------------------------------------------------------------===//
-// Planning.
+// Side walks: the kernels a run takes beside a stalled collective.
 //===----------------------------------------------------------------------===//
 
-class Planner {
-public:
-  Planner(const EventList &events, const FrozenTimes &times,
-          ChunkPrices &prices, const Machine &machine,
-          const ChunkRunOptions &options, ArrayRef<unsigned> sections,
-          HeldMemory memory, ArrayRef<ChunkRun> seed)
-      : events(events), times(times), prices(prices), machine(machine),
-        options(options), sections(sections), memory(memory),
-        readers(readersOf(events)) {
-    claimed.assign(events.events.size(), std::nullopt);
-    for (const ChunkRun &run : seed) {
-      runs.push_back(run);
-      claim(runs.size() - 1);
-    }
-  }
+// The producer side grows back from the stalled chain's supplier, the
+// consumer side forward from the stalled operator.
+enum class Side { Producer, Consumer };
 
-  RunPlan plan(ArrayRef<Stall> stalls) {
-    RunPlan result;
-    SmallVector<std::pair<double, unsigned>> order;
-    for (auto [index, stall] : llvm::enumerate(stalls))
-      order.push_back({stall.recoverable, index});
-    llvm::stable_sort(order, [](const auto &one, const auto &other) {
-      return one.first > other.first;
-    });
-    for (unsigned index : llvm::make_second_range(order))
-      result.stalls.push_back(serve(stalls[index]));
+// A kernel a side walk takes, with its carried digit the run would use.
+struct SideItem {
+  unsigned event;
+  CarriedDigit digit;
+};
 
-    // Live runs, renumbered.
-    SmallVector<std::optional<unsigned>> renumber(runs.size());
-    for (auto [index, run] : llvm::enumerate(runs)) {
-      if (!run)
-        continue;
-      renumber[index] = result.runs.size();
-      describeRun(*run, events, readers, prices);
-      result.runs.push_back(std::move(*run));
-    }
-    for (StallPlan &stall : result.stalls)
-      if (stall.run)
-        stall.run = renumber[*stall.run];
-    checkCap(result.runs);
-    return result;
-  }
+// Whether `event` may be an item using its carried `digit`. Planning refuses
+// an item another run uses by a different digit; a walk without one takes
+// any.
+using Claimable = function_ref<bool(unsigned event, const CarriedDigit &digit)>;
 
-private:
-  unsigned eventCount() const { return events.events.size(); }
+// What every side walk on a list reads, and the steps of the walk.
+//
+// Adjacency is in the list's own order: when a rollout scheduled the list,
+// the scheduled order, which is the device's.
+struct WalkContext {
+  const EventList &events;
+  ArrayRef<SmallVector<unsigned>> readers;
+  // Per event; empty puts every event in one section.
+  ArrayRef<unsigned> sections;
+  ChunkPrices &prices;
+  const ChunkRunOptions &options;
 
   unsigned sectionOf(unsigned event) const {
     return sections.empty() ? 0 : sections[event];
   }
 
-  // Whether `event` may be an item using its carried `digit`: no run uses
-  // another of its digits.
-  bool claimable(unsigned event, const CarriedDigit &digit) const {
-    return !claimed[event] ||
-           runs[*claimed[event]]->find(event)->digit == digit;
+  // The kernel event before (`step` -1) or after (+1) `event` in the list.
+  std::optional<unsigned> adjacentKernel(unsigned event, int step) const {
+    for (int index = int(event) + step;
+         index >= 0 && index < int(events.events.size()); index += step)
+      if (isKernel(events.events[index]))
+        return index;
+    return std::nullopt;
   }
 
   // Whether the kernel `event` may be an item using its carried `digit`:
   // claimable, and carried at the digit's largest count.
-  bool takes(unsigned event, const CarriedDigit &digit) const {
-    if (!claimable(event, digit))
+  bool takes(unsigned event, const CarriedDigit &digit,
+             Claimable claimable) const {
+    if (claimable && !claimable(event, digit))
       return false;
     SmallVector<unsigned> counts = allowedChunkCounts(digit, options.maxChunks);
     return counts.empty() || prices.carriesAt(event, digit, counts.back());
-  }
-
-  bool usable(unsigned event, const CarriedDigit &digit) const {
-    return carries(events.events[event], digit) && claimable(event, digit);
-  }
-
-  bool chainUsable(ArrayRef<unsigned> chain, const CarriedDigit &digit) const {
-    return llvm::all_of(chain,
-                        [&](unsigned step) { return usable(step, digit); });
-  }
-
-  // The kernel event before (`step` -1) or after (+1) `event` in device
-  // order.
-  std::optional<unsigned> adjacentKernel(unsigned event, int step) const {
-    for (int index = int(event) + step; index >= 0 && index < int(eventCount());
-         index += step)
-      if (isKernel(events.events[index]))
-        return index;
-    return std::nullopt;
   }
 
   // Whether `kernel` reads a collective outside `items` whose chain one of
@@ -1077,18 +1042,185 @@ private:
     return found;
   }
 
-  // The next item a side's walk can take beyond `from`, in direction `step`,
-  // with the digit of it the run would use.
-  std::optional<std::pair<unsigned, CarriedDigit>>
-  nextItem(unsigned from, int step, unsigned section,
-           const std::map<unsigned, CarriedDigit> &itemDigits) const {
-    std::optional<unsigned> next = adjacentKernel(from, step);
+  // The first item of `side` at `stall` for the chain's digit `chainDigit`:
+  // the chain's supplier with its digit the chain continues, in the
+  // operator's section, or the operator with its digit continuing the
+  // chain's. None when that kernel has no price or no such digit it takes.
+  std::optional<SideItem> start(const Stall &stall, Side side,
+                                const CarriedDigit &chainDigit,
+                                Claimable claimable) const {
+    unsigned event;
+    std::optional<CarriedDigit> digit;
+    if (side == Side::Producer) {
+      std::optional<unsigned> supplier =
+          chainSupplier(events, chainEndingAt(events, stall.input).front());
+      if (!supplier || !isKernel(events.events[*supplier]) ||
+          sectionOf(*supplier) != sectionOf(stall.op) ||
+          prices.whole(*supplier) <= 0)
+        return std::nullopt;
+      event = *supplier;
+      digit = digitBefore(events.events[event], chainDigit);
+    } else {
+      if (prices.whole(stall.op) <= 0)
+        return std::nullopt;
+      event = stall.op;
+      digit = digitAfter(events.events[event], chainDigit);
+    }
+    if (!digit || !takes(event, *digit, claimable))
+      return std::nullopt;
+    return SideItem{event, *digit};
+  }
+
+  // The item a walk on `side` can take after `from`, in `section`.
+  std::optional<SideItem>
+  nextItem(unsigned from, Side side, unsigned section,
+           const std::map<unsigned, CarriedDigit> &itemDigits,
+           Claimable claimable) const {
+    std::optional<unsigned> next =
+        adjacentKernel(from, side == Side::Producer ? -1 : 1);
     if (!next || sectionOf(*next) != section || prices.whole(*next) <= 0)
       return std::nullopt;
     std::optional<CarriedDigit> digit = continuingDigit(*next, itemDigits);
-    if (!digit || !takes(*next, *digit))
+    if (!digit || !takes(*next, *digit, claimable))
       return std::nullopt;
-    return std::make_pair(*next, *digit);
+    return SideItem{*next, *digit};
+  }
+};
+
+// One side's walk from its first item (WalkContext::start), an item per
+// `next` call; the caller stops it, at its work cap.
+//
+// The walk takes the adjacent kernel beyond its last item while that kernel
+// is in the first item's section, has a price, carries one digit continuing
+// every item it is connected to (`itemDigits`) and takes that digit, and
+// reads no collective an item releases. It stops at `runReach` items.
+//
+// `itemDigits` holds the run's items so far, the stalled chain's steps among
+// them, and receives each item taken. A two-sided run shares it between its
+// two walks, so each side's next kernel is checked against the other side's
+// items too.
+class SideWalk {
+public:
+  // `claimable` is held by reference and must outlive the walk.
+  SideWalk(const WalkContext &context, Side side, std::optional<SideItem> start,
+           std::map<unsigned, CarriedDigit> &itemDigits, Claimable claimable)
+      : context(context), side(side), first(start), itemDigits(itemDigits),
+        claimable(claimable) {}
+
+  // Takes the side's next item; none when the walk stops there. A stopped
+  // walk asked again checks the same kernel again.
+  std::optional<SideItem> next() {
+    if (last && taken >= context.options.runReach) {
+      reachStopped = true;
+      return std::nullopt;
+    }
+    std::optional<SideItem> item =
+        last ? context.nextItem(*last, side, context.sectionOf(first->event),
+                                itemDigits, claimable)
+             : first;
+    if (!item ||
+        context.readsReleasedCollective(
+            item->event, llvm::to_vector(llvm::make_first_range(itemDigits))))
+      return std::nullopt;
+    itemDigits[item->event] = item->digit;
+    last = item->event;
+    ++taken;
+    return item;
+  }
+
+  // Whether the walk stopped at `runReach` items.
+  bool stoppedAtReach() const { return reachStopped; }
+
+private:
+  const WalkContext &context;
+  Side side;
+  std::optional<SideItem> first;
+  std::map<unsigned, CarriedDigit> &itemDigits;
+  Claimable claimable;
+  // The item taken last, and how many were taken.
+  std::optional<unsigned> last;
+  unsigned taken = 0;
+  bool reachStopped = false;
+};
+
+//===----------------------------------------------------------------------===//
+// Planning.
+//===----------------------------------------------------------------------===//
+
+class Planner {
+public:
+  Planner(const EventList &events, const FrozenTimes &times,
+          ChunkPrices &prices, const Machine &machine,
+          const ChunkRunOptions &options, ArrayRef<unsigned> sections,
+          HeldMemory memory, ArrayRef<ChunkRun> seed)
+      : events(events), times(times), prices(prices), machine(machine),
+        options(options), sections(sections), memory(memory),
+        readers(readersOf(events)),
+        walks{events, readers, sections, prices, options} {
+    claimed.assign(events.events.size(), std::nullopt);
+    for (const ChunkRun &run : seed) {
+      runs.push_back(run);
+      claim(runs.size() - 1);
+    }
+  }
+  // `walks` reads this planner's `readers`, so a copy would read the
+  // original's.
+  Planner(const Planner &) = delete;
+  Planner &operator=(const Planner &) = delete;
+
+  RunPlan plan(ArrayRef<Stall> stalls) {
+    RunPlan result;
+    SmallVector<std::pair<double, unsigned>> order;
+    for (auto [index, stall] : llvm::enumerate(stalls))
+      order.push_back({stall.recoverable, index});
+    llvm::stable_sort(order, [](const auto &one, const auto &other) {
+      return one.first > other.first;
+    });
+    for (unsigned index : llvm::make_second_range(order))
+      result.stalls.push_back(serve(stalls[index]));
+
+    // Live runs, renumbered.
+    SmallVector<std::optional<unsigned>> renumber(runs.size());
+    for (auto [index, run] : llvm::enumerate(runs)) {
+      if (!run)
+        continue;
+      renumber[index] = result.runs.size();
+      describeRun(*run, events, readers, prices);
+      result.runs.push_back(std::move(*run));
+    }
+    for (StallPlan &stall : result.stalls)
+      if (stall.run)
+        stall.run = renumber[*stall.run];
+    checkCap(result.runs);
+    return result;
+  }
+
+private:
+  unsigned eventCount() const { return events.events.size(); }
+
+  unsigned sectionOf(unsigned event) const { return walks.sectionOf(event); }
+
+  // Whether `event` may be an item using its carried `digit`: no run uses
+  // another of its digits.
+  bool claimable(unsigned event, const CarriedDigit &digit) const {
+    return !claimed[event] ||
+           runs[*claimed[event]]->find(event)->digit == digit;
+  }
+
+  // The claim check of a planning walk.
+  auto claims() const {
+    return [this](unsigned event, const CarriedDigit &digit) {
+      return claimable(event, digit);
+    };
+  }
+
+  bool usable(unsigned event, const CarriedDigit &digit) const {
+    return carries(events.events[event], digit) && claimable(event, digit);
+  }
+
+  bool chainUsable(ArrayRef<unsigned> chain, const CarriedDigit &digit) const {
+    return llvm::all_of(chain,
+                        [&](unsigned step) { return usable(step, digit); });
   }
 
   StallPlan serve(const Stall &stall) {
@@ -1147,7 +1279,6 @@ private:
       return candidates;
     double transfer = chainTransfer(stall.input);
     double latency = lns::chainLatency(events, stall.input);
-    std::optional<unsigned> supplier = chainSupplier(events, chain.front());
     SmallVector<unsigned> coChain;
     if (stall.coStall && !isKernel(events.events[*stall.coStall]) &&
         !isHeldChain(events, *stall.coStall))
@@ -1156,20 +1287,12 @@ private:
     for (const CarriedDigit &digit : commonDigits(events, chain)) {
       if (!chainUsable(chain, digit))
         continue;
-      // The supplier's digit the chain continues, and the operator's digit
-      // continuing the chain's.
-      std::optional<CarriedDigit> producerDigit, consumerDigit;
-      if (supplier && isKernel(events.events[*supplier]) &&
-          sectionOf(*supplier) == section && prices.whole(*supplier) > 0)
-        producerDigit = digitBefore(events.events[*supplier], digit);
-      if (producerDigit && !takes(*supplier, *producerDigit))
-        producerDigit.reset();
-      if (prices.whole(stall.op) > 0)
-        consumerDigit = digitAfter(events.events[stall.op], digit);
-      if (consumerDigit && !takes(stall.op, *consumerDigit))
-        consumerDigit.reset();
-      bool producerSide = producerDigit.has_value();
-      bool consumerSide = consumerDigit.has_value();
+      std::optional<SideItem> producerStart =
+          walks.start(stall, Side::Producer, digit, claims());
+      std::optional<SideItem> consumerStart =
+          walks.start(stall, Side::Consumer, digit, claims());
+      bool producerSide = producerStart.has_value();
+      bool consumerSide = consumerStart.has_value();
       bool bothSides = producerSide && consumerSide;
       std::optional<CarriedDigit> coDigit;
       if (!coChain.empty())
@@ -1193,12 +1316,6 @@ private:
           }
           llvm::sort(candidate.collectives);
           double recover = withCoStall ? stall.seconds : stall.alone;
-          std::optional<std::pair<unsigned, CarriedDigit>> producerStart,
-              consumerStart;
-          if (producerSide)
-            producerStart = {*supplier, *producerDigit};
-          if (consumerSide)
-            consumerStart = {stall.op, *consumerDigit};
           grow(candidate, recover, transfer, latency, producerStart,
                consumerStart);
           bool hasSides =
@@ -1227,47 +1344,32 @@ private:
   }
 
   // Grows `candidate`'s sides by work to its shape's budget (see planRuns),
-  // from the side's first item and its digit, `producer` or `consumer`.
+  // each side walking from its first item, `producer` or `consumer`.
   void grow(RunCandidate &candidate, double recover, double transfer,
-            double latency,
-            std::optional<std::pair<unsigned, CarriedDigit>> producer,
-            std::optional<std::pair<unsigned, CarriedDigit>> consumer) {
+            double latency, std::optional<SideItem> producer,
+            std::optional<SideItem> consumer) {
     double k = candidate.k;
     bool twoSided = candidate.shape == RunShape::TwoSided;
     candidate.budget = twoSided
                            ? std::min(latency + transfer, recover) * k / (k - 1)
                            : std::min(transfer, recover * k / (k - 1));
     double producerWork = 0, consumerWork = 0;
-    auto items = [&]() {
-      SmallVector<unsigned> all(candidate.producer);
-      all.append(candidate.consumer);
-      all.append(candidate.collectives);
-      return all;
-    };
+    auto claimCheck = claims();
+    SideWalk producerWalk(walks, Side::Producer, producer, candidate.itemDigits,
+                          claimCheck);
+    SideWalk consumerWalk(walks, Side::Consumer, consumer, candidate.itemDigits,
+                          claimCheck);
     auto take = [&](bool onProducer) -> bool {
-      SmallVector<unsigned> &side =
-          onProducer ? candidate.producer : candidate.consumer;
-      double &work = onProducer ? producerWork : consumerWork;
-      std::optional<std::pair<unsigned, CarriedDigit>> next;
-      if (side.empty()) {
-        next = onProducer ? producer : consumer;
-      } else if (side.size() >= options.runReach) {
-        candidate.reachStopped = true;
+      SideWalk &walk = onProducer ? producerWalk : consumerWalk;
+      std::optional<SideItem> item = walk.next();
+      candidate.reachStopped |= walk.stoppedAtReach();
+      if (!item)
         return false;
-      } else {
-        unsigned section = sectionOf(side.front());
-        next = nextItem(onProducer ? side.front() : side.back(),
-                        onProducer ? -1 : 1, section, candidate.itemDigits);
-      }
-      if (!next || readsReleasedCollective(next->first, items()))
-        return false;
-      auto [event, digit] = *next;
       if (onProducer)
-        side.insert(side.begin(), event);
+        candidate.producer.insert(candidate.producer.begin(), item->event);
       else
-        side.push_back(event);
-      candidate.itemDigits[event] = digit;
-      work += prices.whole(event);
+        candidate.consumer.push_back(item->event);
+      (onProducer ? producerWork : consumerWork) += prices.whole(item->event);
       return true;
     };
 
@@ -1400,7 +1502,7 @@ private:
     RunLayout layout(events, run, readers, prices);
     layout.build(begin, end);
     double deviceFree = 0;
-    if (std::optional<unsigned> before = adjacentKernel(begin, -1))
+    if (std::optional<unsigned> before = walks.adjacentKernel(begin, -1))
       deviceFree = times.finish[*before];
     LocalTiming timing(events, layout.placed, times, machine, prices,
                        chunkSeconds, deviceFree);
@@ -1481,7 +1583,7 @@ private:
       mergedEvents.push_back(item.event);
     if (llvm::any_of(mergedEvents, [&](unsigned event) {
           return isKernel(events.events[event]) &&
-                 readsReleasedCollective(event, mergedEvents);
+                 walks.readsReleasedCollective(event, mergedEvents);
         }))
       return;
     assert(llvm::all_of(merged.items,
@@ -1542,6 +1644,7 @@ private:
   ArrayRef<unsigned> sections;
   HeldMemory memory;
   SmallVector<SmallVector<unsigned>> readers;
+  WalkContext walks;
   // The runs so far; a run merged into another is reset.
   SmallVector<std::optional<ChunkRun>, 0> runs;
   // Per event, the run it is an item of.
