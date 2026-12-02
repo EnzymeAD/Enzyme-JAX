@@ -323,9 +323,9 @@ distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!p0]
 # distributed IR: one term kernel in @main, the kernel the manifest makes of a
 # stencil unit holding dimension 0's middle digits, on a mesh of two axes of
 # 2, axis 0 major. The rows are digits [local 2, p0, p1, local 4], so each
-# device holds two blocks of 4 rows, b and b + 4. A segment
-# plan's lowering takes only chains of one-input terms, so the kernel is
-# written as the manifest would leave it, and lowered without a plan.
+# device holds two blocks of 4 rows, b and b + 4. The kernel is written as the
+# manifest would leave it, so the case tests the held stencil's term kernel
+# alone, lowered without a plan.
 STENCIL_UNIT = """
 !p0 = !distributed.physical_comm_axis<2, 2>
 !p1 = !distributed.physical_comm_axis<2, 1>
@@ -384,6 +384,61 @@ def stencil_reference(data, kernel):
     return data
 
 
+# A scan of 32 rows by 2 as bound distributed IR: one derivation unit in @main,
+# on a mesh of two axes of 2, axis 0 major, which hold the rows' top two
+# digits, so each device holds one block of 8 rows. Under
+# SCAN_BLOCK_HELD_PLAN the unit lowers through the scan's block rule as a
+# graph: each device scans its block, the blocks' totals are gathered and
+# scanned exclusively, sliced back, and combined with the blocks, a kernel of
+# two operands. `monoid` is add, with the 2 a batch, or affine, with the 2
+# the pair (a, b).
+SCAN_UNIT = """
+!p0 = !distributed.physical_comm_axis<2, 2>
+!p1 = !distributed.physical_comm_axis<2, 1>
+!l8 = !distributed.device_local_axis<8>
+!l2 = !distributed.device_local_axis<2>
+module {{
+distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!p0, !p1]
+%mesh:2 = distributed.GetPhysicalMeshAxes @mesh0 : !p0, !p1
+%f0 = axis.factor %mesh#0 : !p0 <2, 1>
+%f1 = axis.factor %mesh#1 : !p1 <2, 1>
+%l1 = distributed.DeviceLocalAxis 8 : <8>
+%f2 = axis.factor %l1 : !l8 <8, 1>
+%l2 = distributed.DeviceLocalAxis 2 : <2>
+%f3 = axis.factor %l2 : !l2 <2, 1>
+%held = axis.product (%f0 : !axis.axis_factor<!p0, 2, 1>, %f1 : !axis.axis_factor<!p1, 2, 1>)
+%block = axis.product (%f2 : !axis.axis_factor<!l8, 8, 1>)
+%pair = axis.product (%f3 : !axis.axis_factor<!l2, 2, 1>)
+%rows = axis.product (%f0 : !axis.axis_factor<!p0, 2, 1>, %f1 : !axis.axis_factor<!p1, 2, 1>, %f2 : !axis.axis_factor<!l8, 8, 1>)
+"distributed.DistributedFunction"(%rows, %pair) <{{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, function_type = (tensor<32x2xf32>) -> tensor<32x2xf32>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, sym_name = "main"}}> ({{
+^bb0(%g: tensor<32x2xf32>):
+  %x = distributed.CastGlobalToLocal %g axes (%rows : !axis.factor_group<32>, %pair : !axis.factor_group<2>) : tensor<32x2xf32> -> tensor<1x1xf32>
+  %r = distributed.DistributedKernel (%x : tensor<1x1xf32>) <[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>
+    axes (%held : !axis.factor_group<4>, %block : !axis.factor_group<8>, %pair : !axis.factor_group<2>) {{
+  ^bb0(%arg0: tensor<32x2xf32>):
+    %t = distributed.Term "scan"(%arg0) roles <([i, j])->([i, j]) {{i=32, j=2}}> params {{monoid = "{monoid}"}} {{distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>}} : (tensor<32x2xf32>) -> tensor<32x2xf32>
+    distributed.DistributedYield (%t : tensor<32x2xf32>)
+  }} {{distributed.derivation_unit}}
+  %y = distributed.CastLocalToGlobal %r axes (%rows : !axis.factor_group<32>, %pair : !axis.factor_group<2>) : tensor<1x1xf32> -> tensor<32x2xf32>
+  distributed.DistributedYield (%y : tensor<32x2xf32>)
+}}) : (!axis.factor_group<32>, !axis.factor_group<2>) -> ()
+}}
+"""
+
+
+def affine_scan_reference(x):
+    """The inclusive scan of the affine maps x -> a x + b along dimension 0,
+    each row a pair (a, b), where (a1, b1) then (a2, b2) is (a1 a2, a2 b1 +
+    b2)."""
+    result = np.empty(x.shape, dtype=np.float64)
+    a, b = 1.0, 0.0
+    for row, (next_a, next_b) in enumerate(x.astype(np.float64)):
+        a, b = a * next_a, next_a * b + next_b
+        result[row] = (a, b)
+    return result
+
+
 class PlannedUnit(NamedTuple):
     # Bound distributed IR whose @main holds the unit (or, in a chunked program
     # without one, the kernels and edges).
@@ -399,6 +454,23 @@ class PlannedUnit(NamedTuple):
     # not contain.
     exports: tuple = ()
     excludes: tuple = ()
+    # Maps the random inputs (concrete_inputs) to the ones the case runs on,
+    # for an operator whose results need inputs in some range.
+    prepare: Callable = lambda *inputs: list(inputs)
+
+
+# The plan of the scan_block_held cases: the block rule, holding the blocks'
+# two top digits, one per mesh axis, in the segment of the blocks and their
+# combine; the exclusive scan of the totals holds nothing.
+SCAN_BLOCK_HELD_PLAN = "block,base,base,base,base,base,base|0,4;-,-"
+
+
+def near_identity_maps(x):
+    """`x` with each row's a (column 0) moved near 1, so that the products of
+    the a's along the scan stay of order 1 and are compared at every row."""
+    x = x.copy()
+    x[:, 0] = 1 + 0.1 * x[:, 0]
+    return [x]
 
 
 PLANNED_UNITS = {
@@ -424,6 +496,30 @@ PLANNED_UNITS = {
         lambda data, kernel: (stencil_reference(data, kernel),),
         exports=("collective_permute",),
         excludes=("all_gather",),
+    ),
+    # The scan held over both mesh axes through its block rule, the
+    # exclusive scan of the totals unheld: the totals are gathered, and the
+    # combine reads the sliced exclusive totals beside the blocks. Under add
+    # the second dimension is a batch.
+    "scan_block_held_add": PlannedUnit(
+        SCAN_UNIT.format(monoid="add"),
+        SCAN_BLOCK_HELD_PLAN,
+        4,
+        [((32, 2), jnp.float32)],
+        lambda x: (np.cumsum(x.astype(np.float64), axis=0),),
+        exports=("all_gather",),
+    ),
+    # The same under affine, whose pair dimension every term reads whole and
+    # whose combine composes in order, so swapped operands or blocks change
+    # the result.
+    "scan_block_held_affine": PlannedUnit(
+        SCAN_UNIT.format(monoid="affine"),
+        SCAN_BLOCK_HELD_PLAN,
+        4,
+        [((32, 2), jnp.float32)],
+        lambda x: (affine_scan_reference(x),),
+        exports=("all_gather",),
+        prepare=near_identity_maps,
     ),
 }
 
@@ -680,7 +776,7 @@ class DistributedNumericsTest(parameterized.TestCase):
             self.assertIn(kind, kinds)
         for kind in unit.excludes:
             self.assertNotIn(kind, kinds)
-        inputs = concrete_inputs(unit.arguments)
+        inputs = unit.prepare(*concrete_inputs(unit.arguments))
         expected = [np.asarray(x) for x in unit.reference(*inputs)]
         actual = run_exported(export, inputs, num_devices=unit.devices)
         assert_all_close(actual, expected, TOLERANCE, TOLERANCE)
