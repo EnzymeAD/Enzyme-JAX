@@ -15,7 +15,7 @@ using namespace mlir::comm;
 
 OpFoldResult MpiConstantOp::fold(FoldAdaptor adaptor) { return getValueAttr(); }
 
-LogicalResult MpiSyncallOp::verify() {
+LogicalResult MpiWaitallOp::verify() {
   // `SameVariadicOperandSize` splits the operands evenly between requests and
   // buffers without checking that it can, so a trailing operand would
   // otherwise be silently ignored.

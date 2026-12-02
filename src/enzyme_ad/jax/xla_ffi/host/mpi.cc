@@ -348,7 +348,8 @@ XLA_FFI_DEFINE_HANDLER(MpiIrecvFfi, MpiIrecvImpl,
                            .Ret<MpiRequestBuffer>() // request
 );
 
-ffi::Error MpiWaitImpl(MpiRequestBuffer request_ptr
+ffi::Error MpiWaitImpl(MpiRequestBuffer request_ptr,
+                       Result<MpiRequestBuffer> done_ptr
                        /*Result<MpiStatusBuffer> status_ptr*/) {
   auto fptr = lookupSymbolOrXlaError<decltype(MPI_Wait) *>("MPI_Wait");
   if (!fptr)
@@ -372,11 +373,13 @@ ffi::Error MpiWaitImpl(MpiRequestBuffer request_ptr
 }
 
 XLA_FFI_DEFINE_HANDLER(MpiWaitFfi, MpiWaitImpl,
-                       xla::ffi::Ffi::Bind().Arg<MpiRequestBuffer>() // request
+                       xla::ffi::Ffi::Bind()
+                           .Arg<MpiRequestBuffer>() // request
+                           .Ret<MpiRequestBuffer>() // done (aliases request)
                        //  .Ret<MpiStatusBuffer>()  // status
 );
 
-ffi::Error MpiWaitallImpl(ffi::RemainingArgs requests
+ffi::Error MpiWaitallImpl(ffi::RemainingArgs requests, ffi::RemainingRets dones
                           /* ffi::RemainingRets statuses*/) {
   auto fptr = lookupSymbolOrXlaError<decltype(MPI_Waitall) *>("MPI_Waitall");
   if (!fptr)
@@ -434,8 +437,10 @@ ffi::Error MpiWaitallImpl(ffi::RemainingArgs requests
 }
 
 XLA_FFI_DEFINE_HANDLER(MpiWaitallFfi, MpiWaitallImpl,
-                       xla::ffi::Ffi::Bind().RemainingArgs() // requests
-                       //  .RemainingRets() // statuses
+                       xla::ffi::Ffi::Bind()
+                           .RemainingArgs() // requests
+                           .RemainingRets() // dones (alias requests)
+                                            //  .RemainingRets() // statuses
 );
 ffi::Error MpiAllreduceImpl(ffi::AnyBuffer sendbuf, std::string_view op_str,
                             MpiCommBuffer comm_ptr,
