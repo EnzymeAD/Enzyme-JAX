@@ -588,6 +588,45 @@ module @reshape_split_contiguous_held_nested {
 
 // -----
 
+// A base-case reshape carries a dot's partial result through to a negate and out of the kernel unreduced.
+// CHECK-LABEL: module @reshape_carries_unreduced_axes
+// CHECK: distributed.DistributedKernel
+// CHECK-NEXT: -> (tensor<1x2x2xf32>) {{.*}}unreduced_axes = [1]
+// CHECK: %[[DOT:.*]] = stablehlo.dot_general {{.*}} -> tensor<1x4xf32>
+// CHECK-NOT: stablehlo.all_reduce
+// CHECK: %[[RESHAPE:.*]] = stablehlo.reshape %[[DOT]] : (tensor<1x4xf32>) -> tensor<1x2x2xf32>
+// CHECK-NOT: stablehlo.all_reduce
+// CHECK: %[[NEGATE:.*]] = stablehlo.negate %[[RESHAPE]]
+// CHECK-NOT: stablehlo.all_reduce
+// CHECK: distributed.DistributedYield (%[[NEGATE]] : tensor<1x2x2xf32>)
+module @reshape_carries_unreduced_axes {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>]
+  %p0:2 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>
+  %fm = axis.factor %p0#0 : !distributed.physical_comm_axis<2, 4> <2, 1>
+  %fk = axis.factor %p0#1 : !distributed.physical_comm_axis<4, 1> <4, 1>
+  %slot_m = axis.product (%fm : !axis.axis_factor<!distributed.physical_comm_axis<2, 4>, 2, 1>)
+  %slot_k = axis.product (%fk : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>)
+  %none = axis.product ()
+  %g_lhs = stablehlo.constant dense<1.0> : tensor<2x8xf32>
+  %lhs = distributed.CastGlobalToLocal %g_lhs axes (%slot_m : !axis.factor_group<2>, %slot_k : !axis.factor_group<4>) : tensor<2x8xf32> -> tensor<1x2xf32>
+  %g_rhs = stablehlo.constant dense<1.0> : tensor<8x4xf32>
+  %rhs = distributed.CastGlobalToLocal %g_rhs axes (%slot_k : !axis.factor_group<4>, %none : !axis.factor_group<1>) : tensor<8x4xf32> -> tensor<2x4xf32>
+  %r = distributed.DistributedKernel (%lhs : tensor<1x2xf32>, %rhs : tensor<2x4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[1], []] : unreduced_axes = []>]>
+    -> (tensor<1x2x2xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [], []] : unreduced_axes = [1]>]>
+    axes (%slot_m : !axis.factor_group<2>, %slot_k : !axis.factor_group<4>) {
+  ^bb0(%arg0: tensor<2x8xf32>, %arg1: tensor<8x4xf32>):
+    %d = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[1], []] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], []] : unreduced_axes = [1]>]>} : (tensor<2x8xf32>, tensor<8x4xf32>) -> tensor<2x4xf32>
+    %r0 = stablehlo.reshape %d {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], []] : unreduced_axes = [1]>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [], []] : unreduced_axes = [1]>]>} : (tensor<2x4xf32>) -> tensor<2x2x2xf32>
+    %n = stablehlo.negate %r0 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [], []] : unreduced_axes = [1]>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [], []] : unreduced_axes = [1]>]>} : tensor<2x2x2xf32>
+    distributed.DistributedYield (%n : tensor<2x2x2xf32>)
+  }
+}
+
+// -----
+
 // An iota held along its own dimension by axis 0 of a column-major mesh decodes its coordinate by id stride 1.
 // CHECK-LABEL: module @iota_contiguous_held_column_major_mesh
 // CHECK: %[[ID:.*]] = stablehlo.convert %{{.*}} : (tensor<ui32>) -> tensor<i64>
