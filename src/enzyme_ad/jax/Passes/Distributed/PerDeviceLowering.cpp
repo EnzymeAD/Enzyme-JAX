@@ -563,15 +563,8 @@ FailureOr<TermAssignment> readAdmittedAssignment(Operation *op,
   FailureOr<TermAssignment> assignment = assignmentFromIR(op, plan.reading);
   if (failed(assignment))
     return failure();
-  if (entry && entry->admits && !entry->admits(op, *assignment)) {
-    op->emitError() << (entry->admitsRejection.empty()
-                            ? "the base case of this operator doesn't admit "
-                              "its assignment, for instance a transformed "
-                              "dimension held by a mesh digit; the search "
-                              "must make it local"
-                            : entry->admitsRejection);
+  if (entry && failed(checkBaseCaseAdmits(*entry, op, *assignment)))
     return failure();
-  }
   return assignment;
 }
 

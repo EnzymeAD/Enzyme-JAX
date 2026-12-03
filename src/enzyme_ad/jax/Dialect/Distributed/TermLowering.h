@@ -67,6 +67,12 @@ struct TermGlue {
   Emit after;
 };
 
+// Whether `entry`'s base case admits `op` at `assignment` (its `admits`).
+// When it doesn't, emits the kind's admitsRejection, or a default message, on
+// `op` and fails.
+LogicalResult checkBaseCaseAdmits(const GrammarKindEntry &entry, Operation *op,
+                                  const TermAssignment &assignment);
+
 // Lowers `entry`'s base case of `op` at `assignment` into scratch IR:
 // @kernel(local inputs..., partition id) -> local outputs, with the device
 // coordinates decoded from the partition id argument, as hoistPartitionId
@@ -75,6 +81,8 @@ struct TermGlue {
 // - With `glue`, the function takes `glue->inputTypes` and returns what
 //   `glue->after` returns, the term emitted between the two.
 // - `emitDeviceIds` is as for emitOnScratch.
+// - The base case must admit `assignment` (checkBaseCaseAdmits): `lower` may
+//   build invalid IR on a layout it doesn't admit.
 // - Fails, with errors emitted, when `lower` or the glue does.
 FailureOr<LoweredTerm>
 lowerTermPerDevice(const GrammarKindEntry &entry, Operation *op,

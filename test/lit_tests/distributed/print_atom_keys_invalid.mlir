@@ -1,9 +1,10 @@
-// RUN: enzymexlamlir-opt --split-input-file --verify-diagnostics --distributed-print-atom-keys %s -o /dev/null
+// RUN: enzymexlamlir-opt --split-input-file --verify-diagnostics --distributed-print-atom-keys=check=true %s -o /dev/null
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-atom-keys=reductions=some" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=REDUCTIONS
 // RUN: not enzymexlamlir-opt --split-input-file "--distributed-print-atom-keys=reductions=off check=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CHECK-OFF
 
 // distributed-print-atom-keys reads its terms' assignments from attributes,
-// so it reports what it can't key on the term.
+// so it reports what it can't key, or under check what it can't price, on the
+// term.
 
 // REDUCTIONS: reductions must be `on` or `off`, found `some`
 // CHECK-OFF: check needs reductions=on
@@ -130,4 +131,35 @@ func.func @negative_relayout_dims(%arg: !distributed.tensor<f32>) -> !distribute
       : (!distributed.tensor<f32>) -> !distributed.term_output
   %y0 = distributed.Tensor of %t0 axes(%fk : !f16) : !distributed.tensor<f32>
   return %y0 : !distributed.tensor<f32>
+}
+
+// -----
+
+// Under check, the term's base case must admit the assignment it is priced
+// at: a stencil of radius 1 over 5 steps needs a halo of 5, wider than the
+// held blocks' runs of 4.
+!a16 = !distributed.logical_mesh_axis<16>
+!f16 = !axis.axis_factor<!a16, 16, 1>
+!a3 = !distributed.logical_mesh_axis<3>
+!f3 = !axis.axis_factor<!a3, 3, 1>
+distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>]
+func.func @negative_stencil_halo_wider_than_run(%arg: !distributed.tensor<f32>) -> !distributed.tensor<f32> {
+  %a = distributed.LogicalMeshAxes 16 : !a16
+  %f = axis.factor %a : !distributed.logical_mesh_axis<16><16, 1>
+  %p = axis.product(%f : !f16)
+  %ak = distributed.LogicalMeshAxes 3 : !a3
+  %fk = axis.factor %ak : !distributed.logical_mesh_axis<3><3, 1>
+  %pk = axis.product(%fk : !f3)
+  %x = distributed.Tensor axes(%f : !f16) : !distributed.tensor<f32>
+  %k = distributed.Tensor axes(%fk : !f3) : !distributed.tensor<f32>
+  // expected-remark@+2 {{atom key: group 0}}
+  // expected-error@+1 {{the base case of this operator doesn't admit its assignment}}
+  %t = distributed.GrammarTerm "stencil"(%x, %k) axes(%p : !axis.factor_group<16>, %pk : !axis.factor_group<3>) roles <([i], [j])->([i]) {i=16, j=3}> params {radius = 1, steps = 5} {distributed.term_assignment = {
+      mesh = @physical_mesh, digits = [array<i64: 0, 1, 4>],
+      inputs = [{dims = [array<i64: 4, 4>], layout = [array<i64: 0, 0>]},
+                {dims = [array<i64: 3>], layout = [array<i64>]}],
+      outputs = [{dims = [array<i64: 4, 4>], layout = [array<i64: 0, 0>]}]}}
+      : (!distributed.tensor<f32>, !distributed.tensor<f32>) -> !distributed.term_output
+  %y = distributed.Tensor of %t axes(%f : !f16) : !distributed.tensor<f32>
+  return %y : !distributed.tensor<f32>
 }

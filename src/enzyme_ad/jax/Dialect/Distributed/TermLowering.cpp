@@ -414,10 +414,25 @@ FailureOr<LoweredTerm> emitOnScratch(
   return term;
 }
 
+LogicalResult checkBaseCaseAdmits(const GrammarKindEntry &entry, Operation *op,
+                                  const TermAssignment &assignment) {
+  if (!entry.admits || entry.admits(op, assignment))
+    return success();
+  return op->emitError() << (entry.admitsRejection.empty()
+                                 ? "the base case of this operator doesn't "
+                                   "admit its assignment, for instance a "
+                                   "transformed dimension held by a mesh "
+                                   "digit; the search must make it local"
+                                 : entry.admitsRejection);
+}
+
 FailureOr<LoweredTerm>
 lowerTermPerDevice(const GrammarKindEntry &entry, Operation *op,
                    const TermAssignment &assignment, PhysicalMeshOp mesh,
                    const TermGlue *glue, bool emitDeviceIds) {
+  assert((!entry.admits || entry.admits(op, assignment)) &&
+         "a caller checks that the base case admits the assignment "
+         "(checkBaseCaseAdmits) before lowering it");
   auto [inputElementTypes, outputElementTypes] = getElementTypes(op);
   SmallVector<Type> inputTypes;
   for (auto [tensor, elementType] :

@@ -984,10 +984,11 @@ FailureOr<Evaluator::Priced> Evaluator::price(PartCache &cache,
            << "distributed-search-strategies: " << *mismatch;
   // The parts tell a refused unit, which makes the plan infeasible, from a
   // part that can't be priced for another reason, which is a bad candidate
-  // and takes precedence. Under the fixed plan every unit rejection is a
-  // refusal. Under the sparse deriver only UnitEntry::refused() is: a budget
-  // below the unit's tile, or a contract segment plans can't express. A plan
-  // that doesn't fit its budget widens it instead.
+  // and takes precedence. A term kernel whose base case doesn't admit its
+  // layout is refused (KernelCost::refused). Under the fixed plan every unit
+  // rejection is a refusal. Under the sparse deriver only UnitEntry::refused()
+  // is: a budget below the unit's tile, or a contract segment plans can't
+  // express. A plan that doesn't fit its budget widens it instead.
   bool fixedUnits = query.getUnitPlans() == UnitPlans::Fixed;
   if (priced.parts) {
     for (const LeafPartsView::Kernel &kernel : priced.parts->kernels()) {
@@ -996,7 +997,8 @@ FailureOr<Evaluator::Priced> Evaluator::price(PartCache &cache,
         continue;
       std::string reason = "kernel at " + debugString(part.kernel->getLoc()) +
                            " can't be priced: " + part.cost.rejection;
-      if (part.cost.unit && (fixedUnits || part.cost.unit->refused())) {
+      if (part.cost.refused ||
+          (part.cost.unit && (fixedUnits || part.cost.unit->refused()))) {
         if (!refusal)
           refusal = std::move(reason);
       } else if (!priced.badReason) {

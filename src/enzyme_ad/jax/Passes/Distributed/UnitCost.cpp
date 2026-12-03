@@ -995,6 +995,13 @@ KernelCostQuery::priceTermKernel(DistributedKernelOp kernel,
   FailureOr<TermAssignment> assignment = assignmentFromIR(term, reading);
   if (failed(assignment))
     return rejected();
+  // The plan lays the term out without asking its base case: a layout the
+  // base case doesn't admit makes the plan infeasible.
+  if (failed(checkBaseCaseAdmits(*entry, term, *assignment))) {
+    KernelCost refusal = rejected();
+    refusal.refused = true;
+    return refusal;
+  }
   FailureOr<LoweredTerm> lowered =
       lowerTermPerDevice(*entry, term, *assignment, mesh);
   if (failed(lowered))
