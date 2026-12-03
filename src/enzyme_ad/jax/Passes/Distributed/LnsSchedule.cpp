@@ -294,12 +294,12 @@ private:
 
   // Only an edge's chain is held (a unit's relayout and a term kernel's
   // pieces stay with their term), and only one with slack to spare: at least
-  // its own time.
+  // `holdMargin` of its time, the margin at which `due` ends a hold.
   bool isHoldable(unsigned index, const Chain &chain) const {
     const Event &event = events.events[index];
     return !event.term && !event.piece && !chain.links.empty() &&
            chain.time > 0 && chain.firstReader && chain.readersInSegment &&
-           chain.slack >= chain.time;
+           chain.slack >= options.holdMargin * chain.time;
   }
 };
 

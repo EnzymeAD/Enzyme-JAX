@@ -115,11 +115,11 @@ module @holds_for_a_gap attributes {distributed.test_events = "launch 1000; link
 
 // -----
 
-// R3 holds no chain with less slack than its own time (g has 30000 against 40000).
+// R3 holds no chain with less slack than `holdMargin` of its own time (g has 19000 against 40000).
 // CHECK-LABEL: events @no_hold_without_slack
 // CHECK: pass 0 model {{.*}} held 0 allowances [] bites []{{$}}
 // CHECK-NOT: remark: hold
-module @no_hold_without_slack attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; op p seconds 10000; event g uses x:40000 latency 0 after p; op q seconds 1000; event u uses x:5000 latency 0 after q; op r seconds 10000 after u; op s seconds 59000 after r; op t seconds 1000 after g"} {
+module @no_hold_without_slack attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; op p seconds 10000; event g uses x:40000 latency 0 after p; op q seconds 1000; event u uses x:5000 latency 0 after q; op r seconds 10000 after u; op s seconds 48000 after r; op t seconds 1000 after g"} {
 }
 
 // -----
@@ -218,4 +218,50 @@ module @step_reading_a_chain_is_not_held_once_started attributes {distributed.te
 // CHECK-LABEL: events @held_chain_control
 // CHECK: pass 0 hold g after w: 1000{{$}}
 module @held_chain_control attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; op q seconds 1000; op p seconds 10000; event g uses x:40000 latency 0 after p; op w seconds 1000; event u uses x:5000 latency 0 after w; op r seconds 10000 after u; op s seconds 100000 after r; op q2 seconds 1000 after g"} {
+}
+
+// -----
+
+// R3 holds l (slack 0.64 of its time), released early by the filler f, so the short chain s on x doesn't queue behind it.
+// CHECK-LABEL: events @filler_does_not_release_blocker
+// CHECK: model 126600 rollout 126600{{$}}
+// CHECK: chosen pass {{[0-9]+}} order [p f a
+// CHECK: remark: hold l after a: {{.*}}
+// CHECK: scheduled model 121600 rollout {{.*}}
+module @filler_does_not_release_blocker attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; link z 1 in-flight 2; op p seconds 10000; event e uses y:30000 latency 0 after p; op a seconds 10000 after e; op f seconds 10000; event l uses x:40000 latency 0 after f; event s uses x:5000 latency 0 after a; op b seconds 10000 after s; op c seconds 55600 after b; op t seconds 1000 after l"} {
+}
+
+// -----
+
+// The same with l on another link: the filler still runs and nothing is held.
+// CHECK-LABEL: events @filler_on_other_link_fills
+// CHECK: pass 0 model 121600 held 0 allowances [] bites []{{$}}
+// CHECK: chosen pass 0 order [p f a b c t]{{$}}
+// CHECK-NOT: remark: hold
+module @filler_on_other_link_fills attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; link z 1 in-flight 2; op p seconds 10000; event e uses y:30000 latency 0 after p; op a seconds 10000 after e; op f seconds 10000; event l uses z:40000 latency 0 after f; event s uses x:5000 latency 0 after a; op b seconds 10000 after s; op c seconds 55600 after b; op t seconds 1000 after l"} {
+}
+
+// -----
+
+// R3 holds a filler-released chain whose slack exceeds its own time (50000 against 40000).
+// CHECK-LABEL: events @holdable_blocker_held
+// CHECK: remark: hold l after a: {{.*}}
+module @holdable_blocker_held attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; link z 1 in-flight 2; op p seconds 10000; event e uses y:30000 latency 0 after p; op a seconds 10000 after e; op f seconds 10000; event l uses x:40000 latency 0 after f; event s uses x:5000 latency 0 after a; op b seconds 10000 after s; op c seconds 80000 after b; op t seconds 1000 after l"} {
+}
+
+// -----
+
+// R3 holds a chain whose slack lies between `holdMargin` of its time and its time (30000 against 40000).
+// CHECK-LABEL: events @blocker_held_below_own_time
+// CHECK: remark: hold l after a: {{.*}}
+module @blocker_held_below_own_time attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; link z 1 in-flight 2; op p seconds 10000; event e uses y:30000 latency 0 after p; op a seconds 10000 after e; op f seconds 10000; event l uses x:40000 latency 0 after f; event s uses x:5000 latency 0 after a; op b seconds 10000 after s; op c seconds 60000 after b; op t seconds 1000 after l"} {
+}
+
+// -----
+
+// Below `holdMargin` of its time (16000 against 40000), the same chain is released with its supplier.
+// CHECK-LABEL: events @no_hold_filler_below_margin
+// CHECK: pass 0 model {{.*}} held 0 allowances [] bites []{{$}}
+// CHECK-NOT: remark: hold
+module @no_hold_filler_below_margin attributes {distributed.test_events = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; link z 1 in-flight 2; op p seconds 10000; event e uses y:30000 latency 0 after p; op a seconds 10000 after e; op f seconds 10000; event l uses x:40000 latency 0 after f; event s uses x:5000 latency 0 after a; op b seconds 10000 after s; op c seconds 46000 after b; op t seconds 1000 after l"} {
 }

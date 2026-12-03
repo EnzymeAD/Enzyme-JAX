@@ -21,12 +21,14 @@
 //   half the budget is held, the kernels that could run rank by the bytes
 //   they free less those they define (integrated prepass scheduling).
 // - R3, collectives: a chain is issued when its supplier finishes, as in list
-//   order, except that a chain whose static slack is at least its time alone
-//   is held while a chain with less slack than that time needs one of its
-//   links sooner than it could finish (backfilling). A held chain is
-//   re-examined at each kernel finish and issued once nothing needs its links
-//   before it would finish, once its slack is down to `holdMargin` of its
-//   time, or once it has been held for its hold allowance.
+//   order, except that a chain whose static slack is at least `holdMargin`
+//   of its time alone is held while a chain whose slack is less than that
+//   full time needs one of its links sooner than it could finish
+//   (backfilling). A held chain is re-examined at each kernel finish and
+//   issued once nothing needs its links before it would finish, once its
+//   slack is down to `holdMargin` of its time, or once it has been held for
+//   its hold allowance. A hold thus starts at the same margin at which it
+//   ends.
 // - R4, urgency feedback (squeaky wheel optimization): after a pass, each
 //   stretch of device idle time is traced from the kernel that ends it back
 //   through the collectives it waited on, their suppliers and whatever they
@@ -63,8 +65,8 @@ struct ScheduleOptions {
   // R1: how many list positions past the waiting kernel a kernel run in its
   // place may come from.
   unsigned window = 16;
-  // R3: a held chain is issued once its slack is down to this share of its
-  // time alone.
+  // R3: the share of its time alone that a chain's slack must reach for a
+  // hold to start; a held chain is issued once its slack falls to it.
   double holdMargin = 0.5;
   // R4: the most passes after the first, and the share of a pass's model time
   // under which its bites end feedback.
