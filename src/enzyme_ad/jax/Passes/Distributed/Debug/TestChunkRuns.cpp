@@ -47,6 +47,10 @@ struct TestChunkRunsPass
       module.emitError("judge needs model");
       return signalPassFailure();
     }
+    if (holdEdges == 0) {
+      module.emitError("hold-edges must be at least 1");
+      return signalPassFailure();
+    }
     if (!(stallCoverage >= 0 && stallCoverage < 1)) {
       module.emitError() << "stall-coverage must be in [0, 1), got "
                          << formatNumber(stallCoverage);
@@ -69,13 +73,23 @@ struct TestChunkRunsPass
       return signalPassFailure();
     module.emitRemark() << "time " << formatNumber(record->time);
 
+    lns::ChunkRunOptions options;
+    options.maxChunks = maxChunks;
+    options.runReach = runReach;
+    options.holdEdges = holdEdges;
     lns::FrozenTimes times = lns::frozenTimes(*record, events.events.size());
-    SmallVector<lns::Stall> stalls = lns::findStalls(events, times, machine);
+    SmallVector<lns::Stall> stalls = lns::findStalls(
+        events, times, machine, /*carriedOnly=*/true, options.holdEdges);
     for (const lns::Stall &stall : stalls) {
       InFlightDiagnostic remark = module.emitRemark();
       remark << "stall " << nameOf(stall.op) << " on " << nameOf(stall.input)
-             << ": E " << formatNumber(stall.seconds) << " alone "
-             << formatNumber(stall.alone);
+             << ": E " << formatNumber(stall.seconds) << " dependencies "
+             << formatNumber(stall.waitOnDependencies);
+      if (stall.holder)
+        remark << " "
+               << lns::describeWaitOnResources(stall, [&](unsigned event) {
+                    return nameOf(event).str();
+                  });
       if (stall.coStall)
         remark << " co-stall " << nameOf(*stall.coStall);
     }
@@ -89,9 +103,6 @@ struct TestChunkRunsPass
         prices.setRefusedAtCount(index, digit);
     for (auto [index, bytes] : llvm::enumerate(parser.outputBytes))
       prices.setOutputBytes(index, bytes);
-    lns::ChunkRunOptions options;
-    options.maxChunks = maxChunks;
-    options.runReach = runReach;
     if (credits && !model)
       printCredits(module,
                    lns::stallCredits(events, times, stalls, prices, machine,

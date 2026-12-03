@@ -1,5 +1,6 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/ChunkRuns.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LnsSchedule.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Format.h"
@@ -186,6 +187,105 @@ bool coStallCanJoin(const EventList &events, unsigned op, unsigned input,
                     unsigned coStall) {
   return !isKernel(events.events[coStall]) && !isHeldChain(events, coStall) &&
          coStallJoins(events, op, input, coStall);
+}
+
+// The first step of the collective chain through the communication event
+// `step`.
+unsigned chainHead(const EventList &events, unsigned step) {
+  return chainEndingAt(events, step).front();
+}
+
+// What the latest step of the collective chain ending at `last` that waited
+// for a link waited behind, if a step did.
+std::optional<unsigned> chainHeldBehind(const EventList &events,
+                                        const FrozenTimes &times,
+                                        unsigned last) {
+  for (unsigned step : llvm::reverse(chainEndingAt(events, last)))
+    if (std::optional<unsigned> holder = times.heldBehind[step])
+      return holder;
+  return std::nullopt;
+}
+
+// The holder of the chain ending at `last` (findStalls' hold walk), with its
+// kind left to the caller; none when no step of the chain waited.
+//
+// The walk keeps the heads of the chains it has been through, starting with
+// `last`'s own, and stops at a hold edge into one of them, keeping the
+// holder it has. Such edges occur: a plain rollout's holder can have waited
+// behind an earlier step of the stalled chain, and times collapsed from
+// chunks (collapseTimes) can hold two chains each behind the other. An edge
+// from `last`'s chain straight back into it leaves no holder.
+std::optional<Stall::Holder> walkHoldEdges(const EventList &events,
+                                           const FrozenTimes &times,
+                                           unsigned last, unsigned maxEdges) {
+  SmallVector<unsigned> walkedHeads{chainHead(events, last)};
+  std::optional<Stall::Holder> holder;
+  for (std::optional<unsigned> next = chainHeldBehind(events, times, last);
+       next; next = chainHeldBehind(events, times, holder->event)) {
+    unsigned head = chainHead(events, *next);
+    if (llvm::is_contained(walkedHeads, head))
+      break;
+    if (holder && holder->holdEdges == maxEdges) {
+      holder->walkCapped = true;
+      break;
+    }
+    walkedHeads.push_back(head);
+    if (!holder) {
+      holder = Stall::Holder{*next, HolderKind::Unread, 1, false};
+    } else {
+      holder->event = *next;
+      ++holder->holdEdges;
+    }
+  }
+  return holder;
+}
+
+// Whether the collective chain from `head` had the slack the schedule needs
+// to hold it, by the frozen times: its first kernel reader starts at least
+// ScheduleOptions::holdMargin of its own time after its step that finished
+// last does, or nothing reads it. This is the bar at which R3 starts a hold
+// (isHoldable in LnsSchedule.cpp), read after the fact.
+bool chainHadSlack(const EventList &events, const FrozenTimes &times,
+                   const Machine &machine,
+                   ArrayRef<SmallVector<unsigned>> readers, unsigned head) {
+  SmallVector<unsigned> chain = chainStartingAt(events, readers, head);
+  unsigned last = *llvm::max_element(chain, [&](unsigned one, unsigned other) {
+    return times.finish[one] < times.finish[other];
+  });
+  double firstRead = kInfinity;
+  for (unsigned step : chain)
+    for (unsigned reader : readers[step])
+      if (isKernel(events.events[reader]))
+        firstRead = std::min(firstRead, times.start[reader]);
+  return firstRead - times.finish[last] >=
+         ScheduleOptions().holdMargin * chainSeconds(events, machine, last);
+}
+
+// The kind of `holder`, the holder of the stall of `op` on `input` with
+// co-stall `coStall`: the first that applies in HolderKind's order.
+HolderKind holderKindOf(const EventList &events, const FrozenTimes &times,
+                        const Machine &machine,
+                        function_ref<ArrayRef<SmallVector<unsigned>>()> readers,
+                        unsigned op, unsigned input,
+                        std::optional<unsigned> coStall, unsigned holder) {
+  unsigned head = chainHead(events, holder);
+  const CommEvent &first = std::get<CommEvent>(events.events[head].body);
+  if (!first.supplier && !first.issueAfter)
+    return HolderKind::AtTimeZero;
+  if (first.issueAfter)
+    return HolderKind::HeldBySchedule;
+  auto inHolderChain = [&](unsigned event) {
+    return !isKernel(events.events[event]) && chainHead(events, event) == head;
+  };
+  if (llvm::any_of(std::get<KernelEvent>(events.events[op].body).inputs,
+                   inHolderChain))
+    return coStall && inHolderChain(*coStall) &&
+                   coStallCanJoin(events, op, input, *coStall)
+               ? HolderKind::ReadJoins
+               : HolderKind::ReadApart;
+  if (chainHadSlack(events, times, machine, readers(), head))
+    return HolderKind::LeftToSchedule;
+  return HolderKind::Unread;
 }
 
 // One chunk of a communication step: the step at its latency, moving
@@ -1361,7 +1461,8 @@ private:
               candidate.itemDigits[step] = *coDigit;
           }
           llvm::sort(candidate.collectives);
-          double recover = withCoStall ? stall.seconds : stall.alone;
+          double recover =
+              withCoStall ? stall.seconds : stall.waitOnDependencies;
           grow(candidate, recover, transfer, latency, producerStart,
                consumerStart);
           bool hasSides =
@@ -1777,9 +1878,18 @@ FrozenTimes frozenTimes(const CostRecord &record, unsigned eventCount) {
 }
 
 SmallVector<Stall> findStalls(const EventList &events, const FrozenTimes &times,
-                              const Machine &machine, bool carriedOnly) {
+                              const Machine &machine, bool carriedOnly,
+                              unsigned holdEdges) {
   assert(!events.infeasible && "stalls are read from a run of a feasible list");
+  assert(holdEdges >= 1 && "a hold walk takes at least one edge");
   double threshold = machine.launchLatency;
+  // Only a holder's slack test reads them.
+  std::optional<SmallVector<SmallVector<unsigned>>> readers;
+  auto readersOnce = [&]() -> ArrayRef<SmallVector<unsigned>> {
+    if (!readers)
+      readers = readersOf(events);
+    return *readers;
+  };
   SmallVector<Stall> stalls;
   double previousFinish = 0;
   for (auto [index, event] : llvm::enumerate(events.events)) {
@@ -1813,7 +1923,8 @@ SmallVector<Stall> findStalls(const EventList &events, const FrozenTimes &times,
     // this stall moves, so hiding it recovers at most its own time.
     double afterCoStall = times.finish[input] -
                           std::max(t0, coStall ? times.finish[*coStall] : t0);
-    double alone = std::min(chainSeconds(events, machine, input), afterCoStall);
+    double ownTime = chainSeconds(events, machine, input);
+    double waitOnDependencies = std::min(ownTime, afterCoStall);
 
     bool coStallCarries =
         coStall && coStallCanJoin(events, index, input, *coStall);
@@ -1821,11 +1932,74 @@ SmallVector<Stall> findStalls(const EventList &events, const FrozenTimes &times,
     // takes it in (fan-in) moves that path too.
     bool critical =
         times.critical[input] || (coStallCarries && times.critical[*coStall]);
-    if (alone >= threshold || coStallCarries)
-      stalls.push_back({unsigned(index), input, coStall, seconds, alone,
-                        coStallCarries ? seconds : alone, critical});
+    if (waitOnDependencies < threshold && !coStallCarries)
+      continue;
+    Stall stall{unsigned(index),
+                input,
+                coStall,
+                seconds,
+                waitOnDependencies,
+                coStallCarries ? seconds : waitOnDependencies,
+                critical};
+    stall.holder = walkHoldEdges(events, times, input, holdEdges);
+    if (stall.holder) {
+      stall.holder->kind =
+          holderKindOf(events, times, machine, readersOnce, index, input,
+                       coStall, stall.holder->event);
+      // W leaves out the holder's chain: where the operator reads it, the
+      // input's chain waited behind it, so its finish is part of the wait
+      // on resources rather than a bound on it.
+      unsigned inputHead = chainHead(events, input);
+      unsigned holderHead = chainHead(events, stall.holder->event);
+      double latestOther = t0;
+      for (unsigned read : kernel->inputs) {
+        if (!isKernel(events.events[read])) {
+          unsigned head = chainHead(events, read);
+          if (head == inputHead || head == holderHead)
+            continue;
+        }
+        latestOther = std::max(latestOther, times.finish[read]);
+      }
+      double afterOthers = times.finish[input] - latestOther;
+      stall.waitOnResources = afterOthers - std::min(ownTime, afterOthers);
+    }
+    stalls.push_back(std::move(stall));
   }
   return stalls;
+}
+
+std::string
+describeWaitOnResources(const Stall &stall,
+                        function_ref<std::string(unsigned)> eventName) {
+  assert(stall.holder && "a stall with a holder");
+  std::string text;
+  llvm::raw_string_ostream os(text);
+  os << "resources " << llvm::format("%g", stall.waitOnResources) << " behind "
+     << eventName(stall.holder->event) << " ("
+     << describeHolderKind(stall.holder->kind) << ")";
+  if (stall.holder->holdEdges > 1)
+    os << " hold edges " << stall.holder->holdEdges;
+  if (stall.holder->walkCapped)
+    os << " capped";
+  return text;
+}
+
+StringRef describeHolderKind(HolderKind kind) {
+  switch (kind) {
+  case HolderKind::ReadJoins:
+    return "read, joins";
+  case HolderKind::ReadApart:
+    return "read, apart";
+  case HolderKind::Unread:
+    return "unread";
+  case HolderKind::AtTimeZero:
+    return "at time zero";
+  case HolderKind::HeldBySchedule:
+    return "held by schedule";
+  case HolderKind::LeftToSchedule:
+    return "left to schedule";
+  }
+  llvm_unreachable("unknown holder kind");
 }
 
 double heldStallSeconds(const EventList &events, const FrozenTimes &times,
@@ -2117,7 +2291,7 @@ StallCredits stallCredits(const EventList &events, const FrozenTimes &times,
            "a held input has no stall (findStalls with carriedOnly)");
     // The last input is exposed after the co-stall finishes, as findStalls
     // caps it (E_e); a co-stall that can join a run is exposed from t0.
-    add(stall, stall.input, stall.alone);
+    add(stall, stall.input, stall.waitOnDependencies);
     if (stall.coStall &&
         coStallCanJoin(events, stall.op, stall.input, *stall.coStall)) {
       double t0 = times.start[stall.op] - stall.seconds;

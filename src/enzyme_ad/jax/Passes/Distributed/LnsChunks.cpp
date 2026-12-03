@@ -402,6 +402,15 @@ SearchChunks::SearchChunks(const ChunkSearchOptions &options,
     cache.keepEdgeParts();
 }
 
+void ResourceWaits::add(const Stall &stall) {
+  if (!stall.holder)
+    return;
+  Bucket &bucket = byKind[stall.holder->kind];
+  ++bucket.stalls;
+  bucket.seconds += stall.waitOnResources;
+  holdWalksCapped += stall.holder->walkCapped;
+}
+
 void SearchChunks::surveyStalls(const EventList &events,
                                 const LeafPartsView &cores,
                                 const CostRecord &simulated,
@@ -430,6 +439,7 @@ void SearchChunks::surveyStalls(const EventList &events,
                                        : served->outside;
     ++bucket.stalls;
     bucket.recoverable += plan.stall.recoverable;
+    served->waitOnResources.add(plan.stall);
     if (!plan.chosen)
       continue;
     const RunCandidate &chosen = plan.candidates[*plan.chosen];

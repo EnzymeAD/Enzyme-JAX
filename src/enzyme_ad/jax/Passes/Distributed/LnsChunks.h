@@ -148,11 +148,26 @@ chunkWrites(const EventList &events, llvm::ArrayRef<ChunkRun> runs,
             const LeafParts &parts, unsigned maxChunks,
             llvm::SmallVectorImpl<bool> *writtenRuns = nullptr);
 
+// The waits on resources of a set of stalls, by their holder's kind: the
+// stalls with a holder of that kind and the sum of their waits, and how many
+// of their hold walks were capped. Times are the rollout's nanoseconds.
+struct ResourceWaits {
+  struct Bucket {
+    uint64_t stalls = 0;
+    double seconds = 0;
+  };
+  std::map<HolderKind, Bucket> byKind;
+  uint64_t holdWalksCapped = 0;
+
+  // Counts `stall` when it has a holder.
+  void add(const Stall &stall);
+};
+
 // The stalls served in a search's estimates (SearchChunks::estimate), by
 // where the stalled collective sits: in a sparse unit's end, in another event
-// of a unit, or outside units. A search keeps it only under chunks=search and
-// its logging root, whose info log reports it. Times are the rollout's
-// nanoseconds.
+// of a unit, or outside units, with their waits on resources. A search keeps
+// it only under chunks=search and its logging root, whose info log reports
+// it. Times are the rollout's nanoseconds.
 struct ServedStalls {
   struct Bucket {
     // The stalls served and the sum of their E' (Stall::recoverable).
@@ -170,6 +185,7 @@ struct ServedStalls {
   // recover, as with no carried digit no co-stall joins (E' is E_e).
   uint64_t sparseEndStalls = 0;
   double sparseEndRecoverable = 0;
+  ResourceWaits waitOnResources;
 };
 
 // What one search keeps to estimate its plans with chunk runs: carries and

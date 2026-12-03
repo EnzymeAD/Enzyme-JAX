@@ -2,6 +2,7 @@
 // RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs=expand=true 2>&1 >/dev/null | FileCheck %s --check-prefix=EXPAND
 // RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs=screen=true 2>&1 >/dev/null | FileCheck %s --check-prefix=SCREEN
 // RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs=credits=true 2>&1 >/dev/null | FileCheck %s --check-prefix=CREDIT
+// RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs=hold-edges=2 2>&1 >/dev/null | FileCheck %s --check-prefix=CAPPED
 
 // Chunk runs planned at the stalls of synthetic event lists (ChunkRuns.h).
 // Unless a case says otherwise: links of 1 B/ns with 2 collectives in flight,
@@ -16,7 +17,7 @@
 // than a chunk's transfer of 10000, so the last chunk leaves at 105000 and o
 // starts at 116000 against 186000: g = 70000 = (1 - 1/8) a.
 // CHECK-LABEL: chunk runs @producer_side_small_supplier
-// CHECK: stall o on e: E 81000 alone 81000{{$}}
+// CHECK: stall o on e: E 81000 dependencies 81000{{$}}
 // CHECK: candidate at o: producer a@1x8 k 8 budget 80000 items [q p e] g 70000{{$}}
 // CHECK: at o: run 0 kept
 // CHECK: run 0 a@1x8: [q:8 p:8 e:8]{{$}}
@@ -60,7 +61,7 @@ module @consumer_side_enough_work attributes {distributed.test_chunk_runs = "lau
 // whole stall (g = 41000), k = 2 recovers 40000; fewest items, then the
 // smaller count, take k = 4 on o and n.
 // CHECK-LABEL: chunk runs @partly_hidden
-// CHECK: stall o on e: E 41000 alone 41000{{$}}
+// CHECK: stall o on e: E 41000 dependencies 41000{{$}}
 // CHECK: candidate at o: consumer a@1x8 k 4 budget 54666.7 items [e o n] g 41000{{$}}
 // CHECK: candidate at o: consumer a@1x8 k 8 budget 46857.1 items [e o n] g 41000{{$}}
 // CHECK: at o: run 0 kept
@@ -75,7 +76,7 @@ module @partly_hidden attributes {distributed.test_chunk_runs = "launch 1000; li
 // crosses it; k = 4 (28000) reaches u1. Both recover the whole stall: the link
 // ends e at 90000 when m does. Fewest items take k = 8 without u1.
 // CHECK-LABEL: chunk runs @budget_stops_at_work
-// CHECK: stall o on e: E 21000 alone 21000{{$}}
+// CHECK: stall o on e: E 21000 dependencies 21000{{$}}
 // CHECK: candidate at o: producer a@1x8 k 4 budget 28000 items [u1 u2 u3 u4 u5 e] g 21000{{$}}
 // CHECK: candidate at o: producer a@1x8 k 8 budget 24000 items [u2 u3 u4 u5 e] g 21000{{$}}
 // CHECK: at o: run 0 kept
@@ -158,7 +159,7 @@ module @two_classes_larger_stall_first attributes {distributed.test_chunk_runs =
 // 2 * 25e6 / 1000 = 50000: y finishes 50000 later and sets o's start 10000
 // after the time without a run. g = -10000 at every k: no run.
 // CHECK-LABEL: chunk runs @fan_out_join_loses
-// CHECK: stall o on e: E 101000 alone 40000 co-stall y{{$}}
+// CHECK: stall o on e: E 101000 dependencies 40000 co-stall y{{$}}
 // CHECK: candidate at o: producer a@1x8 k 8 budget 45714.3 items [p e] g -10000{{$}}
 // CHECK: at o: no run
 // CHECK-NOT: remark: run 0
@@ -182,7 +183,7 @@ module @fan_out_both_carry attributes {distributed.test_chunk_runs = "launch 100
 // A second input that finished before the operator before o: no co-stall, and
 // the consumer side is scored as for one input (g = 70000 at k = 8).
 // CHECK-LABEL: chunk runs @co_stall_early
-// CHECK: stall o on e: E 81000 alone 81000{{$}}
+// CHECK: stall o on e: E 81000 dependencies 81000{{$}}
 // CHECK: candidate at o: consumer a@1x8 k 8 budget 80000 items [e o] g 70000{{$}}
 // CHECK: run 0 a@1x8: [e:8 o:8]{{$}}
 module @co_stall_early attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link w 1 in-flight 2; op s seconds 5000; event early uses w:2000 latency 1000 after s; op p seconds 10000; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e,early carries a@1x8"} {
@@ -194,7 +195,7 @@ module @co_stall_early attributes {distributed.test_chunk_runs = "launch 1000; l
 // it whole (81000), so a run recovers at most the gap to e (10000), at every
 // k. The smallest count is taken.
 // CHECK-LABEL: chunk runs @co_stall_caps_gain
-// CHECK: stall o on e: E 71000 alone 10000 co-stall late{{$}}
+// CHECK: stall o on e: E 71000 dependencies 10000 co-stall late{{$}}
 // CHECK: candidate at o: consumer a@1x8 k 2 budget 20000 items [e o] g 10000{{$}}
 // CHECK: candidate at o: consumer a@1x8 k 8 budget 11428.6 items [e o] g 10000{{$}}
 // CHECK: run 0 a@1x8: [e:2 o:2]{{$}}
@@ -312,7 +313,7 @@ module @stall_below_latency attributes {distributed.test_chunk_runs = "launch 10
 // A stall of 3000 beside chunks that each cost 20000 at k = 8 (about 8600 more
 // than c1 / k): every count adds more than it hides.
 // CHECK-LABEL: chunk runs @launch_exceeds_gain
-// CHECK: stall o on e: E 3000 alone 3000{{$}}
+// CHECK: stall o on e: E 3000 dependencies 3000{{$}}
 // CHECK: at o: no run
 // CHECK: queries 1{{$}}
 module @launch_exceeds_gain attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 10000; event e uses x:80000 latency 1000 after p carries a@1x8; op m seconds 78000; op o seconds 100000 after e chunk 20000 carries a@1x8"} {
@@ -333,7 +334,7 @@ module @consumer_walk_stops_at_released_collective attributes {distributed.test_
 
 // o reads e twice: one input, so no co-stall and no fan-in of e with itself.
 // CHECK-LABEL: chunk runs @duplicate_input_read_once
-// CHECK: stall o on e: E 81000 alone 81000{{$}}
+// CHECK: stall o on e: E 81000 dependencies 81000{{$}}
 // CHECK-NOT: fan-in
 // CHECK: run 0 a@1x8: [e:8 o:8]{{$}}
 module @duplicate_input_read_once attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 10000; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e,e carries a@1x8; op n seconds 100000 after o"} {
@@ -463,7 +464,7 @@ module @screen_no_count_cap attributes {distributed.test_chunk_runs = "launch 10
 // 4285.7 (c1 10000, c_8 5000) and o adds 20000 (c1 100000, c_8 30000), so the
 // least, a producer-side run with no split or join, costs 5285.7.
 // SCREEN-LABEL: chunk runs @screen_insignificant_stall
-// SCREEN: stall o on e: E 2500 alone 2500{{$}}
+// SCREEN: stall o on e: E 2500 dependencies 2500{{$}}
 // SCREEN: screen o: insignificant{{$}}
 // SCREEN-NOT: candidate at o
 // SCREEN-NOT: run 0
@@ -477,13 +478,16 @@ module @screen_insignificant_stall attributes {distributed.test_chunk_runs = "la
 // queued behind another collective is not recoverable. With one collective
 // in flight on x, e waits behind h (issued at 1000, done at 202000) and
 // finishes at 204500, so o waits E = 193500 from p's finish at 11000; e's own
-// time is L + a = 2500.
+// time is L + a = 2500, its wait on dependencies, and the other 191000 its
+// wait on resources behind h. z reads h about 102500 after h finishes, at
+// least the schedule's hold margin of h's own time (half of 201000), so h had
+// the slack a schedule holds a chain for: left to schedule.
 // With @screen_insignificant_stall's prices the cheapest run costs 5285.7,
 // above 2500, and 2500 is above the coverage share of 1572.5 (T = 314500).
 // CHECK-LABEL: chunk runs @stall_capped_by_own_chain
-// CHECK: stall o on e: E 193500 alone 2500{{$}}
+// CHECK: stall o on e: E 193500 dependencies 2500 resources 191000 behind h (left to schedule){{$}}
 // SCREEN-LABEL: chunk runs @stall_capped_by_own_chain
-// SCREEN: stall o on e: E 193500 alone 2500{{$}}
+// SCREEN: stall o on e: E 193500 dependencies 2500 resources 191000 behind h (left to schedule){{$}}
 // SCREEN: screen o: insignificant{{$}}
 // SCREEN-NOT: candidate at o
 // SCREEN-NOT: run 0
@@ -495,9 +499,10 @@ module @stall_capped_by_own_chain attributes {distributed.test_chunk_runs = "lau
 
 // The cap is the own time of every step of the chain: e1 and e2 both queue
 // behind h, e1 finishing at 204500 and e2 at 208000, so E = 197000 and the
-// cap is 2500 (e1) + 3500 (e2) = 6000.
+// cap is 2500 (e1) + 3500 (e2) = 6000, and the wait on resources behind h
+// the remaining 191000. As in @stall_capped_by_own_chain, h had slack.
 // CHECK-LABEL: chunk runs @stall_capped_by_own_chain_two_steps
-// CHECK: stall o on e2: E 197000 alone 6000{{$}}
+// CHECK: stall o on e2: E 197000 dependencies 6000 resources 191000 behind h (left to schedule){{$}}
 module @stall_capped_by_own_chain_two_steps attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 1; op s seconds 1000; event h uses x:200000 latency 1000 after s; op p seconds 10000 carries a@1x8; event e1 uses x:1500 latency 1000 after p carries a@1x8; event e2 uses x:2500 latency 1000 after e1 carries a@1x8; op o seconds 100000 after e2 carries a@1x8; op z seconds 10000 after o,h"} {
 }
 
@@ -718,4 +723,148 @@ module @expanded_behind_chunk_of_other_event attributes {distributed.test_chunk_
 // EXPAND: expanded [p split(p)#0 e#0 {{.*}} e#7 o#0
 // EXPAND-NOT: expanded behind
 module @negative_expanded_chunks_behind_siblings_only attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 10000; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e carries a@1x8; op n seconds 100000 after o carries a@1x8"} {
+}
+
+// -----
+
+// A stall's wait splits at its link holder. Links of 1 B/ns, 2 in flight:
+// h moves 21000..121000 and e, released at s's finish (25000), queues behind
+// it and finishes at 131000, so r waits E = 106000. e's own time (L + a =
+// 11000) is its wait on dependencies; the other 95000 is its wait on
+// resources behind h. z reads h at r's finish (161000), 40000 after h
+// finishes, less than the schedule's hold margin of h's own time (half of
+// 101000): unread.
+// CHECK-LABEL: chunk runs @queued_behind_holder
+// EXPAND-LABEL: chunk runs @queued_behind_holder
+// CHECK: stall r on e: E 106000 dependencies 11000 resources 95000 behind h (unread){{$}}
+module @queued_behind_holder attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 20000 carries a@1x4; event h uses x:100000 latency 1000 after p carries a@1x4; op s seconds 5000 carries a@1x4; event e uses x:10000 latency 1000 after s carries a@1x4; op r seconds 30000 after e carries a@1x4; op z seconds 10 after h"} {
+}
+
+// -----
+
+// r reads the holder too, as a co-stall whose digit continues into r's. The
+// wait on dependencies is e's finish after h's (10000); the wait on
+// resources leaves h's finish out of the bound, as e waited behind h:
+// 106000 - 11000 = 95000.
+// CHECK-LABEL: chunk runs @read_holder
+// CHECK: stall r on e: E 106000 dependencies 10000 resources 95000 behind h (read, joins) co-stall h{{$}}
+module @read_holder attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 20000 carries a@1x4; event h uses x:100000 latency 1000 after p carries a@1x4; op s seconds 5000 carries a@1x4; event e uses x:10000 latency 1000 after s carries a@1x4; op r seconds 30000 after e,h carries a@1x4"} {
+}
+
+// -----
+
+// As @read_holder, with h carrying a digit r doesn't continue: read apart.
+// CHECK-LABEL: chunk runs @read_holder_other_digit
+// CHECK: stall r on e: E 106000 dependencies 10000 resources 95000 behind h (read, apart) co-stall h{{$}}
+module @read_holder_other_digit attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 20000 carries b@1x4; event h uses x:100000 latency 1000 after p carries b@1x4; op s seconds 5000 carries a@1x4; event e uses x:10000 latency 1000 after s carries a@1x4; op r seconds 30000 after e,h carries a@1x4"} {
+}
+
+// -----
+
+// As @queued_behind_holder, with h supplied by nothing: released at time 0,
+// it moves 1000..101000, e finishes at 111000 and r waits 86000, of which
+// 75000 on resources.
+// CHECK-LABEL: chunk runs @holder_at_time_zero
+// CHECK: stall r on e: E 86000 dependencies 11000 resources 75000 behind h (at time zero){{$}}
+module @holder_at_time_zero attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 20000 carries a@1x4; event h uses x:100000 latency 1000 carries a@1x4; op s seconds 5000 carries a@1x4; event e uses x:10000 latency 1000 after s carries a@1x4; op r seconds 30000 after e carries a@1x4; op z seconds 10 after h"} {
+}
+
+// -----
+
+// As @queued_behind_holder, with h issued after q, as a schedule holds a
+// chain: q runs before p, so every time is 1000 later and E is unchanged.
+// CHECK-LABEL: chunk runs @holder_held_by_schedule
+// CHECK: stall r on e: E 106000 dependencies 11000 resources 95000 behind h (held by schedule){{$}}
+module @holder_held_by_schedule attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op q seconds 1000; op p seconds 20000 carries a@1x4; event h uses x:100000 latency 1000 after p issue q carries a@1x4; op s seconds 5000 carries a@1x4; event e uses x:10000 latency 1000 after s carries a@1x4; op r seconds 30000 after e carries a@1x4; op z seconds 10 after h"} {
+}
+
+// -----
+
+// As @queued_behind_holder, with w running before z: z reads h at 461000,
+// 340000 after h finishes, more than the schedule's hold margin of h's own
+// time: h had slack.
+// CHECK-LABEL: chunk runs @holder_with_slack
+// CHECK: stall r on e: E 106000 dependencies 11000 resources 95000 behind h (left to schedule){{$}}
+module @holder_with_slack attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 20000 carries a@1x4; event h uses x:100000 latency 1000 after p carries a@1x4; op s seconds 5000 carries a@1x4; event e uses x:10000 latency 1000 after s carries a@1x4; op r seconds 30000 after e carries a@1x4; op w seconds 300000; op z seconds 10 after h"} {
+}
+
+// -----
+
+// As @queued_behind_holder, with no reader of h: its slack is unbounded.
+// CHECK-LABEL: chunk runs @holder_never_read
+// CHECK: stall r on e: E 106000 dependencies 11000 resources 95000 behind h (left to schedule){{$}}
+module @holder_never_read attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 20000 carries a@1x4; event h uses x:100000 latency 1000 after p carries a@1x4; op s seconds 5000 carries a@1x4; event e uses x:10000 latency 1000 after s carries a@1x4; op r seconds 30000 after e carries a@1x4"} {
+}
+
+// -----
+
+// The holder is found along hold edges. One in flight per link: h holds x
+// over 1000..102000; f1 queues behind it (102000..113000), then f2 holds y
+// over 113000..214000; e, released at 122000, queues behind f2 and finishes
+// at 225000. e waited behind f2, whose chain waited behind h, whose chain
+// didn't wait: two hold edges. r waits 225000 - 122010 = 102990, 91990 of
+// it on resources. z reads h 20000 after it finishes: unread. Under
+// hold-edges=2 the walk ends at h with no edge left, so it isn't capped.
+// CHECK-LABEL: chunk runs @holder_two_deep
+// CHECK: stall r on e: E 102990 dependencies 11000 resources 91990 behind h (unread) hold edges 2{{$}}
+// CAPPED-LABEL: chunk runs @holder_two_deep
+// CAPPED: stall r on e: E 102990 dependencies 11000 resources 91990 behind h (unread) hold edges 2{{$}}
+module @holder_two_deep attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 1; link y 1 in-flight 1; op p seconds 1000; event h uses x:100000 latency 1000 after p; op q seconds 1000; event f1 uses x:10000 latency 1000 after q; event f2 uses y:100000 latency 1000 after f1; op s seconds 120000; event e uses y:10000 latency 1000 after s carries a@1x4; op z seconds 10 after h; op r seconds 30000 after e carries a@1x4; op n seconds 10 after f2"} {
+}
+
+// -----
+
+// Three hold edges: e queues on w behind g2, g1 on y behind f2, f1 on x
+// behind h. r waits from s2's finish (229000) to e's (337000). Under
+// hold-edges=2 the walk stops at f2, whose chain still waited: capped. The
+// holders' reader z comes after r, so each had slack.
+// CHECK-LABEL: chunk runs @hold_walk_capped
+// CHECK: stall r on e: E 108000 dependencies 11000 resources 97000 behind h (left to schedule) hold edges 3{{$}}
+// CAPPED-LABEL: chunk runs @hold_walk_capped
+// CAPPED: stall r on e: E 108000 dependencies 11000 resources 97000 behind f2 (left to schedule) hold edges 2 capped{{$}}
+module @hold_walk_capped attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 1; link y 1 in-flight 1; link w 1 in-flight 1; op p seconds 1000; event h uses x:100000 latency 1000 after p; op q seconds 1000; event f1 uses x:10000 latency 1000 after q; event f2 uses y:100000 latency 1000 after f1; op s1 seconds 117000; event g1 uses y:10000 latency 1000 after s1; event g2 uses w:100000 latency 1000 after g1; op s2 seconds 110000; event e uses w:10000 latency 1000 after s2 carries a@1x4; op r seconds 30000 after e carries a@1x4; op z seconds 10 after h,f2,g2"} {
+}
+
+// -----
+
+// W is bounded by the stalled kernel's other inputs: as @queued_behind_holder,
+// with r also reading y, which moves on link w until 71000. e finishes at
+// 131000, so W = 131000 - 71000 = 60000 and the wait on resources is 60000 -
+// 11000 = 49000, where a bound of t0 alone would give 95000.
+// CHECK-LABEL: chunk runs @other_input_bounds
+// CHECK: stall r on e: E 106000 dependencies 11000 resources 49000 behind h (unread) co-stall y{{$}}
+module @other_input_bounds attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link w 1 in-flight 2; op p seconds 20000 carries a@1x4; event h uses x:100000 latency 1000 after p carries a@1x4; event y uses w:50000 latency 1000 after p; op s seconds 5000 carries a@1x4; event e uses x:10000 latency 1000 after s carries a@1x4; op r seconds 30000 after e,y carries a@1x4; op z seconds 10 after h"} {
+}
+
+// -----
+
+// The walk starts from the latest step of the stalled chain that waited. One
+// in flight per link: e1 queues on x behind h1 (done at 52000) and finishes
+// at 63000; e2 queues on y behind h2 (done at 103000) and finishes at 114000.
+// r waits from s's finish (4000): E = 110000, of which the chain's own time
+// is 22000. The holder is h2, behind which e2 waited; e1 waited behind h1.
+// CHECK-LABEL: chunk runs @latest_step
+// CHECK: stall r on e2: E 110000 dependencies 22000 resources 88000 behind h2 (unread){{$}}
+module @latest_step attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 1; link y 1 in-flight 1; op p seconds 1000; event h1 uses x:50000 latency 1000 after p; op q seconds 1000; event h2 uses y:100000 latency 1000 after q; op s seconds 2000 carries a@1x4; event e1 uses x:10000 latency 1000 after s carries a@1x4; event e2 uses y:10000 latency 1000 after e1 carries a@1x4; op r seconds 30000 after e2 carries a@1x4; op z seconds 10 after h1,h2"} {
+}
+
+// -----
+
+// A collective in flight on another link holds nothing of e's: the stall
+// has no wait on resources.
+// CHECK-LABEL: chunk runs @negative_no_queue_no_part
+// CHECK: stall r on e: E 11000 dependencies 11000{{$}}
+module @negative_no_queue_no_part attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 1; link w 1 in-flight 1; op p seconds 20000; event h uses w:100000 latency 1000 after p; op s seconds 5000 carries a@1x4; event e uses x:10000 latency 1000 after s carries a@1x4; op r seconds 30000 after e carries a@1x4; op z seconds 10 after h"} {
+}
+
+// -----
+
+// The walk never names the stalled chain as its own holder. One in flight on
+// x: e1 holds it until 52000, h queues behind e1 until 103000, and e2 behind
+// h until 114000. From h the hold edge leads back to e1, the head of the
+// stalled chain, so the walk stops at h. z reads h 41000 after it finishes,
+// more than the schedule's hold margin of h's own time (half of 51000).
+// CHECK-LABEL: chunk runs @negative_holder_in_own_chain
+// CHECK: stall r on e2: E 111000 dependencies 62000 resources 49000 behind h (left to schedule){{$}}
+module @negative_holder_in_own_chain attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 1; op p seconds 1000 carries a@1x4; event e1 uses x:50000 latency 1000 after p carries a@1x4; op q seconds 2000; event h uses x:50000 latency 1000 after q; event e2 uses x:10000 latency 1000 after e1 carries a@1x4; op r seconds 30000 after e2 carries a@1x4; op z seconds 10 after h"} {
 }
