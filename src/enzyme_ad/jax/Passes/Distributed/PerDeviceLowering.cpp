@@ -641,13 +641,14 @@ SmallVector<int64_t> getHeldResultDimensions(const OpShardings &shardings) {
 // - An ordinary registered kind (dft) lowers its op when it is strided or
 //   directly in the kernel's body.
 // - A lowering-only entry (reshape, non-splat constant, iota, dynamic_slice,
-//   gather) lowers an op that holds a mesh digit and either has partial results
-//   (hasPartialResults) or holds dimensions that the entry says Shardy doesn't
-//   lower correctly on every mesh. Shardy's own lowering of these ops checks no
-//   alignment (reshape), is right only on meshes numbered row-major (constant,
-//   iota, and the mask of a gather reducing over a held dimension), or keeps
-//   the global slice sizes (dynamic_slice). ChunkClasses' kernelChunkRejection
-//   makes the same choice, so that pricing a chunk matches its lowering.
+//   gather, scatter) lowers an op that holds a mesh digit and either has
+//   partial results (hasPartialResults) or holds dimensions that the entry
+//   says Shardy doesn't lower correctly on every mesh. Shardy's own lowering
+//   of these ops checks no alignment (reshape), is right only on meshes
+//   numbered row-major (constant, iota, a gather's mask and a scatter's index
+//   shift and identity fill), or keeps the global slice sizes (dynamic_slice).
+//   ChunkClasses' kernelChunkRejection makes the same choice, so that pricing
+//   a chunk matches its lowering.
 const GrammarKindEntry *selectBaseCase(Operation *op,
                                        const OpShardings &shardings,
                                        const KernelReading &reading,

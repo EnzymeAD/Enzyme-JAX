@@ -580,6 +580,68 @@ def gather_unit(rows):
     )
 
 
+# A scatter-add of 32 rows of updates into a 64x8 table, as bound distributed
+# IR on a mesh of two axes of 4: one kernel whose indices and updates hold
+# their edges on both mesh axes (and a device-local factor of 2), with the
+# table and the result replicated over them, and the edge that sums the
+# kernel's partial result over the edges' mesh digits.
+SCATTER_UNIT = """
+!px = !distributed.physical_comm_axis<4, 4>
+!py = !distributed.physical_comm_axis<4, 1>
+!l2 = !distributed.device_local_axis<2>
+!l8 = !distributed.device_local_axis<8>
+!l64 = !distributed.device_local_axis<64>
+module {
+distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!px, !py]
+%mesh:2 = distributed.GetPhysicalMeshAxes @mesh0 : !px, !py
+%fx = axis.factor %mesh#0 : !px <4, 1>
+%fy = axis.factor %mesh#1 : !py <4, 1>
+%le = distributed.DeviceLocalAxis 2 : <2>
+%fe = axis.factor %le : !l2 <2, 1>
+%ll = distributed.DeviceLocalAxis 8 : <8>
+%fl = axis.factor %ll : !l8 <8, 1>
+%lr = distributed.DeviceLocalAxis 64 : <64>
+%fr = axis.factor %lr : !l64 <64, 1>
+%sx = axis.product (%fx : !axis.axis_factor<!px, 4, 1>)
+%sy = axis.product (%fy : !axis.axis_factor<!py, 4, 1>)
+%se = axis.product (%fe : !axis.axis_factor<!l2, 2, 1>)
+%rows = axis.product (%fr : !axis.axis_factor<!l64, 64, 1>)
+%latent = axis.product (%fl : !axis.axis_factor<!l8, 8, 1>)
+%edges = axis.product (%fx : !axis.axis_factor<!px, 4, 1>, %fy : !axis.axis_factor<!py, 4, 1>, %fe : !axis.axis_factor<!l2, 2, 1>)
+%none = axis.product ()
+%held = axis.product (%fx : !axis.axis_factor<!px, 4, 1>, %fy : !axis.axis_factor<!py, 4, 1>)
+%partial = axis.product (%fr : !axis.axis_factor<!l64, 64, 1>, %fl : !axis.axis_factor<!l8, 8, 1>, %fx : !axis.axis_factor<!px, 4, 1>, %fy : !axis.axis_factor<!py, 4, 1>)
+%summed = axis.product (%fr : !axis.axis_factor<!l64, 64, 1>, %fl : !axis.axis_factor<!l8, 8, 1>)
+%map = axis.map %summed to %summed : [!axis.factor_group<512>] [!axis.factor_group<512>]
+"distributed.DistributedFunction"(%rows, %latent, %edges) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[2], []] : unreduced_axes = []>, <dim_partitioning_axes = [[2], [1]] : unreduced_axes = []>]>, function_type = (tensor<64x8xf32>, tensor<32x1xi32>, tensor<32x8xf32>) -> tensor<64x8xf32>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, sym_name = "main"}> ({
+^bb0(%t: tensor<64x8xf32>, %i: tensor<32x1xi32>, %u: tensor<32x8xf32>):
+  %table = distributed.CastGlobalToLocal %t axes (%rows : !axis.factor_group<64>, %latent : !axis.factor_group<8>) : tensor<64x8xf32> -> tensor<1x1xf32>
+  %ids = distributed.CastGlobalToLocal %i axes (%edges : !axis.factor_group<32>, %none : !axis.factor_group<1>) : tensor<32x1xi32> -> tensor<1x1xi32>
+  %upd = distributed.CastGlobalToLocal %u axes (%edges : !axis.factor_group<32>, %latent : !axis.factor_group<8>) : tensor<32x8xf32> -> tensor<1x1xf32>
+  %k = distributed.DistributedKernel (%table : tensor<1x1xf32>, %ids : tensor<1x1xi32>, %upd : tensor<1x1xf32>) <[<dim_partitioning_axes = [[3], [4]] : unreduced_axes = []>, <dim_partitioning_axes = [[0, 1, 2], []] : unreduced_axes = []>, <dim_partitioning_axes = [[0, 1, 2], [4]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[3], [4]] : unreduced_axes = []>]>
+    axes (%sx : !axis.factor_group<4>, %sy : !axis.factor_group<4>, %se : !axis.factor_group<2>, %rows : !axis.factor_group<64>, %latent : !axis.factor_group<8>) {
+  ^bb0(%arg0: tensor<64x8xf32>, %arg1: tensor<32x1xi32>, %arg2: tensor<32x8xf32>):
+    %s = "stablehlo.scatter"(%arg0, %arg1, %arg2) <{scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [1], inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>, indices_are_sorted = false, unique_indices = false}> ({
+    ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+      %sum = stablehlo.add %a, %b : tensor<f32>
+      stablehlo.return %sum : tensor<f32>
+    }) {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[3], [4]] : unreduced_axes = []>, <dim_partitioning_axes = [[0, 1, 2], []] : unreduced_axes = []>, <dim_partitioning_axes = [[0, 1, 2], [4]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[3], [4]] : unreduced_axes = []>]>} : (tensor<64x8xf32>, tensor<32x1xi32>, tensor<32x8xf32>) -> tensor<64x8xf32>
+    distributed.DistributedYield (%s : tensor<64x8xf32>)
+  }
+  %h = distributed.Collective %k : tensor<1x1xf32> on %partial : <8192> to tensor<1x1xf32> on %summed : <512> reduces (%held : !axis.factor_group<16>) maps %map : !axis.map {
+  ^bb0(%lhs: tensor<f32>, %rhs: tensor<f32>):
+    %s = stablehlo.add %lhs, %rhs : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }
+  %r = distributed.Await %h : <tensor<1x1xf32>> -> tensor<1x1xf32>
+  %y = distributed.CastLocalToGlobal %r axes (%rows : !axis.factor_group<64>, %latent : !axis.factor_group<8>) : tensor<1x1xf32> -> tensor<64x8xf32>
+  distributed.DistributedYield (%y : tensor<64x8xf32>)
+}) : (!axis.factor_group<64>, !axis.factor_group<8>, !axis.factor_group<32>) -> ()
+}
+"""
+
+
 class PlannedUnit(NamedTuple):
     # Bound distributed IR whose @main holds the unit (or, in a chunked program
     # without one, the kernels and edges).
@@ -707,6 +769,18 @@ PLANNED_UNITS = {
         16,
         [((64, 8), jnp.float32), ((32, 1), jnp.int32)],
         lambda table, ids: (table[ids[:, 0]],),
+        exports=("all_reduce",),
+        index_bound=64,
+    ),
+    # The scatter-add with its edges held: the device at coordinate 0 on both
+    # mesh axes adds its updates into the table, the others into -0.0, and the
+    # edge sums, so the non-zero table is counted once.
+    "scatter_add_held_edges": PlannedUnit(
+        SCATTER_UNIT,
+        "",
+        16,
+        [((64, 8), jnp.float32), ((32, 1), jnp.int32), ((32, 8), jnp.float32)],
+        lambda table, ids, updates: (jnp.asarray(table).at[ids[:, 0]].add(updates),),
         exports=("all_reduce",),
         index_bound=64,
     ),

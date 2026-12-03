@@ -4,12 +4,13 @@
 
 // Gather and scatter shard along the dimensions whose lowering needs no device
 // position: offset (update window) dimensions the slice covers whole, index
-// batch and explicit batch dimensions, except a scatter's index batch
-// dimension, which would fill all but one device with the combiner's
-// identity. A gather also shards along its collapsed table dimension, which
-// its base case lowers with an owner mask. A scatter's indexed table dimension
-// stays local at the op; local-edge-breaks keeps that local digit at the op's
-// own edge, so the table itself stays shardable along it.
+// batch and explicit batch dimensions. They also shard along the dimensions
+// their base cases lower from the layout: a gather's collapsed table
+// dimension (an owner mask), a scatter's inserted table dimension (indices
+// shifted to the owner's rows) and a scatter-add's index batch dimension (an
+// identity fill). An overwrite scatter's index batch dimension stays local at
+// the op; local-edge-breaks keeps that local digit at the op's own edge, so
+// the indices and the updates stay shardable along it.
 
 // An embedding lookup with i32 indices feeding a dot. The gather's result
 // shares the indices' edge axis and the table's latent axis; the table's row
@@ -40,18 +41,19 @@ module @gather_i32_indices {
 // -----
 
 // A scatter-add into a table feeding a dot. The scatter's result shares the
-// table's and the updates' latent axis; its rows are local.
+// table's rows and latent axes; the indices and the updates share the edge
+// axis.
 // DUMP: ===== Logical Axes per Value =====
-// DUMP-NEXT: %arg0 : {{\[}}%{{[0-9]+}}{{\]}} {{\[}}%[[L:[0-9]+]]{{\]}}{{$}}
-// DUMP-NEXT: %arg1 : {{\[}}%{{[0-9]+}}{{\]}} []{{$}}
-// DUMP-NEXT: %arg2 : {{\[}}%{{[0-9]+}}{{\]}} {{\[}}%[[L]]{{\]}}{{$}}
+// DUMP-NEXT: %arg0 : {{\[}}%[[R:[0-9]+]]{{\]}} {{\[}}%[[L:[0-9]+]]{{\]}}{{$}}
+// DUMP-NEXT: %arg1 : {{\[}}%[[E:[0-9]+]]{{\]}} []{{$}}
+// DUMP-NEXT: %arg2 : {{\[}}%[[E]]{{\]}} {{\[}}%[[L]]{{\]}}{{$}}
 // DUMP-NEXT: %arg3 : {{\[}}%[[L]]{{\]}} {{\[}}%{{[0-9]+}}{{\]}}{{$}}
-// DUMP-NEXT: %{{[0-9]+}} : {{\[}}a{{[0-9]+}}(unshardable){{\]}} {{\[}}%[[L]]{{\]}}{{$}}
+// DUMP-NEXT: %{{[0-9]+}} : {{\[}}%[[R]]{{\]}} {{\[}}%[[L]]{{\]}}{{$}}
 // DUMP: ===== End Logical Axes per Value =====
 
 // The scatter's factors are the edges, the latent, the rows and the index
-// vector; the edges and the rows are local.
-// OPS: "stablehlo.scatter"{{.*}} : {{\[}}a{{[0-9]+}}(unshardable){{\]}} {{\[}}%{{[0-9]+}}{{\]}} {{\[}}a{{[0-9]+}}(unshardable){{\]}} []{{$}}
+// vector; all but the index vector are shardable.
+// OPS: "stablehlo.scatter"{{.*}} : {{\[}}%{{[0-9]+}}{{\]}} {{\[}}%{{[0-9]+}}{{\]}} {{\[}}%{{[0-9]+}}{{\]}} []{{$}}
 
 // LOWER-LABEL: module @scatter_i32_indices
 // LOWER: "stablehlo.scatter"
@@ -96,18 +98,17 @@ module @gather_explicit_batch {
 
 // -----
 
-// A scatter-add batched over its operand, indices and updates. The batch and
-// latent axes run through the scatter; its row and edge factors are local, so
-// the indices' and the updates' edge axes stay apart and only the tensors
-// themselves can shard along them.
+// A scatter-add batched over its operand, indices and updates. The batch,
+// row and latent axes run through the scatter, and the indices and the
+// updates share the edge axis.
 // DUMP: ===== Logical Axes per Value =====
-// DUMP-NEXT: %arg0 : {{\[}}%[[B:[0-9]+]]{{\]}} {{\[}}%{{[0-9]+}}{{\]}} {{\[}}%[[L:[0-9]+]]{{\]}}{{$}}
-// DUMP-NEXT: %arg1 : {{\[}}%[[B]]{{\]}} {{\[}}%{{[0-9]+}}{{\]}} []{{$}}
-// DUMP-NEXT: %arg2 : {{\[}}%[[B]]{{\]}} {{\[}}%{{[0-9]+}}{{\]}} {{\[}}%[[L]]{{\]}}{{$}}
-// DUMP: %{{[0-9]+}} : {{\[}}%[[B]]{{\]}} {{\[}}a{{[0-9]+}}(unshardable){{\]}} {{\[}}%[[L]]{{\]}}{{$}}
+// DUMP-NEXT: %arg0 : {{\[}}%[[B:[0-9]+]]{{\]}} {{\[}}%[[R:[0-9]+]]{{\]}} {{\[}}%[[L:[0-9]+]]{{\]}}{{$}}
+// DUMP-NEXT: %arg1 : {{\[}}%[[B]]{{\]}} {{\[}}%[[E:[0-9]+]]{{\]}} []{{$}}
+// DUMP-NEXT: %arg2 : {{\[}}%[[B]]{{\]}} {{\[}}%[[E]]{{\]}} {{\[}}%[[L]]{{\]}}{{$}}
+// DUMP: %{{[0-9]+}} : {{\[}}%[[B]]{{\]}} {{\[}}%[[R]]{{\]}} {{\[}}%[[L]]{{\]}}{{$}}
 // DUMP: ===== End Logical Axes per Value =====
 
-// OPS: "stablehlo.scatter"{{.*}} : {{\[}}%{{[0-9]+}}{{\]}} {{\[}}a{{[0-9]+}}(unshardable){{\]}} {{\[}}%{{[0-9]+}}{{\]}} {{\[}}a{{[0-9]+}}(unshardable){{\]}} []{{$}}
+// OPS: "stablehlo.scatter"{{.*}} : {{\[}}%{{[0-9]+}}{{\]}} {{\[}}%{{[0-9]+}}{{\]}} {{\[}}%{{[0-9]+}}{{\]}} {{\[}}%{{[0-9]+}}{{\]}} []{{$}}
 
 // LOWER-LABEL: module @scatter_add_explicit_batch
 // LOWER: "stablehlo.scatter"
@@ -127,16 +128,16 @@ module @scatter_add_explicit_batch {
 // -----
 
 // An overwrite scatter with unique, sorted i64 indices, as a field update
-// writes: its combiner isn't a reduction, so its edge factor stays local like
-// a scatter-add's, and so does its row factor.
+// writes: its combiner isn't a reduction, so its edge factor stays local. Its
+// row factor runs through it, as a scatter-add's does.
 // DUMP: ===== Logical Axes per Value =====
-// DUMP-NEXT: %arg0 : {{\[}}%{{[0-9]+}}{{\]}} {{\[}}%[[L:[0-9]+]]{{\]}}{{$}}
+// DUMP-NEXT: %arg0 : {{\[}}%[[R:[0-9]+]]{{\]}} {{\[}}%[[L:[0-9]+]]{{\]}}{{$}}
 // DUMP-NEXT: %arg1 : {{\[}}%{{[0-9]+}}{{\]}} []{{$}}
 // DUMP-NEXT: %arg2 : {{\[}}%{{[0-9]+}}{{\]}} {{\[}}%[[L]]{{\]}}{{$}}
-// DUMP: %{{[0-9]+}} : {{\[}}a{{[0-9]+}}(unshardable){{\]}} {{\[}}%[[L]]{{\]}}{{$}}
+// DUMP: %{{[0-9]+}} : {{\[}}%[[R]]{{\]}} {{\[}}%[[L]]{{\]}}{{$}}
 // DUMP: ===== End Logical Axes per Value =====
 
-// OPS: "stablehlo.scatter"{{.*}} : {{\[}}a{{[0-9]+}}(unshardable){{\]}} {{\[}}%{{[0-9]+}}{{\]}} {{\[}}a{{[0-9]+}}(unshardable){{\]}} []{{$}}
+// OPS: "stablehlo.scatter"{{.*}} : {{\[}}a{{[0-9]+}}(unshardable){{\]}} {{\[}}%{{[0-9]+}}{{\]}} {{\[}}%{{[0-9]+}}{{\]}} []{{$}}
 
 // LOWER-LABEL: module @scatter_overwrite_unique_i64_indices
 // LOWER: "stablehlo.scatter"

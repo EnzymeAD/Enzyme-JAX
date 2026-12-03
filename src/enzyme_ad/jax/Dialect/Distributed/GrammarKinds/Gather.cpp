@@ -1,45 +1,18 @@
+#include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GatherScatter.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
 
 #include "stablehlo/dialect/StablehloOps.h"
-#include "llvm/Support/MathExtras.h"
 
 namespace mlir::enzyme::distributed {
 
 namespace {
 
-// A gather's dimensions that share their elements block for block across its
-// operand, start indices and result, as (tensor, dimension) pairs with the
-// same holding on each.
-struct GatherPairs {
-  // (operand dimension, result offset dimension), for operand dimensions that
-  // are neither collapsed nor batching.
-  SmallVector<std::pair<int64_t, int64_t>> offsets;
-  // (start indices dimension, result batch dimension), for every start indices
-  // dimension but the index vector one.
-  SmallVector<std::pair<int64_t, int64_t>> batches;
-};
-
-GatherPairs getGatherPairs(stablehlo::GatherOp gather) {
+SlicePairs getGatherPairs(stablehlo::GatherOp gather) {
   stablehlo::GatherDimensionNumbersAttr numbers = gather.getDimensionNumbers();
-  ArrayRef<int64_t> offsetDims = numbers.getOffsetDims();
-  GatherPairs pairs;
-  int64_t operandDimension = 0;
-  int64_t indicesDimension = 0;
-  for (int64_t resultDimension : llvm::seq(gather.getType().getRank())) {
-    if (llvm::is_contained(offsetDims, resultDimension)) {
-      while (llvm::is_contained(numbers.getCollapsedSliceDims(),
-                                operandDimension) ||
-             llvm::is_contained(numbers.getOperandBatchingDims(),
-                                operandDimension))
-        ++operandDimension;
-      pairs.offsets.push_back({operandDimension++, resultDimension});
-      continue;
-    }
-    if (indicesDimension == numbers.getIndexVectorDim())
-      ++indicesDimension;
-    pairs.batches.push_back({indicesDimension++, resultDimension});
-  }
-  return pairs;
+  return getSlicePairs(gather.getType().getRank(), numbers.getOffsetDims(),
+                       numbers.getCollapsedSliceDims(),
+                       numbers.getOperandBatchingDims(),
+                       numbers.getIndexVectorDim());
 }
 
 // Admits an assignment that holds, besides the dimensions every device reads
@@ -49,7 +22,8 @@ GatherPairs getGatherPairs(stablehlo::GatherOp gather) {
 //   result, and on the operand for an explicit batch;
 // - a collapsed dimension of the operand that the start indices index (N),
 //   on mesh digits that hold nothing of the indices or the result, which the
-//   op then reduces over.
+//   op then reduces over, when addition has an identity on the element type
+//   (hasReductionIdentity).
 // Sliced offset dimensions, collapsed dimensions the indices don't index and
 // the index vector dimension stay unheld.
 bool gatherAdmits(Operation *op, const TermAssignment &assignment) {
@@ -59,7 +33,7 @@ bool gatherAdmits(Operation *op, const TermAssignment &assignment) {
   const TensorAssignment &indices = assignment.inputs[1];
   const TensorAssignment &result = assignment.outputs[0];
   ArrayRef<int64_t> operandShape = gather.getOperand().getType().getShape();
-  GatherPairs pairs = getGatherPairs(gather);
+  SlicePairs pairs = getGatherPairs(gather);
 
   for (auto [operandDimension, resultDimension] : pairs.offsets) {
     if (gather.getSliceSizes()[operandDimension] !=
@@ -93,7 +67,9 @@ bool gatherAdmits(Operation *op, const TermAssignment &assignment) {
   for (int64_t collapsed : numbers.getCollapsedSliceDims()) {
     if (!holdsDimension(operand, collapsed))
       continue;
-    if (!llvm::is_contained(numbers.getStartIndexMap(), collapsed))
+    if (!llvm::is_contained(numbers.getStartIndexMap(), collapsed) ||
+        !hasReductionIdentity(gather->getResultTypes(),
+                              stablehlo::ReduceOpKind::Add))
       return false;
     for (auto [meshDigit, place] : llvm::enumerate(operand.layout))
       if (place && place->dimension == collapsed &&
@@ -103,36 +79,13 @@ bool gatherAdmits(Operation *op, const TermAssignment &assignment) {
   return true;
 }
 
-// The additive identity of `type`, a tensor of numbers or booleans: -0.0 for
-// floating point, whose sum with a gathered -0.0 keeps its sign (+0.0 would
-// not), and 0 otherwise.
-DenseElementsAttr getAdditiveIdentity(OpBuilder &builder,
-                                      RankedTensorType type) {
-  Type elementType = type.getElementType();
-  if (auto complex = dyn_cast<ComplexType>(elementType)) {
-    APFloat zero = APFloat::getZero(
-        cast<FloatType>(complex.getElementType()).getFloatSemantics(),
-        /*Negative=*/true);
-    Complex<APFloat> complexZero(zero, zero);
-    return DenseElementsAttr::get(type, ArrayRef(complexZero));
-  }
-  if (auto floatType = dyn_cast<FloatType>(elementType))
-    return DenseElementsAttr::get(
-        type, APFloat::getZero(floatType.getFloatSemantics(),
-                               /*Negative=*/true));
-  return cast<DenseElementsAttr>(builder.getZeroAttr(type));
-}
-
 // The same gather on the device's tiles, with the local slice sizes. For each
 // held collapsed dimension N, the start index along N is clamped as the
-// global gather clamps it and then split into the device's position by
-// buildOwnedPosition; the gather reads the owning device's local row, and
+// global gather clamps it and then split into the device's position
+// (splitStartIndices); the gather reads the owning device's local row, and
 // every device that doesn't own it selects the additive identity instead,
 // leaving a result partial over N's mesh digits. A select rather than a
 // multiply keeps a NaN or an infinity on another device's row out of the sum.
-//
-// The index arithmetic is in the start indices' element type when it holds
-// N's size, and in i64 otherwise.
 FailureOr<SmallVector<Value>> gatherLower(LoweringContext &context,
                                           Operation *op,
                                           const TermAssignment &assignment,
@@ -161,70 +114,23 @@ FailureOr<SmallVector<Value>> gatherLower(LoweringContext &context,
   // device.
   ArrayRef<int64_t> indexMap = numbers.getStartIndexMap();
   SmallVector<int64_t> heldPositions;
-  int64_t widest = 0;
   for (auto [position, dimension] : llvm::enumerate(indexMap))
     if (llvm::is_contained(numbers.getCollapsedSliceDims(), dimension) &&
-        holdsDimension(operand, dimension)) {
+        holdsDimension(operand, dimension))
       heldPositions.push_back(position);
-      widest = std::max(widest, operandShape[dimension]);
-    }
 
   Value owned;
   if (!heldPositions.empty()) {
-    auto indicesType = cast<RankedTensorType>(localIndices.getType());
-    Type indexType = indicesType.getElementType();
-    if (!llvm::isIntN(indexType.getIntOrFloatBitWidth(), widest)) {
-      indicesType = indicesType.clone(builder.getI64Type());
-      localIndices =
-          builder.create<stablehlo::ConvertOp>(loc, indicesType, localIndices);
-    }
-    int64_t vectorDimension = numbers.getIndexVectorDim();
-    bool implicitVector = vectorDimension == indicesType.getRank();
-
-    // The start indices, one index vector position at a time.
-    SmallVector<Value> positions;
-    for (int64_t position : llvm::seq<int64_t>(indexMap.size())) {
-      if (implicitVector || indexMap.size() == 1) {
-        positions.push_back(localIndices);
-        continue;
-      }
-      SmallVector<int64_t> start(indicesType.getRank(), 0);
-      SmallVector<int64_t> limit(indicesType.getShape());
-      start[vectorDimension] = position;
-      limit[vectorDimension] = position + 1;
-      positions.push_back(builder.create<stablehlo::SliceOp>(
-          loc, localIndices, start, limit,
-          SmallVector<int64_t>(indicesType.getRank(), 1)));
-    }
-    for (int64_t position : heldPositions) {
-      int64_t dimension = indexMap[position];
-      auto scalarType = RankedTensorType::get({}, indicesType.getElementType());
-      auto scalar = [&](int64_t value) -> Value {
-        return builder.create<stablehlo::ConstantOp>(
-            loc, DenseElementsAttr::get(
-                     scalarType, builder.getIntegerAttr(
-                                     indicesType.getElementType(), value)));
-      };
-      Value low = scalar(0);
-      Value high = scalar(operandShape[dimension] - 1);
-      Value clamped = builder.create<stablehlo::ClampOp>(
-          loc, low, positions[position], high);
-      OwnedPosition split =
-          buildOwnedPosition(context, operand, dimension, clamped);
-      positions[position] = split.local;
-      owned = owned ? builder.create<stablehlo::AndOp>(loc, owned, split.owned)
-                          .getResult()
-                    : split.owned;
-    }
-    localIndices = positions.size() == 1
-                       ? positions.front()
-                       : builder.create<stablehlo::ConcatenateOp>(
-                             loc, positions, vectorDimension);
+    SplitStartIndices split = splitStartIndices(
+        context, operand, operandShape, indexMap, heldPositions, localIndices,
+        numbers.getIndexVectorDim(), /*ownsOnlyInRange=*/false);
+    localIndices = joinStartIndices(context, split);
 
     // The ownership of each index vector, at the result's batch dimensions.
-    if (!implicitVector) {
-      SmallVector<int64_t> batchShape(indicesType.getShape());
-      batchShape.erase(batchShape.begin() + vectorDimension);
+    owned = split.owned;
+    if (split.indexVectorDim != split.indicesType.getRank()) {
+      SmallVector<int64_t> batchShape(split.indicesType.getShape());
+      batchShape.erase(batchShape.begin() + split.indexVectorDim);
       owned = builder.create<stablehlo::ReshapeOp>(
           loc, RankedTensorType::get(batchShape, builder.getI1Type()), owned);
     }
@@ -245,7 +151,7 @@ FailureOr<SmallVector<Value>> gatherLower(LoweringContext &context,
       gather.getIndicesAreSorted() && heldPositions.empty());
   if (owned) {
     Value identity = builder.create<stablehlo::ConstantOp>(
-        loc, getAdditiveIdentity(builder, resultType));
+        loc, getReductionIdentity(resultType, stablehlo::ReduceOpKind::Add));
     local = builder.create<stablehlo::SelectOp>(loc, owned, local, identity);
   }
   return SmallVector<Value>{local};
@@ -265,9 +171,9 @@ void registerGatherKind(GrammarRegistry &registry) {
   entry.admitsRejection =
       "this gather holds a dimension its base case can't gather on one "
       "device's tile: a sliced offset dimension, a collapsed dimension the "
-      "indices don't index or that shares its mesh digits with the indices or "
-      "the result, the index vector dimension, or a dimension held "
-      "differently on the tensors it spans";
+      "indices don't index, that shares its mesh digits with the indices or "
+      "the result or whose element type has no zero, the index vector "
+      "dimension, or a dimension held differently on the tensors it spans";
   registry.registerLoweringOnlyEntry(llvm::IsaPred<stablehlo::GatherOp>,
                                      std::move(entry));
 }

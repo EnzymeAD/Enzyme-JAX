@@ -438,3 +438,122 @@ func.func @batched_call_tridiagonal_solve(%l: tensor<2x5xf32>, %d: tensor<2x5xf3
   %0:5 = stablehlo.custom_call @lapack_sgtsv_ffi(%l, %d, %u, %b) {mhlo.frontend_attributes = {num_batch_dims = "1"}, sdy.sharding_rule = #sdy.op_sharding_rule<([i, j], [i, k], [i, l], [i, m, n])->([i, o], [i, p], [i, q], [i, r, s], [i]) {i=2, j=5, k=5, l=5, m=5, n=3, o=5, p=5, q=5, r=5, s=3}, custom>} : (tensor<2x5xf32>, tensor<2x5xf32>, tensor<2x5xf32>, tensor<2x5x3xf32>) -> (tensor<2x5xf32>, tensor<2x5xf32>, tensor<2x5xf32>, tensor<2x5x3xf32>, tensor<2xi32>)
   return %0#3 : tensor<2x5x3xf32>
 }
+
+// -----
+
+// A scatter's index batch axis (i, the edges) reduces with its combiner's
+// kind, and its indexed table axis (k, the rows) is carried through, since the
+// scatter's base case lowers both.
+// CHECK: remark: grammar sdy.stablehlo.scatter axes #distributed.operator_axes<([k, j], [i, l], [i, j])->([k, j]) {i=6, j=4, k=8, l=1}> signature [reduce(add), parallel, parallel, local]
+func.func @scatter_add(%table: tensor<8x4xf32>, %ids: tensor<6x1xi32>, %updates: tensor<6x4xf32>) -> tensor<8x4xf32> {
+  %0 = "stablehlo.scatter"(%table, %ids, %updates) <{scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [1], inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>, indices_are_sorted = false, unique_indices = false}> ({
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %r = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %r : tensor<f32>
+  }) : (tensor<8x4xf32>, tensor<6x1xi32>, tensor<6x4xf32>) -> tensor<8x4xf32>
+  return %0 : tensor<8x4xf32>
+}
+
+// -----
+
+// A scatter-max's edges reduce with max, not add.
+// CHECK: remark: grammar sdy.stablehlo.scatter axes #distributed.operator_axes<([k, j], [i, l], [i, j])->([k, j]) {i=6, j=4, k=8, l=1}> signature [reduce(max), parallel, parallel, local]
+func.func @scatter_max(%table: tensor<8x4xf32>, %ids: tensor<6x1xi32>, %updates: tensor<6x4xf32>) -> tensor<8x4xf32> {
+  %0 = "stablehlo.scatter"(%table, %ids, %updates) <{scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [1], inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>, indices_are_sorted = false, unique_indices = false}> ({
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %r = stablehlo.maximum %a, %b : tensor<f32>
+    stablehlo.return %r : tensor<f32>
+  }) : (tensor<8x4xf32>, tensor<6x1xi32>, tensor<6x4xf32>) -> tensor<8x4xf32>
+  return %0 : tensor<8x4xf32>
+}
+
+// -----
+
+// An overwrite scatter's combiner is no reduction, so its edges stay local;
+// its rows are carried through.
+// CHECK: remark: grammar sdy.stablehlo.scatter axes #distributed.operator_axes<([k, j], [i, l], [i, j])->([k, j]) {i=6, j=4, k=8, l=1}> signature [local, parallel, parallel, local]
+func.func @negative_scatter_overwrite(%table: tensor<8x4xf32>, %ids: tensor<6x1xi32>, %updates: tensor<6x4xf32>) -> tensor<8x4xf32> {
+  %0 = "stablehlo.scatter"(%table, %ids, %updates) <{scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [1], inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>, indices_are_sorted = false, unique_indices = false}> ({
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    stablehlo.return %b : tensor<f32>
+  }) : (tensor<8x4xf32>, tensor<6x1xi32>, tensor<6x4xf32>) -> tensor<8x4xf32>
+  return %0 : tensor<8x4xf32>
+}
+
+// -----
+
+// A variadic scatter-add's combiner is a reduction to Shardy, but not one
+// with a single kind, so its edges stay local.
+// CHECK: remark: grammar sdy.stablehlo.scatter axes #distributed.operator_axes<([k, j], [k, j], [i, l], [i, j], [i, j])->([k, j], [k, j]) {i=6, j=4, k=8, l=1}> signature [local, parallel, parallel, local]
+func.func @negative_scatter_variadic_add(%table: tensor<8x4xf32>, %table2: tensor<8x4xf32>, %ids: tensor<6x1xi32>, %updates: tensor<6x4xf32>, %updates2: tensor<6x4xf32>) -> tensor<8x4xf32> {
+  %0:2 = "stablehlo.scatter"(%table, %table2, %ids, %updates, %updates2) <{scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [1], inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>, indices_are_sorted = false, unique_indices = false}> ({
+  ^bb0(%a: tensor<f32>, %a2: tensor<f32>, %b: tensor<f32>, %b2: tensor<f32>):
+    %r = stablehlo.add %a, %b : tensor<f32>
+    %r2 = stablehlo.add %a2, %b2 : tensor<f32>
+    stablehlo.return %r, %r2 : tensor<f32>, tensor<f32>
+  }) : (tensor<8x4xf32>, tensor<8x4xf32>, tensor<6x1xi32>, tensor<6x4xf32>, tensor<6x4xf32>) -> (tensor<8x4xf32>, tensor<8x4xf32>)
+  return %0#0 : tensor<8x4xf32>
+}
+
+// -----
+
+// A complex scatter-max's combiner has a kind, but complex numbers have no
+// order and so max no identity to fill the other devices' tables with: its
+// edges stay local.
+// CHECK: remark: grammar sdy.stablehlo.scatter axes #distributed.operator_axes<([k, j], [i, l], [i, j])->([k, j]) {i=6, j=4, k=8, l=1}> signature [local, parallel, parallel, local]
+func.func @negative_scatter_complex_max(%table: tensor<8x4xcomplex<f32>>, %ids: tensor<6x1xi32>, %updates: tensor<6x4xcomplex<f32>>) -> tensor<8x4xcomplex<f32>> {
+  %0 = "stablehlo.scatter"(%table, %ids, %updates) <{scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [1], inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>, indices_are_sorted = false, unique_indices = false}> ({
+  ^bb0(%a: tensor<complex<f32>>, %b: tensor<complex<f32>>):
+    %r = stablehlo.maximum %a, %b : tensor<complex<f32>>
+    stablehlo.return %r : tensor<complex<f32>>
+  }) : (tensor<8x4xcomplex<f32>>, tensor<6x1xi32>, tensor<6x4xcomplex<f32>>) -> tensor<8x4xcomplex<f32>>
+  return %0 : tensor<8x4xcomplex<f32>>
+}
+
+// -----
+
+// f8E8M0FNU has no zero, so addition has no identity to fill the other
+// devices' tables with: a scatter-add over it keeps its edges local.
+// CHECK: remark: grammar sdy.stablehlo.scatter axes #distributed.operator_axes<([k, j], [i, l], [i, j])->([k, j]) {i=6, j=4, k=8, l=1}> signature [local, parallel, parallel, local]
+func.func @negative_scatter_add_f8E8M0FNU(%table: tensor<8x4xf8E8M0FNU>, %ids: tensor<6x1xi32>, %updates: tensor<6x4xf8E8M0FNU>) -> tensor<8x4xf8E8M0FNU> {
+  %0 = "stablehlo.scatter"(%table, %ids, %updates) <{scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [1], inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>, indices_are_sorted = false, unique_indices = false}> ({
+  ^bb0(%a: tensor<f8E8M0FNU>, %b: tensor<f8E8M0FNU>):
+    %r = stablehlo.add %a, %b : tensor<f8E8M0FNU>
+    stablehlo.return %r : tensor<f8E8M0FNU>
+  }) : (tensor<8x4xf8E8M0FNU>, tensor<6x1xi32>, tensor<6x4xf8E8M0FNU>) -> tensor<8x4xf8E8M0FNU>
+  return %0 : tensor<8x4xf8E8M0FNU>
+}
+
+// -----
+
+// f8E8M0FNU is unsigned, and its least value, 2^-127, is the identity of max:
+// a scatter-max over it reduces its edges with max.
+// CHECK: remark: grammar sdy.stablehlo.scatter axes #distributed.operator_axes<([k, j], [i, l], [i, j])->([k, j]) {i=6, j=4, k=8, l=1}> signature [reduce(max), parallel, parallel, local]
+func.func @scatter_max_f8E8M0FNU(%table: tensor<8x4xf8E8M0FNU>, %ids: tensor<6x1xi32>, %updates: tensor<6x4xf8E8M0FNU>) -> tensor<8x4xf8E8M0FNU> {
+  %0 = "stablehlo.scatter"(%table, %ids, %updates) <{scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [1], inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>, indices_are_sorted = false, unique_indices = false}> ({
+  ^bb0(%a: tensor<f8E8M0FNU>, %b: tensor<f8E8M0FNU>):
+    %r = stablehlo.maximum %a, %b : tensor<f8E8M0FNU>
+    stablehlo.return %r : tensor<f8E8M0FNU>
+  }) : (tensor<8x4xf8E8M0FNU>, tensor<6x1xi32>, tensor<6x4xf8E8M0FNU>) -> tensor<8x4xf8E8M0FNU>
+  return %0 : tensor<8x4xf8E8M0FNU>
+}
+
+// -----
+
+// A gather's indexed table axis (k, the rows) reduces with add, since the
+// gather's base case lowers it with an owner mask.
+// CHECK: remark: grammar sdy.stablehlo.gather axes #distributed.operator_axes<([k, j], [i, l])->([i, j]) {i=6, j=4, k=8, l=1}> signature [parallel, parallel, reduce(add), local]
+func.func @gather_rows(%table: tensor<8x4xf32>, %ids: tensor<6x1xi32>) -> tensor<6x4xf32> {
+  %0 = "stablehlo.gather"(%table, %ids) <{dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: 1, 4>}> : (tensor<8x4xf32>, tensor<6x1xi32>) -> tensor<6x4xf32>
+  return %0 : tensor<6x4xf32>
+}
+
+// -----
+
+// A gather over f8E8M0FNU, which has no zero for the non-owners to select,
+// keeps its rows local.
+// CHECK: remark: grammar sdy.stablehlo.gather axes #distributed.operator_axes<([k, j], [i, l])->([i, j]) {i=6, j=4, k=8, l=1}> signature [parallel, parallel, local, local]
+func.func @negative_gather_rows_f8E8M0FNU(%table: tensor<8x4xf8E8M0FNU>, %ids: tensor<6x1xi32>) -> tensor<6x4xf8E8M0FNU> {
+  %0 = "stablehlo.gather"(%table, %ids) <{dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: 1, 4>}> : (tensor<8x4xf8E8M0FNU>, tensor<6x1xi32>) -> tensor<6x4xf8E8M0FNU>
+  return %0 : tensor<6x4xf8E8M0FNU>
+}

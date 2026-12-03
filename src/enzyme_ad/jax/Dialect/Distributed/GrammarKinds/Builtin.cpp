@@ -16,6 +16,7 @@ void registerBuiltinGrammarEntries(GrammarRegistry &registry) {
   registerIotaKind(registry);
   registerDynamicSliceKind(registry);
   registerGatherKind(registry);
+  registerScatterKind(registry);
   registerSolverKind(registry);
 }
 
