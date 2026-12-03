@@ -356,13 +356,8 @@ double estimatedIsolatedCost(const Unit &unit, int64_t elements,
                      .isolatedDuration()
                : allReduceFootprint(unit.atoms, payload, params)
                      .isolatedDuration();
-  case UnitKind::Permute: {
-    std::vector<double> change;
-    for (const StepAtom &atom : unit.atoms)
-      change.push_back(permuteSwapChangeFraction(atom.extent));
-    return permuteFootprint(unit.atoms, change, payload, params)
-        .isolatedDuration();
-  }
+  case UnitKind::Permute:
+    return swapFootprint(unit.atoms, payload, params).isolatedDuration();
   }
   llvm_unreachable("covered switch");
 }
@@ -773,6 +768,8 @@ std::vector<size_t> candidateUnits(const DecomposerState &state,
 // other unit cannot be told apart from another such step by anything later in
 // the chain, so when their (kind, axis, extent) footprints and unit kinds also
 // match (the same bandwidth class, N1), running either first costs the same.
+// On a ring or line axis an atom's stride also sets its price (R3), so it
+// joins the footprint there.
 // Only branches are dropped: the other units stay at their stage and
 // candidates() offers them again once the representative has run, so no chain
 // is lost. This removes the factorial blow-up on symmetric meshes.
@@ -782,17 +779,19 @@ std::vector<size_t> candidateUnits(const DecomposerState &state,
 // only runs under a PlanBudget, where the search is inexact anyway.
 void dedupeInterchangeable(const std::vector<Unit> &units,
                            const DecomposerState &state,
+                           const MeshCostParams &params,
                            std::vector<CandidateStep> &candidates) {
   std::set<size_t> dependedOn;
   for (const Unit &unit : units)
     dependedOn.insert(unit.after.begin(), unit.after.end());
 
-  // Step kind, atoms, and the kinds of the advanced units: a tile-to-tile
-  // gather (followed by a free slice) is not interchangeable with a plain
-  // gather on the same atoms.
-  using Footprint =
-      std::tuple<PrimitiveKind, std::vector<std::pair<size_t, uint64_t>>,
-                 std::vector<UnitKind>>;
+  // Step kind, atoms (axis, extent, and stride on a ring or line axis, zero
+  // on a switch), and the kinds of the advanced units: a tile-to-tile gather
+  // (followed by a free slice) is not interchangeable with a plain gather on
+  // the same atoms.
+  using AtomFootprint = std::tuple<size_t, uint64_t, uint64_t>;
+  using Footprint = std::tuple<PrimitiveKind, std::vector<AtomFootprint>,
+                               std::vector<UnitKind>>;
   std::set<Footprint> seen;
   std::vector<CandidateStep> kept;
   for (CandidateStep &candidate : candidates) {
@@ -800,9 +799,11 @@ void dedupeInterchangeable(const std::vector<Unit> &units,
     if (llvm::all_of(advanced, [&](size_t unit) {
           return units[unit].after.empty() && !dependedOn.count(unit);
         })) {
-      std::vector<std::pair<size_t, uint64_t>> atoms;
-      for (const StepAtom &atom : candidate.step.atoms)
-        atoms.emplace_back(atom.axis, atom.extent);
+      std::vector<AtomFootprint> atoms;
+      for (const StepAtom &atom : candidate.step.atoms) {
+        bool onSwitch = params.topology[atom.axis] == AxisTopology::Switch;
+        atoms.emplace_back(atom.axis, atom.extent, onSwitch ? 0 : atom.stride);
+      }
       llvm::sort(atoms);
       std::vector<UnitKind> unitKinds;
       for (size_t unit : advanced)
@@ -1221,7 +1222,8 @@ private:
   // ReduceScatter units (0 to 1), and reduce-scatter of ReduceScatter units
   // (0 to 2). The footprints already price a step over several atoms of one
   // axis (N1, N6), so a group is one launch where its members alone are one
-  // each.
+  // each. On a ring or line axis only groups whose atoms form a contiguous run
+  // are offered, the progressions the footprints price (R2).
   void addGroupedCandidates(const DecomposerState &state, int64_t elements,
                             int64_t payload,
                             std::vector<CandidateStep> &result) const {
@@ -1236,7 +1238,9 @@ private:
         if (pool.size() < 2)
           continue;
         for (const std::vector<size_t> &group : groupsOf(kind, pool, elements))
-          result.push_back(makeStep(state, kind, group, payload));
+          if (params.topology[axis] == AxisTopology::Switch ||
+              isContiguousRun(atomsOf(group)))
+            result.push_back(makeStep(state, kind, group, payload));
       }
     }
   }
@@ -1324,7 +1328,7 @@ private:
     for (size_t i : order)
       sorted.push_back(std::move(candidates[i]));
     candidates = std::move(sorted);
-    dedupeInterchangeable(units, state, candidates);
+    dedupeInterchangeable(units, state, params, candidates);
     keep = std::max<size_t>(1, keep);
     if (candidates.size() > keep)
       candidates.resize(keep);
@@ -1426,18 +1430,24 @@ private:
     return total;
   }
 
+  // The atoms of `group`'s units.
+  std::vector<StepAtom> atomsOf(const std::vector<size_t> &group) const {
+    std::vector<StepAtom> atoms;
+    for (size_t member : group)
+      llvm::append_range(atoms, units[member].atoms);
+    return atoms;
+  }
+
   // `group` run as one step of `kind`: a single unit's step is a group of
   // one. A multi-unit step's atoms are major-first, the order the members'
   // digits take in the step's replica groups.
   CandidateStep makeStep(const DecomposerState &state, PrimitiveKind kind,
                          const std::vector<size_t> &group,
                          int64_t payload) const {
-    std::vector<StepAtom> atoms;
+    std::vector<StepAtom> atoms = atomsOf(group);
     DecomposerState next = state;
-    for (size_t member : group) {
-      llvm::append_range(atoms, units[member].atoms);
+    for (size_t member : group)
       next.stage[member] = *stageViaStep(state, member, kind);
-    }
     if (group.size() > 1)
       llvm::sort(atoms, [](const StepAtom &a, const StepAtom &b) {
         return a.atom < b.atom;
@@ -1451,13 +1461,8 @@ private:
       return {allReduceFootprint(atoms, payload, params), std::move(next)};
     case PrimitiveKind::ReduceScatter:
       return {reduceScatterFootprint(atoms, payload, params), std::move(next)};
-    case PrimitiveKind::Permute: {
-      std::vector<double> change;
-      for (const StepAtom &atom : atoms)
-        change.push_back(permuteSwapChangeFraction(atom.extent));
-      return {permuteFootprint(atoms, change, payload, params),
-              std::move(next)};
-    }
+    case PrimitiveKind::Permute:
+      return {swapFootprint(atoms, payload, params), std::move(next)};
     case PrimitiveKind::LocalSlice:
       break;
     }

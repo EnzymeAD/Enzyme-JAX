@@ -73,7 +73,11 @@ namespace mlir::enzyme::distributed {
 //       atoms and the largest dividing group are offered, to keep the
 //       candidate count linear. Under a PlanBudget the orderer ranks these
 //       groups by the time they save (see PlanBudget::kOrder). Slices are never
-//       grouped, and a peel (D17) stays single-atom.
+//       grouped, and a peel (D17) stays single-atom. On a ring or line axis
+//       a group is offered only when its atoms form a contiguous run of
+//       strides (R2); with more than four eligible units, a maximal group
+//       that is not a contiguous run is dropped and no contiguous sub-run is
+//       offered in its place.
 //   D2  Local slices communicate nothing, only shrink the payload, so they
 //       are applied as soon as they are available and never branch. Tile
 //       atoms paired with tile atoms of the other side are relabelings of
@@ -94,7 +98,8 @@ namespace mlir::enzyme::distributed {
 //   D5  All (Mesh, Mesh) atoms of nontrivial cycles form one permute step.
 //       Its change fraction per atom is permuteSwapChangeFraction(extent):
 //       an atom's digit is replaced by another atom's digit of equal extent,
-//       so it changes for all devices whose two digits differ (N5).
+//       so it changes for all devices whose two digits differ (N5). Every
+//       permute the decomposer builds is priced by swapFootprint.
 //   D6  The objective is the sum of the steps' isolated durations. Steps of
 //       one chain are treated as strictly sequential and not overlapped
 //       with each other (N3: no sharing between steps). Because payload

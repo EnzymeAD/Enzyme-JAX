@@ -76,6 +76,19 @@ const char *toString(FootprintAlgorithm algorithm) {
   llvm_unreachable("unknown FootprintAlgorithm");
 }
 
+bool isContiguousRun(const std::vector<StepAtom> &atoms) {
+  std::vector<StepAtom> sorted = atoms;
+  std::sort(
+      sorted.begin(), sorted.end(),
+      [](const StepAtom &a, const StepAtom &b) { return a.stride < b.stride; });
+  for (size_t i = 1; i < sorted.size(); ++i) {
+    assert(sorted[i].axis == sorted.front().axis && "atoms on one axis");
+    if (sorted[i].stride != sorted[i - 1].stride * sorted[i - 1].extent)
+      return false;
+  }
+  return true;
+}
+
 namespace {
 
 uint64_t groupSize(const std::vector<StepAtom> &atoms) {
@@ -106,9 +119,111 @@ uint64_t ceilLog2(uint64_t n) {
   return k;
 }
 
+bool isSwitch(size_t axis, const MeshCostParams &params) {
+  return params.topology[axis] == AxisTopology::Switch;
+}
+
+// The progression a step's atoms form on a ring or line axis (R2).
+struct RingGroup {
+  // Least atom stride: the links between neighbouring members.
+  uint64_t stride;
+  // Number of members.
+  uint64_t extent;
+  // Whether the members close into a ring of their own.
+  bool closed;
+};
+
+RingGroup ringGroupOf(const std::vector<StepAtom> &atoms,
+                      const MeshCostParams &params) {
+  assert(isContiguousRun(atoms) && "a ring or line group is a contiguous run");
+  size_t axis = atoms.front().axis;
+  uint64_t stride = atoms.front().stride;
+  for (const StepAtom &atom : atoms)
+    stride = std::min(stride, atom.stride);
+  uint64_t extent = groupSize(atoms);
+  bool closed = params.topology[axis] == AxisTopology::Ring &&
+                stride * extent == params.axisExtents[axis];
+  return {stride, extent, closed};
+}
+
+// R3's factors for one algorithm on a ring or line group.
+struct RingFactors {
+  // Multiplies the switch volume.
+  double gamma;
+  // Replaces the switch round count.
+  uint64_t hops;
+};
+
+// The relay (all-gather, reduce-scatter): each member forwards what it
+// receives, both ways round when the group is closed.
+RingFactors relayFactors(const RingGroup &group) {
+  double s = static_cast<double>(group.stride);
+  return group.closed ? RingFactors{s, group.stride * (group.extent / 2)}
+                      : RingFactors{2 * s, group.stride * (group.extent - 1)};
+}
+
+// Pairwise exchange: in round j each member sends to the member j positions
+// on, so the busiest link carries the bisection's share and round j crosses
+// the longer way on an open group.
+RingFactors pairwiseFactors(const RingGroup &group) {
+  double s = static_cast<double>(group.stride);
+  double e = static_cast<double>(group.extent);
+  uint64_t hops = 0;
+  for (uint64_t j = 1; j < group.extent; ++j)
+    hops += group.stride * (group.closed ? std::min(j, group.extent - j)
+                                         : std::max(j, group.extent - j));
+  double gamma = s * e * e / ((group.closed ? 4 : 2) * (e - 1));
+  return {gamma, hops};
+}
+
+// Whether recursive doubling (all-reduce) and Bruck (all-to-all) are offered
+// on `atoms`: everywhere on a switch axis, on a ring or line axis only for a
+// pair or a closed group of 4 (R3).
+bool offersLogRounds(const std::vector<StepAtom> &atoms,
+                     const MeshCostParams &params) {
+  if (isSwitch(atoms.front().axis, params))
+    return true;
+  RingGroup group = ringGroupOf(atoms, params);
+  return group.extent == 2 || (group.closed && group.extent == 4);
+}
+
+RingFactors ringFactors(PrimitiveKind kind, FootprintAlgorithm algorithm,
+                        const RingGroup &group) {
+  switch (algorithm) {
+  case FootprintAlgorithm::RecursiveHalving:
+    return relayFactors(group);
+  case FootprintAlgorithm::HalvingDoubling: {
+    RingFactors relay = relayFactors(group);
+    return {relay.gamma, 2 * relay.hops};
+  }
+  case FootprintAlgorithm::PairwiseExchange:
+    return pairwiseFactors(group);
+  case FootprintAlgorithm::RecursiveDoubling:
+    // The all-gather's recursive doubling is priced as the relay.
+    if (kind == PrimitiveKind::AllGather)
+      return relayFactors(group);
+    [[fallthrough]];
+  case FootprintAlgorithm::Bruck: {
+    if (group.extent == 2)
+      return relayFactors(group);
+    assert(group.closed && group.extent == 4 &&
+           "log-round forms are offered on a ring only for a pair or a "
+           "closed 4");
+    double twice = 2.0 * static_cast<double>(group.stride);
+    uint64_t hops =
+        (algorithm == FootprintAlgorithm::Bruck ? 3 : 2) * group.stride;
+    return {twice, hops};
+  }
+  case FootprintAlgorithm::DirectSend:
+  case FootprintAlgorithm::Local:
+    break;
+  }
+  llvm_unreachable("permutes and local slices are not single-axis steps");
+}
+
 // A step over one physical axis moving `volume` bytes per port (N3) in
-// `rounds` rounds (N6). A step that moves nothing (rounds == 0) has no
-// latency.
+// `rounds` rounds (N6), both as on a switch; a ring or line axis scales them
+// by R3. A step that moves nothing (rounds == 0) has no latency.
 PrimitiveStep singleAxisStep(PrimitiveKind kind, FootprintAlgorithm algorithm,
                              const std::vector<StepAtom> &atoms,
                              int64_t payloadIn, int64_t payloadOut,
@@ -120,6 +235,12 @@ PrimitiveStep singleAxisStep(PrimitiveKind kind, FootprintAlgorithm algorithm,
   for (const StepAtom &atom : atoms) {
     assert(atom.axis == axis && "step atoms must share one physical axis");
     (void)atom;
+  }
+  if (rounds != 0 && !isSwitch(axis, params)) {
+    RingFactors factors =
+        ringFactors(kind, algorithm, ringGroupOf(atoms, params));
+    volume *= factors.gamma;
+    rounds = factors.hops;
   }
   PrimitiveStep step;
   step.kind = kind;
@@ -156,6 +277,8 @@ PrimitiveStep allReduceFootprint(const std::vector<StepAtom> &atoms,
   PrimitiveStep halvingDoubling = singleAxisStep(
       PrimitiveKind::AllReduce, FootprintAlgorithm::HalvingDoubling, atoms,
       payload, payload, 2.0 * payload * (n - 1) / n, 2 * k, params);
+  if (!offersLogRounds(atoms, params))
+    return halvingDoubling;
   PrimitiveStep recursiveDoubling = singleAxisStep(
       PrimitiveKind::AllReduce, FootprintAlgorithm::RecursiveDoubling, atoms,
       payload, payload, 1.0 * payload * k, k, params);
@@ -188,15 +311,24 @@ PrimitiveStep allToAllFootprint(const std::vector<StepAtom> &atoms,
   PrimitiveStep pairwise = singleAxisStep(
       PrimitiveKind::AllToAll, FootprintAlgorithm::PairwiseExchange, atoms,
       payload, payload, 1.0 * payload * (n - 1) / n, n - 1, params);
+  if (!offersLogRounds(atoms, params))
+    return pairwise;
   PrimitiveStep bruck =
       singleAxisStep(PrimitiveKind::AllToAll, FootprintAlgorithm::Bruck, atoms,
                      payload, payload, 0.5 * payload * k, k, params);
   return cheaper(pairwise, bruck);
 }
 
-PrimitiveStep permuteFootprint(const std::vector<StepAtom> &atoms,
-                               const std::vector<double> &changeFraction,
-                               int64_t payload, const MeshCostParams &params) {
+namespace {
+
+// permuteFootprint's step, with each atom's volume scaled by gamma[i] and its
+// axis's round latency paid hops[i] times (the most of the axis's crossing
+// atoms).
+PrimitiveStep scaledPermute(const std::vector<StepAtom> &atoms,
+                            const std::vector<double> &changeFraction,
+                            const std::vector<double> &gamma,
+                            const std::vector<int64_t> &hops, int64_t payload,
+                            const MeshCostParams &params) {
   assert(changeFraction.size() == atoms.size());
   PrimitiveStep step;
   step.kind = PrimitiveKind::Permute;
@@ -206,24 +338,29 @@ PrimitiveStep permuteFootprint(const std::vector<StepAtom> &atoms,
   step.payloadOut = payload;
   step.volume.assign(params.numAxes(), 0.0);
   // N5: the round latency of an axis is paid once however many atoms of the
-  // step lie on it, and only by axes a message actually crosses.
-  std::vector<bool> crossed(params.numAxes(), false);
+  // step lie on it, and only by axes a message actually crosses. axisHops is
+  // the hops each axis's round crosses, zero for an axis no message crosses.
+  std::vector<int64_t> axisHops(params.numAxes(), 0);
   for (size_t i = 0; i < atoms.size(); ++i) {
     assert(atoms[i].axis < params.numAxes() && "atom outside the mesh");
     // A device whose digit changes sends its whole payload; the step ends
     // when the slowest such device finishes, so V is the full payload
     // whenever any device on the axis moves. changeFraction only says how
     // many devices move, which is average load, not per-port bytes (N3).
-    double v = changeFraction[i] > 0 ? static_cast<double>(payload) : 0.0;
-    step.volume[atoms[i].axis] = std::max(step.volume[atoms[i].axis], v);
-    crossed[atoms[i].axis] = crossed[atoms[i].axis] || v > 0;
+    double v =
+        changeFraction[i] > 0 ? static_cast<double>(payload) * gamma[i] : 0.0;
+    if (v == 0)
+      continue;
+    size_t axis = atoms[i].axis;
+    step.volume[axis] = std::max(step.volume[axis], v);
+    axisHops[axis] = std::max(axisHops[axis], hops[i]);
   }
   int64_t roundLatencySum = 0;
   bool moves = false;
   for (size_t a = 0; a < params.numAxes(); ++a)
-    if (crossed[a]) {
+    if (axisHops[a] > 0) {
       moves = true;
-      roundLatencySum += params.roundLatency[a];
+      roundLatencySum += params.roundLatency[a] * axisHops[a];
     }
   // minimumMovePrice (KernelCostQuery.h) assumes every data-moving step pays
   // this launch.
@@ -232,7 +369,36 @@ PrimitiveStep permuteFootprint(const std::vector<StepAtom> &atoms,
   return step;
 }
 
+} // namespace
+
+PrimitiveStep permuteFootprint(const std::vector<StepAtom> &atoms,
+                               const std::vector<double> &changeFraction,
+                               int64_t payload, const MeshCostParams &params) {
+  return scaledPermute(atoms, changeFraction,
+                       std::vector<double>(atoms.size(), 1.0),
+                       std::vector<int64_t>(atoms.size(), 1), payload, params);
+}
+
 double permuteSwapChangeFraction(uint64_t e) { return 1.0 - 1.0 / e; }
+
+PrimitiveStep swapFootprint(const std::vector<StepAtom> &atoms, int64_t payload,
+                            const MeshCostParams &params) {
+  std::vector<double> changeFraction, gamma;
+  std::vector<int64_t> hops;
+  for (const StepAtom &atom : atoms) {
+    changeFraction.push_back(permuteSwapChangeFraction(atom.extent));
+    if (atom.extent != 2 || isSwitch(atom.axis, params)) {
+      gamma.push_back(1.0);
+      hops.push_back(1);
+      continue;
+    }
+    // A pair swap is the relay of a group of 2 (R3's swap row).
+    RingFactors factors = relayFactors(ringGroupOf({atom}, params));
+    gamma.push_back(factors.gamma);
+    hops.push_back(static_cast<int64_t>(factors.hops));
+  }
+  return scaledPermute(atoms, changeFraction, gamma, hops, payload, params);
+}
 
 PrimitiveStep localSliceFootprint(const std::vector<StepAtom> &atoms,
                                   int64_t payloadIn, int64_t payloadOut,

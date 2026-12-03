@@ -136,8 +136,10 @@ struct Machine {
 // the same mesh, a one-device mesh included.
 Link medianLink(const MeshCostParams &params);
 
-// `params` with every physical axis at medianLink(params), its round latency
-// rounded to whole nanoseconds. Launch latency and extents are kept.
+// `params` with every physical axis a switch at medianLink(params), its round
+// latency rounded to whole nanoseconds. Launch latency and extents are kept.
+// The switch keeps the median stack free of binding: a ring's price depends
+// on which of its digits a group is bound to.
 MeshCostParams atMedianLink(const MeshCostParams &params);
 
 } // namespace mlir::enzyme::distributed::lns
