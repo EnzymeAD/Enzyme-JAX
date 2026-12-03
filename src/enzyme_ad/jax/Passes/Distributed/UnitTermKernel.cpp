@@ -276,7 +276,7 @@ ScratchTermKernel buildScratchTermChunk(PhysicalMeshOp chunkMesh,
   UnitTerm split = term;
   SmallVector<uint64_t> extents(term.digitExtents);
   if (count != chunk.extent) {
-    // The rest follows the major part in its dimension, as splitChunkDigits
+    // The rest follows the major part in its dimension, as takeChunkDigits
     // places it.
     size_t rest = extents.size();
     extents[*digit] = count;

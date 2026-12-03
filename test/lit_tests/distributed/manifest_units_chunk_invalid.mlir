@@ -83,7 +83,7 @@ module {
 
 // -----
 
-// negative_extents: the chunk count doesn't divide the digit's extent.
+// negative_extents: the chunk digits from the place don't reach the count.
 module {
   distributed.PhysicalMesh @mesh2 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
   func.func @negative_extents(%x: tensor<1x1xf32>) -> tensor<1x1xf32> {
@@ -95,7 +95,7 @@ module {
     %l1 = distributed.DeviceLocalAxis 8 : <8>
     %g1 = axis.factor %l1 : !distributed.device_local_axis<8><8, 1>
     %s1 = axis.product (%g1 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
-  // expected-error@+1 {{'distributed.chunk': digit 0 of dimension 1 of the first output has extent 8, which the chunk count 6 doesn't divide}}
+  // expected-error@+1 {{'distributed.chunk': digit 0 of dimension 1 of the first output doesn't start 6 chunks: a digit of extent 8 doesn't fit 6 chunks}}
     %y = distributed.DistributedKernel (%x : tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
       -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
       axes (%s0 : !axis.factor_group<4>, %s1 : !axis.factor_group<8>) {
@@ -148,7 +148,7 @@ module {
     %l1 = distributed.DeviceLocalAxis 2 : <2>
     %g1 = axis.factor %l1 : !distributed.device_local_axis<2><2, 1>
     %s1 = axis.product (%g1 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
-  // expected-error@+1 {{'distributed.chunk': the kernel isn't an independent chunk along the digit: the digit is the dimension's remainder, which no slot of the kernel holds}}
+  // expected-error@+1 {{'distributed.chunk': the kernel isn't an independent chunk along the digit: a chunk digit is the dimension's remainder, which no slot of the kernel holds}}
     %y = distributed.DistributedKernel (%x : tensor<1x4xf32>) <[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
       -> (tensor<1x4xf32>) <[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
       axes (%s0 : !axis.factor_group<4>, %s1 : !axis.factor_group<2>) {
@@ -276,7 +276,7 @@ module @negative_edge_moved {
   %global = stablehlo.constant dense<1.0> : tensor<4x4xf32>
   %in = distributed.CastGlobalToLocal %global axes (%held : !axis.factor_group<2>, %none : !axis.factor_group<1>) : tensor<4x4xf32> -> tensor<2x4xf32>
   %h = distributed.Collective %in : tensor<2x4xf32> on %held : <2> to tensor<4x4xf32> on %none : <1> reduces () maps %map : !axis.map
-  // expected-error@+1 {{'distributed.chunk': the input doesn't hold the digit unheld at the same place, so the collective moves it}}
+  // expected-error@+1 {{'distributed.chunk': the input doesn't hold every chunk digit unheld at the same place, so the collective moves it}}
   %out = distributed.Await %h {distributed.chunk = {run = 0, dimension = 0, digit = 0, extents = array<i64: 2>, stage = 0, position = 0}} : <tensor<4x4xf32>> -> tensor<4x4xf32>
   %result = distributed.CastLocalToGlobal %out axes (%none : !axis.factor_group<1>, %none : !axis.factor_group<1>) : tensor<4x4xf32> -> tensor<4x4xf32>
 }
@@ -371,7 +371,7 @@ module {
     %l2 = distributed.DeviceLocalAxis 4 : <4>
     %g2 = axis.factor %l2 : !distributed.device_local_axis<4><4, 1>
     %s2 = axis.product (%g2 : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>)
-  // expected-error@+1 {{'distributed.chunk': the kernel isn't an independent chunk along the digit: the kernel's term doesn't output the digit}}
+  // expected-error@+1 {{'distributed.chunk': the kernel isn't an independent chunk along the digit: the kernel's term doesn't output every chunk digit}}
     %y = distributed.DistributedKernel (%x : tensor<1x1xcomplex<f32>>) <[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
       -> (tensor<1x1xcomplex<f32>>) <[<dim_partitioning_axes = [[0], [2]] : unreduced_axes = []>]>
       axes (%s0 : !axis.factor_group<8>, %s1 : !axis.factor_group<4>, %s2 : !axis.factor_group<4>) {
@@ -521,7 +521,7 @@ func.func @negative_unit_relayout_moved(%x: tensor<1x1xcomplex<f32>>) -> tensor<
   %l6 = distributed.DeviceLocalAxis 4 : <4>
   %f6 = axis.factor %l6 : !distributed.device_local_axis<4><4, 1>
   %s5 = axis.product (%f6 : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>)
-  // expected-error@+1 {{'distributed.chunk': term 2: the `relayout` term isn't an independent chunk along the digit: the input doesn't hold the digit unheld at the same place, so the collective moves it}}
+  // expected-error@+1 {{'distributed.chunk': term 2: the `relayout` term isn't an independent chunk along the digit: the input doesn't hold every chunk digit unheld at the same place, so the collective moves it}}
   %y = distributed.DistributedKernel (%x : tensor<1x1xcomplex<f32>>) <[<dim_partitioning_axes = [[0], [1, 2, 3]] : unreduced_axes = []>]>
     -> (tensor<1x1xcomplex<f32>>) <[<dim_partitioning_axes = [[0], [4, 5]] : unreduced_axes = []>]>
     axes (%s0 : !axis.factor_group<4>, %s1 : !axis.factor_group<2>, %s2 : !axis.factor_group<2>, %s3 : !axis.factor_group<2>, %s4 : !axis.factor_group<2>, %s5 : !axis.factor_group<4>) {

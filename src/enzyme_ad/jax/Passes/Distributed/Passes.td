@@ -225,7 +225,7 @@ def ConvertMainToDistributedFunctionPass
            "it meets at an edge, instead of making the tensor's whole class "
            "local, so the tensor stays sharded and materialization gathers "
            "it at the edge. Without it, an op digit that must stay whole (a "
-           "gather's indexed table dimension, an rng_bit_generator's output) "
+           "scatter's indexed table dimension, an rng_bit_generator's output) "
            "localizes every dimension it meets. Records "
            "distributed.local_edge_breaks on the module for the later axis "
            "analyses, like derive-operators">,
@@ -648,10 +648,11 @@ def PerDeviceLoweringPass
       with a position-dependent or multi-factor dimension that holds a mesh
       digit, or an op with no sharding rule;
     - a base-case op (a strided one, a non-splat constant or reshape that holds
-      a mesh digit, or an iota held along its own dimension) that is nested in
-      a region (a contiguous reshape may be), or whose result declares an
-      unreduced axis that no operand declares: a base case carries a partial
-      value through but doesn't create one;
+      a mesh digit, an iota held along its own dimension, or a gather reducing
+      over a held dimension) that is nested in a region (a contiguous reshape
+      may be), or whose result declares an unreduced axis that no operand
+      declares: a base case carries a partial value through but doesn't create
+      one, except a gather over the mesh axes it reduces over;
     - an op of a term kernel that declares unreduced axes;
     - a value declared differently, with either declaration strided, by its
       producer and its consumer (a body op, the kernel's results, or a cast,
@@ -665,20 +666,21 @@ def PerDeviceLoweringPass
     - a collective that can't be read from its anchors;
     - a collective reducing over a physical mesh digit, which this pass does
       not lower;
-    - a base-case operator (dft, or a reshape that holds a mesh digit) whose
-      assignment its base case does not admit.
+    - a base-case operator (dft, a reshape that holds a mesh digit, or a
+      gather) whose assignment its base case does not admit.
 
     Phase 0 classifies each kernel body op:
     - a strided op that is relabel-invariant (see the classification in
       PerDeviceLowering.cpp) is left to Shardy, which lowers each dimension
       over its physical factors;
     - an op with a registered base case (dft), a reshape or non-splat constant
-      that holds a mesh digit, and an iota held along its own dimension are
-      lowered by that base case;
+      that holds a mesh digit, an iota held along its own dimension, and a
+      gather whose result is partial (it holds a collapsed dimension, or
+      declares unreduced axes) are lowered by that base case;
     - a contiguous reshape nested in a region is left to Shardy once its base
       case admits it;
-    - splat constants and iotas held only along other dimensions stay with
-      Shardy.
+    - splat constants, iotas held only along other dimensions and gathers
+      with full results stay with Shardy.
 
     Failures inside phase 1's builders (Shardy lowering of a kernel body, a
     base case's lowering, a relayout whose layouts share no atoms) are not
@@ -1191,7 +1193,7 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"dumpKernelModulesTo", "dump-kernel-modules-to", "std::string", "\"\"", "If non-empty, write each kernel the search lowers to price it, as a standalone module of its per-device body, under this directory. A kernel already priced for another plan is not lowered again, so it is written once. Useful for measuring how many distinct kernel shapes a real search actually visits. Default: \"\"">,
     Option<"dumpBest", "dump-best", "bool", "false", "Print the lowered IR of the best search candidate, with its rollout time and sum of part prices, for debugging. Default: false">,
     Option<"disableVerifier", "disable-verifier", "bool", "true", "Disable the MLIR verifier when binding decisions onto, and running the internal lowering pipeline on, candidate clones (dump-best and check-parts), for runtime reasons. Default: true">,
-    Option<"logProgress", "log-progress", "bool", "false", "Log one line of the search's counters once it ends, then its convergence trace: a line per change of the best plan (the start plan, a move's child or a restart plan) with the time the search ranks it by, its overflow under a capacity or memory-check, its relative gain over the previous best when both are feasible with equal overflow, and the moves, rollouts, plans and restarts until then. When finalists are judged, a last finish line gives the answer as judged: it may repeat the last best's uid and carries the whole budget's effort, so a reader of the effort at the last improvement skips it. Whenever a logging root is set, whether or not log-progress is, Main/info.json holds the same trace as lns.best_trace, whose entries also give the CPU and elapsed seconds, the keys the sparse archives hold under unit-plans=sparse and the peak resident memory where the platform reports it, and the best plan of each episode between restarts as lns.episodes. Default: false">,
+    Option<"logProgress", "log-progress", "bool", "false", "Log one line of the search's counters once it ends, then its convergence trace: a line per change of the best plan (the start plan, a move's child or a restart plan) with the time the search ranks it by, its overflow under a capacity or memory-check, whether it is significant to early-stop, its relative gain over the previous best when both are feasible with equal overflow, and the moves, rollouts, plans and restarts until then. When finalists are judged, a last finish line gives the answer as judged: it may repeat the last best's uid and carries the whole budget's effort, so a reader of the effort at the last improvement skips it. Whenever a logging root is set, whether or not log-progress is, Main/info.json holds the same trace as lns.best_trace, whose entries also give the CPU and elapsed seconds, the keys the sparse archives hold under unit-plans=sparse and the peak resident memory where the platform reports it, and the best plan of each episode between restarts as lns.episodes. Default: false">,
     Option<"memoryCapacity", "memory-capacity", "uint64_t", "0", "Bytes one device holds, in place of the physical mesh's device_memory_capacity; 0 keeps the mesh's. Under a capacity each plan's record carries its overflow: the bytes past the capacity at the fullest point of its memory account (main's arguments throughout, each kernel's results until their last reader, the output of each edge that moves data from the first point after the edge to its last use), and plans that overflow less rank first, then by time. log-progress then logs a memory line, and Main/info.json gains lns.memory. Default: 0">,
     Option<"rolloutOrder", "rollout-order", "std::string", "\"list\"", "The order a plan's events are rolled out in. list: as the program lists them. greedy: their greedy schedule (LnsSchedule.h): a kernel waiting on communication lets a ready kernel among the next 16 run first, a collective chain with slack is held while a more urgent chain needs its links, and holds that delay the device are shortened over up to four model passes, the fastest kept. The walk still rates bindings by the model of their list order, and only the bindings rolled out are scheduled. greedy-walk: as greedy, and the walk rates bindings by the model of their schedule. Under a memory capacity, kernels are moved only within the memory account's budget. A call instance's kernels are not moved across its border. Chunk runs are planned on the scheduled events, and no held chain is chunked; their split and join bytes are still checked against the memory account's points in program order. Main/info.json's lns.schedule counts what the schedules did, with lns.cpu_seconds.schedule. Default: list">,
     Option<"scheduleWinner", "schedule-winner", "bool", "true", "Write the answer's greedy schedule into its IR, whatever rollout-order is: each function body's kernels in the schedule's order, each collective as early as its operands allow, and a collective the schedule held after the kernel it is issued after. A callee called more than once takes its first call's order, or keeps its own when its calls hold collectives differently. Under rollout-order=list, an answer whose chunk runs are written keeps list order, the order its runs were planned in. Default: true">,
@@ -1210,6 +1212,12 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"searchMoves", "search-moves", "unsigned", "5000", "The cap on moves (one destroy and one repair each), since a search circling among plans met before spends no rollouts. Untuned. Default: 5000">,
     Option<"destroyFraction", "destroy-fraction", "double", "0.3", "A move unshards between 1 and this share of the current plan's sharded digits. In (0, 1]. Untuned. Default: 0.3">,
     Option<"patience", "patience", "unsigned", "30", "Moves without a new best before the search restarts from a random plan. Untuned. Default: 30">,
+    Option<"earlyStop", "early-stop", "std::string", "\"on\"", "Whether the search ends before its budget once its significant bests stop arriving. A new best is significant when its time falls by at least early-stop-epsilon, relatively, from the last significant best's, or its feasibility or overflow differs; the start plan is. With t the rollouts spent when the last significant best was found, the search stops once the rollouts since reach max(early-stop-min-stall, early-stop-factor x t) and at least early-stop-restarts restarts have begun since. Since a move whose child was met before, or was screened (memory-screen), spends no rollout, it also stops once the moves since its last rollout reach early-stop-idle-moves and at least early-stop-restarts restarts have begun since that rollout. Every new best is still kept as the answer. on: the search stops at the first of the two. off: it runs its whole budget. check: it runs its whole budget, and records where and by which rule it would have stopped and what it found after. Under on and check, log-progress logs the stop and Main/info.json's lns.early_stop gives it, with the rules' parameters. Default: on">,
+    Option<"earlyStopEpsilon", "early-stop-epsilon", "double", "0.005", "The least relative fall in time from the last significant best that makes a new best significant (early-stop). In [0, 1). Untuned. Default: 0.005">,
+    Option<"earlyStopRestarts", "early-stop-restarts", "unsigned", "2", "The restarts that must begin after the last significant best, or for early-stop-idle-moves after the last rollout, before the search stops early (early-stop). Untuned. Default: 2">,
+    Option<"earlyStopMinStall", "early-stop-min-stall", "int64_t", "-1", "The least rollouts since the last significant best before the search stops early (early-stop); below 0, twice patience. Untuned. Default: -1">,
+    Option<"earlyStopFactor", "early-stop-factor", "double", "1", "The rollouts since the last significant best must also reach this multiple of the rollouts spent when it was found before the search stops early (early-stop). Finite and non-negative. Untuned. Default: 1">,
+    Option<"earlyStopIdleMoves", "early-stop-idle-moves", "int64_t", "-1", "The least moves since the last rollout before the search stops early for having rolled out no plan (early-stop); below 0, twice patience. Untuned. Default: -1">,
     Option<"lnsDestroys", "lns-destroys", "std::string", "\"random,blamed,opportunity,color-group,operator-neighborhood\"", "The destroys a move draws among, uniformly, as a comma list. random: a uniform sample of the current plan's sharded digits. blamed: a sample biased toward digits of low net score: the compute a digit saves on the critical path less the delay its communication causes critical kernels; an infeasible current plan, which has no scores, gets random's sample. opportunity: for an unsharded digit with no legal group, the members of one group of its prime that conflict with it (the group whose conflicting members' net scores sum least), removed so that the repair first places the digit there; the digit is drawn biased toward high estimated gain less the net scores given up; it is available only when some digit is blocked with such a group, and an infeasible current plan gets random's sample; its opportunity costs count in Main/info.json's lns.estimates. color-group: every digit of a uniformly drawn group. operator-neighborhood: every sharded digit a uniformly drawn kernel's slots read. fix: a Kempe exchange between two groups of one prime that the critical-path model expects to gain from under the inherited binding, taken apart so that the repair first places each moved digit where the exchange sends it; it is available only when some exchange gains more than 1e-9 of the current plan's model time, and its exchanges are ranked only when it is drawn. An unavailable draw is counted (lns.destroys.<kind>.unavailable) and another destroy drawn, spending no move. An unknown, empty or repeated name is an error, and so is a list of destroys that can be unavailable (opportunity, fix) only. Main/info.json's lns.destroys counts each kind's uses. Default: every destroy but fix">,
     Option<"lnsRepairs", "lns-repairs", "std::string", "\"random,greedy,regret\"", "The repairs a move draws among, uniformly, as a comma list. random: a uniform number of uniformly drawn digits added at uniformly drawn legal groups. greedy: the digit and group of highest estimated gain, one at a time while it is positive, now and then (5%) the second best instead, when it also gains. regret: one at a time, among the digits whose best estimated gain is positive, the one whose best group gains most over its second best, into its best group. The estimates count kernel time saved on the current plan's critical steps and communication added on every step, each event timed alone; Main/info.json's lns.estimates counts the gains and cpu_seconds.estimates their CPU. An unknown, empty or repeated name is an error. Main/info.json's lns.repairs counts each kind's uses. Default: every repair">,
     Option<"searchSeed", "search-seed", "unsigned", "0", "Random seed of the search, so a run is reproducible from its command line. Default: 0">,
@@ -1612,7 +1620,11 @@ def PrintKernelCostsPass
     priced as one chunk along factor `f` (major-first) of its slot `s`, a
     device-local factor whose extent is the chunk count: lowered alone on a
     copy of the mesh with a chunk axis holding that factor (see ChunkAxis.h).
-    Its remark's slots are the chunk's, the factor a mesh digit.
+    Its remark's slots are the chunk's, the factor a mesh digit. With
+    `extents = array<i64: ...>` as well, the chunk count is their product,
+    and the chunk takes the digits that count reaches on output 0's tile from
+    factor `f` on, each whole but the last (chunkDigitsFrom), each a slot
+    factor: the chunk axis is cut into one mesh digit per digit taken.
   }];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
@@ -1690,9 +1702,12 @@ def LowerGrammarTermPass
     `distributed.communication` summary (checkCommunicationIds).
 
     A term also carrying `distributed.term_chunk` (see parseChunk) is lowered
-    as one chunk `j` of `k` along the digit the attribute names on each
-    tensor, which must be independent (termChunkRejection): on a copy of the
-    mesh with a chunk axis holding that digit (see ChunkAxis.h), the
+    as one chunk `j` of `k`, the product of the attribute's `extents`, along
+    the digits `k` reaches from the major end the attribute names on each
+    tensor (chunkDigitsFrom), along each of which the term must be
+    independent (termChunkRejection). Only the product of `extents` is read:
+    the tile fixes the cut. The chunk is lowered on a copy of the mesh with a
+    chunk axis cut into one mesh digit per digit taken (see ChunkAxis.h), the
     per-device program reading the partition id `id·k + j`. `@main` then
     takes and returns chunk `j`'s tensors, and a mesh the lowering's
     collectives still name is the chunk mesh. `print-parts`, `check-parts`
@@ -1925,7 +1940,7 @@ def PrintPlanDigitsPass
     with its own, itself included. On the physical mesh, one remark:
 
       mesh digits
-        mesh digit <m>: physical axis <a> stride <s> prime <q> link class <c> term mesh index <t>
+        mesh digit <m>: physical axis <a> stride <s> prime <q> swap class <c> term mesh index <t>
 
     where the term mesh index is the digit's index in refineToPrimeMesh's
     mesh, which also holds a digit for each extent-1 physical axis.

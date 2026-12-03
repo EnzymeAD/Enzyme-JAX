@@ -69,6 +69,21 @@
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="pressure-band-share=1.5" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=PRESSURE_BAND_SHARE
 // PRESSURE_BAND_SHARE: error: distributed-search-strategies: pressure-band-share must be in [0, 1], got 1.5
 
+// An unknown early-stop mode, an epsilon outside [0, 1), a negative or
+// non-finite factor, and a min stall or idle moves past an unsigned count.
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="early-stop=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_EARLY_STOP
+// UNKNOWN_EARLY_STOP: error: distributed-search-strategies: unknown early-stop 'sometimes' (known: on, off, check)
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="early-stop-epsilon=1" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EARLY_STOP_EPSILON
+// EARLY_STOP_EPSILON: error: distributed-search-strategies: early-stop-epsilon must be in [0, 1), got 1
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="early-stop-factor=-1" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EARLY_STOP_FACTOR
+// EARLY_STOP_FACTOR: error: distributed-search-strategies: early-stop-factor must be finite and non-negative, got -1
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="early-stop-factor=inf" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EARLY_STOP_FACTOR_INFINITE
+// EARLY_STOP_FACTOR_INFINITE: error: distributed-search-strategies: early-stop-factor must be finite and non-negative, got inf
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="early-stop-min-stall=4294967296" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EARLY_STOP_MIN_STALL
+// EARLY_STOP_MIN_STALL: error: distributed-search-strategies: early-stop-min-stall must be at most 4294967295, got 4294967296
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="early-stop-idle-moves=4294967296" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EARLY_STOP_IDLE_MOVES
+// EARLY_STOP_IDLE_MOVES: error: distributed-search-strategies: early-stop-idle-moves must be at most 4294967295, got 4294967296
+
 // A forced pricing fault names a known check, and a known phase after '@'.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=sparse force-pricing-fault=cost" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_FORCED_CHECK
 // UNKNOWN_FORCED_CHECK: error: distributed-search-strategies: unknown force-pricing-fault 'cost' (known: atom-key, sparse-reprice, each optionally followed by @start, @candidate or @estimate)

@@ -8,13 +8,13 @@
 // with the counters, never their values.
 
 // RUN: rm -rf %t.dir && mkdir -p %t.dir
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e12, device_mem_bandwidth = 1.0e12}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=tracemod" --verify-each --distributed-search-strategies="search-rollouts=40 patience=0 search-seed=1 log-progress=true" %s -o %t.out 2> %t.stderr
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e12, device_mem_bandwidth = 1.0e12}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=tracemod" --verify-each --distributed-search-strategies="search-rollouts=40 patience=0 search-seed=1 early-stop=off log-progress=true" %s -o %t.out 2> %t.stderr
 // RUN: FileCheck %s --check-prefix=LINES < %t.stderr
 // RUN: cat %t.dir/tracemod-*/Main/info.json | FileCheck %s --check-prefix=JSON
 
 // The first best is the start plan, met before any move, restart or other
-// plan, with no gain.
-// LINES: distributed-search-strategies: lns best 1: start, uid {{[0-9]+}}, time {{[-+.e0-9]+}} ns, after 0 moves, {{[1-9][0-9]*}} rollouts, 1 plans, 0 restarts
+// plan, with no gain. It is significant to the early stop.
+// LINES: distributed-search-strategies: lns best 1: start, uid {{[0-9]+}}, time {{[-+.e0-9]+}} ns, significant, after 0 moves, {{[1-9][0-9]*}} rollouts, 1 plans, 0 restarts
 
 // The last best is the answer: its uid is the winner's on the output module.
 // RUN: test "$(sed -n 's/.* lns best [0-9]*: [a-z]*, uid \([0-9]*\),.*/\1/p' %t.stderr | tail -n 1)" = "$(sed -n 's/.*distributed.logging_candidate_uid = \([0-9]*\) : i64.*/\1/p' %t.out)"
@@ -36,10 +36,10 @@
 // CPU and elapsed seconds and, under the default unit-plans=sparse, the keys
 // the sparse archives hold.
 // RUN: test $(grep -o '"source":' %t.dir/tracemod-*/Main/info.json | wc -l) -eq $(grep -c ' lns best ' %t.stderr)
-// JSON: "best_trace":[{"answers":{{[0-9]+}},"cpu_seconds":{{[-+.e0-9]+}},"elapsed_seconds":{{[-+.e0-9]+}},"gain":null,"moves":0,"peak_resident_bytes":{{[0-9]+|null}},"plans":1,"restarts":0,"rollouts":{{[1-9][0-9]*}},"source":"start","time":{{[-+.e0-9]+}},"uid":{{[0-9]+}}}
+// JSON: "best_trace":[{"answers":{{[0-9]+}},"cpu_seconds":{{[-+.e0-9]+}},"elapsed_seconds":{{[-+.e0-9]+}},"gain":null,"moves":0,"peak_resident_bytes":{{[0-9]+|null}},"plans":1,"restarts":0,"rollouts":{{[1-9][0-9]*}},"significant":true,"source":"start","time":{{[-+.e0-9]+}},"uid":{{[0-9]+}}}
 
 // Every restart ends an episode, and the last episode, alone, ends at the
-// budget.
+// budget (the early stop is off).
 // RUN: test $(grep -o '"ended_by":"restart"' %t.dir/tracemod-*/Main/info.json | wc -l) -eq $(sed -n 's/.* lns: .*, \([0-9]*\) restarts,.*/\1/p' %t.stderr)
 // RUN: grep -q '"ended_by":"budget","moves":[0-9]*,"rollouts":[0-9]*,"time":[-+.e0-9]*,"uid":[0-9]*}\],' %t.dir/tracemod-*/Main/info.json
 // RUN: test $(grep -o '"ended_by":"budget"' %t.dir/tracemod-*/Main/info.json | wc -l) -eq 1
@@ -65,7 +65,7 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e12, device_mem_bandwidth = 1.0e12}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.capacity module-name=capacitymod" --verify-each --distributed-search-strategies="search-rollouts=10 memory-capacity=1000000000 log-progress=true" %s -o /dev/null 2> %t.capacity.stderr
 // RUN: FileCheck %s --check-prefix=CAPACITY < %t.capacity.stderr
 // RUN: cat %t.capacity/capacitymod-*/Main/info.json | FileCheck %s --check-prefix=CAPACITY_JSON
-// CAPACITY: distributed-search-strategies: lns best 1: start, uid {{[0-9]+}}, time {{[-+.e0-9]+}} ns, overflow 0 B, after 0 moves,
+// CAPACITY: distributed-search-strategies: lns best 1: start, uid {{[0-9]+}}, time {{[-+.e0-9]+}} ns, overflow 0 B, significant, after 0 moves,
 // CAPACITY_JSON: "best_trace":[{"answers":{{[0-9]+}},"cpu_seconds":{{[-+.e0-9]+}},"elapsed_seconds":{{[-+.e0-9]+}},"gain":null,"moves":0,"overflow":0,
 // CAPACITY_JSON-SAME: "episodes":[{"ended_by":"{{restart|budget}}","moves":{{[0-9]+}},"overflow":0,
 

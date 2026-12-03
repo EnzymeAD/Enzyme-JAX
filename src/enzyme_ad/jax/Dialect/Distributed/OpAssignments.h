@@ -81,6 +81,19 @@ bool isInterleaved(const SlotFactors &factors);
 // physical factor of extent above 1.
 bool holdsDigit(const SlotFactors &factors);
 
+// The slots that `op`, a body op of a kernel with slots `slots`, reduces over
+// a mesh digit of: slots holding a mesh digit that some operand dimension
+// lists and no result dimension lists. This is how the search leaves a held
+// reduction (Shardy's computeReductionAxes reads it the same way). A missing
+// sharding attribute counts as listing nothing.
+SmallVector<int64_t> getReducedSlots(Operation *op,
+                                     ArrayRef<SlotFactors> slots);
+
+// Whether the results of `op`, a body op of a kernel with slots `slots`, are
+// partial: a result declares an unreduced axis, or the op reduces over a slot
+// (getReducedSlots).
+bool hasPartialResults(Operation *op, ArrayRef<SlotFactors> slots);
+
 // Re-lays out a global tensor between its declared view and its physical-major
 // view, in which each dimension lists its physical factors before its
 // device-local ones, each group keeping its relative order. `toPhysicalMajor`
@@ -165,15 +178,17 @@ meshFromKernel(DistributedKernelOp kernel,
                SlotResolver resolve = readSlotFactors,
                PhysicalMeshOp programMesh = PhysicalMeshOp());
 
-// `reading` with the device-local factor `factor` of slot `slot` held by the
-// chunk axis of `chunkMesh` instead: the reading a chunk of the kernel is
-// lowered at (see ChunkAxis.h). `chunkMesh` is withChunkAxis of the reading's
-// mesh at a chunk count that divides the factor's extent. A count below the
-// extent holds the factor's major part on the chunk axis and keeps the rest
-// device-local, as the next factor of the slot. The result's mesh basis is cut
-// on the copy, so its mesh digits are the copy's, the chunk digit last.
-KernelReading readingOnChunkAxis(const KernelReading &reading, size_t slot,
-                                 size_t factor, PhysicalMeshOp chunkMesh);
+// `reading` with the device-local factors `factors` held by the chunk axis of
+// `chunkMesh` instead: the reading a chunk of the kernel is lowered at (see
+// ChunkAxis.h). `chunkMesh` is withChunkAxis of the reading's mesh at a chunk
+// count the factors reach in order (takeChunkExtents): each whole but the
+// last, which may give only its major part, the rest staying device-local as
+// the next factor of its slot. The factors cut the chunk axis major-first. The
+// result's mesh basis is cut on the copy, so its mesh digits are the copy's,
+// the chunk axis's last.
+KernelReading readingOnChunkAxis(const KernelReading &reading,
+                                 ArrayRef<KernelSlotFactor> factors,
+                                 PhysicalMeshOp chunkMesh);
 
 // The assignment of `op`, the kernel of `reading` or an op in its body.
 // - The kernel itself: inputs are its arguments and outputs its yielded values,

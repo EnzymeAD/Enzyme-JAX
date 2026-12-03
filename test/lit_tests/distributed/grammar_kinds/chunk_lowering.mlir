@@ -51,7 +51,7 @@ func.func @dft_batch(%arg: !distributed.tensor<complex<f32>>) -> !distributed.te
       digits = [array<i64: 0, 1, 2>, array<i64: 1, 1, 2>],
       inputs = [{dims = [array<i64: 2, 2>, array<i64: 8>], layout = [array<i64: 0, 0>, array<i64>]}],
       outputs = [{dims = [array<i64: 2, 2>, array<i64: 8>], layout = [array<i64: 0, 0>, array<i64>]}]},
-      distributed.term_chunk = {extent = 2, index = 1, inputs = [array<i64: 0, 1>], outputs = [array<i64: 0, 1>]}}
+      distributed.term_chunk = {extents = array<i64: 2>, index = 1, inputs = [array<i64: 0, 1>], outputs = [array<i64: 0, 1>]}}
       : (!distributed.tensor<complex<f32>>) -> !distributed.term_output
   %y = distributed.Tensor of %t axes(%fi : !f4, %fk : !f8) : !distributed.tensor<complex<f32>>
   return %y : !distributed.tensor<complex<f32>>
@@ -99,7 +99,7 @@ func.func @twiddle_dimension_offset(%arg: !distributed.tensor<complex<f32>>) -> 
       digits = [array<i64: 0, 1, 2>, array<i64: 1, 1, 2>],
       inputs = [{dims = [array<i64: 2, 2>, array<i64: 8>], layout = [array<i64: 0, 0>, array<i64>]}],
       outputs = [{dims = [array<i64: 2, 2>, array<i64: 8>], layout = [array<i64: 0, 0>, array<i64>]}]},
-      distributed.term_chunk = {extent = 2, index = 1, inputs = [array<i64: 0, 1>], outputs = [array<i64: 0, 1>]}}
+      distributed.term_chunk = {extents = array<i64: 2>, index = 1, inputs = [array<i64: 0, 1>], outputs = [array<i64: 0, 1>]}}
       : (!distributed.tensor<complex<f32>>) -> !distributed.term_output
   %y = distributed.Tensor of %t axes(%fi : !f4, %fj : !f8) : !distributed.tensor<complex<f32>>
   return %y : !distributed.tensor<complex<f32>>
@@ -133,7 +133,7 @@ func.func @srt_swap_held_batch(%arg: !distributed.tensor<f32>) -> !distributed.t
       mesh = @physical_mesh, digits = [array<i64: 0, 1, 2>],
       inputs = [{dims = [array<i64: 2>, array<i64: 2, 2>], layout = [array<i64: 0, 0>]}],
       outputs = [{dims = [array<i64: 2>, array<i64: 2, 2>], layout = [array<i64: 0, 0>]}]},
-      distributed.term_chunk = {extent = 2, index = 0, inputs = [array<i64: 1, 0>], outputs = [array<i64: 1, 0>]}}
+      distributed.term_chunk = {extents = array<i64: 2>, index = 0, inputs = [array<i64: 1, 0>], outputs = [array<i64: 1, 0>]}}
       : (!distributed.tensor<f32>) -> !distributed.term_output
   %y = distributed.Tensor of %t axes(%f : !f2, %fc : !f4) : !distributed.tensor<f32>
   return %y : !distributed.tensor<f32>
@@ -170,7 +170,7 @@ func.func @relayout_carried_digit(%arg: !distributed.tensor<f32>) -> !distribute
       digits = [array<i64: 0, 1, 2>, array<i64: 1, 1, 2>],
       inputs = [{dims = [array<i64: 2, 2>, array<i64: 2, 4>], layout = [array<i64: 0, 0>, array<i64: 1, 0>]}],
       outputs = [{dims = [array<i64: 2, 2>, array<i64: 2, 4>], layout = [array<i64: 1, 0>, array<i64: 0, 0>]}]},
-      distributed.term_chunk = {extent = 2, index = 1, inputs = [array<i64: 0, 1>], outputs = [array<i64: 0, 1>]}}
+      distributed.term_chunk = {extents = array<i64: 2>, index = 1, inputs = [array<i64: 0, 1>], outputs = [array<i64: 0, 1>]}}
       : (!distributed.tensor<f32>) -> !distributed.term_output
   %y = distributed.Tensor of %t axes(%g0 : !axis.axis_factor<!distributed.logical_mesh_axis<4>, 4, 1>, %g1 : !axis.axis_factor<!distributed.logical_mesh_axis<8>, 8, 1>) : !distributed.tensor<f32>
   return %y : !distributed.tensor<f32>

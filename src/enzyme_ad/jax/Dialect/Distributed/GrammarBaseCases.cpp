@@ -231,6 +231,75 @@ void appendIndexParts(MLIRContext *context, const TensorAssignment &tensor,
   }
 }
 
+OwnedPosition buildOwnedPosition(LoweringContext &context,
+                                 const TensorAssignment &tensor,
+                                 int64_t dimension, Value global) {
+  OpBuilder &builder = context.builder;
+  Location loc = context.loc;
+  auto type = cast<RankedTensorType>(global.getType());
+  Type elementType = type.getElementType();
+  auto splat = [&](int64_t value) -> Value {
+    return builder.create<stablehlo::ConstantOp>(
+        loc, DenseElementsAttr::get(
+                 type, builder.getIntegerAttr(elementType, value)));
+  };
+
+  ArrayRef<int64_t> extents = tensor.dims[dimension];
+  SmallVector<uint64_t> weights =
+      axis::digitStrides(SmallVector<uint64_t>(extents.begin(), extents.end()));
+  ArrayRef<DigitPlace> localPlaces = tensor.localOrder[dimension];
+  assert(llvm::equal(localPlaces, getNaturalLocalOrder(
+                                      tensor.dims, tensor.layout)[dimension]) &&
+         "the dimension's local digits are its own, in natural order");
+  SmallVector<uint64_t> localStrides =
+      axis::digitStrides(getDigitExtents(tensor, localPlaces));
+
+  Value owned, local;
+  size_t nextLocal = 0;
+  for (auto [digit, extent] : llvm::enumerate(extents)) {
+    // The digit's value; the major digit needs no remainder, since `global`
+    // is below the dimension's size.
+    Value value = global;
+    if (weights[digit] != 1) {
+      Value weight = splat(weights[digit]);
+      value = builder.create<stablehlo::DivOp>(loc, value, weight);
+    }
+    if (digit != 0) {
+      Value digitExtent = splat(extent);
+      value = builder.create<stablehlo::RemOp>(loc, value, digitExtent);
+    }
+    if (std::optional<size_t> meshDigit =
+            getHoldingMeshDigit(tensor, {dimension, (int64_t)digit})) {
+      Value coordinate = context.deviceCoordinates[*meshDigit];
+      if (elementType != builder.getI64Type())
+        coordinate = builder.create<stablehlo::ConvertOp>(
+            loc, RankedTensorType::get({}, elementType), coordinate);
+      coordinate = builder.create<stablehlo::BroadcastInDimOp>(
+          loc, type, coordinate, builder.getDenseI64ArrayAttr({}));
+      Value match = builder.create<stablehlo::CompareOp>(
+          loc, value, coordinate, stablehlo::ComparisonDirection::EQ);
+      owned =
+          owned
+              ? builder.create<stablehlo::AndOp>(loc, owned, match).getResult()
+              : match;
+      continue;
+    }
+    if (uint64_t stride = localStrides[nextLocal++]; stride != 1) {
+      Value localStride = splat(stride);
+      value = builder.create<stablehlo::MulOp>(loc, value, localStride);
+    }
+    local =
+        local ? builder.create<stablehlo::AddOp>(loc, local, value).getResult()
+              : value;
+  }
+  if (!local)
+    local = splat(0);
+  if (!owned)
+    owned = builder.create<stablehlo::ConstantOp>(
+        loc, DenseElementsAttr::get(type.clone(builder.getI1Type()), true));
+  return {owned, local};
+}
+
 // The element types of `op`'s inputs and outputs, per tensor position. A
 // GrammarTermOp's inputs are its tensor operands (its other operands are axes),
 // and its outputs are term_outputs; their element types are on the tensor

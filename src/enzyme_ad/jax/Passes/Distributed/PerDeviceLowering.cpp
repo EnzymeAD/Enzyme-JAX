@@ -581,15 +581,18 @@ SmallVector<int64_t> getUnreducedSlots(Operation *op, StringRef name) {
 
 // Records `op` as lowered by `entry`, at the assignment its shardings declare.
 // Reports an error and returns false if the entry doesn't admit the
-// assignment, or a result declares an unreduced axis that no operand does.
+// assignment, or a result declares an unreduced axis that no operand declares
+// (or, for an entry that creates partials, that the op doesn't reduce over).
 //
 // Outside a term kernel, the manual computation around the base case declares
 // the op's unreduced axes (wrapInManualComputation), so a base case may carry a
 // partial value through to its consumers, as an op Shardy lowers does. Like
 // Shardy, the lowering trusts these declarations: carrying a partial through is
-// right only for an op linear in that operand. A base case can't create a
-// partial, though: that needs every device but one along the axis to hold
-// zero, a leader mask that the base cases' `lower` doesn't build.
+// right only for an op linear in that operand. Most base cases can't create a
+// partial: that needs every device but one along the axis to contribute zero,
+// a mask their `lower` doesn't build. An entry with createsPartials builds it
+// for the axes it reduces over a mesh digit of (getReducedSlots); a
+// device-local digit has no other device to sum with.
 bool recordRewritten(Operation *op, const GrammarKindEntry *entry,
                      KernelPlan &plan) {
   FailureOr<TermAssignment> assignment =
@@ -597,12 +600,23 @@ bool recordRewritten(Operation *op, const GrammarKindEntry *entry,
   if (failed(assignment))
     return false;
   SmallVector<int64_t> carried = getUnreducedSlots(op, kArgumentShardings);
+  if (entry && entry->createsPartials)
+    llvm::append_range(carried, getReducedSlots(op, plan.reading.slots));
   for (int64_t slot : getUnreducedSlots(op, kOutputShardings))
     if (!llvm::is_contained(carried, slot)) {
-      op->emitError() << "this operator is lowered by its base case, which "
-                         "can carry a partial value through but can't create "
-                         "one: a result is unreduced over axis "
-                      << slot << ", which no operand is";
+      if (entry && entry->createsPartials)
+        op->emitError() << "this operator is lowered by its base case, which "
+                           "creates a partial value only over the axes it "
+                           "reduces over on the mesh: a result is unreduced "
+                           "over axis "
+                        << slot
+                        << ", which it doesn't reduce over on the mesh and no "
+                           "operand carries";
+      else
+        op->emitError() << "this operator is lowered by its base case, which "
+                           "can carry a partial value through but can't "
+                           "create one: a result is unreduced over axis "
+                        << slot << ", which no operand is";
       return false;
     }
   plan.rewritten.push_back({op, entry, std::move(*assignment)});
@@ -626,21 +640,25 @@ SmallVector<int64_t> getHeldResultDimensions(const OpShardings &shardings) {
 // lowers it:
 // - An ordinary registered kind (dft) lowers its op when it is strided or
 //   directly in the kernel's body.
-// - A lowering-only entry (reshape, non-splat constant, iota, dynamic_slice)
-//   lowers an op that holds a mesh digit, unless the entry says Shardy lowers
-//   its held dimensions correctly on any mesh. Shardy's own lowering of these
-//   ops checks no alignment (reshape), is right only on meshes numbered
-//   row-major (constant, iota), or keeps the global slice sizes
-//   (dynamic_slice).
-const GrammarKindEntry *
-selectBaseCase(Operation *op, const OpShardings &shardings, bool topLevel) {
+// - A lowering-only entry (reshape, non-splat constant, iota, dynamic_slice,
+//   gather) lowers an op that holds a mesh digit and either has partial results
+//   (hasPartialResults) or holds dimensions that the entry says Shardy doesn't
+//   lower correctly on every mesh. Shardy's own lowering of these ops checks no
+//   alignment (reshape), is right only on meshes numbered row-major (constant,
+//   iota, and the mask of a gather reducing over a held dimension), or keeps
+//   the global slice sizes (dynamic_slice). ChunkClasses' kernelChunkRejection
+//   makes the same choice, so that pricing a chunk matches its lowering.
+const GrammarKindEntry *selectBaseCase(Operation *op,
+                                       const OpShardings &shardings,
+                                       const KernelReading &reading,
+                                       bool topLevel) {
   if (const GrammarKindEntry *registered = getRegisteredBaseCase(op))
     return shardings.isStrided() || topLevel ? registered : nullptr;
   const GrammarKindEntry *entry =
       getGrammarRegistry(op->getContext()).lookupLoweringOnlyEntry(op);
   if (!entry || !shardings.holdsDigit())
     return nullptr;
-  if (!entry->needsBaseCase ||
+  if (!entry->needsBaseCase || hasPartialResults(op, reading.slots) ||
       entry->needsBaseCase(op, getHeldResultDimensions(shardings)))
     return entry;
   return nullptr;
@@ -665,9 +683,9 @@ bool readBodyOp(Operation *op, KernelPlan &plan, DeclarationCache &cache) {
 
   // A program-form term's Shardy rule serves propagation only, not lowering,
   // so its base case lowers it wherever it sits.
-  const GrammarKindEntry *entry = isa<TermOp>(op)
-                                      ? getRegisteredBaseCase(op)
-                                      : selectBaseCase(op, shardings, topLevel);
+  const GrammarKindEntry *entry =
+      isa<TermOp>(op) ? getRegisteredBaseCase(op)
+                      : selectBaseCase(op, shardings, plan.reading, topLevel);
   if (!entry)
     return !strided || checkRelabelInvariant(op, shardings);
   if (!topLevel && entry->retypeOnContiguous &&
@@ -2390,17 +2408,17 @@ private:
   //
   // An item of a chunk run (ChunkAttribute.h) is lowered once, on a chunk
   // mesh (ChunkAxis.h) whose chunk axis, of the item's chunk count `k`, holds
-  // the major part of the chunk digit, and the result is emitted once per
-  // chunk (ChunkExpansion.h):
+  // its chunk digits (getChunkDigits), one mesh digit each, and the result is
+  // emitted once per chunk (ChunkExpansion.h):
   // - an ordinary kernel through the cost path's own lowering
-  //   (lowerKernelOnScratch), at the reading holding its digit's slot factor
+  //   (lowerKernelOnScratch), at the reading holding its digits' slot factors
   //   on the chunk axis;
   // - a term kernel through its base cases, with every body op's assignment
   //   holding the class digit at that tensor's own place: the term's places
   //   come from its kind (termChunkAt), and the glue's follow the slot
   //   factors of the term's input and output digits, since a manifested
   //   term kernel gives one plan digit different slots on its two sides;
-  // - an edge collective as the relayout between its layouts with the digit
+  // - an edge collective as the relayout between its layouts with the digits
   //   held on the chunk axis.
   // Copy `j` reads the partition id `id·k + j`, so it decodes the device's
   // own coordinates and chunk coordinate `j`; the copies share one text. A
@@ -2527,13 +2545,14 @@ private:
     const ChunkItem &chunk = *plan.chunk;
     int64_t count = chunk.count();
     auto outputShardings = kernel.getOutputShardings().getShardings();
-    std::optional<KernelSlotFactor> factor =
-        getDigitFactor(plan.reading, outputShardings.front(), chunk.place);
-    assert(factor && "verifyChunkItem found the digit's slot factor");
+    std::optional<SmallVector<KernelSlotFactor>> factors =
+        getChunkFactors(plan.reading, outputShardings.front(),
+                        getChunkDigits(plan.assignment.outputs.front(), chunk));
+    assert(factors && "verifyChunkItem found the digits' slot factors");
     std::shared_ptr<OwningOpRef<PhysicalMeshOp>> chunkMesh = buildChunkMesh(
         getAssignmentMesh(kernel, plan.assignment, programMesh), count);
-    KernelReading onChunkAxis = readingOnChunkAxis(plan.reading, factor->slot,
-                                                   factor->factor, **chunkMesh);
+    KernelReading onChunkAxis =
+        readingOnChunkAxis(plan.reading, *factors, **chunkMesh);
     FailureOr<ScratchKernel> scratch =
         lowerKernelOnScratch(**chunkMesh, kernel, onChunkAxis, shardyOptions);
     if (failed(scratch))
@@ -2541,9 +2560,11 @@ private:
 
     ChunkedItem item;
     describeKernelItem(item, plan);
+    // Each tile's chunks start at its place of the major chunk digit, and
+    // verifyChunkItem checked that the others follow it there.
     auto placesOf = [&](ArrayRef<IndexedTensorShardingAttr> shardings) {
       return llvm::map_to_vector(shardings, [&](auto sharding) {
-        return getFactorDigit(plan.reading, sharding, *factor);
+        return getFactorDigit(plan.reading, sharding, factors->front());
       });
     };
     item.operandChunks =
@@ -2610,12 +2631,15 @@ private:
     return SmallVector<Value>(copied.getResults());
   }
 
-  // A term kernel's item (see the section comment). Fails, with an error
-  // emitted, when
-  // - the chunk digit on a tensor of its term is a dimension's remainder,
+  // A term kernel's item (see the section comment). Each chunk digit is
+  // followed on its own, and every op holds them together. Fails, with an
+  // error emitted, when
+  // - a chunk digit on a tensor of its term is a dimension's remainder,
   //   which no slot holds, so the glue can't follow it;
   // - its glue isn't a chain on each side of the term;
-  // - a glue sharding doesn't list the slot holding the digit on its side;
+  // - a glue sharding doesn't list the slot holding a digit on its side;
+  // - a tile of the kernel doesn't hold the digits one after another
+  //   (chunkAdjacencyRejection), so its chunks aren't one slice of it;
   // - the chunk can't be lowered.
   FailureOr<ChunkedItem> lowerChunkedTermKernel(const KernelPlan &plan) {
     DistributedKernelOp kernel = plan.kernel;
@@ -2636,37 +2660,67 @@ private:
           .getShardings();
     };
 
-    // The term's chunk, at the term's place of the kernel's digit.
-    std::optional<KernelSlotFactor> outputFactor = getDigitFactor(
-        reading, kernel.getOutputShardings().getShardings().front(),
-        chunk.place);
-    std::optional<DigitPlace> termPlace =
-        outputFactor
-            ? getFactorDigit(reading, shardingsOf(termOp, true).front(),
-                             *outputFactor)
-            : std::nullopt;
-    assert(termPlace && "verifyChunkItem found the term's place of the digit");
-    std::variant<TermChunk, std::string> termChunk = lns::termChunkAt(
-        *term.entry, termOp, termOp.getRoles(), termOp.getParamsAttr(),
-        term.assignment, mesh, *termPlace);
-    assert(std::holds_alternative<TermChunk>(termChunk) &&
+    // The term's chunk members, at the term's places of the kernel's chunk
+    // digits.
+    SmallVector<ChunkDigit> digits =
+        getChunkDigits(plan.assignment.outputs.front(), chunk);
+    std::optional<SmallVector<KernelSlotFactor>> outputFactors =
+        getChunkFactors(reading,
+                        kernel.getOutputShardings().getShardings().front(),
+                        digits);
+    assert(outputFactors && "verifyChunkItem found the digits' slot factors");
+    SmallVector<DigitPlace> termPlaces;
+    for (KernelSlotFactor factor : *outputFactors) {
+      std::optional<DigitPlace> place =
+          getFactorDigit(reading, shardingsOf(termOp, true).front(), factor);
+      assert(place && "verifyChunkItem found the term's places of the digits");
+      termPlaces.push_back(*place);
+    }
+    std::variant<SmallVector<TermChunk>, std::string> termMembers =
+        getTermChunkMembers(*term.entry, termOp, termOp.getRoles(),
+                            termOp.getParamsAttr(), term.assignment, mesh,
+                            termPlaces, digits);
+    assert(std::holds_alternative<SmallVector<TermChunk>>(termMembers) &&
            "verifyChunkItem accepted the term's chunk");
-    const TermChunk &whole = std::get<TermChunk>(termChunk);
+    const SmallVector<TermChunk> &members =
+        std::get<SmallVector<TermChunk>>(termMembers);
 
-    // The slot factor of the class digit on every body value, followed from
-    // each term tensor through the glue on its side.
-    llvm::DenseMap<Value, KernelSlotFactor> factorOf;
+    // Per member, the slot factor of its class digit on every body value,
+    // followed from each term tensor through the glue on its side.
+    SmallVector<llvm::DenseMap<Value, KernelSlotFactor>> factorOf(
+        members.size());
     auto factorAt = [&](bool isOutput, size_t position,
                         DigitPlace place) -> std::optional<KernelSlotFactor> {
       std::optional<KernelSlotFactor> factor = getDigitFactor(
           reading, shardingsOf(termOp, isOutput)[position], place);
       if (!factor)
         emitChunkError(kernel)
-            << "the chunk digit on " << (isOutput ? "output " : "input ")
+            << "a chunk digit on " << (isOutput ? "output " : "input ")
             << position
             << " of the kernel's term is its dimension's remainder, which no "
                "slot holds, so the glue around the term can't follow it";
       return factor;
+    };
+    // The members' factors on the term's tensor `position`, or failure with
+    // an error emitted.
+    auto factorsAt = [&](bool isOutput, size_t position)
+        -> FailureOr<SmallVector<std::optional<KernelSlotFactor>>> {
+      SmallVector<std::optional<KernelSlotFactor>> factors;
+      for (const TermChunk &member : members) {
+        std::optional<DigitPlace> place =
+            (isOutput ? member.outputs : member.inputs)[position];
+        std::optional<KernelSlotFactor> factor;
+        if (place && !(factor = factorAt(isOutput, position, *place)))
+          return failure();
+        factors.push_back(factor);
+      }
+      return factors;
+    };
+    auto record = [&](Value value,
+                      ArrayRef<std::optional<KernelSlotFactor>> factors) {
+      for (auto [map, factor] : llvm::zip_equal(factorOf, factors))
+        if (factor)
+          map[value] = *factor;
     };
     // Each side's glue is a chain: from a kernel argument to a term input,
     // and from a term output to the kernel's yield, each value read once.
@@ -2677,30 +2731,30 @@ private:
              "which its chunk's glue places follow";
       return failure();
     };
-    for (auto [position, place] : llvm::enumerate(whole.inputs)) {
-      std::optional<KernelSlotFactor> factor;
-      if (place && !(factor = factorAt(false, position, *place)))
+    for (size_t position = 0; position < termOp->getNumOperands(); ++position) {
+      FailureOr<SmallVector<std::optional<KernelSlotFactor>>> factors =
+          factorsAt(/*isOutput=*/false, position);
+      if (failed(factors))
         return failure();
       for (Value value = termOp->getOperand(position);;) {
         if (!onChains.insert(value).second || !value.hasOneUse())
           return chainRejected();
-        if (factor)
-          factorOf[value] = *factor;
+        record(value, *factors);
         Operation *producer = value.getDefiningOp();
         if (!producer)
           break;
         value = producer->getOperand(0);
       }
     }
-    for (auto [position, place] : llvm::enumerate(whole.outputs)) {
-      std::optional<KernelSlotFactor> factor;
-      if (place && !(factor = factorAt(true, position, *place)))
+    for (size_t position = 0; position < termOp->getNumResults(); ++position) {
+      FailureOr<SmallVector<std::optional<KernelSlotFactor>>> factors =
+          factorsAt(/*isOutput=*/true, position);
+      if (failed(factors))
         return failure();
       for (Value value = termOp->getResult(position);;) {
         if (!onChains.insert(value).second || !value.hasOneUse())
           return chainRejected();
-        if (factor)
-          factorOf[value] = *factor;
+        record(value, *factors);
         Operation *user = *value.getUsers().begin();
         if (isa<DistributedYieldOp>(user))
           break;
@@ -2711,67 +2765,100 @@ private:
       if (&op != &term && !onChains.contains(op.op->getResult(0)))
         return chainRejected();
 
-    // The place of the class digit on a body value whose sharding is
-    // `sharding`, or none when the value doesn't carry it. A value on a
-    // chunked chain whose sharding doesn't list the digit's slot factor is an
-    // error, reported once; `unlisted` records it.
+    // Per member, the place of its class digit on a body value whose
+    // sharding is `sharding`, or none when the value doesn't carry it. A
+    // value on a chunked chain whose sharding doesn't list a member's slot
+    // factor is an error, reported once; `unlisted` records it.
     bool unlisted = false;
-    auto placeOf =
-        [&](Value value,
-            IndexedTensorShardingAttr sharding) -> std::optional<DigitPlace> {
-      auto found = factorOf.find(value);
-      if (found == factorOf.end())
-        return std::nullopt;
-      std::optional<DigitPlace> place =
-          getFactorDigit(reading, sharding, found->second);
-      if (!place && !unlisted) {
-        emitChunkError(kernel)
-            << "a sharding of the kernel's glue doesn't list the slot that "
-               "holds the chunk digit on the term's side of it";
-        unlisted = true;
+    auto placesOf = [&](Value value, IndexedTensorShardingAttr sharding) {
+      SmallVector<std::optional<DigitPlace>> places;
+      for (const llvm::DenseMap<Value, KernelSlotFactor> &map : factorOf) {
+        auto found = map.find(value);
+        std::optional<DigitPlace> place;
+        if (found != map.end()) {
+          place = getFactorDigit(reading, sharding, found->second);
+          if (!place && !unlisted) {
+            emitChunkError(kernel)
+                << "a sharding of the kernel's glue doesn't list the slot "
+                   "that holds a chunk digit on the term's side of it";
+            unlisted = true;
+          }
+        }
+        places.push_back(place);
       }
-      return place;
+      return places;
+    };
+    // The members with their places on an op's tensors: per tensor, each
+    // member's place.
+    auto membersAt = [&](ArrayRef<SmallVector<std::optional<DigitPlace>>>
+                             inputs,
+                         ArrayRef<SmallVector<std::optional<DigitPlace>>>
+                             outputs) {
+      SmallVector<TermChunk> placed;
+      for (auto [index, member] : llvm::enumerate(members)) {
+        TermChunk &at = placed.emplace_back(TermChunk{member.extent, {}, {}});
+        for (ArrayRef<std::optional<DigitPlace>> places : inputs)
+          at.inputs.push_back(places[index]);
+        for (ArrayRef<std::optional<DigitPlace>> places : outputs)
+          at.outputs.push_back(places[index]);
+      }
+      return placed;
     };
 
-    // Every body op's assignment, and the kernel's, with the class digit
-    // split at the count and its major part held on the chunk axis.
+    // Every body op's assignment, and the kernel's, with the chunk digits
+    // taken (the last perhaps in part) and held on the chunk axis.
     std::shared_ptr<OwningOpRef<PhysicalMeshOp>> chunkMesh =
         buildChunkMesh(mesh, count);
     size_t chunkAxis = *getChunkAxis(**chunkMesh);
-    auto chunkAt = [&](TermAssignment assignment, const TermChunk &places) {
-      TermChunk major = splitChunkDigits(assignment, places, count);
-      return chunkTermAssignment(assignment, major, chunkAxis);
+    auto chunkAt = [&](TermAssignment assignment, ArrayRef<TermChunk> placed) {
+      SmallVector<TermChunk> taken = takeChunkDigits(assignment, placed);
+      return chunkTermAssignment(assignment, taken, chunkAxis);
     };
     auto chunked = std::make_shared<KernelPlan>(
         KernelPlan{kernel, reading, {}, {}, /*isTermKernel=*/true, chunk});
     for (const RewrittenOp &op : plan.rewritten) {
-      TermChunk places = whole;
-      if (&op != &term) {
-        places.inputs = {
-            placeOf(op.op->getOperand(0), shardingsOf(op.op, false).front())};
-        places.outputs = {
-            placeOf(op.op->getResult(0), shardingsOf(op.op, true).front())};
-      }
+      SmallVector<TermChunk> placed = members;
+      if (&op != &term)
+        placed = membersAt(
+            {placesOf(op.op->getOperand(0), shardingsOf(op.op, false).front())},
+            {placesOf(op.op->getResult(0), shardingsOf(op.op, true).front())});
       if (unlisted)
         return failure();
-      TermAssignment assignment = chunkAt(op.assignment, places);
+      TermAssignment assignment = chunkAt(op.assignment, placed);
       assert((!op.entry || !op.entry->admits ||
               op.entry->admits(op.op, assignment)) &&
              "a base case admits the chunk of a split digit");
       chunked->rewritten.push_back({op.op, op.entry, std::move(assignment)});
     }
     Block &body = kernel.getBody().front();
-    TermChunk kernelPlaces{whole.extent, {}, {}};
+    SmallVector<SmallVector<std::optional<DigitPlace>>> kernelInputs,
+        kernelOutputs;
     for (auto [argument, sharding] : llvm::zip_equal(
              body.getArguments(), kernel.getArgumentShardings().getShardings()))
-      kernelPlaces.inputs.push_back(placeOf(argument, sharding));
+      kernelInputs.push_back(placesOf(argument, sharding));
     for (auto [yielded, sharding] :
          llvm::zip_equal(body.getTerminator()->getOperands(),
                          kernel.getOutputShardings().getShardings()))
-      kernelPlaces.outputs.push_back(placeOf(yielded, sharding));
+      kernelOutputs.push_back(placesOf(yielded, sharding));
     if (unlisted)
       return failure();
-    chunked->assignment = chunkAt(plan.assignment, kernelPlaces);
+    // The expansion slices the kernel's tiles, so each holds the chunk digits
+    // as one contiguous range, as its first output does.
+    for (auto [isOutput, tensors, places] :
+         {std::make_tuple(false, ArrayRef(plan.assignment.inputs),
+                          ArrayRef(kernelInputs)),
+          std::make_tuple(true, ArrayRef(plan.assignment.outputs),
+                          ArrayRef(kernelOutputs))})
+      for (auto [position, tensor, tensorPlaces] :
+           llvm::enumerate(tensors, places))
+        if (std::optional<std::string> rejection =
+                chunkAdjacencyRejection(tensor, tensorPlaces, digits))
+          return emitChunkError(kernel)
+                 << "the kernel isn't an independent chunk along the digit: "
+                 << (isOutput ? "output " : "input ") << position << " "
+                 << *rejection;
+    chunked->assignment =
+        chunkAt(plan.assignment, membersAt(kernelInputs, kernelOutputs));
 
     FailureOr<LoweredTermKernel> lowered =
         lowerTermKernel(*chunked, **chunkMesh);
@@ -2780,10 +2867,18 @@ private:
 
     ChunkedItem item;
     describeKernelItem(item, plan);
+    // Each tile's chunks start at its place of the major chunk digit.
+    auto majorPlaces =
+        [](ArrayRef<SmallVector<std::optional<DigitPlace>>> places) {
+          return llvm::map_to_vector(
+              places, [](ArrayRef<std::optional<DigitPlace>> perMember) {
+                return perMember.front();
+              });
+        };
     item.operandChunks =
-        geometriesOf(plan.assignment.inputs, kernelPlaces.inputs);
+        geometriesOf(plan.assignment.inputs, majorPlaces(kernelInputs));
     item.resultChunks =
-        geometriesOf(plan.assignment.outputs, kernelPlaces.outputs);
+        geometriesOf(plan.assignment.outputs, majorPlaces(kernelOutputs));
     SmallVector<Type> copyTypes;
     for (auto [operand, input] :
          llvm::zip_equal(kernel.getArguments(), chunked->assignment.inputs))
@@ -2902,22 +2997,19 @@ private:
     int64_t count = chunk.count();
     auto mesh =
         *resolvePhysicalMesh(collective, layouts.mesh.symbol, programMesh);
-    SmallVector<TermChunk> unmoved =
-        lns::unmovedLocalChunks(layouts.input, layouts.output);
-    const TermChunk *places = llvm::find_if(unmoved, [&](const TermChunk &c) {
-      return c.outputs.front() == chunk.place;
-    });
-    assert(places != unmoved.end() &&
-           "verifyChunkItem found the digit unmoved on both layouts");
+    std::optional<SmallVector<TermChunk>> members = getEdgeChunkMembers(
+        layouts.input, layouts.output, getChunkDigits(layouts.output, chunk));
+    assert(members &&
+           "verifyChunkItem found the digits unmoved on both layouts");
 
     TermAssignment whole{layouts.mesh, {layouts.input}, {layouts.output}};
-    TermChunk major = splitChunkDigits(whole, *places, count);
     std::shared_ptr<OwningOpRef<PhysicalMeshOp>> chunkMesh =
         buildChunkMesh(mesh, count);
-    // The chunk digit is appended as the last mesh digit, so the reduction's
-    // digit indices stay valid.
+    // The chunk digits are appended as the last mesh digits, so the
+    // reduction's digit indices stay valid.
+    SmallVector<TermChunk> taken = takeChunkDigits(whole, *members);
     TermAssignment chunked =
-        chunkTermAssignment(whole, major, *getChunkAxis(**chunkMesh));
+        chunkTermAssignment(whole, taken, *getChunkAxis(**chunkMesh));
     Type elementType =
         cast<RankedTensorType>(collective.getInputObject().getType())
             .getElementType();
@@ -2968,7 +3060,8 @@ private:
     item.isCollective = true;
     item.operands = {&collective.getInputObjectMutable()};
     item.operandTypes = {getLocalType(layouts.input, elementType)};
-    item.operandChunks = {getChunkGeometry(layouts.input, *places->inputs[0])};
+    item.operandChunks = {
+        getChunkGeometry(layouts.input, *members->front().inputs.front())};
     item.results = {await.getValue()};
     item.resultTypes = {getLocalType(layouts.output, elementType)};
     item.resultChunks = {getChunkGeometry(layouts.output, chunk.place)};

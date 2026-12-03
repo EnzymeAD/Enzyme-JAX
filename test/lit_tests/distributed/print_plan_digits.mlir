@@ -1,5 +1,8 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=DIGITS
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0;1;2 binding=2,1,0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BINDING
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=2;2 binding=2,0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=TWINS-SWAPPED
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=2;2 binding=0,2" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=TWINS-SWAPPED
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=2;2 binding=2,1" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=TWINS-ONE-CLASS
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0,1" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CONFLICT
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0;1;2;1" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=TOO-MANY
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0;0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=COUNT
@@ -19,14 +22,14 @@
 
 // digits_matmul: each logical axis splits into its prime digits, and all three
 // conflict, since they meet in the one kernel. The 4-way physical axis gives
-// two mesh digits, stride 2 then stride 1, each its own axis's link class.
+// two mesh digits, stride 2 then stride 1, each its own axis's swap class.
 // DIGITS: logical axis 0: primes [2] conflicts [0 1 2]
 // DIGITS: logical axis 1: primes [2 2 2 2] conflicts [0 1 2]
 // DIGITS: logical axis 2: primes [2 2 2 2 2] conflicts [0 1 2]
 // DIGITS: remark: mesh digits
-// DIGITS-NEXT: mesh digit 0: physical axis 0 stride 1 prime 2 link class 0
-// DIGITS-NEXT: mesh digit 1: physical axis 1 stride 2 prime 2 link class 1
-// DIGITS-NEXT: mesh digit 2: physical axis 1 stride 1 prime 2 link class 1
+// DIGITS-NEXT: mesh digit 0: physical axis 0 stride 1 prime 2 swap class 0
+// DIGITS-NEXT: mesh digit 1: physical axis 1 stride 2 prime 2 swap class 1
+// DIGITS-NEXT: mesh digit 2: physical axis 1 stride 1 prime 2 swap class 1
 
 // plan_legal_canonical_binding: groups {0} and {1} are bound in reverse order
 // to the two mesh digits of physical axis 1 and canonicalise to rising order
@@ -34,6 +37,19 @@
 // BINDING: plan [2:{0} 2:{1} 2:{2}]: legal
 // BINDING-NEXT: id [2:{0} 2:{1} 2:{2}]
 // BINDING-NEXT: canonical binding [1 2 0]
+
+// canonical_binding_twins_swapped: twin groups of the column axis on mesh
+// digits of physical axes 1 and 0, given in either order, are one canon and
+// canonicalise alike: the first twin is dealt the lesser class, axis 0's.
+// TWINS-SWAPPED: plan [2:{2} 2:{2}]: legal
+// TWINS-SWAPPED-NEXT: id [2:{2} 2:{2}]
+// TWINS-SWAPPED-NEXT: canonical binding [0 1]
+
+// canonical_binding_twins_one_class: twin groups both on physical axis 1's
+// class take its two mesh digits in rising order.
+// TWINS-ONE-CLASS: plan [2:{2} 2:{2}]: legal
+// TWINS-ONE-CLASS-NEXT: id [2:{2} 2:{2}]
+// TWINS-ONE-CLASS-NEXT: canonical binding [1 2]
 
 // plan_illegal_conflict: two conflicting axes in one group.
 // CONFLICT: plan [2:{0,1}]: illegal: axes 0 and 1 in group 0 conflict

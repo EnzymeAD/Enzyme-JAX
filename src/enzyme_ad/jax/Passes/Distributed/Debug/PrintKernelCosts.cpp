@@ -22,11 +22,48 @@ constexpr StringLiteral kKernelChunkAttrName = "distributed.kernel_chunk";
 // A kernel's reading and mesh copy for one chunk (ChunkAxis.h), from the
 // `distributed.kernel_chunk = {slot = s, factor = f}` attribute on it: the
 // chunk digit is factor `f` (major-first) of slot `s`, a device-local factor,
-// and the chunk count is its extent.
+// and the chunk count is its extent. With `extents = array<i64: ...>` as well,
+// the count is their product, and the chunk takes the digits that count
+// reaches on output 0's tile from that factor on (chunkDigitsFrom), each a
+// factor of a slot.
 struct KernelChunk {
   KernelReading reading;
   OwningOpRef<PhysicalMeshOp> mesh;
 };
+
+// The slot factors a chunk of `count` takes on output 0 of `kernel`, from
+// `start` on, or failure with an error on `kernel`.
+FailureOr<SmallVector<KernelSlotFactor>>
+readChunkFactors(DistributedKernelOp kernel, const KernelReading &reading,
+                 KernelSlotFactor start, int64_t count) {
+  auto shardings = kernel.getOutputShardings().getShardings();
+  std::optional<DigitPlace> place;
+  if (!shardings.empty())
+    place = getFactorDigit(reading, shardings.front(), start);
+  if (!place)
+    return kernel.emitError() << "with `extents`, the chunk's factor must be "
+                                 "a digit of output 0, where its digits are "
+                                 "read";
+  IndexedTensorShardingAttr sharding = shardings.front();
+  FailureOr<TermAssignment> boundary = assignmentFromIR(kernel, reading);
+  assert(succeeded(boundary) && "a kernel whose reading was built reads");
+  std::variant<SmallVector<ChunkDigit>, std::string> digits =
+      chunkDigitsFrom(boundary->outputs.front(), *place, count);
+  if (auto *reason = std::get_if<std::string>(&digits))
+    return kernel.emitError() << "the chunk doesn't reach " << count
+                              << " chunks on output 0: " << *reason;
+  SmallVector<KernelSlotFactor> factors;
+  for (const ChunkDigit &digit : std::get<SmallVector<ChunkDigit>>(digits)) {
+    std::optional<KernelSlotFactor> factor =
+        getDigitFactor(reading, sharding, digit.place);
+    if (!factor)
+      return kernel.emitError()
+             << "the chunk reaches a dimension's remainder on output 0, "
+                "which no slot of the kernel holds";
+    factors.push_back(*factor);
+  }
+  return factors;
+}
 
 FailureOr<KernelChunk> readKernelChunk(DistributedKernelOp kernel,
                                        Attribute attribute,
@@ -42,6 +79,17 @@ FailureOr<KernelChunk> readKernelChunk(DistributedKernelOp kernel,
     return kernel.emitError() << kKernelChunkAttrName
                               << " must be a dictionary with integer `slot` "
                                  "and `factor`";
+  // Without `extents`, the chunk is the factor whole.
+  Attribute extentsAttr = dictionary.get("extents");
+  std::optional<int64_t> extentsCount;
+  if (extentsAttr) {
+    auto extents = dyn_cast<DenseI64ArrayAttr>(extentsAttr);
+    std::variant<int64_t, std::string> count =
+        chunkCountOf(extents ? extents.asArrayRef() : ArrayRef<int64_t>());
+    if (auto *reason = std::get_if<std::string>(&count))
+      return kernel.emitError() << "the chunk's `extents` " << *reason;
+    extentsCount = std::get<int64_t>(count);
+  }
   if (slot.getInt() < 0 || slot.getInt() >= (int64_t)reading.slots.size() ||
       factor.getInt() < 0 ||
       factor.getInt() >= (int64_t)reading.slots[slot.getInt()].size())
@@ -52,12 +100,21 @@ FailureOr<KernelChunk> readKernelChunk(DistributedKernelOp kernel,
   if (chunked.kind != SlotFactor::Kind::DeviceLocal || chunked.extent < 2)
     return kernel.emitError()
            << "the chunk's factor must be device-local, of extent at least 2";
-  FailureOr<OwningOpRef<PhysicalMeshOp>> copy =
-      withChunkAxis(mesh, chunked.extent);
+  KernelSlotFactor start{(size_t)slot.getInt(), (size_t)factor.getInt()};
+  int64_t count = chunked.extent;
+  SmallVector<KernelSlotFactor> factors{start};
+  if (extentsCount) {
+    count = *extentsCount;
+    FailureOr<SmallVector<KernelSlotFactor>> read =
+        readChunkFactors(kernel, reading, start, count);
+    if (failed(read))
+      return failure();
+    factors = std::move(*read);
+  }
+  FailureOr<OwningOpRef<PhysicalMeshOp>> copy = withChunkAxis(mesh, count);
   if (failed(copy))
     return failure();
-  KernelReading onChunkAxis =
-      readingOnChunkAxis(reading, slot.getInt(), factor.getInt(), **copy);
+  KernelReading onChunkAxis = readingOnChunkAxis(reading, factors, **copy);
   if (std::optional<std::string> rejection =
           lns::kernelChunkRejection(reading, onChunkAxis))
     return kernel.emitError() << "the chunk is not independent: " << *rejection;

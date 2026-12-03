@@ -24,13 +24,68 @@ ChunkGeometry getChunkGeometry(const TensorAssignment &tensor,
   llvm_unreachable("a chunk digit is an unheld digit of the tensor");
 }
 
+namespace {
+
+// One of `count` chunks of a tile of shape `shape` cut at `geometry`.
+// - `shape`: the chunk's shape. From the geometry's place on, read row-major,
+//   each dimension gives all of what is left of it while that divides what
+//   remains of the count, and then the major part of the next dimension for
+//   the rest.
+// - `last`: the last dimension the chunks cut.
+// - `span`: the elements of dimensions `geometry.dimension` to `last` within
+//   one of the `outer` blocks, which the chunks cut into `count` contiguous
+//   parts.
+struct ChunkCut {
+  SmallVector<int64_t> shape;
+  int64_t last;
+  int64_t span;
+};
+
+ChunkCut cutChunk(ArrayRef<int64_t> shape, const ChunkGeometry &geometry,
+                  int64_t count) {
+  ChunkCut cut{SmallVector<int64_t>(shape), geometry.dimension, 1};
+  int64_t remaining = count;
+  for (int64_t dimension = geometry.dimension;; ++dimension) {
+    assert(dimension < (int64_t)shape.size() &&
+           "the chunks lie within the tile");
+    int64_t outer = dimension == geometry.dimension ? geometry.outer : 1;
+    assert(shape[dimension] % outer == 0 && "the blocks divide the dimension");
+    int64_t size = shape[dimension] / outer;
+    cut.span *= size;
+    if (size % remaining == 0) {
+      cut.shape[dimension] = outer * (size / remaining);
+      cut.last = dimension;
+      return cut;
+    }
+    assert(remaining % size == 0 &&
+           "each dimension the chunks cross divides what remains of them");
+    cut.shape[dimension] = outer;
+    remaining /= size;
+  }
+}
+
+// The shape a slice or a concatenate of chunks of `shape` (cut as `cut`, from
+// `geometry`) works in: the cut dimensions merged into one of `span`
+// elements, after a dimension of the `outer` blocks when there are several.
+// Also returns the merged dimension's index.
+std::pair<SmallVector<int64_t>, int64_t>
+getChunkView(ArrayRef<int64_t> shape, const ChunkGeometry &geometry,
+             const ChunkCut &cut, int64_t span) {
+  SmallVector<int64_t> view(shape.take_front(geometry.dimension));
+  if (geometry.outer > 1)
+    view.push_back(geometry.outer);
+  int64_t merged = view.size();
+  view.push_back(span);
+  llvm::append_range(view, shape.drop_front(cut.last + 1));
+  return {view, merged};
+}
+
+} // namespace
+
 RankedTensorType getChunkType(RankedTensorType tile,
                               const ChunkGeometry &geometry, int64_t count) {
-  SmallVector<int64_t> shape(tile.getShape());
-  assert(shape[geometry.dimension] % (geometry.outer * count) == 0 &&
-         "the chunks divide each block of the dimension");
-  shape[geometry.dimension] /= count;
-  return RankedTensorType::get(shape, tile.getElementType());
+  return RankedTensorType::get(cutChunk(tile.getShape(), geometry, count).shape,
+                               tile.getElementType());
 }
 
 Value throughAnchors(Value value) {
@@ -71,32 +126,30 @@ mapProducers(ArrayRef<ChunkedItem> items) {
   return producers;
 }
 
-// The shape of `type` with dimension `dimension` split into `parts`.
-SmallVector<int64_t> splitShape(RankedTensorType type, int64_t dimension,
-                                ArrayRef<int64_t> parts) {
-  SmallVector<int64_t> shape(type.getShape().take_front(dimension));
-  shape.append(parts.begin(), parts.end());
-  llvm::append_range(shape, type.getShape().drop_front(dimension + 1));
-  return shape;
+// Whether chunks cut as `cut` from `geometry` are slices of the tile itself:
+// one block, in one dimension. Otherwise one reshape around the slice or
+// concatenate separates the blocks and merges the dimensions the chunks cross.
+bool cutsInPlace(const ChunkGeometry &geometry, const ChunkCut &cut) {
+  return geometry.outer == 1 && cut.last == geometry.dimension;
 }
 
-// Chunk `index` of `count` of `tile`: a static slice of its chunk dimension,
-// through a reshape that separates the `outer` blocks when there are several.
+// Chunk `index` of `count` of `tile`: a static slice, through the chunk view
+// (getChunkView) unless the chunks cut the tile in place.
 Value sliceChunk(OpBuilder &builder, Location loc, Value tile,
                  const ChunkGeometry &geometry, int64_t count, int64_t index) {
   auto type = cast<RankedTensorType>(tile.getType());
-  RankedTensorType chunkType = getChunkType(type, geometry, count);
-  int64_t part = type.getDimSize(geometry.dimension) / (geometry.outer * count);
+  ChunkCut cut = cutChunk(type.getShape(), geometry, count);
+  auto chunkType = RankedTensorType::get(cut.shape, type.getElementType());
+  int64_t part = cut.span / count;
   Value source = tile;
   int64_t dimension = geometry.dimension;
-  if (geometry.outer > 1) {
+  bool inPlace = cutsInPlace(geometry, cut);
+  if (!inPlace) {
+    auto [view, merged] =
+        getChunkView(type.getShape(), geometry, cut, cut.span);
     source = builder.create<stablehlo::ReshapeOp>(
-        loc,
-        RankedTensorType::get(
-            splitShape(type, dimension, {geometry.outer, count * part}),
-            type.getElementType()),
-        tile);
-    ++dimension;
+        loc, RankedTensorType::get(view, type.getElementType()), tile);
+    dimension = merged;
   }
   auto sourceType = cast<RankedTensorType>(source.getType());
   SmallVector<int64_t> start(sourceType.getRank(), 0);
@@ -106,34 +159,33 @@ Value sliceChunk(OpBuilder &builder, Location loc, Value tile,
   limit[dimension] = (index + 1) * part;
   Value slice =
       builder.create<stablehlo::SliceOp>(loc, source, start, limit, strides);
-  if (geometry.outer > 1)
+  if (!inPlace)
     slice = builder.create<stablehlo::ReshapeOp>(loc, chunkType, slice);
   return slice;
 }
 
-// `chunks`, in order, joined into one tile: a concatenate along the chunk
-// dimension, through reshapes that separate the `outer` blocks when there are
-// several.
+// `chunks`, in order, joined into one tile of type `wholeType`: a
+// concatenate, through the chunk view (getChunkView) unless the chunks cut the
+// tile in place. The whole type is given because a chunk's type doesn't fix
+// it: a chunk of 1x1x2 is one of two of 1x2x2 or of 2x1x2.
 Value joinChunks(OpBuilder &builder, Location loc, ValueRange chunks,
-                 const ChunkGeometry &geometry) {
-  auto chunkType = cast<RankedTensorType>(chunks.front().getType());
+                 const ChunkGeometry &geometry, RankedTensorType wholeType) {
   int64_t count = chunks.size();
-  int64_t part = chunkType.getDimSize(geometry.dimension) / geometry.outer;
-  SmallVector<int64_t> shape(chunkType.getShape());
-  shape[geometry.dimension] *= count;
-  auto wholeType = RankedTensorType::get(shape, chunkType.getElementType());
-  if (geometry.outer == 1)
+  ChunkCut cut = cutChunk(wholeType.getShape(), geometry, count);
+  assert(cast<RankedTensorType>(chunks.front().getType()).getShape() ==
+             ArrayRef<int64_t>(cut.shape) &&
+         "the chunks are the whole tile's");
+  if (cutsInPlace(geometry, cut))
     return builder.create<stablehlo::ConcatenateOp>(loc, chunks,
                                                     geometry.dimension);
-  auto blockType = RankedTensorType::get(
-      splitShape(chunkType, geometry.dimension, {geometry.outer, part}),
-      chunkType.getElementType());
+  auto [view, merged] =
+      getChunkView(wholeType.getShape(), geometry, cut, cut.span / count);
+  auto viewType = RankedTensorType::get(view, wholeType.getElementType());
   SmallVector<Value> blocks;
   for (Value chunk : chunks)
     blocks.push_back(
-        builder.create<stablehlo::ReshapeOp>(loc, blockType, chunk));
-  Value joined = builder.create<stablehlo::ConcatenateOp>(
-      loc, blocks, geometry.dimension + 1);
+        builder.create<stablehlo::ReshapeOp>(loc, viewType, chunk));
+  Value joined = builder.create<stablehlo::ConcatenateOp>(loc, blocks, merged);
   return builder.create<stablehlo::ReshapeOp>(loc, wholeType, joined);
 }
 
@@ -162,16 +214,13 @@ Value buildSplitKernel(OpBuilder &builder, Location loc, Value tile,
 }
 
 Value buildJoinKernel(OpBuilder &builder, Location loc, ValueRange chunks,
-                      const ChunkGeometry &geometry) {
-  auto chunkType = cast<RankedTensorType>(chunks.front().getType());
-  SmallVector<int64_t> shape(chunkType.getShape());
-  shape[geometry.dimension] *= chunks.size();
-  return buildLocalGlue(
-      builder, loc, chunks,
-      RankedTensorType::get(shape, chunkType.getElementType()),
-      [&](OpBuilder &body, ValueRange arguments) {
-        return joinChunks(body, loc, arguments, geometry);
-      });
+                      const ChunkGeometry &geometry,
+                      RankedTensorType wholeType) {
+  return buildLocalGlue(builder, loc, chunks, wholeType,
+                        [&](OpBuilder &body, ValueRange arguments) {
+                          return joinChunks(body, loc, arguments, geometry,
+                                            wholeType);
+                        });
 }
 
 } // namespace
@@ -353,7 +402,7 @@ Value ChunkExpander::readInput(OpBuilder &builder, const ChunkedItem &item,
   if (!joined)
     joined = buildJoinKernel(
         builder, loc, ArrayRef<Value>(tiles.chunks).slice(copy * ratio, ratio),
-        *geometry);
+        *geometry, getChunkType(tiles.type, *geometry, count));
   return joined;
 }
 
@@ -384,7 +433,7 @@ void ChunkExpander::emitPendingJoins(OpBuilder &builder) {
   for (Value result : pendingJoins) {
     Tiles &tiles = produced.find(result)->second;
     tiles.whole = buildJoinKernel(builder, tiles.item->anchor->getLoc(),
-                                  tiles.chunks, *tiles.geometry);
+                                  tiles.chunks, *tiles.geometry, tiles.type);
     joins.push_back(tiles.whole.getDefiningOp());
   }
   pendingJoins.clear();

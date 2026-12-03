@@ -49,12 +49,15 @@
 
 namespace mlir::enzyme::distributed {
 
-// Where a tile's chunk digit sits: the local dimension holding it and the
-// product of the extents of that dimension's digits major to it. Chunk `j` of
-// `k` is then the `j`-th of `k` equal parts of the dimension within each of
-// `outer` blocks. Items reading and writing one tile chunk it alike exactly
-// when their geometries are equal: the chunks of one count are then the same
-// elements, and those of counts dividing one another nest.
+// Where a tile's chunks start, at the major end of its chunk digits: the
+// local dimension holding that digit and the product of the extents of that
+// dimension's digits major to it. Chunk `j` of `k` is then the `j`-th of `k`
+// equal contiguous parts, in row-major order, of the rest of the tile from
+// there, within each of `outer` blocks. A count larger than what is left of
+// the dimension continues into the following dimensions, as the chunk digits
+// do (chunkDigitsFrom). Items reading and writing one tile chunk it alike
+// exactly when their geometries are equal: the chunks of one count are then
+// the same elements, and those of counts dividing one another nest.
 struct ChunkGeometry {
   int64_t dimension;
   int64_t outer;
@@ -75,7 +78,9 @@ ChunkGeometry getChunkGeometry(const TensorAssignment &tensor,
 Value throughAnchors(Value value);
 
 // The type of chunk `j` of `count` of a tile of type `tile` with geometry
-// `geometry`.
+// `geometry`. Each dimension from the geometry's on gives all of what is left
+// of it while that divides what remains of the count, then the next its major
+// part; the chunk digits (takeChunkExtents) always cut the tile so.
 RankedTensorType getChunkType(RankedTensorType tile,
                               const ChunkGeometry &geometry, int64_t count);
 
