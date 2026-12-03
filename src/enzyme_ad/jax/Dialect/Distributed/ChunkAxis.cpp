@@ -44,22 +44,27 @@ FailureOr<OwningOpRef<PhysicalMeshOp>> withChunkAxis(PhysicalMeshOp mesh,
   axes.push_back(TypeAttr::get(
       PhysicalCommAxisType::get(context, extent, /*idStride=*/1)));
   copy->setAxesAttr(builder.getArrayAttr(axes));
-  // No collective communicates over the chunk axis, so its link values are
-  // never read; one is appended only so that the verifier finds one per axis.
-  auto withChunkAxisValue = [&](ArrayAttr values) {
+  // No collective communicates over the chunk axis, so its link values,
+  // topology and collectives in flight are never read; each is appended only
+  // so that the verifier finds one per axis.
+  auto withChunkAxisValue = [&](ArrayAttr values, Attribute value) {
     SmallVector<Attribute> appended(values.begin(), values.end());
-    appended.push_back(builder.getF64FloatAttr(1.0));
+    appended.push_back(value);
     return builder.getArrayAttr(appended);
   };
   if (ArrayAttr bandwidths = copy->getAxisBandwidthsAttr())
-    copy->setAxisBandwidthsAttr(withChunkAxisValue(bandwidths));
+    copy->setAxisBandwidthsAttr(
+        withChunkAxisValue(bandwidths, builder.getF64FloatAttr(1.0)));
   if (ArrayAttr latencies = copy->getAxisLatenciesAttr())
-    copy->setAxisLatenciesAttr(withChunkAxisValue(latencies));
-  if (ArrayAttr topologies = copy->getAxisTopologiesAttr()) {
-    SmallVector<Attribute> appended(topologies.begin(), topologies.end());
-    appended.push_back(builder.getStringAttr("switch"));
-    copy->setAxisTopologiesAttr(builder.getArrayAttr(appended));
-  }
+    copy->setAxisLatenciesAttr(
+        withChunkAxisValue(latencies, builder.getF64FloatAttr(1.0)));
+  if (ArrayAttr topologies = copy->getAxisTopologiesAttr())
+    copy->setAxisTopologiesAttr(
+        withChunkAxisValue(topologies, builder.getStringAttr("switch")));
+  // 0 sets no limit.
+  if (ArrayAttr inFlight = copy->getAxisCollectivesInFlightAttr())
+    copy->setAxisCollectivesInFlightAttr(
+        withChunkAxisValue(inFlight, builder.getI64IntegerAttr(0)));
   (*copy)->setAttr(kChunkAxisAttrName, builder.getUnitAttr());
   assert(succeeded(verify(*copy)) &&
          "a dense mesh with a minor axis appended and its other id strides "

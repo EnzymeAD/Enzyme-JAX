@@ -1841,8 +1841,8 @@ FrozenTimes collapseTimes(const ExpandedList &expanded,
     if (!part)
       continue;
     std::optional<unsigned> holder = subEvents.heldBehind[*part];
-    for (unsigned steps = 0; holder && expanded.origins[*holder].event == event;
-         ++steps) {
+    for ([[maybe_unused]] unsigned steps = 0;
+         holder && expanded.origins[*holder].event == event; ++steps) {
       assert(steps < chunkCount[event] &&
              "sibling hold edges lead out of the event");
       holder = subEvents.heldBehind[*holder];
