@@ -18,9 +18,11 @@ func.func @same_peer_exchange(%send_west: tensor<4xf64>, %send_east: tensor<8xf6
       (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.request
   %send_east_req = comm.mpi.isend %send_east, %peer, %c11, %comm :
       (tensor<8xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.request
-  comm.mpi.waitall %recv_west_req, %recv_east_req, %send_west_req, %send_east_req :
-      !comm.mpi.request, !comm.mpi.request, !comm.mpi.request, !comm.mpi.request
-  return %recv_west, %recv_east : tensor<8xf64>, tensor<4xf64>
+  %synced:4 = comm.mpi.waitall
+      requests = (%recv_west_req, %recv_east_req, %send_west_req, %send_east_req),
+      buffers = (%recv_west, %recv_east, %send_west, %send_east) :
+      tensor<8xf64>, tensor<4xf64>, tensor<4xf64>, tensor<8xf64>
+  return %synced#0, %synced#1 : tensor<8xf64>, tensor<4xf64>
 }
 
 // CHECK-LABEL: func.func @same_peer_exchange
@@ -46,7 +48,8 @@ func.func @stable_equal_tags(%a: tensor<4xf64>, %b: tensor<4xf64>, %c: tensor<4x
       (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.request
   %rc = comm.mpi.isend %c, %peer, %c7, %comm :
       (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.request
-  comm.mpi.waitall %ra, %rb, %rc : !comm.mpi.request, !comm.mpi.request, !comm.mpi.request
+  %synced:3 = comm.mpi.waitall requests = (%ra, %rb, %rc), buffers = (%a, %b, %c) :
+      tensor<4xf64>, tensor<4xf64>, tensor<4xf64>
   return
 }
 
@@ -68,7 +71,8 @@ func.func @multiple_peers(%a: tensor<4xf64>, %b: tensor<4xf64>,
       (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.request
   %rb = comm.mpi.isend %b, %east, %c1, %comm :
       (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.request
-  comm.mpi.waitall %ra, %rb : !comm.mpi.request, !comm.mpi.request
+  %synced:2 = comm.mpi.waitall requests = (%ra, %rb), buffers = (%a, %b) :
+      tensor<4xf64>, tensor<4xf64>
   return
 }
 
