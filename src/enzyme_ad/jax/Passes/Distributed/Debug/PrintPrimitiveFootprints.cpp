@@ -1,6 +1,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/CollectiveCost.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
 
 #include <algorithm>
 #include <cmath>
@@ -11,6 +12,12 @@ namespace mlir::enzyme::distributed {
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h.inc"
 
 namespace {
+
+// The kinds whose atoms may span axes and are not priced as one progression.
+bool isPerAtomKind(llvm::StringRef kind) {
+  return kind == "collective-permute" || kind == "swap" ||
+         kind == "local-slice";
+}
 
 struct PrintPrimitiveFootprintsPass
     : public impl::PrintPrimitiveFootprintsPassBase<
@@ -34,18 +41,36 @@ struct PrintPrimitiveFootprintsPass
         return signalPassFailure();
       }
 
+    if (!strides.empty() && strides.size() != axes.size()) {
+      module.emitError("strides needs one entry per atom");
+      return signalPassFailure();
+    }
+    if (llvm::any_of(strides, [](int64_t stride) { return stride < 1; })) {
+      module.emitError("strides must be positive");
+      return signalPassFailure();
+    }
+
+    // The mesh's axes: as many as the first per-axis list given has, else
+    // enough for the atoms.
+    size_t numAxes = !bandwidths.empty()    ? bandwidths.size()
+                     : !axisExtents.empty() ? axisExtents.size()
+                                            : topologies.size();
     std::vector<StepAtom> atoms;
-    size_t numAxes = bandwidths.size();
     for (size_t i = 0; i < axes.size(); ++i) {
-      // Each synthetic atom stands for its whole test axis (this pass only
-      // exercises the closed-form footprint math, which never reads
-      // stride), so stride 1 (a lone, whole-axis atom) is the right value.
+      uint64_t stride = strides.empty() ? 1 : strides[i];
       atoms.push_back({static_cast<size_t>(axes[i]), i,
-                       static_cast<uint64_t>(extents[i]), /*stride=*/1});
-      if (bandwidths.empty())
+                       static_cast<uint64_t>(extents[i]), stride});
+      if (bandwidths.empty() && axisExtents.empty() && topologies.empty())
         numAxes = std::max(numAxes, static_cast<size_t>(axes[i]) + 1);
     }
-    if (!atoms.empty() && kind != "collective-permute" && kind != "local-slice")
+    if ((!bandwidths.empty() && bandwidths.size() != numAxes) ||
+        (!axisExtents.empty() && axisExtents.size() != numAxes) ||
+        (!topologies.empty() && topologies.size() != numAxes)) {
+      module.emitError(
+          "bandwidths, axis-extents and topologies need one entry per axis");
+      return signalPassFailure();
+    }
+    if (!isPerAtomKind(kind))
       for (const StepAtom &atom : atoms)
         if (atom.axis != atoms.front().axis) {
           module.emitError("'") << kind << "' atoms must share one axis";
@@ -57,14 +82,43 @@ struct PrintPrimitiveFootprintsPass
         return signalPassFailure();
       }
 
-    // Extents of the whole axes are not needed by the closed forms.
+    // An axis whose extent is not given is just large enough for its widest
+    // atom, the largest stride * extent.
+    std::vector<uint64_t> meshExtents(numAxes, 1);
+    if (!axisExtents.empty())
+      meshExtents.assign(axisExtents.begin(), axisExtents.end());
+    else
+      for (const StepAtom &atom : atoms)
+        meshExtents[atom.axis] =
+            std::max(meshExtents[atom.axis], atom.stride * atom.extent);
+    for (const StepAtom &atom : atoms)
+      if (atom.stride * atom.extent > meshExtents[atom.axis]) {
+        module.emitError("atom stride * extent exceeds its axis's extent");
+        return signalPassFailure();
+      }
     MeshCostParams params(
-        std::vector<uint64_t>(numAxes, 1),
+        std::move(meshExtents),
         bandwidths.empty()
             ? std::vector<double>(numAxes, MeshCostParams::kDefaultBandwidth)
             : std::vector<double>(bandwidths.begin(), bandwidths.end()),
         std::vector<int64_t>(numAxes, std::llround(latency)),
         MeshCostParams::kDefaultLaunchLatency);
+    for (auto [axis, name] : llvm::enumerate(topologies)) {
+      std::optional<AxisTopology> topology = parseAxisTopology(name);
+      if (!topology) {
+        module.emitError("unknown topology '") << name << "'";
+        return signalPassFailure();
+      }
+      params.topology[axis] = *topology;
+    }
+    // A ring or line footprint prices its atoms as one progression (R2).
+    if (!isPerAtomKind(kind) &&
+        params.topology[atoms.front().axis] != AxisTopology::Switch &&
+        !isContiguousRun(atoms)) {
+      module.emitError("atoms on a ring or line axis must form a contiguous "
+                       "run of strides");
+      return signalPassFailure();
+    }
 
     PrimitiveStep step;
     if (kind == "all-reduce") {
@@ -85,6 +139,8 @@ struct PrintPrimitiveFootprintsPass
           atoms,
           std::vector<double>(changedFractions.begin(), changedFractions.end()),
           payloadBytes, params);
+    } else if (kind == "swap") {
+      step = swapFootprint(atoms, payloadBytes, params);
     } else if (kind == "local-slice") {
       step = localSliceFootprint(atoms, payloadBytes, payloadBytes, params);
     } else {

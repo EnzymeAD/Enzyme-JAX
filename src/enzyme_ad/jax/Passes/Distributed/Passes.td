@@ -2683,7 +2683,9 @@ def PrintPrimitiveFootprintsPass
   let options = [
     Option<"kind", "kind", "std::string", "\"\"",
            "One of all-reduce, reduce-scatter, all-gather, all-to-all, "
-           "collective-permute, local-slice">,
+           "collective-permute, swap (a permute exchanging the digits of "
+           "equal-extent atoms, as the collective decomposer prices it), "
+           "local-slice">,
     Option<"payloadBytes", "payload-bytes", "int64_t", "0",
            "Per-device payload before the step, in bytes">,
     ListOption<"extents", "extents", "int64_t",
@@ -2698,6 +2700,15 @@ def PrintPrimitiveFootprintsPass
     ListOption<"changedFractions", "changed-fractions", "double",
                "Collective-permute only: fraction of devices whose digit "
                "changes, one per atom">,
+    ListOption<"strides", "strides", "int64_t",
+               "Stride of each atom within its axis, parallel to extents; 1 "
+               "for every atom when omitted">,
+    ListOption<"axisExtents", "axis-extents", "int64_t",
+               "Extent of each mesh axis; when omitted, the largest stride "
+               "times extent over the axis's atoms">,
+    ListOption<"topologies", "topologies", "std::string",
+               "Topology of each mesh axis: switch, ring or line; switch "
+               "when omitted">,
   ];
   let description = [{
     Builds one PrimitiveStep with the closed-form footprint builders of

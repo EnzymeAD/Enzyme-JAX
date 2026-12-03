@@ -58,7 +58,8 @@ struct MeshDigit {
   // On a ring or line axis each digit has a class of its own, numbered past
   // the physical axes: a group's hops and closure depend on its digit's
   // stride, and no rotation or reflection maps one digit's groups onto
-  // another's.
+  // another's. Two switch axes with equal links keep classes of their own,
+  // though exchanging them is a symmetry too: the search does not fold it.
   unsigned swapClass;
   // The digit's index in refineToPrimeMesh's mesh for a contract of one digit
   // per physical axis, each whole. That mesh keeps an extent-1 digit for each
