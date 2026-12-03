@@ -69,6 +69,41 @@ bool holdsDigit(const SlotFactors &factors) {
   });
 }
 
+// A missing sharding attribute lists nothing.
+static ArrayRef<IndexedTensorShardingAttr> getShardings(Operation *op,
+                                                        StringRef name) {
+  auto attribute = op->getAttrOfType<IndexedTensorShardingPerValueAttr>(name);
+  return attribute ? attribute.getShardings()
+                   : ArrayRef<IndexedTensorShardingAttr>();
+}
+
+SmallVector<int64_t> getReducedSlots(Operation *op,
+                                     ArrayRef<SlotFactors> slots) {
+  llvm::SmallDenseSet<int64_t> resultSlots;
+  for (IndexedTensorShardingAttr sharding :
+       getShardings(op, "distributed.output_shardings"))
+    for (DenseI64ArrayAttr dimension : sharding.getDimPartitioningAxes())
+      resultSlots.insert(dimension.asArrayRef().begin(),
+                         dimension.asArrayRef().end());
+  SmallVector<int64_t> reduced;
+  for (IndexedTensorShardingAttr sharding :
+       getShardings(op, "distributed.argument_shardings"))
+    for (DenseI64ArrayAttr dimension : sharding.getDimPartitioningAxes())
+      for (int64_t slot : dimension.asArrayRef())
+        if (!resultSlots.contains(slot) && holdsDigit(slots[slot]) &&
+            !llvm::is_contained(reduced, slot))
+          reduced.push_back(slot);
+  return reduced;
+}
+
+bool hasPartialResults(Operation *op, ArrayRef<SlotFactors> slots) {
+  return llvm::any_of(getShardings(op, "distributed.output_shardings"),
+                      [](IndexedTensorShardingAttr sharding) {
+                        return !sharding.getUnreducedAxes().empty();
+                      }) ||
+         !getReducedSlots(op, slots).empty();
+}
+
 Value buildPhysicalMajorView(OpBuilder &builder, Location loc, Value value,
                              ArrayRef<SlotFactors> dimensionFactors,
                              bool toPhysicalMajor) {

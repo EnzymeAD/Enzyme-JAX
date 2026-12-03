@@ -460,6 +460,84 @@ def affine_scan_reference(x):
     return result
 
 
+# A gather of 32 rows from a 64x8 table, as bound distributed IR on a mesh of
+# two axes of 4: one kernel whose table holds its rows on both mesh axes, with
+# the 32 i32 indices and the result replicated over them, and the edge that
+# sums the kernel's partial result over the rows' mesh digits. `rows` lists
+# the rows' factors major first: both mesh factors and two device-local ones,
+# which `table_rows` names as the kernel's slots (x 0, a 1, y 2, b 3).
+GATHER_UNIT = """
+!px = !distributed.physical_comm_axis<4, 4>
+!py = !distributed.physical_comm_axis<4, 1>
+!l2 = !distributed.device_local_axis<2>
+!l8 = !distributed.device_local_axis<8>
+!l32 = !distributed.device_local_axis<32>
+module {{
+distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!px, !py]
+%mesh:2 = distributed.GetPhysicalMeshAxes @mesh0 : !px, !py
+%fx = axis.factor %mesh#0 : !px <4, 1>
+%fy = axis.factor %mesh#1 : !py <4, 1>
+%la = distributed.DeviceLocalAxis 2 : <2>
+%fa = axis.factor %la : !l2 <2, 1>
+%lb = distributed.DeviceLocalAxis 2 : <2>
+%fb = axis.factor %lb : !l2 <2, 1>
+%ll = distributed.DeviceLocalAxis 8 : <8>
+%fl = axis.factor %ll : !l8 <8, 1>
+%le = distributed.DeviceLocalAxis 32 : <32>
+%fe = axis.factor %le : !l32 <32, 1>
+%sx = axis.product (%fx : !axis.axis_factor<!px, 4, 1>)
+%sa = axis.product (%fa : !axis.axis_factor<!l2, 2, 1>)
+%sy = axis.product (%fy : !axis.axis_factor<!py, 4, 1>)
+%sb = axis.product (%fb : !axis.axis_factor<!l2, 2, 1>)
+%latent = axis.product (%fl : !axis.axis_factor<!l8, 8, 1>)
+%edges = axis.product (%fe : !axis.axis_factor<!l32, 32, 1>)
+%none = axis.product ()
+%held = axis.product (%fx : !axis.axis_factor<!px, 4, 1>, %fy : !axis.axis_factor<!py, 4, 1>)
+%rows = axis.product ({rows})
+%partial = axis.product (%fe : !axis.axis_factor<!l32, 32, 1>, %fl : !axis.axis_factor<!l8, 8, 1>, %fx : !axis.axis_factor<!px, 4, 1>, %fy : !axis.axis_factor<!py, 4, 1>)
+%summed = axis.product (%fe : !axis.axis_factor<!l32, 32, 1>, %fl : !axis.axis_factor<!l8, 8, 1>)
+%map = axis.map %summed to %summed : [!axis.factor_group<256>] [!axis.factor_group<256>]
+"distributed.DistributedFunction"(%rows, %latent, %edges) <{{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[2], []] : unreduced_axes = []>]>, function_type = (tensor<64x8xf32>, tensor<32x1xi32>) -> tensor<32x8xf32>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[2], [1]] : unreduced_axes = []>]>, sym_name = "main"}}> ({{
+^bb0(%t: tensor<64x8xf32>, %i: tensor<32x1xi32>):
+  %table = distributed.CastGlobalToLocal %t axes (%rows : !axis.factor_group<64>, %latent : !axis.factor_group<8>) : tensor<64x8xf32> -> tensor<1x1xf32>
+  %ids = distributed.CastGlobalToLocal %i axes (%edges : !axis.factor_group<32>, %none : !axis.factor_group<1>) : tensor<32x1xi32> -> tensor<1x1xi32>
+  %k = distributed.DistributedKernel (%table : tensor<1x1xf32>, %ids : tensor<1x1xi32>) <[<dim_partitioning_axes = [[{table_rows}], [4]] : unreduced_axes = []>, <dim_partitioning_axes = [[5], []] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[5], [4]] : unreduced_axes = []>]>
+    axes (%sx : !axis.factor_group<4>, %sa : !axis.factor_group<2>, %sy : !axis.factor_group<4>, %sb : !axis.factor_group<2>, %latent : !axis.factor_group<8>, %edges : !axis.factor_group<32>) {{
+  ^bb0(%arg0: tensor<64x8xf32>, %arg1: tensor<32x1xi32>):
+    %g = "stablehlo.gather"(%arg0, %arg1) <{{dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: 1, 8>}}> {{distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[{table_rows}], [4]] : unreduced_axes = []>, <dim_partitioning_axes = [[5], []] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[5], [4]] : unreduced_axes = []>]>}} : (tensor<64x8xf32>, tensor<32x1xi32>) -> tensor<32x8xf32>
+    distributed.DistributedYield (%g : tensor<32x8xf32>)
+  }}
+  %h = distributed.Collective %k : tensor<1x1xf32> on %partial : <4096> to tensor<1x1xf32> on %summed : <256> reduces (%held : !axis.factor_group<16>) maps %map : !axis.map {{
+  ^bb0(%lhs: tensor<f32>, %rhs: tensor<f32>):
+    %s = stablehlo.add %lhs, %rhs : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }}
+  %r = distributed.Await %h : <tensor<1x1xf32>> -> tensor<1x1xf32>
+  %y = distributed.CastLocalToGlobal %r axes (%edges : !axis.factor_group<32>, %latent : !axis.factor_group<8>) : tensor<1x1xf32> -> tensor<32x8xf32>
+  distributed.DistributedYield (%y : tensor<32x8xf32>)
+}}) : (!axis.factor_group<64>, !axis.factor_group<8>, !axis.factor_group<32>) -> ()
+}}
+"""
+
+GATHER_ROW_FACTORS = {
+    "x": "%fx : !axis.axis_factor<!px, 4, 1>",
+    "a": "%fa : !axis.axis_factor<!l2, 2, 1>",
+    "y": "%fy : !axis.axis_factor<!py, 4, 1>",
+    "b": "%fb : !axis.axis_factor<!l2, 2, 1>",
+}
+GATHER_ROW_SLOTS = {"x": 0, "a": 1, "y": 2, "b": 3}
+
+
+def gather_unit(rows):
+    """GATHER_UNIT with the table's rows laid out as the factor names `rows`,
+    major first."""
+    return GATHER_UNIT.format(
+        rows=", ".join(GATHER_ROW_FACTORS[name] for name in rows),
+        table_rows=", ".join(str(GATHER_ROW_SLOTS[name]) for name in rows),
+    )
+
+
 class PlannedUnit(NamedTuple):
     # Bound distributed IR whose @main holds the unit (or, in a chunked program
     # without one, the kernels and edges).
@@ -478,6 +556,8 @@ class PlannedUnit(NamedTuple):
     # Maps the random inputs (concrete_inputs) to the ones the case runs on,
     # for an operator whose results need inputs in some range.
     prepare: Callable = lambda *inputs: list(inputs)
+    # The bound of integer arguments, as for Workload.
+    index_bound: int = 0
 
 
 # The plan of the scan_block_held cases: the block rule, holding the blocks'
@@ -541,6 +621,28 @@ PLANNED_UNITS = {
         lambda x: (affine_scan_reference(x),),
         exports=("all_gather",),
         prepare=near_identity_maps,
+    ),
+    # The gather with its rows held contiguously, x major: each device gathers
+    # the indices it owns, selects 0 for the others, and the edge sums.
+    "gather_held_rows": PlannedUnit(
+        gather_unit("xyab"),
+        "",
+        16,
+        [((64, 8), jnp.float32), ((32, 1), jnp.int32)],
+        lambda table, ids: (table[ids[:, 0]],),
+        exports=("all_reduce",),
+        index_bound=64,
+    ),
+    # The same with the rows strided, a device-local digit between the mesh
+    # digits, so each device owns 2 blocks of 2 rows.
+    "gather_held_rows_strided": PlannedUnit(
+        gather_unit("xayb"),
+        "",
+        16,
+        [((64, 8), jnp.float32), ((32, 1), jnp.int32)],
+        lambda table, ids: (table[ids[:, 0]],),
+        exports=("all_reduce",),
+        index_bound=64,
     ),
 }
 
@@ -877,7 +979,7 @@ class DistributedNumericsTest(parameterized.TestCase):
             self.assertIn(kind, kinds)
         for kind in unit.excludes:
             self.assertNotIn(kind, kinds)
-        inputs = unit.prepare(*concrete_inputs(unit.arguments))
+        inputs = unit.prepare(*concrete_inputs(unit.arguments, unit.index_bound))
         expected = [np.asarray(x) for x in unit.reference(*inputs)]
         actual = run_exported(export, inputs, num_devices=unit.devices)
         assert_all_close(actual, expected, TOLERANCE, TOLERANCE)

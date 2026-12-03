@@ -6,13 +6,14 @@
 // position: offset (update window) dimensions the slice covers whole, index
 // batch and explicit batch dimensions, except a scatter's index batch
 // dimension, which would fill all but one device with the combiner's
-// identity. The indexed table dimension stays local at the op;
-// local-edge-breaks keeps that local digit at the op's own edge, so the table
-// itself stays shardable along it.
+// identity. A gather also shards along its collapsed table dimension, which
+// its base case lowers with an owner mask. A scatter's indexed table dimension
+// stays local at the op; local-edge-breaks keeps that local digit at the op's
+// own edge, so the table itself stays shardable along it.
 
 // An embedding lookup with i32 indices feeding a dot. The gather's result
 // shares the indices' edge axis and the table's latent axis; the table's row
-// axis stays apart.
+// axis is the gather's own.
 // DUMP: ===== Logical Axes per Value =====
 // DUMP-NEXT: %arg0 : {{\[}}%{{[0-9]+}}{{\]}} {{\[}}%[[L:[0-9]+]]{{\]}}{{$}}
 // DUMP-NEXT: %arg1 : {{\[}}%[[E:[0-9]+]]{{\]}} [] []{{$}}
@@ -21,15 +22,12 @@
 // DUMP: ===== End Logical Axes per Value =====
 
 // The gather's factors are the edges, the indices' unit dimension, the
-// latent, the table's rows and the index vector; only the rows are local.
-// OPS: "stablehlo.gather"{{.*}} : {{\[}}%{{[0-9]+}}{{\]}} [] {{\[}}%{{[0-9]+}}{{\]}} {{\[}}a{{[0-9]+}}(unshardable){{\]}} []{{$}}
+// latent, the table's rows and the index vector; all but the index vector are
+// shardable.
+// OPS: "stablehlo.gather"{{.*}} : {{\[}}%{{[0-9]+}}{{\]}} [] {{\[}}%{{[0-9]+}}{{\]}} {{\[}}%{{[0-9]+}}{{\]}} []{{$}}
 
-// The table's rows are never held at the gather, so Shardy never shifts, clamps
-// or masks its indices.
 // LOWER-LABEL: module @gather_i32_indices
-// LOWER-NOT: stablehlo.clamp
 // LOWER: "stablehlo.gather"
-// LOWER-NOT: stablehlo.clamp
 // LOWER: stablehlo.dot_general
 module @gather_i32_indices {
   func.func public @main(%emb: tensor<512x64xf32>, %ids: tensor<8x1x1xi32>, %w: tensor<64x64xf32>) -> tensor<8x1x64xf32> {
@@ -74,7 +72,8 @@ module @scatter_i32_indices {
 
 // A gather batched over its operand and indices, as a vmapped graph network
 // is. The batch axis runs through the table, the indices and the result,
-// along with the edge and latent axes; the table's row axis stays apart.
+// along with the edge and latent axes; the table's row axis is the gather's
+// own.
 // DUMP: ===== Logical Axes per Value =====
 // DUMP-NEXT: %arg0 : {{\[}}%[[B:[0-9]+]]{{\]}} {{\[}}%{{[0-9]+}}{{\]}} {{\[}}%[[L:[0-9]+]]{{\]}}{{$}}
 // DUMP-NEXT: %arg1 : {{\[}}%[[B]]{{\]}} {{\[}}%[[E:[0-9]+]]{{\]}} []{{$}}
@@ -82,7 +81,7 @@ module @scatter_i32_indices {
 // DUMP-NEXT: %{{[0-9]+}} : {{\[}}%[[B]]{{\]}} {{\[}}%[[E]]{{\]}} {{\[}}%[[L]]{{\]}}{{$}}
 // DUMP: ===== End Logical Axes per Value =====
 
-// OPS: "stablehlo.gather"{{.*}} : {{\[}}%{{[0-9]+}}{{\]}} {{\[}}%{{[0-9]+}}{{\]}} {{\[}}%{{[0-9]+}}{{\]}} {{\[}}a{{[0-9]+}}(unshardable){{\]}} []{{$}}
+// OPS: "stablehlo.gather"{{.*}} : {{\[}}%{{[0-9]+}}{{\]}} {{\[}}%{{[0-9]+}}{{\]}} {{\[}}%{{[0-9]+}}{{\]}} {{\[}}%{{[0-9]+}}{{\]}} []{{$}}
 
 // LOWER-LABEL: module @gather_explicit_batch
 // LOWER: "stablehlo.gather"
@@ -167,5 +166,25 @@ module @gather_feeds_sharding_constraint {
     %c = sdy.sharding_constraint %g <@mesh, [{}, {}, {"x"}]> : tensor<8x1x64xf32>
     %y = stablehlo.dot_general %c, %w, contracting_dims = [2] x [0] : (tensor<8x1x64xf32>, tensor<64x64xf32>) -> tensor<8x1x64xf32>
     return %y : tensor<8x1x64xf32>
+  }
+}
+
+// -----
+
+// A custom rule that leaves the table's rows pass-through rather than a
+// reduction can't open them: a held pass-through rows factor would leave the
+// result full, so the gather's base case wouldn't take it, and Shardy would
+// read the rows at their global indices. The rows (first factor) stay
+// unshardable.
+// OPS: "stablehlo.gather"{{.*}} : {{\[}}a{{[0-9]+}}(unshardable){{\]}} {{\[}}%{{[0-9]+}}{{\]}} {{\[}}%{{[0-9]+}}{{\]}} []{{$}}
+
+// LOWER-LABEL: module @gather_custom_rule_pass_through_rows
+// LOWER: "stablehlo.gather"
+// LOWER: stablehlo.dot_general
+module @gather_custom_rule_pass_through_rows {
+  func.func public @main(%emb: tensor<512x64xf32>, %ids: tensor<8x1xi32>, %w: tensor<64x64xf32>) -> tensor<8x64xf32> {
+    %g = "stablehlo.gather"(%emb, %ids) <{dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: 1, 64>}> {sdy.sharding_rule = #sdy.op_sharding_rule<([i, j], [k, l])->([k, j]) {i=512, j=64, k=8, l=1}, custom>} : (tensor<512x64xf32>, tensor<8x1xi32>) -> tensor<8x64xf32>
+    %y = stablehlo.dot_general %g, %w, contracting_dims = [1] x [0] : (tensor<8x64xf32>, tensor<64x64xf32>) -> tensor<8x64xf32>
+    return %y : tensor<8x64xf32>
   }
 }
