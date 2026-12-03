@@ -457,6 +457,10 @@ struct DistributedSearchStrategiesPass
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown chunk-estimate '"
              << chunkEstimate << "' (known: model, check)";
+    if (!lns::parseSplitJoinCharge(chunkSplitJoin))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: unknown chunk-split-join '"
+             << chunkSplitJoin << "' (known: free, pass)";
     std::optional<lns::ChunkRefine> refine = lns::parseChunkRefine(chunkRefine);
     if (!refine)
       return moduleOp.emitError()
@@ -593,6 +597,7 @@ struct DistributedSearchStrategiesPass
     options.chunks.estimate = *lns::parseChunkEstimate(chunkEstimate);
     options.chunks.refine = *lns::parseChunkRefine(chunkRefine);
     options.chunks.runs.runReach = runReach;
+    options.chunks.runs.splitJoin = *lns::parseSplitJoinCharge(chunkSplitJoin);
     options.chunks.model.memoryPasses = memoryPasses;
     options.chunks.model.memoryRho = memoryRho;
     options.chunks.model.memoryDamping = memoryDamping;

@@ -81,6 +81,11 @@ struct PrintPlanDigitsPass
                            << "' (known: emit, backend)";
       return signalPassFailure();
     }
+    if (!lns::parseSplitJoinCharge(chunkSplitJoin)) {
+      moduleOp.emitError() << "unknown chunk-split-join '" << chunkSplitJoin
+                           << "' (known: free, pass)";
+      return signalPassFailure();
+    }
     // Reads only the function bodies, so it does not need the digit program.
     if (schedule && failed(printSchedule()))
       return signalPassFailure();
@@ -1228,6 +1233,7 @@ struct PrintPlanDigitsPass
     }
     lns::ChunkSearchOptions options;
     options.mode = lns::ChunkMode::Search;
+    options.runs.splitJoin = *lns::parseSplitJoinCharge(chunkSplitJoin);
     if (!carriesAssigned) {
       lns::PartCarries carries(priced.parts, program, options.runs.maxChunks);
       lns::assignCarries(list, order, priced.parts, carries);

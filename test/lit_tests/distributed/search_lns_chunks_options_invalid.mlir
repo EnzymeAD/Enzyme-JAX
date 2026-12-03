@@ -7,6 +7,10 @@
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="chunks=search chunk-estimate=judge" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_ESTIMATE
 // UNKNOWN_ESTIMATE: error: distributed-search-strategies: unknown chunk-estimate 'judge' (known: model, check)
 
+// An unknown pricing of splits and joins.
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="chunks=search chunk-split-join=copy" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_SPLIT_JOIN
+// UNKNOWN_SPLIT_JOIN: error: distributed-search-strategies: unknown chunk-split-join 'copy' (known: free, pass)
+
 // An unknown chunk-refine mode, and one other than always without
 // chunks=search.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="chunks=search chunk-refine=never" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_REFINE

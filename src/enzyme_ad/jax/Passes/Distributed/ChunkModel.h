@@ -309,7 +309,8 @@ struct ChunkedRollout {
 // - a run is dropped as unrealized when, in M(runs), its stalled operator
 //   starts earlier by less than the stall's L (chainLatency) plus the run's
 //   device overhead at the chord price ((k - 1) beta per kernel item, and its
-//   splits and joins), beyond how much earlier the run's first item starts.
+//   charged splits and joins), beyond how much earlier the run's first item
+//   starts.
 //   A merged run stays when one of its stalls passes. With any dropped,
 //   M(runs) is taken again without them;
 // - T_est = T_sim - (M(no runs) - M(runs)), and T_est >= T_sim keeps none.

@@ -147,6 +147,20 @@ struct Stall {
   double waitOnResources = 0;
 };
 
+// How a run's splits and joins are priced. Either way a split or join counts
+// its tile's bytes in the memory-held check.
+enum class SplitJoinCharge {
+  // No device time or memory traffic: a split or join is a view of its tile,
+  // glue that, like all other glue, costs nothing.
+  Free,
+  // One memory pass each, 2 bytes / M, to check how sensitive a plan is to
+  // that cost.
+  Pass,
+};
+
+// "free" or "pass"; nullopt for any other text.
+std::optional<SplitJoinCharge> parseSplitJoinCharge(llvm::StringRef text);
+
 struct ChunkRunOptions {
   // The most chunks any event is emitted in.
   unsigned maxChunks = 8;
@@ -154,6 +168,8 @@ struct ChunkRunOptions {
   unsigned runReach = 8;
   // The most hold edges findStalls walks to a stall's holder. Untuned.
   unsigned holdEdges = 4;
+  // How splits and joins are priced.
+  SplitJoinCharge splitJoin = SplitJoinCharge::Free;
 };
 
 // The stalls of `events` as `times` ran them, in event order. The threshold is
@@ -231,8 +247,8 @@ double heldStallSeconds(const EventList &events, const FrozenTimes &times,
 double chainLatency(const EventList &events, unsigned last);
 
 // What planning reads per event: kernel prices whole and in chunks, and the
-// bytes a split or join passes over. Events are indices into the list being
-// planned.
+// bytes of the tile a split or join covers. Events are indices into the list
+// being planned.
 class ChunkPrices {
 public:
   virtual ~ChunkPrices() = default;
@@ -251,7 +267,8 @@ public:
                          unsigned largest) = 0;
   // B: the kernel's memory traffic.
   virtual double memoryBytes(unsigned event) = 0;
-  // The bytes of the tile the event writes: what a split or join of it copies.
+  // The bytes of the tile the event writes: what a split or join of it holds,
+  // and copies when charged.
   virtual double outputBytes(unsigned event) = 0;
 };
 
@@ -265,6 +282,7 @@ public:
 //   split of the supplier's output, which the collective reads in chunks;
 // - two-sided: both kernels' chunks beyond their whole prices, with no split
 //   or join forced.
+// A forced split or join counts only as `options.splitJoin` charges it.
 // A shape counts only where planning could start it (the kernel carries the
 // digit at its largest count, has a price and is in the operator's section).
 // The overhead is taken as 0 when it is negative or no shape counts. Items
@@ -356,7 +374,7 @@ struct RunCandidate {
   // `g` at the chord price, when every kernel item has a price.
   std::optional<double> g;
   // The device time the run adds: its kernel chunks beyond their whole
-  // prices, and its splits and joins.
+  // prices, and its charged splits and joins.
   double overhead = 0;
   // Whether a walk stopped at `runReach` items.
   bool reachStopped = false;
@@ -399,16 +417,21 @@ struct ChunkRun {
   // device order.
   llvm::SmallVector<llvm::SmallVector<unsigned>> stages;
   // A tile from outside the run that an item reads chunk by chunk: `source`
-  // wrote it, and `reader` is the first item to read it.
+  // wrote it, and `reader` is the first item to read it. `bytes` is the
+  // tile's, which the memory-held check counts; the split takes device time
+  // only when `charged` (ChunkRunOptions::splitJoin).
   struct Split {
     unsigned reader;
     unsigned source;
     double bytes;
+    bool charged;
   };
-  // An item's tile that something outside the run reads whole.
+  // An item's tile that something outside the run reads whole, with `bytes`
+  // and `charged` as a split's.
   struct Join {
     unsigned item;
     double bytes;
+    bool charged;
   };
   llvm::SmallVector<Split> splits;
   llvm::SmallVector<Join> joins;
@@ -495,7 +518,8 @@ struct HeldMemory {
 //   admission order, each the whole's step at its latency and bytes / k;
 // - inputs outside the run arrive at their frozen finishes, delayed when they
 //   read a join;
-// - splits and joins are device time, two passes of their bytes over memory;
+// - a charged split or join is device time, two passes of its bytes over
+//   memory; a free one takes none;
 // - a collective outside the run released later by a join, whose reader the
 //   recurrence doesn't time, takes its delay off `g`.
 //
@@ -601,7 +625,8 @@ StallCredits stallCredits(const EventList &events, const FrozenTimes &times,
 // - a split by `count` kernel events, each just before its first reader's
 //   chunk, and a join by one kernel event reading every chunk, after a
 //   kernel item's last chunk or before a collective's first reader outside
-//   the run. Each passes its bytes over memory twice.
+//   the run. A charged one passes its bytes over memory twice; a free one
+//   takes no time and touches no bytes, but keeps its place in the order.
 // Readers of differently chunked items read the chunks covering theirs,
 // with no event for the regrouping. Sub-events carry no digits. A held
 // chain's head keeps its issue point (CommEvent::issueAfter), its kernel's

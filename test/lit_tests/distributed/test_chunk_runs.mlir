@@ -3,6 +3,7 @@
 // RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs=screen=true 2>&1 >/dev/null | FileCheck %s --check-prefix=SCREEN
 // RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs=credits=true 2>&1 >/dev/null | FileCheck %s --check-prefix=CREDIT
 // RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs=hold-edges=2 2>&1 >/dev/null | FileCheck %s --check-prefix=CAPPED
+// RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs=split-join=pass 2>&1 >/dev/null | FileCheck %s --check-prefix=PASS
 
 // Chunk runs planned at the stalls of synthetic event lists (ChunkRuns.h).
 // Unless a case says otherwise: links of 1 B/ns with 2 collectives in flight,
@@ -155,15 +156,21 @@ module @two_classes_larger_stall_first attributes {distributed.test_chunk_runs =
 // -----
 
 // p's tile also feeds y, which doesn't carry the digit. y (finishing 40000
-// before e) caps the gain at 40000, and chunking p makes y read a join of
-// 2 * 25e6 / 1000 = 50000: y finishes 50000 later and sets o's start 10000
-// after the time without a run. g = -10000 at every k: no run.
-// CHECK-LABEL: chunk runs @fan_out_join_loses
+// before e) caps the gain at 40000, and chunking p makes y read a join of p.
+// Free, the join delays nothing and the run takes the cap. Charged
+// (split-join=pass), it takes 2 * 25e6 / 1000 = 50000: y finishes 50000
+// later and sets o's start 10000 after the time without a run. g = -10000 at
+// every k: no run.
+// CHECK-LABEL: chunk runs @fan_out_reader_reads_join
 // CHECK: stall o on e: E 101000 dependencies 40000 co-stall y{{$}}
-// CHECK: candidate at o: producer a@1x8 k 8 budget 45714.3 items [p e] g -10000{{$}}
-// CHECK: at o: no run
-// CHECK-NOT: remark: run 0
-module @fan_out_join_loses attributes {distributed.test_chunk_runs = "launch 1000; memory 1000; link x 1 in-flight 2; link w 1 in-flight 2; op p seconds 300000 out 25000000 carries a@1x8; event e uses x:100000 latency 1000 after p carries a@1x8; event y uses w:60000 latency 1000 after p; op o seconds 10000 after e,y"} {
+// CHECK: candidate at o: producer a@1x8 k 8 budget 45714.3 items [p e] g 40000{{$}}
+// CHECK: at o: run 0 kept
+// PASS-LABEL: chunk runs @fan_out_reader_reads_join
+// PASS: candidate at o: producer a@1x8 k 8 budget 45714.3 items [p e] g -10000{{$}}
+// PASS: at o: no run
+// PASS-NOT: remark: run 0
+// PASS: remark: queries
+module @fan_out_reader_reads_join attributes {distributed.test_chunk_runs = "launch 1000; memory 1000; link x 1 in-flight 2; link w 1 in-flight 2; op p seconds 300000 out 25000000 carries a@1x8; event e uses x:100000 latency 1000 after p carries a@1x8; event y uses w:60000 latency 1000 after p; op o seconds 10000 after e,y"} {
 }
 
 // -----
