@@ -9,15 +9,18 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Func/Transforms/FuncConversions.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "shardy/dialect/sdy/ir/dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Ops.h"
 #include "src/enzyme_ad/jax/Passes/ConversionUtils.h"
@@ -101,6 +104,125 @@ LogicalResult eraseOrRejectComplexCasts(Operation *root) {
         diagnostic << " (pack-function-boundaries converts calls)";
     }
     rejected = true;
+  }
+  return failure(rejected);
+}
+
+/// Returns `sharding` with a replicated entry at the pair dimension.
+sdy::TensorShardingAttr withPairDimension(sdy::TensorShardingAttr sharding,
+                                          StringRef concatDimension) {
+  MLIRContext *context = sharding.getContext();
+  auto replicated = sdy::DimensionShardingAttr::get(
+      context, ArrayRef<sdy::AxisRefAttr>{}, /*isClosed=*/true);
+  SmallVector<sdy::DimensionShardingAttr> dimensions =
+      llvm::to_vector(sharding.getDimShardings());
+  dimensions.insert(concatDimension == "first" ? dimensions.begin()
+                                               : dimensions.end(),
+                    replicated);
+  return sdy::TensorShardingAttr::get(context, sharding.getMeshOrRef(),
+                                      dimensions, sharding.getReplicatedAxes(),
+                                      sharding.getUnreducedAxes());
+}
+
+/// Whether a boundary attribute other than `sdy.sharding` holds an entry per
+/// dimension of its value, which packing would leave one dimension short.
+/// Shardings and layouts that name no dimension, such as a replicated
+/// `mhlo.sharding`, do not.
+bool describesEachDimension(NamedAttribute attribute) {
+  StringRef name = attribute.getName().strref();
+  if (name.starts_with("distributed."))
+    return true;
+  auto text = dyn_cast<StringAttr>(attribute.getValue());
+  if (name == "mhlo.sharding")
+    return !text || !(text.getValue() == "{replicated}" ||
+                      text.getValue() == "{manual}" ||
+                      text.getValue().starts_with("{maximal"));
+  if (name == "mhlo.layout_mode")
+    return !text ||
+           !(text.getValue() == "default" || text.getValue() == "auto");
+  return false;
+}
+
+bool hasComplexSignature(func::FuncOp func) {
+  FunctionType type = func.getFunctionType();
+  return llvm::any_of(type.getInputs(), isComplexType) ||
+         llvm::any_of(type.getResults(), isComplexType);
+}
+
+/// Fails on each reference to a function in `packed` from anything but a
+/// direct `func.call`: only calls are converted along with the signature, so
+/// any other user would keep the old types.
+LogicalResult rejectPackedFunctionReferences(
+    Operation *root, const llvm::SmallPtrSetImpl<Operation *> &packed) {
+  SymbolTableCollection symbolTables;
+  bool rejected = false;
+  root->walk([&](Operation *user) {
+    if (isa<func::CallOp>(user))
+      return;
+    user->getAttrDictionary().walk([&](SymbolRefAttr reference) {
+      Operation *function =
+          symbolTables.lookupNearestSymbolFrom(user, reference);
+      if (!function || !packed.contains(function))
+        return;
+      user->emitError() << "lower-complex-operations: " << reference
+                        << " is referenced by '" << user->getName()
+                        << "', which pack-function-boundaries does not update "
+                           "to its packed signature";
+      rejected = true;
+    });
+  });
+  return failure(rejected);
+}
+
+/// Prepares the complex arguments and results of `func` for packing:
+/// - each `sdy.sharding` on one gets a replicated entry at the pair dimension;
+/// - any other attribute describing each dimension is an error, as is a
+///   function attribute holding per-argument or per-result shardings.
+LogicalResult prepareBoundaryPacking(func::FuncOp func,
+                                     StringRef concatDimension) {
+  FunctionType type = func.getFunctionType();
+  bool rejected = false;
+
+  for (StringRef name :
+       {"distributed.argument_shardings", "distributed.output_shardings"}) {
+    if (!func->hasAttr(name))
+      continue;
+    func.emitError()
+        << "lower-complex-operations: cannot pack the boundary of @"
+        << func.getSymName() << ": its attribute '" << name
+        << "' describes each dimension";
+    rejected = true;
+  }
+
+  for (bool isResult : {false, true}) {
+    ArrayRef<Type> types = isResult ? type.getResults() : type.getInputs();
+    for (auto [index, valueType] : llvm::enumerate(types)) {
+      if (!isComplexType(valueType))
+        continue;
+      DictionaryAttr attributes =
+          isResult ? func.getResultAttrDict(index) : func.getArgAttrDict(index);
+      if (!attributes)
+        continue;
+      for (NamedAttribute attribute : attributes) {
+        if (auto sharding =
+                dyn_cast<sdy::TensorShardingAttr>(attribute.getValue())) {
+          auto packed = withPairDimension(sharding, concatDimension);
+          if (isResult)
+            func.setResultAttr(index, attribute.getName(), packed);
+          else
+            func.setArgAttr(index, attribute.getName(), packed);
+          continue;
+        }
+        if (!describesEachDimension(attribute))
+          continue;
+        func.emitError() << "lower-complex-operations: cannot pack "
+                         << (isResult ? "result " : "argument ") << index
+                         << " of @" << func.getSymName() << ": its attribute '"
+                         << attribute.getName().strref()
+                         << "' describes each dimension";
+        rejected = true;
+      }
+    }
   }
   return failure(rejected);
 }
@@ -811,6 +933,12 @@ struct LowerComplexOperationsPass
       if (!involvesComplex)
         return true;
 
+      // With packed boundaries every complex op here converts, including the
+      // `real`/`imag` of an argument and a `complex` feeding a return. By
+      // default those stay, keeping the function boundary complex.
+      if (packFunctionBoundaries)
+        return false;
+
       if (auto realOp = dyn_cast<stablehlo::RealOp>(op)) {
         if (auto blockArg = dyn_cast<BlockArgument>(realOp.getOperand())) {
           if (blockArg.getOwner()->isEntryBlock() &&
@@ -886,8 +1014,39 @@ struct LowerComplexOperationsPass
                  GenericOpConversion<stablehlo::AllToAllOp>>(
         typeConverter, context, concatDimension);
 
+    if (packFunctionBoundaries) {
+      populateFunctionOpInterfaceTypeConversionPattern<func::FuncOp>(
+          patterns, typeConverter);
+      populateCallOpTypeConversionPattern(patterns, typeConverter);
+      populateReturnOpTypeConversionPattern(patterns, typeConverter);
+      target.addDynamicallyLegalOp<func::FuncOp>([&](func::FuncOp func) {
+        return typeConverter.isSignatureLegal(func.getFunctionType()) &&
+               typeConverter.isLegal(&func.getBody());
+      });
+      target.addDynamicallyLegalOp<func::CallOp, func::ReturnOp>(
+          [&](Operation *callOrReturn) {
+            return typeConverter.isLegal(callOrReturn);
+          });
+    }
+
     SmallVector<func::FuncOp> funcsToConvert;
     op->walk([&](func::FuncOp func) { funcsToConvert.push_back(func); });
+
+    if (packFunctionBoundaries) {
+      llvm::SmallPtrSet<Operation *, 8> packed;
+      bool rejected = false;
+      for (auto func : funcsToConvert) {
+        if (!hasComplexSignature(func))
+          continue;
+        packed.insert(func);
+        rejected |= failed(prepareBoundaryPacking(func, concatDimension));
+      }
+      rejected |= failed(rejectPackedFunctionReferences(op, packed));
+      if (rejected) {
+        signalPassFailure();
+        return;
+      }
+    }
 
     FrozenRewritePatternSet frozenPatterns(std::move(patterns));
     for (auto func : funcsToConvert) {
@@ -895,6 +1054,14 @@ struct LowerComplexOperationsPass
         signalPassFailure();
         return;
       }
+    }
+
+    // Packed boundaries were converted with the signatures above; there is no
+    // complex boundary to reconnect.
+    if (packFunctionBoundaries) {
+      if (failed(eraseOrRejectComplexCasts(op)))
+        signalPassFailure();
+      return;
     }
 
     // Handle boundaries
