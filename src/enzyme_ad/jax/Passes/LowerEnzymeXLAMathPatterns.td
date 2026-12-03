@@ -17,6 +17,7 @@ def CreateConstOp1 : NativeCodeCall<"createConstantOpFromScalar($_builder, $_loc
 def CreatePiOp : NativeCodeCall<"createConstantOpFromScalar($_builder, $_loc, $0.getType(), M_PI)">;
 def CreateConstFloatType : NativeCodeCall<"stablehlo::ComparisonTypeAttr::get($_builder.getContext(), stablehlo::ComparisonType::FLOAT)">;
 def CreateNanOp : NativeCodeCall<"createConstantOpFromScalar($_builder, $_loc, $0.getType(), std::numeric_limits<double>::quiet_NaN())">;
+def CreateInfOp : NativeCodeCall<"createConstantOpFromScalar($_builder, $_loc, $0.getType(), std::numeric_limits<double>::infinity())">;
 def CreateHalfOp : NativeCodeCall<"createConstantOpFromScalar($_builder, $_loc, $0.getType(), 0.5)">;
 def CreateInvSqrt2Op : NativeCodeCall<"createConstantOpFromScalar($_builder, $_loc, $0.getType(), 1.0 / sqrt(2.0))">;
 def CreateSqrt2OverPiOp : NativeCodeCall<"createConstantOpFromScalar($_builder, $_loc, $0.getType(), sqrt(2.0 / M_PI))">;
@@ -199,33 +200,50 @@ def : Pat<(TGammaOp:$op $x),
   )
 >;
 
-// Hypot
+// Hypot. It is +inf when either argument is infinite, even if the other is NaN.
 def : Pat<(HypotOp:$op $x, $y),
   (StableHLO_SelectOp
-    (StableHLO_CompareOp
-      (StableHLO_MaxOp (StableHLO_AbsOp $x), (StableHLO_AbsOp $y)),
-      (CreateConstOp0 $op),
-      StableHLO_ComparisonDirectionValue<"EQ">,
-      (CreateConstFloatType)
+    (StableHLO_OrOp
+      (StableHLO_CompareOp
+        (StableHLO_AbsOp $x),
+        (CreateInfOp $op),
+        StableHLO_ComparisonDirectionValue<"EQ">,
+        (CreateConstFloatType)
+      ),
+      (StableHLO_CompareOp
+        (StableHLO_AbsOp $y),
+        (CreateInfOp $op),
+        StableHLO_ComparisonDirectionValue<"EQ">,
+        (CreateConstFloatType)
+      )
     ),
-    (CreateConstOp0 $op),
-    (StableHLO_MulOp
-      (StableHLO_MaxOp (StableHLO_AbsOp $x), (StableHLO_AbsOp $y)),
-      (StableHLO_SqrtOp
-        (StableHLO_AddOp
-          (CreateConstOp1 $op),
-          (StableHLO_MulOp
-            (StableHLO_DivOp
-              (StableHLO_MinOp (StableHLO_AbsOp $x), (StableHLO_AbsOp $y)),
-              (StableHLO_MaxOp (StableHLO_AbsOp $x), (StableHLO_AbsOp $y))
-            ),
-            (StableHLO_DivOp
-              (StableHLO_MinOp (StableHLO_AbsOp $x), (StableHLO_AbsOp $y)),
-              (StableHLO_MaxOp (StableHLO_AbsOp $x), (StableHLO_AbsOp $y))
+    (CreateInfOp $op),
+    (StableHLO_SelectOp
+      (StableHLO_CompareOp
+        (StableHLO_MaxOp (StableHLO_AbsOp $x), (StableHLO_AbsOp $y)),
+        (CreateConstOp0 $op),
+        StableHLO_ComparisonDirectionValue<"EQ">,
+        (CreateConstFloatType)
+      ),
+      (CreateConstOp0 $op),
+      (StableHLO_MulOp
+        (StableHLO_MaxOp (StableHLO_AbsOp $x), (StableHLO_AbsOp $y)),
+        (StableHLO_SqrtOp
+          (StableHLO_AddOp
+            (CreateConstOp1 $op),
+            (StableHLO_MulOp
+              (StableHLO_DivOp
+                (StableHLO_MinOp (StableHLO_AbsOp $x), (StableHLO_AbsOp $y)),
+                (StableHLO_MaxOp (StableHLO_AbsOp $x), (StableHLO_AbsOp $y))
+              ),
+              (StableHLO_DivOp
+                (StableHLO_MinOp (StableHLO_AbsOp $x), (StableHLO_AbsOp $y)),
+                (StableHLO_MaxOp (StableHLO_AbsOp $x), (StableHLO_AbsOp $y))
+              )
             )
-          )
-        ),
-        ConstDefaultResultAccuracyAttr
+          ),
+          ConstDefaultResultAccuracyAttr
+        )
       )
     )
   )
