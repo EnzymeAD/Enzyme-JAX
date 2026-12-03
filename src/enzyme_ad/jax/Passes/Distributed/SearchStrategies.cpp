@@ -463,10 +463,21 @@ struct DistributedSearchStrategiesPass
              << "distributed-search-strategies: unknown chunk-refine '"
              << chunkRefine << "' (known: always, credited, check)";
     if (*refine != lns::ChunkRefine::Always &&
-        *lns::parseChunkMode(chunks) != lns::ChunkMode::Search)
+        *chunkMode != lns::ChunkMode::Search)
       return moduleOp.emitError()
              << "distributed-search-strategies: chunk-refine=" << chunkRefine
              << " needs chunks=search";
+    // Under a scheduled rollout order, chunk runs are planned on the
+    // schedule's events and target its stalls, so writing them onto IR left in
+    // list order would place them on an order they were not planned on.
+    if (*chunkMode != lns::ChunkMode::Off &&
+        *lns::parseRolloutOrder(rolloutOrder) != lns::RolloutOrder::List &&
+        !scheduleWinner)
+      return moduleOp.emitError()
+             << "distributed-search-strategies: chunks=" << chunks
+             << " under rollout-order=" << rolloutOrder
+             << " needs schedule-winner (or rollout-order=list for "
+                "list-ordered IR with chunk runs)";
     if (chunkFinalists == 0)
       return moduleOp.emitError() << "distributed-search-strategies: "
                                      "chunk-finalists must be positive";

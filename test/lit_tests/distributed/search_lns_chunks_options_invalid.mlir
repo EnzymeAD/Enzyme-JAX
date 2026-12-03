@@ -14,6 +14,20 @@
 // UNKNOWN_REFINE: error: distributed-search-strategies: unknown chunk-refine 'never' (known: always, credited, check)
 // REFINE_NEEDS_SEARCH: error: distributed-search-strategies: chunk-refine=credited needs chunks=search
 
+// Chunk runs under a scheduled rollout order without schedule-winner, which
+// would write them onto the list order they were not planned on.
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="chunks=winner rollout-order=greedy schedule-winner=false" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CHUNKS_NEED_SCHEDULE
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="chunks=search rollout-order=greedy-walk schedule-winner=false" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CHUNKS_NEED_SCHEDULE_WALK
+// CHUNKS_NEED_SCHEDULE: error: distributed-search-strategies: chunks=winner under rollout-order=greedy needs schedule-winner (or rollout-order=list for list-ordered IR with chunk runs)
+// CHUNKS_NEED_SCHEDULE_WALK: error: distributed-search-strategies: chunks=search under rollout-order=greedy-walk needs schedule-winner (or rollout-order=list for list-ordered IR with chunk runs)
+
+// Chunk runs under rollout-order=list, and no chunk runs under a scheduled
+// order, pass the option checks without schedule-winner and stop only at the
+// missing physical mesh.
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="chunks=winner rollout-order=list schedule-winner=false" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=PAST_OPTIONS
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="chunks=off rollout-order=greedy schedule-winner=false" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=PAST_OPTIONS
+// PAST_OPTIONS: error: expected exactly one distributed physical mesh in module, found 0
+
 // Counts that must be positive.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="chunks=winner chunk-finalists=0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=NO_FINALISTS
 // NO_FINALISTS: error: distributed-search-strategies: chunk-finalists must be positive
