@@ -115,7 +115,7 @@ llvm::SmallVector<MeshDigit> primeMeshDigits(PhysicalMeshOp mesh) {
     llvm::SmallVector<uint64_t> strides = axis::digitStrides(primes);
     for (auto [prime, stride] : llvm::zip_equal(primes, strides))
       digits.push_back({static_cast<unsigned>(physicalAxis), stride, prime,
-                        /*linkClass=*/static_cast<unsigned>(physicalAxis),
+                        /*swapClass=*/static_cast<unsigned>(physicalAxis),
                         termMeshIndex++});
   }
   return digits;
@@ -240,12 +240,12 @@ Binding canonicalBinding(const DigitProgram &program, const Plan &plan,
                          llvm::ArrayRef<unsigned> binding) {
   assert(isValidBinding(program, plan, binding) &&
          "each group is bound to a distinct mesh digit of its prime");
-  using LinkClass = std::pair<unsigned, uint64_t>;
+  using SwapClass = std::pair<unsigned, uint64_t>;
   auto classOf = [&](unsigned meshDigit) {
     const MeshDigit &digit = program.meshDigits[meshDigit];
-    return LinkClass{digit.linkClass, digit.prime};
+    return SwapClass{digit.swapClass, digit.prime};
   };
-  std::map<LinkClass, std::deque<unsigned>> free;
+  std::map<SwapClass, std::deque<unsigned>> free;
   for (unsigned meshDigit = 0; meshDigit < program.meshDigits.size();
        ++meshDigit)
     free[classOf(meshDigit)].push_back(meshDigit);

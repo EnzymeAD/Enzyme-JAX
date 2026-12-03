@@ -486,7 +486,7 @@ FailureOr<InheritedBinding> inheritedBinding(const DigitProgram &program,
     bool held = false;
     for (unsigned group = 0; group < kept.size(); ++group)
       held |= group != *newGroup && kept[group] == meshDigit;
-    if (digit.prime != prime || held || !classes.insert(digit.linkClass).second)
+    if (digit.prime != prime || held || !classes.insert(digit.swapClass).second)
       continue;
     Binding trial = kept;
     trial[*newGroup] = meshDigit;

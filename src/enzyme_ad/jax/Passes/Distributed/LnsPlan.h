@@ -52,9 +52,9 @@ struct MeshDigit {
   // The digit's stride within its physical axis.
   uint64_t stride;
   uint64_t prime;
-  // Mesh digits of one link class and prime are interchangeable hardware.
+  // Mesh digits of one swap class and prime are interchangeable hardware.
   // The class is the physical axis.
-  unsigned linkClass;
+  unsigned swapClass;
   // The digit's index in refineToPrimeMesh's mesh for a contract of one digit
   // per physical axis, each whole. That mesh keeps an extent-1 digit for each
   // extent-1 physical axis, which has no MeshDigit here, so the two index
@@ -140,7 +140,7 @@ std::map<std::pair<unsigned, uint64_t>, unsigned> counts(const Plan &plan);
 std::optional<std::string> legality(const DigitProgram &program,
                                     const Plan &plan);
 
-// The binding that gives every group a mesh digit of the same link class and
+// The binding that gives every group a mesh digit of the same swap class and
 // prime as `binding` does, in a fixed form: groups, visited in order of their
 // axes, take the lowest-numbered free mesh digit of their class. Mesh digits
 // of one class cost the same up to the cost model's tie-breaking on their

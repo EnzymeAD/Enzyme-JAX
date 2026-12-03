@@ -21,7 +21,7 @@
 // the search and in the debug print.
 namespace mlir::enzyme::distributed::lns {
 
-// One single move: a group to a mesh digit of another link class, swapping
+// One single move: a group to a mesh digit of another swap class, swapping
 // with the group on that digit, if any.
 struct Move {
   // The moved group, then its partner if it has one.
@@ -30,19 +30,19 @@ struct Move {
   Binding trial;
 };
 
-// One group of a canon: its prime, its axes and its mesh digit's link class.
+// One group of a canon: its prime, its axes and its mesh digit's swap class.
 struct CanonEntry {
   uint64_t prime;
   llvm::SmallVector<unsigned> axes;
-  unsigned linkClass;
+  unsigned swapClass;
 
   friend bool operator==(const CanonEntry &lhs, const CanonEntry &rhs) {
-    return std::tie(lhs.prime, lhs.axes, lhs.linkClass) ==
-           std::tie(rhs.prime, rhs.axes, rhs.linkClass);
+    return std::tie(lhs.prime, lhs.axes, lhs.swapClass) ==
+           std::tie(rhs.prime, rhs.axes, rhs.swapClass);
   }
   friend bool operator<(const CanonEntry &lhs, const CanonEntry &rhs) {
-    return std::tie(lhs.prime, lhs.axes, lhs.linkClass) <
-           std::tie(rhs.prime, rhs.axes, rhs.linkClass);
+    return std::tie(lhs.prime, lhs.axes, lhs.swapClass) <
+           std::tie(rhs.prime, rhs.axes, rhs.swapClass);
   }
 };
 
@@ -57,7 +57,7 @@ Canon canonOf(const DigitProgram &program, const Plan &plan,
 
 // The single moves from `binding`, one per canon other than its own: groups
 // in planId order (ties by group index), each to every mesh digit of its
-// prime and of another link class, rising. Only the first move to each canon
+// prime and of another swap class, rising. Only the first move to each canon
 // is listed; visiting groups in planId order makes the list, like the walk,
 // independent of the order the plan lists its groups in.
 llvm::SmallVector<Move> singleMoves(const DigitProgram &program,

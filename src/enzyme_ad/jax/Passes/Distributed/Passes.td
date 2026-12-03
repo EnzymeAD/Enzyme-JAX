@@ -1928,7 +1928,7 @@ def PrintPlanDigitsPass
     with its own, itself included. On the physical mesh, one remark:
 
       mesh digits
-        mesh digit <m>: physical axis <a> stride <s> prime <q> link class <c> term mesh index <t>
+        mesh digit <m>: physical axis <a> stride <s> prime <q> swap class <c> term mesh index <t>
 
     where the term mesh index is the digit's index in refineToPrimeMesh's
     mesh, which also holds a digit for each extent-1 physical axis.
