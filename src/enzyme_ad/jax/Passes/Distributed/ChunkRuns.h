@@ -105,7 +105,8 @@ llvm::StringRef describeHolderKind(HolderKind kind);
 // - the wait on resources, while that chain was queued for a link behind
 //   another collective, the holder.
 // The two sum to at most W = finish(input) - max(t0, finish(y)), with y the
-// operator's latest input outside both the input's chain and the holder's.
+// operator's latest input outside the input's chain and every chain the hold
+// walk went through to the holder.
 struct Stall {
   // The kernel event that waited.
   unsigned op;

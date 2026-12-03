@@ -821,6 +821,17 @@ module @holder_two_deep attributes {distributed.test_chunk_runs = "launch 1000; 
 
 // -----
 
+// As @holder_two_deep, with r also reading f2, the chain the walk passes
+// through on its way to h. e waited behind f2, so f2's finish (214000) is
+// part of r's wait on resources, not a bound on it: W stays 102990 and the
+// wait on resources 91990, as with r reading e alone.
+// CHECK-LABEL: chunk runs @holder_two_deep_reads_middle
+// CHECK: stall r on e: E 102990 dependencies 11000 resources 91990 behind h (unread) hold edges 2 co-stall f2{{$}}
+module @holder_two_deep_reads_middle attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 1; link y 1 in-flight 1; op p seconds 1000; event h uses x:100000 latency 1000 after p; op q seconds 1000; event f1 uses x:10000 latency 1000 after q; event f2 uses y:100000 latency 1000 after f1; op s seconds 120000; event e uses y:10000 latency 1000 after s carries a@1x4; op z seconds 10 after h; op r seconds 30000 after e,f2 carries a@1x4; op n seconds 10 after f2"} {
+}
+
+// -----
+
 // Three hold edges: e queues on w behind g2, g1 on y behind f2, f1 on x
 // behind h. r waits from s2's finish (229000) to e's (337000). Under
 // hold-edges=2 the walk stops at f2, whose chain still waited: capped. The

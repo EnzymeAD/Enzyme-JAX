@@ -209,16 +209,16 @@ std::optional<unsigned> chainHeldBehind(const EventList &events,
 // The holder of the chain ending at `last` (findStalls' hold walk), with its
 // kind left to the caller; none when no step of the chain waited.
 //
-// The walk keeps the heads of the chains it has been through, starting with
-// `last`'s own, and stops at a hold edge into one of them, keeping the
-// holder it has. Such edges occur: a plain rollout's holder can have waited
-// behind an earlier step of the stalled chain, and times collapsed from
-// chunks (collapseTimes) can hold two chains each behind the other. An edge
-// from `last`'s chain straight back into it leaves no holder.
-std::optional<Stall::Holder> walkHoldEdges(const EventList &events,
-                                           const FrozenTimes &times,
-                                           unsigned last, unsigned maxEdges) {
-  SmallVector<unsigned> walkedHeads{chainHead(events, last)};
+// The walk keeps the heads of the chains it has been through in
+// `walkedHeads`, starting with `last`'s own, and stops at a hold edge into one
+// of them, keeping the holder it has. Such edges occur: a plain rollout's
+// holder can have waited behind an earlier step of the stalled chain, and times
+// collapsed from chunks (collapseTimes) can hold two chains each behind the
+// other. An edge from `last`'s chain straight back into it leaves no holder.
+std::optional<Stall::Holder>
+walkHoldEdges(const EventList &events, const FrozenTimes &times, unsigned last,
+              unsigned maxEdges, SmallVectorImpl<unsigned> &walkedHeads) {
+  walkedHeads.assign({chainHead(events, last)});
   std::optional<Stall::Holder> holder;
   for (std::optional<unsigned> next = chainHeldBehind(events, times, last);
        next; next = chainHeldBehind(events, times, holder->event)) {
@@ -1959,23 +1959,21 @@ SmallVector<Stall> findStalls(const EventList &events, const FrozenTimes &times,
                 waitOnDependencies,
                 coStallCarries ? seconds : waitOnDependencies,
                 critical};
-    stall.holder = walkHoldEdges(events, times, input, holdEdges);
+    SmallVector<unsigned> walkedHeads;
+    stall.holder = walkHoldEdges(events, times, input, holdEdges, walkedHeads);
     if (stall.holder) {
       stall.holder->kind =
           holderKindOf(events, times, machine, readersOnce, index, input,
                        coStall, stall.holder->event);
-      // W leaves out the holder's chain: where the operator reads it, the
-      // input's chain waited behind it, so its finish is part of the wait
+      // W leaves out every chain the hold walk went through: where the
+      // operator reads one, the input's chain waited behind it, directly or
+      // through the holders between them, so its finish is part of the wait
       // on resources rather than a bound on it.
-      unsigned inputHead = chainHead(events, input);
-      unsigned holderHead = chainHead(events, stall.holder->event);
       double latestOther = t0;
       for (unsigned read : kernel->inputs) {
-        if (!isKernel(events.events[read])) {
-          unsigned head = chainHead(events, read);
-          if (head == inputHead || head == holderHead)
-            continue;
-        }
+        if (!isKernel(events.events[read]) &&
+            llvm::is_contained(walkedHeads, chainHead(events, read)))
+          continue;
         latestOther = std::max(latestOther, times.finish[read]);
       }
       double afterOthers = times.finish[input] - latestOther;
