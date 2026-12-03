@@ -168,6 +168,10 @@ struct KernelCost {
   // CostCache (the unit level, for a derivation unit), or the plan search's
   // part cache.
   bool cached = false;
+  // Whether the rejection is a refusal, which makes the plan infeasible
+  // rather than the candidate bad: the base case of a term kernel's term
+  // doesn't admit the layout the plan gives it (priceTermKernel).
+  bool refused = false;
   // For a derivation unit, its plan and price as cached.
   std::optional<CostCache::UnitEntry> unit;
   // For a term kernel whose term communicates, its pieces as the per-device
@@ -573,7 +577,8 @@ private:
   // at the structural level, whose entries name one kernel module.
   //
   // A local term kernel is one kernel module, which `lower` prices with its
-  // glue op by op.
+  // glue op by op. A term kernel of either kind whose base case doesn't admit
+  // `reading` is refused (KernelCost::refused).
   std::optional<KernelCost> priceTermKernel(DistributedKernelOp kernel,
                                             const KernelReading &reading,
                                             PhysicalMeshOp mesh);

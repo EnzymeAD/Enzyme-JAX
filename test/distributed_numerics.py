@@ -405,6 +405,48 @@ def stencil_reference(data, kernel):
     return data
 
 
+# A rotate along dimension 1 of 8x32 data, after a batch dimension, as bound
+# distributed IR: one term kernel in @main. The rotated dimension's 32 are
+# held as STENCIL_UNIT's rows are: digits [local 2, p0, p1, local 4] on a
+# mesh of two axes of 2, axis 0 major, so each device holds two blocks of 4,
+# b and b + 4, and the group's end devices move the received strips one local
+# block along, wrapping around. AMOUNT is replaced by the rotation's amount.
+ROTATE_UNIT = """
+!p0 = !distributed.physical_comm_axis<2, 2>
+!p1 = !distributed.physical_comm_axis<2, 1>
+!l2 = !distributed.device_local_axis<2>
+!l4 = !distributed.device_local_axis<4>
+!l8 = !distributed.device_local_axis<8>
+module {
+distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!p0, !p1]
+%mesh:2 = distributed.GetPhysicalMeshAxes @mesh0 : !p0, !p1
+%f0 = axis.factor %mesh#0 : !p0 <2, 1>
+%f1 = axis.factor %mesh#1 : !p1 <2, 1>
+%l1 = distributed.DeviceLocalAxis 2 : <2>
+%f6 = axis.factor %l1 : !l2 <2, 1>
+%l2 = distributed.DeviceLocalAxis 4 : <4>
+%f2 = axis.factor %l2 : !l4 <4, 1>
+%l3 = distributed.DeviceLocalAxis 8 : <8>
+%f3 = axis.factor %l3 : !l8 <8, 1>
+%rotated = axis.product (%f6 : !axis.axis_factor<!l2, 2, 1>, %f0 : !axis.axis_factor<!p0, 2, 1>, %f1 : !axis.axis_factor<!p1, 2, 1>, %f2 : !axis.axis_factor<!l4, 4, 1>)
+%batch = axis.product (%f3 : !axis.axis_factor<!l8, 8, 1>)
+"distributed.DistributedFunction"(%batch, %rotated) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, function_type = (tensor<8x32xf32>) -> tensor<8x32xf32>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, sym_name = "main"}> ({
+^bb0(%u: tensor<8x32xf32>):
+  %x = distributed.CastGlobalToLocal %u axes (%batch : !axis.factor_group<8>, %rotated : !axis.factor_group<32>) : tensor<8x32xf32> -> tensor<1x1xf32>
+  %r = distributed.DistributedKernel (%x : tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    axes (%batch : !axis.factor_group<8>, %rotated : !axis.factor_group<32>) {
+  ^bb0(%data: tensor<8x32xf32>):
+    %t = distributed.Term "rotate"(%data) roles <([i, j])->([i, j]) {i=8, j=32}> params {amount = AMOUNT, dimension = 1} {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>} : (tensor<8x32xf32>) -> tensor<8x32xf32>
+    distributed.DistributedYield (%t : tensor<8x32xf32>)
+  }
+  %y = distributed.CastLocalToGlobal %r axes (%batch : !axis.factor_group<8>, %rotated : !axis.factor_group<32>) : tensor<1x1xf32> -> tensor<8x32xf32>
+  distributed.DistributedYield (%y : tensor<8x32xf32>)
+}) : (!axis.factor_group<8>, !axis.factor_group<32>) -> ()
+}
+"""
+
+
 # A scan of 32 rows by 2 as bound distributed IR: one derivation unit in @main,
 # on a mesh of two axes of 2, axis 0 major, which hold the rows' top two
 # digits, so each device holds one block of 8 rows. Under
@@ -660,6 +702,30 @@ PLANNED_UNITS = {
         exports=("collective_permute",),
         excludes=("all_gather",),
     ),
+    # A rotate by 1 along the held dimension: each block's last element is
+    # the next block's first, from the device after in the group, and the
+    # last device's received elements move one local block earlier, block
+    # 0's wrapping to the end.
+    "rotate_held_forward": PlannedUnit(
+        ROTATE_UNIT.replace("AMOUNT", "1"),
+        "",
+        4,
+        [((8, 32), jnp.float32)],
+        lambda x: (np.roll(x, -1, axis=1),),
+        exports=("collective_permute",),
+        excludes=("all_gather",),
+    ),
+    # A rotate by N - 1, one element the other way: each block's first
+    # element is the previous block's last, from the device before.
+    "rotate_held_backward": PlannedUnit(
+        ROTATE_UNIT.replace("AMOUNT", "31"),
+        "",
+        4,
+        [((8, 32), jnp.float32)],
+        lambda x: (np.roll(x, 1, axis=1),),
+        exports=("collective_permute",),
+        excludes=("all_gather",),
+    ),
     # The scan held over both mesh axes through its block rule, the
     # exclusive scan of the totals unheld: the totals are gathered, and the
     # combine reads the sliced exclusive totals beside the blocks. Under add
@@ -857,6 +923,60 @@ distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!p0]
 """
 
 
+# EDGE_PROGRAM on a 2x12 tensor whose dimension 1 is the device-local factors
+# 3·4, with the producer adding an iota along dimension 1, so it reads its
+# chunk coordinate. The producer and the all-gather run in 6 chunks, the 3
+# whole and the major 2 of the 4: two chunk-axis digits of unlike extents, so
+# a swapped decode order changes the result. The consumer runs in 3, reading
+# each chunk through a join of two.
+DIGIT_GROUP_EDGE_PROGRAM = """
+!p0 = !distributed.physical_comm_axis<2, 1>
+!l2 = !distributed.device_local_axis<2>
+!l12 = !distributed.device_local_axis<12>
+module {
+distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!p0]
+%p = distributed.GetPhysicalMeshAxes @mesh0 : !p0
+%fp = axis.factor %p : !p0 <2, 1>
+%held = axis.product (%fp : !axis.axis_factor<!p0, 2, 1>)
+%l12 = distributed.DeviceLocalAxis 12 : <12>
+%f3 = axis.factor %l12 : !l12 <3, 4>
+%f4 = axis.factor %l12 : !l12 <4, 1>
+%s3 = axis.product (%f3 : !axis.axis_factor<!l12, 3, 4>)
+%s4 = axis.product (%f4 : !axis.axis_factor<!l12, 4, 1>)
+%local12 = axis.product (%f3 : !axis.axis_factor<!l12, 3, 4>, %f4 : !axis.axis_factor<!l12, 4, 1>)
+%lg = distributed.DeviceLocalAxis 2 : <2>
+%fg = axis.factor %lg : !l2 <2, 1>
+%gathered = axis.product (%fg : !axis.axis_factor<!l2, 2, 1>)
+%mesh_in = axis.product (%fp : !axis.axis_factor<!p0, 2, 1>, %f3 : !axis.axis_factor<!l12, 3, 4>, %f4 : !axis.axis_factor<!l12, 4, 1>)
+%mesh_out = axis.product (%fg : !axis.axis_factor<!l2, 2, 1>, %f3 : !axis.axis_factor<!l12, 3, 4>, %f4 : !axis.axis_factor<!l12, 4, 1>)
+%map = axis.map %mesh_in to %mesh_out : [!axis.factor_group<24>] [!axis.factor_group<24>]
+"distributed.DistributedFunction"(%held, %local12, %gathered, %local12) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, function_type = (tensor<2x12xf32>) -> tensor<2x12xf32>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[2], [3]] : unreduced_axes = []>]>, sym_name = "main"}> ({
+^bb0(%g: tensor<2x12xf32>):
+  %x = distributed.CastGlobalToLocal %g axes (%held : !axis.factor_group<2>, %local12 : !axis.factor_group<12>) : tensor<2x12xf32> -> tensor<1x1xf32>
+  %a = distributed.DistributedKernel (%x : tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>]>
+    axes (%held : !axis.factor_group<2>, %s3 : !axis.factor_group<3>, %s4 : !axis.factor_group<4>) {
+  ^bb0(%arg: tensor<2x12xf32>):
+    %c = stablehlo.iota dim = 1 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>]>} : tensor<2x12xf32>
+    %s = stablehlo.add %arg, %c {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>, <dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>]>} : tensor<2x12xf32>
+    distributed.DistributedYield (%s : tensor<2x12xf32>)
+  } {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 3, 2>, stage = 0, position = 0}}
+  %h = distributed.Collective %a : tensor<1x1xf32> on %mesh_in : <24> to tensor<1x1xf32> on %mesh_out : <24> reduces () maps %map : !axis.map
+  %e = distributed.Await %h {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 3, 2>, stage = 0, position = 1}} : <tensor<1x1xf32>> -> tensor<1x1xf32>
+  %b = distributed.DistributedKernel (%e : tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>]>
+    axes (%gathered : !axis.factor_group<2>, %s3 : !axis.factor_group<3>, %s4 : !axis.factor_group<4>) {
+  ^bb0(%arg: tensor<2x12xf32>):
+    %s = stablehlo.multiply %arg, %arg {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>, <dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>]>} : tensor<2x12xf32>
+    distributed.DistributedYield (%s : tensor<2x12xf32>)
+  } {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 3>, stage = 1, position = 0}}
+  %r = distributed.CastLocalToGlobal %b axes (%gathered : !axis.factor_group<2>, %local12 : !axis.factor_group<12>) : tensor<1x1xf32> -> tensor<2x12xf32>
+  distributed.DistributedYield (%r : tensor<2x12xf32>)
+}) : (!axis.factor_group<2>, !axis.factor_group<12>, !axis.factor_group<2>, !axis.factor_group<12>) -> ()
+}
+"""
+
+
 def without_chunks(module):
     """`module` with its distributed.chunk attributes removed: a unit's list
     of per-term items and a kernel's or edge's own item."""
@@ -892,6 +1012,16 @@ CHUNKED_PROGRAMS = {
         2,
         [((2, 8), jnp.float32)],
         lambda x: (np.sin(x) ** 2,),
+    ),
+    # The same run over two chunk digits of unlike extents, 3 and 2, the
+    # producer reading its chunk coordinate; the consumer regroups the 6
+    # chunks into 3.
+    "kernels_and_edge_digit_group_chunks": PlannedUnit(
+        DIGIT_GROUP_EDGE_PROGRAM,
+        "",
+        2,
+        [((2, 12), jnp.float32)],
+        lambda x: ((x + np.arange(12, dtype=np.float32)) ** 2,),
     ),
 }
 

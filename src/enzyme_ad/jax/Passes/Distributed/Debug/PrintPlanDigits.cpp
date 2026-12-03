@@ -1805,7 +1805,7 @@ struct PrintPlanDigitsPass
     for (auto [index, digit] : llvm::enumerate(program.meshDigits))
       remark << "\n  mesh digit " << index << ": physical axis "
              << digit.physicalAxis << " stride " << digit.stride << " prime "
-             << digit.prime << " link class " << digit.linkClass
+             << digit.prime << " swap class " << digit.swapClass
              << " term mesh index " << digit.termMeshIndex;
   }
 

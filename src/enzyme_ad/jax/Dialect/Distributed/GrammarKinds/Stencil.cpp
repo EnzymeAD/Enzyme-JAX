@@ -1,7 +1,7 @@
+#include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/BlockedTile.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/LocalTile.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/RuleBuilding.h"
-#include "src/enzyme_ad/jax/Dialect/Distributed/LoweredCommunication.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/OperatorImport.h"
 
 #include "mlir/Dialect/Utils/IndexingUtils.h"
@@ -155,48 +155,6 @@ LogicalResult stencilVerify(const GrammarVerifyInput &input) {
   return success();
 }
 
-// One spatial dimension of a stencil's local data tile, cut where its least
-// significant held digit is (if any):
-// - its run, the local digits below that digit, contiguous elements of length
-//   `runLength` (the whole local dimension when none is held);
-// - its blocks, numbered by the digits from that digit up, held or local, in
-//   digit order. A device holds `localBlocks` of them, which its local digits
-//   above the cut tell apart.
-struct StencilDimension {
-  bool held = false;
-  // The digits from the least significant held one up.
-  int64_t blockDigits = 0;
-  int64_t runLength = 1;
-  int64_t localBlocks = 1;
-  int64_t blocks = 1;
-};
-
-// The first `spatialRank` dimensions of `tensor`, the spatial ones.
-SmallVector<StencilDimension>
-getStencilDimensions(const TensorAssignment &tensor, int64_t spatialRank) {
-  SmallVector<StencilDimension> dimensions;
-  for (auto [dimension, extents] :
-       llvm::enumerate(ArrayRef(tensor.dims).take_front(spatialRank))) {
-    StencilDimension &result = dimensions.emplace_back();
-    for (int64_t digit = 0, count = extents.size(); digit < count; ++digit)
-      if (getHoldingMeshDigit(tensor, {static_cast<int64_t>(dimension), digit}))
-        result.blockDigits = digit + 1;
-    result.held = result.blockDigits > 0;
-    for (auto [digit, extent] : llvm::enumerate(extents)) {
-      bool local =
-          !getHoldingMeshDigit(tensor, {static_cast<int64_t>(dimension),
-                                        static_cast<int64_t>(digit)});
-      if (static_cast<int64_t>(digit) >= result.blockDigits)
-        result.runLength *= extent;
-      else if (local)
-        result.localBlocks *= extent;
-      if (static_cast<int64_t>(digit) < result.blockDigits)
-        result.blocks *= extent;
-    }
-  }
-  return dimensions;
-}
-
 // The data's tile is laid out as the output's, the kernel is whole on every
 // device, and each held dimension's run holds a halo of all the steps, so
 // that a block's neighbour has the elements it needs.
@@ -208,20 +166,18 @@ bool stencilAdmits(Operation *op, const TermAssignment &assignment) {
     return false;
   DictionaryAttr params = getRolesAndParams(op).params;
   int64_t halo = getIntParam(params, kRadius) * getIntParam(params, kSteps);
-  return llvm::all_of(getStencilDimensions(assignment.inputs[0],
+  return llvm::all_of(getBlockedDimensions(assignment.inputs[0],
                                            assignment.inputs[1].dims.size()),
-                      [&](const StencilDimension &dimension) {
+                      [&](const BlockedDimension &dimension) {
                         return !dimension.held || dimension.runLength >= halo;
                       });
 }
 
 // The base case of a stencil on one device. The data tile is moved to the
-// blocked form [batch, blocks_0, ..., blocks_d-1, run_0, ..., run_d-1]: the
-// local batch digits (a leading axis only when the stencil has batch
-// dimensions), then each spatial dimension's local block digits, then each
-// spatial dimension's run digits. Batch rides along with the blocks: its mesh
-// digits take no part in the halo exchange, and the convolutions see batch
-// and blocks as one batch dimension.
+// blocked form (BlockedTile) [batch, blocks_0, ..., blocks_d-1, run_0, ...,
+// run_d-1], its spatial dimensions the own ones. Batch rides along with the
+// blocks: its mesh digits take no part in the halo exchange, and the
+// convolutions see batch and blocks as one batch dimension.
 //
 // 1. Halos, one held dimension after another. Each local block takes its left
 //    halo from the last h = r s elements along the dimension (a slab) of the
@@ -229,15 +185,10 @@ bool stencilAdmits(Operation *op, const TermAssignment &assignment) {
 //    after it, zeros past the tensor's ends, and its run grows by 2 h. A
 //    later dimension's slabs include the earlier dimensions' halos, which
 //    fills the corners. The slabs move one of two ways (addHalos):
-//    - when the dimension's local block digits all sit above its held ones,
-//      the held digits number consecutive blocks, so the neighbours of a
-//      device's blocks are on the devices next to it in the group of digits
-//      holding the dimension: each side's slabs are shifted by one over that
-//      group (buildShiftPermute). At the group's two ends the neighbour is a
-//      local block further, so the device at either end moves what it
-//      received one local block along, a zero slab entering at the tensor's
-//      ends. With a single local block, an end device's halo is a zero
-//      slab and nothing else;
+//    - when the dimension's held digits number consecutive blocks, by
+//      neighbour shifts with a zero boundary (BlockedTile::neighbourStrips).
+//      With a single local block, an end device's halo is a zero slab and
+//      nothing else;
 //    - otherwise every block's slabs are all-gathered over the mesh digits
 //      holding the dimension, into an array of every block's slabs in block
 //      order (a relayout collective), from which each block picks its
@@ -256,8 +207,9 @@ public:
       : context(context), builder(context.builder), loc(context.loc), op(op),
         assignment(assignment), tensor(assignment.inputs[0]),
         rank(assignment.inputs[1].dims.size()),
-        batchAxes(static_cast<int64_t>(tensor.dims.size()) > rank ? 1 : 0),
-        dimensions(getStencilDimensions(tensor, rank)) {
+        blockedTile(context, assignment, tensor, rank),
+        batchAxes(blockedTile.getBatchAxes()),
+        dimensions(blockedTile.getDimensions()) {
     DictionaryAttr params = getRolesAndParams(op).params;
     radius = getIntParam(params, kRadius);
     steps = getIntParam(params, kSteps);
@@ -265,13 +217,7 @@ public:
   }
 
   FailureOr<Value> lower(Value data, Value kernel) {
-    auto localType = cast<RankedTensorType>(data.getType());
-    SmallVector<int64_t> permutation = getBlockedPermutation();
-    LocalTile tile(context, data);
-    tile.reshape(getLocalDigitShape(tensor));
-    tile.transpose(permutation);
-    SmallVector<int64_t> permutedShape(tile.getShape());
-    tile.reshape(getBlockedShape());
+    LocalTile tile(context, blockedTile.toBlocked(data));
 
     for (int64_t dimension = 0; dimension < rank; ++dimension) {
       if (!dimensions[dimension].held)
@@ -284,15 +230,15 @@ public:
 
     // [batch x local blocks, runs..., 1], the convolutions' layout.
     SmallVector<int64_t> blockedShape(tile.getShape());
-    SmallVector<int64_t> convolutionShape{getLocalBatch() *
-                                          getLocalBlockCount()};
+    SmallVector<int64_t> convolutionShape{blockedTile.getLocalBatch() *
+                                          blockedTile.getLocalBlockCount()};
     llvm::append_range(convolutionShape,
                        ArrayRef(blockedShape).drop_front(batchAxes + rank));
     convolutionShape.push_back(1);
     tile.reshape(convolutionShape);
     Value filter = buildFilter(kernel);
     bool hasHeldDimension =
-        llvm::any_of(dimensions, [](const StencilDimension &dimension) {
+        llvm::any_of(dimensions, [](const BlockedDimension &dimension) {
           return dimension.held;
         });
     for (int64_t step = 1; step <= steps; ++step) {
@@ -301,10 +247,7 @@ public:
         tile.set(zeroPastEnds(tile.get(), halo - step * radius));
     }
 
-    tile.reshape(permutedShape);
-    tile.transpose(invertPermutationVector(permutation));
-    tile.reshape(localType.getShape());
-    return tile.get();
+    return blockedTile.fromBlocked(tile.get());
   }
 
 private:
@@ -316,288 +259,37 @@ private:
   const TensorAssignment &tensor;
   // The number of spatial dimensions.
   int64_t rank;
+  BlockedTile blockedTile;
   // The number of batch axes leading the blocked form: 1 when the stencil has
   // batch dimensions, else 0.
   int64_t batchAxes;
-  SmallVector<StencilDimension> dimensions;
+  ArrayRef<BlockedDimension> dimensions;
   int64_t radius, steps, halo;
-  llvm::DenseMap<int64_t, Value> blockNumbers;
-
-  bool isBlockDigit(DigitPlace place) const {
-    return place.digit < dimensions[place.dimension].blockDigits;
-  }
-
-  bool isBatchDimension(int64_t dimension) const { return dimension >= rank; }
-
-  // The local digits in blocked order: the batch digits, then every spatial
-  // dimension's block digits, then every spatial dimension's run digits, each
-  // in dimension and digit order.
-  SmallVector<int64_t> getBlockedPermutation() const {
-    SmallVector<DigitPlace> localDigits = getLocalDigits(tensor);
-    SmallVector<int64_t> permutation;
-    for (int64_t dimension = rank, count = tensor.dims.size();
-         dimension < count; ++dimension)
-      for (int64_t digit = 0, digits = tensor.dims[dimension].size();
-           digit < digits; ++digit) {
-        auto found = llvm::find(localDigits, DigitPlace{dimension, digit});
-        if (found != localDigits.end())
-          permutation.push_back(found - localDigits.begin());
-      }
-    for (bool blocks : {true, false})
-      for (int64_t dimension = 0; dimension < rank; ++dimension)
-        for (int64_t digit = 0, count = tensor.dims[dimension].size();
-             digit < count; ++digit) {
-          DigitPlace place{dimension, digit};
-          auto found = llvm::find(localDigits, place);
-          if (found != localDigits.end() && isBlockDigit(place) == blocks)
-            permutation.push_back(found - localDigits.begin());
-        }
-    return permutation;
-  }
-
-  SmallVector<int64_t> getBlockedShape() const {
-    SmallVector<int64_t> shape;
-    if (batchAxes)
-      shape.push_back(getLocalBatch());
-    for (const StencilDimension &dimension : dimensions)
-      shape.push_back(dimension.localBlocks);
-    for (const StencilDimension &dimension : dimensions)
-      shape.push_back(dimension.runLength);
-    return shape;
-  }
-
-  // The number of batch elements a device holds: the product of its local
-  // batch digits.
-  int64_t getLocalBatch() const {
-    int64_t count = 1;
-    for (DigitPlace place : getLocalDigits(tensor))
-      if (isBatchDimension(place.dimension))
-        count *= getDigitExtent(tensor, place);
-    return count;
-  }
-
-  int64_t getLocalBlockCount() const {
-    int64_t count = 1;
-    for (const StencilDimension &dimension : dimensions)
-      count *= dimension.localBlocks;
-    return count;
-  }
-
-  // The number of each of `dimension`'s local blocks, as an i64 tensor of
-  // shape [local blocks]: its block digits at their strides among them, held
-  // ones read off the device coordinates. Built once per dimension.
-  Value getBlockNumbers(int64_t dimension) {
-    Value &numbers = blockNumbers[dimension];
-    if (!numbers)
-      numbers = buildBlockNumbers(dimension);
-    return numbers;
-  }
-
-  Value buildBlockNumbers(int64_t dimension) {
-    const StencilDimension &stencilDimension = dimensions[dimension];
-    TensorAssignment blocks{tensor.dims, tensor.layout, {{}}};
-    for (int64_t digit = 0; digit < stencilDimension.blockDigits; ++digit) {
-      DigitPlace place{dimension, digit};
-      if (!getHoldingMeshDigit(tensor, place))
-        blocks.localOrder.front().push_back(place);
-    }
-    auto indexType = RankedTensorType::get({stencilDimension.localBlocks},
-                                           builder.getI64Type());
-    return buildIndexFromDigits(
-        context, blocks, indexType, [&](DigitPlace place) -> int64_t {
-          if (place.dimension != dimension || !isBlockDigit(place))
-            return 0;
-          return getDigitWeight(tensor, place) / stencilDimension.runLength;
-        });
-  }
 
   // `value` (in blocked form) with the halos of held `dimension` concatenated
   // on both sides of its run (see the class comment).
   FailureOr<Value> addHalos(Value value, int64_t dimension) {
-    if (holdsConsecutiveBlocks(dimension))
+    if (holdsConsecutiveBlocks(tensor, dimension))
       return addHalosByShifts(value, dimension);
     return addHalosByGather(value, dimension);
-  }
-
-  // Whether `dimension`'s local block digits all sit above its held ones, so
-  // that its held digits number consecutive blocks.
-  bool holdsConsecutiveBlocks(int64_t dimension) const {
-    bool held = false;
-    for (int64_t digit = 0; digit < dimensions[dimension].blockDigits;
-         ++digit) {
-      bool isHeld = getHoldingMeshDigit(tensor, {dimension, digit}).has_value();
-      if (held && !isHeld)
-        return false;
-      held |= isHeld;
-    }
-    return true;
-  }
-
-  // The slab of `value`'s run along `dimension` from `start`, h long, as
-  // [local blocks, h, rest]; `rest` holds the batch and the other spatial
-  // dimensions. `slabShape` receives the slab's shape before that reshape,
-  // for fromSlabArray.
-  Value toSlabArray(Value value, int64_t dimension, int64_t start,
-                    SmallVector<int64_t> &slabShape) {
-    auto type = cast<RankedTensorType>(value.getType());
-    int64_t blockedRank = type.getRank();
-    int64_t runAxis = batchAxes + rank + dimension;
-    SmallVector<int64_t> starts(blockedRank, 0), limits(type.getShape());
-    starts[runAxis] = start;
-    limits[runAxis] = start + halo;
-    Value slab = builder.create<stablehlo::SliceOp>(
-        loc, value, builder.getDenseI64ArrayAttr(starts),
-        builder.getDenseI64ArrayAttr(limits),
-        builder.getDenseI64ArrayAttr(SmallVector<int64_t>(blockedRank, 1)));
-    LocalTile tile(context, slab);
-    tile.transpose(getSlabPermutation(dimension, blockedRank));
-    slabShape.assign(tile.getShape().begin(), tile.getShape().end());
-    int64_t rest = 1;
-    for (int64_t extent : ArrayRef(slabShape).drop_front(2))
-      rest *= extent;
-    tile.reshape({dimensions[dimension].localBlocks, halo, rest});
-    return tile.get();
-  }
-
-  // The inverse of toSlabArray: `array` [local blocks, h, rest] back in
-  // blocked form, h along the run.
-  Value fromSlabArray(Value array, int64_t dimension,
-                      ArrayRef<int64_t> slabShape) {
-    LocalTile tile(context, array);
-    tile.reshape(slabShape);
-    tile.transpose(invertPermutationVector(
-        getSlabPermutation(dimension, slabShape.size())));
-    return tile.get();
-  }
-
-  // The blocked form's axes with `dimension`'s block and run axes first.
-  SmallVector<int64_t> getSlabPermutation(int64_t dimension,
-                                          int64_t blockedRank) const {
-    int64_t blockAxis = batchAxes + dimension;
-    int64_t runAxis = batchAxes + rank + dimension;
-    SmallVector<int64_t> permutation{blockAxis, runAxis};
-    for (int64_t axis = 0; axis < blockedRank; ++axis)
-      if (axis != blockAxis && axis != runAxis)
-        permutation.push_back(axis);
-    return permutation;
-  }
-
-  // `array` [local blocks, h, rest] with its local blocks moved one along,
-  // later (`offset` 1) or earlier (-1), a zero slab entering.
-  Value moveLocalBlocks(Value array, int64_t offset) {
-    auto type = cast<RankedTensorType>(array.getType());
-    Value zero = buildSplat(
-        builder, loc, RankedTensorType::get({}, type.getElementType()), 0);
-    int64_t blocks = type.getDimSize(0);
-    Value padded = builder.create<stablehlo::PadOp>(
-        loc, array, zero,
-        builder.getDenseI64ArrayAttr({offset > 0 ? 1 : 0, 0, 0}),
-        builder.getDenseI64ArrayAttr({offset > 0 ? 0 : 1, 0, 0}),
-        builder.getDenseI64ArrayAttr({0, 0, 0}));
-    int64_t start = offset > 0 ? 0 : 1;
-    return builder.create<stablehlo::SliceOp>(
-        loc, padded, builder.getDenseI64ArrayAttr({start, 0, 0}),
-        builder.getDenseI64ArrayAttr(
-            {start + blocks, type.getDimSize(1), type.getDimSize(2)}),
-        builder.getDenseI64ArrayAttr({1, 1, 1}));
-  }
-
-  // On a group of two devices a shift by one either way is the same swap, so
-  // the slab arrays `first` and `last` travel in one permute, stacked. Returns
-  // the other device's last slabs and its first slabs.
-  std::pair<Value, Value> shiftBothWaysOnPair(Value first, Value last,
-                                              ArrayRef<MeshDigit> group) {
-    auto type = cast<RankedTensorType>(first.getType());
-    int64_t blocks = type.getDimSize(0);
-    Value stacked = builder.create<stablehlo::ConcatenateOp>(
-        loc, ValueRange{first, last}, 0);
-    Value received = buildShiftPermute(context, stacked, group, 1);
-    auto rows = [&](int64_t start) -> Value {
-      return builder.create<stablehlo::SliceOp>(
-          loc, received, builder.getDenseI64ArrayAttr({start, 0, 0}),
-          builder.getDenseI64ArrayAttr(
-              {start + blocks, type.getDimSize(1), type.getDimSize(2)}),
-          builder.getDenseI64ArrayAttr({1, 1, 1}));
-    };
-    Value otherFirst = rows(0);
-    Value otherLast = rows(blocks);
-    return {otherLast, otherFirst};
   }
 
   // Halos by shifts over the mesh digits holding `dimension`'s block digits,
   // for a dimension whose held digits number consecutive blocks
   // (holdsConsecutiveBlocks).
   FailureOr<Value> addHalosByShifts(Value value, int64_t dimension) {
-    auto type = cast<RankedTensorType>(value.getType());
-    int64_t runAxis = batchAxes + rank + dimension;
-    int64_t runLength = type.getDimSize(runAxis);
-
-    // The group, major first, and this device's position in it.
-    SmallVector<MeshDigit> group;
-    Value position;
-    auto scalarType = RankedTensorType::get({}, builder.getI64Type());
-    for (int64_t digit = 0; digit < dimensions[dimension].blockDigits;
-         ++digit) {
-      std::optional<size_t> holder =
-          getHoldingMeshDigit(tensor, {dimension, digit});
-      if (!holder)
-        continue;
-      const MeshDigit &meshDigit = assignment.mesh.digits[*holder];
-      group.push_back(meshDigit);
-      Value coordinate = context.deviceCoordinates[*holder];
-      position =
-          position
-              ? builder.create<stablehlo::AddOp>(
-                    loc,
-                    builder.create<stablehlo::MulOp>(
-                        loc, position,
-                        buildSplat(builder, loc, scalarType, meshDigit.extent)),
-                    coordinate)
-              : coordinate;
-    }
-    int64_t groupSize = 1;
-    for (const MeshDigit &digit : group)
-      groupSize *= digit.extent;
-    auto atEnd = [&](int64_t end) -> Value {
-      return builder.create<stablehlo::CompareOp>(
-          loc, position, buildSplat(builder, loc, scalarType, end),
-          stablehlo::ComparisonDirection::EQ);
-    };
-
-    SmallVector<int64_t> slabShape;
-    Value first = toSlabArray(value, dimension, 0, slabShape);
-    Value last = toSlabArray(value, dimension, runLength - halo, slabShape);
-    // The left halos are the last slabs of the device before in the group,
-    // the right ones the first slabs of the device after it. The first device
-    // takes its blocks' left halos from the last device's previous local
-    // blocks, and the last its right ones from the first's next.
-    Value fromBefore, fromAfter;
-    if (groupSize == 2) {
-      std::tie(fromBefore, fromAfter) = shiftBothWaysOnPair(first, last, group);
-    } else {
-      fromBefore = buildShiftPermute(context, last, group, 1);
-      fromAfter = buildShiftPermute(context, first, group, -1);
-    }
-    Value atStart = atEnd(0);
-    Value movedBefore = moveLocalBlocks(fromBefore, 1);
-    Value left = builder.create<stablehlo::SelectOp>(loc, atStart, movedBefore,
-                                                     fromBefore);
-    Value atLast = atEnd(groupSize - 1);
-    Value movedAfter = moveLocalBlocks(fromAfter, -1);
-    Value right =
-        builder.create<stablehlo::SelectOp>(loc, atLast, movedAfter, fromAfter);
+    auto [left, right] =
+        blockedTile.neighbourStrips(value, dimension, halo, Boundary::Zero);
     return Value(builder.create<stablehlo::ConcatenateOp>(
-        loc,
-        ValueRange{fromSlabArray(left, dimension, slabShape), value,
-                   fromSlabArray(right, dimension, slabShape)},
-        runAxis));
+        loc, ValueRange{left, value, right},
+        blockedTile.getRunAxis(dimension)));
   }
 
   // Halos by gathering every block's slabs over the mesh digits holding
   // `dimension`, for a dimension with a local block digit between two held
   // ones.
   FailureOr<Value> addHalosByGather(Value value, int64_t dimension) {
-    const StencilDimension &stencilDimension = dimensions[dimension];
+    const BlockedDimension &stencilDimension = dimensions[dimension];
     auto type = cast<RankedTensorType>(value.getType());
     int64_t blockedRank = type.getRank();
     int64_t blockAxis = batchAxes + dimension;
@@ -671,7 +363,7 @@ private:
         loc, *everyBlock, zero, builder.getDenseI64ArrayAttr({1, 0, 0}),
         builder.getDenseI64ArrayAttr({1, 0, 0}),
         builder.getDenseI64ArrayAttr({0, 0, 0}));
-    Value numbers = getBlockNumbers(dimension);
+    Value numbers = blockedTile.getBlockNumbers(dimension);
     auto indexType = cast<RankedTensorType>(numbers.getType());
     Value two = buildSplat(builder, loc, indexType, 2);
     Value nextRows = builder.create<stablehlo::AddOp>(loc, numbers, two);
@@ -783,8 +475,8 @@ private:
     auto type = cast<RankedTensorType>(value.getType());
     SmallVector<int64_t> blocked;
     if (batchAxes)
-      blocked.push_back(getLocalBatch());
-    for (const StencilDimension &dimension : dimensions)
+      blocked.push_back(blockedTile.getLocalBatch());
+    for (const BlockedDimension &dimension : dimensions)
       blocked.push_back(dimension.localBlocks);
     llvm::append_range(blocked, type.getShape().drop_front().drop_back());
     auto maskType = RankedTensorType::get(blocked, builder.getI1Type());
@@ -799,7 +491,7 @@ private:
       int64_t blockAxis = batchAxes + index;
       int64_t runAxis = batchAxes + rank + index;
       int64_t length = blocked[runAxis];
-      Value numbers = getBlockNumbers(index);
+      Value numbers = blockedTile.getBlockNumbers(index);
       auto numbersType = cast<RankedTensorType>(numbers.getType());
       auto isBlock = [&](int64_t block) -> Value {
         Value number = buildSplat(builder, loc, numbersType, block);

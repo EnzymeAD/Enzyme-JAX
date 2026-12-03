@@ -9,8 +9,8 @@
 // LEGAL: logical axis 0: primes [2 2 3] conflicts [0 1]
 // LEGAL: logical axis 1: primes [2 2] conflicts [0 1]
 // LEGAL: remark: mesh digits
-// LEGAL-NEXT: mesh digit 0: physical axis 0 stride 3 prime 2 link class 0
-// LEGAL-NEXT: mesh digit 1: physical axis 0 stride 1 prime 3 link class 0
+// LEGAL-NEXT: mesh digit 0: physical axis 0 stride 3 prime 2 swap class 0
+// LEGAL-NEXT: mesh digit 1: physical axis 0 stride 1 prime 3 swap class 0
 
 // A prime-3 group of the 12-extent axis is legal, and the plan's id orders its
 // groups by prime.

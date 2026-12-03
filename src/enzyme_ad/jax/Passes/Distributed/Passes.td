@@ -41,9 +41,10 @@ def ImportDistributedOperatorsPass
     Every dimension not named is batch, of the same extent on the operand
     and the result.
 
-    A taken tag becomes a Term with the kind's dimensions first and batch
-    after, between transposes and reshapes that drop and restore the batch
-    dimensions of extent 1. A reverse scan is a scan between two reverses.
+    A taken tag, like every imported op but a rotate (below), becomes a
+    Term with the kind's dimensions first and batch after, between
+    transposes and reshapes that drop and restore the batch dimensions of
+    extent 1. A reverse scan is a scan between two reverses.
 
     Every imported op's data is read through the layout ops in front of it,
     as long as they keep the kind's dimensions: a stablehlo.transpose, a
@@ -86,14 +87,25 @@ def ImportDistributedOperatorsPass
         definite systems, and may fail on others. A used `info` becomes
         whether the solution is finite over each system's rows and columns,
         computed after the term; an unused one is dropped.
+      - an enzymexla.rotate of a statically shaped, nonempty tensor as a
+        rotate along its dimension, by an amount from 1 to N - 1 for that
+        dimension's extent N. Unlike the other kinds, the rotated dimension
+        keeps its place, so the term needs no transposes around it. The
+        pass doesn't raise the slices and concatenate that spell a
+        rotation; enzymexla's recognize_rotate pattern does, run before it
+        (enzyme-hlo-generate-td="patterns=recognize_rotate",
+        transform-interpreter, enzyme-hlo-remove-transform). An amount of 0
+        is left to the op's folder.
     An op that resembles a kind but fails a condition is warned about,
     naming the condition, and left as it is: any other stablehlo.sort, a
     chlo.scan of several inputs or whose body adds its input and carry, and
     a reduce_window with an add body whose window spans a whole dimension
-    padded along it, and a tridiagonal_solve of dynamic shapes, other
-    element types or no systems. Other ops stay silent: cumprod's, cummax's
-    and cummin's scans and reduce_windows, and a full window without
-    padding, which is a reduction such as a global pool.
+    padded along it, a tridiagonal_solve of dynamic shapes, other element
+    types or no systems, and an enzymexla.rotate of dynamic shape or no
+    elements, a dimension it doesn't have or an amount out of range. Other
+    ops stay silent: cumprod's, cummax's and cummin's scans and
+    reduce_windows, and a full window without padding, which is a
+    reduction such as a global pool.
 
     Rejected with a diagnostic: a declined tag whose decomposition has no
     body or more than one block, which can't be cloned in place.
@@ -1928,7 +1940,7 @@ def PrintPlanDigitsPass
     with its own, itself included. On the physical mesh, one remark:
 
       mesh digits
-        mesh digit <m>: physical axis <a> stride <s> prime <q> link class <c> term mesh index <t>
+        mesh digit <m>: physical axis <a> stride <s> prime <q> swap class <c> term mesh index <t>
 
     where the term mesh index is the digit's index in refineToPrimeMesh's
     mesh, which also holds a digit for each extent-1 physical axis.

@@ -5,6 +5,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/DerivationCache.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/TermLowering.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/AtomKeys.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/AtomLedger.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
@@ -194,10 +195,15 @@ struct PrintAtomKeysPass
     return success();
   }
 
-  // Prices `term` through `ledger`; a check difference is an error on it.
+  // Prices `term` through `ledger`; a check difference is an error on it, as
+  // is an assignment the term's base case doesn't admit, since pricing lowers
+  // the base case.
   LogicalResult price(lns::AtomLedger &ledger, GrammarTermOp term,
                       const TermAssignment &assignment,
                       const KeyedTerm &keyed) {
+    if (term.getKind() != kRelayoutKind &&
+        failed(checkBaseCaseAdmits(*keyed.entry, term, assignment)))
+      return failure();
     FailureOr<double> priced =
         term.getKind() == kRelayoutKind
             ? ledger.priceRelayout(assignment.inputs.front(),

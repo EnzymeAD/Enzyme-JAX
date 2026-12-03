@@ -28,6 +28,11 @@ PeeledBatch peelTrailingBatch(OperatorAxesAttr roles, DictionaryAttr params,
           for (int64_t axis : dim.getFactorIndices())
             kept.set(axis);
     }
+  return peelAllBut(roles, params, kept);
+}
+
+PeeledBatch peelAllBut(OperatorAxesAttr roles, DictionaryAttr params,
+                       const llvm::BitVector &kept) {
   PeeledBatch peeled;
   peeled.innerParams = params;
   SmallVector<int64_t> innerAxisOf(roles.getNumAxes());

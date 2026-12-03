@@ -104,6 +104,10 @@ chunkDigitsFrom(const TensorAssignment &tensor, DigitPlace place,
 // digit, or none for a tensor that doesn't carry it (it is read whole by every
 // chunk). A chunk of several digits has one TermChunk per member.
 struct TermChunk {
+  // The digit's whole extent as termChunkAt and the search produce it. As a
+  // member of a chunk (takeChunkDigits, chunkTermAssignment), the extent the
+  // chunk takes of the digit instead, which is less than the whole only for
+  // the last member.
   int64_t extent;
   SmallVector<std::optional<DigitPlace>> inputs, outputs;
 };

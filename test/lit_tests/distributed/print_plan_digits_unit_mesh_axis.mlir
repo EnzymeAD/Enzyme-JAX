@@ -6,8 +6,8 @@
 // index is 2, since refineToPrimeMesh keeps a digit for the extent-1 axis.
 // Bindings are indexed by mesh digit.
 // CHECK: remark: mesh digits
-// CHECK-NEXT: mesh digit 0: physical axis 0 stride 1 prime 2 link class 0 term mesh index 0
-// CHECK-NEXT: mesh digit 1: physical axis 2 stride 1 prime 2 link class 2 term mesh index 2
+// CHECK-NEXT: mesh digit 0: physical axis 0 stride 1 prime 2 swap class 0 term mesh index 0
+// CHECK-NEXT: mesh digit 1: physical axis 2 stride 1 prime 2 swap class 2 term mesh index 2
 // CHECK-NOT: mesh digit 2:
 // CHECK: plan [2:{0}]: legal
 // CHECK: canonical binding [1]

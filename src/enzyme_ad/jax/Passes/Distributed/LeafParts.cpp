@@ -597,6 +597,7 @@ void describeKernelPriceMismatch(SmallVectorImpl<std::string> &mismatches,
               bound.cost.latency.value_or(-1));
   expectEqual(mismatches, "rejection", leaf.cost.rejection,
               bound.cost.rejection);
+  expectEqual(mismatches, "refused", leaf.cost.refused, bound.cost.refused);
   if (leaf.cost.pieces || bound.cost.pieces)
     expectEqual(mismatches, "pieces",
                 leaf.cost.pieces ? describeCut(*leaf.cost.pieces) : "none",

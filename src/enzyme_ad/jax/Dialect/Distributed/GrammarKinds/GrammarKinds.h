@@ -52,6 +52,14 @@ DictionaryAttr getStencilParams(MLIRContext *context, int64_t radius,
 // Whether a stencil computes on elements of `element` type (Stencil.cpp).
 bool isStencilElementType(Type element);
 
+// Registers the `rotate` kind, a cyclic shift along one dimension
+// (Rotate.cpp).
+void registerRotateKind(GrammarRegistry &registry);
+
+// The params of a rotate by `amount` along `dimension` (Rotate.cpp).
+DictionaryAttr getRotateParams(MLIRContext *context, int64_t amount,
+                               int64_t dimension);
+
 // Registers the scan family, `scan`, `scan_total` and `scan_combine`, and
 // the scan `block` rule (Scan.cpp).
 void registerScanKinds(GrammarRegistry &registry);
@@ -169,6 +177,11 @@ llvm::BitVector getBothSidedAxes(OperatorAxesAttr roles);
 // (Common.cpp).
 PeeledBatch peelTrailingBatch(OperatorAxesAttr roles, DictionaryAttr params,
                               ArrayRef<int64_t> ownDimensions);
+
+// Peels every axis not in `kept`. The inner roles drop the dimensions left
+// with no axis, keeping those that had none (Common.cpp).
+PeeledBatch peelAllBut(OperatorAxesAttr roles, DictionaryAttr params,
+                       const llvm::BitVector &kept);
 
 // The roles and params of a base case's op.
 struct RolesAndParams {

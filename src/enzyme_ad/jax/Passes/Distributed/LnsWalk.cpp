@@ -17,7 +17,7 @@ Canon canonOf(const DigitProgram &program, const Plan &plan,
   Canon canon;
   for (auto [group, meshDigit] : llvm::zip_equal(plan.groups, binding))
     canon.push_back(
-        {group.prime, group.axes, program.meshDigits[meshDigit].linkClass});
+        {group.prime, group.axes, program.meshDigits[meshDigit].swapClass});
   llvm::sort(canon);
   return canon;
 }
@@ -37,7 +37,7 @@ llvm::SmallVector<Move> singleMoves(const DigitProgram &program,
     unsigned from = binding[group];
     const MeshDigit &own = program.meshDigits[from];
     for (auto [to, digit] : llvm::enumerate(program.meshDigits)) {
-      if (digit.prime != own.prime || digit.linkClass == own.linkClass)
+      if (digit.prime != own.prime || digit.swapClass == own.swapClass)
         continue;
       Move move{{group}, Binding(binding)};
       if (const unsigned *partner = llvm::find(binding, to);

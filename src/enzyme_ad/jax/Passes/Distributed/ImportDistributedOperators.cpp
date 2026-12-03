@@ -7,7 +7,9 @@
 // the kind's dimensions on it, and params) or declines it with the condition
 // it fails. This pass finds the ops, builds the terms and reports the
 // declines: buildTerm lays the data out as the kind spells it, with the
-// kind's dimensions first and batch after.
+// kind's dimensions first and batch after, except that a kind whose own
+// dimension is a param (TermRequest::ownDimensionParam, a rotate) keeps the
+// data's dimension order.
 //
 // Frontends transpose an operand into an op's interface order, and its result
 // back, though the program's own layout may already suit the kind. The term
@@ -261,7 +263,9 @@ struct BuiltTerm {
 
 // Builds the term `request` describes, before `op`. The term's data has the
 // kind's dimensions first and then the batch dimensions, without those of
-// extent 1, which carry nothing to distribute. The data is read through the
+// extent 1, which carry nothing to distribute; a kind that names its own
+// dimension by a param (TermRequest::ownDimensionParam) keeps it among the
+// batch dimensions instead. The data is read through the
 // layout ops around it (readThroughLayout) as long as they keep the kind's
 // dimensions, and its batch dimensions take the order they have in what it
 // reads. Each of the data's dimensions is one operator axis, shared with the
@@ -273,7 +277,8 @@ BuiltTerm buildTerm(OpBuilder &builder, Location loc,
                     const TermRequest &request,
                     SmallVectorImpl<Operation *> &readOps) {
   auto dataType = cast<RankedTensorType>(request.data.getType());
-  int64_t numOwn = request.ownDimensions.size();
+  bool inPlace = !request.ownDimensionParam.empty();
+  int64_t numOwn = inPlace ? 0 : request.ownDimensions.size();
   LayoutView view = readThroughLayout(
       request.data,
       [&](const LayoutView &view) {
@@ -284,13 +289,17 @@ BuiltTerm buildTerm(OpBuilder &builder, Location loc,
       readOps);
 
   // Labels: the kind's dimensions first, then the batch dimensions of
-  // extent above 1 in the order of their source dimensions.
+  // extent above 1 in the order of their source dimensions. In place, the
+  // kind's dimension is labeled with the batch dimensions.
   SmallVector<int64_t> dataLabels(dataType.getRank(), -1);
-  for (auto [index, dimension] : llvm::enumerate(request.ownDimensions))
-    dataLabels[dimension] = index;
+  if (!inPlace)
+    for (auto [index, dimension] : llvm::enumerate(request.ownDimensions))
+      dataLabels[dimension] = index;
   SmallVector<int64_t> batch;
   for (int64_t dimension = 0; dimension < dataType.getRank(); ++dimension)
-    if (dataLabels[dimension] < 0 && dataType.getDimSize(dimension) != 1)
+    if (dataLabels[dimension] < 0 &&
+        (dataType.getDimSize(dimension) != 1 ||
+         llvm::is_contained(request.ownDimensions, dimension)))
       batch.push_back(dimension);
   llvm::stable_sort(batch, [&](int64_t lhs, int64_t rhs) {
     return view.sourceOf[lhs] < view.sourceOf[rhs];
@@ -353,9 +362,17 @@ BuiltTerm buildTerm(OpBuilder &builder, Location loc,
   }
   auto roles = OperatorAxesAttr::get(builder.getContext(), extents, inputDims,
                                      {dataDims});
+  DictionaryAttr params = request.params;
+  if (inPlace) {
+    NamedAttrList attributes(params);
+    attributes.set(
+        request.ownDimensionParam,
+        builder.getI64IntegerAttr(dataLabels[request.ownDimensions.front()]));
+    params = attributes.getDictionary(builder.getContext());
+  }
   auto term = builder.create<TermOp>(loc, TypeRange{data.getType()}, inputs,
                                      builder.getStringAttr(request.kind), roles,
-                                     request.params);
+                                     params);
 
   Value output = term.getOutputs().front();
   if (request.reverse)

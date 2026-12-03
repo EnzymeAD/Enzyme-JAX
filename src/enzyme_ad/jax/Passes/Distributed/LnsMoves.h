@@ -277,9 +277,9 @@ struct InheritedBinding {
 
 // `move.plan`'s binding inherited from `binding`, its parent's: each kept group
 // keeps its mesh digit, and a new group tries the lowest free mesh digit of its
-// prime in each link class and takes the one of least model time (ties: the
+// prime in each swap class and takes the one of least model time (ties: the
 // lowest digit). The result is in canonicalBinding form, so a kept group may
-// end on another mesh digit of its class.
+// end on another mesh digit of its class, or trade classes with a twin.
 FailureOr<InheritedBinding> inheritedBinding(const DigitProgram &program,
                                              const Machine &machine,
                                              llvm::ArrayRef<unsigned> binding,

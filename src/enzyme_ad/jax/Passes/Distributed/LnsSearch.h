@@ -677,7 +677,9 @@ public:
   // out, then, with `walk`, walked from there by mcpWalk. `plan` must be
   // legal.
   //
-  // A plan is infeasible only when one of its units refuses it:
+  // A plan is infeasible only when one of its units or term kernels refuses
+  // it:
+  // - a term kernel whose base case doesn't admit its layout;
   // - under a fixed unit plan, a unit whose fixed plan refuses its contract;
   // - under UnitPlans::Sparse, a unit whose budget is below its tile, or whose
   //   contract segment plans can't express (getDerivationUnit, or a boundary
