@@ -275,6 +275,9 @@ struct TestLnsSimulationPass
           " ");
       remark << "]";
     }
+    for (auto [name, holder] : llvm::zip_equal(parser.names, result.heldBehind))
+      if (holder)
+        module.emitRemark() << name << ": behind " << parser.names[*holder];
     SmallVector<StringRef> critical;
     for (auto [name, onPath] : llvm::zip_equal(parser.names, result.critical))
       if (onPath)

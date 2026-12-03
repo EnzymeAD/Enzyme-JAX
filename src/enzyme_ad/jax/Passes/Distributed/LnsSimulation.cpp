@@ -157,7 +157,6 @@ public:
     state.assign(count, State::Pending);
     rank.assign(count, 0);
     links.resize(count);
-    heldBehind.assign(count, std::nullopt);
     queuedBehind.assign(count, std::nullopt);
     progress.assign(count, 0.0);
     rate.assign(count, 0.0);
@@ -171,6 +170,7 @@ public:
     result.exposed.assign(count, 0.0);
     result.slices.resize(count);
     result.critical.assign(count, false);
+    result.heldBehind.assign(count, std::nullopt);
     for (auto [index, activity] : llvm::enumerate(timeline.activities)) {
       for (const Use &use : activity.uses)
         if (timeline.service[use.channel].link)
@@ -480,9 +480,9 @@ private:
   }
 
   /// Records, per event waiting for a link at this moment, what it waits
-  /// behind (heldBehind, for the critical path) and, for a queued event, the
-  /// event in flight at the end of that chain (queuedBehind, for
-  /// attribution). One pass over the queue, each link's holder found once.
+  /// behind (SimResult::heldBehind) and, for a queued event, the event in
+  /// flight at the end of that chain (queuedBehind, for attribution). One pass
+  /// over the queue, each link's holder found once.
   void noteHolders() {
     llvm::SmallVector<std::optional<unsigned>> holders(
         timeline.capacity.size());
@@ -494,18 +494,18 @@ private:
     for (auto [queued, wait] : llvm::zip_equal(gate.queued(), gate.waits())) {
       unsigned index = queued.activity;
       if (wait.fullLink) {
-        heldBehind[index] = holderOf(*wait.fullLink);
-        queuedBehind[index] = heldBehind[index];
+        result.heldBehind[index] = holderOf(*wait.fullLink);
+        queuedBehind[index] = result.heldBehind[index];
       } else {
         assert(wait.earlier && "a queued event waits for a full link or "
                                "behind an earlier one");
-        heldBehind[index] = wait.earlier;
+        result.heldBehind[index] = wait.earlier;
         queuedBehind[index] = queuedBehind[*wait.earlier];
       }
     }
     for (unsigned index : running)
       if (std::optional<unsigned> link = unservedLink(index))
-        heldBehind[index] = holderOf(*link);
+        result.heldBehind[index] = holderOf(*link);
   }
 
   void give(unsigned op, unsigned event, double seconds) {
@@ -550,8 +550,8 @@ private:
       result.critical[index] = true;
       const Activity &activity = timeline.activities[index];
       if (!activity.isOperator) {
-        if (heldBehind[index])
-          pendingMarks.push_back(*heldBehind[index]);
+        if (result.heldBehind[index])
+          pendingMarks.push_back(*result.heldBehind[index]);
         else if (std::optional<unsigned> releaser = releasedBy(activity))
           pendingMarks.push_back(*releaser);
       } else if (!lastCulprits[index].empty()) {
@@ -595,8 +595,6 @@ private:
   unsigned admitted = 0;
   /// Per activity, the links among its channels.
   llvm::SmallVector<llvm::SmallVector<unsigned>> links;
-  /// Per event, what it last waited behind for a link, if it ever did.
-  llvm::SmallVector<std::optional<unsigned>> heldBehind;
   /// Per queued event, the event in flight its wait comes down to.
   llvm::SmallVector<std::optional<unsigned>> queuedBehind;
   llvm::SmallVector<double> progress, rate, latentUntil;

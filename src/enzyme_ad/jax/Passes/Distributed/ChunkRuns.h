@@ -41,11 +41,13 @@ namespace mlir::enzyme::distributed::lns {
 
 struct CostRecord;
 
-// The start and finish of every event in one simulation, by event index, and
-// whether it is on the simulation's critical path.
+// The start and finish of every event in one simulation, by event index,
+// whether it is on the simulation's critical path, and the event it last
+// waited behind for a link (see SimResult::heldBehind).
 struct FrozenTimes {
   llvm::SmallVector<double> start, finish;
   llvm::SmallVector<bool> critical;
+  llvm::SmallVector<std::optional<unsigned>> heldBehind;
 };
 
 // The times of `record`, a rollout of a list of `eventCount` events.
@@ -56,9 +58,11 @@ struct ExpandedList;
 // The times of the `originalCount` events `expanded` was expanded from, read
 // from `record`, its rollout: an event in chunks starts with its first chunk
 // and finishes with its last, or with its join when its tile is joined. An
-// event is critical when it, one of its chunks or its join is. Stalls read
-// from these times are on the list's own events, so runs proposed at them
-// chunk no sub-event.
+// event is critical when it, one of its chunks or its join is. It waited
+// behind the original of the first holder outside it on the chain of hold
+// edges from its last chunk to finish (chunks queued behind sibling chunks).
+// Stalls read from these times are on the list's own events, so runs proposed
+// at them chunk no sub-event.
 FrozenTimes collapseTimes(const ExpandedList &expanded,
                           const CostRecord &record, unsigned originalCount);
 

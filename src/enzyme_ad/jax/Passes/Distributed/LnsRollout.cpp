@@ -137,7 +137,8 @@ FailureOr<CostRecord> rollout(const EventList &events, const Machine &machine,
                             std::move(result.slices[index])});
     else
       record.events.push_back({unsigned(index), result.start[index],
-                               result.finish[index], result.exposed[index]});
+                               result.finish[index], result.exposed[index],
+                               result.heldBehind[index]});
     if (result.critical[index])
       record.criticalPath.push_back(index);
   }

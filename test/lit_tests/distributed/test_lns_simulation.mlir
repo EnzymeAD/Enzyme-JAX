@@ -259,3 +259,62 @@ module attributes {distributed.test_timeline = "link l 10 in-flight 2; op p seco
 // CHECK: remark: critical [q p e r]{{$}}
 module attributes {distributed.test_timeline = "link l 10 in-flight 2; op q seconds 10; op p seconds 20; event e uses l:100 after p issue q; op r seconds 5 after e"} {
 }
+
+// -----
+
+// The event each event last waited behind for a link (the `behind` lines).
+
+// queued_at_full_link_reports_holder: one in flight; e is released while h
+// holds the link, so it queues at the full link behind h until 10.
+// CHECK-LABEL: remark: time 11{{$}}
+// CHECK: remark: e: start 10 finish 11{{$}}
+// CHECK: remark: e: behind h{{$}}
+// CHECK: remark: critical
+module attributes {distributed.test_timeline = "link l 100 in-flight 1; event h uses l:1000; event e uses l:100; op o seconds 0 after e"} {
+}
+
+// -----
+
+// queued_behind_earlier_queued: f queues at x, full with h; e has a place on
+// y but queues behind f, which needs y too. Both are admitted at 10, and e's
+// latency outlasts f's transfer, so e never waits for its turn on y. e
+// reports f, the edge it waited on, not h, the event in flight.
+// CHECK-LABEL: remark: time 13{{$}}
+// CHECK: remark: e: start 10 finish 13{{$}}
+// CHECK: remark: f: behind h{{$}}
+// CHECK: remark: e: behind f{{$}}
+// CHECK: remark: critical
+module attributes {distributed.test_timeline = "link x 100 in-flight 1; link y 100 in-flight 2; event h uses x:1000; event f uses x:100,y:100; event e latency 2 uses y:100; op o seconds 0 after e"} {
+}
+
+// -----
+
+// unserved_reports_link_holder: two in flight, both admitted at 0; e's
+// latency ends at 1, but the link serves h, admitted first, until 10.
+// CHECK-LABEL: remark: time 11{{$}}
+// CHECK: remark: e: start 0 finish 11{{$}}
+// CHECK: remark: e: behind h{{$}}
+// CHECK: remark: critical
+module attributes {distributed.test_timeline = "link l 100 in-flight 2; event h uses l:1000; event e latency 1 uses l:100; op o seconds 0 after e"} {
+}
+
+// -----
+
+// two_holders_reports_last: e needs x and y, one in flight each. It queues
+// at x behind h1 until 1, then at y behind h2 until 10, and reports h2.
+// CHECK-LABEL: remark: time 11{{$}}
+// CHECK: remark: e: start 10 finish 11{{$}}
+// CHECK: remark: e: behind h2{{$}}
+// CHECK: remark: critical
+module attributes {distributed.test_timeline = "link x 100 in-flight 1; link y 100 in-flight 1; event h1 uses x:100; event h2 uses y:1000; event e uses x:100,y:100; op o seconds 0 after e"} {
+}
+
+// -----
+
+// negative_no_wait_no_holder: a and b move at once on links of their own, so
+// neither waits for a link and neither reports a holder.
+// CHECK-LABEL: remark: time 10{{$}}
+// CHECK-NOT: behind
+// CHECK: remark: critical
+module attributes {distributed.test_timeline = "link x 100 in-flight 1; link y 100 in-flight 1; event a uses x:1000; event b uses y:100; op o seconds 0 after a,b"} {
+}

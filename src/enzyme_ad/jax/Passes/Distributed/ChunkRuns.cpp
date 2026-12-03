@@ -1707,18 +1707,51 @@ FrozenTimes collapseTimes(const ExpandedList &expanded,
   times.start.assign(originalCount, kInfinity);
   times.finish.assign(originalCount, -kInfinity);
   times.critical.assign(originalCount, false);
+  times.heldBehind.assign(originalCount, std::nullopt);
+  // Per original event, its sub-event other than a split or join (both
+  // kernels, which wait for no link) that finished last.
+  SmallVector<std::optional<unsigned>> lastPart(originalCount);
+  SmallVector<unsigned> chunkCount(originalCount, 0);
   for (auto [index, origin] : llvm::enumerate(expanded.origins)) {
     if (origin.kind == Kind::Split)
       continue;
     unsigned event = origin.event;
+    if (origin.kind == Kind::Chunk)
+      ++chunkCount[event];
     // A join finishes after its item's last chunk, so it only moves the
     // finish.
-    if (origin.kind != Kind::Join)
+    if (origin.kind != Kind::Join) {
       times.start[event] = std::min(times.start[event], subEvents.start[index]);
+      if (!lastPart[event] ||
+          subEvents.finish[index] >= subEvents.finish[*lastPart[event]])
+        lastPart[event] = index;
+    }
     times.finish[event] =
         std::max(times.finish[event], subEvents.finish[index]);
     if (subEvents.critical[index])
       times.critical[event] = true;
+  }
+  // An event in chunks whose chunks serialise on a link has its last chunk
+  // queued behind a sibling, which queued behind another; what the event
+  // waited behind is the first holder outside it along that chain. Each step
+  // moves to another chunk, so the walk takes fewer steps than the event has
+  // chunks.
+  for (auto [event, part] : llvm::enumerate(lastPart)) {
+    if (!part)
+      continue;
+    std::optional<unsigned> holder = subEvents.heldBehind[*part];
+    for (unsigned steps = 0; holder && expanded.origins[*holder].event == event;
+         ++steps) {
+      assert(steps < chunkCount[event] &&
+             "sibling hold edges lead out of the event");
+      holder = subEvents.heldBehind[*holder];
+    }
+    if (!holder)
+      continue;
+    const ExpandedList::Origin &origin = expanded.origins[*holder];
+    assert((origin.kind == Kind::Original || origin.kind == Kind::Chunk) &&
+           "a link holder is a collective or one of its chunks");
+    times.heldBehind[event] = origin.event;
   }
   return times;
 }
@@ -1728,6 +1761,7 @@ FrozenTimes frozenTimes(const CostRecord &record, unsigned eventCount) {
   times.start.assign(eventCount, 0);
   times.finish.assign(eventCount, 0);
   times.critical.assign(eventCount, false);
+  times.heldBehind.assign(eventCount, std::nullopt);
   for (unsigned event : record.criticalPath)
     times.critical[event] = true;
   for (const OpRecord &op : record.ops) {
@@ -1737,6 +1771,7 @@ FrozenTimes frozenTimes(const CostRecord &record, unsigned eventCount) {
   for (const EventRecord &event : record.events) {
     times.start[event.event] = event.start;
     times.finish[event.event] = event.finish;
+    times.heldBehind[event.event] = event.heldBehind;
   }
   return times;
 }

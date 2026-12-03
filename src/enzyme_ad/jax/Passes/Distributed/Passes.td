@@ -2717,14 +2717,16 @@ def TestLnsSimulationPass
       <name>: start <s> finish <f>[ delay <d>]
       <name>: exposed <x>
       <name>: slices [<event>: <x> ...]
+      <name>: behind <event>
       critical [<name> ...]
 
     with a start line per activity in statement order (operators add their
     delay), an `exposed` line per event given some of an operator's delay, a
     `slices` line per operator whose delay went to events, splitting it by
-    event, and the activities on the critical path in statement order. The
-    optional `distributed.test_moments_per_activity` integer attribute sets
-    the guard (default 2000).
+    event, a `behind` line per event that waited for a link, naming the event
+    it last waited behind, and the activities on the critical path in
+    statement order. The optional `distributed.test_moments_per_activity`
+    integer attribute sets the guard (default 2000).
 
     The timeline is statements separated by `;`:
 
@@ -2775,6 +2777,10 @@ def TestChunkRunsPass
 
       expanded time <t>
       expanded [<event> | <event>#<j> | split(<event>)#<j> | join(<event>) ...]
+      expanded behind <event> <holder>                (per event that waited)
+
+    where `<holder>` is the event of the original list that `<event>`, as
+    expanded, last waited behind for a link (lns::collapseTimes).
 
     With `model`, the runs are those of lns::chunkedRollout (ChunkModel.h),
     and it also reports, when runs were proposed:

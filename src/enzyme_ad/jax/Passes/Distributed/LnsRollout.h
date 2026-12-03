@@ -48,6 +48,9 @@ struct EventRecord {
   double finish;
   // The kernel events' delay given to it (see SimResult::exposed).
   double exposed;
+  // The event (an EventList index) it last waited behind for a link, if it
+  // ever waited for one (see SimResult::heldBehind).
+  std::optional<unsigned> heldBehind;
 };
 
 // The outcome of a rollout: total time plus a record per event.

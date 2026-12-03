@@ -219,6 +219,13 @@ struct TestChunkRunsPass
         },
         " ");
     remark << "]";
+    remark.report();
+    lns::FrozenTimes expandedTimes =
+        lns::collapseTimes(expanded, *chunked, events.events.size());
+    for (auto [event, holder] : llvm::enumerate(expandedTimes.heldBehind))
+      if (holder)
+        module.emitRemark()
+            << "expanded behind " << nameOf(event) << " " << nameOf(*holder);
   }
 
 private:

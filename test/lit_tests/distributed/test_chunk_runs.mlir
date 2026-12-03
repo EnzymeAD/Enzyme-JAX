@@ -685,3 +685,37 @@ module @credit_shared_supplier_counted attributes {distributed.test_chunk_runs =
 // CREDIT: credit counters unlinked 0 work 0 shared 1 credit 9000{{$}}
 module @credit_fan_in_both_chains attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link w 1 in-flight 2; op p seconds 10000; event e uses x:80000 latency 1000 after p carries a@1x8; op s seconds 10000; event late uses w:60000 latency 1000 after s carries a@1x8; op o seconds 100000 after e,late carries a@1x8"} {
 }
+
+// -----
+
+// The expanded list reports what each event waited behind (collapseTimes).
+// h, issued first, holds x; e's chunks queue behind h and then behind each
+// other (two in flight), so e's last chunk waited only on a sibling. The
+// chain of sibling holds leads back to h, which e reports.
+// EXPAND-LABEL: chunk runs @expanded_behind_outside_holder
+// EXPAND: expanded [p h s#0 e#0 s#1 e#1 s#2 e#2 s#3 e#3 r#0 r#1 r#2 r#3 z]{{$}}
+// EXPAND: expanded behind e h{{$}}
+module @expanded_behind_outside_holder attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 20000 carries a@1x4; event h uses x:100000 latency 1000 after p carries a@1x4; op s seconds 5000 carries a@1x4; event e uses x:10000 latency 1000 after s carries a@1x4; op r seconds 30000 after e carries a@1x4; op z seconds 10 after h"} {
+}
+
+// -----
+
+// A holder that is a chunk names its event. e's four chunks of 20000 bytes
+// are issued from about 10000, two in flight at 0.5 B/ns each, so the last
+// two are still queued when f is issued after q (about 30000); f queues
+// behind the last of them and reports e.
+// EXPAND-LABEL: chunk runs @expanded_behind_chunk_of_other_event
+// EXPAND: expanded [p split(p)#0 e#0 split(p)#1 e#1 split(p)#2 e#2 split(p)#3 e#3 q f o#0 o#1 o#2 o#3 join(o) n]{{$}}
+// EXPAND: expanded behind f e{{$}}
+module @expanded_behind_chunk_of_other_event attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 10000; event e uses x:80000 latency 1000 after p carries a@1x8; op q seconds 20000; event f uses x:10000 latency 1000 after q; op o seconds 100000 after e carries a@1x8; op n seconds 100000 after o carries a@1x8"} {
+}
+
+// -----
+
+// Chunks that queue only behind sibling chunks leave their event with no
+// holder: e alone uses x.
+// EXPAND-LABEL: chunk runs @negative_expanded_chunks_behind_siblings_only
+// EXPAND: expanded [p split(p)#0 e#0 {{.*}} e#7 o#0
+// EXPAND-NOT: expanded behind
+module @negative_expanded_chunks_behind_siblings_only attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 10000; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e carries a@1x8; op n seconds 100000 after o carries a@1x8"} {
+}

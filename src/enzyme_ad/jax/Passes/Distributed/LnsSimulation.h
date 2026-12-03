@@ -203,6 +203,12 @@ struct SimResult {
   /// event it last waited behind for a link, or else to whichever of its
   /// supplier and issue point released it (the later to finish).
   llvm::SmallVector<bool> critical;
+  /// Per activity, the event it last waited behind for a link, the critical
+  /// path's hold edge: for an event queued at a full link, that link's holder;
+  /// for one queued behind an earlier queued event, that event; for one past
+  /// its latency but given no rate, the holder of the link that stopped it.
+  /// None for operators and for events that never waited for a link.
+  llvm::SmallVector<std::optional<unsigned>> heldBehind;
   /// Set when the guard stops the simulation; the times are then meaningless.
   std::optional<std::string> failure;
   /// With `failure`, the position among the operators of the one holding the
