@@ -2510,8 +2510,8 @@ private:
     assert(factor && "verifyChunkItem found the digit's slot factor");
     std::shared_ptr<OwningOpRef<PhysicalMeshOp>> chunkMesh = buildChunkMesh(
         getAssignmentMesh(kernel, plan.assignment, programMesh), count);
-    KernelReading onChunkAxis = readingOnChunkAxis(plan.reading, factor->slot,
-                                                   factor->factor, **chunkMesh);
+    KernelReading onChunkAxis =
+        readingOnChunkAxis(plan.reading, *factor, **chunkMesh);
     FailureOr<ScratchKernel> scratch =
         lowerKernelOnScratch(**chunkMesh, kernel, onChunkAxis, shardyOptions);
     if (failed(scratch))
@@ -2717,8 +2717,8 @@ private:
         buildChunkMesh(mesh, count);
     size_t chunkAxis = *getChunkAxis(**chunkMesh);
     auto chunkAt = [&](TermAssignment assignment, const TermChunk &places) {
-      TermChunk major = splitChunkDigits(assignment, places, count);
-      return chunkTermAssignment(assignment, major, chunkAxis);
+      return chunkTermAssignmentAt(std::move(assignment), places, count,
+                                   chunkAxis);
     };
     auto chunked = std::make_shared<KernelPlan>(
         KernelPlan{kernel, reading, {}, {}, /*isTermKernel=*/true, chunk});
@@ -2889,13 +2889,12 @@ private:
            "verifyChunkItem found the digit unmoved on both layouts");
 
     TermAssignment whole{layouts.mesh, {layouts.input}, {layouts.output}};
-    TermChunk major = splitChunkDigits(whole, *places, count);
     std::shared_ptr<OwningOpRef<PhysicalMeshOp>> chunkMesh =
         buildChunkMesh(mesh, count);
     // The chunk digit is appended as the last mesh digit, so the reduction's
     // digit indices stay valid.
-    TermAssignment chunked =
-        chunkTermAssignment(whole, major, *getChunkAxis(**chunkMesh));
+    TermAssignment chunked = chunkTermAssignmentAt(
+        std::move(whole), *places, count, *getChunkAxis(**chunkMesh));
     Type elementType =
         cast<RankedTensorType>(collective.getInputObject().getType())
             .getElementType();

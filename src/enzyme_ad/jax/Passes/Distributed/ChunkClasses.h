@@ -51,13 +51,13 @@ std::optional<std::string> termChunkRejection(const GrammarKindEntry &entry,
 
 // Why the chunk `onChunkAxis` holds (readingOnChunkAxis of `reading`, the
 // kernel's own reading) is not an independent chunk of the kernel, or none
-// when it is. The rule above applies to every body op that carries the chunk,
-// described by recognize(): a term's kind, or a Shardy rule, under which a
-// chunk on a reduction factor, or on a factor an op needs whole (an
-// order-dependent op: a slice, reverse or sort along it), is refused. An op
-// that a lowering-only base case lowers at the chunk's placement (an iota
-// along the chunked dimension) is free along it: that base case reads the
-// position from the decoded coordinates.
+// when it is. The rule above applies, along each digit the chunk axis holds,
+// to every body op that carries that digit, described by recognize(): a
+// term's kind, or a Shardy rule, under which a chunk on a reduction factor,
+// or on a factor an op needs whole (an order-dependent op: a slice, reverse
+// or sort along it), is refused. An op that a lowering-only base case lowers
+// at the chunk's placement (an iota along the chunked dimension) is free
+// along it: that base case reads the position from the decoded coordinates.
 //
 // A kernel holding a stateful op carries no chunk at all, whatever the op's
 // shardings: a random number generator (stablehlo.rng, rng_bit_generator),

@@ -1597,7 +1597,11 @@ def PrintKernelCostsPass
     priced as one chunk along factor `f` (major-first) of its slot `s`, a
     device-local factor whose extent is the chunk count: lowered alone on a
     copy of the mesh with a chunk axis holding that factor (see ChunkAxis.h).
-    Its remark's slots are the chunk's, the factor a mesh digit.
+    Its remark's slots are the chunk's, the factor a mesh digit. With
+    `extents = array<i64: ...>` as well, the chunk count is their product,
+    and the chunk takes the digits that count reaches on output 0's tile from
+    factor `f` on, each whole but the last (chunkDigitsFrom), each a slot
+    factor: the chunk axis is cut into one mesh digit per digit taken.
   }];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
@@ -1675,9 +1679,12 @@ def LowerGrammarTermPass
     `distributed.communication` summary (checkCommunicationIds).
 
     A term also carrying `distributed.term_chunk` (see parseChunk) is lowered
-    as one chunk `j` of `k` along the digit the attribute names on each
-    tensor, which must be independent (termChunkRejection): on a copy of the
-    mesh with a chunk axis holding that digit (see ChunkAxis.h), the
+    as one chunk `j` of `k`, the product of the attribute's `extents`, along
+    the digits `k` reaches from the major end the attribute names on each
+    tensor (chunkDigitsFrom), along each of which the term must be
+    independent (termChunkRejection). Only the product of `extents` is read:
+    the tile fixes the cut. The chunk is lowered on a copy of the mesh with a
+    chunk axis cut into one mesh digit per digit taken (see ChunkAxis.h), the
     per-device program reading the partition id `id·k + j`. `@main` then
     takes and returns chunk `j`'s tensors, and a mesh the lowering's
     collectives still name is the chunk mesh. `print-parts`, `check-parts`

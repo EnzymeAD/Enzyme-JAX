@@ -24,7 +24,7 @@ func.func @negative_chunk_parts_and_collectives_srt_swap(%arg: !distributed.tens
       mesh = @physical_mesh, digits = [array<i64: 0, 1, 2>],
       inputs = [{dims = [array<i64: 2>, array<i64: 2, 2>], layout = [array<i64: 0, 0>]}],
       outputs = [{dims = [array<i64: 2>, array<i64: 2, 2>], layout = [array<i64: 0, 0>]}]},
-      distributed.term_chunk = {extent = 2, index = 0, inputs = [array<i64: 1, 0>], outputs = [array<i64: 1, 0>]}}
+      distributed.term_chunk = {extents = array<i64: 2>, index = 0, inputs = [array<i64: 1, 0>], outputs = [array<i64: 1, 0>]}}
       : (!distributed.tensor<f32>) -> !distributed.term_output
   %y = distributed.Tensor of %t axes(%f : !f2, %fc : !f4) : !distributed.tensor<f32>
   return %y : !distributed.tensor<f32>

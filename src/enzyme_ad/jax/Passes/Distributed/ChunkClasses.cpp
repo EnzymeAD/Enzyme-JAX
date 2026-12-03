@@ -593,22 +593,21 @@ std::optional<std::string> termChunkRejection(const GrammarKindEntry &entry,
   return chunkRejection(describeTerm(entry, roles, params), assignment, chunk);
 }
 
+namespace {
+
+// kernelChunkRejection along one chunk digit, the mesh digit `chunkDigit` of
+// `onChunkAxis`, whose chunk digits are `chunkDigits`.
 std::optional<std::string>
-kernelChunkRejection(const KernelReading &reading,
-                     const KernelReading &onChunkAxis) {
-  // readingOnChunkAxis puts the chunk digit last.
-  size_t chunkDigit = onChunkAxis.mesh.mesh.digits.size() - 1;
+kernelChunkDigitRejection(const KernelReading &reading,
+                          const KernelReading &onChunkAxis,
+                          ArrayRef<size_t> chunkDigits, size_t chunkDigit) {
   DistributedKernelOp kernel = reading.kernel;
-  MLIRContext *context = kernel.getContext();
-  GrammarRegistry &registry = getGrammarRegistry(context);
+  GrammarRegistry &registry = getGrammarRegistry(kernel.getContext());
   auto chunkPlaces = [&](ArrayRef<TensorAssignment> tensors) {
     return llvm::map_to_vector(tensors, [&](const TensorAssignment &tensor) {
       return tensor.layout[chunkDigit];
     });
   };
-
-  if (std::optional<std::string> stateful = statefulOpOf(kernel))
-    return *stateful;
 
   // Which values of the body carry the chunk: the kernel's arguments, then
   // each body op's results, as their shardings place them.
@@ -641,7 +640,7 @@ kernelChunkRejection(const KernelReading &reading,
     FailureOr<TermAssignment> chunked = assignmentFromIR(&op, onChunkAxis);
     assert(succeeded(chunked) &&
            "a kernel whose reading was built reads its body ops");
-    TermChunk chunk{onChunkAxis.mesh.mesh.digits.back().extent,
+    TermChunk chunk{onChunkAxis.mesh.mesh.digits[chunkDigit].extent,
                     chunkPlaces(chunked->inputs),
                     chunkPlaces(chunked->outputs)};
     for (auto [result, place] : llvm::zip_equal(op.getResults(), chunk.outputs))
@@ -677,13 +676,14 @@ kernelChunkRejection(const KernelReading &reading,
                           {}}
             : describeTerm(*registry.lookup(kind), description->axes,
                            description->params);
-    // The rule reads the op with the chunk digit cut as on the chunk axis (its
-    // major part, of the chunk's extent, when the count is below the
-    // factor's) but held by no mesh digit, as a digit of the op itself.
+    // The rule reads the op with the chunk digits cut as on the chunk axis
+    // (the last one's major part, when the count leaves part of its factor)
+    // but held by no mesh digit, as digits of the op itself.
     TermAssignment unheld = *chunked;
     for (TensorAssignment &tensor :
          llvm::concat<TensorAssignment>(unheld.inputs, unheld.outputs))
-      tensor.layout[chunkDigit] = std::nullopt;
+      for (size_t digit : chunkDigits)
+        tensor.layout[digit] = std::nullopt;
     if (std::optional<std::string> rejection =
             chunkRejection(term, unheld, chunk))
       return "`" + name + "`: " + *rejection;
@@ -696,6 +696,27 @@ kernelChunkRejection(const KernelReading &reading,
     if (!place && carrying.contains(value))
       return "output " + std::to_string(index) +
              " of the kernel doesn't carry the chunk its value carries";
+  return std::nullopt;
+}
+
+} // namespace
+
+std::optional<std::string>
+kernelChunkRejection(const KernelReading &reading,
+                     const KernelReading &onChunkAxis) {
+  if (std::optional<std::string> stateful = statefulOpOf(reading.kernel))
+    return *stateful;
+  // readingOnChunkAxis cuts the chunk axis, the last, into the last digits.
+  ArrayRef<distributed::MeshDigit> digits = onChunkAxis.mesh.mesh.digits;
+  size_t chunkAxis = digits.back().axis;
+  SmallVector<size_t> chunkDigits;
+  for (auto [index, digit] : llvm::enumerate(digits))
+    if (digit.axis == chunkAxis)
+      chunkDigits.push_back(index);
+  for (size_t chunkDigit : chunkDigits)
+    if (std::optional<std::string> rejection = kernelChunkDigitRejection(
+            reading, onChunkAxis, chunkDigits, chunkDigit))
+      return rejection;
   return std::nullopt;
 }
 
@@ -907,7 +928,7 @@ PartCarries::readKernelChunks(const KernelPart &part) {
             withChunkAxis(kernelMesh, count);
         assert(succeeded(copy) && "the chunk mesh's device count fits");
         KernelReading onChunkAxis =
-            readingOnChunkAxis(reading, slot, factor, **copy);
+            readingOnChunkAxis(reading, KernelSlotFactor{slot, factor}, **copy);
         if (!kernelChunkRejection(reading, onChunkAxis)) {
           DigitName name{{ChunkClass::Kind::LogicalAxis, *axis}, stride};
           slotChunks.push_back({{name, name, (uint64_t)extent},
@@ -1225,7 +1246,8 @@ KernelChunkPrice ChunkPricer::queryKernelChunk(const Event &event,
     assert(succeeded(chunkMesh) && "a chunk mesh within the bound is built");
     const KernelPart &part = carries.kernelPart(order.steps[event.step].op);
     KernelReading onChunkAxis = readingOnChunkAxis(
-        readingOf(part), factor->slot, factor->factor, **chunkMesh);
+        readingOf(part), KernelSlotFactor{factor->slot, factor->factor},
+        **chunkMesh);
     return {query.price(part.kernel, onChunkAxis, /*fingerprint=*/nullptr,
                         **chunkMesh),
             count};
