@@ -396,6 +396,28 @@ Value splitGatheredDigits(OpBuilder &builder, Location loc, Value current,
   return transposeTo(builder, loc, current, permutation);
 }
 
+// Where a grouped all-gather can grow one dimension in place: the first
+// position its gathered digits take in `after`, the model with the whole step
+// applied. This needs those digits adjacent in local() and still local: a
+// relabel the step completes replaces some of them. Their order within the
+// block does not matter, as the caller orders the collective's atoms to match
+// it. nullopt when either condition fails.
+std::optional<size_t> gatherDestination(const ChainDigitModel &after,
+                                        ArrayRef<int> gathered) {
+  if (!after.relabels().empty())
+    return std::nullopt;
+  SmallVector<size_t> positions = llvm::map_to_vector(
+      gathered, [&](int digit) { return after.dimensionOf(digit); });
+  // The positions are distinct, so they are adjacent when they all fall in
+  // the gathered.size() positions from the lowest one.
+  size_t first = *llvm::min_element(positions);
+  if (llvm::any_of(positions, [&](size_t position) {
+        return position - first >= gathered.size();
+      }))
+    return std::nullopt;
+  return first;
+}
+
 // Relabels a piece in `current`, which has one dimension per local digit. The
 // input digits at `lhsPositions` (in lhs order) become the output digits of
 // extents `rhsExtents`, placed at the lowest of those positions. A transpose
@@ -469,13 +491,14 @@ Value buildPeelGather(OpBuilder &builder, Location loc, Value current,
 // comment), following the plan's ChainDigitModel. A step that acts on a digit
 // first reshapes its operand to one dimension per local digit (digitShape);
 // a single-atom gather, or an all-to-all's concat half, also gets an extent-1
-// dimension where the model inserts the gathered digit. A grouped gather
-// instead gathers on a trailing extent-1 dimension, splits it into one
-// dimension per gathered digit and transposes each to its position. All-reduces
-// and permutes take any shape. If the surviving digits are not in the output
-// tile's order, one transpose fixes that before the final reshape to the result
-// type. All of these reshapes only regroup row-major elements, so they move no
-// data.
+// dimension where the model inserts the gathered digit. So does a grouped
+// gather whose digits land adjacent, in any order, and that completes no
+// piece relabel; any other grouped gather gathers on a trailing extent-1
+// dimension, splits it into one dimension per gathered digit and transposes
+// each to its position. All-reduces and permutes take any shape. If the
+// surviving digits are not in the output tile's order, one transpose fixes that
+// before the final reshape to the result type. All of these reshapes only
+// regroup row-major elements, so they move no data.
 //
 // A piece relabel (buildPieceRelabel) is emitted where the model reports it:
 // before the first step when the piece's input digits start local, otherwise
@@ -558,14 +581,39 @@ void lowerCollectivePlan(const CollectivePlan &plan,
     assert(applied && "a planned chain realizes its collective");
     (void)applied;
   };
-  // Lowers an all-gather over several atoms as one collective on a trailing
-  // dimension, split into one dimension per gathered digit. The model then
-  // takes the atoms one at a time, and each digit moves to the position the
-  // model gives it, followed by any piece relabel it completes. Consecutive
-  // moves with no relabel between them compose into one transpose. The step is
-  // applied to the model here, so the caller must not apply it again.
+  // Lowers an all-gather over several atoms as one collective. When the
+  // gathered digits land as one block (gatherDestination), the collective
+  // grows that block's dimension in place, as a single-atom gather does.
+  // Otherwise it gathers on a trailing dimension, split into one dimension per
+  // gathered digit. On that path the model takes the atoms one at a time, and
+  // each digit moves to the position the model gives it, followed by any piece
+  // relabel it completes. Consecutive moves with no relabel between them
+  // compose into one transpose. The step is applied to the model here, so the
+  // caller must not apply it again.
   auto lowerGroupedGather = [&](const PrimitiveStep &step,
                                 ArrayRef<int> gathered) {
+    ChainDigitModel wholeStep = *model;
+    std::string wholeStepWhy;
+    bool wholeStepApplied = wholeStep.apply(step, wholeStepWhy);
+    assert(wholeStepApplied && "a planned chain realizes its collective");
+    (void)wholeStepApplied;
+    if (std::optional<size_t> destination =
+            gatherDestination(wholeStep, gathered)) {
+      // The gathered dimension holds the digits merged in the order of the
+      // step's atoms, the first most significant (buildAllGatherStep), so the
+      // atoms go in the order their digits take in the block.
+      PrimitiveStep destinationStep = step;
+      for (size_t k = 0; k < gathered.size(); ++k) {
+        size_t place = wholeStep.dimensionOf(gathered[k]) - *destination;
+        destinationStep.atoms[place] = step.atoms[k];
+      }
+      current = toDigitShapeWithUnitDimension(current, *destination);
+      current = buildAllGatherStep(builder, loc, current, destinationStep,
+                                   *destination, meshAxisTypes);
+      *model = std::move(wholeStep);
+      return;
+    }
+
     size_t localCount = model->local().size();
     current = toDigitShapeWithUnitDimension(current, localCount);
     current = buildAllGatherStep(builder, loc, current, step, localCount,
@@ -574,16 +622,6 @@ void lowerCollectivePlan(const CollectivePlan &plan,
     for (int digit : gathered)
       splitShape.push_back(static_cast<int64_t>(model->extent(digit)));
     current = reshapeToDigits(builder, loc, current, splitShape);
-
-#ifndef NDEBUG
-    // The atom-by-atom replay below must leave the model where applying the
-    // whole step does.
-    ChainDigitModel wholeStep = *model;
-    std::string wholeStepWhy;
-    bool wholeStepApplied = wholeStep.apply(step, wholeStepWhy);
-    assert(wholeStepApplied && "a planned chain realizes its collective");
-    (void)wholeStepApplied;
-#endif
 
     // The logical layout is `current` transposed by `pending`. A relabel
     // changes the rank, so `pending` is reset to the identity of the new rank

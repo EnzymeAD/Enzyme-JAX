@@ -5,12 +5,10 @@
 // replica groups cover the product of the atoms' extents. Every module here is
 // on one 4-device axis of two atoms (stride 2, then stride 1).
 
-// Two atoms of one axis are gathered by one all_gather over all four devices; the gathered dimension is split into the two digits, moved to their places in the output by one transpose.
+// Two atoms of one axis are gathered by one all_gather over all four devices. The two digits land adjacent and in step order, ahead of the tile digit, so the gather grows dimension 0 in place and no transpose follows.
 // CHECK-LABEL: module @gather_two_atoms {
-// CHECK: %[[GATHERED:.+]] = "stablehlo.all_gather"({{.*}}all_gather_dim = 1 : i64{{.*}}replica_groups = dense<{{\[\[}}0, 1, 2, 3{{\]\]}}>{{.*}}: (tensor<2x1xf32>) -> tensor<2x4xf32>
-// CHECK-NEXT: %[[DIGITS:.+]] = stablehlo.reshape %[[GATHERED]] : (tensor<2x4xf32>) -> tensor<2x2x2xf32>
-// CHECK-NEXT: %[[MOVED:.+]] = stablehlo.transpose %[[DIGITS]], dims = [1, 2, 0]
-// CHECK-NEXT: stablehlo.reshape %[[MOVED]] : (tensor<2x2x2xf32>) -> tensor<8xf32>
+// CHECK: %[[GATHERED:.+]] = "stablehlo.all_gather"({{.*}}all_gather_dim = 0 : i64{{.*}}replica_groups = dense<{{\[\[}}0, 1, 2, 3{{\]\]}}>{{.*}}: (tensor<1x2xf32>) -> tensor<4x2xf32>
+// CHECK-NEXT: stablehlo.reshape %[[GATHERED]] : (tensor<4x2xf32>) -> tensor<8xf32>
 // CHECK-NOT: stablehlo.transpose
 // CHECK-NOT: distributed.Collective
 module @gather_two_atoms {
@@ -35,6 +33,99 @@ module @gather_two_atoms {
   %f6 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 1>
   %f7 = axis.factor %ti0 : !axis.shape_axis<tensor<2xf32>, 0> <2, 1>
   %lhs0 = axis.product (%f5 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>, %f6 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>, %f7 : !axis.axis_factor<!axis.shape_axis<tensor<2xf32>, 0>, 2, 1>)
+  %f8 = axis.factor %to0 : !axis.shape_axis<tensor<8xf32>, 0> <8, 1>
+  %rhs0 = axis.product (%f8 : !axis.axis_factor<!axis.shape_axis<tensor<8xf32>, 0>, 8, 1>)
+  %f9 = axis.factor %rep0 : !distributed.replication_axis<2> <2, 1>
+  %lhs1 = axis.product (%f9 : !axis.axis_factor<!distributed.replication_axis<2>, 2, 1>)
+  %f10 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 2>
+  %rhs1 = axis.product (%f10 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>)
+  %f11 = axis.factor %rep1 : !distributed.replication_axis<2> <2, 1>
+  %lhs2 = axis.product (%f11 : !axis.axis_factor<!distributed.replication_axis<2>, 2, 1>)
+  %f12 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 1>
+  %rhs2 = axis.product (%f12 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>)
+  %map = axis.map %lhs0, %lhs1, %lhs2 to %rhs0, %rhs1, %rhs2 : [!axis.factor_group<8>, !axis.factor_group<2>, !axis.factor_group<2>] [!axis.factor_group<8>, !axis.factor_group<2>, !axis.factor_group<2>]
+  %in = tensor.empty() : tensor<2xf32>
+  %h = distributed.Collective %in : tensor<2xf32> on %mesh_in : !axis.factor_group<4> to tensor<8xf32> on %mesh_out : !axis.factor_group<4> reduces () maps %map : !axis.map
+  %v = distributed.Await %h : !distributed.asynch_handle<tensor<8xf32>> -> tensor<8xf32>
+}
+
+// -----
+
+// The two gathered digits land adjacent and in step order between two tile digits, so the gather grows the middle dimension in place.
+// CHECK-LABEL: module @gather_two_atoms_between_tile_digits {
+// CHECK: %[[GATHERED:.+]] = "stablehlo.all_gather"({{.*}}all_gather_dim = 1 : i64{{.*}}replica_groups = dense<{{\[\[}}0, 1, 2, 3{{\]\]}}>{{.*}}: (tensor<2x1x2xf32>) -> tensor<2x4x2xf32>
+// CHECK-NEXT: stablehlo.reshape %[[GATHERED]] : (tensor<2x4x2xf32>) -> tensor<16xf32>
+// CHECK-NOT: stablehlo.transpose
+// CHECK-NOT: distributed.Collective
+module @gather_two_atoms_between_tile_digits {
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>]
+
+  func.func @main() {
+    return
+  }
+
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<4, 1>
+  %rep0 = distributed.ReplicationAxis 2 : !distributed.replication_axis<2>
+  %rep1 = distributed.ReplicationAxis 2 : !distributed.replication_axis<2>
+  %ti0 = axis.getaxis tensor<4xf32> 0
+  %to0 = axis.getaxis tensor<16xf32> 0
+  %f1 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 2>
+  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 1>
+  %mesh_in = axis.product (%f1 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>, %f2 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>)
+  %f3 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 2>
+  %f4 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 1>
+  %mesh_out = axis.product (%f3 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>, %f4 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>)
+  %f5 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 2>
+  %f6 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 1>
+  %f7 = axis.factor %ti0 : !axis.shape_axis<tensor<4xf32>, 0> <2, 2>
+  %f7b = axis.factor %ti0 : !axis.shape_axis<tensor<4xf32>, 0> <2, 1>
+  %lhs0 = axis.product (%f7 : !axis.axis_factor<!axis.shape_axis<tensor<4xf32>, 0>, 2, 2>, %f5 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>, %f6 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>, %f7b : !axis.axis_factor<!axis.shape_axis<tensor<4xf32>, 0>, 2, 1>)
+  %f8 = axis.factor %to0 : !axis.shape_axis<tensor<16xf32>, 0> <16, 1>
+  %rhs0 = axis.product (%f8 : !axis.axis_factor<!axis.shape_axis<tensor<16xf32>, 0>, 16, 1>)
+  %f9 = axis.factor %rep0 : !distributed.replication_axis<2> <2, 1>
+  %lhs1 = axis.product (%f9 : !axis.axis_factor<!distributed.replication_axis<2>, 2, 1>)
+  %f10 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 2>
+  %rhs1 = axis.product (%f10 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>)
+  %f11 = axis.factor %rep1 : !distributed.replication_axis<2> <2, 1>
+  %lhs2 = axis.product (%f11 : !axis.axis_factor<!distributed.replication_axis<2>, 2, 1>)
+  %f12 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 1>
+  %rhs2 = axis.product (%f12 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>)
+  %map = axis.map %lhs0, %lhs1, %lhs2 to %rhs0, %rhs1, %rhs2 : [!axis.factor_group<16>, !axis.factor_group<2>, !axis.factor_group<2>] [!axis.factor_group<16>, !axis.factor_group<2>, !axis.factor_group<2>]
+  %in = tensor.empty() : tensor<4xf32>
+  %h = distributed.Collective %in : tensor<4xf32> on %mesh_in : !axis.factor_group<4> to tensor<16xf32> on %mesh_out : !axis.factor_group<4> reduces () maps %map : !axis.map
+  %v = distributed.Await %h : !distributed.asynch_handle<tensor<16xf32>> -> tensor<16xf32>
+}
+
+// -----
+
+// The two gathered digits land adjacent but in the reverse of step order (the minor atom's digit is major in the output), so the gather still grows dimension 0 in place, with the group's members listed in that output order and no transpose.
+// CHECK-LABEL: module @gather_two_atoms_reversed {
+// CHECK: %[[GATHERED:.+]] = "stablehlo.all_gather"({{.*}}all_gather_dim = 0 : i64{{.*}}replica_groups = dense<{{\[\[}}0, 2, 1, 3{{\]\]}}>{{.*}}: (tensor<1x2xf32>) -> tensor<4x2xf32>
+// CHECK-NEXT: stablehlo.reshape %[[GATHERED]] : (tensor<4x2xf32>) -> tensor<8xf32>
+// CHECK-NOT: stablehlo.transpose
+// CHECK-NOT: distributed.Collective
+module @gather_two_atoms_reversed {
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>]
+
+  func.func @main() {
+    return
+  }
+
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<4, 1>
+  %rep0 = distributed.ReplicationAxis 2 : !distributed.replication_axis<2>
+  %rep1 = distributed.ReplicationAxis 2 : !distributed.replication_axis<2>
+  %ti0 = axis.getaxis tensor<2xf32> 0
+  %to0 = axis.getaxis tensor<8xf32> 0
+  %f1 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 2>
+  %f2 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 1>
+  %mesh_in = axis.product (%f1 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>, %f2 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>)
+  %f3 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 2>
+  %f4 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 1>
+  %mesh_out = axis.product (%f3 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>, %f4 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>)
+  %f5 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 2>
+  %f6 = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 1>
+  %f7 = axis.factor %ti0 : !axis.shape_axis<tensor<2xf32>, 0> <2, 1>
+  %lhs0 = axis.product (%f6 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>, %f5 : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>, %f7 : !axis.axis_factor<!axis.shape_axis<tensor<2xf32>, 0>, 2, 1>)
   %f8 = axis.factor %to0 : !axis.shape_axis<tensor<8xf32>, 0> <8, 1>
   %rhs0 = axis.product (%f8 : !axis.axis_factor<!axis.shape_axis<tensor<8xf32>, 0>, 8, 1>)
   %f9 = axis.factor %rep0 : !distributed.replication_axis<2> <2, 1>
