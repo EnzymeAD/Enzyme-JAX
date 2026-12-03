@@ -496,6 +496,7 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("or_simplify<16>");
   list.push_back("xor_simplify<16>");
   list.push_back("mul_simplify<16>");
+  list.push_back("fma_simplify<16>");
   list.push_back("div_simplify<16>");
   list.push_back("rem_simplify<16>");
   list.push_back("pow_simplify<16>");
@@ -541,7 +542,6 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("bin_broadcast_splat_subtract<1>");
   list.push_back("bin_broadcast_splat_div<1>");
   list.push_back("bin_broadcast_splat_mul<1>");
-  list.push_back("dot_general_simplify<16>");
   list.push_back("transpose_simplify<16>");
   list.push_back("reshape_empty_broadcast<1>");
   list.push_back("reshape_broadcast<1>");
@@ -983,6 +983,7 @@ static void addConstPropPasses(std::vector<std::string> &list,
   list.push_back(
       passWithArg("dynamic_update_slice_const_prop", maxConstThreshold));
   list.push_back("clamp_const_prop");
+  list.push_back("fma_const_prop");
 }
 
 static void addReshapePropagateUpPasses(std::vector<std::string> &list,
@@ -1089,6 +1090,7 @@ static void addNoNanPasses(std::vector<std::string> &list, bool noNan) {
   list.push_back(passWithArg("no_nan_div_simplify", noNan));
   list.push_back(passWithArg("no_nan_compare_abs", noNan));
   list.push_back(passWithArg("abs_of_exp_simplify", noNan));
+  list.push_back(passWithBenefitAndArg("dot_general_simplify", 16, noNan));
 }
 
 static void addAllFinitePasses(std::vector<std::string> &list) {

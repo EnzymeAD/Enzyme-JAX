@@ -644,6 +644,70 @@ def LowerKernelPass : Pass<"lower-kernel"> {
   ];
 }
 
+def LowerKernelToPolygeistPass
+    : Pass<"lower-kernel-to-polygeist", "mlir::ModuleOp"> {
+  let summary = "Expose kernel calls as differentiable parallel loops";
+  let description = [{
+    Replaces each kernel_call by a jit_call of a new function taking the
+    kernel's pointer arguments, which runs the kernel body over an
+    affine.parallel of its grid and blocks. With `gpu-wrapper`, the loop is
+    in a gpu_wrapper so that it runs on the device; without, it runs on the
+    host.
+  }];
+  let options = [
+    Option<
+      /*C++ variable name=*/"gpuWrapper",
+      /*CLI argument=*/"gpu-wrapper",
+      /*type=*/"bool",
+      /*default=*/"true",
+      /*description=*/"Run the kernel body in a gpu_wrapper, on the device, rather than on the host">
+  ];
+  let dependentDialects = [
+    "affine::AffineDialect",
+    "arith::ArithDialect",
+    "enzymexla::EnzymeXLADialect",
+    "func::FuncDialect",
+    "LLVM::LLVMDialect",
+    "memref::MemRefDialect",
+    "scf::SCFDialect",
+  ];
+}
+
+def JITCallToJITRegionPass : Pass<"jit-call-to-jit-region", "mlir::ModuleOp"> {
+  let summary = "Inline jit_calls into jit_regions";
+  let description = [{
+    Replaces each jit_call of a single-block function returning nothing, whose
+    arguments are pointers or memrefs holding its tensor operands, by a
+    jit_region running a copy of the function's body on the buffers of the
+    operands. Pointer arguments are pointers to the buffers. Calls of other
+    functions are left alone, and private functions left without uses are
+    erased.
+  }];
+  let dependentDialects = [
+    "enzymexla::EnzymeXLADialect",
+    "memref::MemRefDialect",
+  ];
+}
+
+def JITRegionToJITCallPass : Pass<"jit-region-to-jit-call", "mlir::ModuleOp"> {
+  let summary = "Outline jit_regions into functions called by jit_calls";
+  let description = [{
+    Moves the body of each jit_region into a new private function taking the
+    region's buffers as memref arguments, and replaces the region by a
+    jit_call of that function with the same operands, aliases and attributes.
+    Constants defined above the region and used in it are cloned into the
+    function. Its gpu_wrappers are placed in async.executes waiting on the
+    stream XLA runs the jit_call on, which convert-parallel-to-gpu1 gives to
+    the kernels it launches.
+  }];
+  let dependentDialects = [
+    "async::AsyncDialect",
+    "enzymexla::EnzymeXLADialect",
+    "func::FuncDialect",
+    "gpu::GPUDialect",
+  ];
+}
+
 def LowerEnzymeXLALinalgPass : Pass<"lower-enzymexla-linalg"> {
   let summary = "Lower enzymexla linalg ops";
   let dependentDialects = [
@@ -841,6 +905,12 @@ def LowerEnzymeXLAMathPass : Pass<"lower-enzymexla-math"> {
         /*type=*/"std::string",
         /*default=*/"\"cpu\"",
         /*description=*/"HW backend">,
+    Option<
+        /*C++ variable name=*/"decomposeTpuFma",
+        /*CLI argument=*/"decompose-tpu-fma",
+        /*type=*/"bool",
+        /*default=*/"true",
+        /*description=*/"Always decompose stablehlo.fma to multiply and add on TPU">,
   ];
 }
 
@@ -859,6 +929,12 @@ def LowerEnzymeXLAMLPass : Pass<"lower-enzymexla-ml"> {
         /*type=*/"std::string",
         /*default=*/"\"cpu\"",
         /*description=*/"HW backend">,
+    Option<
+        /*C++ variable name=*/"decomposeTpuFma",
+        /*CLI argument=*/"decompose-tpu-fma",
+        /*type=*/"bool",
+        /*default=*/"true",
+        /*description=*/"Always decompose stablehlo.fma to multiply and add on TPU">,
   ];
 }
 
@@ -1057,11 +1133,21 @@ def MergeGPUModulesPass : Pass<"merge-gpu-modules", "mlir::ModuleOp"> {
   let dependentDialects = ["func::FuncDialect", "LLVM::LLVMDialect", "gpu::GPUDialect"];
 }
 
+def DeduplicateGPUModulesPass
+    : Pass<"deduplicate-gpu-modules", "mlir::ModuleOp"> {
+  let summary = "Deduplicate structurally equivalent gpu.module operations";
+  let dependentDialects = ["gpu::GPUDialect"];
+}
+
 def ConvertParallelToGPU1 : Pass<"convert-parallel-to-gpu1"> {
   let summary = "Convert parallel loops to gpu";
   let dependentDialects = ["func::FuncDialect", "LLVM::LLVMDialect", "memref::MemRefDialect", "gpu::GPUDialect", "scf::SCFDialect"];
   let options = [
-  Option<"arch", "arch", "std::string", /*default=*/"\"sm_60\"", "Target GPU architecture">
+    Option<"arch", "arch", "std::string", /*default=*/"\"sm_60\"", "Target GPU architecture">,
+    Option<"emitAlternatives", "emit-alternatives", "bool", /*default=*/"false",
+           "Emit multiple block-size alternatives for autotuning">,
+    Option<"blockSize", "block-size", "unsigned", /*default=*/"0",
+           "Block size to split kernels with; 0 picks one automatically">
   ];
 }
 

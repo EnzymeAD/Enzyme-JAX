@@ -1,7 +1,7 @@
-diff --git a/xla/backends/gpu/transforms/conv_kind_assignment.cc b/xla/backends/gpu/transforms/conv_kind_assignment.cc
+diff --git a/xla/backends/gpu/hlo/transforms/conv_kind_assignment.cc b/xla/backends/gpu/hlo/transforms/conv_kind_assignment.cc
 index 213cd49..e4da390 100644
---- a/xla/backends/gpu/transforms/conv_kind_assignment.cc
-+++ b/xla/backends/gpu/transforms/conv_kind_assignment.cc
+--- a/xla/backends/gpu/hlo/transforms/conv_kind_assignment.cc
++++ b/xla/backends/gpu/hlo/transforms/conv_kind_assignment.cc
 @@ -101,87 +101,24 @@ absl::Status CheckTypes(HloInstruction* conv, const se::GpuComputeCapability cc,
    return absl::OkStatus();
  }
@@ -111,10 +111,10 @@ index 213cd49..e4da390 100644
      conv = reversed_wgrad;
    } else if (CanImplementAsGpuForwardConv(conv)) {
      // If all else fails, try a forward convolution.
-diff --git a/xla/backends/gpu/transforms/conv_rewriter.cc b/xla/backends/gpu/transforms/conv_rewriter.cc
+diff --git a/xla/backends/gpu/hlo/transforms/conv_rewriter.cc b/xla/backends/gpu/hlo/transforms/conv_rewriter.cc
 index a3d94c0..19e09a9 100644
---- a/xla/backends/gpu/transforms/conv_rewriter.cc
-+++ b/xla/backends/gpu/transforms/conv_rewriter.cc
+--- a/xla/backends/gpu/hlo/transforms/conv_rewriter.cc
++++ b/xla/backends/gpu/hlo/transforms/conv_rewriter.cc
 @@ -18,6 +18,7 @@ limitations under the License.
  #include <cstdint>
  #include <optional>
@@ -195,10 +195,10 @@ index a3d94c0..19e09a9 100644
  }
  
  }  // namespace gpu
-diff --git a/xla/backends/gpu/transforms/conv_rewriter_test.cc b/xla/backends/gpu/transforms/conv_rewriter_test.cc
+diff --git a/xla/backends/gpu/hlo/transforms/conv_rewriter_test.cc b/xla/backends/gpu/hlo/transforms/conv_rewriter_test.cc
 index ea296b3..8676c43 100644
---- a/xla/backends/gpu/transforms/conv_rewriter_test.cc
-+++ b/xla/backends/gpu/transforms/conv_rewriter_test.cc
+--- a/xla/backends/gpu/hlo/transforms/conv_rewriter_test.cc
++++ b/xla/backends/gpu/hlo/transforms/conv_rewriter_test.cc
 @@ -881,6 +881,70 @@ ENTRY main {
    EXPECT_FALSE(changed);
  }

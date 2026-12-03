@@ -32,6 +32,8 @@
 #include "mlir/IR/IntegerSet.h"
 
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -64,6 +66,18 @@ Block *getAllocaBlock(Operation *op) {
     currentOp = parentOp;
   }
   return nullptr;
+}
+
+std::string getLegalPTXIdentifier(StringRef name) {
+  // A PTX identifier may only contain [A-Za-z0-9_$], and may not start with a
+  // digit.
+  std::string legalName = name.str();
+  for (char &c : legalName)
+    if (!llvm::isAlnum(c) && c != '_' && c != '$')
+      c = '_';
+  if (!legalName.empty() && llvm::isDigit(legalName.front()))
+    legalName.insert(legalName.begin(), '_');
+  return legalName;
 }
 
 void commonLowerUpdateWithoutCorners(enzymexla::UpdateWithoutCornersOp extend,
@@ -2689,6 +2703,40 @@ getConstantRange(AffineMap map, ValueRange operands) {
     hi += std::max(coef * range->first, coef * range->second);
   }
   return std::make_pair(lo, hi);
+}
+
+void privatizeSharedMemory(RewriterBase &rewriter, Operation *root,
+                           Block *blockBody,
+                           SymbolTableCollection &symbolTables) {
+  OpBuilder::InsertionGuard guard(rewriter);
+  llvm::StringMap<memref::AllocaOp> allocas;
+  root->walk([&](LLVM::AddressOfOp addressOf) {
+    auto ptrType = cast<LLVM::LLVMPointerType>(addressOf.getType());
+    if (ptrType.getAddressSpace() != 3)
+      return;
+    LLVM::GlobalOp global = addressOf.getGlobal(symbolTables);
+    if (!global)
+      return;
+
+    memref::AllocaOp &alloca = allocas[global.getName()];
+    if (!alloca) {
+      // Arrays of arrays become the dimensions of the memref.
+      SmallVector<int64_t> shape;
+      Type elementType = global.getGlobalType();
+      while (auto arrayType = dyn_cast<LLVM::LLVMArrayType>(elementType)) {
+        shape.push_back(arrayType.getNumElements());
+        elementType = arrayType.getElementType();
+      }
+      rewriter.setInsertionPointToStart(blockBody);
+      alloca = memref::AllocaOp::create(rewriter, addressOf.getLoc(),
+                                        MemRefType::get(shape, elementType));
+      if (std::optional<uint64_t> alignment = global.getAlignment())
+        alloca.setAlignment(*alignment);
+    }
+    rewriter.setInsertionPoint(addressOf);
+    rewriter.replaceOpWithNewOp<enzymexla::Memref2PointerOp>(addressOf, ptrType,
+                                                             alloca);
+  });
 }
 
 } // namespace enzyme

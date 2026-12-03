@@ -5,6 +5,8 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/IR/PatternMatch.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Types.h"
 #include "mlir/Interfaces/DataLayoutInterfaces.h"
 #include "llvm/ADT/APFloat.h"
@@ -63,6 +65,10 @@ namespace enzyme {
 /// Get the entry block of the nearest enclosing allocation scope or isolated
 /// operation. Return nullptr if there is no such operation.
 Block *getAllocaBlock(Operation *op);
+
+/// Returns `name` as a valid PTX identifier: every character outside
+/// [A-Za-z0-9_$] is replaced by '_', and a leading digit is prefixed by '_'.
+std::string getLegalPTXIdentifier(StringRef name);
 
 llvm::Expected<void *> lookupSymbol(const char *name);
 extern "C" MLIR_CAPI_EXPORTED void EnzymeJaXMapSymbol(const char *name,
@@ -579,7 +585,9 @@ inline std::pair<APInt, APInt> getProvableIntegerRange(Value v, int depth = 0) {
   auto ty = cast<RankedTensorType>(v.getType());
   auto ety = cast<IntegerType>(ty.getElementType());
   unsigned width = ety.getWidth();
-  bool isUns = ety.isUnsignedInteger();
+  // i1 is a boolean in StableHLO, holding 0 or 1 (convert zero-extends it),
+  // not a signed integer holding -1 or 0.
+  bool isUns = ety.isUnsignedInteger() || width == 1;
   auto typeRange = [&]() -> std::pair<APInt, APInt> {
     if (isUns)
       return {APInt::getZero(128), APInt::getMaxValue(width).zext(128)};
@@ -1425,6 +1433,14 @@ bool allAccessesAreOnMainDiagonal(
     stablehlo::ReshapeOp op, llvm::SetVector<mlir::Operation *> &opsToReplace);
 bool allAccessesAreOnMainDiagonal(
     stablehlo::GatherOp op, llvm::SetVector<mlir::Operation *> &opsToReplace);
+
+// Gives each GPU block its own copy of the static shared memory `root` uses:
+// every address of an addrspace(3) global becomes the address of a
+// memref.alloca at the start of `blockBody`, one per global. `blockBody` is
+// the body of the loop over blocks, so it must dominate those uses.
+void privatizeSharedMemory(mlir::RewriterBase &rewriter, mlir::Operation *root,
+                           mlir::Block *blockBody,
+                           mlir::SymbolTableCollection &symbolTables);
 
 } // namespace enzyme
 

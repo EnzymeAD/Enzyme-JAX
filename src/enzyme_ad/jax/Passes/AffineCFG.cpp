@@ -34,6 +34,7 @@
 #include <isl/set.h>
 #include <isl/val.h>
 #include <numeric>
+#include <utility>
 
 #define DEBUG_TYPE "affine-cfg"
 
@@ -4668,7 +4669,6 @@ AffineExpr optimizeExprWithBounds(AffineExpr expr,
 
 static AffineMap optimizeMap(AffineMap map,
                              llvm::ArrayRef<AffineDimDescriptor> dims) {
-  llvm::DenseMap<AffineExpr, AffineExpr> replacements;
   SmallVector<AffineExpr> todo;
   for (auto expr : map.getResults())
     todo.push_back(optimizeExprWithBounds(expr, dims));
@@ -8102,12 +8102,14 @@ struct ExtremumInAffineLoop : public OpRewritePattern<LoopOp> {
 // without results or else of such ops, or a pure op.
 static bool noOpUnless(Operation *op, IntegerSet cond, ValueRange operands) {
   SmallVector<Value> runsOperands;
-  if (auto forOp = dyn_cast<AffineForOp>(op))
-    return setImplies(runsOnceSet(forOp, runsOperands), runsOperands, cond,
-                      operands);
-  if (auto par = dyn_cast<AffineParallelOp>(op))
-    return setImplies(runsOnceSet(par, runsOperands), runsOperands, cond,
-                      operands);
+  if (auto forOp = dyn_cast<AffineForOp>(op)) {
+    IntegerSet runs = runsOnceSet(forOp, runsOperands);
+    return setImplies(runs, runsOperands, cond, operands);
+  }
+  if (auto par = dyn_cast<AffineParallelOp>(op)) {
+    IntegerSet runs = runsOnceSet(par, runsOperands);
+    return setImplies(runs, runsOperands, cond, operands);
+  }
   if (auto ifOp = dyn_cast<AffineIfOp>(op))
     return !ifOp.hasElse() && ifOp.getNumResults() == 0 &&
            llvm::all_of(ifOp.getThenBlock()->without_terminator(),
@@ -8253,6 +8255,7 @@ void mlir::enzyme::populateAffineCFGPatterns(
   rpl.add<SimplifyAndOr, SimplifyOrAnd>(context, 2);
   rpl.add<AffineForCopyCarry, SCFForCopyCarry>(context, 2);
   rpl.add<AffineForDeadCarry>(context, 2);
+  populateAffineIfDeadResultsPatterns(rpl);
   // ahead of the parallelization, which would otherwise take the loop first
   rpl.add<AffineForAtMostOnce>(context, 3);
   rpl.add<HoistForOutOfRunsCheck, HoistParallelOutOfRunsCheck>(context, 2);
@@ -9506,7 +9509,8 @@ static bool isLoopMemoryParallel(AffineForOp forOp,
       if (failed(terms.accessRelation(srcOp, srcRel)) ||
           failed(terms.accessRelation(dstOp, dstRel)))
         return false;
-      DependenceResult result = checkAccessDependence(srcRel, dstRel, depth);
+      DependenceResult result =
+          checkAccessDependence(std::move(srcRel), std::move(dstRel), depth);
       if (result.value != DependenceResult::NoDependence)
         return false;
     }
@@ -9869,7 +9873,8 @@ static bool isLoopMemoryLockStepExecutable(AffineForOp forOp) {
         if (failed(terms.accessRelation(srcOp, srcRel)) ||
             failed(terms.accessRelation(dstOp, dstRel)))
           return false;
-        result = checkAccessDependence(srcRel, dstRel, depth);
+        result =
+            checkAccessDependence(std::move(srcRel), std::move(dstRel), depth);
       }
 
       if (result.value == DependenceResult::Failure) {

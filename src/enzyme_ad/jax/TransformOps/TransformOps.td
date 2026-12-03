@@ -95,6 +95,10 @@ def ApplyMulSimplifyPatterns : EnzymeHLOPatternOp<
     "mul_simplify"> {
   let patterns = ["MulSimplify"];
 }
+def ApplyFmaSimplifyPatterns : EnzymeHLOPatternOp<
+    "fma_simplify"> {
+  let patterns = ["FmaSimplify"];
+}
 def ApplyDivSimplifyPatterns : EnzymeHLOPatternOp<
     "div_simplify"> {
   let patterns = ["DivSimplify"];
@@ -1855,9 +1859,19 @@ def TransposeSimplifyPatterns : EnzymeHLOPatternOp<
   let patterns = ["TransposeSimplify"];
 }
 
-def DotGeneralSimplifyPatterns : EnzymeHLOPatternOp<
+def ApplyDotGeneralSimplify : EnzymeHLOParameterizedPatternOp<
     "dot_general_simplify"> {
-  let patterns = ["DotGeneralSimplify"];
+  let arguments = (ins OptionalAttr<I64Attr>:$benefit, BoolAttr:$parameter);
+  let assemblyFormat = "prop-dict attr-dict";
+  // TODO: this should be made better searchable.
+  let extraClassDeclaration = [{
+    ::llvm::SmallVector<::mlir::DictionaryAttr>
+    static getPossibleAttrCombinations(::mlir::Builder &builder) {
+      return {builder.getDictionaryAttr(
+                  builder.getNamedAttr("parameter",
+                                       builder.getBoolAttr(true)))};
+    }
+  }];
 }
 
 def BroadcastReshapePatterns : EnzymeHLOPatternOp<
@@ -3429,6 +3443,10 @@ def DynamicPadToPad : EnzymeHLOPatternOp<"dynamic_pad_to_pad"> {
 
 def ApplyClampConstPropPatterns : EnzymeHLOPatternOp<"clamp_const_prop"> {
   let patterns = ["ClampConstProp"];
+}
+
+def ApplyFmaConstPropPatterns : EnzymeHLOPatternOp<"fma_const_prop"> {
+  let patterns = ["FmaConstProp"];
 }
 
 def ApplyRemoveNoOpsFromWhileLoopPatterns : EnzymeHLOPatternOp<

@@ -555,7 +555,13 @@ struct CreateParallelOps : public OpRewritePattern<enzymexla::GPUWrapperOp> {
 ///
 #if 1
 struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
-  using OpRewritePattern<enzymexla::GPUWrapperOp>::OpRewritePattern;
+  bool emitAlternatives;
+  /// Block size to split with, or 0 to pick one automatically.
+  unsigned fixedBlockSize;
+  explicit SplitParallelOp(MLIRContext *context, bool emitAlternatives,
+                           unsigned fixedBlockSize)
+      : OpRewritePattern<enzymexla::GPUWrapperOp>(context),
+        emitAlternatives(emitAlternatives), fixedBlockSize(fixedBlockSize) {}
   const char *PATTERN = "split-parallel-op";
 
   // TODO this should differ from arch to arch
@@ -659,36 +665,45 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
     SmallVector<int, 6> exactDims;
     bool hasExactMatch = matchWrapperShape(pop, wrapper, exactDims);
 
+    // Pick a single launch shape when not emitting autotuning alternatives:
+    // preserve the wrapper's exact grid/block bounds or recorded thread
+    // indices when available, otherwise split with the first candidate block
+    // size that fits.
+    auto emitSingleFallback = [&](enzymexla::AlternativesOp alternativesOp) {
+      if (hasExactMatch) {
+        exactMatch(alternativesOp, exactDims);
+      } else if (pop->hasAttr("enzymexla.kernel_thread_indices")) {
+        // The exact-shape fallback needs the six grid and block bounds;
+        // a collapsed parallel op does not have them, so reproduce the
+        // recorded original block shape instead.
+        emitAlternative(-1, alternativesOp);
+      } else {
+        // No exact shape and no recorded shape: try the alternative
+        // block sizes until one splits.
+        for (unsigned blockSize : ALTERNATIVE_KERNEL_BLOCK_SIZES) {
+          emitAlternative(blockSize, alternativesOp);
+          if (curRegion != 0)
+            break;
+        }
+      }
+      if (curRegion == 0)
+        emitAlternative(-1, alternativesOp);
+    };
+
     enzymexla::AlternativesOp alternativesOp = nullptr;
-    if (char *blockSizeStr = getenv("POLYGEIST_GPU_KERNEL_BLOCK_SIZE")) {
+    if (fixedBlockSize != 0) {
       alternativesOp = enzymexla::AlternativesOp::create(rewriter, loc, 1);
       alternativesOp->setAttr("alternatives.type",
                               rewriter.getStringAttr("gpu_kernel"));
-      llvm::errs() << "Emitting kernel with " << atoi(blockSizeStr)
-                   << " threads\n";
-      emitAlternative(atoi(blockSizeStr), alternativesOp);
+      emitAlternative(fixedBlockSize, alternativesOp);
       if (curRegion == 0) {
-        llvm::errs() << " Failed to make kernel with exact dimension\n";
-        if (hasExactMatch) {
-          exactMatch(alternativesOp, exactDims);
-        } else if (pop->hasAttr("enzymexla.kernel_thread_indices")) {
-          // The exact-shape fallback needs the six grid and block bounds;
-          // a collapsed parallel op does not have them, so reproduce the
-          // recorded original block shape instead.
-          emitAlternative(-1, alternativesOp);
-        } else {
-          // No exact shape and no recorded shape: try the alternative
-          // block sizes until one splits.
-          for (unsigned blockSize : ALTERNATIVE_KERNEL_BLOCK_SIZES) {
-            emitAlternative(blockSize, alternativesOp);
-            if (curRegion != 0)
-              break;
-          }
-        }
+        LLVM_DEBUG(DBGS() << "block size " << fixedBlockSize
+                          << " does not split the kernel, falling back\n");
+        emitSingleFallback(alternativesOp);
       }
       alternativesOp->setAttr("alternatives.descs",
                               rewriter.getArrayAttr(descs));
-    } else if (shouldEmitAlternatives(pop)) {
+    } else if (emitAlternatives && shouldEmitAlternatives(pop)) {
       alternativesOp = enzymexla::AlternativesOp::create(
           rewriter, loc, ALTERNATIVE_KERNEL_BLOCK_SIZES.size() + hasExactMatch);
       alternativesOp->setAttr("alternatives.type",
@@ -708,7 +723,7 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
       alternativesOp = enzymexla::AlternativesOp::create(rewriter, loc, 1);
       alternativesOp->setAttr("alternatives.type",
                               rewriter.getStringAttr("gpu_kernel"));
-      emitAlternative(-1, alternativesOp);
+      emitSingleFallback(alternativesOp);
       alternativesOp->setAttr("alternatives.descs",
                               rewriter.getArrayAttr(descs));
     }
@@ -2007,6 +2022,16 @@ struct ParallelToGPULaunch : public OpRewritePattern<enzymexla::GPUWrapperOp> {
         /*dynamic shmem size*/ nullptr,
         /*token type*/ nullptr,
         /*dependencies*/ SmallVector<Value, 1>());
+    // gpu-kernel-outlining names the kernel after the parent function unless
+    // the launch names it, so name it when that is not a valid PTX identifier,
+    // e.g. after Julia's `##kernel#123`.
+    if (auto parent = launchOp->getParentOfType<SymbolOpInterface>()) {
+      std::string kernelName = (parent.getName() + "_kernel").str();
+      std::string legalName = getLegalPTXIdentifier(kernelName);
+      if (legalName != kernelName)
+        launchOp.setFunctionAttr(
+            FlatSymbolRefAttr::get(rewriter.getContext(), legalName));
+    }
 
     auto getDim = [](unsigned index) {
       // TODO what should the order be
@@ -2348,7 +2373,8 @@ struct ConvertParallelToGPU1Pass
         CreateParallelOps,
         ParallelizeBlockOps
         >(&getContext());
-      patterns.insert<SplitParallelOp>(&getContext());
+      patterns.insert<SplitParallelOp>(&getContext(), emitAlternatives,
+                                       blockSize);
       // clang-format on
     };
     auto runNormalization = [&]() {
@@ -2957,10 +2983,12 @@ gdgo->erase();
                 gmod.getContext(),
                 /*optLevel=*/3, /*triple=*/"amdgcn-amd-amdhsa", chip, features,
                 /*abiVersion=*/"600");
-          } else {
+          } else if (!sm.empty()) {
+            // Without a chip from the kernel, leave the target to a later
+            // nvvm-attach-target: that pass appends to the existing targets,
+            // so a guessed chip here would be serialized and loaded alongside
+            // the one it asks for.
             auto chip = sm;
-            if (chip.size() == 0)
-              chip = "sm_80";
             auto features = feat;
             if (features.size() == 0)
               features = "+ptx73";
@@ -2977,7 +3005,8 @@ gdgo->erase();
                 gmod.getContext(), /*optLevel*/ 3,
                 /*triple*/ "nvptx64-nvidia-cuda", chip, features, flags);
           }
-          gmod.setTargetsAttr(ArrayAttr::get(gmod.getContext(), target));
+          if (target)
+            gmod.setTargetsAttr(ArrayAttr::get(gmod.getContext(), target));
 
           // Set index type size to 32 bits
           MLIRContext *ctx = gmod.getContext();

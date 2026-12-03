@@ -254,7 +254,12 @@ extern "C" std::string runLLVMToMLIRRoundTrip(std::string input,
       if (backend == "rocm")
         pass_pipeline += ",convert-cudart-to-hiprt";
       if (backend != "cpu") {
-        pass_pipeline += ",convert-parallel-to-gpu1,symbol-dce,gpu-kernel-outlining," + canonicalize + ",symbol-dce,";
+        pass_pipeline += ",convert-parallel-to-gpu1";
+        // The fixed block size is a pass option; this pipeline is built
+        // without one, so keep the environment variable as the way to set it.
+        if (const char *blockSize = getenv("POLYGEIST_GPU_KERNEL_BLOCK_SIZE"))
+          pass_pipeline += "{block-size=" + std::string(blockSize) + "}";
+        pass_pipeline += ",symbol-dce,gpu-kernel-outlining," + canonicalize + ",symbol-dce,";
         pass_pipeline +=
             "convert-parallel-to-gpu2{emitGPUKernelLaunchBounds=true backend=";
         pass_pipeline += backend;
@@ -266,7 +271,10 @@ extern "C" std::string runLLVMToMLIRRoundTrip(std::string input,
       } else {
 	      pass_pipeline += ",parallel-serialization,";
       }
-      pass_pipeline += "" + canonicalize + ",hoist-allocas,convert-polygeist-to-llvm{backend=";
+      pass_pipeline += "" + canonicalize + ",hoist-allocas,";
+      if (backend != "cpu")
+        pass_pipeline += "deduplicate-gpu-modules,";
+      pass_pipeline += "convert-polygeist-to-llvm{backend=";
       pass_pipeline += backend;
       pass_pipeline += "},strip-"
       "gpu-info,enzymexla-gpu-"
