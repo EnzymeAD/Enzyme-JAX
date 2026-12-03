@@ -23,6 +23,10 @@
 #include <cmath>
 #include <limits>
 
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
+
 #define DEBUG_TYPE "distributed-lns-search"
 
 namespace mlir::enzyme::distributed::lns {
@@ -397,6 +401,57 @@ llvm::json::Object creditLogToJson(const ChunkCounters::CreditLog &log,
   return credit;
 }
 
+// A trace entry's plan: its uid, its time (null when infeasible) and, under a
+// memory account, its overflow.
+llvm::json::Object standingToJson(const ConvergenceTrace::Standing &standing,
+                                  bool accountsMemory) {
+  llvm::json::Object object{{"uid", static_cast<int64_t>(standing.uid)},
+                            {"time", standing.time
+                                         ? llvm::json::Value(*standing.time)
+                                         : llvm::json::Value(nullptr)}};
+  if (accountsMemory)
+    object["overflow"] =
+        standing.time
+            ? llvm::json::Value(static_cast<int64_t>(standing.overflow))
+            : llvm::json::Value(nullptr);
+  return object;
+}
+
+// `lns.best_trace` and `lns.episodes` (ConvergenceTrace).
+std::pair<llvm::json::Array, llvm::json::Array>
+traceToJson(const ConvergenceTrace &trace, bool accountsMemory) {
+  auto optionalCount = [](std::optional<uint64_t> count) {
+    return count ? llvm::json::Value(static_cast<int64_t>(*count))
+                 : llvm::json::Value(nullptr);
+  };
+  llvm::json::Array bests;
+  for (const ConvergenceTrace::BestChange &change : trace.bests) {
+    llvm::json::Object entry = standingToJson(change.standing, accountsMemory);
+    const ConvergenceTrace::Effort &effort = change.effort;
+    entry["source"] = describeBestSource(change.source);
+    entry["gain"] = change.gain ? llvm::json::Value(*change.gain)
+                                : llvm::json::Value(nullptr);
+    entry["moves"] = static_cast<int64_t>(effort.moves);
+    entry["rollouts"] = static_cast<int64_t>(effort.rollouts);
+    entry["plans"] = static_cast<int64_t>(effort.plans);
+    entry["restarts"] = static_cast<int64_t>(effort.restarts);
+    entry["cpu_seconds"] = effort.cpuSeconds;
+    entry["elapsed_seconds"] = effort.elapsedSeconds;
+    entry["answers"] = optionalCount(effort.answers);
+    entry["peak_resident_bytes"] = optionalCount(effort.peakResidentBytes);
+    bests.push_back(std::move(entry));
+  }
+  llvm::json::Array episodes;
+  for (const ConvergenceTrace::EpisodeBest &episode : trace.episodes) {
+    llvm::json::Object entry = standingToJson(episode.standing, accountsMemory);
+    entry["moves"] = static_cast<int64_t>(episode.moves);
+    entry["rollouts"] = static_cast<int64_t>(episode.rollouts);
+    entry["ended_by"] = episode.restarted ? "restart" : "budget";
+    episodes.push_back(std::move(entry));
+  }
+  return {std::move(bests), std::move(episodes)};
+}
+
 // Writes <root>/Main/info.json once the search has ended. Under sparse unit
 // plans, `lns.units` holds the main and median queries' counters
 // (sparseQueryStatsToJson). `chunkWinner` is the judged answer's
@@ -406,11 +461,13 @@ llvm::json::Object creditLogToJson(const ChunkCounters::CreditLog &log,
 // `writesOrder` whether it is written into the IR. `refine` is the
 // chunk-refine mode when plans are estimated with runs, and
 // `creditRankings` the best plan by each ranking under one other than always
-// (Evaluator::creditRankings).
+// (Evaluator::creditRankings). `trace` is written as `lns.best_trace` and
+// `lns.episodes` (traceToJson).
 LogicalResult writeLnsMainInfo(
     ModuleOp module, llvm::StringRef root, unsigned numLogicalAxes,
     const Scored &answer, const Settings &settings, const Counters &counters,
-    const PartCache &partCache, const PartCache &medianPartCache,
+    const ConvergenceTrace &trace, const PartCache &partCache,
+    const PartCache &medianPartCache,
     const std::optional<std::pair<SparseQueryStats, SparseQueryStats>>
         &sparseStats,
     const std::optional<llvm::json::Array> &winnerUnits, bool accountsMemory,
@@ -473,6 +530,12 @@ LogicalResult writeLnsMainInfo(
                           {"logging", counters.cpu.logging},
                           {"total", cpuTotal},
                       }}};
+  {
+    auto [bests, episodes] = traceToJson(trace, accountsMemory);
+    llvm::json::Object &lns = *info.getObject("lns");
+    lns["best_trace"] = std::move(bests);
+    lns["episodes"] = std::move(episodes);
+  }
   if (sparseStats) {
     llvm::json::Object &lns = *info.getObject("lns");
     llvm::json::Object units = sparseQueryStatsToJson(sparseStats->first);
@@ -718,6 +781,20 @@ std::optional<MemoryRepair> parseMemoryRepair(llvm::StringRef text) {
   if (text == "off")
     return MemoryRepair::Off;
   return std::nullopt;
+}
+
+llvm::StringRef describeBestSource(ConvergenceTrace::Source source) {
+  switch (source) {
+  case ConvergenceTrace::Source::Start:
+    return "start";
+  case ConvergenceTrace::Source::Move:
+    return "move";
+  case ConvergenceTrace::Source::Restart:
+    return "restart";
+  case ConvergenceTrace::Source::Finish:
+    return "finish";
+  }
+  llvm_unreachable("unknown best source");
 }
 
 bool searchBetter(const Scored &a, const Scored *b) {
@@ -1640,6 +1717,12 @@ Evaluator::getSparseStats() const {
                         statsOf(medianQuery, *medianDeriver, *medianArchive));
 }
 
+std::optional<size_t> Evaluator::sparseAnswers() const {
+  if (!archive)
+    return std::nullopt;
+  return archive->size() + medianArchive->size();
+}
+
 AxisDecisions Evaluator::decisions(const Scored &scored) {
   return leafBindingsOf(program, scored.plan, scored.binding, *factors);
 }
@@ -2111,6 +2194,7 @@ FailureOr<Plan> SearchCore::pressureRepair(const Draft &draft,
 
 FailureOr<const Scored *> SearchCore::run() {
   startTime = std::chrono::steady_clock::now();
+  startCpu = processSeconds();
   FailureOr<Plan> startingPlan = startPlan();
   if (failed(startingPlan))
     return failure();
@@ -2122,7 +2206,8 @@ FailureOr<const Scored *> SearchCore::run() {
   FailureOr<const Scored *> start = evaluateEntry(*startingPlan);
   if (failed(start))
     return failure();
-  current = best = *start;
+  current = best = episodeBest = *start;
+  traceBest(*best, ConvergenceTrace::Source::Start, /*previous=*/nullptr);
   auto noteHeld = [&] {
     if (current->feasible() && current->record.overflow > 0)
       counters.memory.heldOverflow = true;
@@ -2180,12 +2265,16 @@ FailureOr<const Scored *> SearchCore::run() {
 
     bool newBest = searchBetter(**child, best);
     if (newBest) {
+      const Scored *previous = best;
       best = *child;
       ++counters.newBests;
+      traceBest(*best, ConvergenceTrace::Source::Move, previous);
       stale = 0;
     } else {
       ++stale;
     }
+    if (searchBetter(**child, episodeBest))
+      episodeBest = *child;
     // Accept a child that is not worse.
     bool accepted = !searchBetter(*current, *child);
     if (accepted) {
@@ -2200,6 +2289,7 @@ FailureOr<const Scored *> SearchCore::run() {
                << current->uid << ", best uid " << best->uid << "\n");
 
     if (stale > settings.patience) {
+      endEpisode(/*restarted=*/true);
       FailureOr<Plan> restart = restartPlan();
       if (failed(restart))
         return failure();
@@ -2208,22 +2298,78 @@ FailureOr<const Scored *> SearchCore::run() {
         return failure();
       // The restart plan becomes the current plan whatever its record, and is
       // kept if it is a new best, so the search never loses it.
-      current = *fresh;
+      current = episodeBest = *fresh;
       stalledAt.reset();
       noteHeld();
-      if (searchBetter(*current, best))
-        best = current;
       stale = 0;
       ++counters.restarts;
+      if (searchBetter(*current, best)) {
+        const Scored *previous = best;
+        best = current;
+        traceBest(*best, ConvergenceTrace::Source::Restart, previous);
+      }
       LLVM_DEBUG(llvm::dbgs()
                  << "lns restart " << counters.restarts << " after move "
                  << counters.moves << ": " << describe(*current)
                  << "; best uid " << best->uid << "\n");
     }
   }
-  if (evaluator.judgesFinalists() && best->feasible())
-    return judgeFinalists();
-  return best;
+  endEpisode(/*restarted=*/false);
+  if (!evaluator.judgesFinalists() || !best->feasible())
+    return best;
+  FailureOr<const Scored *> answer = judgeFinalists();
+  if (succeeded(answer))
+    traceBest(**answer, ConvergenceTrace::Source::Finish, /*previous=*/nullptr);
+  return answer;
+}
+
+ConvergenceTrace::Standing SearchCore::standingOf(const Scored &scored) const {
+  ConvergenceTrace::Standing standing{scored.uid, std::nullopt, 0};
+  if (scored.feasible()) {
+    standing.time = scored.record.rankTime();
+    standing.overflow = scored.record.overflow;
+  }
+  return standing;
+}
+
+ConvergenceTrace::Effort SearchCore::effortSoFar() const {
+  ConvergenceTrace::Effort effort;
+  effort.moves = counters.moves;
+  effort.rollouts = counters.rollouts;
+  effort.plans = counters.plans;
+  effort.restarts = counters.restarts;
+  // cpu.logging also holds the parts read for memory-check and check-parts.
+  effort.cpuSeconds = processSeconds() - startCpu - counters.cpu.logging;
+  effort.elapsedSeconds = std::chrono::duration<double>(
+                              std::chrono::steady_clock::now() - startTime)
+                              .count();
+  effort.answers = evaluator.sparseAnswers();
+#if defined(__linux__)
+  // ru_maxrss is in kilobytes on Linux.
+  struct rusage usage;
+  if (getrusage(RUSAGE_SELF, &usage) == 0)
+    effort.peakResidentBytes = static_cast<uint64_t>(usage.ru_maxrss) * 1024;
+#endif
+  return effort;
+}
+
+void SearchCore::traceBest(const Scored &found, ConvergenceTrace::Source source,
+                           const Scored *previous) {
+  std::optional<double> gain;
+  if (previous && previous->feasible() && found.feasible() &&
+      previous->record.overflow == found.record.overflow) {
+    // `found` ranks below `previous` at equal overflow, so `previous`'s time
+    // is positive.
+    assert(previous->record.rankTime() > 0 && "a new best ranks lower");
+    gain = (previous->record.rankTime() - found.record.rankTime()) /
+           previous->record.rankTime();
+  }
+  trace.bests.push_back({standingOf(found), source, gain, effortSoFar()});
+}
+
+void SearchCore::endEpisode(bool restarted) {
+  trace.episodes.push_back(
+      {standingOf(*episodeBest), counters.moves, counters.rollouts, restarted});
 }
 
 FailureOr<const Scored *> SearchCore::judgeFinalists() {
@@ -2333,10 +2479,10 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
       chunkRefine = options.chunks.refine;
     if (failed(writeLnsMainInfo(
             module, *root, (*evaluator)->getProgram().axes.size(), **answer,
-            options.settings, counters, (*evaluator)->getPartCache(),
-            (*evaluator)->getMedianPartCache(), (*evaluator)->getSparseStats(),
-            winnerUnits, accountsMemory, capacity,
-            (*evaluator)->getChunkCounters(), chunkRefine,
+            options.settings, counters, core.getTrace(),
+            (*evaluator)->getPartCache(), (*evaluator)->getMedianPartCache(),
+            (*evaluator)->getSparseStats(), winnerUnits, accountsMemory,
+            capacity, (*evaluator)->getChunkCounters(), chunkRefine,
             (*evaluator)->creditRankings(), (*evaluator)->getChunkStudy(),
             (*evaluator)->getServedStalls(), std::move(chunkWinner),
             (*evaluator)->getScheduleCounts(),
@@ -2362,6 +2508,7 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
   return LnsWinner{(*evaluator)->decisions(**answer),
                    (*evaluator)->getFactors(),
                    counters,
+                   core.getTrace(),
                    **answer,
                    capacity,
                    std::move(chunkWrites),

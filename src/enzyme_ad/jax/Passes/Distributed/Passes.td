@@ -1176,7 +1176,7 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"dumpKernelModulesTo", "dump-kernel-modules-to", "std::string", "\"\"", "If non-empty, write each kernel the search lowers to price it, as a standalone module of its per-device body, under this directory. A kernel already priced for another plan is not lowered again, so it is written once. Useful for measuring how many distinct kernel shapes a real search actually visits. Default: \"\"">,
     Option<"dumpBest", "dump-best", "bool", "false", "Print the lowered IR of the best search candidate, with its rollout time and sum of part prices, for debugging. Default: false">,
     Option<"disableVerifier", "disable-verifier", "bool", "true", "Disable the MLIR verifier when binding decisions onto, and running the internal lowering pipeline on, candidate clones (dump-best and check-parts), for runtime reasons. Default: true">,
-    Option<"logProgress", "log-progress", "bool", "false", "Log one line of the search's counters once it ends. Default: false">,
+    Option<"logProgress", "log-progress", "bool", "false", "Log one line of the search's counters once it ends, then its convergence trace: a line per change of the best plan (the start plan, a move's child or a restart plan) with the time the search ranks it by, its overflow under a capacity or memory-check, its relative gain over the previous best when both are feasible with equal overflow, and the moves, rollouts, plans and restarts until then. When finalists are judged, a last finish line gives the answer as judged: it may repeat the last best's uid and carries the whole budget's effort, so a reader of the effort at the last improvement skips it. Whenever a logging root is set, whether or not log-progress is, Main/info.json holds the same trace as lns.best_trace, whose entries also give the CPU and elapsed seconds, the keys the sparse archives hold under unit-plans=sparse and the peak resident memory where the platform reports it, and the best plan of each episode between restarts as lns.episodes. Default: false">,
     Option<"memoryCapacity", "memory-capacity", "uint64_t", "0", "Bytes one device holds, in place of the physical mesh's device_memory_capacity; 0 keeps the mesh's. Under a capacity each plan's record carries its overflow: the bytes past the capacity at the fullest point of its memory account (main's arguments throughout, each kernel's results until their last reader, the output of each edge that moves data from the first point after the edge to its last use), and plans that overflow less rank first, then by time. log-progress then logs a memory line, and Main/info.json gains lns.memory. Default: 0">,
     Option<"rolloutOrder", "rollout-order", "std::string", "\"list\"", "The order a plan's events are rolled out in. list: as the program lists them. greedy: their greedy schedule (LnsSchedule.h): a kernel waiting on communication lets a ready kernel among the next 16 run first, a collective chain with slack is held while a more urgent chain needs its links, and holds that delay the device are shortened over up to four model passes, the fastest kept. The walk still rates bindings by the model of their list order, and only the bindings rolled out are scheduled. greedy-walk: as greedy, and the walk rates bindings by the model of their schedule. Under a memory capacity, kernels are moved only within the memory account's budget. A call instance's kernels are not moved across its border. Chunk runs are planned on the scheduled events, and no held chain is chunked; their split and join bytes are still checked against the memory account's points in program order. Main/info.json's lns.schedule counts what the schedules did, with lns.cpu_seconds.schedule. Default: list">,
     Option<"scheduleWinner", "schedule-winner", "bool", "true", "Write the answer's greedy schedule into its IR, whatever rollout-order is: each function body's kernels in the schedule's order, each collective as early as its operands allow, and a collective the schedule held after the kernel it is issued after. A callee called more than once takes its first call's order, or keeps its own when its calls hold collectives differently. Under rollout-order=list, an answer whose chunk runs are written keeps list order, the order its runs were planned in. Default: true">,
@@ -3189,6 +3189,40 @@ def PrintSparseDerivationPass
     Option<"atomKey", "atom-key", "std::string", "\"on\"",
            "The ledger's key reductions: `on`, `off` or `check`">,
   ];
+}
+
+def DistributedRankArgumentPass
+    : Pass<"distributed-rank-argument", "::mlir::ModuleOp"> {
+  let summary = "Replaces an export's partition_id with a rank argument.";
+  let dependentDialects = [
+    "mlir::func::FuncDialect", "stablehlo::StablehloDialect"
+  ];
+  let description = [{
+    Runs on the output of distributed-to-stablehlo, for backends that reject
+    stablehlo.partition_id and stablehlo.replica_id. Each device's rank comes
+    in as data instead:
+
+    - The public @main takes a trailing tensor<Nxui32>, N being
+      mhlo.num_partitions, with mhlo.sharding "{devices=[N]<=[N]}". It enters
+      @main_per_device through custom_call @Sharding and
+      @SPMDFullToShardShape, as every other argument does.
+    - @main_per_device takes it as a trailing tensor<1xui32> and reshapes it
+      once to the scalar that replaces every partition_id it reaches. Both
+      arguments carry the unit attribute distributed.device_rank; an
+      executor feeds iota(N), so device i gets [i].
+    - Each callee that reads the rank, directly, in a nested region or
+      through its own callees, takes the scalar as a trailing argument, and
+      each func.call of it passes the scalar on.
+    - replica_id becomes the constant 0.
+
+    A module without partition_id gets no argument, so the pass is
+    idempotent. Input it can't take is a diagnostic: no @main_per_device
+    called once from @main (a bare per-device @main is not supported), no
+    positive mhlo.num_partitions, more than one replica, a function reading
+    the rank that @main_per_device doesn't reach through func.call or that
+    something other than such a func.call references, or a partition_id
+    beside an existing rank argument.
+  }];
 }
 
 def LowerFftToDotPass

@@ -338,6 +338,72 @@ struct Counters {
   } cpu;
 };
 
+// How a search's best plan improved over its effort, so that a run shows
+// whether its budget saturated it and a stopping rule can be judged against it
+// afterwards. Recording it reads no random number and changes no decision.
+struct ConvergenceTrace {
+  // What made a plan the best.
+  enum class Source { Start, Move, Restart, Finish };
+  // A plan's standing, copied out of its Scored, which the evaluator's memo
+  // owns.
+  struct Standing {
+    unsigned uid = 0;
+    // The time the search ranks the plan by (CostRecord::rankTime): its
+    // rollout time unless chunk runs credit or refine it. None for an
+    // infeasible plan.
+    std::optional<double> time;
+    // Under a capacity, the record's overflow; meaningless when `time` is
+    // none.
+    uint64_t overflow = 0;
+  };
+  // The effort spent when an entry was recorded. CPU seconds are the process's
+  // since the search began, less Counters::cpu.logging: the candidate logs and
+  // the parts read for them, memory-check and check-parts. Elapsed seconds are
+  // wall time since the search began.
+  struct Effort {
+    unsigned moves = 0;
+    unsigned rollouts = 0;
+    unsigned plans = 0;
+    unsigned restarts = 0;
+    double cpuSeconds = 0;
+    double elapsedSeconds = 0;
+    // Under UnitPlans::Sparse, the keys both archives hold, answers and
+    // refusals alike, which the search's memory grows with; none otherwise.
+    std::optional<size_t> answers;
+    // The process's peak resident memory, where the platform reports it.
+    std::optional<uint64_t> peakResidentBytes;
+  };
+  // One change of the best plan, however small. When finalists are judged,
+  // a last `Finish` entry gives the answer as judged, so that the trace ends at
+  // the answer. It may repeat the last best's uid and carries the effort of
+  // the whole budget, so a reader of the effort at the last improvement skips
+  // it.
+  struct BestChange {
+    Standing standing;
+    Source source;
+    // The relative fall in time from the previous best, when both are
+    // feasible with equal overflow; none otherwise, and for the finishing
+    // entry, whose judged time is not comparable with the search's.
+    std::optional<double> gain;
+    Effort effort;
+  };
+  // The best plan of one episode: from the start, or a restart, until the
+  // next restart or the end of the budget. Episode i follows restart i.
+  struct EpisodeBest {
+    Standing standing;
+    // The moves and rollouts when the episode ended, and whether a restart
+    // ended it rather than the budget.
+    unsigned moves = 0;
+    unsigned rollouts = 0;
+    bool restarted = false;
+  };
+
+  std::vector<BestChange> bests;
+  std::vector<EpisodeBest> episodes;
+};
+
+llvm::StringRef describeBestSource(ConvergenceTrace::Source source);
+
 // Whether `a` is a better answer than `b`: a feasible plan beats an
 // infeasible one, an infeasible one beats a screened stand-in, and anything
 // beats nothing (a null `b`); otherwise `better` decides. Two infeasible plans
@@ -685,6 +751,9 @@ public:
   // median query's; none otherwise.
   std::optional<std::pair<SparseQueryStats, SparseQueryStats>>
   getSparseStats() const;
+  // Under UnitPlans::Sparse, the keys the main and median archives hold,
+  // answers and refusals alike; none otherwise.
+  std::optional<size_t> sparseAnswers() const;
 
 private:
   // Sets the phase the search prices in, and with it whether the forced fault
@@ -853,6 +922,8 @@ public:
   };
   const std::optional<JudgedAnswer> &getJudged() const { return judged; }
 
+  const ConvergenceTrace &getTrace() const { return trace; }
+
 private:
   // Hooks.
   // Chooses the start binding a new plan is rolled out under and its binding
@@ -1008,6 +1079,15 @@ private:
   unsigned uniform(unsigned low, unsigned high);
   // Judges the finalists and keeps the answer in `judged` (see run).
   FailureOr<const Scored *> judgeFinalists();
+  // The standing of `scored` and the effort spent so far, for the trace.
+  ConvergenceTrace::Standing standingOf(const Scored &scored) const;
+  ConvergenceTrace::Effort effortSoFar() const;
+  // Appends `found`, the new best, to the trace. `previous` is the best it
+  // replaced: none for the start plan and the judged answer.
+  void traceBest(const Scored &found, ConvergenceTrace::Source source,
+                 const Scored *previous);
+  // Ends the episode whose best is `episodeBest`.
+  void endEpisode(bool restarted);
 
   Settings settings;
   Evaluator &evaluator;
@@ -1027,11 +1107,16 @@ private:
   // While a stall holds, the account overflow of the current plan at the
   // stall: the parent of a pressure child whose account overflowed no less.
   std::optional<uint64_t> stalledAt;
-  // When run() began, for the candidate logs' scored_at_ms.
+  // When run() began, for the candidate logs' scored_at_ms and the trace, and
+  // the process CPU seconds then.
   std::chrono::steady_clock::time_point startTime;
+  double startCpu = 0;
   Counters counters;
   const Scored *current = nullptr;
   const Scored *best = nullptr;
+  // The best plan of the episode under way.
+  const Scored *episodeBest = nullptr;
+  ConvergenceTrace trace;
   std::optional<JudgedAnswer> judged;
 };
 
@@ -1041,6 +1126,7 @@ struct LnsWinner {
   // Owns the detached factors `decisions` read.
   std::shared_ptr<const void> keepAlive;
   Counters counters;
+  ConvergenceTrace trace;
   // The winning plan as evaluated: its uid names its candidate log. Judged
   // with chunk runs, its record holds the judged time and runs.
   Scored scored;
