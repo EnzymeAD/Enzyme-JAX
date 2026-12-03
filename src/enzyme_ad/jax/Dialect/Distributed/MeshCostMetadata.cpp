@@ -1,6 +1,9 @@
 #include "MeshCostMetadata.h"
 
+#include "llvm/ADT/StringSwitch.h"
+
 #include <algorithm>
+#include <cassert>
 #include <limits>
 
 namespace mlir::enzyme::distributed {
@@ -40,7 +43,23 @@ MeshCostParams meshCostParamsFromPhysicalMesh(PhysicalMeshOp mesh) {
   if (FloatAttr launch = mesh.getLaunchLatencyAttr())
     params.launchLatency =
         std::llround(launch.getValueAsDouble() * kNsPerSecond);
+  if (ArrayAttr topologies = mesh.getAxisTopologiesAttr()) {
+    params.topology.clear();
+    for (StringRef name : topologies.getAsValueRange<StringAttr>()) {
+      std::optional<AxisTopology> topology = parseAxisTopology(name);
+      assert(topology && "the mesh's verifier admits only known topologies");
+      params.topology.push_back(*topology);
+    }
+  }
   return params;
+}
+
+std::optional<AxisTopology> parseAxisTopology(StringRef name) {
+  return llvm::StringSwitch<std::optional<AxisTopology>>(name)
+      .Case("switch", AxisTopology::Switch)
+      .Case("ring", AxisTopology::Ring)
+      .Case("line", AxisTopology::Line)
+      .Default(std::nullopt);
 }
 
 DeviceCostParams deviceCostParamsFromPhysicalMesh(PhysicalMeshOp mesh) {

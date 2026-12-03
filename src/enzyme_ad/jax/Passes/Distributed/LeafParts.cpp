@@ -242,6 +242,16 @@ std::string meshParamsKey(const MeshCostParams &params) {
   os << " round latency ";
   llvm::interleaveComma(params.roundLatency, os);
   os << " launch " << params.launchLatency;
+  // Topologies are named only when some axis is not a switch, so a mesh that
+  // declares every axis a switch shares the key of one that declares none.
+  if (llvm::any_of(params.topology, [](AxisTopology topology) {
+        return topology != AxisTopology::Switch;
+      })) {
+    os << " topology ";
+    llvm::interleaveComma(params.topology, os, [&](AxisTopology topology) {
+      os << toString(topology);
+    });
+  }
   return text;
 }
 

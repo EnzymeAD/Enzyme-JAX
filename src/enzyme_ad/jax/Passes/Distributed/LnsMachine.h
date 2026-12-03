@@ -109,11 +109,17 @@ struct Machine {
     return axisLink[digitLevel[meshDigit]];
   }
 
-  // The bandwidth and round latency of a mesh digit's link.
-  Link link(unsigned meshDigit) const {
+  // The port bandwidth and round latency of a mesh digit's physical axis. A
+  // bound event's volume and rounds already hold its topology's cost, so its
+  // readers take this.
+  Link portLink(unsigned meshDigit) const {
     return {channels[digitLink(meshDigit)].capacity,
             static_cast<double>(roundLatency[digitLevel[meshDigit]])};
   }
+
+  // The link a group alone on `meshDigit` sees: what estimates that time raw
+  // bytes take. Every axis is priced as a switch, so it is the port link.
+  Link link(unsigned meshDigit) const { return portLink(meshDigit); }
 
   // The link an estimate assumes for a group not yet bound to a mesh digit:
   // the medians, over mesh digits, of their links' bandwidths and round

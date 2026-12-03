@@ -115,3 +115,25 @@ module {
   // expected-error @+1 {{requires overlap to be none, emit or backend, got 'sometimes'}}
   distributed.PhysicalMesh @m device_target "gpu" axes [!distributed.physical_comm_axis<2, 1>] {overlap = "sometimes"}
 }
+
+// -----
+
+// The topology per axis roundtrips.
+module {
+  // CHECK: distributed.PhysicalMesh @topologies device_target "cpu" axes [!distributed.physical_comm_axis<4, 6>, !distributed.physical_comm_axis<3, 2>, !distributed.physical_comm_axis<2, 1>] {axis_topologies = ["ring", "line", "switch"]}
+  distributed.PhysicalMesh @topologies device_target "cpu" axes [!distributed.physical_comm_axis<4, 6>, !distributed.physical_comm_axis<3, 2>, !distributed.physical_comm_axis<2, 1>] {axis_topologies = ["ring", "line", "switch"]}
+}
+
+// -----
+
+module {
+  // expected-error @+1 {{requires axis_topologies to have one entry per axis (2), got 1}}
+  distributed.PhysicalMesh @m device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_topologies = ["ring"]}
+}
+
+// -----
+
+module {
+  // expected-error @+1 {{requires axis_topologies[1] to be switch, ring or line, got 'torus'}}
+  distributed.PhysicalMesh @m device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_topologies = ["ring", "torus"]}
+}

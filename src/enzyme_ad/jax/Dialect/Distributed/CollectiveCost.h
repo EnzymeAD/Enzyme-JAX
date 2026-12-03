@@ -70,6 +70,20 @@ namespace mlir::enzyme::distributed {
 // All-reduce, reduce-scatter, all-gather and all-to-all steps run over one
 // physical axis. A collective spanning several axes is a chain of such steps.
 
+// How the devices of one physical mesh axis are connected (PhysicalMeshOp's
+// axis_topologies). The footprints below price every axis as Switch (N1).
+enum class AxisTopology {
+  // Every pair of devices is one hop apart.
+  Switch,
+  // Each device links to its two neighbours in axis order, the last to the
+  // first.
+  Ring,
+  // A ring without the link between the last device and the first.
+  Line,
+};
+
+const char *toString(AxisTopology topology);
+
 // Bandwidth and latency of a physical mesh, indexed by physical axis.
 //
 // The vectors are public so a caller can build parameters from any source.
@@ -91,6 +105,9 @@ struct MeshCostParams {
   std::vector<int64_t> roundLatency;
   // Nanoseconds of fixed cost to launch any collective that moves data.
   int64_t launchLatency;
+  // How each axis's devices are connected; both constructors make every axis
+  // a Switch.
+  std::vector<AxisTopology> topology;
 
   // SI-derived defaults: an InfiniBand NDR class port (400 Gb/s, i.e. 50 GB/s
   // per direction), a 1 us hop and a 5 us collective launch, so an

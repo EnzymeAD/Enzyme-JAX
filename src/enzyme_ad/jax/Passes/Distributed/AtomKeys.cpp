@@ -32,7 +32,7 @@ int64_t identityOf(Type type) {
 // The mesh digits of `termMesh` that `included` keeps, arranged for
 // canonical ordering: groups in a fixed order, each a list of axes, each a
 // list of mesh digits. Axes of one group may be permuted, and digits of one
-// axis, as the options allow.
+// switch axis, as the options allow.
 struct DigitGroups {
   // Per group, its tag in the key (a link class, or a physical axis when
   // equal-link axes are kept apart) and its axes.
@@ -40,22 +40,32 @@ struct DigitGroups {
   SmallVector<SmallVector<size_t>> groupAxes;
   // Per physical axis, its included mesh digits in mesh-digit order.
   SmallVector<SmallVector<size_t>> axisDigits;
+  // Per physical axis, empty on a switch axis; on a ring or line axis, the
+  // strides of its included digits in mesh-digit order, which stays their
+  // order in the key.
+  SmallVector<SmallVector<int64_t>> axisStrides;
 };
 
 DigitGroups groupDigits(const TermMesh &termMesh,
                         const LinkClasses &linkClasses,
                         const AtomKeyOptions &options,
                         function_ref<bool(size_t)> included) {
+  size_t numAxes = linkClasses.classOf.size();
   DigitGroups groups;
-  groups.axisDigits.resize(linkClasses.size());
-  for (auto [meshDigit, digit] : llvm::enumerate(termMesh.digits))
-    if (included(meshDigit))
-      groups.axisDigits[digit.axis].push_back(meshDigit);
+  groups.axisDigits.resize(numAxes);
+  groups.axisStrides.resize(numAxes);
+  for (auto [meshDigit, digit] : llvm::enumerate(termMesh.digits)) {
+    if (!included(meshDigit))
+      continue;
+    groups.axisDigits[digit.axis].push_back(meshDigit);
+    if (!linkClasses.isSwitch[digit.axis])
+      groups.axisStrides[digit.axis].push_back(digit.stride);
+  }
   bool mergeAxes = reduces(options.linkClass);
-  for (size_t axis = 0; axis < linkClasses.size(); ++axis) {
+  for (size_t axis = 0; axis < numAxes; ++axis) {
     if (groups.axisDigits[axis].empty())
       continue;
-    int64_t tag = mergeAxes ? linkClasses[axis] : axis;
+    int64_t tag = mergeAxes ? linkClasses.classOf[axis] : axis;
     auto *found = llvm::find(groups.tags, tag);
     if (found == groups.tags.end()) {
       groups.tags.push_back(tag);
@@ -74,10 +84,11 @@ constexpr size_t kMaxCanonicalOrders = 5040;
 
 // The least encoding over every order of `groups`' digits that the options
 // allow, with that order: the groups in order, each group's axes in some
-// order, each axis's digits in some order. An order's encoding is its shape
-// (per group its tag, then per axis its digit count) and then the records
-// `encode` appends, so which digits share an axis is part of the key even
-// where axes of one group hold different numbers of included digits.
+// order, each switch axis's digits in some order. An order's encoding is its
+// shape (per group its tag, then per axis its digit count and its digits'
+// strides on a ring or line axis) and then the records `encode` appends, so
+// which digits share an axis is part of the key even where axes of one group
+// hold different numbers of included digits.
 std::pair<std::vector<int64_t>, SmallVector<size_t>> leastEncoding(
     DigitGroups groups, const AtomKeyOptions &options,
     function_ref<void(ArrayRef<size_t>, std::vector<int64_t> &)> encode) {
@@ -96,7 +107,10 @@ std::pair<std::vector<int64_t>, SmallVector<size_t>> leastEncoding(
       orders *= factorial(axes.size());
     }
   if (reduces(options.sameAxis))
-    for (SmallVector<size_t> &digits : groups.axisDigits) {
+    for (auto [digits, strides] :
+         llvm::zip_equal(groups.axisDigits, groups.axisStrides)) {
+      if (!strides.empty())
+        continue;
       permuted.push_back(&digits);
       orders *= factorial(digits.size());
     }
@@ -121,8 +135,10 @@ std::pair<std::vector<int64_t>, SmallVector<size_t>> leastEncoding(
     for (auto [tag, axes] : llvm::zip_equal(groups.tags, groups.groupAxes)) {
       encoded.push_back(tag);
       encoded.push_back(axes.size());
-      for (size_t axis : axes)
+      for (size_t axis : axes) {
         encoded.push_back(groups.axisDigits[axis].size());
+        llvm::append_range(encoded, groups.axisStrides[axis]);
+      }
     }
     encode(order, encoded);
     if (!least || encoded < *least) {
@@ -194,14 +210,16 @@ LinkClasses linkClassesOf(const MeshCostParams &params, const TermMesh &mesh) {
   SmallVector<SmallVector<int64_t>> digitExtents(params.numAxes());
   for (const MeshDigit &digit : mesh.digits)
     digitExtents[digit.axis].push_back(digit.extent);
-  LinkClasses classes(params.numAxes());
+  LinkClasses classes;
   for (size_t axis = 0; axis < params.numAxes(); ++axis) {
-    classes[axis] = axis;
+    classes.isSwitch.push_back(params.topology[axis] == AxisTopology::Switch);
+    classes.classOf.push_back(axis);
     for (size_t first = 0; first < axis; ++first) {
-      if (params.bandwidth[first] == params.bandwidth[axis] &&
+      if (params.topology[first] == params.topology[axis] &&
+          params.bandwidth[first] == params.bandwidth[axis] &&
           params.roundLatency[first] == params.roundLatency[axis] &&
           digitExtents[first] == digitExtents[axis]) {
-        classes[axis] = first;
+        classes.classOf[axis] = first;
         break;
       }
     }
@@ -397,8 +415,8 @@ AtomKey termAtomKey(KeyId key, const TermDigitRoles &digitRoles,
   if (communicating.empty())
     return atomKey;
   // Each communicating digit's holder as its index in a canonical order of
-  // the holders: the same collective grouping on any same-axis digits, or
-  // any axes of one link class, gives the same indices.
+  // the holders: the same collective grouping on any digits of one switch
+  // axis, or any axes of one link class, gives the same indices.
   DigitGroups groups =
       groupDigits(assignment.mesh, linkClasses, options, [&](size_t meshDigit) {
         return llvm::is_contained(communicating, meshDigit);

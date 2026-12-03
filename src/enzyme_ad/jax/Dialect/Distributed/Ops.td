@@ -33,9 +33,15 @@ def PhysicalMeshOp
     units and every attribute may be omitted; a consumer substitutes the
     defaults of MeshCostMetadata.h (an H100 class device on a 50 GB/s port).
       - axis_bandwidths: bytes/s of one device's port on each axis, one
-        direction, one per entry of axes.
+        direction, one per entry of axes. The port is all of the device's
+        outgoing links on the axis: both neighbours' on a ring.
       - axis_latencies: seconds per communication round on each axis, one
-        per entry of axes.
+        per entry of axes. On a ring or line axis a round is one hop.
+      - axis_topologies: how the devices of each axis are connected, one per
+        entry of axes. `switch`: every pair of devices is one hop apart.
+        `ring`: each device links to its two neighbours in axis order, the
+        last to the first. `line`: as a ring without the link between the
+        last and the first. Absent means every axis is `switch`.
       - launch_latency: seconds of fixed cost to launch any collective.
       - axis_collectives_in_flight: on each axis, the most collectives the
         backend keeps in flight on one device's port, one per entry of axes;
@@ -55,6 +61,7 @@ def PhysicalMeshOp
                      ArrayAttr : $axes, // array of physical axis types.
                      OptionalAttr<F64ArrayAttr> : $axis_bandwidths,
                      OptionalAttr<F64ArrayAttr> : $axis_latencies,
+                     OptionalAttr<StrArrayAttr> : $axis_topologies,
                      OptionalAttr<F64Attr> : $launch_latency,
                      OptionalAttr<I64ArrayAttr> : $axis_collectives_in_flight,
                      OptionalAttr<F64Attr> : $device_flops,

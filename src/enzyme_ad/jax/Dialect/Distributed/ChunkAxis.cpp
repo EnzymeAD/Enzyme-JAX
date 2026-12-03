@@ -55,6 +55,11 @@ FailureOr<OwningOpRef<PhysicalMeshOp>> withChunkAxis(PhysicalMeshOp mesh,
     copy->setAxisBandwidthsAttr(withChunkAxisValue(bandwidths));
   if (ArrayAttr latencies = copy->getAxisLatenciesAttr())
     copy->setAxisLatenciesAttr(withChunkAxisValue(latencies));
+  if (ArrayAttr topologies = copy->getAxisTopologiesAttr()) {
+    SmallVector<Attribute> appended(topologies.begin(), topologies.end());
+    appended.push_back(builder.getStringAttr("switch"));
+    copy->setAxisTopologiesAttr(builder.getArrayAttr(appended));
+  }
   (*copy)->setAttr(kChunkAxisAttrName, builder.getUnitAttr());
   assert(succeeded(verify(*copy)) &&
          "a dense mesh with a minor axis appended and its other id strides "

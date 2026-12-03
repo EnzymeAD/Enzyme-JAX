@@ -19,15 +19,19 @@
 // so every member of an orbit of equally priced atoms shares one key:
 // - a kernel reads its local tile, never which mesh digit holds a digit;
 // - a communication reads, per link class, how many of its digits do what,
-//   and its payload, never which digit of an axis or which of two equal-link
-//   axes carries it.
+//   and its payload, never which digit of a switch axis or which of two
+//   equal-link axes carries it.
 //
-// The keys are exact under the collective model's assumptions: every axis is
-// fully connected so strides don't matter (N1, CollectiveCost.h), steps don't
-// contend (N3), and a backend prices a kernel's op kinds and shapes, never the
-// partition-id constants that decode a device's coordinates. A ring or torus
-// model, per-device contention or such a kernel price breaks them; each
-// reduction therefore has a Check mode for the pricer that uses the key.
+// The keys are exact under the collective model's assumptions:
+// - a switch axis connects every pair of its devices in one hop, so its
+//   digits' strides don't matter (N1, CollectiveCost.h). On a ring or line
+//   axis they do: a key keeps that axis's digits in mesh order and records
+//   the stride of each digit it lists there;
+// - steps don't contend (N3);
+// - a backend prices a kernel's op kinds and shapes, never the partition-id
+//   constants that decode a device's coordinates.
+// Per-device contention or such a kernel price breaks them; each reduction
+// therefore has a Check mode for the pricer that uses the key.
 //
 // Every mesh numbers its devices densely (PhysicalMeshOp's verifier), so
 // distinct mesh digits decode distinct device coordinates. That two placements
@@ -59,7 +63,7 @@ struct AtomKeyOptions {
   // digit holding the same digit, or nothing, on both sides folds into one
   // free status.
   KeyReduction batchLabels = KeyReduction::On;
-  // Digits of one physical axis are interchangeable: a term's held role
+  // Digits of one switch axis are interchangeable: a term's held role
   // digits name no mesh digit, and a relayout's and a mask's records are
   // sorted within their axis.
   KeyReduction sameAxis = KeyReduction::On;
@@ -92,9 +96,15 @@ struct AtomKey {
   }
 };
 
-// Per physical axis of a mesh, its link class: the index of the first axis
-// with equal bandwidth, round latency and digit extents in a term mesh.
-using LinkClasses = SmallVector<size_t>;
+// Per physical axis of a mesh, its link class and whether its digits are
+// interchangeable.
+struct LinkClasses {
+  // Per axis, the index of the first axis with equal topology, bandwidth,
+  // round latency and digit extents in a term mesh.
+  SmallVector<size_t> classOf;
+  // Per axis, whether it is a switch axis, whose digits a key may permute.
+  SmallVector<bool> isSwitch;
+};
 
 // The link classes of `mesh`'s physical axes at `params`, which has one entry
 // per physical axis. Axes carrying no digit of `mesh` have an empty digit list.
@@ -168,7 +178,8 @@ TermDigitRoles termDigitRolesOf(const GrammarKindEntry &entry,
 //   orders mesh digits: it keeps which holders share a physical axis, since
 //   collectives over one axis group into one step, and their link classes.
 // Held batch digits contribute nothing beyond the local shape. No mesh digit
-// index, stride or physical axis appears under the default options.
+// index or physical axis appears under the default options, and a stride only
+// for a communicating holder on a ring or line axis.
 //
 // A non-null `unitTerm` is the term as its unit's plan builds its kernel, at
 // the same assignment, and the key is the kernel's, glue included:
@@ -191,12 +202,12 @@ AtomKey termAtomKey(KeyId key, const TermDigitRoles &digitRoles,
 // extent, or nothing. A digit that only gains a holding is a free slice by
 // itself but keeps its status: where the slices fall decides the payload of the
 // other steps. The statuses are grouped by link class and ordered canonically
-// within it, so permuting one axis's digits, or two axes of one class, leaves
-// the key alone. The form also holds the element type and whether each side has
-// its natural local order, but not the tensor's other digits: the decomposer
-// reads mesh atoms and the payload, and a tile atom paired only with tile atoms
-// is free. The size is the payload, `from`'s local tile in bytes, so relayouts
-// of one pattern on tensors of different shapes share a form.
+// within it, so permuting one switch axis's digits, or two axes of one class,
+// leaves the key alone. The form also holds the element type and whether each
+// side has its natural local order, but not the tensor's other digits: the
+// decomposer reads mesh atoms and the payload, and a tile atom paired only with
+// tile atoms is free. The size is the payload, `from`'s local tile in bytes, so
+// relayouts of one pattern on tensors of different shapes share a form.
 AtomKey relayoutAtomKey(const TensorAssignment &from,
                         const TensorAssignment &to, const TermMesh &termMesh,
                         Type elementType, const LinkClasses &linkClasses,
@@ -227,8 +238,8 @@ struct MaskDigitCell {
   std::optional<int64_t> input, output;
 };
 
-// A unit's mask at its contract, up to swaps of same-axis digits and of
-// equal-link axes.
+// A unit's mask at its contract, up to swaps of digits of one switch axis and
+// of equal-link axes.
 struct MaskKey {
   std::string operatorShape;
   std::vector<int64_t> cells;
@@ -246,7 +257,7 @@ struct MaskKey {
 // included) on `termMesh`, with mask digits `cells`. Per physical axis, its
 // digits of extent 2 or more each give a record: a mask digit its two
 // positions, any other digit a mark that it holds none. Records are sorted
-// within an axis and axes within a link class, as in relayoutAtomKey.
+// within a switch axis and axes within a link class, as in relayoutAtomKey.
 MaskKey maskKey(StringRef operatorShape, const TermMesh &termMesh,
                 ArrayRef<MaskDigitCell> cells, const LinkClasses &linkClasses,
                 const AtomKeyOptions &options = {});

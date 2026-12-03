@@ -74,8 +74,12 @@ bool speedsCritical(const Machine &machine, const EventList &events,
           roundsOnAxis(machine, *comm, oldAxis, machine.roundLatency[oldAxis]);
       Event moved = event;
       CommEvent &retimed = std::get<CommEvent>(moved.body);
-      retimed.volume[newAxis] += retimed.volume[oldAxis];
-      retimed.volume[oldAxis] = 0;
+      // A move between two digits of one axis (a ring's) leaves the volume
+      // on that axis.
+      if (newAxis != oldAxis) {
+        retimed.volume[newAxis] += retimed.volume[oldAxis];
+        retimed.volume[oldAxis] = 0;
+      }
       retimed.latency += std::llround(rounds * (machine.roundLatency[newAxis] -
                                                 machine.roundLatency[oldAxis]));
       after += aloneSeconds(machine, moved);

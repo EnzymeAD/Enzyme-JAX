@@ -53,7 +53,12 @@ struct MeshDigit {
   uint64_t stride;
   uint64_t prime;
   // Mesh digits of one swap class and prime are interchangeable hardware.
-  // The class is the physical axis.
+  // On a switch axis the class is the physical axis: every pair of its
+  // devices is one hop apart, so any relabelling of its digits is a symmetry.
+  // On a ring or line axis each digit has a class of its own, numbered past
+  // the physical axes: a group's hops and closure depend on its digit's
+  // stride, and no rotation or reflection maps one digit's groups onto
+  // another's.
   unsigned swapClass;
   // The digit's index in refineToPrimeMesh's mesh for a contract of one digit
   // per physical axis, each whole. That mesh keeps an extent-1 digit for each

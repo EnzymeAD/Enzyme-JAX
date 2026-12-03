@@ -1943,7 +1943,9 @@ def PrintPlanDigitsPass
         mesh digit <m>: physical axis <a> stride <s> prime <q> swap class <c> term mesh index <t>
 
     where the term mesh index is the digit's index in refineToPrimeMesh's
-    mesh, which also holds a digit for each extent-1 physical axis.
+    mesh, which also holds a digit for each extent-1 physical axis. A digit
+    of a switch axis has its axis as its swap class, and a digit of a ring or
+    line axis a class of its own, numbered past the axes.
 
     With `plan`, one remark on the module:
 
@@ -2011,15 +2013,16 @@ def PrintPlanDigitsPass
     `event-memory-factor`:
 
       machine
-        link <a>: bandwidth <B/ns> B/ns round latency <ns> ns in flight <n|unbounded>
+        link <a>: bandwidth <B/ns> B/ns round latency <ns> ns in flight <n|unbounded>[ topology ring|line]
         memory: bandwidth <B/ns> B/ns event factor <f>
         device: flops <per ns> per ns launch latency <ns> ns vector width <n> capacity <bytes>|none
         mesh digit <m>: link <a> level <a> shared []
         median link: bandwidth <B/ns> B/ns round latency <ns> ns
 
     with a link line per physical axis, giving the most collectives in flight
-    on it, and a mesh digit line per mesh digit. The capacity is
-    `memory-capacity`, else the mesh's device_memory_capacity.
+    on it and, on a ring or line axis, its topology, and a mesh digit line per
+    mesh digit. The capacity is `memory-capacity`, else the mesh's
+    device_memory_capacity.
     The median link line is left out on a mesh without mesh digits. A zero
     `vector-width` or a negative or non-finite `event-memory-factor` is an
     error that fails the pass.

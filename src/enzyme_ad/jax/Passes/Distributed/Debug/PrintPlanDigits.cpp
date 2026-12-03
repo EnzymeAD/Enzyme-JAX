@@ -1,4 +1,5 @@
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ApplyDecisions.h"
@@ -2032,14 +2033,20 @@ struct PrintPlanDigitsPass
     PhysicalMeshOp physicalMesh = *findUniquePhysicalMesh(getOperation());
     lns::Machine built =
         lns::Machine::build(physicalMesh, program, machineOptions());
+    MeshCostParams params = meshCostParamsFromPhysicalMesh(physicalMesh);
     InFlightDiagnostic remark = physicalMesh.emitRemark();
     remark << "machine";
-    for (auto [axis, link] : llvm::enumerate(built.axisLink))
+    for (auto [axis, link] : llvm::enumerate(built.axisLink)) {
       remark << "\n  link " << axis << ": bandwidth "
              << general(built.channels[link].capacity) << " B/ns round latency "
              << built.roundLatency[axis] << " ns in flight "
              << (built.inFlight[axis] ? std::to_string(*built.inFlight[axis])
                                       : "unbounded");
+      // Only a non-switch link names its topology, so a switch mesh's lines
+      // read as they do on a mesh that declares no topologies.
+      if (params.topology[axis] != AxisTopology::Switch)
+        remark << " topology " << toString(params.topology[axis]);
+    }
     remark << "\n  memory: bandwidth "
            << general(built.channels[built.memory].capacity)
            << " B/ns event factor " << general(built.eventMemoryFactor);

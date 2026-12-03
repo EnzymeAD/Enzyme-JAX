@@ -1,4 +1,5 @@
 #include "Dialect.h"
+#include "MeshCostMetadata.h"
 #include "Utilities.h"
 
 #include "mlir/IR/PatternMatch.h"
@@ -92,6 +93,22 @@ LogicalResult PhysicalMeshOp::verify() {
   if (failed(verifyPerAxis(getAxisBandwidthsAttr(), "axis_bandwidths", true)) ||
       failed(verifyPerAxis(getAxisLatenciesAttr(), "axis_latencies", false))) {
     return failure();
+  }
+
+  if (ArrayAttr topologies = getAxisTopologiesAttr()) {
+    if (topologies.size() != getAxesAttr().size()) {
+      return emitOpError() << "requires axis_topologies to have one entry per "
+                           << "axis (" << getAxesAttr().size() << "), got "
+                           << topologies.size();
+    }
+    for (auto [idx, name] :
+         llvm::enumerate(topologies.getAsValueRange<StringAttr>())) {
+      if (!parseAxisTopology(name)) {
+        return emitOpError()
+               << "requires axis_topologies[" << idx
+               << "] to be switch, ring or line, got '" << name << "'";
+      }
+    }
   }
 
   if (ArrayAttr inFlight = getAxisCollectivesInFlightAttr()) {

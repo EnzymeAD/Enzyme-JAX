@@ -1,6 +1,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsPlan.h"
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LogicalAxisOverlap.h"
 
@@ -102,21 +103,24 @@ FailureOr<DigitProgram> DigitProgram::build(ModuleOp moduleOp) {
 }
 
 llvm::SmallVector<MeshDigit> primeMeshDigits(PhysicalMeshOp mesh) {
+  MeshCostParams params = meshCostParamsFromPhysicalMesh(mesh);
   llvm::SmallVector<MeshDigit> digits;
   unsigned termMeshIndex = 0;
-  for (auto [physicalAxis, axisAttr] : llvm::enumerate(mesh.getAxesAttr())) {
-    uint64_t extent =
-        cast<PhysicalCommAxisType>(cast<TypeAttr>(axisAttr).getValue())
-            .getExtent();
+  // Classes past the physical axes, one per digit of a non-switch axis.
+  unsigned nextOwnClass = params.numAxes();
+  for (auto [physicalAxis, extent] : llvm::enumerate(params.axisExtents)) {
     llvm::SmallVector<uint64_t> primes = getPrimeFactors(extent);
     // refineToPrimeMesh keeps one extent-1 digit for an extent-1 axis.
     if (primes.empty())
       ++termMeshIndex;
+    bool isSwitch = params.topology[physicalAxis] == AxisTopology::Switch;
     llvm::SmallVector<uint64_t> strides = axis::digitStrides(primes);
-    for (auto [prime, stride] : llvm::zip_equal(primes, strides))
+    for (auto [prime, stride] : llvm::zip_equal(primes, strides)) {
+      unsigned swapClass =
+          isSwitch ? static_cast<unsigned>(physicalAxis) : nextOwnClass++;
       digits.push_back({static_cast<unsigned>(physicalAxis), stride, prime,
-                        /*swapClass=*/static_cast<unsigned>(physicalAxis),
-                        termMeshIndex++});
+                        swapClass, termMeshIndex++});
+    }
   }
   return digits;
 }

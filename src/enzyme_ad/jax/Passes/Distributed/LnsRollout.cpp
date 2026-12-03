@@ -697,7 +697,7 @@ eventOwners(const EventList &events, const ProgramOrder &order,
       if (members.empty())
         continue;
       double seconds =
-          shareSeconds(machine, machine.link(binding[share.group]), share);
+          shareSeconds(machine, machine.portLink(binding[share.group]), share);
       totalSeconds += seconds;
       owned.push_back({share.group, seconds, std::move(members)});
     }

@@ -19,9 +19,14 @@ namespace mlir::enzyme::distributed {
 // nanosecond/bytes-per-nanosecond representation CollectiveCost.h's footprint
 // math uses throughout.
 
-// Per-axis bandwidth and round latency and the launch latency of `mesh`, with
-// axis extents taken from its axes. Defaults are the MeshCostParams constants.
+// Per-axis bandwidth, round latency and topology and the launch latency of
+// `mesh`, with axis extents taken from its axes. Defaults are the
+// MeshCostParams constants.
 MeshCostParams meshCostParamsFromPhysicalMesh(PhysicalMeshOp mesh);
+
+// The topology an axis_topologies entry names: "switch", "ring" or "line".
+// Returns nullopt for any other text.
+std::optional<AxisTopology> parseAxisTopology(StringRef name);
 
 // Peak throughput of one device.
 //

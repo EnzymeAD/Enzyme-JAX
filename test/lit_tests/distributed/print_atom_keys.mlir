@@ -541,3 +541,123 @@ func.func @same_key_swap_flip_holders(%arg: !distributed.tensor<f32>) {
   %yt12 = distributed.Tensor of %t12 axes(%fi : !f2, %fj : !f2, %fl : !f2, %fk : !f64) : !distributed.tensor<f32>
   return
 }
+
+// -----
+
+// A stencil communicating over its data's major digit, held on mesh digit 0,
+// then on mesh digit 1, the stride-2 and stride-1 digits of a ring: a hop on
+// the ring differs by stride, so two keys.
+// CHECK: remark: atom key: group 0
+// CHECK-NEXT: remark: atom key: group 1
+// OFF: remark: atom key: group 0
+// OFF-NEXT: remark: atom key: group 1
+!a16 = !distributed.logical_mesh_axis<16>
+!f16 = !axis.axis_factor<!a16, 16, 1>
+!a3 = !distributed.logical_mesh_axis<3>
+!f3 = !axis.axis_factor<!a3, 3, 1>
+distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring", "switch"]}
+func.func @ring_term_one_digit_by_stride(%arg: !distributed.tensor<f32>) -> !distributed.tensor<f32> {
+  %a = distributed.LogicalMeshAxes 16 : !a16
+  %f = axis.factor %a : !distributed.logical_mesh_axis<16><16, 1>
+  %p = axis.product(%f : !f16)
+  %k = distributed.LogicalMeshAxes 3 : !a3
+  %fk = axis.factor %k : !distributed.logical_mesh_axis<3><3, 1>
+  %pk = axis.product(%fk : !f3)
+  %x = distributed.Tensor axes(%f : !f16) : !distributed.tensor<f32>
+  %kernel = distributed.Tensor axes(%fk : !f3) : !distributed.tensor<f32>
+  %t0 = distributed.GrammarTerm "stencil"(%x, %kernel) axes(%p : !axis.factor_group<16>, %pk : !axis.factor_group<3>) roles <([i], [j])->([i]) {i=16, j=3}> params {radius = 1, steps = 1} {distributed.term_assignment = {
+      mesh = @physical_mesh, digits = [array<i64: 0, 2, 2>, array<i64: 0, 1, 2>, array<i64: 1, 2, 2>, array<i64: 1, 1, 2>],
+      inputs = [{dims = [array<i64: 2, 2, 4>], layout = [array<i64: 0, 0>, array<i64>, array<i64>, array<i64>]},
+                {dims = [array<i64: 3>], layout = [array<i64>, array<i64>, array<i64>, array<i64>]}],
+      outputs = [{dims = [array<i64: 2, 2, 4>], layout = [array<i64: 0, 0>, array<i64>, array<i64>, array<i64>]}]}}
+      : (!distributed.tensor<f32>, !distributed.tensor<f32>) -> !distributed.term_output
+  %y0 = distributed.Tensor of %t0 axes(%f : !f16) : !distributed.tensor<f32>
+  %t1 = distributed.GrammarTerm "stencil"(%x, %kernel) axes(%p : !axis.factor_group<16>, %pk : !axis.factor_group<3>) roles <([i], [j])->([i]) {i=16, j=3}> params {radius = 1, steps = 1} {distributed.term_assignment = {
+      mesh = @physical_mesh, digits = [array<i64: 0, 2, 2>, array<i64: 0, 1, 2>, array<i64: 1, 2, 2>, array<i64: 1, 1, 2>],
+      inputs = [{dims = [array<i64: 2, 2, 4>], layout = [array<i64>, array<i64: 0, 0>, array<i64>, array<i64>]},
+                {dims = [array<i64: 3>], layout = [array<i64>, array<i64>, array<i64>, array<i64>]}],
+      outputs = [{dims = [array<i64: 2, 2, 4>], layout = [array<i64>, array<i64: 0, 0>, array<i64>, array<i64>]}]}}
+      : (!distributed.tensor<f32>, !distributed.tensor<f32>) -> !distributed.term_output
+  %y1 = distributed.Tensor of %t1 axes(%f : !f16) : !distributed.tensor<f32>
+  return %y0 : !distributed.tensor<f32>
+}
+
+// -----
+
+// The same two stencils on a mesh declaring both axes switches: one key.
+// CHECK: remark: atom key: group 0
+// CHECK-NEXT: remark: atom key: group 0
+// OFF: remark: atom key: group 0
+// OFF-NEXT: remark: atom key: group 1
+// CHECKED: remark: atom key: group 0: 2 assignments, one price
+!a16 = !distributed.logical_mesh_axis<16>
+!f16 = !axis.axis_factor<!a16, 16, 1>
+!a3 = !distributed.logical_mesh_axis<3>
+!f3 = !axis.axis_factor<!a3, 3, 1>
+distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>] {axis_topologies = ["switch", "switch"]}
+func.func @negative_switch_term_one_digit(%arg: !distributed.tensor<f32>) -> !distributed.tensor<f32> {
+  %a = distributed.LogicalMeshAxes 16 : !a16
+  %f = axis.factor %a : !distributed.logical_mesh_axis<16><16, 1>
+  %p = axis.product(%f : !f16)
+  %k = distributed.LogicalMeshAxes 3 : !a3
+  %fk = axis.factor %k : !distributed.logical_mesh_axis<3><3, 1>
+  %pk = axis.product(%fk : !f3)
+  %x = distributed.Tensor axes(%f : !f16) : !distributed.tensor<f32>
+  %kernel = distributed.Tensor axes(%fk : !f3) : !distributed.tensor<f32>
+  %t0 = distributed.GrammarTerm "stencil"(%x, %kernel) axes(%p : !axis.factor_group<16>, %pk : !axis.factor_group<3>) roles <([i], [j])->([i]) {i=16, j=3}> params {radius = 1, steps = 1} {distributed.term_assignment = {
+      mesh = @physical_mesh, digits = [array<i64: 0, 2, 2>, array<i64: 0, 1, 2>, array<i64: 1, 2, 2>, array<i64: 1, 1, 2>],
+      inputs = [{dims = [array<i64: 2, 2, 4>], layout = [array<i64: 0, 0>, array<i64>, array<i64>, array<i64>]},
+                {dims = [array<i64: 3>], layout = [array<i64>, array<i64>, array<i64>, array<i64>]}],
+      outputs = [{dims = [array<i64: 2, 2, 4>], layout = [array<i64: 0, 0>, array<i64>, array<i64>, array<i64>]}]}}
+      : (!distributed.tensor<f32>, !distributed.tensor<f32>) -> !distributed.term_output
+  %y0 = distributed.Tensor of %t0 axes(%f : !f16) : !distributed.tensor<f32>
+  %t1 = distributed.GrammarTerm "stencil"(%x, %kernel) axes(%p : !axis.factor_group<16>, %pk : !axis.factor_group<3>) roles <([i], [j])->([i]) {i=16, j=3}> params {radius = 1, steps = 1} {distributed.term_assignment = {
+      mesh = @physical_mesh, digits = [array<i64: 0, 2, 2>, array<i64: 0, 1, 2>, array<i64: 1, 2, 2>, array<i64: 1, 1, 2>],
+      inputs = [{dims = [array<i64: 2, 2, 4>], layout = [array<i64>, array<i64: 0, 0>, array<i64>, array<i64>]},
+                {dims = [array<i64: 3>], layout = [array<i64>, array<i64>, array<i64>, array<i64>]}],
+      outputs = [{dims = [array<i64: 2, 2, 4>], layout = [array<i64>, array<i64: 0, 0>, array<i64>, array<i64>]}]}}
+      : (!distributed.tensor<f32>, !distributed.tensor<f32>) -> !distributed.term_output
+  %y1 = distributed.Tensor of %t1 axes(%f : !f16) : !distributed.tensor<f32>
+  return %y0 : !distributed.tensor<f32>
+}
+
+// -----
+
+// A relayout moving one digit between dimensions on mesh digit 0, and the
+// same on mesh digit 1, the stride-2 and stride-1 digits of a ring: two
+// forms, where a switch axis gives one (@same_key_same_axis_swap).
+// CHECK: remark: atom key: group 0 form 0 payload 32
+// CHECK-NEXT: remark: atom key: group 1 form 1 payload 32
+// OFF: remark: atom key: group 0
+// OFF-NEXT: remark: atom key: group 1
+!a4 = !distributed.logical_mesh_axis<4>
+!f4 = !axis.axis_factor<!a4, 4, 1>
+distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring", "switch"]}
+func.func @ring_relayout_by_stride(%arg: !distributed.tensor<f32>) -> !distributed.tensor<f32> {
+  %ai = distributed.LogicalMeshAxes 4 : !a4
+  %fi = axis.factor %ai : !distributed.logical_mesh_axis<4><4, 1>
+  %pi = axis.product(%fi : !f4)
+  %aj = distributed.LogicalMeshAxes 4 : !a4
+  %fj = axis.factor %aj : !distributed.logical_mesh_axis<4><4, 1>
+  %pj = axis.product(%fj : !f4)
+  %ak = distributed.LogicalMeshAxes 4 : !a4
+  %fk = axis.factor %ak : !distributed.logical_mesh_axis<4><4, 1>
+  %pk = axis.product(%fk : !f4)
+  %al = distributed.LogicalMeshAxes 4 : !a4
+  %fl = axis.factor %al : !distributed.logical_mesh_axis<4><4, 1>
+  %pl = axis.product(%fl : !f4)
+  %x = distributed.Tensor axes(%fi : !f4, %fj : !f4) : !distributed.tensor<f32>
+  %t0 = distributed.GrammarTerm "relayout"(%x) axes(%pi : !axis.factor_group<4>, %pj : !axis.factor_group<4>, %pk : !axis.factor_group<4>, %pl : !axis.factor_group<4>) roles <([i, j])->([k, l]) {i=4, j=4, k=4, l=4}> {distributed.term_assignment = {
+      mesh = @physical_mesh, digits = [array<i64: 0, 2, 2>, array<i64: 0, 1, 2>, array<i64: 1, 2, 2>, array<i64: 1, 1, 2>],
+      inputs = [{dims = [array<i64: 2, 2>, array<i64: 2, 2>], layout = [array<i64: 0, 0>, array<i64>, array<i64>, array<i64>]}],
+      outputs = [{dims = [array<i64: 2, 2>, array<i64: 2, 2>], layout = [array<i64: 1, 0>, array<i64>, array<i64>, array<i64>]}]}}
+      : (!distributed.tensor<f32>) -> !distributed.term_output
+  %y0 = distributed.Tensor of %t0 axes(%fk : !f4, %fl : !f4) : !distributed.tensor<f32>
+  %t1 = distributed.GrammarTerm "relayout"(%x) axes(%pi : !axis.factor_group<4>, %pj : !axis.factor_group<4>, %pk : !axis.factor_group<4>, %pl : !axis.factor_group<4>) roles <([i, j])->([k, l]) {i=4, j=4, k=4, l=4}> {distributed.term_assignment = {
+      mesh = @physical_mesh, digits = [array<i64: 0, 2, 2>, array<i64: 0, 1, 2>, array<i64: 1, 2, 2>, array<i64: 1, 1, 2>],
+      inputs = [{dims = [array<i64: 2, 2>, array<i64: 2, 2>], layout = [array<i64>, array<i64: 0, 0>, array<i64>, array<i64>]}],
+      outputs = [{dims = [array<i64: 2, 2>, array<i64: 2, 2>], layout = [array<i64>, array<i64: 1, 0>, array<i64>, array<i64>]}]}}
+      : (!distributed.tensor<f32>) -> !distributed.term_output
+  %y1 = distributed.Tensor of %t1 axes(%fk : !f4, %fl : !f4) : !distributed.tensor<f32>
+  return %y0 : !distributed.tensor<f32>
+}

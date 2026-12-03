@@ -13,15 +13,29 @@ MeshCostParams::MeshCostParams(std::vector<uint64_t> extents)
     : axisExtents(std::move(extents)),
       bandwidth(axisExtents.size(), kDefaultBandwidth),
       roundLatency(axisExtents.size(), kDefaultRoundLatency),
-      launchLatency(kDefaultLaunchLatency) {}
+      launchLatency(kDefaultLaunchLatency),
+      topology(axisExtents.size(), AxisTopology::Switch) {}
 
 MeshCostParams::MeshCostParams(std::vector<uint64_t> extents,
                                std::vector<double> bw,
                                std::vector<int64_t> latency, int64_t launch)
     : axisExtents(std::move(extents)), bandwidth(std::move(bw)),
-      roundLatency(std::move(latency)), launchLatency(launch) {
+      roundLatency(std::move(latency)), launchLatency(launch),
+      topology(axisExtents.size(), AxisTopology::Switch) {
   assert(bandwidth.size() == axisExtents.size() &&
          roundLatency.size() == axisExtents.size());
+}
+
+const char *toString(AxisTopology topology) {
+  switch (topology) {
+  case AxisTopology::Switch:
+    return "switch";
+  case AxisTopology::Ring:
+    return "ring";
+  case AxisTopology::Line:
+    return "line";
+  }
+  llvm_unreachable("unknown axis topology");
 }
 
 const char *toString(PrimitiveKind kind) {
