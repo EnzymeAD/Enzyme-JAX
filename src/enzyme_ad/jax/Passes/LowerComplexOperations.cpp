@@ -14,6 +14,7 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -21,7 +22,9 @@
 #include "src/enzyme_ad/jax/Dialect/Ops.h"
 #include "src/enzyme_ad/jax/Passes/ConversionUtils.h"
 #include "src/enzyme_ad/jax/Passes/Passes.h"
+#include "stablehlo/dialect/ChloOps.h"
 #include "stablehlo/dialect/StablehloOps.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Debug.h"
 #include <optional>
@@ -47,6 +50,61 @@ bool isComplexType(Type ty) {
   return isa<ComplexType>(ty);
 }
 
+/// Whether `op` has both complex and real operands or results, as a
+/// multi-operand collective can.
+bool mixesComplexAndReal(Operation *op) {
+  SmallVector<Type> types(op->getOperandTypes());
+  llvm::append_range(types, op->getResultTypes());
+  return llvm::any_of(types, isComplexType) &&
+         !llvm::all_of(types, isComplexType);
+}
+
+/// Erases the casts between real and complex types that the conversion left
+/// without a user, and fails on any that still has one: such a cast is where a
+/// converted value meets an op with no conversion. The error names that op,
+/// the cast's user when the cast produces the complex value and the producer
+/// of its input otherwise.
+LogicalResult eraseOrRejectComplexCasts(Operation *root) {
+  SmallVector<UnrealizedConversionCastOp> casts;
+  root->walk([&](UnrealizedConversionCastOp cast) { casts.push_back(cast); });
+
+  bool rejected = false;
+  llvm::SmallPtrSet<Operation *, 4> reported;
+  // Users come after their producers, so a reverse walk erases a chain of
+  // dead casts in one sweep.
+  for (UnrealizedConversionCastOp cast : llvm::reverse(casts)) {
+    if (cast->getNumOperands() != 1 || cast->getNumResults() != 1)
+      continue;
+    Value input = cast->getOperand(0);
+    bool producesComplex = isComplexType(cast->getResult(0).getType());
+    if (producesComplex == isComplexType(input.getType()))
+      continue;
+    if (cast->use_empty()) {
+      cast->erase();
+      continue;
+    }
+
+    SmallVector<Operation *> unconverted;
+    if (producesComplex)
+      llvm::append_range(unconverted, cast->getUsers());
+    else if (Operation *producer = input.getDefiningOp())
+      unconverted.push_back(producer);
+    else
+      unconverted.push_back(input.getParentBlock()->getParentOp());
+    for (Operation *op : unconverted) {
+      if (!reported.insert(op).second)
+        continue;
+      InFlightDiagnostic diagnostic =
+          op->emitError() << "lower-complex-operations: no conversion of '"
+                          << op->getName() << "' on complex values";
+      if (isa<func::CallOp>(op))
+        diagnostic << " (pack-function-boundaries converts calls)";
+    }
+    rejected = true;
+  }
+  return failure(rejected);
+}
+
 bool operatesOnOriginalArgument(Operation *op) {
   for (auto operand : op->getOperands()) {
     if (auto blockArg = dyn_cast<BlockArgument>(operand)) {
@@ -69,9 +127,62 @@ bool isReturned(Operation *op) {
   return false;
 }
 
+/// Returns `values` with `pairValue` added at the position of the pair
+/// dimension, for an attribute that holds one entry per dimension.
+SmallVector<int64_t> withPairEntry(ArrayRef<int64_t> values, int64_t pairValue,
+                                   StringRef concatDimension) {
+  SmallVector<int64_t> result = llvm::to_vector(values);
+  if (concatDimension == "first")
+    result.insert(result.begin(), pairValue);
+  else
+    result.push_back(pairValue);
+  return result;
+}
+
+/// Packs real and imaginary parts of the original (unpacked) shape into the
+/// packed form, adding each part's unit pair dimension before packing them.
+Value packParts(Value real, Value imag, OpBuilder &builder, Location loc,
+                StringRef concatDimension) {
+  auto type = cast<RankedTensorType>(real.getType());
+  auto expandedType =
+      RankedTensorType::get(withPairEntry(type.getShape(), 1, concatDimension),
+                            type.getElementType());
+  Value expandedReal =
+      stablehlo::ReshapeOp::create(builder, loc, expandedType, real);
+  Value expandedImag =
+      stablehlo::ReshapeOp::create(builder, loc, expandedType, imag);
+  return packLimbs({expandedReal, expandedImag}, builder, loc, concatDimension);
+}
+
+/// Moves the dimension indices an op carries past a leading pair dimension.
+/// Every op `GenericOpConversion` handles needs an overload here.
+void shiftDimensionsPastPair(stablehlo::ReshapeOp) {}
+
+void shiftDimensionsPastPair(stablehlo::ConcatenateOp op) {
+  op.setDimension(op.getDimension() + 1);
+}
+
+void shiftDimensionsPastPair(stablehlo::AllGatherOp op) {
+  op.setAllGatherDim(op.getAllGatherDim() + 1);
+}
+
+void shiftDimensionsPastPair(stablehlo::AllToAllOp op) {
+  op.setSplitDimension(op.getSplitDimension() + 1);
+  op.setConcatDimension(op.getConcatDimension() + 1);
+}
+
+/// Converts an op that treats each element as a unit (data movement and
+/// collectives) by rebuilding it on the packed types. Its attributes are copied
+/// unchanged, apart from dimension indices, which `shiftDimensionsPastPair`
+/// moves when the pair dimension is first.
 template <typename OpTy>
 struct GenericOpConversion : public OpConversionPattern<OpTy> {
-  using OpConversionPattern<OpTy>::OpConversionPattern;
+  StringRef concatDimension;
+
+  GenericOpConversion(TypeConverter &typeConverter, MLIRContext *context,
+                      StringRef concatDimension)
+      : OpConversionPattern<OpTy>(typeConverter, context),
+        concatDimension(concatDimension) {}
 
   LogicalResult
   matchAndRewrite(OpTy op, typename OpTy::Adaptor adaptor,
@@ -93,10 +204,15 @@ struct GenericOpConversion : public OpConversionPattern<OpTy> {
     OperationState state(op.getLoc(), OpTy::getOperationName());
     state.addOperands(operands);
     state.addAttributes(op->getAttrs());
-    state.addTypes(
-        this->getTypeConverter()->convertType(op->getResult(0).getType()));
+    SmallVector<Type> resultTypes;
+    if (failed(this->getTypeConverter()->convertTypes(op->getResultTypes(),
+                                                      resultTypes)))
+      return failure();
+    state.addTypes(resultTypes);
 
     Operation *newOp = rewriter.create(state);
+    if (concatDimension == "first")
+      shiftDimensionsPastPair(cast<OpTy>(newOp));
     rewriter.replaceOp(op, newOp->getResults());
     return success();
   }
@@ -185,32 +301,8 @@ struct ComplexOpConversion : public OpConversionPattern<stablehlo::ComplexOp> {
   LogicalResult
   matchAndRewrite(stablehlo::ComplexOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    Location loc = op.getLoc();
-    Value real = adaptor.getOperands()[0];
-    Value imag = adaptor.getOperands()[1];
-
-    auto type = cast<RankedTensorType>(real.getType());
-    bool isFirst = concatDimension == "first";
-    SmallVector<int64_t> expandedShape;
-    if (isFirst) {
-      expandedShape.push_back(1);
-      for (auto dim : type.getShape())
-        expandedShape.push_back(dim);
-    } else {
-      for (auto dim : type.getShape())
-        expandedShape.push_back(dim);
-      expandedShape.push_back(1);
-    }
-
-    auto expandedType =
-        RankedTensorType::get(expandedShape, type.getElementType());
-    Value expandedReal =
-        stablehlo::ReshapeOp::create(rewriter, loc, expandedType, real);
-    Value expandedImag =
-        stablehlo::ReshapeOp::create(rewriter, loc, expandedType, imag);
-
-    Value packed =
-        packLimbs({expandedReal, expandedImag}, rewriter, loc, concatDimension);
+    Value packed = packParts(adaptor.getOperands()[0], adaptor.getOperands()[1],
+                             rewriter, op.getLoc(), concatDimension);
     rewriter.replaceOp(op, packed);
     return success();
   }
@@ -438,6 +530,220 @@ struct TransposeOpConversion
   }
 };
 
+struct BroadcastInDimOpConversion
+    : public OpConversionPattern<stablehlo::BroadcastInDimOp> {
+  StringRef concatDimension;
+
+  BroadcastInDimOpConversion(TypeConverter &typeConverter, MLIRContext *context,
+                             StringRef concatDimension)
+      : OpConversionPattern<stablehlo::BroadcastInDimOp>(typeConverter,
+                                                         context),
+        concatDimension(concatDimension) {}
+
+  LogicalResult
+  matchAndRewrite(stablehlo::BroadcastInDimOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    // The operand's pair dimension maps to the result's.
+    SmallVector<int64_t> dimensions;
+    if (concatDimension == "first") {
+      dimensions.push_back(0);
+      for (int64_t dimension : op.getBroadcastDimensions())
+        dimensions.push_back(dimension + 1);
+    } else {
+      dimensions = withPairEntry(op.getBroadcastDimensions(),
+                                 op.getType().getRank(), concatDimension);
+    }
+
+    auto outType =
+        cast<RankedTensorType>(getTypeConverter()->convertType(op.getType()));
+    rewriter.replaceOpWithNewOp<stablehlo::BroadcastInDimOp>(
+        op, outType, adaptor.getOperand(),
+        rewriter.getDenseI64ArrayAttr(dimensions));
+    return success();
+  }
+};
+
+struct PadOpConversion : public OpConversionPattern<stablehlo::PadOp> {
+  StringRef concatDimension;
+
+  PadOpConversion(TypeConverter &typeConverter, MLIRContext *context,
+                  StringRef concatDimension)
+      : OpConversionPattern<stablehlo::PadOp>(typeConverter, context),
+        concatDimension(concatDimension) {}
+
+  /// Returns a pad of `operand` by `paddingValue` that leaves the pair
+  /// dimension alone.
+  Value createPad(Value operand, Value paddingValue, stablehlo::PadOp op,
+                  ConversionPatternRewriter &rewriter) const {
+    return stablehlo::PadOp::create(
+        rewriter, op.getLoc(), operand, paddingValue,
+        withPairEntry(op.getEdgePaddingLow(), 0, concatDimension),
+        withPairEntry(op.getEdgePaddingHigh(), 0, concatDimension),
+        withPairEntry(op.getInteriorPadding(), 0, concatDimension));
+  }
+
+  /// Pads the packed tensor once when the padding value is a constant whose
+  /// two parts are equal, such as zero, and each part separately otherwise,
+  /// since a pad takes a single scalar.
+  LogicalResult
+  matchAndRewrite(stablehlo::PadOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto scalarType = RankedTensorType::get(
+        {}, cast<ComplexType>(op.getType().getElementType()).getElementType());
+
+    DenseElementsAttr padding;
+    if (matchPattern(op.getPaddingValue(), m_Constant(&padding))) {
+      auto value = padding.getSplatValue<Complex<APFloat>>();
+      if (value.real().bitwiseIsEqual(value.imag())) {
+        Value scalar = stablehlo::ReshapeOp::create(
+            rewriter, loc, scalarType,
+            extractLimb(adaptor.getPaddingValue(), 0, rewriter, loc,
+                        concatDimension));
+        rewriter.replaceOp(
+            op, createPad(adaptor.getOperand(), scalar, op, rewriter));
+        return success();
+      }
+    }
+
+    SmallVector<Value> paddedParts;
+    for (int part : {0, 1}) {
+      Value operandPart = extractLimb(adaptor.getOperand(), part, rewriter, loc,
+                                      concatDimension);
+      Value paddingPart = stablehlo::ReshapeOp::create(
+          rewriter, loc, scalarType,
+          extractLimb(adaptor.getPaddingValue(), part, rewriter, loc,
+                      concatDimension));
+      paddedParts.push_back(createPad(operandPart, paddingPart, op, rewriter));
+    }
+    rewriter.replaceOp(op,
+                       packLimbs(paddedParts, rewriter, loc, concatDimension));
+    return success();
+  }
+};
+
+struct ConstantOpConversion
+    : public OpConversionPattern<stablehlo::ConstantOp> {
+  StringRef concatDimension;
+
+  ConstantOpConversion(TypeConverter &typeConverter, MLIRContext *context,
+                       StringRef concatDimension)
+      : OpConversionPattern<stablehlo::ConstantOp>(typeConverter, context),
+        concatDimension(concatDimension) {}
+
+  /// A splat with equal parts stays a splat, and one of rank 1 or more with
+  /// unequal parts becomes a broadcast of its two parts, so that large
+  /// constants are not expanded element by element.
+  LogicalResult
+  matchAndRewrite(stablehlo::ConstantOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto value = cast<DenseElementsAttr>(op.getValue());
+    auto outType =
+        cast<RankedTensorType>(getTypeConverter()->convertType(op.getType()));
+    bool isFirst = concatDimension == "first";
+
+    if (value.isSplat()) {
+      auto splat = value.getSplatValue<Complex<APFloat>>();
+      if (splat.real().bitwiseIsEqual(splat.imag())) {
+        rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
+            op, DenseElementsAttr::get(outType, splat.real()));
+        return success();
+      }
+      if (op.getType().getRank() > 0) {
+        auto pairType = RankedTensorType::get({2}, outType.getElementType());
+        Value pair = stablehlo::ConstantOp::create(
+            rewriter, op.getLoc(),
+            DenseElementsAttr::get(pairType, {splat.real(), splat.imag()}));
+        int64_t pairDimension = isFirst ? 0 : outType.getRank() - 1;
+        rewriter.replaceOpWithNewOp<stablehlo::BroadcastInDimOp>(
+            op, outType, pair, rewriter.getDenseI64ArrayAttr({pairDimension}));
+        return success();
+      }
+    }
+
+    // Row-major order of the packed shape: each element's two parts side by
+    // side when the pair dimension is last, all real parts then all imaginary
+    // parts when it is first.
+    auto elements = llvm::to_vector(value.getValues<Complex<APFloat>>());
+    SmallVector<APFloat> parts;
+    parts.reserve(2 * elements.size());
+    if (isFirst) {
+      for (const auto &element : elements)
+        parts.push_back(element.real());
+      for (const auto &element : elements)
+        parts.push_back(element.imag());
+    } else {
+      for (const auto &element : elements) {
+        parts.push_back(element.real());
+        parts.push_back(element.imag());
+      }
+    }
+    rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
+        op, DenseElementsAttr::get(outType, parts));
+    return success();
+  }
+};
+
+struct DynamicSliceOpConversion
+    : public OpConversionPattern<stablehlo::DynamicSliceOp> {
+  StringRef concatDimension;
+
+  DynamicSliceOpConversion(TypeConverter &typeConverter, MLIRContext *context,
+                           StringRef concatDimension)
+      : OpConversionPattern<stablehlo::DynamicSliceOp>(typeConverter, context),
+        concatDimension(concatDimension) {}
+
+  /// Takes both parts: index 0 and size 2 along the pair dimension.
+  LogicalResult
+  matchAndRewrite(stablehlo::DynamicSliceOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    SmallVector<Value> startIndices =
+        llvm::to_vector(adaptor.getStartIndices());
+    Type indexType = startIndices.empty()
+                         ? RankedTensorType::get({}, rewriter.getI64Type())
+                         : startIndices.front().getType();
+    Value zero = stablehlo::ConstantOp::create(
+        rewriter, op.getLoc(),
+        cast<ElementsAttr>(rewriter.getZeroAttr(indexType)));
+    if (concatDimension == "first")
+      startIndices.insert(startIndices.begin(), zero);
+    else
+      startIndices.push_back(zero);
+
+    auto outType =
+        cast<RankedTensorType>(getTypeConverter()->convertType(op.getType()));
+    rewriter.replaceOpWithNewOp<stablehlo::DynamicSliceOp>(
+        op, outType, adaptor.getOperand(), startIndices,
+        rewriter.getDenseI64ArrayAttr(
+            withPairEntry(op.getSliceSizes(), 2, concatDimension)));
+    return success();
+  }
+};
+
+struct ConjOpConversion : public OpConversionPattern<chlo::ConjOp> {
+  StringRef concatDimension;
+
+  ConjOpConversion(TypeConverter &typeConverter, MLIRContext *context,
+                   StringRef concatDimension)
+      : OpConversionPattern<chlo::ConjOp>(typeConverter, context),
+        concatDimension(concatDimension) {}
+
+  LogicalResult
+  matchAndRewrite(chlo::ConjOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Value operand = adaptor.getOperand();
+
+    Value real = extractLimb(operand, 0, rewriter, loc, concatDimension);
+    Value imag = extractLimb(operand, 1, rewriter, loc, concatDimension);
+    Value negatedImag = stablehlo::NegOp::create(rewriter, loc, imag);
+
+    Value packed = packLimbs(real, negatedImag, rewriter, loc, concatDimension);
+    rewriter.replaceOp(op, packed);
+    return success();
+  }
+};
+
 struct LowerComplexOperationsPass
     : public enzyme::impl::LowerComplexOperationsPassBase<
           LowerComplexOperationsPass> {
@@ -519,14 +825,13 @@ struct LowerComplexOperationsPass
             return true;
         }
       }
-      if (auto complexOp = dyn_cast<stablehlo::ComplexOp>(op)) {
-        for (auto result : complexOp->getResults()) {
-          for (auto &use : result.getUses()) {
-            if (isa<func::ReturnOp>(use.getOwner()))
-              return true;
-          }
-        }
-      }
+      // A `complex` that also feeds a converted op converts too; the return
+      // reconnection then rebuilds the complex value from its parts.
+      if (isa<stablehlo::ComplexOp>(op) && !op->use_empty() &&
+          llvm::all_of(op->getUsers(), [](Operation *user) {
+            return isa<func::ReturnOp>(user);
+          }))
+        return true;
 
       return false;
     };
@@ -540,6 +845,27 @@ struct LowerComplexOperationsPass
     target.addDynamicallyLegalOp<stablehlo::ComplexOp>(isLegalOp);
     target.addDynamicallyLegalOp<stablehlo::SliceOp>(isLegalOp);
     target.addDynamicallyLegalOp<stablehlo::TransposeOp>(isLegalOp);
+    target.addDynamicallyLegalOp<
+        stablehlo::BroadcastInDimOp, stablehlo::PadOp, stablehlo::ReshapeOp,
+        stablehlo::DynamicSliceOp, stablehlo::ConcatenateOp, chlo::ConjOp>(
+        isLegalOp);
+    // The forms below have no conversion and stay complex, like ops without a
+    // pattern:
+    // - a constant whose value is not a `DenseElementsAttr`, such as
+    //   `dense_resource`;
+    // - with the pair dimension first, a collective mixing complex and real
+    //   operands, since its one dimension index cannot move past a pair
+    //   dimension only some operands have.
+    target.addDynamicallyLegalOp<stablehlo::ConstantOp>(
+        [&](stablehlo::ConstantOp constant) {
+          return isLegalOp(constant) ||
+                 !isa<DenseElementsAttr>(constant.getValue());
+        });
+    target.addDynamicallyLegalOp<stablehlo::AllGatherOp, stablehlo::AllToAllOp>(
+        [&](Operation *collective) {
+          return isLegalOp(collective) || (concatDimension == "first" &&
+                                           mixesComplexAndReal(collective));
+        });
 
     RewritePatternSet patterns(context);
     patterns.add<RealOpConversion>(typeConverter, context, concatDimension);
@@ -552,6 +878,13 @@ struct LowerComplexOperationsPass
     patterns.add<SliceOpConversion>(typeConverter, context, concatDimension);
     patterns.add<TransposeOpConversion>(typeConverter, context,
                                         concatDimension);
+    patterns.add<BroadcastInDimOpConversion, PadOpConversion,
+                 ConstantOpConversion, DynamicSliceOpConversion,
+                 ConjOpConversion, GenericOpConversion<stablehlo::ReshapeOp>,
+                 GenericOpConversion<stablehlo::ConcatenateOp>,
+                 GenericOpConversion<stablehlo::AllGatherOp>,
+                 GenericOpConversion<stablehlo::AllToAllOp>>(
+        typeConverter, context, concatDimension);
 
     SmallVector<func::FuncOp> funcsToConvert;
     op->walk([&](func::FuncOp func) { funcsToConvert.push_back(func); });
@@ -585,7 +918,7 @@ struct LowerComplexOperationsPass
 
           Value real = stablehlo::RealOp::create(b, loc, arg);
           Value imag = stablehlo::ImagOp::create(b, loc, arg);
-          Value converted = packLimbs(real, imag, b, loc, concatDimension);
+          Value converted = packParts(real, imag, b, loc, concatDimension);
 
           SmallVector<Operation *> users(arg.getUsers().begin(),
                                          arg.getUsers().end());
@@ -644,6 +977,9 @@ struct LowerComplexOperationsPass
         }
       });
     }
+
+    if (failed(eraseOrRejectComplexCasts(op)))
+      signalPassFailure();
   }
 };
 
