@@ -256,8 +256,8 @@ func.func @swap_mesh_digits(%arg: !distributed.tensor<f32>) -> !distributed.tens
 // CHECK-NEXT: return %[[RESULT]]
 // LOWERED-LABEL: func.func private @main_per_device(
 // LOWERED-SAME: %[[ARG:.*]]: tensor<4x8xf32>) -> tensor<1x8xf32>
-// LOWERED: stablehlo.dynamic_slice
-// LOWERED: stablehlo.dynamic_slice
+// LOWERED: stablehlo.dynamic_slice {{.*}} sizes = [1, 1, 8]
+// LOWERED-NOT: stablehlo.dynamic_slice
 // LOWERED-NOT: {{distributed\.[A-Z]}}
 // LOWERED-NOT: {{axis\.}}
 // PARTS: part collective, element bytes 4
