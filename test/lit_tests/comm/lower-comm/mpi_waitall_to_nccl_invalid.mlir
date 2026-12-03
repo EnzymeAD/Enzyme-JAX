@@ -39,6 +39,7 @@ func.func @dynamic_tags(%a: tensor<4xf64>, %b: tensor<4xf64>, %peer: tensor<i32>
   %rb = comm.mpi.isend %b, %peer, %c1, %comm :
       (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.request
   // expected-error @+1 {{mpi.waitall is not in a form supported by MPI-to-NCCL legalization}}
-  comm.mpi.waitall %ra, %rb : !comm.mpi.request, !comm.mpi.request
+  %synced:2 = comm.mpi.waitall requests = (%ra, %rb), buffers = (%a, %b) :
+      tensor<4xf64>, tensor<4xf64>
   return
 }
