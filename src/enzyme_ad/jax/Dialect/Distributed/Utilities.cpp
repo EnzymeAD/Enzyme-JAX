@@ -258,11 +258,14 @@ replicateFactors(::mlir::sdy::OpShardingRuleAttr rule,
 }
 
 // The dimensions along which `op` moves elements to other positions while
-// keeping the dimension's size:
+// keeping the dimension's size, or picks elements by their position in the
+// whole tensor:
 // - those of a pad with nonzero low, high or interior padding;
 // - those of a dynamic_update_slice where the update is smaller than the
 //   operand;
-// - the rotated dimension of an enzymexla.rotate.
+// - the rotated dimension of an enzymexla.rotate;
+// - dimensionX and dimensionY of an enzymexla.update_without_corners, which
+//   compares positions against its global corner bounds.
 // Empty for every other op.
 static ::llvm::SmallVector<int64_t>
 getDataMovingDimensions(::mlir::Operation *op) {
@@ -282,6 +285,10 @@ getDataMovingDimensions(::mlir::Operation *op) {
         dimensions.push_back(dimension);
   } else if (auto rotate = dyn_cast<::mlir::enzymexla::RotateOp>(op)) {
     dimensions.push_back(rotate.getDimension());
+  } else if (auto corners =
+                 dyn_cast<::mlir::enzymexla::UpdateWithoutCornersOp>(op)) {
+    dimensions.push_back(corners.getDimensionX());
+    dimensions.push_back(corners.getDimensionY());
   }
   return dimensions;
 }
@@ -291,17 +298,19 @@ getDataMovingDimensions(::mlir::Operation *op) {
 //
 // Our readers take pass-through to mean that each device computes its own
 // block with no communication, and the per-device lowering emits the op on
-// local blocks unchanged, so a dimension the op moves data along must not be
-// pass-through. Shardy's rules for pad and dynamic_update_slice already mark
-// these dimensions kPermutation, so for them this only guards against a rule
-// that marks one pass-through. enzymexla.rotate's registered rule marks a
-// factor kPermutation only where a dimension's size changes, so its rotated
-// dimension comes in pass-through, and this makes it need-replication.
+// local blocks unchanged, so a dimension the op moves data along, or reads
+// positions along, must not be pass-through. Shardy's rules for pad and
+// dynamic_update_slice already mark these dimensions kPermutation, so for them
+// this only guards against a rule that marks one pass-through. The registered
+// rules of enzymexla.rotate (a factor is kPermutation only where a dimension's
+// size changes) and enzymexla.update_without_corners (pointwise) bring their
+// dimensions in pass-through, and this makes them need-replication.
 //
 // For every such op the data-moving dimensions index the tensor operands
 // (pad's operand, dynamic_update_slice's operand and update, rotate's
-// operand), and every other operand is a scalar, so a dimension is looked up
-// in each operand of a higher rank.
+// operand, update_without_corners' operand and update), and every other
+// operand is a scalar, so a dimension is looked up in each operand of a
+// higher rank.
 static ::mlir::sdy::OpShardingRuleAttr
 replicateDataMovingFactors(::mlir::Operation *op,
                            ::mlir::sdy::OpShardingRuleAttr rule) {
@@ -503,8 +512,8 @@ getOrSynthesizeOpShardingRule(::mlir::Operation *op) {
   // and every other op with a reduction factor (dot_general's contraction)
   // sums.
   if (auto shardingRule = getBaseShardingRule(op, entry)) {
-    // A pad, dynamic_update_slice or rotate can't run block by block along a
-    // dimension it moves data along.
+    // A pad, dynamic_update_slice, rotate or update_without_corners can't run
+    // block by block along a dimension it moves data or reads positions along.
     shardingRule = replicateDataMovingFactors(op, shardingRule);
     // Nor can a gather or scatter along a dimension it indexes.
     shardingRule = replicateIndexedFactors(op, shardingRule);

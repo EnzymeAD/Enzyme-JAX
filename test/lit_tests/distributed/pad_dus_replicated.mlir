@@ -4,8 +4,10 @@
 
 // A same-size pad with nonzero padding, a dynamic_update_slice whose update
 // is smaller than its operand, and an enzymexla.rotate move elements between
-// blocks along those dimensions. Those dimensions are unshardable, so whatever
-// plan the search picks, the per-device op runs on the whole dimension.
+// blocks along those dimensions; an enzymexla.update_without_corners
+// selects elements by their position in the whole tensor. Those dimensions
+// are unshardable, so whatever plan the search picks, the per-device op runs
+// on the whole dimension.
 
 // The pad's result is unshardable along the shifted dimension. Its operand is
 // cut off by the local edge break and stays shardable.
@@ -90,5 +92,44 @@ module @rotate_shift {
     %a = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0] : (tensor<64x64xf32>, tensor<64x64xf32>) -> tensor<64x64xf32>
     %r = "enzymexla.rotate"(%a) <{amount = 1 : i32, dimension = 0 : i32}> : (tensor<64x64xf32>) -> tensor<64x64xf32>
     return %r : tensor<64x64xf32>
+  }
+}
+
+// -----
+
+// An update_without_corners' Shardy rule makes every dimension pass-through;
+// dimensionX and dimensionY are made local.
+// SIG: remark: grammar sdy.enzymexla.update_without_corners axes {{.*}} signature [local, local]{{$}}
+
+// The per-device update_without_corners compares positions in the whole
+// tensor against its corner bounds.
+// LOWER-LABEL: module @update_without_corners_local
+// LOWER-NOT: enzymexla.update_without_corners
+// LOWER: "enzymexla.update_without_corners"({{.*}} : (tensor<64x64xf32>, tensor<64x64xf32>) -> tensor<64x64xf32>
+// LOWER-NOT: enzymexla.update_without_corners
+module @update_without_corners_local {
+  func.func public @main(%x: tensor<64x64xf32>, %w: tensor<64x64xf32>, %u: tensor<64x64xf32>) -> tensor<64x64xf32> {
+    %a = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0] : (tensor<64x64xf32>, tensor<64x64xf32>) -> tensor<64x64xf32>
+    %r = "enzymexla.update_without_corners"(%a, %u) <{dimensionX = 0 : i64, x1 = 1 : i64, x2 = 10 : i64, dimensionY = 1 : i64, y1 = 1 : i64, y2 = 10 : i64}> : (tensor<64x64xf32>, tensor<64x64xf32>) -> tensor<64x64xf32>
+    return %r : tensor<64x64xf32>
+  }
+}
+
+// -----
+
+// An update_without_corners' dimension other than dimensionX and dimensionY
+// stays parallel.
+// SIG: remark: grammar sdy.enzymexla.update_without_corners axes {{.*}} signature [parallel, local, local]{{$}}
+
+// The per-device update_without_corners sees dimensionX and dimensionY whole.
+// LOWER-LABEL: module @update_without_corners_batch_parallel
+// LOWER-NOT: enzymexla.update_without_corners
+// LOWER: "enzymexla.update_without_corners"({{.*}} : (tensor<{{[0-9]+}}x64x64xf32>, tensor<{{[0-9]+}}x64x64xf32>) -> tensor<{{[0-9]+}}x64x64xf32>
+// LOWER-NOT: enzymexla.update_without_corners
+module @update_without_corners_batch_parallel {
+  func.func public @main(%x: tensor<8x64x64xf32>, %u: tensor<8x64x64xf32>) -> tensor<8x64x64xf32> {
+    %a = stablehlo.add %x, %u : tensor<8x64x64xf32>
+    %r = "enzymexla.update_without_corners"(%a, %u) <{dimensionX = 1 : i64, x1 = 1 : i64, x2 = 10 : i64, dimensionY = 2 : i64, y1 = 1 : i64, y2 = 10 : i64}> : (tensor<8x64x64xf32>, tensor<8x64x64xf32>) -> tensor<8x64x64xf32>
+    return %r : tensor<8x64x64xf32>
   }
 }
