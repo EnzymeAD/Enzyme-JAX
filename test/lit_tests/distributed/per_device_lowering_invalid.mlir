@@ -851,31 +851,59 @@ module @negative_kernel_result_layout_differs_from_cast {
 
 // -----
 
-// A base-case reshape whose result declares an unreduced axis is rejected.
-module @negative_base_case_with_unreduced_axes {
+// A term kernel whose term carries a partial value through is rejected: its
+// direct lowering doesn't model partial values. (A kernel's arguments can't be
+// unreduced, so only the term's own declaration names the partial input.)
+module @negative_term_kernel_with_unreduced_axes {
   func.func @main() {
     return
   }
-  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<8, 1>]
-  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<8, 1>
-  %f8 = axis.factor %p0 : !distributed.physical_comm_axis<8, 1> <8, 1>
-  %local_axis_a = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
-  %local_a = axis.factor %local_axis_a : !distributed.device_local_axis<2> <2, 1>
-  %local_axis_b = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
-  %local_b = axis.factor %local_axis_b : !distributed.device_local_axis<2> <2, 1>
-  %slot_a = axis.product (%local_a : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
-  %slot_b = axis.product (%local_b : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
-  %slot_held = axis.product (%f8 : !axis.axis_factor<!distributed.physical_comm_axis<8, 1>, 8, 1>)
-  %group_all = axis.product (%local_a : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %local_b : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f8 : !axis.axis_factor<!distributed.physical_comm_axis<8, 1>, 8, 1>)
-  %g_in = stablehlo.constant dense<1.0> : tensor<32xf32>
-  %in = distributed.CastGlobalToLocal %g_in axes (%group_all : !axis.factor_group<32>) : tensor<32xf32> -> tensor<1xf32>
-  %r = distributed.DistributedKernel (%in : tensor<1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>
-    -> (tensor<1x1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1], []] : unreduced_axes = [2]>]>
-    axes (%slot_a : !axis.factor_group<2>, %slot_b : !axis.factor_group<2>, %slot_held : !axis.factor_group<8>) {
-  ^bb0(%arg0: tensor<32xf32>):
-    // expected-error@below {{this operator is lowered by its base case, which doesn't carry unreduced axes}}
-    %r0 = stablehlo.reshape %arg0 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1], []] : unreduced_axes = [2]>]>} : (tensor<32xf32>) -> tensor<2x2x8xf32>
-    distributed.DistributedYield (%r0 : tensor<2x2x8xf32>)
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]
+  %p0:2 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>
+  %f0 = axis.factor %p0#0 : !distributed.physical_comm_axis<2, 2> <2, 1>
+  %batch = axis.product (%f0 : !axis.axis_factor<!distributed.physical_comm_axis<2, 2>, 2, 1>)
+  %fr = axis.factor %p0#1 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %partial = axis.product (%fr : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %l1 = distributed.DeviceLocalAxis 8 : <8>
+  %f1 = axis.factor %l1 : !distributed.device_local_axis<8><8, 1>
+  %in = axis.product (%f1 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %l2 = distributed.DeviceLocalAxis 8 : <8>
+  %f2 = axis.factor %l2 : !distributed.device_local_axis<8><8, 1>
+  %out = axis.product (%f2 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  %global = stablehlo.constant dense<(1.0, 0.0)> : tensor<8x2xcomplex<f32>>
+  %x = distributed.CastGlobalToLocal %global axes (%in : !axis.factor_group<8>, %batch : !axis.factor_group<2>) : tensor<8x2xcomplex<f32>> -> tensor<1x1xcomplex<f32>>
+  %r = distributed.DistributedKernel (%x : tensor<1x1xcomplex<f32>>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1], [0]] : unreduced_axes = []>]>
+    -> (tensor<1x1xcomplex<f32>>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[2], [0]] : unreduced_axes = [3]>]>
+    axes (%batch : !axis.factor_group<2>, %in : !axis.factor_group<8>, %out : !axis.factor_group<8>, %partial : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<8x2xcomplex<f32>>):
+    // expected-error@below {{this operator is lowered in a term kernel, which doesn't carry unreduced axes}}
+    %t = distributed.Term "dft"(%arg0) roles <([i, k])->([j, k]) {i=8, j=8, k=2}> {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1], [0]] : unreduced_axes = [3]>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[2], [0]] : unreduced_axes = [3]>]>} : (tensor<8x2xcomplex<f32>>) -> tensor<8x2xcomplex<f32>>
+    distributed.DistributedYield (%t : tensor<8x2xcomplex<f32>>)
+  }
+}
+
+// -----
+
+// A base case can carry a partial value through but not create one: a
+// non-splat constant whose result is unreduced over an axis would need a
+// leader mask, which its base case doesn't build.
+module @negative_base_case_creates_unreduced_axes {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>]
+  %p0:2 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>
+  %fm = axis.factor %p0#0 : !distributed.physical_comm_axis<2, 4> <2, 1>
+  %fk = axis.factor %p0#1 : !distributed.physical_comm_axis<4, 1> <4, 1>
+  %slot_m = axis.product (%fm : !axis.axis_factor<!distributed.physical_comm_axis<2, 4>, 2, 1>)
+  %slot_k = axis.product (%fk : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 4, 1>)
+  %r = distributed.DistributedKernel () #distributed.indexed_tensor_sharding_per_value<[]>
+    -> (tensor<1x4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], []] : unreduced_axes = [1]>]>
+    axes (%slot_m : !axis.factor_group<2>, %slot_k : !axis.factor_group<4>) {
+  ^bb0:
+    // expected-error@below {{this operator is lowered by its base case, which can carry a partial value through but can't create one: a result is unreduced over axis 1, which no operand is}}
+    %c = stablehlo.constant {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], []] : unreduced_axes = [1]>]>} dense<[[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]> : tensor<2x4xf32>
+    distributed.DistributedYield (%c : tensor<2x4xf32>)
   }
 }
 

@@ -575,26 +575,43 @@ FailureOr<TermAssignment> readAdmittedAssignment(Operation *op,
   return assignment;
 }
 
+// The slots that `op`'s sharding attribute `name` declares unreduced, tensor
+// by tensor. readAdmittedAssignment has checked that the attribute is present.
+SmallVector<int64_t> getUnreducedSlots(Operation *op, StringRef name) {
+  SmallVector<int64_t> slots;
+  for (IndexedTensorShardingAttr sharding :
+       op->getAttrOfType<IndexedTensorShardingPerValueAttr>(name)
+           .getShardings())
+    llvm::append_range(slots, sharding.getUnreducedAxes().asArrayRef());
+  return slots;
+}
+
 // Records `op` as lowered by `entry`, at the assignment its shardings declare.
 // Reports an error and returns false if the entry doesn't admit the
-// assignment, or the op declares unreduced axes, which the manual computation
-// around the base case can't carry.
+// assignment, or a result declares an unreduced axis that no operand does.
+//
+// Outside a term kernel, the manual computation around the base case declares
+// the op's unreduced axes (wrapInManualComputation), so a base case may carry a
+// partial value through to its consumers, as an op Shardy lowers does. Like
+// Shardy, the lowering trusts these declarations: carrying a partial through is
+// right only for an op linear in that operand. A base case can't create a
+// partial, though: that needs every device but one along the axis to hold
+// zero, a leader mask that the base cases' `lower` doesn't build.
 bool recordRewritten(Operation *op, const GrammarKindEntry *entry,
                      KernelPlan &plan) {
-  // A missing attribute is reported by readAdmittedAssignment below.
-  for (StringRef name : {kArgumentShardings, kOutputShardings})
-    if (auto shardings =
-            op->getAttrOfType<IndexedTensorShardingPerValueAttr>(name))
-      for (IndexedTensorShardingAttr sharding : shardings.getShardings())
-        if (!sharding.getUnreducedAxes().empty()) {
-          op->emitError() << "this operator is lowered by its base case, "
-                             "which doesn't carry unreduced axes";
-          return false;
-        }
   FailureOr<TermAssignment> assignment =
       readAdmittedAssignment(op, entry, plan);
   if (failed(assignment))
     return false;
+  SmallVector<int64_t> carried = getUnreducedSlots(op, kArgumentShardings);
+  for (int64_t slot : getUnreducedSlots(op, kOutputShardings))
+    if (!llvm::is_contained(carried, slot)) {
+      op->emitError() << "this operator is lowered by its base case, which "
+                         "can carry a partial value through but can't create "
+                         "one: a result is unreduced over axis "
+                      << slot << ", which no operand is";
+      return false;
+    }
   plan.rewritten.push_back({op, entry, std::move(*assignment)});
   return true;
 }
@@ -691,9 +708,9 @@ namespace {
 // Records one body op of a term kernel at its assignment: the term with its
 // kind's base case, a reshape with the reshape entry, a transpose with none.
 // Reports an error and returns false where the op's tiles don't line up with
-// its producer's, or its base case doesn't admit its assignment. A strided
-// transpose must be relabel-invariant, so that transposing a device's tile
-// gives its tile of the result.
+// its producer's, its base case doesn't admit its assignment, or it declares
+// unreduced axes. A strided transpose must be relabel-invariant, so that
+// transposing a device's tile gives its tile of the result.
 bool readTermKernelOp(Operation *op, KernelPlan &plan,
                       DeclarationCache &cache) {
   const OpShardings &shardings = cache.get(op);
@@ -706,7 +723,19 @@ bool readTermKernelOp(Operation *op, KernelPlan &plan,
     entry = getGrammarRegistry(op->getContext()).lookupLoweringOnlyEntry(op);
   else if (shardings.isStrided() && !checkRelabelInvariant(op, shardings))
     return false;
-  return recordRewritten(op, entry, plan);
+  if (!recordRewritten(op, entry, plan))
+    return false;
+  // Term kernels refuse partial values. Their direct lowering and its pricing
+  // read only the assignment, in which a digit a tensor is partial over looks
+  // the same as one it is replicated over, and nothing checks that the term's
+  // pieces, cut at its collectives, stay right on partial inputs.
+  if (!getUnreducedSlots(op, kArgumentShardings).empty() ||
+      !getUnreducedSlots(op, kOutputShardings).empty()) {
+    op->emitError() << "this operator is lowered in a term kernel, which "
+                       "doesn't carry unreduced axes";
+    return false;
+  }
+  return true;
 }
 
 // Reads a kernel's assignment and classifies its body ops. Reports an error and

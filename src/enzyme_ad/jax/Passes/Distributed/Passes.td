@@ -637,7 +637,10 @@ def PerDeviceLoweringPass
       digit, or an op with no sharding rule;
     - a base-case op (a strided one, a non-splat constant or reshape that holds
       a mesh digit, or an iota held along its own dimension) that is nested in
-      a region or declares unreduced axes; a contiguous reshape may be nested;
+      a region (a contiguous reshape may be), or whose result declares an
+      unreduced axis that no operand declares: a base case carries a partial
+      value through but doesn't create one;
+    - an op of a term kernel that declares unreduced axes;
     - a value declared differently, with either declaration strided, by its
       producer and its consumer (a body op, the kernel's results, or a cast,
       anchor, call or kernel across the kernel's boundary);
