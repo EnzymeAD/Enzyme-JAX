@@ -653,15 +653,27 @@ kernelChunkRejection(const KernelReading &reading,
       continue;
 
     // An op with a lowering-only base case (an iota, a non-splat constant, a
-    // reshape, a dynamic_slice) builds what it reads of its position from the
-    // decoded coordinates, so wherever that base case lowers it, the chunk
-    // digit is as good as any held digit, whatever the op's Shardy rule says,
-    // provided the base case admits the chunk's placement.
+    // reshape, a dynamic_slice, a gather) builds what it reads of its position
+    // from the decoded coordinates. Wherever that base case lowers it (the
+    // choice selectBaseCase makes), the chunk digit is as good as any held
+    // digit, whatever the op's Shardy rule says, provided:
+    // - the base case admits the chunk's placement;
+    // - some result keeps the chunk, since a chunk can't sum the partial
+    //   results of an op that reduces over it.
+    // The op holds the chunk digit, a mesh digit of the chunk copy, so
+    // selectBaseCase's holdsDigit gate passes.
     if (const GrammarKindEntry *base = registry.lookupLoweringOnlyEntry(&op);
-        base && (!base->needsBaseCase ||
-                 base->needsBaseCase(&op, heldDimensions(chunked->outputs)))) {
+        base &&
+        (!base->needsBaseCase || hasPartialResults(&op, onChunkAxis.slots) ||
+         base->needsBaseCase(&op, heldDimensions(chunked->outputs)))) {
       if (base->admits && !base->admits(&op, *chunked))
         return "`" + name + "`: its base case doesn't admit the chunk";
+      auto carries = [](const std::optional<DigitPlace> &place) {
+        return place.has_value();
+      };
+      if (llvm::any_of(chunk.inputs, carries) &&
+          llvm::none_of(chunk.outputs, carries))
+        return "`" + name + "` keeps the chunk on no result";
       continue;
     }
 

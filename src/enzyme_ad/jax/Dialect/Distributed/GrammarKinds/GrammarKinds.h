@@ -84,6 +84,12 @@ void registerIotaKind(GrammarRegistry &registry);
 // sizes.
 void registerDynamicSliceKind(GrammarRegistry &registry);
 
+// Registers the per-device base case of `stablehlo.gather` (Gather.cpp), which
+// lowers a gather that reduces over the mesh digits holding a collapsed
+// dimension: it reads each index's owning device from the layout, where
+// Shardy's lowering assumes a contiguous one on a mesh numbered row-major.
+void registerGatherKind(GrammarRegistry &registry);
+
 // Registers the per-device base case of the batched custom calls that
 // isBatchedCustomCall recognizes (Solver.h). It also makes their non-batch
 // dimensions need-replication (GrammarKindEntry::wholeFactors), since each

@@ -81,6 +81,19 @@ bool isInterleaved(const SlotFactors &factors);
 // physical factor of extent above 1.
 bool holdsDigit(const SlotFactors &factors);
 
+// The slots that `op`, a body op of a kernel with slots `slots`, reduces over
+// a mesh digit of: slots holding a mesh digit that some operand dimension
+// lists and no result dimension lists. This is how the search leaves a held
+// reduction (Shardy's computeReductionAxes reads it the same way). A missing
+// sharding attribute counts as listing nothing.
+SmallVector<int64_t> getReducedSlots(Operation *op,
+                                     ArrayRef<SlotFactors> slots);
+
+// Whether the results of `op`, a body op of a kernel with slots `slots`, are
+// partial: a result declares an unreduced axis, or the op reduces over a slot
+// (getReducedSlots).
+bool hasPartialResults(Operation *op, ArrayRef<SlotFactors> slots);
+
 // Re-lays out a global tensor between its declared view and its physical-major
 // view, in which each dimension lists its physical factors before its
 // device-local ones, each group keeping its relative order. `toPhysicalMajor`

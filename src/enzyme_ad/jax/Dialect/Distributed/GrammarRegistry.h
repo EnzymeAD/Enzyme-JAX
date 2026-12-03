@@ -637,6 +637,13 @@ struct GrammarKindEntry {
   // Ops that don't need it are left to Shardy.
   std::function<bool(Operation *op, ArrayRef<int64_t> heldDimensions)>
       needsBaseCase;
+  // For a lowering-only entry: whether `lower` builds partial results itself
+  // when its op reduces over a mesh digit an operand holds, giving each element
+  // one contributing device (by a mask or an identity fill), so that the
+  // edge's reduction counts it once. The op's results may then declare
+  // unreduced axes that it reduces over a mesh digit of (getReducedSlots)
+  // rather than carries.
+  bool createsPartials = false;
   // For a lowering-only entry: whether `lower` reads no device coordinates.
   // Then, on a contiguous assignment the entry admits, Shardy's retype emits
   // the same code as `lower`, so the op may sit nested in a region of its
@@ -720,6 +727,30 @@ void appendIndexParts(MLIRContext *context, const TensorAssignment &tensor,
                       RankedTensorType indexType,
                       function_ref<int64_t(DigitPlace)> weightOf,
                       SmallVectorImpl<Part> &parts);
+
+// Where elements at given positions along one dimension of a tensor sit on
+// this device (see buildOwnedPosition).
+struct OwnedPosition {
+  // i1, of the positions' shape: whether this device's tile holds the element,
+  // its coordinate matching on every mesh digit that holds a digit of the
+  // dimension.
+  Value owned;
+  // Of the positions' type: the element's position along the dimension in the
+  // device's tile. Where `owned` is false, it is the position the owning
+  // device reads, so it is in range on every device.
+  Value local;
+};
+
+// The inverse of buildIndexFromDigits along one dimension: splits `global`, an
+// integer tensor of positions along `dimension` of `tensor`, each in
+// [0, dimension size), into its digits, compares the held ones with the
+// device's coordinates and recomposes the local ones. Works on any layout,
+// strided ones included. The arithmetic is in `global`'s element type, which
+// must hold the dimension's size. `tensor` must keep the dimension's local
+// digits in natural order, as an op's assignment read from IR does.
+OwnedPosition buildOwnedPosition(LoweringContext &context,
+                                 const TensorAssignment &tensor,
+                                 int64_t dimension, Value global);
 
 // Runs `entry`'s kind-specific `verify`, which must be set, on `term`.
 LogicalResult verifyGrammarKind(GrammarTermOp term,

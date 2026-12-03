@@ -588,15 +588,18 @@ SmallVector<int64_t> getUnreducedSlots(Operation *op, StringRef name) {
 
 // Records `op` as lowered by `entry`, at the assignment its shardings declare.
 // Reports an error and returns false if the entry doesn't admit the
-// assignment, or a result declares an unreduced axis that no operand does.
+// assignment, or a result declares an unreduced axis that no operand declares
+// (or, for an entry that creates partials, that the op doesn't reduce over).
 //
 // Outside a term kernel, the manual computation around the base case declares
 // the op's unreduced axes (wrapInManualComputation), so a base case may carry a
 // partial value through to its consumers, as an op Shardy lowers does. Like
 // Shardy, the lowering trusts these declarations: carrying a partial through is
-// right only for an op linear in that operand. A base case can't create a
-// partial, though: that needs every device but one along the axis to hold
-// zero, a leader mask that the base cases' `lower` doesn't build.
+// right only for an op linear in that operand. Most base cases can't create a
+// partial: that needs every device but one along the axis to contribute zero,
+// a mask their `lower` doesn't build. An entry with createsPartials builds it
+// for the axes it reduces over a mesh digit of (getReducedSlots); a
+// device-local digit has no other device to sum with.
 bool recordRewritten(Operation *op, const GrammarKindEntry *entry,
                      KernelPlan &plan) {
   FailureOr<TermAssignment> assignment =
@@ -604,12 +607,23 @@ bool recordRewritten(Operation *op, const GrammarKindEntry *entry,
   if (failed(assignment))
     return false;
   SmallVector<int64_t> carried = getUnreducedSlots(op, kArgumentShardings);
+  if (entry && entry->createsPartials)
+    llvm::append_range(carried, getReducedSlots(op, plan.reading.slots));
   for (int64_t slot : getUnreducedSlots(op, kOutputShardings))
     if (!llvm::is_contained(carried, slot)) {
-      op->emitError() << "this operator is lowered by its base case, which "
-                         "can carry a partial value through but can't create "
-                         "one: a result is unreduced over axis "
-                      << slot << ", which no operand is";
+      if (entry && entry->createsPartials)
+        op->emitError() << "this operator is lowered by its base case, which "
+                           "creates a partial value only over the axes it "
+                           "reduces over on the mesh: a result is unreduced "
+                           "over axis "
+                        << slot
+                        << ", which it doesn't reduce over on the mesh and no "
+                           "operand carries";
+      else
+        op->emitError() << "this operator is lowered by its base case, which "
+                           "can carry a partial value through but can't "
+                           "create one: a result is unreduced over axis "
+                        << slot << ", which no operand is";
       return false;
     }
   plan.rewritten.push_back({op, entry, std::move(*assignment)});
@@ -633,21 +647,25 @@ SmallVector<int64_t> getHeldResultDimensions(const OpShardings &shardings) {
 // lowers it:
 // - An ordinary registered kind (dft) lowers its op when it is strided or
 //   directly in the kernel's body.
-// - A lowering-only entry (reshape, non-splat constant, iota, dynamic_slice)
-//   lowers an op that holds a mesh digit, unless the entry says Shardy lowers
-//   its held dimensions correctly on any mesh. Shardy's own lowering of these
-//   ops checks no alignment (reshape), is right only on meshes numbered
-//   row-major (constant, iota), or keeps the global slice sizes
-//   (dynamic_slice).
-const GrammarKindEntry *
-selectBaseCase(Operation *op, const OpShardings &shardings, bool topLevel) {
+// - A lowering-only entry (reshape, non-splat constant, iota, dynamic_slice,
+//   gather) lowers an op that holds a mesh digit and either has partial results
+//   (hasPartialResults) or holds dimensions that the entry says Shardy doesn't
+//   lower correctly on every mesh. Shardy's own lowering of these ops checks no
+//   alignment (reshape), is right only on meshes numbered row-major (constant,
+//   iota, and the mask of a gather reducing over a held dimension), or keeps
+//   the global slice sizes (dynamic_slice). ChunkClasses' kernelChunkRejection
+//   makes the same choice, so that pricing a chunk matches its lowering.
+const GrammarKindEntry *selectBaseCase(Operation *op,
+                                       const OpShardings &shardings,
+                                       const KernelReading &reading,
+                                       bool topLevel) {
   if (const GrammarKindEntry *registered = getRegisteredBaseCase(op))
     return shardings.isStrided() || topLevel ? registered : nullptr;
   const GrammarKindEntry *entry =
       getGrammarRegistry(op->getContext()).lookupLoweringOnlyEntry(op);
   if (!entry || !shardings.holdsDigit())
     return nullptr;
-  if (!entry->needsBaseCase ||
+  if (!entry->needsBaseCase || hasPartialResults(op, reading.slots) ||
       entry->needsBaseCase(op, getHeldResultDimensions(shardings)))
     return entry;
   return nullptr;
@@ -672,9 +690,9 @@ bool readBodyOp(Operation *op, KernelPlan &plan, DeclarationCache &cache) {
 
   // A program-form term's Shardy rule serves propagation only, not lowering,
   // so its base case lowers it wherever it sits.
-  const GrammarKindEntry *entry = isa<TermOp>(op)
-                                      ? getRegisteredBaseCase(op)
-                                      : selectBaseCase(op, shardings, topLevel);
+  const GrammarKindEntry *entry =
+      isa<TermOp>(op) ? getRegisteredBaseCase(op)
+                      : selectBaseCase(op, shardings, plan.reading, topLevel);
   if (!entry)
     return !strided || checkRelabelInvariant(op, shardings);
   if (!topLevel && entry->retypeOnContiguous &&
