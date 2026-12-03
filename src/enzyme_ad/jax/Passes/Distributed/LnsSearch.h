@@ -670,7 +670,7 @@ public:
         const PartsCheck &partsCheck = {}, const MemoryOptions &memory = {},
         PartKeyFault partKeyFault = PartKeyFault::None,
         const ChunkSearchOptions &chunks = {},
-        RolloutOrder rolloutOrder = RolloutOrder::List);
+        RolloutOrder rolloutOrder = RolloutOrder::Greedy);
 
   // The plan's record: from the memo if the plan was met before (by planId),
   // else bound by `bind` (the start binding), priced part by part and rolled
@@ -1001,7 +1001,7 @@ private:
   // far, which under chunk-refine=credited or check a plan's credited time
   // must beat for it to be refined; kept only in those modes.
   std::optional<std::pair<uint64_t, double>> bestRefined;
-  RolloutOrder rolloutOrder = RolloutOrder::List;
+  RolloutOrder rolloutOrder = RolloutOrder::Greedy;
   ScheduleCounts scheduleCounts;
   // The tile of each step and the bytes the device has for tiles, under the
   // plan last scheduled.
@@ -1289,7 +1289,7 @@ struct LnsOptions {
   PartsCheck partsCheck;
   MemoryOptions memory;
   ChunkSearchOptions chunks;
-  RolloutOrder rolloutOrder = RolloutOrder::List;
+  RolloutOrder rolloutOrder = RolloutOrder::Greedy;
   // Whether the answer's IR takes its schedule's order, whatever the rollout
   // order.
   bool scheduleWinner = true;
