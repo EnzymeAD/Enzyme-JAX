@@ -417,9 +417,11 @@ llvm::json::Object standingToJson(const ConvergenceTrace::Standing &standing,
   return object;
 }
 
-// `lns.best_trace` and `lns.episodes` (ConvergenceTrace).
+// `lns.best_trace` and `lns.episodes` (ConvergenceTrace). The last episode
+// ended at the budget unless the early stop ended it.
 std::pair<llvm::json::Array, llvm::json::Array>
-traceToJson(const ConvergenceTrace &trace, bool accountsMemory) {
+traceToJson(const ConvergenceTrace &trace, bool accountsMemory,
+            bool stoppedEarly) {
   auto optionalCount = [](std::optional<uint64_t> count) {
     return count ? llvm::json::Value(static_cast<int64_t>(*count))
                  : llvm::json::Value(nullptr);
@@ -431,6 +433,7 @@ traceToJson(const ConvergenceTrace &trace, bool accountsMemory) {
     entry["source"] = describeBestSource(change.source);
     entry["gain"] = change.gain ? llvm::json::Value(*change.gain)
                                 : llvm::json::Value(nullptr);
+    entry["significant"] = change.significant;
     entry["moves"] = static_cast<int64_t>(effort.moves);
     entry["rollouts"] = static_cast<int64_t>(effort.rollouts);
     entry["plans"] = static_cast<int64_t>(effort.plans);
@@ -446,10 +449,57 @@ traceToJson(const ConvergenceTrace &trace, bool accountsMemory) {
     llvm::json::Object entry = standingToJson(episode.standing, accountsMemory);
     entry["moves"] = static_cast<int64_t>(episode.moves);
     entry["rollouts"] = static_cast<int64_t>(episode.rollouts);
-    entry["ended_by"] = episode.restarted ? "restart" : "budget";
+    entry["ended_by"] = episode.restarted ? "restart"
+                        : stoppedEarly    ? "early-stop"
+                                          : "budget";
     episodes.push_back(std::move(entry));
   }
   return {std::move(bests), std::move(episodes)};
+}
+
+// `lns.early_stop`: the rules' `mode`, `epsilon`, `restarts`, `min_stall`
+// and `idle_moves` (both resolved) and `factor`, and its `stop`, null unless
+// a rule held: which `rule` (describeEarlyStopRule), the effort then
+// (`moves`, `rollouts`, `restarts`, `cpu_seconds`, `elapsed_seconds`), the
+// `last_rollout`'s moves and restarts, the uid and time of the best then
+// (`best_uid`, `best_time`), and what the search found after
+// (foundAfterStop: `bests_after`, `gain_after`).
+llvm::json::Object earlyStopToJson(const ConvergenceTrace &trace,
+                                   const Settings &settings) {
+  const EarlyStop &rule = settings.earlyStop;
+  llvm::json::Object object{
+      {"mode", describeEarlyStopMode(rule.mode)},
+      {"epsilon", rule.epsilon},
+      {"restarts", static_cast<int64_t>(rule.restarts)},
+      {"min_stall", static_cast<int64_t>(settings.earlyStopMinStall())},
+      {"factor", rule.factor},
+      {"idle_moves", static_cast<int64_t>(settings.earlyStopIdleMoves())},
+      {"stop", nullptr}};
+  if (!trace.stop)
+    return object;
+  const ConvergenceTrace::Effort &effort = trace.stop->effort;
+  const ConvergenceTrace::Standing &best =
+      trace.bests[trace.stop->bests - 1].standing;
+  FoundAfterStop after = foundAfterStop(trace);
+  const ConvergenceTrace::LastRollout &lastRollout = trace.stop->lastRollout;
+  object["stop"] = llvm::json::Object{
+      {"rule", describeEarlyStopRule(trace.stop->rule)},
+      {"moves", static_cast<int64_t>(effort.moves)},
+      {"rollouts", static_cast<int64_t>(effort.rollouts)},
+      {"restarts", static_cast<int64_t>(effort.restarts)},
+      {"cpu_seconds", effort.cpuSeconds},
+      {"elapsed_seconds", effort.elapsedSeconds},
+      {"best_uid", static_cast<int64_t>(best.uid)},
+      {"best_time",
+       best.time ? llvm::json::Value(*best.time) : llvm::json::Value(nullptr)},
+      {"bests_after", static_cast<int64_t>(after.bests)},
+      {"gain_after", after.gain ? llvm::json::Value(*after.gain)
+                                : llvm::json::Value(nullptr)},
+      {"last_rollout",
+       llvm::json::Object{
+           {"moves", static_cast<int64_t>(lastRollout.moves)},
+           {"restarts", static_cast<int64_t>(lastRollout.restarts)}}}};
+  return object;
 }
 
 // Writes <root>/Main/info.json once the search has ended. Under sparse unit
@@ -531,10 +581,13 @@ LogicalResult writeLnsMainInfo(
                           {"total", cpuTotal},
                       }}};
   {
-    auto [bests, episodes] = traceToJson(trace, accountsMemory);
+    bool stoppedEarly =
+        trace.stop && settings.earlyStop.mode == EarlyStopMode::On;
+    auto [bests, episodes] = traceToJson(trace, accountsMemory, stoppedEarly);
     llvm::json::Object &lns = *info.getObject("lns");
     lns["best_trace"] = std::move(bests);
     lns["episodes"] = std::move(episodes);
+    lns["early_stop"] = earlyStopToJson(trace, settings);
   }
   if (sparseStats) {
     llvm::json::Object &lns = *info.getObject("lns");
@@ -783,6 +836,16 @@ std::optional<MemoryRepair> parseMemoryRepair(llvm::StringRef text) {
   return std::nullopt;
 }
 
+std::optional<EarlyStopMode> parseEarlyStopMode(llvm::StringRef text) {
+  if (text == "on")
+    return EarlyStopMode::On;
+  if (text == "off")
+    return EarlyStopMode::Off;
+  if (text == "check")
+    return EarlyStopMode::Check;
+  return std::nullopt;
+}
+
 llvm::StringRef describeBestSource(ConvergenceTrace::Source source) {
   switch (source) {
   case ConvergenceTrace::Source::Start:
@@ -795,6 +858,85 @@ llvm::StringRef describeBestSource(ConvergenceTrace::Source source) {
     return "finish";
   }
   llvm_unreachable("unknown best source");
+}
+
+// The trace's last significant best; the start plan's entry at least.
+static const ConvergenceTrace::BestChange &
+lastSignificant(const ConvergenceTrace &trace) {
+  auto found = llvm::find_if(llvm::reverse(trace.bests),
+                             [](const ConvergenceTrace::BestChange &change) {
+                               return change.significant;
+                             });
+  assert(found != trace.bests.rend() && "the start plan is significant");
+  return *found;
+}
+
+bool isSignificantBest(const ConvergenceTrace &trace,
+                       const ConvergenceTrace::Standing &found,
+                       ConvergenceTrace::Source source, double epsilon) {
+  if (source == ConvergenceTrace::Source::Start)
+    return true;
+  if (source == ConvergenceTrace::Source::Finish)
+    return false;
+  const ConvergenceTrace::Standing &last = lastSignificant(trace).standing;
+  if (!last.time || !found.time || last.overflow != found.overflow)
+    return true;
+  assert(*last.time > 0 && "a later best ranks lower");
+  return (*last.time - *found.time) / *last.time >= epsilon;
+}
+
+bool earlyStopReached(const ConvergenceTrace &trace, unsigned rollouts,
+                      unsigned restarts, const EarlyStop &rule,
+                      uint64_t minStall) {
+  const ConvergenceTrace::Effort &found = lastSignificant(trace).effort;
+  unsigned stall = rollouts - found.rollouts;
+  return stall >= minStall &&
+         static_cast<double>(stall) >= rule.factor * found.rollouts &&
+         restarts - found.restarts >= rule.restarts;
+}
+
+bool idleMovesReached(unsigned moves, unsigned restarts,
+                      const ConvergenceTrace::LastRollout &lastRollout,
+                      const EarlyStop &rule, uint64_t idleMoves) {
+  return moves - lastRollout.moves >= idleMoves &&
+         restarts - lastRollout.restarts >= rule.restarts;
+}
+
+FoundAfterStop foundAfterStop(const ConvergenceTrace &trace) {
+  assert(trace.stop && trace.stop->bests > 0 && "the stop follows the start");
+  llvm::ArrayRef<ConvergenceTrace::BestChange> searched(trace.bests);
+  if (searched.back().source == ConvergenceTrace::Source::Finish)
+    searched = searched.drop_back();
+  FoundAfterStop after;
+  after.bests = searched.size() - trace.stop->bests;
+  const ConvergenceTrace::Standing &atStop =
+      searched[trace.stop->bests - 1].standing;
+  const ConvergenceTrace::Standing &last = searched.back().standing;
+  if (atStop.time && last.time && atStop.overflow == last.overflow)
+    after.gain = (*atStop.time - *last.time) / *atStop.time;
+  return after;
+}
+
+llvm::StringRef describeEarlyStopMode(EarlyStopMode mode) {
+  switch (mode) {
+  case EarlyStopMode::On:
+    return "on";
+  case EarlyStopMode::Off:
+    return "off";
+  case EarlyStopMode::Check:
+    return "check";
+  }
+  llvm_unreachable("unknown early-stop mode");
+}
+
+llvm::StringRef describeEarlyStopRule(EarlyStopRule rule) {
+  switch (rule) {
+  case EarlyStopRule::Stall:
+    return "stall";
+  case EarlyStopRule::IdleMoves:
+    return "idle-moves";
+  }
+  llvm_unreachable("unknown early-stop rule");
 }
 
 bool searchBetter(const Scored &a, const Scored *b) {
@@ -2217,8 +2359,17 @@ FailureOr<const Scored *> SearchCore::run() {
 
   // Moves since the last new best or restart.
   unsigned stale = 0;
+  // Marks the search's last rollout when an evaluation since `rolloutsBefore`
+  // rolled a plan out.
+  auto noteRollout = [&](unsigned rolloutsBefore) {
+    if (counters.rollouts != rolloutsBefore)
+      lastRollout = {counters.moves, counters.restarts};
+  };
   while (counters.rollouts < settings.rollouts &&
          counters.moves < settings.moves) {
+    if (stopsEarly())
+      break;
+    unsigned rolloutsBefore = counters.rollouts;
     ++counters.moves;
     Plan childPlan;
     std::optional<uint64_t> aim;
@@ -2249,6 +2400,7 @@ FailureOr<const Scored *> SearchCore::run() {
     FailureOr<const Scored *> child = screen(childPlan, *current);
     if (failed(child))
       return failure();
+    noteRollout(rolloutsBefore);
     // Read from the account overflows, which every child has whether it was
     // screened, rolled out or found infeasible, so that the stall and fit
     // counters and decisions don't depend on whether the child was screened.
@@ -2293,6 +2445,7 @@ FailureOr<const Scored *> SearchCore::run() {
       FailureOr<Plan> restart = restartPlan();
       if (failed(restart))
         return failure();
+      rolloutsBefore = counters.rollouts;
       FailureOr<const Scored *> fresh = evaluateEntry(*restart);
       if (failed(fresh))
         return failure();
@@ -2303,6 +2456,7 @@ FailureOr<const Scored *> SearchCore::run() {
       noteHeld();
       stale = 0;
       ++counters.restarts;
+      noteRollout(rolloutsBefore);
       if (searchBetter(*current, best)) {
         const Scored *previous = best;
         best = current;
@@ -2364,7 +2518,28 @@ void SearchCore::traceBest(const Scored &found, ConvergenceTrace::Source source,
     gain = (previous->record.rankTime() - found.record.rankTime()) /
            previous->record.rankTime();
   }
-  trace.bests.push_back({standingOf(found), source, gain, effortSoFar()});
+  ConvergenceTrace::Standing standing = standingOf(found);
+  bool significant =
+      isSignificantBest(trace, standing, source, settings.earlyStop.epsilon);
+  trace.bests.push_back({standing, source, gain, significant, effortSoFar()});
+}
+
+bool SearchCore::stopsEarly() {
+  const EarlyStop &rule = settings.earlyStop;
+  if (rule.mode == EarlyStopMode::Off || trace.stop)
+    return false;
+  std::optional<EarlyStopRule> held;
+  if (earlyStopReached(trace, counters.rollouts, counters.restarts, rule,
+                       settings.earlyStopMinStall()))
+    held = EarlyStopRule::Stall;
+  else if (idleMovesReached(counters.moves, counters.restarts, lastRollout,
+                            rule, settings.earlyStopIdleMoves()))
+    held = EarlyStopRule::IdleMoves;
+  if (!held)
+    return false;
+  trace.stop = ConvergenceTrace::StopPoint{*held, effortSoFar(),
+                                           trace.bests.size(), lastRollout};
+  return rule.mode == EarlyStopMode::On;
 }
 
 void SearchCore::endEpisode(bool restarted) {
